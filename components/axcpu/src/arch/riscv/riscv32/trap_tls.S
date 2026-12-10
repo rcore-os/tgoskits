@@ -1,5 +1,5 @@
 .section .text
-.balign 4
+.balign 64
 .global trap_vector_base
 trap_vector_base:
     // UnikernelTls keeps the CPU-area prefix in sscratch and task TLS in tp.
@@ -100,6 +100,14 @@ enter_user:
     mv      sp, a0
 
 .Ltrap_return:
+    // CLIC mode latches the level and the input id in scause; clear it before
+    // returning so the saved value never leaks into the next trap.
+    csrr    t0, stvec
+    andi    t0, t0, 3
+    li      t1, 3
+    bne     t0, t1, .Ltrap_scause_cleared
+    csrw    scause, zero
+.Ltrap_scause_cleared:
     LDR     t0, sp, 32
     LDR     t1, sp, 33
     csrw    sepc, t0

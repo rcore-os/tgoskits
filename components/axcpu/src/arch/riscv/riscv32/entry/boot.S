@@ -1,6 +1,6 @@
 // Supervisor boot entry shares native integer save/restore macros.
 .section .text.__ax_cpu_riscv_boot_vector, "ax"
-.balign 4
+.balign 64
 .global __ax_cpu_riscv_boot_vector
 __ax_cpu_riscv_boot_vector:
     addi sp, sp, -{frame_size}
