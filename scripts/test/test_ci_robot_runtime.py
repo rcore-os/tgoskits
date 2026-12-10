@@ -60,7 +60,7 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
                     (application / "configs/uboot-shell.toml").read_text()
                 )
                 root = boot_option(guest["kernel"]["cmdline"], "root")
-                self.assertEqual(root, "/dev/vda" if system == "linux" else "/dev/sda")
+                self.assertEqual(root, "/dev/vda")
                 for board in [interactive, *(config for _, config in boards)]:
                     self.assertEqual(board["board_type"], "BallPick-Robot")
                     self.assertEqual(
