@@ -66,6 +66,31 @@ trap_vector_base:
     andi    t2, t2, 1 << 8      // sstatus.SPP == 1
     beqz    t2, .Lexit_user
 
+    // CLIC mode lowers the interrupt level only on sret, and only while scause
+    // keeps bit 31 set. Return to the next instruction at level zero so a task
+    // switched inside the handler never runs with interrupts masked.
+    csrr    t0, stvec
+    andi    t0, t0, 3
+    li      t1, 3
+    bne     t0, t1, .Lclic_level_ready
+    csrr    t0, scause
+    bgez    t0, .Lclic_level_ready
+    li      t1, 0xff << 16
+    not     t1, t1
+    and     t0, t0, t1
+    csrw    scause, t0
+    csrr    t0, sstatus
+    li      t1, 1 << 5
+    not     t1, t1
+    and     t0, t0, t1
+    li      t1, 1 << 8
+    or      t0, t0, t1
+    csrw    sstatus, t0
+    la      t0, .Lclic_level_ready
+    csrw    sepc, t0
+    sret
+.Lclic_level_ready:
+
     mv      a0, sp
     la      ra, .Ltrap_return
     j       riscv_trap_handler
@@ -120,14 +145,6 @@ enter_user:
     mv      sp, a0
 
 .Ltrap_return:
-    // CLIC mode latches the level and the input id in scause; clear it before
-    // returning so the saved value never leaks into the next trap.
-    csrr    t0, stvec
-    andi    t0, t0, 3
-    li      t1, 3
-    bne     t0, t1, .Ltrap_scause_cleared
-    csrw    scause, zero
-.Ltrap_scause_cleared:
     LDR     t0, sp, 32
     LDR     t1, sp, 33
     csrw    sepc, t0

@@ -1,35 +1,103 @@
 //! Helper functions to initialize the CPU states on systems bootstrapping.
 
 #[cfg(target_arch = "riscv32")]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Per-input control stride inside the CLIC S-mode window.
+#[cfg(target_arch = "riscv32")]
+const CLIC_INPUT_STRIDE: usize = 4;
+/// Inputs described by one mapped window.
+#[cfg(target_arch = "riscv32")]
+const CLIC_INPUTS: usize = 0x1000 / CLIC_INPUT_STRIDE;
+/// Byte offset of the enable register inside one input's control word.
+#[cfg(target_arch = "riscv32")]
+const CLIC_INPUT_IE: usize = 1;
+
+/// CLIC input that carries the S-mode software interrupt.
+pub const CLIC_SOFT_INPUT: usize = 1;
+/// CLIC input that carries the S-mode timer interrupt.
+pub const CLIC_TIMER_INPUT: usize = 5;
 
 #[cfg(target_arch = "riscv32")]
 static CLIC_TRAP_MODE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "riscv32")]
+static CLIC_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Switches the local `stvec` into CLIC trap mode.
+/// Adopts the mapped CLIC S-mode window and switches `stvec` into CLIC mode.
 ///
 /// # Safety
 ///
-/// The CLIC S-mode window must be mapped and the installed trap vector must be
-/// 64-byte aligned.
+/// `base` must map the whole CLIC S-mode per-input window, and the installed
+/// trap vector must be 64-byte aligned.
 #[cfg(target_arch = "riscv32")]
-pub unsafe fn enable_clic_trap_mode() {
+pub unsafe fn init_clic(base: usize) {
+    CLIC_BASE.store(base, Ordering::Relaxed);
     CLIC_TRAP_MODE.store(true, Ordering::Relaxed);
     let current: usize;
     unsafe { core::arch::asm!("csrr {}, stvec", out(reg) current) };
-    let base = current & !0b11;
-    assert!(base & 0x3f == 0, "CLIC trap vector must be 64-byte aligned");
-    unsafe { core::arch::asm!("csrw stvec, {}", in(reg) base | 0b11) };
+    let vector = current & !0b11;
+    assert!(
+        vector & 0x3f == 0,
+        "CLIC trap vector must be 64-byte aligned"
+    );
+    unsafe { core::arch::asm!("csrw stvec, {}", in(reg) vector | 0b11) };
 }
 
+/// Returns whether traps take the CLIC cause encoding on this CPU.
+pub fn clic_active() -> bool {
+    #[cfg(target_arch = "riscv32")]
+    {
+        CLIC_TRAP_MODE.load(Ordering::Relaxed)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        false
+    }
+}
+
+/// Clears the pending bit of one CLIC input.
 #[cfg(target_arch = "riscv32")]
-pub(crate) fn clic_trap_mode() -> bool {
-    CLIC_TRAP_MODE.load(Ordering::Relaxed)
+pub fn clic_ack(input: usize) {
+    if input >= CLIC_INPUTS {
+        return;
+    }
+    let base = CLIC_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `init_clic` mapped the full per-input window at `base`.
+    unsafe { core::ptr::write_volatile((base + CLIC_INPUT_STRIDE * input) as *mut u8, 0) }
 }
 
-#[cfg(target_arch = "riscv64")]
-pub(crate) const fn clic_trap_mode() -> bool {
-    false
+/// Returns whether the given CLIC input is enabled for this privilege level.
+#[cfg(target_arch = "riscv32")]
+pub fn clic_input_enabled(input: usize) -> bool {
+    let base = CLIC_BASE.load(Ordering::Relaxed);
+    if base == 0 || input >= CLIC_INPUTS {
+        return false;
+    }
+    // SAFETY: `init_clic` mapped the full per-input window at `base`.
+    unsafe {
+        core::ptr::read_volatile((base + CLIC_INPUT_STRIDE * input + CLIC_INPUT_IE) as *const u8)
+            & 1
+            != 0
+    }
+}
+
+/// Enables or disables one CLIC input for this privilege level.
+#[cfg(target_arch = "riscv32")]
+pub fn set_clic_input_enabled(input: usize, enabled: bool) {
+    let base = CLIC_BASE.load(Ordering::Relaxed);
+    if base == 0 || input >= CLIC_INPUTS {
+        return;
+    }
+    // SAFETY: `init_clic` mapped the full per-input window at `base`.
+    unsafe {
+        core::ptr::write_volatile(
+            (base + CLIC_INPUT_STRIDE * input + CLIC_INPUT_IE) as *mut u8,
+            u8::from(enabled),
+        )
+    }
 }
 
 /// Initializes trap handling on the current CPU.
@@ -58,7 +126,7 @@ pub fn boot_vector() -> usize {
 /// handler. No user may enter through this vector; all handler code must remain
 /// mapped until the owner installs runtime vectors.
 pub unsafe fn install_boot_vector() {
-    if clic_trap_mode() {
+    if clic_active() {
         let vector = boot_vector() & !0b11;
         // SAFETY: the owner retains the CPU vector and the supervisor stack contract.
         unsafe { core::arch::asm!("csrw stvec, {}", in(reg) vector | 0b11, options(nostack)) };

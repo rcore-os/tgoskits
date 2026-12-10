@@ -163,28 +163,36 @@ unsafe extern "C" fn riscv_trap_handler(raw_tf: *mut RawTrapFrame) {
 
 fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
     let scause = scause::read();
+    // CLIC mode stores the interrupt level in bits 23:16 and exception state
+    // above the 12-bit code; every consumer decodes the masked raw cause.
+    let clic = crate::boot::clic_active();
+    let exception_code = if clic {
+        scause.bits() & 0x0fff
+    } else {
+        scause.bits()
+    };
     // HLV/HSV/HLVX can fault on access, alignment or either translation stage.
     // Only explicitly registered nofault PCs may bypass normal trap policy;
     // an IRQ or an unrelated kernel fault is never consumed by this path.
     #[cfg(feature = "exception-table")]
     let fixed = matches!(
-        scause.bits(),
+        exception_code,
         0 | 1 | 4 | 5 | 6 | 7 | 12 | 13 | 15 | 20 | 21 | 23
     ) && tf.raw.0.fixup_nofault_exception();
     #[cfg(not(feature = "exception-table"))]
     let fixed = false;
     if !fixed {
-        // CLIC mode stores the interrupt level in bits 23:16, which the typed
-        // cause conversion rejects; dispatch those interrupts from the raw value.
-        let clic_interrupt =
-            crate::boot::clic_trap_mode() && scause.bits() & (1 << (usize::BITS - 1)) != 0;
-        if clic_interrupt {
+        if clic && scause.is_interrupt() {
             crate::trap::dispatch_irq(
                 scause.bits(),
                 crate::trap::TrapOrigin::Kernel,
                 Some(tf.snapshot().interrupted_context()),
             );
-        } else if let Ok(cause) = scause.cause().try_into::<I, E>() {
+        } else if let Ok(cause) = if clic {
+            Trap::<usize, usize>::Exception(exception_code).try_into::<I, E>()
+        } else {
+            scause.cause().try_into::<I, E>()
+        } {
             match cause {
                 Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
                 Trap::Exception(E::StorePageFault) => handle_page_fault(tf, PageFaultFlags::WRITE),
