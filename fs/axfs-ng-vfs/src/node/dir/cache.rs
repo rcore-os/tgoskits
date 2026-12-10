@@ -1,6 +1,8 @@
 //! Name-cache ownership and publication across lock-free backend calls.
 
-use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeMap, string::String, sync::Arc};
+use alloc::{
+    borrow::ToOwned, boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec,
+};
 use core::{mem, ops::Bound};
 
 use hashbrown::{HashMap, HashSet};
@@ -70,6 +72,76 @@ impl SlotReservation<'_> {
 }
 
 impl DirNode {
+    /// Validates the positive ancestor edges under this terminal parent's
+    /// ordered gate. The observed entries keep the weak identities alive, so
+    /// this step needs neither a backend lookup nor a strong cache owner.
+    pub(crate) fn reserve_ancestor_slots<'a>(
+        &self,
+        edges: impl ExactSizeIterator<Item = (&'a DirEntry, ValidatedName<'a>, &'a DirEntry)>,
+    ) -> Result<Vec<SlotReservation<'a>>, TerminalSlotError> {
+        let gate = self
+            .ordered_names
+            .as_ref()
+            .ok_or(TerminalSlotError::Unsupported)?;
+        let mut prepared = Vec::with_capacity(edges.len());
+        for (parent, name, child) in edges {
+            let directory = parent.as_dir().map_err(TerminalSlotError::Rejected)?;
+            if !directory
+                .ordered_names
+                .as_ref()
+                .is_some_and(|other| Arc::ptr_eq(gate, other))
+                || !directory.ops.is_cacheable_child(name.as_str())
+            {
+                return Err(TerminalSlotError::Unsupported);
+            }
+            prepared.push((
+                directory,
+                parent,
+                name,
+                child,
+                Box::new(ReservedName {
+                    name: name.as_str().to_owned(),
+                    next: None,
+                }),
+            ));
+        }
+
+        let mut reservations = Vec::with_capacity(prepared.len());
+        let names = gate.lock();
+        for (directory, parent, name, child, _) in &prepared {
+            let name = name.as_str();
+            if !parent.is_linked() || !child.is_linked_at(parent, name) {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            let cache = directory.cache.lock();
+            if cache.is_reserved(name) {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            if let Some(shadow) = cache.transient_mounts.get(name) {
+                return Err(if shadow.ptr_eq(child) {
+                    TerminalSlotError::Unsupported
+                } else {
+                    TerminalSlotError::Reobserve
+                });
+            }
+            if !cache
+                .identities
+                .get(name)
+                .is_some_and(|weak| weak.points_to(child))
+            {
+                return Err(TerminalSlotError::Reobserve);
+            }
+        }
+        for (directory, _, name, _, mut reservation) in prepared {
+            let mut cache = directory.cache.lock();
+            reservation.next = cache.reservations.take();
+            cache.reservations = Some(reservation);
+            reservations.push(SlotReservation { directory, name });
+        }
+        drop(names);
+        Ok(reservations)
+    }
+
     pub(crate) fn reserve_slot<'a>(
         &'a self,
         parent: &DirEntry,

@@ -4,12 +4,117 @@ use ax_runtime as _;
 use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DetachedMount, Location, MountNamespace,
-    MountOptions, Mountpoint, NodePermission, TerminalSlotError, UnmountKind, VfsDomain, VfsError,
-    VfsResult,
+    MountOptions, Mountpoint, NodePermission, TerminalAncestor, TerminalSlotError, UnmountKind,
+    VfsDomain, VfsError, VfsResult,
 };
 use axfs_ramfs::{MemoryFs, MemoryKind};
 
 const ATTR: CreateAttr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+
+#[test]
+fn terminal_ancestor_chain_reserves_backing_slots_and_mount_covers() {
+    let filesystem = tmpfs();
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let a = root.create("a", CreateSpec::Directory, ATTR).unwrap();
+    let b = a.create("b", CreateSpec::Directory, ATTR).unwrap();
+    let c = b.create("c", CreateSpec::Directory, ATTR).unwrap();
+    let other = root.create("other", CreateSpec::Directory, ATTR).unwrap();
+    let source = other.create("source", CreateSpec::Regular, ATTR).unwrap();
+    let namespace = MountNamespace::from_location(&root);
+    let walk = || {
+        let a = TerminalAncestor::lookup(&root, "a").unwrap();
+        let b = TerminalAncestor::lookup(a.child(), "b").unwrap();
+        let c = TerminalAncestor::lookup(b.child(), "c").unwrap();
+        [a, b, c]
+    };
+    let trace = walk();
+    let create = |name| namespace.terminal_observation(&c, name, None).unwrap();
+    let no_policy = ParentPolicy(|_: &Location, _: NodePermission| {
+        panic!("an unverified chain cannot reach policy")
+    });
+
+    root.rename("a", &other, "moved").unwrap();
+    assert_eq!(
+        create("stale")
+            .with_ancestors(&root, &trace)
+            .create_missing(ATTR, &no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    assert!(matches!(
+        c.lookup_no_follow("stale"),
+        Err(VfsError::NotFound)
+    ));
+    other.rename("moved", &root, "a").unwrap();
+
+    let trace = walk();
+    assert_eq!(
+        create("incomplete")
+            .with_ancestors(&root, &trace[1..])
+            .create_missing(ATTR, &no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    let incoming = tmpfs();
+    let cover = b.mount(&incoming).unwrap().root_location();
+    assert_eq!(
+        create("covered")
+            .with_ancestors(&root, &trace)
+            .create_missing(ATTR, &no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    assert!(matches!(
+        c.lookup_no_follow("covered"),
+        Err(VfsError::NotFound)
+    ));
+    cover.detach_mount().unwrap();
+
+    // A live trace does not depend on the strong cache after eviction.
+    root.entry().as_dir().unwrap().clear_cached_entries();
+    let during_create = ParentPolicy(|_: &Location, _: NodePermission| {
+        assert_eq!(
+            root.rename("a", &other, "moved"),
+            Err(VfsError::ResourceBusy)
+        );
+        assert_eq!(b.unlink("c", true), Err(VfsError::ResourceBusy));
+        assert_eq!(
+            a.create("b", CreateSpec::Directory, ATTR).unwrap_err(),
+            VfsError::ResourceBusy
+        );
+        assert_eq!(a.link("b", &source).unwrap_err(), VfsError::ResourceBusy);
+        assert_eq!(b.mount(&incoming).unwrap_err(), VfsError::ResourceBusy);
+        assert!(root.lookup_no_follow("a").unwrap().ptr_eq(&a));
+        assert!(a.lookup_no_follow("b").unwrap().ptr_eq(&b));
+        assert!(b.lookup_no_follow("c").unwrap().ptr_eq(&c));
+        assert!(matches!(
+            other.lookup_no_follow("moved"),
+            Err(VfsError::NotFound)
+        ));
+        other.create("unrelated", CreateSpec::Regular, ATTR)?;
+        Ok(())
+    });
+    let created = create("created")
+        .with_ancestors(&root, &trace)
+        .create_missing(ATTR, &during_create)
+        .unwrap();
+    assert!(c.lookup_no_follow("created").unwrap().ptr_eq(&created));
+    let pinned = namespace
+        .terminal_observation(&c, "created", Some(&created))
+        .unwrap()
+        .with_ancestors(&root, &trace)
+        .pin_existing(&AllowAllPolicy)
+        .unwrap();
+    assert!(pinned.ptr_eq(&created));
+    root.rename("a", &other, "moved").unwrap();
+    assert!(other.lookup_no_follow("moved").unwrap().ptr_eq(&a));
+    let cover = b.mount(&incoming).unwrap().root_location();
+    assert!(matches!(
+        TerminalAncestor::lookup(&a, "b"),
+        Err(TerminalSlotError::Unsupported)
+    ));
+    cover.detach_mount().unwrap();
+}
 
 #[test]
 fn stale_terminal_observations_never_select_a_replacement() {
