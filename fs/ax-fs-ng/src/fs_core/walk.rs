@@ -9,7 +9,7 @@ use axfs_ng_vfs::{
 use axfs_ng_vfs::{
     MountNamespace, PinnedLocation, TerminalAncestor, TerminalAscent, TerminalComponent,
     TerminalCoveredStart, TerminalObservation, TerminalPathScope, TerminalPathStep,
-    TerminalSlotError, TerminalStart,
+    TerminalSlotError, TerminalStart, TerminalSymlink,
 };
 
 use super::{FsContext, SYMLINKS_MAX, context::SearchObserver};
@@ -264,11 +264,19 @@ impl<'path> RootAncestry<'path> {
         matches!(&self.start, RootStart::ObservedCovered { .. })
     }
 
-    fn relative_scope(&self, request: &'path str) -> Option<TerminalPathScope<'path>> {
+    fn relative_scope(
+        &self,
+        request: &'path str,
+        in_root: bool,
+    ) -> Option<TerminalPathScope<'path>> {
         match &self.start {
             RootStart::ScopedNamespaceRoot(_) => {
                 TerminalPathScope::namespace_root(self.namespace(), self.start(), request).ok()
             }
+            RootStart::ObservedSelected {
+                observation: Ok(start),
+                ..
+            } if in_root => TerminalPathScope::in_root(*start, request).ok(),
             RootStart::ObservedSelected {
                 observation: Ok(start),
                 ..
@@ -369,6 +377,8 @@ struct RelativeCreateWalk<'a> {
     // The first link, ascent or crossing turns the prefix into path steps.
     steps: Option<Vec<TerminalPathStep<'a>>>,
     crossed_mount: bool,
+    in_root: bool,
+    pending_root_link: Option<TerminalSymlink<'a>>,
     // Indices survive promotion because it preserves the prefix order.
     descents: Vec<usize>,
     searched: Vec<Location>,
@@ -376,12 +386,14 @@ struct RelativeCreateWalk<'a> {
 
 #[cfg(feature = "vfs")]
 impl<'a> RelativeCreateWalk<'a> {
-    fn new(scope: &'a TerminalPathScope<'a>) -> Self {
+    fn new(scope: &'a TerminalPathScope<'a>, in_root: bool) -> Self {
         Self {
             scope,
             prefix: Vec::new(),
             steps: None,
             crossed_mount: false,
+            in_root,
+            pending_root_link: None,
             descents: Vec::new(),
             searched: Vec::new(),
         }
@@ -434,6 +446,19 @@ impl<'a> RelativeCreateWalk<'a> {
                     .collect()
             })
             .push(step);
+    }
+
+    fn record_root_clamp(&mut self, current: &Location) -> bool {
+        if self.crossed_mount || !self.descents.is_empty() {
+            return false;
+        }
+        let scope = self.scope;
+        let Some(step) = scope.observe_root_clamp(current) else {
+            return false;
+        };
+        self.searched.push(current.clone());
+        self.push_step(step);
+        true
     }
 
     fn ascend(&mut self, current: &Location) -> (Option<Location>, bool) {
@@ -762,7 +787,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         #[cfg(feature = "vfs")]
         let mut ancestry = None;
         #[cfg(feature = "vfs")]
-        let (mut relative_start, relative_scope) = match &segment.text {
+        let (mut relative_start, relative_scope, certify_in_root) = match &segment.text {
             Cow::Borrowed(request)
                 if self.scoped()
                     && ResolveFlags::all().contains(self.flags)
@@ -771,15 +796,25 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     && !request.starts_with('/') =>
             {
                 let start = self.selected_create_start(&location, false);
+                let certify_in_root = self.flags.contains(ResolveFlags::IN_ROOT)
+                    && matches!(
+                        start.as_ref().map(|chain| &chain.start),
+                        Some(RootStart::ObservedSelected {
+                            observation: Ok(_),
+                            ..
+                        })
+                    );
                 let scope = start
                     .as_ref()
-                    .and_then(|chain| chain.relative_scope(request));
-                (start, scope)
+                    .and_then(|chain| chain.relative_scope(request, certify_in_root));
+                (start, scope, certify_in_root)
             }
-            _ => (None, None),
+            _ => (None, None, false),
         };
         #[cfg(feature = "vfs")]
-        let mut relative = relative_scope.as_ref().map(RelativeCreateWalk::new);
+        let mut relative = relative_scope
+            .as_ref()
+            .map(|scope| RelativeCreateWalk::new(scope, certify_in_root));
         'walk: loop {
             let mut created = false;
             let mut observed_name = None;
@@ -796,7 +831,13 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                 #[cfg(feature = "vfs")]
                 if !matches!(&component, Component::Normal(_)) {
                     ancestry = None;
-                    if !matches!(&component, Component::ParentDir) {
+                    let resetting = matches!(&component, Component::RootDir)
+                        && first
+                        && !segment.tail.initial
+                        && relative
+                            .as_ref()
+                            .is_some_and(|walk| walk.pending_root_link.is_some());
+                    if !matches!(&component, Component::ParentDir) && !resetting {
                         relative = None;
                     }
                 }
@@ -817,6 +858,27 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             self.check_mount(&location, root)?;
                         }
                         location = root.clone();
+                        #[cfg(feature = "vfs")]
+                        if let Some(walk) = &mut relative
+                            && let Some(link) = walk.pending_root_link.take()
+                        {
+                            match link.into_in_root_step(&location) {
+                                Ok(step) => {
+                                    // Only the descent cursor restarts. Names
+                                    // and searches before the reset remain live.
+                                    walk.descents.clear();
+                                    walk.push_step(step);
+                                }
+                                Err(TerminalSlotError::Unsupported) => relative = None,
+                                Err(TerminalSlotError::Reobserve) => {
+                                    return Err(VfsError::WouldBlock);
+                                }
+                                Err(
+                                    TerminalSlotError::Rejected(error)
+                                    | TerminalSlotError::Committed(error),
+                                ) => return Err(error),
+                            }
+                        }
                         #[cfg(feature = "vfs")]
                         if (scoped_create
                             || (pin_existing && self.scoped())
@@ -857,8 +919,10 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 return Err(VfsError::CrossesDevices);
                             }
                             #[cfg(feature = "vfs")]
+                            if !relative
+                                .as_mut()
+                                .is_some_and(|walk| walk.record_root_clamp(&location))
                             {
-                                // Clamping at the root is not an observed ascent.
                                 relative = None;
                             }
                         } else {
@@ -1270,6 +1334,10 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     let text = String::from(token.target());
                     if token.supports_relative_target() {
                         walk.push_step(TerminalPathStep::Follow(token));
+                    } else if walk.in_root && text.starts_with('/') {
+                        // The actual RootDir operation, not the spelling
+                        // alone, supplies the selected logical root.
+                        walk.pending_root_link = Some(token);
                     } else {
                         *relative = None;
                     }

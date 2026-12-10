@@ -1007,6 +1007,71 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn in_root_create_replays_the_absolute_link_and_root_clamp() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let logical_root = root.create("logical", CreateSpec::Directory, attr).unwrap();
+    let process_destination = root.create("dest", CreateSpec::Directory, attr).unwrap();
+    let source = logical_root
+        .create("source", CreateSpec::Directory, attr)
+        .unwrap();
+    let destination = logical_root
+        .create("dest", CreateSpec::Directory, attr)
+        .unwrap();
+    source
+        .create("hop", CreateSpec::Symlink { target: "/../dest" }, attr)
+        .unwrap();
+    let fs = FsContext::new(root)
+        .unwrap()
+        .with_dirfd(logical_root)
+        .unwrap();
+    let options = regular_create();
+    let open = |path, flags, policy: &TerminalOpenPolicy| {
+        options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
+    };
+
+    for (path, name) in [
+        ("source/hop/file", "file"),
+        ("source/../../dest/clamped", "clamped"),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        let ControlFlow::Continue((opened, created)) =
+            open(path, ResolveFlags::IN_ROOT, &policy).unwrap()
+        else {
+            panic!("expected a new file inside the selected logical root");
+        };
+        assert!(created);
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&destination.lookup_no_follow(name).unwrap())
+        );
+        assert!(matches!(
+            process_destination.lookup_no_follow(name),
+            Err(VfsError::NotFound)
+        ));
+        // The search in source still participates after returning to logical_root.
+        assert_eq!(*policy.searches.lock().unwrap(), 14, "{path}");
+    }
+
+    assert!(matches!(
+        open(
+            "source/hop/beneath",
+            ResolveFlags::BENEATH,
+            &TerminalOpenPolicy::default()
+        ),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert!(matches!(
+        destination.lookup_no_follow("beneath"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
     for selected_start in [false, true] {
         let filesystem = completion_fault_filesystem(true);
