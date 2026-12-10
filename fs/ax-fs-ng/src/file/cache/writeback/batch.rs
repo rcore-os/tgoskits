@@ -36,6 +36,10 @@ impl WritebackPages<'_> {
         }
         let mut batch = WritebackBatch::new(capacity)?;
         let _io = self.shared.io_lock.lock();
+        #[cfg(feature = "vfs")]
+        if self.shared.is_unlinked() || self.shared.is_closed_zero_link() {
+            return Ok(None);
+        }
         let mut cache = self.shared.page_cache.lock();
         while *cursor < self.pages.len() && batch.versions.len() < MAX_BATCH_PAGES {
             let tracked = &self.pages[*cursor];
