@@ -120,22 +120,6 @@ fn dma_cache_range(op: ax_hal::mem::DCacheOp, addr: VirtAddr, size: usize) {
     ax_hal::mem::dcache_range(op, addr, size);
 }
 
-fn validate_dma_allocation(
-    addr: usize,
-    num_pages: usize,
-    dealloc: impl FnOnce(usize, usize),
-) -> KlibResult<NonNull<u8>> {
-    if num_pages == 0 {
-        return Ok(NonNull::dangling());
-    }
-    if let Some(ptr) = NonNull::new(addr as *mut u8) {
-        return Ok(ptr);
-    }
-
-    dealloc(addr, num_pages);
-    Err(KlibError::BadState)
-}
-
 impl_trait! {
     impl Klib for KlibImpl {
         /// Map a physical region by delegating to the memory manager (`axmm`).
@@ -226,48 +210,6 @@ impl_trait! {
                 let _ = (addr, size);
                 Err(KlibError::Unsupported)
             }
-        }
-
-        fn dma_alloc_pages(
-            dma_mask: u64,
-            num_pages: usize,
-            align: usize,
-        ) -> KlibResult<NonNull<u8>> {
-            if num_pages == 0 {
-                return Ok(NonNull::dangling());
-            }
-            let addr = if dma_mask <= u32::MAX as u64 {
-                ax_alloc::global_allocator().alloc_dma32_pages(
-                    num_pages,
-                    align,
-                    ax_alloc::UsageKind::Dma,
-                )
-            } else {
-                ax_alloc::global_allocator().alloc_pages(
-                    num_pages,
-                    align,
-                    ax_alloc::UsageKind::Dma,
-                )
-            }
-            .map_err(|_| KlibError::NoMemory)?;
-            validate_dma_allocation(addr, num_pages, |addr, num_pages| {
-                ax_alloc::global_allocator().dealloc_pages(
-                    addr,
-                    num_pages,
-                    ax_alloc::UsageKind::Dma,
-                );
-            })
-        }
-
-        fn dma_dealloc_pages(addr: NonNull<u8>, num_pages: usize) {
-            if num_pages == 0 {
-                return;
-            }
-            ax_alloc::global_allocator().dealloc_pages(
-                addr.as_ptr() as usize,
-                num_pages,
-                ax_alloc::UsageKind::Dma,
-            );
         }
 
         /// Busy-wait for the given duration by calling into `ax-hal`.
@@ -367,17 +309,5 @@ mod tests {
             ),
             DmaCoherentMappingOutcome::NotStarted(KlibError::Unsupported)
         );
-    }
-
-    #[test]
-    fn null_dma_page_allocation_is_reclaimed_before_error() {
-        let mut released = None;
-
-        let result = validate_dma_allocation(0, 3, |addr, num_pages| {
-            released = Some((addr, num_pages));
-        });
-
-        assert_eq!(result, Err(KlibError::BadState));
-        assert_eq!(released, Some((0, 3)));
     }
 }

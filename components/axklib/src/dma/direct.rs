@@ -39,7 +39,7 @@ use dma_api::{
 };
 use mbarrier::mb;
 
-use super::DirectPagePlan;
+use super::{DirectPagePlan, cpu_pointer, empty_handle};
 use crate::{KlibError, KlibResult};
 
 /// Owner of one non-cacheable CPU mapping of DMA backing pages.
@@ -562,28 +562,6 @@ struct CoherentMapping(Box<dyn NonCacheableDmaOwner>);
 /// Release record of the bounce pages of one streaming mapping.
 struct BouncePages {
     _pages: OwnedPages,
-}
-
-/// Converts the CPU address of one planned segment into a non-null pointer.
-///
-/// An allocator that hands out a null mapping has not provided a usable allocation,
-/// so the request fails before anything is published.
-fn cpu_pointer(segment: PageSegment) -> Result<NonNull<u8>, DmaError> {
-    NonNull::new(segment.virtual_start.as_usize() as *mut u8).ok_or(DmaError::NoMemory)
-}
-
-/// Builds the handle of a zero-sized request.
-///
-/// A zero-sized layout describes no byte, so the allocation owns no page, needs no
-/// translation and publishes device address zero. The CPU pointer is dangling but
-/// satisfies the layout's alignment, and no release record exists because there is
-/// nothing to release.
-fn empty_handle(layout: Layout) -> DmaAllocHandle {
-    let cpu_addr =
-        NonNull::new(layout.align() as *mut u8).expect("a layout alignment is never zero");
-    // SAFETY: no byte is described by the layout, so no allocation, mapping or owner
-    // exists that a later deallocation could release.
-    unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, DmaAddr::from(0), layout) }
 }
 
 /// Maps a platform refusal onto the error the caller can act on.
