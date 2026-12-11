@@ -558,11 +558,18 @@ impl ThreadSignalManager {
 
         // RISC-V mcontext restores every user-visible register. Preserve the
         // live kernel-owned sstatus instead of copying it from the user stack.
+        #[cfg(target_arch = "riscv64")]
+        frame.ucontext.mcontext.restore(uctx);
         #[cfg(not(target_arch = "riscv64"))]
         {
-            *uctx = frame.uctx;
+            // Validate the candidate before publishing any frame state.
+            let mut restored = frame.uctx;
+            #[cfg(target_arch = "aarch64")]
+            frame.ucontext.mcontext.restore(&mut restored)?;
+            #[cfg(not(target_arch = "aarch64"))]
+            frame.ucontext.mcontext.restore(&mut restored);
+            *uctx = restored;
         }
-        frame.ucontext.mcontext.restore(uctx);
 
         *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
         if frame.used_sigaltstack != 0 {

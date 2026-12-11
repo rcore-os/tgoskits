@@ -19,7 +19,7 @@ use crate::{
         get_file_like, memfd::Memfd, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::{ProcTerminal, StarryLinkResolver, dev::tty},
+    pseudofs::{ProcTerminal, StarryLinkResolver, cgroup::bind_opened_control, dev::tty},
     sync::RawSpinRwLock,
 };
 
@@ -124,7 +124,7 @@ fn add_to_fd(
                 }
                 Arc::new(File::new_device(file, flags, device)?)
             } else {
-                Arc::new(File::new(file, flags)?)
+                Arc::new(File::new(bind_opened_control(current, file), flags)?)
             }
         }
         OpenResult::Dir(dir) => Arc::new(Directory::from_admitted(dir, flags)?),

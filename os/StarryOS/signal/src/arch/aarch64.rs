@@ -63,11 +63,18 @@ impl MContext {
         }
     }
 
-    pub fn restore(&self, uctx: &mut UserContext) {
+    pub fn restore(&self, uctx: &mut UserContext) -> SignalResult<()> {
+        // SPSR.M[4] (nRW) is outside the runtime helper's M[3:0] mask.
+        const SPSR_NRW: u64 = 1 << 4;
+
         uctx.x = self.regs;
         uctx.sp = self.sp;
         uctx.elr = self.pc;
         uctx.spsr = self.pstate;
+        if uctx.spsr & SPSR_NRW != 0 || !uctx.has_interruptible_user_return_mode() {
+            return Err(malformed_frame());
+        }
+        Ok(())
     }
 }
 
@@ -219,7 +226,7 @@ impl Default for SignalFpState {
 /// FPSIMD image to install after `rt_sigreturn` decoded a valid frame.
 pub type SignalFpRestore = FpState;
 
-/// Rejects a reservation that is not a valid Linux arm64 signal frame.
+/// Rejects an unusable AArch64 signal frame.
 ///
 /// Linux returns `-EINVAL` from `restore_sigframe` and then injects SIGSEGV
 /// from `rt_sigreturn`. `SignalError` has no frame variant, so the rejection
