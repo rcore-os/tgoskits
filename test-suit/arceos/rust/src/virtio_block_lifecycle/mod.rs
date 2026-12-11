@@ -57,9 +57,12 @@ fn request_with_direction(
     direction: Option<DmaDirection>,
 ) -> OwnedRequest {
     let data = direction.map(|direction| {
-        let device = axklib::dma::device(queue.info().limits.dma);
+        // The capability this queue accepts backing under comes from the real
+        // controller, not from the `QueueLimits` metadata the queue publishes:
+        // minting a capability from that metadata would create a different DMA
+        // scope even when its device info is identical.
         let mut buffer =
-            CpuDmaBuffer::new_zero(&device, NonZeroUsize::new(512).unwrap(), 512, direction)
+            CpuDmaBuffer::new_zero(queue.dma(), NonZeroUsize::new(512).unwrap(), 512, direction)
                 .unwrap();
         if op == RequestOp::Write {
             buffer.copy_from_slice_cpu(&payload());
