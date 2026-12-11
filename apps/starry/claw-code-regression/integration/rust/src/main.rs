@@ -1,3 +1,4 @@
+mod code_search;
 mod file_workflow;
 
 use std::{
@@ -149,6 +150,10 @@ fn main() {
     }
 
     file_workflow::run().unwrap_or_else(|e| fail(&e));
+
+    if !uses_external_api() {
+        code_search::run().unwrap_or_else(|e| fail(&e));
+    }
 
     println!("ALL_TESTS_DONE");
 }

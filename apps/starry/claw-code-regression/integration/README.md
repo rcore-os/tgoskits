@@ -19,6 +19,10 @@
 成功打印 `HARNESS_FILE_WORKFLOW_PASSED`，整组结束才打印 `ALL_TESTS_DONE`。
 失败经 `ALL_TESTS_FAILED` 和非零退出码传递给外层运行器。
 
+## 代码搜索
+
+在模拟模式下，Claw 调用 `grep_search` 搜索包含匹配文件和干扰文件的示例目录。测试直接核对工具回传的唯一文件、行号和原文。验证通过后输出 `HARNESS_CODE_SEARCH_PASSED`，并与原有场景共用一次集成测试运行。
+
 ## Linux
 
 在仓库根目录执行：
@@ -48,13 +52,13 @@ cargo xtask starry app qemu -t claw-code-regression/integration --arch x86_64
 | WSL Ubuntu 22.04 Linux（私有临时目录及配置目录） | 通过 | 0 |
 | StarryOS x86_64，QEMU 8.2.2，原始应用配置 | 通过 | 0 |
 
-两边均输出 `HARNESS_FILE_WORKFLOW_PASSED` 和 `ALL_TESTS_DONE`。另外通过临时故障注入确认：文件未修改、命令输出正确但退出非零、输出正确但被信号终止，均不能冒充成功。故障注入结束后恢复正常源码。
+两边均输出 `HARNESS_FILE_WORKFLOW_PASSED`、`HARNESS_CODE_SEARCH_PASSED` 和 `ALL_TESTS_DONE`。另外通过临时故障注入确认：文件未修改、命令输出正确但退出非零、输出正确但被信号终止，均不能冒充成功。故障注入结束后恢复正常源码。
 
 本地 QEMU 6.2 在当前固件启动阶段挂起，尚未进入操作系统；QEMU 8.2.2 下使用上述原始命令与配置已通过，没有把诊断用 CPU 或调试参数提交到配置中。本次未验证与官方 CI 容器完全相同的模拟器版本。
 
 ## 范围
 
-这是功能测试套件的第一个新增端到端工作流，不等于整个阶段三已验收。
+这组用例涵盖文件工作流和代码搜索，不等于整个阶段三已验收。
 模拟模式证明工具调用、文件操作、子进程和回传链路，不证明模型智能、真实模型服务或交互 TUI。
 Linux 脚本会清除 `CLAW_API_*` 覆盖项，确保使用模拟接口；手工设置这些变量的既有外部 API 模式不属于本次确定性对比证据。
-其他 Harness、Git、搜索、更多网络场景及其他架构不在本次新增验证范围内。
+其他 Harness、Git、更多网络场景及其他架构不在本次新增验证范围内。
