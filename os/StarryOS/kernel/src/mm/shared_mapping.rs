@@ -1,9 +1,12 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
+use ax_alloc::PageSegment;
 use ax_fs_ng::vfs::{CachedFile, FileFlags};
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
+use ax_mm::SharedBuffer;
 use ax_runtime::hal::paging::MappingFlags;
+use dma_api::CpuMemoryType;
 
 use super::{MappingOperation, SharedMemoryObject};
 use crate::{StarryError, StarryResult};
@@ -117,6 +120,52 @@ impl SharedMapping {
         })
     }
 
+    /// Maps a window of a write-back shared buffer whose pages `ax_mm` owns.
+    ///
+    /// The owner, not the caller, says where the bytes live, how far a window
+    /// may reach and which cache attributes every alias of them carries, so this
+    /// plan takes neither a physical address nor a cache flag. It reads the
+    /// page-aligned mapping length and the one contiguous run from the buffer,
+    /// and refuses a window that is not a whole page range of that run instead
+    /// of mapping padding beyond the backing. The placement's offset selects the
+    /// byte offset inside that run, so a non-zero `mmap` offset maps the
+    /// corresponding part of the buffer rather than its beginning.
+    ///
+    /// Only write-back storage is accepted, and it is mapped cacheable, which is
+    /// the single combination a native scanout has proven. Mapping a
+    /// non-cacheable run with any other attribute would describe bytes the owner
+    /// does not hold, so such a buffer is refused instead of being retyped or
+    /// given a cacheable alias this path never validated.
+    ///
+    /// The buffer also becomes the mapping's lifetime anchor: it stays alive
+    /// through every VMA fragment, each installed page-table entry and the
+    /// retirement of those entries, so closing the device or dropping the open
+    /// file description cannot release pages that a process still reaches.
+    pub(crate) fn write_back_buffer(buffer: Arc<SharedBuffer>) -> Self {
+        Self::new(move |placement| {
+            // Several allocator blocks cannot be described by one linear window.
+            // Refuse them rather than map the runs as if they were adjacent.
+            let segment = buffer
+                .contiguous_segment()
+                .ok_or(StarryError::InvalidInput)?;
+            let (start_paddr, length) = write_back_window(
+                segment,
+                buffer.mapped_len(),
+                buffer.cpu_memory_type(),
+                placement.offset,
+                placement.length,
+                placement.page_size,
+            )?;
+            let backend =
+                MappingOperation::new_linear_anchored(placement.start, start_paddr, true, buffer);
+            Ok(SharedMappingParts {
+                length,
+                flags: MappingFlags::empty(),
+                backend,
+            })
+        })
+    }
+
     /// Maps an already resolved device range with a persistent permission ceiling.
     ///
     /// The ceiling is the intersection of what the device approves and what the
@@ -216,6 +265,62 @@ impl SharedMapping {
             })
         })
     }
+}
+
+/// Validates a window of a write-back page owner.
+///
+/// Returns the physical start and the byte length of the checked window. The
+/// owner supplies the one contiguous run and the whole-page mapping length;
+/// nothing here widens either of them, so a window can neither leave the run,
+/// reach padding beyond the backing, nor start at a frame the page table cannot
+/// install.
+fn write_back_window(
+    segment: PageSegment,
+    extent: usize,
+    memory_type: CpuMemoryType,
+    offset: usize,
+    length: usize,
+    page_size: usize,
+) -> StarryResult<(PhysAddr, usize)> {
+    // This backend materializes base pages only, so a larger placement
+    // granularity cannot be honored even when the owner's extent is aligned for
+    // it. Rejecting it also keeps the remainders below from dividing by zero.
+    if page_size != PAGE_SIZE_4K {
+        return Err(StarryError::InvalidInput);
+    }
+    // Only write-back storage is proven for a cacheable user alias here. A
+    // non-cacheable run is neither remapped nor aliased by this path.
+    if memory_type != CpuMemoryType::WriteBack {
+        return Err(StarryError::OperationNotSupported);
+    }
+    // The owner keeps a logical length and a whole-page mapping length, and only
+    // the latter may reach a page table. The contiguous run has to describe
+    // exactly that range, or the two views of the storage disagree and neither
+    // can be mapped as a checked window.
+    if segment.page_count.get().checked_mul(PAGE_SIZE_4K) != Some(extent) {
+        return Err(StarryError::BadState);
+    }
+    // `sys_mmap` aligned both values already, but a window is only meaningful as
+    // whole pages. The extent is a whole number of those pages once the run and
+    // the mapped length agree above, so only the window itself is left to check.
+    if !offset.is_multiple_of(page_size)
+        || !length.is_multiple_of(page_size) {
+        return Err(StarryError::InvalidInput);
+    }
+    let end = offset.checked_add(length).ok_or(StarryError::InvalidInput)?;
+    if end > extent {
+        return Err(StarryError::InvalidInput);
+    }
+    let start_paddr = segment
+        .physical_start
+        .checked_add(offset)
+        .ok_or(StarryError::InvalidInput)?;
+    // The run start and the offset are each page aligned, but only their sum
+    // being aligned makes the window start a page boundary.
+    if !start_paddr.is_aligned(page_size) {
+        return Err(StarryError::InvalidInput);
+    }
+    Ok((start_paddr, length))
 }
 
 /// Caps a device mapping at the last page intersecting the advertised range.
@@ -338,6 +443,130 @@ mod tests {
         assert!(matches!(
             unknown_fd.check_mprotect_flags(writable_request),
             Err(StarryError::PermissionDenied)
+        ));
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod write_back_window_tests {
+    use ax_memory_addr::PAGE_SIZE_2M;
+
+    use super::*;
+
+    /// Physical base of the synthetic owner run.
+    const PHYS: usize = 0x4000_0000;
+
+    fn run(page_count: usize) -> PageSegment {
+        PageSegment {
+            physical_start: PhysAddr::from_usize(PHYS),
+            virtual_start: VirtAddr::from_usize(0xFFFF_0000_4000_0000),
+            page_count: core::num::NonZeroUsize::new(page_count).expect("a test run holds pages"),
+        }
+    }
+
+    /// A non-zero `mmap` offset is a byte offset inside the owner: the window
+    /// keeps its length and moves the physical start by exactly that offset.
+    #[test]
+    fn sub_window_starts_at_the_requested_offset() {
+        let extent = 4 * PAGE_SIZE_4K;
+        let (start, length) = write_back_window(
+            run(4),
+            extent,
+            CpuMemoryType::WriteBack,
+            PAGE_SIZE_4K,
+            2 * PAGE_SIZE_4K,
+            PAGE_SIZE_4K,
+        )
+        .expect("an in-range page window must be accepted");
+        assert_eq!(start.as_usize(), PHYS + PAGE_SIZE_4K);
+        assert_eq!(length, 2 * PAGE_SIZE_4K);
+
+        // The window that ends on the owner's last byte is still inside it.
+        let (start, length) = write_back_window(
+            run(4),
+            extent,
+            CpuMemoryType::WriteBack,
+            3 * PAGE_SIZE_4K,
+            PAGE_SIZE_4K,
+            PAGE_SIZE_4K,
+        )
+        .expect("the last page of the owner must stay mappable");
+        assert_eq!(start.as_usize(), PHYS + 3 * PAGE_SIZE_4K);
+        assert_eq!(length, PAGE_SIZE_4K);
+    }
+
+    /// A window that leaves the owner, is not made of whole pages, starts on a
+    /// frame the page table cannot install, or asks for a granularity this
+    /// backend cannot materialize is refused instead of clipped or rounded.
+    #[test]
+    fn out_of_range_or_unaligned_windows_are_refused() {
+        let extent = 4 * PAGE_SIZE_4K;
+        let reject = |offset, length, page_size| {
+            write_back_window(
+                run(4),
+                extent,
+                CpuMemoryType::WriteBack,
+                offset,
+                length,
+                page_size,
+            )
+        };
+        let invalid = |result: StarryResult<(PhysAddr, usize)>| {
+            matches!(result, Err(StarryError::InvalidInput))
+        };
+
+        // Past the owner's last page.
+        assert!(invalid(reject(2 * PAGE_SIZE_4K, 3 * PAGE_SIZE_4K, PAGE_SIZE_4K)));
+        // Not whole pages, on either end of the window.
+        assert!(invalid(reject(PAGE_SIZE_4K + 1, PAGE_SIZE_4K, PAGE_SIZE_4K)));
+        assert!(invalid(reject(0, PAGE_SIZE_4K + 1, PAGE_SIZE_4K)));
+        // An end that overflows instead of wrapping back into range.
+        assert!(invalid(reject(usize::MAX, PAGE_SIZE_4K, PAGE_SIZE_4K)));
+        // A zero or larger-than-base granularity, and an extent that is not a
+        // whole number of base pages.
+        assert!(invalid(reject(0, PAGE_SIZE_4K, 0)));
+        assert!(invalid(reject(0, PAGE_SIZE_2M, PAGE_SIZE_2M)));
+        // A run that does not start on a base page.
+        let unaligned = PageSegment {
+            physical_start: PhysAddr::from_usize(PHYS + 1),
+            ..run(4)
+        };
+        assert!(invalid(write_back_window(
+            unaligned,
+            extent,
+            CpuMemoryType::WriteBack,
+            0,
+            PAGE_SIZE_4K,
+            PAGE_SIZE_4K
+        )));
+        // A run descriptor that disagrees with the owner's mapped length.
+        assert!(matches!(
+            write_back_window(
+                run(3),
+                extent,
+                CpuMemoryType::WriteBack,
+                0,
+                PAGE_SIZE_4K,
+                PAGE_SIZE_4K
+            ),
+            Err(StarryError::BadState)
+        ));
+    }
+
+    /// Only write-back storage becomes a cacheable alias here. A non-cacheable
+    /// owner is refused rather than retyped or given a cacheable user mapping.
+    #[test]
+    fn non_cacheable_owner_is_refused() {
+        assert!(matches!(
+            write_back_window(
+                run(4),
+                4 * PAGE_SIZE_4K,
+                CpuMemoryType::NonCacheable,
+                0,
+                PAGE_SIZE_4K,
+                PAGE_SIZE_4K
+            ),
+            Err(StarryError::OperationNotSupported)
         ));
     }
 }
