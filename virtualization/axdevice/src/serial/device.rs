@@ -442,6 +442,7 @@ mod tests {
                     &mut context,
                 )
                 .unwrap();
+            device.poll(0).unwrap();
         }
         assert_eq!(backend.output.lock().unwrap().as_slice(), b"ZZZZ");
 
