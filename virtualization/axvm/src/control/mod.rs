@@ -22,7 +22,7 @@ use crate::{
         vcpus::{CpuOnArgs, VcpuPort},
     },
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
-    vm::AxVM,
+    vm::{AxVM, Stage2WriterProvenance},
 };
 
 mod confirmations;
@@ -344,6 +344,26 @@ impl Owner {
                 update,
                 completion,
             } => {
+                // A run whose devices hold no stage-2 writer replays only sealed
+                // owned-RAM requests. The legacy path translates a caller's own
+                // lease and would bypass that ownership, so it is refused here,
+                // before any translation is prepared, installed or retired. The
+                // refusal states the missing capability instead of a stale
+                // revision and leaves the run's committed RAM and revision as
+                // they were.
+                if matches!(
+                    self.vm.resources.stage2_writer,
+                    Stage2WriterProvenance::Withheld
+                ) {
+                    // The run keeps executing; only the refused request retires.
+                    self.current_operation = None;
+                    self.publish();
+                    completion.reject(AxVmError::unsupported(
+                        "update guest memory",
+                        "this run accepts only sealed owned-RAM requests",
+                    ));
+                    return false;
+                }
                 match self.run.as_ref() {
                     Some(run) if run.id == expected.run && run.revision == expected => {
                         completion.accept();

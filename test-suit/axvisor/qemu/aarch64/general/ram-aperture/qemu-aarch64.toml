@@ -61,6 +61,7 @@ success_regex = [
     "(?m)^RAM_APERTURE_START vm=5 gpa=0x100000000 .+\\s*$",
     "(?m)^RAM_APERTURE_INSERT seq=[0-9]+\\s*$",
     "(?m)^RAM_APERTURE_READBACK ok\\s*$",
+    "(?m)^RAM_APERTURE_LEGACY_UNSUPPORTED ok\\s*$",
     "(?m)^RAM_APERTURE_STALE_REVOKE rejected expected=[0-9]+ current=[0-9]+\\s*$",
     "(?m)^RAM_APERTURE_REVOKE seq=[0-9]+\\s*$",
     "(?m)^RAM_APERTURE_UNMAPPED ok\\s*$",

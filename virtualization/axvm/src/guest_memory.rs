@@ -298,13 +298,25 @@ pub(crate) struct OwnedRamGrant {
     lease: MappingLease,
 }
 
+/// Stage-2 attribute bits an owned-RAM grant may carry.
+///
+/// Write-back host RAM is readable and writable; `EXECUTE` and `USER` are the
+/// remaining bits ordinary guest RAM carries. Every other bit names a different
+/// kind of memory, so a grant refuses it by name instead of inferring write-back
+/// from the absence of a cache-inhibited marker.
+const OWNED_RAM_FLAGS: MappingFlags = MappingFlags::READ
+    .union(MappingFlags::WRITE)
+    .union(MappingFlags::EXECUTE)
+    .union(MappingFlags::USER);
+
 impl OwnedRamGrant {
     /// Derives one grant from a lease that really owns its pages.
     ///
     /// # Errors
     ///
     /// Returns an error for a reserved-mapping claim, an empty or misaligned
-    /// range, or flags that do not describe readable guest RAM.
+    /// guest range, a misaligned host base, or attributes outside readable
+    /// writable write-back RAM.
     pub(crate) fn from_lease(lease: MappingLease) -> AxVmResult<Self> {
         if !matches!(lease.backing.as_ref(), RamBacking::Allocated(_)) {
             return Err(AxVmError::unsupported(
@@ -321,17 +333,19 @@ impl OwnedRamGrant {
                 "committed RAM must be whole guest pages",
             ));
         }
-        // Host backing handed out by the provider is write-back cached, so an
-        // owned grant states exactly that: readable, writable, not device memory,
-        // and never uncached. A grant must not infer a guest firmware attribute
-        // (FWB or an effective WB) from a flag it was handed.
+        // The host base is stated, not derived from the guest range: a provider
+        // that serves a misaligned block cannot make these pages an owned grant.
+        if !lease.host.as_usize().is_multiple_of(page_size) {
+            return Err(AxVmError::invalid_config(
+                "committed RAM host base must be page-aligned",
+            ));
+        }
         if !lease.flags.contains(MappingFlags::READ)
             || !lease.flags.contains(MappingFlags::WRITE)
-            || lease.flags.contains(MappingFlags::DEVICE)
-            || lease.flags.contains(MappingFlags::UNCACHED)
+            || !OWNED_RAM_FLAGS.contains(lease.flags)
         {
             return Err(AxVmError::invalid_config(
-                "committed RAM must be writable write-back host RAM",
+                "committed RAM must be readable writable write-back host RAM",
             ));
         }
         Ok(Self { lease })
@@ -549,12 +563,23 @@ enum OwnedRamChange {
 }
 
 impl OwnedRamUpdate {
-    /// Claims one owned grant for the revision it replays from.
+    /// Allocates a fresh host-backed range and seals it as one insert.
+    ///
+    /// The request holds the only lease of the pages it asks for: this
+    /// constructor allocates them through the host provider, so no caller can
+    /// hand the same backing to a second request or replay one lease against two
+    /// VMs. `flags` must describe readable, writable, write-back RAM; device and
+    /// cache-inhibited attributes are refused rather than inferred.
     ///
     /// # Errors
     ///
-    /// Returns the error of [`OwnedRamGrant::from_lease`].
-    pub fn insert(expected: MemoryRevision, lease: MappingLease) -> AxVmResult<Self> {
+    /// Returns an error when the range or flags cannot describe owned RAM.
+    pub fn allocate(
+        expected: MemoryRevision,
+        range: GuestRange,
+        flags: MappingFlags,
+    ) -> AxVmResult<Self> {
+        let lease = MappingLease::allocate(range, flags)?;
         Ok(Self {
             expected,
             change: OwnedRamChange::Insert(OwnedRamGrant::from_lease(lease)?),
@@ -968,6 +993,30 @@ mod tests {
             flags,
         )
         .expect("host-provided guest RAM")
+    }
+
+    #[test]
+    fn a_sealed_insert_allocates_its_own_owned_ram_and_refuses_other_attributes() {
+        let writable = MappingFlags::READ | MappingFlags::WRITE;
+        let range = GuestRange::new(GuestPhysAddr::from(BASE), PAGE).expect("page range");
+        // The request allocates the pages itself, so the caller never holds a
+        // lease it could clone into a second request or replay against a second VM.
+        let request = OwnedRamUpdate::allocate(revision(1), range, writable)
+            .expect("host-provided write-back page");
+        assert_eq!(request.expected(), revision(1));
+        assert_eq!(request.range(), range);
+        // Device memory, cache-inhibited memory and read-only host backing are
+        // refused by name instead of being inferred from the flags a caller passes.
+        for flags in [
+            writable | MappingFlags::DEVICE,
+            writable | MappingFlags::UNCACHED,
+            MappingFlags::READ,
+        ] {
+            assert!(
+                OwnedRamUpdate::allocate(revision(1), range, flags).is_err(),
+                "flags {flags:?} must not become an owned RAM grant"
+            );
+        }
     }
 
     #[test]

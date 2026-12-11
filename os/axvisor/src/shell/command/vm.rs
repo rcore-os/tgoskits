@@ -1127,7 +1127,8 @@ fn vm_test_ram_aperture(cmd: &ParsedCommand) {
 #[cfg(feature = "ram-aperture-test")]
 fn probe_ram_aperture(vm: &axvm::VmHandle, vm_id: usize) -> anyhow::Result<()> {
     use axvm::{
-        AxVmError, GuestPhysAddr, GuestRange, MappingFlags, MappingLease, OwnedRamUpdate, VmStatus,
+        AxVmError, GuestPhysAddr, GuestRange, MappingFlags, MappingLease, MemoryUpdate,
+        OwnedRamUpdate, VmStatus,
     };
 
     let snapshot = vm.snapshot();
@@ -1163,13 +1164,12 @@ fn probe_ram_aperture(vm: &axvm::VmHandle, vm_id: usize) -> anyhow::Result<()> {
         before.sequence()
     );
 
-    // One non-executable write-back page allocated by the host provider: the only
-    // kind of lease the owned-RAM replay path accepts as owned RAM.
-    let lease = MappingLease::allocate(range, MappingFlags::READ | MappingFlags::WRITE)
-        .context("allocate one write-back page for the aperture")?;
+    // One non-executable write-back page the request allocates for itself, so the
+    // sealed update owns the only lease of these pages.
     let inserted = vm
         .update_owned_ram(
-            OwnedRamUpdate::insert(before, lease).context("seal the owned RAM insert")?,
+            OwnedRamUpdate::allocate(before, range, MappingFlags::READ | MappingFlags::WRITE)
+                .context("allocate and seal one write-back page")?,
         )
         .context("dispatch the owned RAM insert")?
         .wait()
@@ -1197,6 +1197,36 @@ fn probe_ram_aperture(vm: &axvm::VmHandle, vm_id: usize) -> anyhow::Result<()> {
         "the aperture read back {readback:02x?}"
     );
     println!("RAM_APERTURE_READBACK ok");
+
+    // The legacy device-written path must be refused on this run: its devices hold
+    // no stage-2 writer, so only sealed owned-RAM requests may replay here. The
+    // refusal must arrive before any translation is prepared and leave both the
+    // fresh page and the published revision untouched.
+    let legacy = MappingLease::allocate(range, MappingFlags::READ | MappingFlags::WRITE)
+        .context("allocate the legacy-path witness page")?;
+    match vm
+        .update_memory(inserted, MemoryUpdate::Map(legacy))
+        .context("dispatch the legacy mapping update")?
+        .wait()
+    {
+        Err(AxVmError::Unsupported { .. }) => {}
+        other => {
+            anyhow::bail!("the legacy mapping update was not refused as unsupported: {other:?}")
+        }
+    }
+    anyhow::ensure!(
+        port.revision() == inserted,
+        "the refused legacy attempt changed the revision to {:?}",
+        port.revision()
+    );
+    readback = [0u8; RAM_APERTURE_PATTERN.len()];
+    port.read_bytes(address, &mut readback)
+        .context("re-read the aperture after the refused legacy attempt")?;
+    anyhow::ensure!(
+        readback == RAM_APERTURE_PATTERN,
+        "the refused legacy attempt disturbed the fresh page: {readback:02x?}"
+    );
+    println!("RAM_APERTURE_LEGACY_UNSUPPORTED ok");
 
     // A revocation bound to the superseded revision must be rejected and must
     // leave both the committed translations and the observable content intact.
