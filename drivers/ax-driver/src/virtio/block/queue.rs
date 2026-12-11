@@ -119,9 +119,13 @@ impl SplitQueue {
     ///
     /// Returns the number of bytes the device reported, or
     /// [`VirtIoError::NotReady`] when the used ring holds no entry yet. A jump
-    /// larger than one entry, an unrelated identifier or — where a length is
-    /// binding — a zero or oversized length is a protocol fault: the request is
-    /// not retired and the used entry stays unread.
+    /// larger than one entry, an identifier that is not this queue's outstanding
+    /// chain head, a chain whose continuation descriptors are no longer published
+    /// or — where a length is binding — a zero or oversized length is a protocol
+    /// fault: the request is not retired and the used entry stays unread. The
+    /// token comparison is this queue's own protection: it never asks the ring to
+    /// retire anything it did not publish, and no return is treated as proof that
+    /// the device stopped accessing the buffers.
     pub(super) fn pop_used(
         &mut self,
         token: u16,
@@ -130,17 +134,10 @@ impl SplitQueue {
         if self.used_state() != UsedState::Ready {
             return Err(VirtIoError::NotReady);
         }
-        let Some(entry) = self.ring.used_entry() else {
-            return Err(VirtIoError::NotReady);
-        };
-        // The device may only return the chain this queue published, so a
-        // different identifier leaves the pending request and the used entry in
-        // place instead of retiring a request it cannot attribute.
-        if u16::try_from(entry.id()).ok() != Some(token) {
-            return Err(VirtIoError::WrongToken);
-        }
-        self.ring.reclaim(entry, writable)?;
-        Ok(entry.len())
+        // The ring checks the identifier against this queue's outstanding token,
+        // the length bound and the chain topology before it consumes anything, so
+        // a request the device did not return is never retired.
+        self.ring.reclaim(token, writable)
     }
 }
 
@@ -188,6 +185,17 @@ mod tests {
     fn write_u32(base: u64, offset: usize, value: u32) {
         // SAFETY: as above.
         unsafe { ptr::write_volatile((base as *mut u8).add(offset).cast::<u32>(), value.to_le()) };
+    }
+
+    /// Reads `len` bytes of a live ring allocation this test owns.
+    fn read_bytes(base: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|offset| {
+                // SAFETY: the caller passes a range inside a live ring allocation
+                // this test owns.
+                unsafe { ptr::read_volatile((base as *mut u8).add(offset)) }
+            })
+            .collect()
     }
 
     #[test]
@@ -483,9 +491,17 @@ mod tests {
             );
             write_u16(used, USED_IDX, (step + 1) as u16);
             assert_eq!(ring.used_count(), 1);
-            let entry = ring.used_entry().expect("the device published one entry");
-            assert_eq!(entry.id(), u32::from(token));
-            ring.reclaim(entry, Some(DEEP_BUFFER as u32))
+            if step == 0 {
+                // A driver that asks the ring to retire a different chain than the
+                // device returned gets nothing: the used entry stays unread.
+                assert_eq!(
+                    ring.reclaim(in_flight[0].0, Some(DEEP_BUFFER as u32)),
+                    Err(VirtIoError::WrongToken)
+                );
+                assert_eq!(ring.used_count(), 1);
+                assert_eq!(ring.available_desc(), 0);
+            }
+            ring.reclaim(token, Some(DEEP_BUFFER as u32))
                 .expect("the returned chain reclaims");
             drop(buffer);
             assert_eq!(ring.used_count(), 0);
@@ -521,12 +537,116 @@ mod tests {
                 DEEP_BUFFER as u32,
             );
             write_u16(used, USED_IDX, (rounds + drained + 1) as u16);
-            let entry = ring.used_entry().expect("the device published one entry");
-            ring.reclaim(entry, Some(DEEP_BUFFER as u32))
+            ring.reclaim(token, Some(DEEP_BUFFER as u32))
                 .expect("the returned chain reclaims");
             drop(buffer);
         }
         assert_eq!(ring.available_desc(), DEEP_QUEUE);
         assert_eq!(ring.used_count(), 0);
+    }
+
+    /// Writes the used ring of a one-entry device completion.
+    fn device_returns(used: u64, id: u16, len: u32) {
+        write_u32(used, USED_RING, u32::from(id));
+        write_u32(used, USED_RING + 4, len);
+        write_u16(used, USED_IDX, 1);
+    }
+
+    /// Checks that a refused return left the rings and the publication untouched.
+    fn assert_nothing_moved(ring: &SplitRing<QUEUE_SIZE>, used: u64, avail: u64, published: &[u8]) {
+        assert_eq!(ring.used_count(), 1);
+        assert_eq!(ring.available_desc(), QUEUE_SIZE - 3);
+        assert_eq!(
+            read_bytes(ring.descriptor_table() as u64, published.len()),
+            published
+        );
+        assert_eq!(read_u16(used, USED_IDX), 1);
+        assert_eq!(read_u16(avail, AVAIL_IDX), 1);
+    }
+
+    #[test]
+    fn shared_ring_reclaims_a_multi_descriptor_chain_only_from_its_head() {
+        // The device may return any identifier it likes, including the middle or the
+        // tail of a chain. Recycling from a continuation would leave the descriptors
+        // before it referenced by a chain that can never complete, so the ring
+        // refuses every identifier that does not name a published head. The block
+        // queue's own token comparison never sees such an identifier, which is why
+        // the guard has to live in the ring.
+        let dma = test_dma();
+        let mut transport = FakeTransport::new(false);
+        let mut ring =
+            SplitRing::<QUEUE_SIZE>::new(&mut transport, 0, &dma).expect("rings are allocated");
+        let header = dma
+            .contiguous_box_zero::<[u8; 16]>(DmaDirection::ToDevice)
+            .expect("header backing");
+        let payload = dma
+            .contiguous_box_zero::<[u8; 8]>(DmaDirection::FromDevice)
+            .expect("payload backing");
+        let response = dma
+            .contiguous_box_zero::<u8>(DmaDirection::FromDevice)
+            .expect("response backing");
+        let chain = [
+            Buffer::new(header.dma_addr(), 16, false).expect("header buffer"),
+            Buffer::new(payload.dma_addr(), 8, true).expect("payload buffer"),
+            Buffer::new(response.dma_addr(), 1, true).expect("response buffer"),
+        ];
+        // Bytes the device may write into the two writable descriptors.
+        const WRITABLE: u32 = 9;
+        // SAFETY: the three backings stay owned until this test reclaims the chain.
+        let token = unsafe { ring.add(&chain) }.expect("chain publishes");
+        assert_eq!(ring.available_desc(), QUEUE_SIZE - 3);
+
+        let table = ring.descriptor_table() as u64;
+        let published = read_bytes(table, SplitRing::<QUEUE_SIZE>::DESCRIPTOR_TABLE_LEN);
+        let used = ring.device_area() as u64;
+        let avail = ring.driver_area() as u64;
+
+        // The two continuation descriptors of this chain and one free descriptor.
+        let suffix = [token + 1, token + 2];
+        let free = token + 3;
+
+        // A device naming a continuation or a free descriptor cannot retire the
+        // chain the caller still has outstanding.
+        for id in [suffix[0], suffix[1], free] {
+            device_returns(used, id, WRITABLE);
+            assert_eq!(
+                ring.reclaim(token, Some(WRITABLE)),
+                Err(VirtIoError::WrongToken)
+            );
+            assert_nothing_moved(&ring, used, avail, &published);
+        }
+
+        // An identifier matching the caller's claim is refused as well: only a
+        // chain head whose continuation descriptors are all still published may be
+        // reclaimed, so a driver that mistook a suffix for its head cannot detach
+        // the descriptors before it.
+        for id in [suffix[0], suffix[1], free] {
+            device_returns(used, id, WRITABLE);
+            assert_eq!(
+                ring.reclaim(id, Some(WRITABLE)),
+                Err(VirtIoError::WrongToken)
+            );
+            assert_nothing_moved(&ring, used, avail, &published);
+        }
+
+        // The same used entry naming the chain head retires the whole chain.
+        device_returns(used, token, WRITABLE);
+        assert_eq!(ring.reclaim(token, Some(WRITABLE)), Ok(WRITABLE));
+        assert_eq!(ring.available_desc(), QUEUE_SIZE);
+        assert_eq!(ring.used_count(), 0);
+        for slot in 0..3 {
+            let entry = table + (slot * DESCRIPTOR_SIZE) as u64;
+            // Every descriptor of the chain is back on the free list, so no
+            // device-visible copy still names one of the buffers.
+            assert_eq!(read_u64(entry, DESC_ADDR), 0);
+            assert_eq!(read_u32(entry, DESC_LEN), 0);
+            assert_eq!(read_u16(entry, DESC_FLAGS), 0);
+        }
+
+        // The free list survived the rejected returns, so the ring still publishes.
+        // SAFETY: the header backing is still owned by this test.
+        let again = unsafe { ring.add(&chain[..1]) }.expect("free list accepts a chain");
+        assert_eq!(ring.available_desc(), QUEUE_SIZE - 1);
+        assert_eq!(read_u16(avail, AVAIL_RING + 2), again);
     }
 }

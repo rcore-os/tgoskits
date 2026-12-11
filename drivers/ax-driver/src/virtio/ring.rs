@@ -14,9 +14,16 @@
 //! The slot count is a type parameter, so one implementation serves queues of
 //! different depths. What the ring deliberately leaves to its owner is the
 //! policy: how many chains may be in flight, and what a reported used length
-//! means. The ring only guarantees that a chain is never recycled unless the
-//! device returned exactly that chain, and that every token it hands out names a
-//! chain that is still published.
+//! means. The ring guarantees that a chain is recycled only when the device
+//! returned its head while every descriptor that chain continues into is still
+//! published, and that every token it hands out names such a head.
+//!
+//! What no ring can check is the wire: a device that returns the identifier of a
+//! chain it already returned, after that identifier was published again for a new
+//! chain, is indistinguishable from one returning the new chain. Reclaiming an
+//! entry therefore states what the identifier names; it is never proof that the
+//! device stopped accessing those buffers. That evidence stays with the driver's
+//! own in-flight bookkeeping and its confirmed reset.
 
 use core::{
     mem::size_of,
@@ -93,6 +100,24 @@ impl Buffer {
     }
 }
 
+/// Role of one descriptor in the CPU shadow table.
+///
+/// The role is what keeps a returned identifier from moving the free list: only a
+/// chain head may be reclaimed, and only while every descriptor that head
+/// continues into is still published as a continuation. A returned suffix is
+/// neither of those, so it cannot detach the descriptors before it from a chain
+/// that could no longer complete.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SlotRole {
+    /// The descriptor is on the free list.
+    #[default]
+    Free,
+    /// The descriptor starts a published chain.
+    Head,
+    /// The descriptor continues a published chain.
+    Continuation,
+}
+
 /// One descriptor as this ring tracks it.
 ///
 /// The shadow copy stays in CPU memory: values read back from the descriptor
@@ -103,12 +128,8 @@ struct Descriptor {
     len: u32,
     flags: u16,
     next: u16,
-    /// Whether this descriptor belongs to a chain the device may return.
-    ///
-    /// This bit is what keeps a returned identifier from moving the free list: a
-    /// chain is recycled only while every descriptor it names is still recorded
-    /// as published.
-    in_flight: bool,
+    /// Where this descriptor sits in the chains this ring published.
+    role: SlotRole,
 }
 
 /// Region sizes and offsets of one split virtqueue.
@@ -159,24 +180,15 @@ const fn page_align(size: usize) -> usize {
 }
 
 /// One entry the device published in the used ring.
-#[derive(Clone, Copy)]
-pub(super) struct UsedEntry {
+///
+/// The value is produced by one private read of the device area and lives only
+/// inside the [`SplitRing::reclaim`] call that produced it: a driver cannot hold
+/// an observation and later spend it against a different ring state.
+struct UsedEntry {
     /// Chain identifier the device returned.
     id: u32,
     /// Bytes the device reported as written.
     len: u32,
-}
-
-impl UsedEntry {
-    /// Identifier of the chain the device returned.
-    pub(super) fn id(&self) -> u32 {
-        self.id
-    }
-
-    /// Bytes the device reported as written into the chain.
-    pub(super) fn len(&self) -> u32 {
-        self.len
-    }
 }
 
 /// Split virtqueue rings of one `SIZE`-slot queue.
@@ -392,7 +404,11 @@ impl<const SIZE: usize> SplitRing<SIZE> {
                 flags: if buffer.write { DESC_F_WRITE } else { 0 }
                     | if last { 0 } else { DESC_F_NEXT },
                 next: if last { 0 } else { next },
-                in_flight: true,
+                role: if position == 0 {
+                    SlotRole::Head
+                } else {
+                    SlotRole::Continuation
+                },
             };
             self.shadow[slot] = descriptor;
             // A descriptor is stored before the available index that publishes the
@@ -435,12 +451,13 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// Entry at the head of the used ring, if the device published one this ring
     /// has not consumed yet.
     ///
-    /// Reading the entry neither consumes it nor retires anything, so a caller
-    /// that cannot attribute the identifier to a chain of its own leaves the ring
-    /// unchanged. An entry this ring has not consumed cannot be overwritten: the
-    /// device publishes one entry per chain it returns, and no more chains are in
-    /// flight than the ring has slots.
-    pub(super) fn used_entry(&self) -> Option<UsedEntry> {
+    /// Reading the entry neither consumes it nor retires anything, and the value
+    /// never leaves this module: [`Self::reclaim`] is the only consumer, so an
+    /// observation cannot be replayed against a later ring state. An entry this
+    /// ring has not consumed cannot be overwritten either: the device publishes
+    /// one entry per chain it returns, and no more chains are in flight than the
+    /// ring has slots.
+    fn used_entry(&self) -> Option<UsedEntry> {
         if self.used_count() == 0 {
             return None;
         }
@@ -453,19 +470,39 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         Some(UsedEntry { id, len })
     }
 
-    /// Recycles the chain `entry` names and consumes that used-ring entry.
+    /// Recycles the chain the device returned under `token`, consumes that
+    /// used-ring entry and reports the used length.
     ///
-    /// `writable` is the number of bytes the device may write into this chain's
-    /// writable buffers, or `None` for a legacy transport whose reported length
-    /// carries no contract and is therefore ignored. An identifier that does not
-    /// name a fully published chain, or — where a length is binding — a zero or
-    /// oversized report, leaves every descriptor in place and the used entry
-    /// unread.
+    /// `token` is the chain the caller still has outstanding. `writable` is the
+    /// number of bytes the device may write into that chain's writable buffers, or
+    /// `None` for a legacy transport whose reported length carries no contract and
+    /// is therefore ignored.
+    ///
+    /// Every check runs before anything changes: the used entry has to name
+    /// `token`, a binding length bound has to hold, and `token` has to be the head
+    /// of a chain whose continuation descriptors are all still published. Any
+    /// rejection consumes no used entry, recycles no descriptor and leaves the
+    /// publication untouched, so the caller can retry once the device (or the
+    /// caller's own bookkeeping) is consistent again.
+    ///
+    /// The identifier check cannot separate a device that returned a chain it
+    /// already returned, after that identifier was published again for a new chain,
+    /// from one returning the new chain: the wire carries nothing that tells the
+    /// two events apart. A successful reclaim therefore states what the identifier
+    /// names and never that the device stopped accessing those buffers.
     pub(super) fn reclaim(
         &mut self,
-        entry: UsedEntry,
+        token: u16,
         writable: Option<u32>,
-    ) -> Result<(), VirtIoError> {
+    ) -> Result<u32, VirtIoError> {
+        let Some(entry) = self.used_entry() else {
+            return Err(VirtIoError::NotReady);
+        };
+        // The device may only return a chain this ring published, and the caller
+        // may only retire the chain it still has outstanding.
+        if u16::try_from(entry.id).ok() != Some(token) {
+            return Err(VirtIoError::WrongToken);
+        }
         // A modern device reports how much of the writable part it wrote, so the
         // status byte has to be inside that report and the report cannot exceed
         // the chain. A legacy device reports a value drivers must ignore, so this
@@ -475,35 +512,61 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         {
             return Err(VirtIoError::InvalidParam);
         }
-        let token = u16::try_from(entry.id).map_err(|_| VirtIoError::WrongToken)?;
-        // Validate the whole chain before any descriptor returns to the free list:
-        // the identifier came back from the device, so it is bounds-checked before
-        // it addresses the shadow table, and every descriptor it reaches has to be
-        // one this ring still has published. The walk is bounded by `SIZE` so a
-        // chain that loops back on itself cannot keep this call running.
-        let mut remaining = Some(token);
-        for _ in 0..SIZE {
-            let Some(index) = remaining else {
-                break;
-            };
+        self.check_chain(token)?;
+        self.release_chain(token);
+        self.last_used_idx = self.last_used_idx.wrapping_add(1);
+        Ok(entry.len)
+    }
+
+    /// Checks, without writing anything, that `token` is the head of one fully
+    /// published chain.
+    ///
+    /// This is the read-only preflight that refuses an identifier the device
+    /// returned for the middle or the tail of a chain: reclaiming from a
+    /// continuation would leave the descriptors before it referenced by a chain
+    /// that can no longer complete. The walk is bounded by `SIZE`, so a chain that
+    /// loops back on itself cannot keep this call running.
+    fn check_chain(&self, token: u16) -> Result<(), VirtIoError> {
+        let slot = usize::from(token);
+        if slot >= SIZE {
+            return Err(VirtIoError::WrongToken);
+        }
+        let head = self.shadow[slot];
+        if head.role != SlotRole::Head {
+            return Err(VirtIoError::WrongToken);
+        }
+        let mut remaining = if head.flags & DESC_F_NEXT != 0 {
+            Some(head.next)
+        } else {
+            None
+        };
+        let mut walked = 1usize;
+        while let Some(index) = remaining {
+            if walked == SIZE {
+                return Err(VirtIoError::WrongToken);
+            }
             let slot = usize::from(index);
             if slot >= SIZE {
                 return Err(VirtIoError::WrongToken);
             }
             let published = self.shadow[slot];
-            if !published.in_flight {
+            if published.role != SlotRole::Continuation {
                 return Err(VirtIoError::WrongToken);
             }
+            walked += 1;
             remaining = if published.flags & DESC_F_NEXT != 0 {
                 Some(published.next)
             } else {
                 None
             };
         }
-        if remaining.is_some() {
-            return Err(VirtIoError::WrongToken);
-        }
+        Ok(())
+    }
 
+    /// Returns every descriptor of the chain `token` names to the free list.
+    ///
+    /// The caller has already checked the chain, so this walk only writes.
+    fn release_chain(&mut self, token: u16) {
         let mut remaining = Some(token);
         while let Some(index) = remaining {
             let slot = usize::from(index);
@@ -524,8 +587,6 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             self.free_head = index;
             self.num_used -= 1;
         }
-        self.last_used_idx = self.last_used_idx.wrapping_add(1);
-        Ok(())
     }
 
     /// Whether the device asked to be notified about the published chain.
