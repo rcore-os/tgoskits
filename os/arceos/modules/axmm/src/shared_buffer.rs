@@ -214,15 +214,24 @@ impl SharedBuffer {
     /// A refused call restores the run through its own allocation before
     /// returning: the contract below is stronger than what
     /// [`NonCacheableAllocation::release`] needs, so the pages are neither
-    /// discarded nor left behind silently. A restore that cannot be confirmed
-    /// keeps the run quarantined and is reported by the allocation itself.
+    /// discarded nor left behind silently, and whatever that restore reports is
+    /// what the caller gets back.
     ///
     /// # Errors
     ///
     /// [`MmError::InvalidInput`] reports a logical length larger than the run
     /// holds. [`MmError::BadState`] reports a run whose byte size overflows, whose
-    /// addresses are not page aligned or whose range is not representable.
+    /// addresses are not page aligned, whose range is not representable, whose
+    /// kernel address is null or whose span no single writable region can hold.
     /// [`MmError::NoMemory`] reports a failed gate allocation.
+    ///
+    /// A restore failure is preferred over the admission failure that triggered
+    /// it, because a run that could not be restored may still be non-cacheable or
+    /// partly converted, and that is the fact the caller has to act on. The
+    /// admission failure is logged next to it. This includes the
+    /// [`MmError::BadState`] of a run leased from an extent whose record is gone,
+    /// which the allocation reports without a log of its own, so no refusal is
+    /// reported by a log alone.
     ///
     /// # Safety
     ///
@@ -250,32 +259,29 @@ impl SharedBuffer {
         let segment = owner.segment();
         let bytes = match verified_non_cacheable_run(segment, len) {
             Ok(bytes) => bytes,
-            Err(error) => {
-                restore_refused(owner);
-                return Err(error);
-            }
+            Err(refusal) => return Err(refusal_error(owner, refusal)),
         };
         // The gate must exist before any address leaves this owner. Reserving it
         // before the initialization only avoids writing pages that a failed
         // allocation gives back immediately.
         let access = match Arc::try_new(DmaMemoryAccess::default()) {
             Ok(access) => access,
-            Err(_) => {
-                restore_refused(owner);
-                return Err(MmError::NoMemory);
-            }
+            Err(_) => return Err(refusal_error(owner, MmError::NoMemory)),
         };
         // SAFETY: the contract above proves a fresh, exclusive run, so no core, no
         // device and no mapping reaches these bytes while they are written, and
         // this call is their only owner. `verified_non_cacheable_run` proved the
-        // run is page aligned and that its whole byte range is representable, so
-        // this write stays inside the allocation's own pages and touches neither
-        // the padding of a larger converted owner nor another object. Only raw
-        // byte stores are used: a slice, reference or `&mut` would claim an
-        // exclusive Rust borrow of bytes that a device and ungated CPU aliases may
-        // access later. Non-cacheable memory needs no cache maintenance for these
-        // stores, because they reach memory directly, which is the property the
-        // run was converted for.
+        // run is page aligned, that its whole byte range is representable, that its
+        // kernel address exists and that the span is no larger than `isize::MAX`,
+        // so the bytes form one writable region of this address space instead of
+        // merely an addition that does not overflow; `write_bytes` needs exactly
+        // that and nothing outside the allocation's own pages is touched — neither
+        // the padding of a larger converted owner nor another object. Only raw byte
+        // stores are used: a slice, reference or `&mut` would claim an exclusive
+        // Rust borrow of bytes that a device and ungated CPU aliases may access
+        // later. Non-cacheable memory needs no cache maintenance for these stores,
+        // because they reach memory directly, which is the property the run was
+        // converted for.
         unsafe { core::ptr::write_bytes(segment.virtual_start.as_usize() as *mut u8, 0, bytes) };
         Ok(Self {
             backing: Backing::NonCacheable {
@@ -619,26 +625,55 @@ fn segment_bytes(segment: PageSegment) -> MmResult<usize> {
 /// does not hold, and the run itself has to be a mapped, page-aligned range. The
 /// returned size is the whole run, which is what has to be zeroed before
 /// publication and what `mapped_len()` reports.
+///
+/// The constructor writes those bytes through the run's own kernel address before
+/// anything is published, so arithmetic is not the whole proof: a null base names
+/// no object, and a span above [`isize::MAX`] cannot be one writable region. Both
+/// are refused here, before a byte is touched, instead of leaving a `write_bytes`
+/// whose precondition they break. A descriptor a real conversion produced
+/// satisfies all of this, so only a run that could never have been mapped is
+/// refused.
 fn verified_non_cacheable_run(segment: PageSegment, len: NonZeroUsize) -> MmResult<usize> {
     let bytes = segment_bytes(segment)?;
+    if segment.virtual_start.as_usize() == 0 {
+        return Err(MmError::BadState("shared buffer run has no kernel address"));
+    }
+    if bytes > isize::MAX as usize {
+        return Err(MmError::BadState(
+            "shared buffer run exceeds one writable region",
+        ));
+    }
     if len.get() > bytes {
         return Err(MmError::InvalidInput("shared buffer logical length"));
     }
     Ok(bytes)
 }
 
-/// Restores a converted run this constructor refuses to publish.
+/// Restores a run this constructor refuses to publish and reports the refusal.
 ///
 /// The refusal happens before any address left this owner and before the run was
 /// zeroed, which is exactly the "nothing reaches it" state
 /// [`NonCacheableAllocation::release`] needs: the constructor's own safety contract
-/// is stronger. A restore that cannot be confirmed keeps the run quarantined and is
-/// announced by the allocation itself, so no range is dropped silently.
-fn restore_refused(owner: NonCacheableAllocation) {
+/// is stronger.
+///
+/// A restore failure becomes the error the caller receives. The run may then still
+/// be non-cacheable or partly converted, and a run leased from an extent whose
+/// record is gone is reported without any log of its own, so this is the only place
+/// that fact can leave the constructor. The admission failure that caused the
+/// refusal is logged beside it instead of replacing it.
+fn refusal_error(owner: NonCacheableAllocation, refusal: MmError) -> MmError {
     // SAFETY: nothing was published from the run and the caller's contract proves
     // that no access reaches it, so the restore runs on memory this call alone
     // owns.
-    let _ = unsafe { owner.release() };
+    match unsafe { owner.release() } {
+        Ok(()) => refusal,
+        Err(restore) => {
+            error!(
+                "a refused shared buffer could not be restored (admission: {refusal}): {restore}"
+            );
+            restore
+        }
+    }
 }
 
 /// One device view of a [`SharedBuffer`]'s logical bytes.
@@ -862,6 +897,19 @@ mod tests {
         ));
         assert!(matches!(
             verified_non_cacheable_run(segment(0x20_0000, usize::MAX - PAGE_SIZE_4K + 1, 2), nz(1)),
+            Err(MmError::BadState(_))
+        ));
+        // The initialization writes the run through its own kernel address, so a run
+        // without one, and one whose span no single writable region can hold, are
+        // refused before a byte is touched. The wide run starts one page above zero
+        // so that only the span check can refuse it.
+        assert!(matches!(
+            verified_non_cacheable_run(segment(0x20_0000, 0, 1), nz(1)),
+            Err(MmError::BadState(_))
+        ));
+        let wide = isize::MAX as usize / PAGE_SIZE_4K + 1;
+        assert!(matches!(
+            verified_non_cacheable_run(segment(0x20_0000, PAGE_SIZE_4K, wide), nz(1)),
             Err(MmError::BadState(_))
         ));
     }
