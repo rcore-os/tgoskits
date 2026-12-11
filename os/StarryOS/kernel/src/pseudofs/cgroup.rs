@@ -133,6 +133,10 @@ impl CgroupFileKind {
             | Self::PidsEvents => false,
         }
     }
+
+    fn needs_opener(self) -> bool {
+        matches!(self, Self::Procs) || self.is_parent_control()
+    }
 }
 
 const CGROUP_FILES: [CgroupFileKind; 7] = [
@@ -173,14 +177,14 @@ impl CgroupFile {
             }
         })
     }
-    fn write_content(&self, buf: &[u8]) -> VfsResult<usize> {
+    fn write_content(&self, buf: &[u8], delegation_root: Option<&CgroupNode>) -> VfsResult<usize> {
         match self.kind {
             CgroupFileKind::Controllers => {
                 return Err(VfsError::PermissionDenied);
             }
             CgroupFileKind::Procs => {
                 let current = crate::task::current_user_task();
-                crate::cgroup::write_procs(&current, self.cgroup.clone(), buf)?
+                crate::cgroup::write_procs(&current, self.cgroup.clone(), buf, delegation_root)?
             }
             CgroupFileKind::SubtreeControl => {
                 crate::cgroup::write_subtree_control(&self.cgroup, buf)?
@@ -209,12 +213,12 @@ impl DirectRwFsFileOps for CgroupFile {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        if self.kind.is_parent_control() && NSDELEGATE.load(Ordering::Acquire) {
-            // Do not allow writes through a backend that did not capture
-            // an opener (for example, a stacked filesystem).
+        if self.kind.needs_opener() && NSDELEGATE.load(Ordering::Acquire) {
+            // A backend without per-open context cannot establish delegation
+            // authority (for example, through a stacked filesystem).
             return Err(VfsError::OperationNotPermitted);
         }
-        self.write_content(buf)
+        self.write_content(buf, None)
     }
 }
 
@@ -222,6 +226,7 @@ struct OpenedCgroupControl {
     location: Location,
     control: Arc<CgroupFile>,
     at_delegated_root: bool,
+    procs_root: Option<Arc<CgroupNode>>,
 }
 
 impl OpenedFileIo for OpenedCgroupControl {
@@ -238,10 +243,15 @@ impl OpenedFileIo for OpenedCgroupControl {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        if self.at_delegated_root && NSDELEGATE.load(Ordering::Acquire) {
-            return Err(VfsError::OperationNotPermitted);
-        }
-        self.control.write_content(buf)
+        let delegation_root = if NSDELEGATE.load(Ordering::Acquire) {
+            if self.at_delegated_root {
+                return Err(VfsError::OperationNotPermitted);
+            }
+            self.procs_root.as_deref()
+        } else {
+            None
+        };
+        self.control.write_content(buf, delegation_root)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -265,16 +275,24 @@ pub(crate) fn bind_opened_control(current: &UserTaskRef, file: ax_fs_ng::File) -
         return file;
     };
     let snapshot = current.as_thread().proc_data.namespace_snapshot();
-    // Only the result of this identity comparison is needed after open.
-    // The namespace pins its root during the comparison, and the open file
-    // retains the control's target node independently.
-    let at_delegated_root = !Arc::ptr_eq(&snapshot.cgroup_ns, &ROOT_CGROUP_NS)
-        && Arc::ptr_eq(&snapshot.cgroup_ns.lock_irqsave().root(), &control.cgroup);
+    let (at_delegated_root, procs_root) = if Arc::ptr_eq(&snapshot.cgroup_ns, &ROOT_CGROUP_NS) {
+        (false, None)
+    } else {
+        let namespace = snapshot.cgroup_ns.lock_irqsave();
+        if matches!(control.kind, CgroupFileKind::Procs) {
+            // Keep the opener's root identity even if policy is enabled
+            // later, without adding a mount or namespace removal pin.
+            (false, Some(namespace.root()))
+        } else {
+            (Arc::ptr_eq(&namespace.root(), &control.cgroup), None)
+        }
+    };
     let location = file.location().clone();
     file.bind_opened_io(Arc::new(OpenedCgroupControl {
         location,
         control,
         at_delegated_root,
+        procs_root,
     }))
 }
 
@@ -380,7 +398,7 @@ impl CgroupDir {
             ))
         })?;
         let entry = DirEntry::new_file(FileNode::new(file.clone()), reference);
-        if kind.is_parent_control() {
+        if kind.needs_opener() {
             let control = CgroupFile {
                 cgroup: self.cgroup.clone(),
                 kind,

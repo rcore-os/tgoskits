@@ -105,10 +105,32 @@ impl ProcessMembership {
     ///
     /// The caller must hold the process transaction lock through this method.
     pub fn migrate(&mut self, process_id: ProcessId, target: Arc<CgroupNode>) -> CgroupResult<()> {
+        self.migrate_scoped(process_id, target, None)
+    }
+
+    /// Move a process only if both endpoints are at or below `root`.
+    ///
+    /// The caller must hold the process transaction lock through this method.
+    /// An endpoint outside the subtree is reported as [`CgroupError::NotFound`].
+    pub fn migrate_within(
+        &mut self,
+        process_id: ProcessId,
+        target: Arc<CgroupNode>,
+        root: &CgroupNode,
+    ) -> CgroupResult<()> {
+        self.migrate_scoped(process_id, target, Some(root))
+    }
+
+    fn migrate_scoped(
+        &mut self,
+        process_id: ProcessId,
+        target: Arc<CgroupNode>,
+        root: Option<&CgroupNode>,
+    ) -> CgroupResult<()> {
         let ProcessMembershipState::Active(old) = &self.state else {
             return Err(CgroupError::NoSuchProcess);
         };
-        migrate_process(process_id, old, &target)?;
+        migrate_process(process_id, old, &target, root)?;
         self.state = ProcessMembershipState::Active(target);
         Ok(())
     }
@@ -318,8 +340,14 @@ fn migrate_process(
     process_id: ProcessId,
     old: &Arc<CgroupNode>,
     target: &Arc<CgroupNode>,
+    root: Option<&CgroupNode>,
 ) -> CgroupResult<()> {
     let mut state = state()?.lock_irqsave();
+    if let Some(root) = root
+        && !(at_or_below(old, root) && at_or_below(target, root))
+    {
+        return Err(CgroupError::NotFound);
+    }
     if state.has_pending_task(process_id) {
         return Err(CgroupError::ResourceBusy);
     }
@@ -439,6 +467,20 @@ fn rename_task(
         .expect("validated cgroup task disappeared while locked");
     state.tasks.insert(new_task_id, membership);
     Ok(())
+}
+
+fn at_or_below(node: &CgroupNode, root: &CgroupNode) -> bool {
+    if core::ptr::eq(node, root) {
+        return true;
+    }
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if core::ptr::eq(parent.as_ref(), root) {
+            return true;
+        }
+        current = parent.parent();
+    }
+    false
 }
 
 fn ancestry(node: &Arc<CgroupNode>) -> Vec<Arc<CgroupNode>> {
@@ -578,7 +620,9 @@ mod tests {
         assert_eq!(source.pids_peak_text().unwrap(), "2\n");
         assert_eq!(parent.pids_current_text().unwrap(), "2\n");
         assert_eq!(parent.pids_peak_text().unwrap(), "2\n");
-        membership.migrate(pid, Arc::clone(&target)).unwrap();
+        membership
+            .migrate_within(pid, Arc::clone(&target), &parent)
+            .unwrap();
 
         assert_eq!(source.pids_current_text().unwrap(), "0\n");
         assert_eq!(source.pids_peak_text().unwrap(), "2\n");
@@ -596,6 +640,58 @@ mod tests {
         assert_eq!(target.pids_peak_text().unwrap(), "2\n");
         assert_eq!(parent.pids_current_text().unwrap(), "0\n");
         assert_eq!(parent.pids_peak_text().unwrap(), "2\n");
+    }
+
+    #[test]
+    fn scoped_migration_rejects_invisible_endpoints_without_changes() {
+        let _test = setup();
+        let root = crate::root();
+        root.write_subtree_control("+pids").unwrap();
+        let scope = root.create_child("owned-scope").unwrap();
+        scope.write_subtree_control("+pids").unwrap();
+        let child = scope.create_child("child").unwrap();
+        let outside = root.create_child("owned-scope-sibling").unwrap();
+        let outside_pid = process_id(4034);
+        let inside_pid = process_id(4035);
+        let mut outside_membership = commit_process(&outside, outside_pid);
+        let mut inside_membership = commit_process(&scope, inside_pid);
+
+        assert_eq!(
+            outside_membership.migrate_within(outside_pid, Arc::clone(&child), &scope),
+            Err(CgroupError::NotFound),
+        );
+        assert_eq!(
+            inside_membership.migrate_within(inside_pid, Arc::clone(&outside), &scope),
+            Err(CgroupError::NotFound),
+        );
+        assert_eq!(
+            outside_membership.migrate_within(outside_pid, Arc::clone(&outside), &scope),
+            Err(CgroupError::NotFound),
+        );
+        assert!(Arc::ptr_eq(&outside_membership.current(), &outside));
+        assert!(Arc::ptr_eq(&inside_membership.current(), &scope));
+        assert_eq!(outside.members(), [outside_pid]);
+        assert_eq!(scope.members(), [inside_pid]);
+        assert!(child.members().is_empty());
+        for (node, count) in [(&outside, "1\n"), (&scope, "1\n"), (&child, "0\n")] {
+            assert_eq!(node.pids_current_text().unwrap(), count);
+            assert_eq!(node.pids_peak_text().unwrap(), count);
+        }
+
+        inside_membership
+            .migrate_within(inside_pid, Arc::clone(&child), &scope)
+            .unwrap();
+        inside_membership
+            .exit_task(inside_pid, inside_pid, CgroupTaskExit::LastProcessTask)
+            .unwrap();
+        outside_membership
+            .exit_task(outside_pid, outside_pid, CgroupTaskExit::LastProcessTask)
+            .unwrap();
+        assert!(scope.members().is_empty());
+        assert!(child.members().is_empty());
+        assert!(outside.members().is_empty());
+        assert_eq!(scope.pids_current_text().unwrap(), "0\n");
+        assert_eq!(outside.pids_current_text().unwrap(), "0\n");
     }
 
     #[test]
