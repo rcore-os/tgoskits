@@ -5,9 +5,9 @@ use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
-    FileExtentTarget as VfsFileExtentTarget, FileNode, InstalledEntry, NodeOps, NodeType,
-    Reference, RenameCommit, RenameOptions as VfsRenameOptions, UnlinkOutcome, VfsError, VfsResult,
-    WeakDirEntry,
+    FileExtentTarget as VfsFileExtentTarget, FileNode, InstalledEntry, NameKey, NamespaceAccess,
+    NamespaceDirMutOps, NodeOps, NodeType, Reference, RenameCommit,
+    RenameOptions as VfsRenameOptions, UnlinkOutcome, VfsError, VfsResult, WeakDirEntry,
 };
 use rsext4::{
     DeviceNumber, FileName, FilePermissions, InodeFlags, MutationContext, SpecialInodeKind,
@@ -24,6 +24,7 @@ use super::{
 mod create;
 pub use create::RegularCreateOutcome;
 mod cursor;
+mod transaction;
 use cursor::{
     core_to_vfs_directory_cursor, normalize_directory_cursor, vfs_to_core_directory_cursor,
 };
@@ -36,7 +37,26 @@ struct Ext4DirectoryReadState {
 
 impl DirNodeOps for Inode {
     fn ordered_namespace(&self) -> Option<&Arc<axfs_ng_vfs::NamespaceMutex<()>>> {
+        if self.namespace_domain().is_some() {
+            return None;
+        }
         self.fs().ordered_names.as_ref()
+    }
+
+    fn namespace_domain(&self) -> Option<&Arc<axfs_ng_vfs::VfsDomain>> {
+        self.fs().namespace_domain.as_ref()
+    }
+
+    fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
+        self.check_namespace_access(access)?;
+        // The local read/refresh protocol never acquires a VFS domain guard.
+        self.lookup_entry(key.as_str())
+    }
+
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
+        self.namespace_domain()
+            .ok_or(VfsError::OperationNotSupported)?;
+        Ok(self)
     }
 
     fn negative_cache_generation(&self) -> VfsResult<Option<u64>> {
@@ -126,6 +146,9 @@ impl DirNodeOps for Inode {
     }
 
     fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        if self.namespace_domain().is_some() {
+            return Err(VfsError::OperationNotSupported);
+        }
         Ok(self)
     }
 }
@@ -365,14 +388,7 @@ impl Inode {
         }
         let src_name = FileName::new(src_name.as_bytes()).map_err(into_vfs_err)?;
         let dst_name = FileName::new(dst_name.as_bytes()).map_err(into_vfs_err)?;
-        let core_options = match (options.no_replace(), options.exchange(), options.whiteout()) {
-            (false, false, false) => rsext4::RenameOptions::REPLACE,
-            (true, false, false) => rsext4::RenameOptions::NO_REPLACE,
-            (false, true, false) => rsext4::RenameOptions::EXCHANGE,
-            (false, false, true) => rsext4::RenameOptions::WHITEOUT,
-            (true, false, true) => rsext4::RenameOptions::WHITEOUT_NO_REPLACE,
-            _ => return Err(VfsError::InvalidInput),
-        };
+        let core_options = Self::core_rename_options(options)?;
         let transition = self
             .lifetime
             .mutate_namespace(NamespaceChange::Topology, |state| {
@@ -404,6 +420,23 @@ impl Inode {
                 Ok(transition)
             })?;
         self.fs().finish_zero_link(transition)?;
+        self.finish_rename_change(&dst_dir)
+    }
+
+    fn core_rename_options(options: VfsRenameOptions) -> VfsResult<rsext4::RenameOptions> {
+        Ok(
+            match (options.no_replace(), options.exchange(), options.whiteout()) {
+                (false, false, false) => rsext4::RenameOptions::REPLACE,
+                (true, false, false) => rsext4::RenameOptions::NO_REPLACE,
+                (false, true, false) => rsext4::RenameOptions::EXCHANGE,
+                (false, false, true) => rsext4::RenameOptions::WHITEOUT,
+                (true, false, true) => rsext4::RenameOptions::WHITEOUT_NO_REPLACE,
+                _ => return Err(VfsError::InvalidInput),
+            },
+        )
+    }
+
+    fn finish_rename_change(&self, dst_dir: &Self) -> VfsResult<()> {
         if !self.fs().background_writeback_enabled()
             || self.writeback_policy()?.syncs_directory()
             || dst_dir.writeback_policy()?.syncs_directory()
@@ -419,27 +452,34 @@ impl Inode {
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
             name.clone(),
         );
-        Ok(
-            if located.file_type == rsext4::DirectoryEntryType::Directory {
-                DirEntry::new_dir(
-                    |this| DirNode::new(Inode::new(located.lifetime, Some(this))),
-                    reference,
-                )
-            } else {
-                let node = Inode::new(located.lifetime, None);
-                match directory_entry_type_to_vfs(located.file_type) {
-                    NodeType::Symlink => DirEntry::new_symlink(node, reference),
-                    NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
-                    special => DirEntry::new_special(
-                        node,
-                        special
-                            .try_into()
-                            .map_err(|_| VfsError::FilesystemCorrupted)?,
-                        reference,
-                    ),
-                }
-            },
+        Self::create_bound_entry(
+            located.lifetime,
+            directory_entry_type_to_vfs(located.file_type),
+            reference,
         )
+    }
+
+    fn create_bound_entry(
+        lifetime: super::InodeLifetime,
+        node_type: NodeType,
+        reference: Reference,
+    ) -> VfsResult<DirEntry> {
+        Ok(match node_type {
+            NodeType::Directory => DirEntry::new_dir(
+                |this| DirNode::new(Inode::new(lifetime, Some(this))),
+                reference,
+            ),
+            NodeType::Symlink => DirEntry::new_symlink(Inode::new(lifetime, None), reference),
+            NodeType::RegularFile => {
+                DirEntry::new_file(FileNode::new(Inode::new(lifetime, None)), reference)
+            }
+            special => {
+                let kind = special
+                    .try_into()
+                    .map_err(|_| VfsError::FilesystemCorrupted)?;
+                DirEntry::new_special(Inode::new(lifetime, None), kind, reference)
+            }
+        })
     }
 
     const fn mutation_context(uid: u32, gid: u32) -> MutationContext {
