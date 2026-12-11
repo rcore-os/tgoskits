@@ -1,6 +1,6 @@
 use alloc::{
     ffi::CString,
-    string::ToString,
+    string::{String, ToString},
     vec,
     vec::Vec,
 };
@@ -79,6 +79,14 @@ const _: () = {
     assert!(size_of::<FiemapExtent>() == 56);
     assert!(offset_of!(FiemapExtent, flags) == 40);
 };
+
+fn join_child_path(dir_path: &str, name: &str) -> String {
+    if dir_path == "/" {
+        alloc::format!("/{name}")
+    } else {
+        alloc::format!("{dir_path}/{name}")
+    }
+}
 
 /// The ioctl() system call manipulates the underlying device parameters
 /// of special files.
@@ -1246,6 +1254,31 @@ pub fn sys_renameat2(
         ))
     })?;
 
+    let old_location = with_fs(old_dirfd, |fs| Ok(fs.resolve_no_follow(&old_path)?)).ok();
+    let old_info = old_location.as_ref().map(|loc| {
+        let (_, _, _, abs_path) = crate::file::inotify::location_info(loc);
+        let is_dir = loc
+            .metadata()
+            .map(|metadata| metadata.node_type == NodeType::Directory)
+            .unwrap_or(false);
+        (abs_path, is_dir)
+    });
+    drop(old_location);
+
+    let target_loc = with_fs(new_dirfd, |fs| Ok(fs.resolve_no_follow(&new_path)?)).ok();
+    let target_info = target_loc.as_ref().map(|loc| {
+        let (inode, _, _, abs_path) = crate::file::inotify::location_info(loc);
+        let is_dir = loc
+            .metadata()
+            .map(|metadata| metadata.node_type == NodeType::Directory)
+            .unwrap_or(false);
+        (inode, abs_path, is_dir)
+    });
+    let new_target_path = new_dir
+        .absolute_path()
+        .ok()
+        .map(|dir| join_child_path(dir.as_ref(), &new_name));
+
     // Propagate the filesystem errno directly to match renameat2 callers.
     with_fs(AT_FDCWD, |fs| {
         Ok(fs.rename_locations_with_boundaries_and_search(
@@ -1257,6 +1290,41 @@ pub fn sys_renameat2(
             &mutation_cred,
         )?)
     })?;
+
+    if let Some((old_abs, old_is_dir)) = old_info
+        && let Some(new_abs) = target_info
+            .as_ref()
+            .map(|(_, abs_path, _)| abs_path.clone())
+            .or(new_target_path)
+        && old_abs != new_abs
+    {
+        if matches!(options, RenameOptions::EXCHANGE) {
+            let new_is_dir = target_info.as_ref().is_some_and(|(_, _, is_dir)| *is_dir);
+            drop(target_loc);
+            crate::file::inotify::notify_exchange_path(
+                &old_abs,
+                old_is_dir,
+                &new_abs,
+                new_is_dir,
+            );
+        } else {
+            let replaced_target = target_info.is_some();
+            let replaced_target_inode = target_info.map(|(inode, _, _)| inode);
+            let replaced_destroyed = target_loc
+                .as_ref()
+                .map(|loc| loc.metadata().map(|metadata| metadata.nlink == 0).unwrap_or(true))
+                .unwrap_or(true);
+            drop(target_loc);
+            crate::file::inotify::notify_rename_path(
+                &old_abs,
+                &new_abs,
+                old_is_dir,
+                replaced_target,
+                replaced_target_inode,
+                replaced_destroyed,
+            );
+        }
+    }
     Ok(0)
 }
 

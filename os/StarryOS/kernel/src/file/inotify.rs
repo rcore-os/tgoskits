@@ -1,13 +1,14 @@
 use alloc::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
+    format,
     string::{String, ToString},
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
     mem::size_of,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_lazyinit::LazyLock;
@@ -17,7 +18,8 @@ use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
         IN_ALL_EVENTS, IN_ATTRIB, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED,
-        IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
+        IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM, IN_MOVED_TO,
+        IN_ONESHOT,
     },
     ioctl::FIONREAD,
 };
@@ -58,6 +60,20 @@ pub struct Inotify {
 
 static INOTIFY_INSTANCES: LazyLock<Mutex<Vec<Weak<Inotify>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
+static NEXT_RENAME_COOKIE: AtomicU32 = AtomicU32::new(1);
+
+fn next_rename_cookie() -> u32 {
+    loop {
+        let current = NEXT_RENAME_COOKIE.load(Ordering::Relaxed);
+        let next = if current == u32::MAX { 1 } else { current + 1 };
+        if NEXT_RENAME_COOKIE
+            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return current;
+        }
+    }
+}
 
 impl Inotify {
     pub fn new() -> Arc<Self> {
@@ -115,7 +131,7 @@ impl Inotify {
         if state.watches.remove(&wd).is_none() {
             return Err(StarryError::InvalidInput);
         }
-        Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+        Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
         drop(state);
         // Inotify event is queued before waking readers.
         unsafe { self.poll_rx.wake(IoEvents::IN) };
@@ -164,9 +180,9 @@ impl Inotify {
         }
         let mut removed = Vec::new();
         for (wd, mask, name, oneshot) in events {
-            Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            Self::push_event(&mut state.queue, wd, mask, 0, name.as_deref());
             if oneshot {
-                Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
                 removed.push(wd);
             }
         }
@@ -238,7 +254,7 @@ impl Inotify {
             return;
         }
         for (wd, mask, name) in target_events.into_iter().chain(parent_events) {
-            Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            Self::push_event(&mut state.queue, wd, mask, 0, name.as_deref());
         }
         for wd in removed {
             state.watches.remove(&wd);
@@ -248,7 +264,216 @@ impl Inotify {
         unsafe { self.poll_rx.wake(IoEvents::IN) };
     }
 
-    fn push_event(queue: &mut VecDeque<Vec<u8>>, wd: i32, mask: u32, name: Option<&str>) {
+    fn emit_move_events(
+        state: &mut InotifyState,
+        old_path: &str,
+        new_path: &str,
+        is_dir: bool,
+        cookie: u32,
+        removed: &mut Vec<i32>,
+    ) -> bool {
+        let dir_mask = if is_dir { IN_ISDIR } else { 0 };
+        let old_parent = parent_and_name(old_path);
+        let new_parent = parent_and_name(new_path);
+        let mut emitted = false;
+
+        if let Some((parent, name)) = old_parent {
+            let matches: Vec<(i32, bool)> = state
+                .watches
+                .iter()
+                .filter_map(|(wd, watch)| {
+                    if !removed.contains(wd)
+                        && watch.path == parent
+                        && watch.mask & IN_MOVED_FROM != 0
+                    {
+                        Some((*wd, watch.mask & IN_ONESHOT != 0))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (wd, oneshot) in matches {
+                Self::push_event(
+                    &mut state.queue,
+                    wd,
+                    IN_MOVED_FROM | dir_mask,
+                    cookie,
+                    Some(name),
+                );
+                emitted = true;
+                if oneshot {
+                    Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
+                    removed.push(wd);
+                }
+            }
+        }
+
+        if let Some((parent, name)) = new_parent {
+            let matches: Vec<(i32, bool)> = state
+                .watches
+                .iter()
+                .filter_map(|(wd, watch)| {
+                    if !removed.contains(wd)
+                        && watch.path == parent
+                        && watch.mask & IN_MOVED_TO != 0
+                    {
+                        Some((*wd, watch.mask & IN_ONESHOT != 0))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (wd, oneshot) in matches {
+                Self::push_event(
+                    &mut state.queue,
+                    wd,
+                    IN_MOVED_TO | dir_mask,
+                    cookie,
+                    Some(name),
+                );
+                emitted = true;
+                if oneshot {
+                    Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
+                    removed.push(wd);
+                }
+            }
+        }
+
+        let self_matches: Vec<(i32, bool)> = state
+            .watches
+            .iter()
+            .filter_map(|(wd, watch)| {
+                if !removed.contains(wd) && watch.path == old_path && watch.mask & IN_MOVE_SELF != 0
+                {
+                    Some((*wd, watch.mask & IN_ONESHOT != 0))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (wd, oneshot) in self_matches {
+            Self::push_event(&mut state.queue, wd, IN_MOVE_SELF, 0, None);
+            emitted = true;
+            if oneshot {
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
+                removed.push(wd);
+            }
+        }
+
+        emitted
+    }
+
+    fn notify_rename(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        is_dir: bool,
+        replaced: Option<(Option<InodeKey>, bool)>,
+        cookie: u32,
+    ) {
+        let mut state = self.state.lock();
+        let mut removed = Vec::new();
+        let mut emitted =
+            Self::emit_move_events(&mut state, old_path, new_path, is_dir, cookie, &mut removed);
+
+        if let Some((replaced_target_inode, replaced_destroyed)) = replaced {
+            let overwritten: Vec<(i32, u32, bool)> = state
+                .watches
+                .iter()
+                .filter_map(|(wd, watch)| {
+                    if removed.contains(wd) || watch.path == old_path {
+                        return None;
+                    }
+                    let target_match = replaced_target_inode
+                        .is_some_and(|replaced_inode| watch.inode == replaced_inode)
+                        || watch.path == new_path;
+                    target_match.then_some((*wd, watch.mask, watch.mask & IN_ONESHOT != 0))
+                })
+                .collect();
+            for (wd, mask, oneshot) in overwritten {
+                if !replaced_destroyed {
+                    if mask & IN_ATTRIB != 0 {
+                        emitted = true;
+                        Self::push_event(&mut state.queue, wd, IN_ATTRIB, 0, None);
+                        if oneshot {
+                            Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
+                            removed.push(wd);
+                        }
+                    }
+                    continue;
+                }
+                emitted = true;
+                if mask & IN_DELETE_SELF != 0 {
+                    Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, 0, None);
+                }
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
+                removed.push(wd);
+            }
+        }
+
+        for wd in removed {
+            state.watches.remove(&wd);
+        }
+        for watch in state.watches.values_mut() {
+            rewrite_watch_path(&mut watch.path, old_path, new_path);
+        }
+        drop(state);
+
+        if emitted {
+            // Rename events are queued before waking readers.
+            unsafe { self.poll_rx.wake(IoEvents::IN) };
+        }
+    }
+
+    fn notify_exchange(
+        &self,
+        path_a: &str,
+        is_dir_a: bool,
+        path_b: &str,
+        is_dir_b: bool,
+        cookie_ab: u32,
+        cookie_ba: u32,
+    ) {
+        let mut state = self.state.lock();
+        let mut removed = Vec::new();
+        let emitted_a = Self::emit_move_events(
+            &mut state,
+            path_a,
+            path_b,
+            is_dir_a,
+            cookie_ab,
+            &mut removed,
+        );
+        let emitted_b = Self::emit_move_events(
+            &mut state,
+            path_b,
+            path_a,
+            is_dir_b,
+            cookie_ba,
+            &mut removed,
+        );
+
+        for wd in removed {
+            state.watches.remove(&wd);
+        }
+        for watch in state.watches.values_mut() {
+            exchange_watch_path(&mut watch.path, path_a, path_b);
+        }
+        drop(state);
+
+        if emitted_a || emitted_b {
+            // Exchange events are queued before waking readers.
+            unsafe { self.poll_rx.wake(IoEvents::IN) };
+        }
+    }
+
+    fn push_event(
+        queue: &mut VecDeque<Vec<u8>>,
+        wd: i32,
+        mask: u32,
+        cookie: u32,
+        name: Option<&str>,
+    ) {
         if queue.len() >= MAX_QUEUED_EVENTS {
             queue.pop_front();
         }
@@ -261,7 +486,7 @@ impl Inotify {
         let mut event = Vec::with_capacity(INOTIFY_EVENT_SIZE + name_len);
         event.extend_from_slice(&wd.to_ne_bytes());
         event.extend_from_slice(&mask.to_ne_bytes());
-        event.extend_from_slice(&0u32.to_ne_bytes());
+        event.extend_from_slice(&cookie.to_ne_bytes());
         event.extend_from_slice(&(name_len as u32).to_ne_bytes());
         if let Some(name) = name {
             event.extend_from_slice(name);
@@ -529,6 +754,84 @@ pub fn notify_create_path(path: &str, is_dir: bool) {
     notify_path_instances(path, |inotify, path| {
         inotify.notify_path(None, None, None, path, 0, mask);
     });
+}
+
+fn rewrite_watch_path(watch_path: &mut String, old_path: &str, new_path: &str) -> bool {
+    if watch_path == old_path {
+        watch_path.clear();
+        watch_path.push_str(new_path);
+        return true;
+    }
+    if let Some(rest) = watch_path.strip_prefix(old_path)
+        && rest.starts_with('/')
+    {
+        *watch_path = format!("{new_path}{rest}");
+        return true;
+    }
+    false
+}
+
+fn exchange_watch_path(watch_path: &mut String, path_a: &str, path_b: &str) -> bool {
+    if watch_path == path_a {
+        watch_path.clear();
+        watch_path.push_str(path_b);
+        return true;
+    }
+    if let Some(rest) = watch_path.strip_prefix(path_a)
+        && rest.starts_with('/')
+    {
+        *watch_path = format!("{path_b}{rest}");
+        return true;
+    }
+    if watch_path == path_b {
+        watch_path.clear();
+        watch_path.push_str(path_a);
+        return true;
+    }
+    if let Some(rest) = watch_path.strip_prefix(path_b)
+        && rest.starts_with('/')
+    {
+        *watch_path = format!("{path_a}{rest}");
+        return true;
+    }
+    false
+}
+
+pub fn notify_rename_path(
+    old_path: &str,
+    new_path: &str,
+    is_dir: bool,
+    replaced_target: bool,
+    replaced_target_inode: Option<InodeKey>,
+    replaced_destroyed: bool,
+) {
+    if old_path == "<error>" || new_path == "<error>" || old_path == new_path {
+        return;
+    }
+    let cookie = next_rename_cookie();
+    let instances = {
+        let mut registry = INOTIFY_INSTANCES.lock();
+        snapshot_live_instances(&mut registry)
+    };
+    let replaced = replaced_target.then_some((replaced_target_inode, replaced_destroyed));
+    for inotify in instances {
+        inotify.notify_rename(old_path, new_path, is_dir, replaced, cookie);
+    }
+}
+
+pub fn notify_exchange_path(path_a: &str, is_dir_a: bool, path_b: &str, is_dir_b: bool) {
+    if path_a == "<error>" || path_b == "<error>" || path_a == path_b {
+        return;
+    }
+    let cookie_ab = next_rename_cookie();
+    let cookie_ba = next_rename_cookie();
+    let instances = {
+        let mut registry = INOTIFY_INSTANCES.lock();
+        snapshot_live_instances(&mut registry)
+    };
+    for inotify in instances {
+        inotify.notify_exchange(path_a, is_dir_a, path_b, is_dir_b, cookie_ab, cookie_ba);
+    }
 }
 
 #[cfg(all(test, not(axtest)))]
