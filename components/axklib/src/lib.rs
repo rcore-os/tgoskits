@@ -50,6 +50,7 @@ extern crate alloc;
 
 use core::{ptr::NonNull, time::Duration};
 
+pub use ax_alloc::PageRequest;
 pub use ax_memory_addr::{PhysAddr, VirtAddr};
 pub use irq_framework::{
     AutoEnable as IrqAutoEnable, BoxedIrqHandler, ConcurrentBoxedIrqHandler, CpuId as IrqCpuId,
@@ -207,7 +208,7 @@ pub trait Klib {
     /// allocator after use; implementations must not add an uncached alias of
     /// memory that keeps an incompatible cacheable mapping.
     fn dma_alloc_non_cacheable(
-        request: ax_alloc::PageRequest,
+        request: PageRequest,
     ) -> KlibResult<alloc::boxed::Box<dyn crate::dma::NonCacheableDmaOwner>>;
 
     /// Busy-wait the current execution context for the provided duration.

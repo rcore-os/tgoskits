@@ -162,6 +162,10 @@ impl_trait! {
             ax_hal::mem::virt_to_phys(addr)
         }
 
+        fn dma_has_cache_maintenance() -> bool {
+            ax_hal::mem::has_dma_cache_maintenance()
+        }
+
         fn dma_cache_clean(addr: VirtAddr, size: usize) {
             dma_cache_range(ax_hal::mem::DCacheOp::Clean, addr, size);
         }

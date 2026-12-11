@@ -39,6 +39,16 @@ impl_trait! {
             PhysAddr::from_usize(addr.as_usize())
         }
 
+        fn dma_has_cache_maintenance() -> bool {
+            false
+        }
+
+        fn dma_alloc_non_cacheable(
+            _request: axklib::PageRequest,
+        ) -> KlibResult<Box<dyn axklib::dma::NonCacheableDmaOwner>> {
+            Err(KlibError::Unsupported)
+        }
+
         fn mem_map_dma_coherent_uncached(
             _addr: core::ptr::NonNull<u8>,
             _size: usize,
