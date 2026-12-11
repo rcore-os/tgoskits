@@ -13,7 +13,7 @@ use crate::{
     arch::current::CurrentArch,
     architecture::ArchOps,
     boot::{BootImageProvider, PreparedGuestBoot},
-    guest_memory::{DecodeMemory, MemoryRevision},
+    guest_memory::{CommittedRam, DecodeMemory, MemoryRevision},
     identity::VcpuInstance,
     manager::{Command, ControlExit, ControlMessage, ControlShared, VmCreatePlan, VmHandle},
     operation::OperationCompletion,
@@ -65,6 +65,8 @@ struct RunState {
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
     admission: Arc<AtomicBool>,
     revision: MemoryRevision,
+    /// Owned-RAM snapshot of this run, absent while any lease is not owned RAM.
+    committed: Option<CommittedRam>,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
     cancelled_startups: Vec<(usize, Box<crate::runtime::vcpus::PreparedVcpuThread>)>,
@@ -338,19 +340,43 @@ impl Owner {
                 false
             }
             Command::UpdateMemory {
-                expected_run,
+                expected,
                 update,
                 completion,
             } => {
-                if self.run.as_ref().is_none_or(|run| run.id != expected_run) {
-                    completion.reject(AxVmError::StaleRun {
-                        expected: expected_run,
+                match self.run.as_ref() {
+                    Some(run) if run.id == expected.run && run.revision == expected => {
+                        completion.accept();
+                        let result = self.apply_memory_update(operation, update, expected);
+                        self.finish(result, completion);
+                    }
+                    Some(run) => completion.reject(AxVmError::StaleRevision {
+                        expected,
+                        current: run.revision,
+                    }),
+                    None => completion.reject(AxVmError::StaleRun {
+                        expected: expected.run,
                         current: self.last_run,
-                    });
-                } else {
-                    completion.accept();
-                    let result = self.update_memory(operation, update);
-                    self.finish(result, completion);
+                    }),
+                }
+                false
+            }
+            Command::UpdateOwnedRam { update, completion } => {
+                let expected = update.expected();
+                match self.run.as_ref() {
+                    Some(run) if run.id == expected.run && run.revision == expected => {
+                        completion.accept();
+                        let result = self.update_owned_ram(operation, update);
+                        self.finish(result, completion);
+                    }
+                    Some(run) => completion.reject(AxVmError::StaleRevision {
+                        expected,
+                        current: run.revision,
+                    }),
+                    None => completion.reject(AxVmError::StaleRun {
+                        expected: expected.run,
+                        current: self.last_run,
+                    }),
                 }
                 false
             }

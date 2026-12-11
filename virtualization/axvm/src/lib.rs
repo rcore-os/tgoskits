@@ -67,7 +67,9 @@ pub use configured::{
 };
 pub use error::{AxVmError, AxVmResult};
 pub(crate) use error::{ax_err, ax_err_type};
-pub use guest_memory::{GuestMemoryPort, GuestRange, MappingLease, MemoryRevision, MemoryUpdate};
+pub use guest_memory::{
+    GuestMemoryPort, GuestRange, MappingLease, MemoryRevision, MemoryUpdate, OwnedRamUpdate,
+};
 pub(crate) use host::{
     paging::HostPagingHandler,
     task::{ThreadHandle, WaitQueueHandle as HostWaitQueueHandle},

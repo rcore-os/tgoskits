@@ -288,6 +288,322 @@ pub enum MemoryUpdate {
     Unmap(GuestRange),
 }
 
+/// One RAM extent a run owns, exactly as the lease that keeps it alive states it.
+///
+/// A control transaction may install only grants: the guest range, the host
+/// physical base, the stage-2 flags and the cache attribute all come from the
+/// owning lease, so no caller can hand the VM a translation it does not own.
+#[derive(Clone)]
+pub(crate) struct OwnedRamGrant {
+    lease: MappingLease,
+}
+
+impl OwnedRamGrant {
+    /// Derives one grant from a lease that really owns its pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a reserved-mapping claim, an empty or misaligned
+    /// range, or flags that do not describe readable guest RAM.
+    pub(crate) fn from_lease(lease: MappingLease) -> AxVmResult<Self> {
+        if !matches!(lease.backing.as_ref(), RamBacking::Allocated(_)) {
+            return Err(AxVmError::unsupported(
+                "commit owned guest RAM",
+                "a reserved-mapping claim is not owned RAM",
+            ));
+        }
+        let page_size = ax_memory_addr::PAGE_SIZE_4K;
+        if lease.range.length == 0
+            || !lease.range.start.as_usize().is_multiple_of(page_size)
+            || !lease.range.length.is_multiple_of(page_size)
+        {
+            return Err(AxVmError::invalid_config(
+                "committed RAM must be whole guest pages",
+            ));
+        }
+        // Host backing handed out by the provider is write-back cached, so an
+        // owned grant states exactly that: readable, writable, not device memory,
+        // and never uncached. A grant must not infer a guest firmware attribute
+        // (FWB or an effective WB) from a flag it was handed.
+        if !lease.flags.contains(MappingFlags::READ)
+            || !lease.flags.contains(MappingFlags::WRITE)
+            || lease.flags.contains(MappingFlags::DEVICE)
+            || lease.flags.contains(MappingFlags::UNCACHED)
+        {
+            return Err(AxVmError::invalid_config(
+                "committed RAM must be writable write-back host RAM",
+            ));
+        }
+        Ok(Self { lease })
+    }
+
+    /// Returns the guest range this grant owns.
+    pub(crate) const fn range(&self) -> GuestRange {
+        self.lease.range
+    }
+
+    /// Returns the owned host physical base of that range.
+    pub(crate) const fn host(&self) -> HostPhysAddr {
+        self.lease.host
+    }
+
+    /// Returns the stage-2 flags, including the cache attribute, of the lease.
+    pub(crate) const fn flags(&self) -> MappingFlags {
+        self.lease.flags
+    }
+
+    /// Returns the lease that keeps these pages alive.
+    pub(crate) fn into_lease(self) -> MappingLease {
+        self.lease
+    }
+
+    fn guest_span(&self) -> core::ops::Range<usize> {
+        let start = self.lease.range.start.as_usize();
+        start..start + self.lease.range.length
+    }
+
+    fn host_span(&self) -> core::ops::Range<usize> {
+        let start = self.lease.host.as_usize();
+        start..start + self.lease.range.length
+    }
+}
+
+fn spans_overlap(left: &core::ops::Range<usize>, right: &core::ops::Range<usize>) -> bool {
+    left.start < right.end && right.start < left.end
+}
+
+/// The committed RAM of one run, sorted by guest address and bound to the exact
+/// revision it describes.
+///
+/// This is the only source a control transaction may translate from: the live
+/// page table is compared against it, never used to authorize an install. It is
+/// built from the run's leases, so replaying an old revision or installing a
+/// range nobody owns is rejected instead of being derived from the current table.
+#[derive(Clone)]
+pub(crate) struct CommittedRam {
+    revision: MemoryRevision,
+    grants: Vec<OwnedRamGrant>,
+}
+
+impl CommittedRam {
+    /// Collects the owned RAM of `revision`, sorted and free of overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a lease is not owned RAM or two grants overlap.
+    pub(crate) fn from_leases(
+        revision: MemoryRevision,
+        leases: &[MappingLease],
+    ) -> AxVmResult<Self> {
+        let mut grants = leases
+            .iter()
+            .cloned()
+            .map(OwnedRamGrant::from_lease)
+            .collect::<AxVmResult<Vec<_>>>()?;
+        grants.sort_by_key(|grant| grant.range().start.as_usize());
+        for pair in grants.windows(2) {
+            if spans_overlap(&pair[0].guest_span(), &pair[1].guest_span()) {
+                return Err(AxVmError::invalid_state(
+                    "commit owned guest RAM",
+                    "two owned RAM leases cover the same guest pages",
+                ));
+            }
+        }
+        // Two grants may only share host pages when the design proves they are
+        // the same attribute-identical view; nothing in a lease chain proves that,
+        // so an overlap is rejected instead of being copied into a root.
+        let mut host_spans = grants
+            .iter()
+            .map(OwnedRamGrant::host_span)
+            .collect::<Vec<_>>();
+        host_spans.sort_by_key(|span| span.start);
+        for pair in host_spans.windows(2) {
+            if spans_overlap(&pair[0], &pair[1]) {
+                return Err(AxVmError::invalid_state(
+                    "commit owned guest RAM",
+                    "two owned RAM grants place different guest pages on the same host pages",
+                ));
+            }
+        }
+        Ok(Self { revision, grants })
+    }
+
+    /// Returns the revision these grants describe.
+    pub(crate) const fn revision(&self) -> MemoryRevision {
+        self.revision
+    }
+
+    /// Returns the grants in guest-address order.
+    pub(crate) fn grants(&self) -> &[OwnedRamGrant] {
+        &self.grants
+    }
+
+    /// Returns the leases that keep these grants alive.
+    pub(crate) fn leases(&self) -> Vec<MappingLease> {
+        self.grants
+            .iter()
+            .cloned()
+            .map(OwnedRamGrant::into_lease)
+            .collect()
+    }
+
+    /// Applies one update and returns the exact snapshot it produces.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the installed range is not owned RAM, overlaps a
+    /// committed guest or host range, or when a removal is not fully covered by
+    /// committed grants. The caller keeps its previous snapshot in every case.
+    pub(crate) fn commit(&self, update: &MemoryUpdate, next: MemoryRevision) -> AxVmResult<Self> {
+        let mut grants = self.grants.clone();
+        match update {
+            MemoryUpdate::Map(lease) => {
+                let grant = OwnedRamGrant::from_lease(lease.clone())?;
+                let guest = grant.guest_span();
+                if grants
+                    .iter()
+                    .any(|existing| spans_overlap(&existing.guest_span(), &guest))
+                {
+                    return Err(AxVmError::resource_conflict(
+                        "guest mapping",
+                        "new owned RAM overlaps committed guest pages",
+                    ));
+                }
+                let host = grant.host_span();
+                if grants
+                    .iter()
+                    .any(|existing| spans_overlap(&existing.host_span(), &host))
+                {
+                    return Err(AxVmError::resource_conflict(
+                        "host RAM placement",
+                        "new owned RAM reuses host pages another grant owns",
+                    ));
+                }
+                let index =
+                    grants.partition_point(|existing| existing.guest_span().start < guest.start);
+                grants.insert(index, grant);
+            }
+            MemoryUpdate::Unmap(range) => {
+                let cut_start = range.start.as_usize();
+                let cut_end = cut_start.checked_add(range.length).ok_or_else(|| {
+                    AxVmError::invalid_input("unmap guest range", "range end wraps")
+                })?;
+                if cut_end <= cut_start {
+                    return Err(AxVmError::invalid_input(
+                        "unmap guest range",
+                        "range must not be empty",
+                    ));
+                }
+                let cut = cut_start..cut_end;
+                let mut next_grants = Vec::with_capacity(grants.len() + 1);
+                let mut covered = 0usize;
+                for grant in grants {
+                    let span = grant.guest_span();
+                    if !spans_overlap(&span, &cut) {
+                        next_grants.push(grant);
+                        continue;
+                    }
+                    covered += span.end.min(cut.end) - span.start.max(cut.start);
+                    let lease = grant.into_lease();
+                    if span.start < cut.start {
+                        next_grants.push(OwnedRamGrant::from_lease(lease.subrange(
+                            GuestRange::new(span.start.into(), cut.start - span.start)?,
+                        )?)?);
+                    }
+                    if span.end > cut.end {
+                        next_grants.push(OwnedRamGrant::from_lease(
+                            lease.subrange(GuestRange::new(cut.end.into(), span.end - cut.end)?)?,
+                        )?);
+                    }
+                }
+                if covered != cut_end - cut_start {
+                    return Err(AxVmError::invalid_input(
+                        "unmap guest range",
+                        "range is not fully covered by owned RAM grants",
+                    ));
+                }
+                grants = next_grants;
+            }
+        }
+        Ok(Self {
+            revision: next,
+            grants,
+        })
+    }
+}
+
+/// One sealed, move-only RAM change bound to the revision it replays.
+///
+/// The type is deliberately not `Clone`: a request is issued once for the
+/// revision the owner published, cannot be replayed against another VM, and
+/// cannot be re-submitted after it was consumed. Only the owner path constructs
+/// it, so no caller can hand the VM a raw mapping table.
+pub struct OwnedRamUpdate {
+    expected: MemoryRevision,
+    change: OwnedRamChange,
+}
+
+enum OwnedRamChange {
+    Insert(OwnedRamGrant),
+    Revoke(GuestRange),
+}
+
+impl OwnedRamUpdate {
+    /// Claims one owned grant for the revision it replays from.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`OwnedRamGrant::from_lease`].
+    pub fn insert(expected: MemoryRevision, lease: MappingLease) -> AxVmResult<Self> {
+        Ok(Self {
+            expected,
+            change: OwnedRamChange::Insert(OwnedRamGrant::from_lease(lease)?),
+        })
+    }
+
+    /// Claims one revocation of owned RAM for the revision it replays from.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the revocation covers whole guest pages.
+    pub fn revoke(expected: MemoryRevision, range: GuestRange) -> AxVmResult<Self> {
+        let page_size = ax_memory_addr::PAGE_SIZE_4K;
+        if range.length == 0
+            || !range.start.as_usize().is_multiple_of(page_size)
+            || !range.length.is_multiple_of(page_size)
+        {
+            return Err(AxVmError::invalid_config(
+                "owned RAM revocation must be whole guest pages",
+            ));
+        }
+        Ok(Self {
+            expected,
+            change: OwnedRamChange::Revoke(range),
+        })
+    }
+
+    /// Returns the revision this request replays from.
+    pub(crate) const fn expected(&self) -> MemoryRevision {
+        self.expected
+    }
+
+    /// Returns the guest range this request touches.
+    pub(crate) fn range(&self) -> GuestRange {
+        match &self.change {
+            OwnedRamChange::Insert(grant) => grant.range(),
+            OwnedRamChange::Revoke(range) => *range,
+        }
+    }
+
+    /// Returns the single ledger change this sealed request describes.
+    pub(crate) fn into_memory_update(self) -> MemoryUpdate {
+        match self.change {
+            OwnedRamChange::Insert(grant) => MemoryUpdate::Map(grant.into_lease()),
+            OwnedRamChange::Revoke(range) => MemoryUpdate::Unmap(range),
+        }
+    }
+}
+
 struct MemorySnapshot {
     revision: MemoryRevision,
     mappings: Vec<MappingLease>,
@@ -619,5 +935,64 @@ fn memory_closed() -> DeviceError {
     DeviceError::InvalidState {
         operation: "access guest memory",
         detail: "memory access admission is closed".into(),
+    }
+}
+
+// Owned-grant validity is only provable with the host provider's real pages.
+#[cfg(all(test, feature = "host-test", not(target_os = "none")))]
+mod tests {
+    use super::*;
+
+    const PAGE: usize = ax_memory_addr::PAGE_SIZE_4K;
+    const BASE: usize = 0x2000_0000;
+
+    fn revision(sequence: u64) -> MemoryRevision {
+        MemoryRevision {
+            run: crate::RunId::new(crate::VmKey::new(1, 1), 1),
+            sequence,
+        }
+    }
+
+    fn allocated(gpa: usize, flags: MappingFlags) -> MappingLease {
+        MappingLease::allocate(
+            GuestRange::new(GuestPhysAddr::from(gpa), PAGE).expect("page range"),
+            flags,
+        )
+        .expect("host-provided guest RAM")
+    }
+
+    #[test]
+    fn an_owned_grant_rejects_attributes_host_backing_never_has() {
+        let writable = MappingFlags::READ | MappingFlags::WRITE;
+        // Allocated host backing is write-back; an uncached or read-only claim is
+        // not the attribute this grant would install, so it is refused instead of
+        // being recorded as if the caller had proven it.
+        assert!(
+            CommittedRam::from_leases(
+                revision(1),
+                &[allocated(BASE, writable | MappingFlags::UNCACHED)]
+            )
+            .is_err()
+        );
+        assert!(
+            CommittedRam::from_leases(revision(1), &[allocated(BASE, MappingFlags::READ)]).is_err()
+        );
+        assert!(CommittedRam::from_leases(revision(1), &[allocated(BASE, writable)]).is_ok());
+    }
+
+    #[test]
+    fn an_owned_grant_rejects_a_second_guest_view_of_the_same_host_pages() {
+        let owner = allocated(BASE, MappingFlags::READ | MappingFlags::WRITE);
+        // A second lease over the same backing places other guest pages on host
+        // pages the first grant already owns; no lease chain proves that is the
+        // same attribute-identical view, so the snapshot refuses it.
+        let alias = MappingLease::new(
+            GuestRange::new(GuestPhysAddr::from(BASE + PAGE), PAGE).expect("page range"),
+            MappingFlags::READ | MappingFlags::WRITE,
+            owner.backing.clone(),
+            0,
+        )
+        .expect("lease over the same backing");
+        assert!(CommittedRam::from_leases(revision(1), &[owner, alias]).is_err());
     }
 }

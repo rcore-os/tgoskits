@@ -13,10 +13,11 @@ use crate::{
     AxVmError, AxVmResult, OperationId, RunId, VmStatus,
     arch::current::{self, CurrentArch},
     architecture::ArchOps,
-    guest_memory::{DecodeMemory, GuestMemoryPort, MemoryRevision},
+    guest_memory::{CommittedRam, DecodeMemory, GuestMemoryPort, MemoryRevision},
     identity::next_generation,
     runtime::vcpus::{VcpuCommand, VcpuEvent},
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
+    vm::Stage2WriterProvenance,
 };
 
 impl Owner {
@@ -52,6 +53,16 @@ impl Owner {
             run: id,
             sequence: 1,
         };
+        // A withheld writer means no device in this run can install a
+        // translation, so the run's own leases are the only source an update may
+        // replay from. A run whose RAM is not fully owned keeps no snapshot and
+        // refuses runtime updates instead of translating from the live table.
+        let committed = match self.vm.resources.stage2_writer {
+            Stage2WriterProvenance::Withheld => {
+                CommittedRam::from_leases(revision, &self.vm.resources.memory_leases).ok()
+            }
+            Stage2WriterProvenance::Issued => None,
+        };
         let weak = Arc::downgrade(&self.shared);
         let memory = GuestMemoryPort::new(
             revision,
@@ -84,6 +95,7 @@ impl Owner {
             architecture,
             admission: Arc::new(AtomicBool::new(false)),
             revision,
+            committed,
             decode: Arc::new(DecodeMemory::new(self.vm.resources.memory_leases.clone())),
             participants: BTreeMap::new(),
             cancelled_startups: Vec::new(),

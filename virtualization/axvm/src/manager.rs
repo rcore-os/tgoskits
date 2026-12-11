@@ -148,7 +148,7 @@ use crate::{
         AddressSpacePolicy, AxVMConfig, HostAddressAssignment, HostDeviceAssignment,
         PassthroughInterrupt, VMImageConfig,
     },
-    guest_memory::{GuestMemoryPort, MemoryRevision, MemoryUpdate},
+    guest_memory::{GuestMemoryPort, MemoryRevision, MemoryUpdate, OwnedRamUpdate},
     host::{
         HostPlatform, default_host,
         task::{SchedulePolicy, SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadId},
@@ -466,21 +466,36 @@ impl VmHandle {
         }
     }
 
-    /// Applies one guest-memory translation update to an exact run.
+    /// Applies one guest-memory translation update to an exact run revision.
     ///
-    /// The owner validates that the current run matches `expected_run`; a stale
-    /// request is rejected by the owner, not by the dispatch path.
+    /// The owner replays the request only against the revision it published, so a
+    /// stale request is rejected by the owner, not by the dispatch path, and a
+    /// rejection never changes the run's translations.
     pub fn update_memory(
         &self,
-        expected_run: RunId,
+        expected: MemoryRevision,
         update: MemoryUpdate,
     ) -> AxVmResult<VmOperation<MemoryRevision>> {
         let (operation, completion) = self.shared.new_operation()?;
         self.shared.dispatch_command(Command::UpdateMemory {
-            expected_run,
+            expected,
             update,
             completion,
         })?;
+        Ok(operation)
+    }
+
+    /// Applies one sealed owned-RAM request to the run revision it replays from.
+    ///
+    /// The request is consumed by this call, so it can neither be replayed
+    /// against another VM nor re-submitted after a rejection.
+    pub fn update_owned_ram(
+        &self,
+        update: OwnedRamUpdate,
+    ) -> AxVmResult<VmOperation<MemoryRevision>> {
+        let (operation, completion) = self.shared.new_operation()?;
+        self.shared
+            .dispatch_command(Command::UpdateOwnedRam { update, completion })?;
         Ok(operation)
     }
 
@@ -898,10 +913,17 @@ pub(crate) enum Command {
     Destroy(OperationCompletion<()>),
     /// Apply one guest-memory translation update to an exact run.
     UpdateMemory {
-        /// The run the update is expected to observe.
-        expected_run: RunId,
+        /// The run revision the update is expected to observe.
+        expected: MemoryRevision,
         /// The prepared mapping update.
         update: MemoryUpdate,
+        /// Completes with the newly published revision.
+        completion: OperationCompletion<MemoryRevision>,
+    },
+    /// Apply one sealed owned-RAM request to the run revision it replays from.
+    UpdateOwnedRam {
+        /// The move-only request, bound to the revision it was minted for.
+        update: OwnedRamUpdate,
         /// Completes with the newly published revision.
         completion: OperationCompletion<MemoryRevision>,
     },
@@ -919,6 +941,7 @@ impl Command {
             Command::GuestReset { completion, .. } => completion.id(),
             Command::Destroy(completion) => completion.id(),
             Command::UpdateMemory { completion, .. } => completion.id(),
+            Command::UpdateOwnedRam { completion, .. } => completion.id(),
         }
     }
 
@@ -936,6 +959,7 @@ impl Command {
             Command::GuestReset { completion, .. } => completion.reject(error),
             Command::Destroy(completion) => completion.reject(error),
             Command::UpdateMemory { completion, .. } => completion.reject(error),
+            Command::UpdateOwnedRam { completion, .. } => completion.reject(error),
         }
     }
 }
