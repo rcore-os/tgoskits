@@ -642,3 +642,53 @@ fn dropping_uncached_surviving_alias_reaps_dirty_file_immediately() {
         );
     });
 }
+
+#[cfg(feature = "vfs")]
+#[test]
+fn a_reap_completion_keeps_the_removal_published_by_the_recycled_inode() {
+    use std::sync::Mutex as StdMutex;
+
+    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+
+    with_test_page_provider(true, |_| {
+        let (filesystem, root, _) = sync_policy::background_mount();
+
+        let reclaimed = create_regular(&root, "reclaimed");
+        let reclaimed_number = InodeNumber::new(reclaimed.inode() as u32).unwrap();
+        drop(reclaimed);
+
+        // The core releases the inode before its reap completes, so the next
+        // file reuses the number and publishes its own removal while the
+        // earlier completion is still running. Consuming that completion must
+        // not drop the new removal.
+        let recycled = Arc::new(StdMutex::new(None));
+        let recycled_in_hook = recycled.clone();
+        let hook = root.clone();
+        filesystem.set_reap_observer(Some(Arc::new(move |reaped| {
+            assert_eq!(reaped, reclaimed_number);
+            let reused = create_regular(&hook, "reused");
+            let number = InodeNumber::new(reused.inode() as u32).unwrap();
+            assert_eq!(number, reaped, "the reaped inode number is reusable");
+            let cached = CachedFile::get_or_create(reused.clone()).unwrap();
+            assert_eq!(cached.write_at(&[0x5au8; 16 * 1024][..], 0), Ok(16 * 1024));
+            drop(cached);
+            drop(reused);
+            hook.unlink("reused", false).unwrap();
+            *recycled_in_hook.lock().unwrap() = Some(number);
+        })));
+
+        root.unlink("reclaimed", false).unwrap();
+
+        let number = recycled
+            .lock()
+            .unwrap()
+            .expect("the reclaimed inode must be observed");
+        let mut state = filesystem.lock();
+        assert_eq!(
+            state.ext4.inode(number).unwrap_err().kind(),
+            rsext4::Ext4ErrorKind::NotFound,
+            "the recycled inode removal must be reaped"
+        );
+        assert!(!state.has_pending_reaps());
+    });
+}
