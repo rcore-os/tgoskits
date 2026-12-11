@@ -204,6 +204,8 @@ fn mount_test_storage(
             root_dir: Mutex::new(None),
             mount_lease: Mutex::new(Weak::new()),
             permissions: None,
+            #[cfg(feature = "vfs")]
+            reap_observer: Mutex::new(None),
         },
         flushes,
     )
