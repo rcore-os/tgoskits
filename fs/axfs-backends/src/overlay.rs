@@ -1088,10 +1088,7 @@ impl RegularFileOps for OverlayFile {
     }
 
     fn read_without_atime(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.current()?
-            .entry()
-            .as_file()?
-            .read_without_atime(buf, offset)
+        open_read(self.current()?)?.backend()?.read_at(buf, offset)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
