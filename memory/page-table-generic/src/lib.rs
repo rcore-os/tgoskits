@@ -73,8 +73,12 @@ struct LeafReplacementSlot<T: TableMeta> {
 /// critical section.
 ///
 /// The buffer stores raw writer handles to leaf descriptors owned by a page
-/// table. Every return path clears them, so no handle outlives the call that
-/// collected it and one scratch value can be reused for other ranges or tables.
+/// table. A transaction installs a scope guard that empties the buffer when the
+/// transaction is entered and whenever it leaves, including an unwind from the
+/// caller's own callback; the guard allocates nothing, dereferences no captured
+/// handle and suppresses no panic. A buffer that is not inside a transaction
+/// therefore never carries a handle, which is what lets its owner move it between
+/// lock phases, and one scratch value can be reused for other ranges or tables.
 pub struct LeafReplacementScratch<T: TableMeta> {
     slots: alloc::vec::Vec<LeafReplacementSlot<T>>,
 }
@@ -189,6 +193,20 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
     }
 }
 
+/// Completes the metadata's own range invalidation for a whole-leaf transaction.
+///
+/// A single base page is invalidated by address and a wider request by the
+/// metadata-wide flush: the scope the whole-leaf transaction has always used.
+/// The pre-make and publication defaults share this implementation while keeping
+/// separate contracts and separate failure meanings.
+fn complete_range_invalidation<T: TableMeta>(vaddr: VirtAddr, page_size: usize) {
+    if page_size > T::PAGE_SIZE {
+        T::flush(None);
+    } else {
+        T::flush_leaf_batch(core::slice::from_ref(&vaddr));
+    }
+}
+
 pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
     type P: PageTableEntry;
 
@@ -249,11 +267,33 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
     /// The default preserves the metadata's local flush domain. Reclaiming the
     /// old physical owner still requires separate shootdown confirmation.
     fn flush_before_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {
-        if page_size > Self::PAGE_SIZE {
-            Self::flush(None);
-        } else {
-            Self::flush_leaf_batch(core::slice::from_ref(&vaddr));
-        }
+        complete_range_invalidation::<Self>(vaddr, page_size);
+        Ok(())
+    }
+
+    /// Completes publication of the replacement leaves of one whole-leaf
+    /// replacement transaction.
+    ///
+    /// Runs once per transaction with the whole request range, after every
+    /// replacement descriptor was written and after
+    /// [`Self::flush_before_make`] completed for the same range. The
+    /// implementation must make the new descriptors observable in the domain it
+    /// claims and return an error when it cannot confirm that. A returned error
+    /// makes the transaction unconfirmed: the new descriptors are already
+    /// installed, so they cannot be withdrawn, and the affected memory must be
+    /// retired.
+    ///
+    /// This is a publication hook, not a second pre-make hook: it does not
+    /// replace the ordering [`Self::flush_before_make`] provides and must not be
+    /// used for it. The provided default completes the same local invalidation
+    /// scope the metadata already uses for a single leaf or a wider range, which
+    /// keeps a metadata that does not distinguish the two phases behaving as
+    /// before. Metadata whose pre-make domain is wider than its local flush —
+    /// for example an implementation that validates and uses an inner-shareable
+    /// stage-1 domain — must override this hook with the same domain, otherwise
+    /// publication only completes locally.
+    fn flush_after_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {
+        complete_range_invalidation::<Self>(vaddr, page_size);
         Ok(())
     }
 

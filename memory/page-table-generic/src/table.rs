@@ -1085,6 +1085,51 @@ where
     }
 }
 
+/// Enforces the empty-scratch invariant by scope instead of by return path.
+///
+/// While a transaction runs, the caller's buffer holds raw writer handles to live
+/// descriptors. Clearing them on every explicit return is not enough: the
+/// caller's capture or maintenance closure, or a metadata hook, may unwind
+/// between two captures, and the buffer is owned by the caller and outlives the
+/// call. This guard clears the buffer when the transaction scope is entered and
+/// again whenever that scope ends, including an unwind, so a buffer that escapes
+/// a transaction never carries a handle — the reason a caller may move one
+/// between lock phases.
+///
+/// The drop only clears a `Vec` of `Copy` slots: it allocates nothing,
+/// dereferences no captured handle and cannot panic, so it is also correct while
+/// unwinding. It suppresses no panic; the transaction's own results and the
+/// caller's unwinding behavior stay unchanged.
+struct LeafScratchGuard<'a, T: TableMeta>(&'a mut LeafReplacementScratch<T>);
+
+impl<'a, T: TableMeta> LeafScratchGuard<'a, T> {
+    /// Takes the caller's buffer and empties it before the transaction starts.
+    fn new(scratch: &'a mut LeafReplacementScratch<T>) -> Self {
+        scratch.reset();
+        Self(scratch)
+    }
+}
+
+impl<T: TableMeta> core::ops::Deref for LeafScratchGuard<'_, T> {
+    type Target = LeafReplacementScratch<T>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl<T: TableMeta> core::ops::DerefMut for LeafScratchGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl<T: TableMeta> Drop for LeafScratchGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
+
 impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     /// 创建一个新的页表
     ///
@@ -2746,10 +2791,12 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     /// every old leaf still live, every captured leaf is cleared, and one
     /// [`TableMeta::flush_before_make`] covers the whole request range.
     ///
-    /// `Ok` is returned only after that invalidation completed, with `scratch`
-    /// still holding the captured leaves: the caller decides what follows the
-    /// break (install replacements, or report the withdrawn extent) and empties
-    /// the scratch itself. Every error path empties it. A failed flush reports
+    /// `Ok` is returned only after that invalidation completed, with the captured
+    /// leaves still in `scratch`: the caller decides what follows the break
+    /// (install replacements, or report the withdrawn extent). Emptying the
+    /// buffer is not a job for these return paths; it is the [`LeafScratchGuard`]
+    /// the caller holds, which also covers an unwind from the capture or
+    /// maintenance closure. A failed flush reports
     /// [`LeafReplacementError::Unconfirmed`] with every captured leaf left
     /// cleared, because this helper never restores a descriptor.
     ///
@@ -2760,12 +2807,11 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     fn begin_whole_leaf_break(
         &mut self,
         range: &WholeLeafRange,
-        scratch: &mut LeafReplacementScratch<T>,
+        scratch: &mut LeafScratchGuard<'_, T>,
         mut capture: impl FnMut(PteConfigOf<T>) -> PagingResult<LeafDecision<PteConfigOf<T>>>,
         before_break: impl FnOnce(),
         operation: &'static str,
     ) -> Result<(), LeafReplacementError> {
-        scratch.reset();
         // Reuse the metadata's own width rule instead of inventing one: strict
         // metadata rejects an address the hardware could not form.
         self.validate_address_width(range.start_vaddr, range.size, operation)
@@ -2778,16 +2824,14 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             range,
             range.end_vaddr,
             &mut cursor,
-            scratch,
+            &mut **scratch,
             &mut capture,
         ) {
-            scratch.reset();
             return Err(LeafReplacementError::NotStarted(error));
         }
         if cursor != range.end_vaddr {
             // Every covered entry either advances the cursor or fails, so this
             // guards the "exactly covers" rule rather than a reachable state.
-            scratch.reset();
             return Err(LeafReplacementError::NotStarted(
                 PagingError::invalid_range(
                     "Whole-leaf transaction range is not covered by live leaves",
@@ -2799,7 +2843,6 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         // break-before-make domain reports it here, before any descriptor is
         // touched, and the mapping is still complete.
         if let Err(error) = T::prepare_break_before_make() {
-            scratch.reset();
             return Err(LeafReplacementError::NotStarted(error));
         }
 
@@ -2824,7 +2867,6 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             // The mapping is already broken. Reporting the transaction as
             // complete without a completed pre-make invalidation could revive a
             // stale translation, so every leaf stays invalid.
-            scratch.reset();
             return Err(LeafReplacementError::Unconfirmed(error));
         }
         Ok(())
@@ -2877,24 +2919,28 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     ///    address per leaf. A failure here leaves every leaf invalid and returns
     ///    [`LeafReplacementError::Unconfirmed`]: no replacement may be published
     ///    after an incomplete pre-make invalidation.
-    /// 5. Every replacement leaf is written back serially, and the same
-    ///    metadata-wide hook is called again with the same range to publish them
-    ///    and to invalidate a translation the CPU may have cached as invalid. A
-    ///    failure here returns `Unconfirmed` with the new leaves installed.
+    /// 5. Every replacement leaf is written back serially, then
+    ///    [`TableMeta::flush_after_make`] is called once for the whole request
+    ///    range to publish them and to invalidate a translation the CPU may have
+    ///    cached as invalid. That is a publication hook with its own contract,
+    ///    not a second pre-make flush; a failure returns `Unconfirmed` with the
+    ///    new leaves installed.
     ///
     /// # Scope and flush domain
     ///
     /// This is a bounded transaction for one production consumer, not a general
     /// page-table walker: it visits only the entries covering the request, uses
     /// this metadata's [`Frame::virt_to_index`] geometry, and assumes the covered
-    /// hierarchy is a tree. Both flushes use one metadata hook over one range.
-    /// The coverage domain belongs to [`TableMeta`]: the default implementation
-    /// performs a full invalidation when the range spans more than one base page
-    /// and a single-address leaf invalidation for exactly one base page. Metadata
-    /// for architectures other than AArch64 must establish that this domain
-    /// covers every CPU and stage that can hold a translation of the range. This
-    /// API asserts no real hardware behaviour of a platform and never waits for a
-    /// remote acknowledgment itself.
+    /// hierarchy is a tree. Each phase uses its own metadata hook over the one
+    /// range: [`TableMeta::flush_before_make`] for the break and
+    /// [`TableMeta::flush_after_make`] for the publication. The coverage domain
+    /// belongs to [`TableMeta`]: the default implementation performs a full
+    /// invalidation when the range spans more than one base page and a
+    /// single-address leaf invalidation for exactly one base page, in both
+    /// phases. Metadata for architectures other than AArch64 must establish that
+    /// its domain in each phase covers every CPU and stage that can hold a
+    /// translation of the range. This API asserts no real hardware behaviour of a
+    /// platform and never waits for a remote acknowledgment itself.
     ///
     /// # Caller obligations
     ///
@@ -2936,12 +2982,13 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         replacement: impl FnMut(PteConfigOf<T>) -> PagingResult<PteConfigOf<T>>,
         before_break: impl FnOnce(),
     ) -> Result<(), LeafReplacementError> {
+        let mut scratch = LeafScratchGuard::new(scratch);
         let mut replacement = replacement;
         let range = whole_leaf_range::<T>(start_vaddr, start_paddr, size)
             .map_err(LeafReplacementError::NotStarted)?;
         self.begin_whole_leaf_break(
             &range,
-            scratch,
+            &mut scratch,
             |config| replacement(config).map(LeafDecision::Replace),
             before_break,
             "replace_whole_leaf_attributes",
@@ -2959,13 +3006,12 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             }
         }
 
-        if let Err(error) = T::flush_before_make(start_vaddr, size) {
-            // The new leaves are installed but the publication is unconfirmed.
-            scratch.reset();
+        if let Err(error) = T::flush_after_make(start_vaddr, size) {
+            // The new leaves are installed and the pre-make invalidation
+            // completed, but the publication could not be confirmed.
             return Err(LeafReplacementError::Unconfirmed(error));
         }
 
-        scratch.reset();
         Ok(())
     }
 
@@ -3075,11 +3121,12 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         scratch: &mut LeafReplacementScratch<T>,
         before_break: impl FnOnce(),
     ) -> Result<RevokedLeafExtent<T>, LeafReplacementError> {
+        let mut scratch = LeafScratchGuard::new(scratch);
         let range = whole_leaf_range::<T>(start_vaddr, start_paddr, size)
             .map_err(LeafReplacementError::NotStarted)?;
         self.begin_whole_leaf_break(
             &range,
-            scratch,
+            &mut scratch,
             |_: PteConfigOf<T>| -> PagingResult<LeafDecision<PteConfigOf<T>>> {
                 Ok(LeafDecision::Revoke)
             },
@@ -3089,7 +3136,6 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         // Read the captured count before the scratch is reused: it is the only
         // place the per-leaf decomposition exists and it is not retained.
         let leaves = scratch.len();
-        scratch.reset();
         Ok(RevokedLeafExtent {
             root_paddr: self.root_paddr(),
             vaddr: start_vaddr,
