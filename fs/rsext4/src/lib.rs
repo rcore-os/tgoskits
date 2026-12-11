@@ -35,7 +35,7 @@ pub use disknode::{DeviceNumber, Ext4TimeSpec, Ext4Timestamp};
 pub use error::{ErrorContext, Ext4Error, Ext4ErrorKind, Ext4Result, FeatureSet};
 pub use ext4::{
     CompletedDirectoryLookup, CompletedInodeRead, CompletedInodeTableRead, CompletedInodeWrite,
-    CompletedLiveInodeRead, DirectoryBlockRequest, DirectoryCursor, DirectoryEntry,
+    CompletedLiveInodeRead, CreateOutcome, DirectoryBlockRequest, DirectoryCursor, DirectoryEntry,
     DirectoryEntryType, DirectoryLookupOutcome, DirectoryLookupPreparation, DirectoryReadCache,
     DirectoryReader, Ext4, Ext4FileSystem, Ext4Session, FilePermissions, InodeBlockRequest,
     InodeDataRequest, InodeFlags, InodeInfo, InodeMetadataReader, InodeMetadataUpdate,
@@ -45,8 +45,8 @@ pub use ext4::{
     ValidatedInodeRead, format, mkfs, mkfs_with_options, umount,
 };
 pub use file::{
-    FileExtent, FileExtentMap, FileExtentState, FileExtentTarget, InodeResize,
-    PreallocationOptions, RangeOperation, RenameEffect, RenameOptions, RenameOutcome,
+    CreateEffect, CreatedEntry, FileExtent, FileExtentMap, FileExtentState, FileExtentTarget,
+    InodeResize, PreallocationOptions, RangeOperation, RenameEffect, RenameOptions, RenameOutcome,
     UnlinkOutcome, XattrName, XattrNamespace, XattrSetMode, ZeroRangeOptions, create_symbol_link,
     create_symbol_link_with_owner, delete_dir, delete_file, inspect_inode_extents, is_dir_empty,
     link, mkfile, mkfile_with_owner, operate_inode_range, preallocate_inode, punch_hole_inode,

@@ -1,6 +1,18 @@
 //! Atomic directory-entry creation, linking, removal and rename.
 
 use super::*;
+use crate::file::CreateEffect;
+
+/// Completion and exact namespace evidence from one regular-create attempt.
+///
+/// An error is not evidence of absence. Inspect `effect` even on failure and
+/// retain it if a subsequent adapter sync fails. No durability is promised.
+#[derive(Debug)]
+#[must_use]
+pub struct CreateOutcome<'a> {
+    pub effect: CreateEffect<'a>,
+    pub completion: Ext4Result<InodeInfo>,
+}
 
 impl<D, E, O, W> Ext4<D, MountedServices<E, O, W>>
 where
@@ -34,6 +46,47 @@ where
         self.lookup_child(parent, name)?.ok_or_else(|| {
             Ext4Error::corrupted().with_operation("inode:create_missing_directory_entry")
         })
+    }
+
+    /// Creates a regular file and preserves the actual insertion evidence.
+    ///
+    /// Unlike the compatibility entry point, this returns the allocated inode
+    /// directly, without a post-create lookup by name. The borrowed name is the
+    /// original request. The caller owns mount identity, admission, namespace
+    /// exclusion, and any lifetime pins needed after this call returns.
+    pub fn create_regular_file_with_effect<'a>(
+        &mut self,
+        context: MutationContext,
+        parent: InodeNumber,
+        name: FileName<'a>,
+        permissions: FilePermissions,
+    ) -> CreateOutcome<'a> {
+        if let Err(error) = self.ensure_writable("inode:create") {
+            return CreateOutcome {
+                effect: CreateEffect::NotInstalled,
+                completion: Err(error),
+            };
+        }
+        let (completion, effect) = create_inode_at_with_effect(
+            &mut self.device,
+            &mut self.filesystem,
+            CreateEntryRequest {
+                parent,
+                name,
+                mode: Ext4Inode::S_IFREG | permissions.masked_by(context.umask),
+                uid: context.uid,
+                gid: context.gid,
+            },
+            CreateInodePayload::Empty,
+            Ext4DirEntry2::EXT4_FT_REG_FILE,
+        );
+        let completion = completion.and_then(|inode| {
+            let CreateEffect::Installed(entry) = effect else {
+                return Err(Ext4Error::corrupted().with_operation("inode:create_effect"));
+            };
+            self.inspect_inode(entry.inode, inode)
+        });
+        CreateOutcome { effect, completion }
     }
 
     /// Creates a character device, block device, FIFO, or socket inode.

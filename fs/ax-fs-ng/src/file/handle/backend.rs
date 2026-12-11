@@ -62,6 +62,17 @@ pub enum FileBackend {
 }
 
 impl FileBackend {
+    /// Pins this exact native resident backing for a loop binding.
+    ///
+    /// Unknown storage, overlay and arbitrary opened providers return None.
+    /// The bool supplies initial loop permissions, not an independence claim.
+    pub fn resident_loop_binding(
+        &self,
+        read_only: bool,
+    ) -> Option<super::super::ResidentLoopBinding> {
+        super::super::ResidentLoopBinding::acquire(self, read_only)
+    }
+
     pub(crate) fn new_direct(location: Location) -> Self {
         Self::Direct(location)
     }

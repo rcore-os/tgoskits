@@ -8,7 +8,16 @@ use axfs_ng_vfs::{
 
 use super::*;
 
+mod create_effect;
 mod revalidation;
+
+pub(super) fn observe_create_device_write(block_id: u64, bytes: usize) -> BlockResult {
+    create_effect::observe_device_write(block_id, bytes)
+}
+
+pub(super) fn observe_create_pin() -> rsext4::Ext4Result<()> {
+    create_effect::observe_pin()
+}
 
 type FlushAction = Box<dyn FnOnce() -> BlockResult>;
 

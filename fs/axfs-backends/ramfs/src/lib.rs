@@ -80,7 +80,7 @@ impl Borrow<str> for FileName {
 }
 
 /// Bytes and range operations owned by one regular inode.
-pub trait FileStorage: Send + Sync {
+pub trait FileStorage: Any + Send + Sync {
     fn len(&self) -> u64;
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -696,6 +696,52 @@ struct MemoryNode {
     fs: Arc<MemoryFs>,
     inode: Arc<Inode>,
     this: Option<WeakDirEntry>,
+}
+
+/// A concrete native memory inode, not a claim about its pluggable storage.
+///
+/// The data producer must separately verify the exact storage implementation.
+/// Retaining this pin keeps the inode and its quota owner alive across I/O.
+pub struct NativeMemoryFilePin {
+    node: Arc<MemoryNode>,
+}
+
+impl core::fmt::Debug for NativeMemoryFilePin {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NativeMemoryFilePin")
+            .field("inode", &self.node.inode.ino)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeMemoryFilePin {
+    /// Returns no pin for a foreign provider or a non-regular native inode.
+    pub fn acquire(file: &FileNode) -> Option<Self> {
+        let node = file
+            .inner()
+            .clone()
+            .into_any()
+            .downcast::<MemoryNode>()
+            .ok()?;
+        // The pin must retain the actual operations object supplied by the
+        // caller, not merely another object exposed by a forwarding wrapper.
+        if !core::ptr::addr_eq(Arc::as_ptr(file.inner()), Arc::as_ptr(&node))
+            || !matches!(&node.inode.content, NodeContent::File(_))
+        {
+            return None;
+        }
+        Some(Self { node })
+    }
+
+    /// Borrows this exact inode's storage for producer-specific verification.
+    pub fn storage(&self) -> VfsResult<&dyn FileStorage> {
+        self.node.inode.storage()
+    }
+
+    /// Returns the same pinned inode, without a pathname lookup.
+    pub fn file(&self) -> FileNode {
+        FileNode::new(self.node.clone())
+    }
 }
 
 impl MemoryNode {

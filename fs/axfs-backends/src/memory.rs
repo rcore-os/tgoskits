@@ -1,12 +1,12 @@
 //! RAM filesystems backed by the runtime’s shared resident pages.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::num::NonZeroU64;
 
-use ax_fs_ng::{file::ResidentPages, filesystem_domain};
-use axfs_ng_vfs::{FileNode, FileRangeOperation, Filesystem, TypeMap, VfsResult};
+use ax_fs_ng::{file::resident_file, filesystem_domain};
+use axfs_ng_vfs::Filesystem;
 pub use axfs_ramfs::MemoryFs;
-use axfs_ramfs::{FileStorage, MemoryKind, QuotaCharge};
+use axfs_ramfs::MemoryKind;
 
 /// Creates a tmpfs instance with its default limits.
 pub fn tmpfs() -> Filesystem {
@@ -35,46 +35,6 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
     MemoryFs::create_with_ordered_names(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
-}
-
-fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {
-    let pages = ResidentPages::new(move |old, new| quota.resize(old, new));
-    data.insert(pages.clone());
-    Box::new(ResidentFile(pages))
-}
-
-struct ResidentFile(ResidentPages);
-
-impl FileStorage for ResidentFile {
-    fn len(&self) -> u64 {
-        self.0.len()
-    }
-
-    fn read(&self, file: FileNode, dst: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.0.bind(file).read_at(dst, offset)
-    }
-
-    fn write(&self, file: FileNode, src: &[u8], offset: u64) -> VfsResult<usize> {
-        self.0.bind(file).write_at(src, offset)
-    }
-
-    fn append(&self, file: FileNode, src: &[u8]) -> VfsResult<(usize, u64)> {
-        self.0.bind(file).append(src)
-    }
-
-    fn resize(&self, file: FileNode, len: u64) -> VfsResult<()> {
-        self.0.bind(file).set_len(len)
-    }
-
-    fn operate_range(
-        &self,
-        file: FileNode,
-        offset: u64,
-        len: u64,
-        operation: FileRangeOperation,
-    ) -> VfsResult<()> {
-        self.0.bind(file).operate_range(offset, len, operation)
-    }
 }
 
 #[cfg(all(test, feature = "host-test"))]
