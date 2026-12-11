@@ -169,7 +169,8 @@ impl Ext4State {
         self.lifetimes.finish_reap(claim, succeeded);
     }
 
-    /// Attempts the native reap without releasing mount state.
+    /// Publishes a terminal reap result before another operation can reuse
+    /// the inode number. An attempt that needs journal progress keeps its claim.
     fn try_reap_unlinked(
         &mut self,
         cache: &dyn CacheHost,
@@ -183,7 +184,13 @@ impl Ext4State {
         // The claim proves that no FileNode (including cached backing owners)
         // still references this inode. Remove the weak key before number reuse.
         cache.forget_inode(id, InodeId::new(claim.0.as_u64()));
-        Some(self.ext4.reap_unlinked_inode(claim.0))
+        let result = self.ext4.reap_unlinked_inode(claim.0);
+        match &result {
+            Ok(()) => self.finish_reap(claim, true),
+            Err(error) if error.requires_journal_progress() => {}
+            Err(_) => self.finish_reap(claim, false),
+        }
+        Some(result)
     }
 
     pub(crate) fn has_pending_reaps(&self) -> bool {
@@ -449,26 +456,20 @@ impl Ext4Filesystem {
     fn reap_admitted(&self, claim: ReapClaim) -> VfsResult<()> {
         // Reap continues across pressure after unlink has already published
         // the orphan. The lifetime claim excludes a second reaper.
-        let result = loop {
+        loop {
             let result = self
                 .lock()
                 .try_reap_unlinked(self.cache.as_ref(), self.id, claim);
             match result {
-                None => {
-                    if let Err(error) = self.sync_core_for_reap() {
-                        break Err(error);
-                    }
-                }
-                Some(Err(error)) if error.requires_journal_progress() => {
-                    if let Err(error) = self.sync_core_for_reap() {
-                        break Err(error);
-                    }
-                }
-                Some(result) => break result,
+                None => {}
+                Some(Err(error)) if error.requires_journal_progress() => {}
+                Some(result) => return result.map_err(into_vfs_err),
             }
-        };
-        self.lock().finish_reap(claim, result.is_ok());
-        result.map_err(into_vfs_err)
+            if let Err(error) = self.sync_core_for_reap() {
+                self.lock().finish_reap(claim, false);
+                return Err(into_vfs_err(error));
+            }
+        }
     }
 
     fn shutdown_filesystem(&self) -> VfsResult<()> {
