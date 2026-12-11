@@ -13,10 +13,12 @@ use core::{
 use ax_std::os::arceos::task as scheduler;
 
 use super::{PidIdentity, PidSnapshot, Thread};
-use crate::file::FileTableScope;
 #[cfg(target_arch = "aarch64")]
 use super::{PidNamespaceId, TgidNumber, TidNumber};
-use crate::sync::{Mutex, PreemptIrqSaveGuard};
+use crate::{
+    file::FileTableScope,
+    sync::{Mutex, PreemptIrqSaveGuard},
+};
 
 const TASK_COMM_LEN: usize = 16;
 
@@ -87,9 +89,7 @@ impl StagedUserTask {
         // start token, so activation cannot consume the token concurrently.
         // The state check above proves the scheduler has not started the task.
         // Clone publication invokes this before attaching the PID runtime link.
-        self.with_task(|task| unsafe {
-            task.as_thread().install_staged_file_table(owner)
-        });
+        self.with_task(|task| unsafe { task.as_thread().install_staged_file_table(owner) });
     }
 
     /// Commits first runqueue admission after all Linux-visible state is committed.

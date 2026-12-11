@@ -16,8 +16,7 @@ use crate::{
     task::{
         PidIdentity, PidReservation, PidReservationKind, ProcessData, ProcessDataInit,
         ProcessImage, StagedUserTask, Tgid, Thread, Tid, TidNumber, UserTaskRef,
-        UserThreadInitialSchedulerState,
-        UserThreadOptions, new_user_task, prepare_user_thread,
+        UserThreadInitialSchedulerState, UserThreadOptions, new_user_task, prepare_user_thread,
     },
 };
 
@@ -852,16 +851,16 @@ mod axtests {
     #[axtest::axtest]
     fn failed_clone_publication_releases_prepared_files_with_staged_task_retained() {
         use axpoll::Pollable;
+
         use crate::{
             StarryError,
             file::{
-                FD_TABLE, FileDescriptor, FileLike, FileTableScope, Pipe,
-                prepare_child_file_table, prepare_private_file_table,
+                FD_TABLE, FileDescriptor, FileLike, FileTableScope, Pipe, prepare_child_file_table,
+                prepare_private_file_table,
             },
             task::{
-                PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid, Thread,
-                UserThreadOptions, current_user_task, new_test_process_data,
-                prepare_user_thread,
+                PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid,
+                UserThreadOptions, current_user_task, new_test_process_data, prepare_user_thread,
             },
         };
 
@@ -959,7 +958,9 @@ mod axtests {
                 );
                 assert!(Arc::ptr_eq(&parent_table, &crate::file::current_fd_table()));
                 let table = parent_table.read();
-                let retained = table.get(0).expect("parent descriptor must remain installed");
+                let retained = table
+                    .get(0)
+                    .expect("parent descriptor must remain installed");
                 assert!(Arc::ptr_eq(&retained.inner, &descriptor));
                 assert!(retained.cloexec);
                 drop(table);
@@ -977,8 +978,7 @@ mod axtests {
                 let sibling_identity = sibling_reservation.identity();
                 let sibling_tid = sibling_identity.acquire_role::<Tid>().unwrap();
                 let sibling_tgid = sibling_identity.acquire_role::<Tgid>().unwrap();
-                let sibling_process =
-                    new_test_process_data(sibling_identity.clone(), sibling_tgid);
+                let sibling_process = new_test_process_data(sibling_identity.clone(), sibling_tgid);
                 let sibling = Thread::new(
                     sibling_identity,
                     sibling_tid,
@@ -1017,9 +1017,9 @@ mod axtests {
                 .unwrap();
                 let sibling_files = prepare_child_file_table(true).unwrap();
                 assert!(Arc::ptr_eq(&parent_table, &sibling_files.table()));
-                sibling_reservation.publish().unwrap();
+                // This fixture does not run the Linux PID exit transaction,
+                // so leave its PID reservation private through task execution.
                 staged_sibling.install_file_table(sibling_files);
-                staged_sibling.with_task(|sibling| sibling.as_thread().attach_pid_task(sibling));
                 let sibling_task = staged_sibling.activate();
                 let retained_sibling = sibling_task.clone();
                 assert_eq!(sibling_task.join(), 0);
@@ -1027,6 +1027,7 @@ mod axtests {
                     retained_sibling.as_thread().fd_table().is_none(),
                     "a retained exited task must expose no attached fd table"
                 );
+                drop(sibling_reservation);
                 assert!(
                     prepare_private_file_table(None).unwrap().is_none(),
                     "the parent's table becomes private after its sibling exits"

@@ -54,7 +54,6 @@ struct ThreadPidOwnership {
     // Release the weak role lease while this final identity pin still lives.
     tid_lease: Option<PidRoleLease<Tid>>,
     identity: Arc<PidIdentity>,
-    pid_task_attached: bool,
 }
 
 /// Scope-local resources and their task-context serialization.
@@ -462,7 +461,6 @@ impl Thread {
             pid: RawSpinLock::new(ThreadPidOwnership {
                 identity: identity.clone(),
                 tid_lease: Some(tid_lease),
-                pid_task_attached: false,
             }),
             proc_data,
             scope: ThreadScope::new(scope),
@@ -510,14 +508,14 @@ impl Thread {
     /// returns. The clone publication sequence must call this before PID-task
     /// attachment.
     pub(super) unsafe fn install_staged_file_table(&self, owner: FileTableScope) {
-        let pid = self.pid.lock_irqsave();
+        let identity = self.pid_identity();
         assert!(
-            !pid.pid_task_attached,
+            identity.runtime_task_is_reserved(),
             "staged file table installation must precede PID task attachment"
         );
         // SAFETY: the caller holds the staged activation token and guarantees
-        // the task remains New; holding the PID lock excludes concurrent
-        // attachment while the scope owner is installed.
+        // that the task remains New. The publisher attaches the task only on
+        // return. No PID lock is held while acquiring the scope mutex.
         unsafe { self.scope.install_staged_file_table(owner) };
     }
 
@@ -565,10 +563,7 @@ impl Thread {
 
     /// Publishes the runtime link immediately before scheduler activation.
     pub(crate) fn attach_pid_task(&self, task: &UserTaskRef) {
-        let mut pid = self.pid.lock_irqsave();
-        assert!(!pid.pid_task_attached, "PID task attached twice");
-        pid.identity.attach_task(task);
-        pid.pid_task_attached = true;
+        self.pid.lock_irqsave().identity.attach_task(task);
     }
 
     /// Releases the runtime link while transferring the TID role and the
@@ -623,7 +618,6 @@ impl Thread {
                 ThreadPidOwnership {
                     identity: identity.clone(),
                     tid_lease: Some(tid_lease),
-                    pid_task_attached: true,
                 },
             )
         };
@@ -1169,7 +1163,6 @@ mod axtests {
         let ownership = super::ThreadPidOwnership {
             tid_lease: Some(identity.acquire_role::<Tid>().unwrap()),
             identity,
-            pid_task_attached: false,
         };
 
         // Cancellation can retire the reservation before deferred scheduler
