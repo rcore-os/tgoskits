@@ -273,10 +273,7 @@ impl PagePlan {
                 let step = (max_pfn % modulus + modulus - residue) % modulus;
                 max_pfn.checked_sub(step)
             }
-        };
-        let Some(candidate) = candidate else {
-            return None;
-        };
+        }?;
         if candidate < min_pfn || candidate > max_pfn {
             return None;
         }

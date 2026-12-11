@@ -752,7 +752,7 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
             let target = if section_plan.is_plain() {
                 // Any free block of this order already satisfies the request.
                 let head = section.free_lists[search_order];
-                (head != PFN_NONE).then(|| (head as usize, head as usize))
+                (head != PFN_NONE).then_some((head as usize, head as usize))
             } else {
                 Self::search_block_list(section, plan, section_plan, search_order, preference)
             };
