@@ -274,7 +274,7 @@ impl DirectDma {
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Result<(NonNull<u8>, DmaAddr, Box<dyn Any + Send>), DmaError> {
+    ) -> Result<BounceAllocation, DmaError> {
         let plan = DirectPagePlan::new(&self.windows, constraints, layout)?;
         let (mut pages, dma_addr) = plan.allocate()?;
         let Some(segment) = pages.contiguous_segment() else {
@@ -284,10 +284,20 @@ impl DirectDma {
         // Every byte of the transfer gets defined contents, so a device that writes
         // only part of the mapping cannot expose a previous owner's data.
         pages.zero();
-        let owner: Box<dyn Any + Send> =
-            Box::try_new(BouncePages { _pages: pages }).map_err(|_| DmaError::NoMemory)?;
-        Ok((bounce, dma_addr, owner))
+        let owner = Box::try_new(BouncePages { _pages: pages }).map_err(|_| DmaError::NoMemory)?;
+        Ok(BounceAllocation {
+            cpu: bounce,
+            device: dma_addr,
+            owner,
+        })
     }
+}
+
+/// Unpublished streaming storage and the addresses derived from its owner.
+struct BounceAllocation {
+    cpu: NonNull<u8>,
+    device: DmaAddr,
+    owner: Box<BouncePages>,
 }
 
 impl DmaOp for DirectDma {
@@ -407,7 +417,11 @@ impl DmaOp for DirectDma {
         // boundary by mapping a borrowed buffer.
         let constraints = self.constrain(constraints, size.get())?;
         self.require_cache_maintenance()?;
-        let (bounce, dma_addr, owner) = self.allocate_bounce(constraints, layout)?;
+        let BounceAllocation {
+            cpu: bounce,
+            device: dma_addr,
+            owner,
+        } = self.allocate_bounce(constraints, layout)?;
         // SAFETY: `bounce` is the CPU mapping of the bounce owner moved into this
         // handle, and `addr` stays caller-owned for the mapping lifetime by the
         // `DmaOp` contract. The handle publishes the bounce pages as its device

@@ -317,7 +317,7 @@ impl<'a> DirectPagePlan<'a> {
 /// satisfied.
 fn boundary_period(period: usize, transfer: usize) -> Result<NonZeroUsize, DmaError> {
     if let Some(period) = NonZeroUsize::new(period)
-        && period.get().is_power_of_two()
+        && period.is_power_of_two()
         && transfer <= period.get()
     {
         return Ok(period);
