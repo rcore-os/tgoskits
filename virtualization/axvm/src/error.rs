@@ -41,6 +41,12 @@ pub enum AxVmError {
         expected: crate::RunId,
         current: Option<crate::RunId>,
     },
+    /// The operation describes a memory generation the run has already replaced.
+    #[error("stale memory revision {expected:?}; current revision is {current:?}")]
+    StaleRevision {
+        expected: crate::MemoryRevision,
+        current: crate::MemoryRevision,
+    },
     /// The control endpoint no longer admits commands for this instance.
     #[error("VM {vm:?} command entry is closed")]
     EntryClosed { vm: crate::VmKey },

@@ -13,16 +13,16 @@ use crate::{
     arch::current::CurrentArch,
     architecture::ArchOps,
     boot::{BootImageProvider, PreparedGuestBoot},
-    guest_memory::{DecodeMemory, MemoryRevision},
+    guest_memory::{CommittedRam, DecodeMemory, MemoryRevision},
     identity::VcpuInstance,
     manager::{Command, ControlExit, ControlMessage, ControlShared, VmCreatePlan, VmHandle},
     operation::OperationCompletion,
     runtime::{
-        hvc::HyperCallAbi,
+        hvc::{GuestReply, HyperCallAbi},
         vcpus::{CpuOnArgs, VcpuPort},
     },
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
-    vm::AxVM,
+    vm::{AxVM, Stage2WriterProvenance},
 };
 
 mod confirmations;
@@ -50,7 +50,7 @@ struct Participant {
 
 struct StartupReply {
     operation: OperationId,
-    completion: OperationCompletion<usize>,
+    completion: OperationCompletion<GuestReply>,
     abi: HyperCallAbi,
     args: CpuOnArgs,
 }
@@ -65,6 +65,8 @@ struct RunState {
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
     admission: Arc<AtomicBool>,
     revision: MemoryRevision,
+    /// Owned-RAM snapshot of this run, absent while any lease is not owned RAM.
+    committed: Option<CommittedRam>,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
     cancelled_startups: Vec<(usize, Box<crate::runtime::vcpus::PreparedVcpuThread>)>,
@@ -329,7 +331,7 @@ impl Owner {
                 } else {
                     // A reset guest must leave before stop can join it. Reply
                     // only after this FIFO command validates the original run.
-                    completion.finish(Ok(0));
+                    completion.finish(Ok(GuestReply::Stopped));
                     let result = self.stop(operation).and_then(|()| self.start(operation));
                     if let Err(error) = result {
                         self.last_failure = Some(error);
@@ -338,19 +340,63 @@ impl Owner {
                 false
             }
             Command::UpdateMemory {
-                expected_run,
+                expected,
                 update,
                 completion,
             } => {
-                if self.run.as_ref().is_none_or(|run| run.id != expected_run) {
-                    completion.reject(AxVmError::StaleRun {
-                        expected: expected_run,
+                // A run whose devices hold no stage-2 writer replays only sealed
+                // owned-RAM requests. The legacy path translates a caller's own
+                // lease and would bypass that ownership, so it is refused here,
+                // before any translation is prepared, installed or retired. The
+                // refusal states the missing capability instead of a stale
+                // revision and leaves the run's committed RAM and revision as
+                // they were.
+                if matches!(
+                    self.vm.resources.stage2_writer,
+                    Stage2WriterProvenance::Withheld
+                ) {
+                    // The run keeps executing; only the refused request retires.
+                    self.current_operation = None;
+                    self.publish();
+                    completion.reject(AxVmError::unsupported(
+                        "update guest memory",
+                        "this run accepts only sealed owned-RAM requests",
+                    ));
+                    return false;
+                }
+                match self.run.as_ref() {
+                    Some(run) if run.id == expected.run && run.revision == expected => {
+                        completion.accept();
+                        let result = self.apply_memory_update(operation, update, expected);
+                        self.finish(result, completion);
+                    }
+                    Some(run) => completion.reject(AxVmError::StaleRevision {
+                        expected,
+                        current: run.revision,
+                    }),
+                    None => completion.reject(AxVmError::StaleRun {
+                        expected: expected.run,
                         current: self.last_run,
-                    });
-                } else {
-                    completion.accept();
-                    let result = self.update_memory(operation, update);
-                    self.finish(result, completion);
+                    }),
+                }
+                false
+            }
+            Command::UpdateOwnedRam { update, completion } => {
+                let expected = update.expected();
+                match self.run.as_ref() {
+                    Some(run) if run.id == expected.run && run.revision == expected => {
+                        completion.accept();
+                        let result = self.update_owned_ram(operation, update);
+                        self.finish(result, completion);
+                    }
+                    Some(run) => completion.reject(AxVmError::StaleRevision {
+                        expected,
+                        current: run.revision,
+                    }),
+                    None => completion.reject(AxVmError::StaleRun {
+                        expected: expected.run,
+                        current: self.last_run,
+                    }),
                 }
                 false
             }

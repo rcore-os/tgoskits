@@ -63,11 +63,27 @@ pub(crate) fn sign_extend_value(value: usize, width: AccessWidth) -> usize {
     }
 }
 
+/// Stage-2 write provenance of the device assembly a run was prepared with.
+///
+/// The lifecycle owner reads this at the only translation-root decision: a
+/// [`Self::Withheld`] run has no device able to install a stage-2 mapping, so its
+/// live translations must still be exactly the RAM its own lease ledger owns.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage2WriterProvenance {
+    /// The assembly granted the VM-wide update port to direct-mapping devices.
+    Issued,
+    /// The assembly built the devices without the port and observed that no
+    /// build asked for it, so this run has no device able to install a mapping.
+    Withheld,
+}
+
 pub(crate) struct AxVMResources {
     /// Stage-2 mappings are shared with the direct-mapping device service.
     pub(crate) address_space: Arc<RawSpinLock<AddrSpace<ArchNestedPageTable>>>,
     /// Device-facing stage-2 update port for directly mapped BAR ranges.
     pub(crate) stage2_remap: Arc<stage2::AxStage2Remap>,
+    /// Provenance of the port for the device assembly prepared for the next run.
+    pub(crate) stage2_writer: Stage2WriterProvenance,
     pub(crate) nested_paging: NestedPagingConfig,
     pub(crate) memory_regions: Vec<VMMemoryRegion>,
     pub(crate) phys_cpu_ls: PhysCpuList,
@@ -98,6 +114,7 @@ impl AxVMResources {
         Ok(Self {
             address_space,
             stage2_remap,
+            stage2_writer: Stage2WriterProvenance::Issued,
             nested_paging,
             memory_regions: Vec::new(),
             phys_cpu_ls: PhysCpuList::default(),
@@ -132,6 +149,9 @@ impl AxVMResources {
         self.vcpu_list = None;
         self.interrupt_controller = None;
         self.address_layout = None;
+        // A retired run's nonissuance does not carry over: the next assembly
+        // re-derives it, and until then this VM is treated as device-written.
+        self.stage2_writer = Stage2WriterProvenance::Issued;
         let mut address_space = self.address_space.lock_irqsave();
         address_space.clear();
         self.stage2_remap.reset_registry();
@@ -523,7 +543,10 @@ mod tests {
     use std::vec;
 
     use super::*;
-    use crate::guest_memory::DecodeMemory;
+    use crate::{
+        MemoryRevision, RunId, VmKey,
+        guest_memory::{CommittedRam, DecodeMemory, MemoryUpdate},
+    };
 
     const PAGE: usize = PAGE_SIZE_4K;
     const BASE: usize = 0x1000_0000;
@@ -586,5 +609,87 @@ mod tests {
         let image = vec![0x44u8; PAGE];
         assert!(copy_ram_leases(&blocked, GuestPhysAddr::from(start), &image).is_err());
         assert_eq!(guest_byte(&blocked, start), 0x11);
+    }
+
+    fn memory_revision(sequence: u64) -> MemoryRevision {
+        MemoryRevision {
+            run: RunId::new(VmKey::new(1, 1), 1),
+            sequence,
+        }
+    }
+
+    #[test]
+    fn committed_ram_sorts_owned_grants_and_keeps_its_snapshot_on_rejection() {
+        let low = ram_lease(BASE, writable());
+        let high = ram_lease(BASE + 2 * PAGE, writable());
+        let snapshot = CommittedRam::from_leases(memory_revision(1), &[high.clone(), low.clone()])
+            .expect("both leases own their pages");
+
+        // Sorted by guest address, with the exact host base and flags of each
+        // lease, so both directions of the comparison can rely on this order.
+        assert_eq!(snapshot.grants().len(), 2);
+        assert_eq!(snapshot.grants()[0].range().start, low.range.start);
+        assert_eq!(snapshot.grants()[0].host(), low.host);
+        assert_eq!(snapshot.grants()[0].flags(), low.flags);
+        assert_eq!(snapshot.grants()[1].range().start, high.range.start);
+        assert_eq!(snapshot.grants()[1].host(), high.host);
+        assert_eq!(snapshot.leases().len(), 2);
+        assert_eq!(snapshot.revision(), memory_revision(1));
+
+        // A range that overlaps committed guest pages is rejected, and the
+        // snapshot keeps exactly the state it had before the request.
+        let overlapping = ram_lease(BASE, writable());
+        assert!(
+            snapshot
+                .commit(&MemoryUpdate::Map(overlapping), memory_revision(2))
+                .is_err()
+        );
+        assert_eq!(snapshot.grants().len(), 2);
+        assert_eq!(snapshot.revision(), memory_revision(1));
+    }
+
+    #[test]
+    fn committed_ram_requires_full_owned_coverage_for_a_removal() {
+        let owned = ram_lease(BASE, writable());
+        let snapshot = CommittedRam::from_leases(memory_revision(1), &[owned]).expect("owned RAM");
+
+        // A removal the ledger does not cover is rejected without touching it.
+        let beyond = GuestRange::new(GuestPhysAddr::from(BASE + 4 * PAGE), PAGE).expect("range");
+        assert!(
+            snapshot
+                .commit(&MemoryUpdate::Unmap(beyond), memory_revision(2))
+                .is_err()
+        );
+        assert_eq!(snapshot.grants().len(), 1);
+
+        // Removing exactly the owned page produces the exact next snapshot.
+        let whole = GuestRange::new(GuestPhysAddr::from(BASE), PAGE).expect("range");
+        let next = snapshot
+            .commit(&MemoryUpdate::Unmap(whole), memory_revision(2))
+            .expect("fully covered removal");
+        assert!(next.grants().is_empty());
+        assert_eq!(next.revision(), memory_revision(2));
+    }
+
+    #[test]
+    fn committed_ram_rejects_a_lease_that_owns_no_pages() {
+        // A reserved-mapping claim keeps a configured range alive but owns nothing,
+        // so it can never become an installable grant.
+        let reserved = unsafe {
+            let backing = RamBacking::legacy_reserved(
+                HostPhysAddr::from(BASE),
+                default_host().phys_to_virt(HostPhysAddr::from(BASE)),
+                PAGE,
+                std::sync::Arc::new(ReservedRam),
+            );
+            MappingLease::new(
+                GuestRange::new(GuestPhysAddr::from(BASE), PAGE).expect("range"),
+                writable(),
+                backing,
+                0,
+            )
+            .expect("reserved claim lease")
+        };
+        assert!(CommittedRam::from_leases(memory_revision(1), &[reserved]).is_err());
     }
 }

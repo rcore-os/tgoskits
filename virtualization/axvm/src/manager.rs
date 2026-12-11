@@ -148,7 +148,7 @@ use crate::{
         AddressSpacePolicy, AxVMConfig, HostAddressAssignment, HostDeviceAssignment,
         PassthroughInterrupt, VMImageConfig,
     },
-    guest_memory::{GuestMemoryPort, MemoryRevision, MemoryUpdate},
+    guest_memory::{GuestMemoryPort, MemoryRevision, MemoryUpdate, OwnedRamUpdate},
     host::{
         HostPlatform, default_host,
         task::{SchedulePolicy, SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadId},
@@ -156,7 +156,7 @@ use crate::{
     identity::VcpuInstance,
     operation::OperationCompletion,
     runtime::{
-        hvc::GuestRequest,
+        hvc::{GuestReply, GuestRequest},
         vcpus::{VcpuEvent, VcpuProgress},
     },
     services::{RunServices, VcpuInterruptPort},
@@ -444,6 +444,22 @@ impl VmHandle {
         Ok(self.bound_services(expected_run)?.memory())
     }
 
+    /// Returns the run's live RAM port and the revision it currently serves.
+    ///
+    /// The port is cloned out of the run's installed services, so the returned
+    /// value keeps that run's backing alive without holding any publication or
+    /// services mutex. The revision is the one the same cloned port serves, so a
+    /// caller can bind a follow-up update to what it just read.
+    #[cfg(feature = "ram-aperture-test")]
+    pub fn guest_memory_revision(
+        &self,
+        expected_run: RunId,
+    ) -> AxVmResult<(GuestMemoryPort, MemoryRevision)> {
+        let port = self.bound_services(expected_run)?.memory();
+        let revision = port.revision();
+        Ok((port, revision))
+    }
+
     /// Binds a virtual edge source without publishing a mutable vCPU backend.
     pub fn interrupt_port(
         &self,
@@ -466,21 +482,36 @@ impl VmHandle {
         }
     }
 
-    /// Applies one guest-memory translation update to an exact run.
+    /// Applies one guest-memory translation update to an exact run revision.
     ///
-    /// The owner validates that the current run matches `expected_run`; a stale
-    /// request is rejected by the owner, not by the dispatch path.
+    /// The owner replays the request only against the revision it published, so a
+    /// stale request is rejected by the owner, not by the dispatch path, and a
+    /// rejection never changes the run's translations.
     pub fn update_memory(
         &self,
-        expected_run: RunId,
+        expected: MemoryRevision,
         update: MemoryUpdate,
     ) -> AxVmResult<VmOperation<MemoryRevision>> {
         let (operation, completion) = self.shared.new_operation()?;
         self.shared.dispatch_command(Command::UpdateMemory {
-            expected_run,
+            expected,
             update,
             completion,
         })?;
+        Ok(operation)
+    }
+
+    /// Applies one sealed owned-RAM request to the run revision it replays from.
+    ///
+    /// The request is consumed by this call, so it can neither be replayed
+    /// against another VM nor re-submitted after a rejection.
+    pub fn update_owned_ram(
+        &self,
+        update: OwnedRamUpdate,
+    ) -> AxVmResult<VmOperation<MemoryRevision>> {
+        let (operation, completion) = self.shared.new_operation()?;
+        self.shared
+            .dispatch_command(Command::UpdateOwnedRam { update, completion })?;
         Ok(operation)
     }
 
@@ -870,8 +901,8 @@ pub(crate) enum ControlMessage {
         instance: VcpuInstance,
         /// The owned guest request to service.
         request: GuestRequest,
-        /// Completes with the reply value.
-        completion: OperationCompletion<usize>,
+        /// Completes with the effect this request produces.
+        completion: OperationCompletion<GuestReply>,
     },
 }
 
@@ -892,16 +923,23 @@ pub(crate) enum Command {
     /// A guest reset remains valid only for the run that requested it.
     GuestReset {
         run: RunId,
-        completion: OperationCompletion<usize>,
+        completion: OperationCompletion<GuestReply>,
     },
     /// Destroy the instance and unregister it.
     Destroy(OperationCompletion<()>),
     /// Apply one guest-memory translation update to an exact run.
     UpdateMemory {
-        /// The run the update is expected to observe.
-        expected_run: RunId,
+        /// The run revision the update is expected to observe.
+        expected: MemoryRevision,
         /// The prepared mapping update.
         update: MemoryUpdate,
+        /// Completes with the newly published revision.
+        completion: OperationCompletion<MemoryRevision>,
+    },
+    /// Apply one sealed owned-RAM request to the run revision it replays from.
+    UpdateOwnedRam {
+        /// The move-only request, bound to the revision it was minted for.
+        update: OwnedRamUpdate,
         /// Completes with the newly published revision.
         completion: OperationCompletion<MemoryRevision>,
     },
@@ -919,6 +957,7 @@ impl Command {
             Command::GuestReset { completion, .. } => completion.id(),
             Command::Destroy(completion) => completion.id(),
             Command::UpdateMemory { completion, .. } => completion.id(),
+            Command::UpdateOwnedRam { completion, .. } => completion.id(),
         }
     }
 
@@ -936,6 +975,7 @@ impl Command {
             Command::GuestReset { completion, .. } => completion.reject(error),
             Command::Destroy(completion) => completion.reject(error),
             Command::UpdateMemory { completion, .. } => completion.reject(error),
+            Command::UpdateOwnedRam { completion, .. } => completion.reject(error),
         }
     }
 }
@@ -1240,8 +1280,8 @@ impl ControlShared {
         &self,
         instance: VcpuInstance,
         request: GuestRequest,
-    ) -> AxVmResult<VmOperation<usize>> {
-        let (operation, completion) = self.new_operation::<usize>()?;
+    ) -> AxVmResult<VmOperation<GuestReply>> {
+        let (operation, completion) = self.new_operation::<GuestReply>()?;
         let mut mailbox = self.mailbox.lock_unpoisoned();
         if mailbox.closed {
             drop(mailbox);

@@ -43,6 +43,10 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReapClaim(InodeNumber);
 
+/// Test-only one-shot observation point after a successful core reap.
+#[cfg(all(test, feature = "vfs"))]
+type ReapObserver = Arc<dyn Fn(InodeNumber) + Send + Sync>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ZeroLinkTransition {
     None,
@@ -197,6 +201,9 @@ pub struct Ext4Filesystem {
     mount_lease: Mutex<Weak<Ext4MountLease>>,
     /// Original device grant retained for checked read-only-to-writable remounts.
     permissions: Option<ax_block::access::VolumePermissions>,
+    /// Test-only hook fired once the core reap released the inode.
+    #[cfg(all(test, feature = "vfs"))]
+    reap_observer: Mutex<Option<ReapObserver>>,
 }
 
 struct Ext4MountLease {
@@ -326,6 +333,8 @@ impl Ext4Filesystem {
             root_dir: Mutex::new(None),
             mount_lease: Mutex::new(Weak::new()),
             permissions,
+            #[cfg(all(test, feature = "vfs"))]
+            reap_observer: Mutex::new(None),
         });
         if fs.lock().ext4.mmp_refresh_interval().is_some()
             && let Err(error) = fs.start_mmp_worker()
@@ -427,6 +436,7 @@ impl Ext4Filesystem {
     fn reap_admitted(&self, claim: ReapClaim) -> VfsResult<()> {
         // Reap continues across pressure after unlink has already published
         // the orphan. The lifetime claim excludes a second reaper.
+        let mut finished = false;
         let result = loop {
             let result = {
                 let mut state = self.lock();
@@ -439,9 +449,28 @@ impl Ext4Filesystem {
                     // Remove its weak key before allocation may reuse it.
                     self.cache
                         .forget_inode(self.id, InodeId::new(claim.0.as_u64()));
-                    Some(state.ext4.reap_unlinked_inode(claim.0))
+                    let result = state.ext4.reap_unlinked_inode(claim.0);
+                    // A terminal core result decides this removal while the
+                    // guard that released the inode is still held: inode
+                    // allocation and zero-link publication need that same
+                    // guard, so a recycled number cannot publish a removal
+                    // between the bitmap release and its consumption. Only
+                    // journal pressure keeps the claim for the retry below.
+                    if !matches!(&result, Err(error) if error.requires_journal_progress()) {
+                        state.finish_reap(claim, result.is_ok());
+                        finished = true;
+                    }
+                    Some(result)
                 }
             };
+            #[cfg(all(test, feature = "vfs"))]
+            {
+                // The core reap released the inode and the state guard is
+                // gone; the tracker has already consumed this removal.
+                if matches!(&result, Some(Ok(()))) {
+                    self.observe_reaped_inode(claim.0);
+                }
+            }
             match result {
                 None => {
                     if let Err(error) = self.sync_core_for_reap() {
@@ -456,8 +485,25 @@ impl Ext4Filesystem {
                 Some(result) => break result,
             }
         };
-        self.lock().finish_reap(claim, result.is_ok());
+        if !finished {
+            // A failed progress wait leaves the removal retryable for the next
+            // reaper or the shutdown owner; the inode is still allocated.
+            self.lock().finish_reap(claim, false);
+        }
         result.map_err(into_vfs_err)
+    }
+
+    #[cfg(all(test, feature = "vfs"))]
+    fn observe_reaped_inode(&self, inode: InodeNumber) {
+        let observer = self.reap_observer.lock().take();
+        if let Some(observer) = observer {
+            observer(inode);
+        }
+    }
+
+    #[cfg(all(test, feature = "vfs"))]
+    pub(crate) fn set_reap_observer(&self, observer: Option<ReapObserver>) {
+        *self.reap_observer.lock() = observer;
     }
 
     fn shutdown_filesystem(&self) -> VfsResult<()> {

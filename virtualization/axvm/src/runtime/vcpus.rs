@@ -25,7 +25,7 @@ use crate::{
     host::task::{StagedThread, ThreadHandle},
     identity::VcpuInstance,
     manager::ControlShared,
-    runtime::hvc::GuestRequest,
+    runtime::hvc::{GuestReply, GuestRequest},
     services::{RunServices, VcpuWait},
     sync::MutexExt,
     vcpu::VcpuSignals,
@@ -403,7 +403,7 @@ fn run_owner(
         services,
         port.signals.clone(),
     );
-    let mut reply: Option<VmOperation<usize>> = None;
+    let mut reply: Option<VmOperation<GuestReply>> = None;
     let mut reply_request = None;
     let mut reply_action = None;
     let reply_ready = Arc::new(AtomicBool::new(false));
@@ -505,19 +505,19 @@ fn run_owner(
                     reply = None;
                     let request = reply_request.take().expect("guest reply has its request");
                     match result {
-                        Ok(0) if matches!(request, GuestRequest::CpuOff { .. }) => {
-                            reply_action = Some(VcpuAction::CpuOff);
-                        }
-                        Ok(0) if matches!(request, GuestRequest::NestedFault { .. }) => {
-                            task.completion = Some(Default::default())
-                        }
-                        Ok(0) if matches!(request, GuestRequest::Reset) => {
-                            break VcpuExitOutcome::Stopped;
-                        }
-                        Ok(value) => {
+                        Ok(GuestReply::RegisterReturn(value)) => {
                             task.completion = Some(RegisterCompletion::Return(value).into())
                         }
+                        Ok(GuestReply::RetryInstruction) => {
+                            task.completion = Some(Default::default())
+                        }
+                        Ok(GuestReply::CpuOff) => reply_action = Some(VcpuAction::CpuOff),
+                        Ok(GuestReply::Stopped) => break VcpuExitOutcome::Stopped,
                         Err(error) => {
+                            // A failed control request cannot be reported
+                            // through a reply value. An unrecoverable fault and
+                            // a rejected reset end this vCPU; every other
+                            // failure keeps the guest running with PSCI error.
                             if matches!(request, GuestRequest::NestedFault { .. }) {
                                 break VcpuExitOutcome::Fault(error);
                             }
