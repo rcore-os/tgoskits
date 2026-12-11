@@ -24,7 +24,13 @@ use crate::{
 #[derive(Clone, Copy)]
 enum LinearMappingKind {
     Mutable,
-    Boot,
+    /// Immutable boot direct mapping.
+    ///
+    /// `max_leaf_size` bounds the block descriptors this area may install;
+    /// `None` keeps the architecture's block level as the only bound.
+    Boot {
+        max_leaf_size: Option<usize>,
+    },
 }
 
 fn dma_alias_search_start(address_space_base: VirtAddr) -> VirtAddr {
@@ -271,7 +277,9 @@ impl AddrSpace {
 
         let backend = match kind {
             LinearMappingKind::Mutable => Backend::new_linear(start_vaddr, start_paddr),
-            LinearMappingKind::Boot => Backend::new_boot_linear(start_vaddr, start_paddr),
+            LinearMappingKind::Boot { max_leaf_size } => {
+                Backend::new_boot_linear(start_vaddr, start_paddr, max_leaf_size)
+            }
         };
         let area = MemoryArea::new(start_vaddr, size, flags, backend);
         let mut gather = TlbGather::new();
@@ -290,6 +298,7 @@ impl AddrSpace {
         start_paddr: PhysAddr,
         size: usize,
         flags: MappingFlags,
+        max_leaf_size: Option<usize>,
     ) -> MmResult {
         self.map_linear_with_overlap(
             start_vaddr,
@@ -297,7 +306,7 @@ impl AddrSpace {
             size,
             flags,
             false,
-            LinearMappingKind::Boot,
+            LinearMappingKind::Boot { max_leaf_size },
         )
     }
 

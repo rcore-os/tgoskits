@@ -1,3 +1,5 @@
+use core::ops::Range;
+
 use page_table_generic::{MapConfig, PagingResult, VirtAddr};
 use ranges_ext::RangeOp;
 
@@ -17,6 +19,15 @@ use crate::{
 mod pte;
 
 pub use pte::{Entry, Generic};
+
+/// Largest leaf installed for allocatable boot RAM.
+///
+/// The runtime replaces and removes single direct-map translations of
+/// allocatable RAM. On a 4 KiB granule that needs a leaf no larger than the
+/// 2 MiB block level; an architected 1 GiB block cannot be split from this
+/// path. Ranges the firmware, the loader or this boot stage already own are
+/// mapped as before, because nothing rewrites them after the handoff.
+const BOOT_RAM_MAX_LEAF: usize = 2 * crate::mem::MB;
 
 pub fn enable_mmu(early_mmio: Option<MemoryDescriptor>) -> ! {
     let uart_mapping = setup_page_table(early_mmio).unwrap_or_else(|error| {
@@ -93,21 +104,21 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
         .filter(|region| use_boot_map && region.memory_type != MemoryType::Mmio)
         .map(RangeOp::range);
     for memory in crate::mem::ram_without_mmio(fdt_ram.chain(boot_ram), early_mmio.as_ref()) {
-        let start = memory.start;
-        let size = memory.len();
-        if size == 0 {
-            continue;
-        }
-
-        print_mapping("Ram", __va(start) as _, start, size);
-
-        table.map(&MapConfig {
-            vaddr: start.into(),
-            paddr: start.into(),
-            size,
-            pte,
-            allow_huge: true,
-            flush: false,
+        for_each_boot_ram_segment(memory, |segment, owner| {
+            let start = segment.start;
+            print_mapping("Ram", __va(start) as _, start, segment.len());
+            let config = MapConfig {
+                vaddr: start.into(),
+                paddr: start.into(),
+                size: segment.len(),
+                pte,
+                allow_huge: true,
+                flush: false,
+            };
+            match owner {
+                BootRamOwner::Allocatable => table.map_with_leaf_limit(&config, BOOT_RAM_MAX_LEAF),
+                BootRamOwner::BootOwned => table.map(&config),
+            }
         })?;
     }
     let v_start = __kimage_va(k_start);
@@ -191,4 +202,114 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
     flush_tlb(None);
 
     Ok(uart_mapping)
+}
+
+/// Who owns one sub-range of boot RAM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BootRamOwner {
+    /// Free RAM the runtime may later allocate, remap or unmap per page.
+    Allocatable,
+    /// Range owned by the firmware, the loader or this boot stage.
+    BootOwned,
+}
+
+/// Splits one boot RAM range into allocatable and boot-owned segments.
+///
+/// `crate::mem::memory_map()` already separates firmware reservations, the
+/// kernel image and the ranges this boot stage owns from free RAM before the
+/// MMU is enabled, so the split needs no allocation. The segments exactly
+/// cover `range`: the first segment keeps the range's own start, the last one
+/// its own end (the mapper accepts a partial trailing page), and only the
+/// allocatable part uses the smaller leaf. Interior segment starts stay page
+/// aligned because [`owned_pages`] rounds boot-owned boundaries to whole pages.
+fn for_each_boot_ram_segment(
+    range: Range<usize>,
+    mut map_segment: impl FnMut(Range<usize>, BootRamOwner) -> PagingResult,
+) -> PagingResult {
+    let page_size = crate::mem::page_size();
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let Some(owned) = next_owned_pages(cursor, &range, page_size) else {
+            return map_segment(cursor..range.end, BootRamOwner::Allocatable);
+        };
+        debug_assert!(owned.start >= cursor && owned.end > cursor);
+        if owned.start > cursor {
+            map_segment(cursor..owned.start, BootRamOwner::Allocatable)?;
+        }
+        let owned_end = owned_run_end(owned.start, &range, page_size);
+        map_segment(owned.start..owned_end, BootRamOwner::BootOwned)?;
+        cursor = owned_end;
+    }
+    Ok(())
+}
+
+/// Boot-owned pages of one descriptor, rounded to whole pages and clipped.
+///
+/// The memory map records reservations at byte granularity: a `/reserved-memory`
+/// child node is inserted through `MemoryDescriptor::new_with_range`, which
+/// neither aligns the range nor promises page-aligned firmware input. The boot
+/// mapper may only start on a page boundary, so a boot-owned segment covers
+/// every page that touches the descriptor: rounded down, rounded up with
+/// checked arithmetic, then clipped to `range` so the outer RAM boundaries and
+/// the coverage of the previous whole-range mapping stay exactly as they were. This
+/// normalizes only the ownership boundary used by this classification. The
+/// recorded descriptor is untouched, and excluding no-map or device windows is
+/// the caller's responsibility: this helper only sees the reduced `range`.
+fn owned_pages(
+    descriptor: &MemoryDescriptor,
+    range: &Range<usize>,
+    page_size: usize,
+) -> Option<Range<usize>> {
+    if descriptor.memory_type == MemoryType::Free {
+        return None;
+    }
+    let owned = descriptor.range();
+    // An empty or inverted descriptor owns no page, even when either rounding
+    // direction would otherwise expand it into one.
+    if owned.is_empty() {
+        return None;
+    }
+    // Rounding down cannot overflow; clipping keeps the outer start.
+    let start = (owned.start / page_size * page_size).max(range.start);
+    // Rounding up is checked, and the outer range wins at the tail: an end that
+    // cannot be rounded still claims the rest of `range`, because the outer
+    // bound already limits every page this classification may map.
+    let end = owned
+        .end
+        .checked_next_multiple_of(page_size)
+        .map_or(range.end, |end| end.min(range.end));
+    (start < end).then_some(start..end)
+}
+
+/// Returns the first boot-owned page range that ends after `cursor`.
+fn next_owned_pages(cursor: usize, range: &Range<usize>, page_size: usize) -> Option<Range<usize>> {
+    crate::mem::memory_map()
+        .iter()
+        .filter_map(|descriptor| owned_pages(descriptor, range, page_size))
+        .filter(|owned| owned.end > cursor)
+        .min_by_key(|owned| owned.start)
+        .map(|owned| owned.start.max(cursor)..owned.end)
+}
+
+/// Returns the end of the continuous boot-owned run that starts at `start`.
+///
+/// Adjacent and overlapping page ranges are merged here, so a boot-owned
+/// segment always covers the whole pages of every reservation it touches.
+fn owned_run_end(start: usize, range: &Range<usize>, page_size: usize) -> usize {
+    let mut cursor = start;
+    loop {
+        let mut extended = false;
+        for descriptor in crate::mem::memory_map() {
+            let Some(owned) = owned_pages(descriptor, range, page_size) else {
+                continue;
+            };
+            if owned.start <= cursor && cursor < owned.end {
+                cursor = owned.end;
+                extended = true;
+            }
+        }
+        if !extended {
+            return cursor;
+        }
+    }
 }

@@ -1154,3 +1154,129 @@ fn map_page_rejects_page_size_missing_from_table_levels() {
     ));
     assert!(!page_table.is_mapped(VirtAddr::from_usize(0x20_0000)));
 }
+
+/// AArch64 4 KiB granule geometry: level 3 is the largest block descriptor.
+const GIB_1: usize = 1024 * MB;
+
+fn kernel_leaf_flags() -> MappingFlags {
+    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE
+}
+
+#[test]
+fn leaf_capped_linear_mapping_bounds_a_gib_block_to_two_mib_blocks() {
+    let config = PteImpl::kernel_mode_config();
+    let start = VirtAddr::from_usize(2 * GIB_1);
+    let paddr = PhysAddr::from_usize(6 * GIB_1);
+    let size = GIB_1 + 3 * 0x1000;
+
+    let mut unbounded = PageTable::<T4kL4, Fram4k>::new(Fram4k).unwrap();
+    unbounded
+        .map_linear_pages(start, paddr, size, config, true)
+        .unwrap();
+    let (mapped, leaf_config, leaf_size) = unbounded.query(start + MB).unwrap();
+    assert_eq!((mapped, leaf_size), (paddr + MB, GIB_1));
+    assert_eq!(MappingFlags::from(leaf_config), kernel_leaf_flags());
+
+    let mut capped = PageTable::<T4kL4, Fram4k>::new(Fram4k).unwrap();
+    capped
+        .map_linear_pages_with_leaf_limit(start, paddr, size, config, 2 * MB)
+        .unwrap();
+    for offset in [0, MB, GIB_1 - 0x1000] {
+        let (mapped, leaf_config, leaf_size) = capped.query(start + offset).unwrap();
+        assert_eq!(
+            (mapped, leaf_size),
+            (paddr + offset, 2 * MB),
+            "block offset {offset:#x}"
+        );
+        assert_eq!(
+            MappingFlags::from(leaf_config),
+            kernel_leaf_flags(),
+            "attributes must not change at offset {offset:#x}"
+        );
+    }
+    for offset in [GIB_1, GIB_1 + 0x1000, GIB_1 + 0x2000] {
+        let (mapped, leaf_config, leaf_size) = capped.query(start + offset).unwrap();
+        assert_eq!(
+            (mapped, leaf_size),
+            (paddr + offset, 0x1000),
+            "edge offset {offset:#x}"
+        );
+        assert_eq!(
+            MappingFlags::from(leaf_config),
+            kernel_leaf_flags(),
+            "attributes must not change at edge offset {offset:#x}"
+        );
+    }
+}
+
+#[test]
+fn leaf_capped_map_bounds_interior_blocks_and_keeps_base_page_edges() {
+    let mut page_table = PageTable::<T4kL4, Fram4k>::new(Fram4k).unwrap();
+    let start = VirtAddr::from_usize(4 * GIB_1);
+    let paddr = PhysAddr::from_usize(4 * GIB_1);
+    let size = GIB_1 + 2 * 0x1000;
+
+    page_table
+        .map_with_leaf_limit(
+            &MapConfig {
+                vaddr: start,
+                paddr,
+                size,
+                pte: PteImpl::kernel_mode_config(),
+                allow_huge: true,
+                flush: false,
+            },
+            2 * MB,
+        )
+        .unwrap();
+
+    assert_eq!(
+        (
+            page_table.query(start + MB).unwrap().0,
+            page_table.query(start + MB).unwrap().2
+        ),
+        (paddr + MB, 2 * MB)
+    );
+    assert_eq!(
+        (
+            page_table.query(start + GIB_1).unwrap().0,
+            page_table.query(start + GIB_1).unwrap().2
+        ),
+        (paddr + GIB_1, 0x1000)
+    );
+    assert_eq!(
+        page_table.query(start + GIB_1 + 0x1000).unwrap().0,
+        paddr + GIB_1 + 0x1000
+    );
+}
+
+#[test]
+fn leaf_limit_rejects_sizes_the_walker_cannot_represent() {
+    let mut page_table = PageTable::<T4kL4, Fram4k>::new(Fram4k).unwrap();
+    let config = MapConfig {
+        vaddr: VirtAddr::from_usize(MB),
+        paddr: PhysAddr::from_usize(MB),
+        size: MB,
+        pte: PteImpl::kernel_mode_config(),
+        allow_huge: true,
+        flush: false,
+    };
+
+    for limit in [0x800, 3 * MB / 2] {
+        assert!(matches!(
+            page_table.map_with_leaf_limit(&config, limit),
+            Err(PagingError::InvalidSize { .. })
+        ));
+        assert!(matches!(
+            page_table.map_linear_pages_with_leaf_limit(
+                config.vaddr,
+                config.paddr,
+                config.size,
+                config.pte,
+                limit,
+            ),
+            Err(PagingError::InvalidSize { .. })
+        ));
+    }
+    assert!(!page_table.is_mapped(config.vaddr));
+}
