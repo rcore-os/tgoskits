@@ -44,7 +44,7 @@ pub(crate) enum PciConfigReadOutcome {
     },
 }
 
-pub(crate) enum PciConfigWriteOutcome<'a> {
+pub(crate) enum PciConfigWriteOutcome {
     Complete,
     Effect {
         token: EndpointRouteToken,
@@ -52,7 +52,7 @@ pub(crate) enum PciConfigWriteOutcome<'a> {
         effect: Box<PciConfigWriteEffect>,
     },
     CommandChanged {
-        transaction: Option<PciConfigWriteTransaction<'a>>,
+        transaction: Option<PciConfigWriteTransaction>,
         token: EndpointRouteToken,
         command: PciCommandState,
     },
@@ -60,7 +60,7 @@ pub(crate) enum PciConfigWriteOutcome<'a> {
     /// Delayed-commit endpoints carry a transaction; generic endpoints keep
     /// the historical already-published decode route.
     BarRelocated {
-        transaction: Option<PciConfigWriteTransaction<'a>>,
+        transaction: Option<PciConfigWriteTransaction>,
         token: EndpointRouteToken,
         bar: PciBarIndex,
         gpa: u64,
@@ -85,6 +85,16 @@ enum ConfigWriteCommit {
     Bar(BarRelocation),
 }
 
+impl ConfigWriteCommit {
+    /// Returns the relocated BAR index when this commit publishes a BAR.
+    fn bar(&self) -> Option<usize> {
+        match self {
+            Self::Bar(relocation) => Some(relocation.bar),
+            Self::Command(_) => None,
+        }
+    }
+}
+
 /// Publishes one root config transition only after endpoint approval.
 ///
 /// The guard reserves the affected function, and BAR window when applicable,
@@ -92,25 +102,39 @@ enum ConfigWriteCommit {
 /// continue to observe the previous committed route. Dropping the guard
 /// without an explicit commit cancels the reservation and, for a BAR, discards
 /// the probe marker so configuration reads return the committed address again.
-pub(crate) struct PciConfigWriteTransaction<'a> {
-    root: &'a PciRootState,
+///
+/// The token owns everything it needs to resolve that reservation: it retains
+/// the root's existing state through an [`Arc`] instead of borrowing the root.
+/// It never holds that lock, an endpoint admission lease, or a per-BDF writer
+/// guard, so it can be handed to the executor that eventually commits or
+/// cancels it. The root stays the single authority over the reservation, and
+/// every later revision of the same function is still rejected through
+/// [`ConfigTransitionId`]. Because the token is `Send`, that handoff does not
+/// require the root borrow to stay alive.
+pub(crate) struct PciConfigWriteTransaction {
+    state: Arc<RawSpinLock<RootState>>,
     bdf: PciBdf,
     id: ConfigTransitionId,
+    /// BAR index of a delayed relocation. It is recorded separately so a
+    /// failed commit can still clear the matching probe marker after the
+    /// commit value that carried the index has been consumed.
+    bar: Option<usize>,
     commit: Option<ConfigWriteCommit>,
     resolved: bool,
 }
 
-impl<'a> PciConfigWriteTransaction<'a> {
+impl PciConfigWriteTransaction {
     fn new(
-        root: &'a PciRootState,
+        state: Arc<RawSpinLock<RootState>>,
         bdf: PciBdf,
         id: ConfigTransitionId,
         commit: ConfigWriteCommit,
     ) -> Self {
         Self {
-            root,
+            state,
             bdf,
             id,
+            bar: commit.bar(),
             commit: Some(commit),
             resolved: false,
         }
@@ -123,23 +147,22 @@ impl<'a> PciConfigWriteTransaction<'a> {
             .ok_or_else(|| PciError::ConfigTransitionExpired {
                 function: self.bdf.to_string(),
             })?;
-        let result = self
-            .root
-            .commit_config_transition(self.bdf, self.id, commit);
+        let result = commit_config_transition(&self.state, self.bdf, self.id, commit);
         self.resolved = result.is_ok();
         result
     }
 
+    /// Releases this token's reservation while it is still the current one.
+    ///
+    /// The transition identifier carries the root-linearized revision, so a
+    /// token whose reservation was already committed, superseded, or cleared
+    /// cannot cancel the reservation of a later transition.
     fn cancel(&self) {
-        let bar = match self.commit.as_ref() {
-            Some(ConfigWriteCommit::Bar(transaction)) => Some(transaction.bar),
-            Some(ConfigWriteCommit::Command(_)) | None => None,
-        };
-        self.root.cancel_config_transition(self.bdf, self.id, bar);
+        cancel_config_transition(&self.state, self.bdf, self.id, self.bar);
     }
 }
 
-impl Drop for PciConfigWriteTransaction<'_> {
+impl Drop for PciConfigWriteTransaction {
     fn drop(&mut self) {
         if self.resolved {
             return;
@@ -160,7 +183,14 @@ pub struct PciRootState {
     /// delayed transaction. The writer lock is always acquired before the
     /// root's IRQ-saving state lock.
     config_write_locks: BTreeMap<PciBdf, Mutex<()>>,
-    state: RawSpinLock<RootState>,
+    /// Root-owned config, route, and reservation storage shared with every
+    /// delayed config token.
+    ///
+    /// The [`Arc`] is allocated once when the root is built. Preparing a
+    /// delayed write only clones it, so this ownership change adds no
+    /// allocation to an ordinary write and keeps one authority over the
+    /// reservations.
+    state: Arc<RawSpinLock<RootState>>,
 }
 
 /// Owns a pending endpoint binding until it is either published or dropped.
@@ -235,12 +265,12 @@ impl PciRootState {
             .collect();
         Self {
             config_write_locks,
-            state: RawSpinLock::new(RootState {
+            state: Arc::new(RawSpinLock::new(RootState {
                 functions,
                 bindings: BTreeMap::new(),
                 pending_bindings: BTreeSet::new(),
                 pending_config_transitions: BTreeMap::new(),
-            }),
+            })),
             topology,
         }
     }
@@ -416,7 +446,7 @@ impl PciRootState {
         offset: ConfigOffset,
         width: AccessWidth,
         value: u64,
-    ) -> PciResult<PciConfigWriteOutcome<'_>> {
+    ) -> PciResult<PciConfigWriteOutcome> {
         let (offset, size) = offset.validate_access(width)?;
         let (token, command, capability, effect, snapshot, effect_value) = {
             let mut state = self.state.lock_irqsave();
@@ -521,7 +551,7 @@ impl PciRootState {
                                     )?;
                                     return Ok(PciConfigWriteOutcome::BarRelocated {
                                         transaction: Some(PciConfigWriteTransaction::new(
-                                            self,
+                                            Arc::clone(&self.state),
                                             bdf,
                                             ConfigTransitionId::Bar(revision),
                                             ConfigWriteCommit::Bar(transaction),
@@ -573,7 +603,7 @@ impl PciRootState {
                             )?;
                             return Ok(PciConfigWriteOutcome::CommandChanged {
                                 transaction: Some(PciConfigWriteTransaction::new(
-                                    self,
+                                    Arc::clone(&self.state),
                                     bdf,
                                     ConfigTransitionId::Command(revision),
                                     ConfigWriteCommit::Command(transaction),
@@ -614,54 +644,6 @@ impl PciRootState {
                 effect_value,
             )),
         })
-    }
-
-    fn commit_config_transition(
-        &self,
-        bdf: PciBdf,
-        id: ConfigTransitionId,
-        commit: ConfigWriteCommit,
-    ) -> PciResult {
-        let mut state = self.state.lock_irqsave();
-        let active = state
-            .pending_config_transitions
-            .get(&bdf)
-            .is_some_and(|pending| pending.id == id);
-        if !active {
-            return Err(PciError::ConfigTransitionExpired {
-                function: bdf.to_string(),
-            });
-        }
-        state.pending_config_transitions.remove(&bdf);
-        let function_index =
-            state
-                .function_index(bdf)
-                .ok_or_else(|| PciError::UnknownFunction {
-                    function: bdf.to_string(),
-                })?;
-        match commit {
-            ConfigWriteCommit::Command(transaction) => {
-                state.functions[function_index].commit_command_write(transaction)
-            }
-            ConfigWriteCommit::Bar(transaction) => {
-                state.functions[function_index].commit_bar_relocation(transaction)
-            }
-        }
-        Ok(())
-    }
-
-    fn cancel_config_transition(&self, bdf: PciBdf, id: ConfigTransitionId, bar: Option<usize>) {
-        let mut state = self.state.lock_irqsave();
-        if state
-            .pending_config_transitions
-            .get(&bdf)
-            .is_some_and(|pending| pending.id == id)
-        {
-            state.pending_config_transitions.remove(&bdf);
-            if let (Some(bar), Some(function_index)) = (bar, state.function_index(bdf)) {
-                state.functions[function_index].finish_relocation(bar, None);
-            }
-        }
     }
 
     /// Resolves one complete memory access against the current enabled BARs.
@@ -953,6 +935,70 @@ fn begin_config_transition(
         },
     );
     Ok(())
+}
+
+/// Publishes one reserved transition that the owning token still owns.
+///
+/// Every fallible check runs before the reservation is removed, so a rejected
+/// commit leaves the reservation and its BAR window for the token's own
+/// cancellation instead of dropping root state without publishing anything.
+/// Publishing itself cannot fail: both commit steps only write the prepared
+/// bytes or BAR route into the function they were prepared from.
+fn commit_config_transition(
+    state: &RawSpinLock<RootState>,
+    bdf: PciBdf,
+    id: ConfigTransitionId,
+    commit: ConfigWriteCommit,
+) -> PciResult {
+    let mut state = state.lock_irqsave();
+    let active = state
+        .pending_config_transitions
+        .get(&bdf)
+        .is_some_and(|pending| pending.id == id);
+    if !active {
+        return Err(PciError::ConfigTransitionExpired {
+            function: bdf.to_string(),
+        });
+    }
+    let function_index = state
+        .function_index(bdf)
+        .ok_or_else(|| PciError::UnknownFunction {
+            function: bdf.to_string(),
+        })?;
+    state.pending_config_transitions.remove(&bdf);
+    match commit {
+        ConfigWriteCommit::Command(transaction) => {
+            state.functions[function_index].commit_command_write(transaction)
+        }
+        ConfigWriteCommit::Bar(transaction) => {
+            state.functions[function_index].commit_bar_relocation(transaction)
+        }
+    }
+    Ok(())
+}
+
+/// Releases one transition reservation that still matches the owner's
+/// revision, restoring the committed BAR readback for a delayed relocation.
+///
+/// A stale token names an older revision, so it never removes a reservation
+/// that belongs to a later transition of the same function.
+fn cancel_config_transition(
+    state: &RawSpinLock<RootState>,
+    bdf: PciBdf,
+    id: ConfigTransitionId,
+    bar: Option<usize>,
+) {
+    let mut state = state.lock_irqsave();
+    if state
+        .pending_config_transitions
+        .get(&bdf)
+        .is_some_and(|pending| pending.id == id)
+    {
+        state.pending_config_transitions.remove(&bdf);
+        if let (Some(bar), Some(function_index)) = (bar, state.function_index(bdf)) {
+            state.functions[function_index].finish_relocation(bar, None);
+        }
+    }
 }
 
 fn interrupt_status_mask(offset: usize, size: usize) -> Option<u64> {

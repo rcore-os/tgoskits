@@ -720,7 +720,7 @@ impl PciRootBinding {
 
     fn finish_config_write(
         &self,
-        transaction: Option<PciConfigWriteTransaction<'_>>,
+        transaction: Option<PciConfigWriteTransaction>,
         result: DeviceResult,
     ) -> DeviceResult {
         match result {
@@ -738,7 +738,7 @@ impl PciRootBinding {
     }
 }
 
-fn config_write_outcome_keeps_lock(outcome: &PciConfigWriteOutcome<'_>) -> bool {
+fn config_write_outcome_keeps_lock(outcome: &PciConfigWriteOutcome) -> bool {
     matches!(
         outcome,
         PciConfigWriteOutcome::CommandChanged {
