@@ -5,26 +5,9 @@ AxVisor 将根盘作为只读 Virtual I/O（VirtIO）块设备提供给 Ubuntu�
 AxVisor 自动启动 Ubuntu 和 Zephyr。先确认 Zephyr 就绪，在 Ubuntu 发起测速，完成后回到 Zephyr 查看回显结果。
 Ubuntu 的启动脚本使用根盘中预装的 `mawk` 逐行处理测速输出。
 
-## 准备板端文件
+## 板端前置条件
 
-使用 [Orange Pi 5 Plus 吞吐基准](../../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
-同一次构建的 Ubuntu 内核和 initramfs。内核须内建 `VIRTIO_MMIO`、
-`VIRTIO_BLK` 和 `EXT4_FS`。模块与内核须来自同一内核构建。
-
-在已配置 Zephyr SDK、`ZEPHYR_BASE` 和交叉工具链的开发机上构建回显固件，
-再从配套基准的 initramfs 提取 Ubuntu 测试文件。构建脚本在临时目录中
-给通用 Zephyr 基准添加开测前等待逻辑和逐档回显计数，仍使用原有通信协议和测试负载。
-
-```sh
-case_dir=apps/axvisor/normal/board-ballpick-robot/ivshmem
-"$case_dir/build-zephyr.sh" /tmp/ballpick-ivshmem-zephyr
-"$case_dir/prepare-assets.sh" /path/to/guest/ivshmem/benchmark \
-  /tmp/ballpick-ivshmem-zephyr /tmp/ballpick-ivshmem-assets
-(cd /tmp/ballpick-ivshmem-assets && sha256sum -c SHA256SUMS)
-```
-
-在板卡原生 Linux 中，把 `emmc/` 内的三个文件部署到
-`/guest/ivshmem/robot-benchmark/`：
+测试开始前，板卡 eMMC 上已有以下文件。
 
 ```text
 /guest/ivshmem/robot-benchmark/
@@ -34,9 +17,17 @@ case_dir=apps/axvisor/normal/board-ballpick-robot/ivshmem
     └── zephyr.dtb
 ```
 
-确认没有客户机使用 `jammy-0.img` 后备份镜像，再用 loop 设备将
-镜像挂载到临时目录。把 `ubuntu/guest-tests/ivshmem/` 内的三个文件
-预置到镜像内部的 `/guest-tests/ivshmem/`，核对哈希后卸载镜像。
+现有根盘 `/guest/rootfs-aarch64-orangepi-jammy-0.img` 内已有以下文件。
+
+```text
+/guest-tests/ivshmem/
+├── ivshmem.ko
+├── ivshmem-linux-bench
+└── run.sh
+```
+
+Ubuntu 内核须内建 `VIRTIO_MMIO`、`VIRTIO_BLK` 和 `EXT4_FS`。
+`Image` 与 `ivshmem.ko` 须来自同一次内核构建，镜像内的 `run.sh` 可从本目录取得。
 
 ## 测试步骤
 
@@ -86,3 +77,35 @@ Ubuntu 通过 `/sbin/init` 启动。本用例通过 `systemd.mask=` 在本次启
 256 KiB、512 KiB、1 MiB 和 10 MiB 各执行 100 轮。Ubuntu 分别测量成功写入
 和成功读回的耗时，全部回传数据均做逐字校验。原始基准数值按 MiB/s 计算，
 脚本换算后显示十进制 MB/s 与 Gbps。四档的平均读写速率都须达到 1 Gbps。
+
+## 产物来源与复现记录
+
+2026-12-10 在 BallPick-Robot 上通过的六个文件归档为
+`2026-12-11-ballpick-ivshmem-assets.tar.gz`，可向板卡维护者获取。
+归档的 SHA-256 为
+`26e5138da60459ee01a238de07b3426f6216e5abe4c2e9e2314fe280fe1a884d`。
+Linux 内核、模块和基准程序来自该板已验证的 `7.1.0-rc2-ivshmem+` 配套构建。
+归档内的 `SHA256SUMS` 对应以下实测文件。归档的 `emmc/` 对应
+`/guest/ivshmem/robot-benchmark/`，`ubuntu/` 对应 `jammy-0.img` 的根目录。
+
+```text
+e4d3e480a37981467fb67821203173ad9ae80a5dd17b6f757f19c4f1f554e4b4  emmc/linux/Image
+4aa0acaf1c213859fc5d9deb3ef8414bb2fef788bc786c20f1caa7cea8788ef9  emmc/zephyr/zephyr.bin
+c69d71602c86860516c53a9f4565ef039de32efd155db06bf3a72232b5ed5a05  emmc/zephyr/zephyr.dtb
+89e7e8baaeb49868d481f09fe40f1d031ad9573b39576700bc5e9dd06118cdb8  ubuntu/guest-tests/ivshmem/ivshmem-linux-bench
+104689caf1643a2aa3f2d1c73c6458c5530d7b595db88fe8b6b7fad17da17960  ubuntu/guest-tests/ivshmem/ivshmem.ko
+916a0d0b44802e4e02321eb0b97df23f14fdd183184fa37ee16bf2b0e618025f  ubuntu/guest-tests/ivshmem/run.sh
+```
+
+需要重建 Zephyr 回显固件时，使用 Zephyr 源码
+`30bef2a126198f73ecc1f8a90590579e03379b18`，按该版本的 west 清单准备模块。
+实测固件使用 AArch64 Zephyr SDK 的 `aarch64-zephyr-elf` 工具链（GCC 14.3.0）。
+`build-zephyr.sh` 会在临时目录应用本用例的补丁，生成配套的
+`zephyr.bin` 和 `zephyr.dtb`。
+
+```sh
+export ZEPHYR_BASE=/path/to/zephyr
+export ZEPHYR_TOOLCHAIN_VARIANT=cross-compile
+export CROSS_COMPILE=/path/to/zephyr-sdk/bin/aarch64-zephyr-elf-
+apps/axvisor/normal/board-ballpick-robot/ivshmem/build-zephyr.sh /tmp/ballpick-ivshmem-zephyr
+```
