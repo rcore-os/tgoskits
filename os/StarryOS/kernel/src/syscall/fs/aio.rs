@@ -26,7 +26,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{
         Directory, File, FileLike, TtyWait, event::EventFd, get_file_like, memfd::Memfd,
-        read_tty_with_vtime,
+        read_tty_with_policy,
     },
     mm::{AddrSpace, IoVec, MappingOperation, MmPin, VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinRwLock},
@@ -799,9 +799,6 @@ fn execute_read(
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
     let mut data = vec![0; dst.len];
-    // Take the termios read gate before sampling the policy so the whole AIO
-    // read uses one terminal configuration, like the synchronous path.
-    let _tty_guard = file.tty_read_guard();
     let read = if let Some(policy) = file.tty_read_policy() {
         // A tty has no file position; Linux AIO reaches the line discipline
         // through `read_iter`, so honor the same blocking and VMIN/VTIME
@@ -810,13 +807,10 @@ fn execute_read(
         let mut data_slice: &mut [u8] = &mut data;
         if file.nonblocking() {
             file.inner().read(&mut data_slice)?
-        } else if !policy.canonical && policy.vtime > 0 {
-            read_tty_with_vtime(
-                file.inner(),
-                &mut data_slice,
-                policy,
-                |deadline, operation| wait_tty_read(context, file, deadline, operation),
-            )?
+        } else if !policy.canonical {
+            read_tty_with_policy(file, &mut data_slice, |deadline, operation| {
+                wait_tty_read(context, file, deadline, operation)
+            })?
         } else {
             match wait_tty_read(context, file, None, || Ok(file.inner().read(&mut data_slice)?)) {
                 TtyWait::Ready(result) => result?,
