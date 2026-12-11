@@ -84,6 +84,21 @@ static int effective_cap(int cap)
     return found;
 }
 
+static long page_tables_kb(void)
+{
+    FILE *file = fopen("/proc/meminfo", "r");
+    if (file == NULL)
+        return -1;
+    char line[256];
+    long value = -1;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        if (sscanf(line, "PageTables: %ld kB", &value) == 1)
+            break;
+    }
+    fclose(file);
+    return value;
+}
+
 static long kexec_file_load(int kernel, int initrd, unsigned long cmdline_len,
                             const char *cmdline, long flags)
 {
@@ -152,6 +167,21 @@ int main(int argc, char **argv)
               "unload remains available in an unsupported topology");
         goto done;
     }
+
+    CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
+          "warm up the identity page-table path");
+    CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
+          "warm up unload");
+    long page_tables_before = page_tables_kb();
+    CHECK(page_tables_before >= 0, "read PageTables before the measured load");
+    CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
+          "load the measured image");
+    CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
+          "unload the measured image");
+    long page_tables_after = page_tables_kb();
+    printf("PageTables: %ld -> %ld kB\n", page_tables_before, page_tables_after);
+    CHECK(page_tables_before >= 0 && page_tables_after == page_tables_before,
+          "unload releases identity page-table frames");
 
     char bad_cmdline[] = "bad\n";
     CHECK(kexec_file_load(target_fd, -1, sizeof(bad_cmdline) - 1, bad_cmdline,
