@@ -672,7 +672,7 @@ fn scoped_open_publishes_a_missing_merged_name_and_reads_it_back() {
             name,
             &AllowAllPolicy,
             ResolveFlags::BENEATH,
-            context.link_resolver().as_mut(),
+            &mut ax_fs_ng::DefaultLinkResolver as &mut dyn ax_fs_ng::LinkResolver,
         )
         .unwrap()
     {
@@ -767,7 +767,7 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
             name,
             &AllowAllPolicy,
             ResolveFlags::BENEATH,
-            context.link_resolver().as_mut(),
+            &mut ax_fs_ng::DefaultLinkResolver as &mut dyn ax_fs_ng::LinkResolver,
         )
     };
 
@@ -782,9 +782,7 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
         Err(VfsError::NotFound)
     ));
     upper.unlink("spare", false).unwrap();
-    let ControlFlow::Continue((opened, created)) = open("fresh").unwrap() else {
-        panic!("expected an ordinary borrowed overlay file");
-    };
+    let ControlFlow::Continue((opened, created)) = open("fresh").unwrap();
     let file = opened.into_file().unwrap();
     assert!(created);
     let installed = upper.lookup_no_follow("fresh").unwrap();
@@ -810,9 +808,7 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
         })
         .unwrap();
     assert_eq!(names, [b"renamed".to_vec(), b"seed".to_vec()]);
-    let ControlFlow::Continue((reopened, created)) = open("renamed").unwrap() else {
-        panic!("expected the renamed upper");
-    };
+    let ControlFlow::Continue((reopened, created)) = open("renamed").unwrap();
     assert!(!created);
     let mut bytes = [0; 8];
     assert_eq!(
@@ -822,4 +818,145 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
     assert_eq!(&bytes, b"borrowed");
     assert_eq!(file.read_at(&mut bytes[..], 0), Ok(8));
     MOUNT_CONTEXT.with(|slot| slot.borrow_mut().take());
+}
+
+// Retained native selections must support an ordinary multi-component path,
+// including the cases where lower decisions cease to affect the result.
+#[cfg(feature = "vfs")]
+#[test]
+fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement() {
+    use core::ops::ControlFlow;
+    use std::cell::RefCell;
+
+    use ax_fs_ng::{FsContext, ResolveFlags};
+    use axfs_ng_vfs::{AllowAllPolicy, path::Path};
+
+    std::thread_local! {
+        static CONTEXT: RefCell<Option<FsContext>> = const { RefCell::new(None) };
+    }
+    fn resolve(path: &str) -> VfsResult<Location> {
+        CONTEXT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .ok_or(VfsError::BadState)?
+                .resolve(Path::new(path))
+        })
+    }
+
+    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let at = root.create("merged", CreateSpec::Directory, ATTR).unwrap();
+    let lower_dir = lower.create("dir", CreateSpec::Directory, ATTR).unwrap();
+    let upper_dir = upper.create("dir", CreateSpec::Directory, ATTR).unwrap();
+    lower_dir.create("gone", CreateSpec::Regular, ATTR).unwrap();
+    create_whiteout(&upper_dir, "gone").unwrap();
+    let whiteout = upper_dir.lookup_no_follow("gone").unwrap();
+    let lower_opaque = lower.create("opaque", CreateSpec::Directory, ATTR).unwrap();
+    lower_opaque
+        .create("hidden", CreateSpec::Regular, ATTR)
+        .unwrap();
+    let upper_opaque = upper.create("opaque", CreateSpec::Directory, ATTR).unwrap();
+    mark_opaque(&upper_opaque).unwrap();
+    lower.create("shadow", CreateSpec::Regular, ATTR).unwrap();
+    let upper_shadow = upper.create("shadow", CreateSpec::Directory, ATTR).unwrap();
+    lower
+        .create("unstaged", CreateSpec::Directory, ATTR)
+        .unwrap();
+    upper
+        .create("to-dir", CreateSpec::Symlink { target: "dir" }, ATTR)
+        .unwrap();
+
+    let context = FsContext::new(root.clone()).unwrap();
+    CONTEXT.with(|slot| *slot.borrow_mut() = Some(context.clone()));
+    let mut mount = OverlayMount::new(root.mountpoint().domain().clone(), resolve);
+    mount
+        .configure_legacy("lowerdir=/lower,upperdir=/upper,workdir=/work")
+        .unwrap();
+    let filesystem = Box::new(mount)
+        .create(MountRequest {
+            source: None,
+            readonly: false,
+        })
+        .unwrap();
+    let merged = at.mount(&filesystem).unwrap().root_location();
+    let context = context.with_dirfd(merged.clone()).unwrap();
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).direct(true);
+    let open = |path: &str, flags| {
+        options.open_with_options_and_status(
+            &context,
+            path,
+            &AllowAllPolicy,
+            flags,
+            &mut ax_fs_ng::DefaultLinkResolver as &mut dyn ax_fs_ng::LinkResolver,
+        )
+    };
+
+    root.mountpoint().set_readonly(true).unwrap();
+    assert!(matches!(
+        open("dir/gone", ResolveFlags::BENEATH),
+        Err(VfsError::ReadOnlyFilesystem)
+    ));
+    assert!(
+        upper_dir
+            .lookup_no_follow("gone")
+            .unwrap()
+            .ptr_eq(&whiteout)
+    );
+    root.mountpoint().set_readonly(false).unwrap();
+    for (path, parent, name) in [
+        ("dir/new", &upper_dir, "new"),
+        ("dir/gone", &upper_dir, "gone"),
+        ("opaque/hidden", &upper_opaque, "hidden"),
+        ("shadow/child", &upper_shadow, "child"),
+        ("to-dir/linked", &upper_dir, "linked"),
+    ] {
+        let ControlFlow::Continue((opened, created)) = open(path, ResolveFlags::BENEATH).unwrap();
+        assert!(created);
+        let file = opened.into_file().unwrap();
+        let installed = parent.lookup_no_follow(name).unwrap();
+        assert!(
+            backing_entry(file.location().entry())
+                .unwrap()
+                .ptr_eq(installed.entry())
+        );
+        assert_eq!(file.write_at(b"selected".as_slice(), 0), Ok(8));
+        let mut content = [0; 8];
+        assert_eq!(file.read_at(&mut content[..], 0), Ok(8));
+        assert_eq!(&content, b"selected");
+    }
+    let visible = merged.lookup_no_follow("dir").unwrap();
+    let mut names = Vec::new();
+    visible
+        .read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
+            names.push(name.to_vec());
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        names,
+        [b"gone".to_vec(), b"linked".to_vec(), b"new".to_vec()]
+    );
+    assert!(
+        open(
+            "to-dir/denied",
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        upper_dir.lookup_no_follow("denied"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(matches!(
+        open("unstaged/new", ResolveFlags::BENEATH),
+        Err(VfsError::OperationNotSupported)
+    ));
+    assert!(matches!(
+        upper.lookup_no_follow("unstaged"),
+        Err(VfsError::NotFound)
+    ));
+    CONTEXT.with(|slot| slot.borrow_mut().take());
 }

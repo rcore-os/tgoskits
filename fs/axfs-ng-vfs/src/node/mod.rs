@@ -391,7 +391,7 @@ impl Drop for MountNamePin {
     }
 }
 
-struct NameChange<'a>(&'a DirEntry);
+pub(crate) struct NameChange<'a>(&'a DirEntry);
 
 impl Drop for NameChange<'_> {
     fn drop(&mut self) {
@@ -428,7 +428,8 @@ impl WeakDirEntry {
         self.0.strong_count() != 0
     }
 
-    fn points_to(&self, entry: &DirEntry) -> bool {
+    /// Compares exact dentry identity without upgrading or running a destructor.
+    pub fn points_to(&self, entry: &DirEntry) -> bool {
         core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&entry.0))
     }
 
@@ -557,7 +558,7 @@ impl DirEntry {
         true
     }
 
-    fn begin_name_change(&self) -> VfsResult<Option<NameChange<'_>>> {
+    pub(crate) fn begin_name_change(&self) -> VfsResult<Option<NameChange<'_>>> {
         if self.0.slot_binding != SlotBinding::OrderedBacking {
             return Ok(None);
         }

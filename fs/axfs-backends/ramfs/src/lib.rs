@@ -32,7 +32,7 @@ use axfs_ng_vfs::{
     VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
-use native_names::{NameClaim, retire_directory};
+use native_names::retire_directory;
 use slab::Slab;
 
 const TMPFS_MAGIC: u32 = 0x0102_1994;
@@ -406,6 +406,7 @@ struct DirContent {
     // mutex.
     entries: RawSpinLock<DirectoryNames>,
     next_cookie: AtomicU64,
+    identity: axfs_ng_vfs::NativeDirectoryIdentity,
 }
 
 impl Default for DirContent {
@@ -413,6 +414,7 @@ impl Default for DirContent {
         Self {
             entries: RawSpinLock::new(DirectoryNames::default()),
             next_cookie: AtomicU64::new(3),
+            identity: axfs_ng_vfs::NativeDirectoryIdentity::new(),
         }
     }
 }
@@ -422,6 +424,7 @@ struct DirectoryNames {
     entries: HashMap<FileName, InodeRef>,
     claims: HashMap<String, Arc<()>>,
     retiring: bool,
+    observers: usize,
 }
 
 impl core::ops::Deref for DirectoryNames {
@@ -610,6 +613,7 @@ struct InodeRef {
     node_type: NodeType,
     cookie: u64,
     published: Option<WeakDirEntry>,
+    binding: Arc<()>,
 }
 
 impl InodeRef {
@@ -621,6 +625,7 @@ impl InodeRef {
             node_type,
             cookie,
             published: None,
+            binding: Arc::new(()),
         }
     }
 
@@ -640,6 +645,7 @@ impl InodeRef {
             node_type: metadata.node_type,
             cookie,
             published: None,
+            binding: Arc::new(()),
         })
     }
 
@@ -740,7 +746,10 @@ impl NodeOps for MemoryNode {
             NodeContent::Dir(dir) => Some(dir.entries.lock_irqsave()),
             _ => None,
         };
-        if names.as_ref().is_some_and(|names| !names.claims.is_empty()) {
+        if names
+            .as_ref()
+            .is_some_and(|names| !names.claims.is_empty() || names.observers != 0)
+        {
             return Err(VfsError::ResourceBusy);
         }
         let mut metadata = self.inode.metadata.lock_irqsave();
@@ -818,14 +827,15 @@ impl RegularFileOps for MemoryNode {
     }
 }
 impl DirNodeOps for MemoryNode {
-    fn observe_native_missing(
+    fn observe_native_name(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,
+        expected: Option<&DirEntry>,
     ) -> Result<
-        Option<Box<dyn axfs_ng_vfs::NativeMissingObservationOps>>,
+        Option<Box<dyn axfs_ng_vfs::NativeNameObservationOps>>,
         axfs_ng_vfs::TerminalSlotError,
     > {
-        self.observe_missing(name.as_str())
+        self.observe_name(name.as_str(), expected)
     }
 
     fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
@@ -892,9 +902,27 @@ impl DirNodeOps for MemoryNode {
             return Ok(entry);
         }
         let inode = entry.get();
-        let node_type = inode.metadata.lock_irqsave().node_type;
+        let node_type = entry.node_type;
+        let binding = entry.binding.clone();
         drop(entries);
-        self.new_entry(name, node_type, inode)
+        let selected = self.new_entry(name, node_type, inode)?;
+        if self.fs.ordered_names.is_none() {
+            return Ok(selected);
+        }
+        let retired;
+        {
+            let mut names = dir.entries.lock_irqsave();
+            let native = names.get_mut(name).ok_or(VfsError::WouldBlock)?;
+            if !Arc::ptr_eq(&binding, &native.binding) {
+                return Err(VfsError::WouldBlock);
+            }
+            if let Some(winner) = native.published.as_ref().and_then(WeakDirEntry::upgrade) {
+                return Ok(winner);
+            }
+            retired = native.published.replace(selected.downgrade());
+        }
+        drop(retired);
+        Ok(selected)
     }
 
     // TODO: atomicity

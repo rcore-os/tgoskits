@@ -71,11 +71,16 @@ impl<'a> TerminalAncestor<'a> {
         name: &'a str,
     ) -> Result<(Location, Option<Self>), TerminalSlotError> {
         let (visible, candidate) = Self::lookup_visible(parent, name)?;
-        let edge = candidate.filter(|edge| {
-            visible
-                .entry()
-                .is_ordered_backing_at(parent.entry(), edge.name.as_ref())
-        });
+        let edge = match candidate {
+            Some(edge)
+                if visible
+                    .has_admissible_binding(parent, edge.name.as_ref())
+                    .map_err(TerminalSlotError::Rejected)? =>
+            {
+                Some(edge)
+            }
+            _ => None,
+        };
         Ok((visible, edge))
     }
 
@@ -188,7 +193,7 @@ enum AncestorEvidence<'a> {
 }
 
 struct ReservedTerminal<'a> {
-    _relations: TerminalRelations,
+    _relations: Arc<TerminalRelations>,
     pin: PinnedLocation,
     slot: SlotReservation<'a>,
     _ancestors: Vec<SlotReservation<'a>>,
@@ -479,49 +484,45 @@ impl<'a> TerminalObservation<'a> {
             )),
             _ => None,
         };
-        let scoped = if crosses_mount
-            || matches!(
-                chain.map(|chain| &chain.start),
-                Some(AncestorStart::NamespaceRoot(_))
-            ) {
-            if !Arc::ptr_eq(location.mountpoint(), self.parent.mountpoint()) {
-                return Err(TerminalSlotError::Unsupported);
-            }
-            // A cross-mount walk reserves all actual edges before taking
-            // any name gate. The topology lock is released here.
-            Some(self.pin_visible(
-                location,
-                &trace,
-                selected_cover.as_ref().map(|(_, cover)| cover),
-            )?)
-        } else {
-            None
-        };
-        let named_slots = bindings.iter().filter_map(|binding| {
+        if !Arc::ptr_eq(location.mountpoint(), self.parent.mountpoint()) {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        // Retain the actual walk's relations before any backend registration.
+        // Covered starts/crossings are not reinterpreted as uncovered roles.
+        let (pin, relations) = self.pin_visible(
+            location,
+            &trace,
+            selected_cover.as_ref().map(|(_, cover)| cover),
+        )?;
+        let relations = Arc::new(relations);
+        let mut native_names = super::NativeNameLeases::new();
+        let mut ancestors = Vec::new();
+        let mut legacy = Vec::new();
+        for binding in bindings {
             let (parent, name, child) = binding.slot;
-            (!is_terminal(parent, name)).then_some((parent.entry(), name, child.entry()))
-        });
-        let ancestors = if bindings.is_empty() {
-            Vec::new()
-        } else if crosses_mount {
-            crate::DirNode::reserve_path_slots(named_slots)?
-        } else {
-            self.parent
-                .entry()
-                .as_dir()
-                .map_err(TerminalSlotError::Rejected)?
-                .reserve_ancestor_slots(named_slots)?
-        };
-        let slot = self.reserve()?;
+            if is_terminal(parent, name) {
+                continue;
+            }
+            if let Some(observed) = parent.observe_native_name(name.as_str(), Some(child))? {
+                let native = native_names.reserve_terminal(&observed, &relations)?;
+                ancestors.push(
+                    parent
+                        .entry()
+                        .as_dir()
+                        .map_err(TerminalSlotError::Rejected)?
+                        .reserve_native_slot(name, native)?,
+                );
+            } else {
+                legacy.push((parent.entry(), name, child.entry()));
+            }
+        }
+        ancestors.extend(crate::DirNode::reserve_path_slots(legacy.into_iter())?);
+        let slot = self.reserve(&mut native_names, &relations)?;
         if let Some((start, cover)) = selected_cover
             && TerminalStartCover::from_position(start, &start.entry().position())? != cover
         {
             return Err(TerminalSlotError::Reobserve);
         }
-        let (pin, relations) = match scoped {
-            Some(pinned) => pinned,
-            None => self.pin_visible(location, &trace, None)?,
-        };
         Ok(ReservedTerminal {
             _relations: relations,
             pin,
@@ -595,7 +596,11 @@ impl<'a> TerminalObservation<'a> {
         Ok(bindings)
     }
 
-    fn reserve(&self) -> Result<SlotReservation<'_>, TerminalSlotError> {
+    fn reserve(
+        &self,
+        native_names: &mut super::NativeNameLeases,
+        relations: &Arc<TerminalRelations>,
+    ) -> Result<SlotReservation<'_>, TerminalSlotError> {
         if !Arc::ptr_eq(
             self.parent.mountpoint().domain(),
             self.namespace.root_mount().domain(),
@@ -608,15 +613,19 @@ impl<'a> TerminalObservation<'a> {
         {
             return Err(TerminalSlotError::Unsupported);
         }
-        if self.expected.is_none()
-            && let Some(observed) = self.parent.observe_native_missing(self.name.as_str())?
+        if let Some(observed) = self
+            .parent
+            .observe_native_name(self.name.as_str(), self.expected)?
         {
             return self
                 .parent
                 .entry()
                 .as_dir()
                 .map_err(TerminalSlotError::Rejected)?
-                .reserve_native_slot(self.name, observed.reserve()?);
+                .reserve_native_slot(
+                    self.name,
+                    native_names.reserve_terminal(&observed, relations)?,
+                );
         }
         let slot = self
             .parent

@@ -750,6 +750,7 @@ struct DirentInfo {
 
 struct OverlayDir {
     fs: Arc<OverlayFs>,
+    selection: Option<Arc<native_names::Selection>>,
     /// Materialized upper directory for this overlay path, if it exists.
     upper_dir: Mutex<Option<Location>>,
     /// Lower directories that still participate in this overlay directory.
@@ -782,6 +783,7 @@ impl OverlayDir {
             |this| {
                 DirNode::new(Arc::new(Self {
                     fs,
+                    selection: None,
                     upper_dir: Mutex::new(upper_dir),
                     lower_dirs,
                     path,
@@ -902,6 +904,17 @@ impl OverlayDir {
         upper: Option<(&Location, Location)>,
         lower: Option<Location>,
     ) -> VfsResult<DirEntry> {
+        self.build_entry_selected(name, upper, lower, None, None)
+    }
+
+    fn build_entry_selected(
+        &self,
+        name: &str,
+        upper: Option<(&Location, Location)>,
+        lower: Option<Location>,
+        selected_lower_dirs: Option<Vec<Location>>,
+        selection: Option<Arc<native_names::Selection>>,
+    ) -> VfsResult<DirEntry> {
         let source = upper
             .as_ref()
             .map(|(_, child)| child)
@@ -909,18 +922,25 @@ impl OverlayDir {
             .ok_or(VfsError::NotFound)?;
         let node_type = source.node_type();
         let reference = self.child_reference(name);
+        let selected_link = (selection.is_some()
+            && source
+                .entry()
+                .as_symlink()
+                .is_ok_and(|link| link.has_immutable_target()))
+        .then(|| source.clone());
         if node_type == NodeType::Directory {
             let upper = upper.map(|(_, child)| child);
             if let Some(upper) = &upper {
                 upper.check_is_dir()?;
             }
-            let lower_dirs = self.lower_dirs_for_child(name);
+            let lower_dirs = selected_lower_dirs.unwrap_or_else(|| self.lower_dirs_for_child(name));
             let path = self.child_path(name);
             let fs = self.fs.clone();
             Ok(DirEntry::new_dir(
                 |this| {
                     DirNode::new(Arc::new(Self {
                         fs,
+                        selection,
                         upper_dir: Mutex::new(upper),
                         lower_dirs,
                         path,
@@ -948,6 +968,8 @@ impl OverlayDir {
                 });
             let node = Arc::new(OverlayFile {
                 fs: self.fs.clone(),
+                selection,
+                selected_link,
                 upper: upper.map(|(parent, child)| ObservedUpper::new(parent, name, child)),
                 copied_upper: Mutex::new(None),
                 shared,
@@ -997,6 +1019,9 @@ impl OverlayDir {
     /// Looks up one merged name under the caller's logical reservation, if
     /// this root uses shared backing state.
     fn lookup_merged(&self, name: &str) -> VfsResult<DirEntry> {
+        if self.fs.private.is_none() && self.fs.lower_dirs.len() == 1 {
+            return self.lookup_selected(name);
+        }
         let upper_dir = self.existing_upper_dir();
         if let Some(upper_dir) = &upper_dir {
             match lookup_upper(upper_dir, name)? {
@@ -1127,14 +1152,15 @@ impl XattrOps for OverlayDir {
 }
 
 impl DirNodeOps for OverlayDir {
-    fn observe_native_missing(
+    fn observe_native_name(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,
+        expected: Option<&DirEntry>,
     ) -> Result<
-        Option<Box<dyn axfs_ng_vfs::NativeMissingObservationOps>>,
+        Option<Box<dyn axfs_ng_vfs::NativeNameObservationOps>>,
         axfs_ng_vfs::TerminalSlotError,
     > {
-        self.observe_borrowed_missing(name.as_str())
+        self.observe_borrowed_name(name.as_str(), expected)
     }
 
     fn ordered_namespace(&self) -> Option<&Arc<NamespaceMutex<()>>> {
@@ -1462,6 +1488,8 @@ impl ObservedUpper {
 
 struct OverlayFile {
     fs: Arc<OverlayFs>,
+    selection: Option<Arc<native_names::Selection>>,
+    selected_link: Option<Location>,
     /// Materialized upper parent directory, if one exists.
     upper_dir: Mutex<Option<Location>>,
     /// Parent path from overlay root, used to materialize the upper parent.
@@ -1645,7 +1673,13 @@ impl XattrOps for OverlayFile {
 
 impl axfs_ng_vfs::SymlinkOps for OverlayFile {
     fn read_link(&self) -> VfsResult<String> {
-        self.current()?.read_link()
+        self.selected_link
+            .as_ref()
+            .map_or_else(|| self.current()?.read_link(), Location::read_link)
+    }
+
+    fn has_immutable_target(&self) -> bool {
+        self.selected_link.is_some()
     }
 }
 

@@ -1,150 +1,344 @@
-//! Owner-bound missing-name admission, independent of a VFS cache lock.
+//! Owner-bound name admission and operation-local dependency composition.
 
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
 use super::{
     Location, MountNamespace, PinnedLocation, TerminalSlotError, TopologyUpdate,
     admission::TerminalRelations, terminal::TerminalPathTrace,
 };
-use crate::{CreateAttr, InstalledEntry, VfsError, path::ValidatedName};
+use crate::{CreateAttr, DirEntry, InstalledEntry, VfsError, VfsResult, path::ValidatedName};
 
-/// A backend observation of one missing name in its actual native owner.
-/// Implementations retain the owner and revalidate absence when reserving.
-/// No authorization or mutation may run while producing this observation.
-pub trait NativeMissingObservationOps: Send {
-    fn reserve(self: Box<Self>) -> Result<Box<dyn NativeMissingLeaseOps>, TerminalSlotError>;
+/// An opaque canonical directory identity used only for lease deduplication.
+/// It is not namespace evidence and grants no reservation or mutation access.
+#[derive(Clone, Default)]
+pub struct NativeDirectoryIdentity(Arc<()>);
+
+impl NativeDirectoryIdentity {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
-/// A logical native claim, not a lock guard. Every native namespace writer,
-/// including aliases, must arbitrate the claimed slot through the same owner.
-/// Readers observe committed state. Drop only unregisters the claim.
-/// Rejected means no installation; Committed is terminal even on completion
-/// failure. Implementations must never return Unsupported after mutation.
-pub trait NativeMissingLeaseOps: Send + Sync {
-    fn create_regular(&self, attr: CreateAttr) -> Result<InstalledEntry, TerminalSlotError>;
+/// A pure observation of an exact expected entry, or of a missing name.
+/// Reserve must revalidate through the actual owner, including native writers.
+pub trait NativeNameObservationOps: Send + Sync {
+    /// Return the same identity only for the same canonical native directory
+    /// and exact spelling rules. Composite projections normally return None.
+    fn owner(&self) -> Option<NativeDirectoryIdentity> {
+        None
+    }
+
+    fn reserve(
+        &self,
+        dependencies: &mut NativeNameLeases,
+    ) -> Result<Box<dyn NativeNameLeaseOps>, TerminalSlotError>;
 }
 
-/// An observation bound to the exact selected location and spelling.
-pub struct NativeMissingObservation {
+/// A logical claim, never a lock guard. Rejected promises no installation;
+/// Committed is terminal. Expected-entry claims cannot be used as Missing.
+pub trait NativeNameLeaseOps: Send + Sync {
+    fn create_regular(&self, _attr: CreateAttr) -> Result<InstalledEntry, TerminalSlotError> {
+        Err(TerminalSlotError::Rejected(VfsError::InvalidInput))
+    }
+
+    /// Atomically replaces the exact expected whiteout, if supported.
+    fn replace_whiteout(&self, _attr: CreateAttr) -> Result<InstalledEntry, TerminalSlotError> {
+        Err(TerminalSlotError::Rejected(VfsError::OperationNotSupported))
+    }
+}
+
+/// A retained selection bound to the actual parent, spelling and expected
+/// dentry. It authorizes nothing until the owner and mount relations reserve.
+#[derive(Clone)]
+pub struct NativeNameObservation {
     parent: Location,
     name: String,
+    expected: Option<Location>,
     namespace: Arc<MountNamespace>,
-    backend: Box<dyn NativeMissingObservationOps>,
+    backend: Arc<dyn NativeNameObservationOps>,
 }
 
-/// Keeps the actual mount relations and the native owner's logical claim.
-/// It exposes neither a directory lock nor an arbitrary cache reservation.
-pub struct NativeMissingLease {
+/// Operation-local shared ownership. Repeated roles retain their own mount
+/// relations, but reuse the actual owner's name claim and cache registration.
+/// No key is reconstructed from an inode number or a historical path.
+/// A reserve error aborts admission; discard this set before another request.
+#[derive(Default)]
+pub struct NativeNameLeases {
+    names: Vec<HeldName>,
+    caches: Vec<Arc<CacheClaim>>,
+}
+
+struct HeldName {
+    owner: NativeDirectoryIdentity,
+    name: String,
+    expected: Option<DirEntry>,
+    backend: Arc<dyn NativeNameLeaseOps>,
+}
+
+struct CacheClaim {
+    parent: DirEntry,
+    name: String,
+}
+
+impl Drop for CacheClaim {
+    fn drop(&mut self) {
+        self.parent
+            .as_dir()
+            .expect("native directory claim")
+            .release_native_missing_cache(&self.name);
+    }
+}
+
+/// Retains the owner's canonical claim, exact selection, physical relations
+/// and applicable private cache claim through publication. No locks escape.
+pub struct NativeNameLease {
     parent: Location,
     name: String,
-    _relations: TerminalRelations,
+    expected: Option<Location>,
+    _relations: Arc<TerminalRelations>,
     _pin: PinnedLocation,
-    backend: Box<dyn NativeMissingLeaseOps>,
-    cache_claimed: bool,
+    backend: Arc<dyn NativeNameLeaseOps>,
+    _cache: Option<Arc<CacheClaim>>,
+}
+
+impl NativeNameLeases {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reserve(
+        &mut self,
+        observation: &NativeNameObservation,
+    ) -> Result<NativeNameLease, TerminalSlotError> {
+        self.reserve_with_relations(observation, None)
+    }
+
+    pub(super) fn reserve_terminal(
+        &mut self,
+        observation: &NativeNameObservation,
+        relations: &Arc<TerminalRelations>,
+    ) -> Result<NativeNameLease, TerminalSlotError> {
+        if !relations.protects_name(
+            &observation.parent,
+            &observation.name,
+            observation.expected.as_ref(),
+        ) {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        self.reserve_with_relations(observation, Some(relations))
+    }
+
+    fn reserve_with_relations(
+        &mut self,
+        observation: &NativeNameObservation,
+        protected: Option<&Arc<TerminalRelations>>,
+    ) -> Result<NativeNameLease, TerminalSlotError> {
+        let owner = observation.backend.owner();
+        let held = owner.as_ref().and_then(|owner| {
+            self.names
+                .iter()
+                .find(|held| held.owner.ptr_eq(owner) && held.name == observation.name)
+        });
+        let backend = if let Some(held) = held {
+            let matches = match (&held.expected, &observation.expected) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.ptr_eq(b.entry()),
+                _ => false,
+            };
+            if !matches {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            held.backend.clone()
+        } else {
+            let backend: Arc<dyn NativeNameLeaseOps> =
+                Arc::from(observation.backend.reserve(self)?);
+            if let Some(owner) = owner {
+                self.names.push(HeldName {
+                    owner,
+                    name: observation.name.clone(),
+                    expected: observation
+                        .expected
+                        .as_ref()
+                        .map(|entry| entry.entry().clone()),
+                    backend: backend.clone(),
+                });
+            }
+            backend
+        };
+        let relations;
+        let pin;
+        let mut topology = TopologyUpdate::new(observation.parent.mountpoint().domain());
+        relations = if let Some(protected) = protected {
+            protected.clone()
+        } else {
+            Arc::new(TerminalRelations::acquire_locked(
+                &observation.namespace,
+                &observation.parent,
+                &observation.name,
+                observation.expected.as_ref(),
+                &TerminalPathTrace::default(),
+                None,
+                &mut topology,
+            )?)
+        };
+        pin = PinnedLocation::new_locked(observation.parent.clone())
+            .map_err(TerminalSlotError::Rejected)?;
+        drop(topology);
+        let cached = self.caches.iter().find(|claim| {
+            claim.parent.ptr_eq(observation.parent.entry()) && claim.name == observation.name
+        });
+        let cache = if let Some(cached) = cached {
+            Some(cached.clone())
+        } else if observation
+            .parent
+            .entry()
+            .as_dir()
+            .map_err(TerminalSlotError::Rejected)?
+            .reserve_native_missing_cache(&observation.name)?
+        {
+            let cache = Arc::new(CacheClaim {
+                parent: observation.parent.entry().clone(),
+                name: observation.name.clone(),
+            });
+            self.caches.push(cache.clone());
+            Some(cache)
+        } else {
+            None
+        };
+        if !observation.parent.entry().is_linked()
+            || observation.expected.as_ref().is_some_and(|entry| {
+                !entry
+                    .entry()
+                    .is_linked_at(observation.parent.entry(), &observation.name)
+            })
+        {
+            return Err(TerminalSlotError::Reobserve);
+        }
+        Ok(NativeNameLease {
+            parent: observation.parent.clone(),
+            name: observation.name.clone(),
+            expected: observation.expected.clone(),
+            _relations: relations,
+            _pin: pin,
+            backend,
+            _cache: cache,
+        })
+    }
 }
 
 impl Location {
-    /// Observes a missing native slot without resolving another path. None
-    /// means the backend has no owner protocol; no policy or mutation ran.
-    pub fn observe_native_missing(
+    /// Observes the supplied selection, without another path or name lookup.
+    /// None is capability absence; it does not authorize a legacy mutation.
+    pub fn observe_native_name(
         &self,
         name: &str,
-    ) -> Result<Option<NativeMissingObservation>, TerminalSlotError> {
+        expected: Option<&Location>,
+    ) -> Result<Option<NativeNameObservation>, TerminalSlotError> {
         let name = ValidatedName::parse(name).map_err(TerminalSlotError::Rejected)?;
+        if expected.is_some_and(|entry| !Arc::ptr_eq(entry.mountpoint(), self.mountpoint())) {
+            return Err(TerminalSlotError::Unsupported);
+        }
         let backend = self
             .entry()
             .as_dir()
             .map_err(TerminalSlotError::Rejected)?
             .inner()
-            .observe_native_missing(name)?;
-        Ok(backend.map(|backend| NativeMissingObservation {
-            parent: self.clone(),
-            name: name.as_str().into(),
-            namespace: MountNamespace::from_location(self),
-            backend,
-        }))
-    }
-}
-
-impl NativeMissingObservation {
-    /// Revalidates with the owner, then reserves actual physical relations.
-    /// Backend registration and all I/O happen outside the topology lock.
-    pub fn reserve(self) -> Result<NativeMissingLease, TerminalSlotError> {
-        if !self.parent.entry().is_linked() {
+            .observe_native_name(name, expected.map(Location::entry))?;
+        if backend.is_some()
+            && expected
+                .is_some_and(|entry| !entry.entry().is_linked_at(self.entry(), name.as_str()))
+        {
             return Err(TerminalSlotError::Reobserve);
         }
-        let backend = self.backend.reserve()?;
-        let relations;
-        let pin;
-        let mut topology = TopologyUpdate::new(self.parent.mountpoint().domain());
-        relations = TerminalRelations::acquire_locked(
-            &self.namespace,
-            &self.parent,
-            &self.name,
-            None,
-            &TerminalPathTrace::default(),
-            None,
-            &mut topology,
-        )?;
-        pin =
-            PinnedLocation::new_locked(self.parent.clone()).map_err(TerminalSlotError::Rejected)?;
-        drop(topology);
-        let mut lease = NativeMissingLease {
-            parent: self.parent,
-            name: self.name,
-            _relations: relations,
-            _pin: pin,
-            backend,
-            cache_claimed: false,
-        };
-        // Cache-only mount recovery is also a namespace writer. Register in
-        // its existing arbitration protocol after releasing topology, without
-        // performing another backend lookup or holding a gate across I/O.
-        lease.cache_claimed = lease
-            .parent
-            .entry()
-            .as_dir()
-            .map_err(TerminalSlotError::Rejected)?
-            .reserve_native_missing_cache(&lease.name)?;
-        Ok(lease)
+        Ok(backend.map(|backend| NativeNameObservation {
+            parent: self.clone(),
+            name: name.as_str().into(),
+            expected: expected.cloned(),
+            namespace: MountNamespace::from_location(self),
+            backend: Arc::from(backend),
+        }))
     }
-}
 
-impl Drop for NativeMissingLease {
-    fn drop(&mut self) {
-        if self.cache_claimed {
-            self.parent
-                .entry()
-                .as_dir()
-                .expect("reserved native directory")
-                .release_native_missing_cache(&self.name);
+    pub fn observe_native_missing(
+        &self,
+        name: &str,
+    ) -> Result<Option<NativeNameObservation>, TerminalSlotError> {
+        self.observe_native_name(name, None)
+    }
+
+    pub(crate) fn has_admissible_binding(&self, parent: &Location, name: &str) -> VfsResult<bool> {
+        if self.entry().is_ordered_backing_at(parent.entry(), name) {
+            return Ok(true);
+        }
+        match parent.observe_native_name(name, Some(self)) {
+            Ok(observation) => Ok(observation.is_some()),
+            Err(TerminalSlotError::Unsupported) => Ok(false),
+            Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
+            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
+                Err(error)
+            }
         }
     }
 }
 
-impl NativeMissingLease {
-    /// Installs exactly the owner's prepared regular entry. The owner keeps
-    /// conflicting writers out through VFS publication; completion errors
-    /// preserve the installed identity and must not trigger another create.
-    /// The caller remains responsible for its access policy.
+impl NativeNameObservation {
+    pub fn reserve(&self) -> Result<NativeNameLease, TerminalSlotError> {
+        NativeNameLeases::new().reserve(self)
+    }
+}
+
+impl NativeNameLease {
     pub fn create_regular(
         &self,
         attr: CreateAttr,
-    ) -> Result<(Location, crate::VfsResult<()>), TerminalSlotError> {
+    ) -> Result<(Location, VfsResult<()>), TerminalSlotError> {
+        if self.expected.is_some() {
+            return Err(TerminalSlotError::Rejected(VfsError::InvalidInput));
+        }
+        self.install(attr, false)
+    }
+
+    pub fn replace_whiteout(
+        &self,
+        attr: CreateAttr,
+    ) -> Result<(Location, VfsResult<()>), TerminalSlotError> {
+        if self.expected.is_none() {
+            return Err(TerminalSlotError::Rejected(VfsError::InvalidInput));
+        }
+        self.install(attr, true)
+    }
+
+    fn install(
+        &self,
+        attr: CreateAttr,
+        replace: bool,
+    ) -> Result<(Location, VfsResult<()>), TerminalSlotError> {
+        let change = self
+            .expected
+            .as_ref()
+            .map(|entry| entry.entry().begin_name_change())
+            .transpose()
+            .map_err(TerminalSlotError::Rejected)?;
         let write = self
             .parent
             .mountpoint()
             .reserve_terminal_write()
             .map_err(TerminalSlotError::Rejected)?;
-        let installed = self
-            .backend
-            .create_regular(attr)
-            .map_err(|error| match error {
-                TerminalSlotError::Unsupported | TerminalSlotError::Reobserve => {
-                    TerminalSlotError::Committed(VfsError::BadState)
-                }
-                error => error,
-            })?;
+        let installed = if replace {
+            self.backend.replace_whiteout(attr)
+        } else {
+            self.backend.create_regular(attr)
+        }
+        .map_err(|error| match error {
+            TerminalSlotError::Unsupported | TerminalSlotError::Reobserve => {
+                TerminalSlotError::Committed(VfsError::BadState)
+            }
+            error => error,
+        })?;
         if !installed
             .entry
             .is_linked_at(self.parent.entry(), &self.name)
@@ -161,8 +355,13 @@ impl NativeMissingLease {
             .entry()
             .as_dir()
             .map_err(TerminalSlotError::Committed)?
-            .publish_native_entry(&self.name, installed.entry.clone());
+            .publish_native_entry(
+                &self.name,
+                installed.entry.clone(),
+                self.expected.as_ref().map(Location::entry),
+            );
         drop(write);
+        drop(change);
         drop(retired);
         Ok((self.parent.wrap(installed.entry), installed.status))
     }

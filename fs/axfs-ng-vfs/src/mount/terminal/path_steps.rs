@@ -24,7 +24,7 @@ pub struct TerminalComponent {
     name: String,
     backing: Location,
     visible: Location,
-    ordered_backing: bool,
+    admissible_binding: bool,
     covers: Vec<ObservedMountEdge>,
 }
 
@@ -34,14 +34,12 @@ impl TerminalComponent {
     pub fn lookup(parent: &Location, name: &str) -> VfsResult<Self> {
         let name = ValidatedName::parse(name)?;
         let backing = parent.wrap(parent.entry().as_dir()?.lookup(name.as_str())?);
-        let ordered_backing = backing
-            .entry()
-            .is_ordered_backing_at(parent.entry(), name.as_str());
+        let admissible_binding = backing.has_admissible_binding(parent, name.as_str())?;
         let mut covers = Vec::new();
         let visible = backing
             .clone()
             .resolve_mountpoint_with(|parent, key, child| {
-                if ordered_backing {
+                if admissible_binding {
                     covers.push(ObservedMountEdge {
                         parent: parent.clone(),
                         key: key.clone(),
@@ -54,7 +52,7 @@ impl TerminalComponent {
             name: name.as_str().to_owned(),
             backing,
             visible,
-            ordered_backing,
+            admissible_binding,
             covers,
         })
     }
@@ -71,7 +69,7 @@ impl TerminalComponent {
 
     /// Keeps this lookup's exact directory binding, without another lookup.
     pub fn into_directory_edge(self) -> Option<TerminalAncestor<'static>> {
-        (self.ordered_backing && self.visible.ptr_eq(&self.backing) && self.visible.is_dir())
+        (self.admissible_binding && self.visible.ptr_eq(&self.backing) && self.visible.is_dir())
             .then_some(TerminalAncestor {
                 parent: self.parent,
                 name: Cow::Owned(self.name),
@@ -86,7 +84,7 @@ impl TerminalComponent {
         if self.covers.is_empty() {
             return self.into_directory_edge().map(TerminalPathStep::Descend);
         }
-        (self.ordered_backing && self.backing.is_dir() && self.visible.is_dir()).then_some(
+        (self.admissible_binding && self.backing.is_dir() && self.visible.is_dir()).then_some(
             TerminalPathStep::CrossMount(TerminalMountCrossing {
                 parent: self.parent,
                 name: self.name,
@@ -106,7 +104,7 @@ impl TerminalComponent {
         self,
         scope: &'a TerminalPathScope<'a>,
     ) -> VfsResult<Option<TerminalSymlink<'a>>> {
-        if !self.ordered_backing || !self.visible.ptr_eq(&self.backing) {
+        if !self.admissible_binding || !self.visible.ptr_eq(&self.backing) {
             return Ok(None);
         }
         let Ok(link) = self.visible.entry().as_symlink() else {
@@ -537,7 +535,9 @@ impl<'a> TerminalPathScope<'a> {
                              input| {
             if !Arc::ptr_eq(parent.mountpoint(), selected.mountpoint())
                 || !core::ptr::addr_eq(parent.entry().filesystem(), selected.entry().filesystem())
-                || !selected.entry().has_ordered_backing_binding()
+                || !selected
+                    .has_admissible_binding(parent, name.as_str())
+                    .map_err(TerminalSlotError::Rejected)?
             {
                 return Err(TerminalSlotError::Unsupported);
             }
