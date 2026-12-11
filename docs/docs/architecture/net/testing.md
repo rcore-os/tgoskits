@@ -198,7 +198,9 @@ Socket 数据面用例从 StarryOS 用户态调用真实 syscall，覆盖连接�
 
 | 测试 | 位置 | 覆盖点 |
 | --- | --- | --- |
-| `syscall-test-socket-dataplane` | `test-suit/starryos/qemu/standard/system/network` | TCP/UDP/raw socket 数据面基础行为 |
+| `syscall-test-socket-dataplane` | `test-suit/starryos/qemu/standard/system/network` | Unix 抽象地址按 socket 类型连接及投递，`sendto`、`recvfrom`、`sendmsg` |
+| LTP `socket01`、`socketpair02` | `test-suit/starryos/qemu/standard/system/ltp` | 套接字创建、类型错误和 Unix socketpair 参数 |
+| LTP `recvmsg02` | `test-suit/starryos/qemu/standard/system/ltp` | IPv6 UDP 的 `recvmsg(MSG_PEEK)` 返回非负值 |
 | LTP `epoll_wait01` | `test-suit/starryos/qemu/standard/system/ltp` | pipe LT 读写就绪、fd 与事件位；不承接原 TCP send 后对端 EPOLLET 通知 |
 | `test-tcp-napi-runtime` | `test-suit/starryos/qemu/standard/system/test-tcp-napi-runtime` | blocking/nonblocking connect+accept、send/recv、poll/epoll、peer close、socket wait 的 signal/EINTR |
 | `bugfix-bug-ip-mtu-discover-udp-flush` | `test-suit/starryos/qemu/standard/system/network` | `IP_MTU_DISCOVER` 读回和 UDP send 后立即 close 的交付 |
@@ -216,7 +218,6 @@ Linux 管理 ABI 用例验证 ioctl、rtnetlink 和 procfs 是否观察到同一
 | `bugfix-bug-netlink-getlink` | `test-suit/starryos/qemu/standard/system/network` | `RTM_GETLINK`、`SIOCGIFTXQLEN`、link 属性 |
 | `bugfix-bug-netlink-getaddr` | `test-suit/starryos/qemu/standard/system/network` | `RTM_GETADDR`、loopback address、link/address dump |
 | `c-regression-test-netlink-rtnetlink` | `test-suit/starryos/qemu/standard/system/network` | route dump、IPv4 `RTM_NEWADDR/DELADDR` 及错误映射 |
-| `c-regression-test-socket-device-ioctl` | `test-suit/starryos/qemu/standard/system/network` | 跨 socket family 的 `SIOCGIFNAME`/device ioctl |
 | `bugfix-bug-proc-net-arp` | `test-suit/starryos/qemu/standard/system/network` | `/proc/net/arp` 格式和真实 device 字段 |
 | `syscall-test-procstats` | `test-suit/starryos/qemu/standard/system/fs` | `/proc/net/dev` 列格式与 loopback 真实计数增长 |
 
@@ -234,7 +235,10 @@ AF_PACKET 测试关注接口选择、二层地址和 frame 收发，与普通 `S
 | --- | --- | --- |
 | `bugfix-bug-packet-arping` | `test-suit/starryos/qemu/standard/system/network` | `AF_PACKET` bind、`SIOCGIFINDEX`、`RTM_GETLINK` 一致性、模拟 gateway ARP reply |
 
-Unix 辅助数据与 peek 相关回归包括 `bugfix-socket-timestamp`、`test-unix-msg-peek`、`test-unix-scm-rights` 和 `test-unix-cmsg-byte-marks`，均位于 `test-suit/starryos/qemu/standard/system/`。
+Unix 辅助数据回归包括 `bugfix-socket-timestamp` 和 `test-unix-scm-rights`，均位于
+`test-suit/starryos/qemu/standard/system/`。原 `test-unix-msg-peek` 和
+`test-unix-cmsg-byte-marks` 迁移到 LTP `recvmsg02`。该用例验证 IPv6 UDP 的
+`MSG_PEEK` 调用返回非负值。原来的 Unix 消息内容、流字节偏移和辅助数据断言随原程序退出。
 原 `bugfix-unix-passcred` 已部分迁移到 LTP `getsockopt02`，只承接 `SO_PEERCRED` 的
 对端 PID 检查；其 `SO_PASSCRED`/`SCM_CREDENTIALS` 自动投递、PID namespace 映射等
 断言未被该用例保留。

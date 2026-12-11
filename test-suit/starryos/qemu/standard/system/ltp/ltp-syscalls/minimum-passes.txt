@@ -1,4 +1,52 @@
 # LTP 20260529 source-derived minimum TPASS counts, not previous run totals.
+# dup3_01: two close-on-exec flag settings checked with F_GETFD.
+dup3_01 2
+# dup3_02: two identical descriptor cases and one invalid flags case.
+dup3_02 3
+# getrlimit01: one assertion per Linux resource type.
+getrlimit01 16
+# getrlimit02: one invalid output address and one invalid resource type.
+getrlimit02 2
+# syslog12: six errno cases across operations, arguments, and permissions.
+syslog12 6
+# unshare01: three namespace and fd/fs flag combinations.
+unshare01 3
+# unshare02: invalid flags and one unprivileged namespace attempt.
+unshare02 2
+# close_range02: range endpoints, two invalid inputs, empty range, CLOEXEC and UNSHARE.
+close_range02 11
+# dup201: four invalid source or target descriptors.
+dup201 4
+# dup202: six access modes across the duplicated descriptors.
+dup202 6
+# dup203: two targets, each checking file contents and cleared CLOEXEC.
+dup203 4
+# epoll_ctl01: event checks for ADD, MOD and DEL.
+epoll_ctl01 3
+# mremap01: expanded mapping is writable and can be synchronized.
+mremap01 1
+# mremap02: unaligned address is rejected.
+mremap02 1
+# mremap03: unmapped region is rejected.
+mremap03 1
+# msync01: MS_ASYNC and read-back content check.
+msync01 1
+# msync02: MS_INVALIDATE and mapped-content check.
+msync02 1
+# personality01: 18 common settings, plus PER_LINUX32 on x86_64.
+personality01 18
+# sendfile02: two explicit file offsets.
+sendfile02 2
+# sendfile03: four invalid descriptor or access-mode combinations.
+sendfile03 4
+# setgroups02: set the group, read its count and compare the GID.
+setgroups02 3
+# waitid02: missing event selection returns EINVAL.
+waitid02 1
+# waitid03: no child returns ECHILD.
+waitid03 1
+# waitid04: WNOHANG returns zero and leaves si_pid zero while the child runs.
+waitid04 2
 # execve03.c: tst_test.tcnt = ARRAY_SIZE(tcases), with six errno cases.
 # https://github.com/linux-test-project/ltp/blob/20260529/testcases/kernel/syscalls/execve/execve03.c
 execve03 6
@@ -10,6 +58,16 @@ sched_get_priority_min01 6
 # sched_get_priority_{max,min}02.c: invalid policy must return EINVAL.
 sched_get_priority_max02 1
 sched_get_priority_min02 1
+# accept01: five invalid descriptor, socket, or address cases.
+accept01 5
+# kill05: signal delivery to a process owned by another user fails with EPERM.
+kill05 1
+# kill06: the signal from kill() to the process group is observed by wait.
+kill06 1
+# pidfd_open01: opens a pidfd for self and checks close-on-exec.
+pidfd_open01 1
+# pidfd_open03: poll on a child pidfd observes readiness after the child exits.
+pidfd_open03 1
 # alarm02.c: three settings, each with arm and cancel assertions.
 alarm02 6
 # alarm05.c: arm, replace, and delivered signal count.
@@ -272,3 +330,100 @@ rt_sigqueueinfo02 3
 rt_sigtimedwait01 19
 # setrlimit02.c: invalid resource and unprivileged hard-limit increase.
 setrlimit02 2
+# bind03: bound socket, occupied pathname, and no leftover pathname.
+bind03 3
+# fallocate02: eight entries in test_data.
+fallocate02 8
+# msgctl02: IPC_SET succeeds and IPC_STAT returns the new queue size.
+msgctl02 2
+# msgctl03: IPC_RMID succeeds and IPC_STAT on the removed ID returns EINVAL.
+msgctl03 2
+# rt_sigaction02/03: five flag combinations for each of musl's 30 RT signals.
+rt_sigaction02 150
+rt_sigaction03 150
+# sigaction02: invalid signal, SIGKILL and SIGSTOP. The build disables the libc bad-pointer cases.
+sigaction02 3
+# setpgid01: four parent assertions and three child assertions.
+setpgid01 7
+# setpgid02: invalid PGID, parent target and nonexistent process group.
+setpgid02 3
+# setpgid03: session leader, different session and child after exec.
+setpgid03 3
+# sysinfo01: syscall success, uptime, load averages and six memory checks.
+sysinfo01 9
+# sysinfo02: bad output address returns EFAULT.
+sysinfo02 1
+# uname01: successful call and Linux sysname.
+uname01 2
+# uname02: bad output address returns EFAULT.
+uname02 1
+# getpriority01: query process, process group, and user.
+getpriority01 3
+# getpriority02: invalid selector and missing process, group, and user.
+getpriority02 4
+# readlinkat01: six path/descriptor combinations, two assertions each.
+readlinkat01 12
+# sched_setaffinity01: bad address, empty mask, missing task, and permission failure.
+sched_setaffinity01 4
+# setpriority02: four invalid arguments and three permission checks.
+setpriority02 7
+# inotify_init1_01: two descriptors and their close-on-exec states.
+inotify_init1_01 4
+# inotify_init1_02: two descriptors and their nonblocking states.
+inotify_init1_02 4
+# fstatfs01: one regular file and one pipe on ext4, vfat and tmpfs.
+fstatfs01 6
+# sync_file_range01: invalid descriptor, file type, offset, length and flags.
+sync_file_range01 5
+# clone302: struct size and eleven argument validation cases.
+clone302 12
+# getpeername01: seven descriptor, connection, length and address errors.
+getpeername01 7
+# getsockname01: six descriptor, address and length errors.
+getsockname01 6
+# ioctl03: four features advertised by TUNGETFEATURES.
+ioctl03 4
+# memfd_create02: fourteen name and flag cases.
+memfd_create02 14
+# setgid01: changing to the current group succeeds.
+setgid01 1
+# setgid02: an unprivileged caller cannot change to the root group.
+setgid02 1
+# setns02: UTS and IPC checks on clone and unshare paths.
+setns02 8
+# delete_module02: five errno checks for names, bad memory and permission.
+delete_module02 5
+# fsopen01: two mount sequences per filesystem, with and without FSOPEN_CLOEXEC.
+fsopen01 6
+# shmctl08: six checks while changing and restoring mode and observing ctime.
+shmctl08 6
+# shmdt01: attachment count decrements and the mapping is removed.
+shmdt01 2
+# shmdt02: reject an unmapped address and an unaligned address.
+shmdt02 2
+# shmget04: read, write and read/write permission failures.
+shmget04 3
+# setns01: five error cases across IPC, mount, net, PID and UTS namespaces.
+setns01 25
+# listen01: three invalid descriptor, file-type and UDP socket checks.
+listen01 3
+# open_tree01: two open_tree flag combinations per filesystem.
+open_tree01 6
+# LTP 20260529 testcases/kernel/syscalls/chdir/chdir04.c: complete upstream assertions.
+chdir04 3
+# LTP 20260529 testcases/kernel/syscalls/chroot/chroot03.c: complete upstream assertions.
+chroot03 5
+# LTP 20260529 testcases/kernel/syscalls/connect/connect01.c: complete upstream assertions.
+connect01 7
+# LTP 20260529 testcases/kernel/syscalls/name_to_handle_at/name_to_handle_at02.c: complete upstream assertions.
+name_to_handle_at02 9
+# LTP 20260529 testcases/kernel/syscalls/pause/pause02.c: complete upstream assertions.
+pause02 1
+# LTP 20260529 testcases/kernel/syscalls/socket/socket01.c: complete upstream assertions.
+socket01 9
+# LTP 20260529 testcases/kernel/syscalls/mknod/mknod01.c: complete upstream assertions.
+mknod01 7
+# LTP 20260529 testcases/kernel/syscalls/stat/stat02.c: complete upstream assertions.
+stat02 2
+# LTP 20260529 testcases/kernel/syscalls/statfs/statfs02.c: complete upstream assertions.
+statfs02 6

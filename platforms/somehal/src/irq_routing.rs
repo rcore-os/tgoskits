@@ -114,6 +114,29 @@ pub(super) const fn external_vector_failure_policy(err: IrqError) -> ExternalVec
     }
 }
 
+/// Install the sole supervisor external backend without starting a conflicting
+/// candidate's register setup. An unsuccessful setup leaves the slot empty.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) fn publish_riscv_external_backend<T>(
+    backend: &ax_lazyinit::OnceLock<T>,
+    setup: impl FnOnce() -> Result<T, rdrive::probe::OnProbeError>,
+) -> Result<(), rdrive::probe::OnProbeError> {
+    use rdrive::probe::OnProbeError;
+
+    let mut installed = false;
+    backend.get_or_try_init(|| {
+        let controller = setup()?;
+        installed = true;
+        Ok::<_, OnProbeError>(controller)
+    })?;
+    if !installed {
+        return Err(OnProbeError::Unsupported(
+            "multiple RISC-V supervisor external interrupt controllers",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(any(test, target_arch = "riscv64"))]
 pub(crate) const RISCV_INTERRUPT_BIT: usize = 1usize << (usize::BITS as usize - 1);
 #[cfg(any(test, target_arch = "riscv64"))]
@@ -126,7 +149,7 @@ pub(crate) const RISCV_S_EXT_CAUSE: usize = 9;
 pub(crate) const RISCV_S_SOFT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_SOFT_CAUSE;
 #[cfg(any(test, target_arch = "riscv64"))]
 pub(crate) const RISCV_S_TIMER_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_TIMER_CAUSE;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(test)]
 pub(crate) const RISCV_S_EXT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_EXT_CAUSE;
 
 #[cfg(any(test, target_arch = "riscv64"))]
@@ -326,6 +349,23 @@ mod tests {
             external_vector_failure_policy(IrqError::Controller),
             ExternalVectorResolveFailure::Complete
         );
+    }
+
+    #[test]
+    fn riscv_backend_retries_failed_setup_and_never_runs_conflicting_setup() {
+        use rdrive::probe::OnProbeError;
+
+        let selected = ax_lazyinit::OnceLock::new();
+        let failing_setup = || Err(OnProbeError::other("invalid register window"));
+        assert!(publish_riscv_external_backend(&selected, failing_setup).is_err());
+        assert!(selected.get().is_none());
+
+        publish_riscv_external_backend(&selected, || Ok(IrqDomainId(7))).unwrap();
+        let conflict = publish_riscv_external_backend(&selected, || {
+            panic!("a conflicting setup must not access the controller")
+        });
+        assert!(matches!(conflict, Err(OnProbeError::Unsupported(_))));
+        assert_eq!(selected.get(), Some(&IrqDomainId(7)));
     }
 
     #[test]

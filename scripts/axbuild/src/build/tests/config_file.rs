@@ -140,7 +140,8 @@ fn input_schema_matches_the_actual_overlay_boundary() {
 fn independent_cargo_environments_keep_runtime_fallback_local() {
     let first: StarryConfig = parse_build_config(
         Path::new("first.toml"),
-        "max_cpu_num = 2\n[runtime]\ntask_stack_size = 0x50000\nscheduler_tick_ms = 5",
+        "max_cpu_num = 2\n[runtime]\ntask_stack_size = 0x50000\nscheduler_tick_ms = 5\nnohz_full \
+         = '1'",
     )
     .unwrap();
     let second: StarryConfig = parse_build_config(Path::new("second.toml"), "").unwrap();
@@ -148,6 +149,7 @@ fn independent_cargo_environments_keep_runtime_fallback_local() {
         smp: Some("4".into()),
         task_stack_size: Some("0x60000".into()),
         scheduler_tick_ms: Some("7".into()),
+        nohz_full: Some("1-3".into()),
     };
     let first_runtime =
         resolve_runtime(first.common.max_cpu_num, first.common.runtime, &env).unwrap();
@@ -165,6 +167,8 @@ fn independent_cargo_environments_keep_runtime_fallback_local() {
     };
     let first = cargo(first.common, first_runtime);
     let second = cargo(second.common, second_runtime);
+    assert_eq!(first.env["AX_NOHZ_FULL"], "1");
+    assert_eq!(second.env["AX_NOHZ_FULL"], "1,2,3");
     assert_eq!(
         (
             &first.env["SMP"],

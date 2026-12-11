@@ -131,7 +131,7 @@ ArceOS Rust QEMU 的发现与 runner 契约见 [`arceos-test-adapter`](../arceos
 ```bash
 cargo xtask starry test qemu --arch riscv64 -c <case>
 cargo xtask starry test qemu --arch aarch64 -c qemu/system/<subcase>
-cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-rt_sigpending
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/rt_sigprocmask01
 cargo xtask starry app qemu -t stress/git --arch riscv64
 cargo xtask starry test board --board orangepi-5-plus --test-case <case>
 ```

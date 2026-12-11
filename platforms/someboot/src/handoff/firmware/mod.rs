@@ -1,55 +1,71 @@
 //! Standard firmware LoadOptions and Linux LoadFile2 publication.
-use core::ffi::c_void;
+use core::{ffi::c_void, mem};
 
 use uefi::{Handle, Status, boot};
 
 use crate::{
-    boot_resources::{Allocation, PhysicalRange},
+    boot_resources::{PhysicalRange, boot_services_active},
     handoff::{
-        HandoffError, HandoffSpec, transaction::Transaction,
+        HandoffError, HandoffGuard, HandoffSpec, rollback,
         uefi_protocol::options::PreparedLoadOptions,
     },
 };
+
+mod exit;
 mod metadata;
 mod options;
 mod payload;
 
-pub struct PreparedHandoff {
+/// Firmware publication and its rollback state.
+pub struct PreparedHandoff<G> {
     image: PhysicalRange,
     options: Option<options::InstalledLoadOptions>,
-    _payload: payload::PublishedPayload,
-    _metadata: Option<metadata::Publication>,
-    _transaction: Transaction,
+    payload: Option<payload::PublishedPayload>,
+    metadata: Option<metadata::Publication>,
+    exit_watch: Option<exit::ExitWatch>,
+    guard: Option<HandoffGuard<G>>,
 }
-impl PreparedHandoff {
-    pub fn prepare(
-        spec: HandoffSpec<'_>,
-        archive: Option<Allocation>,
-    ) -> Result<Self, HandoffError> {
+
+impl<G> PreparedHandoff<G> {
+    /// Installs the requested handoff under the caller's exclusive guard.
+    pub fn prepare(spec: HandoffSpec<'_>, guard: HandoffGuard<G>) -> Result<Self, HandoffError> {
         spec.validate()?;
-        // Reserved-arena archives belong to the post-EBS adapter; native EFI
-        // publishes the borrowed source through its Linux LoadFile2 provider.
-        if archive.is_some() || !boot_services_active() {
+        if !boot_services_active() {
             return Err(HandoffError::Unavailable);
         }
-        let transaction = Transaction::begin()?;
-        let options = PreparedLoadOptions::new(spec.cmdline)?;
-        let payload = payload::prepare_uploaded(spec.initramfs)
-            .and_then(payload::PreparedPayload::publish)
-            .map_err(payload_error)?;
-        let metadata = spec
-            .metadata
-            .map(|_| metadata::Publication::install(spec))
-            .transpose()?;
-        let options = options::InstalledLoadOptions::install(options)?;
-        Ok(Self {
+        let mut handoff = Self {
             image: spec.image,
-            options: Some(options),
-            _payload: payload,
-            _metadata: metadata,
-            _transaction: transaction,
-        })
+            options: None,
+            payload: None,
+            metadata: None,
+            exit_watch: None,
+            guard: Some(guard),
+        };
+        if let Err(error) = handoff.install(spec) {
+            handoff.rollback()?;
+            return Err(error);
+        }
+        Ok(handoff)
     }
+
+    fn install(&mut self, spec: HandoffSpec<'_>) -> Result<(), HandoffError> {
+        let options = PreparedLoadOptions::new(spec.cmdline)?;
+        self.exit_watch = Some(exit::ExitWatch::install()?);
+        self.payload = payload::prepare_uploaded(spec.initramfs)?;
+        if let Some(payload) = self.payload.as_mut() {
+            payload.publish()?;
+            log::info!(
+                "linux_initrd_provider_ready: archive_bytes={}",
+                spec.initramfs.map_or(0, <[u8]>::len),
+            );
+        }
+        if spec.metadata.is_some() {
+            self.metadata = Some(metadata::Publication::install(spec)?);
+        }
+        self.options = Some(options::InstalledLoadOptions::install(options)?);
+        Ok(())
+    }
+
     /// Invokes a validated EFI entry while retaining all published buffers.
     ///
     /// # Safety
@@ -66,32 +82,80 @@ impl PreparedHandoff {
         let entry: extern "efiapi" fn(Handle, *const c_void) -> Status =
             unsafe { core::mem::transmute(address) };
         let status = entry(boot::image_handle(), system.as_ptr().cast());
-        log::info!("uefi_entry_returned: {status:?}");
+        if self.services_active() {
+            log::info!("uefi_entry_returned: {status:?}");
+        }
         if status == Status::SUCCESS {
             Ok(())
         } else {
             Err(HandoffError::Firmware(status.0))
         }
     }
-}
-impl Drop for PreparedHandoff {
-    fn drop(&mut self) {
-        if let Some(options) = self.options.take() {
-            let _ = options.restore();
-        }
+
+    /// Revokes the publication before releasing the caller's guard.
+    ///
+    /// A rollback error leaves firmware-referenced data and the guard live.
+    /// The caller must terminate the boot attempt and reset before publishing again.
+    pub fn finish(mut self) -> Result<(), HandoffError> {
+        self.rollback()
     }
-}
-fn payload_error(error: payload::PayloadError) -> HandoffError {
-    match error {
-        payload::PayloadError::Allocation(status) | payload::PayloadError::Install(status) => {
-            HandoffError::Firmware(status.0)
+
+    fn services_active(&self) -> bool {
+        !self
+            .exit_watch
+            .as_ref()
+            .is_some_and(exit::ExitWatch::exited)
+            && boot_services_active()
+    }
+
+    fn rollback(&mut self) -> Result<(), HandoffError> {
+        let Some(guard) = self.guard.take() else {
+            return Ok(());
+        };
+        if !self.services_active() {
+            // The firmware may still hold these pointers. No Boot Services
+            // calls or EFI allocator drops are valid after the transition.
+            mem::forget((
+                self.options.take(),
+                self.payload.take(),
+                self.exit_watch.take(),
+            ));
+            let _ = self.metadata.take();
+            return rollback::finish(
+                guard,
+                [Err(HandoffError::RollbackFailed(Status::ABORTED.0))],
+            );
         }
+        rollback::finish(
+            guard,
+            [
+                self.options
+                    .take()
+                    .map_or(Ok(()), options::InstalledLoadOptions::restore),
+                self.metadata
+                    .take()
+                    .map_or(Ok(()), metadata::Publication::revoke),
+                self.payload
+                    .take()
+                    .map_or(Ok(()), payload::PublishedPayload::revoke),
+                self.exit_watch
+                    .take()
+                    .map_or(Ok(()), exit::ExitWatch::close),
+            ],
+        )
     }
 }
 
-fn boot_services_active() -> bool {
-    uefi::table::system_table_raw().is_some_and(|table| {
-        // SAFETY: EFI retains this table; EBS clears its BootServices pointer.
-        !unsafe { table.as_ref() }.boot_services.is_null()
-    })
+impl<G> Drop for PreparedHandoff<G> {
+    fn drop(&mut self) {
+        if self.guard.is_none() {
+            return;
+        }
+        let can_log = self.services_active();
+        if let Err(error) = self.rollback()
+            && can_log
+        {
+            log::error!("{error}");
+        }
+    }
 }

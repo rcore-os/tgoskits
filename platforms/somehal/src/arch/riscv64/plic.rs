@@ -2,29 +2,26 @@ use alloc::{format, vec, vec::Vec};
 use core::{num::NonZeroU32, ptr::NonNull};
 
 use ax_riscv_plic::{PLICRegs, Plic, PlicIrqHandler};
-use kernutil::StaticCell;
 use rdif_intc::Interface;
 use rdrive::{
-    Device, DriverGeneric, Phandle, module_driver,
-    probe::{OnProbeError, fdt::NodeType},
+    DriverGeneric, Phandle, module_driver,
+    probe::OnProbeError,
     register::{FdtInfo, ProbeFdt},
 };
-use riscv::register::{sie, sip};
-use sbi_rt::HartMask;
 
+use super::irq::{ExternalIrqBackend, external_backend, install_backend};
 use crate::{
     common::ioremap,
-    irq_routing::{
-        RISCV_S_EXT_IRQ, RISCV_S_SOFT_IRQ, RISCV_S_TIMER_IRQ, RiscvTrapIrq, classify_riscv_trap,
-        riscv_plic_hwirq_from_source, riscv_source_from_plic_hwirq,
-    },
+    irq::{IrqDomainId, IrqError, IrqId},
+    irq_routing::{riscv_plic_hwirq_from_source, riscv_source_from_plic_hwirq},
 };
 
 const SUPERVISOR_EXTERNAL_INTERRUPT: u32 = 9;
 const DEFAULT_PRIORITY: u32 = 1;
 const DEFAULT_PLIC_SIZE: usize = 0x400_0000;
 
-static IRQ_HANDLER: StaticCell<RiscvPlicIrqHandler> = StaticCell::uninit();
+const MAX_PLIC_SOURCES: usize = 1023;
+const MAX_PLIC_CONTEXTS: usize = 15872;
 
 module_driver!(
     name: "RISC-V PLIC",
@@ -40,307 +37,131 @@ module_driver!(
     }],
 );
 
-pub fn systick_irq() -> rdrive::IrqId {
-    RISCV_S_TIMER_IRQ.into()
-}
-
-pub fn local_irq_set_enable(irq: rdrive::IrqId, enable: bool) -> Result<(), crate::irq::IrqError> {
-    let raw: usize = irq.into();
-    match raw {
-        RISCV_S_TIMER_IRQ => unsafe {
-            if enable {
-                sie::set_stimer();
-            } else {
-                sie::clear_stimer();
-            }
-            Ok(())
-        },
-        RISCV_S_SOFT_IRQ => unsafe {
-            if enable {
-                sie::set_ssoft();
-            } else {
-                sie::clear_ssoft();
-            }
-            Ok(())
-        },
-        RISCV_S_EXT_IRQ => unsafe {
-            if enable {
-                sie::set_sext();
-            } else {
-                sie::clear_sext();
-            }
-            Ok(())
-        },
-        other => {
-            warn!("unsupported RISC-V local IRQ {other:#x}");
-            Err(crate::irq::IrqError::InvalidIrq)
-        }
-    }
-}
-
-pub fn irq_set_affinity(
-    hwirq: rdif_intc::HwIrq,
+pub(super) fn irq_set_affinity(
+    irq: IrqId,
     affinity: crate::irq::IrqAffinity,
-) -> Result<(), crate::irq::IrqError> {
-    let source = NonZeroU32::new(hwirq.0).ok_or(crate::irq::IrqError::InvalidIrq)?;
-    with_plic("setting PLIC IRQ affinity", |plic| {
-        plic.set_source_affinity(source, affinity)
-    })
-    .flatten()
-    .ok_or(crate::irq::IrqError::InvalidIrq)
+) -> Result<(), IrqError> {
+    let intc = crate::irq::intc_by_domain(irq.domain)?;
+    let mut intc = intc.lock().map_err(|_| IrqError::Controller)?;
+    let plic = intc.typed_mut::<RiscvPlic>().ok_or(IrqError::Controller)?;
+    let source = NonZeroU32::new(irq.hwirq.0).ok_or(IrqError::InvalidIrq)?;
+    plic.set_source_affinity(source, affinity)
+        .ok_or(IrqError::InvalidIrq)
 }
 
-enum Completion {
-    None,
-    Plic(PlicClaim),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 pub(super) struct PlicClaim {
+    handler: &'static RiscvPlicIrqHandler,
     context: usize,
     source: NonZeroU32,
 }
 
 impl PlicClaim {
-    const fn new(context: usize, source: NonZeroU32) -> Self {
-        Self { context, source }
-    }
-
     pub(super) const fn into_parts(self) -> (usize, NonZeroU32) {
         (self.context, self.source)
     }
-}
 
-pub struct ActiveIrq {
-    irq: rdrive::IrqId,
-    completion: Completion,
-}
-
-impl ActiveIrq {
-    pub fn id(&self) -> rdrive::IrqId {
-        self.irq
-    }
-
-    pub(super) fn take_plic_claim(&mut self) -> Option<PlicClaim> {
-        match core::mem::replace(&mut self.completion, Completion::None) {
-            Completion::None => None,
-            Completion::Plic(claim) => Some(claim),
-        }
-    }
-}
-
-impl Drop for ActiveIrq {
-    fn drop(&mut self) {
-        if let Some(claim) = self.take_plic_claim() {
-            complete_external_irq_claim(claim);
-        }
-    }
-}
-
-pub fn begin_irq(raw: usize) -> Option<ActiveIrq> {
-    match classify_riscv_trap(raw) {
-        RiscvTrapIrq::Timer => Some(ActiveIrq {
-            irq: RISCV_S_TIMER_IRQ.into(),
-            completion: Completion::None,
-        }),
-        RiscvTrapIrq::Ipi => {
-            unsafe {
-                sip::clear_ssoft();
-            }
-            Some(ActiveIrq {
-                irq: RISCV_S_SOFT_IRQ.into(),
-                completion: Completion::None,
-            })
-        }
-        RiscvTrapIrq::External => begin_external_irq(),
-        RiscvTrapIrq::UnknownInterrupt { cause } => {
-            warn!("unsupported RISC-V interrupt cause {cause}");
-            None
-        }
-        RiscvTrapIrq::BareSource(source) => {
-            warn!("ignore bare RISC-V PLIC source {source} outside external interrupt claim path");
-            None
-        }
-    }
-}
-
-fn begin_external_irq() -> Option<ActiveIrq> {
-    let claim = claim_external_irq()?;
-    let (_, source) = claim.into_parts();
-    Some(ActiveIrq {
-        irq: (source.get() as usize).into(),
-        completion: Completion::Plic(claim),
-    })
-}
-
-fn complete_external_irq_claim(claim: PlicClaim) {
-    if let Some(handler) = get_irq_handler() {
-        handler.complete_claim(claim);
-    } else {
-        warn!("RISC-V PLIC IRQ handler is not registered when completing external IRQ");
-    }
-}
-
-pub fn secondary_init_intc(cpu_idx: usize) {
-    if let Some(handler) = get_irq_handler() {
-        handler.init_context(cpu_idx);
-    }
-    enable_local_interrupts();
-}
-
-pub fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), crate::irq::IrqError> {
-    let hart_id = someboot::smp::cpu_idx_to_id(cpu_id).ok_or(crate::irq::IrqError::InvalidCpu)?;
-    // An SBI IPI is only a doorbell. Complete the shared-memory publication
-    // before entering firmware, whose later MMIO/IMSIC operation may otherwise
-    // become visible to the target hart first under RVWMO.
-    ax_cpu::barrier::data_fence();
-    let res = sbi_rt::send_ipi(HartMask::from_mask_base(1, hart_id));
-    if res.is_ok() {
-        Ok(())
-    } else {
-        Err(crate::irq::IrqError::Controller)
+    pub(super) fn complete(self) {
+        self.handler.inner.complete(self.context, self.source);
     }
 }
 
 fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let (info, dev) = probe.into_parts();
+    let contexts = parse_supervisor_contexts(&info)?;
+    let Some(last_context) = contexts.iter().flatten().copied().max() else {
+        // A machine-only PLIC has no context this backend may touch.
+        return Ok(());
+    };
     let reg = info
         .node
         .regs()
         .into_iter()
         .next()
         .ok_or_else(|| OnProbeError::other(format!("[{}] has no reg", info.node.name())))?;
-    let mmio = ioremap(
-        reg.address,
-        reg.size.unwrap_or(DEFAULT_PLIC_SIZE as u64) as usize,
-    )
-    .map_err(|err| OnProbeError::other(format!("failed to map PLIC: {err:?}")))?;
-    let plic = unsafe {
-        Plic::new(
-            NonNull::new(mmio.as_ptr() as *mut PLICRegs)
-                .ok_or_else(|| OnProbeError::other("PLIC MMIO mapping is null"))?,
+    let size = reg.size.unwrap_or(DEFAULT_PLIC_SIZE as u64);
+    let required_size = (0x20_0000 + last_context * 0x1000 + 8) as u64;
+    if size < required_size || reg.address & 3 != 0 || reg.address.checked_add(size).is_none() {
+        return Err(OnProbeError::other(
+            "PLIC register window does not cover its supervisor contexts",
+        ));
+    }
+    let ndev = match info.node.as_node().get_property("riscv,ndev") {
+        Some(property) => property
+            .get_u32()
+            .map(|count| count as usize)
+            .filter(|count| (1..=MAX_PLIC_SOURCES).contains(count))
+            .ok_or_else(|| OnProbeError::other("PLIC source count must be between 1 and 1023"))?,
+        None => MAX_PLIC_SOURCES,
+    };
+    let size = usize::try_from(size)
+        .map_err(|_| OnProbeError::other("PLIC register window exceeds usize"))?;
+    install_backend(|| {
+        let mmio = ioremap(reg.address, size)
+            .map_err(|err| OnProbeError::other(format!("failed to map PLIC: {err:?}")))?;
+        let base = NonNull::new(mmio.as_ptr().cast::<PLICRegs>())
+            .ok_or_else(|| OnProbeError::other("PLIC MMIO mapping is null"))?;
+        let domain = crate::irq::alloc_irq_domain(
+            dev.descriptor.device_id(),
+            crate::irq::IrqDomainKind::RiscvPlic,
         )
-    };
-    let ndev = info
-        .node
-        .as_node()
-        .get_property("riscv,ndev")
-        .and_then(|prop| prop.get_u32())
-        .unwrap_or(1024) as usize;
-    let mut plic = plic;
-    plic.disable_all_sources(ndev);
-    let contexts = parse_supervisor_contexts(&info);
-    for context in contexts.iter().filter_map(|context| *context) {
-        plic.disable_context_sources(context);
-    }
-
-    let irq_handler = RiscvPlicIrqHandler {
-        inner: plic.irq_handler(),
-        context_by_cpu: contexts.clone(),
-    };
-    IRQ_HANDLER.init(irq_handler);
-    if let Some(handler) = get_irq_handler() {
-        handler.reset_all_contexts();
-    }
-    let plic = RiscvPlic {
-        inner: plic,
-        context_by_cpu: contexts,
-        affinity_by_source: vec![crate::irq::IrqAffinity::Any; ndev.saturating_add(1)],
-        enabled_by_source: vec![false; ndev.saturating_add(1)],
-        sources: ndev,
-    };
-    enable_local_interrupts();
-
-    let domain = crate::irq::alloc_irq_domain(
-        dev.descriptor.device_id(),
-        crate::irq::IrqDomainKind::RiscvPlic,
-    )
-    .map_err(|err| OnProbeError::other(format!("failed to register PLIC domain: {err:?}")))?;
-    dev.register(rdif_intc::Intc::new(domain, plic));
-    Ok(())
+        .map_err(|err| OnProbeError::other(format!("failed to register PLIC domain: {err:?}")))?;
+        // SAFETY: the selected PLIC owns its aligned MMIO mapping, which covers
+        // the validated sources and the supervisor contexts used by this driver.
+        let mut plic = unsafe { Plic::new(base) };
+        plic.disable_all_sources(ndev);
+        for context in contexts.iter().flatten() {
+            plic.disable_context_sources(*context);
+        }
+        let handler = RiscvPlicIrqHandler {
+            inner: plic.irq_handler(),
+            domain,
+            context_by_cpu: contexts.clone(),
+            sources: ndev,
+        };
+        dev.register(rdif_intc::Intc::new(
+            domain,
+            RiscvPlic {
+                inner: plic,
+                context_by_cpu: contexts,
+                affinity_by_source: vec![crate::irq::IrqAffinity::Any; ndev + 1],
+                enabled_by_source: vec![false; ndev + 1],
+                sources: ndev,
+            },
+        ));
+        Ok(ExternalIrqBackend::Plic(handler))
+    })
 }
 
-fn parse_supervisor_contexts(info: &FdtInfo<'_>) -> Vec<Option<usize>> {
-    let mut contexts = Vec::new();
+fn parse_supervisor_contexts(info: &FdtInfo<'_>) -> Result<Vec<Option<usize>>, OnProbeError> {
+    let mut contexts = vec![None; someboot::smp::cpu_count()];
     let Some(prop) = info.node.as_node().get_property("interrupts-extended") else {
-        return contexts;
+        return Ok(contexts);
     };
-
+    if prop.data.len() % 8 != 0 {
+        return Err(OnProbeError::other("invalid PLIC interrupts-extended"));
+    }
     let mut reader = prop.as_reader();
     let mut context = 0;
     while let (Some(phandle), Some(interrupt)) = (reader.read_u32(), reader.read_u32()) {
-        if interrupt == SUPERVISOR_EXTERNAL_INTERRUPT
-            && let Some(cpu_idx) = cpu_idx_from_intc_phandle(info, Phandle::from(phandle))
-        {
-            if contexts.len() <= cpu_idx {
-                contexts.resize(cpu_idx + 1, None);
+        if interrupt == SUPERVISOR_EXTERNAL_INTERRUPT {
+            if context >= MAX_PLIC_CONTEXTS {
+                return Err(OnProbeError::other(
+                    "PLIC supervisor context exceeds hardware limit",
+                ));
             }
-            contexts[cpu_idx] = Some(context);
+            let hart = super::cpu_hart_from_intc(info, Phandle::from(phandle))?;
+            if let Some(cpu_idx) = someboot::smp::cpu_id_to_idx(hart)
+                && contexts[cpu_idx].replace(context).is_some()
+            {
+                return Err(OnProbeError::other(
+                    "duplicate PLIC supervisor context for one CPU",
+                ));
+            }
         }
         context += 1;
     }
-    contexts
-}
-
-fn cpu_idx_from_intc_phandle(info: &FdtInfo<'_>, phandle: Phandle) -> Option<usize> {
-    let intc = info.get_by_phandle(phandle)?;
-    if let Some(cpu_idx) = intc.parent().and_then(|cpu| cpu_idx_from_cpu_node(&cpu)) {
-        return Some(cpu_idx);
-    }
-    let cpu = info.get_by_phandle(intc.as_node().interrupt_parent()?)?;
-    cpu_idx_from_cpu_node(&cpu)
-}
-
-fn cpu_idx_from_cpu_node(cpu: &NodeType<'_>) -> Option<usize> {
-    let hart_id = cpu.regs().first()?.address as usize;
-    someboot::smp::cpu_id_to_idx(hart_id)
-}
-
-fn enable_local_interrupts() {
-    unsafe {
-        sie::set_ssoft();
-        sie::set_stimer();
-        sie::set_sext();
-    }
-}
-
-fn claim_external_irq() -> Option<PlicClaim> {
-    let Some(handler) = get_irq_handler() else {
-        warn!("RISC-V PLIC IRQ handler is not registered for external IRQ");
-        return None;
-    };
-    handler.claim_current()
-}
-
-fn with_plic<R>(op: &str, f: impl FnOnce(&mut RiscvPlic) -> R) -> Option<R> {
-    let Some(intc) = get_plic() else {
-        warn!("RISC-V PLIC is not registered when {op}");
-        return None;
-    };
-    let Ok(mut intc) = intc.lock() else {
-        warn!("failed to lock RISC-V PLIC when {op}");
-        return None;
-    };
-    let Some(plic) = intc.typed_mut::<RiscvPlic>() else {
-        warn!("registered interrupt controller is not RISC-V PLIC when {op}");
-        return None;
-    };
-    Some(f(plic))
-}
-
-fn get_plic() -> Option<Device<rdif_intc::Intc>> {
-    if !rdrive::is_initialized() {
-        return None;
-    }
-    rdrive::get_one()
-}
-
-fn get_irq_handler() -> Option<&'static RiscvPlicIrqHandler> {
-    if IRQ_HANDLER.is_init() {
-        Some(&IRQ_HANDLER)
-    } else {
-        None
-    }
+    Ok(contexts)
 }
 
 struct RiscvPlic {
@@ -351,42 +172,34 @@ struct RiscvPlic {
     sources: usize,
 }
 
-struct RiscvPlicIrqHandler {
+pub(super) struct RiscvPlicIrqHandler {
     inner: PlicIrqHandler,
+    domain: IrqDomainId,
     context_by_cpu: Vec<Option<usize>>,
+    sources: usize,
 }
 
 impl RiscvPlicIrqHandler {
-    fn current_context(&self) -> Option<usize> {
-        current_context(&self.context_by_cpu)
+    pub(super) fn domain(&self) -> IrqDomainId {
+        self.domain
     }
 
-    fn init_context(&self, cpu_idx: usize) {
-        if let Some(context) = self.context_by_cpu.get(cpu_idx).and_then(|ctx| *ctx) {
-            self.init_context_by_context_id(context);
-        } else {
+    pub(super) fn validate_hwirq(&self, hwirq: rdif_intc::HwIrq) -> Result<(), IrqError> {
+        riscv_source_from_plic_hwirq(hwirq, self.sources).map(|_| ())
+    }
+
+    pub(super) fn init_context(&self, cpu_idx: usize) -> bool {
+        let Some(context) = self.context_by_cpu.get(cpu_idx).copied().flatten() else {
             warn!("PLIC supervisor context for logical CPU {cpu_idx} is not found");
-        }
-    }
-
-    fn init_context_by_context_id(&self, context: usize) {
+            return false;
+        };
         self.inner.init_by_context(context);
         trace!("PLIC context {context} initialized");
+        true
     }
 
-    fn reset_all_contexts(&self) {
-        for context in self.context_by_cpu.iter().filter_map(|context| *context) {
-            self.reset_context_by_context_id(context);
-        }
-    }
-
-    fn reset_context_by_context_id(&self, context: usize) {
-        self.inner.reset_context(context);
-        trace!("PLIC context {context} reset");
-    }
-
-    fn claim_current(&self) -> Option<PlicClaim> {
-        let Some(context) = self.current_context() else {
+    pub(super) fn claim_current(&'static self) -> Option<PlicClaim> {
+        let Some(context) = current_context(&self.context_by_cpu) else {
             warn_missing_current_context();
             return None;
         };
@@ -394,20 +207,25 @@ impl RiscvPlicIrqHandler {
             debug!("Spurious external IRQ");
             return None;
         };
-        Some(PlicClaim::new(context, source))
-    }
-
-    fn complete_claim(&self, claim: PlicClaim) {
-        self.inner.complete(claim.context, claim.source);
+        Some(PlicClaim {
+            handler: self,
+            context,
+            source,
+        })
     }
 }
 
 pub(super) fn complete_deferred_claim(context: usize, source: NonZeroU32) -> bool {
-    let Some(handler) = get_irq_handler() else {
+    let Some(ExternalIrqBackend::Plic(handler)) = external_backend() else {
         warn!("RISC-V PLIC IRQ handler is not registered when completing a deferred claim");
         return false;
     };
-    handler.complete_claim(PlicClaim::new(context, source));
+    PlicClaim {
+        handler,
+        context,
+        source,
+    }
+    .complete();
     true
 }
 
@@ -513,13 +331,6 @@ fn warn_missing_current_context() {
     } else {
         warn!("PLIC supervisor context for current logical CPU is not found");
     }
-}
-
-pub fn source_from_hwirq(hwirq: rdif_intc::HwIrq) -> Result<usize, crate::irq::IrqError> {
-    with_plic("validating PLIC hardware IRQ", |plic| {
-        plic.source_from_hwirq(hwirq)
-    })
-    .ok_or(crate::irq::IrqError::Controller)?
 }
 
 impl DriverGeneric for RiscvPlic {

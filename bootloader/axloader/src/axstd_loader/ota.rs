@@ -7,6 +7,7 @@ use std::{
     vec::Vec,
 };
 
+use ax_std::os::arceos::api::modules::ax_hal::boot::boot_resources;
 use axloader::{
     http_control::parse_update_id,
     ota::{self, Outcome, Slot, State},
@@ -15,10 +16,7 @@ use httpboot_protocol::{LoaderOtaState, OtaOutcome, OtaSource};
 use sha2::{Digest, Sha256};
 use someboot::handoff::ApplicationMetadata;
 
-use super::{
-    FIRMWARE_RESOURCE, hex,
-    image::{LoadedPe, PublishedPayload, enter_prepared},
-};
+use super::{FIRMWARE_RESOURCE, handoff, hex, image::LoadedPe};
 
 const OTA_METADATA_ID: [u8; 16] = *b"AXLOADER-OTA-V1!";
 const OTA_ROOT: &str = "axloader";
@@ -216,7 +214,7 @@ impl LaOta {
             generation: self.state.generation,
         }
         .encode();
-        let payload = PublishedPayload::with_metadata(
+        let payload = handoff::PreparedHandoff::with_metadata(
             None,
             someboot::cmdline(),
             Some((loaded.load_addr, loaded.load_end)),
@@ -232,7 +230,10 @@ impl LaOta {
                 error.message, error.code
             )
         })?;
-        enter_prepared(payload, loaded.entry_point, loaded)
+        // SAFETY: the caller enters this slot before starting application I/O
+        // and after committing the boot generation. The loaded image owns its
+        // validated EFI entry throughout handoff and rollback.
+        unsafe { handoff::enter_prepared(payload, loaded.entry_point, loaded) }
     }
 
     fn load_state() -> Result<Option<(State, usize)>, &'static str> {
@@ -443,7 +444,7 @@ impl LaOta {
 pub(super) fn firmware_boot_image() -> Option<Vec<u8>> {
     // Preserve the original file before EBS. Runtime data and relocated pointers
     // cannot be used to reconstruct a restartable EFI application.
-    let image = someboot::boot_resources::initial_contents(FIRMWARE_RESOURCE)?;
+    let image = boot_resources::initial_contents(FIRMWARE_RESOURCE)?;
     LoadedPe::validate(image).ok()?;
     Some(image.to_vec())
 }

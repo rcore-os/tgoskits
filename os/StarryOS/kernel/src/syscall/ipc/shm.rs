@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
-use ax_runtime::hal::{paging::MappingFlags, time::monotonic_time_nanos};
+use ax_runtime::hal::{paging::MappingFlags, time::wall_time};
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::*;
 
@@ -85,7 +85,7 @@ pub fn sys_shmget(
                 .get_inner_by_shmid(shmid, ns_id)
                 .ok_or(StarryError::NotFound)?;
             let shm_inner = shm_inner.lock();
-            return shm_inner.try_update(size);
+            return shm_inner.lookup_id(size, shmflg, &cred);
         }
 
         // No segment exists for this key: create one only when IPC_CREAT
@@ -278,7 +278,7 @@ pub fn sys_shmctl(
             .shmid_ds
             .shm_perm
             .update_from_user(&requested.shm_perm);
-        shm_inner.shmid_ds.shm_ctime = monotonic_time_nanos() as __kernel_time_t;
+        shm_inner.shmid_ds.shm_ctime = wall_time().as_secs() as __kernel_time_t;
         return Ok(0);
     }
     if cmd != IPC_STAT {

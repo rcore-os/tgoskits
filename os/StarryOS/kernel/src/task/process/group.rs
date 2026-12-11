@@ -79,6 +79,11 @@ impl ProcessGroup {
         self.session.clone()
     }
 
+    /// Checks for an attached process, independently of outstanding group references.
+    pub(crate) fn has_attached_process(&self) -> bool {
+        self.processes.lock().has_attached_process()
+    }
+
     /// The [`Process`]es that belong to this [`ProcessGroup`].
     pub fn processes(&self) -> Vec<Arc<Process>> {
         loop {

@@ -36,14 +36,14 @@ use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
-    general::{O_RDWR, S_IFSOCK},
+    general::{O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::AF_NETLINK,
     netlink::{NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, sockaddr_nl},
 };
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, net::in_root_net_ns},
+    file::{FileLike, IoDst, IoSrc, StatfsIdentity, net::in_root_net_ns},
     sync::Mutex,
     task::{
         current_user_task,
@@ -191,7 +191,7 @@ struct IfAddrMsg {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RtMsg {
     family: u8,
     dst_len: u8,
@@ -645,6 +645,10 @@ impl NetlinkSocket {
 }
 
 impl FileLike for NetlinkSocket {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Ok(())
     }
@@ -796,11 +800,12 @@ fn link_infos() -> Vec<LinkInfo> {
                     IF_OPER_UNKNOWN
                 },
                 link_addresses: (info.kind != InterfaceKind::Tun).then(|| {
-                    let broadcast = if matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap) {
-                        [0xff; 6]
-                    } else {
-                        [0; 6]
-                    };
+                    let broadcast =
+                        if matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap) {
+                            [0xff; 6]
+                        } else {
+                            [0; 6]
+                        };
                     (address, broadcast)
                 }),
             }
@@ -814,15 +819,16 @@ fn addr_infos() -> Vec<AddrInfo> {
         .filter_map(|info| {
             let ipv4 = info.ipv4?;
             let local = ipv4.address.address().octets();
-            let broadcast = matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap).then(|| {
-                let ip = u32::from_be_bytes(local);
-                let mask = if ipv4.address.prefix_len() == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - ipv4.address.prefix_len())
-                };
-                (ip | !mask).to_be_bytes()
-            });
+            let broadcast =
+                matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap).then(|| {
+                    let ip = u32::from_be_bytes(local);
+                    let mask = if ipv4.address.prefix_len() == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - ipv4.address.prefix_len())
+                    };
+                    (ip | !mask).to_be_bytes()
+                });
             Some(AddrInfo {
                 index: info.id.get(),
                 label: info.name,
@@ -1105,25 +1111,33 @@ fn parse_addr_filter(request: &[u8]) -> AddrFilter {
 }
 
 fn parse_route_request(request: &[u8]) -> StarryResult<RtMsg> {
-    if request.len() < size_of::<NlMsgHdr>() + size_of::<RtMsg>() {
+    let header_len = size_of::<NlMsgHdr>();
+    if request.len() < header_len {
         return Err(StarryError::InvalidInput);
     }
-    // SAFETY: The length check above covers a complete header, and
-    // `read_unaligned` accepts the byte alignment of the request buffer.
+    // SAFETY: The length check covers the header, whose integer fields accept
+    // every bit pattern; read_unaligned permits the request's byte alignment.
     let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
     let msg_len = (header.len as usize).min(request.len());
-    if msg_len < size_of::<NlMsgHdr>() + size_of::<RtMsg>() {
-        return Err(StarryError::InvalidInput);
+    let payload = request
+        .get(header_len..msg_len)
+        .ok_or(StarryError::InvalidInput)?;
+    let family = *payload.first().ok_or(StarryError::InvalidInput)?;
+    if payload.len() < size_of::<RtMsg>() {
+        // A short declaration is valid, but a truncated datagram is not.
+        if header.len as usize > request.len() {
+            return Err(StarryError::InvalidInput);
+        }
+        // Linux non-strict dumps accept a family-only rtgenmsg. An incomplete
+        // rtmsg does not supply table or flag filters, even if those bytes exist.
+        return Ok(RtMsg {
+            family,
+            ..Default::default()
+        });
     }
-    // SAFETY: `msg_len` proves that the request contains a complete `RtMsg`
-    // after the header, and `read_unaligned` accepts the buffer alignment.
-    Ok(unsafe {
-        request
-            .as_ptr()
-            .add(size_of::<NlMsgHdr>())
-            .cast::<RtMsg>()
-            .read_unaligned()
-    })
+    // SAFETY: The bounded payload contains a complete RtMsg, all fields are
+    // integers, and read_unaligned permits the payload's byte alignment.
+    Ok(unsafe { payload.as_ptr().cast::<RtMsg>().read_unaligned() })
 }
 
 fn parse_link_filter(request: &[u8]) -> LinkFilter {

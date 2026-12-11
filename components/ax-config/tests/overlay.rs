@@ -62,6 +62,7 @@ fn base() -> Config {
             runtime: RuntimeOptions {
                 task_stack_size: Some(4112),
                 scheduler_tick_ms: Some(5),
+                ..Default::default()
             },
         },
     )

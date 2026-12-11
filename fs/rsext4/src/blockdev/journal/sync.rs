@@ -223,20 +223,25 @@ impl<B: BlockIo> Jbd2Dev<B> {
         let system = self.system.as_ref().ok_or_else(|| {
             Ext4Error::journal_aborted().with_operation("jbd2:checkpoint_without_state")
         })?;
-        let mut checkpoint_count = 0usize;
+        let mut shortfall_transactions = 0usize;
         while available_records < required_records {
             let transaction = system
                 .checkpoint_transactions
-                .get(checkpoint_count)
+                .get(shortfall_transactions)
                 .ok_or_else(|| Ext4Error::no_space().with_operation("jbd2:log_space"))?;
             available_records = available_records
                 .checked_add(transaction.log_records)
                 .ok_or_else(Ext4Error::overflow)?;
-            checkpoint_count = checkpoint_count
+            shortfall_transactions = shortfall_transactions
                 .checked_add(1)
                 .ok_or_else(Ext4Error::overflow)?;
         }
-        if checkpoint_count != 0 && !self.checkpoint_transactions(checkpoint_count)? {
+        // The loop above proves that the queue can free enough records. Once
+        // a checkpoint is due, it takes every committed transaction: one tail
+        // update then frees the whole ring, where checkpointing only the
+        // shortfall would rewrite the journal superblock for nearly every
+        // later transaction.
+        if shortfall_transactions != 0 && !self.checkpoint_all_pending_transactions()? {
             return Err(Ext4Error::no_space().with_operation("jbd2:log_space"));
         }
         Ok(())

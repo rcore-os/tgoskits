@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Generate the fixed 64-peer configuration and run the standard board case.
+# Generate the fixed 128-peer configuration and run the standard board case.
 set -euo pipefail
 case_dir=$(cd "$(dirname "$0")" && pwd)
 workspace=$(cd "$case_dir/../../../../../.." && pwd)
 cd "$workspace"
 mode=${1:-run}
 if (($#)); then shift; fi
-count=64
+count=128
+guest_memory_mib=32
 output="$workspace/target/axvisor-arceos-net-scale"
 server=${BOARD_SERVER:-}
 usage() {
@@ -25,11 +26,8 @@ done
 case "$mode" in gen|run) ;; -h|--help) usage; exit 0 ;; *) usage >&2; exit 2 ;; esac
 
 gen_configs() {
-    # The runner builds this shared guest before packaging the host initramfs.
     mkdir -p "$output"
-    local n cpu cpu_id cpu_mask image_path
-    image_path=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' \
-        "${AXBUILD_TARGET_DIR:-$workspace/target}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer.bin")
+    local n cpu cpu_id cpu_mask
     for ((n=1; n<=count; n++)); do
         cpu=$(((n - 1) % 8))
         cpu_id=$((cpu * 256))
@@ -47,9 +45,9 @@ phys_cpu_sets = [$cpu_mask]
 [kernel]
 entry_point = 0x80200000
 kernel_load_addr = 0x80200000
-kernel_path = $image_path
+kernel_path = "/guest/arceos/arceos-virtio-net-peer-mac.bin"
 dtb_load_addr = 0x80000000
-memory_regions = [[0x80000000, 67108864, 7, 0]]
+memory_regions = [[0x80000000, $((guest_memory_mib * 1024 * 1024)), 7, 0]]
 
 [devices]
 passthrough = []
@@ -72,7 +70,7 @@ model = "virtio-net"
 guest_mac = [82, 84, 0, 32, 1, $n]
 EOF_VM
     done
-    printf 'Generated %s ArceOS peers, 64 MiB each: %s\n' "$count" "$output"
+    printf 'Generated %s ArceOS peers, %s MiB each: %s\n' "$count" "$guest_memory_mib" "$output"
 }
 
 run_board() {

@@ -97,6 +97,8 @@ struct BootTrap;
 #[trait_ffi::impl_extern_trait]
 impl ax_cpu::trap::boot::BootTrapHandler for BootTrap {
     fn handle(exception: &ax_cpu::trap::boot::BootException) {
-        panic!("unexpected LoongArch exception before runtime setup: {exception:?}");
+        crate::entry::fatal_boot_exception(format_args!(
+            "unexpected LoongArch exception before runtime setup: {exception:?}"
+        ));
     }
 }

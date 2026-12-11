@@ -93,7 +93,6 @@ pub struct Tty<R, W> {
     terminal: Arc<Terminal>,
     ldisc: Mutex<LineDiscipline<R, W>>,
     writer: W,
-    termios_update: Mutex<()>,
     is_ptm: bool,
     origin: TtyOrigin,
     open_count: AtomicUsize,
@@ -110,7 +109,6 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             terminal,
             ldisc,
             writer,
-            termios_update: Mutex::new(()),
             is_ptm,
             origin,
             open_count: AtomicUsize::new(0),
@@ -284,9 +282,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     // Note: vm_read() must complete before acquiring the terminal lock.
                     // Faultable user memory access inside an atomic context (preemption
                     // disabled) will call might_sleep() in handle_page_fault and panic.
-                    let termios =
-                        Arc::new(Termios2::new((arg as *const Termios).vm_read(current)?));
-                    let _update = self.termios_update.lock();
+                    let legacy = (arg as *const Termios).vm_read(current)?;
+                    let _update = self.terminal.termios_update.lock();
+                    let termios = Arc::new(self.terminal.load_termios().with_legacy(legacy));
                     apply_termios_update(
                         &self.writer,
                         &self.terminal,
@@ -301,7 +299,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
-                    let _update = self.termios_update.lock();
+                    let _update = self.terminal.termios_update.lock();
                     apply_termios_update(
                         &self.writer,
                         &self.terminal,

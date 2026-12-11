@@ -21,11 +21,13 @@ class CiImpactTests(unittest.TestCase):
         package_dirs = {
             "shared": "components/shared",
             "arm-vgic": "virtualization/arm-vgic",
+            "axivshmem": "virtualization/axivshmem",
             "standalone": "tools/standalone",
             "axtest": "components/axtest/axtest",
             "ktest-only": "components/ktest-only",
             "arceos-test-suit": "test-suit/arceos/rust",
             "starryos": "os/StarryOS/starryos",
+            "starry-kernel": "os/StarryOS/kernel",
             "axvisor": "os/axvisor",
         }
         self.packages = []
@@ -66,7 +68,8 @@ class CiImpactTests(unittest.TestCase):
         arm_vgic = self.package_ids["arm-vgic"]
         dependency_names = {
             "arceos-test-suit": ["shared"],
-            "starryos": ["shared"],
+            "starryos": ["shared", "starry-kernel"],
+            "starry-kernel": ["axivshmem"],
             "axvisor": ["shared"] + (["arm-vgic"] if arch == "aarch64" else []),
             "ktest-only": ["axtest"],
         }
@@ -164,17 +167,66 @@ class CiImpactTests(unittest.TestCase):
         self.assertEqual(impact.targets, ())
 
     def test_standalone_axtest_package_selects_its_ci_architectures(self) -> None:
-        impact = ci_impact.analyze_changed_paths(
-            self.workspace_root,
-            [Path("components/ktest-only/src/lib.rs")],
-            self.metadata_by_arch,
-        )
-
-        self.assertFalse(impact.full)
-        self.assertEqual(
-            impact.targets,
-            ("arceos:aarch64", "arceos:x86_64"),
-        )
+        arm = ci_impact.ARCH_TARGETS["aarch64"]
+        loongarch = ci_impact.ARCH_TARGETS["loongarch64"]
+        host = "x86_64-unknown-linux-gnu"
+        x86 = ci_impact.ARCH_TARGETS["x86_64"]
+        riscv = ci_impact.ARCH_TARGETS["riscv64"]
+        package = next(p for p in self.packages if p["name"] == "ktest-only")
+        cases = [
+            ({}, ("x86_64",)),
+            ({"docs": {"rs": {"targets": [arm, loongarch]}}},
+             ("aarch64", "loongarch64")),
+            ({"axtest": {"target_triples": [loongarch]},
+              "docs": {"rs": {"targets": [host]}}}, ("loongarch64",)),
+            ({"axtest": {"target_triples": [arm, loongarch, arm, host, x86, riscv]},
+              "docs": {"rs": {"targets": [host]}}},
+             ("aarch64", "x86_64", "riscv64", "loongarch64")),
+            ({"axtest": {"target_triples": [arm]},
+              "docs": {"rs": {"targets": "ignored"}}}, ("aarch64",)),
+            ({"axtest": {"target_triples": None},
+              "docs": {"rs": {"targets": [arm]}}}, ("aarch64",)),
+            ({"axtest": {"target_triples": []},
+              "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": {"target_triples": [host]},
+              "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": {"target_triples": arm}}, None),
+            ({"axtest": {"target_triples": False}}, None),
+            ({"axtest": {"target_triples": [1]}}, None),
+            ({"axtest": [], "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": False, "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": None, "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"docs": {"rs": {"targets": []}}}, None),
+            ({"docs": {"rs": {"targets": [host]}}}, None),
+            ({"docs": {"rs": {"targets": None}}}, None),
+            ({"docs": {"rs": {"targets": arm}}}, None),
+            ({"docs": {"rs": {"targets": [1]}}}, None),
+        ]
+        for metadata, expected_arches in cases:
+            with self.subTest(metadata=metadata):
+                package["metadata"] = metadata
+                impact = ci_impact.analyze_changed_paths(
+                    self.workspace_root,
+                    [Path("components/ktest-only/src/lib.rs")],
+                    self.metadata_by_arch,
+                )
+                if expected_arches is None:
+                    self.assertTrue(impact.full)
+                    self.assertIn("invalid cargo metadata", impact.reason)
+                    self.assertEqual(
+                        set(impact.targets),
+                        {
+                            f"{os_name}:{arch}"
+                            for os_name in ci_impact.OS_ROOT_PACKAGES
+                            for arch in ci_impact.ARCH_TARGETS
+                        },
+                    )
+                else:
+                    self.assertFalse(impact.full, impact.reason)
+                    self.assertEqual(
+                        impact.targets,
+                        tuple(f"arceos:{arch}" for arch in expected_arches),
+                    )
 
     def test_markdown_and_apps_do_not_expand_runtime_impact(self) -> None:
         impact = ci_impact.analyze_changed_paths(
@@ -241,6 +293,8 @@ class CiImpactTests(unittest.TestCase):
         for prefix in (
             Path("apps/arceos/virtio-blk-test"),
             Path("apps/arceos/pci-memory-test"),
+            Path("apps/arceos/ivshmem_publisher"),
+            Path("apps/arceos/ivshmem_subscriber"),
         ):
             with self.subTest(prefix=prefix):
                 path = prefix / "src/main.rs"
@@ -256,6 +310,38 @@ class CiImpactTests(unittest.TestCase):
                     impact.input_selections, ("axvisor:qemu:aarch64",)
                 )
                 self.assertEqual(impact.targets, ("axvisor:aarch64",))
+
+    def test_starry_ivshmem_device_inputs_keep_starry_and_add_axvisor_qemu(
+        self,
+    ) -> None:
+        for path, package in (
+            (Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem.rs"), "starry-kernel"),
+            (Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs"), "starry-kernel"),
+            (Path("virtualization/axivshmem/src/lib.rs"), "axivshmem"),
+        ):
+            with self.subTest(path=path):
+                impact = ci_impact.analyze_changed_paths(
+                    self.workspace_root,
+                    [path],
+                    self.metadata_by_arch,
+                )
+
+                self.assertFalse(impact.full)
+                self.assertEqual(impact.changed_packages, (package,))
+                self.assertEqual(impact.affected_oses, ("starry",))
+                self.assertEqual(
+                    impact.input_selections, ("axvisor:qemu:aarch64",)
+                )
+                self.assertIn("axvisor:aarch64", impact.targets)
+                self.assertIn("starry:aarch64", impact.targets)
+
+        unrelated = ci_impact.analyze_changed_paths(
+            self.workspace_root,
+            [Path("os/StarryOS/kernel/src/pseudofs/dev/unrelated.rs")],
+            self.metadata_by_arch,
+        )
+        self.assertEqual(unrelated.input_selections, ())
+        self.assertNotIn("axvisor:aarch64", unrelated.targets)
 
     def test_os_specific_config_without_arch_hint_selects_all_os_arches(self) -> None:
         impact = ci_impact.analyze_changed_paths(

@@ -40,7 +40,9 @@ fn join_mount_namespace(
     if !thread.cred().has_cap_sys_chroot() {
         return Err(StarryError::OperationNotPermitted);
     }
-    exclusive_fs_context()?.lock().set_mount_namespace(namespace)?;
+    exclusive_fs_context()?
+        .lock()
+        .set_mount_namespace(namespace)?;
     thread.proc_data.set_root_path("/".into());
     thread.proc_data.set_cwd_path("/".into());
     Ok(())
@@ -170,9 +172,9 @@ pub fn sys_unshare(current: &crate::task::UserTaskRef, flags: usize) -> crate::S
 ///
 /// # Errors
 ///
-/// * `EBADF` — `fd` is not a valid file descriptor or not a namespace fd
-/// * `EINVAL` — `nstype` does not match the namespace type, or multi-threaded
-///   process attempts to change PID namespace
+/// * `EBADF` — `fd` is not a valid file descriptor
+/// * `EINVAL` — `fd` refers to neither a namespace nor a process, `nstype` does
+///   not match the namespace type, or a multi-threaded process attempts to change PID namespace
 /// * `EPERM` — insufficient privileges (e.g. user namespace restrictions)
 pub fn sys_setns(
     current: &crate::task::UserTaskRef,
@@ -196,7 +198,7 @@ pub fn sys_setns(
         return setns_via_pidfd(current, pidfd, nstype);
     }
 
-    Err(StarryError::BadFileDescriptor)
+    Err(StarryError::InvalidInput)
 }
 
 /// setns via an NsFd (from `/proc/<pid>/ns/<type>`).

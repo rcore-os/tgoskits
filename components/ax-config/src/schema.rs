@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CommonDefaults, ConfigError, RuntimeEnv, resolve_runtime};
+use crate::{CommonDefaults, ConfigError, NoHzFullCpus, RuntimeEnv, resolve_runtime};
 
 /// Common owned build inputs, before target selection and runtime fallback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +31,9 @@ pub struct RuntimeOptions {
     /// Scheduler tick interval in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduler_tick_ms: Option<u64>,
+    /// Logical CPU list for adaptive scheduler ticks, for example "1,4-7".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nohz_full: Option<NoHzFullCpus>,
 }
 
 /// Logging threshold selected by the final configuration.
@@ -104,6 +107,7 @@ impl CommonConfig {
                 "AX_LOG" => Some("use log instead of env.AX_LOG"),
                 "AX_TASK_STACK_SIZE" => Some("use runtime.task_stack_size instead"),
                 "AX_SCHEDULER_TICK_MS" => Some("use runtime.scheduler_tick_ms instead"),
+                "AX_NOHZ_FULL" => Some("use runtime.nohz_full instead"),
                 _ => None,
             };
             if let Some(expected) = replacement {

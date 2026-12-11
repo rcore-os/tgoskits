@@ -9,7 +9,6 @@ mod alignment;
 mod area;
 mod descriptor;
 mod error;
-mod ffi;
 #[cfg(feature = "host-test")]
 pub mod host_test;
 mod initialization;

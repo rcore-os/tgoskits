@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -141,6 +142,44 @@ static void check_failed_serial_config_is_not_published(int fd,
         fail("restore valid serial termios");
 }
 
+static void check_legacy_serial_update_preserves_custom_baudrate(
+    int fd, const struct kernel_termios2 *original)
+{
+    const unsigned long requests[] = {TCSETS, TCSETSW, TCSETSF};
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        struct kernel_termios2 custom = *original;
+        struct kernel_termios2 observed;
+
+        custom.c_cflag = (custom.c_cflag & ~KERNEL_CBAUD) | KERNEL_BOTHER;
+        custom.c_ispeed = 28800;
+        custom.c_ospeed = 28800;
+        if (syscall(SYS_ioctl, fd, STARRY_TCSETS2, &custom) != 0) {
+            fail("set a custom UART baud rate");
+            break;
+        }
+
+        /* Legacy requests read and write only the prefix before the speeds. */
+        if (syscall(SYS_ioctl, fd, TCGETS, &custom) != 0) {
+            fail("read legacy UART termios");
+            break;
+        }
+        custom.c_lflag ^= ECHO;
+        if (syscall(SYS_ioctl, fd, requests[i], &custom) != 0) {
+            fail("change echo with legacy termios at a custom baud rate");
+            continue;
+        }
+        if (syscall(SYS_ioctl, fd, STARRY_TCGETS2, &observed) != 0) {
+            fail("read termios2 after a legacy update");
+        } else if ((observed.c_cflag & KERNEL_CBAUD) != KERNEL_BOTHER
+                   || observed.c_ispeed != 28800 || observed.c_ospeed != 28800
+                   || observed.c_lflag != custom.c_lflag) {
+            fail("legacy termios update preserves the custom baud rate");
+        }
+    }
+    if (syscall(SYS_ioctl, fd, STARRY_TCSETS2, original) != 0)
+        fail("restore serial termios after the legacy update");
+}
+
 static void check_serial_writes_with_waiting_updates(int fd,
                                                      struct kernel_termios2 *valid)
 {
@@ -232,6 +271,7 @@ int main(void)
     if (serial < 0 || ioctl(serial, STARRY_TCGETS2, &valid) != 0) {
         fail("open serial TTY and read termios2");
     } else {
+        check_legacy_serial_update_preserves_custom_baudrate(serial, &valid);
         check_failed_serial_config_is_not_published(serial, &valid);
         check_serial_writes_with_waiting_updates(serial, &valid);
     }

@@ -1,25 +1,24 @@
 //! LoongArch EFI address aliases and inherited handoff.
 
-use core::{
-    ffi::c_void,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::{ffi::c_void, ptr::NonNull};
 
 pub use uefi::runtime::ResetType;
-use uefi::{Handle, Status, system::with_config_table, table};
+use uefi::{Handle, Status};
 use uefi_raw::table::system::SystemTable;
 
-use crate::{ArchTrait, arch::Arch, boot_payload, handoff::received::loongarch64 as payload};
+use crate::{
+    ArchTrait,
+    arch::Arch,
+    boot_payload,
+    handoff::{protocol::HandoffRecord, received::loongarch64 as payload},
+};
 
 #[cfg(feature = "efi-handoff")]
 pub(crate) mod handoff;
 
-static INHERITED_EFI_HANDOFF: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn prepare_service_context(_system_table: *const c_void) -> bool {
-    let inherited_handoff = inherited_handoff_available();
+pub(super) fn prepare_inherited(_system: NonNull<SystemTable>, _image: Handle) {
     #[cfg(feature = "boot-resources")]
-    if inherited_handoff {
+    {
         let record = payload::inherited_payload().expect("missing inherited resources");
         // SAFETY: boot CPU only, before any allocation or secondary CPU starts.
         unsafe {
@@ -29,22 +28,37 @@ pub(super) fn prepare_service_context(_system_table: *const c_void) -> bool {
             )
             .expect("inherited resource plan is not satisfied");
         }
-    } else {
-        crate::boot_resources::prepare_static_plan();
     }
     #[cfg(feature = "efi-handoff")]
-    handoff::prepare_context(_system_table, inherited_handoff);
-    inherited_handoff
+    handoff::prepare_inherited(_system, _image);
 }
 
-pub(super) fn prepare_entry_payload(image_handle: Handle) {
-    let inherited_handoff = inherited_handoff_available();
-    INHERITED_EFI_HANDOFF.store(inherited_handoff, Ordering::Release);
-    if inherited_handoff {
-        load_host_boot_payload();
-    } else {
-        super::load_firmware_entry_payload(image_handle);
+pub(super) fn inherited_entry_paddr(system_table: *const c_void, entry: usize) -> Option<u64> {
+    let physical = physical_alias(system_table as usize)?;
+    // The legacy sender invokes the EFI ABI with the already-active direct
+    // map used by the caller. Its Boot Services pointer may still be nonnull.
+    if !Arch::is_mmu_enabled() || Arch::_va(physical).cast_const().cast() != system_table {
+        return None;
     }
+    physical_alias(entry).map(|address| address as u64)
+}
+
+pub(super) fn handoff_address(
+    pointer: *const HandoffRecord,
+    using_inherited_mapping: bool,
+) -> Option<*const HandoffRecord> {
+    if pointer.is_null() {
+        return None;
+    }
+    let physical = physical_alias(pointer as usize)?;
+    // Firmware can enable paging while retaining its own address space. Its
+    // configuration entry is already usable in that space. Legacy handoff
+    // retains the caller's direct-map windows and publishes a physical slot.
+    Some(if using_inherited_mapping {
+        Arch::_va(physical).cast_const().cast()
+    } else {
+        pointer
+    })
 }
 
 pub(super) fn runtime_system_table(system_table: *mut SystemTable) -> *mut SystemTable {
@@ -67,12 +81,7 @@ pub(super) fn normalize_system_table(system_table: *const c_void) -> *const c_vo
         && let Some(physical) = physical_alias(system_table as usize)
     {
         let mapped = Arch::_va(physical).cast_const().cast::<c_void>();
-        // SAFETY: `mapped` is the direct-map address of the firmware table
-        // supplied by the EFI caller.
-        unsafe { table::set_system_table(mapped.cast()) };
-        let raw = table::system_table_raw()
-            .expect("normalized EFI system table is unavailable")
-            .as_ptr();
+        let raw = mapped.cast_mut().cast::<SystemTable>();
         // SAFETY: table storage pointers use the same firmware physical alias;
         // function pointers remain firmware addresses and are untouched.
         unsafe {
@@ -122,45 +131,13 @@ pub(crate) fn physical_alias(address: usize) -> Option<usize> {
 }
 
 pub(crate) fn inherited_handoff() -> bool {
-    INHERITED_EFI_HANDOFF.load(Ordering::Acquire)
+    payload::inherited_payload().is_some()
 }
 
-fn inherited_handoff_available() -> bool {
-    with_config_table(|tables| {
-        assert!(
-            !tables
-                .iter()
-                .any(|entry| entry.guid == payload::RETIRED_HANDOFF_GUID),
-            "unsupported retired EFI handoff ABI"
-        );
-        tables
-            .iter()
-            .any(|entry| entry.guid == payload::HANDOFF_GUID && !entry.address.is_null())
-    })
-}
-
-fn load_host_boot_payload() {
-    let installed = with_config_table(|tables| {
-        tables
-            .iter()
-            .find(|entry| entry.guid == payload::HANDOFF_GUID)
-            .map(|entry| entry.address)
-    });
-    let Some(address) = installed else {
-        panic!("missing LoongArch inherited EFI payload");
-    };
-    assert!(!address.is_null(), "null LoongArch EFI payload table");
-    let physical = physical_alias(address as usize).expect("invalid EFI payload address");
-    let address = if Arch::is_mmu_enabled() {
-        Arch::_va(physical).cast_const().cast::<c_void>()
-    } else {
-        address
-    };
-    // SAFETY: the first loader owns this runtime configuration-table allocation.
-    // Validate the header before borrowing any variable content.
-    let payload = unsafe { crate::handoff::protocol::HandoffRecord::from_ptr(address.cast()) }
-        .expect("invalid inherited EFI handoff");
-    // SAFETY: early boot CPU, before any producer or SMP.
+/// # Safety
+/// Call once on the boot CPU with a validated post-EBS record before SMP.
+pub(super) unsafe fn load_inherited_payload(payload: &HandoffRecord) {
+    // SAFETY: the caller owns the boot state and supplied a validated record.
     unsafe {
         payload::remember_inherited_payload(payload);
     }
@@ -189,8 +166,8 @@ fn load_host_boot_payload() {
 }
 
 pub fn reset(reset_type: ResetType, status: Status, data: Option<&[u8]>) -> ! {
-    info!("Resetting system via UEFI...");
-    let system_table_address = uefi::table::system_table_raw()
+    log::info!("Resetting system via UEFI...");
+    let system_table_address = super::system_table()
         .map(|table| table.as_ptr() as usize)
         .unwrap_or_else(|| panic!("UEFI system table is unavailable during reset"));
     let system_table_address = if Arch::is_mmu_enabled()

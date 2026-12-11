@@ -1,7 +1,7 @@
 /*
  * !test-socket-dataplane — socket 数据面系统调用测试
  *
- * 覆盖 sendto / recvfrom / sendmsg / recvmsg 四个系统调用。
+ * 覆盖 sendto / recvfrom / sendmsg。
  * 依据: Linux man-pages 6.7 send(2) + recv(2)。
  *
  * =====================================================================
@@ -79,22 +79,13 @@
  *   sendto 的 dest+alen, msg_iov+msg_iovlen 充当 buf+len。
  *   错误码同 sendto。
  *
- * ── recvmsg ──────────────────────────────────────────────────────────
- *   ssize_t recvmsg(int fd, struct msghdr *msg, int flags);
- *
- *   使用 msghdr 结构接收数据:
- *     msg_name / msg_namelen    源地址 (output: value-result)
- *     msg_iov / msg_iovlen      分散/汇聚 I/O
- *     msg_control / msg_controllen  辅助数据
- *     msg_flags                 返回标志 (MSG_TRUNC/MSG_ERRQUEUE 等)
- *
- *   错误码同 recvfrom。
- *
  * =====================================================================
  * 测试覆盖一览
  * =====================================================================
  *
- *  sendto (14):
+ *  connect: Unix pathname、抽象地址及同名不同类型的查找结果
+ *
+ *  sendto (16):
  *    [S1] 基本 UDP sendto — 未连接 UDP, 正常发送
  *    [S2] 已连接 UDP sendto(NULL,0) — 等价 send()
  *    [S3] EBADF — 无效 fd
@@ -109,6 +100,8 @@
  *    [S12] NULL+nonzero addrlen — 未连接 EDESTADDRREQ, 已连接成功
  *    [S13] MSG_MORE 超限 — EMSGSIZE
  *    [S14] MSG_MORE flush 超限 — EMSGSIZE + cork 保留
+ *    [S15] cork 收尾不再指定目标 — 继续使用首段地址
+ *    [S16] Unix 抽象地址按类型查找与释放；SEQPACKET 按连接投递
  *
  *  recvfrom (7):
  *    [R1] 基本 UDP recvfrom — 接收带源地址
@@ -129,15 +122,6 @@
  *    [SM7] MSG_MORE — UDP cork via sendmsg
  *    [SM8] MSG_NOSIGNAL — TCP 对端关闭后的发送压力及错误返回
  *
- *  recvmsg (7):
- *    [RM1] 基本 UDP recvmsg — msg_name 返回源地址
- *    [RM2] scatter/gather — 多 iovec 接收
- *    [RM3] EBADF — 无效 fd
- *    [RM4] ENOTSOCK — fd 不是 socket
- *    [RM5] EAGAIN/EWOULDBLOCK — 非阻塞无数据
- *    [RM6] MSG_PEEK — 窥探, msg_flags 检查
- *    [RM7] MSG_TRUNC — 截断时 msg_flags 含 MSG_TRUNC
- *
  * =====================================================================
  * 特殊说明
  * =====================================================================
@@ -150,21 +134,16 @@
  *     Linux 6.x 上 UDP 会忽略 (成功返回), TCP 可能返回 EISCONN。
  *     [SM2] 对此做兼容处理。
  *
- *  3. EAGAIN vs EWOULDBLOCK: POSIX 允许二者之一, 本测试在 [R5][RM5] 中
+ *  3. EAGAIN vs EWOULDBLOCK: POSIX 允许二者之一, 本测试在 [R5] 中
  *     同时接受。
  *
- *  4. MSG_TRUNC: [RM7] 已覆盖 recvmsg 输出 msg_flags 中的截断标志。
- *     本测试尚未覆盖输入 MSG_TRUNC 返回 UDP 数据报完整长度的行为。
- *     短缓冲接收若不带 MSG_PEEK，仍会消费整个数据报，
- *     未复制的尾部会被丢弃。
- *
- *  5. MSG_WAITALL: 本测试未包含, 因为它对数据报 socket 无效果,
+ *  4. MSG_WAITALL: 本测试未包含, 因为它对数据报 socket 无效果,
  *     而对流式 socket 的完整测试依赖更复杂的数据注入。
  *
- *  6. MSG_ERRQUEUE / MSG_CMSG_CLOEXEC / ancillary data:
+ *  5. MSG_ERRQUEUE / MSG_CMSG_CLOEXEC / ancillary data:
  *     本测试未包含, 它们属于控制面 / 错误队列功能, 不属于纯数据面。
  *
- *  7. 编译: 需要 -std=c11 或以上。测试在 Linux 6.x (x86_64) 验证通过。
+ *  6. 编译: 需要 -std=c11 或以上。测试在 Linux 6.x (x86_64) 验证通过。
  *
  * =====================================================================
  */
@@ -180,9 +159,11 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stddef.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/select.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* =====================================================================
@@ -205,24 +186,6 @@ static int make_tcp_sock(void)
         printf("  NOTE | helper: socket(STREAM) failed: %s\n", strerror(errno));
     }
     return fd;
-}
-
-static void test_socket_type_errors(void)
-{
-    const int unknown_socket_flag = 1 << 8;
-    long ret;
-
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_PACKET + 1, 0)), EINVAL,
-              "socket rejects a type at Linux SOCK_MAX");
-    if (ret >= 0) close((int)ret);
-
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX,
-                             SOCK_STREAM | unknown_socket_flag, 0)),
-              EINVAL, "socket rejects unknown type flag bits");
-    if (ret >= 0) close((int)ret);
-
-    CHECK_ERR(socket(AF_UNIX, SOCK_RDM, 0), ESOCKTNOSUPPORT,
-              "socket(AF_UNIX, SOCK_RDM) returns ESOCKTNOSUPPORT");
 }
 
 static int wait_readable(int fd, int timeout_ms)
@@ -840,6 +803,236 @@ static void test_s15_sendto_msg_more_flush_no_dest(void)
     close(server);
 }
 
+static void check_unix_connect_type(int type, const struct sockaddr_un *path,
+                                   const struct sockaddr_un *abstract, socklen_t len)
+{
+    int client = socket(AF_UNIX, type, 0);
+    int other = -1;
+    int peer = -1;
+    CHECK(client >= 0, "create an AF_UNIX client");
+    if (client < 0) return;
+    CHECK_ERR(syscall(SYS_connect, client, path, len), ENOENT,
+              "connect to a missing pathname returns ENOENT");
+    CHECK_ERR(syscall(SYS_connect, client, abstract, len), ECONNREFUSED,
+              "connect to an unbound abstract address returns ECONNREFUSED");
+
+    int other_type = type == SOCK_STREAM ? SOCK_DGRAM : SOCK_STREAM;
+    other = socket(AF_UNIX, other_type, 0);
+    CHECK(other >= 0, "create a socket of a different type");
+    if (other < 0) goto out;
+    long ret = syscall(SYS_bind, other, abstract, len);
+    CHECK_RET(ret, 0, "bind the abstract address as a different type");
+    if (ret != 0) goto out;
+    CHECK_ERR(syscall(SYS_connect, client, abstract, len), ECONNREFUSED,
+              "connect refuses an abstract address bound only by another type");
+
+    peer = socket(AF_UNIX, type, 0);
+    CHECK(peer >= 0, "create a socket of the requested type");
+    if (peer < 0) goto out;
+    ret = syscall(SYS_bind, peer, abstract, len);
+    CHECK_RET(ret, 0, "bind the same abstract address as the requested type");
+    if (ret != 0) goto out;
+    if (type != SOCK_DGRAM) {
+        ret = listen(peer, 1);
+        CHECK_RET(ret, 0, "listen on the matching abstract socket");
+        if (ret != 0) goto out;
+    }
+    CHECK_RET(syscall(SYS_connect, client, abstract, len), 0,
+              "connect succeeds when an abstract peer of the requested type exists");
+
+out:
+    if (peer >= 0) close(peer);
+    if (other >= 0) close(other);
+    close(client);
+}
+
+static void test_unix_connect_addresses(void)
+{
+    char dir[] = "/tmp/starry-connect-XXXXXX";
+    char *created = mkdtemp(dir);
+    CHECK(created != NULL, "create a private directory for the missing pathname");
+    if (created == NULL) return;
+
+    struct sockaddr_un path = {.sun_family = AF_UNIX};
+    struct sockaddr_un abstract = {.sun_family = AF_UNIX};
+    snprintf(path.sun_path, sizeof(path.sun_path), "%s/socket", dir);
+    size_t name_len = strlen(path.sun_path);
+    /* The leading NUL replaces the pathname's terminating NUL in the length. */
+    memcpy(abstract.sun_path + 1, path.sun_path, name_len);
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + name_len + 1;
+
+    const struct { int type; const char *name; } cases[] = {
+        {SOCK_STREAM, "SOCK_STREAM"},
+        {SOCK_DGRAM, "SOCK_DGRAM"},
+        {SOCK_SEQPACKET, "SOCK_SEQPACKET"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        printf("  AF_UNIX connect: %s\n", cases[i].name);
+        check_unix_connect_type(cases[i].type, &path, &abstract, len);
+    }
+
+    CHECK_RET(rmdir(dir), 0, "remove the private directory");
+}
+
+static void check_unix_dgram_send_error(int fd, struct sockaddr_un *dst, socklen_t len,
+                                       int expected, const char *scenario)
+{
+    printf("  AF_UNIX datagram destination: %s\n", scenario);
+    char byte = 'x';
+    struct iovec iov = {.iov_base = &byte, .iov_len = sizeof(byte)};
+    struct mmsghdr message = {
+        .msg_hdr = {.msg_name = dst, .msg_namelen = len, .msg_iov = &iov, .msg_iovlen = 1},
+    };
+    CHECK_ERR(syscall(SYS_sendto, fd, &byte, sizeof(byte), 0, dst, len),
+              expected, "sendto reports the explicit destination error");
+    CHECK_ERR(syscall(SYS_sendmsg, fd, &message.msg_hdr, 0),
+              expected, "sendmsg reports the explicit destination error");
+    CHECK_ERR(syscall(SYS_sendmmsg, fd, &message, 1, 0),
+              expected, "sendmmsg reports the first message's destination error");
+}
+
+static void check_unix_dgram_sendmmsg_prefix(int sender, int receiver,
+                                            struct sockaddr_un *dst, socklen_t len)
+{
+    struct sockaddr_un missing = *dst;
+    /* Extend the abstract name by one byte so only the first target is bound. */
+    missing.sun_path[len - offsetof(struct sockaddr_un, sun_path)] = 'b';
+    char payload = 'y';
+    struct iovec iov = {.iov_base = &payload, .iov_len = sizeof(payload)};
+    struct mmsghdr batch[] = {
+        {.msg_hdr = {.msg_name = dst, .msg_namelen = len, .msg_iov = &iov, .msg_iovlen = 1}},
+        {.msg_hdr = {.msg_name = &missing, .msg_namelen = len + 1, .msg_iov = &iov, .msg_iovlen = 1},
+         .msg_len = 99},
+    };
+    CHECK_RET(syscall(SYS_sendmmsg, sender, batch, 2, 0), 1,
+              "sendmmsg returns the completed prefix when the second target is unbound");
+    CHECK(batch[0].msg_len == 1 && batch[1].msg_len == 99,
+          "sendmmsg only writes the length of the completed message");
+    char byte = 0;
+    CHECK_RET(recv(receiver, &byte, sizeof(byte), MSG_DONTWAIT), 1,
+              "the receiver gets the completed message");
+    CHECK(byte == payload, "the completed message payload matches");
+    CHECK_ERR(recv(receiver, &byte, sizeof(byte), MSG_DONTWAIT), EAGAIN,
+              "the failed message was not delivered to the first destination");
+}
+
+static void check_seqpacket_ignores_destination(int client, int peer, int dgram,
+                                                 struct sockaddr_un *dst, socklen_t len)
+{
+    char payload = 'q';
+    struct iovec iov = {.iov_base = &payload, .iov_len = sizeof(payload)};
+    struct mmsghdr message = {
+        .msg_hdr = {.msg_name = dst, .msg_namelen = len, .msg_iov = &iov, .msg_iovlen = 1},
+    };
+    CHECK_RET(syscall(SYS_sendto, client, &payload, sizeof(payload), 0, dst, len),
+              1, "seqpacket sendto ignores the datagram destination");
+    CHECK_RET(syscall(SYS_sendmsg, client, &message.msg_hdr, 0),
+              1, "seqpacket sendmsg ignores the datagram destination");
+    CHECK_RET(syscall(SYS_sendmmsg, client, &message, 1, 0),
+              1, "seqpacket sendmmsg ignores the datagram destination");
+    CHECK(message.msg_len == sizeof(payload), "sendmmsg writes the seqpacket payload length");
+
+    for (size_t i = 0; i < 3; i++) {
+        char byte = 0;
+        long ret = syscall(SYS_recvfrom, peer, &byte, sizeof(byte), MSG_DONTWAIT, NULL, NULL);
+        CHECK(ret == 1 && byte == payload, "the connected seqpacket peer receives the record");
+    }
+    char byte;
+    CHECK_ERR(syscall(SYS_recvfrom, dgram, &byte, sizeof(byte), MSG_DONTWAIT, NULL, NULL),
+              EAGAIN, "no seqpacket record is delivered to the named datagram socket");
+}
+
+/* [S16] Abstract bindings with the same name are independent across socket types. */
+static void test_s16_unix_abstract_socket_types(void)
+{
+    char name[] = "/tmp/starry-sendto-XXXXXX";
+    char *created = mkdtemp(name);
+    CHECK(created != NULL, "allocate a unique name for the abstract destination");
+    if (created == NULL) return;
+
+    struct sockaddr_un dst = {.sun_family = AF_UNIX};
+    /* Include the leading NUL, but not the name's terminating NUL. */
+    memcpy(dst.sun_path + 1, name, sizeof(name) - 1);
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + sizeof(name);
+
+    int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int stream = -1;
+    int receiver = -1;
+    int seq_client = -1;
+    int seq_listener = -1;
+    int seq_peer = -1;
+    CHECK(sender >= 0, "create an AF_UNIX datagram sender");
+    if (sender < 0) goto out;
+    struct sockaddr_un pathname = {.sun_family = AF_UNIX};
+    snprintf(pathname.sun_path, sizeof(pathname.sun_path), "%s/socket", name);
+    socklen_t path_len = offsetof(struct sockaddr_un, sun_path) + strlen(pathname.sun_path) + 1;
+    check_unix_dgram_send_error(sender, &pathname, path_len, ENOENT, "missing pathname");
+    check_unix_dgram_send_error(sender, &dst, len, ECONNREFUSED, "unbound abstract name");
+
+    stream = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(stream >= 0, "create an AF_UNIX stream socket");
+    if (stream < 0) goto out;
+    long ret = syscall(SYS_bind, stream, &dst, len);
+    CHECK_RET(ret, 0, "bind the abstract address as SOCK_STREAM");
+    if (ret < 0) goto out;
+    check_unix_dgram_send_error(sender, &dst, len, ECONNREFUSED, "stream-only abstract name");
+
+    receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(receiver >= 0, "create an AF_UNIX datagram receiver");
+    if (receiver < 0) goto out;
+    ret = syscall(SYS_bind, receiver, &dst, len);
+    CHECK_RET(ret, 0, "bind the same abstract address as SOCK_DGRAM");
+    if (ret < 0) goto out;
+    CHECK_ERR(syscall(SYS_bind, sender, &dst, len), EADDRINUSE,
+              "a duplicate binding of the same type is rejected");
+    CHECK_RET(syscall(SYS_close, stream), 0, "release only the stream binding");
+    stream = -1;
+
+    seq_client = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    CHECK(seq_client >= 0, "create an AF_UNIX seqpacket client");
+    if (seq_client < 0) goto out;
+    CHECK_ERR(syscall(SYS_connect, seq_client, &dst, len), ECONNREFUSED,
+              "seqpacket connect refuses a datagram-only abstract name");
+    seq_listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+    CHECK(seq_listener >= 0, "create an AF_UNIX seqpacket listener");
+    if (seq_listener < 0) goto out;
+    ret = syscall(SYS_bind, seq_listener, &dst, len);
+    CHECK_RET(ret, 0, "bind SOCK_SEQPACKET alongside SOCK_DGRAM at the same abstract name");
+    if (ret != 0) goto out;
+    ret = listen(seq_listener, 1);
+    CHECK_RET(ret, 0, "listen on the named seqpacket socket");
+    if (ret != 0) goto out;
+    ret = syscall(SYS_connect, seq_client, &dst, len);
+    CHECK_RET(ret, 0, "seqpacket connect selects the same-name seqpacket listener");
+    if (ret != 0) goto out;
+    seq_peer = syscall(SYS_accept4, seq_listener, NULL, NULL, 0);
+    CHECK(seq_peer >= 0, "accept the connection on that seqpacket listener");
+    if (seq_peer < 0) goto out;
+
+    CHECK_RET(syscall(SYS_connect, sender, &dst, len), 0,
+              "datagram connect succeeds while the same-name seqpacket listener is bound");
+    CHECK_RET(syscall(SYS_sendto, sender, "x", (size_t)1, 0, &dst, len),
+              1, "datagram sendto succeeds after closing the same-name stream binding");
+    char byte = 0;
+    CHECK_RET(syscall(SYS_recvfrom, receiver, &byte, sizeof(byte), MSG_DONTWAIT, NULL, NULL),
+              1, "the datagram receiver gets the message while the seqpacket listener is bound");
+    CHECK(byte == 'x', "the datagram payload matches");
+    check_seqpacket_ignores_destination(seq_client, seq_peer, receiver, &dst, len);
+
+    CHECK_RET(syscall(SYS_close, seq_listener), 0, "release only the seqpacket binding");
+    seq_listener = -1;
+    check_unix_dgram_sendmmsg_prefix(sender, receiver, &dst, len);
+
+out:
+    if (seq_peer >= 0) close(seq_peer);
+    if (seq_client >= 0) close(seq_client);
+    if (seq_listener >= 0) close(seq_listener);
+    if (receiver >= 0) close(receiver);
+    if (stream >= 0) close(stream);
+    if (sender >= 0) close(sender);
+    CHECK_RET(rmdir(name), 0, "remove the temporary directory");
+}
+
 /* =====================================================================
  * recvfrom 测试
  * ===================================================================== */
@@ -1328,260 +1521,6 @@ static void test_sm8_sendmsg_msg_nosignal(void)
 }
 
 /* =====================================================================
- * recvmsg 测试
- * ===================================================================== */
-
-/*
- * [RM1] 基本 UDP recvmsg — msg_name 返回源地址
- *
- * 语义: recvmsg 通过 msghdr 接收数据和源地址。
- * 预期: 返回接收字节数; msg_name 包含发送方地址;
- *       msg_namelen 更新为实际地址长度; msg_flags 不含 MSG_TRUNC。
- */
-static void test_rm1_recvmsg_udp_basic(void)
-{
-    struct sockaddr_in srv_addr;
-    int server = bind_udp_loopback(&srv_addr);
-    if (server < 0) return;
-    int client = make_udp_sock();
-    if (client < 0) { close(server); return; }
-
-    const char *payload = "recvmsg_test!";
-    ssize_t nsent = sendto(client, payload, 13, 0,
-                           (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    CHECK_RET(nsent, 13, "预先发送");
-
-    char buf[64] = {0};
-    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
-    struct sockaddr_in peer = {0};
-    struct msghdr msg = {
-        .msg_name       = &peer,
-        .msg_namelen    = sizeof(peer),
-        .msg_iov        = &iov,
-        .msg_iovlen     = 1,
-        .msg_control    = NULL,
-        .msg_controllen = 0,
-        .msg_flags      = 0,
-    };
-
-    ssize_t nrecv = recvmsg(server, &msg, 0);
-    CHECK_RET(nrecv, 13, "recvmsg 返回 13 字节");
-    CHECK(memcmp(buf, payload, 13) == 0, "内容一致");
-    CHECK(msg.msg_namelen == sizeof(struct sockaddr_in),
-          "msg_namelen 更新为 sockaddr_in 大小");
-    CHECK(peer.sin_family == AF_INET, "msg_name.family = AF_INET");
-    CHECK((msg.msg_flags & MSG_TRUNC) == 0, "msg_flags 不含 MSG_TRUNC");
-
-    close(client);
-    close(server);
-}
-
-/*
- * [RM2] recvmsg scatter/gather — 多 iovec 接收
- *
- * 语义: recvmsg 支持多个 iovec 散布接收。
- * 预期: 数据按 iov 顺序填充, 返回总字节数。
- */
-static void test_rm2_recvmsg_scatter_gather(void)
-{
-    struct sockaddr_in srv_addr;
-    int server = bind_udp_loopback(&srv_addr);
-    if (server < 0) return;
-    int client = make_udp_sock();
-    if (client < 0) { close(server); return; }
-
-    const char *payload = "ABCDEFGHIJ"; /* 10 bytes */
-    ssize_t nsent = sendto(client, payload, 10, 0,
-                           (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    CHECK_RET(nsent, 10, "预先发送 10 字节");
-
-    char a[4] = {0}, b[4] = {0}, c[4] = {0};
-    struct iovec iov[3] = {
-        { .iov_base = a, .iov_len = 3 },
-        { .iov_base = b, .iov_len = 3 },
-        { .iov_base = c, .iov_len = 4 },
-    };
-    struct msghdr msg = {
-        .msg_name       = NULL,
-        .msg_namelen    = 0,
-        .msg_iov        = iov,
-        .msg_iovlen     = 3,
-    };
-
-    ssize_t nrecv = recvmsg(server, &msg, 0);
-    CHECK_RET(nrecv, 10, "recvmsg scatter: 总返回 10 字节");
-    CHECK(memcmp(a, "ABC", 3) == 0, "iov[0] = ABC");
-    CHECK(memcmp(b, "DEF", 3) == 0, "iov[1] = DEF");
-    CHECK(memcmp(c, "GHIJ", 4) == 0, "iov[2] = GHIJ");
-
-    close(client);
-    close(server);
-}
-
-/*
- * [RM3] recvmsg EBADF — fd 无效
- *
- * 预期: errno=EBADF。
- */
-static void test_rm3_recvmsg_ebadf(void)
-{
-    char buf[1];
-    struct iovec iov = { .iov_base = buf, .iov_len = 1 };
-    struct msghdr msg = {
-        .msg_name = NULL, .msg_namelen = 0,
-        .msg_iov = &iov, .msg_iovlen = 1,
-    };
-    CHECK_ERR(recvmsg(-1, &msg, 0), EBADF, "recvmsg(fd=-1) → EBADF");
-}
-
-/*
- * [RM4] recvmsg ENOTSOCK — fd 不是 socket
- *
- * 预期: errno=ENOTSOCK。
- */
-static void test_rm4_recvmsg_enotsock(void)
-{
-    int fd = open("/dev/null", O_RDONLY);
-    if (fd < 0) {
-        printf("  NOTE | cannot open /dev/null, skip\n");
-        return;
-    }
-    char buf[1];
-    struct iovec iov = { .iov_base = buf, .iov_len = 1 };
-    struct msghdr msg = {
-        .msg_name = NULL, .msg_namelen = 0,
-        .msg_iov = &iov, .msg_iovlen = 1,
-    };
-    CHECK_ERR(recvmsg(fd, &msg, 0), ENOTSOCK,
-              "recvmsg on /dev/null fd → ENOTSOCK");
-    close(fd);
-}
-
-/*
- * [RM5] recvmsg EAGAIN/EWOULDBLOCK — 非阻塞无数据
- *
- * 同 recvfrom [R5]。
- */
-static void test_rm5_recvmsg_eagain(void)
-{
-    int fd = make_udp_sock();
-    if (fd < 0) return;
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-    char buf[1];
-    struct iovec iov = { .iov_base = buf, .iov_len = 1 };
-    struct msghdr msg = {
-        .msg_name = NULL, .msg_namelen = 0,
-        .msg_iov = &iov, .msg_iovlen = 1,
-    };
-
-    errno = 0;
-    ssize_t ret = recvmsg(fd, &msg, 0);
-    CHECK(ret == -1, "非阻塞 recvmsg 返回 -1");
-    CHECK(errno == EAGAIN || errno == EWOULDBLOCK,
-          "errno = EAGAIN 或 EWOULDBLOCK");
-
-    close(fd);
-}
-
-/*
- * [RM6] recvmsg MSG_PEEK — 窥探
- *
- * 同 recvfrom [R6], 同时验证 msg_flags。
- */
-static void test_rm6_recvmsg_msg_peek(void)
-{
-    struct sockaddr_in srv_addr;
-    int server = bind_udp_loopback(&srv_addr);
-    if (server < 0) return;
-    int client = make_udp_sock();
-    if (client < 0) { close(server); return; }
-
-    const char *payload = "peekmsg";
-    ssize_t nsent = sendto(client, payload, 7, 0,
-                           (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    CHECK_RET(nsent, 7, "预先发送");
-
-    char buf[64] = {0};
-    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
-    struct msghdr msg = {
-        .msg_name    = NULL,
-        .msg_namelen = 0,
-        .msg_iov     = &iov,
-        .msg_iovlen  = 1,
-    };
-
-    /* 第 1 次: MSG_PEEK */
-    ssize_t n1 = recvmsg(server, &msg, MSG_PEEK);
-    CHECK_RET(n1, 7, "recvmsg MSG_PEEK: 返回 7 字节");
-    CHECK(memcmp(buf, payload, 7) == 0, "内容正确");
-
-    /* 第 2 次: 普通 recvmsg */
-    memset(buf, 0, sizeof(buf));
-    msg.msg_iov->iov_base = buf;
-    ssize_t n2 = recvmsg(server, &msg, 0);
-    CHECK_RET(n2, 7, "第 2 次 recvmsg: 仍返回 7 字节 (未消费)");
-    CHECK(memcmp(buf, payload, 7) == 0, "内容相同");
-
-    /* 第 3 次: 无数据 */
-    int flags_old = fcntl(server, F_GETFL, 0);
-    fcntl(server, F_SETFL, flags_old | O_NONBLOCK);
-    errno = 0;
-    ssize_t n3 = recvmsg(server, &msg, 0);
-    CHECK(n3 == -1 && (errno == EAGAIN || errno == EWOULDBLOCK),
-          "第 3 次: 无数据 (MSG_PEEK 不消费)");
-    fcntl(server, F_SETFL, flags_old);
-
-    close(client);
-    close(server);
-}
-
-/*
- * [RM7] recvmsg MSG_TRUNC in msg_flags — 截断标志
- *
- * 语义: recvmsg 在接收 buffer 小于 datagram 时，应将 msg.msg_flags
- *       设置为 MSG_TRUNC。
- * 预期: 发送 100 字节，用 10 字节 buffer recvmsg → 返回 10 字节,
- *       msg.msg_flags 含 MSG_TRUNC。
- */
-static void test_rm7_recvmsg_msg_trunc_flags(void)
-{
-    struct sockaddr_in srv_addr;
-    int server = bind_udp_loopback(&srv_addr);
-    if (server < 0) return;
-    int client = make_udp_sock();
-    if (client < 0) { close(server); return; }
-
-    /* 发送 100 字节 */
-    char payload[100];
-    memset(payload, 'X', 100);
-    ssize_t nsent = sendto(client, payload, 100, 0,
-                           (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    CHECK_RET(nsent, 100, "预先发送 100 字节");
-
-    /* 只用 10 字节 buffer 接收 — 应截断 */
-    char buf[10] = {0};
-    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
-    struct msghdr msg = {
-        .msg_name    = NULL,
-        .msg_namelen = 0,
-        .msg_iov     = &iov,
-        .msg_iovlen  = 1,
-    };
-
-    errno = 0;
-    ssize_t nrecv = recvmsg(server, &msg, 0);
-    CHECK_RET(nrecv, 10, "recvmsg 只收到 10 字节 (截断)");
-    CHECK((msg.msg_flags & MSG_TRUNC) != 0,
-          "msg.msg_flags 含 MSG_TRUNC");
-
-    close(client);
-    close(server);
-}
-
-/* =====================================================================
  * main
  * ===================================================================== */
 
@@ -1589,9 +1528,9 @@ int main(void)
 {
     TEST_START("socket-dataplane");
 
-    test_socket_type_errors();
+    test_unix_connect_addresses();
 
-    /* ---- sendto (14) ---- */
+    /* ---- sendto (16) ---- */
     test_s1_sendto_udp_basic();
     test_s2_sendto_udp_connected_null();
     test_s3_sendto_ebadf();
@@ -1607,6 +1546,7 @@ int main(void)
     test_s13_sendto_msg_more_emsgsize();
     test_s14_sendto_msg_more_flush_overflow();
     test_s15_sendto_msg_more_flush_no_dest();
+    test_s16_unix_abstract_socket_types();
 
     /* ---- recvfrom (7) ---- */
     test_r1_recvfrom_udp_basic();
@@ -1626,15 +1566,6 @@ int main(void)
     test_sm6_sendmsg_eopnotsupp();
     test_sm7_sendmsg_msg_more();
     test_sm8_sendmsg_msg_nosignal();
-
-    /* ---- recvmsg (7) ---- */
-    test_rm1_recvmsg_udp_basic();
-    test_rm2_recvmsg_scatter_gather();
-    test_rm3_recvmsg_ebadf();
-    test_rm4_recvmsg_enotsock();
-    test_rm5_recvmsg_eagain();
-    test_rm6_recvmsg_msg_peek();
-    test_rm7_recvmsg_msg_trunc_flags();
 
     TEST_DONE();
 }

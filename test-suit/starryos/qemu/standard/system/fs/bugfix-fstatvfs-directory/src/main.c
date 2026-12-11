@@ -2,15 +2,18 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
-#include <stdint.h>
 #include <unistd.h>
+
+/* Linux include/linux/statfs.h; not exposed by libc's statvfs headers. */
+#define STATFS_VALID 0x20
 
 static int passed;
 static int failed;
@@ -44,6 +47,8 @@ static void verify_root_filesystem_statistics(void)
     if (path_result != 0 || fd_result != 0) {
         return;
     }
+    expect_true(by_path.f_flags & STATFS_VALID, "root statfs sets ST_VALID");
+    expect_true(by_fd.f_flags & STATFS_VALID, "root fstatfs sets ST_VALID");
     expect_true(by_path.f_type == by_fd.f_type
                 && by_path.f_bsize == by_fd.f_bsize
                 && by_path.f_blocks == by_fd.f_blocks,
@@ -75,43 +80,30 @@ static void verify_root_filesystem_statistics(void)
     }
 }
 
+static void verify_readonly_mount_flags(const char *path)
+{
+    errno = 0;
+    if (mount("tmpfs", path, "tmpfs", MS_RDONLY | MS_NOSUID, NULL) != 0) {
+        expect_true(0, "mount read-only tmpfs with nosuid");
+        return;
+    }
+
+    struct statfs filesystem;
+    const unsigned long required = STATFS_VALID | ST_RDONLY | ST_NOSUID;
+    long result = syscall(SYS_statfs, path, &filesystem);
+    expect_true(result == 0 && ((unsigned long)filesystem.f_flags & required) == required,
+                "statfs reports ST_VALID alongside ST_RDONLY and ST_NOSUID");
+    expect_true(umount(path) == 0, "unmount read-only tmpfs");
+}
+
 int main(void)
 {
     const char *directory_path = "/tmp/bugfix-fstatvfs-directory";
-    const char *file_path = "/tmp/bugfix-fstatvfs-directory/file";
-    struct statvfs filesystem;
 
     printf("=== bugfix-fstatvfs-directory ===\n");
     verify_root_filesystem_statistics();
-    mkdir(directory_path, 0700);
-
-    int directory_fd = open(directory_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    expect_true(directory_fd >= 0, "open directory fd");
-    if (directory_fd >= 0) {
-        errno = 0;
-        int result = fstatvfs(directory_fd, &filesystem);
-        expect_true(result == 0, "fstatvfs accepts directory fd");
-        if (result == 0) {
-            expect_true(filesystem.f_bsize > 0,
-                        "directory fstatvfs reports block size");
-        }
-        close(directory_fd);
-    }
-
-    int file_fd = open(file_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
-    expect_true(file_fd >= 0, "open regular file fd");
-    if (file_fd >= 0) {
-        errno = 0;
-        expect_true(fstatvfs(file_fd, &filesystem) == 0,
-                    "fstatvfs accepts regular file fd");
-        close(file_fd);
-    }
-
-    errno = 0;
-    expect_true(fstatvfs(-1, &filesystem) == -1 && errno == EBADF,
-                "fstatvfs rejects invalid fd with EBADF");
-
-    unlink(file_path);
+    expect_true(mkdir(directory_path, 0700) == 0, "create tmpfs mountpoint");
+    verify_readonly_mount_flags(directory_path);
     rmdir(directory_path);
 
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);

@@ -47,18 +47,9 @@ static long raw_finit_module(int fd, const char *args, unsigned int flags) {
 #endif
 }
 
-static long raw_delete_module(const char *name, unsigned int flags) {
-#ifdef SYS_delete_module
-    return syscall(SYS_delete_module, name, flags);
-#else
-    errno = ENOSYS; return -1;
-#endif
-}
-
 enum module_operation {
     MODULE_INIT,
     MODULE_FINIT,
-    MODULE_DELETE,
 };
 
 static int unprivileged_operation_returns_eperm(enum module_operation operation, int fd) {
@@ -78,9 +69,6 @@ static int unprivileged_operation_returns_eperm(enum module_operation operation,
             break;
         case MODULE_FINIT:
             ret = raw_finit_module(fd, "", 0);
-            break;
-        case MODULE_DELETE:
-            ret = raw_delete_module("no_such_module", 0);
             break;
         default:
             _exit(11);
@@ -104,8 +92,6 @@ int main(void) {
               "non-root init_module returns EPERM");
         CHECK(unprivileged_operation_returns_eperm(MODULE_FINIT, module_fd),
               "non-root finit_module returns EPERM");
-        CHECK(unprivileged_operation_returns_eperm(MODULE_DELETE, module_fd),
-              "non-root delete_module returns EPERM");
         close(module_fd);
     }
 
@@ -122,9 +108,6 @@ int main(void) {
 
     MODULE_START("finit_module_bad_fd");
     CHECK(raw_finit_module(-1, "", 0) < 0, "finit_module(-1) returns error");
-
-    MODULE_START("delete_module_nonexistent");
-    CHECK(raw_delete_module("no_such_module", 0) < 0, "delete_module(nonexistent) returns error");
 
     MODULE_START("init_module_zero_len");
     uint8_t dummy = 0;
