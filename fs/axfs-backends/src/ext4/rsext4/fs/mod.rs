@@ -205,9 +205,6 @@ impl Ext4State {
 pub struct Ext4Filesystem {
     domain: Arc<VfsDomain>,
     id: FilesystemId,
-    pub(in crate::ext4::rsext4) ordered_names: Option<Arc<axfs_ng_vfs::NamespaceMutex<()>>>,
-    // Transitional opt-in; production activation is owned by the factory migration.
-    pub(in crate::ext4::rsext4) namespace_domain: Option<Arc<VfsDomain>>,
     pub(crate) cache: Arc<dyn CacheHost>,
     self_ref: Weak<Self>,
     /// Serializes remount and shutdown; never acquired by ordinary file I/O.
@@ -281,7 +278,6 @@ impl Ext4Filesystem {
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
-        let ordered_names = dev.namespace_independent_io();
         let identity = mmp_identity_for_region(dev.name(), region);
         let disk = Ext4Disk::new(dev, region).map_err(into_vfs_err)?;
         let services =
@@ -310,7 +306,7 @@ impl Ext4Filesystem {
                 .restrict_read_only()
                 .map_err(ax_fs_ng::block_error_to_vfs_error)?;
         }
-        Self::from_mounted(ext4, permissions, domain, cache, ordered_names)
+        Self::from_mounted(ext4, permissions, domain, cache)
     }
 
     /// Publishes an already recovered filesystem without opening another mount.
@@ -319,11 +315,9 @@ impl Ext4Filesystem {
         permissions: Option<ax_block::access::VolumePermissions>,
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
-        ordered_names: bool,
     ) -> VfsResult<Filesystem> {
         Filesystem::try_new_with(domain, |id| {
-            Self::start_mounted(ext4, permissions, id, domain.clone(), cache, ordered_names)
-                .map(|ops| ops as _)
+            Self::start_mounted(ext4, permissions, id, domain.clone(), cache).map(|ops| ops as _)
         })
     }
 
@@ -333,15 +327,12 @@ impl Ext4Filesystem {
         id: FilesystemId,
         domain: Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
-        ordered_names: bool,
     ) -> VfsResult<Arc<Self>> {
         let background_writeback = Self::configure_writeback(&mut ext4)?;
         let inode_metadata = ext4.inode_metadata_reader();
         let fs = Arc::new_cyclic(|self_ref| Self {
             domain,
             id,
-            ordered_names: ordered_names.then(|| Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
-            namespace_domain: None,
             cache,
             self_ref: self_ref.clone(),
             inode_metadata,
@@ -405,19 +396,6 @@ impl Ext4Filesystem {
 
     pub(crate) fn block_size(&self) -> u64 {
         u64::from(self.inode_metadata.block_size())
-    }
-
-    pub(crate) fn directory_cache_generation(&self, inode: InodeNumber) -> VfsResult<Option<u64>> {
-        // Namespace commits advance the canonical parent inode change attribute
-        // through rsext4's parent_dir_change, invalidating misses in every
-        // renamed/open directory alias. A fixed or wrapper-local version would
-        // keep stale misses after another alias creates a name.
-        // The read-only capability never loads or waits; paused, evicted and
-        // retired metadata must force ordinary lookup.
-        self.inode_metadata
-            .try_get(inode)
-            .map(|cached| cached.map(|info| info.change_attribute))
-            .map_err(into_vfs_err)
     }
 
     pub(crate) fn inode_access(&self, inode: InodeNumber) -> Arc<AccessGate> {

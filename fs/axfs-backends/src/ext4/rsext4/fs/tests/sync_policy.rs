@@ -222,9 +222,11 @@ fn copy_up_leaves_the_published_upper_when_directory_sync_fails() {
                         Ok(report)
                     } else {
                         let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-                        let report = work.rename_with_report(from, upper, to, options);
+                        let report = work.rename_with_report(from, upper, to, options).expect(
+                            "overlay publication did not reach the ext4 completion boundary",
+                        );
                         probe.finish();
-                        report
+                        Ok(report)
                     }
                 },
             );

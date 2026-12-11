@@ -16,7 +16,6 @@ use super::{
 };
 
 mod directory;
-pub use directory::RegularCreateOutcome;
 mod io;
 mod metadata;
 mod xattr;

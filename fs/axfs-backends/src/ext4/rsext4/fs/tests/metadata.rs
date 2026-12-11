@@ -77,21 +77,22 @@ fn cached_vfs_metadata_and_length_complete_while_ext4_is_locked() {
 }
 
 #[test]
-fn repeated_missing_directory_lookup_completes_while_ext4_is_locked() {
+fn held_directory_binding_lookup_completes_while_ext4_is_locked() {
     let (filesystem, root, _) = super::sync_policy::background_mount();
     let directory = root.entry().as_dir().unwrap();
-    assert!(matches!(
-        directory.lookup("absent"),
-        Err(VfsError::NotFound)
-    ));
+    let held = root
+        .create(
+            "held",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    directory.clear_cached_entries();
     let _state = filesystem.lock();
-    // Reject acquisition before a regression could block recursively on the
-    // held filesystem mutex.
+    // A live binding remains authoritative after strong cache residency is
+    // cleared. The VFS transaction cache does not cache negative lookups.
     let _cache_only = CacheOnlyInspection::begin();
-    assert!(matches!(
-        directory.lookup("absent"),
-        Err(VfsError::NotFound)
-    ));
+    assert!(directory.lookup("held").unwrap().ptr_eq(held.entry()));
 }
 
 #[test]
