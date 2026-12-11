@@ -141,6 +141,7 @@ impl DirectWindow {
 pub struct DirectCandidate {
     phys_start: DmaPhysAddr,
     phys_last: DmaPhysAddr,
+    dma_start: DmaAddr,
     align: usize,
     align_offset: usize,
 }
@@ -154,6 +155,16 @@ impl DirectCandidate {
     /// Inclusive last physical address the allocation layer may use.
     pub fn phys_last(self) -> DmaPhysAddr {
         self.phys_last
+    }
+
+    /// Device address of [`Self::phys_start`].
+    ///
+    /// The device address limit only trims the end of a candidate, so the first
+    /// physical address keeps the device address its window translates it to. A
+    /// range therefore starts here, and the translation of the following bytes
+    /// follows from this pair instead of assuming an identity window.
+    pub fn dma_start(self) -> DmaAddr {
+        self.dma_start
     }
 
     /// Device-address alignment the physical start must satisfy.
@@ -299,9 +310,16 @@ impl DirectWindows {
             } else {
                 align_u64 - (dma_mod - phys_mod)
             } as usize;
+            // The device address limit trims only the end of the candidate, so
+            // the first device address is still the window's translation of
+            // `phys_start`; the window invariant keeps it representable.
+            let dma_start = window
+                .dma_start()
+                .checked_add(phys_start.as_u64() - window.phys_start().as_u64())?;
             Some(DirectCandidate {
                 phys_start,
                 phys_last: DmaPhysAddr::new(phys_start.as_u64() + reachable),
+                dma_start,
                 align,
                 align_offset,
             })
