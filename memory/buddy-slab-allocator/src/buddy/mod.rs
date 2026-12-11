@@ -14,7 +14,7 @@
 pub mod page_meta;
 mod request;
 
-use core::ptr::{self, NonNull};
+use core::ptr;
 
 pub use page_meta::{PFN_NONE, PageFlags, PageMeta};
 use page_meta::{free_list_push, free_list_remove};
@@ -77,8 +77,12 @@ pub struct ManagedSection {
 #[repr(C)]
 pub(crate) struct BuddySection {
     pub(crate) next: *mut BuddySection,
+    /// Previous section in physical-address order; null at the head.
+    pub(crate) prev: *mut BuddySection,
     pub(crate) region_start: usize,
     pub(crate) region_size: usize,
+    /// Physical address of `region_start`; the whole region is linearly mapped.
+    pub(crate) phys_region_start: usize,
     /// Physical address of `heap_start`; the whole section is linearly mapped.
     pub(crate) phys_start: usize,
     pub(crate) meta: *mut PageMeta,
@@ -212,6 +216,7 @@ impl BuddySection {
 
     unsafe fn init_at<const PAGE_SIZE: usize>(
         spec: &SectionInitSpec,
+        physical_region_start: usize,
         physical_start: usize,
     ) -> AllocResult {
         unsafe {
@@ -238,8 +243,10 @@ impl BuddySection {
 
             section_ptr.write(BuddySection {
                 next: ptr::null_mut(),
+                prev: ptr::null_mut(),
                 region_start,
                 region_size,
+                phys_region_start: physical_region_start,
                 phys_start: physical_start,
                 meta,
                 max_pages: total_pages,
@@ -458,6 +465,26 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                 return Err(AllocError::InvalidParam);
             }
 
+            // The region is one linearly mapped span, so the physical base of
+            // the region prefix follows from the heap base and their offset.
+            // Metadata and padding therefore take part in overlap checks exactly
+            // like the heap instead of being treated as virtual-only memory.
+            let prefix_size = spec
+                .heap_start
+                .checked_sub(spec.region_start)
+                .ok_or(AllocError::InvalidParam)?;
+            let physical_region_start = physical_start
+                .checked_sub(prefix_size)
+                .ok_or(AllocError::InvalidParam)?;
+            let physical_region_end = physical_region_start
+                .checked_add(region_size)
+                .ok_or(AllocError::InvalidParam)?;
+
+            // One pass over the list does three things: reject virtual overlap,
+            // reject physical overlap of the whole regions, and locate the
+            // insertion point that keeps the list ordered by physical base. The
+            // walk never stops early, so neither overlap check is weakened.
+            let mut insert_before: *mut BuddySection = ptr::null_mut();
             let mut section = self.sections_head;
             while !section.is_null() {
                 let existing = &*section;
@@ -468,28 +495,25 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                 if spec.region_start < existing_end && existing.region_start < region_end {
                     return Err(AllocError::MemoryOverlap);
                 }
-                // Physical overlap is rejected separately: two disjoint virtual
-                // regions that alias the same physical memory would corrupt the
-                // page accounting of both sections.
                 let existing_physical_end = existing
-                    .phys_start
-                    .checked_add(existing.heap_size)
+                    .phys_region_start
+                    .checked_add(existing.region_size)
                     .ok_or(AllocError::InvalidParam)?;
-                if physical_start < existing_physical_end && existing.phys_start < physical_end {
+                if physical_region_start < existing_physical_end
+                    && existing.phys_region_start < physical_region_end
+                {
                     return Err(AllocError::MemoryOverlap);
+                }
+                if insert_before.is_null() && existing.phys_start > physical_start {
+                    insert_before = section;
                 }
                 section = existing.next;
             }
 
-            BuddySection::init_at::<PAGE_SIZE>(&spec, physical_start)?;
-
-            if self.sections_head.is_null() {
-                self.sections_head = spec.section_ptr;
-            } else {
-                (*self.sections_tail).next = spec.section_ptr;
-            }
-            self.sections_tail = spec.section_ptr;
-            self.section_count += 1;
+            // Metadata is written only after every pre-check passed, then the
+            // section is linked into the physical-address order.
+            BuddySection::init_at::<PAGE_SIZE>(&spec, physical_region_start, physical_start)?;
+            self.link_section(spec.section_ptr, insert_before);
 
             log::debug!(
                 "BuddyAllocator: add section region {:#x}+{:#x}, heap {:#x}..{:#x} (physical \
@@ -506,12 +530,55 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
         }
     }
 
+    /// Link a freshly initialised section into the physical-address order.
+    ///
+    /// `insert_before` is the first section whose physical base is higher than
+    /// the new one, or null to append at the tail. The caller runs this only
+    /// after the new region passed every pre-check, so a rejected region never
+    /// reaches the list.
+    ///
+    /// # Safety
+    /// `section` must point at initialised metadata that is not linked yet, and
+    /// `insert_before` must be an element of this allocator's list (or null).
+    unsafe fn link_section(
+        &mut self,
+        section: *mut BuddySection,
+        insert_before: *mut BuddySection,
+    ) {
+        unsafe {
+            if insert_before.is_null() {
+                (*section).prev = self.sections_tail;
+                (*section).next = ptr::null_mut();
+                if self.sections_tail.is_null() {
+                    self.sections_head = section;
+                } else {
+                    (*self.sections_tail).next = section;
+                }
+                self.sections_tail = section;
+            } else {
+                let previous = (*insert_before).prev;
+                (*section).prev = previous;
+                (*section).next = insert_before;
+                (*insert_before).prev = section;
+                if previous.is_null() {
+                    self.sections_head = section;
+                } else {
+                    (*previous).next = section;
+                }
+            }
+            self.section_count += 1;
+        }
+    }
+
     /// Number of managed sections.
     pub fn section_count(&self) -> usize {
         self.section_count
     }
 
-    /// Read-only summary for a managed section by registration order.
+    /// Read-only summary for a managed section by physical address order.
+    ///
+    /// Index `0` is the section with the lowest physical base address, which is
+    /// not necessarily the first registered one.
     pub fn section(&self, index: usize) -> Option<ManagedSection> {
         let mut current = self.sections_head;
         let mut i = 0usize;
@@ -599,11 +666,14 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
 
     /// Allocate one block of `1 << order` contiguous pages under `req`.
     ///
-    /// Sections are visited in placement-preference order and the first section
-    /// that holds a free block with a legal start serves the request; inside a
-    /// section the smallest order that can satisfy it is taken first. Within one
-    /// free block the chosen start is the lowest or the highest legal page frame,
-    /// so candidates are never limited to the block's first page.
+    /// The section list is kept sorted by physical base, so sections are visited
+    /// from the head for [`PlacementPreference::LowestPhysical`] and from the tail
+    /// for [`PlacementPreference::HighestPhysical`]; the walk stops once it passes
+    /// the requested range. The first section that holds a free block with a legal
+    /// start serves the request, and inside it the smallest order that can satisfy
+    /// the request is taken first. Within one free block the chosen start is the
+    /// lowest or the highest legal page frame, so candidates are never limited to
+    /// the block's first page.
     ///
     /// # Errors
     /// - [`AllocError::InvalidParam`] for an order above [`MAX_ORDER`], an
@@ -619,55 +689,44 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
     ) -> AllocResult<AllocatedBlock> {
         let plan = PagePlan::new::<PAGE_SIZE>(order, req)?;
 
-        // Sections are visited in preference order without sorting the
-        // intrusive list: remember the physical base that was visited last and
-        // rescan for the next extreme. The number of sections is small and this
-        // path must not allocate an index.
-        let mut bound: Option<usize> = None;
-        loop {
-            let mut chosen: *mut BuddySection = ptr::null_mut();
-            let mut chosen_base = 0usize;
-            let mut section = self.sections_head;
-            while !section.is_null() {
-                let current = unsafe { &*section };
-                let admissible = match bound {
-                    Some(base) => match preference {
-                        PlacementPreference::LowestPhysical => current.phys_start > base,
-                        PlacementPreference::HighestPhysical => current.phys_start < base,
-                    },
-                    None => true,
-                };
-                let better = chosen.is_null()
-                    || match preference {
-                        PlacementPreference::LowestPhysical => current.phys_start < chosen_base,
-                        PlacementPreference::HighestPhysical => current.phys_start > chosen_base,
-                    };
-                if admissible && better {
-                    chosen = section;
-                    chosen_base = current.phys_start;
-                }
-                section = current.next;
-            }
-            let Some(chosen) = NonNull::new(chosen) else {
-                break;
+        // The list is sorted by physical base, so a single walk in preference
+        // order reaches every section; disjoint spans let it stop as soon as it
+        // has passed the requested range.
+        let mut cursor = match preference {
+            PlacementPreference::LowestPhysical => self.sections_head,
+            PlacementPreference::HighestPhysical => self.sections_tail,
+        };
+        while !cursor.is_null() {
+            // SAFETY: `cursor` comes from this allocator's section list, which is
+            // not modified during the walk.
+            let section = unsafe { &mut *cursor };
+            let next = match preference {
+                PlacementPreference::LowestPhysical => section.next,
+                PlacementPreference::HighestPhysical => section.prev,
             };
-            bound = Some(chosen_base);
 
-            // SAFETY: `chosen` points at a section owned by this allocator and
-            // stays valid for the whole call; the list is not modified here.
-            let section = unsafe { &mut *chosen.as_ptr() };
             if !plan.intersects_physical_span(section.phys_start, section.heap_size) {
+                if plan.is_beyond_physical_span(section.phys_start, section.heap_size, preference) {
+                    break;
+                }
+                cursor = next;
                 continue;
             }
-            let Some(section_plan) =
-                SectionPlan::resolve::<PAGE_SIZE>(&plan, section.phys_start, section.heap_start)
-            else {
+
+            let Some(section_plan) = SectionPlan::resolve::<PAGE_SIZE>(
+                &plan,
+                section.phys_start,
+                section.heap_start,
+                section.heap_size,
+            ) else {
+                cursor = next;
                 continue;
             };
             if let Some(block) = Self::alloc_from_section(section, &plan, &section_plan, preference)
             {
                 return Ok(block);
             }
+            cursor = next;
         }
 
         Err(AllocError::NoMemory)

@@ -228,7 +228,7 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
         self.buddy().section_count()
     }
 
-    /// Read-only summary for a managed section.
+    /// Read-only summary for a managed section by physical address order.
     pub fn managed_section(&self, index: usize) -> Option<ManagedSection> {
         self.buddy().section(index)
     }

@@ -9,7 +9,7 @@ use buddy_slab_allocator::{
     AllocError, BuddyAllocator, GlobalAllocator, ManagedSection, PageConstraints,
     PlacementPreference,
 };
-use common::{HostRegion, init_global, virt_to_phys};
+use common::{HostRegion, buddy_section_in, init_global, virt_to_phys};
 
 const PAGE_SIZE: usize = 0x1000;
 const ALIGN_2M: usize = 2 * 1024 * 1024;
@@ -273,7 +273,7 @@ fn preference_selects_section_and_skips_disjoint_ranges() {
     // SAFETY: the second host region is disjoint from the first and outlives the
     // allocator.
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
     let second_physical = virt_to_phys(second_section.start);
     // Registration order does not decide placement: the fixture keeps the two
     // host allocations apart, so one section owns the lower physical span.
@@ -282,6 +282,9 @@ fn preference_selects_section_and_skips_disjoint_ranges() {
     } else {
         (second_section, first_section)
     };
+    // `section(index)` reports physical order, not registration order.
+    assert_eq!(buddy.section(0).unwrap().start, lower.start);
+    assert_eq!(buddy.section(1).unwrap().start, upper.start);
 
     let from_low = buddy
         .alloc_block(0, constraints(None), PlacementPreference::LowestPhysical)
@@ -295,7 +298,8 @@ fn preference_selects_section_and_skips_disjoint_ranges() {
     assert!(upper.start <= from_high.virtual_start());
     assert!(from_high.virtual_start() < upper.start + upper.size);
 
-    // A range that touches no section must not silently widen to the others.
+    // A range that touches no section must not silently widen to the others,
+    // and a walk that has passed the range stops instead of scanning the rest.
     let orphan = 0x1000..0x2000;
     assert_eq!(
         buddy
@@ -367,6 +371,100 @@ fn released_blocks_coalesce_for_larger_requests() {
     assert!(window.start <= pair.physical_start());
     assert!(pair.physical_start() + 2 * PAGE_SIZE <= window.end);
     unsafe { buddy.dealloc_block(pair) };
+}
+
+#[test]
+fn unreachable_residue_inside_a_one_page_window_reports_no_memory() {
+    let mut region = HostRegion::new(region_size(64 * PAGE_SIZE), PAGE_SIZE);
+    let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
+    let (section, physical_base) = init_buddy(&mut buddy, &mut region);
+
+    // Smallest power-of-two page alignment that the section's physical base does
+    // not already satisfy: the first page then carries a non-zero residue, while
+    // a one-page window leaves no room to reach the next congruent page.
+    let physical_pages = physical_base / PAGE_SIZE;
+    let alignment_pages = 1usize
+        .checked_shl(physical_pages.trailing_zeros() + 1)
+        .expect("physical base must not be aligned to every power of two");
+    let window = physical_base..physical_base + PAGE_SIZE;
+
+    // The highest preference measures the distance back to the previous
+    // congruent page from the last legal start; that distance is larger than the
+    // start itself, so the search must report "no candidate" instead of wrapping.
+    let highest = buddy.alloc_block(
+        0,
+        PageConstraints {
+            physical_range: Some(window.clone()),
+            physical_alignment: alignment_pages * PAGE_SIZE,
+            virtual_alignment: PAGE_SIZE,
+        },
+        PlacementPreference::HighestPhysical,
+    );
+    assert_eq!(highest.err(), Some(AllocError::NoMemory));
+
+    // The lowest direction must agree rather than step past the window.
+    let lowest = buddy.alloc_block(
+        0,
+        PageConstraints {
+            physical_range: Some(window),
+            physical_alignment: alignment_pages * PAGE_SIZE,
+            virtual_alignment: PAGE_SIZE,
+        },
+        PlacementPreference::LowestPhysical,
+    );
+    assert_eq!(lowest.err(), Some(AllocError::NoMemory));
+
+    assert_eq!(buddy.free_pages(), section.free_pages);
+    assert_eq!(buddy.allocated_bytes(), 0);
+}
+
+#[test]
+fn full_heap_range_keeps_the_order_head_fast_path() {
+    let mut region = HostRegion::new(region_size(128 * PAGE_SIZE), PAGE_SIZE);
+    let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
+    let (section, physical_base) = init_buddy(&mut buddy, &mut region);
+    assert!(section.total_pages >= 8, "test needs at least eight pages");
+
+    // Leave exactly one free block: eight consecutive pages at the section
+    // start, everything else stays allocated.
+    while buddy.alloc_pages(1, PAGE_SIZE).is_ok() {}
+    for page in 0..8 {
+        buddy.dealloc_pages(section.start + page * PAGE_SIZE, 1);
+    }
+    assert_eq!(buddy.free_pages(), 8);
+
+    // A range that contains the whole heap cannot exclude any block, so the
+    // request keeps the order-head fast path instead of walking the free list.
+    let full_heap = physical_base..physical_base + section.size;
+    let head = buddy
+        .alloc_block(
+            0,
+            constraints(Some(full_heap)),
+            PlacementPreference::HighestPhysical,
+        )
+        .unwrap();
+    assert_eq!(head.physical_start(), physical_base);
+    // SAFETY: the block was just allocated by this allocator and is released once.
+    unsafe { buddy.dealloc_block(head) };
+
+    // A range that only clips the heap must fall back to the general candidate
+    // and take the last page that still fits.
+    let clipped = physical_base..physical_base + 4 * PAGE_SIZE;
+    let clipped_block = buddy
+        .alloc_block(
+            0,
+            constraints(Some(clipped)),
+            PlacementPreference::HighestPhysical,
+        )
+        .unwrap();
+    assert_eq!(
+        clipped_block.physical_start(),
+        physical_base + 3 * PAGE_SIZE
+    );
+    // SAFETY: the block was just allocated by this allocator and is released once.
+    unsafe { buddy.dealloc_block(clipped_block) };
+
+    assert_eq!(buddy.free_pages(), 8);
 }
 
 #[test]

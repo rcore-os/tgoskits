@@ -13,7 +13,8 @@ use std::{
 
 use ax_sync::interface::{AcquireResult, ContextState, LockMetadata};
 use buddy_slab_allocator::{
-    AllocError, GlobalAllocator, PerCpuSlab, SlabPoolTrait, interface::BuddySlabIf,
+    AllocError, BuddyAllocator, GlobalAllocator, ManagedSection, PerCpuSlab, SlabPoolTrait,
+    interface::BuddySlabIf,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -264,4 +265,31 @@ pub fn nonnull_from_addr(addr: usize) -> NonNull<u8> {
 
 pub fn virt_to_phys(vaddr: usize) -> usize {
     direct_map(vaddr)
+}
+
+/// The managed section whose heap was carved out of `region`.
+///
+/// `section(index)` reports physical address order, so tests that mean "this
+/// region's section" have to look it up by span instead of by index.
+pub fn buddy_section_in<const PAGE_SIZE: usize>(
+    buddy: &BuddyAllocator<PAGE_SIZE>,
+    region: &HostRegion,
+) -> ManagedSection {
+    let (region_start, region_end) = (region.addr(), region.addr() + region.len());
+    (0..buddy.section_count())
+        .filter_map(|index| buddy.section(index))
+        .find(|section| region_start <= section.start && section.start < region_end)
+        .expect("region has no managed section")
+}
+
+/// The managed section whose heap was carved out of `region`.
+pub fn global_section_in<const PAGE_SIZE: usize>(
+    allocator: &GlobalAllocator<PAGE_SIZE>,
+    region: &HostRegion,
+) -> ManagedSection {
+    let (region_start, region_end) = (region.addr(), region.addr() + region.len());
+    (0..allocator.managed_section_count())
+        .filter_map(|index| allocator.managed_section(index))
+        .find(|section| region_start <= section.start && section.start < region_end)
+        .expect("region has no managed section")
 }

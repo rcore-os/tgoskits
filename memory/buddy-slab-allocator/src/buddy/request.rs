@@ -142,6 +142,38 @@ impl PagePlan {
         range.start < physical_end && physical_base < range.end
     }
 
+    /// Whether the whole physical span lies inside the requested range.
+    pub(crate) fn contains_physical_span(&self, physical_base: usize, heap_size: usize) -> bool {
+        let Some(range) = self.physical_range.as_ref() else {
+            return true;
+        };
+        let Some(physical_end) = physical_base.checked_add(heap_size) else {
+            return false;
+        };
+        range.start <= physical_base && physical_end <= range.end
+    }
+
+    /// Whether a placement walk has already passed the requested range.
+    ///
+    /// Sections are disjoint and the walk is ordered by physical base, so the
+    /// first section beyond the range ends that walk in the same direction.
+    pub(crate) fn is_beyond_physical_span(
+        &self,
+        physical_base: usize,
+        heap_size: usize,
+        preference: PlacementPreference,
+    ) -> bool {
+        let Some(range) = self.physical_range.as_ref() else {
+            return false;
+        };
+        match preference {
+            PlacementPreference::LowestPhysical => physical_base >= range.end,
+            PlacementPreference::HighestPhysical => physical_base
+                .checked_add(heap_size)
+                .is_some_and(|physical_end| physical_end <= range.start),
+        }
+    }
+
     /// The legal sub-block start inside a free block, if the block holds one.
     ///
     /// `block_pfn` is the first page frame of a free block of `block_order`.
@@ -184,13 +216,21 @@ impl PagePlan {
 
         let modulus = section.modulus_pages;
         let residue = section.residue_pages;
+        // The distance to the next congruent page can exceed the window itself,
+        // so both directions are computed with checked arithmetic: an unreachable
+        // residue must report "no candidate" instead of wrapping around.
         let candidate = match preference {
             PlacementPreference::LowestPhysical => {
-                min_pfn + (residue + modulus - min_pfn % modulus) % modulus
+                let step = (residue + modulus - min_pfn % modulus) % modulus;
+                min_pfn.checked_add(step)
             }
             PlacementPreference::HighestPhysical => {
-                max_pfn - (max_pfn % modulus + modulus - residue) % modulus
+                let step = (max_pfn % modulus + modulus - residue) % modulus;
+                max_pfn.checked_sub(step)
             }
+        };
+        let Some(candidate) = candidate else {
+            return None;
         };
         if candidate < min_pfn || candidate > max_pfn {
             return None;
@@ -245,7 +285,7 @@ pub(crate) struct SectionPlan {
 }
 
 impl SectionPlan {
-    /// Resolve the request against one section's cached virtual and physical bases.
+    /// Resolve the request against one section's cached bases and heap size.
     ///
     /// Returns `None` when the constraints contradict each other, which means
     /// this section cannot satisfy the request at all.
@@ -253,6 +293,7 @@ impl SectionPlan {
         plan: &PagePlan,
         physical_base: usize,
         virtual_base: usize,
+        heap_size: usize,
     ) -> Option<Self> {
         // Both bases are validated as base-page aligned at registration; a
         // mismatch would make the page arithmetic meaningless.
@@ -273,10 +314,20 @@ impl SectionPlan {
             (virtual_pages - (virtual_base / PAGE_SIZE) % virtual_pages) % virtual_pages;
         fold_congruence(&mut modulus, &mut residue, virtual_pages, virtual_residue)?;
 
+        // The head fast path needs two conditions: every free block of the
+        // requested order keeps its own size alignment and both bases already
+        // satisfy the requested alignments (`modulus == block_pages`,
+        // `residue == 0`), and the whole heap sits inside the requested range so
+        // no block can leave it. Then the head of any order bucket is legal and
+        // the free list does not have to be walked.
+        let plain = modulus == plan.block_pages
+            && residue == 0
+            && plan.contains_physical_span(physical_base, heap_size);
+
         Some(Self {
             modulus_pages: modulus,
             residue_pages: residue,
-            plain: modulus == plan.block_pages && residue == 0 && plan.physical_range.is_none(),
+            plain,
         })
     }
 

@@ -11,8 +11,9 @@ use buddy_slab_allocator::{
     SlabAllocator, SlabDeallocResult, slab::SlabPageHeader,
 };
 use common::{
-    GlobalTestContext, HostRegion, count_free_pages, global_test_context,
-    init_global as init_global_allocator, init_global_slice, set_current_cpu, virt_to_phys,
+    GlobalTestContext, HostRegion, buddy_section_in, count_free_pages, global_section_in,
+    global_test_context, init_global as init_global_allocator, init_global_slice, set_current_cpu,
+    virt_to_phys,
 };
 
 const PAGE_SIZE: usize = 0x1000;
@@ -285,7 +286,7 @@ fn buddy_add_region_enables_second_section_allocation() {
 
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
     assert_eq!(buddy.section_count(), 2);
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
 
     let addr = buddy.alloc_pages(1, PAGE_SIZE).unwrap();
     assert!(addr >= second_section.start && addr < second_section.start + second_section.size);
@@ -310,7 +311,7 @@ fn buddy_alloc_pages_serves_lowest_physical_section() {
     let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
     let first_section = init_buddy(&mut buddy, &mut first);
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
     // Registration order does not decide placement: the unconstrained baseline
     // request takes the section with the lowest physical span.
     let expected = if virt_to_phys(first_section.start) < virt_to_phys(second_section.start) {
@@ -332,7 +333,7 @@ fn buddy_dealloc_pages_finds_correct_section() {
     while buddy.alloc_pages(1, PAGE_SIZE).is_ok() {}
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
     let baseline = buddy.free_pages();
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
 
     let addr = buddy.alloc_pages(1, PAGE_SIZE).unwrap();
     assert!(addr >= second_section.start && addr < second_section.start + second_section.size);
@@ -348,7 +349,7 @@ fn buddy_total_and_free_pages_are_aggregated() {
     let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
     let first_section = init_buddy(&mut buddy, &mut first);
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
 
     assert_eq!(
         buddy.total_pages(),
@@ -367,7 +368,7 @@ fn buddy_managed_bytes_matches_all_sections() {
     let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
     let first_section = init_buddy(&mut buddy, &mut first);
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
 
     assert_eq!(
         buddy.managed_bytes(),
@@ -1083,7 +1084,7 @@ fn global_add_compact_region_expands_page_and_aligned_capacity() {
     assert_eq!(allocator.managed_bytes(), before + managed);
     assert_eq!(allocator.managed_section_count(), 2);
 
-    let reclaimed = allocator.managed_section(1).unwrap();
+    let reclaimed = global_section_in(&allocator, &second);
     let mut pages = Vec::new();
     let mut reused = false;
     while let Ok(address) = allocator.alloc_pages(1, PAGE_SIZE) {
@@ -1146,7 +1147,7 @@ fn global_add_region_supports_discontiguous_regions() {
 
     while allocator.alloc_pages(1, PAGE_SIZE).is_ok() {}
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = allocator.managed_section(1).unwrap();
+    let second_section = global_section_in(&allocator, &second);
 
     let addr = allocator.alloc_pages(1, PAGE_SIZE).unwrap();
     assert!(addr >= second_section.start && addr < second_section.start + second_section.size);
@@ -1162,7 +1163,7 @@ fn global_large_alloc_can_come_from_added_region() {
 
     while allocator.alloc_pages(1, PAGE_SIZE).is_ok() {}
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = allocator.managed_section(1).unwrap();
+    let second_section = global_section_in(&allocator, &second);
 
     let layout = Layout::from_size_align(8 * PAGE_SIZE, PAGE_SIZE).unwrap();
     let ptr = allocator.alloc(layout).unwrap();
@@ -1181,8 +1182,8 @@ fn global_managed_section_queries_report_all_sections() {
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
 
     assert_eq!(allocator.managed_section_count(), 2);
-    let first_section = allocator.managed_section(0).unwrap();
-    let second_section = allocator.managed_section(1).unwrap();
+    let first_section = global_section_in(&allocator, &first);
+    let second_section = global_section_in(&allocator, &second);
     assert!(first_section.size > 0);
     assert!(second_section.size > 0);
 }

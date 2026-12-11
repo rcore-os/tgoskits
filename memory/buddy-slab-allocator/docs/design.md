@@ -136,7 +136,11 @@ flowchart LR
 1. 校验 allocator 已初始化。
 2. 在新 region 前缀预留 `BuddySection + PageMeta[]`。
 3. 计算该 section 的可管理 heap。
-4. 将该 section 追加到 buddy 的 intrusive list 尾部。
+4. 在同一趟里拒绝虚拟重叠与整区物理重叠，并按物理基址把 section 插入双向 intrusive list。
+
+注册按平台直接映射契约缓存 `phys_region_start`：它由 heap 物理基址减去 heap 与 region 起点的偏移导出。
+物理重叠因此比较整段 region，而不只是两个 heap 的交集：metadata 与 padding 也属于这段线性映射 region，
+若只比较 heap，两个 region 可能互相覆盖对方的页元数据。
 
 ### 3.2 为什么 metadata 放在 region 前缀
 
@@ -168,6 +172,8 @@ classDiagram
 
     class BuddySection {
         +next_ptr
+        +prev_ptr
+        +phys_region_start
         +phys_start
         +meta_ptr
         +heap_start
@@ -195,6 +201,9 @@ classDiagram
 - 同一 section 内按 buddy 规则拆分和合并，section 之间不跨界合并。
 - 链表改动只有 `push_free` / `remove_free` 两个入口，它们同时维护位图；初始化、split、
   coalesce 和释放都只经由这两个入口，位图不会与链表失配。
+- section 链表是按 `phys_start` 升序的双向 intrusive list。注册时在同一趟重叠扫描中定位插入点，
+  因此低端放置从 head 出发、高端放置从 tail 出发，都能单趟遍历；
+  `section(index)` 也按物理地址顺序返回，而不是注册顺序。
 
 ### 4.2 buddy 初始化
 
@@ -214,19 +223,24 @@ classDiagram
 flowchart TD
     A["alloc_block(order, req, preference)"] --> B["校验 order、对齐与物理范围"]
     B --> C["把请求翻译成每个区段的 PFN 同余 (modulus, residue)"]
-    C --> D["按 placement preference 选区段"]
-    D --> E["区段物理区间与请求不相交则跳过"]
-    E --> F["bitmap & (!0 << order) 取最小非空 order"]
-    F --> G["在候选块内按边界求首/尾合法 PFN 并复验"]
-    G --> H{有候选?}
-    H -- 否 --> I["下一个非空 order 或下一个区段"]
-    I --> J{还有候选?}
-    J -- 是 --> F
-    J -- 否 --> K["返回 NoMemory，不写元数据"]
-    H -- 是 --> L["从 free list 摘除整块"]
-    L --> M["逐级 split 到目标 order，未选分支挂回"]
-    M --> N["标记头页 Allocated 并按完整块记账"]
-    N --> O["返回 AllocatedBlock"]
+    C --> D{"placement preference"}
+    D -- LowestPhysical --> E["从 section 链表 head 出发"]
+    D -- HighestPhysical --> F["从链表 tail 出发"]
+    E --> G["区段 PA 区间不相交则跳过；已越过请求范围则提前终止"]
+    F --> G
+    G --> H{"整段 heap 在请求范围内且同余为恒等?"}
+    H -- 是 --> I["取最小非空 order 的 head（快路径）"]
+    H -- 否 --> J["bitmap & (!0 << order) 逐 order 求候选"]
+    I --> K["从 free list 摘除整块"]
+    J --> L{有候选?}
+    L -- 否 --> M["下一个非空 order 或下一个区段"]
+    M --> N{还有候选?}
+    N -- 是 --> J
+    N -- 否 --> O["返回 NoMemory，不写元数据"]
+    L -- 是 --> K
+    K --> P["逐级 split 到目标 order，未选分支挂回"]
+    P --> Q["标记头页 Allocated 并按完整块记账"]
+    Q --> R["返回 AllocatedBlock"]
 ```
 
 注意点：
@@ -235,7 +249,8 @@ flowchart TD
   `align` 作为虚拟对齐，物理对齐固定为 base page，放置偏好为 `LowestPhysical`。
 - 不存在并列的第二套搜索路径；DMA32 常量与低地址专用算法已删除。
 - 空 order 不遍历：`free_order_bitmap` 只暴露非空 order，空位不会进入扫描。
-- 无额外索引、无堆分配；区段顺序通过“记住上一个已访问物理基址”实现，section 数量很小。
+- 无额外索引、无堆分配：section 链表本身按物理基址有序，低端从 head、高端从 tail 单趟遍历，
+  越过请求物理范围立即终止，不需要排序或二次扫描。
 - 真正分配的块大小可能大于用户请求，`AllocatedBlock::order()` 记录实际 order。
 
 ### 4.4 受限页块分配
@@ -255,6 +270,14 @@ flowchart TD
 2. 先求 free block 与物理区间的交集，把下界换成向上取整的 PFN，上界按整个目标子块不越界换成最大合法 PFN。
 3. 按偏好从该界一次求首个（`LowestPhysical`）或末个（`HighestPhysical`）合法 PFN，再用字节级约束复验整段与两类对齐。
 4. 候选确定后才摘链、split、标记与记账；没有候选时元数据保持不变。
+
+快路径只在两个条件同时成立时启用：整段 heap 位于请求物理范围内，且该区段的同余退化为恒等
+（`modulus` 等于目标块页数、余数为 0，即两类基址本身已满足对齐）。此时任何 order 的 head 都是合法起点，
+直接取 head 即可，不需要遍历 free list；范围只是部分相交或约束不相容时退回通用候选计算。
+这也覆盖了“请求带上一个不会真正收窄的物理范围”的调用方式，例如普通高地址优先请求。
+
+求首个/末个合法 PFN 使用 checked 加减：所需余数的距离可能大于窗口本身，
+此时返回无候选而不是回绕出一个非法地址。
 
 两类对齐彼此独立：物理 2 MiB 对齐与虚拟 4 KiB 对齐可以同时要求，也可以互相冲突。
 对齐严于区段物理基址偏移时请求可能数学上无解，此时返回 `NoMemory`，不放宽约束。
