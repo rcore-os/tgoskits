@@ -649,6 +649,16 @@ mod tests {
         bus.set_property(Property::new("#address-cells", cells(&[1])));
         bus.set_property(Property::new("#size-cells", cells(&[1])));
         let wrapper = nested.add_node(reserved, Node::new("wrapper"));
+        // `#address-cells` and `#size-cells` describe a node's immediate children,
+        // so a wrapper that omits them hands its children the default 2/1 width
+        // instead of the bus's 1/1. The claims below are encoded with 1/1, so the
+        // wrapper has to declare it: otherwise the plain reservation would be a
+        // tuple no `reg` reader can consume and the historical plain skip would
+        // drop the range this test asserts, while the `no-map` sibling is refused
+        // for its layout alone.
+        let wrapper_node = nested.node_mut(wrapper).unwrap();
+        wrapper_node.set_property(Property::new("#address-cells", cells(&[1])));
+        wrapper_node.set_property(Property::new("#size-cells", cells(&[1])));
         let claim = nested.add_node(wrapper, Node::new("nested@300000"));
         let node = nested.node_mut(claim).unwrap();
         node.set_property(Property::new("reg", cells(&[0x30_0000, 0x1000])));
