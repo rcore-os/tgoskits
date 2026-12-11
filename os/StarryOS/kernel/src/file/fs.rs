@@ -354,13 +354,14 @@ impl File {
     /// starts a new read. The driver samples the current policy and copies
     /// input in one critical section, releasing its lock before the caller can
     /// sleep. The chunk is copied through a bounded kernel buffer because the
-    /// driver interface takes a slice; a copy fault loses at most this chunk
-    /// and the caller's accumulated prefix stays intact.
+    /// driver interface takes a slice; a user-copy fault mid-chunk stops at the
+    /// fault point and reports the copied prefix in [`TtyChunk`], so the caller
+    /// can end the read with a short count instead of losing it.
     fn read_tty_chunk(
         &self,
         dst: &mut IoDst,
         snapshot: Option<TtyReadPolicy>,
-    ) -> StarryResult<(TtyReadPolicy, StarryResult<usize>)> {
+    ) -> StarryResult<(TtyReadPolicy, StarryResult<TtyChunk>)> {
         let device = self.device.as_ref().ok_or(StarryError::NotATty)?;
         let len = dst.remaining_mut().min(4096);
         if len == 0 {
@@ -371,11 +372,22 @@ impl File {
             .driver
             .read_tty_policy_at(&mut buf[..len], snapshot)
             .ok_or(StarryError::NotATty)?;
-        let read = read.map_err(StarryError::from);
-        if let Ok(read) = read.as_ref() {
-            dst.write_all(&buf[..*read])?;
-        }
-        Ok((policy, read))
+        let canonical = policy.canonical;
+        let chunk = match read.map_err(StarryError::from) {
+            Ok(taken) => {
+                // One partial copy stops at the fault point and reports its
+                // prefix; only a fault before the first byte fails the read,
+                // because no count is observable then.
+                let copied = dst.write(&buf[..taken])?;
+                Ok(TtyChunk {
+                    taken,
+                    copied,
+                    canonical,
+                })
+            }
+            Err(err) => Err(err),
+        };
+        Ok((policy, chunk))
     }
 
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
@@ -396,6 +408,22 @@ impl File {
 fn path_for(loc: &Location) -> Cow<'static, str> {
     loc.absolute_path()
         .map_or_else(|_| "<error>".into(), |f| Cow::Owned(f.to_string()))
+}
+
+/// One non-blocking tty read attempt: `taken` bytes popped from the line
+/// discipline, `copied` of which reached user memory.
+///
+/// `copied < taken` means the user copy faulted at `copied`, and the read must
+/// end with a short count of `total + copied`: the prefix is already visible
+/// to the user and must not be folded into an error (Linux's `do_tty_read`
+/// stops when `copy_to_iter` returns short). `canonical` is the canonical-mode
+/// flag sampled together with this chunk's policy.
+pub(crate) struct TtyChunk {
+    pub taken: usize,
+    pub copied: usize,
+    /// Canonical-mode flag sampled together with this chunk's policy.
+    #[expect(dead_code, reason = "consumed by the canonical-switch task")]
+    pub canonical: bool,
 }
 
 /// Outcome of one wait for tty input under the `VTIME` policy.
@@ -435,8 +463,8 @@ pub(crate) fn read_tty_with_policy<W>(
 where
     W: FnMut(
         Option<Duration>,
-        &mut dyn FnMut() -> StarryResult<usize>,
-    ) -> TtyWait<StarryResult<usize>>,
+        &mut dyn FnMut() -> StarryResult<TtyChunk>,
+    ) -> TtyWait<StarryResult<TtyChunk>>,
 {
     // Linux's vfs_read returns 0 for a zero-length request before reaching the
     // driver. Without this check the first attempt below would wait for input
@@ -451,8 +479,11 @@ where
     // snapshot for the whole read, as in Linux's `n_tty_read`.
     let (policy, first) = file.read_tty_chunk(dst, None)?;
     let mut total = match first {
-        Ok(0) => return Ok(0),
-        Ok(read) => read,
+        // EOF or a legal zero-length read.
+        Ok(chunk) if chunk.taken == 0 => return Ok(0),
+        // A partial user copy ends the read with its short count.
+        Ok(chunk) if chunk.copied < chunk.taken => return Ok(chunk.copied),
+        Ok(chunk) => chunk.copied,
         Err(err) if err.is_would_block() => 0,
         Err(err) => return Err(err),
     };
@@ -470,10 +501,12 @@ where
         }
         let mut operation = || {
             file.read_tty_chunk(dst, Some(policy))
-                .and_then(|(_, read)| read)
+                .and_then(|(_, chunk)| chunk)
         };
         return match wait(timeout, &mut operation) {
-            TtyWait::Ready(Ok(n)) => Ok(n),
+            // EOF (`taken == 0`) returns 0 and a partial user copy returns
+            // its short count; both end this single-shot read at `copied`.
+            TtyWait::Ready(Ok(chunk)) => Ok(chunk.copied),
             TtyWait::Ready(Err(err)) => Err(err),
             TtyWait::TimedOut => Ok(0),
             TtyWait::Interrupted => Err(StarryError::Interrupted),
@@ -494,13 +527,22 @@ where
         };
         let mut operation = || {
             file.read_tty_chunk(dst, Some(policy))
-                .and_then(|(_, read)| read)
+                .and_then(|(_, chunk)| chunk)
         };
         match wait(deadline, &mut operation) {
-            // EOF or hangup: return what was already transferred.
-            TtyWait::Ready(Ok(0)) => return Ok(total),
-            TtyWait::Ready(Ok(read)) => {
-                total += read;
+            TtyWait::Ready(Ok(chunk)) => {
+                // EOF or hangup: return what was already transferred.
+                if chunk.taken == 0 {
+                    return Ok(total);
+                }
+                total += chunk.copied;
+                // A partial user copy ends the read at the fault point: the
+                // prefix is already in user memory, so report it as a short
+                // read instead of failing with EFAULT (Linux's `do_tty_read`
+                // stops when `copy_to_iter` returns short).
+                if chunk.copied < chunk.taken {
+                    return Ok(total);
+                }
                 if total >= target {
                     return Ok(total);
                 }

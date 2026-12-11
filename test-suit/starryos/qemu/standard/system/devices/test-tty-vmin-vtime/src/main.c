@@ -39,6 +39,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -137,6 +138,29 @@ static ssize_t timed_read(int count, char *out, long *elapsed, int *interrupted)
 
     clock_gettime(CLOCK_MONOTONIC, &t0);
     ssize_t ret = read(slave_fd, out, (size_t)count);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    alarm(0);
+
+    *elapsed = elapsed_ms(&t0, &t1);
+    *interrupted = alarm_fired;
+    return ret;
+}
+
+// readv twin of timed_read, for iovec reads.
+static ssize_t timed_readv(const struct iovec *iov, int iovcnt, long *elapsed,
+                           int *interrupted)
+{
+    struct sigaction sa;
+    struct timespec t0, t1;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL); // no SA_RESTART: read must return EINTR
+    alarm_fired = 0;
+    alarm(3);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ssize_t ret = readv(slave_fd, iov, iovcnt);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     alarm(0);
 
@@ -725,6 +749,72 @@ int main(void)
                       report.ms < 300 && read_result == -1,
                   detail);
         }
+    }
+
+    // 16. A user-copy fault inside one tty chunk returns the copied prefix as
+    //     a short read (Linux's do_tty_read accumulates the copy_to_iter
+    //     prefix).  All eight bytes arrive in a single chunk and the copy
+    //     faults at byte seven because the buffer crosses into a PROT_NONE
+    //     page, so a correct implementation returns 6 with "ABCDEF" instead
+    //     of -EFAULT.
+    drain();
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (set_cc(8, 5) != 0) {
+            check("vmin8_vtime5_partial_copy_returns_prefix", 0,
+                  "tcsetattr failed");
+        } else if (area == MAP_FAILED) {
+            check("vmin8_vtime5_partial_copy_returns_prefix", 0,
+                  "mmap failed");
+        } else if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+            check("vmin8_vtime5_partial_copy_returns_prefix", 0,
+                  "mprotect failed");
+        } else if (write(master_fd, "ABCDEFGH", 8) != 8) {
+            check("vmin8_vtime5_partial_copy_returns_prefix", 0,
+                  "master write failed");
+        } else {
+            char *end = area + page - 6;
+            // Let the pty reader queue the prefetched bytes before reading.
+            usleep(100 * 1000);
+            ssize_t ret = timed_read(8, end, &elapsed, &interrupted);
+            report("vmin8_vtime5_partial_copy_returns_prefix",
+                   !interrupted && ret == 6 && memcmp(end, "ABCDEF", 6) == 0,
+                   ret, interrupted, elapsed);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+    }
+
+    // 17. The same short-read rule for readv with a single iovec spanning the
+    //     page boundary, covering the iovec write path.
+    drain();
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (set_cc(8, 5) != 0) {
+            check("readv_partial_copy_returns_prefix", 0, "tcsetattr failed");
+        } else if (area == MAP_FAILED) {
+            check("readv_partial_copy_returns_prefix", 0, "mmap failed");
+        } else if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+            check("readv_partial_copy_returns_prefix", 0, "mprotect failed");
+        } else if (write(master_fd, "ABCDEFGH", 8) != 8) {
+            check("readv_partial_copy_returns_prefix", 0,
+                  "master write failed");
+        } else {
+            char *end = area + page - 6;
+            struct iovec iov = {.iov_base = end, .iov_len = 8};
+            // Let the pty reader queue the prefetched bytes before reading.
+            usleep(100 * 1000);
+            ssize_t ret = timed_readv(&iov, 1, &elapsed, &interrupted);
+            report("readv_partial_copy_returns_prefix",
+                   !interrupted && ret == 6 && memcmp(end, "ABCDEF", 6) == 0,
+                   ret, interrupted, elapsed);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
     }
 
     if (set_cc(1, 0) != 0)

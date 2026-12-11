@@ -435,7 +435,10 @@ impl FileLike for Timerfd {
                 // Linux claims the expiration count before copyout. If copyout
                 // fails with EFAULT, that claimed count remains consumed; a
                 // following non-blocking read therefore observes EAGAIN.
-                dst.write(&n.to_ne_bytes())?;
+                let copied = dst.write(&n.to_ne_bytes())?;
+                if copied != core::mem::size_of::<u64>() {
+                    return Err(StarryError::BadAddress);
+                }
                 Ok(core::mem::size_of::<u64>())
             }),
         )
