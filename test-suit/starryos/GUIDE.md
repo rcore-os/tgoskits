@@ -700,13 +700,26 @@ cargo xtask starry app qemu -t stress/git --arch riscv64
 cargo xtask starry app qemu -t k230-qemu/qemu-k230/kpu-smoke --arch riscv64
 ```
 
-## kexec 手动验证
+## kexec 验证
 
-kexec 能力尚未纳入自动用例。AArch64/RISC-V64 的手动验证必须使用显式启用 `kexec` 的单核 QEMU `virt`、
-NVMe 根和受控设备；镜像必须是带 `StarryOS` `PT_NOTE` 的私有 ELF64，不能用 Linux bzImage/Image、PE、
-普通 ELF 或 `kexec-tools` 替代。切换成功后新内核应输出 `KEXEC_HOP2_START` 并运行实际测例；旧内核的
-`KEXEC_HOP1_LOADED`、`reboot` 返回或冷启动 shell 都不能单独作为成功判据。宿主要固定 QEMU 版本和启动参数，
-并为每次运行重新构建/注入目标 ELF，不能复用上次运行或 `target/` 中的镜像。
+kexec 自动用例在受控的单核 QEMU `virt`、NVMe 根、无额外设备拓扑下运行，宿主由 `kexec_qemu = true`
+的 profile 走固定 QEMU 11.1.2 准入（未准入的宿主配置在启动前拒绝，QEMU 不会启动）：
+
+- `qemu/kexec-abi`：直接系统调用 ABI 用例（错误顺序、flag 组合、Ready 保留、命名空间能力）。
+- `qemu/kexec-two-hop`：同一 QEMU 进程内两次真实切换，两个不同构建身份的目标 ELF 仅经 kexec 交接注入，
+  首跳领取数据归档并核对 NVMe 根，第二跳零 cmdline + `KEXEC_FILE_NO_INITRAMFS` 并断言未重新领取旧归档。
+  目标 ELF 由 `c/run.sh <arch>` 显式构建/注入，不复用上次运行或 `target/` 中的镜像。
+- `qemu/kexec-its`、`qemu/kexec-unsupported`：客体设备门禁（额外 PCIe 端点、ITS 启用等返回 `EOPNOTSUPP`）。
+
+guest 自编译闭环（`apps/starry/selfhost/selfhost-kexec`，长编译不在默认快测内）：guest 用自己的工具链
+构建带热切换声明的 StarryOS ELF，`kexec-switch` 将其交给 `kexec_file_load(2)` 并 `reboot(CMD_KEXEC)`，
+切换后由 `kexec-selfbuild-verify` 作为 init 校验 NVMe 根与磁盘写读并输出 `SELFBUILD_KEXEC_OK`。
+RISC-V（`qemu-riscv64.toml`）走 Linux 宿主准入；AArch64（`qemu-aarch64.toml`）为 Apple Silicon macOS HVF
+手动证据，准入仅支持 Linux，HVF 结果不得写成已准入结果。
+
+镜像必须是带 `StarryOS` `PT_NOTE` 的私有 ELF64，不能用 Linux bzImage/Image、PE、普通 ELF 或
+`kexec-tools` 替代。切换成功必须由新内核的执行结果证明（如 `KEXEC_SECOND_HOP_OK`/`SELFBUILD_KEXEC_OK`）；
+旧内核的 `TWO_HOP_SWITCH_1`、`reboot` 返回或冷启动 shell 都不能单独作为成功判据。
 
 ## 维护注意事项
 

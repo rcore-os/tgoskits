@@ -177,6 +177,7 @@ impl PreparedCaseAssets {
 pub(crate) struct RunPreparedQemuCaseOptions {
     pub(crate) prepare_elapsed: Duration,
     pub(crate) qemu_timing_fields: Option<Vec<(&'static str, String)>>,
+    pub(crate) kexec_qemu: bool,
 }
 
 #[derive(Debug)]

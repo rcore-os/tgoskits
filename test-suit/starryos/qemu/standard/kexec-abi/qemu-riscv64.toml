@@ -1,7 +1,10 @@
+kexec_qemu = true
 args = [
     "-nic",
     "none",
     "-nographic",
+    "-machine",
+    "virt",
     "-m",
     "512M",
     "-cpu",
@@ -17,7 +20,7 @@ uefi = false
 to_bin = true
 cmdline = "root=/dev/nvme0n1 rw kexec console=ttyS0"
 shell_check_steps = [
-  { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/kexec-abi", success_regex = ["(?m)^KEXEC_ABI_PASSED\\s*$"], timeout = 180 },
+  { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/kexec-abi", success_regex = ["(?m)^KEXEC_ABI_IMAGE_NAMESPACE_PASSED\\s*$"], timeout = 180 },
 ]
 fail_regex = ["KEXEC_ABI_FAILED", "(?i)panic", "(?m)^lockdep fatal violation\\s*$"]
 timeout = 300

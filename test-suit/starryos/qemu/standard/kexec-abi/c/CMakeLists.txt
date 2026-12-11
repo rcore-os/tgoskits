@@ -11,15 +11,24 @@ else()
     message(FATAL_ERROR "kexec-abi only supports aarch64 and riscv64")
 endif()
 
-set(KEXEC_TARGET_ELF "${CMAKE_CURRENT_BINARY_DIR}/target.elf")
-add_custom_command(
-    OUTPUT "${KEXEC_TARGET_ELF}"
-    COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_target.py"
-            "${KEXEC_FIXTURE_ARCH}" "${KEXEC_TARGET_ELF}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_target.py"
-    VERBATIM
-)
-add_custom_target(kexec-target ALL DEPENDS "${KEXEC_TARGET_ELF}")
+set(KEXEC_VARIANTS target wrong-machine duplicate-note rela-outside-file
+    rela-unaligned-write entry-unaligned entry-truncated)
+if(KEXEC_FIXTURE_ARCH STREQUAL "riscv64")
+    list(APPEND KEXEC_VARIANTS entry-compressed entry-long)
+endif()
+set(KEXEC_FIXTURES)
+foreach(variant IN LISTS KEXEC_VARIANTS)
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/${variant}.elf")
+    add_custom_command(
+        OUTPUT "${output}"
+        COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_target.py"
+                "${KEXEC_FIXTURE_ARCH}" "${output}" "${variant}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_target.py"
+        VERBATIM
+    )
+    list(APPEND KEXEC_FIXTURES "${output}")
+endforeach()
+add_custom_target(kexec-target ALL DEPENDS ${KEXEC_FIXTURES})
 
 add_executable(starry-kexec-abi src/main.c)
 target_link_options(starry-kexec-abi PRIVATE -static)
@@ -28,4 +37,4 @@ target_link_libraries(starry-kexec-abi PRIVATE)
 add_dependencies(starry-kexec-abi kexec-target)
 set_target_properties(starry-kexec-abi PROPERTIES OUTPUT_NAME kexec-abi)
 install(TARGETS starry-kexec-abi RUNTIME DESTINATION usr/bin)
-install(FILES "${KEXEC_TARGET_ELF}" DESTINATION usr/share/kexec RENAME target.elf)
+install(FILES ${KEXEC_FIXTURES} DESTINATION usr/share/kexec)

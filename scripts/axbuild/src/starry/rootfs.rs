@@ -78,7 +78,13 @@ pub(crate) async fn qemu_with_explicit_rootfs(
     let qemu =
         load_patched_qemu_config(starry, &request, &cargo, Some(&rootfs), false, write_policy)
             .await?;
-    starry.run_qemu_artifact(&request, cargo, qemu).await
+    let kexec_qemu = match request.qemu_config.as_deref() {
+        Some(path) => crate::context::kexec_qemu::requested(path)?,
+        None => false,
+    };
+    starry
+        .run_qemu_artifact(&request, cargo, qemu, kexec_qemu)
+        .await
 }
 
 pub(crate) async fn qemu(
@@ -108,7 +114,13 @@ pub(crate) async fn qemu(
             write_policy,
         )?;
     }
-    starry.run_qemu_artifact(&request, cargo, qemu).await
+    let kexec_qemu = match request.qemu_config.as_deref() {
+        Some(path) => crate::context::kexec_qemu::requested(path)?,
+        None => false,
+    };
+    starry
+        .run_qemu_artifact(&request, cargo, qemu, kexec_qemu)
+        .await
 }
 
 fn diskless_explicit_qemu(qemu: &QemuConfig, explicit_config: bool) -> bool {

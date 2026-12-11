@@ -22,6 +22,7 @@ use ostool::{
 
 mod arch;
 mod board_elf;
+pub(crate) mod kexec_qemu;
 mod resolve;
 mod snapshot;
 #[cfg(test)]
@@ -226,6 +227,15 @@ impl AppContext {
     }
 
     pub(crate) async fn run_qemu(&mut self, cargo: &Cargo, qemu: QemuConfig) -> anyhow::Result<()> {
+        self.run_qemu_with_profile(cargo, qemu, false).await
+    }
+
+    pub(crate) async fn run_qemu_with_profile(
+        &mut self,
+        cargo: &Cargo,
+        qemu: QemuConfig,
+        kexec_qemu: bool,
+    ) -> anyhow::Result<()> {
         let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
         let success_output =
             crate::support::qemu_success::capture_required_success_output(&success_regex);
@@ -234,7 +244,7 @@ impl AppContext {
             cargo.package, cargo.target
         ));
         let result = self
-            .run_qemu_captured(cargo, qemu, success_output.clone())
+            .run_qemu_captured(cargo, qemu, success_output.clone(), kexec_qemu)
             .await;
         let result = crate::support::qemu_success::verify_qemu_success_contract(
             result,
@@ -251,6 +261,7 @@ impl AppContext {
         cargo: &Cargo,
         qemu: QemuConfig,
         success_output: Option<crate::support::qemu_success::QemuSuccessOutput>,
+        kexec_qemu: bool,
     ) -> anyhow::Result<()> {
         let _path_guard = self.scoped_qemu_path(cargo)?;
         let output_capture = success_output
@@ -263,6 +274,28 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         self.activate_cargo_build_context(cargo)?;
+        if kexec_qemu && crate::support::axtest_coverage::enabled(cargo) {
+            bail!("kexec QEMU admission: coverage requires a monitor socket");
+        }
+        #[cfg(not(target_os = "linux"))]
+        if kexec_qemu {
+            bail!("kexec QEMU admission: no approved emulator for this host");
+        }
+        #[cfg(target_os = "linux")]
+        let mut qemu = qemu;
+        #[cfg(target_os = "linux")]
+        let _launcher = if kexec_qemu {
+            let launcher =
+                kexec_qemu::prepare(&cargo.target, &mut qemu, self.debug, &self.original_path)
+                    .context("kexec QEMU admission")?;
+            let path = env::join_paths([launcher.path()]).context("kexec QEMU launcher PATH")?;
+            // Do not leave a fallback: an unexpected ostool architecture
+            // selection must not resolve any other QEMU executable.
+            PathRestoreGuard::set(&path);
+            Some(launcher)
+        } else {
+            None
+        };
         let result = ostool_qemu::run_qemu(
             &mut self.invocation,
             &qemu,
@@ -310,7 +343,7 @@ impl AppContext {
         ));
         let host_completion_step = qemu.shell_check_steps.len().checked_sub(1);
         let result = self
-            .run_qemu_captured(cargo, qemu, Some(success_output.clone()))
+            .run_qemu_captured(cargo, qemu, Some(success_output.clone()), false)
             .await;
         let coverage_result = capture.finish();
         let qemu_result = crate::support::qemu_success::verify_qemu_host_completion_contract(
@@ -660,8 +693,12 @@ impl PathRestoreGuard {
     }
 
     fn restore(&self) {
+        Self::set(&self.original_path);
+    }
+
+    fn set(path: &OsStr) {
         unsafe {
-            env::set_var("PATH", &self.original_path);
+            env::set_var("PATH", path);
         }
     }
 }

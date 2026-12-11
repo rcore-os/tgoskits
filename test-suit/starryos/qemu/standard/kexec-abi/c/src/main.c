@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,23 @@
 #ifndef CLONE_NEWPID
 #define CLONE_NEWPID 0x20000000
 #endif
+#ifndef SYS_clone3
+#define SYS_clone3 435
+#endif
+
+struct clone_args {
+    uint64_t flags;
+    uint64_t pidfd;
+    uint64_t child_tid;
+    uint64_t parent_tid;
+    uint64_t exit_signal;
+    uint64_t stack;
+    uint64_t stack_size;
+    uint64_t tls;
+    uint64_t set_tid;
+    uint64_t set_tid_size;
+    uint64_t cgroup;
+};
 
 #define CAP_SYS_BOOT 22
 #define KEXEC_LOAD 104
@@ -126,6 +144,111 @@ static long kexec_file_load(int kernel, int initrd, unsigned long cmdline_len,
 static void expect_errno(const char *msg, int expected)
 {
     CHECK(errno == expected, msg);
+}
+
+static long reboot_kexec(void)
+{
+    return syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                   LINUX_REBOOT_CMD_KEXEC, 0);
+}
+
+static void check_malformed_targets(void)
+{
+    static const char *const names[] = {
+        "wrong-machine", "duplicate-note", "rela-outside-file",
+        "rela-unaligned-write", "entry-unaligned", "entry-truncated",
+#ifdef __riscv
+        "entry-long",
+#endif
+    };
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        char path[128];
+        snprintf(path, sizeof(path), "/usr/share/kexec/%s.elf", names[i]);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        CHECK(fd >= 0, path);
+        if (fd < 0)
+            continue;
+
+        CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
+              "install Ready before malformed replacement");
+        CHECK(kexec_file_load(fd, initrd_fd, 0, NULL, 0) == -1 && errno == ENOEXEC,
+              names[i]);
+        long retained = meminfo_kb("MemFree:");
+        CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
+              "unload after malformed replacement");
+        CHECK(retained >= 0 && meminfo_kb("MemFree:") > retained,
+              "unload frees the Ready image retained after rejection");
+        close(fd);
+    }
+
+#ifdef __riscv
+    int compressed = open("/usr/share/kexec/entry-compressed.elf", O_RDONLY | O_CLOEXEC);
+    CHECK(compressed >= 0, "open the compressed-entry fixture");
+    if (compressed >= 0) {
+        CHECK(kexec_file_load(compressed, initrd_fd, 0, NULL, 0) == 0,
+              "a complete 16-bit instruction at the RX file boundary loads");
+        CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
+              "unload the compressed-entry image");
+        close(compressed);
+    }
+#endif
+}
+
+static void exit_owned_pid_namespace(void)
+{
+    if (getpid() != 1 || effective_cap(CAP_SYS_BOOT) != 1)
+        _exit(1);
+    _exit(reboot_kexec() == -1 && errno == EINVAL ? 0 : 2);
+}
+
+static void check_namespace_child(long child, const char *msg)
+{
+    int status;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+              WIFEXITED(status) && WEXITSTATUS(status) == 0, msg);
+}
+
+static void check_namespace_owners(void)
+{
+    const unsigned long flags = CLONE_NEWUSER | CLONE_NEWPID;
+    long child = syscall(SYS_clone, flags | SIGCHLD, 0, 0, 0, 0);
+    if (child == 0)
+        exit_owned_pid_namespace();
+    check_namespace_child(child, "clone(NEWUSER|NEWPID): owned PID 1 returns EINVAL");
+
+    struct clone_args args = {.flags = flags, .exit_signal = SIGCHLD};
+    child = syscall(SYS_clone3, &args, sizeof(args));
+    if (child == 0)
+        exit_owned_pid_namespace();
+    check_namespace_child(child, "clone3(NEWUSER|NEWPID): owned PID 1 returns EINVAL");
+
+    // Keep the main test in the initial namespaces so that it can unload Ready.
+    child = fork();
+    if (child == 0) {
+        if (syscall(SYS_unshare, flags) != 0) {
+            perror("unshare(NEWUSER|NEWPID)");
+            _exit(1);
+        }
+        CHECK(write_file("/proc/self/uid_map", "0 0 1") == 0,
+              "map uid 0 inside the child user namespace");
+        CHECK(effective_cap(CAP_SYS_BOOT) == 1,
+              "CAP_SYS_BOOT remains effective in the child user namespace");
+        CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNKNOWN_FLAG) == -1,
+              "child user namespace fails the permission gate first");
+        expect_errno("child user namespace returns EPERM", EPERM);
+        CHECK(reboot_kexec() == -1 && errno == EPERM,
+              "child user capability cannot reboot the active initial PID namespace");
+
+        pid_t owned_child = fork();
+        if (owned_child == 0)
+            exit_owned_pid_namespace();
+        check_namespace_child(owned_child,
+                              "unshare(NEWUSER|NEWPID): owned PID 1 returns EINVAL");
+        fflush(stdout);
+        _exit(failed != 0);
+    }
+    check_namespace_child(child, "wait for the combined unshare checks");
 }
 
 int main(int argc, char **argv)
@@ -231,6 +354,7 @@ int main(int argc, char **argv)
           "load a valid target and initrd");
     CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
           "unload after a valid load");
+    check_malformed_targets();
 
     for (int i = 0; i < 8; i++) {
         CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
@@ -243,9 +367,13 @@ int main(int argc, char **argv)
           "load without an initrd when NO_INITRAMFS is set");
     long ready_free = meminfo_kb("MemFree:");
     long ready_tables = page_tables_kb();
+    CHECK(kexec_file_load(-1, -1, 0, NULL,
+                          KEXEC_FILE_UNLOAD | KEXEC_FILE_ON_CRASH) == -1 &&
+              errno == EOPNOTSUPP,
+          "UNLOAD|ON_CRASH is rejected with an ordinary image Ready");
     errno = 0;
     long magic_ret = syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, 1,
-                             LINUX_REBOOT_CMD_KEXEC);
+                             LINUX_REBOOT_CMD_KEXEC, 0);
     CHECK(magic_ret == -1 && errno == EINVAL,
           "a bad reboot magic is rejected before the Ready image is consumed");
     CHECK(kexec_file_load(target_fd, -1, 1, (const char *)1,
@@ -275,35 +403,14 @@ int main(int argc, char **argv)
         close(bad_kernel);
     }
 
+    CHECK(reboot_kexec() == -1 && errno == EINVAL,
+          "valid reboot magic with an empty slot returns EINVAL");
+    CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
+          "install Ready so an empty slot cannot mask namespace errors");
+    fflush(stdout);
+    check_namespace_owners();
     CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
           "unload the final image slot");
-
-    CHECK(unshare(CLONE_NEWUSER) == 0, "create a child user namespace");
-    CHECK(write_file("/proc/self/uid_map", "0 0 1") == 0,
-          "map uid 0 inside the child user namespace");
-    CHECK(effective_cap(CAP_SYS_BOOT) == 1,
-          "CAP_SYS_BOOT remains effective in the child user namespace");
-    CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNKNOWN_FLAG) == -1,
-          "child user namespace fails the permission gate first");
-    expect_errno("child user namespace returns EPERM", EPERM);
-
-    CHECK(unshare(CLONE_NEWPID) == 0,
-          "create a PID namespace owned by the child user namespace");
-    pid_t child = fork();
-    CHECK(child >= 0, "fork the initial process of the owned PID namespace");
-    if (child == 0) {
-        errno = 0;
-        long ret = syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
-                           LINUX_REBOOT_CMD_KEXEC);
-        _exit(ret == -1 && errno == EINVAL ? 0 : 1);
-    }
-    if (child > 0) {
-        int status = 0;
-        CHECK(waitpid(child, &status, 0) == child,
-              "wait for the owned PID namespace child");
-        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-              "owned child PID namespace passes capability but rejects non-initial reboot");
-    }
 
 done:
     if (target_fd >= 0)
@@ -311,7 +418,8 @@ done:
     if (initrd_fd >= 0)
         close(initrd_fd);
     if (failed == 0)
-        printf(unsupported ? "KEXEC_ABI_UNSUPPORTED_PASSED\n" : "KEXEC_ABI_PASSED\n");
+        puts(unsupported ? "KEXEC_ABI_UNSUPPORTED_PASSED"
+                         : "KEXEC_ABI_IMAGE_NAMESPACE_PASSED");
     else {
         printf("KEXEC_ABI_FAILED: %d passed, %d failed\n", passed, failed);
         return 1;

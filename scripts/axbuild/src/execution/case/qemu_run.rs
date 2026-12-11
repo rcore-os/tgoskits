@@ -33,7 +33,11 @@ pub(crate) async fn run_qemu_with_prepared_case_assets(
     let qemu_started = std::time::Instant::now();
     let mut qemu = qemu;
     let checks = super::super::qemu::checks::prepare_serial_groups(&mut qemu, qemu_config_path)?;
-    let result = app.run_qemu_with_axtest_coverage(cargo, qemu).await;
+    let result = if options.kexec_qemu {
+        app.run_qemu_with_profile(cargo, qemu, true).await
+    } else {
+        app.run_qemu_with_axtest_coverage(cargo, qemu).await
+    };
     let check_result = checks.map(|guard| guard.finish()).transpose();
     let qemu_elapsed = qemu_started.elapsed();
     println!("  qemu run: {:.2?}", qemu_elapsed);

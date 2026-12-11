@@ -167,7 +167,10 @@ impl Starry {
                     crate::execution::host_http::HostHttpServerGuard::start(config, &test_case.name)
                 })
                 .transpose()?;
-            return self.run_qemu_artifact(&request, cargo, qemu).await;
+            let kexec_qemu = crate::context::kexec_qemu::requested(&test_case.qemu_config_path)?;
+            return self
+                .run_qemu_artifact(&request, cargo, qemu, kexec_qemu)
+                .await;
         }
         let rootfs_path = crate::image::storage::resolve_explicit_rootfs(
             self.app.workspace_root(),
@@ -236,7 +239,10 @@ impl Starry {
             .map(|config| HostHttpServerGuard::start(config, &test_case.name))
             .transpose()?;
 
-        let result = self.run_qemu_artifact(&request, cargo, qemu).await;
+        let kexec_qemu = crate::context::kexec_qemu::requested(&test_case.qemu_config_path)?;
+        let result = self
+            .run_qemu_artifact(&request, cargo, qemu, kexec_qemu)
+            .await;
         drop(prepared_assets);
         result
     }
