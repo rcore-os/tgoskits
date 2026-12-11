@@ -56,12 +56,15 @@ pub use highlevel::*;
 pub(crate) use mounts::register_mounted_filesystem;
 #[cfg(feature = "vfs")]
 pub mod vfs {
-    /// Create a filesystem from an owned file source.
-    #[cfg(feature = "native-block")]
-    pub use crate::fs::new_from_file as new_filesystem_from_file;
     /// Create a filesystem from a native block runtime handle.
     #[cfg(feature = "native-block")]
     pub use crate::fs::new_from_handle as new_filesystem_from_handle;
+    /// Create a filesystem from an owned file source.
+    #[cfg(feature = "native-block")]
+    pub use crate::fs::{
+        new_from_file as new_filesystem_from_file,
+        new_from_resident_loop as new_filesystem_from_resident_loop,
+    };
     pub use crate::highlevel::*;
 }
 

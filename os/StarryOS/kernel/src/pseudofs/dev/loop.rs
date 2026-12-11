@@ -7,7 +7,7 @@ use core::{
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
 use ax_fs_ng::BlockFilesystemType;
-use ax_fs_ng::vfs::FileBackend;
+use ax_fs_ng::{file::ResidentLoopBinding, vfs::FileBackend};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 #[cfg(any(feature = "ext4", feature = "fat"))]
 use axfs_ng_vfs::{Filesystem, Location, WeakFilesystem};
@@ -54,9 +54,23 @@ pub struct LoopDevice {
 
 struct LoopBinding {
     file: FileBackend,
+    native: Option<ResidentLoopBinding>,
     file_name: [u8; 64],
     flags: u32,
     rundown: bool,
+}
+
+impl LoopBinding {
+    fn publish_native_state(&self) {
+        if let Some(native) = &self.native {
+            native.publish_state(self.flags & LO_FLAGS_READ_ONLY as u32 != 0, self.rundown);
+        }
+    }
+
+    fn set_flags(&mut self, flags: u32) {
+        self.flags = flags;
+        self.publish_native_state();
+    }
 }
 
 #[derive(Default)]
@@ -103,12 +117,14 @@ impl LoopDevice {
         if file.open_flags() & O_ACCMODE == O_RDONLY {
             flags |= LO_FLAGS_READ_ONLY as u32;
         }
+        let native = backend.resident_loop_binding(flags & LO_FLAGS_READ_ONLY as u32 != 0);
         let mut state = self.state.lock();
         if state.binding.is_some() {
             return Err(VfsError::ResourceBusy);
         }
         state.binding = Some(LoopBinding {
             file: backend,
+            native,
             file_name: name,
             flags,
             rundown: false,
@@ -180,11 +196,24 @@ impl BlockDeviceDriver for LoopDevice {
             return Ok(filesystem);
         }
         // The file image retains the open driver until all filesystem I/O is released.
+        let endpoint = {
+            let state = self.state.lock();
+            state
+                .binding()?
+                .native
+                .as_ref()
+                .map(ResidentLoopBinding::endpoint)
+        };
         let backend = FileBackend::Opened {
             location: source,
             io: lease,
         };
-        let filesystem = ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, readonly)?;
+        let filesystem = match endpoint {
+            Some(endpoint) => {
+                ax_fs_ng::vfs::new_filesystem_from_resident_loop(backend, endpoint, kind, readonly)?
+            }
+            None => ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, readonly)?,
+        };
         *mounted = Some((kind, filesystem.downgrade()));
         Ok(filesystem)
     }
@@ -275,6 +304,7 @@ impl DeviceDriver for LoopDevice {
                 let binding = state.binding_mut()?;
                 binding.flags |= LO_FLAGS_AUTOCLEAR as u32;
                 binding.rundown = only_opener;
+                binding.publish_native_state();
             }
             LOOP_GET_STATUS => {
                 write_loop_info(current, arg as *mut loop_info, self.get_info()?)?;
@@ -298,7 +328,7 @@ impl DeviceDriver for LoopDevice {
                         break;
                     }
                 }
-                binding.flags = info.lo_flags as u32;
+                binding.set_flags(info.lo_flags as u32);
             }
             LOOP_GET_STATUS64 => {
                 write_loop_info64(current, arg as *mut loop_info64, self.get_info64()?)?;
@@ -314,7 +344,7 @@ impl DeviceDriver for LoopDevice {
                 let mut state = self.state.lock();
                 let binding = state.binding_mut()?;
                 binding.file_name = info.lo_file_name;
-                binding.flags = info.lo_flags;
+                binding.set_flags(info.lo_flags);
             }
             LOOP_CONFIGURE => {
                 // `loop_config` is a C ioctl payload copied from the guest ABI.
@@ -385,7 +415,7 @@ impl DeviceDriver for LoopDevice {
                 } else {
                     flags &= !(LO_FLAGS_READ_ONLY as u32);
                 }
-                binding.flags = flags;
+                binding.set_flags(flags);
             }
             BLKRAGET => {
                 (arg as *mut u32)
