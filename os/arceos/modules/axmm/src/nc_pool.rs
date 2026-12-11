@@ -5,9 +5,9 @@
 //! keep the real owner on the kernel side:
 //!
 //! - A run narrower than one canonical direct-map leaf is leased from a
-//!   [`NonCacheableExtent`]. The leaf belongs to the pool in this module, one
-//!   extent leases one run at a time, and the device only ever sees the pages it
-//!   was given.
+//!   [`NonCacheableExtent`]. The leaf belongs to the pool in this module, disjoint
+//!   runs of it are leased to different requests at the same time, and each device
+//!   only ever sees the pages it was given.
 //! - A run of at least one leaf gets an owner of its own. The attribute switch
 //!   replaces whole direct-map leaves, so the owner is rounded up to a
 //!   power-of-two page count that covers them, and the caller receives the
@@ -186,7 +186,7 @@ impl NonCacheableAllocation {
     /// unknown attribute state. The range is then quarantined: its record stays,
     /// the pages stay allocated, and neither is ever handed out again.
     pub unsafe fn release(self) -> MmResult {
-        let mut this = core::mem::ManuallyDrop::new(self);
+        let this = core::mem::ManuallyDrop::new(self);
         // SAFETY: `this` never runs `Drop`, and the backing is taken exactly once
         // here; `segment` is `Copy` and needs no such care.
         let backing = unsafe { core::ptr::read(&this.backing) };
@@ -346,6 +346,8 @@ fn publish_leaf(
         let mut retry = None;
         let mut leased = None;
         let mut replaced = None;
+        let mut withdrawn = None;
+        let mut failed = None;
         {
             let mut pool = EXTENTS.lock_irqsave();
             if let Some(extent) = pending.take() {
@@ -356,15 +358,21 @@ fn publish_leaf(
                         // run, and nothing is leased from it yet.
                         match pool[index].try_claim(request) {
                             Ok(claim) => leased = claim,
-                            Err(error) => return Err(error),
+                            Err(error) => failed = Some(error),
                         }
                         // A published extent carrying the same run is just as
                         // valid, and the new leaf stays pooled either way.
-                        if leased.is_none() {
+                        if leased.is_none() && failed.is_none() {
                             match lease_published_in(&mut pool, request) {
                                 Ok(claim) => leased = claim,
-                                Err(error) => return Err(error),
+                                Err(error) => failed = Some(error),
                             }
+                        }
+                        if leased.is_none() {
+                            // Nothing was leased from the extent this call just
+                            // published, so it leaves the pool again under this same
+                            // lock instead of staying behind as an empty entry.
+                            withdrawn = Some(pool.swap_remove(index));
                         }
                     }
                     // The reservation was sized for a shorter pool than another
@@ -376,8 +384,15 @@ fn publish_leaf(
                 }
             }
         }
-        // The replaced table is dropped here, never under the lock.
+        // The replaced table is dropped and a withdrawn extent is restored here, never
+        // under the lock: dropping a table frees it, and the restore switches leaves.
         drop(replaced);
+        if let Some(extent) = withdrawn {
+            restore_unpublished(extent);
+        }
+        if let Some(error) = failed {
+            return Err(error);
+        }
         if let Some(needed) = retry {
             match reserve_pool(needed) {
                 Ok(table) => {
@@ -614,10 +629,13 @@ fn place_sub_run(owner_pages: usize, owner: PageSegment, request: &PageRequest) 
 
 /// Offset of the first start that satisfies the periodic boundary, if any.
 ///
-/// Candidate starts differ by `step`, so their boundary phases are one congruence
-/// class modulo the period; its smallest member decides whether the class reaches
-/// the accepted window at all. A class that does not reach it keeps that phase for
-/// every owner on this grid, so no owner size changes the answer.
+/// The candidate this owner already starts with is accepted as it comes: a phase the
+/// boundary takes needs no jump, and jumping anyway could land past the end of an
+/// owner that was able to carry the run from its first page. Only a refused phase is
+/// moved forward. Candidate starts differ by `step`, so their phases are one
+/// congruence class modulo the period; its smallest member decides whether the class
+/// reaches the accepted window at all. A class that does not reach it keeps that
+/// phase for every owner on this grid, so no owner size changes the answer.
 fn legal_start(
     physical_start: PhysAddr,
     first_offset: usize,
@@ -634,9 +652,12 @@ fn legal_start(
         return None;
     }
     let start = physical_start.as_usize().checked_add(first_offset)?;
+    if boundary.contains_start(start) {
+        return Some(first_offset);
+    }
     if step >= period {
-        // Every candidate keeps the same phase, whether or not this owner holds it.
-        return boundary.contains_start(start).then_some(first_offset);
+        // Every candidate keeps the same phase, and this one was just refused.
+        return None;
     }
     let base = boundary.phase(start);
     let lowest = base % step;
@@ -769,13 +790,16 @@ fn restore_pending(pending: &mut Option<NonCacheableExtent>) {
     }
 }
 
-/// Restores one extent that was converted but could not be published.
+/// Restores one extent this call converted but could not place in the pool.
+///
+/// Nothing was ever leased from it: it either never entered the pool or left it again
+/// under the lock before any other CPU could lease from it.
 fn restore_unpublished(mut extent: NonCacheableExtent) {
     match extent.take_idle_pages() {
         Some(pages) => restore_pages(pages),
-        // Nothing was leased from an unpublished extent, so this arm only keeps
-        // the report honest instead of dropping an owner into quarantine.
-        None => error!("an unpublished non-cacheable extent still holds a lease"),
+        // Nothing was leased from this extent, so this arm only keeps the report
+        // honest instead of dropping an owner into quarantine.
+        None => error!("a restored non-cacheable extent still holds a lease"),
     }
 }
 
@@ -941,17 +965,43 @@ mod tests {
 
     #[test]
     fn the_periodic_boundary_moves_the_start_inside_the_owner() {
-        let mut request = request(1, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
-        request.physical_boundary = Some(PhysicalBoundary {
+        // A transfer of 0x1800 bytes that starts one page into an 8 KiB period would
+        // cross the period end, so the run starts at the next boundary instead.
+        let mut crossing = request(2, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
+        crossing.physical_boundary = Some(PhysicalBoundary {
             period: nz(0x2000),
-            offset: 0x1000,
+            offset: PAGE_SIZE_4K,
+            length: nz(0x1800),
+        });
+        assert_eq!(
+            place(LEAF_PAGES.get(), PHYS, VIRT, &crossing),
+            SubRun::Fits(PAGE_SIZE_4K)
+        );
+
+        // A phase the boundary already accepts keeps its place: this leaf carries its
+        // whole run from its first page, while the jump to the smallest phase of the
+        // class would land past the leaf's end.
+        let mut accepted = request(LEAF_PAGES.get(), PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
+        accepted.physical_boundary = Some(PhysicalBoundary {
+            period: nz(0x4000),
+            offset: 0,
             length: nz(PAGE_SIZE_4K),
         });
-        // One page into an 8 KiB period cannot carry a whole page, so the transfer
-        // starts at the next period boundary.
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT, &request),
-            SubRun::Fits(PAGE_SIZE_4K)
+            place(LEAF_PAGES.get(), PHYS + 0x3000, VIRT, &accepted),
+            SubRun::Fits(0)
+        );
+
+        // A refused phase still moves forward inside the same owner.
+        let mut refused = request(1, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
+        refused.physical_boundary = Some(PhysicalBoundary {
+            period: nz(0x4000),
+            offset: 0,
+            length: nz(0x3000),
+        });
+        assert_eq!(
+            place(LEAF_PAGES.get(), PHYS + 0x2000, VIRT, &refused),
+            SubRun::Fits(0x2000)
         );
     }
 

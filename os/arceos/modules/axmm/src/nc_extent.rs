@@ -1,4 +1,4 @@
-//! Extent of non-cacheable pages leased to one contiguous run at a time.
+//! Extent of non-cacheable pages leased in contiguous runs, one bit per page.
 //!
 //! An already converted non-cacheable leaf cannot be converted again for one more
 //! device, so a device that needs only part of it leases a run from the extent. The
