@@ -57,11 +57,14 @@ flowchart TD
 - `BuddyAllocator` 管理的是一段连续虚拟地址区间。
 - `alloc_pages()`、`alloc()` 返回的也都是虚拟地址。
 
-物理地址只在 `alloc_pages_lowmem()` 里参与判断：
+物理地址由注册时缓存的区段基址导出：
 
-- 候选块的虚拟地址通过 `interface::virt_to_phys()` 翻译成物理地址；该入口由
+- 每个区段必须由 `interface::virt_to_phys()` 描述为一段线性规范映射，即区段内任意地址满足
+  `virt_to_phys(addr) == virt_to_phys(region_start) + (addr - region_start)`；该入口由
   `BuddySlabIf` 平台接口提供。
-- 只有物理地址低于 `4 GiB` 的块才会被当作 DMA32 候选。
+- 注册时缓存 `phys_start`，并校验首尾两端的物理跨度等于 heap 大小、物理基址按 base page 对齐。
+  这只是对平台契约的一致性检查，不构成“任意页表连续”的证明：区段内部不连续时，缓存的基址会产生错误物理地址。
+- 之后块的物理地址一律由 `phys_start + pfn * PAGE_SIZE` 导出，分配过程不再逐块翻译。
 
 ### 2.2 容量统计语义
 
@@ -165,10 +168,12 @@ classDiagram
 
     class BuddySection {
         +next_ptr
+        +phys_start
         +meta_ptr
         +heap_start
         +heap_size
         +free_lists_by_order
+        +free_order_bitmap
         +free_pages
         +total_pages
     }
@@ -186,7 +191,10 @@ classDiagram
 - `BuddyAllocator` 自身只维护 section 链表头和 section 数量。
 - 每个 `BuddySection` 都拥有自己的一组 `PageMeta[]` 和 `free_lists`。
 - `PageMeta` 仍然是每页一项的外部元数据。
+- `phys_start` 是 heap 起点的物理地址，`free_order_bitmap` 的 bit `order` 表示该 order 的 free list 非空。
 - 同一 section 内按 buddy 规则拆分和合并，section 之间不跨界合并。
+- 链表改动只有 `push_free` / `remove_free` 两个入口，它们同时维护位图；初始化、split、
+  coalesce 和释放都只经由这两个入口，位图不会与链表失配。
 
 ### 4.2 buddy 初始化
 
@@ -204,49 +212,63 @@ classDiagram
 
 ```mermaid
 flowchart TD
-    A["alloc_pages(count, align)"] --> B["计算 order"]
-    B --> C["计算 align_order"]
-    C --> D["effective_order = max(order, align_order)"]
-    D --> E["按注册顺序扫描 section"]
-    E --> F["在 section 内从 effective_order 向上找非空 free list"]
-    F --> G{找到块?}
-    G -- 否 --> H["尝试下一个 section"]
-    H --> I{还有 section?}
-    I -- 否 --> J["返回 NoMemory"]
-    I -- 是 --> F
-    G -- 是 --> K["弹出大块"]
-    K --> L["逐级 split 到目标 order"]
-    L --> M["标记头页为 Allocated"]
-    M --> N["返回虚拟地址"]
+    A["alloc_block(order, req, preference)"] --> B["校验 order、对齐与物理范围"]
+    B --> C["把请求翻译成每个区段的 PFN 同余 (modulus, residue)"]
+    C --> D["按 placement preference 选区段"]
+    D --> E["区段物理区间与请求不相交则跳过"]
+    E --> F["bitmap & (!0 << order) 取最小非空 order"]
+    F --> G["在候选块内按边界求首/尾合法 PFN 并复验"]
+    G --> H{有候选?}
+    H -- 否 --> I["下一个非空 order 或下一个区段"]
+    I --> J{还有候选?}
+    J -- 是 --> F
+    J -- 否 --> K["返回 NoMemory，不写元数据"]
+    H -- 是 --> L["从 free list 摘除整块"]
+    L --> M["逐级 split 到目标 order，未选分支挂回"]
+    M --> N["标记头页 Allocated 并按完整块记账"]
+    N --> O["返回 AllocatedBlock"]
 ```
 
 注意点：
 
-- `count` 会向上取整到 2 的幂。
-- `align` 也会转成对应的 `align_order`。
-- 真正分配的块大小可能大于用户请求。
+- `alloc_pages(count, align)` 只是 `alloc_block` 的薄接口：`count` 向上取整到 2 的幂，
+  `align` 作为虚拟对齐，物理对齐固定为 base page，放置偏好为 `LowestPhysical`。
+- 不存在并列的第二套搜索路径；DMA32 常量与低地址专用算法已删除。
+- 空 order 不遍历：`free_order_bitmap` 只暴露非空 order，空位不会进入扫描。
+- 无额外索引、无堆分配；区段顺序通过“记住上一个已访问物理基址”实现，section 数量很小。
+- 真正分配的块大小可能大于用户请求，`AllocatedBlock::order()` 记录实际 order。
 
-### 4.4 低地址页分配
+### 4.4 受限页块分配
 
-`alloc_pages_lowmem()` 的差异在于：
+`alloc_block(order, req, preference)` 用 `PageConstraints` 表达请求：
 
-- 不只看 free list 是否有块。
-- 还要检查块的物理地址区间是否完全落在 `DMA32_LIMIT` 下方。
+| 字段 | 含义 |
+| --- | --- |
+| `physical_range` | 半开物理区间，整个块必须完全落在其中；`None` 表示不限 |
+| `physical_alignment` | 物理起点对齐，必须是 `>= PAGE_SIZE` 的 2 的幂 |
+| `virtual_alignment` | 虚拟起点对齐，必须是 `>= PAGE_SIZE` 的 2 的幂 |
 
-流程是：
+候选计算不按页扫描：
 
-1. 逐个扫描候选 free list。
-2. 对每个候选块调用 `os.virt_to_phys(addr)`。
-3. 计算 `phys + block_bytes <= 4GiB` 是否成立。
-4. 找到合格块后执行和普通分配相同的拆分逻辑。
+1. 三个 2 的幂模约束合并成一个同余：目标子块对齐 `pfn % 2^order == 0`、物理基址偏移导出的余数、
+   虚拟基址偏移导出的余数。大模必须与小模低位相容，否则该区段无解。
+2. 先求 free block 与物理区间的交集，把下界换成向上取整的 PFN，上界按整个目标子块不越界换成最大合法 PFN。
+3. 按偏好从该界一次求首个（`LowestPhysical`）或末个（`HighestPhysical`）合法 PFN，再用字节级约束复验整段与两类对齐。
+4. 候选确定后才摘链、split、标记与记账；没有候选时元数据保持不变。
+
+两类对齐彼此独立：物理 2 MiB 对齐与虚拟 4 KiB 对齐可以同时要求，也可以互相冲突。
+对齐严于区段物理基址偏移时请求可能数学上无解，此时返回 `NoMemory`，不放宽约束。
 
 ### 4.5 页释放流程
 
-`dealloc_pages(addr, count)` 的关键点是：
+`dealloc_pages(addr, count)` 与 `unsafe dealloc_block(block)` 的关键点是：
 
-- `addr` 必须是原始返回地址。
-- 实际释放的 order 以 `PageMeta.order` 为准。
+- `addr` 必须是原始返回地址；`dealloc_block` 还要求块来自同一 allocator 实例、尚未释放，
+  且没有映射、引用或其他访问仍指向它。
+- 实际释放的 order 以 `PageMeta.order` 为准，`AllocatedBlock::order()` 只用于一致性断言，
+  不会用请求页数重猜。
 - `count` 主要用于 debug 断言，确保调用者没有传得比真实块更大。
+- 合并与挂回都经由 `remove_free`/`push_free`，位图随之更新。
 
 ```mermaid
 flowchart TD
@@ -580,7 +602,7 @@ per-CPU slab 的好处是：
 - 小对象本地路径开销低。
 - 跨 CPU free 不抢远端锁。
 - 初始化不依赖额外堆分配。
-- 支持低地址页分配。
+- 页块分配支持半开物理范围、独立的物理/虚拟对齐与高低物理放置偏好。
 
 ### 11.2 限制
 

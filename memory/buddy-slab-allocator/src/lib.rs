@@ -14,7 +14,9 @@ mod error;
 pub use error::{AllocError, AllocResult};
 
 pub mod buddy;
-pub use buddy::{BuddyAllocator, ManagedSection};
+pub use buddy::{
+    AllocatedBlock, BuddyAllocator, ManagedSection, PageConstraints, PlacementPreference,
+};
 
 pub mod slab;
 pub use slab::{
@@ -33,6 +35,16 @@ pub mod interface {
     #[ax_crate_interface::def_interface(gen_caller)]
     pub trait BuddySlabIf {
         /// Translate a virtual address to a physical address.
+        ///
+        /// The allocator treats every registered region as one linearly mapped
+        /// span: for addresses inside a region passed to `init` or `add_region`,
+        /// this function must satisfy
+        /// `virt_to_phys(addr) == virt_to_phys(region_start) + (addr - region_start)`.
+        /// The returned physical start must also be page aligned. Registration
+        /// verifies the two ends of the span, but the linearity of the whole
+        /// region is a platform contract that the allocator cannot re-check per
+        /// page: a region whose interior is not contiguous would make the cached
+        /// physical base produce wrong addresses.
         fn virt_to_phys(vaddr: usize) -> usize;
 
         /// Return the system-global slab pool.

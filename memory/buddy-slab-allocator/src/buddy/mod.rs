@@ -4,13 +4,22 @@
 //! Each section stores its own [`BuddySection`] descriptor and [`PageMeta`] array
 //! in the caller-provided region prefix, enabling O(1) free-list operations
 //! without any dynamic allocation.
+//!
+//! A section is registered as one linearly mapped region: the allocator caches
+//! the section's physical base once and derives every block's physical address
+//! with that offset. Physical-range and physical-alignment requests are
+//! therefore evaluated on the cached base plus the section-relative page frame
+//! number instead of translating each candidate address.
 
 pub mod page_meta;
+mod request;
 
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 pub use page_meta::{PFN_NONE, PageFlags, PageMeta};
 use page_meta::{free_list_push, free_list_remove};
+pub use request::{AllocatedBlock, PageConstraints, PlacementPreference};
+use request::{PagePlan, SectionPlan};
 
 use crate::{
     align_up,
@@ -20,9 +29,6 @@ use crate::{
 
 /// Maximum buddy order. With 4 KiB pages this gives 2^20 × 4 KiB = 4 GiB blocks.
 pub const MAX_ORDER: usize = 20;
-
-/// DMA32 zone upper bound (4 GiB physical).
-const DMA32_LIMIT: usize = 0x1_0000_0000;
 
 fn normalize_region(
     region_start: usize,
@@ -73,11 +79,15 @@ pub(crate) struct BuddySection {
     pub(crate) next: *mut BuddySection,
     pub(crate) region_start: usize,
     pub(crate) region_size: usize,
+    /// Physical address of `heap_start`; the whole section is linearly mapped.
+    pub(crate) phys_start: usize,
     pub(crate) meta: *mut PageMeta,
     pub(crate) max_pages: usize,
     pub(crate) heap_start: usize,
     pub(crate) heap_size: usize,
     pub(crate) free_lists: [u32; MAX_ORDER + 1],
+    /// Bit `order` is set while `free_lists[order]` holds at least one block.
+    pub(crate) free_order_bitmap: u32,
     pub(crate) free_pages: usize,
     pub(crate) total_pages: usize,
 }
@@ -201,15 +211,13 @@ impl BuddySection {
     }
 
     unsafe fn init_at<const PAGE_SIZE: usize>(
-        section_ptr: *mut BuddySection,
-        region_start: usize,
-        region_size: usize,
-        meta_ptr: *mut u8,
-        meta_size: usize,
-        heap_start: usize,
-        heap_size: usize,
+        spec: &SectionInitSpec,
+        physical_start: usize,
     ) -> AllocResult {
         unsafe {
+            let section_ptr = spec.section_ptr;
+            let (region_start, region_size) = (spec.region_start, spec.region_size);
+            let (heap_start, heap_size) = (spec.heap_start, spec.heap_size);
             if !PAGE_SIZE.is_power_of_two() {
                 return Err(AllocError::InvalidParam);
             }
@@ -219,11 +227,11 @@ impl BuddySection {
 
             let total_pages = heap_size / PAGE_SIZE;
             let required = BuddyAllocator::<PAGE_SIZE>::required_meta_size(heap_size);
-            if meta_size < required {
+            if spec.meta_size < required {
                 return Err(AllocError::InvalidParam);
             }
 
-            let meta = meta_ptr as *mut PageMeta;
+            let meta = spec.meta_ptr as *mut PageMeta;
             for i in 0..total_pages {
                 meta.add(i).write(PageMeta::new());
             }
@@ -232,11 +240,13 @@ impl BuddySection {
                 next: ptr::null_mut(),
                 region_start,
                 region_size,
+                phys_start: physical_start,
                 meta,
                 max_pages: total_pages,
                 heap_start,
                 heap_size,
                 free_lists: [PFN_NONE; MAX_ORDER + 1],
+                free_order_bitmap: 0,
                 free_pages: 0,
                 total_pages,
             });
@@ -259,7 +269,7 @@ impl BuddySection {
                 let m = &mut *section.meta.add(pfn);
                 m.flags = PageFlags::Free;
                 m.order = order as u8;
-                free_list_push(section.meta, &mut section.free_lists, pfn as u32, order);
+                section.push_free(pfn, order);
                 section.free_pages += block_pages;
                 pfn += block_pages;
             }
@@ -271,6 +281,36 @@ impl BuddySection {
     #[inline]
     fn contains_heap_addr(&self, addr: usize) -> bool {
         addr >= self.heap_start && addr < self.heap_start + self.heap_size
+    }
+
+    /// Attach a free block to its order list and mark the bucket non-empty.
+    ///
+    /// # Safety
+    /// `pfn` must index this section's metadata array, must not be linked into
+    /// any free list, and its `order` field must already be set.
+    unsafe fn push_free(&mut self, pfn: usize, order: usize) {
+        // SAFETY: the caller guarantees `pfn` is a free, unlinked page of this
+        // section, which is exactly what the intrusive push requires.
+        unsafe { free_list_push(self.meta, &mut self.free_lists, pfn as u32, order) };
+        self.free_order_bitmap |= 1u32 << order;
+    }
+
+    /// Detach a free block from its order list, clearing an emptied bucket.
+    ///
+    /// # Safety
+    /// `pfn` must currently be linked in `free_lists[order]`.
+    unsafe fn remove_free(&mut self, pfn: usize, order: usize) {
+        // SAFETY: the caller guarantees `pfn` is linked at `order`.
+        unsafe { free_list_remove(self.meta, &mut self.free_lists, pfn as u32, order) };
+        if self.free_lists[order] == PFN_NONE {
+            self.free_order_bitmap &= !(1u32 << order);
+        }
+    }
+
+    /// Non-empty order buckets that can hold a block of at least `order`.
+    #[inline]
+    fn free_buckets(&self, order: usize) -> u32 {
+        self.free_order_bitmap & (!0u32 << order)
     }
 
     #[inline]
@@ -331,6 +371,9 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
     ///
     /// # Safety
     /// - `region` must be writable and remain valid for the lifetime of this allocator.
+    /// - The whole region must be linearly mapped by
+    ///   [`interface::virt_to_phys`]: registration caches one physical base and
+    ///   derives every block address from it.
     /// - Bytes consumed by metadata become unavailable for allocation.
     pub unsafe fn init(&mut self, region: &mut [u8]) -> AllocResult {
         unsafe {
@@ -343,7 +386,10 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
     ///
     /// # Safety
     /// - `region` must be writable and remain valid for the lifetime of this allocator.
-    /// - The region must not overlap any existing managed region.
+    /// - The whole region must be linearly mapped by [`interface::virt_to_phys`].
+    /// - The region must not overlap any existing managed region, virtually or
+    ///   physically; overlapping spans are rejected with
+    ///   [`AllocError::MemoryOverlap`].
     pub unsafe fn add_region(&mut self, region: &mut [u8]) -> AllocResult {
         unsafe {
             let region_start = region.as_mut_ptr() as usize;
@@ -381,6 +427,37 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                 return Err(AllocError::InvalidParam);
             }
 
+            if !is_aligned(spec.heap_start, PAGE_SIZE)
+                || spec.heap_size == 0
+                || !spec.heap_size.is_multiple_of(PAGE_SIZE)
+            {
+                return Err(AllocError::InvalidParam);
+            }
+            // PFNs are `u32` and `PFN_NONE` is the list sentinel, so a section
+            // may never contain `PFN_NONE` as a valid page frame.
+            let total_pages = spec.heap_size / PAGE_SIZE;
+            if total_pages > PFN_NONE as usize {
+                return Err(AllocError::InvalidParam);
+            }
+
+            // Direct-map contract: the platform reports one physical address per
+            // virtual address, and a section is one linearly mapped region. The
+            // cached base plus the page offset is therefore the physical address
+            // of every block. Checking both ends keeps a non-linear region from
+            // silently producing wrong physical addresses; it is a consistency
+            // check on the platform contract, not a proof that every page table
+            // entry inside the region is contiguous.
+            let physical_start = interface::virt_to_phys(spec.heap_start);
+            let physical_last = interface::virt_to_phys(heap_end - 1);
+            let physical_end = physical_last
+                .checked_add(1)
+                .ok_or(AllocError::InvalidParam)?;
+            if !is_aligned(physical_start, PAGE_SIZE)
+                || physical_end.checked_sub(physical_start) != Some(spec.heap_size)
+            {
+                return Err(AllocError::InvalidParam);
+            }
+
             let mut section = self.sections_head;
             while !section.is_null() {
                 let existing = &*section;
@@ -391,18 +468,20 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                 if spec.region_start < existing_end && existing.region_start < region_end {
                     return Err(AllocError::MemoryOverlap);
                 }
+                // Physical overlap is rejected separately: two disjoint virtual
+                // regions that alias the same physical memory would corrupt the
+                // page accounting of both sections.
+                let existing_physical_end = existing
+                    .phys_start
+                    .checked_add(existing.heap_size)
+                    .ok_or(AllocError::InvalidParam)?;
+                if physical_start < existing_physical_end && existing.phys_start < physical_end {
+                    return Err(AllocError::MemoryOverlap);
+                }
                 section = existing.next;
             }
 
-            BuddySection::init_at::<PAGE_SIZE>(
-                spec.section_ptr,
-                spec.region_start,
-                spec.region_size,
-                spec.meta_ptr,
-                spec.meta_size,
-                spec.heap_start,
-                spec.heap_size,
-            )?;
+            BuddySection::init_at::<PAGE_SIZE>(&spec, physical_start)?;
 
             if self.sections_head.is_null() {
                 self.sections_head = spec.section_ptr;
@@ -413,11 +492,13 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
             self.section_count += 1;
 
             log::debug!(
-                "BuddyAllocator: add section region {:#x}+{:#x}, heap {:#x}..{:#x}, {} pages",
+                "BuddyAllocator: add section region {:#x}+{:#x}, heap {:#x}..{:#x} (physical \
+                 {:#x}), {} pages",
                 spec.region_start,
                 spec.region_size,
                 spec.heap_start,
                 heap_end,
+                physical_start,
                 spec.heap_size / PAGE_SIZE,
             );
 
@@ -490,228 +571,241 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
     }
 
     /// Allocate `count` contiguous pages, returning the virtual address.
+    ///
+    /// `count` is rounded up to the next power of two and `align` (when not
+    /// zero) is the start alignment of the virtual address. This is the
+    /// unconstrained baseline entry; constrained requests use
+    /// [`alloc_block`](Self::alloc_block).
     pub fn alloc_pages(&mut self, count: usize, align: usize) -> AllocResult<usize> {
         if count == 0 {
             return Err(AllocError::InvalidParam);
         }
+        let order = count
+            .checked_next_power_of_two()
+            .ok_or(AllocError::InvalidParam)?
+            .trailing_zeros() as usize;
         let align = if align == 0 { PAGE_SIZE } else { align };
-        if !align.is_power_of_two() || align < PAGE_SIZE {
-            return Err(AllocError::InvalidParam);
-        }
-
-        let order = count.next_power_of_two().trailing_zeros() as usize;
-        if order > MAX_ORDER {
-            return Err(AllocError::InvalidParam);
-        }
-
-        let mut section = self.sections_head;
-        while !section.is_null() {
-            if let Ok(addr) =
-                unsafe { Self::alloc_from_section_aligned(&mut *section, order, align) }
-            {
-                return Ok(addr);
-            }
-            section = unsafe { (*section).next };
-        }
-
-        Err(AllocError::NoMemory)
+        let block = self.alloc_block(
+            order,
+            PageConstraints {
+                physical_range: None,
+                physical_alignment: PAGE_SIZE,
+                virtual_alignment: align,
+            },
+            PlacementPreference::LowestPhysical,
+        )?;
+        Ok(block.virtual_start())
     }
 
-    fn alloc_from_section_aligned(
-        section: &mut BuddySection,
+    /// Allocate one block of `1 << order` contiguous pages under `req`.
+    ///
+    /// Sections are visited in placement-preference order and the first section
+    /// that holds a free block with a legal start serves the request; inside a
+    /// section the smallest order that can satisfy it is taken first. Within one
+    /// free block the chosen start is the lowest or the highest legal page frame,
+    /// so candidates are never limited to the block's first page.
+    ///
+    /// # Errors
+    /// - [`AllocError::InvalidParam`] for an order above [`MAX_ORDER`], an
+    ///   alignment that is not a power of two of at least one page, or an empty
+    ///   physical range.
+    /// - [`AllocError::NoMemory`] when no free block satisfies the request,
+    ///   including requests whose range and alignments cannot overlap.
+    pub fn alloc_block(
+        &mut self,
         order: usize,
-        align: usize,
-    ) -> AllocResult<usize> {
-        for search_order in order..=MAX_ORDER {
-            let mut pfn_u32 = section.free_lists[search_order];
-            while pfn_u32 != PFN_NONE {
-                let block_pfn = pfn_u32 as usize;
-                if let Some(target_pfn) = Self::find_aligned_pfn_in_block(
-                    section.heap_start,
-                    block_pfn,
-                    search_order,
-                    order,
-                    align,
-                ) {
-                    unsafe {
-                        free_list_remove(
-                            section.meta,
-                            &mut section.free_lists,
-                            pfn_u32,
-                            search_order,
-                        );
-                    }
+        req: PageConstraints,
+        preference: PlacementPreference,
+    ) -> AllocResult<AllocatedBlock> {
+        let plan = PagePlan::new::<PAGE_SIZE>(order, req)?;
 
-                    let mut current_order = search_order;
-                    let mut current_pfn = block_pfn;
-                    while current_order > order {
-                        current_order -= 1;
-                        let left_pfn = current_pfn;
-                        let right_pfn = current_pfn + (1 << current_order);
-                        let (next_pfn, free_pfn) = if target_pfn >= right_pfn {
-                            (right_pfn, left_pfn)
-                        } else {
-                            (left_pfn, right_pfn)
-                        };
-                        unsafe {
-                            let bm = &mut *section.meta.add(free_pfn);
-                            bm.flags = PageFlags::Free;
-                            bm.order = current_order as u8;
-                            free_list_push(
-                                section.meta,
-                                &mut section.free_lists,
-                                free_pfn as u32,
-                                current_order,
-                            );
-                        }
-                        current_pfn = next_pfn;
-                    }
-
-                    unsafe {
-                        let m = &mut *section.meta.add(current_pfn);
-                        m.flags = PageFlags::Allocated;
-                        m.order = order as u8;
-                    }
-
-                    section.free_pages -= 1 << order;
-                    return Ok(section.heap_start + current_pfn * PAGE_SIZE);
-                }
-                pfn_u32 = unsafe { (*section.meta.add(pfn_u32 as usize)).next };
-            }
-        }
-
-        Err(AllocError::NoMemory)
-    }
-
-    fn find_aligned_pfn_in_block(
-        heap_start: usize,
-        block_pfn: usize,
-        block_order: usize,
-        alloc_order: usize,
-        align: usize,
-    ) -> Option<usize> {
-        let subblock_pages = 1usize << alloc_order;
-        let align_pages = align / PAGE_SIZE;
-        let heap_page_offset = (heap_start / PAGE_SIZE) & (align_pages - 1);
-        let offset = (align_pages - heap_page_offset) & (align_pages - 1);
-
-        let candidate = if align_pages <= subblock_pages {
-            if !heap_start.is_multiple_of(align) {
-                return None;
-            }
-            block_pfn
-        } else {
-            if !offset.is_multiple_of(subblock_pages) {
-                return None;
-            }
-            let rem = block_pfn & (align_pages - 1);
-            let delta = (offset + align_pages - rem) & (align_pages - 1);
-            block_pfn + delta
-        };
-
-        let block_pages = 1usize << block_order;
-        let last_start = block_pfn + block_pages - subblock_pages;
-        (candidate <= last_start).then_some(candidate)
-    }
-
-    /// Allocate pages whose *physical* address is below 4 GiB (DMA32 zone).
-    pub fn alloc_pages_lowmem(&mut self, count: usize, align: usize) -> AllocResult<usize> {
-        if count == 0 {
-            return Err(AllocError::InvalidParam);
-        }
-        let align = if align == 0 { PAGE_SIZE } else { align };
-        if !align.is_power_of_two() || align < PAGE_SIZE {
-            return Err(AllocError::InvalidParam);
-        }
-
-        let order = count.next_power_of_two().trailing_zeros() as usize;
-        if order > MAX_ORDER {
-            return Err(AllocError::InvalidParam);
-        }
-
-        let mut section = self.sections_head;
-        while !section.is_null() {
-            if let Ok(addr) =
-                unsafe { Self::alloc_lowmem_from_section(&mut *section, order, align) }
-            {
-                return Ok(addr);
-            }
-            section = unsafe { (*section).next };
-        }
-
-        Err(AllocError::NoMemory)
-    }
-
-    fn alloc_lowmem_from_section(
-        section: &mut BuddySection,
-        alloc_order: usize,
-        align: usize,
-    ) -> AllocResult<usize> {
-        for search_order in alloc_order..=MAX_ORDER {
-            let mut pfn_u32 = section.free_lists[search_order];
-            while pfn_u32 != PFN_NONE {
-                let block_pfn = pfn_u32 as usize;
-                let Some(target_pfn) = Self::find_aligned_pfn_in_block(
-                    section.heap_start,
-                    block_pfn,
-                    search_order,
-                    alloc_order,
-                    align,
-                ) else {
-                    pfn_u32 = unsafe { (*section.meta.add(pfn_u32 as usize)).next };
-                    continue;
+        // Sections are visited in preference order without sorting the
+        // intrusive list: remember the physical base that was visited last and
+        // rescan for the next extreme. The number of sections is small and this
+        // path must not allocate an index.
+        let mut bound: Option<usize> = None;
+        loop {
+            let mut chosen: *mut BuddySection = ptr::null_mut();
+            let mut chosen_base = 0usize;
+            let mut section = self.sections_head;
+            while !section.is_null() {
+                let current = unsafe { &*section };
+                let admissible = match bound {
+                    Some(base) => match preference {
+                        PlacementPreference::LowestPhysical => current.phys_start > base,
+                        PlacementPreference::HighestPhysical => current.phys_start < base,
+                    },
+                    None => true,
                 };
-                let addr = section.heap_start + target_pfn * PAGE_SIZE;
-                let phys = interface::virt_to_phys(addr);
-                let block_bytes = (1usize << alloc_order) * PAGE_SIZE;
-                if phys + block_bytes <= DMA32_LIMIT && addr.is_multiple_of(align) {
-                    unsafe {
-                        free_list_remove(
-                            section.meta,
-                            &mut section.free_lists,
-                            pfn_u32,
-                            search_order,
-                        );
-                    }
-
-                    let mut current_order = search_order;
-                    let mut current_pfn = block_pfn;
-                    while current_order > alloc_order {
-                        current_order -= 1;
-                        let left_pfn = current_pfn;
-                        let right_pfn = current_pfn + (1 << current_order);
-                        let (next_pfn, free_pfn) = if target_pfn >= right_pfn {
-                            (right_pfn, left_pfn)
-                        } else {
-                            (left_pfn, right_pfn)
-                        };
-                        unsafe {
-                            let bm = &mut *section.meta.add(free_pfn);
-                            bm.flags = PageFlags::Free;
-                            bm.order = current_order as u8;
-                            free_list_push(
-                                section.meta,
-                                &mut section.free_lists,
-                                free_pfn as u32,
-                                current_order,
-                            );
-                        }
-                        current_pfn = next_pfn;
-                    }
-
-                    unsafe {
-                        let m = &mut *section.meta.add(current_pfn);
-                        m.flags = PageFlags::Allocated;
-                        m.order = alloc_order as u8;
-                    }
-                    section.free_pages -= 1 << alloc_order;
-                    return Ok(addr);
+                let better = chosen.is_null()
+                    || match preference {
+                        PlacementPreference::LowestPhysical => current.phys_start < chosen_base,
+                        PlacementPreference::HighestPhysical => current.phys_start > chosen_base,
+                    };
+                if admissible && better {
+                    chosen = section;
+                    chosen_base = current.phys_start;
                 }
-                pfn_u32 = unsafe { (*section.meta.add(pfn_u32 as usize)).next };
+                section = current.next;
+            }
+            let Some(chosen) = NonNull::new(chosen) else {
+                break;
+            };
+            bound = Some(chosen_base);
+
+            // SAFETY: `chosen` points at a section owned by this allocator and
+            // stays valid for the whole call; the list is not modified here.
+            let section = unsafe { &mut *chosen.as_ptr() };
+            if !plan.intersects_physical_span(section.phys_start, section.heap_size) {
+                continue;
+            }
+            let Some(section_plan) =
+                SectionPlan::resolve::<PAGE_SIZE>(&plan, section.phys_start, section.heap_start)
+            else {
+                continue;
+            };
+            if let Some(block) = Self::alloc_from_section(section, &plan, &section_plan, preference)
+            {
+                return Ok(block);
             }
         }
 
         Err(AllocError::NoMemory)
+    }
+
+    /// Serve `plan` from one section, splitting a larger free block if needed.
+    fn alloc_from_section(
+        section: &mut BuddySection,
+        plan: &PagePlan,
+        section_plan: &SectionPlan,
+        preference: PlacementPreference,
+    ) -> Option<AllocatedBlock> {
+        let mut buckets = section.free_buckets(plan.order());
+        while buckets != 0 {
+            let search_order = buckets.trailing_zeros() as usize;
+            buckets &= buckets - 1;
+
+            let target = if section_plan.is_plain() {
+                // Any free block of this order already satisfies the request.
+                let head = section.free_lists[search_order];
+                (head != PFN_NONE).then(|| (head as usize, head as usize))
+            } else {
+                Self::search_block_list(section, plan, section_plan, search_order, preference)
+            };
+            let Some((block_pfn, target_pfn)) = target else {
+                continue;
+            };
+
+            // SAFETY: `block_pfn` was read from this section's free list and the
+            // section owns the metadata array that links it.
+            unsafe { section.remove_free(block_pfn, search_order) };
+
+            // Split down to the requested order, returning every unused branch.
+            let mut current_order = search_order;
+            let mut current_pfn = block_pfn;
+            while current_order > plan.order() {
+                current_order -= 1;
+                let left_pfn = current_pfn;
+                let right_pfn = current_pfn + (1 << current_order);
+                let (next_pfn, free_pfn) = if target_pfn >= right_pfn {
+                    (right_pfn, left_pfn)
+                } else {
+                    (left_pfn, right_pfn)
+                };
+                // SAFETY: `free_pfn` is the other half of a block that was just
+                // taken off this section's free list, and its metadata entry is
+                // inside the section's array.
+                unsafe {
+                    let free_meta = &mut *section.meta.add(free_pfn);
+                    free_meta.flags = PageFlags::Free;
+                    free_meta.order = current_order as u8;
+                    section.push_free(free_pfn, current_order);
+                }
+                current_pfn = next_pfn;
+            }
+
+            // SAFETY: `current_pfn` is the head of the selected sub-block, and
+            // the remaining pages are still marked as the split left them.
+            unsafe {
+                let head = &mut *section.meta.add(current_pfn);
+                head.flags = PageFlags::Allocated;
+                head.order = plan.order() as u8;
+            }
+            section.free_pages -= 1usize << plan.order();
+
+            return Some(AllocatedBlock::new(
+                section.phys_start + current_pfn * PAGE_SIZE,
+                section.heap_start + current_pfn * PAGE_SIZE,
+                plan.order(),
+            ));
+        }
+
+        None
+    }
+
+    /// Find one free block of `search_order` that has a legal start for `plan`.
+    fn search_block_list(
+        section: &BuddySection,
+        plan: &PagePlan,
+        section_plan: &SectionPlan,
+        search_order: usize,
+        preference: PlacementPreference,
+    ) -> Option<(usize, usize)> {
+        let mut pfn_u32 = section.free_lists[search_order];
+        while pfn_u32 != PFN_NONE {
+            let block_pfn = pfn_u32 as usize;
+            if let Some(target_pfn) = plan.candidate_in_block::<PAGE_SIZE>(
+                section.phys_start,
+                section.heap_start,
+                section_plan,
+                block_pfn,
+                search_order,
+                preference,
+            ) {
+                return Some((block_pfn, target_pfn));
+            }
+            // SAFETY: `block_pfn` is linked in this section's free list, so its
+            // metadata entry belongs to this section.
+            pfn_u32 = unsafe { (*section.meta.add(block_pfn)).next };
+        }
+        None
+    }
+
+    /// Release a block obtained from [`alloc_block`](Self::alloc_block).
+    ///
+    /// The order recorded in the block and in the page metadata is used; the
+    /// block size is never re-derived from a page count.
+    ///
+    /// # Safety
+    /// - `block` must have been returned by this allocator instance and must
+    ///   not have been released already.
+    /// - No mapping, reference, or other access may still reach the block.
+    pub unsafe fn dealloc_block(&mut self, block: AllocatedBlock) {
+        let addr = block.virtual_start();
+        let Some(section) = self.find_section_by_addr_mut(addr) else {
+            debug_assert!(
+                false,
+                "dealloc_block called with address outside all sections"
+            );
+            return;
+        };
+        debug_assert!(is_aligned(addr, PAGE_SIZE));
+
+        let pfn = (addr - section.heap_start) / PAGE_SIZE;
+        debug_assert!(pfn < section.max_pages);
+        // SAFETY: `pfn` is inside this section's metadata array.
+        let stored = unsafe { &*section.meta.add(pfn) };
+        debug_assert!(
+            stored.flags == PageFlags::Allocated || stored.flags == PageFlags::Slab,
+            "dealloc_block called on non-allocated block"
+        );
+        let order = stored.order as usize;
+        debug_assert_eq!(
+            order,
+            block.order(),
+            "dealloc_block order disagrees with page metadata"
+        );
+        Self::dealloc_in_section(section, pfn, order);
     }
 
     /// Free pages previously obtained via [`alloc_pages`](Self::alloc_pages).
@@ -784,23 +878,20 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
             if buddy.flags != PageFlags::Free || buddy.order as usize != order {
                 break;
             }
-            unsafe {
-                free_list_remove(
-                    section.meta,
-                    &mut section.free_lists,
-                    buddy_pfn as u32,
-                    order,
-                );
-            }
+            // SAFETY: the buddy page is free at this order, so it is linked in
+            // this section's list for that order.
+            unsafe { section.remove_free(buddy_pfn, order) };
             pfn = pfn.min(buddy_pfn);
             order += 1;
         }
 
+        // SAFETY: `pfn` heads the merged block, which is not linked in any list
+        // at this point.
         unsafe {
             let m = &mut *section.meta.add(pfn);
             m.flags = PageFlags::Free;
             m.order = order as u8;
-            free_list_push(section.meta, &mut section.free_lists, pfn as u32, order);
+            section.push_free(pfn, order);
         }
         section.free_pages += freed_pages;
     }

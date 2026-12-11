@@ -74,7 +74,7 @@ sequenceDiagram
 - Slab 小对象分配，固定 9 个 size class：`8..=2048`
 - per-CPU slab cache
 - 跨 CPU 释放走 lock-free remote free
-- 支持 `alloc_pages_lowmem` 低地址页分配
+- 通过 `alloc_block` 支持受限页块分配：半开物理范围、独立的物理/虚拟对齐，以及最低/最高物理地址放置偏好
 - 适合 `no_std`
 - 内置 `log` 日志支持
 - 可分别独立使用 `BuddyAllocator` 与 `SlabAllocator`

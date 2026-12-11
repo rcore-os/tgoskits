@@ -12,7 +12,7 @@ use buddy_slab_allocator::{
 };
 use common::{
     GlobalTestContext, HostRegion, count_free_pages, global_test_context,
-    init_global as init_global_allocator, init_global_slice, set_current_cpu,
+    init_global as init_global_allocator, init_global_slice, set_current_cpu, virt_to_phys,
 };
 
 const PAGE_SIZE: usize = 0x1000;
@@ -304,30 +304,23 @@ fn buddy_add_region_overlap_rejected() {
 }
 
 #[test]
-fn buddy_alloc_pages_first_fit_by_registration_order() {
+fn buddy_alloc_pages_serves_lowest_physical_section() {
     let mut first = HostRegion::new(buddy_region_size(32 * PAGE_SIZE), PAGE_SIZE);
     let mut second = HostRegion::new(buddy_region_size(64 * PAGE_SIZE), PAGE_SIZE);
     let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
     let first_section = init_buddy(&mut buddy, &mut first);
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
+    let second_section = buddy.section(1).unwrap();
+    // Registration order does not decide placement: the unconstrained baseline
+    // request takes the section with the lowest physical span.
+    let expected = if virt_to_phys(first_section.start) < virt_to_phys(second_section.start) {
+        first_section
+    } else {
+        second_section
+    };
 
     let addr = buddy.alloc_pages(1, PAGE_SIZE).unwrap();
-    assert!(addr >= first_section.start && addr < first_section.start + first_section.size);
-}
-
-#[test]
-fn buddy_lowmem_scans_across_sections() {
-    let mut first = HostRegion::new(buddy_region_size(16 * PAGE_SIZE), PAGE_SIZE);
-    let mut second = HostRegion::new(buddy_region_size(32 * PAGE_SIZE), PAGE_SIZE);
-    let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
-    let _first_section = init_buddy(&mut buddy, &mut first);
-
-    while buddy.alloc_pages_lowmem(1, PAGE_SIZE).is_ok() {}
-    unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = buddy.section(1).unwrap();
-
-    let addr = buddy.alloc_pages_lowmem(1, PAGE_SIZE).unwrap();
-    assert!(addr >= second_section.start && addr < second_section.start + second_section.size);
+    assert!(addr >= expected.start && addr < expected.start + expected.size);
 }
 
 #[test]
@@ -1020,46 +1013,6 @@ fn global_cross_cpu_free_all_objects_recovers_backend_pages() {
     }
 
     assert_eq!(count_free_pages(&allocator), baseline);
-}
-
-#[test]
-fn global_lowmem_fragmentation_recovery() {
-    let _ctx;
-    const REGION_SIZE: usize = 8 * 1024 * 1024;
-
-    let mut region = HostRegion::new(REGION_SIZE, PAGE_SIZE * 4);
-    let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    _ctx = init_global_allocator(&allocator, &mut region, 1);
-
-    let mut addrs = Vec::new();
-    while let Ok(addr) = allocator.alloc_pages_lowmem(1, PAGE_SIZE) {
-        addrs.push(addr);
-    }
-    assert!(addrs.len() > 8);
-
-    for &addr in addrs.iter().step_by(2) {
-        allocator.dealloc_pages(addr, 1);
-    }
-    assert!(allocator.alloc_pages_lowmem(2, 2 * PAGE_SIZE).is_err());
-
-    for &addr in addrs.iter().skip(1).step_by(2) {
-        allocator.dealloc_pages(addr, 1);
-    }
-
-    let addr = allocator.alloc_pages_lowmem(2, 2 * PAGE_SIZE).unwrap();
-    allocator.dealloc_pages(addr, 2);
-}
-
-#[test]
-fn global_lowmem_pages() {
-    let _ctx;
-    let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
-    let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    _ctx = init_global_allocator(&allocator, &mut region, 1);
-
-    let addr = allocator.alloc_pages_lowmem(1, PAGE_SIZE).unwrap();
-    assert!(addr >= primary_section(&allocator).start);
-    allocator.dealloc_pages(addr, 1);
 }
 
 #[test]

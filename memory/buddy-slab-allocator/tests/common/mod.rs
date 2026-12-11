@@ -73,8 +73,17 @@ thread_local! {
 const TEST_PAGE_SIZE: usize = 0x1000;
 const MAX_TEST_CPUS: usize = 64;
 
-fn lowmem_map(vaddr: usize) -> usize {
-    vaddr & 0x0FFF_FFFF
+/// Deterministic direct-map fixture for the host heap.
+///
+/// `virt_to_phys(v) == v + FIXTURE_PHYS_DELTA` is linear and injective, so
+/// distinct host regions keep distinct physical spans. The delta is page aligned
+/// but not 2 MiB aligned, which keeps the physical and virtual base offsets
+/// different: alignment tests cannot pass by treating both address spaces as
+/// identical.
+const FIXTURE_PHYS_DELTA: usize = 0x1234_5000;
+
+fn direct_map(vaddr: usize) -> usize {
+    vaddr.wrapping_add(FIXTURE_PHYS_DELTA)
 }
 
 /// Declare before test allocators so their Drop runs while the lock is held.
@@ -150,7 +159,7 @@ struct TestBuddySlabIf;
 #[ax_crate_interface::impl_interface]
 impl BuddySlabIf for TestBuddySlabIf {
     fn virt_to_phys(vaddr: usize) -> usize {
-        lowmem_map(vaddr)
+        direct_map(vaddr)
     }
 
     fn slab_pool() -> &'static dyn SlabPoolTrait {
@@ -254,5 +263,5 @@ pub fn nonnull_from_addr(addr: usize) -> NonNull<u8> {
 }
 
 pub fn virt_to_phys(vaddr: usize) -> usize {
-    lowmem_map(vaddr)
+    direct_map(vaddr)
 }
