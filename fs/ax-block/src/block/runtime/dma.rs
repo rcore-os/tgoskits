@@ -57,11 +57,6 @@ fn allocate(
     if limits.dma_length_alignment == 0 || !len.is_multiple_of(limits.dma_length_alignment) {
         return Err(BlkError::InvalidRequest);
     }
-    if let Some(boundary) = constraints.boundary
-        && !boundary.is_power_of_two()
-    {
-        return Err(BlkError::InvalidRequest);
-    }
     CpuDmaBuffer::new_zero(
         &dma.with_constraints(constraints),
         NonZeroUsize::new(len).ok_or(BlkError::InvalidRequest)?,
@@ -72,32 +67,42 @@ fn allocate(
 }
 
 /// Intersects the constraints of the bound device capability with the limits a
-/// queue declares. Every field takes the stricter value, so a queue can never
-/// widen the address space, alignment or segment layout of its device.
+/// queue declares.
+///
+/// Both sides must describe their own alignment and boundary legally before
+/// anything is intersected: Rust `Layout` requires a non-zero power-of-two
+/// alignment and the DMA planner keeps that contract for allocation periods.
+/// An illegal period is never reported as the smaller of the two, because the
+/// surviving legal value would hide an address range the other side cannot
+/// serve.
 fn narrowed_constraints(
     capability: DmaConstraints,
     declared: DmaConstraints,
 ) -> Result<DmaConstraints, BlkError> {
-    if capability.align == 0 || declared.align == 0 {
+    if !capability.align.is_power_of_two() || !declared.align.is_power_of_two() {
         return Err(BlkError::InvalidRequest);
     }
-    let align = if capability.align.is_multiple_of(declared.align) {
-        capability.align
-    } else if declared.align.is_multiple_of(capability.align) {
-        declared.align
-    } else {
-        // No alignment can satisfy both declarations.
+    if !is_allocation_period(capability.boundary) || !is_allocation_period(declared.boundary) {
         return Err(BlkError::InvalidRequest);
-    };
+    }
     Ok(DmaConstraints {
-        // A mask names the address bits a device can reach, so the shared set
-        // is the subset described by both masks.
+        // The mask is intersected instead of replaced: the bitwise AND cannot
+        // exceed either input, so the result is no wider than what the device
+        // and the queue declare, whether a backend compares addresses bit by
+        // bit or by their numeric last address.
         addr_mask: capability.addr_mask & declared.addr_mask,
-        align,
+        // Powers of two nest, so the stricter value of each pair satisfies
+        // both declarations.
+        align: capability.align.max(declared.align),
         boundary: stricter(capability.boundary, declared.boundary),
         max_segment_size: stricter(capability.max_segment_size, declared.max_segment_size),
         max_segments: stricter(capability.max_segments, declared.max_segments),
     })
+}
+
+/// Reports whether an optional allocation period is usable on its own.
+fn is_allocation_period(period: Option<usize>) -> bool {
+    period.is_none_or(usize::is_power_of_two)
 }
 
 /// Returns the tighter of two optional upper bounds.
@@ -127,7 +132,7 @@ mod tests {
     #[test]
     fn queue_limits_never_widen_the_bound_device_capability() {
         let capability = DmaConstraints {
-            boundary: Some(4096),
+            boundary: Some(65536),
             ..constraints(0xffff_ffff, 1024)
         };
         let declared = DmaConstraints {
@@ -140,16 +145,19 @@ mod tests {
 
         assert_eq!(narrowed.align, 1024);
         assert_eq!(narrowed.addr_mask, 0xffff_ffff);
-        assert_eq!(narrowed.boundary, Some(4096));
+        assert_eq!(narrowed.boundary, Some(65536));
         assert_eq!(narrowed.max_segment_size, Some(512));
         assert_eq!(narrowed.max_segments, Some(NonZeroUsize::MIN));
     }
 
     #[test]
     fn queue_limits_tighten_the_bound_device_capability() {
-        let capability = constraints(u64::MAX, 512);
-        let declared = DmaConstraints {
+        let capability = DmaConstraints {
             boundary: Some(65536),
+            ..constraints(u64::MAX, 512)
+        };
+        let declared = DmaConstraints {
+            boundary: Some(4096),
             ..constraints(0xffff, 4096)
         };
 
@@ -157,16 +165,54 @@ mod tests {
 
         assert_eq!(narrowed.align, 4096);
         assert_eq!(narrowed.addr_mask, 0xffff);
-        assert_eq!(narrowed.boundary, Some(65536));
+        assert_eq!(narrowed.boundary, Some(4096));
     }
 
     #[test]
-    fn incompatible_alignments_are_rejected() {
-        for (capability, declared) in [
+    fn illegal_alignments_and_boundaries_are_rejected() {
+        let valid = constraints(u64::MAX, 512);
+        let cases = [
+            // Rust `Layout` and the DMA planner require a power-of-two
+            // alignment from both sides on their own.
             (constraints(u64::MAX, 512), constraints(u64::MAX, 384)),
+            (constraints(u64::MAX, 3), constraints(u64::MAX, 12)),
+            (constraints(u64::MAX, 12), constraints(u64::MAX, 3)),
             (constraints(u64::MAX, 0), constraints(u64::MAX, 512)),
             (constraints(u64::MAX, 512), constraints(u64::MAX, 0)),
-        ] {
+            // A legal smaller period must not hide an illegal larger one,
+            // because addresses are still allowed to cross that period.
+            (
+                DmaConstraints {
+                    boundary: Some(6000),
+                    ..valid
+                },
+                DmaConstraints {
+                    boundary: Some(4096),
+                    ..valid
+                },
+            ),
+            (
+                DmaConstraints {
+                    boundary: Some(4096),
+                    ..valid
+                },
+                DmaConstraints {
+                    boundary: Some(6000),
+                    ..valid
+                },
+            ),
+            (
+                DmaConstraints {
+                    boundary: Some(0),
+                    ..valid
+                },
+                DmaConstraints {
+                    boundary: Some(4096),
+                    ..valid
+                },
+            ),
+        ];
+        for (capability, declared) in cases {
             assert_eq!(
                 narrowed_constraints(capability, declared),
                 Err(BlkError::InvalidRequest)
