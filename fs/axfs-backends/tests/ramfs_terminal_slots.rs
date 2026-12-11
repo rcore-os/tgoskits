@@ -1400,6 +1400,9 @@ fn native_name_lease_arbitrates_alias_writers_and_releases_its_slot() {
     let source = directory
         .create("source", CreateSpec::Regular, ATTR)
         .unwrap();
+    // Hard-link admission compares mount identities before native name claims.
+    // Exercise contention within the alias, not a cross-mount link request.
+    let alias_source = alias.lookup_no_follow("source").unwrap();
     let lease = directory
         .observe_native_missing("new")
         .unwrap()
@@ -1433,7 +1436,7 @@ fn native_name_lease_arbitrates_alias_writers_and_releases_its_slot() {
         Err(VfsError::ResourceBusy)
     ));
     assert!(matches!(
-        alias.link("new", &source),
+        alias.link("new", &alias_source),
         Err(VfsError::ResourceBusy)
     ));
     assert_eq!(
@@ -1530,7 +1533,7 @@ fn native_expected_entries_and_alias_roles_keep_exact_shared_claims() {
             .ptr_eq(installed.entry())
     );
     // Each role retains its own physical mount relation despite deduplication.
-    assert!(matches!(at.unmount(), Err(VfsError::ResourceBusy)));
+    assert!(matches!(alias.unmount(), Err(VfsError::ResourceBusy)));
     drop((first, second, expected, names));
     directory.unlink("new", false).unwrap();
     root.rename("directory", &root, "moved").unwrap();

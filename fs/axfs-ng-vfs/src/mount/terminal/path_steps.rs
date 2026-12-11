@@ -12,7 +12,7 @@ use super::{
     TerminalPathTrace, TerminalSlotError, TerminalStart,
 };
 use crate::{
-    DentryPosition, Location, MountNamespace, Mountpoint, VfsResult,
+    DentryPosition, Location, MountNamespace, Mountpoint, VfsError, VfsResult,
     mount::MountAnchor,
     node::ReferenceKey,
     path::{Component, Components, Path, PathDirectoryRequirement, ValidatedName},
@@ -34,7 +34,15 @@ impl TerminalComponent {
     pub fn lookup(parent: &Location, name: &str) -> VfsResult<Self> {
         let name = ValidatedName::parse(name)?;
         let backing = parent.wrap(parent.entry().as_dir()?.lookup(name.as_str())?);
-        let admissible_binding = backing.has_admissible_binding(parent, name.as_str())?;
+        let admissible_binding = backing
+            .has_admissible_binding(parent, name.as_str())
+            .map_err(|error| match error {
+                TerminalSlotError::Reobserve => VfsError::WouldBlock,
+                TerminalSlotError::Unsupported => VfsError::OperationNotSupported,
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error) => error,
+            })?;
         let mut covers = Vec::new();
         let visible = backing
             .clone()
@@ -536,9 +544,7 @@ impl<'a> TerminalPathScope<'a> {
                              input| {
             if !Arc::ptr_eq(parent.mountpoint(), selected.mountpoint())
                 || !core::ptr::addr_eq(parent.entry().filesystem(), selected.entry().filesystem())
-                || !selected
-                    .has_admissible_binding(parent, name.as_str())
-                    .map_err(TerminalSlotError::Rejected)?
+                || !selected.has_admissible_binding(parent, name.as_str())?
             {
                 return Err(TerminalSlotError::Unsupported);
             }

@@ -298,19 +298,20 @@ impl Location {
         self.observe_native_name(name, None)
     }
 
-    pub(crate) fn has_admissible_binding(&self, parent: &Location, name: &str) -> VfsResult<bool> {
+    pub(crate) fn has_admissible_binding(
+        &self,
+        parent: &Location,
+        name: &str,
+    ) -> Result<bool, TerminalSlotError> {
         if self.entry().is_ordered_backing_at(parent.entry(), name) {
             return Ok(true);
         }
         match parent.observe_native_name(name, Some(self)) {
             Ok(observation) => Ok(observation.is_some()),
             Err(TerminalSlotError::Unsupported) => Ok(false),
-            Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
-            Err(
-                TerminalSlotError::Rejected(error)
-                | TerminalSlotError::Committed(error)
-                | TerminalSlotError::Indeterminate(error),
-            ) => Err(error),
+            // Keep relation changes distinct from owner/policy rejection
+            // until a public I/O boundary, not inside terminal admission.
+            Err(error) => Err(error),
         }
     }
 }

@@ -338,8 +338,8 @@ impl<'path> RootAncestry<'path> {
             ) => {
                 return Err(error);
             }
-            // The observation currently only returns Rejected on failure.
-            // Do not issue another lookup on any error.
+            // Preserve native relation changes as well as owner/policy errors.
+            // Do not issue another lookup on any observation failure.
             Err(TerminalSlotError::Unsupported) => return Err(VfsError::OperationNotSupported),
             Err(TerminalSlotError::Reobserve) => return Err(VfsError::WouldBlock),
         };

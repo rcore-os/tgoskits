@@ -499,21 +499,15 @@ fn beneath_terminal_open_admits_plain_descent_from_mount_root_dirfd() {
     let walk_searches = *walk_policy.searches.lock().unwrap();
     assert_eq!(walk_searches, 6);
 
-    for (path, name, flags, searches) in [
-        (
-            "first/second/admitted",
-            "admitted",
-            ResolveFlags::BENEATH,
-            9,
-        ),
+    for (path, name, flags) in [
+        ("first/second/admitted", "admitted", ResolveFlags::BENEATH),
         (
             "first/second/mixed",
             "mixed",
             ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
-            6,
         ),
     ] {
-        let policy = TerminalOpenPolicy::default();
+        let policy = TerminalOpenPolicy::tracing();
         let ControlFlow::Continue((opened, created)) = open(path, flags, &policy).unwrap() else {
             panic!("expected a filesystem open");
         };
@@ -525,8 +519,21 @@ fn beneath_terminal_open_admits_plain_descent_from_mount_root_dirfd() {
                 .location()
                 .ptr_eq(&parent.lookup_no_follow(name).unwrap())
         );
-        // Only admission repeats the terminal search across the held chain.
-        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+        // Both flag combinations take the same admission path. The walk
+        // checks each component's parent up to dirfd; admission checks the
+        // reserved terminal parent's ancestry once more, then parent WRITE.
+        policy.assert_search_trace(&[
+            fs.current_dir(),
+            &first,
+            fs.current_dir(),
+            &parent,
+            &first,
+            fs.current_dir(),
+            &parent,
+            &first,
+            fs.current_dir(),
+        ]);
+        policy.assert_create_write(&parent);
     }
 
     let policy = TerminalOpenPolicy::default();
@@ -1102,11 +1109,11 @@ fn scoped_create_admits_mount_crossing_and_return() {
         Err(VfsError::NotFound)
     ));
 
-    // This request starts at the held mount root: there was no downward
-    // component to reverse. Its real parent edges still participate in
-    // admission and in the replay of the original search policy.
+    // This ordinary request starts at a held mount root with no preceding
+    // descent. NO_MAGICLINKS keeps the normal parent operation and DAC walk;
+    // it does not request the scoped admission exercised above.
     let cwd = fs.with_current_dir(mounted).unwrap();
-    let policy = TerminalOpenPolicy::default();
+    let policy = TerminalOpenPolicy::tracing();
     let ControlFlow::Continue((opened, created)) = options
         .open_with_options_and_status(
             &cwd,
@@ -1127,8 +1134,12 @@ fn scoped_create_admits_mount_crossing_and_return() {
             .location()
             .ptr_eq(&landing.lookup_no_follow("from-cwd").unwrap())
     );
-    // Initial mount-root/root/landing searches and their admission replay.
-    assert_eq!(*policy.searches.lock().unwrap(), 10);
+    // NO_MAGICLINKS alone is not BENEATH/IN_ROOT scoped admission.
+    // Ordinary walk checks ".." from the mounted root to process root,
+    // then root for "landing", then landing/root for the terminal name.
+    // Its create checks WRITE without inventing an admission replay.
+    policy.assert_search_trace(&[cwd.current_dir(), &root, &root, &landing, &root]);
+    policy.assert_create_write(&landing);
 }
 
 #[cfg(feature = "vfs")]
@@ -1625,11 +1636,63 @@ fn root_terminal_open_falls_back_only_for_explicit_unsupported() {
 #[derive(Default)]
 struct TerminalOpenPolicy {
     searches: Mutex<usize>,
+    access_trace: Mutex<Option<Vec<(Location, NodePermission)>>>,
+}
+
+#[cfg(feature = "vfs")]
+impl TerminalOpenPolicy {
+    fn tracing() -> Self {
+        Self {
+            access_trace: Mutex::new(Some(Vec::new())),
+            ..Default::default()
+        }
+    }
+
+    fn assert_search_trace(&self, expected: &[&Location]) {
+        let trace = self.access_trace.lock().unwrap();
+        let actual: Vec<_> = trace
+            .as_ref()
+            .expect("enabled access trace")
+            .iter()
+            .filter(|(_, required)| required.bits() == NodePermission::OTHER_EXEC.bits())
+            .map(|(location, _)| location)
+            .collect();
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "standalone search trace length"
+        );
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                actual.ptr_eq(expected),
+                "search {index}: wrong selected directory"
+            );
+        }
+    }
+
+    fn assert_create_write(&self, parent: &Location) {
+        let trace = self.access_trace.lock().unwrap();
+        let actual: Vec<_> = trace
+            .as_ref()
+            .expect("enabled access trace")
+            .iter()
+            .filter(|(_, required)| required.contains(NodePermission::OTHER_WRITE))
+            .collect();
+        assert_eq!(
+            actual.len(),
+            1,
+            "create must check the terminal parent WRITE once"
+        );
+        assert!(actual[0].0.ptr_eq(parent));
+    }
 }
 
 #[cfg(feature = "vfs")]
 impl AccessPolicy for TerminalOpenPolicy {
-    fn check_access(&self, _: &Location, required: NodePermission) -> VfsResult<()> {
+    fn check_access(&self, location: &Location, required: NodePermission) -> VfsResult<()> {
+        if let Some(trace) = self.access_trace.lock().unwrap().as_mut() {
+            trace.push((location.clone(), required));
+        }
         // Model a policy whose search override only applies to standalone EXEC.
         if required.bits() == NodePermission::OTHER_EXEC.bits() {
             *self.searches.lock().unwrap() += 1;

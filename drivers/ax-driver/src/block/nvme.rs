@@ -5,7 +5,6 @@ use alloc::format;
 use log::{info, warn};
 use nvme_driver::{Config, Nvme, NvmeBlockDriver, NvmeIntxSource};
 use pcie::{CommandRegister, DeviceType, Endpoint};
-use rdif_block::{BlockController, DriverGeneric};
 use rdrive::probe::{
     OnProbeError,
     pci::{FnOnProbe, ProbePci},

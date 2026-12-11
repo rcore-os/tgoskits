@@ -94,11 +94,22 @@ fn assert_identity(mount: &mut TestMount, entry: CreatedEntry<'_>, name: FileNam
 fn regular_create_reports_the_allocated_identity_in_linear_and_indexed_directories() {
     let mut mount = mounted_filesystem();
     let parent = mount.root_inode();
-    // Long raw names exercise linear insertion, HTree conversion, and splitting.
+    // Keep long non-UTF-8 names legal and unique, including index zero.
+    // Forty entries still exercise linear insertion, HTree conversion/splitting.
+    let mut saw_linear = false;
+    let mut saw_indexed = false;
     for index in 0..40 {
+        let parent_inode = mount
+            .filesystem
+            .get_inode_by_num(&mut mount.device, parent)
+            .unwrap();
+        let indexed = parent_inode.i_flags & Ext4Inode::EXT4_INDEX_FL != 0;
+        saw_linear |= !indexed;
+        saw_indexed |= indexed;
         let mut raw = [b'x'; 255];
         raw[0] = 0xff;
-        raw[1] = index;
+        raw[1] = b"0123456789abcdef"[index >> 4];
+        raw[2] = b"0123456789abcdef"[index & 0xf];
         let name = FileName::new(&raw).unwrap();
         let outcome = create(&mut mount, name);
         let info = outcome.completion.unwrap();
@@ -128,6 +139,10 @@ fn regular_create_reports_the_allocated_identity_in_linear_and_indexed_directori
         .get_inode_by_num(&mut mount.device, parent)
         .unwrap();
     assert_ne!(parent_inode.i_flags & Ext4Inode::EXT4_INDEX_FL, 0);
+    assert!(
+        saw_linear && saw_indexed,
+        "create must run in both directory representations"
+    );
 }
 
 #[test]

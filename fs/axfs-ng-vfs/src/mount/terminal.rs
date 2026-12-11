@@ -79,13 +79,7 @@ impl<'a> TerminalAncestor<'a> {
     ) -> Result<(Location, Option<Self>), TerminalSlotError> {
         let (visible, candidate) = Self::lookup_visible(parent, name)?;
         let edge = match candidate {
-            Some(edge)
-                if visible
-                    .has_admissible_binding(parent, edge.name.as_ref())
-                    .map_err(TerminalSlotError::Rejected)? =>
-            {
-                Some(edge)
-            }
+            Some(edge) if visible.has_admissible_binding(parent, edge.name.as_ref())? => Some(edge),
             _ => None,
         };
         Ok((visible, edge))

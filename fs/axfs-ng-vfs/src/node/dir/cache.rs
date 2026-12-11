@@ -101,7 +101,9 @@ impl DirNode {
             .map_err(TerminalSlotError::Rejected)?;
         let mut cache = self.cache.lock();
         if cache.transient_mounts.contains_key(name) {
-            return Err(TerminalSlotError::Unsupported);
+            // The provider already supplied a native observation. A shadow
+            // invalidates that visible selection; it is not missing capability.
+            return Err(TerminalSlotError::Reobserve);
         }
         reservation.next = cache.reservations.take();
         cache.reservations = Some(reservation);
