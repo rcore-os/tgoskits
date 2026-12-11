@@ -327,7 +327,7 @@ flowchart TB
 
 | 前置条件 | 维护者 |
 | --- | --- |
-| HPA 对应有效宿主映射 | `MemoryBacking` 与 `HostPagingHandler` |
+| Guest RAM 的有效 Host 访问 | `RamBacking` 持有真实分配或授权，lease 校验权限和范围 |
 | GPA、长度和权限可访问 | 受控映射快照与端口范围检查 |
 | 复制和 DMA 期间 backing 保持有效 | `MappingLease` 与访问租约 |
 | CPU 不再使用被移除的翻译 | 控制 owner 的安装与失效确认 |
