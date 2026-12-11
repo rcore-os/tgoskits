@@ -26,6 +26,7 @@ mod delete;
 mod extent_map;
 mod io;
 mod link;
+mod namespace;
 mod read_plan;
 mod rename;
 mod write;
@@ -38,15 +39,15 @@ pub use create::{
     mkfile_with_owner,
 };
 pub(crate) use create::{
-    CreateInodePayload, create_inode_at, create_inode_at_with_effect, discard_unpublished_inode,
+    CreateInodePayload, CreateProgress, create_inode_at_with_effect, discard_unpublished_inode,
     error_after_cleanup,
 };
 pub(crate) use delete::{
     DentryReplacement, find_named_entry_in_parent, preflight_inode_free, remove_named_entry_at,
-    replace_named_entry_at, unlink_empty_directory_at, unlink_inode_at,
+    replace_named_entry_at, unlink_empty_directory_at_with_effect, unlink_inode_at_with_effect,
 };
 pub use delete::{
-    UnlinkOutcome, delete_dir, delete_file, is_dir_empty, reap_unlinked_inode, unlink,
+    RemoveEffect, UnlinkOutcome, delete_dir, delete_file, is_dir_empty, reap_unlinked_inode, unlink,
 };
 pub use extent_map::{
     FileExtent, FileExtentMap, FileExtentState, FileExtentTarget, inspect_inode_extents,
@@ -60,11 +61,12 @@ pub(crate) use io::{
     finish_pending_truncate, recover_linked_truncate_inode, truncate_inode_for_reap,
 };
 pub use link::link;
-pub(crate) use link::link_inode_at;
+pub(crate) use link::link_inode_at_with_effect;
+pub use namespace::NamespaceOutcome;
 pub use read_plan::{CompletedFileRead, PreparedFileRead};
 pub(crate) use read_plan::{FileBlockRead, FileReadMapping, MAX_READ_BYTES};
-pub use rename::{RenameEffect, RenameOptions, RenameOutcome, rename};
-pub(crate) use rename::{RenameEntryRequest, rename_inode_at};
+pub use rename::{RenameEffect, RenameMutationEffect, RenameOptions, RenameOutcome, rename};
+pub(crate) use rename::{RenameEntryRequest, rename_inode_at_with_effect};
 pub(crate) use write::{CompletedFileWrite, PreparedFileWrite};
 pub use write::{write_file, write_inode_data};
 pub use xattr::{XattrName, XattrNamespace, XattrSetMode};

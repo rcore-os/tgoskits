@@ -16,7 +16,7 @@ pub(crate) enum CreateInodePayload<'a> {
     Device(DeviceNumber),
 }
 
-/// Identity captured by the create owner before publishing the directory entry.
+/// Identity captured by the native create or link owner before publishing the directory entry.
 ///
 /// This is a snapshot scoped to the `Ext4` instance that performed the create,
 /// not a mount identifier, authorization token, or inode lifetime pin. The
@@ -49,6 +49,56 @@ pub enum CreateEffect<'a> {
     /// Publication or rollback could not be proven. The identity is the
     /// attempted entry, not permission to unlink whatever now has this name.
     Unknown(CreatedEntry<'a>),
+}
+
+/// Tracks the insertion in the metadata transaction that owns the name.
+#[derive(Default)]
+pub(crate) struct CreateProgress<'a> {
+    pub insertion: DirectoryInsertion,
+    pub entry: Option<CreatedEntry<'a>>,
+}
+
+impl<'a> CreateProgress<'a> {
+    pub(crate) fn finish<B: BlockIo>(
+        self,
+        device: &Jbd2Dev<B>,
+        completion: Ext4Result<Ext4Inode>,
+    ) -> NamespaceOutcome<CreateEffect<'a>, Ext4Inode> {
+        let effect = match (self.entry, self.insertion) {
+            (Some(entry), DirectoryInsertion::Installed) if completion.is_ok() => {
+                CreateEffect::Installed(entry)
+            }
+            (Some(entry), _) if completion.is_ok() => CreateEffect::Unknown(entry),
+            (Some(entry), DirectoryInsertion::Installed | DirectoryInsertion::Unknown)
+                if device.journal_abort_cause().is_some() =>
+            {
+                CreateEffect::Unknown(entry)
+            }
+            (Some(entry), DirectoryInsertion::Installed) => CreateEffect::RolledBack(entry),
+            _ => CreateEffect::NotInstalled,
+        };
+        NamespaceOutcome { effect, completion }
+    }
+}
+
+impl<'a> CreatedEntry<'a> {
+    pub(crate) fn capture(
+        parent: InodeNumber,
+        parent_inode: &Ext4Inode,
+        name: FileName<'a>,
+        inode: InodeNumber,
+        child_inode: &Ext4Inode,
+    ) -> Self {
+        Self {
+            parent,
+            parent_generation: parent_inode.i_generation,
+            name,
+            inode,
+            generation: child_inode.i_generation,
+            uid: child_inode.uid(),
+            gid: child_inode.gid(),
+        }
+    }
 }
 
 struct CreatedInode {
@@ -189,7 +239,7 @@ pub(crate) fn create_inode_at<B: BlockIo>(
     payload: CreateInodePayload<'_>,
     file_type: u8,
 ) -> Ext4Result<Ext4Inode> {
-    create_inode_at_with_effect(device, fs, request, payload, file_type).0
+    create_inode_at_with_effect(device, fs, request, payload, file_type).completion
 }
 
 /// Keeps namespace evidence even when later metadata completion fails.
@@ -199,31 +249,23 @@ pub(crate) fn create_inode_at_with_effect<'a, B: BlockIo>(
     request: CreateEntryRequest<'a>,
     payload: CreateInodePayload<'_>,
     file_type: u8,
-) -> (Ext4Result<Ext4Inode>, CreateEffect<'a>) {
+) -> NamespaceOutcome<CreateEffect<'a>, Ext4Inode> {
     // A symlink target and its terminating zero fit in one block, as in Linux.
     if let CreateInodePayload::Data(target) = payload
         && request.mode & Ext4Inode::S_IFMT == Ext4Inode::S_IFLNK
         && target.len() >= fs.block_size()
     {
-        return (
-            Err(Ext4Error::name_too_long().with_operation("symlink:target_too_long")),
-            CreateEffect::NotInstalled,
-        );
+        return NamespaceOutcome {
+            effect: CreateEffect::NotInstalled,
+            completion: Err(Ext4Error::name_too_long().with_operation("symlink:target_too_long")),
+        };
     }
     let counters_before = fs.group_counter_snapshot();
-    let mut progress = DirectoryInsertion::NotInstalled;
-    let mut identity = None;
+    let mut progress = CreateProgress::default();
     let completion =
         fs.with_metadata_transaction(device, CREATE_TRANSACTION_CREDITS, |fs, device| {
-            let created = create_inode_at_inner(
-                device,
-                fs,
-                request,
-                payload,
-                file_type,
-                &mut progress,
-                &mut identity,
-            )?;
+            let created =
+                create_inode_at_inner(device, fs, request, payload, file_type, &mut progress)?;
 
             // Ordered create writes initialized payload blocks before the metadata
             // transaction can commit their inode mapping and directory entry.
@@ -236,26 +278,7 @@ pub(crate) fn create_inode_at_with_effect<'a, B: BlockIo>(
             fs.sync_superblock(device)?;
             Ok(created.inode)
         });
-    let effect = match (identity, progress) {
-        (Some(entry), DirectoryInsertion::Installed) if completion.is_ok() => {
-            CreateEffect::Installed(entry)
-        }
-        // Never turn an unexpectedly incomplete observation on success into
-        // evidence of absence.
-        (Some(entry), _) if completion.is_ok() => CreateEffect::Unknown(entry),
-        (Some(entry), DirectoryInsertion::Installed) if device.journal_abort_cause().is_none() => {
-            CreateEffect::RolledBack(entry)
-        }
-        (Some(entry), DirectoryInsertion::Installed | DirectoryInsertion::Unknown)
-            if device.journal_abort_cause().is_some() =>
-        {
-            CreateEffect::Unknown(entry)
-        }
-        // A failed transaction with a healthy rollback owner restores both
-        // queued/direct metadata and filesystem caches. No lookup is evidence.
-        _ => CreateEffect::NotInstalled,
-    };
-    (completion, effect)
+    progress.finish(device, completion)
 }
 
 fn create_inode_at_inner<'a, B: BlockIo>(
@@ -264,8 +287,7 @@ fn create_inode_at_inner<'a, B: BlockIo>(
     request: CreateEntryRequest<'a>,
     payload: CreateInodePayload<'_>,
     file_type: u8,
-    progress: &mut DirectoryInsertion,
-    identity: &mut Option<CreatedEntry<'a>>,
+    progress: &mut CreateProgress<'a>,
 ) -> Ext4Result<CreatedInode> {
     if request.name.is_reserved() || request.mode & Ext4Inode::S_IFMT == Ext4Inode::S_IFDIR {
         return Err(Ext4Error::invalid_input());
@@ -474,15 +496,13 @@ fn create_inode_at_inner<'a, B: BlockIo>(
         return Err(error);
     }
 
-    *identity = Some(CreatedEntry {
-        parent: request.parent,
-        parent_generation: parent_inode.i_generation,
-        name: request.name,
-        inode: new_file_ino,
-        generation: new_inode.i_generation,
-        uid: new_inode.uid(),
-        gid: new_inode.gid(),
-    });
+    progress.entry = Some(CreatedEntry::capture(
+        request.parent,
+        &parent_inode,
+        request.name,
+        new_file_ino,
+        &new_inode,
+    ));
     let mut parent_inode_copy = parent_inode;
     if let Err(error) = insert_dir_entry_tracked(
         fs,
@@ -494,7 +514,7 @@ fn create_inode_at_inner<'a, B: BlockIo>(
             name: request.name,
             file_type,
         },
-        progress,
+        &mut progress.insertion,
     ) {
         // Preserve the compatibility path's cleanup/error selection. This
         // lookup does not supply the tracked effect; transaction ownership

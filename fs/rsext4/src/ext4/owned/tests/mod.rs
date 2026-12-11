@@ -81,7 +81,7 @@ impl BlockIo for MemoryDevice {
     }
 
     fn write(&mut self, buffer: &[u8], sector: SectorId, count: u32) -> Ext4Result<()> {
-        namespace::observe_write()?;
+        namespace::observe_write(false)?;
         write::observe_write(buffer.len())?;
         pending_shrink::observe_write(sector, count)?;
         let range = Self::transfer_range(sector, count, buffer.len())?;
@@ -91,7 +91,7 @@ impl BlockIo for MemoryDevice {
             .get_mut(range)
             .ok_or_else(Ext4Error::invalid_input)?
             .copy_from_slice(buffer);
-        Ok(())
+        namespace::observe_write(true)
     }
 
     fn geometry(&self) -> DeviceGeometry {
@@ -107,11 +107,11 @@ impl BlockIo for MemoryDevice {
     }
 
     fn flush(&mut self) -> Ext4Result<()> {
-        Ok(())
+        namespace::observe_flush()
     }
 
     fn barrier(&mut self) -> Ext4Result<()> {
-        Ok(())
+        namespace::observe_flush()
     }
 }
 
