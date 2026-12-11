@@ -111,6 +111,7 @@ pub(super) fn sysfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
 }
 
 #[derive(Clone)]
+#[cfg_attr(feature = "uvc", derive(PartialEq, Eq))]
 pub(crate) struct UsbDeviceSnapshotInfo {
     pub(crate) bus_num: u8,
     pub(crate) device_num: u8,
@@ -187,6 +188,12 @@ pub(crate) fn usb_device_snapshots() -> Vec<UsbDeviceSnapshotInfo> {
         }
     }
     snapshots
+}
+
+/// Checks a published USB snapshot without opening a device or copying descriptors.
+#[cfg(feature = "uvc")]
+pub(crate) fn usb_snapshot_is_current(snapshot: &UsbDeviceSnapshotInfo) -> bool {
+    manager().is_some_and(|manager| manager.snapshot_is_current(snapshot))
 }
 
 pub(crate) fn acquire_usb_device(bus_num: u8, device_num: u8) -> StarryResult<UsbDeviceHandle> {

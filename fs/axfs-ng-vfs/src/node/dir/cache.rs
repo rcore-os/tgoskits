@@ -537,6 +537,7 @@ impl DirNode {
         placeholder: &DirEntry,
     ) -> VfsResult<Option<DirEntry>> {
         let (current, retired);
+        self.prepare_namespace_lookup(name.as_str())?;
         let txn = self
             .namespace_domain()
             .map(|domain| domain.write_namespace());
