@@ -41,3 +41,8 @@ ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-tes
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
+[[package.metadata.clippy.configurations]]
+name = "prepared-file-image"
+target = "x86_64-unknown-linux-gnu"
+features = ["host-test", "vfs", "native-block"]
