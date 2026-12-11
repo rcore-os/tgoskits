@@ -526,6 +526,11 @@ mod dma_coherency_fdt_tests {
                 (0x2_0000_0000, 0x8000_0000, 0x8000_0000),
             ],
         );
+        assert_windows(
+            &windows,
+            "windows-high-child",
+            &[(0x10_0000, 0x1_0000_0000, 0x1000)],
+        );
     }
 
     fn dma_coherency_fdt() -> Fdt {
@@ -945,6 +950,27 @@ mod dma_coherency_fdt_tests {
         set_cells(fdt, narrow_identity, "#address-cells", &[1]);
         set_cells(fdt, narrow_identity, "#size-cells", &[1]);
         fdt.add_node(narrow_identity, window_device("windows-narrow-identity"));
+
+        // The narrow limit above a layer applies to the parent addresses it
+        // translates onto, not to its child addresses: a high child address may
+        // legally map onto a low physical address and must survive the two-cell
+        // identity link below it.
+        let top_identity = fdt.add_node(root, Node::new("top-identity-bus"));
+        set_cells(fdt, top_identity, "#address-cells", &[1]);
+        set_cells(fdt, top_identity, "#size-cells", &[1]);
+        let high_child = fdt.add_node(top_identity, Node::new("high-child-bus"));
+        set_cells(fdt, high_child, "#address-cells", &[2]);
+        set_cells(fdt, high_child, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            high_child,
+            "dma-ranges",
+            &[0x1, 0x0000_0000, 0x0010_0000, 0, 0x1000],
+        );
+        let two_cell_identity = fdt.add_node(high_child, Node::new("two-cell-identity-bus"));
+        set_cells(fdt, two_cell_identity, "#address-cells", &[2]);
+        set_cells(fdt, two_cell_identity, "#size-cells", &[2]);
+        fdt.add_node(two_cell_identity, window_device("windows-high-child"));
     }
 
     fn window_device(name: &str) -> Node {

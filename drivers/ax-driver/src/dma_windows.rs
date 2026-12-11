@@ -43,14 +43,23 @@
 //! A bus crossed without a non-empty `dma-ranges` passes the same numeric
 //! address on both sides, which is the Linux DMA quirk documented in
 //! `of_translate_one`, so it contributes no window. It still bounds what may
-//! pass: the number must stay representable in the cells both sides declare, and
-//! a bus with a single address cell cannot carry an address above `u32::MAX`. A
-//! window from a wider upstream layer therefore keeps only the fragments such a
-//! bus can express: both sides keep their offsets, no address bit is truncated,
-//! gaps stay gaps, and unreachable fragments are dropped. The device node is not
-//! a link: its `#address-cells` describes its children, so it never becomes an
-//! identity step. The root is not a link either, and a root that declares a
-//! non-empty `dma-ranges` is still rejected for having no upstream bus.
+//! pass: the same number must stay representable in the cells both sides
+//! declare, and a bus with a single address cell cannot carry an address above
+//! `u32::MAX`. The bound applies to the side that is being crossed at that point,
+//! so an identity link above a layer limits the parent addresses that layer
+//! translates onto while a high child address still survives, and an identity
+//! link below a layer limits only the child addresses reached there. Limits are
+//! never carried across a real layer, and only the surviving part of a range is
+//! kept: both sides keep their offsets, no address bit is truncated, gaps stay
+//! gaps, and unreachable fragments are dropped.
+//!
+//! Identity links are validated only for a chain that declares a window, with the
+//! same exact one-or-two cell rule as a translation layer, so a chain without any
+//! non-empty `dma-ranges` still reports `None` instead of failing on an implicit
+//! bus. The device node is not a link: its `#address-cells` describes its
+//! children, so it never becomes an identity step. The root is not a link either,
+//! and a root that declares a non-empty `dma-ranges` is still rejected for having
+//! no upstream bus.
 //!
 //! # Tagged PCI hops
 //!
@@ -118,9 +127,9 @@ struct TranslationLayer<'a> {
     ranges: Vec<DmaRange>,
 }
 
-/// One translation fragment produced while folding the layer chain.
+/// One translation fragment produced while folding the step chain.
 struct WindowFragment {
-    /// Start in the address space directly below the layer being folded.
+    /// Start in the address space directly below the step being folded.
     device_start: u64,
     /// Start in the topmost parent address space, which is CPU physical memory.
     phys_start: u64,
@@ -136,8 +145,8 @@ enum TranslationStep<'a> {
     Identity {
         /// Bus that is crossed; carried for diagnostics only.
         node: NodeType<'a>,
-        /// Inclusive last address both sides of this link can represent.
-        limit: u64,
+        /// DMA parent of that bus, whose address cells bound the side above.
+        dma_parent: Option<NodeType<'a>>,
     },
 }
 
@@ -223,10 +232,7 @@ fn declared_translation_steps<'a>(
             // Every other crossed bus is an identity step. The device node is
             // not one: its cells describe its children, not its own address
             // space, and the root has no parent side.
-            steps.push(TranslationStep::Identity {
-                node,
-                limit: identity_limit(node, dma_parent),
-            });
+            steps.push(TranslationStep::Identity { node, dma_parent });
         }
 
         let Some(parent) = dma_parent else {
@@ -249,26 +255,30 @@ fn declared_translation_steps<'a>(
 
 /// Inclusive last address the declared `#address-cells` of one bus can carry.
 ///
-/// An absent property falls back to the DTSpec default of two cells, and a width
-/// this parser cannot combine into a `u64` is wider than any window, so neither
-/// narrows anything. Zero address cells cannot carry a number at all.
-fn numeric_cell_limit(node: NodeType<'_>) -> u64 {
-    match node.as_node().address_cells() {
-        Some(0) => 0,
-        Some(1) => u64::from(u32::MAX),
-        _ => u64::MAX,
-    }
+/// This reuses the exact one-or-two cell rule of a translation layer, including
+/// its locatable rejection of wider, zero or malformed declarations, so an
+/// implicit bus cannot silently widen or narrow a window by a guessed width.
+fn numeric_cell_limit(node: NodeType<'_>) -> Result<u64, OnProbeError> {
+    let cells = declared_cell_width(node, "#address-cells", DEFAULT_ADDRESS_CELLS)?;
+    Ok(if cells == 1 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    })
 }
 
 /// Inclusive last address an identity link can pass on unchanged.
 ///
 /// The same number has to stay representable on the child side and on the parent
 /// side of the crossed bus, so the narrower declaration wins.
-fn identity_limit(node: NodeType<'_>, dma_parent: Option<NodeType<'_>>) -> u64 {
-    let child = numeric_cell_limit(node);
+fn identity_limit(
+    node: NodeType<'_>,
+    dma_parent: Option<NodeType<'_>>,
+) -> Result<u64, OnProbeError> {
+    let child = numeric_cell_limit(node)?;
     match dma_parent {
-        Some(parent) => child.min(numeric_cell_limit(parent)),
-        None => child,
+        Some(parent) => Ok(child.min(numeric_cell_limit(parent)?)),
+        None => Ok(child),
     }
 }
 
@@ -483,7 +493,7 @@ fn compose_direct_windows(
 ) -> Result<Option<Vec<DirectWindow>>, OnProbeError> {
     if !steps.iter().any(|step| step.is_layer()) {
         // Identity steps describe no translation, so they never manufacture a
-        // window set on their own.
+        // window set on their own and are not validated on their own either.
         return Ok(None);
     }
     let Some(device_path) = steps.first().map(|step| step.node().path()) else {
@@ -494,27 +504,24 @@ fn compose_direct_windows(
     // physical address, and moves one bus closer to the device per step.
     let mut fragments: Vec<WindowFragment> = Vec::new();
     let mut seeded = false;
-    let mut reachable_limit = u64::MAX;
+    // Identity links above the topmost layer bound the parent addresses that
+    // layer translates onto, and nothing below it.
+    let mut top_limit = u64::MAX;
 
     for step in steps.iter().rev() {
         match step {
-            TranslationStep::Identity { limit, .. } => {
-                reachable_limit = reachable_limit.min(*limit);
-                retain_reachable(&mut fragments, reachable_limit);
+            TranslationStep::Identity { node, dma_parent } if !seeded => {
+                top_limit = top_limit.min(identity_limit(*node, *dma_parent)?);
+            }
+            TranslationStep::Identity { node, dma_parent } => {
+                // Below a translated layer the fragment already carries the child
+                // address, so only this link's own limit applies to that side;
+                // consecutive links therefore end up with the narrowest of them.
+                retain_reachable(&mut fragments, identity_limit(*node, *dma_parent)?);
             }
             TranslationStep::Layer(layer) if !seeded => {
                 seeded = true;
-                fragments = layer
-                    .ranges
-                    .iter()
-                    .map(|range| WindowFragment {
-                        device_start: range.child_start,
-                        phys_start: range.parent_start,
-                        len: range.len,
-                    })
-                    .collect();
-                // Identity steps above this layer bound its parent side.
-                retain_reachable(&mut fragments, reachable_limit);
+                fragments = seed_fragments(layer, top_limit);
             }
             TranslationStep::Layer(layer) => {
                 let path = layer.node.path();
@@ -593,22 +600,55 @@ fn intersect_ranges(
     (start <= last).then(|| (start, last - start + 1))
 }
 
+/// Intersects one validated range with `0..=limit`.
+///
+/// Returns the surviving start and length, or `None` when the range starts above
+/// the limit. Callers keep the shared length, so both address spaces stay
+/// aligned and no address bit is truncated.
+fn clamp_to_limit(start: u64, len: u64, limit: u64) -> Option<(u64, u64)> {
+    if start > limit {
+        return None;
+    }
+    let last = (start + (len - 1)).min(limit);
+    Some((start, last - start + 1))
+}
+
 /// Keeps only the parts of each fragment an identity link can pass on.
 ///
-/// The link carries the same number on both sides, so the shared interval is
-/// intersected with the representable range instead of truncating any address
-/// bit; a fragment that starts above the limit is unreachable through that link.
+/// A fragment below a translated layer already carries the child address, so the
+/// limit applies to that side. Only the tail can be cut, which keeps both sides
+/// aligned without truncating any address bit; a fragment that starts above the
+/// limit is unreachable through the link.
 fn retain_reachable(fragments: &mut Vec<WindowFragment>, limit: u64) {
     fragments.retain_mut(|fragment| {
-        if fragment.device_start > limit {
+        let Some((_, len)) = clamp_to_limit(fragment.device_start, fragment.len, limit) else {
             return false;
-        }
-        let last = fragment.device_start + (fragment.len - 1);
-        if last > limit {
-            fragment.len = limit - fragment.device_start + 1;
-        }
+        };
+        fragment.len = len;
         true
     });
+}
+
+/// Builds the first fragments from the layer next to the CPU.
+///
+/// Only the parent side is bounded by the identity links further up: an explicit
+/// tuple may translate a high child address onto a low parent address, so the
+/// child value must never be compared with that limit.
+fn seed_fragments(layer: &TranslationLayer<'_>, parent_limit: u64) -> Vec<WindowFragment> {
+    layer
+        .ranges
+        .iter()
+        .filter_map(|range| {
+            let (start, len) = clamp_to_limit(range.parent_start, range.len, parent_limit)?;
+            // Parsing validated both ends, so shifting the child side by the
+            // surviving offset stays inside the child range.
+            Some(WindowFragment {
+                device_start: range.child_start + (start - range.parent_start),
+                phys_start: start,
+                len,
+            })
+        })
+        .collect()
 }
 
 /// Adds a validated in-range offset to an address.
