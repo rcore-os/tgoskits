@@ -42,3 +42,15 @@ control owner 在处理请求前核验发起者仍是当前 run 的有效参与�
 ## 验收证据
 
 验证 selector 兼容、资源排他、布局与固件一致、启动区与身份分配约束、故障后根和租约保留、最终 Buddy 可复用；测 BAR/toggle、复位、多 vCPU 和发起 vCPU 不自等。验证 HostShared 的真实 Host 访问和启动属性变化、GuestExclusive 的无 Host 别名/实际 NC/同步回收。以四架构 QEMU 验证支持组合，记录 Stage-2 更新耗时和页表资源；Orange Pi 5 Plus 原 Starry 直通另需启动 RAM/保留图、授权 graph、DTB、Stage-2 摘要、实际 DMA 范围与缓存属性。未验证组合保持 Draft，不使用旧宽窗或假 owner 回退。
+
+### 旧启动图对配置迁移的约束
+
+以下来自 `273b147ac` 的 [CI 48689440064](https://github.com/rcore-os/tgoskits/actions/runs/48689440064)，只说明当时启动时的宿主内存分类，不是当前版本的启动、可分配性或 DMA 验收。
+
+| 启动环境 | 宿主实际内存图 | 对旧配置迁移的约束 |
+| --- | --- | --- |
+| [Orange Pi 5 Plus](https://github.com/rcore-os/tgoskits/actions/runs/48689440064/job/149664177080) | `0x20000000..0xebf16000` 为 Free，`0xebf16000..0xecbdb000` 为 Reserved | 一些 `0x40000000` 起始的 RAM 请求及其实际分配块完整落在 Free，可按严格 identity 约束向 allocator 请求；旧 Linux 的 `0xc0000000..0xf0000000` 跨宿主保留区，不能按原范围整体分配，也不能当成命名保留授权。 |
+| [Phytium Pi](https://github.com/rcore-os/tgoskits/actions/runs/48689440064/job/149664177021) | `0x2000000000..0x2080000000` 为 Free | 覆盖这块板旧示例的 512 MiB 区段，可检查严格 identity 分配请求；不能把该证据用于 TAC-E400。 |
+| [LoongArch QEMU](https://github.com/rcore-os/tgoskits/actions/runs/48689440064/job/149664177101) | `0..0x10000000` 在宿主启动时分为多个 Reserved 区段 | QEMU 提供 RAM 不等于当前宿主可将其整段交给客户机；没有实际 owner 与用途证据时，拒绝整段 `assigned`。 |
+
+严格 identity 请求仍须由当次 allocator 实际兑现，并检查装载地址、真实 DMA 约束和 CPU 属性。范围冲突或没有空闲连续块时明确失败，不自动搬移固定 GPA、缩减内存、扩展物理窗口或重新启用宽映射。
