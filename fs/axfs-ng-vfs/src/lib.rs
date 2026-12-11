@@ -9,6 +9,7 @@ extern crate std;
 mod domain;
 mod fs;
 mod mount;
+mod namespace;
 mod node;
 pub mod path;
 mod policy;
@@ -21,6 +22,7 @@ mod writeback_policy;
 pub use domain::VfsDomain;
 pub use fs::*;
 pub use mount::*;
+pub use namespace::{NamespaceAccess, NamespaceRead, NamespaceWrite};
 pub use node::*;
 pub use policy::{AccessPolicy, AllowAllPolicy};
 pub use registry::{

@@ -346,7 +346,7 @@ impl Mountpoint {
     }
 
     fn set_propagation(self: &Arc<Self>, propagation: PropagationType, recursive: bool) {
-        let mut topology = TopologyUpdate::new(self.domain());
+        let mut topology = TopologyUpdate::publication(self.domain());
         if recursive {
             self.set_propagation_recursive_locked(propagation, &mut topology);
         } else {
@@ -416,7 +416,7 @@ impl Mountpoint {
 
     pub fn join_shared_group(self: &Arc<Self>, source: &Arc<Self>) -> VfsResult<()> {
         self.check_domain(source)?;
-        let mut topology = TopologyUpdate::new(self.domain());
+        let mut topology = TopologyUpdate::publication(self.domain());
         self.join_shared_group_locked(source, &mut topology);
         self.domain().topology_changed();
         Ok(())
@@ -474,7 +474,7 @@ impl Mountpoint {
             return Err(VfsError::NotADirectory);
         }
         let current_route;
-        let mut topology = TopologyUpdate::new(domain);
+        let mut topology = TopologyUpdate::publication(domain);
         current_route = PropagationSnapshot::capture_locked(target, &mut topology)?;
         if !PropagationSnapshot::same_route(snapshot.as_ref(), current_route.as_ref())
             || !core::iter::once(&source)
@@ -490,7 +490,7 @@ impl Mountpoint {
 
     pub(super) fn attach_child(self: &Arc<Self>, target: &Location) -> VfsResult<()> {
         let domain = self.domain();
-        let mut topology = TopologyUpdate::new(domain);
+        let mut topology = TopologyUpdate::publication(domain);
         topology.pin_lineage(target.mountpoint());
         self.validate_attachment_locked(target)?;
         let Some(snapshot) = PropagationSnapshot::capture_locked(target, &mut topology)? else {
@@ -501,7 +501,7 @@ impl Mountpoint {
         // Lookup may run filesystem or device callbacks. Pin only after the
         // lookup; acquiring a pin briefly takes topology for mount-use admission.
         let targets = snapshot.resolve(target, self.root.is_dir());
-        let mut topology = TopologyUpdate::new(domain);
+        let mut topology = TopologyUpdate::publication(domain);
         // All topology writers advance the version under this mutex. It
         // covers mount relations, not mutations of backing directory names.
         // Drop the guard before the prepared pins and graph owners.

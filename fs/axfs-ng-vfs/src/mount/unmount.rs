@@ -181,7 +181,7 @@ impl UnmountPlan {
     }
 
     pub fn commit(self) -> Result<(), UnmountCommitError> {
-        let mut topology = TopologyUpdate::new(&self.domain);
+        let mut topology = TopologyUpdate::publication(&self.domain);
         self.commit_locked(&mut topology)
     }
 }
@@ -198,7 +198,7 @@ impl Mountpoint {
             return Err(VfsError::InvalidInput);
         }
         {
-            let mut topology = TopologyUpdate::new(self.domain());
+            let mut topology = TopologyUpdate::publication(self.domain());
             plan.revalidate_for_flush_locked(&mut topology)?;
             plan.detach_targets_locked(&mut topology);
         }
@@ -341,7 +341,7 @@ impl Mountpoint {
         // their final filesystem lease can flush and destroy cached inodes.
         let plan;
         {
-            let mut topology = TopologyUpdate::new(self.domain());
+            let mut topology = TopologyUpdate::publication(self.domain());
             plan = self.plan_unmount_locked(UnmountKind::Detach, &mut topology)?;
             plan.commit_current_locked(&mut topology)?;
         }

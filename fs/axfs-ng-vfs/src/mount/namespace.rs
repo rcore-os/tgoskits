@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use ax_sync::MutexGuard;
 
 use super::{Location, MountAnchor, Mountpoint, PinnedLocation};
-use crate::{RawSpinLock, VfsDomain, VfsResult};
+use crate::{NamespaceWrite, RawSpinLock, VfsDomain, VfsResult};
 
 /// Namespace identifier, unique within its VFS domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -29,6 +29,7 @@ pub trait MountEventObserver: Send + Sync {
 /// A topology mutation and the namespaces that can observe its changes.
 pub(super) struct TopologyUpdate<'a> {
     lock: Option<MutexGuard<'a, ()>>,
+    namespace: Option<NamespaceWrite<'a>>,
     changed: Vec<Arc<MountNamespace>>,
     pinned_mounts: Vec<Arc<Mountpoint>>,
     retired_anchors: Vec<Arc<MountAnchor>>,
@@ -36,8 +37,17 @@ pub(super) struct TopologyUpdate<'a> {
 
 impl<'a> TopologyUpdate<'a> {
     pub(super) fn new(domain: &'a VfsDomain) -> Self {
+        Self::lock(domain, None)
+    }
+
+    pub(super) fn publication(domain: &'a VfsDomain) -> Self {
+        Self::lock(domain, Some(domain.write_namespace()))
+    }
+
+    fn lock(domain: &'a VfsDomain, namespace: Option<NamespaceWrite<'a>>) -> Self {
         Self {
             lock: Some(domain.topology.lock()),
+            namespace,
             changed: Vec::new(),
             pinned_mounts: Vec::new(),
             retired_anchors: Vec::new(),
@@ -99,6 +109,7 @@ impl<'a> TopologyUpdate<'a> {
 impl Drop for TopologyUpdate<'_> {
     fn drop(&mut self) {
         drop(self.lock.take());
+        drop(self.namespace.take());
         for namespace in &self.changed {
             namespace.notify();
         }
@@ -183,7 +194,7 @@ impl MountNamespace {
     /// Gives a new namespace its own mount tree within this VFS domain.
     pub fn clone_namespace(&self) -> Arc<Self> {
         let root = self.root_mount();
-        let mut topology = TopologyUpdate::new(root.domain());
+        let mut topology = TopologyUpdate::publication(root.domain());
         let (root, _) = self.root_mount().clone_tree_locked(&mut topology);
         root.domain().topology_changed();
         Self::new(root)
@@ -198,7 +209,7 @@ impl MountNamespace {
         let domain_root = self.root_mount();
         let domain = domain_root.domain();
         let (root, mounts);
-        let mut topology = TopologyUpdate::new(domain);
+        let mut topology = TopologyUpdate::publication(domain);
         (root, mounts) = self.root_mount().clone_tree_locked(&mut topology);
         for location in locations {
             if let Some((_, copy)) = mounts

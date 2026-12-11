@@ -107,7 +107,7 @@ impl Mountpoint {
             let observed = self.mount_options();
             let mut options = observed;
             update(&mut options);
-            let mut topology = TopologyUpdate::new(self.domain());
+            let mut topology = TopologyUpdate::publication(self.domain());
             {
                 let mut policy = self.filesystem_state.write_policy.lock();
                 if observed != self.mount_options() {

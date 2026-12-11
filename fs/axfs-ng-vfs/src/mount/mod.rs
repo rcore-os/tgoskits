@@ -279,7 +279,7 @@ impl Drop for DetachedMount {
             return;
         }
         let domain = self.root.domain();
-        let mut topology = TopologyUpdate::new(domain);
+        let mut topology = TopologyUpdate::publication(domain);
         let mut unlinked = vec![self.root.clone()];
         let mut retired_anchors = Vec::new();
         let mut index = 0;
@@ -577,7 +577,7 @@ impl Mountpoint {
     /// objects, but all `Mountpoint` nodes and parent/child links are private
     /// to the clone.
     pub fn clone_tree(self: &Arc<Self>) -> Arc<Self> {
-        let mut topology = TopologyUpdate::new(self.domain());
+        let mut topology = TopologyUpdate::publication(self.domain());
         let (result, _) = self.clone_tree_locked(&mut topology);
         self.domain().topology_changed();
         result
@@ -634,7 +634,7 @@ impl Mountpoint {
         put_old: &Location,      // directory under new_root_mp where old root goes
     ) -> VfsResult<()> {
         self.check_domain(new_root_mp)?;
-        let mut topology = TopologyUpdate::new(self.domain());
+        let mut topology = TopologyUpdate::publication(self.domain());
         topology.pin_lineage(self);
         topology.pin_lineage(new_root_mp);
         let new_root = new_root_mp.root_location();
@@ -791,7 +791,7 @@ impl Mountpoint {
 
     pub fn move_to(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
-        let mut topology = TopologyUpdate::new(self.domain());
+        let mut topology = TopologyUpdate::publication(self.domain());
         topology.pin_lineage(self);
         topology.pin_lineage(new_location.mountpoint());
         let (old_parent, old_anchor) = self.binding().ok_or(VfsError::InvalidInput)?;
@@ -1375,7 +1375,7 @@ impl Location {
     /// Copies the mount at this path without attaching it to a destination.
     pub fn clone_detached_mount(&self, recursive: bool) -> VfsResult<DetachedMount> {
         let domain = self.mountpoint.domain();
-        let mut topology = TopologyUpdate::new(domain);
+        let mut topology = TopologyUpdate::publication(domain);
         if self.mountpoint.is_unbindable() {
             return Err(VfsError::InvalidInput);
         }
@@ -1386,7 +1386,7 @@ impl Location {
 
     pub fn bind_mount(&self, source: &Self, recursive: bool) -> VfsResult<Arc<Mountpoint>> {
         self.mountpoint.check_domain(source.mountpoint())?;
-        let mut topology = TopologyUpdate::new(self.mountpoint.domain());
+        let mut topology = TopologyUpdate::publication(self.mountpoint.domain());
         if source.mountpoint().is_unbindable() {
             return Err(VfsError::InvalidInput);
         }
