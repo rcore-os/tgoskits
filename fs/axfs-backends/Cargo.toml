@@ -30,3 +30,8 @@ rsext4 = { workspace = true, optional = true }
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ax-block = { workspace = true, features = ["host-test", "write-zeroes"] }
 ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-test"] }
+
+[[package.metadata.clippy.configurations]]
+name = "prepared-file-image"
+target = "x86_64-unknown-linux-gnu"
+features = ["host-test", "vfs"]
