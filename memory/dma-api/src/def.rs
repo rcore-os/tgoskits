@@ -4,6 +4,8 @@ use derive_more::{
     Add, AddAssign, Debug, Display, Div, From, Into, Mul, MulAssign, Sub, SubAssign,
 };
 
+use crate::address::{DirectWindow, DmaPhysAddr};
+
 #[derive(
     Debug,
     Display,
@@ -194,6 +196,28 @@ pub enum DmaError {
         size: usize,
         boundary: usize,
     },
+    #[error("direct DMA window set is empty")]
+    NoDirectWindows,
+    #[error(
+        "direct DMA physical window overflows the 64-bit address space: start {start}, len \
+         {len:#X}"
+    )]
+    DirectPhysWindowOverflow { start: DmaPhysAddr, len: u64 },
+    #[error(
+        "direct DMA device window overflows the 64-bit address space: start {start}, len {len:#X}"
+    )]
+    DirectDmaWindowOverflow { start: DmaAddr, len: u64 },
+    #[error("direct DMA windows overlap: first={first:?}, second={second:?}")]
+    DirectWindowOverlap {
+        first: DirectWindow,
+        second: DirectWindow,
+    },
+    #[error("physical range {phys_start}..+{len:#X} is not contained in one direct DMA window")]
+    DirectWindowNotCovered { phys_start: DmaPhysAddr, len: u64 },
+    #[error("direct DMA range length {len:#X} does not fit in usize")]
+    DirectLengthTooLarge { len: u64 },
+    #[error("direct DMA alignment {align:#X} is not a power of two")]
+    DirectAlignUnsupported { align: usize },
     #[error("Null pointer provided for DMA mapping")]
     NullPointer,
     #[error("Zero-sized buffer cannot be used for DMA")]

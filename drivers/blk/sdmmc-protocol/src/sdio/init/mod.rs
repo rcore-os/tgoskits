@@ -175,8 +175,12 @@ impl SdMmcInitScratch {
 
 fn map_init_dma_error(error: DmaError) -> Error {
     match error {
-        DmaError::AlignMismatch { .. } | DmaError::BoundaryCross { .. } => Error::Misaligned,
-        DmaError::ZeroSizedBuffer | DmaError::LayoutError(_) => Error::InvalidArgument,
+        DmaError::AlignMismatch { .. }
+        | DmaError::DirectAlignUnsupported { .. }
+        | DmaError::BoundaryCross { .. } => Error::Misaligned,
+        DmaError::ZeroSizedBuffer
+        | DmaError::LayoutError(_)
+        | DmaError::DirectLengthTooLarge { .. } => Error::InvalidArgument,
         DmaError::NoMemory
         | DmaError::NoIova
         | DmaError::MappingFailed
@@ -185,6 +189,11 @@ fn map_init_dma_error(error: DmaError) -> Error {
         | DmaError::CoherentReleaseFailed
         | DmaError::DmaMaskNotMatch { .. }
         | DmaError::SegmentTooLarge { .. }
+        | DmaError::NoDirectWindows
+        | DmaError::DirectPhysWindowOverflow { .. }
+        | DmaError::DirectDmaWindowOverflow { .. }
+        | DmaError::DirectWindowOverlap { .. }
+        | DmaError::DirectWindowNotCovered { .. }
         | DmaError::NullPointer => Error::BusError(ErrorContext::new(Phase::Init)),
     }
 }

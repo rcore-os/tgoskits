@@ -775,10 +775,19 @@ fn map_dma_error(err: dma_api::DmaError, phase: Phase) -> Error {
         | dma_api::DmaError::MappingFailed
         | dma_api::DmaError::UnmapFailed
         | dma_api::DmaError::DomainMismatch { .. }
-        | dma_api::DmaError::CoherentReleaseFailed => Error::BusError(ErrorContext::new(phase)),
+        | dma_api::DmaError::CoherentReleaseFailed
+        | dma_api::DmaError::NoDirectWindows
+        | dma_api::DmaError::DirectPhysWindowOverflow { .. }
+        | dma_api::DmaError::DirectDmaWindowOverflow { .. }
+        | dma_api::DmaError::DirectWindowOverlap { .. }
+        | dma_api::DmaError::DirectWindowNotCovered { .. } => {
+            Error::BusError(ErrorContext::new(phase))
+        }
         dma_api::DmaError::LayoutError(_)
+        | dma_api::DmaError::DirectLengthTooLarge { .. }
         | dma_api::DmaError::DmaMaskNotMatch { .. }
         | dma_api::DmaError::AlignMismatch { .. }
+        | dma_api::DmaError::DirectAlignUnsupported { .. }
         | dma_api::DmaError::SegmentTooLarge { .. }
         | dma_api::DmaError::BoundaryCross { .. }
         | dma_api::DmaError::NullPointer
