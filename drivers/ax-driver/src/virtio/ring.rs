@@ -387,8 +387,12 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         if buffers.is_empty() || buffers.len() > SIZE {
             return Err(VirtIoError::InvalidParam);
         }
-        let needed = buffers.len() as u16;
-        if self.num_used + needed > SIZE as u16 {
+        // A ring can never publish more descriptors than its free list holds, and
+        // the free list holds exactly the slots that are not out. The rule is
+        // written as a subtraction because `num_used` and one request both reach
+        // the declared maximum slot count: their sum would overflow the `u16`
+        // counter exactly when a full ring asks for every slot it still has.
+        if buffers.len() > self.available_desc() {
             return Err(VirtIoError::QueueFull);
         }
 
