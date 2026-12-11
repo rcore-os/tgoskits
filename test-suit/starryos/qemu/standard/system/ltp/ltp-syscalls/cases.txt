@@ -105,6 +105,7 @@ kill05
 kill06
 link02
 linkat01
+listen01
 lseek01
 madvise03
 membarrier01
@@ -136,6 +137,7 @@ nanosleep02
 open06
 open07
 open11
+open_tree01
 openat01
 openat203
 personality01
@@ -192,6 +194,7 @@ sendmmsg01
 setgid01
 setgid02
 setgroups02
+setns01
 setns02
 setpgid01
 setpgid02

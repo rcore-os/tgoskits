@@ -403,3 +403,9 @@ shmdt01 2
 shmdt02 2
 # shmget04: read, write and read/write permission failures.
 shmget04 3
+# setns01: five error cases across IPC, mount, net, PID and UTS namespaces.
+setns01 25
+# listen01: three invalid descriptor, file-type and UDP socket checks.
+listen01 3
+# open_tree01: two open_tree flag combinations per filesystem.
+open_tree01 6

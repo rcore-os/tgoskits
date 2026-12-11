@@ -4,13 +4,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#ifndef SYS_open_tree
-#define SYS_open_tree 428
-#endif
 #ifndef SYS_fspick
 #define SYS_fspick 433
 #endif
@@ -50,24 +46,6 @@ int main(void)
     errno = 0;
     ret = syscall(SYS_fspick, AT_FDCWD, "/", 0);
     expect_enosys("fspick", ret, errno);
-
-    errno = 0;
-    ret = syscall(SYS_open_tree, AT_FDCWD, "/", O_CLOEXEC);
-    check(ret >= 0, "open_tree returns a path descriptor");
-    if (ret >= 0) {
-        struct stat root = {0}, opened = {0};
-        int fd = (int)ret;
-        int fd_flags = fcntl(fd, F_GETFD);
-        check(fd_flags >= 0 && (fd_flags & FD_CLOEXEC),
-              "open_tree honors OPEN_TREE_CLOEXEC");
-        check(stat("/", &root) == 0 && fstat(fd, &opened) == 0 &&
-              S_ISDIR(opened.st_mode) && root.st_dev == opened.st_dev &&
-              root.st_ino == opened.st_ino,
-              "the path descriptor refers to the selected root");
-        close(fd);
-    } else {
-        printf("INFO: open_tree errno: %s\n", strerror(errno));
-    }
 
     printf("RESULT: %d passed / %d failed\n", passed, failed);
     if (failed == 0) {

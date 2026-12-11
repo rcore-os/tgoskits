@@ -285,13 +285,6 @@ static void refuse_initial_namespaces(const struct initial_ns *ns)
     CHECK_ERR(setns(ns->pidfd, CLONE_NEWNET), EPERM, "setns(pidfd, CLONE_NEWNET) refused");
 }
 
-/* Without CAP_SYS_ADMIN, joining any namespace is refused. */
-static void unprivileged_task(const struct initial_ns *ns)
-{
-    drop_to_nobody();
-    refuse_initial_namespaces(ns);
-}
-
 /* An unprivileged writer may only map its own ids; mapping id 0 would grant root. */
 static void rootless_writer_cannot_map_root(const struct initial_ns *ns)
 {
@@ -333,7 +326,6 @@ int main(void)
     };
     CHECK(ns.uts >= 0 && ns.ipc >= 0 && ns.net >= 0 && ns.pidfd >= 0, "open initial namespace fds and a pidfd");
 
-    in_child("unprivileged task", unprivileged_task, &ns);
     in_child("rootless writer cannot map root", rootless_writer_cannot_map_root, &ns);
     in_child("rootless task mapped to its own uid", rootless_mapped_to_own_uid, &ns);
     in_child("root after entering a child user namespace", root_after_entering_child_user_ns, &ns);

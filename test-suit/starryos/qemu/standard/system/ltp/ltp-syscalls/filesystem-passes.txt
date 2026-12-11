@@ -25,3 +25,7 @@ fstatfs01 tmpfs 2
 fsopen01 ext4 2
 fsopen01 vfat 2
 fsopen01 tmpfs 2
+# open_tree01: both flag combinations must run on each supported filesystem.
+open_tree01 ext4 2
+open_tree01 vfat 2
+open_tree01 tmpfs 2
