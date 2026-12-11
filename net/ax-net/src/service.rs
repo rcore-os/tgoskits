@@ -278,6 +278,26 @@ impl NetControl {
         Ok(route)
     }
 
+    /// Classifies broadcast destinations on the selected egress interface.
+    pub fn is_broadcast_destination(&self, destination: &IpAddress, route: &RouteDecision) -> bool {
+        let IpAddress::Ipv4(address) = destination else {
+            return false;
+        };
+        if address.is_broadcast() {
+            return true;
+        }
+        if route.next_hop != *destination {
+            return false;
+        }
+        self.state
+            .read()
+            .interfaces
+            .iter()
+            .find(|interface| interface.id == route.interface_id)
+            .and_then(|interface| interface.ipv4)
+            .is_some_and(|ipv4| ipv4.broadcast() == Some(*address))
+    }
+
     fn commit_interface_update(
         &self,
         update: &NetworkStateUpdate,

@@ -40,6 +40,8 @@ pub(crate) struct GeneralOptions {
     reuse_address: AtomicBool,
     /// Whether the socket should reuse the port (SO_REUSEPORT).
     reuse_port: AtomicBool,
+    /// Independent socket policy; does not publish other memory or resources.
+    broadcast: AtomicBool,
 
     /// Per-socket send timeout in nanoseconds; zero means no timeout.
     send_timeout_nanos: AtomicU64,
@@ -79,6 +81,7 @@ impl GeneralOptions {
             nonblock: AtomicBool::new(false),
             reuse_address: AtomicBool::new(false),
             reuse_port: AtomicBool::new(false),
+            broadcast: AtomicBool::new(false),
 
             send_timeout_nanos: AtomicU64::new(0),
             recv_timeout_nanos: AtomicU64::new(0),
@@ -105,6 +108,11 @@ impl GeneralOptions {
     /// Returns whether SO_REUSEADDR-style bind reuse is enabled.
     pub fn reuse_address(&self) -> bool {
         self.reuse_address.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether IPv4 broadcast destinations are permitted.
+    pub fn broadcast(&self) -> bool {
+        self.broadcast.load(Ordering::Relaxed)
     }
 
     /// Returns whether SO_REUSEPORT is enabled.
@@ -215,6 +223,9 @@ impl Configurable for GeneralOptions {
             O::ReusePort(reuse) => {
                 **reuse = self.reuse_port();
             }
+            O::Broadcast(enabled) => {
+                **enabled = self.broadcast();
+            }
             O::SendTimeout(timeout) => {
                 **timeout = Duration::from_nanos(self.send_timeout_nanos.load(Ordering::Relaxed));
             }
@@ -268,6 +279,9 @@ impl Configurable for GeneralOptions {
             }
             O::ReusePort(reuse) => {
                 self.reuse_port.store(*reuse, Ordering::Relaxed);
+            }
+            O::Broadcast(enabled) => {
+                self.broadcast.store(*enabled, Ordering::Relaxed);
             }
             O::SendTimeout(timeout) => {
                 self.send_timeout_nanos
