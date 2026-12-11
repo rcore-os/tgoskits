@@ -1,11 +1,33 @@
 //! Prepared native file data and its existing cache/open ownership.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use axfs_ng_vfs::{FileNode, NodeType, PinnedLocation, VfsError, VfsResult};
 
-use super::{File, FileBackend};
-use crate::file::{FileFlags, WriteAccess, native_resident};
+use super::{File, FileBackend, OpenedFileIo};
+use crate::file::{CachedFile, FileFlags, WriteAccess, native_resident};
+
+const READ_ONLY: u8 = 1;
+const RUNDOWN: u8 = 2;
+
+struct DataPermission {
+    state: AtomicU8,
+    parent: Option<Arc<DataPermission>>,
+}
+
+enum DataMount {
+    File(PinnedLocation),
+    // A device node's mount protects its name, not the data behind DeviceOpen.
+    Device { _mount: PinnedLocation },
+}
+
+struct DataUse {
+    mount: Option<DataMount>,
+    _write_access: Option<Arc<WriteAccess>>,
+    _opened: Option<Arc<dyn OpenedFileIo>>,
+    parent: Option<Arc<DataUse>>,
+}
 
 /// Data access to an already prepared, opened native backing object.
 ///
@@ -31,22 +53,20 @@ use crate::file::{FileFlags, WriteAccess, native_resident};
 /// does not meet this precondition: preparation must capture its existing
 /// binding, not retain a driver that might acquire a binding in the future.
 ///
-/// This type does not grant that property to arbitrary opened providers.
-/// Until they expose prepared immutable data ownership, they are rejected.
+/// Opened providers must return an existing prepared handle and retain their
+/// real open lease; an arbitrary provider's default preparation is unsupported.
 #[derive(Clone)]
 pub struct FileDataHandle {
     backend: FileBackend,
     access: FileFlags,
-    _mount: PinnedLocation,
-    // Preserve executable/write exclusion after the source File closes.
-    _write_access: Option<Arc<WriteAccess>>,
-    layer: Option<LayerOrigin>,
-}
-
-#[derive(Clone)]
-struct LayerOrigin {
-    mount: PinnedLocation,
-    _write_access: Option<Arc<WriteAccess>>,
+    uses: Option<Arc<DataUse>>,
+    permission: Option<Arc<DataPermission>>,
+    // Transitional evidence for the old block API, not an I/O route selector.
+    // Only the existing concrete resident/cache proof can set this bit.
+    legacy_independent: bool,
+    // Preserve the original open's mmap projection boundary. An opened-device
+    // snapshot must not gain mmap merely because its deepest owner is Cached.
+    allow_cached_mapping: bool,
 }
 
 impl FileDataHandle {
@@ -58,56 +78,153 @@ impl FileDataHandle {
     /// is unsupported; this method never runs copy-up or searches for backing.
     ///
     /// The source open's read/write permissions are retained, not expanded.
-    /// Unknown native storage and arbitrary opened I/O return
+    /// Unknown native storage and unprepared opened I/O return
     /// `OperationNotSupported`. Failure publishes no data owner.
     pub fn from_prepared_backing(file: &File) -> VfsResult<Self> {
+        let backend = file.backend()?;
+        let access = file.flags() & (FileFlags::READ | FileFlags::WRITE);
+        if access.is_empty() {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        if access.contains(FileFlags::WRITE)
+            && !backend.location().node_type().is_device()
+            && backend.location().is_readonly()
+        {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        let mount = PinnedLocation::new(backend.location().clone())?;
+        if let FileBackend::Opened { io, .. } = backend {
+            let mount = if mount.node_type().is_device() {
+                DataMount::Device { _mount: mount }
+            } else {
+                DataMount::File(mount)
+            };
+            let mut prepared = io.clone().prepare_data()?;
+            prepared.check_active()?;
+            prepared.access &= access;
+            prepared.allow_cached_mapping = false;
+            if prepared.access.is_empty() {
+                return Err(VfsError::BadFileDescriptor);
+            }
+            prepared.retain_use(Some(mount), file.write_access().cloned(), Some(io.clone()));
+            return Ok(prepared);
+        }
+        if backend.location().node_type() != NodeType::RegularFile {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let legacy_independent = native_resident::native_io(backend).is_some();
+        qualify(backend)?;
+        Ok(Self {
+            backend: backend.clone(),
+            access,
+            uses: Some(Arc::new(DataUse {
+                mount: Some(DataMount::File(mount)),
+                _write_access: file.write_access().cloned(),
+                _opened: None,
+                parent: None,
+            })),
+            permission: None,
+            legacy_independent,
+            allow_cached_mapping: matches!(backend, FileBackend::Cached(_)),
+        })
+    }
+
+    /// Retains another admitted, layered regular-file open around its backing.
+    ///
+    /// The layer provider must have selected this exact backing. This does not
+    /// call the outer file's I/O or project the backing's cache as its mmap.
+    /// Data access must match the outer open; each attached file layer retains
+    /// its mount and writer lease, and participates in write protection.
+    pub fn with_layer_origin(mut self, file: &File) -> VfsResult<Self> {
         let backend = file.backend()?;
         if backend.location().node_type() != NodeType::RegularFile {
             return Err(VfsError::OperationNotSupported);
         }
         let access = file.flags() & (FileFlags::READ | FileFlags::WRITE);
-        if access.is_empty() {
+        if self.access.bits() != access.bits() {
             return Err(VfsError::BadFileDescriptor);
         }
         if access.contains(FileFlags::WRITE) && backend.location().is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let mount = PinnedLocation::new(backend.location().clone())?;
-        qualify(backend)?;
-        Ok(Self {
-            backend: backend.clone(),
-            access,
-            _mount: mount,
-            _write_access: file.write_access().cloned(),
-            layer: None,
-        })
+        self.retain_use(
+            Some(DataMount::File(mount)),
+            file.write_access().cloned(),
+            None,
+        );
+        self.allow_cached_mapping = false;
+        Ok(self)
     }
 
-    /// Attaches a layered open to a handle prepared from its real backing.
+    /// Retains an actual opened-device lease without calling the provider.
     ///
-    /// The layer provider must have selected the exact backing of `file`.
-    /// Retains the outer mount and writer lease without using its I/O methods.
-    /// The two opens must have the same data permissions.
-    pub fn with_layer_origin(mut self, file: &File) -> VfsResult<Self> {
-        file.backend()?;
-        if self.layer.is_some() || file.location().node_type() != NodeType::RegularFile {
-            return Err(VfsError::OperationNotSupported);
+    /// This does not certify a driver or change the data owner. Providers call
+    /// it only on the immutable handle captured from their ACTIVE binding.
+    pub fn with_open_lease(mut self, lease: Arc<dyn OpenedFileIo>) -> Self {
+        self.retain_use(None, None, Some(lease));
+        self
+    }
+
+    fn retain_use(
+        &mut self,
+        mount: Option<DataMount>,
+        write_access: Option<Arc<WriteAccess>>,
+        opened: Option<Arc<dyn OpenedFileIo>>,
+    ) {
+        self.uses = Some(Arc::new(DataUse {
+            mount,
+            _write_access: write_access,
+            _opened: opened,
+            parent: self.uses.take(),
+        }));
+    }
+
+    /// Checks only captured permission state; never calls I/O or takes a lock.
+    pub fn check_active(&self) -> VfsResult<()> {
+        self.check_permission(false)
+    }
+
+    fn check_permission(&self, write: bool) -> VfsResult<()> {
+        let mut permission = self.permission.as_deref();
+        while let Some(current) = permission {
+            let state = current.state.load(Ordering::Acquire);
+            if state & RUNDOWN != 0 {
+                return Err(VfsError::NoSuchDeviceOrAddress);
+            }
+            if write && state & READ_ONLY != 0 {
+                return Err(VfsError::ReadOnlyFilesystem);
+            }
+            permission = current.parent.as_deref();
         }
-        if self.access.bits() != (file.flags() & (FileFlags::READ | FileFlags::WRITE)).bits() {
-            return Err(VfsError::BadFileDescriptor);
+        Ok(())
+    }
+
+    /// Carries the old concrete resident qualification until VFS migration.
+    ///
+    /// A pinned ext4 inode alone does not certify its lower device stack.
+    pub fn legacy_namespace_independent_io(&self) -> bool {
+        self.legacy_independent
+    }
+
+    /// Projects the existing cache for mmap, without allocating another cache.
+    ///
+    /// Existing mappings keep their established VM lifetime/protection rules;
+    /// this projection is not an alternate block-device read/write endpoint.
+    pub fn cached_mapping(&self) -> VfsResult<Option<CachedFile>> {
+        self.check_active()?;
+        if !self.allow_cached_mapping {
+            return Ok(None);
         }
-        if self.access.contains(FileFlags::WRITE) && file.location().is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
-        self.layer = Some(LayerOrigin {
-            mount: PinnedLocation::new(file.location().clone())?,
-            _write_access: file.write_access().cloned(),
-        });
-        Ok(self)
+        Ok(match &self.backend {
+            FileBackend::Cached(cache) => Some(cache.clone()),
+            FileBackend::Direct(_) | FileBackend::Opened { .. } => None,
+        })
     }
 
     /// Returns the length of the fixed object, without pathname lookup.
     pub fn len(&self) -> VfsResult<u64> {
+        self.check_active()?;
         self.backend.len()
     }
 
@@ -119,6 +236,7 @@ impl FileDataHandle {
     /// Reads with the source open's permissions and original I/O mode.
     pub fn read_at(&self, dst: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.require_access(FileFlags::READ)?;
+        self.check_active()?;
         self.backend.read_at(dst, offset)
     }
 
@@ -127,19 +245,22 @@ impl FileDataHandle {
     /// Current mount/superblock write protection is checked on every write.
     pub fn write_at(&self, src: &[u8], offset: u64) -> VfsResult<usize> {
         self.require_access(FileFlags::WRITE)?;
-        if self.backend.location().is_readonly()
-            || self
-                .layer
-                .as_ref()
-                .is_some_and(|layer| layer.mount.is_readonly())
-        {
-            return Err(VfsError::ReadOnlyFilesystem);
+        self.check_permission(true)?;
+        let mut uses = self.uses.as_deref();
+        while let Some(current) = uses {
+            if let Some(DataMount::File(mount)) = &current.mount
+                && mount.is_readonly()
+            {
+                return Err(VfsError::ReadOnlyFilesystem);
+            }
+            uses = current.parent.as_deref();
         }
         self.backend.write_at(src, offset)
     }
 
     /// Syncs the original cache/native owner, not a newly resolved object.
     pub fn sync(&self, data_only: bool) -> VfsResult<()> {
+        self.check_active()?;
         self.backend.sync(data_only)
     }
 
@@ -149,6 +270,51 @@ impl FileDataHandle {
         } else {
             Err(VfsError::BadFileDescriptor)
         }
+    }
+}
+
+/// Sole permission/lifecycle publisher for one immutable device binding.
+///
+/// Construct outside binding/namespace/topology locks, then install atomically.
+/// Published snapshots hold the same data owner and observe readonly/rundown
+/// through atomics, without calling the device driver or its binding lock.
+pub struct FileDataBinding {
+    data: FileDataHandle,
+    permission: Arc<DataPermission>,
+}
+
+impl FileDataBinding {
+    pub fn new(mut data: FileDataHandle, read_only: bool) -> VfsResult<Self> {
+        data.check_active()?;
+        let permission = Arc::new(DataPermission {
+            state: AtomicU8::new(if read_only { READ_ONLY } else { 0 }),
+            parent: data.permission.take(),
+        });
+        data.permission = Some(permission.clone());
+        Ok(Self { data, permission })
+    }
+
+    /// Clone under the binding state lock; no allocation or provider callback.
+    pub fn data_handle(&self) -> FileDataHandle {
+        self.data.clone()
+    }
+
+    /// Checks only captured atomic state, including all older backing bindings.
+    pub fn check_active(&self) -> VfsResult<()> {
+        self.data.check_active()
+    }
+
+    /// Publish under the owner's binding lock before releasing it.
+    pub fn publish_state(&self, read_only: bool, rundown: bool) {
+        let state = if read_only { READ_ONLY } else { 0 } | if rundown { RUNDOWN } else { 0 };
+        self.permission.state.store(state, Ordering::Release);
+    }
+}
+
+impl Drop for FileDataBinding {
+    fn drop(&mut self) {
+        // Final backing/lease destruction must occur outside the binding lock.
+        self.permission.state.fetch_or(RUNDOWN, Ordering::AcqRel);
     }
 }
 

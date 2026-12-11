@@ -206,6 +206,8 @@ pub struct Ext4Filesystem {
     domain: Arc<VfsDomain>,
     id: FilesystemId,
     pub(in crate::ext4::rsext4) ordered_names: Option<Arc<axfs_ng_vfs::NamespaceMutex<()>>>,
+    // Transitional opt-in; production activation is owned by the factory migration.
+    pub(in crate::ext4::rsext4) namespace_domain: Option<Arc<VfsDomain>>,
     pub(crate) cache: Arc<dyn CacheHost>,
     self_ref: Weak<Self>,
     /// Serializes remount and shutdown; never acquired by ordinary file I/O.
@@ -339,6 +341,7 @@ impl Ext4Filesystem {
             domain,
             id,
             ordered_names: ordered_names.then(|| Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
+            namespace_domain: None,
             cache,
             self_ref: self_ref.clone(),
             inode_metadata,

@@ -277,7 +277,7 @@ impl Reference {
             .position
             .parent()
             .and_then(|parent| parent.as_dir().ok())
-            .is_some_and(DirNode::has_ordered_names);
+            .is_some_and(|dir| dir.has_ordered_names() || dir.namespace_domain().is_some());
         match (ordered, self.transient_mount_slot) {
             (false, _) => SlotBinding::Legacy,
             (true, false) => SlotBinding::OrderedBacking,
@@ -297,15 +297,38 @@ impl Reference {
 #[derive(Clone)]
 pub enum DentryPosition {
     Root,
-    Linked { parent: DirEntry, name: Arc<str> },
-    Disconnected { parent: DirEntry, name: Arc<str> },
-    Anonymous { name: Arc<str> },
+    Linked {
+        parent: DirEntry,
+        name: Arc<str>,
+    },
+    Disconnected {
+        parent: DirEntry,
+        name: Arc<str>,
+    },
+    /// The old spelling cannot authenticate new access after a native I/O failure.
+    Indeterminate {
+        parent: DirEntry,
+        name: Arc<str>,
+    },
+    Anonymous {
+        name: Arc<str>,
+    },
 }
 
 impl DentryPosition {
+    fn validate_binding(&self) -> VfsResult<()> {
+        match self {
+            Self::Root | Self::Linked { .. } => Ok(()),
+            Self::Indeterminate { .. } => Err(VfsError::Io),
+            Self::Disconnected { .. } | Self::Anonymous { .. } => Err(VfsError::NotFound),
+        }
+    }
+
     pub fn parent(&self) -> Option<&DirEntry> {
         match self {
-            Self::Linked { parent, .. } | Self::Disconnected { parent, .. } => Some(parent),
+            Self::Linked { parent, .. }
+            | Self::Disconnected { parent, .. }
+            | Self::Indeterminate { parent, .. } => Some(parent),
             Self::Root | Self::Anonymous { .. } => None,
         }
     }
@@ -314,6 +337,7 @@ impl DentryPosition {
         match self {
             Self::Linked { name, .. }
             | Self::Disconnected { name, .. }
+            | Self::Indeterminate { name, .. }
             | Self::Anonymous { name } => name,
             Self::Root => "",
         }
@@ -326,6 +350,7 @@ impl fmt::Debug for DentryPosition {
             Self::Root => "Root",
             Self::Linked { .. } => "Linked",
             Self::Disconnected { .. } => "Disconnected",
+            Self::Indeterminate { .. } => "Indeterminate",
             Self::Anonymous { .. } => "Anonymous",
         };
         f.debug_struct(kind)
@@ -549,8 +574,9 @@ impl DirEntry {
             DentryPosition::Anonymous { name } if name.is_empty() => ReferenceKey::Root,
             DentryPosition::Anonymous { name } => ReferenceKey::LegacySlot(None, name),
             DentryPosition::Linked { parent, name }
-            | DentryPosition::Disconnected { parent, name } => {
-                if self.0.slot_binding == SlotBinding::OrderedBacking {
+            | DentryPosition::Disconnected { parent, name }
+            | DentryPosition::Indeterminate { parent, name } => {
+                if self.0.slot_binding != SlotBinding::Legacy {
                     ReferenceKey::Entry(self.id())
                 } else {
                     ReferenceKey::LegacySlot(Some(parent.id()), name)
@@ -618,6 +644,28 @@ impl DirEntry {
         )
     }
 
+    pub(crate) fn validate_binding(&self) -> VfsResult<()> {
+        self.0.position.lock().validate_binding()
+    }
+
+    // A mount-scoped proof must reach that mount's root, not just any
+    // filesystem root. A bare directory has no mount and uses the latter.
+    pub(crate) fn validate_binding_chain(&self, mount_root: Option<&Self>) -> VfsResult<()> {
+        let mut current = self.clone();
+        loop {
+            let position = current.position();
+            position.validate_binding()?;
+            if mount_root.is_some_and(|root| current.ptr_eq(root)) {
+                return Ok(());
+            }
+            match position.parent() {
+                Some(parent) => current = parent.clone(),
+                None if mount_root.is_none() => return Ok(()),
+                None => return Err(VfsError::NotFound),
+            }
+        }
+    }
+
     pub(crate) fn is_linked_at(&self, parent: &Self, name: &str) -> bool {
         matches!(
             &*self.0.position.lock(),
@@ -642,11 +690,17 @@ impl DirEntry {
     }
 
     fn disconnect(&self) {
+        self.end_binding(false);
+    }
+
+    fn end_binding(&self, indeterminate: bool) {
         let mut position = self.0.position.lock();
         if let DentryPosition::Linked { parent, name } = &*position {
-            let next = DentryPosition::Disconnected {
-                parent: parent.clone(),
-                name: name.clone(),
+            let (parent, name) = (parent.clone(), name.clone());
+            let next = if indeterminate {
+                DentryPosition::Indeterminate { parent, name }
+            } else {
+                DentryPosition::Disconnected { parent, name }
             };
             let old = mem::replace(&mut *position, next);
             drop(position);
@@ -666,6 +720,7 @@ impl DirEntry {
         match &*self.0.position.lock() {
             DentryPosition::Linked { name, .. }
             | DentryPosition::Disconnected { name, .. }
+            | DentryPosition::Indeterminate { name, .. }
             | DentryPosition::Anonymous { name } => name.clone(),
             DentryPosition::Root => Arc::from(""),
         }
@@ -691,22 +746,25 @@ impl DirEntry {
         Ok(false)
     }
 
-    pub(crate) fn collect_absolute_path(&self, components: &mut Vec<String>) {
+    pub(crate) fn collect_absolute_path(&self, components: &mut Vec<String>) -> VfsResult<()> {
         let mut current = self.clone();
         loop {
             let position = current.position();
+            if matches!(position, DentryPosition::Indeterminate { .. }) {
+                return Err(VfsError::Io);
+            }
             components.push(position.name().to_owned());
             if let Some(parent) = position.parent().cloned() {
                 current = parent;
             } else {
-                break;
+                return Ok(());
             }
         }
     }
 
     pub fn absolute_path(&self) -> VfsResult<PathBuf> {
         let mut components = vec![];
-        self.collect_absolute_path(&mut components);
+        self.collect_absolute_path(&mut components)?;
         Ok(iter::once("/")
             .chain(components.iter().map(String::as_str).rev())
             .collect())

@@ -1,9 +1,7 @@
-//! Producer-bound resident I/O for synchronous native loop images.
+//! Concrete resident storage and exact native data-owner qualification.
 
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU8, Ordering};
-
-use axfs_ng_vfs::{VfsError, VfsResult};
+#[cfg(feature = "native-resident")]
+use axfs_ng_vfs::VfsResult;
 #[cfg(feature = "native-resident")]
 use {
     super::ResidentPages,
@@ -14,119 +12,6 @@ use {
 };
 
 use super::{CacheIo, FileBackend};
-
-const READ_ONLY: u8 = 1;
-const RUNDOWN: u8 = 2;
-
-/// The loop binding's sole permission publisher, not an arbitrary I/O provider.
-/// Construction verifies both a native inode and this module's private storage.
-pub struct ResidentLoopBinding {
-    io: CacheIo,
-    state: Arc<AtomicU8>,
-}
-
-/// A clone of one proven resident data owner and its live loop permission state.
-///
-/// No constructor accepts a provider or an independence flag. This is a
-/// synchronous non-reentrant data capability, not a detached `fork_io` grant.
-/// The FileImage consumer must separately retain its actual DeviceOpen lease.
-#[derive(Clone)]
-pub struct NativeLoopEndpoint {
-    io: CacheIo,
-    state: Arc<AtomicU8>,
-}
-
-impl ResidentLoopBinding {
-    /// Returns None for overlay, arbitrary opened I/O, non-native storage, or
-    /// a cached handle that does not use the producer's exact page owner.
-    pub(super) fn acquire(backend: &FileBackend, read_only: bool) -> Option<Self> {
-        let io = native_io(backend)?;
-        Some(Self {
-            io,
-            state: Arc::new(AtomicU8::new(if read_only { READ_ONLY } else { 0 })),
-        })
-    }
-
-    /// Publish under the existing loop binding lock, before it is released.
-    /// These are permission/lifecycle bits, never an independence assertion.
-    pub fn publish_state(&self, read_only: bool, rundown: bool) {
-        let mut state = if read_only { READ_ONLY } else { 0 };
-        if rundown {
-            state |= RUNDOWN;
-        }
-        self.state.store(state, Ordering::Release);
-    }
-
-    pub fn endpoint(&self) -> NativeLoopEndpoint {
-        NativeLoopEndpoint {
-            io: self.io.clone(),
-            state: self.state.clone(),
-        }
-    }
-}
-
-impl Drop for ResidentLoopBinding {
-    fn drop(&mut self) {
-        // An endpoint without its binding is no longer a usable grant. The
-        // real loop owner drops this controller outside its binding lock.
-        self.state.fetch_or(RUNDOWN, Ordering::AcqRel);
-    }
-}
-
-impl core::fmt::Debug for ResidentLoopBinding {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ResidentLoopBinding")
-            .field("cache", &self.io.identity())
-            .finish_non_exhaustive()
-    }
-}
-
-impl core::fmt::Debug for NativeLoopEndpoint {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("NativeLoopEndpoint")
-            .field("cache", &self.io.identity())
-            .finish_non_exhaustive()
-    }
-}
-
-impl NativeLoopEndpoint {
-    fn check(&self, write: bool) -> VfsResult<()> {
-        let state = self.state.load(Ordering::Acquire);
-        if state & RUNDOWN != 0 {
-            return Err(VfsError::NoSuchDeviceOrAddress);
-        }
-        if write && state & READ_ONLY != 0 {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
-        Ok(())
-    }
-
-    pub fn len(&self) -> VfsResult<u64> {
-        self.check(false)?;
-        Ok(self.io.len())
-    }
-
-    pub fn is_empty(&self) -> VfsResult<bool> {
-        self.len().map(|len| len == 0)
-    }
-
-    pub fn read_at(&self, bytes: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.check(false)?;
-        self.io.read_at(bytes, offset)
-    }
-
-    pub fn write_at(&self, bytes: &[u8], offset: u64) -> VfsResult<usize> {
-        self.check(true)?;
-        // The verified native MemoryNode has the default empty writeback
-        // policy. Resident writes retain the same quota and mapping semantics.
-        self.io.write_at(bytes, offset)
-    }
-
-    pub fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.check(false)?;
-        self.io.sync(data_only)
-    }
-}
 
 #[cfg(not(feature = "native-resident"))]
 pub(super) fn native_io(_backend: &FileBackend) -> Option<CacheIo> {
@@ -160,7 +45,7 @@ pub(super) fn native_file_io(file: &FileNode) -> Option<CacheIo> {
 
 #[cfg(feature = "native-resident")]
 /// Creates the concrete native resident storage used by tmpfs and ramfs.
-/// Only this private storage type can issue the loop data capability.
+/// Preparation verifies this private storage type before granting data access.
 pub fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {
     let pages = ResidentPages::new(move |old, new| quota.resize(old, new));
     data.insert(pages.clone());
@@ -205,10 +90,11 @@ impl FileStorage for ResidentFile {
 
 #[cfg(all(test, feature = "native-resident", not(target_os = "none")))]
 mod tests {
-    use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, Mountpoint, NodeFlags, NodePermission};
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, Mountpoint, NodePermission, VfsError};
     use axfs_ramfs::{MemoryFs, MemoryKind};
 
     use super::*;
+    use crate::file::{File, FileDataBinding, FileDataHandle, FileFlags};
 
     fn backing() -> (Location, FileBackend) {
         let (fs, _) = MemoryFs::create_with_ordered_names(
@@ -232,12 +118,15 @@ mod tests {
     }
 
     #[test]
-    fn native_endpoint_shares_cache_quota_and_open_unlinked_lifetime() {
+    fn prepared_data_shares_resident_quota_and_revokes_binding_snapshots() {
         let (file, backend) = backing();
         backend.set_len(8192).unwrap();
         backend.write_at(&b"initial"[..], 0).unwrap();
-        let binding = backend.resident_loop_binding(false).unwrap();
-        let endpoint = binding.endpoint();
+        let opened = File::new(backend.clone(), FileFlags::READ | FileFlags::WRITE);
+        let data = FileDataHandle::from_prepared_backing(&opened).unwrap();
+        let binding = FileDataBinding::new(data, false).unwrap();
+        drop(opened);
+        let endpoint = binding.data_handle();
         let alias = endpoint.clone();
         let mut bytes = [0; 7];
         assert_eq!(alias.read_at(&mut bytes, 0).unwrap(), 7);
@@ -272,57 +161,5 @@ mod tests {
         alias.write_at(b"y", 0).unwrap();
         drop(binding);
         assert_eq!(endpoint.sync(false), Err(VfsError::NoSuchDeviceOrAddress));
-    }
-
-    struct OtherIo;
-    impl super::super::OpenedFileIo for OtherIo {
-        fn len(&self) -> VfsResult<u64> {
-            Err(VfsError::OperationNotSupported)
-        }
-        fn flags(&self) -> NodeFlags {
-            NodeFlags::empty()
-        }
-        fn read_at(&self, _: &mut [u8], _: u64) -> VfsResult<usize> {
-            Err(VfsError::OperationNotSupported)
-        }
-        fn write_at(&self, _: &[u8], _: u64) -> VfsResult<usize> {
-            Err(VfsError::OperationNotSupported)
-        }
-        fn sync(&self, _: bool) -> VfsResult<()> {
-            Err(VfsError::OperationNotSupported)
-        }
-    }
-
-    #[test]
-    fn native_qualification_is_not_a_storage_or_opened_provider_claim() {
-        let (file, backend) = backing();
-        assert!(backend.resident_loop_binding(false).is_some());
-        let opened = FileBackend::Opened {
-            location: file.clone(),
-            io: Arc::new(OtherIo),
-        };
-        assert!(opened.resident_loop_binding(false).is_none());
-        assert!(
-            FileBackend::Direct(file)
-                .resident_loop_binding(false)
-                .is_none()
-        );
-
-        // This fixture also has ResidentPages, but supplies a different
-        // pluggable storage implementation. It cannot sign this capability.
-        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
-        let other = root
-            .create(
-                "other",
-                CreateSpec::Regular,
-                CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
-            )
-            .unwrap();
-        assert!(
-            FileBackend::new_cached(other)
-                .unwrap()
-                .resident_loop_binding(false)
-                .is_none()
-        );
     }
 }

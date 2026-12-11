@@ -270,23 +270,7 @@ impl MemoryNode {
                 return Err(VfsError::AlreadyExists);
             }
         }
-        let node_type = spec.node_type();
-        let prepared = PreparedInode {
-            fs: self.fs.clone(),
-            inode: Inode::new(
-                &self.fs,
-                Some(self.inode.ino),
-                spec,
-                attr,
-                TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
-            )?,
-        };
-        let entry = self.new_entry(&claim.name, node_type, prepared.inode.clone())?;
-        let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        let mut native = InodeRef::new(self.fs.clone(), prepared.inode.ino, node_type, cookie);
-        if self.fs.ordered_names.is_some() {
-            native.published = Some(entry.downgrade());
-        }
+        let (entry, native) = self.prepare_link(&claim.name, spec, attr)?;
         let key: FileName = claim.name.as_str().into();
         let retired;
         {
@@ -308,6 +292,33 @@ impl MemoryNode {
         }
         drop(retired);
         Ok(entry)
+    }
+
+    pub(super) fn prepare_link(
+        &self,
+        name: &str,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<(DirEntry, InodeRef)> {
+        let dir = self.inode.as_dir()?;
+        let node_type = spec.node_type();
+        let prepared = PreparedInode {
+            fs: self.fs.clone(),
+            inode: Inode::new(
+                &self.fs,
+                Some(self.inode.ino),
+                spec,
+                attr,
+                TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
+            )?,
+        };
+        let entry = self.new_entry(name, node_type, prepared.inode.clone())?;
+        let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut native = InodeRef::new(self.fs.clone(), prepared.inode.ino, node_type, cookie);
+        if self.fs.ordered_names.is_some() {
+            native.published = Some(entry.downgrade());
+        }
+        Ok((entry, native))
     }
 }
 

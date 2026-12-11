@@ -1,57 +1,30 @@
-//! Filesystem images served through an owned file backend.
+//! Filesystem images served through one prepared data handle.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 
 use axfs_ng_vfs::{VfsError, VfsResult};
 
 use super::FsBlockDevice;
-use crate::{
-    BlockError, BlockResult,
-    file::{FileBackend, NativeLoopEndpoint},
-};
+use crate::{BlockError, BlockResult, file::FileDataHandle};
 
 const SECTOR_SIZE: usize = 512;
 
 pub(crate) struct FileImageDevice {
-    // An opened backend retains the source binding even after a lazy detach.
-    backend: FileBackend,
-    native: Option<NativeLoopEndpoint>,
+    // The handle retains the exact backing and actual opened-device leases.
+    data: FileDataHandle,
     name: String,
     num_blocks: u64,
     read_only: bool,
 }
 
 impl FileImageDevice {
-    pub(crate) fn new(backend: FileBackend, read_only: bool) -> VfsResult<Self> {
-        Self::new_with_endpoint(backend, None, read_only)
-    }
-
-    /// The original opened backend retains DeviceOpen; only the producer-bound
-    /// endpoint performs data I/O. The caller has matched it to the live binding.
-    pub(crate) fn new_resident_loop(
-        backend: FileBackend,
-        endpoint: NativeLoopEndpoint,
-        read_only: bool,
-    ) -> VfsResult<Self> {
-        Self::new_with_endpoint(backend, Some(endpoint), read_only)
-    }
-
-    fn new_with_endpoint(
-        backend: FileBackend,
-        native: Option<NativeLoopEndpoint>,
-        read_only: bool,
-    ) -> VfsResult<Self> {
-        let num_blocks = native
-            .as_ref()
-            .map_or_else(|| backend.len(), NativeLoopEndpoint::len)?
-            / SECTOR_SIZE as u64;
+    pub(crate) fn new(data: FileDataHandle, name: String, read_only: bool) -> VfsResult<Self> {
+        let num_blocks = data.len()? / SECTOR_SIZE as u64;
         if num_blocks == 0 {
             return Err(VfsError::InvalidInput);
         }
-        let name = backend.location().absolute_path()?.to_string();
         Ok(Self {
-            backend,
-            native,
+            data,
             name,
             num_blocks,
             read_only,
@@ -77,7 +50,7 @@ impl FileImageDevice {
 
 impl FsBlockDevice for FileImageDevice {
     fn namespace_independent_io(&self) -> bool {
-        self.native.is_some()
+        self.data.legacy_namespace_independent_io()
     }
 
     fn name(&self) -> &str {
@@ -99,11 +72,7 @@ impl FsBlockDevice for FileImageDevice {
     fn read_block(&mut self, block: u64, buf: &mut [u8]) -> BlockResult {
         let offset = self.byte_offset(block, buf.len())?;
         let len = buf.len();
-        let read = match &self.native {
-            Some(endpoint) => endpoint.read_at(buf, offset),
-            None => self.backend.read_at(buf, offset),
-        }
-        .map_err(|_| BlockError::Io)?;
+        let read = self.data.read_at(buf, offset).map_err(|_| BlockError::Io)?;
         if read != len {
             return Err(BlockError::Io);
         }
@@ -115,11 +84,10 @@ impl FsBlockDevice for FileImageDevice {
             return Err(BlockError::Unsupported);
         }
         let offset = self.byte_offset(block, buf.len())?;
-        let written = match &self.native {
-            Some(endpoint) => endpoint.write_at(buf, offset),
-            None => self.backend.write_at(buf, offset),
-        }
-        .map_err(|_| BlockError::Io)?;
+        let written = self
+            .data
+            .write_at(buf, offset)
+            .map_err(|_| BlockError::Io)?;
         if written != buf.len() {
             return Err(BlockError::Io);
         }
@@ -127,11 +95,7 @@ impl FsBlockDevice for FileImageDevice {
     }
 
     fn flush(&mut self) -> BlockResult {
-        match &self.native {
-            Some(endpoint) => endpoint.sync(false),
-            None => self.backend.sync(false),
-        }
-        .map_err(|_| BlockError::Io)
+        self.data.sync(false).map_err(|_| BlockError::Io)
     }
 }
 
@@ -142,10 +106,10 @@ mod tests {
     use axfs_ramfs::{MemoryFs, MemoryKind};
 
     use super::*;
-    use crate::file::{CachedFile, resident_file};
+    use crate::file::{CachedFile, File, FileBackend, FileDataBinding, FileFlags, resident_file};
 
     #[test]
-    fn only_the_proven_loop_route_is_independent_and_keeps_block_io_semantics() {
+    fn prepared_image_keeps_exact_io_permissions_and_revokes_old_snapshots() {
         let (fs, _) = MemoryFs::create_with_ordered_names(
             crate::filesystem_domain(),
             MemoryKind::Ramfs,
@@ -161,11 +125,11 @@ mod tests {
             .unwrap();
         let backend = FileBackend::Cached(CachedFile::get_or_create(file).unwrap());
         backend.set_len(4096).unwrap();
-        let binding = backend.resident_loop_binding(false).unwrap();
-        let ordinary = FileImageDevice::new(backend.clone(), false).unwrap();
-        assert!(!ordinary.namespace_independent_io());
+        let opened = File::new(backend.clone(), FileFlags::READ | FileFlags::WRITE);
+        let data = FileDataHandle::from_prepared_backing(&opened).unwrap();
+        let binding = FileDataBinding::new(data, false).unwrap();
         let mut device =
-            FileImageDevice::new_resident_loop(backend.clone(), binding.endpoint(), false).unwrap();
+            FileImageDevice::new(binding.data_handle(), "image".into(), false).unwrap();
         assert!(device.namespace_independent_io());
         assert!(matches!(device.fork_io(), Err(BlockError::Unsupported)));
         let bytes = [0x5a; 512];
@@ -182,7 +146,7 @@ mod tests {
         device.flush().unwrap();
 
         let mut readonly =
-            FileImageDevice::new_resident_loop(backend, binding.endpoint(), true).unwrap();
+            FileImageDevice::new(binding.data_handle(), "image".into(), true).unwrap();
         assert!(matches!(
             readonly.write_block(0, &bytes),
             Err(BlockError::Unsupported)

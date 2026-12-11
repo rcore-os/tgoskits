@@ -168,6 +168,7 @@ pub(crate) fn display_path(location: &Location) -> VfsResult<String> {
     let location = current_location(location);
     if !location.is_root_of_mount() {
         match location.entry().position() {
+            DentryPosition::Indeterminate { .. } => return Err(VfsError::Io),
             DentryPosition::Disconnected { parent, name } => {
                 let parent = Location::new(location.mountpoint().clone(), parent);
                 return display_spelling(&parent, &name, true);

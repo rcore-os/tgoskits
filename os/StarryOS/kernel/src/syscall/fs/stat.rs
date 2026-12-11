@@ -110,7 +110,10 @@ pub fn sys_fstatat(
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let loc = resolve_at_metadata(dirfd, path.as_deref(), flags, |_| Ok(()))?;
+    let cred = current.as_thread().cred();
+    let loc = resolve_at_metadata(dirfd, path.as_deref(), flags, |directory| {
+        check_dac_search(&cred, directory)
+    })?;
     write_stat(current, statbuf, loc.stat()?.into())?;
 
     Ok(0)
@@ -171,7 +174,10 @@ pub fn sys_statx(
         .transpose()?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let resolved = resolve_at_metadata(dirfd, path.as_deref(), flags, |_| Ok(()))?;
+    let cred = current.as_thread().cred();
+    let resolved = resolve_at_metadata(dirfd, path.as_deref(), flags, |directory| {
+        check_dac_search(&cred, directory)
+    })?;
     let mut status: statx = resolved.stat()?.into();
     if let ResolveAtResult::File(location) = &resolved {
         status.stx_mask |= linux_raw_sys::general::STATX_MNT_ID;
@@ -225,8 +231,7 @@ pub fn sys_faccessat2(
         current_cred.for_real_id_access()
     };
     let file = resolve_at_metadata(dirfd, path.as_deref(), flags, |directory| {
-        let metadata = metadata_to_kstat(&directory.metadata()?);
-        check_dac_access(&cred, &metadata, X_OK).map_err(axfs_ng_vfs::VfsError::from)
+        check_dac_search(&cred, directory)
     })?;
     if mode == 0 {
         return Ok(0);
@@ -261,6 +266,11 @@ pub fn sys_faccessat2(
         return Err(StarryError::ReadOnlyFilesystem);
     }
     Ok(0)
+}
+
+fn check_dac_search(cred: &crate::task::Cred, directory: &Location) -> axfs_ng_vfs::VfsResult<()> {
+    let metadata = metadata_to_kstat(&directory.metadata()?);
+    check_dac_access(cred, &metadata, X_OK).map_err(axfs_ng_vfs::VfsError::from)
 }
 
 fn check_dac_access(
