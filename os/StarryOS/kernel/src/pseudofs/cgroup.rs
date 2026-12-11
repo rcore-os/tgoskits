@@ -10,10 +10,12 @@ use core::{any::Any, fmt};
 use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    CanonicalSlot, CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps,
     DirectoryCursor, DirectoryReadState, FileNode, Filesystem, FilesystemMountLease, FilesystemOps,
-    Location, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, RenameOptions, VfsError,
-    VfsResult, WeakDirEntry,
+    InstallEffect, Location, Metadata, MetadataUpdate, NameKey, NamespaceAccess,
+    NamespaceDirMutOps, NamespaceLookupPolicy, NamespaceOutcome, NamespaceWrite, NodeOps,
+    NodePermission, NodeType, Reference, RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
+    VfsDomain, VfsError, VfsResult, WeakDirEntry,
 };
 use inherit_methods_macro::inherit_methods;
 
@@ -155,8 +157,8 @@ struct CgroupInode {
     controls: [OnceLock<Arc<SpecialFsFile<CgroupFile>>>; CGROUP_FILES.len()],
 }
 
-/// The superblock owns inode allocations, not dentries. Another proc namespace
-/// view may mutate the same hierarchy, so child names stay uncached.
+/// The superblock owns inode allocations, not dentries. Independently
+/// mounted views share the native hierarchy, so VFS name hits are revalidated.
 #[derive(Default)]
 struct CgroupInodes(Mutex<BTreeMap<u64, Arc<CgroupInode>>>);
 
@@ -227,13 +229,21 @@ impl CgroupDir {
         Ok(DirEntry::new_file(FileNode::new(file.clone()), reference))
     }
 
-    fn child_dir_entry(&self, name: &str, cgroup: Arc<CgroupNode>) -> VfsResult<DirEntry> {
-        let reference = child_reference(&self.this, name)?;
+    fn child_dir_entry(&self, reference: Reference, cgroup: Arc<CgroupNode>) -> DirEntry {
         let maker = Self::new_maker(self.fs.clone(), cgroup, self.inodes.clone());
-        Ok(DirEntry::new_dir(
-            |this| DirNode::new(maker(this)),
-            reference,
-        ))
+        DirEntry::new_dir(|this| DirNode::new(maker(this)), reference)
+    }
+
+    fn lookup_binding(&self, name: &str) -> VfsResult<DirEntry> {
+        if let Some(kind) = CgroupFileKind::from_name(name) {
+            return self.file_entry(kind);
+        }
+        let reference = child_reference(&self.this, name)?;
+        let child = self
+            .cgroup
+            .lookup_child(name)
+            .map_err(cgroup_error_to_vfs_error)?;
+        Ok(self.child_dir_entry(reference, child))
     }
 
     fn cookies(&self) -> Vec<(u64, Cow<'static, str>)> {
@@ -303,16 +313,54 @@ impl DirNodeOps for CgroupDir {
     }
 
     fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
-        let name = name.as_str();
-        if let Some(kind) = CgroupFileKind::from_name(name) {
-            return self.file_entry(kind);
-        }
+        self.lookup_binding(name.as_str())
+    }
 
-        let child = self
-            .cgroup
-            .lookup_child(name)
-            .map_err(cgroup_error_to_vfs_error)?;
-        self.child_dir_entry(name, child)
+    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
+        Some(self.fs.domain())
+    }
+
+    fn namespace_lookup_policy(&self, _: &str) -> NamespaceLookupPolicy {
+        NamespaceLookupPolicy::Revalidate
+    }
+
+    fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
+        access.check_domain(self.fs.domain())?;
+        self.lookup_binding(key.as_str())
+    }
+
+    fn revalidate_child_in(
+        &self,
+        access: NamespaceAccess<'_>,
+        key: &NameKey,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        access.check_domain(self.fs.domain())?;
+        if !core::ptr::addr_eq(
+            expected.filesystem(),
+            self.fs.as_ref() as &dyn FilesystemOps,
+        ) {
+            return Ok(false);
+        }
+        let name = key.as_str();
+        if let Some(kind) = CgroupFileKind::from_name(name) {
+            return Ok(kind.is_available(&self.cgroup)
+                && expected.as_file().is_ok_and(|file| {
+                    self.inode.controls[kind as usize]
+                        .get()
+                        .is_some_and(|owner| {
+                            core::ptr::addr_eq(Arc::as_ptr(file.inner()), Arc::as_ptr(owner))
+                        })
+                }));
+        }
+        let Ok(expected) = expected.downcast::<Self>() else {
+            return Ok(false);
+        };
+        match self.cgroup.lookup_child(name) {
+            Ok(child) => Ok(Arc::ptr_eq(&child, &expected.cgroup)),
+            Err(CgroupError::NotFound) => Ok(false),
+            Err(error) => Err(cgroup_error_to_vfs_error(error)),
+        }
     }
 
     fn is_cacheable(&self) -> bool {
@@ -320,70 +368,96 @@ impl DirNodeOps for CgroupDir {
     }
 
     fn has_children(&self) -> VfsResult<bool> {
+        // Under the VFS writer, do not use read_dir -> DirNode::lookup.
         Ok(!self.cgroup.child_names().is_empty())
     }
 
-    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
         Ok(self)
     }
 }
 
-impl DirMutOps for CgroupDir {
-    fn create(
+impl NamespaceDirMutOps for CgroupDir {
+    fn create_in(
         &self,
-        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        _txn: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
         spec: CreateSpec<'_>,
         _attr: CreateAttr,
-    ) -> VfsResult<DirEntry> {
-        let name = name.as_str();
+    ) -> NamespaceOutcome<InstallEffect> {
+        let name = slot.key().as_str();
         if crate::cgroup::is_interface_file_name(name) {
-            return Err(VfsError::AlreadyExists);
+            return NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::AlreadyExists);
         }
         if spec != CreateSpec::Directory {
-            return Err(VfsError::OperationNotPermitted);
+            return NamespaceOutcome::rejected(
+                InstallEffect::Unchanged,
+                VfsError::OperationNotPermitted,
+            );
         }
-
-        let child = self
-            .cgroup
-            .create_child(name)
-            .map_err(cgroup_error_to_vfs_error)?;
-        self.child_dir_entry(name, child)
+        // Prepare the known VFS parent before the atomic native publication.
+        let reference = Reference::new(Some(slot.parent().clone()), name.into());
+        match self.cgroup.create_child(name) {
+            Ok(child) => NamespaceOutcome::committed(InstallEffect::Installed(
+                self.child_dir_entry(reference, child),
+            )),
+            Err(error) => NamespaceOutcome::rejected(
+                InstallEffect::Unchanged,
+                cgroup_error_to_vfs_error(error),
+            ),
+        }
     }
 
-    fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotPermitted)
-    }
-
-    fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        if let Some(kind) = CgroupFileKind::from_name(name) {
-            if !kind.is_available(&self.cgroup) {
-                return Err(VfsError::NotFound);
-            }
-            return Err(if is_dir {
-                VfsError::NotADirectory
-            } else {
-                VfsError::OperationNotPermitted
-            });
-        }
-        if !is_dir {
-            self.cgroup
-                .lookup_child(name)
-                .map_err(cgroup_error_to_vfs_error)?;
-            return Err(VfsError::IsADirectory);
-        }
-        self.cgroup
-            .remove_child(name)
-            .map_err(cgroup_error_to_vfs_error)
-    }
-
-    fn rename(
+    fn link_in(
         &self,
-        _src_name: &str,
-        _dst_dir: &DirNode,
-        _dst_name: &str,
+        _txn: &mut NamespaceWrite<'_>,
+        _slot: &CanonicalSlot<'_>,
+        _source: &DirEntry,
+    ) -> NamespaceOutcome<InstallEffect> {
+        NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::OperationNotPermitted)
+    }
+
+    fn unlink_in(
+        &self,
+        _txn: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
+    ) -> NamespaceOutcome<RemoveEffect> {
+        let name = slot.key().as_str();
+        if crate::cgroup::is_interface_file_name(name) {
+            return NamespaceOutcome::rejected(
+                RemoveEffect::Unchanged,
+                VfsError::OperationNotPermitted,
+            );
+        }
+        // All native namespace writers use this domain. The selected name
+        // still denotes the same child until remove_child commits.
+        match self.cgroup.remove_child(name) {
+            Ok(()) => NamespaceOutcome::committed(RemoveEffect::Removed),
+            Err(error) => NamespaceOutcome::rejected(
+                RemoveEffect::Unchanged,
+                cgroup_error_to_vfs_error(error),
+            ),
+        }
+    }
+
+    fn rename_in(
+        &self,
+        _txn: &mut NamespaceWrite<'_>,
+        _source: &CanonicalSlot<'_>,
+        target: &CanonicalSlot<'_>,
         _options: RenameOptions,
-    ) -> VfsResult<()> {
-        Err(VfsError::OperationNotPermitted)
+    ) -> NamespaceOutcome<RenameEffect> {
+        NamespaceOutcome::rejected(
+            RenameEffect {
+                source: SlotAfter::Source,
+                target: if target.entry().is_some() {
+                    SlotAfter::Target
+                } else {
+                    SlotAfter::Absent
+                },
+            },
+            VfsError::OperationNotPermitted,
+        )
     }
 }
 
