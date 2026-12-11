@@ -3,9 +3,7 @@
 use alloc::{format, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use ax_hal::irq::{
-    self, DeferredActivation, IrqError, IrqId, PlatIrqOps, ThreadedIrq, ThreadedRoute,
-};
+use ax_hal::irq::{self, DeferredActivation, IrqError, IrqId, PlatformIrqDispatch, ThreadedRoute};
 use ax_lazyinit::OnceLock;
 use ax_sync::RawSpinLock;
 use ax_task::{sched::CpuSet, thread::TaskError};
@@ -20,7 +18,7 @@ struct IrqWorker {
     work: FixedIrqWorkerSignal,
     stopping: AtomicBool,
     complete: CompleteActivation,
-    failed: RawSpinLock<Option<(ThreadedIrq<'static, PlatIrqOps>, DeferredActivation)>>,
+    failed: RawSpinLock<Option<(PlatformIrqDispatch, DeferredActivation)>>,
 }
 
 /// Starts the scheduler-owned deferred dispatcher on every eligible target.
@@ -73,7 +71,7 @@ fn yield_for_dispatch() {
 pub fn publish_deferred_irq(
     irq: IrqId,
     activation: DeferredActivation,
-) -> Result<ThreadedRoute<'static, PlatIrqOps>, IrqError> {
+) -> Result<ThreadedRoute<PlatformIrqDispatch>, IrqError> {
     let cpu = ax_hal::percpu::this_cpu_id();
     let workers = WORKERS.get().ok_or(IrqError::InvalidCpu)?;
     let current = workers

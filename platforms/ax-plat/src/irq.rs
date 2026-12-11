@@ -97,7 +97,7 @@ pub unsafe fn run_on_cpu_sync(
 }
 
 /// Platform implementation of the IRQ registry capabilities.
-pub struct PlatIrqOps;
+struct PlatIrqOps;
 
 impl IrqOps for PlatIrqOps {
     type LocalIrqState = usize;
@@ -183,17 +183,42 @@ pub fn set_threaded_irq_wait(wait: fn()) {
     WAIT_THREADED_IRQ.call_once(|| wait);
 }
 
+/// A platform IRQ dispatch held until its hardware acknowledgement completes.
+pub struct PlatformIrqDispatch(ThreadedIrq<'static, PlatIrqOps>);
+
+impl PlatformIrqDispatch {
+    /// Returns the IRQ identity associated with this dispatch.
+    pub fn irq(&self) -> IrqId {
+        self.0.irq()
+    }
+
+    /// Dispatches on the owning CPU, then completes its activation.
+    pub fn run<E>(self, complete: impl FnOnce() -> Result<(), E>) -> Result<IrqOutcome, (Self, E)> {
+        self.0
+            .run(complete)
+            .map_err(|(dispatch, error)| (Self(dispatch), error))
+    }
+}
+
 /// Routes a registered source to its IRQ execution context.
 pub fn publish_threaded_irq(
     irq: IrqId,
     activation: DeferredActivation,
-) -> Result<ThreadedRoute<'static, PlatIrqOps>, IrqError> {
-    registry().publish_threaded(irq, PlatIrqOps.current_cpu(), activation)
+) -> Result<ThreadedRoute<PlatformIrqDispatch>, IrqError> {
+    let route = registry().publish_threaded(irq, PlatIrqOps.current_cpu(), activation)?;
+    Ok(match route {
+        ThreadedRoute::Unclaimed => ThreadedRoute::Unclaimed,
+        ThreadedRoute::Queued(cpu) => ThreadedRoute::Queued(cpu),
+        ThreadedRoute::Immediate(dispatch) => {
+            ThreadedRoute::Immediate(PlatformIrqDispatch(dispatch))
+        }
+    })
 }
 
 /// Claims the current CPU's next queued callback.
-pub fn take_threaded_irq() -> Option<(ThreadedIrq<'static, PlatIrqOps>, DeferredActivation)> {
-    registry().take_threaded(PlatIrqOps.current_cpu())
+pub fn take_threaded_irq() -> Option<(PlatformIrqDispatch, DeferredActivation)> {
+    let (dispatch, activation) = registry().take_threaded(PlatIrqOps.current_cpu())?;
+    Some((PlatformIrqDispatch(dispatch), activation))
 }
 
 static IRQ_REGISTRY: OnceLock<Registry<PlatIrqOps>> = OnceLock::new();

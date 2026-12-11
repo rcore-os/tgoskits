@@ -335,7 +335,7 @@ impl<O: IrqOps> Registry<O> {
         irq: IrqId,
         cpu: CpuId,
         activation: DeferredActivation,
-    ) -> Result<ThreadedRoute<'_, O>, IrqError> {
+    ) -> Result<ThreadedRoute<ThreadedIrq<'_, O>>, IrqError> {
         if cpu.0 >= MAX_DISPATCH_CPUS {
             return Err(IrqError::InvalidCpu);
         }
@@ -982,13 +982,13 @@ impl LineStateSnapshot {
 }
 
 /// Owners selected by the controller's task-capable dispatcher.
-pub enum ThreadedRoute<'a, O: IrqOps> {
+pub enum ThreadedRoute<D> {
     /// The source has no registered action.
     Unclaimed,
     /// The scheduler must notify this CPU to run the pending callback.
     Queued(CpuId),
     /// An audited hard handler must capture this IRQ before returning.
-    Immediate(ThreadedIrq<'a, O>),
+    Immediate(D),
 }
 
 /// A pinned dispatch generation reserved for an IRQ worker.
