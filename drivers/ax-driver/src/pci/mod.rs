@@ -300,11 +300,26 @@ pub fn bound_pci_endpoints() -> Vec<(PciAddress, dma_api::DmaDomainId)> {
         .collect()
 }
 
-/// Lists the PCI requesters bound from their own tagged root `dma-ranges`.
+/// One proven window: `(device start, host start, length)`.
+pub type DirectWindowFacts = (u64, u64, u64);
+
+/// Immutable facts of one published direct PCI binding.
 ///
-/// The answer carries the device address windows each binding was proven for, so a
-/// caller can tell a window-scoped direct binding apart from a requester that kept
-/// the platform binding.
+/// Only plain data leaves the binding owner here: a caller can tell a
+/// window-scoped direct binding apart from a requester that kept the platform
+/// binding, and can never be handed a capability it did not probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectBindingFacts {
+    /// Requester these facts were published for.
+    pub address: PciAddress,
+    /// Windows in canonical order, `(device start, host start, length)`.
+    pub windows: alloc::vec::Vec<DirectWindowFacts>,
+    /// Address ceiling derived from those windows.
+    pub ceiling: u64,
+}
+
+/// Lists the immutable facts of the PCI requesters bound from their own tagged
+/// root `dma-ranges`.
 #[cfg(any(
     all(feature = "net", feature = "pci"),
     feature = "ahci",
@@ -315,26 +330,34 @@ pub fn bound_pci_endpoints() -> Vec<(PciAddress, dma_api::DmaDomainId)> {
     feature = "realtek-rtl8125",
     feature = "xhci-pci",
 ))]
-pub fn bound_direct_endpoints() -> alloc::vec::Vec<(PciAddress, alloc::vec::Vec<(u64, u64)>)> {
+pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
     endpoint_dma::published_bindings()
 }
 
-/// Returns the direct DMA capability already published for `address`.
+/// Requires one published direct binding to refuse an address outside its window.
 ///
-/// This reads the published binding and never creates one: an address without a
-/// proven tagged root window set has no capability here.
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
+/// `Ok` reports a refused request; a binding that serves it returns the error that
+/// names the address it handed out. This is the in-kernel test seam for the window
+/// scope: the request runs inside the owner, the capability is never returned, and
+/// the probe-free caller only learns the verdict.
+#[cfg(all(
+    feature = "pci-direct-dma-test",
+    any(
+        all(feature = "net", feature = "pci"),
+        feature = "ahci",
+        feature = "arm-smmu-v3",
+        feature = "intel-hda",
+        feature = "intel-net",
+        feature = "nvme",
+        feature = "realtek-rtl8125",
+        feature = "xhci-pci",
+    )
 ))]
-pub fn bound_direct_dma(address: PciAddress) -> Option<DeviceDma> {
-    endpoint_dma::published_capability(address)
+pub fn require_direct_window_refusal(
+    address: PciAddress,
+    dma_mask: u64,
+) -> Result<(), OnProbeError> {
+    endpoint_dma::require_window_refusal(address, dma_mask)
 }
 
 /// Drains the controller event queue and returns its cumulative fault count.

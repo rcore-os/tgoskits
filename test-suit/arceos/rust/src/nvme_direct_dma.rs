@@ -7,7 +7,6 @@
 //! from its own tagged root windows apart from one that kept the platform binding,
 //! and it then drives real NVMe I/O through it.
 
-use dma_api::{DmaCoherency, DmaConstraints, DmaDomainId};
 use rdrive::probe::pci::PciAddress;
 
 use crate::TestResult;
@@ -41,42 +40,42 @@ fn verify_direct_binding() -> Result<PciAddress, &'static str> {
     if bindings.len() != 1 {
         return Err("the fixture must publish exactly one direct PCI binding");
     }
-    let (address, windows) = &bindings[0];
-    if *address != enumerated_nvme() {
+    let binding = &bindings[0];
+    let address = binding.address;
+    if address != enumerated_nvme() {
         return Err("the direct PCI binding did not name the enumerated NVMe function");
     }
-    if windows.as_slice() != [(WINDOW_START, WINDOW_LEN)] {
+    // A window is `(device start, host start, length)`. This fixture is identity
+    // mapped, so both sides name the same aperture, and the ceiling is derived from
+    // that pair rather than from the device interval alone.
+    if binding.windows != [(WINDOW_START, WINDOW_START, WINDOW_LEN)] {
         return Err("the direct PCI binding was not proven for the fixture's own window");
     }
-    println!("PCI_DIRECT_BINDING address={address} windows={windows:?}");
-    Ok(*address)
+    if binding.ceiling != WINDOW_CEILING {
+        return Err("the direct PCI binding does not carry the window's ceiling");
+    }
+    println!(
+        "PCI_DIRECT_BINDING address={address} windows={:?} ceiling={:#x}",
+        binding.windows, binding.ceiling
+    );
+    Ok(address)
 }
 
-/// Requires the published capability to stay inside that window.
+/// Requires the published binding to refuse an address outside that window.
 fn verify_window_scope(address: PciAddress) -> TestResult {
-    let dma = ax_driver::pci::bound_direct_dma(address)
-        .ok_or("the NVMe requester has no published direct capability")?;
-    let info = dma.info();
-    if info.domain() != DmaDomainId::Direct {
-        return Err("the published capability is not a direct binding");
-    }
-    if info.coherency() != DmaCoherency::Coherent {
-        return Err("the published capability is not the coherent binding the chain declares");
-    }
-    if info.constraints().addr_mask != WINDOW_CEILING {
-        return Err("the published ceiling is not the proven window's ceiling");
-    }
     // A mask entirely below the window leaves no address this binding can serve,
-    // so the request must be refused instead of escaping the proven window.
-    let outside = dma.with_constraints(DmaConstraints::new(WINDOW_START - 1));
-    if outside
-        .coherent_array_zero_with_align::<u8>(4096, 4096)
-        .is_ok()
-    {
-        return Err("a direct binding handed out an address outside its proven window");
+    // so the request must be refused instead of escaping the proven window. The
+    // check runs inside the binding owner, which never hands out its capability,
+    // and it reports the address it served if it does not refuse.
+    if let Err(served) = ax_driver::pci::require_direct_window_refusal(address, WINDOW_START - 1) {
+        println!("PCI_DIRECT_WINDOW_ERROR {served}");
+        return Err("a direct binding accepted an address outside its proven window");
     }
     // A requester that was never probed must not inherit a direct binding.
-    if ax_driver::pci::bound_direct_dma(PciAddress::new(0, 0, 0x1f, 7)).is_some() {
+    if ax_driver::pci::bound_direct_endpoints()
+        .iter()
+        .any(|binding| binding.address == PciAddress::new(0, 0, 0x1f, 7))
+    {
         return Err("an unprobed PCI function has a direct binding");
     }
     println!("PCI_DIRECT_WINDOW ceiling={WINDOW_CEILING:#x} outside_window_refused=true");

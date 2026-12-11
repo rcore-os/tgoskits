@@ -33,7 +33,7 @@ use crate::{
     binding_resolver::window_constraint_ceiling,
     dma_windows::endpoint_dma_windows,
     pci::{
-        fdt::endpoint::{declared_coherency, endpoint_node, require_direct_chain},
+        fdt::endpoint::{ProvenBinding, declared_coherency, endpoint_node, require_direct_chain},
         raw_lock,
     },
 };
@@ -187,10 +187,8 @@ struct PciDirectDma {
     root_device: DeviceId,
     root_node: NodeId,
     root_path: String,
-    /// Device address windows this binding was published for, as
-    /// `(device start, length)`.
-    windows: Vec<(u64, u64)>,
-    ceiling: DmaConstraints,
+    /// Affine facts this binding was published for.
+    proven: ProvenBinding,
     capability: DeviceDma,
 }
 
@@ -202,8 +200,8 @@ impl PciDirectDma {
     /// true one.
     fn capability_with_mask(&self, dma_mask: u64) -> DeviceDma {
         self.capability.with_constraints(DmaConstraints {
-            addr_mask: self.ceiling.addr_mask & dma_mask,
-            ..self.ceiling
+            addr_mask: self.proven.ceiling().addr_mask & dma_mask,
+            ..self.proven.ceiling()
         })
     }
 
@@ -213,8 +211,7 @@ impl PciDirectDma {
         root_device: DeviceId,
         identity: &FdtNodeIdentity,
         info: PciInfo,
-        ceiling: DmaConstraints,
-        windows: &[(u64, u64)],
+        proven: &ProvenBinding,
     ) -> Result<(), OnProbeError> {
         if self.root_device != root_device {
             return Err(OnProbeError::other(format!(
@@ -236,10 +233,11 @@ impl PciDirectDma {
                 info.address
             )));
         }
-        // The published capability keeps the windows it was bound to. A tree or
-        // window set that changed after enumeration is a different contract, so the
-        // old capability is never reused for it.
-        if self.ceiling != ceiling || self.windows != windows {
+        // The published capability keeps the affine facts it was bound to: both
+        // sides of every window and its length, plus the ceiling they derive. The
+        // same device interval translated onto a different host address is another
+        // contract, so the old capability is never reused for it.
+        if &self.proven != proven {
             return Err(OnProbeError::other(format!(
                 "PCI endpoint {} now describes windows its published direct binding was not \
                  proven for",
@@ -267,14 +265,10 @@ fn publish(
     windows: DirectWindows,
     dma_mask: u64,
 ) -> Result<DeviceDma, OnProbeError> {
-    let bounds: Vec<(u64, u64)> = windows
-        .windows()
-        .iter()
-        .map(|window| (window.dma_start().as_u64(), window.len().get()))
-        .collect();
+    let proven = ProvenBinding::new(&windows, ceiling);
     let mut bindings = raw_lock(&DIRECT_DMA);
     if let Some(binding) = bindings.get(&info.address) {
-        binding.verify(root_device, identity, info, ceiling, &bounds)?;
+        binding.verify(root_device, identity, info, &proven)?;
         return Ok(binding.capability_with_mask(dma_mask));
     }
     // SAFETY: this runs in the probe of the requester itself. `windows` carries
@@ -293,37 +287,61 @@ fn publish(
         root_device,
         root_node: identity.node_id(),
         root_path: identity.path().into(),
-        windows: bounds,
-        ceiling,
+        proven,
         capability,
     });
     // One line per proven window, so a log reader can tell a requester bound from
     // its own tagged root windows apart from one that kept the platform binding.
-    for (dma_start, len) in &binding.windows {
+    for (dma_start, host_start, len) in binding.proven.windows() {
         info!(
-            "PCI_DIRECT_DMA_BIND address={} dma_start={dma_start:#012x} len={len:#012x} \
-             ceiling={:#018x}",
-            info.address, binding.ceiling.addr_mask
+            "PCI_DIRECT_DMA_BIND address={} dma_start={dma_start:#012x} \
+             host_start={host_start:#012x} len={len:#012x} ceiling={:#018x}",
+            info.address,
+            binding.proven.ceiling().addr_mask
         );
     }
     bindings.insert(info.address, binding.clone());
     Ok(binding.capability_with_mask(dma_mask))
 }
 
-/// Lists the windows of every direct binding published from a tagged root.
-pub(super) fn published_bindings() -> Vec<(PciAddress, Vec<(u64, u64)>)> {
+/// Lists the immutable facts of every direct binding published from a tagged root.
+///
+/// Only plain data leaves the owner: the capability itself is never handed out
+/// from here, so a caller that did not probe the requester cannot issue one.
+pub(super) fn published_bindings() -> Vec<super::DirectBindingFacts> {
     raw_lock(&DIRECT_DMA)
         .iter()
-        .map(|(address, binding)| (*address, binding.windows.clone()))
+        .map(|(address, binding)| super::DirectBindingFacts {
+            address: *address,
+            windows: binding.proven.windows().to_vec(),
+            ceiling: binding.proven.ceiling().addr_mask,
+        })
         .collect()
 }
 
-/// Returns the direct DMA capability already published for `address`.
+/// Requires one published direct binding to refuse an address outside its window.
 ///
-/// This reads the published binding and never creates one: a requester without a
-/// proven tagged root window set has no capability here.
-pub(super) fn published_capability(address: PciAddress) -> Option<DeviceDma> {
-    raw_lock(&DIRECT_DMA)
-        .get(&address)
-        .map(|binding| binding.capability.clone())
+/// `Ok` means the binding refused the request. A binding that serves it reports
+/// the address it handed out, so a caller cannot read the result backwards.
+///
+/// The check runs inside the owner: the capability stays here, the allocation it
+/// attempts is dropped before it can be observed, and only the verdict leaves.
+#[cfg(feature = "pci-direct-dma-test")]
+pub(super) fn require_window_refusal(
+    address: PciAddress,
+    dma_mask: u64,
+) -> Result<(), OnProbeError> {
+    let bindings = raw_lock(&DIRECT_DMA);
+    let binding = bindings.get(&address).ok_or_else(|| {
+        OnProbeError::other(format!("PCI endpoint {address} has no direct binding"))
+    })?;
+    let restricted = binding.capability_with_mask(dma_mask);
+    match restricted.coherent_array_zero_with_align::<u8>(4096, 4096) {
+        Err(_) => Ok(()),
+        Ok(array) => Err(OnProbeError::other(format!(
+            "PCI endpoint {address} served {:#x} though the proven window ends at {:#x}",
+            array.dma_addr().as_u64(),
+            binding.proven.ceiling().addr_mask
+        ))),
+    }
 }

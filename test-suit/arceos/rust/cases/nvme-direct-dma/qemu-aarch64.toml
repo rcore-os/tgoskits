@@ -21,7 +21,7 @@ fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ARCEOS_TEST_FAIL"]
 # The requester is bound from the tagged root windows of its own enumerating
 # controller, and the marker reports the window it was proven for.
 [[shell_check_steps]]
-success_regex = ["PCI_DIRECT_DMA_BIND address=0000:00:01\\.0 dma_start=0x0040000000 len=0x0020000000"]
+success_regex = ["PCI_DIRECT_DMA_BIND address=0000:00:01\\.0 dma_start=0x0040000000 host_start=0x0040000000 len=0x0020000000"]
 
 [[shell_check_steps]]
 success_regex = ["NVMe block device registered at [^\\n]* with [1-9][0-9]* MSI-X vectors"]

@@ -8,7 +8,7 @@
 
 use alloc::{format, vec::Vec};
 
-use dma_api::DmaCoherency;
+use dma_api::{DirectWindows, DmaCoherency, DmaConstraints};
 use rdrive::probe::{
     OnProbeError,
     fdt::{NodeId, NodeType, Phandle, Status},
@@ -16,6 +16,50 @@ use rdrive::probe::{
 };
 
 use crate::binding_resolver::dma_mem_interconnect_phandle;
+
+/// The immutable facts one published direct binding was proven for.
+///
+/// A window keeps both sides of its translation and its length, in the canonical
+/// order [`DirectWindows`] validates, so the same device interval mapped onto a
+/// different host address is a different contract and never the same binding. The
+/// ceiling travels with the windows because it is derived from them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProvenBinding {
+    /// `(device start, host start, length)` per window, ordered as the window set.
+    windows: Vec<(u64, u64, u64)>,
+    /// Address ceiling derived from those windows.
+    ceiling: DmaConstraints,
+}
+
+impl ProvenBinding {
+    /// Captures what `windows` and `ceiling` state about one requester.
+    pub(crate) fn new(windows: &DirectWindows, ceiling: DmaConstraints) -> Self {
+        Self {
+            windows: windows
+                .windows()
+                .iter()
+                .map(|window| {
+                    (
+                        window.dma_start().as_u64(),
+                        window.phys_start().as_u64(),
+                        window.len().get(),
+                    )
+                })
+                .collect(),
+            ceiling,
+        }
+    }
+
+    /// Returns the `(device start, host start, length)` windows in canonical order.
+    pub(crate) fn windows(&self) -> &[(u64, u64, u64)] {
+        &self.windows
+    }
+
+    /// Returns the address ceiling these windows prove.
+    pub(crate) fn ceiling(&self) -> DmaConstraints {
+        self.ceiling
+    }
+}
 
 /// Cells one PCI child `reg` entry uses: three address cells and two size cells,
 /// as `of_bus_pci_count_cells` reports for a PCI bus.
@@ -246,11 +290,62 @@ fn chain_parent<'a>(
 #[cfg(test)]
 mod tests {
     use alloc::{format, vec, vec::Vec};
+    use core::num::NonZeroU64;
 
+    use dma_api::{DirectWindow, DirectWindows, DmaAddr, DmaConstraints, DmaPhysAddr};
     use fdt_edit::{Fdt, Node, NodeId, NodeType, Property};
     use rdrive::probe::pci::PciAddress;
 
-    use super::{declared_coherency, endpoint_node};
+    use super::{ProvenBinding, declared_coherency, endpoint_node};
+
+    /// One window set built from `(device start, host start, length)` facts.
+    fn window_set(facts: &[(u64, u64, u64)]) -> DirectWindows {
+        let windows = facts
+            .iter()
+            .map(|(device, host, len)| {
+                DirectWindow::new(
+                    DmaPhysAddr::new(*host),
+                    DmaAddr::from(*device),
+                    NonZeroU64::new(*len).expect("a window is non-empty"),
+                )
+                .expect("a window fits in the address type")
+            })
+            .collect();
+        DirectWindows::new(windows).expect("the windows are disjoint")
+    }
+
+    #[test]
+    fn proven_binding_distinguishes_a_new_host_mapping() {
+        let ceiling = DmaConstraints::new(0x7fff_ffff);
+        let published = ProvenBinding::new(
+            &window_set(&[(0x4000_0000, 0x4000_0000, 0x2000_0000)]),
+            ceiling,
+        );
+
+        // The same device interval with the same length, translated onto a different
+        // host address, is another contract: a published binding must not serve it.
+        let reproven = ProvenBinding::new(
+            &window_set(&[(0x4000_0000, 0x8000_0000, 0x2000_0000)]),
+            ceiling,
+        );
+        assert_ne!(published, reproven);
+
+        // A wider ceiling is another contract as well.
+        let relaxed = ProvenBinding::new(
+            &window_set(&[(0x4000_0000, 0x4000_0000, 0x2000_0000)]),
+            DmaConstraints::new(u64::MAX),
+        );
+        assert_ne!(published, relaxed);
+
+        // The same facts stay the same binding.
+        assert_eq!(
+            published,
+            ProvenBinding::new(
+                &window_set(&[(0x4000_0000, 0x4000_0000, 0x2000_0000)]),
+                ceiling
+            )
+        );
+    }
 
     fn u32_cells(name: &str, values: &[u32]) -> Property {
         let mut data = Vec::new();

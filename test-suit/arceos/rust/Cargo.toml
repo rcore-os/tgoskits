@@ -95,11 +95,11 @@ iommu-dma = [
 nvme-direct-dma = [
     "ax-std",
     "ax-driver/nvme",
+    "ax-driver/pci-direct-dma-test",
     "ax-std/alloc",
     "ax-std/fatfs",
     "dep:ax-fs-ng",
     "dep:ax-block",
-    "dep:dma-api",
     "dep:rdrive",
 ]
 debug-backtrace = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
