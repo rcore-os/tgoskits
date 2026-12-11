@@ -95,6 +95,25 @@ pub enum GuestRamKind {
     Reserved,
 }
 
+/// A configured guest RAM range whose end does not fit the address width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestRamRangeOverflow {
+    /// Configured base address.
+    pub base: usize,
+    /// Configured length in bytes.
+    pub size: usize,
+}
+
+impl core::fmt::Display for GuestRamRangeOverflow {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            formatter,
+            "guest RAM range at {:#x} with size {:#x} overflows the address space",
+            self.base, self.size
+        )
+    }
+}
+
 /// One `[kernel] memory_regions` entry.
 ///
 /// The positional numeric form carries the historical `map_type` value and is
@@ -159,12 +178,28 @@ impl MemoryRegionConfig {
     }
 
     /// Half-open range of one allocated region whose GPA is configured.
-    pub fn allocated_fixed_range(&self) -> Option<(u64, u64)> {
-        if self.ram_kind()? != GuestRamKind::AllocatedFixed {
-            return None;
+    ///
+    /// `Ok(None)` means the entry has no statically known guest range. A range
+    /// whose end does not fit the address width is an explicit error instead of
+    /// a wrapped or silently absent range.
+    pub fn allocated_fixed_range(&self) -> Result<Option<(u64, u64)>, GuestRamRangeOverflow> {
+        if self.ram_kind() != Some(GuestRamKind::AllocatedFixed) {
+            return Ok(None);
         }
-        let base = self.configured_gpa()? as u64;
-        Some((base, base + self.size() as u64))
+        match self.declared_extent() {
+            Some((base, size)) => checked_extent(base, size).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Base and length this entry declares, if it declares any.
+    fn declared_extent(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Legacy(region) => Some((region.gpa, region.size)),
+            Self::Named(request) => request
+                .fixed_gpa()
+                .map(|gpa| (gpa.as_usize(), request.size_bytes())),
+        }
     }
 
     /// Bytes this entry configures.
@@ -185,20 +220,30 @@ impl MemoryRegionConfig {
 
     /// Half-open range this entry already fixes, if it fixes one.
     ///
-    /// Identity entries acquire their guest address at runtime and therefore
-    /// have no statically known range.
-    pub fn configured_range(&self) -> Option<(u64, u64)> {
-        let (base, size) = match self {
-            Self::Legacy(region) => {
-                if self.is_identity() {
-                    return None;
-                }
-                (region.gpa, region.size)
-            }
-            Self::Named(request) => (request.fixed_gpa()?.as_usize(), request.size_bytes()),
-        };
-        Some((base as u64, base as u64 + size as u64))
+    /// `Ok(None)` means the entry has no statically known range: an identity
+    /// placement acquires its guest address at runtime, and an assigned region
+    /// has no provider yet. A range whose end does not fit the address width is
+    /// an explicit error instead of a wrapped or silently absent range.
+    pub fn configured_range(&self) -> Result<Option<(u64, u64)>, GuestRamRangeOverflow> {
+        if self.is_identity() {
+            return Ok(None);
+        }
+        match self.declared_extent() {
+            Some((base, size)) => checked_extent(base, size).map(Some),
+            None => Ok(None),
+        }
     }
+}
+
+fn checked_extent(base: usize, size: usize) -> Result<(u64, u64), GuestRamRangeOverflow> {
+    let base = base as u64;
+    let size = size as u64;
+    base.checked_add(size)
+        .map(|end| (base, end))
+        .ok_or(GuestRamRangeOverflow {
+            base: base as usize,
+            size: size as usize,
+        })
 }
 
 impl From<VmMemConfig> for MemoryRegionConfig {

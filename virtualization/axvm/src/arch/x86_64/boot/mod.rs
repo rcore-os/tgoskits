@@ -253,7 +253,7 @@ fn prepare_x86_firmware(
     let (fw_cfg_base, fw_cfg_size) = plan.fw_cfg_range().map_err(|error| {
         AxVmError::invalid_config(format!("invalid resolved x86 fw_cfg resources: {error}"))
     })?;
-    let ram_regions = fw_cfg_ram_regions(loader);
+    let ram_regions = fw_cfg_ram_regions(loader)?;
     loader.vm.add_fw_cfg_device(crate::FwCfgDeviceConfig {
         base: GuestPhysAddr::from(fw_cfg_base),
         size: fw_cfg_size,
@@ -298,23 +298,26 @@ fn x86_passthrough_intx_routes() -> AxVmResult<std::vec::Vec<acpi::X86PciIntxRou
     }
 }
 
-fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> Arc<[FwCfgRamRegion]> {
+fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> AxVmResult<Arc<[FwCfgRamRegion]>> {
     // A fixed placement commits exactly the configured GPA during RAM
     // preparation, so this range is also the final guest physical coordinate of
     // the region, whatever form described it. Reserved regions are not RAM, and
-    // an identity placement is rejected on this target before the plan runs.
-    let mut regions = loader
-        .config
-        .kernel
-        .memory_regions
-        .iter()
-        .filter_map(|region| region.allocated_fixed_range())
-        .filter(|(base, end)| end > base)
-        .map(|(base, end)| FwCfgRamRegion {
-            base,
-            size: end - base,
-        })
-        .collect::<Vec<_>>();
+    // an identity placement is rejected on this target before the plan runs. A
+    // range that overflows the address width is reported instead of dropped.
+    let mut regions = Vec::new();
+    for region in &loader.config.kernel.memory_regions {
+        let range = region.allocated_fixed_range().map_err(|overflow| {
+            AxVmError::invalid_config(std::format!("x86 guest RAM range overflows: {overflow}"))
+        })?;
+        if let Some((base, end)) = range
+            && end > base
+        {
+            regions.push(FwCfgRamRegion {
+                base,
+                size: end - base,
+            });
+        }
+    }
     if !regions
         .iter()
         .any(|region| region.base == loader.main_memory.gpa.as_usize() as u64)
@@ -325,7 +328,7 @@ fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> Arc<[FwCfgRamRegion]> {
         });
     }
     regions.sort_by_key(|region| region.base);
-    regions.into()
+    Ok(regions.into())
 }
 
 fn acpi_build_error(error: crate::boot::acpi::AcpiBuildError) -> AxVmError {
@@ -408,13 +411,18 @@ fn build_boot_params(
         firmware.direct_acpi.load_gpa() as usize,
         firmware.direct_acpi.bytes().len(),
     ));
-    for (base, end) in loader
+    let ram_ranges = loader
         .config
         .kernel
         .memory_regions
         .iter()
-        .filter_map(|region| region.allocated_fixed_range())
-    {
+        .map(|region| {
+            region.allocated_fixed_range().map_err(|overflow| {
+                AxVmError::invalid_config(std::format!("x86 guest RAM range overflows: {overflow}"))
+            })
+        })
+        .collect::<AxVmResult<Vec<_>>>()?;
+    for (base, end) in ram_ranges.into_iter().flatten() {
         builder.add_ram_range(linux::X86LinuxRange::new(
             base as usize,
             usize::try_from(end - base)

@@ -563,7 +563,7 @@ fn classic_and_named_records_describe_the_same_allocated_region() {
     );
     assert_eq!(
         named_region.allocated_fixed_range(),
-        Some((0x8000_0000, 0xc000_0000))
+        Ok(Some((0x8000_0000, 0xc000_0000)))
     );
 }
 
@@ -589,9 +589,43 @@ fn ram_kind_distinguishes_reserved_and_identity_records() {
             Some(GuestRamKind::AllocatedIdentity),
         ]
     );
+    assert_eq!(
+        config.kernel.memory_regions[0].allocated_fixed_range(),
+        Ok(None)
+    );
+}
+
+#[test]
+fn overflowing_configured_range_is_reported_instead_of_wrapping() {
+    let mut config = GuestConfig::default();
+    config.kernel.memory_regions.push(
+        VmMemConfig {
+            gpa: usize::MAX - 0x1000,
+            size: 0x2000,
+            flags: 0x7,
+            map_type: VmMemMappingType::MapAlloc,
+        }
+        .into(),
+    );
+    let region = &config.kernel.memory_regions[0];
     assert!(
-        config.kernel.memory_regions[0]
-            .allocated_fixed_range()
-            .is_none()
+        matches!(region.configured_range(), Err(GuestRamRangeOverflow { .. })),
+        "a wrapped configured range must be a typed error"
+    );
+    assert!(matches!(
+        region.allocated_fixed_range(),
+        Err(GuestRamRangeOverflow { .. })
+    ));
+
+    // An identity entry has no statically known range, which is not an error.
+    let identity = config_with_memory_regions("    { size = 0x2000, placement = \"identity\" },");
+    let identity = GuestConfig::from_toml(&identity).unwrap();
+    assert_eq!(
+        identity.kernel.memory_regions[0].configured_range(),
+        Ok(None)
+    );
+    assert_eq!(
+        identity.kernel.memory_regions[0].allocated_fixed_range(),
+        Ok(None)
     );
 }

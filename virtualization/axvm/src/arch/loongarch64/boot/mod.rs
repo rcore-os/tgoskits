@@ -649,22 +649,34 @@ fn load_uefi_firmware_image(loader: &mut ImageLoaderCore<'_>, firmware: &[u8]) -
         .ok_or_else(|| ax_err_type!(NotFound, "LoongArch UEFI firmware load addr is missed"))?;
     // Legacy positional regions keep their flash-sizing meaning, including
     // reserved ones; a named region can only size flash when its GPA is fixed.
-    let flash_len = loader
-        .config
-        .kernel
-        .memory_regions
-        .iter()
-        .find_map(|region| {
-            let (base, size) = match region.legacy() {
-                Some(legacy) => (legacy.gpa, legacy.size),
-                None => {
-                    let (base, end) = region.allocated_fixed_range()?;
-                    (base as usize, usize::try_from(end - base).ok()?)
-                }
-            };
-            (base == load_gpa.as_usize()).then_some(size)
-        })
-        .unwrap_or(firmware.len());
+    let mut flash_len = None;
+    for region in &loader.config.kernel.memory_regions {
+        let (base, size) = match region.legacy() {
+            Some(legacy) => (legacy.gpa, legacy.size),
+            None => {
+                let range = region.allocated_fixed_range().map_err(|overflow| {
+                    ax_err_type!(
+                        InvalidData,
+                        std::format!("LoongArch guest RAM range overflows: {overflow}")
+                    )
+                })?;
+                let Some((base, end)) = range else {
+                    continue;
+                };
+                (
+                    base as usize,
+                    usize::try_from(end - base).map_err(|_| {
+                        ax_err_type!(InvalidData, "LoongArch guest RAM region exceeds usize")
+                    })?,
+                )
+            }
+        };
+        if base == load_gpa.as_usize() {
+            flash_len = Some(size);
+            break;
+        }
+    }
+    let flash_len = flash_len.unwrap_or(firmware.len());
     fill_vm_region(load_gpa, flash_len, 0xff, &mut *loader.vm)?;
     load_vm_image_from_memory(firmware, load_gpa, &mut *loader.vm)
 }

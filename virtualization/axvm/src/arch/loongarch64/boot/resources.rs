@@ -48,10 +48,10 @@ fn expand_root_passthrough(
 
     vm_config.clear_pass_through_devices();
     let mut added = 0;
-    for range in ranges
-        .into_iter()
-        .filter(|range| !passthrough_range_is_occupied(range, vm_create_config))
-    {
+    for range in ranges {
+        if passthrough_range_is_occupied(&range, vm_create_config)? {
+            continue;
+        }
         vm_config.add_pass_through_device(HostDeviceAssignment {
             name: range.name,
             base_gpa: range.base,
@@ -74,21 +74,37 @@ fn expand_root_passthrough(
 fn passthrough_range_is_occupied(
     range: &AcpiPassthroughRange,
     vm_create_config: &GuestConfig,
-) -> bool {
-    vm_create_config.kernel.memory_regions.iter().any(|region| {
+) -> AxVmResult<bool> {
+    for region in &vm_create_config.kernel.memory_regions {
         let (base, size) = match region.legacy() {
             // Positional records keep their declared base, including the
             // informational one of an identity allocation.
             Some(legacy) => (legacy.gpa, legacy.size),
-            None => match region.allocated_fixed_range() {
-                Some((base, end)) => (base as usize, (end - base) as usize),
+            None => {
+                let range = region.allocated_fixed_range().map_err(|overflow| {
+                    ax_err_type!(
+                        InvalidData,
+                        std::format!("LoongArch guest RAM range overflows: {overflow}")
+                    )
+                })?;
                 // An identity placement has no statically known GPA; the target
                 // rejects that shape before this plan runs.
-                None => return false,
-            },
+                let Some((base, end)) = range else {
+                    continue;
+                };
+                (
+                    base as usize,
+                    usize::try_from(end - base).map_err(|_| {
+                        ax_err_type!(InvalidData, "LoongArch guest RAM region exceeds usize")
+                    })?,
+                )
+            }
         };
-        ranges_overlap(range.base, range.size, base, size)
-    })
+        if ranges_overlap(range.base, range.size, base, size) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ranges_overlap(base: usize, size: usize, other_base: usize, other_size: usize) -> bool {

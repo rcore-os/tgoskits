@@ -9,13 +9,19 @@ pub(super) fn guest_low_memory_size(config: &AxVMConfig) -> AxVmResult<u64> {
     // so a region fixed at GPA 0 is the firmware low-memory size. Reserved and
     // identity regions are not low RAM, and identity is rejected for this target
     // before the plan runs.
-    config
-        .memory_regions()
-        .iter()
-        .filter_map(|region| region.allocated_fixed_range())
-        .find(|(base, _)| *base == 0)
-        .map(|(_, end)| end)
-        .ok_or_else(|| crate::AxVmError::invalid_config("x86 firmware requires guest RAM at GPA 0"))
+    for region in config.memory_regions() {
+        let range = region.allocated_fixed_range().map_err(|overflow| {
+            crate::AxVmError::invalid_config(std::format!(
+                "x86 guest RAM range overflows: {overflow}"
+            ))
+        })?;
+        if let Some((0, end)) = range {
+            return Ok(end);
+        }
+    }
+    Err(crate::AxVmError::invalid_config(
+        "x86 firmware requires guest RAM at GPA 0",
+    ))
 }
 
 pub(super) struct X86CmosModel {
