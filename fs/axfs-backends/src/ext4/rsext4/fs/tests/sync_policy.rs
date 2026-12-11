@@ -210,19 +210,19 @@ fn copy_up_leaves_the_published_upper_when_directory_sync_fails() {
             crate::overlay::assert_copy_up_after_publish_failure(
                 &root,
                 reuse_work_slot,
-                |work, from, upper, to, options| {
+                move |txn, work, from, upper, to, options| {
                     set_inode_flags(&filesystem, upper, InodeFlags::DIRECTORY_SYNC);
                     if reuse_work_slot {
                         // Inject the same completion status at the report
                         // boundary after a real move. A device fault can
                         // abort this journal and make slot reuse impossible.
-                        let mut report = work.rename_with_report(from, upper, to, options)?;
+                        let mut report = work.rename_in(txn, from, upper, to, options)?;
                         assert_eq!(report.status, Ok(()));
                         report.status = Err(VfsError::Io);
                         Ok(report)
                     } else {
                         let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-                        let report = work.rename_with_report(from, upper, to, options).expect(
+                        let report = work.rename_in(txn, from, upper, to, options).expect(
                             "overlay publication did not reach the ext4 completion boundary",
                         );
                         probe.finish();

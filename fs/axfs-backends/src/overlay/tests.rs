@@ -1,47 +1,95 @@
-use axfs_ng_vfs::Mountpoint;
+use axfs_ng_vfs::{
+    CreateAttr, CreateSpec, DirectoryCursor, MetadataUpdate, Mountpoint, NamespaceOutcome,
+    NamespaceWrite, NodePermission, RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
+};
 
-use super::*;
+use super::{
+    copy_up::{Temporary, open_read, open_write},
+    directory::is_whiteout,
+    *,
+};
 
 const ATTR: CreateAttr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
 
+pub(super) type RenameHook = Box<
+    dyn FnOnce(
+            &mut NamespaceWrite<'_>,
+            &Location,
+            &str,
+            &Location,
+            &str,
+            RenameOptions,
+        ) -> VfsResult<NamespaceOutcome<RenameEffect>>
+        + Send,
+>;
+
+fn fail_after_rename(
+    txn: &mut NamespaceWrite<'_>,
+    work: &Location,
+    from: &str,
+    upper: &Location,
+    to: &str,
+    options: RenameOptions,
+) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+    let mut report = work.rename_in(txn, from, upper, to, options)?;
+    assert!(matches!(report.effect.target, SlotAfter::Source));
+    report.status.unwrap();
+    report.status = Err(VfsError::Io);
+    Ok(report)
+}
+
+#[cfg(feature = "vfs")]
+fn create_whiteout(dir: &Location, name: &str) -> VfsResult<Location> {
+    dir.create(name, CreateSpec::CharacterDevice(WHITEOUT_DEVICE), ATTR)
+}
+
+fn mark_opaque(dir: &Location) -> VfsResult<Location> {
+    dir.create(OPAQUE_MARKER_NAME, CreateSpec::Regular, ATTR)
+}
+
 #[test]
-fn copy_up_cleanup_only_unlinks_its_ordered_work_entry() {
+fn copy_up_cleanup_only_unlinks_its_work_binding() {
     let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let temporary = work.create("copy", CreateSpec::Regular, ATTR).unwrap();
-    let report = work
-        .rename_with_report("copy", &upper, "published", RenameOptions::NO_REPLACE)
-        .unwrap();
-    report.status.unwrap();
-    assert!(matches!(report.commit, Some(RenameCommit::Moved { .. })));
-    // The reused name can denote the same inode through a different link.
-    // Cleanup owns the original slot, not every link to the copied inode.
+    work.rename("copy", &upper, "published").unwrap();
+    // The reused name is a different dentry even when it links the same inode.
     let replacement = work.link("copy", &temporary).unwrap();
     assert_eq!(replacement.inode(), temporary.inode());
     assert!(!replacement.ptr_eq(&temporary));
 
-    discard_copy_temporary(&work, "copy", &temporary).unwrap();
-    assert!(work.lookup_no_follow("copy").unwrap().ptr_eq(&replacement));
+    let domain = root.mountpoint().domain();
+    let mut txn = domain.write_namespace();
+    let owner = |location| Temporary {
+        dir: work.clone(),
+        name: "copy".into(),
+        location,
+    };
+    owner(temporary.clone()).remove(&mut txn).unwrap();
+    assert!(
+        work.lookup_no_follow_in(txn.access(), "copy")
+            .unwrap()
+            .ptr_eq(&replacement)
+    );
     assert!(
         upper
-            .lookup_no_follow("published")
+            .lookup_no_follow_in(txn.access(), "published")
             .unwrap()
             .ptr_eq(&temporary)
     );
-
-    discard_copy_temporary(&work, "copy", &replacement).unwrap();
+    owner(replacement).remove(&mut txn).unwrap();
     assert!(matches!(
-        work.lookup_no_follow("copy"),
+        work.lookup_no_follow_in(txn.access(), "copy"),
         Err(VfsError::NotFound)
     ));
 }
 
 #[test]
-fn copy_up_returns_the_published_upper_object_without_reopening_the_name() {
+fn copy_up_retains_the_published_upper_even_when_the_name_moves_again() {
     let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
-    let source = lower.create("payload", CreateSpec::Regular, ATTR).unwrap();
+    lower.create("payload", CreateSpec::Regular, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
     let filesystem = new_overlayfs(
@@ -55,42 +103,35 @@ fn copy_up_returns_the_published_upper_object_without_reopening_the_name() {
     .unwrap();
     let merged = Mountpoint::new_root(&filesystem).root_location();
     let directory = merged.entry().downcast::<OverlayDir>().unwrap();
-    let installed = copy_entry_with_publish(
-        &directory.fs,
-        &source,
-        &upper,
-        "payload",
-        None,
-        |work, from, upper, to, options| {
-            let report = work.rename_with_report(from, upper, to, options)?;
-            assert_eq!(report.status, Ok(()));
-            upper.rename(to, upper, "renamed")?;
-            Ok(report)
-        },
-    )
-    .unwrap();
+    *directory.fs.fault.lock() = Some(Box::new(|txn, work, from, upper, to, options| {
+        let report = work.rename_in(txn, from, upper, to, options)?;
+        report.status?;
+        upper
+            .rename_in(txn, to, upper, "renamed", RenameOptions::REPLACE)?
+            .status?;
+        Ok(report)
+    }));
+    let held = merged.lookup_no_follow("payload").unwrap();
+    let writer = open_write(held.clone()).unwrap();
+    assert_eq!(writer.write_at(b"held".as_slice(), 0), Ok(4));
     assert!(matches!(
         upper.lookup_no_follow("payload"),
         Err(VfsError::NotFound)
     ));
+    let installed = upper.lookup_no_follow("renamed").unwrap();
     assert!(
-        upper
-            .lookup_no_follow("renamed")
+        backing_entry(held.entry())
             .unwrap()
-            .ptr_eq(&installed)
+            .ptr_eq(installed.entry())
     );
+    let fresh = merged.lookup_no_follow("payload").unwrap();
+    assert!(!fresh.ptr_eq(&held));
+    assert_eq!(fresh.len(), Ok(0));
     assert!(!work.entry().as_dir().unwrap().has_children().unwrap());
-    // This is a published upper object, not proof that the merged slot
-    // remains bound to it after another layer mutation.
-    assert!(
-        backing_entry(merged.lookup_no_follow("payload").unwrap().entry())
-            .unwrap()
-            .ptr_eq(source.entry())
-    );
 }
 
 #[test]
-fn open_regular_file_keeps_its_ordered_upper_after_rename_and_unlink() {
+fn open_regular_file_keeps_its_upper_after_rename_and_unlink() {
     let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -147,7 +188,7 @@ fn open_regular_file_keeps_its_ordered_upper_after_rename_and_unlink() {
 }
 
 #[test]
-fn borrowed_unordered_upper_replacement_does_not_retarget_open_file() {
+fn borrowed_upper_replacement_does_not_retarget_open_file() {
     let (filesystem, _) = crate::memory::MemoryFs::create(
         ax_fs_ng::filesystem_domain(),
         axfs_ramfs::MemoryKind::Ramfs,
@@ -439,29 +480,25 @@ fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
         let merged = Mountpoint::new_root(&filesystem).root_location();
         let selected = merged.lookup_no_follow("payload").unwrap();
         let separately_selected = merged.lookup_no_follow("payload").unwrap();
-        assert!(!selected.ptr_eq(&separately_selected));
+        assert!(selected.ptr_eq(&separately_selected));
         let old_reader = open_read(separately_selected).unwrap();
         let old_writer = open_write(selected.clone()).unwrap();
 
         let expected = if let Err(error) = completion {
             // Commit a real ordered upper rename, then fail its completion.
             let overlay = selected.entry().downcast::<OverlayFile>().unwrap();
-            let status = overlay.ensure_upper_with_publish(|work, from, upper, to, options| {
-                // A reentrant write to this binding must not wait on its own
-                // copy. Reading the retained lower object is still possible.
-                assert_eq!(
-                    old_writer.write_at(b"?".as_slice(), 0),
-                    Err(VfsError::ResourceBusy)
-                );
-                let mut bytes = [0; 3];
-                assert_eq!(old_reader.read_at(&mut bytes[..], 0), Ok(3));
-                assert_eq!(&bytes, b"old");
-                let mut report = work.rename_with_report(from, upper, to, options)?;
-                assert_eq!(report.status, Ok(()));
-                report.status = Err(error);
-                Ok(report)
-            });
-            assert!(matches!(status, Err(VfsError::Io)));
+            let read_during_publish = open_read(selected.clone()).unwrap();
+            *overlay.fs.fault.lock() =
+                Some(Box::new(move |txn, work, from, upper, to, options| {
+                    // The old data remains readable while the same writer is held.
+                    let mut bytes = [0; 3];
+                    assert_eq!(read_during_publish.read_at(&mut bytes[..], 0), Ok(3));
+                    assert_eq!(&bytes, b"old");
+                    let mut report = fail_after_rename(txn, work, from, upper, to, options)?;
+                    report.status = Err(error);
+                    Ok(report)
+                }));
+            assert_eq!(old_writer.write_at(b"?".as_slice(), 0), Err(VfsError::Io));
             b"old!"
         } else {
             assert_eq!(old_writer.write_at(b"own".as_slice(), 0), Ok(3));
@@ -604,24 +641,15 @@ fn private_opaque_overlay_publishes_merged_replace_even_after_completion_error()
     assert!(backing_entry(source.entry()).is_none());
 
     let overlay = root.entry().downcast::<OverlayDir>().unwrap();
-    *overlay
-        .fs
-        .private
-        .as_ref()
-        .unwrap()
-        .next_completion_error
-        .lock() = Some(VfsError::Io);
+    *overlay.fs.fault.lock() = Some(Box::new(fail_after_rename));
+    let mut txn = root.mountpoint().domain().write_namespace();
     let report = root
-        .rename_with_report("source", &root, "target", RenameOptions::REPLACE)
+        .rename_in(&mut txn, "source", &root, "target", RenameOptions::REPLACE)
         .unwrap();
     assert_eq!(report.status, Err(VfsError::Io));
-    assert!(matches!(
-        &report.slots,
-        [
-            RenameSlotEffect::Vacated { previous },
-            RenameSlotEffect::Rebound { previous: Some(old), current },
-        ] if previous.ptr_eq(&source) && old.ptr_eq(&replaced) && current.ptr_eq(&source)
-    ));
+    assert!(matches!(report.effect.source, SlotAfter::Absent));
+    assert!(matches!(report.effect.target, SlotAfter::Source));
+    drop(txn);
     root.entry().as_dir().unwrap().clear_cached_entries();
     assert!(!replaced.entry().is_linked());
     let target = root.lookup_no_follow("target").unwrap();
@@ -663,24 +691,28 @@ fn private_unlink_atomically_hides_lower_even_when_marker_completion_fails() {
         let writer = open_write(old.clone()).unwrap();
         assert!(root.lookup_no_follow("other").is_ok());
         let overlay = root.entry().downcast::<OverlayDir>().unwrap();
-        let layers = overlay.fs.private.as_ref().unwrap();
-        *layers.next_completion_error.lock() = Some(VfsError::Io);
-
-        assert!(matches!(
-            root.unlink_observed("victim", old.entry(), false),
-            Ok(UnlinkOutcome::Removed(Err(VfsError::Io)))
-        ));
+        *overlay.fs.fault.lock() = Some(Box::new(fail_after_rename));
+        let mut txn = root.mountpoint().domain().write_namespace();
+        let report = root.unlink_in(&mut txn, "victim", false);
+        assert!(matches!(report.effect, RemoveEffect::Removed));
+        assert_eq!(report.status, Err(VfsError::Io));
+        drop(txn);
         assert!(!old.entry().is_linked());
         root.entry().as_dir().unwrap().clear_cached_entries();
         assert!(matches!(
             root.lookup_no_follow("victim"),
             Err(VfsError::NotFound)
         ));
-        assert!(is_whiteout(&layers.upper.lookup_no_follow("victim").unwrap()).unwrap());
-        assert!(layers.lower.lookup_no_follow("victim").is_ok());
         assert!(
-            !layers
-                .work
+            is_whiteout(&overlay.upper().unwrap().lookup_no_follow("victim").unwrap()).unwrap()
+        );
+        assert!(overlay.lowers()[0].lookup_no_follow("victim").is_ok());
+        assert!(
+            !overlay
+                .fs
+                .work_dir
+                .as_ref()
+                .unwrap()
                 .entry()
                 .as_dir()
                 .unwrap()
@@ -734,15 +766,16 @@ fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
     )
     .unwrap();
     let merged = Mountpoint::new_root(&filesystem).root_location();
+    let original = merged.lookup_no_follow("source").unwrap();
+    let mut txn = merged.mountpoint().domain().write_namespace();
     let report = merged
-        .rename_with_report("source", &merged, "moved", RenameOptions::REPLACE)
+        .rename_in(&mut txn, "source", &merged, "moved", RenameOptions::REPLACE)
         .unwrap();
     report.status.unwrap();
-    assert!(report.commit.is_none());
-    assert!(matches!(
-        report.slots,
-        [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown]
-    ));
+    assert!(matches!(report.effect.source, SlotAfter::Absent));
+    assert!(matches!(report.effect.target, SlotAfter::Source));
+    drop(txn);
+    assert!(merged.lookup_no_follow("moved").unwrap().ptr_eq(&original));
     let mut copied = [0; 5];
     let moved = open_read(merged.lookup_no_follow("moved").unwrap()).unwrap();
     assert_eq!(moved.read_at(&mut copied[..], 0).unwrap(), 5);
@@ -799,12 +832,15 @@ pub(crate) fn assert_copy_up_after_publish_failure(
     root: &Location,
     reuse_work_slot: bool,
     publish: impl FnOnce(
+        &mut NamespaceWrite<'_>,
         &Location,
         &str,
         &Location,
         &str,
         RenameOptions,
-    ) -> VfsResult<RenameReport<Location>>,
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>>
+    + Send
+    + 'static,
 ) {
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -813,25 +849,9 @@ pub(crate) fn assert_copy_up_after_publish_failure(
     assert_eq!(
         open_write(source.clone())
             .unwrap()
-            .write_at(b"lower".as_slice(), 0)
-            .unwrap(),
-        5
+            .write_at(b"lower".as_slice(), 0),
+        Ok(5)
     );
-    assert!(matches!(
-        upper.lookup_no_follow("payload"),
-        Err(VfsError::NotFound)
-    ));
-    // Name-only cleanup would remove the subsequent entry in this fixture.
-    // An ordered workdir would independently reject it by identity.
-    assert!(
-        work.entry()
-            .as_dir()
-            .unwrap()
-            .inner()
-            .ordered_namespace()
-            .is_none()
-    );
-
     let filesystem = new_overlayfs(
         root.mountpoint().domain(),
         OverlayOptions {
@@ -842,74 +862,49 @@ pub(crate) fn assert_copy_up_after_publish_failure(
     )
     .unwrap();
     let merged = Mountpoint::new_root(&filesystem).root_location();
-    let before = merged.lookup_no_follow("payload").unwrap();
-    assert!(
-        backing_entry(before.entry())
-            .unwrap()
-            .ptr_eq(source.entry())
-    );
+    let held = merged.lookup_no_follow("payload").unwrap();
+    assert!(backing_entry(held.entry()).unwrap().ptr_eq(source.entry()));
     let directory = merged.entry().downcast::<OverlayDir>().unwrap();
 
-    let mut reused_work_slot = None;
-    let result = copy_entry_with_publish(
-        &directory.fs,
-        &source,
-        &upper,
-        "payload",
-        None,
-        |work, from, upper, to, options| {
-            let report = publish(work, from, upper, to, options)?;
-            assert!(matches!(
-                report.commit,
-                Some(RenameCommit::Moved { replaced: None, .. })
-            ));
-            assert_eq!(report.status, Err(VfsError::Io));
-            assert!(matches!(
-                report.slots,
-                [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown]
-            ));
-            assert!(matches!(
-                work.lookup_no_follow(from),
-                Err(VfsError::NotFound)
-            ));
-            if reuse_work_slot {
-                // The actual rename has returned and no layer lock is held.
-                // In this case the journal itself didn't abort.
-                let entry = work.create(from, CreateSpec::Regular, ATTR).unwrap();
-                reused_work_slot = Some((from.to_string(), entry));
-            }
-            Ok(report)
-        },
-    );
-    assert!(matches!(result, Err(VfsError::Io)));
-    if reuse_work_slot {
-        let (work_name, later_entry) = reused_work_slot.unwrap();
-        assert!(
-            work.lookup_no_follow(&work_name)
-                .unwrap()
-                .ptr_eq(&later_entry)
-        );
+    let reused = Arc::new(ax_sync::Mutex::new(None));
+    let record = reused.clone();
+    *directory.fs.fault.lock() = Some(Box::new(move |txn, work, from, upper, to, options| {
+        let report = publish(txn, work, from, upper, to, options)?;
+        assert_eq!(report.status, Err(VfsError::Io));
+        assert!(matches!(report.effect.source, SlotAfter::Absent));
+        assert!(matches!(report.effect.target, SlotAfter::Source));
+        assert!(matches!(
+            work.lookup_no_follow_in(txn.access(), from),
+            Err(VfsError::NotFound)
+        ));
+        if reuse_work_slot {
+            let entry = work
+                .create_in(txn, from, CreateSpec::Regular, ATTR)
+                .into_result()?;
+            *record.lock() = Some((alloc::string::String::from(from), entry));
+        }
+        Ok(report)
+    }));
+    let writer = open_write(held.clone()).unwrap();
+    assert_eq!(writer.write_at(b"?".as_slice(), 0), Err(VfsError::Io));
+    if let Some((name, entry)) = reused.lock().take() {
+        assert!(work.lookup_no_follow(&name).unwrap().entry().ptr_eq(&entry));
     } else {
         assert!(!work.entry().as_dir().unwrap().has_children().unwrap());
     }
-
     let published = upper.lookup_no_follow("payload").unwrap();
-    let visible = merged.lookup_no_follow("payload").unwrap();
     assert!(
-        backing_entry(visible.entry())
+        backing_entry(held.entry())
             .unwrap()
             .ptr_eq(published.entry())
     );
-    let lower_after = lower.lookup_no_follow("payload").unwrap();
-    assert!(lower_after.ptr_eq(&source));
-    for location in [visible, lower_after] {
+    assert!(merged.lookup_no_follow("payload").unwrap().ptr_eq(&held));
+    assert!(lower.lookup_no_follow("payload").unwrap().ptr_eq(&source));
+    for location in [held, source] {
         let mut content = [0; 5];
         assert_eq!(
-            open_read(location)
-                .unwrap()
-                .read_at(&mut content[..], 0)
-                .unwrap(),
-            5
+            open_read(location).unwrap().read_at(&mut content[..], 0),
+            Ok(5)
         );
         assert_eq!(&content, b"lower");
     }
@@ -1087,7 +1082,7 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
     MOUNT_CONTEXT.with(|slot| slot.borrow_mut().take());
 }
 
-// Retained native selections must support an ordinary multi-component path,
+// The common writer must support an ordinary multi-component path,
 // including the cases where lower decisions cease to affect the result.
 #[cfg(feature = "vfs")]
 #[test]
@@ -1162,8 +1157,12 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         mtime: Some(core::time::Duration::from_secs(24)),
     })
     .unwrap();
-    deep.set_xattr(b"user.directory", b"copied", XattrSetMode::Upsert)
-        .unwrap();
+    deep.set_xattr(
+        b"user.directory",
+        b"copied",
+        axfs_ng_vfs::XattrSetMode::Upsert,
+    )
+    .unwrap();
     upper
         .create("to-dir", CreateSpec::Symlink { target: "dir" }, ATTR)
         .unwrap();
@@ -1277,7 +1276,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
             .unwrap()
             .ptr_eq(first_root.lookup_no_follow("peer").unwrap().entry())
     );
-    // The actual descent through deep was searched and reserved, but is not
+    // The actual descent through deep was searched, but is not
     // an upper parent needed by this terminal. Do not materialize it.
     assert!(matches!(
         first_root.lookup_no_follow("deep"),
@@ -1366,21 +1365,21 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
             &mut ax_fs_ng::DefaultLinkResolver as &mut dyn ax_fs_ng::LinkResolver,
         )
     };
-    let occupied = upper
-        .observe_native_missing("held")
-        .unwrap()
-        .unwrap()
-        .reserve()
-        .unwrap();
+    // A borrowed native replacement invalidates a previously held origin.
+    // This replaces the old reservation-conflict test with the actual
+    // production writer and checks that stale admission creates no upper.
+    lower.create("stale", CreateSpec::Directory, ATTR).unwrap();
+    let old = merged.lookup_no_follow("stale").unwrap();
+    let stale = context.with_dirfd(old.clone()).unwrap();
+    lower.rename("stale", &lower, "moved-stale").unwrap();
+    lower.create("stale", CreateSpec::Directory, ATTR).unwrap();
+    assert!(held_open(&stale, "unadmitted", ResolveFlags::BENEATH).is_err());
     assert!(matches!(
-        held_open(&dirfd, "a/deep/new", ResolveFlags::BENEATH),
-        Err(VfsError::ResourceBusy)
-    ));
-    assert!(matches!(
-        upper.lookup_no_follow("held"),
+        upper.lookup_no_follow("stale"),
         Err(VfsError::NotFound)
     ));
-    drop(occupied);
+    assert!(!merged.lookup_no_follow("stale").unwrap().ptr_eq(&old));
+
     root.mountpoint().set_readonly(true).unwrap();
     assert!(matches!(
         held_open(&cwd, "a/deep/new", ResolveFlags::BENEATH),
@@ -1472,4 +1471,54 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         ]
     );
     CONTEXT.with(|slot| slot.borrow_mut().take());
+}
+
+#[test]
+fn lower_hard_links_in_distinct_directories_share_copy_up_but_not_bindings() {
+    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let left = lower.create("left", CreateSpec::Directory, ATTR).unwrap();
+    let right = lower.create("right", CreateSpec::Directory, ATTR).unwrap();
+    let source = left.create("file", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        open_write(source.clone())
+            .unwrap()
+            .write_at(b"old".as_slice(), 0),
+        Ok(3)
+    );
+    right.link("alias", &source).unwrap();
+
+    let fs = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let merged = Mountpoint::new_root(&fs).root_location();
+    let left = merged.lookup_no_follow("left").unwrap();
+    let right = merged.lookup_no_follow("right").unwrap();
+    let original = left.lookup_no_follow("file").unwrap();
+    let alias = right.lookup_no_follow("alias").unwrap();
+    assert!(!original.ptr_eq(&alias));
+    assert_eq!(original.inode(), alias.inode());
+    assert_eq!(
+        open_write(original.clone())
+            .unwrap()
+            .write_at(b"new".as_slice(), 0),
+        Ok(3)
+    );
+    let mut bytes = [0; 3];
+    assert_eq!(
+        open_read(alias.clone()).unwrap().read_at(&mut bytes[..], 0),
+        Ok(3)
+    );
+    assert_eq!(&bytes, b"new");
+    right.rename("alias", &right, "moved").unwrap();
+    assert!(right.lookup_no_follow("moved").unwrap().ptr_eq(&alias));
+    assert!(left.lookup_no_follow("file").unwrap().ptr_eq(&original));
 }
