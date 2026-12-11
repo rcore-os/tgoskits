@@ -1,11 +1,16 @@
 //! Native memory directory operations under the VFS domain writer.
 
+use alloc::sync::Arc;
+
 use axfs_ng_vfs::{
     CanonicalSlot, InstallEffect, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite,
-    RemoveEffect, RenameEffect, SlotAfter,
+    RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
 };
 
-use super::{CreateAttr, CreateSpec, DirEntry, FileName, MemoryNode, RenameOptions, VfsError};
+use super::{
+    AtomicOrdering, CreateAttr, CreateSpec, DirEntry, FileName, Inode, InodeRef, MemoryFs,
+    MemoryNode, NodeContent, TMPFS_NESTED_DIR_ENTRIES_SUBCLASS, VfsError, VfsResult, release_inode,
+};
 
 impl NamespaceDirMutOps for MemoryNode {
     fn create_in(
@@ -17,6 +22,9 @@ impl NamespaceDirMutOps for MemoryNode {
     ) -> NamespaceOutcome<InstallEffect> {
         let install = || {
             let dir = self.inode.as_dir()?;
+            if dir.entries.lock_irqsave().retiring {
+                return Err(VfsError::NotFound);
+            }
             let name = slot.key().as_str();
             let key: FileName = name.into();
             let (entry, native) = self.prepare_link(name, spec, attr)?;
@@ -89,4 +97,55 @@ impl NamespaceDirMutOps for MemoryNode {
             ),
         }
     }
+}
+
+// Only the operation's unlinked preparation is reclaimed, never its publication.
+struct PreparedInode {
+    fs: Arc<MemoryFs>,
+    inode: Arc<Inode>,
+}
+
+impl Drop for PreparedInode {
+    fn drop(&mut self) {
+        release_inode(&self.fs, &self.inode, 0);
+    }
+}
+
+impl MemoryNode {
+    pub(super) fn prepare_link(
+        &self,
+        name: &str,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<(DirEntry, InodeRef)> {
+        let dir = self.inode.as_dir()?;
+        let node_type = spec.node_type();
+        let prepared = PreparedInode {
+            fs: self.fs.clone(),
+            inode: Inode::new(
+                &self.fs,
+                Some(self.inode.ino),
+                spec,
+                attr,
+                TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
+            )?,
+        };
+        let entry = self.new_entry(name, node_type, prepared.inode.clone())?;
+        let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
+        let native = InodeRef::new(self.fs.clone(), prepared.inode.ino, node_type, cookie);
+        Ok((entry, native))
+    }
+}
+
+pub(super) fn retire_directory(inode: &Inode) -> VfsResult<()> {
+    if let NodeContent::Dir(dir) = &inode.content {
+        let mut names = dir
+            .entries
+            .lock_irqsave_nested(TMPFS_NESTED_DIR_ENTRIES_SUBCLASS);
+        if names.len() > 2 {
+            return Err(VfsError::DirectoryNotEmpty);
+        }
+        names.retiring = true;
+    }
+    Ok(())
 }
