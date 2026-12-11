@@ -14,6 +14,8 @@ mod backend;
 mod dma_memory;
 mod error;
 mod kernel_alloc;
+mod nc_extent;
+mod nc_pool;
 mod shared_buffer;
 mod tlb;
 
@@ -35,6 +37,7 @@ pub use self::{
         KernelVirtualAllocation, KernelVirtualAllocationLayout, KernelVirtualQuarantineRetry,
         KernelVirtualReleaseError, retry_kernel_virtual_quarantines,
     },
+    nc_pool::NonCacheableAllocation,
     shared_buffer::SharedBuffer,
 };
 

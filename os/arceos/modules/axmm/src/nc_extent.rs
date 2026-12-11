@@ -324,19 +324,21 @@ impl NonCacheableExtent {
     }
 }
 
-/// Checks a request against the shape one extent can serve, returning its pages.
+/// Checks the fields every request of this module has to satisfy, returning its pages.
 ///
 /// Only a contiguous DMA request is answered. The page allocator checks the same fields
 /// but its check is private to it and this path never reaches that allocator, so every
 /// field is validated here too — with nothing rounded or reduced modulo anything.
-fn extent_pages(request: &PageRequest) -> MmResult<usize> {
+pub(crate) fn validate_request(request: &PageRequest) -> MmResult<usize> {
     if !matches!(request.layout, PageLayout::Contiguous) || request.usage != UsageKind::Dma {
         return Err(MmError::InvalidInput("request is not contiguous DMA"));
     }
     let pages = request.count.get();
-    if pages > MAX_EXTENT_PAGES {
-        return Err(MmError::InvalidInput("request exceeds one extent"));
-    }
+    // A caller outside the bitmap may still ask for more pages than a byte length can
+    // express, and the boundary below is judged against that length.
+    let run_bytes = pages
+        .checked_mul(PAGE_SIZE_4K)
+        .ok_or(MmError::InvalidInput("request size overflows"))?;
     validate_alignment(request.physical_alignment)?;
     validate_alignment(request.virtual_alignment)?;
     validate_remainder(request)?;
@@ -345,13 +347,33 @@ fn extent_pages(request: &PageRequest) -> MmResult<usize> {
     {
         return Err(MmError::InvalidInput("request placement window"));
     }
-    // The count is bounded by the bitmap, so this product is exact.
     if let Some(boundary) = request.physical_boundary.as_ref()
-        && !boundary.is_valid_for(pages * PAGE_SIZE_4K)
+        && !boundary.is_valid_for(run_bytes)
     {
         return Err(MmError::InvalidInput("request boundary"));
     }
     Ok(pages)
+}
+
+/// Checks a request against the shape one extent can serve, returning its pages.
+fn extent_pages(request: &PageRequest) -> MmResult<usize> {
+    let pages = validate_request(request)?;
+    if pages > MAX_EXTENT_PAGES {
+        return Err(MmError::InvalidInput("request exceeds one extent"));
+    }
+    Ok(pages)
+}
+
+/// Whether one extent of exactly `segment`'s shape could lease `request` while it is
+/// still empty.
+///
+/// This judges shapes only: it proves nothing about the pages, and its purpose is to
+/// rule out a conversion whose result could never carry the run. A request the shape
+/// cannot even express answers `false` as well, so a caller can treat it like "no free
+/// run" instead of propagating an error.
+pub(crate) fn shape_admits(segment: PageSegment, request: &PageRequest) -> bool {
+    ExtentState::new(segment)
+        .is_some_and(|mut state| matches!(state.try_claim(request), Ok(Some(_))))
 }
 
 /// Checks one start alignment: a power of two of at least one base page.
