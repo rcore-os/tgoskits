@@ -703,9 +703,11 @@ cargo xtask starry app qemu -t k230-qemu/qemu-k230/kpu-smoke --arch riscv64
 ## kexec 验证
 
 kexec 自动用例在受控的单核 QEMU `virt`、NVMe 根、无额外设备拓扑下运行，宿主由 `kexec_qemu = true`
-的 profile 走固定 QEMU 11.1.2 准入（未准入的宿主配置在启动前拒绝，QEMU 不会启动）。准入后端以
-Nix store 固定路径 `/nix/store/c1qqfhwjfxrg1cr7cngz02f5a5bz1f7z-qemu-11.1.2` 为明确来源
-（入口与模拟器均校验 SHA-256）；宿主必须先在该路径提供获批的 QEMU 11.1.2。
+的 profile 走固定 QEMU 准入（未准入的宿主配置在启动前拒绝，QEMU 不会启动）。准入后端有两个明确
+来源：Nix store 固定路径 `/nix/store/c1qqfhwjfxrg1cr7cngz02f5a5bz1f7z-qemu-11.1.2`（入口与模拟
+器均校验 SHA-256），或仓库容器的 `/opt/qemu-11.1.1`、`/opt/qemu-11.1.2` 构建（`container/Dockerfile`
+钉住上游 tarball 摘要，准入校验版本横幅；`hw/nvram/fw_cfg.c` 在 11.1.1 与 11.1.2 间逐字节相同）。
+PATH 命中不等于准入。
 
 - `qemu/kexec-abi`：直接系统调用 ABI 用例（错误顺序、flag 组合、Ready 保留、命名空间能力）。
 - `qemu/kexec-two-hop`：同一 QEMU 进程内两次真实切换，两个不同构建身份的目标 ELF 仅经 kexec 交接注入，

@@ -156,7 +156,17 @@ pub unsafe extern "C" fn _kexec_entry() -> ! {
         "lla gp, __global_pointer$",
         ".option pop",
         // Clear BSS before the physical relocation pass: RELATIVE targets in
-        // BSS must not be zeroed after the relocations write them.
+        // BSS must not be zeroed after the relocations write them. The bounds
+        // arrive via PC-relative `lla` (resolved at link time): the GOT slots
+        // backing plain symbol reads are themselves only filled by the
+        // relocations, so they read as zero before this pass.
+        ".option push",
+        ".option norelax",
+        "lla a0, __bss_start",
+        "lla a1, __bss_stop",
+        "lla a2, __cpu0_stack",
+        "lla a3, __cpu0_stack_top",
+        ".option pop",
         "call {clear_bss}",
         "mv a0, s1",
         "call {apply_hot}",
@@ -168,7 +178,7 @@ pub unsafe extern "C" fn _kexec_entry() -> ! {
         "wfi",
         "j 9b",
         apply_hot = sym super::relocate::apply_hot,
-        clear_bss = sym clear_bss,
+        clear_bss = sym clear_bss_ranges,
         primary = sym kexec_primary,
         abi_magic = const super::boot::ABI_MAGIC_VALUE,
         abi_version = const super::boot::ABI_VERSION_VALUE,
@@ -361,11 +371,19 @@ fn secondary_start(cpu_boot_info_paddr: usize) -> ! {
 }
 
 fn clear_bss() {
-    let start = __bss_start as *const () as usize;
-    let end = __bss_stop as *const () as usize;
-    let stack_start = __cpu0_stack as *const () as usize;
-    let stack_end = __cpu0_stack_top as *const () as usize;
+    clear_bss_ranges(
+        __bss_start as *const () as usize,
+        __bss_stop as *const () as usize,
+        __cpu0_stack as *const () as usize,
+        __cpu0_stack_top as *const () as usize,
+    );
+}
 
+/// Clears BSS except the live early stack range. The hot entry passes the
+/// boundary symbols as arguments from PC-relative `lla` operands because GOT
+/// slots are only filled by relocations; the cold path reads the symbols
+/// directly after its own relocation pass.
+fn clear_bss_ranges(start: usize, end: usize, stack_start: usize, stack_end: usize) {
     clear_bss_range(start, stack_start.min(end));
     clear_bss_range(stack_end.max(start), end);
 }

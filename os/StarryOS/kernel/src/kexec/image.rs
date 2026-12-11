@@ -716,12 +716,15 @@ fn rela_symbol_range(reader: &impl ImageReader) -> StarryResult<(u64, u64)> {
         return Err(enoexec());
     }
     // Stream the symbol entries in chunks and keep only matching names.
+    // Every read is a multiple of the entry size so entries never straddle
+    // chunk boundaries; the remainder is left for the next iteration.
     let mut begin = None;
     let mut end = None;
     let mut chunk = [0u8; CHUNK];
     let mut offset = 0u64;
     while offset < sym_size {
-        let take = (sym_size - offset).min(CHUNK as u64) as usize;
+        let remaining = (sym_size - offset) as usize;
+        let take = remaining.min(CHUNK) / SYMBOL_SIZE as usize * SYMBOL_SIZE as usize;
         reader.read_exact_at(sym_offset + offset, &mut chunk[..take])?;
         offset += take as u64;
         for entry in chunk[..take].as_chunks::<{ SYMBOL_SIZE as usize }>().0 {

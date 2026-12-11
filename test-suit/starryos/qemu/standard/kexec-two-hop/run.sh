@@ -18,7 +18,7 @@ mkdir "$fixture"
 tmp=
 cleanup() {
     if [ "${KEEP_FIXTURE:-0}" != 1 ]; then
-        rm -f -- "$fixture/first.elf" "$fixture/second.elf" "$fixture/first.cpio"
+        rm -f -- "$fixture/first.elf" "$fixture/second.elf" "$fixture/first.cpio" "$fixture/.target"
         rmdir -- "$fixture"
     fi
     if [ -n "$tmp" ]; then
@@ -83,5 +83,8 @@ with open(sys.argv[1], 'wb') as archive:
         archive.write(b'\0' * (-archive.tell() % 4))
 PY
 chmod a-w "$fixture/first.elf" "$fixture/second.elf" "$fixture/first.cpio"
+# Stamp the build identity so the case cannot silently consume fixtures built
+# for another architecture from a previous KEEP_FIXTURE run.
+printf '%s\n' "$target" > "$fixture/.target"
 
 cargo xtask starry test qemu --arch "$arch" -c kexec-two-hop

@@ -691,9 +691,9 @@ pub fn sys_reboot_kexec(current: &crate::task::UserTaskRef) -> StarryResult<isiz
     ).map_err(|_| unsupported())?;
     // Freeze user file writes and recheck snapshot capacity before taking the
     // image: both failures remain recoverable and keep `Ready` intact.
-    ax_runtime::write_admission::freeze_write_admission();
+    ax_fs_ng::write_admission::freeze_write_admission();
     if let Err(error) = check_snapshot_capacity() {
-        ax_runtime::write_admission::unfreeze_write_admission();
+        ax_fs_ng::write_admission::unfreeze_write_admission();
         FIRMWARE_ACCESS.store(FIRMWARE_UNTOUCHED, Ordering::Release);
         return Err(error);
     }

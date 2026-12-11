@@ -43,8 +43,25 @@ mod linux {
     // both tail-call fw_cfg_dma_transfer from fw_cfg_dma_mem_write, as in:
     // https://github.com/qemu/qemu/blob/v11.1.2/hw/nvram/fw_cfg.c#L334-L465
     // The transfer completes the descriptor, data copy, and status write inline.
+    // The repo container's 11.1.1 build shares byte-identical fw_cfg.c.
     const QEMU_PACKAGE: &str = "/nix/store/c1qqfhwjfxrg1cr7cngz02f5a5bz1f7z-qemu-11.1.2";
     const QEMU_VERSION: &[u8] = b"QEMU emulator version 11.1.2";
+    // Approved container channels (container/Dockerfile layout). The upstream
+    // source tarball is pinned there and hw/nvram/fw_cfg.c is byte-identical
+    // between the 11.1.1 and 11.1.2 release tarballs (diffed), so the
+    // reviewed inline fw_cfg completion property holds for both versions.
+    const CONTAINER_QEMUS: &[(&str, &[u8])] = &[
+        ("/opt/qemu-11.1.2", b"QEMU emulator version 11.1.2"),
+        ("/opt/qemu-11.1.1", b"QEMU emulator version 11.1.1"),
+    ];
+
+    /// A verified emulator from an approved backend source, plus the OpenSBI
+    /// firmware from the same source for the RISC-V direct boot.
+    #[derive(Debug)]
+    struct Backend {
+        program: PathBuf,
+        opensbi: Option<PathBuf>,
+    }
     const NVME: &str = "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65";
     const OPENSBI: &str = "share/qemu/opensbi-riscv64-generic-fw_dynamic.bin";
 
@@ -82,27 +99,50 @@ mod linux {
             }
         }
 
-        fn select_backend(self, path: &OsStr) -> anyhow::Result<PathBuf> {
+        fn select_backend(self, path: &OsStr) -> anyhow::Result<Backend> {
             let package = Path::new(QEMU_PACKAGE);
             let expected = package.join("bin").join(self.program());
-            // The approved Nix store path is the explicit backend source:
-            // prefer it directly so PATH contents cannot shadow the pinned
-            // emulator. The PATH lookup stays as a diagnostic for hosts that
-            // have not provisioned the approved package yet.
+            // Approved backend sources, checked in order: the pinned Nix store
+            // package (binary digests verified), then the repo container's
+            // QEMU build. PATH contents cannot shadow either location; the
+            // PATH lookup only diagnoses which approved layout a bare hit
+            // belongs to.
             let selected = if expected.is_file() {
                 expected.clone()
             } else {
-                let found = find_executable(path, self.program())?;
-                ensure!(
-                    found == expected,
-                    "{found:?} is not the approved {expected:?}; provision QEMU 11.1.2 at the \
-                     approved store path"
-                );
-                found
+                find_executable(path, self.program())?
             };
+            self.admit(&selected, package, CONTAINER_QEMUS)
+        }
 
-            // Nix's public entry is a launcher. Check it and the real emulator,
-            // then bypass the launcher and run that exact emulator ourselves.
+        /// Maps a resolved executable onto the approved backend sources and
+        /// verifies the chosen channel. Anything else is rejected before it
+        /// can run.
+        fn admit(
+            self,
+            selected: &Path,
+            package: &Path,
+            containers: &[(&str, &[u8])],
+        ) -> anyhow::Result<Backend> {
+            let expected = package.join("bin").join(self.program());
+            if selected == expected {
+                return self.nix_backend(package, selected.to_owned());
+            }
+            for (root, version) in containers {
+                if selected == Path::new(root).join("bin").join(self.program()) {
+                    return self.container_backend(Path::new(root), version);
+                }
+            }
+            bail!(
+                "{selected:?} is not an approved QEMU backend; provision QEMU 11.1.2 at \
+                 {QEMU_PACKAGE} or use the repo container's /opt/qemu-11.1.x layout"
+            )
+        }
+
+        /// Verifies the pinned Nix package: launcher and real emulator digests,
+        /// the bundled OpenSBI, and the reported version. Nix's public entry
+        /// is a launcher, so the verified wrapped emulator is what we run.
+        fn nix_backend(self, package: &Path, selected: PathBuf) -> anyhow::Result<Backend> {
             let backend = selected.with_file_name(format!(".{}-wrapped", self.program()));
             let (entry_digest, backend_digest) = match self {
                 Self::Arm => (
@@ -116,25 +156,44 @@ mod linux {
             };
             verify_file(&selected, entry_digest)?;
             verify_file(&backend, backend_digest)?;
+            let mut opensbi = None;
             if matches!(self, Self::Riscv) {
+                let firmware = package.join(OPENSBI);
                 verify_file(
-                    &package.join(OPENSBI),
+                    &firmware,
                     "894e2aef99590fc07ec6c60ab00282b8bc5d5d5bb2a1d0c6ada0c52df24274c0",
                 )?;
+                opensbi = Some(firmware);
             }
-            let version = Command::new(&backend)
-                .env_clear()
-                .arg("--version")
-                .output()?;
-            ensure!(
-                version.status.success()
-                    && version.stdout.split(|&b| b == b'\n').next() == Some(QEMU_VERSION),
-                "{backend:?} did not report the approved QEMU 11.1.2 version"
-            );
-            Ok(backend)
+            verify_version(&backend, QEMU_VERSION)?;
+            Ok(Backend {
+                program: backend,
+                opensbi,
+            })
         }
 
-        fn command_args(self, qemu: &QemuConfig) -> anyhow::Result<Vec<String>> {
+        /// Admits the repo container's QEMU build (container/Dockerfile). The
+        /// upstream source tarball is pinned in the recipe while the compiled
+        /// binaries are not content-stable across image rebuilds, so the
+        /// container recipe is the trust root and the version probe is the
+        /// admission check.
+        fn container_backend(self, root: &Path, version: &[u8]) -> anyhow::Result<Backend> {
+            let program = root.join("bin").join(self.program());
+            verify_version(&program, version)?;
+            let opensbi = if matches!(self, Self::Riscv) {
+                let firmware = root.join(OPENSBI);
+                ensure!(
+                    firmware.is_file(),
+                    "{firmware:?} is missing from the container QEMU build"
+                );
+                Some(firmware)
+            } else {
+                None
+            };
+            Ok(Backend { program, opensbi })
+        }
+
+        fn command_args(self, qemu: &QemuConfig, backend: &Backend) -> anyhow::Result<Vec<String>> {
             ensure!(
                 !qemu.uefi && qemu.to_bin,
                 "requires direct FDT boot from a raw kernel image"
@@ -238,7 +297,11 @@ mod linux {
             .to_vec();
             args.push(format!("id=nvm,if=none,format=raw,snapshot=on,file={root}"));
             if matches!(self, Self::Riscv) {
-                args.extend(["-bios".into(), format!("{QEMU_PACKAGE}/{OPENSBI}")]);
+                let firmware = backend
+                    .opensbi
+                    .as_deref()
+                    .context("RISC-V direct boot requires OpenSBI")?;
+                args.extend(["-bios".into(), firmware.display().to_string()]);
             }
             Ok(args)
         }
@@ -252,15 +315,15 @@ mod linux {
     ) -> anyhow::Result<tempfile::TempDir> {
         ensure!(!debug, "debugger sockets are not supported");
         let machine = Machine::from_target(target)?;
-        let args = machine.command_args(qemu)?;
         let backend = machine.select_backend(path)?;
+        let args = machine.command_args(qemu, &backend)?;
         let shim = tempfile::tempdir()?;
         let launcher = shim.path().join(machine.program());
-        write_launcher(&launcher, &backend, &args, qemu)?;
+        write_launcher(&launcher, &backend.program, &args, qemu)?;
         qemu.args = args;
         println!(
-            "  admitted kexec QEMU 11.1.2 backend: {}",
-            backend.display()
+            "  admitted kexec QEMU 11.1.x backend: {}",
+            backend.program.display()
         );
         Ok(shim)
     }
@@ -280,6 +343,19 @@ mod linux {
             }
         }
         bail!("{program} not found in PATH");
+    }
+
+    fn verify_version(program: &Path, expected: &[u8]) -> anyhow::Result<()> {
+        let version = Command::new(program)
+            .env_clear()
+            .arg("--version")
+            .output()?;
+        ensure!(
+            version.status.success()
+                && version.stdout.split(|&b| b == b'\n').next() == Some(expected),
+            "{program:?} did not report the approved QEMU version"
+        );
+        Ok(())
     }
 
     fn verify_file(path: &Path, digest: &str) -> anyhow::Result<()> {
@@ -413,11 +489,18 @@ mod linux {
             qemu
         }
 
+        fn stub_backend() -> Backend {
+            Backend {
+                program: PathBuf::new(),
+                opensbi: Some(PathBuf::from(OPENSBI)),
+            }
+        }
+
         #[test]
         fn profile_builds_a_fixed_topology_or_rejects() {
             for machine in [Machine::Arm, Machine::Riscv] {
                 let qemu = profile(machine);
-                let args = machine.command_args(&qemu).unwrap();
+                let args = machine.command_args(&qemu, &stub_backend()).unwrap();
                 for (flag, value) in [
                     ("-smp", "cpus=1,maxcpus=1"),
                     ("-monitor", "none"),
@@ -436,7 +519,7 @@ mod linux {
                     let mut rejected = qemu.clone();
                     rejected.args.extend(extra.map(str::to_owned));
                     assert!(
-                        machine.command_args(&rejected).is_err(),
+                        machine.command_args(&rejected, &stub_backend()).is_err(),
                         "admitted {extra:?}"
                     );
                 }
@@ -444,12 +527,39 @@ mod linux {
                 let smp = rejected.args.iter().position(|arg| arg == "-smp").unwrap();
                 for cpus in ["2", "1,maxcpus=2"] {
                     rejected.args[smp + 1] = cpus.into();
-                    assert!(machine.command_args(&rejected).is_err(), "admitted {cpus}");
+                    assert!(
+                        machine.command_args(&rejected, &stub_backend()).is_err(),
+                        "admitted {cpus}"
+                    );
                 }
                 let mut rejected = qemu;
                 rejected.uefi = true;
-                assert!(machine.command_args(&rejected).is_err());
+                assert!(machine.command_args(&rejected, &stub_backend()).is_err());
             }
+        }
+
+        #[test]
+        fn container_channel_requires_its_pinned_version() {
+            let directory = tempfile::tempdir().unwrap();
+            let bin = directory.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let marker = directory.path().join("probed");
+            write_sentinel(&bin.join(Machine::Riscv.program()), &marker);
+            let firmware = directory.path().join(OPENSBI);
+            fs::create_dir_all(firmware.parent().unwrap()).unwrap();
+            fs::write(&firmware, []).unwrap();
+            let admitted = Machine::Riscv
+                .container_backend(directory.path(), b"QEMU emulator version 11.1.2")
+                .unwrap();
+            assert_eq!(admitted.program, bin.join(Machine::Riscv.program()));
+            assert_eq!(admitted.opensbi, Some(firmware));
+            assert!(marker.exists(), "the version probe must run the candidate");
+            assert!(
+                Machine::Riscv
+                    .container_backend(directory.path(), b"QEMU emulator version 11.1.1")
+                    .is_err(),
+                "a version outside the channel must be rejected"
+            );
         }
 
         #[test]
@@ -460,12 +570,16 @@ mod linux {
             write_sentinel(&candidate, &marker);
             let expected_bin = Path::new(QEMU_PACKAGE).join("bin");
             let paths = env::join_paths([directory.path(), &expected_bin]).unwrap();
+            // The unapproved first hit resolves ahead of the approved
+            // directory; admission must reject it instead of falling through.
+            let selected = find_executable(&paths, Machine::Arm.program()).unwrap();
+            assert_eq!(selected, candidate.canonicalize().unwrap());
             assert!(
                 Machine::Arm
-                    .select_backend(&paths)
+                    .admit(&selected, Path::new(QEMU_PACKAGE), CONTAINER_QEMUS)
                     .unwrap_err()
                     .to_string()
-                    .contains("not the approved")
+                    .contains("not an approved")
             );
             assert!(
                 !marker.exists(),
@@ -481,7 +595,7 @@ mod linux {
             let marker = directory.path().join("spawned");
             write_sentinel(&backend, &marker);
             let qemu = profile(Machine::Arm);
-            let mut args = Machine::Arm.command_args(&qemu).unwrap();
+            let mut args = Machine::Arm.command_args(&qemu, &stub_backend()).unwrap();
             write_launcher(&launcher, &backend, &args, &qemu).unwrap();
             let append = qemu.boot.cmdline.as_deref().unwrap();
             args.extend(["-kernel", "/tmp/kernel.bin", "-append", append, "-s"].map(str::to_owned));
