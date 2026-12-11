@@ -266,8 +266,8 @@ fn build_overlayfs(
         fs.clone(),
         fs.upper_dir.clone(),
         fs.lower_dirs.clone(),
-        Vec::new(),
         None,
+        Reference::root(),
     );
     *fs.root.lock_irqsave() = Some(root.downgrade());
     let owner = Arc::new(OverlayMountLease { _root: root });
@@ -768,15 +768,14 @@ fn copy_entry_inner(
             }
             // A backend with a native commit report may still lack stable
             // dentry publication. A confirmed move of the retained work
-            // inode selects its data owner, not a target dentry. In
-            // particular, never replace it with a new lookup of `name`.
+            // inode selects its held native object, not a target dentry.
+            // In particular, sibling names may change after native commit:
+            // never replace the retained owner with a new lookup of `name`.
             [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown] => match report.commit {
                 Some(RenameCommit::Moved {
                     source,
                     replaced: None,
-                }) if source == temporary.inode() && !temporary.is_dir() => {
-                    (report.status, true, Some(temporary.clone()))
-                }
+                }) if source == temporary.inode() => (report.status, true, Some(temporary.clone())),
                 commit => (
                     report.status,
                     matches!(commit, Some(RenameCommit::Moved { .. })),
@@ -800,11 +799,7 @@ fn copy_entry_inner(
         // The exact object is visible to its readers before the original
         // completion error can leave the operation.
         match &handoff {
-            CopyHandoff::Local(Some(slot)) => {
-                *slot.lock() = OverlayBacking::Upper {
-                    selected: installed.clone(),
-                }
-            }
+            CopyHandoff::Local(Some(slot)) => slot.lock().install_upper(installed.clone()),
             CopyHandoff::Shared(ticket) => ticket.install(installed.clone()),
             CopyHandoff::Local(None) => {}
         }
@@ -855,18 +850,20 @@ struct DirentInfo {
 struct OverlayDir {
     fs: Arc<OverlayFs>,
     selection: Option<Arc<native_names::Selection>>,
-    /// Materialized upper directory for this overlay path, if it exists.
-    upper_dir: Mutex<Option<Location>>,
-    /// Lower directories that still participate in this overlay directory.
-    lower_dirs: Vec<Location>,
-    /// Path from overlay root to this directory, used for deferred copy-up.
-    path: Vec<String>,
-    this: Option<WeakDirEntry>,
+    inode: u64,
+    backing: Mutex<OverlayBacking>,
+    this: WeakDirEntry,
 }
 
 impl OverlayDir {
+    fn is_root(&self) -> bool {
+        self.this
+            .upgrade()
+            .is_some_and(|entry| matches!(entry.position(), DentryPosition::Root))
+    }
+
     fn root_name<'a>(&self, name: &'a str) -> Option<&'a str> {
-        (self.fs.share_root && self.path.is_empty()).then_some(name)
+        (self.fs.share_root && self.is_root()).then_some(name)
     }
 
     fn retire_root(&self, name: &str) {
@@ -875,34 +872,37 @@ impl OverlayDir {
         }
     }
 
-    /// Build an overlay directory entry with the corresponding upper/lower set.
+    /// Build an overlay directory entry with its held upper/lower candidates.
     fn entry(
         fs: Arc<OverlayFs>,
-        upper_dir: Option<Location>,
-        lower_dirs: Vec<Location>,
-        path: Vec<String>,
-        parent: Option<DirEntry>,
+        upper: Option<Location>,
+        lowers: Vec<Location>,
+        selection: Option<Arc<native_names::Selection>>,
+        reference: Reference,
     ) -> DirEntry {
+        let inode = upper
+            .as_ref()
+            .or_else(|| lowers.first())
+            .map_or(0, Location::inode);
         DirEntry::new_dir(
             |this| {
                 DirNode::new(Arc::new(Self {
                     fs,
-                    selection: None,
-                    upper_dir: Mutex::new(upper_dir),
-                    lower_dirs,
-                    path,
-                    this: Some(this),
+                    selection,
+                    inode,
+                    backing: Mutex::new(OverlayBacking::Directory {
+                        upper,
+                        lowers: lowers.into(),
+                    }),
+                    this,
                 }))
             },
-            parent.map_or_else(Reference::root, |p| Reference::new(Some(p), String::new())),
+            reference,
         )
     }
 
     fn child_reference(&self, name: &str) -> Reference {
-        Reference::new(
-            self.this.as_ref().and_then(WeakDirEntry::upgrade),
-            name.to_string(),
-        )
+        Reference::new(self.this.upgrade(), name.to_string())
     }
 
     /// Collect lower child directories that should be visible below `name`.
@@ -925,17 +925,19 @@ impl OverlayDir {
     }
 
     fn lower_dirs_for_child(&self, name: &str) -> Vec<Location> {
-        Self::lower_dirs_for_child_in(&self.lower_dirs, name)
+        Self::lower_dirs_for_child_in(&self.lower_dirs(), name)
     }
 
-    fn child_path(&self, name: &str) -> Vec<String> {
-        let mut path = self.path.clone();
-        path.push(name.to_string());
-        path
+    fn lower_dirs(&self) -> Arc<[Location]> {
+        let backing = self.backing.lock();
+        let OverlayBacking::Directory { lowers, .. } = &*backing else {
+            unreachable!("directory has directory backing");
+        };
+        lowers.clone()
     }
 
     fn existing_upper_dir(&self) -> Option<Location> {
-        self.upper_dir.lock().clone()
+        self.backing.lock().upper()
     }
 
     /// Ensure this overlay directory has a real upper directory.
@@ -944,45 +946,61 @@ impl OverlayDir {
     /// operations that must write into upper or need an upper parent for a
     /// copied-up child.
     fn materialize_upper_dir(&self) -> VfsResult<Location> {
-        if let Some(upper_dir) = self.observed_upper_dir()? {
-            return Ok(upper_dir);
+        if let Some(upper) = self.selected_upper_dir() {
+            return Ok(upper);
         }
-
-        let mut upper_dir = self
-            .fs
-            .upper_dir
-            .clone()
-            .ok_or(VfsError::ReadOnlyFilesystem)?;
-        let mut lower_dirs = self.fs.lower_dirs.clone();
-        for name in &self.path {
-            if let Some(existing) = lookup_visible_upper(&upper_dir, name)? {
-                existing.check_is_dir()?;
-                upper_dir = existing;
-            } else {
-                let lower = lookup_lower(&lower_dirs, name)?.ok_or(VfsError::NotFound)?;
-                lower.check_is_dir()?;
-                upper_dir = copy_entry(&self.fs, &lower, &upper_dir, name)?;
+        let entry = self.this.upgrade().ok_or(VfsError::BadState)?;
+        let mut directory = entry.downcast::<Self>()?;
+        let mut pending = Vec::new();
+        let mut upper = loop {
+            if let Some(upper) = directory.selected_upper_dir() {
+                break upper;
             }
-            lower_dirs = Self::lower_dirs_for_child_in(&lower_dirs, name);
-        }
+            let entry = directory.this.upgrade().ok_or(VfsError::BadState)?;
+            let (parent, name) = match entry.position() {
+                DentryPosition::Root => return Err(VfsError::ReadOnlyFilesystem),
+                DentryPosition::Linked { parent, name } => (parent, name),
+                _ => return Err(VfsError::NotFound),
+            };
+            let next = parent.downcast::<Self>()?;
+            pending.push((directory, name, next.clone()));
+            directory = next;
+        };
 
-        *self.upper_dir.lock() = Some(upper_dir.clone());
-        Ok(upper_dir)
+        for (child, name, parent) in pending.into_iter().rev() {
+            if let Some(selected) = child.selected_upper_dir() {
+                upper = selected;
+                continue;
+            }
+            let lower = child.backing.lock().current().ok_or(VfsError::NotFound)?;
+            if !parent.selects_lower(&name, &lower)? {
+                return Err(VfsError::NotFound);
+            }
+            upper = copy_entry_with_publish(
+                &self.fs,
+                &lower,
+                &upper,
+                &name,
+                Some(&child.backing),
+                Location::rename_with_report,
+            )?;
+        }
+        Ok(upper)
     }
 
     fn current_dir(&self) -> VfsResult<Location> {
-        self.observed_upper_dir()?
-            .or_else(|| self.lower_dirs.first().cloned())
+        self.selected_upper_dir()
+            .or_else(|| self.lower_dirs().first().cloned())
             .ok_or(VfsError::NotFound)
     }
 
     fn selects_lower(&self, name: &str, selected: &Location) -> VfsResult<bool> {
-        if let Some(upper) = self.observed_upper_dir()?
+        if let Some(upper) = self.selected_upper_dir()
             && (is_opaque(&upper)? || !matches!(lookup_upper(&upper, name)?, UpperLookup::Missing))
         {
             return Ok(false);
         }
-        Ok(lookup_lower(&self.lower_dirs, name)?.is_some_and(|current| current.ptr_eq(selected)))
+        Ok(lookup_lower(&self.lower_dirs(), name)?.is_some_and(|current| current.ptr_eq(selected)))
     }
 
     fn lookup_visible_upper_child(&self, name: &str) -> VfsResult<Option<Location>> {
@@ -1048,19 +1066,11 @@ impl OverlayDir {
                 upper.check_is_dir()?;
             }
             let lower_dirs = selected_lower_dirs.unwrap_or_else(|| self.lower_dirs_for_child(name));
-            let path = self.child_path(name);
-            let fs = self.fs.clone();
-            Ok(DirEntry::new_dir(
-                |this| {
-                    DirNode::new(Arc::new(Self {
-                        fs,
-                        selection,
-                        upper_dir: Mutex::new(upper),
-                        lower_dirs,
-                        path,
-                        this: Some(this),
-                    }))
-                },
+            Ok(Self::entry(
+                self.fs.clone(),
+                upper,
+                lower_dirs,
+                selection,
                 reference,
             ))
         } else {
@@ -1068,7 +1078,7 @@ impl OverlayDir {
                 .root_name(name)
                 .and_then(|name| match (&upper, &lower) {
                     (None, Some(lower))
-                        if ordered_regular_binding(&self.lower_dirs[0], name, lower) =>
+                        if ordered_regular_binding(&self.lower_dirs()[0], name, lower) =>
                     {
                         Some(self.fs.share_lower(name, lower))
                     }
@@ -1121,7 +1131,7 @@ impl OverlayDir {
             UpperLookup::Whiteout => Ok(()),
             UpperLookup::Missing => {
                 if self.fs.private.as_ref().is_none_or(|layers| !layers.opaque)
-                    && lookup_lower(&self.lower_dirs, name)?.is_some()
+                    && lookup_lower(&self.lower_dirs(), name)?.is_some()
                 {
                     return Err(VfsError::AlreadyExists);
                 }
@@ -1161,7 +1171,7 @@ impl OverlayDir {
                 UpperLookup::Missing => {}
             }
         }
-        let lower = lookup_lower(&self.lower_dirs, name)?.ok_or(VfsError::NotFound)?;
+        let lower = lookup_lower(&self.lower_dirs(), name)?.ok_or(VfsError::NotFound)?;
         self.build_entry(name, None, Some(lower))
     }
 
@@ -1224,11 +1234,13 @@ impl OverlayDir {
 
 impl NodeOps for OverlayDir {
     fn inode(&self) -> u64 {
-        self.current_dir().map_or(0, |loc| loc.inode())
+        self.inode
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
-        self.current_dir()?.metadata()
+        let mut metadata = self.current_dir()?.metadata()?;
+        metadata.inode = self.inode;
+        Ok(metadata)
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
@@ -1240,7 +1252,7 @@ impl NodeOps for OverlayDir {
     }
 
     fn sync(&self, data_only: bool) -> VfsResult<()> {
-        if let Some(upper_dir) = self.observed_upper_dir()? {
+        if let Some(upper_dir) = self.selected_upper_dir() {
             upper_dir.sync(data_only)?;
         }
         Ok(())
@@ -1323,7 +1335,7 @@ impl DirNodeOps for OverlayDir {
             None => false,
         };
         if !is_opaque {
-            for lower in self.lower_dirs.iter().rev() {
+            for lower in self.lower_dirs().iter().rev() {
                 read_names(lower, &mut entries)?;
             }
         }
@@ -1454,7 +1466,7 @@ impl DirMutOps for OverlayDir {
                 self.retire_root(name);
             }
         }
-        if lookup_lower(&self.lower_dirs, name)?.is_some() {
+        if lookup_lower(&self.lower_dirs(), name)?.is_some() {
             let upper = self.materialize_upper_dir()?;
             let status = create_whiteout(&upper, name);
             // An error can precede installation (e.g. exhausted inode
@@ -1514,7 +1526,8 @@ impl DirMutOps for OverlayDir {
         let src = match self.lookup_visible_upper_child(src_name)? {
             Some(upper) => upper,
             None => {
-                let lower = lookup_lower(&self.lower_dirs, src_name)?.ok_or(VfsError::NotFound)?;
+                let lower =
+                    lookup_lower(&self.lower_dirs(), src_name)?.ok_or(VfsError::NotFound)?;
                 if lower.is_dir() {
                     return Err(VfsError::CrossesDevices);
                 }
@@ -1553,7 +1566,7 @@ impl DirMutOps for OverlayDir {
         } else {
             upper.rename_with_options(src_name, &dst_upper, dst_name, options)?;
         }
-        if lookup_lower(&self.lower_dirs, src_name)?.is_some() {
+        if lookup_lower(&self.lower_dirs(), src_name)?.is_some() {
             create_whiteout(&self.materialize_upper_dir()?, src_name)?;
         }
         if src.is_dir()
@@ -1582,16 +1595,25 @@ impl DirMutOps for OverlayDir {
     }
 }
 
-/// The exact native object selected for a merged leaf.
+/// Native objects retained by a merged entry, separate from its position.
 enum OverlayBacking {
-    Lower { selected: Location },
-    Upper { selected: Location },
+    Lower {
+        selected: Location,
+    },
+    Upper {
+        selected: Location,
+    },
+    Directory {
+        upper: Option<Location>,
+        lowers: Arc<[Location]>,
+    },
 }
 
 impl OverlayBacking {
-    fn current(&self) -> Location {
+    fn current(&self) -> Option<Location> {
         match self {
-            Self::Lower { selected } | Self::Upper { selected } => selected.clone(),
+            Self::Lower { selected } | Self::Upper { selected } => Some(selected.clone()),
+            Self::Directory { upper, lowers } => upper.as_ref().or_else(|| lowers.first()).cloned(),
         }
     }
 
@@ -1599,6 +1621,14 @@ impl OverlayBacking {
         match self {
             Self::Lower { .. } => None,
             Self::Upper { selected } => Some(selected.clone()),
+            Self::Directory { upper, .. } => upper.clone(),
+        }
+    }
+
+    fn install_upper(&mut self, selected: Location) {
+        match self {
+            Self::Directory { upper, .. } => *upper = Some(selected),
+            _ => *self = Self::Upper { selected },
         }
     }
 }
@@ -1619,7 +1649,11 @@ impl OverlayFile {
     fn current(&self) -> Location {
         match &self.shared {
             Some(state) => state.current(),
-            None => self.backing.lock().current(),
+            None => self
+                .backing
+                .lock()
+                .current()
+                .expect("leaf has a selected backing"),
         }
     }
 
@@ -1646,7 +1680,7 @@ impl OverlayFile {
             if let Some(upper) = backing.upper() {
                 return Ok(upper);
             }
-            backing.current()
+            backing.current().expect("leaf has a selected backing")
         };
         let entry = self.this.upgrade().ok_or(VfsError::BadState)?;
         let DentryPosition::Linked { parent, name } = entry.position() else {
@@ -1661,6 +1695,9 @@ impl OverlayFile {
             return Err(VfsError::OperationNotSupported);
         }
         let upper_dir = parent.materialize_upper_dir()?;
+        if !parent.selects_lower(&name, &lower)? {
+            return Err(VfsError::OperationNotSupported);
+        }
         copy_entry_with_publish(
             &self.fs,
             &lower,

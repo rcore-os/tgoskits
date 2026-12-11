@@ -14,7 +14,7 @@ struct LowerDirectory {
 }
 
 /// The names here are the actual selected components and role handles, not
-/// self.path to replay during commit. Every strong use reserves these proofs.
+/// a historical path to replay during commit. Every strong use reserves these proofs.
 #[derive(Clone)]
 pub(super) struct UpperGap {
     parent: Location,
@@ -258,10 +258,10 @@ pub(super) fn observe(
         return Ok(None);
     };
     let gap = gap.rebase()?;
-    let Some(lower) = directory.lower_dirs.first() else {
+    let Some(lower) = directory.lower_dirs().first().cloned() else {
         return Ok(None);
     };
-    let leaf = lookup_optional(lower, name).map_err(TerminalSlotError::Rejected)?;
+    let leaf = lookup_optional(&lower, name).map_err(TerminalSlotError::Rejected)?;
     if let Some(leaf) = &leaf
         && !is_whiteout(leaf).map_err(TerminalSlotError::Rejected)?
     {
@@ -272,8 +272,7 @@ pub(super) fn observe(
     };
     let directory = directory
         .this
-        .as_ref()
-        .and_then(WeakDirEntry::upgrade)
+        .upgrade()
         .ok_or(TerminalSlotError::Reobserve)?
         .downcast::<OverlayDir>()
         .map_err(TerminalSlotError::Rejected)?;

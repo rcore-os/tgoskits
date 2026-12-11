@@ -82,6 +82,49 @@ static void check_xattr_copy_up(const char *base, const char *mountpoint, const 
             "remove overlay upper and work files");
 }
 
+static void check_nested_copy_up(const char *base, const char *mountpoint, const char *lower)
+{
+    char upper[128], work[128], options[512];
+    snprintf(upper, sizeof upper, "%s/nested-upper", base);
+    snprintf(work, sizeof work, "%s/nested-work", base);
+    snprintf(options, sizeof options, "lowerdir=%s/lo\\:wer\\,layer,upperdir=%s,workdir=%s",
+            base, upper, work);
+    require(mkdir(upper, 0700) == 0 && mkdir(work, 0700) == 0,
+            "create nested copy-up upper and work directories");
+    int lower_dir = open(lower, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(lower_dir >= 0, "open native lower directory");
+    require(mkdirat(lower_dir, "sub", 0755) == 0, "create lower-only directory");
+
+    require(mount("overlay", mountpoint, "overlay", 0, options) == 0,
+            "mount overlay with a lower-only child directory");
+    int merged = open(mountpoint, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(merged >= 0, "open merged root");
+    int held = openat(merged, "sub", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(held >= 0, "open lower-only child through overlay");
+    struct stat before, after;
+    require(fstat(held, &before) == 0, "stat held lower-only directory");
+    require(fchmod(held, 0700) == 0, "copy up the held directory on chmod");
+    require(fstat(held, &after) == 0 && after.st_ino == before.st_ino &&
+                (after.st_mode & 0777) == 0700,
+            "the held directory keeps its inode and uses the updated upper mode");
+
+    int upper_dir = open(upper, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(upper_dir >= 0, "open native upper directory");
+    require(fstatat(upper_dir, "sub", &after, 0) == 0 && (after.st_mode & 0777) == 0700,
+            "chmod materializes and changes the native upper");
+    require(fstatat(lower_dir, "sub", &after, 0) == 0 && (after.st_mode & 0777) == 0755,
+            "copy-up does not change the native lower");
+    close(held);
+    close(merged);
+    require(umount(mountpoint) == 0, "unmount nested copy-up overlay");
+    require(unlinkat(upper_dir, "sub", AT_REMOVEDIR) == 0 &&
+                unlinkat(lower_dir, "sub", AT_REMOVEDIR) == 0,
+            "remove nested copy-up directories");
+    close(upper_dir);
+    close(lower_dir);
+    require(rmdir(upper) == 0 && rmdir(work) == 0, "remove nested upper and work");
+}
+
 int main(void)
 {
     char base[] = "/overlay-mount-XXXXXX";
@@ -118,6 +161,7 @@ int main(void)
     check_mount(upper);
 
     check_xattr_copy_up(base, upper, payload);
+    check_nested_copy_up(base, upper, lower);
 
     require(unlink(payload) == 0 && rmdir(lower) == 0 &&
                 rmdir(upper) == 0 && rmdir(base) == 0,

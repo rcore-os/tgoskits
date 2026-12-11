@@ -147,7 +147,7 @@ fn decision(
 }
 
 impl OverlayDir {
-    fn selected_upper_dir(&self) -> Option<Location> {
+    pub(super) fn selected_upper_dir(&self) -> Option<Location> {
         self.selection
             .as_ref()
             .and_then(|selection| selection.upper())
@@ -175,7 +175,7 @@ impl OverlayDir {
             return Err(VfsError::NotFound);
         }
         let mut decisions = Some(Vec::new());
-        if !self.path.is_empty() && self.selection.is_none() {
+        if !self.is_root() && self.selection.is_none() {
             decisions = None;
         }
         let upper_parent = self.observed_upper_dir()?;
@@ -223,7 +223,7 @@ impl OverlayDir {
         };
         let lower = if opaque {
             None
-        } else if let Some(parent) = self.lower_dirs.first() {
+        } else if let Some(parent) = self.lower_dirs().first() {
             match lookup_optional(parent, name) {
                 Ok(lower) => {
                     decision(&mut decisions, parent, name, lower.as_ref())?;
@@ -291,7 +291,7 @@ impl OverlayDir {
             None
         };
         Some(Selection::new(
-            self.this.as_ref()?.upgrade()?,
+            self.this.upgrade()?,
             name.to_owned(),
             decisions,
             gap,
@@ -330,17 +330,13 @@ impl OverlayDir {
             let Some(selection) = selection else {
                 return Ok(None);
             };
-            let parent = self
-                .this
-                .as_ref()
-                .and_then(WeakDirEntry::upgrade)
-                .ok_or(TerminalSlotError::Reobserve)?;
+            let parent = self.this.upgrade().ok_or(TerminalSlotError::Reobserve)?;
             if selection.name != name || !selection.parent.ptr_eq(&parent) {
                 return Err(TerminalSlotError::Reobserve);
             }
             return Ok(Some(Box::new(SelectedObservation(selection))));
         }
-        if !self.path.is_empty() && self.selection.is_none() {
+        if !self.is_root() && self.selection.is_none() {
             return Ok(None);
         }
         // Strong admission never restores a parent by a dynamic same-name read.
@@ -363,7 +359,7 @@ impl OverlayDir {
             decision(&mut decisions, &upper, OPAQUE_MARKER_NAME, marker.as_ref())
                 .map_err(TerminalSlotError::Rejected)?;
             if marker.is_none()
-                && let Some(lower) = self.lower_dirs.first()
+                && let Some(lower) = self.lower_dirs().first()
             {
                 let target = lookup_optional(lower, name).map_err(TerminalSlotError::Rejected)?;
                 if let Some(target) = &target
@@ -380,8 +376,7 @@ impl OverlayDir {
         };
         let directory = self
             .this
-            .as_ref()
-            .and_then(WeakDirEntry::upgrade)
+            .upgrade()
             .ok_or(TerminalSlotError::Reobserve)?
             .downcast::<OverlayDir>()
             .map_err(TerminalSlotError::Rejected)?;

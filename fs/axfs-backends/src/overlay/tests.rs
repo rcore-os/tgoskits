@@ -352,6 +352,68 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
 }
 
 #[test]
+fn lower_directory_copy_up_does_not_mutate_replacement_at_old_name() {
+    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    lower.create("sub", CreateSpec::Directory, ATTR).unwrap();
+    let fs = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower.clone()],
+            upper_dir: Some(upper.clone()),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let merged = Mountpoint::new_root(&fs).root_location();
+    let held = merged.lookup_no_follow("sub").unwrap();
+    let original_mode = held.metadata().unwrap().mode.bits();
+    lower.rename("sub", &lower, "moved").unwrap();
+    let replacement = lower.create("sub", CreateSpec::Directory, ATTR).unwrap();
+
+    assert_eq!(
+        held.update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o700)),
+            ..Default::default()
+        }),
+        Err(VfsError::NotFound)
+    );
+    assert_eq!(
+        held.metadata().unwrap().mode.bits(),
+        replacement.metadata().unwrap().mode.bits()
+    );
+    assert!(matches!(
+        upper.lookup_no_follow("sub"),
+        Err(VfsError::NotFound)
+    ));
+
+    // A fresh selection can still copy up the new directory. The old handle
+    // continues to expose the metadata of the moved lower object.
+    let fresh = merged.lookup_no_follow("sub").unwrap();
+    let inode = fresh.inode();
+    fresh
+        .update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o700)),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(fresh.metadata().unwrap().inode, inode);
+    assert_eq!(held.metadata().unwrap().mode.bits(), original_mode);
+    assert_eq!(
+        upper
+            .lookup_no_follow("sub")
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .mode
+            .bits(),
+        0o700
+    );
+}
+
+#[test]
 fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
     for completion in [Ok(()), Err(VfsError::Io)] {
         let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
