@@ -110,7 +110,7 @@ pub fn has_dma_cache_maintenance() -> bool {
     }
 
     #[cfg(not(any(test, feature = "host-test")))]
-    crate::platform::selected::has_dma_cache_maintenance()
+    crate::platform::has_dma_cache_maintenance()
 }
 
 /// Fills the `.bss` section with zeros.
