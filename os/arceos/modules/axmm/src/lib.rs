@@ -1,6 +1,7 @@
 //! [ArceOS](https://github.com/arceos-org/arceos) memory management module.
 
 #![no_std]
+#![feature(allocator_api)]
 
 #[macro_use]
 extern crate log;
@@ -12,6 +13,7 @@ mod aspace;
 mod backend;
 mod error;
 mod kernel_alloc;
+mod shared_buffer;
 mod tlb;
 
 use ax_hal::{
@@ -31,6 +33,7 @@ pub use self::{
         KernelVirtualAllocation, KernelVirtualAllocationLayout, KernelVirtualQuarantineRetry,
         KernelVirtualReleaseError, retry_kernel_virtual_quarantines,
     },
+    shared_buffer::SharedBuffer,
 };
 
 static KERNEL_ASPACE: LazyInit<RawSpinLock<AddrSpace>> = LazyInit::new();
