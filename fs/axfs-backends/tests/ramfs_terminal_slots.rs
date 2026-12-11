@@ -1029,7 +1029,7 @@ fn transient_shadow_does_not_retire_the_backing_file() {
         root.lookup_no_follow("denied"),
         Err(VfsError::NotFound)
     ));
-    assert_eq!(capability, TerminalSlotError::Unsupported);
+    assert_eq!(capability, TerminalSlotError::Reobserve);
 
     assert_eq!(
         root.rename("bad-entry", &root, "cleaned"),

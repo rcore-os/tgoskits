@@ -199,7 +199,6 @@ impl FileStorage for ResidentFile {
 
 #[cfg(all(test, feature = "native-resident", not(target_os = "none")))]
 mod tests {
-    use ax_runtime as _;
     use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, Mountpoint, NodeFlags, NodePermission};
     use axfs_ramfs::{MemoryFs, MemoryKind};
 

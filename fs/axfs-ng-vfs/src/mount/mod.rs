@@ -697,16 +697,6 @@ impl Mountpoint {
         Ok(())
     }
 
-    /// Returns the effective mountpoint.
-    ///
-    /// For example, first `mount /dev/sda1 /mnt` and then `mount /dev/sda2
-    /// /mnt`. After the second mount is completed, the content of the first
-    /// mount will be overridden (root mount -> mnt1 -> mnt2). We need to
-    /// return `mnt2` for `mnt1.effective_mountpoint()`.
-    pub(crate) fn effective_mountpoint(self: &Arc<Self>) -> Arc<Mountpoint> {
-        self.effective_mountpoint_with(|_, _| {})
-    }
-
     fn effective_mountpoint_with(
         self: &Arc<Self>,
         mut selected: impl FnMut(&Arc<Self>, &Arc<Self>),
