@@ -4,7 +4,11 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use core::{num::NonZeroUsize, ptr::NonNull};
+use core::{
+    num::{NonZeroU64, NonZeroUsize},
+    ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 mod op;
 
@@ -33,10 +37,52 @@ pub use owned::*;
 pub use pool::*;
 pub use streaming::*;
 
+/// Identity of one [`DeviceDma`] capability instance.
+///
+/// The value is opaque: it cannot be constructed outside this crate and is
+/// never read as an integer. It is deliberately independent of
+/// [`DmaDomainId`], the DMA address mask and coherency, so two capabilities
+/// that share a backend and an identical description stay distinct devices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DmaDeviceScope(NonZeroU64);
+
+/// Last issued scope identifier.
+///
+/// Zero means that no scope was issued yet and is never handed out, so every
+/// scope is non-zero.
+static NEXT_DEVICE_SCOPE: AtomicU64 = AtomicU64::new(0);
+
+impl DmaDeviceScope {
+    /// Reserves an identifier that no other capability can ever receive.
+    ///
+    /// Identifiers are never reused, even after the owning capability is
+    /// dropped. Exhaustion is not reachable on the targets this crate builds
+    /// for; if it were, reservation fails instead of wrapping and silently
+    /// aliasing a live capability.
+    fn reserve() -> Self {
+        let mut issued = NEXT_DEVICE_SCOPE.load(Ordering::Relaxed);
+        loop {
+            let next = issued
+                .checked_add(1)
+                .expect("DMA device scope identifiers are exhausted");
+            match NEXT_DEVICE_SCOPE.compare_exchange_weak(
+                issued,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Self(NonZeroU64::new(next).expect("DMA device scope is non-zero")),
+                Err(observed) => issued = observed,
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DeviceDma {
     backend: DmaBackend,
     info: DmaDeviceInfo,
+    scope: DmaDeviceScope,
 }
 
 #[derive(Clone)]
@@ -56,6 +102,7 @@ impl DeviceDma {
         Self {
             info,
             backend: DmaBackend::Static(op),
+            scope: DmaDeviceScope::reserve(),
         }
     }
 
@@ -69,6 +116,7 @@ impl DeviceDma {
         Ok(Self {
             info,
             backend: DmaBackend::Shared(op),
+            scope: DmaDeviceScope::reserve(),
         })
     }
 
@@ -83,7 +131,18 @@ impl DeviceDma {
         Self {
             backend: self.backend.clone(),
             info: self.info.with_constraints(constraints),
+            scope: self.scope,
         }
+    }
+
+    /// Returns whether `other` is the same DMA capability instance.
+    ///
+    /// Clones and [`DeviceDma::with_constraints`] results report `true`. Two
+    /// capabilities built from the same backend and an identical
+    /// [`DmaDeviceInfo`] report `false`, so device domain, coherency and
+    /// address constraints cannot be used to recognise a device.
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.scope == other.scope
     }
 
     pub const fn info(&self) -> DmaDeviceInfo {

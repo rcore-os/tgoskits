@@ -496,6 +496,45 @@ fn owned_buffer_syncs_only_at_ownership_transitions() {
 }
 
 #[test]
+fn device_scope_distinguishes_capabilities_with_identical_metadata() {
+    let tracker: &'static TrackingDmaOp = Box::leak(Box::new(TrackingDmaOp::new()));
+    // Both capabilities share one backend and declare the same device.
+    let first = device(u64::MAX, DmaCoherency::NonCoherent, tracker);
+    let second = device(u64::MAX, DmaCoherency::NonCoherent, tracker);
+    assert_eq!(first.info(), second.info());
+
+    assert!(first.same_scope(&first.clone()));
+    let narrowed = first.with_constraints(DmaConstraints::new(u32::MAX as u64));
+    assert!(first.same_scope(&narrowed));
+    assert!(!first.same_scope(&second));
+
+    let first_array = first
+        .contiguous_array_zero::<u8>(64, DmaDirection::ToDevice)
+        .unwrap();
+    let second_array = second
+        .contiguous_array_zero::<u8>(64, DmaDirection::ToDevice)
+        .unwrap();
+    assert!(first_array.belongs_to(&first));
+    assert!(first_array.belongs_to(&narrowed));
+    assert!(!first_array.belongs_to(&second));
+    assert!(!second_array.belongs_to(&first));
+
+    // The prepared request keeps the owner of its real backing, so a capability
+    // rebuilt from identical request metadata cannot claim it.
+    let prepared = CpuDmaBuffer::new_zero(
+        &narrowed,
+        core::num::NonZeroUsize::new(32).unwrap(),
+        64,
+        DmaDirection::ToDevice,
+    )
+    .unwrap()
+    .prepare_for_device();
+    assert!(prepared.belongs_to(&narrowed));
+    assert!(prepared.belongs_to(&first));
+    assert!(!prepared.belongs_to(&second));
+}
+
+#[test]
 fn streaming_map_rejects_backend_address_outside_mask() {
     let (dev, tracker) = new_tracking_device();
     let mut backing = [0u8; 128];

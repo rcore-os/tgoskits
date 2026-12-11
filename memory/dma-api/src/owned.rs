@@ -71,6 +71,12 @@ impl CpuDmaBuffer {
         self.backing.coherency()
     }
 
+    /// Returns whether the retained backing belongs to the same DMA capability
+    /// instance as `device`.
+    pub fn belongs_to(&self, device: &DeviceDma) -> bool {
+        self.backing.belongs_to(device)
+    }
+
     pub fn cpu_ptr(&self) -> NonNull<u8> {
         self.backing.as_ptr()
     }
@@ -125,6 +131,15 @@ impl PreparedDma {
 
     pub fn coherency(&self) -> DmaCoherency {
         self.buffer.coherency()
+    }
+
+    /// Returns whether the retained backing belongs to the same DMA capability
+    /// instance as `device`.
+    ///
+    /// This reads the owner carried through request preparation; it never mints
+    /// a new capability from the request metadata.
+    pub fn belongs_to(&self, device: &DeviceDma) -> bool {
+        self.buffer.belongs_to(device)
     }
 
     pub fn cpu_ptr(&self) -> NonNull<u8> {
