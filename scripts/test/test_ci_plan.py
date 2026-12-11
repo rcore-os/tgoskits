@@ -244,7 +244,7 @@ command = "cargo xtask clippy --all"
         self.assertIn("--test-case performance", virtio["command"])
 
         virtio_board_config = (
-            "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-peer/"
+            "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/"
             "performance/board-orangepi-5-plus-virtio-net-peer.toml"
         )
         selections = ci_plan.resolve_suite_selections(
