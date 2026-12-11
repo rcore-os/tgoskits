@@ -870,6 +870,7 @@ mod axtests {
         let parent_tid = parent_identity.acquire_role::<Tid>().unwrap();
         let parent_tgid = parent_identity.acquire_role::<Tgid>().unwrap();
         let parent_process = new_test_process_data(parent_identity.clone(), parent_tgid);
+        crate::mm::copy_from_kernel(&mut parent_process.pin_aspace().unwrap().lock()).unwrap();
 
         let parent_files = FileTableScope::try_new().unwrap();
         let parent_table = parent_files.table();
@@ -979,6 +980,8 @@ mod axtests {
                 let sibling_tid = sibling_identity.acquire_role::<Tid>().unwrap();
                 let sibling_tgid = sibling_identity.acquire_role::<Tgid>().unwrap();
                 let sibling_process = new_test_process_data(sibling_identity.clone(), sibling_tgid);
+                crate::mm::copy_from_kernel(&mut sibling_process.pin_aspace().unwrap().lock())
+                    .unwrap();
                 let sibling = Thread::new(
                     sibling_identity,
                     sibling_tid,

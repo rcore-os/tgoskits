@@ -1180,6 +1180,7 @@ mod tests {
         let tid = identity.acquire_role::<Tid>().unwrap();
         let tgid = identity.acquire_role::<Tgid>().unwrap();
         let process = new_test_process_data(identity.clone(), tgid);
+        crate::mm::copy_from_kernel(&mut process.pin_aspace().unwrap().lock()).unwrap();
         let mut scope = scope_local::Scope::new();
         let files = FileTableScope::try_new().unwrap();
         let original = files.table();
