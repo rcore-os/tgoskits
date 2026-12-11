@@ -208,7 +208,10 @@ impl RunQueue {
         let reason = class_enqueue.reason;
         if matches!(
             reason,
-            EnqueueReason::Wake | EnqueueReason::Replenished | EnqueueReason::Migrated
+            EnqueueReason::Wake
+                | EnqueueReason::InitialActivation
+                | EnqueueReason::Replenished
+                | EnqueueReason::Migrated
         ) {
             self.nr_running += 1;
         }
