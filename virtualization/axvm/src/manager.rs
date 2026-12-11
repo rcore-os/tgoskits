@@ -156,7 +156,7 @@ use crate::{
     identity::VcpuInstance,
     operation::OperationCompletion,
     runtime::{
-        hvc::GuestRequest,
+        hvc::{GuestReply, GuestRequest},
         vcpus::{VcpuEvent, VcpuProgress},
     },
     services::{RunServices, VcpuInterruptPort},
@@ -870,8 +870,8 @@ pub(crate) enum ControlMessage {
         instance: VcpuInstance,
         /// The owned guest request to service.
         request: GuestRequest,
-        /// Completes with the reply value.
-        completion: OperationCompletion<usize>,
+        /// Completes with the effect this request produces.
+        completion: OperationCompletion<GuestReply>,
     },
 }
 
@@ -892,7 +892,7 @@ pub(crate) enum Command {
     /// A guest reset remains valid only for the run that requested it.
     GuestReset {
         run: RunId,
-        completion: OperationCompletion<usize>,
+        completion: OperationCompletion<GuestReply>,
     },
     /// Destroy the instance and unregister it.
     Destroy(OperationCompletion<()>),
@@ -1240,8 +1240,8 @@ impl ControlShared {
         &self,
         instance: VcpuInstance,
         request: GuestRequest,
-    ) -> AxVmResult<VmOperation<usize>> {
-        let (operation, completion) = self.new_operation::<usize>()?;
+    ) -> AxVmResult<VmOperation<GuestReply>> {
+        let (operation, completion) = self.new_operation::<GuestReply>()?;
         let mut mailbox = self.mailbox.lock_unpoisoned();
         if mailbox.closed {
             drop(mailbox);

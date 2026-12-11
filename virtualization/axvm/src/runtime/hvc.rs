@@ -44,6 +44,24 @@ pub(crate) enum GuestRequest {
     },
 }
 
+/// Reply the lifecycle owner produces for exactly one [`GuestRequest`].
+///
+/// The variant, not the request identity, decides what the interrupted vCPU
+/// does next, so a reply is never encoded as a bare integer that the vCPU task
+/// has to reinterpret. Only [`Self::RegisterReturn`] writes an ABI return
+/// register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuestReply {
+    /// Resume the interrupted instruction with this ABI return value.
+    RegisterReturn(usize),
+    /// Re-enter the interrupted instruction without committing a value.
+    RetryInstruction,
+    /// The guest accepted CPU_OFF; this vCPU leaves the run.
+    CpuOff,
+    /// The guest accepted a reset; this vCPU stops before the run restarts.
+    Stopped,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HyperCallOutcome {
     Return(usize),
