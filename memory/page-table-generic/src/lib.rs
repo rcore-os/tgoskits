@@ -22,45 +22,53 @@ pub type PagingResult<T = ()> = Result<T, PagingError>;
 /// The opaque leaf-entry configuration used by a page-table metadata type.
 pub type PteConfigOf<T> = <<T as TableMeta>::P as PageTableEntry>::PteConfig;
 
-/// Failure of a whole-leaf attribute replacement.
+/// Failure of a whole-leaf descriptor transaction.
 ///
-/// The variants differ in whether the page table still describes the original
-/// mapping, so a caller must never treat them interchangeably.
+/// Both [`PageTableRef::replace_whole_leaf_attributes`] and
+/// [`PageTableRef::revoke_whole_leaves`] report through this type. The variants
+/// differ in whether the page table still describes the original mapping, so a
+/// caller must never treat them interchangeably.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LeafReplacementError {
-    /// The replacement was rejected before any descriptor changed.
+    /// The transaction was rejected before any descriptor changed.
     ///
     /// Every leaf, page-table frame and cached translation still describes the
     /// original mapping, so the caller may release its reservation and retry.
-    #[error("leaf replacement rejected without changing a descriptor: {0}")]
+    #[error("whole-leaf transaction rejected without changing a descriptor: {0}")]
     NotStarted(PagingError),
-    /// The original mapping was broken and the new mapping is not confirmed.
+    /// The original mapping was broken and the outcome is not confirmed.
     ///
     /// A pre-make invalidation or the publication step failed after the old
     /// leaves had been cleared. The caller must retire the affected physical
-    /// memory permanently: neither the old nor the new translation may be used,
+    /// memory permanently: neither the old nor any new translation may be used,
     /// the old leaves must not be restored, and the physical frames must not be
-    /// returned to an allocator.
-    #[error("leaf replacement cannot be confirmed: {0}")]
+    /// returned to an allocator. A revocation reports this variant when the
+    /// descriptors are already withdrawn but the hardware range could not be
+    /// invalidated in the required flush domain.
+    #[error("whole-leaf transaction cannot be confirmed: {0}")]
     Unconfirmed(PagingError),
 }
 
-/// One leaf captured by [`PageTableRef::replace_whole_leaf_attributes`].
+/// One leaf captured by a whole-leaf descriptor transaction.
 struct LeafReplacementSlot<T: TableMeta> {
     /// Writer handle to a live leaf descriptor inside a page-table frame.
     leaf: core::ptr::NonNull<T::P>,
     /// Descriptor installed after the old leaf has been cleared.
-    replacement: T::P,
+    ///
+    /// `None` captures a leaf that a transaction withdraws instead of
+    /// replacing, so the descriptor stays cleared after the break.
+    replacement: Option<T::P>,
 }
 
-/// Caller-owned storage for [`PageTableRef::replace_whole_leaf_attributes`].
+/// Caller-owned storage for a whole-leaf descriptor transaction.
 ///
-/// A whole-leaf replacement runs while the caller holds the page-table lock
-/// (with interrupts masked on the platforms that require it), so it must not
-/// allocate. This buffer is the only storage the transaction needs: capacity is
-/// reserved through [`Self::try_reserve`] before the call, and the transaction
-/// refuses to grow it, so an exhausted reservation fails the operation before
-/// any descriptor changes instead of allocating inside the critical section.
+/// A whole-leaf replacement or revocation runs while the caller holds the
+/// page-table lock (with interrupts masked on the platforms that require it),
+/// so it must not allocate. This buffer is the only storage the transaction
+/// needs: capacity is reserved through [`Self::try_reserve`] before the call,
+/// and the transaction refuses to grow it, so an exhausted reservation fails
+/// the operation before any descriptor changes instead of allocating inside the
+/// critical section.
 ///
 /// The buffer stores raw writer handles to leaf descriptors owned by a page
 /// table. Every return path clears them, so no handle outlives the call that
@@ -116,7 +124,11 @@ impl<T: TableMeta> LeafReplacementScratch<T> {
     ///
     /// Returns `false` when the caller's reservation is exhausted; the caller
     /// aborts the transaction before any descriptor is modified.
-    pub(crate) fn try_push(&mut self, leaf: core::ptr::NonNull<T::P>, replacement: T::P) -> bool {
+    pub(crate) fn try_push(
+        &mut self,
+        leaf: core::ptr::NonNull<T::P>,
+        replacement: Option<T::P>,
+    ) -> bool {
         if self.slots.len() == self.slots.capacity() {
             return false;
         }
@@ -125,7 +137,9 @@ impl<T: TableMeta> LeafReplacementScratch<T> {
     }
 
     /// Iterates the captured leaves in the order the walk collected them.
-    pub(crate) fn slots(&self) -> impl Iterator<Item = (core::ptr::NonNull<T::P>, T::P)> + '_ {
+    pub(crate) fn slots(
+        &self,
+    ) -> impl Iterator<Item = (core::ptr::NonNull<T::P>, Option<T::P>)> + '_ {
         self.slots.iter().map(|slot| (slot.leaf, slot.replacement))
     }
 }
@@ -220,12 +234,13 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
         Self::flush_batch(vaddrs);
     }
 
-    /// Completes invalidation after clearing an old descriptor and before
-    /// installing its replacement.
+    /// Completes invalidation after clearing an old descriptor, before its
+    /// replacement is installed or a withdrawal is reported as complete.
     ///
     /// The implementation must satisfy its architecture's pre-make ordering
     /// in the required flush domain before this call returns. On failure the
-    /// caller restores the original descriptor and does not install a new one.
+    /// caller restores the original descriptor and does not install a new one; a
+    /// withdrawal has nothing to restore, so its extent is retired permanently.
     /// The default preserves the metadata's local flush domain. Reclaiming the
     /// old physical owner still requires separate shootdown confirmation.
     fn flush_before_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {

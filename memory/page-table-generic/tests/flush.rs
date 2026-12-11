@@ -11,7 +11,7 @@ use page_table_generic::*;
 
 mod mocks;
 
-use mocks::{Fram4k, MappingFlags, PteConfig, PteImpl};
+use mocks::{Fram4k, MappingFlags, PteConfig, PteImpl, TrackedFram4k};
 
 static FULL_FLUSHES: AtomicUsize = AtomicUsize::new(0);
 static ADDRESS_FLUSHES: AtomicUsize = AtomicUsize::new(0);
@@ -326,8 +326,8 @@ fn assume_replacement(config: PteConfig) -> PagingResult<PteConfig> {
 }
 
 /// Maps two adjacent base pages that no block leaf covers.
-fn map_two_pages(
-    page_table: &mut PageTable<ReplaceMeta, Fram4k>,
+fn map_two_pages<A: FrameAllocator>(
+    page_table: &mut PageTable<ReplaceMeta, A>,
     first: VirtAddr,
     physical: PhysAddr,
 ) {
@@ -665,5 +665,252 @@ fn leaf_replacement_is_unconfirmed_after_the_publication_flush_fails() {
     );
     assert_eq!(size, REPLACE_PAGE);
     assert!(!config.writable);
+    assert!(scratch.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Whole-leaf revocation.
+//
+// The same break-before-make transaction, ending in a cleared descriptor instead
+// of a replacement: preflight every leaf, run the maintenance hook with every old
+// leaf still live, clear the whole batch, invalidate the range once and only then
+// report the withdrawn extent. The layer keeps every directory linked and never
+// releases a data frame, so the extent is only unusable, never reclaimed.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn whole_leaf_revocation_withdraws_the_whole_extent() {
+    let _lock = FLUSH_TEST_LOCK.lock().unwrap();
+    reset_replace_state();
+    let allocator = TrackedFram4k::new();
+    let mut page_table = PageTable::<ReplaceMeta, TrackedFram4k>::new(allocator).unwrap();
+    let first = VirtAddr::from_usize(REPLACE_KERNEL_VA);
+    let block_vaddr = first + REPLACE_BLOCK;
+    let physical = PhysAddr::from_usize(0x40_0000);
+    let block_paddr = PhysAddr::from_usize(0x1000_0000);
+    map_two_pages(&mut page_table, first, physical);
+    page_table
+        .map(&MapConfig {
+            vaddr: block_vaddr,
+            paddr: block_paddr,
+            size: REPLACE_BLOCK,
+            pte: MappingFlags::READ.into(),
+            allow_huge: true,
+            flush: false,
+        })
+        .unwrap();
+    let frames_before = allocator.allocated_count();
+    reset_replace_state();
+
+    let mut scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    scratch.try_reserve(2).unwrap();
+    let revoked = unsafe {
+        page_table.revoke_whole_leaves(first, physical, 2 * REPLACE_PAGE, &mut scratch, || {
+            // The maintenance hook runs with every old leaf still live:
+            // nothing has been invalidated at this point.
+            assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 0);
+            REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+    .unwrap();
+
+    assert_eq!(revoked.root_paddr(), page_table.root_paddr());
+    assert_eq!(revoked.vaddr(), first);
+    assert_eq!(revoked.paddr(), physical);
+    assert_eq!(revoked.size(), 2 * REPLACE_PAGE);
+    assert_eq!(revoked.leaf_count(), 2);
+    assert_eq!(REPLACE_HOOKS.load(Ordering::Relaxed), 1);
+    assert_eq!(REPLACE_PREPARES.load(Ordering::Relaxed), 1);
+    // One invalidation for the whole batch: a revocation has no make phase.
+    assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 1);
+    assert!(scratch.is_empty());
+
+    assert!(!page_table.is_mapped(first));
+    assert!(!page_table.is_mapped(first + REPLACE_PAGE));
+    // Only the requested extent was withdrawn.
+    assert_eq!(page_table.query(block_vaddr).unwrap().0, block_paddr);
+    // The transaction released and allocated no page-table frame.
+    assert_eq!(allocator.allocated_count(), frames_before);
+
+    // The retained directories make the same path reusable at no cost.
+    map_two_pages(&mut page_table, first, physical);
+    assert_eq!(allocator.allocated_count(), frames_before);
+    assert_eq!(page_table.query(first).unwrap().0, physical);
+
+    // A block leaf is withdrawn as a block, never split into base pages.
+    reset_replace_state();
+    let mut block_scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    block_scratch.try_reserve(1).unwrap();
+    let block = unsafe {
+        page_table.revoke_whole_leaves(
+            block_vaddr,
+            block_paddr,
+            REPLACE_BLOCK,
+            &mut block_scratch,
+            || {
+                REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+    }
+    .unwrap();
+    assert_eq!(block.size(), REPLACE_BLOCK);
+    assert_eq!(block.leaf_count(), 1);
+    assert!(!page_table.is_mapped(block_vaddr));
+    assert!(page_table.is_mapped(first));
+    assert_eq!(allocator.allocated_count(), frames_before);
+}
+
+#[test]
+fn whole_leaf_revocation_rejects_incomplete_requests_before_any_change() {
+    let _lock = FLUSH_TEST_LOCK.lock().unwrap();
+    reset_replace_state();
+    let mut page_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let first = VirtAddr::from_usize(REPLACE_KERNEL_VA);
+    let physical = PhysAddr::from_usize(0x40_0000);
+    map_two_pages(&mut page_table, first, physical);
+    let originals = [
+        page_table.query(first).unwrap(),
+        page_table.query(first + REPLACE_PAGE).unwrap(),
+    ];
+    reset_replace_state();
+    let mut scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    scratch.try_reserve(2).unwrap();
+
+    // The second page's frame claimed for the first leaf. The walk rejects the
+    // first leaf before it captures the second, so a request that misdescribes
+    // the extent clears nothing at all.
+    let result = unsafe {
+        page_table.revoke_whole_leaves(
+            first,
+            PhysAddr::from_usize(physical.as_usize() + REPLACE_PAGE),
+            2 * REPLACE_PAGE,
+            &mut scratch,
+            || {
+                REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(LeafReplacementError::NotStarted(
+            PagingError::InvalidRange { .. }
+        ))
+    ));
+    assert_eq!(
+        [
+            page_table.query(first).unwrap(),
+            page_table.query(first + REPLACE_PAGE).unwrap()
+        ],
+        originals
+    );
+
+    // An architecture that cannot confirm the break-before-make domain.
+    let mut unavailable = PageTable::<UnavailableBreakBeforeMakeMeta, Fram4k>::new(Fram4k).unwrap();
+    unavailable
+        .map_page(first, physical, REPLACE_PAGE, MappingFlags::READ.into())
+        .unwrap();
+    let unavailable_original = unavailable.query(first).unwrap();
+    let mut unavailable_scratch = LeafReplacementScratch::<UnavailableBreakBeforeMakeMeta>::new();
+    unavailable_scratch.try_reserve(1).unwrap();
+    let result = unsafe {
+        unavailable.revoke_whole_leaves(
+            first,
+            physical,
+            REPLACE_PAGE,
+            &mut unavailable_scratch,
+            || {
+                REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(LeafReplacementError::NotStarted(
+            PagingError::BreakBeforeMakeDomainUnavailable
+        ))
+    ));
+    assert_eq!(unavailable.query(first).unwrap(), unavailable_original);
+
+    // A reservation smaller than the live leaf count cannot cover the request.
+    // `try_reserve` follows `Vec`'s amortized growth, so the capacity it actually
+    // obtained is read back instead of being assumed.
+    let mut short = LeafReplacementScratch::<ReplaceMeta>::new();
+    short.try_reserve(1).unwrap();
+    let reserved = short.capacity();
+    assert!(reserved >= 1, "the reservation must hold at least one leaf");
+    let leaves = reserved + 1;
+    let mut short_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let read_write: PteConfig = (MappingFlags::READ | MappingFlags::WRITE).into();
+    for page in 0..leaves {
+        short_table
+            .map_page(
+                first + page * REPLACE_PAGE,
+                physical + page * REPLACE_PAGE,
+                REPLACE_PAGE,
+                read_write,
+            )
+            .unwrap();
+    }
+    let short_originals: Vec<_> = (0..leaves)
+        .map(|page| short_table.query(first + page * REPLACE_PAGE).unwrap())
+        .collect();
+    let result = unsafe {
+        short_table.revoke_whole_leaves(first, physical, leaves * REPLACE_PAGE, &mut short, || {
+            REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+    assert!(matches!(
+        result,
+        Err(LeafReplacementError::NotStarted(PagingError::NoMemory))
+    ));
+    for (page, original) in short_originals.iter().enumerate() {
+        assert_eq!(
+            short_table.query(first + page * REPLACE_PAGE).unwrap(),
+            *original
+        );
+    }
+    assert!(short.is_empty());
+
+    // No rejection ran the maintenance hook, the preflight or any invalidation.
+    assert_eq!(REPLACE_HOOKS.load(Ordering::Relaxed), 0);
+    assert_eq!(REPLACE_PREPARES.load(Ordering::Relaxed), 0);
+    assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 0);
+    assert!(scratch.is_empty());
+}
+
+#[test]
+fn whole_leaf_revocation_is_unconfirmed_when_the_break_flush_fails() {
+    let _lock = FLUSH_TEST_LOCK.lock().unwrap();
+    reset_replace_state();
+    let allocator = TrackedFram4k::new();
+    let mut page_table = PageTable::<ReplaceMeta, TrackedFram4k>::new(allocator).unwrap();
+    let first = VirtAddr::from_usize(REPLACE_KERNEL_VA);
+    let physical = PhysAddr::from_usize(0x40_0000);
+    map_two_pages(&mut page_table, first, physical);
+    let frames_before = allocator.allocated_count();
+    reset_replace_state();
+    REPLACE_FAIL_AT.store(1, Ordering::Relaxed);
+
+    let mut scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    scratch.try_reserve(2).unwrap();
+    let result = unsafe {
+        page_table.revoke_whole_leaves(first, physical, 2 * REPLACE_PAGE, &mut scratch, || {
+            REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+
+    assert!(matches!(
+        result,
+        Err(LeafReplacementError::Unconfirmed(
+            PagingError::BreakBeforeMakeShootdownFailed
+        ))
+    ));
+    assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 1);
+    // The descriptors are already withdrawn, so the old translation can neither
+    // come back nor be reported as a usable revocation.
+    assert!(!page_table.is_mapped(first));
+    assert!(!page_table.is_mapped(first + REPLACE_PAGE));
+    // Withdrawing a descriptor still releases no page-table frame.
+    assert_eq!(allocator.allocated_count(), frames_before);
     assert!(scratch.is_empty());
 }
