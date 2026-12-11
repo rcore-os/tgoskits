@@ -319,25 +319,31 @@ impl Inner {
     }
 
     /// Returns the point's read side, creating a placeholder ahead of the prefix.
+    ///
+    /// The lookup is by value, and its insertion point is kept: placeholders
+    /// must stay ordered by value, which is not the submitted-prefix boundary.
     fn observe(&mut self, value: NonZeroU64) -> Result<Fence, TimelineError> {
-        if let Some(index) = self.find(value) {
-            return Ok(self.points[index].fence.clone());
-        }
+        let index = match self
+            .points
+            .binary_search_by(|point| point.value.cmp(&value))
+        {
+            Ok(index) => return Ok(self.points[index].fence.clone()),
+            Err(index) => index,
+        };
         if value.get() <= self.last_submitted {
             return Err(TimelineError::Untracked(value));
         }
         if self.closed {
             return Err(TimelineError::Closed);
         }
-        self.track_future(value)
+        self.track_future(index, value)
     }
 
-    fn track_future(&mut self, value: NonZeroU64) -> Result<Fence, TimelineError> {
+    fn track_future(&mut self, index: usize, value: NonZeroU64) -> Result<Fence, TimelineError> {
         self.points
             .try_reserve(1)
             .map_err(|_| TimelineError::NoMemory)?;
         let (fence, signal) = Fence::try_pair().map_err(|_| TimelineError::NoMemory)?;
-        let index = self.boundary();
         self.points.insert(
             index,
             Tracked {
@@ -571,21 +577,36 @@ mod tests {
     }
 
     #[test]
-    fn reverse_completion_keeps_failure_with_its_point() {
+    fn placeholders_and_commits_follow_value_order() {
         let mut inner = Inner::new();
-        let (first, second) = (point(1), point(2));
-        submitted(&mut inner, first);
-        submitted(&mut inner, second);
+        let (first, second) = (point(4), point(9));
+        let first_fence = inner.observe(first).expect("placeholder");
+        let second_fence = inner.observe(second).expect("placeholder");
+        assert_eq!(first_fence.result(), None);
 
-        // The later result arrives first; publishing must not skip the pending
-        // earlier point.
+        // Placeholders are stored by value, and re-observing a tracked point
+        // returns its own fence instead of creating another one.
+        assert_eq!(inner.points.front().map(|point| point.value), Some(first));
+        assert_eq!(inner.points.back().map(|point| point.value), Some(second));
+        assert!(first_fence.same_state(&inner.observe(first).expect("tracked")));
+        assert!(second_fence.same_state(&inner.observe(second).expect("tracked")));
+        assert_eq!(inner.points.len(), 2, "observations reused their points");
+
+        inner.submit(first).expect("commit");
+        assert!(matches!(inner.points[0].state, PointState::Submitted(_)));
+        // A submitted point keeps its single authority.
+        assert_eq!(inner.submit(first), Err(TimelineError::Duplicate(first)));
+        inner.submit(second).expect("commit");
+
+        // The later point reports first; publishing must not skip the pending
+        // earlier point, and the failure stays with the point that reported it.
         inner
             .record(second, Err(FenceFailure::Device))
             .expect("record");
         assert!(inner.take_ready().is_none());
         inner.record(first, Ok(())).expect("record");
 
-        let published = inner.take_ready().expect("front is ready");
+        let published = inner.take_ready().expect("first is ready");
         assert_eq!((published.value, published.result), (first, Ok(())));
         inner.retire(published.value);
 
@@ -594,28 +615,6 @@ mod tests {
             (published.value, published.result),
             (second, Err(FenceFailure::Device))
         );
-    }
-
-    #[test]
-    fn observation_binds_to_its_exact_commit() {
-        let mut inner = Inner::new();
-        let value = point(4);
-        assert_eq!(inner.observe(value).expect("placeholder").result(), None);
-
-        inner.submit(value).expect("commit");
-        assert_eq!(inner.points.len(), 1, "the placeholder was reused");
-        assert!(matches!(inner.points[0].state, PointState::Submitted(_)));
-
-        inner
-            .record(value, Err(FenceFailure::Canceled))
-            .expect("record");
-        let published = inner.take_ready().expect("issued point is ready");
-        assert_eq!(
-            (published.value, published.result),
-            (value, Err(FenceFailure::Canceled))
-        );
-        // A submitted point keeps its single authority.
-        assert_eq!(inner.submit(value), Err(TimelineError::Duplicate(value)));
     }
 
     #[test]
