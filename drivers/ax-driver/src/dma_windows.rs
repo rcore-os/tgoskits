@@ -38,6 +38,20 @@
 //! ops accept up to four address cells (`OF_CHECK_COUNTS`); this numeric parser
 //! deliberately stops at two and reports wider layers as unsupported.
 //!
+//! # Identity steps
+//!
+//! A bus crossed without a non-empty `dma-ranges` passes the same numeric
+//! address on both sides, which is the Linux DMA quirk documented in
+//! `of_translate_one`, so it contributes no window. It still bounds what may
+//! pass: the number must stay representable in the cells both sides declare, and
+//! a bus with a single address cell cannot carry an address above `u32::MAX`. A
+//! window from a wider upstream layer therefore keeps only the fragments such a
+//! bus can express: both sides keep their offsets, no address bit is truncated,
+//! gaps stay gaps, and unreachable fragments are dropped. The device node is not
+//! a link: its `#address-cells` describes its children, so it never becomes an
+//! identity step. The root is not a link either, and a root that declares a
+//! non-empty `dma-ranges` is still rejected for having no upstream bus.
+//!
 //! # Tagged PCI hops
 //!
 //! Linux decides the cells of a bus by node type, not by the declared
@@ -113,6 +127,34 @@ struct WindowFragment {
     len: u64,
 }
 
+/// One bus crossed on the way from a device to the CPU address space.
+enum TranslationStep<'a> {
+    /// A bus that declares a non-empty `dma-ranges` property.
+    Layer(TranslationLayer<'a>),
+    /// A numeric bus crossed without a declaration. Both sides carry the same
+    /// number, so the step adds no window but bounds what can pass through.
+    Identity {
+        /// Bus that is crossed; carried for diagnostics only.
+        node: NodeType<'a>,
+        /// Inclusive last address both sides of this link can represent.
+        limit: u64,
+    },
+}
+
+impl<'a> TranslationStep<'a> {
+    /// Node of this step, used to locate errors and report the nearest bus.
+    fn node(&self) -> NodeType<'a> {
+        match self {
+            Self::Layer(layer) => layer.node,
+            Self::Identity { node, .. } => *node,
+        }
+    }
+
+    fn is_layer(&self) -> bool {
+        matches!(self, Self::Layer(_))
+    }
+}
+
 /// Resolves the direct DMA windows one FDT device may use.
 ///
 /// The result is built from the non-empty `dma-ranges` declarations of the
@@ -120,8 +162,8 @@ struct WindowFragment {
 /// reports that no ancestor declares a translation layer, which the caller must
 /// not read as proof of an identity-mapped bus.
 pub fn dma_windows_from_fdt(info: &FdtInfo<'_>) -> Result<Option<DirectWindows>, OnProbeError> {
-    let layers = declared_translation_layers(info)?;
-    let Some(windows) = compose_direct_windows(&layers)? else {
+    let steps = declared_translation_steps(info)?;
+    let Some(windows) = compose_direct_windows(&steps)? else {
         return Ok(None);
     };
     let windows = DirectWindows::new(windows).map_err(|error| {
@@ -133,15 +175,15 @@ pub fn dma_windows_from_fdt(info: &FdtInfo<'_>) -> Result<Option<DirectWindows>,
     Ok(Some(windows))
 }
 
-/// Collects the translation layers declared on the device DMA parent chain.
+/// Collects the steps crossed from the device up to the CPU address space.
 ///
-/// Layers are returned from the device upward. An absent or explicitly empty
-/// `dma-ranges` means that single link needs no translation step, so it adds
-/// neither a window nor a synthetic identity range.
-fn declared_translation_layers<'a>(
+/// Steps are returned from the device upward. A bus with an absent or
+/// explicitly empty `dma-ranges` is an identity step: it adds no window, but it
+/// bounds the addresses that may pass by what its own cells can represent.
+fn declared_translation_steps<'a>(
     info: &FdtInfo<'a>,
-) -> Result<Vec<TranslationLayer<'a>>, OnProbeError> {
-    let mut layers = Vec::new();
+) -> Result<Vec<TranslationStep<'a>>, OnProbeError> {
+    let mut steps = Vec::new();
     let mut visited: Vec<NodeId> = Vec::new();
     let mut tagged_pci_hop: Option<NodeType<'a>> = None;
     let mut node = info.node;
@@ -169,10 +211,22 @@ fn declared_translation_layers<'a>(
                     node.path()
                 )));
             }
-            layers.push(parse_translation_layer(node, dma_parent, &property.data)?);
+            steps.push(TranslationStep::Layer(parse_translation_layer(
+                node,
+                dma_parent,
+                &property.data,
+            )?));
         } else if tagged && node.parent().is_some() && tagged_pci_hop.is_none() {
-            // The root is not a link: it owns no child address space to cross.
+            // The root is not a link: it owns no child address space.
             tagged_pci_hop = Some(node);
+        } else if !tagged && node.id() != info.node.id() && node.parent().is_some() {
+            // Every other crossed bus is an identity step. The device node is
+            // not one: its cells describe its children, not its own address
+            // space, and the root has no parent side.
+            steps.push(TranslationStep::Identity {
+                node,
+                limit: identity_limit(node, dma_parent),
+            });
         }
 
         let Some(parent) = dma_parent else {
@@ -181,7 +235,7 @@ fn declared_translation_layers<'a>(
         node = parent;
     }
 
-    if !layers.is_empty()
+    if steps.iter().any(|step| step.is_layer())
         && let Some(hop) = tagged_pci_hop
     {
         return Err(OnProbeError::other(format!(
@@ -190,7 +244,32 @@ fn declared_translation_layers<'a>(
             hop.path()
         )));
     }
-    Ok(layers)
+    Ok(steps)
+}
+
+/// Inclusive last address the declared `#address-cells` of one bus can carry.
+///
+/// An absent property falls back to the DTSpec default of two cells, and a width
+/// this parser cannot combine into a `u64` is wider than any window, so neither
+/// narrows anything. Zero address cells cannot carry a number at all.
+fn numeric_cell_limit(node: NodeType<'_>) -> u64 {
+    match node.as_node().address_cells() {
+        Some(0) => 0,
+        Some(1) => u64::from(u32::MAX),
+        _ => u64::MAX,
+    }
+}
+
+/// Inclusive last address an identity link can pass on unchanged.
+///
+/// The same number has to stay representable on the child side and on the parent
+/// side of the crossed bus, so the narrower declaration wins.
+fn identity_limit(node: NodeType<'_>, dma_parent: Option<NodeType<'_>>) -> u64 {
+    let child = numeric_cell_limit(node);
+    match dma_parent {
+        Some(parent) => child.min(numeric_cell_limit(parent)),
+        None => child,
+    }
 }
 
 /// Reports whether a node is a PCI bus, whose addresses are tagged cells.
@@ -396,50 +475,78 @@ fn truncated(path: &str) -> OnProbeError {
     ))
 }
 
-/// Composes the layer chain into physical-to-device windows.
+/// Composes the crossed steps into physical-to-device windows.
 ///
-/// `Ok(None)` reports that the chain declares no translation layer.
+/// `Ok(None)` reports that no step declares a translation layer.
 fn compose_direct_windows(
-    layers: &[TranslationLayer<'_>],
+    steps: &[TranslationStep<'_>],
 ) -> Result<Option<Vec<DirectWindow>>, OnProbeError> {
-    let Some((cpu_side, device_side)) = layers.split_last() else {
+    if !steps.iter().any(|step| step.is_layer()) {
+        // Identity steps describe no translation, so they never manufacture a
+        // window set on their own.
+        return Ok(None);
+    }
+    let Some(device_path) = steps.first().map(|step| step.node().path()) else {
         return Ok(None);
     };
-    let device_path = layers[0].node.path();
 
-    // Folding starts at the layer next to the CPU, whose parent side is already
-    // a physical address, and moves one bus closer to the device per step.
-    let mut fragments = cpu_side
-        .ranges
-        .iter()
-        .map(|range| WindowFragment {
-            device_start: range.child_start,
-            phys_start: range.parent_start,
-            len: range.len,
-        })
-        .collect::<Vec<_>>();
+    // Folding starts at the step next to the CPU, whose parent side is already a
+    // physical address, and moves one bus closer to the device per step.
+    let mut fragments: Vec<WindowFragment> = Vec::new();
+    let mut seeded = false;
+    let mut reachable_limit = u64::MAX;
 
-    for layer in device_side.iter().rev() {
-        let path = layer.node.path();
-        let mut next = Vec::new();
-        for fragment in &fragments {
-            for range in &layer.ranges {
-                let Some((start, len)) = intersect_ranges(
-                    fragment.device_start,
-                    fragment.len,
-                    range.parent_start,
-                    range.len,
-                ) else {
-                    continue;
-                };
-                next.push(WindowFragment {
-                    device_start: shifted(range.child_start, start - range.parent_start, &path)?,
-                    phys_start: shifted(fragment.phys_start, start - fragment.device_start, &path)?,
-                    len,
-                });
+    for step in steps.iter().rev() {
+        match step {
+            TranslationStep::Identity { limit, .. } => {
+                reachable_limit = reachable_limit.min(*limit);
+                retain_reachable(&mut fragments, reachable_limit);
+            }
+            TranslationStep::Layer(layer) if !seeded => {
+                seeded = true;
+                fragments = layer
+                    .ranges
+                    .iter()
+                    .map(|range| WindowFragment {
+                        device_start: range.child_start,
+                        phys_start: range.parent_start,
+                        len: range.len,
+                    })
+                    .collect();
+                // Identity steps above this layer bound its parent side.
+                retain_reachable(&mut fragments, reachable_limit);
+            }
+            TranslationStep::Layer(layer) => {
+                let path = layer.node.path();
+                let mut next = Vec::new();
+                for fragment in &fragments {
+                    for range in &layer.ranges {
+                        let Some((start, len)) = intersect_ranges(
+                            fragment.device_start,
+                            fragment.len,
+                            range.parent_start,
+                            range.len,
+                        ) else {
+                            continue;
+                        };
+                        next.push(WindowFragment {
+                            device_start: shifted(
+                                range.child_start,
+                                start - range.parent_start,
+                                &path,
+                            )?,
+                            phys_start: shifted(
+                                fragment.phys_start,
+                                start - fragment.device_start,
+                                &path,
+                            )?,
+                            len,
+                        });
+                    }
+                }
+                fragments = next;
             }
         }
-        fragments = next;
     }
 
     if fragments.is_empty() {
@@ -484,6 +591,24 @@ fn intersect_ranges(
     let start = first_start.max(second_start);
     let last = (first_start + (first_len - 1)).min(second_start + (second_len - 1));
     (start <= last).then(|| (start, last - start + 1))
+}
+
+/// Keeps only the parts of each fragment an identity link can pass on.
+///
+/// The link carries the same number on both sides, so the shared interval is
+/// intersected with the representable range instead of truncating any address
+/// bit; a fragment that starts above the limit is unreachable through that link.
+fn retain_reachable(fragments: &mut Vec<WindowFragment>, limit: u64) {
+    fragments.retain_mut(|fragment| {
+        if fragment.device_start > limit {
+            return false;
+        }
+        let last = fragment.device_start + (fragment.len - 1);
+        if last > limit {
+            fragment.len = limit - fragment.device_start + 1;
+        }
+        true
+    });
 }
 
 /// Adds a validated in-range offset to an address.

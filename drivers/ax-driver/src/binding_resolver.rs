@@ -518,6 +518,14 @@ mod dma_coherency_fdt_tests {
             "windows-narrow-overflow",
             &["does not fit", "narrow-overflow-bus"],
         );
+        assert_windows(
+            &windows,
+            "windows-narrow-identity",
+            &[
+                (0x1_0000_0000, 0x0001_0000, 0x1000),
+                (0x2_0000_0000, 0x8000_0000, 0x8000_0000),
+            ],
+        );
     }
 
     fn dma_coherency_fdt() -> Fdt {
@@ -900,6 +908,43 @@ mod dma_coherency_fdt_tests {
             &[0xffff_f000, 0x0000, 0x0000, 0x2000],
         );
         fdt.add_node(narrow_overflow, window_device("windows-narrow-overflow"));
+
+        // A pure 64-bit upstream window reaching a bus with a single child
+        // address cell: only the part that bus can express survives, the
+        // fragment that starts above `u32::MAX` is unreachable, and the
+        // surviving windows stay separate.
+        let wide_window = fdt.add_node(root, Node::new("wide-window-bus"));
+        set_cells(fdt, wide_window, "#address-cells", &[2]);
+        set_cells(fdt, wide_window, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            wide_window,
+            "dma-ranges",
+            &[
+                0,
+                0x0001_0000,
+                0x1,
+                0x0000_0000,
+                0,
+                0x1000, // whole range reachable
+                0,
+                0x8000_0000,
+                0x2,
+                0x0000_0000,
+                0x1,
+                0x0000_0000, // crosses 4 GiB
+                0x2,
+                0x0000_0000,
+                0x3,
+                0x0000_0000,
+                0,
+                0x1000, // above 4 GiB only
+            ],
+        );
+        let narrow_identity = fdt.add_node(wide_window, Node::new("narrow-identity-bus"));
+        set_cells(fdt, narrow_identity, "#address-cells", &[1]);
+        set_cells(fdt, narrow_identity, "#size-cells", &[1]);
+        fdt.add_node(narrow_identity, window_device("windows-narrow-identity"));
     }
 
     fn window_device(name: &str) -> Node {
