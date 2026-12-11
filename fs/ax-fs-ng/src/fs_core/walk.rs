@@ -235,7 +235,12 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         follow_final: bool,
     ) -> VfsResult<ControlFlow<T, Location>> {
         if path.as_str().is_empty() {
-            return Ok(ControlFlow::Continue(self.context.current_dir().clone()));
+            let selected = self.context.current_dir().clone();
+            {
+                let read = selected.mountpoint().domain().read_namespace();
+                selected.validate_namespace_origin_in(read.access())?;
+            }
+            return Ok(ControlFlow::Continue(selected));
         }
         let prepared = self.prepare(path, WalkIntent::lookup(follow_final))?;
         {
@@ -260,6 +265,9 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
     ) -> VfsResult<PreparedPath<T>> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound);
+        }
+        if path.is_absolute() && self.flags.contains(ResolveFlags::BENEATH) {
+            return Err(VfsError::CrossesDevices);
         }
         // Absolute requests select the effective root, not the cwd/dirfd.
         // Relative requests retain a covered held start without following its cover.
@@ -520,23 +528,40 @@ impl PathWalk<'_, '_, '_> {
             return Ok(link);
         }
         let parent = self.context.current_dir().clone();
+        let domain = parent.mountpoint().domain().clone();
+        let epoch = {
+            let read = domain.read_namespace();
+            parent.validate_namespace_origin_in(read.access())?;
+            link.validate_namespace_origin_in(read.access())?;
+            read.epoch()
+        };
         let tail = WalkTail::initial(true).nested();
-        match self.follow_link(&parent, &link, tail, true)? {
-            FollowTarget::Path(text) => {
-                let epoch = parent.mountpoint().domain().read_namespace().epoch();
-                match self.resolve_core(
-                    parent,
-                    Segment::new(Cow::Owned(text), tail),
-                    WalkIntent::lookup(true),
-                    epoch,
-                )? {
-                    WalkTarget::Existing(location) => Ok(location),
-                    WalkTarget::Missing { .. } => Err(VfsError::NotFound),
-                    WalkTarget::Terminal(never) => match never {},
-                }
-            }
-            FollowTarget::Jump(target) => Ok(target),
+        let target = match self.follow_link(&parent, &link, tail, true)? {
+            FollowTarget::Path(text) => self.resolve_core(
+                parent.clone(),
+                Segment::new(Cow::Owned(text), tail),
+                WalkIntent::lookup(true),
+                epoch,
+            )?,
+            FollowTarget::Jump(target) => WalkTarget::Existing(target),
             FollowTarget::Terminal(never) => match never {},
+        };
+        let prepared = PreparedPath {
+            start: parent,
+            effective_root: self.root().clone(),
+            flags: self.flags,
+            epoch,
+            target,
+            searched: core::mem::take(&mut self.searched),
+        };
+        {
+            let read = domain.read_if_epoch(epoch)?;
+            prepared.validate_in(read.access())?;
+        }
+        match prepared.target {
+            WalkTarget::Existing(location) => Ok(location),
+            WalkTarget::Missing { .. } => Err(VfsError::NotFound),
+            WalkTarget::Terminal(never) => match never {},
         }
     }
 }
