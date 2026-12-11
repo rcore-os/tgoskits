@@ -53,7 +53,7 @@ impl RgaBackend for Rga3Backend {
         Err(RgaError::Unsupported)
     }
 
-    fn submit(&mut self, _op: &RgaOperation) -> Result<()> {
+    unsafe fn submit(&mut self, _op: &RgaOperation) -> Result<()> {
         Err(RgaError::Unsupported)
     }
 

@@ -230,10 +230,12 @@ fn thead_dcache_range(op: DCacheOp, vaddr: usize, size: usize) {
     if matches!(op, DCacheOp::Clean | DCacheOp::CleanInvalidate) {
         riscv_dma_fence();
     }
-    let operation = if matches!(op, DCacheOp::Clean) {
-        TheadDataCacheOperation::Clean
-    } else {
-        TheadDataCacheOperation::CleanInvalidate
+    let operation = match op {
+        DCacheOp::Clean => TheadDataCacheOperation::Clean,
+        // Discarding the CPU copy must not write stale data back over the
+        // device-owned buffer, so post-device invalidation never cleans first.
+        DCacheOp::Invalidate => TheadDataCacheOperation::Invalidate,
+        DCacheOp::CleanInvalidate => TheadDataCacheOperation::CleanInvalidate,
     };
     // SAFETY: the platform selected T-Head support and retains the mapped DMA
     // buffer's physical lines until the surrounding direction fences complete.

@@ -4,30 +4,90 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use core::{num::NonZeroUsize, ptr::NonNull};
+use core::{
+    alloc::Layout,
+    num::{NonZeroU64, NonZeroUsize},
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 mod op;
 
+mod access;
+mod address;
 mod array;
 mod common;
 mod dbox;
 mod def;
+mod mapping;
 mod owned;
 mod pool;
 mod streaming;
 
+pub use access::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState};
+pub use address::*;
 pub use array::*;
 pub use dbox::*;
 pub use def::*;
+pub use mapping::{
+    CpuMemoryType, DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess,
+    DmaSharedMappingBacking,
+};
 pub use op::DmaOp;
 pub use owned::*;
 pub use pool::*;
 pub use streaming::*;
 
+/// Identity of one [`DeviceDma`] capability instance.
+///
+/// The value is opaque: it cannot be constructed outside this crate and is
+/// never read as an integer. It is deliberately independent of
+/// [`DmaDomainId`], the DMA address mask and coherency, so two capabilities
+/// that share a backend and an identical description stay distinct devices.
+/// Every construction reserves its own identifier, which no later construction
+/// can receive, whether or not the capability it names is still alive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DmaDeviceScope(NonZeroUsize);
+
+/// Last issued scope identifier.
+///
+/// Zero means that no scope was issued yet and is never handed out, so every
+/// scope is non-zero.
+static NEXT_DEVICE_SCOPE: AtomicUsize = AtomicUsize::new(0);
+
+impl DmaDeviceScope {
+    /// Reserves an identifier that no other capability can ever receive.
+    ///
+    /// Identifiers are handed out monotonically and are never reused, even
+    /// after the owning capability is dropped. Running out of identifiers
+    /// fails here instead of wrapping and silently aliasing a capability that
+    /// already owns one.
+    fn reserve() -> Self {
+        let mut issued = NEXT_DEVICE_SCOPE.load(Ordering::Relaxed);
+        loop {
+            let next = issued
+                .checked_add(1)
+                .expect("DMA device scope identifiers are exhausted");
+            match NEXT_DEVICE_SCOPE.compare_exchange_weak(
+                issued,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Self(NonZeroUsize::new(next).expect("DMA device scope is non-zero"));
+                }
+                Err(observed) => issued = observed,
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DeviceDma {
     backend: DmaBackend,
     info: DmaDeviceInfo,
+    scope: DmaDeviceScope,
 }
 
 #[derive(Clone)]
@@ -47,6 +107,7 @@ impl DeviceDma {
         Self {
             info,
             backend: DmaBackend::Static(op),
+            scope: DmaDeviceScope::reserve(),
         }
     }
 
@@ -60,6 +121,7 @@ impl DeviceDma {
         Ok(Self {
             info,
             backend: DmaBackend::Shared(op),
+            scope: DmaDeviceScope::reserve(),
         })
     }
 
@@ -74,7 +136,18 @@ impl DeviceDma {
         Self {
             backend: self.backend.clone(),
             info: self.info.with_constraints(constraints),
+            scope: self.scope,
         }
+    }
+
+    /// Returns whether `other` is the same DMA capability instance.
+    ///
+    /// Clones and [`DeviceDma::with_constraints`] results report `true`. Two
+    /// capabilities built from the same backend and an identical
+    /// [`DmaDeviceInfo`] report `false`, so device domain, coherency and
+    /// address constraints cannot be used to recognise a device.
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.scope == other.scope
     }
 
     pub const fn info(&self) -> DmaDeviceInfo {
@@ -85,12 +158,52 @@ impl DeviceDma {
         self.op().page_size()
     }
 
+    /// Reports the effective placement limits of this verified direct binding.
+    ///
+    /// The returned windows are suitable for planning a physical allocation or
+    /// translating already owned pages. They do not grant access to any memory.
+    pub fn direct_placement(
+        &self,
+        size: NonZeroUsize,
+    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
+        let info = self.info();
+        if info.domain() != DmaDomainId::Direct {
+            return Err(DmaError::DomainMismatch {
+                requested: DmaDomainId::Direct,
+                backend: info.domain(),
+            });
+        }
+        self.op().direct_placement(size, info.constraints())
+    }
+
+    /// Computes the device address of an already owned contiguous physical range.
+    ///
+    /// Only a verified direct binding can provide this address. The caller
+    /// must retain the backing memory and track access with a mapping and
+    /// lease before giving the address to hardware.
+    pub fn translate_direct_range(
+        &self,
+        start: DmaPhysAddr,
+        len: NonZeroU64,
+    ) -> Result<DmaAddr, DmaError> {
+        let size = usize::try_from(len.get())
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or(DmaError::DirectLengthTooLarge { len: len.get() })?;
+        let (windows, effective) = self.direct_placement(size)?;
+        let addr = windows.map_range(start, len, effective)?;
+        let constraints = self.info().constraints();
+        check_dma_range(addr, size.get(), constraints)?;
+        check_dma_align(addr, constraints.align)?;
+        Ok(addr)
+    }
+
     pub(crate) unsafe fn alloc_contiguous(
         &self,
         layout: core::alloc::Layout,
     ) -> Result<DmaAllocHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(layout.align());
+        constraints.align = dma_alignment(constraints.align, layout.align())?;
         let res = unsafe { self.op().try_alloc_contiguous(constraints, layout) }?;
         match self.check_alloc_handle(&res, constraints) {
             Ok(()) => Ok(res),
@@ -115,7 +228,7 @@ impl DeviceDma {
         layout: core::alloc::Layout,
     ) -> Result<DmaAllocHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(layout.align());
+        constraints.align = dma_alignment(constraints.align, layout.align())?;
         let res = match self.info.coherency() {
             DmaCoherency::Coherent => unsafe {
                 self.op().try_alloc_contiguous(constraints, layout)
@@ -165,7 +278,7 @@ impl DeviceDma {
         direction: DmaDirection,
     ) -> Result<DmaMapHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(align);
+        constraints.align = dma_alignment(constraints.align, align)?;
         let res = unsafe { self.op().map_streaming(constraints, addr, size, direction) }?;
         match self.check_map_handle(&res, constraints) {
             Ok(()) => Ok(res),
@@ -365,6 +478,16 @@ impl DeviceDma {
     }
 }
 
+/// Validates both alignments before taking the stricter one.
+///
+/// Taking the numerical maximum alone could turn an invalid alignment into a
+/// legal one that is not a multiple of the original. Zero adds no constraint.
+fn dma_alignment(base: usize, requested: usize) -> Result<usize, DmaError> {
+    let base = Layout::from_size_align(0, base.max(1))?.align();
+    let requested = Layout::from_size_align(0, requested.max(1))?.align();
+    Ok(base.max(requested))
+}
+
 fn check_dma_range(
     addr: DmaAddr,
     size: usize,
@@ -396,7 +519,7 @@ fn check_dma_range(
     if let Some(boundary) = constraints.boundary
         && size > 0
     {
-        let boundary = boundary as u64;
+        let boundary = boundary.max(1) as u64;
         let end = start + size.saturating_sub(1) as u64;
         if start / boundary != end / boundary {
             return Err(DmaError::BoundaryCross {

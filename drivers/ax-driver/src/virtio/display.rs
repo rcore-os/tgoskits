@@ -6,26 +6,174 @@ use alloc::{boxed::Box, format, string::ToString, sync::Arc};
 use core::{
     cell::UnsafeCell,
     hint::spin_loop,
+    num::NonZeroUsize,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_sync::PreemptIrqSaveGuard;
-use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
-use rdif_display::DisplayController;
-use rdif_gpu::{BusIdentity, GpuIrqEndpoint, GpuIrqEvent, PciIdentity};
+use dma_api::{
+    DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping, DmaSharedMappingBacking,
+};
+use rdif_display::transaction;
+use rdif_pcie::PciAddress;
 use rdrive::{PlatformDevice, probe::OnProbeError};
-#[cfg(feature = "pci")]
-use virtio_drivers::transport::DeviceType;
 use virtio_drivers::{
     PhysAddr, Result as VirtIoResult,
     transport::{DeviceStatus, InterruptStatus, Transport},
 };
-use virtio_gpu::{VirtIoGpu, VirtIoGpuDevice};
+use virtio_gpu::{
+    VirtIoGpu,
+    legacy_display::DisplayController,
+    render::{
+        BusIdentity, GpuIrqEndpoint, GpuIrqEvent, PciIdentity, RenderDevice, VirtIoGpuDevice,
+    },
+};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::{BindingInfo, display::PlatformDeviceGpu, virtio::VirtIoHalImpl};
+use crate::{
+    BindingInfo,
+    display::{GraphicsOwner, PlatformDeviceGraphics},
+    virtio::VirtIoHalImpl,
+};
 #[cfg(feature = "pci")]
 use crate::{PciIrqRequirement, binding_info_from_pci};
+
+struct VirtioGraphics<H: virtio_drivers::Hal, T: Transport> {
+    // Drop the interrupt mask owner before tearing down the transport.
+    intx: Option<crate::pci::VirtioPciIntxControl>,
+    device: VirtIoGpuDevice<H, T>,
+    native_display: bool,
+}
+
+impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> rdrive::DriverGeneric
+    for VirtioGraphics<H, T>
+{
+    fn name(&self) -> &str {
+        rdrive::DriverGeneric::name(&self.device)
+    }
+}
+
+impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOwner
+    for VirtioGraphics<H, T>
+{
+    fn gpu(&mut self) -> Option<&mut dyn RenderDevice> {
+        Some(&mut self.device)
+    }
+
+    fn take_irq_endpoint(&mut self) -> Option<Box<dyn GpuIrqEndpoint>> {
+        self.device.take_irq_endpoint()
+    }
+
+    fn display(&mut self) -> Option<&mut dyn DisplayController> {
+        if self.native_display {
+            None
+        } else {
+            Some(&mut self.device)
+        }
+    }
+
+    fn select_native_display(&mut self) -> Result<(), transaction::DisplayError> {
+        self.device.enable_transaction_display()?;
+        self.native_display = true;
+        Ok(())
+    }
+
+    fn native_display(&mut self) -> Option<&mut dyn transaction::DisplayController> {
+        if self.native_display {
+            Some(&mut self.device)
+        } else {
+            None
+        }
+    }
+
+    fn render_image_view(
+        &mut self,
+        buffer: virtio_gpu::render::BufferHandle,
+        layout: &transaction::ImageLayout,
+    ) -> Result<transaction::DisplayImageId, transaction::DisplayError> {
+        self.device.display_image_from_resource(buffer, layout)
+    }
+
+    fn native_display_work_pending(&self) -> bool {
+        self.device.display_has_deferred_work()
+    }
+
+    fn allocate_display_mapping(
+        &self,
+        len: NonZeroUsize,
+        align: usize,
+    ) -> Result<DmaMapping, transaction::DisplayError> {
+        self.device.allocate_display_mapping(len, align)
+    }
+
+    unsafe fn import_shared_display_mapping(
+        &self,
+        backing: Box<dyn DmaSharedMappingBacking>,
+    ) -> Result<DmaMapping, transaction::DisplayError> {
+        // SAFETY: the caller verified access by this same registered owner.
+        unsafe { self.device.import_shared_display_mapping(backing) }
+    }
+
+    fn request_native_display_stop(&mut self) {
+        if self.native_display {
+            drop(self.intx.take());
+            // Native selection cannot be undone on this owner.
+            let _ = self.device.request_display_stop();
+        }
+    }
+
+    fn native_display_stopped(&self) -> bool {
+        self.device.display_stop_confirmed()
+    }
+
+    fn enable_irq_source(&mut self) {
+        if let Some(intx) = self.intx.as_mut() {
+            intx.enable();
+        }
+    }
+
+    fn try_stop_dma(&mut self) -> bool {
+        // Disabling this source does not disable another PCI device's action
+        // on the shared line. MMIO IRQ handlers can still ack during reset.
+        drop(self.intx.take());
+        self.device.try_stop_dma().is_ok()
+    }
+}
+
+struct TransportOptions {
+    doorbell: bool,
+    intx: Option<crate::pci::VirtioPciIntxControl>,
+    cursor_copy_instance: Option<PciAddress>,
+}
+
+fn configured_cursor_copy_address() -> Option<PciAddress> {
+    let value = option_env!("TGOS_VIRTIO_GPU_CURSOR_COPY_PCI").filter(|s| !s.is_empty())?;
+    let address = parse_pci_address(value);
+    if address.is_none() {
+        log::warn!(
+            "virtio-gpu: ignoring invalid TGOS_VIRTIO_GPU_CURSOR_COPY_PCI; expected ssss:bb:dd.f"
+        );
+    }
+    address
+}
+
+fn parse_pci_address(value: &str) -> Option<PciAddress> {
+    let (segment, bdf) = value.split_once(':')?;
+    let (bus, slot) = bdf.split_once(':')?;
+    let (device, function) = slot.split_once('.')?;
+    if [segment.len(), bus.len(), device.len(), function.len()] != [4, 2, 2, 1]
+        || ![segment, bus, device, function]
+            .iter()
+            .all(|field| field.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let segment = u16::from_str_radix(segment, 16).ok()?;
+    let bus = u8::from_str_radix(bus, 16).ok()?;
+    let device = u8::from_str_radix(device, 16).ok()?;
+    let function = u8::from_str_radix(function, 16).ok()?;
+    (device < 32 && function < 8).then(|| PciAddress::new(segment, bus, device, function))
+}
 
 #[cfg(feature = "pci")]
 crate::model_register!(
@@ -52,24 +200,27 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     // The hostmem shared-memory region (VIRTIO_GPU_SHM_ID_HOST_VISIBLE) backs
     // mappable blob resources; absent on plain 2D devices, in which case the
     // 3D face degrades to "no mappable blobs".
-    let (transport, shm) = crate::pci::take_virtio_transport_masked_with_shm(
-        probe.endpoint_mut(),
-        DeviceType::GPU,
-        1,
-    )?;
-    let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Optional)?;
-    let coherency = if probe.info().dma_coherent {
+    let pci_info = probe.info();
+    let info = binding_info_from_pci(pci_info, PciIrqRequirement::Optional)?;
+    let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
+    let coherency = if pci_info.dma_coherent {
         DmaCoherency::Coherent
     } else {
         DmaCoherency::NonCoherent
     };
     register_transport_prepared(
         probe.into_platform_device(),
-        transport,
-        shm,
+        taken.transport,
+        taken.shm,
         info,
         coherency,
         bus,
+        TransportOptions {
+            doorbell: taken.cursor_notify,
+            intx: Some(taken.intx),
+            cursor_copy_instance: configured_cursor_copy_address()
+                .filter(|address| *address == pci_info.address),
+        },
     )
 }
 
@@ -86,6 +237,11 @@ pub fn register_transport<T: Transport + Send + 'static>(
         BusIdentity::Platform {
             name: "virtio-gpu".to_string(),
             compatible: Some("virtio,mmio".to_string()),
+        },
+        TransportOptions {
+            doorbell: false,
+            intx: None,
+            cursor_copy_instance: None,
         },
     )
 }
@@ -106,6 +262,11 @@ pub fn register_transport_with_info<T: Transport + Send + 'static>(
             name: "virtio-gpu".to_string(),
             compatible: Some("virtio,mmio".to_string()),
         },
+        TransportOptions {
+            doorbell: true,
+            intx: None,
+            cursor_copy_instance: None,
+        },
     )
 }
 
@@ -116,6 +277,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     info: BindingInfo,
     coherency: DmaCoherency,
     bus: BusIdentity,
+    cursor: TransportOptions,
 ) -> Result<(), OnProbeError> {
     let dma = axklib::dma::device(DmaDeviceInfo::new(
         DmaDomainId::Direct,
@@ -126,7 +288,16 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // The monotonic clock bounds the driver's blocking waits (`wait_fence`,
     // teardown drains), so a stalled host unwedges the holder of the GPU lock
     // with a typed timeout instead of spinning forever.
-    let mut raw = VirtIoGpu::<VirtIoHalImpl, _>::new(transport, axklib::time::monotonic_nanos)
+    // Queue 0 and queue 1 share the transport's queue IRQ bit; the hard
+    // IRQ acknowledges it once and defers drainage to the task owner.
+    // Leave PCI INTx masked until the runtime installs its shared handler.
+    // These checks establish transport availability, not backend semantics.
+    let init = if cursor.doorbell && info.irq().is_some() && coherency == DmaCoherency::Coherent {
+        VirtIoGpu::<VirtIoHalImpl, _>::new_with_cursor
+    } else {
+        VirtIoGpu::<VirtIoHalImpl, _>::new
+    };
+    let mut raw = init(transport, axklib::time::monotonic_nanos)
         .map_err(|error| OnProbeError::other(format!("virtio-gpu init: {error:?}")))?;
     if let Some(region) = shm {
         log::info!(
@@ -142,10 +313,32 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     let mut identity = VirtIoGpuDevice::<VirtIoHalImpl, SharedGpuTransport<T>>::virtual_identity();
     identity.bus = bus;
     identity.modalias = Some("platform:virtio-gpu".to_string());
-    let device = VirtIoGpuDevice::new(raw, dma.info().domain(), identity, Some(irq_endpoint))
+    let mut device = VirtIoGpuDevice::new_with_dma(raw, dma.clone(), identity, Some(irq_endpoint))
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
+    if let Some(address) = cursor.cursor_copy_instance {
+        // SAFETY: only PCI probe can supply this match. The deployment owner
+        // compiled the assertion for this exact endpoint and must preserve
+        // the audited backend and its cursor-copy completion across the
+        // lifetime of the owner. The address selects it; it is not evidence.
+        match unsafe { device.bind_cursor_copy_completion() } {
+            Ok(()) => log::info!("virtio-gpu: cursor-copy contract bound for PCI {address}"),
+            Err(error) => {
+                log::warn!(
+                    "virtio-gpu: cursor-copy contract unavailable for PCI {address}: {error}"
+                )
+            }
+        }
+    }
     let count = device.output_count();
-    let irq = platform.register_gpu_display_with_info(device, dma, info);
+    let irq = platform.register_graphics(
+        VirtioGraphics {
+            device,
+            intx: cursor.intx,
+            native_display: false,
+        },
+        dma,
+        info,
+    );
     log::info!("registered virtio GPU outputs={count} irq={irq:?}");
     Ok(())
 }

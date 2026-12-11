@@ -64,7 +64,7 @@ pub fn register_transport_with_info<T: Transport + 'static>(
 
 struct VirtIoInputDevice<T: Transport + 'static> {
     // Drop masks the function before the raw driver's queues are released.
-    intx: Option<crate::pci::InputIntxControl>,
+    intx: Option<crate::pci::VirtioPciIntxControl>,
     raw: VirtIOInput<VirtIoHalImpl, T>,
     device_id: InputDeviceId,
     name: String,

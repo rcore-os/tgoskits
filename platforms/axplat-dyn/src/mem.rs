@@ -121,6 +121,9 @@ impl MemIf for MemIfImpl {
         RAM_LIST.call_once(|| {
             let mut list = Vec::new();
             for r in somehal::mem::memory_map() {
+                // Only `Free` is allocatable. Firmware `no-map` memory is
+                // deliberately absent here and from the reserved list below: it
+                // is neither allocatable RAM nor a range the kernel may map.
                 if matches!(r.memory_type, MemoryType::Free) {
                     list.push((r.physical_start, r.size_in_bytes)).unwrap();
                 }
@@ -138,15 +141,21 @@ impl MemIf for MemIfImpl {
         RESERVED_LIST.call_once(|| {
             let mut list = Vec::new();
             for r in somehal::mem::memory_map() {
-                if matches!(
-                    r.memory_type,
+                match r.memory_type {
+                    // Reserved RAM that the kernel maps directly.
                     MemoryType::Reserved
-                        | MemoryType::KImage
-                        | MemoryType::PerCpuData
-                        | MemoryType::BootData
-                        | MemoryType::BootReclaimable
-                ) {
-                    push_non_overlapping(&mut list, (r.physical_start, r.size_in_bytes));
+                    | MemoryType::KImage
+                    | MemoryType::PerCpuData
+                    | MemoryType::BootData
+                    | MemoryType::BootReclaimable => {
+                        push_non_overlapping(&mut list, (r.physical_start, r.size_in_bytes));
+                    }
+                    // Firmware `no-map` memory must stay outside the kernel
+                    // direct map, and `Ram` is the address-space envelope rather
+                    // than an owned range.
+                    MemoryType::ReservedNoMap | MemoryType::Ram => {}
+                    // Free RAM and device windows have their own lists.
+                    MemoryType::Free | MemoryType::Mmio => {}
                 }
             }
             #[cfg(target_arch = "x86_64")]

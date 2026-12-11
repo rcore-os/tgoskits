@@ -39,12 +39,18 @@
 //! ```
 
 #![no_std]
+// The DMA backend boxes its release records fallibly: a record that cannot be
+// allocated must fail the request instead of aborting the kernel, and it must be
+// reserved before a platform mapping starts owning pages that only that record can
+// release.
+#![feature(allocator_api)]
 // #![allow(missing_docs)]
 
 extern crate alloc;
 
 use core::{ptr::NonNull, time::Duration};
 
+pub use ax_alloc::PageRequest;
 pub use ax_memory_addr::{PhysAddr, VirtAddr};
 pub use irq_framework::{
     AutoEnable as IrqAutoEnable, BoxedIrqHandler, ConcurrentBoxedIrqHandler, CpuId as IrqCpuId,
@@ -179,6 +185,31 @@ pub trait Klib {
 
     /// Releases pages previously allocated by [`Klib::dma_alloc_pages`].
     fn dma_dealloc_pages(addr: NonNull<u8>, num_pages: usize);
+
+    /// Reports whether the cache maintenance operations of this platform are real.
+    ///
+    /// [`Klib::dma_cache_clean`], [`Klib::dma_cache_invalidate`] and
+    /// [`Klib::dma_cache_clean_invalidate`] have empty default bodies, so a
+    /// platform that does not implement them answers `false` here. A DMA backend
+    /// then refuses to hand cacheable memory to a non-coherent device instead of
+    /// publishing a buffer whose ownership transition no cache operation can
+    /// enforce.
+    fn dma_has_cache_maintenance() -> bool;
+
+    /// Allocates one contiguous run with canonical non-cacheable CPU attributes.
+    ///
+    /// `request` describes physical placement, independent of any device address.
+    /// A direct backend derives it from its verified bus window; an IOMMU backend
+    /// allocates physical backing before installing its own translations. The run
+    /// must satisfy the request without exposing allocator padding.
+    ///
+    /// The returned owner keeps the actual pages and attributes together. Only
+    /// [`crate::dma::NonCacheableDmaOwner::release`] may return them to the page
+    /// allocator after use; implementations must not add an uncached alias of
+    /// memory that keeps an incompatible cacheable mapping.
+    fn dma_alloc_non_cacheable(
+        request: PageRequest,
+    ) -> KlibResult<alloc::boxed::Box<dyn crate::dma::NonCacheableDmaOwner>>;
 
     /// Busy-wait the current execution context for the provided duration.
     ///

@@ -309,6 +309,8 @@ flowchart LR
     Nodes --> Requests --> Ram --> Replacement --> Host --> Declared --> Allow --> Resolve
 ```
 
+设备选择和 slot claim 不自行授权 HPA。真实 MMIO 由平台/设备资源 owner 签发 grant；GPA reservation 与模拟区不形成直映。支持动态直映的设备只持 `GuestMappingPort`，从真实 backing grant 派生 lease 并提交给 VM control owner。见 [Stage-2 资源授权与退休](../../../design/axvisor-stage2-ownership.md)。
+
 这种顺序有两个重要结果：
 
 - 普通虚拟设备和 host passthrough 使用同一套冲突检查，MMIO 重叠会在 prepare 阶段失败。

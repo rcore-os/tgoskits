@@ -90,6 +90,29 @@ pub fn boot_stack_bounds(cpu_id: usize) -> (VirtAddr, usize) {
     crate::platform::boot_stack_bounds(cpu_id)
 }
 
+/// Reports whether the selected platform backend executes data-cache
+/// maintenance for [`dcache_range`] requests instead of a barrier alone.
+///
+/// The answer is forwarded from the dynamic platform selected for the build.
+/// Host and unit-test builds have no running platform backend and report
+/// `false` instead of claiming a capability nothing can execute.
+///
+/// The answer covers the maintenance backend only. It does not prove that a
+/// device attached to the range is cache-incoherent, that the caller's address
+/// is reachable by the issued instruction, that the caller owns every
+/// intersected cache line, or that a virtual range maps to physically
+/// contiguous memory; callers remain responsible for those transfer
+/// preconditions.
+pub fn has_dma_cache_maintenance() -> bool {
+    #[cfg(any(test, feature = "host-test"))]
+    {
+        false
+    }
+
+    #[cfg(not(any(test, feature = "host-test")))]
+    crate::platform::has_dma_cache_maintenance()
+}
+
 /// Fills the `.bss` section with zeros.
 ///
 /// It requires the symbols `_sbss` and `_ebss` to be defined in the linker script.

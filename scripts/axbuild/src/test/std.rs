@@ -50,11 +50,11 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     },
 ];
 
-// Exercise the rdif implementation under its real feature profile.
+// Exercise the managed VirtIO GPU implementation under its real feature profile.
 const VIRTIO_GPU_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
-    name: "rdif",
+    name: "render",
     no_default_features: false,
-    features: &["rdif"],
+    features: &["render"],
 }];
 
 const ACPICA_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
@@ -420,7 +420,6 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "scope-local"
         | "ax-sync"
         | "ax-display"
-        | "ax-drm"
         | "ax-input"
         | "ax-ipi"
         | "ax-log"
@@ -629,9 +628,9 @@ mod tests {
     #[test]
     fn profile_invocation_contains_only_real_feature_selection() {
         let profile = PackageFeatureProfile {
-            name: "rdif",
+            name: "render",
             no_default_features: true,
-            features: &["rdif"],
+            features: &["render"],
         };
 
         assert_eq!(
@@ -642,7 +641,7 @@ mod tests {
                 "alpha",
                 "--no-default-features",
                 "--features",
-                "rdif"
+                "render"
             ]
         );
     }

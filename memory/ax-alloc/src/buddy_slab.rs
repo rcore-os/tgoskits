@@ -1,18 +1,26 @@
 //! Memory allocator implementation backed by `buddy-slab-allocator`.
 
+use alloc::vec::Vec;
 use core::{
     alloc::{GlobalAlloc, Layout},
+    num::NonZeroUsize,
+    ops::Range,
     ptr::NonNull,
     slice,
 };
 
+use ax_memory_addr::{PhysAddr, VirtAddr};
 use ax_sync::{PreemptIrqSaveGuard, RawSpinLock};
 use buddy_slab_allocator::{
-    GlobalAllocator as InnerAllocator, RemoteFreeHint, SizeClass, SlabAllocResult, SlabAllocator,
-    SlabDeallocResult, SlabPoolTrait, SlabTrait, interface::BuddySlabIf,
+    AllocatedBlock, GlobalAllocator as InnerAllocator, PageConstraints, PlacementPreference,
+    RemoteFreeHint, SizeClass, SlabAllocResult, SlabAllocator, SlabDeallocResult, SlabPoolTrait,
+    SlabTrait, buddy::MAX_ORDER, interface::BuddySlabIf,
 };
 
-use super::{AllocResult, AllocatorOps, UsageKind, Usages};
+use super::{
+    AllocError, AllocResult, UsageKind, Usages,
+    page::{OwnedPages, PageLayout, PageRequest, PageSegment, Placement},
+};
 
 /// The global allocator instance for buddy-slab mode.
 #[cfg_attr(
@@ -215,7 +223,7 @@ impl GlobalAllocator {
         let result =
             crate::retry_after_registered_reclaim(crate::layout_reclaim_pages(layout), || {
                 let _heap = self.heap_gate.lock_irqsave();
-                self.inner.alloc(layout).map_err(crate::AllocError::from)
+                self.inner.alloc(layout).map_err(AllocError::from)
             });
         if result.is_ok() {
             self.usages
@@ -236,66 +244,178 @@ impl GlobalAllocator {
             .dealloc(UsageKind::RustHeap, layout.size());
     }
 
-    /// Allocates contiguous pages.
-    pub fn alloc_pages(
+    /// Allocates the pages described by `request`.
+    ///
+    /// The returned owner releases every block when dropped. Allocation does
+    /// not zero memory. A contiguous request is served by one block of the next
+    /// power of two page count; a scatter request is filled greedily, each round
+    /// taking the largest block that still fits the remaining pages. A failed
+    /// attempt releases the blocks and the accounting it already took before the
+    /// bounded reclaim retry runs.
+    pub fn allocate_pages(&'static self, request: PageRequest) -> AllocResult<OwnedPages> {
+        request.validate()?;
+        let requested_pages = request.count.get();
+        // Each attempt hands back the blocks it already took, without holding
+        // the backend lock, before the reclaim callback runs.
+        let storage = crate::retry_after_registered_reclaim(requested_pages, || {
+            self.attempt_pages(&request)
+        })?;
+        Ok(OwnedPages::new(
+            self,
+            request.usage,
+            requested_pages,
+            storage,
+        ))
+    }
+
+    /// Runs one allocation attempt for a validated request.
+    fn attempt_pages(&self, request: &PageRequest) -> AllocResult<PagesStorage> {
+        match request.layout {
+            PageLayout::Contiguous => self.attempt_contiguous(request),
+            PageLayout::Scatter => self.attempt_scatter(request),
+        }
+    }
+
+    fn attempt_contiguous(&self, request: &PageRequest) -> AllocResult<PagesStorage> {
+        let order = contiguous_order(request.count.get())?;
+        let block = self.acquire_block(order, request)?;
+        Ok(PagesStorage::Single(block))
+    }
+
+    /// Fills a scatter request with the largest block each round can hold.
+    ///
+    /// An order that cannot be served falls back to the next smaller order, so
+    /// physical fragmentation costs segments rather than failing the request.
+    /// Any other error, and an order zero failure, releases the whole attempt.
+    fn attempt_scatter(&self, request: &PageRequest) -> AllocResult<PagesStorage> {
+        let requested_pages = request.count.get();
+        let mut attempt = PartialBlocks::new(self, request.usage);
+        // The worst case is one block per requested page. Reserving it before
+        // any block is taken keeps descriptor allocation off the backend lock.
+        attempt.reserve(requested_pages)?;
+
+        let mut remaining = requested_pages;
+        while remaining > 0 {
+            let mut order = scatter_order(remaining);
+            loop {
+                match self.acquire_block(order, request) {
+                    Ok(block) => {
+                        remaining -= block_pages(&block);
+                        attempt.push(block);
+                        break;
+                    }
+                    Err(AllocError::NoMemory) if order > 0 => order -= 1,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(attempt.into_storage())
+    }
+
+    /// Acquires one block of `order` under the request's placement rule.
+    ///
+    /// [`Placement::Anywhere`] tries high physical memory first and only then
+    /// allocates anywhere. An explicit [`Placement::Within`] is passed to the
+    /// backend as the requested byte range and is never widened, so a request
+    /// that does not fit its range fails.
+    fn acquire_block(&self, order: usize, request: &PageRequest) -> AllocResult<AllocatedBlock> {
+        match request.placement {
+            Placement::Within(range) => self.acquire_placed_block(
+                order,
+                block_constraints(request, Some(range.start.as_usize()..range.end.as_usize())),
+                PlacementPreference::HighestPhysical,
+                request.usage,
+            ),
+            Placement::Anywhere => match preferred_high_physical_range() {
+                Some(window) => match self.acquire_placed_block(
+                    order,
+                    block_constraints(request, Some(window)),
+                    PlacementPreference::HighestPhysical,
+                    request.usage,
+                ) {
+                    Err(AllocError::NoMemory) => self.acquire_unrestricted_block(order, request),
+                    result => result,
+                },
+                // The preferred window does not fit this address width, so
+                // there is nothing to prefer: go straight to the unrestricted
+                // placement instead of repeating the same request.
+                None => self.acquire_unrestricted_block(order, request),
+            },
+        }
+    }
+
+    /// Allocates one block without a physical placement restriction.
+    fn acquire_unrestricted_block(
         &self,
-        num_pages: usize,
-        alignment: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize> {
-        let addr = crate::retry_after_registered_reclaim(num_pages, || {
-            // The backend buddy lock owns page metadata. Local context
-            // exclusion prevents IRQ re-entry without serializing slab work.
+        order: usize,
+        request: &PageRequest,
+    ) -> AllocResult<AllocatedBlock> {
+        self.acquire_placed_block(
+            order,
+            block_constraints(request, None),
+            PlacementPreference::LowestPhysical,
+            request.usage,
+        )
+    }
+
+    /// Allocates one block from the backend and accounts its real page count.
+    fn acquire_placed_block(
+        &self,
+        order: usize,
+        constraints: PageConstraints,
+        preference: PlacementPreference,
+        usage: UsageKind,
+    ) -> AllocResult<AllocatedBlock> {
+        // The backend buddy lock owns page metadata. Local context exclusion
+        // prevents IRQ re-entry without serializing slab work.
+        let block = {
             let _context = PreemptIrqSaveGuard::new();
             self.inner
-                .alloc_pages(num_pages, alignment)
-                .map_err(crate::AllocError::from)
-        })?;
-        self.usages
-            .lock_irqsave()
-            .alloc(kind, num_pages * PAGE_SIZE);
-        Ok(addr)
+                .alloc_block(order, constraints, preference)
+                .map_err(AllocError::from)?
+        };
+        self.usages.lock_irqsave().alloc(usage, block_bytes(&block));
+        Ok(block)
     }
 
-    /// Allocates contiguous low-memory pages (physical address < 4 GiB).
-    pub fn alloc_dma32_pages(
-        &self,
-        num_pages: usize,
-        alignment: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize> {
-        let addr = crate::retry_after_registered_reclaim(num_pages, || {
-            let _context = PreemptIrqSaveGuard::new();
-            self.inner
-                .alloc_pages_lowmem(num_pages, alignment)
-                .map_err(crate::AllocError::from)
-        })?;
-        self.usages
-            .lock_irqsave()
-            .alloc(kind, num_pages * PAGE_SIZE);
-        Ok(addr)
-    }
-
-    /// Allocates contiguous pages starting from the given address.
-    pub fn alloc_pages_at(
-        &self,
-        _start: usize,
-        _num_pages: usize,
-        _alignment: usize,
-        _kind: UsageKind,
-    ) -> AllocResult<usize> {
-        unimplemented!("buddy-slab allocator does not support alloc_pages_at")
-    }
-
-    /// Gives back the allocated pages starts from `pos` to the page allocator.
-    pub fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind) {
+    /// Returns `block` to the backend and drops its usage accounting.
+    pub(crate) fn release_block(&self, block: AllocatedBlock, usage: UsageKind) {
+        let bytes = block_bytes(&block);
         {
             let _context = PreemptIrqSaveGuard::new();
-            self.inner.dealloc_pages(pos, num_pages);
+            // SAFETY: `block` was acquired from this backend and is moved here
+            // exactly once, so it cannot be released twice.
+            unsafe { self.inner.dealloc_block(block) };
+        }
+        self.usages.lock_irqsave().dealloc(usage, bytes);
+    }
+
+    /// Releases a raw segment produced by [`OwnedPages::into_raw_contiguous`].
+    ///
+    /// # Safety
+    ///
+    /// `segment` must be the value returned by a successful
+    /// [`OwnedPages::into_raw_contiguous`] call on this exact allocator, no
+    /// reference into its pages may be live, and `usage` must be the usage of
+    /// the request that produced it. The requested page count carried by the
+    /// segment identifies the block, so it must not be edited.
+    pub unsafe fn release_raw_contiguous(&self, segment: PageSegment, usage: UsageKind) {
+        let requested_pages = segment.page_count.get();
+        // A single block always holds the next power of two page count of the
+        // request, which is the amount recorded in the usage statistics.
+        let allocated_pages = requested_pages
+            .checked_next_power_of_two()
+            .expect("raw page segment came from a validated request");
+        {
+            let _context = PreemptIrqSaveGuard::new();
+            // The buddy metadata at this address records the real order, so the
+            // raw path only returns the original virtual address and page count.
+            self.inner
+                .dealloc_pages(segment.virtual_start.as_usize(), requested_pages);
         }
         self.usages
             .lock_irqsave()
-            .dealloc(kind, num_pages * PAGE_SIZE);
+            .dealloc(usage, allocated_pages * PAGE_SIZE);
     }
 
     /// Returns the number of allocated bytes in the allocator backend.
@@ -323,80 +443,6 @@ impl GlobalAllocator {
     /// Returns the usage statistics of the allocator.
     pub fn usages(&self) -> Usages {
         *self.usages.lock_irqsave()
-    }
-}
-
-impl AllocatorOps for GlobalAllocator {
-    fn name(&self) -> &'static str {
-        GlobalAllocator::name(self)
-    }
-
-    fn init(&self, start_vaddr: usize, size: usize) -> AllocResult {
-        GlobalAllocator::init(self, start_vaddr, size)
-    }
-
-    fn add_memory(&self, start_vaddr: usize, size: usize) -> AllocResult {
-        GlobalAllocator::add_memory(self, start_vaddr, size)
-    }
-
-    fn alloc(&self, layout: Layout) -> AllocResult<NonNull<u8>> {
-        GlobalAllocator::alloc(self, layout)
-    }
-
-    fn dealloc(&self, pos: NonNull<u8>, layout: Layout) {
-        GlobalAllocator::dealloc(self, pos, layout)
-    }
-
-    fn alloc_pages(
-        &self,
-        num_pages: usize,
-        alignment: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize> {
-        GlobalAllocator::alloc_pages(self, num_pages, alignment, kind)
-    }
-
-    fn alloc_dma32_pages(
-        &self,
-        num_pages: usize,
-        alignment: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize> {
-        GlobalAllocator::alloc_dma32_pages(self, num_pages, alignment, kind)
-    }
-
-    fn alloc_pages_at(
-        &self,
-        start: usize,
-        num_pages: usize,
-        alignment: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize> {
-        GlobalAllocator::alloc_pages_at(self, start, num_pages, alignment, kind)
-    }
-
-    fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind) {
-        GlobalAllocator::dealloc_pages(self, pos, num_pages, kind)
-    }
-
-    fn used_bytes(&self) -> usize {
-        GlobalAllocator::used_bytes(self)
-    }
-
-    fn available_bytes(&self) -> usize {
-        GlobalAllocator::available_bytes(self)
-    }
-
-    fn used_pages(&self) -> usize {
-        GlobalAllocator::used_pages(self)
-    }
-
-    fn available_pages(&self) -> usize {
-        GlobalAllocator::available_pages(self)
-    }
-
-    fn usages(&self) -> Usages {
-        GlobalAllocator::usages(self)
     }
 }
 
@@ -526,5 +572,217 @@ impl From<buddy_slab_allocator::AllocError> for super::AllocError {
             buddy_slab_allocator::AllocError::NotInitialized => Self::NotInitialized,
             buddy_slab_allocator::AllocError::NotFound => Self::NotFound,
         }
+    }
+}
+
+/// The real blocks serving an [`OwnedPages`] request.
+pub(crate) enum PagesStorage {
+    /// One block serves the whole request. It is held inline, so a one-block
+    /// request such as a page-table frame during early boot needs no heap.
+    Single(AllocatedBlock),
+    /// Several blocks, each providing one contiguous run of requested pages.
+    Scatter(Vec<AllocatedBlock>),
+}
+
+impl PagesStorage {
+    /// Blocks in allocation order.
+    fn blocks(&self) -> &[AllocatedBlock] {
+        match self {
+            Self::Single(block) => core::slice::from_ref(block),
+            Self::Scatter(blocks) => blocks,
+        }
+    }
+
+    /// See [`OwnedPages::allocated_pages`].
+    pub(crate) fn allocated_pages(&self) -> usize {
+        self.blocks().iter().map(block_pages).sum()
+    }
+
+    /// See [`OwnedPages::segments`].
+    pub(crate) fn segments(
+        &self,
+        requested_pages: usize,
+    ) -> impl Iterator<Item = PageSegment> + '_ {
+        let mut remaining = requested_pages;
+        self.blocks().iter().filter_map(move |block| {
+            let pages = block_pages(block).min(remaining);
+            if pages == 0 {
+                return None;
+            }
+            remaining -= pages;
+            Some(block_segment(block, pages))
+        })
+    }
+
+    /// See [`OwnedPages::contiguous_segment`].
+    pub(crate) fn contiguous_segment(&self, requested_pages: usize) -> Option<PageSegment> {
+        match self {
+            Self::Single(block) => Some(block_segment(
+                block,
+                block_pages(block).min(requested_pages),
+            )),
+            Self::Scatter(_) => None,
+        }
+    }
+
+    /// See [`OwnedPages::zero`].
+    pub(crate) fn zero(&mut self, requested_pages: usize) {
+        let mut remaining = requested_pages;
+        for block in self.blocks() {
+            let pages = block_pages(block).min(remaining);
+            if pages == 0 {
+                break;
+            }
+            remaining -= pages;
+            // SAFETY: the owning `OwnedPages` holds these pages exclusively and
+            // `&mut self` excludes every other access. The block is mapped and
+            // owned by this allocator, and only requested pages are written,
+            // never the rounded padding of the last block.
+            unsafe {
+                core::ptr::write_bytes(block.virtual_start() as *mut u8, 0, pages * PAGE_SIZE)
+            }
+        }
+    }
+
+    /// See [`OwnedPages::into_raw_contiguous`].
+    pub(crate) fn into_single_segment(self, requested_pages: usize) -> Result<PageSegment, Self> {
+        match self {
+            Self::Single(block) => {
+                // `AllocatedBlock` has no destructor, so moving it out of the
+                // owner releases nothing: the release obligation moves to the
+                // returned segment.
+                Ok(block_segment(
+                    &block,
+                    block_pages(&block).min(requested_pages),
+                ))
+            }
+            other => Err(other),
+        }
+    }
+
+    /// Returns every block to `allocator`, which is called once from
+    /// [`OwnedPages`]'s destructor.
+    pub(crate) fn release(self, allocator: &GlobalAllocator, usage: UsageKind) {
+        match self {
+            Self::Single(block) => allocator.release_block(block, usage),
+            Self::Scatter(blocks) => {
+                for block in blocks {
+                    allocator.release_block(block, usage);
+                }
+            }
+        }
+    }
+}
+
+/// Blocks acquired by one allocation attempt.
+///
+/// Dropping the guard returns every block together with its usage accounting,
+/// so a failed attempt leaves neither pages nor statistics behind.
+struct PartialBlocks<'a> {
+    allocator: &'a GlobalAllocator,
+    usage: UsageKind,
+    blocks: Vec<AllocatedBlock>,
+}
+
+impl<'a> PartialBlocks<'a> {
+    fn new(allocator: &'a GlobalAllocator, usage: UsageKind) -> Self {
+        Self {
+            allocator,
+            usage,
+            blocks: Vec::new(),
+        }
+    }
+
+    /// Reserves the worst-case descriptor capacity before any block is taken.
+    fn reserve(&mut self, capacity: usize) -> AllocResult {
+        self.blocks
+            .try_reserve(capacity)
+            .map_err(|_| AllocError::NoMemory)
+    }
+
+    fn push(&mut self, block: AllocatedBlock) {
+        self.blocks.push(block);
+    }
+
+    /// Converts the acquired blocks into page storage without releasing them.
+    fn into_storage(mut self) -> PagesStorage {
+        let blocks = core::mem::take(&mut self.blocks);
+        if blocks.len() == 1 {
+            // A single block stays inline and costs no descriptors.
+            PagesStorage::Single(blocks.into_iter().next().expect("one acquired block"))
+        } else {
+            PagesStorage::Scatter(blocks)
+        }
+    }
+}
+
+impl Drop for PartialBlocks<'_> {
+    fn drop(&mut self) {
+        for block in self.blocks.drain(..) {
+            self.allocator.release_block(block, self.usage);
+        }
+    }
+}
+
+/// Order of the single block serving a contiguous request.
+fn contiguous_order(count: usize) -> AllocResult<usize> {
+    let pages = count
+        .checked_next_power_of_two()
+        .ok_or(AllocError::InvalidParam)?;
+    let order = pages.trailing_zeros() as usize;
+    if order > MAX_ORDER {
+        return Err(AllocError::InvalidParam);
+    }
+    Ok(order)
+}
+
+/// Order of the largest block that still fits into `remaining` pages.
+fn scatter_order(remaining: usize) -> usize {
+    debug_assert!(remaining > 0, "a scatter round starts with pages left");
+    let order = (usize::BITS - 1 - remaining.leading_zeros()) as usize;
+    order.min(MAX_ORDER)
+}
+
+/// Number of pages held by `block`.
+fn block_pages(block: &AllocatedBlock) -> usize {
+    1 << block.order()
+}
+
+/// Bytes accounted for `block`.
+fn block_bytes(block: &AllocatedBlock) -> usize {
+    block_pages(block) * PAGE_SIZE
+}
+
+/// Constraints for one block of `request` inside `physical_range`.
+fn block_constraints(
+    request: &PageRequest,
+    physical_range: Option<Range<usize>>,
+) -> PageConstraints {
+    PageConstraints {
+        physical_range,
+        physical_alignment: request.physical_alignment,
+        physical_alignment_offset: request.physical_alignment_offset,
+        virtual_alignment: request.virtual_alignment,
+        physical_boundary: request.physical_boundary,
+    }
+}
+
+/// Physical window [`Placement::Anywhere`] prefers: above the 32-bit DMA window,
+/// so DMA requests keep the low physical memory available.
+///
+/// `None` when that window does not fit the target's address width. There is
+/// then nothing to prefer, and the caller uses the unrestricted placement
+/// directly rather than asking the backend for the same memory twice.
+fn preferred_high_physical_range() -> Option<Range<usize>> {
+    let start = usize::try_from(1u64 << 32).ok()?;
+    (start < usize::MAX).then_some(start..usize::MAX)
+}
+
+/// Describes the run of `pages` pages of `block` starting at its first page.
+fn block_segment(block: &AllocatedBlock, pages: usize) -> PageSegment {
+    PageSegment {
+        physical_start: PhysAddr::from_usize(block.physical_start()),
+        virtual_start: VirtAddr::from_usize(block.virtual_start()),
+        page_count: NonZeroUsize::new(pages).expect("a segment covers at least one page"),
     }
 }

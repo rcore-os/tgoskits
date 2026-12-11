@@ -1,6 +1,8 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::time::Duration;
 
+use dma_api::DeviceDma;
+
 use crate::{
     BlkError, CompletedRequest, DeviceInfo, HardIrqHandler, OwnedRequestBatch, QueueInfo, RequestId,
 };
@@ -74,6 +76,17 @@ pub trait HardwareQueue: Send + 'static {
 
     /// Returns immutable device and queue constraints.
     fn info(&self) -> QueueInfo;
+
+    /// Returns the DMA capability this queue accepts request backing under.
+    ///
+    /// The capability is received once from the real controller or host that
+    /// programs the queue and stays stable for the queue's lifetime. It is
+    /// never minted from the [`QueueLimits`](crate::QueueLimits) metadata this
+    /// queue publishes. Queues of one logical device share the same device
+    /// scope and may each narrow it with [`DeviceDma::with_constraints`]. The
+    /// runtime uses it to reject a request whose prepared backing belongs to a
+    /// different capability before queue ownership moves to hardware.
+    fn dma(&self) -> &DeviceDma;
 
     /// Stages an ordered prefix of validated requests for hardware submission.
     ///

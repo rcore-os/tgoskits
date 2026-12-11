@@ -22,7 +22,7 @@ use std::{
 };
 
 use axvmconfig::{
-    GuestConfig, GuestType, HostDeviceAssignment, ReservedAddressConfig, VmMemConfig,
+    GuestConfig, GuestProfile, HostDeviceAssignment, ReservedAddressConfig, VmMemConfig,
     VmMemMappingType,
 };
 use fdt_edit::{Fdt, Node, NodeType, PciRange, PciSpace};
@@ -81,7 +81,7 @@ pub fn setup_guest_fdt_from_vmm(
         .filter(|name| name.as_str() != "/")
         .cloned()
         .collect::<Vec<_>>();
-    let base_is_root = crate_config.base.guest_type == GuestType::Passthrough
+    let base_is_root = crate_config.base.guest_type == GuestProfile::Passthrough
         && vm_cfg
             .pass_through_devices()
             .iter()
@@ -847,7 +847,7 @@ mod tests {
     use std::{string::ToString, vec, vec::Vec};
 
     use axvm_types::{AddressSpacePolicy, HostDeviceAssignment};
-    use axvmconfig::{GuestConfig, GuestDevices, GuestType, PhysicalDeviceRef};
+    use axvmconfig::{GuestConfig, GuestDevices, GuestProfile, PhysicalDeviceRef};
     use fdt_edit::{Fdt, Node};
     use fdt_raw::RegInfo;
 
@@ -1468,7 +1468,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             ..Default::default()
@@ -1526,7 +1526,7 @@ mod tests {
             let crate_cfg = GuestConfig {
                 base: axvmconfig::VMBaseConfig {
                     phys_cpu_ids: Some(vec![0]),
-                    guest_type: GuestType::Passthrough,
+                    guest_type: GuestProfile::Passthrough,
                     ..Default::default()
                 },
                 devices: GuestDevices {
@@ -1582,7 +1582,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {
@@ -1626,7 +1626,7 @@ mod tests {
         let dtb = fdt_with_pci_hosts_and_endpoint();
         let base = axvmconfig::VMBaseConfig {
             phys_cpu_ids: Some(vec![0]),
-            guest_type: GuestType::Virtualized,
+            guest_type: GuestProfile::Virtualized,
             ..Default::default()
         };
 
@@ -1687,7 +1687,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {
@@ -1973,7 +1973,7 @@ mod tests {
             ..Default::default()
         });
         let mut crate_cfg = GuestConfig::default();
-        crate_cfg.base.guest_type = GuestType::Passthrough;
+        crate_cfg.base.guest_type = GuestProfile::Passthrough;
 
         reserve_excluded_device_ranges(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
         parse_passthrough_devices_address(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
@@ -2007,7 +2007,7 @@ mod tests {
             ..Default::default()
         });
         let mut crate_cfg = GuestConfig::default();
-        crate_cfg.base.guest_type = GuestType::Passthrough;
+        crate_cfg.base.guest_type = GuestProfile::Passthrough;
 
         reserve_excluded_device_ranges(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
         parse_vm_interrupt(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
@@ -2135,7 +2135,7 @@ mod tests {
         let empty_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             ..Default::default()
@@ -2143,7 +2143,7 @@ mod tests {
         let root_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {

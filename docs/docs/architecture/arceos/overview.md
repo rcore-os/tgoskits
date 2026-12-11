@@ -29,7 +29,7 @@ flowchart LR
     reusableCrates["ReusableCrates: components/*"]
     platformLayer["PlatformLayer: axplat-* + platforms/*"]
     requiredModules["RuntimeBaseline: ax-runtime ax-hal ax-log ax-task ax-sync ax-alloc + ax-driver/serial"]
-    optionalModules["OptionalFeatures: ax-mm ax-gpu ax-fs-ng ax-net ax-input ax-ipi"]
+    optionalModules["OptionalFeatures: ax-mm ax-graphics ax-fs-ng ax-net ax-input ax-ipi"]
     publicApi["PublicApi: ax-runtime ax-api ax-posix-api"]
     userLib["UserLib: ax-std ax-libc"]
     appsAndTests["AppsAndTests: apps/arceos/* + test-suit/arceos/*"]
@@ -81,7 +81,7 @@ ArceOS 的内建运行时模块位于 `os/arceos/modules/`，而分配器、任�
 
 ### 内建模块与共享 crate
 
-`os/arceos/modules/` 中的模块直接参与 ArceOS 运行时装配，其中 `ax-mm`、`ax-gpu`、`ax-display`、`ax-input` 和 `ax-ipi` 由 feature 或上层 crate 选择；`ax-hal`、`ax-log`、`ax-runtime` 和 `ax-sync` 构成固定的运行时结构。共享 crate 则由 `ax-runtime` 按 feature 引入，并可被其他系统直接依赖。
+`os/arceos/modules/` 中的模块直接参与 ArceOS 运行时装配，其中 `ax-mm`、`ax-graphics`、`ax-display`、`ax-input` 和 `ax-ipi` 由 feature 或上层 crate 选择；`ax-hal`、`ax-log`、`ax-runtime` 和 `ax-sync` 构成固定的运行时结构。共享 crate 则由 `ax-runtime` 按 feature 引入，并可被其他系统直接依赖。
 
 | 内建模块 | 目录 | feature 边界 | 作用 |
 | --- | --- | --- | --- |
@@ -90,8 +90,8 @@ ArceOS 的内建运行时模块位于 `os/arceos/modules/`，而分配器、任�
 | `ax-log` | `modules/axlog` | 运行时基线 | 多级日志与格式化输出 |
 | `ax-sync` | `modules/axsync` | 运行时基线 | mutex 等同步原语 |
 | `ax-mm` | `modules/axmm` | `paging` | 地址空间、页表与映射后端 |
-| `ax-gpu` | `modules/axgpu` | `display`（运行时） | GPU 设备与资源运行时 |
-| `ax-display` | `modules/axdisplay` | `display`（API 层） | 基于 `ax-gpu` 的显示访问 |
+| `ax-graphics` | `modules/axgraphics` | `display`（运行时） | GPU 设备与资源运行时 |
+| `ax-display` | `modules/axdisplay` | `display`（API 层） | 基于 `ax-graphics` 的显示访问 |
 | `ax-input` | `modules/axinput` | `input` | 输入设备管理与事件分发 |
 | `ax-ipi` | `modules/axipi` | `ipi` / `wake-ipi` | 处理器间中断管理 |
 
@@ -121,7 +121,7 @@ flowchart TD
     runtimeGate["ax-runtime: 根据 feature 选择模块"]
     memPath["MemoryPath: paging -> ax-mm; ax-alloc is runtime baseline"]
     taskPath["TaskPath: baseline task/sync; optional smp and scheduler policy"]
-    ioPath["IoPath: fs net display input -> ax-driver + ax-fs-ng ax-net ax-gpu ax-input"]
+    ioPath["IoPath: fs net display input -> ax-driver + ax-fs-ng ax-net ax-graphics ax-input"]
     platformInit["PlatformInit: ax-hal init_early/init_later"]
     finalImage["FinalImage: 编译得到目标镜像"]
 
@@ -153,7 +153,7 @@ fs = [
   "ax-driver/block",
 ]
 net = ["paging", "dep:ax-net", "dep:rd-net", "ax-driver/net"]
-display = ["paging", "dep:ax-gpu", "ax-driver/gpu"]
+display = ["paging", "dep:ax-graphics", "ax-driver/gpu"]
 input = ["paging", "dep:ax-input", "ax-driver/input"]
 ext4fs = ["fs", "dep:axfs-backends", "axfs-backends/ext4", "axfs-backends/vfs"]
 fatfs = ["fs", "dep:axfs-backends", "axfs-backends/fat"]

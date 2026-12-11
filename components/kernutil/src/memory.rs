@@ -61,6 +61,12 @@ pub enum MemoryType {
     BootData,
     /// Previous execution context, unavailable until the receiver takes over.
     BootReclaimable,
+    /// Firmware reservation that must stay outside every mapping.
+    ///
+    /// Device-tree `no-map` reservations describe memory the operating system
+    /// must neither allocate nor reach through a direct map. It is stricter
+    /// than [`MemoryType::Reserved`], which is reserved but still mapped.
+    ReservedNoMap,
 }
 
 impl Display for MemoryType {
@@ -74,6 +80,7 @@ impl Display for MemoryType {
             MemoryType::PerCpuData => "PerCPU",
             MemoryType::BootData => "Boot  ",
             MemoryType::BootReclaimable => "Retire",
+            MemoryType::ReservedNoMap => "NoMap ",
         };
         write!(f, "{}", s)
     }
@@ -92,8 +99,15 @@ impl ranges_ext::RangeOp for MemoryDescriptor {
         self.memory_type
     }
 
-    fn overwritable(&self, _other: &Self) -> bool {
-        matches!(self.memory_type, MemoryType::Free)
+    fn overwritable(&self, other: &Self) -> bool {
+        match self.memory_type {
+            // Free RAM is the only kind a later owner may claim outright.
+            MemoryType::Free => true,
+            // A firmware `no-map` claim narrows an ordinary reservation, so the
+            // same range can move to the stricter kind but never back again.
+            MemoryType::Reserved => other.memory_type == MemoryType::ReservedNoMap,
+            _ => false,
+        }
     }
 
     fn clone_with_range(&self, range: core::ops::Range<Self::Type>) -> Self {

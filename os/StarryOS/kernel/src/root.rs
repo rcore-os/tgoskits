@@ -29,6 +29,7 @@ mod host_link_symbols {
 }
 
 mod cgroup;
+mod compat;
 mod config;
 mod cpu_capabilities;
 mod device;

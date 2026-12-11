@@ -1,13 +1,13 @@
 //! StarryOS VFS adapter for the shared LinuxKPI DRM core.
 //!
 //! The DRM minor, per-open `drm_file`, ioctl dispatch, event queue and driver
-//! callbacks are owned by `kdrm-core`/`ax-drm`. This module only binds that
+//! callbacks are owned by `kdrm-core` and Starry's DRM compatibility layer. This module only binds that
 //! lifecycle to Starry's device nodes, file descriptions, waiters and VMAs.
 
 use alloc::{borrow::Cow, sync::Arc};
 use core::{
     cell::UnsafeCell,
-    ffi::{c_int, c_ulong, c_void},
+    ffi::{c_int, c_void},
     mem, ptr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
@@ -25,13 +25,13 @@ use drm_kapi::{
 use kdrm_core::{
     drm_file_types::DrmFile,
     drm_file_upstream::{drm_open_minor_index, drm_poll, drm_read_kernel_to, drm_release},
-    drm_ioctl_upstream::drm_ioctl,
     drm_lease_upstream::{LeaseFileOps, LesseeFileSetup, install_lease_file_ops},
 };
 use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
 
 use crate::{
     StarryError, StarryResult,
+    compat::drm::{self, errno_from_linux},
     device::DeviceDriver,
     file::{
         File as KernelFile, FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc,
@@ -55,11 +55,11 @@ const DRM_EPOLLWRNORM: u32 = 0x0100;
 
 /// The devfs node marker shared by the primary and render-node VFS entries.
 pub struct Card0 {
-    device: Arc<ax_drm::DeviceOwner>,
+    device: Arc<drm::DeviceOwner>,
 }
 
 impl Card0 {
-    pub(crate) fn new(device: Arc<ax_drm::DeviceOwner>) -> Self {
+    pub(crate) fn new(device: Arc<drm::DeviceOwner>) -> Self {
         Self { device }
     }
 }
@@ -160,7 +160,7 @@ impl DeviceDriver for Card0 {
 
 struct Card0File {
     base: KernelFile,
-    device: Arc<ax_drm::DeviceOwner>,
+    device: Arc<drm::DeviceOwner>,
     raw: UnsafeCell<LinuxFile>,
     wait_entry: UnsafeCell<WaitQueueEntry>,
     poll: PollSet,
@@ -179,7 +179,7 @@ unsafe impl Send for Card0File {}
 unsafe impl Sync for Card0File {}
 
 impl Card0File {
-    fn new(base: KernelFile, device: Arc<ax_drm::DeviceOwner>, flags: u32) -> Self {
+    fn new(base: KernelFile, device: Arc<drm::DeviceOwner>, flags: u32) -> Self {
         // SAFETY: The Linux file prefix is zero-initialized before DRM open,
         // matching the kernel's initial `struct file` state used by this
         // adapter. The raw LinuxKPI side is kept nonblocking permanently;
@@ -369,13 +369,13 @@ pub(super) unsafe extern "C" fn wake_poll_waiters(
     // `private`; the entry is removed from DRM's queue before the PollSet drops.
     let poll = unsafe { (*entry).private.cast::<PollSet>() };
     if !poll.is_null() {
-        // ax-drm sends RDIF completion and synthetic-vblank notifications
+        // the DRM compatibility layer sends RDIF completion and synthetic-vblank notifications
         // from task/deferred context. A future hardware IRQ path must defer
         // before entering the common DRM event-send path.
         // Unkeyed queue notifications are read readiness; keyed wakes also
         // carry terminal ERR/HUP when the shared device is unplugged.
         // SAFETY: The embedded PollSet is pinned until this wait entry is
-        // removed, and ax-drm invokes DRM event wakeups from task/deferred
+        // removed, and the DRM compatibility layer invokes DRM event wakeups from task/deferred
         // context.
         let events = if key.is_null() {
             IoEvents::IN | IoEvents::RDNORM
@@ -396,18 +396,6 @@ pub(super) fn linux_poll_events(mask: u32) -> IoEvents {
     events.set(IoEvents::ERR, mask & DRM_EPOLLERR != 0);
     events.set(IoEvents::HUP, mask & DRM_EPOLLHUP != 0);
     events
-}
-
-fn errno_from_linux(result: i32) -> StarryError {
-    let errno = result.saturating_neg();
-    if errno == drm_kapi::config::ERESTARTSYS {
-        // ERESTARTSYS is an internal Linux syscall-exit code. Let Starry's
-        // signal-return path turn it into EINTR or restart the ioctl according
-        // to the installed handler's SA_RESTART flag.
-        StarryError::Interrupted
-    } else {
-        StarryError::from(crate::Errno::new(errno))
-    }
 }
 
 impl Pollable for Card0File {
@@ -491,15 +479,16 @@ impl FileLike for Card0File {
         self.base.path()
     }
 
-    fn ioctl(&self, _current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
-        // SAFETY: The VFS ioctl syscall validates the calling task context;
-        // kdrm-core performs UAPI copy/permission checks and dispatches only
-        // the ioctl registered by the common DRM driver.
-        let result = unsafe { drm_ioctl(self.raw(), cmd, arg as c_ulong) };
-        if result < 0 {
-            Err(errno_from_linux(result))
-        } else {
-            Ok(result as usize)
+    fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
+        // SAFETY: The open file owns its DRM session until Drop, and the VFS
+        // supplies the currently executing user task for this syscall.
+        unsafe {
+            drm::ioctl(
+                current,
+                (*self.raw()).private_data.cast::<DrmFile>(),
+                cmd,
+                arg,
+            )
         }
     }
 
@@ -513,7 +502,7 @@ impl FileLike for Card0File {
         // SAFETY: `private` is the live per-open drm_file for this borrowed
         // Card0File. The adapter retains its raw Linux file until Drop, and
         // this method keeps the FileLike borrow alive for the whole call.
-        let lease = unsafe { ax_drm::mmap(private, offset, length) }.map_err(errno_from_linux)?;
+        let lease = unsafe { drm::mmap(private, offset, length) }.map_err(errno_from_linux)?;
         let range = lease.physical();
         let cached = lease.cached();
         let retainer = Some(Arc::new(lease) as Arc<dyn core::any::Any + Send + Sync>);

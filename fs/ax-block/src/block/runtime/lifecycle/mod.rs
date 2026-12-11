@@ -1278,7 +1278,8 @@ impl DeviceRef {
         block_count: u32,
         source: Option<&[u8]>,
     ) -> Result<OwnedRequest, BlockError> {
-        let info = self.inner.selected_queue_info().ok_or(BlockError::Io)?;
+        let queue = self.inner.selected_queue().ok_or(BlockError::Io)?;
+        let info = queue.info();
         let byte_len = usize::try_from(block_count)
             .ok()
             .and_then(|count| count.checked_mul(info.device.logical_block_size))
@@ -1288,14 +1289,14 @@ impl DeviceRef {
                 if source.is_some() {
                     return Err(BlockError::InvalidRequest);
                 }
-                dma::prepare_read(info.limits, byte_len)?
+                dma::prepare_read(queue.dma(), info.limits, byte_len)?
             }
             RequestOp::Write => {
                 let source = source.ok_or(BlockError::InvalidRequest)?;
                 if source.len() != byte_len {
                     return Err(BlockError::InvalidRequest);
                 }
-                dma::prepare_write(info.limits, source)?
+                dma::prepare_write(queue.dma(), info.limits, source)?
             }
             RequestOp::Flush | RequestOp::WriteZeroes => return Err(BlockError::InvalidRequest),
         };
@@ -1388,9 +1389,9 @@ impl DeviceRef {
             return Err(BatchSubmitError::new(BlkError::Io, requests));
         };
         let info = self.inner.effective_queue_info(&cpu_channel);
-        let validation_error = requests
-            .iter()
-            .find_map(|request| validate_owned_request(info, request).err());
+        let validation_error = requests.iter().find_map(|request| {
+            validate_owned_request(info, cpu_channel.hctx.dma(), request).err()
+        });
         if let Some(error) = validation_error {
             return Err(BatchSubmitError::new(error, requests));
         }

@@ -141,27 +141,28 @@ pub enum MemoryType {
 ```mermaid
 flowchart LR
     New["new descriptor"] --> Check{"overlap existing?"}
-    Check -->|"Free or same type"| Split["shrink/split overwritten range in place"]
-    Check -->|"different non-Free type"| Conflict["return RangeError::Conflict\nnew item not added"]
+    Check -->|"Free, same type, or Reserved narrowed to ReservedNoMap"| Split["shrink/split overwritten range in place"]
+    Check -->|"other different non-Free types"| Conflict["return RangeError::Conflict\nnew item not added"]
     Split --> Insert["push descriptor"]
     Insert --> Merge["merge adjacent/overlapping\nsame-type ranges"]
 ```
 
-同类型范围可以相邻或重叠后合并。新描述符可以覆盖 `Free`，但不能覆盖不同类型的非 `Free` 区间；例如 `Reserved` 与已有 `KImage` 冲突时会返回 `RangeError::Conflict`。x86 AP trampoline 的预留代码就依赖这一语义：`Conflict` 且既有区间非 `Free` 时接受固件已保留的现状，其余错误直接 panic。
+同类型范围可以相邻或重叠后合并。新描述符可以覆盖 `Free`；固件的 `ReservedNoMap` 还可以收窄普通 `Reserved`，反向覆盖不允许。其他不同的非 `Free` 类型冲突时返回 `RangeError::Conflict`，例如 `Reserved` 不能覆盖 `KImage`。x86 AP trampoline 可以沿用已保留、可映射的页，但若与固件 `no-map` 冲突，则拒绝启动。
 
 ### 2.3 分配资格、直接映射与页表属性
 
-一个物理区间至少有三个彼此独立的属性：能否交给页分配器、是否需要进入内核直接映射、映射时使用普通内存还是设备内存属性。`MemoryType` 当前主要回答第一个问题；它不能完整表达后两个问题。
+一个物理区间至少有三个彼此独立的属性：能否交给页分配器、是否进入内核直接映射、映射时使用普通还是设备内存属性。`Reserved` 和 `ReservedNoMap` 都不可分配，只有前者进入普通保留 RAM 建图。
 
 | 启动类型 | 进入 `ax-alloc` | 当前运行期映射处理 | 映射属性来源 |
 | --- | --- | --- | --- |
 | `Free` | 是 | `ax-hal` 生成普通 RAM 区域，`ax-mm` 建立线性映射 | 普通可缓存内存 |
 | `KImage` / `PerCpuData` | 否 | 作为保留物理 RAM 进入内核映射清单 | 当前与 `Reserved` 一样折叠为普通内存、可读/可写/可执行 |
 | `Reserved` | 否 | 当前统一作为保留物理 RAM 进入内核映射清单 | 普通内存、可读/可写/可执行 |
+| `ReservedNoMap` | 否 | 退出早期 RAM 建图及最终内核直映清单 | 不建立普通页表映射 |
 | `Mmio` | 否 | 作为设备区域进入内核映射清单 | 设备内存属性 |
 | `Ram` | 取决于平台转换 | 动态平台当前不把它当作 `Free` | 取决于平台策略 |
 
-当前 `MemoryDescriptor` 没有类似 `NoDirectMap` 的独立标志。因此，固件私有窗口、PCI 空洞和“需要保留但不应由 CPU 普通访问”的区域若都被归为 `Reserved`，会和真正的保留 RAM 走同一条映射路径。这是当前表达能力的限制；平台在加入描述符前必须尽量区分 RAM、MMIO 和地址空洞，不能把所有不可分配地址都笼统标成 `Reserved`。
+`ReservedNoMap` 不代表设备 MMIO，地址空洞也不能通过登记 `Reserved` 变成可访问内存。LoongArch DMW 由硬件绕过页表，排除页表映射和分配不等价于对 DMW 的物理隔离。
 
 ## 3. 保留区裁剪
 
@@ -169,14 +170,14 @@ flowchart LR
 
 ### 3.1 固件与镜像保留区
 
-`init_memory_map()` 处理 扁平设备树 memory reservation block，并将范围按页对齐后加入 `Reserved`。它还遍历 `/reserved-memory` 的每个子节点，但当前实现只读取每个节点的第一个 `reg` tuple（`reserved.reg()` 迭代器只调用一次 `next()`），其余 reg 被忽略；该路径构造描述符时不做页对齐，与 reservation block 不同。固件在 `/reserved-memory` 节点中使用多个 reg 或非页对齐边界时，平台需要显式处理或修正解析代码。
+`init_memory_map()` 将 FDT reservation block 按页向外对齐后加入 `Reserved`，并读取 `/reserved-memory` 的各个 `reg` 区间。普通子节点仍按字节边界保留。启用的 `no-map` 仅支持根 `/reserved-memory` 总线下具有完整静态 `reg` 的直属子节点，地址和长度各用 1 或 2 cells；每个区间按页向外对齐。矛盾属性、空或截断的区间、只有动态 `size` 的声明均拒绝启动，不退回普通 `Reserved`。LoongArch EFI handoff 保持 v4，若必须交接 `ReservedNoMap` 而协议没有对应类型，则报告不可表示，不把它转成可映射的保留 RAM。
 
 | 保留来源 | 添加位置 | 类型或处理 |
 | --- | --- | --- |
 | 扁平设备树 reservation block | `platforms/someboot/src/fdt/memory.rs` | 页对齐的 `Reserved` |
-| `/reserved-memory` | `platforms/someboot/src/fdt/memory.rs` | 每个节点仅第一个 `reg` tuple，不做页对齐 |
-| kernel image | `mem::early_init()` | `KImage`，结束地址按 `KIMAGE_MAP_ALIGN` 扩展 |
-| x86 应用处理器 trampoline | `reserve_arch_early_ranges()` | 一页 `Reserved`，已被固件保留时接受现状 |
+| `/reserved-memory` | `platforms/someboot/src/fdt/memory.rs` | 普通 `Reserved`；有效的启用 `no-map` 按整页标记 `ReservedNoMap` |
+| kernel image | `mem::establish_boot_memory_map()` | `KImage`，占用和显式镜像映射只到镜像实际结束所在页，不扩到 2 MiB 边界 |
+| x86 应用处理器 trampoline | `reserve_arch_early_ranges()` | 一页 `Reserved`，可复用可映射的保留页，拒绝 `no-map` |
 | memory-backed debug console | `memory_map_setup()` | 平台返回的描述符 |
 
 这些保留来源最终都进入同一固定容量内存图，但对齐规则并不完全一致；修改固件解析时必须分别验证 reservation block、`/reserved-memory` 和架构保留区的端点语义。
@@ -275,26 +276,33 @@ flowchart LR
 
 ### 5.3 描述符到内核直接映射
 
-运行时映射路径由三个模块连续完成。`axplat-dyn::mem::reserved_phys_ram_ranges()` 把 `Reserved`、`KImage` 和 `PerCpuData` 汇总为保留物理 RAM；`ax-hal::mem::memory_regions()` 为它们生成非 `FREE` 的 `MemRegion`；`ax-mm::new_kernel_aspace()` 再遍历全部 `MemRegion` 并调用 `map_linear()`。
+运行时映射路径由三个模块连续完成。`axplat-dyn::mem::reserved_phys_ram_ranges()` 汇总需要保留映射的物理 RAM（例如 `Reserved`、`KImage` 和 `PerCpuData`），不包含 `ReservedNoMap`；`ax-hal::mem::memory_regions()` 为它们生成非 `FREE` 区域；`ax-mm::new_kernel_aspace()` 再按建图清单安装启动直映。
 
 ```text
 MemoryDescriptor[]
   -> axplat-dyn: Free / reserved physical RAM / MMIO
   -> ax-hal: MemRegion + FREE/RESERVED/DEVICE/permission flags
-  -> ax-mm: physical-to-virtual address + map_linear
+  -> ax-mm: physical-to-virtual address + map_boot_linear
 ```
 
-这条路径保留了“不可分配”的含义，但当前也把“保留物理 RAM”和“需要直接映射”绑定在一起。维护固件内存解析时必须先判断区间的真实性质。
+维护固件内存解析时必须先判断区间的真实性质；不要把固件 `no-map` 区域送进启动映射清单。
 
 | 物理区间性质 | 分配器处理 | 合理的直接映射处理 | 当前实现 |
 | --- | --- | --- | --- |
 | 可用 RAM | 加入 Buddy | 建立普通内存直接映射 | 已实现 |
 | 内核镜像、启动页表、每 CPU 数据 | 排除 | 保留映射，并按用途设置权限/属性 | 已实现为保留区域映射 |
 | CPU 必须访问的保留 RAM | 排除 | 按实际访问属性映射 | 当前作为普通保留区域映射 |
-| 固件私有、PCI 空洞或不可访问窗口 | 排除 | 不建立普通直接映射 | 当前缺少独立表达，可能被 `Reserved` 路径映射 |
+| 固件声明的 `no-map` | 排除 | 不建立普通直接映射 | `ReservedNoMap` 在早期建图时剔除，也不进入最终直映清单 |
+| PCI 空洞 | 排除 | 不建立 RAM 直接映射 | 不登记为 `Free` 或 `Reserved`；实际设备窗口按 MMIO 处理 |
 | MMIO | 排除 | 仅以设备内存属性映射需要访问的窗口 | 当前作为 `DEVICE` 区域映射，也可由 `iomap` 建立专用映射 |
 
 是否映射必须先于页尺寸选择。把一个不应访问的保留窗口改用 1 GiB 大页映射，只减少页表开销，并不能修正错误的区间分类。
+
+支持动态 NC 的目标在启动与最终页表建立阶段，为可分配区选择可转换的
+规范直映叶粒度。AArch64 4 KiB 粒度的可分配 RAM 早期及最终直映叶最大为
+2 MiB，边缘用基础页覆盖。启动仍使用 WB，不预留 NC 容量；真实固件保留及 `no-map`
+独立生效。运行时只转换完整独占叶，不为子页请求拆分包含活跃邻页的直映块。
+不支持安全转换的目标保持普通路径，并拒绝需要 NC 的分配。
 
 ## 6. 当前约束
 

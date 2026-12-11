@@ -21,7 +21,8 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     if endpoint.vendor_id() != 0x1b36 || endpoint.device_id() != 0x0005 {
         return Err(OnProbeError::NotMatch);
     }
-    if probe.info().iommu.is_none() {
+    let info = probe.info();
+    if info.iommu.is_none() {
         return Err(OnProbeError::other(
             "QEMU IOMMU test device has no firmware IOMMU route",
         ));
@@ -29,13 +30,14 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     let bar = endpoint
         .bar_mmio(0)
         .ok_or_else(|| OnProbeError::other("QEMU IOMMU test device has no BAR0"))?;
-    let address = probe.info().address;
-    let _dma = super::bound_dma(address, u64::MAX)?;
+    // The requester must resolve its DMA backing from its own firmware route
+    // before the function is allowed to master the bus.
+    let _dma = super::device_dma(info, u64::MAX)?;
     probe.endpoint_mut().update_command(|mut cmd| {
         cmd.insert(CommandRegister::MEMORY_ENABLE | CommandRegister::BUS_MASTER_ENABLE);
         cmd
     });
-    *TESTDEV.lock() = Some((address, bar.start));
+    *TESTDEV.lock() = Some((info.address, bar.start));
     Ok(())
 }
 

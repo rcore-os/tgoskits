@@ -153,6 +153,15 @@ impl<T: DmaPod> ContiguousArray<T> {
         self.data.device.info().coherency()
     }
 
+    /// Returns whether this allocation's real owner is the same DMA capability
+    /// instance as `device`.
+    ///
+    /// The check uses the backend owner retained by the allocation, not a
+    /// capability rebuilt from domain, coherency or constraint metadata.
+    pub fn belongs_to(&self, device: &DeviceDma) -> bool {
+        self.data.device.same_scope(device)
+    }
+
     pub fn direction(&self) -> DmaDirection {
         match self.data.kind {
             AllocationKind::Contiguous { direction } => direction,
@@ -312,7 +321,7 @@ fn array_layout<T>(len: usize, align: usize) -> Result<Layout, DmaError> {
         ))?;
     Ok(Layout::from_size_align(
         size,
-        align.max(core::mem::align_of::<T>()),
+        crate::dma_alignment(core::mem::align_of::<T>(), align)?,
     )?)
 }
 

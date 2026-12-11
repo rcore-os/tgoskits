@@ -187,6 +187,14 @@ impl Nvme {
         self.dma.info()
     }
 
+    /// Returns the controller DMA capability that produced [`Self::dma_info`].
+    ///
+    /// IO queues clone this capability so request backing is admitted against
+    /// the same device scope as the controller that programs the queue.
+    pub(crate) const fn dma(&self) -> &DeviceDma {
+        &self.dma
+    }
+
     pub(crate) fn start_initialization(&mut self) -> Result<NvmeInitProgress> {
         if !matches!(self.init_state, NvmeInitState::NotStarted) {
             return Err(Error::Unknown("NVMe initialization already started"));

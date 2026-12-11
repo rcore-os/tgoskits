@@ -37,7 +37,11 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{hint::spin_loop, mem::size_of};
+use core::{
+    hint::spin_loop,
+    mem::size_of,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use virtio_drivers::{queue::VirtQueue, transport::Transport};
 use zerocopy::FromBytes;
@@ -81,6 +85,21 @@ const MAX_INFLIGHT: usize = CTRL_QUEUE_SIZE as usize + PENDING_FIFO_CAP;
 /// time.
 const WAIT_TIMEOUT_NS: u64 = 5_000_000_000;
 
+/// Identity for a control command whose result has not yet been consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlToken {
+    slot: usize,
+    serial: u64,
+}
+
+struct ControlRecord {
+    serial: u64,
+    deadline: u64,
+    result: Option<Result<(), Error>>,
+}
+
+static NEXT_CONTROL_TOKEN: AtomicU64 = AtomicU64::new(1);
+
 /// A fire-and-forget command in flight on the control queue (or parked while
 /// the queue is full): a reference to its vbuf-arena slot plus the metadata
 /// that only the driver cares about.
@@ -94,6 +113,7 @@ struct PendingSubmit {
     data: Option<Vec<u8>>,
     /// Monotonic fence id assigned by the upper layer (SUBMIT_3D only).
     fence_id: u64,
+    tracked_slot: Option<usize>,
 }
 
 /// The GPU control queue: a [`VirtQueue`] plus the state needed to run it in
@@ -111,6 +131,9 @@ pub(crate) struct ControlQueue<H: virtio_drivers::Hal> {
     queue: VirtQueue<H, { CTRL_QUEUE_SIZE as usize }>,
     /// Virtqueue index of the control queue on this device.
     queue_idx: u16,
+    /// Preallocated result slots. A slot stays reserved until its owner
+    /// consumes the terminal result, independently of descriptor recycling.
+    tracked: Box<[Option<ControlRecord>]>,
     /// Stable-address arena of command bytes, one slot per possible in-flight
     /// or parked command.
     vbuf_cmds: Box<[[u8; INLINE_CMD_SIZE]]>,
@@ -134,19 +157,9 @@ pub(crate) struct ControlQueue<H: virtio_drivers::Hal> {
     /// decision (Linux `pending_commands` in `virtgpu_vq.c`). Cleared by
     /// [`ControlQueue::notify`], which is what delivers the batch.
     ctrl_pending: u32,
-    /// Highest fence id whose completion has been observed (implicit ordering:
-    /// fence N done ⇒ all ≤ N done).
-    ///
-    /// INVARIANT: only [`ControlQueue::pump_completions`] and
-    /// [`ControlQueue::cancel_fence`] advance this counter, both under the
-    /// same contiguous-prefix semantics (a never-enqueued id retired by
-    /// `cancel_fence` counts as completed: no host completion for it will
-    /// ever arrive). It is the *contiguous* completion watermark: every
-    /// fence id `<= completed_fence_id` has either popped on the used ring
-    /// or been canceled without reaching it. Submits are fire-and-forget
-    /// (`enqueue` with a fence id); there is no blocking fenced submission
-    /// path, so a fence id the host never completes keeps
-    /// [`ControlQueue::wait_fence`] waiting until its timeout.
+    /// Contiguous prefix of accepted legacy completion tickets that have
+    /// popped on the used ring. Blocking and tracked commands have no ticket
+    /// in this sequence, and rejected legacy submissions never consume one.
     ///
     /// Ring-based contexts (venus) complete their fenced batches
     /// *out of submission order*: the host defers a render batch's response
@@ -201,6 +214,9 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         Ok(Self {
             queue,
             queue_idx,
+            tracked: core::iter::repeat_with(|| None)
+                .take(MAX_INFLIGHT)
+                .collect(),
             vbuf_cmds: vec![[0; INLINE_CMD_SIZE]; MAX_INFLIGHT].into_boxed_slice(),
             vbuf_resps: vec![[0; RESP_SIZE]; MAX_INFLIGHT].into_boxed_slice(),
             vbuf_free: (0..MAX_INFLIGHT).collect(),
@@ -213,6 +229,11 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
             sync_token: None,
             broken: false,
         })
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn now_ns(&self) -> u64 {
+        (self.clock)()
     }
 
     /// Enqueues a fire-and-forget control command and returns its queue token
@@ -246,32 +267,69 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
     ///
     /// Returns the queue token (`0..CTRL_QUEUE_SIZE`) for an enqueued command,
     /// or `None` if it was parked. Callers must not wait on a parked command.
-    /// Retires `fence_id` without a device round-trip: the caller allocated
-    /// the id but its command never reached the queue (an enqueue failure —
-    /// a full ring reports [`Error::Busy`] transiently). A fence the queue
-    /// never saw would otherwise pin the contiguous completion watermark at
-    /// `id - 1` forever and park every later completion in
-    /// [`ControlQueue::completed_fences`], leaking one entry per submit.
-    pub(crate) fn cancel_fence(&mut self, fence_id: u64) {
-        if fence_id == 0 || fence_id <= self.completed_fence_id {
-            return;
-        }
-        if fence_id == self.completed_fence_id + 1 {
-            self.completed_fence_id += 1;
-            while self.completed_fences.remove(&(self.completed_fence_id + 1)) {
-                self.completed_fence_id += 1;
-            }
-        } else {
-            self.completed_fences.insert(fence_id);
-        }
-    }
-
     pub(crate) fn enqueue<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
         &mut self,
         transport: &mut impl Transport,
         req: &Req,
         data: Option<&[u8]>,
         fence_id: u64,
+    ) -> Result<Option<u16>, Error> {
+        self.enqueue_inner(transport, req, data, fence_id, None)
+    }
+
+    pub(crate) fn enqueue_tracked<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
+        &mut self,
+        transport: &mut impl Transport,
+        req: &Req,
+        data: Option<&[u8]>,
+    ) -> Result<ControlToken, Error> {
+        if self.broken {
+            return Err(Error::QueueBroken);
+        }
+        let slot = self
+            .tracked
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::QueueBusy)?;
+        let serial = NEXT_CONTROL_TOKEN
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |serial| {
+                serial.checked_add(1)
+            })
+            .map_err(|_| Error::Overflow)?;
+        let deadline = (self.clock)().saturating_add(WAIT_TIMEOUT_NS);
+        self.tracked[slot] = Some(ControlRecord {
+            serial,
+            deadline,
+            result: None,
+        });
+        if let Err(error) = self.enqueue_inner(transport, req, data, 0, Some(slot)) {
+            self.tracked[slot] = None;
+            return Err(error);
+        }
+        Ok(ControlToken { slot, serial })
+    }
+
+    pub(crate) fn take_control_result(&mut self, token: ControlToken) -> Result<Option<()>, Error> {
+        let record = self.tracked[token.slot]
+            .as_ref()
+            .filter(|record| record.serial == token.serial)
+            .ok_or(Error::InvalidParam)?;
+        if record.result.is_none() {
+            return Ok(None);
+        }
+        let result = self.tracked[token.slot]
+            .take()
+            .and_then(|record| record.result);
+        result.expect("checked terminal result").map(Some)
+    }
+
+    fn enqueue_inner<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
+        &mut self,
+        transport: &mut impl Transport,
+        req: &Req,
+        data: Option<&[u8]>,
+        fence_id: u64,
+        tracked_slot: Option<usize>,
     ) -> Result<Option<u16>, Error> {
         if self.broken {
             return Err(Error::QueueBroken);
@@ -318,6 +376,7 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
             cmd_len: cmd_bytes.len(),
             data: data.take(),
             fence_id,
+            tracked_slot,
         };
 
         match self.add_pending(&mut entry) {
@@ -330,7 +389,10 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
                 // Never busy-spin on host drain: reclaim finished entries and
                 // try once more, then either park the owned command in the
                 // FIFO or report exhaustion.
-                self.pump_completions(transport)?;
+                if let Err(error) = self.pump_completions(transport) {
+                    self.vbuf_free.push(entry.slot);
+                    return Err(error);
+                }
                 match self.add_pending(&mut entry) {
                     Ok(token) => {
                         self.ctrl_pending += 1;
@@ -545,8 +607,8 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
     /// Pops and reclaims every used control-queue entry currently available.
     ///
     /// For each reclaimed entry, recycles the descriptors (`H::unshare` with
-    /// the persisted vbuf buffers), advances `completed_fence_id` (implicit
-    /// ordering: fence N popped ⇒ all ≤ N done), and logs device-side error
+    /// the persisted vbuf buffers), records a legacy ticket as completed if
+    /// present, and logs device-side error
     /// responses (fire-and-forget callers have no other way to learn about
     /// them; Linux `virtio_gpu_dequeue_ctrl_func` logs them too). This is the
     /// counterpart of Linux's IRQ-driven dequeue func; call it from the IRQ
@@ -585,7 +647,7 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
             let Some(entry) = entry else {
                 return Err(self.mark_broken(virtio_drivers::Error::WrongToken));
             };
-            {
+            let used_len = {
                 let (cmd, data, resp) = entry_bufs(&entry, &self.vbuf_cmds, &mut self.vbuf_resps);
                 let popped = match data {
                     // SAFETY: the vbuf arena slot and the data box are the
@@ -596,14 +658,33 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
                     // SAFETY: as above; there is no extra payload buffer.
                     None => unsafe { self.queue.pop_used(token, &[cmd], &mut [resp]) },
                 };
-                if let Err(err) = popped {
-                    // The entry never completed, and a pop that fails after
-                    // its own `peek` means the used ring disagrees with the
-                    // driver's records: give the slot back and break the
-                    // queue rather than wedge on this entry forever.
-                    self.vbuf_free.push(entry.slot);
-                    return Err(self.mark_broken(err));
+                match popped {
+                    Ok(len) => len,
+                    Err(err) => {
+                        // DMA consumption was not proven. Keep the exact
+                        // buffers alive until transport shutdown is verified.
+                        self.pending[token as usize] = Some(entry);
+                        return Err(self.mark_broken(err));
+                    }
                 }
+            };
+            if let Some(slot) = entry.tracked_slot {
+                let request = CtrlHeader::read_from_bytes(&self.vbuf_cmds[entry.slot][..RESP_SIZE])
+                    .expect("tracked command starts with one CtrlHeader");
+                let result = if used_len as usize == RESP_SIZE {
+                    let response = CtrlHeader::read_from_bytes(&self.vbuf_resps[entry.slot])
+                        .expect("response buffer is exactly one CtrlHeader");
+                    response.check_nodata_response(&request)
+                } else {
+                    Err(Error::InvalidResponse)
+                };
+                let malformed = matches!(result, Err(Error::InvalidResponse));
+                self.tracked[slot].as_mut().expect("reserved result").result = Some(result);
+                self.vbuf_free.push(entry.slot);
+                if malformed {
+                    return Err(self.mark_broken(Error::InvalidResponse));
+                }
+                continue;
             }
             if entry.fence_id != 0 {
                 // Fold the popped fence into the contiguous watermark; an
@@ -636,6 +717,15 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
             }
             self.vbuf_free.push(entry.slot);
         }
+        let now = (self.clock)();
+        if self
+            .tracked
+            .iter()
+            .flatten()
+            .any(|record| record.result.is_none() && now >= record.deadline)
+        {
+            return Err(self.mark_broken(Error::TimedOut));
+        }
         // Slots freed by the pops: put any parked commands back on the ring in
         // submission order (this drains the FIFO as the host makes progress,
         // even when the guest is between transactions — e.g. driven by the IRQ
@@ -643,45 +733,48 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         self.flush_pending(transport)
     }
 
-    /// Synchronously discards all in-flight state after the device has been
-    /// reset (or is about to be): parked commands, pending records and the
-    /// kick accumulator. The caller must perform the transport reset around
-    /// this call; after the queue memory is unregistered nothing can complete
-    /// those commands, so their bookkeeping is dropped rather than waited
-    /// for. Every further queue operation fails fast with
-    /// [`Error::QueueBroken`] — the terminal state; there is no un-invalidate.
-    pub(crate) fn invalidate(&mut self) {
-        if self.broken
-            && self.pending_commands.is_empty()
-            && self.pending.iter().all(|entry| entry.is_none())
-            && self.sync_token.is_none()
-        {
+    /// Stops queue progress and publishes terminal errors without touching DMA
+    /// buffers. A terminal error is not evidence that the device stopped DMA.
+    pub(crate) fn block(&mut self) {
+        if self.broken {
             return;
         }
+        self.broken = true;
+        for record in self.tracked.iter_mut().flatten() {
+            if record.result.is_none() {
+                record.result = Some(Err(Error::DeviceLost));
+            }
+        }
+    }
+
+    /// Discards all in-flight state only after reset readback proves that
+    /// the device can no longer reach any of the pending buffers. Terminal
+    /// results remain available until consumed by their owners.
+    pub(crate) fn invalidate(&mut self) {
+        self.block();
         let in_flight = self.pending_commands.len()
             + self.pending.iter().filter(|entry| entry.is_some()).count()
             + usize::from(self.sync_token.is_some());
-        self.broken = true;
         self.pending = [const { None }; { CTRL_QUEUE_SIZE as usize }];
         self.pending_commands.clear();
         self.vbuf_free.clear();
         self.ctrl_pending = 0;
         self.sync_token = None;
-        log::warn!(
-            "virtio-gpu: control queue invalidated; {in_flight} in-flight command(s) dropped"
-        );
+        if in_flight != 0 {
+            log::warn!(
+                "virtio-gpu: control queue invalidated; {in_flight} in-flight command(s) dropped"
+            );
+        }
     }
 
-    /// Records a foreign completion and returns the error every further
-    /// operation on this queue reports. The `cause` is only logged (once, at
-    /// the first trip); the typed result is [`Error::QueueBroken`] so callers
-    /// fail fast instead of wedging on the unusable used ring.
+    /// Records a queue fault and returns [`Error::QueueBroken`]. The first
+    /// fault is logged, and queue progress cannot resume after it.
     fn mark_broken(&mut self, cause: impl core::fmt::Debug) -> Error {
         if !self.broken {
-            self.broken = true;
+            self.block();
             log::error!(
-                "virtio-gpu: control queue broken by a foreign completion ({cause:?}); all \
-                 further operations fail until the device is reset"
+                "virtio-gpu: control queue broken ({cause:?}); all further operations fail until \
+                 the device is reset"
             );
         }
         Error::QueueBroken
@@ -713,7 +806,7 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
                 }
                 Err(err) => {
                     self.pending_commands.push_front(cmd);
-                    return Err(err);
+                    return Err(self.mark_broken(err));
                 }
             }
         }
@@ -809,7 +902,8 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
     /// The counterpart of Linux `dma_resv_test_signaled` in the NOWAIT probe
     /// of `virtio_gpu_wait_ioctl` (virtgpu_ioctl.c).
     pub(crate) fn fence_completed(&self, fence_id: u64) -> bool {
-        fence_id <= self.completed_fence_id || self.completed_fences.contains(&fence_id)
+        fence_id != 0
+            && (fence_id <= self.completed_fence_id || self.completed_fences.contains(&fence_id))
     }
 }
 

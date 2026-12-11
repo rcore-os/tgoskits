@@ -20,7 +20,6 @@ ax-lazyinit.workspace = true
 axpoll.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
 bitflags = "2.10"
-dma-api = { workspace = true }
 heapless.workspace = true
 irq-framework = { workspace = true }
 log = { workspace = true }

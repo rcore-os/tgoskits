@@ -20,4 +20,5 @@ targets = [
 
 [dependencies]
 drm-kapi.workspace = true
+linux-drm-uapi.workspace = true
 spin.workspace = true

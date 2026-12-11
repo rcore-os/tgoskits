@@ -20,7 +20,7 @@ use crate::{
 fn init_services() {
     static INIT: ax_lazyinit::OnceLock<()> = ax_lazyinit::OnceLock::new();
     INIT.call_once(|| {
-        ax_drm::runtime::init().unwrap();
+        crate::compat::drm::runtime::init().unwrap();
         super::init();
     });
 }

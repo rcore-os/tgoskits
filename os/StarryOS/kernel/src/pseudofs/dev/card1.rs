@@ -912,19 +912,18 @@ impl ExportedGemBuffer {
         // Anchor the mapping to the backing allocation so it cannot be freed while
         // still mapped.
         let anchor = Some(self.retainer.clone());
-        match self.cache_policy {
-            GemCachePolicy::Cacheable => Some(SharedMapping::linear(
-                self.range,
-                anchor,
-                crate::mm::OffsetMode::Bytes,
-                false,
-            )),
-            // Starry does not expose a write-combine PTE mode yet; keep it
-            // non-cacheable instead of accidentally upgrading it to cached.
-            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => Some(
-                SharedMapping::linear(self.range, anchor, crate::mm::OffsetMode::Bytes, true),
-            ),
-        }
+        Some(SharedMapping::linear(
+            self.range,
+            anchor,
+            crate::mm::OffsetMode::Bytes,
+            self.uncached_mapping(),
+        ))
+    }
+
+    fn uncached_mapping(&self) -> bool {
+        // Starry has no write-combine PTE mode; do not upgrade such a buffer
+        // to cached through a second mapping of the same pages.
+        !matches!(self.cache_policy, GemCachePolicy::Cacheable)
     }
 
     /// Returns a mapping whose physical range has already been selected by the
@@ -932,7 +931,13 @@ impl ExportedGemBuffer {
     /// selector offset to the physical address a second time.
     fn device_mmap_kind_resolved(&self) -> Option<SharedMapping> {
         let anchor = Some(self.retainer.clone());
-        Some(SharedMapping::complete_pages(self.range, anchor))
+        // The offset selector and the exported fd name the same pages.
+        // Preserve their CPU cache policy through either mmap entry point.
+        Some(SharedMapping::complete_pages(
+            self.range,
+            anchor,
+            self.uncached_mapping(),
+        ))
     }
 }
 

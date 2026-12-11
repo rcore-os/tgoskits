@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //
-// Field-for-field mirror of the Linux v7.2.3 x86_64 definitions below,
-// generated from the configured reference build's DWARF layout (pahole). Every
-// size and field offset is pinned by a compile-time assertion.
+// Most types follow the reference Linux layout. DrmFile is internal;
+// its syncobj storage is owned by Rust and has no external layout contract.
 //! Linux DRM type definitions. Source headers:
 //! `include/drm/drm_file.h`
 
 use core::{
     ffi::{c_char, c_void},
-    mem::{align_of, size_of},
+    mem::size_of,
     sync::atomic::AtomicBool,
 };
 
 use drm_kapi::{
     completion::Completion,
     idr::Idr,
-    types::{DmaFence, File, ListHead, Mutex, Spinlock, WaitQueueHead, XArray},
+    types::{DmaFence, File, ListHead, Mutex, Spinlock, WaitQueueHead},
 };
 
 use crate::{
@@ -69,7 +68,8 @@ pub struct DrmFile {
     pub minor: *mut DrmMinor,
     pub object_idr: Idr,
     pub table_lock: Spinlock,
-    pub syncobj_xa: XArray,
+    // Created before publication and taken at final release; opaque to C-ABI users.
+    pub(crate) syncobj_handles: *mut c_void,
     pub filp: *mut File,
     pub driver_priv: *mut c_void,
     pub fbs: ListHead,
@@ -112,56 +112,6 @@ const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, link) == 40);
 const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, pending_link) == 56);
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(size_of::<DrmFile>() == 368);
-const _: () = assert!(align_of::<DrmFile>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmFile, authenticated) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmFile, stereo_allowed) == 1);
-const _: () = assert!(core::mem::offset_of!(DrmFile, universal_planes) == 2);
-const _: () = assert!(core::mem::offset_of!(DrmFile, atomic) == 3);
-const _: () = assert!(core::mem::offset_of!(DrmFile, aspect_ratio_allowed) == 4);
-const _: () = assert!(core::mem::offset_of!(DrmFile, writeback_connectors) == 5);
-const _: () = assert!(core::mem::offset_of!(DrmFile, plane_color_pipeline) == 6);
-const _: () = assert!(core::mem::offset_of!(DrmFile, was_master) == 7);
-const _: () = assert!(core::mem::offset_of!(DrmFile, is_master) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmFile, supports_virtualized_cursor_plane) == 9);
-const _: () = assert!(core::mem::offset_of!(DrmFile, master) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFile, master_lookup_lock) == 24);
-const _: () = assert!(size_of::<Spinlock>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmFile, pid) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmFile, client_id) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmFile, magic) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmFile, lhead) == 56);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFile, minor) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmFile, object_idr) == 80);
-const _: () = assert!(size_of::<Idr>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmFile, table_lock) == 104);
-const _: () = assert!(size_of::<Spinlock>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmFile, syncobj_xa) == 112);
-const _: () = assert!(size_of::<XArray>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFile, filp) == 128);
-const _: () = assert!(core::mem::offset_of!(DrmFile, driver_priv) == 136);
-const _: () = assert!(core::mem::offset_of!(DrmFile, fbs) == 144);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFile, fbs_lock) == 160);
-const _: () = assert!(size_of::<Mutex>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmFile, blobs) == 184);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFile, event_wait) == 200);
-const _: () = assert!(size_of::<WaitQueueHead>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmFile, pending_event_list) == 224);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFile, event_list) == 240);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFile, event_space) == 256);
-const _: () = assert!(core::mem::offset_of!(DrmFile, event_read_lock) == 264);
-const _: () = assert!(size_of::<Mutex>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmFile, prime) == 288);
-const _: () = assert!(size_of::<DrmPrimeFilePrivate>() == 40);
-const _: () = assert!(core::mem::offset_of!(DrmFile, client_name) == 328);
-const _: () = assert!(core::mem::offset_of!(DrmFile, client_name_lock) == 336);
-const _: () = assert!(size_of::<Mutex>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmFile, debugfs_client) == 360);
 const _: () = assert!(size_of::<DrmMemoryStats>() == 40);
 const _: () = assert!(core::mem::offset_of!(DrmMemoryStats, shared) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmMemoryStats, private) == 8);

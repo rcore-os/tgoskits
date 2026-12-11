@@ -600,6 +600,7 @@ fn narrow_dma_capability(dma: &DeviceDma, hba_mask: u64) -> DeviceDma {
         align: current.align.max(2),
         boundary: current.boundary,
         max_segment_size: Some(max_segment_size),
+        max_segments: current.max_segments,
     })
 }
 

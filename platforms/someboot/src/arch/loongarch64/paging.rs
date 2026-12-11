@@ -77,7 +77,9 @@ impl TableMeta for Generic {
 }
 
 pub fn relocate_kernel_to_vm_code() -> ! {
-    let kimage = crate::mem::kimage_mapping_range();
+    // Map only image-owned pages: the 2 MiB mapping cover can run past the
+    // page-aligned KImage reservation into firmware `no-map` padding.
+    let kimage = crate::mem::kimage_range();
     let k_start = kimage.start;
     let mut table = crate::mem::mmu::new_boot_table();
 

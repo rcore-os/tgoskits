@@ -1,3 +1,5 @@
+use dma_api::DeviceDma;
+
 #[cfg(any(test, axtest))]
 use super::super::waiters::AsyncWaiter;
 use super::*;
@@ -128,9 +130,18 @@ impl DeviceInner {
         Some(channels[cpu % channels.len()].clone())
     }
 
-    pub(super) fn selected_queue_info(&self) -> Option<QueueInfo> {
-        self.select_cpu_channel()
-            .map(|channel| self.effective_queue_info(&channel))
+    /// Selects the queue that carries the next request on this CPU.
+    ///
+    /// The capability and the published limits come from that one queue: the
+    /// runtime narrows a payload with the capability and validates it against
+    /// the limits, so the two must never describe different queues.
+    pub(super) fn selected_queue(&self) -> Option<SelectedQueue> {
+        let channel = self.select_cpu_channel()?;
+        let info = self.effective_queue_info(&channel);
+        Some(SelectedQueue {
+            info,
+            dma: channel.hctx.dma().clone(),
+        })
     }
 
     pub(super) fn effective_queue_info(&self, channel: &CpuSubmissionChannel) -> QueueInfo {
@@ -616,6 +627,24 @@ impl DeviceInner {
     }
 }
 
+/// Queue that will carry one request, with the DMA capability it publishes.
+pub(super) struct SelectedQueue {
+    info: QueueInfo,
+    dma: DeviceDma,
+}
+
+impl SelectedQueue {
+    /// Limits the queue currently publishes, including the device geometry.
+    pub(super) fn info(&self) -> QueueInfo {
+        self.info
+    }
+
+    /// Immutable device capability of the queue this snapshot selected.
+    pub(super) fn dma(&self) -> &DeviceDma {
+        &self.dma
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct CpuSubmissionChannel {
     pub(super) hctx: Arc<Hctx>,
@@ -897,7 +926,23 @@ impl InstallUpdateTransaction {
             }
             let cpu = (self.candidates.len() + self.prepared_hctxs.len()) % online_cpus;
             match Hctx::prepare(queue, cpu, observer.clone(), Arc::clone(&event_port)) {
-                Ok(hctx) => self.prepared_hctxs.push(hctx),
+                Ok(hctx) => {
+                    // Caches, batches and the prepare/submit pair may each
+                    // select a different queue of this device, so every
+                    // published queue must resolve the same DMA scope. A batch
+                    // that would mix scopes is rejected as a whole.
+                    let foreign_scope = self
+                        .candidates
+                        .iter()
+                        .chain(self.prepared_hctxs.iter().map(|prepared| prepared.hctx()))
+                        .any(|published| !published.dma().same_scope(hctx.hctx().dma()));
+                    self.prepared_hctxs.push(hctx);
+                    if foreign_scope {
+                        // The rejected queue is never published, so the device
+                        // keeps the scope of the queues it already serves.
+                        return Err(self.fail(BlkError::InvalidRequest));
+                    }
+                }
                 Err(start_error) => {
                     let (error, queue) = start_error.into_parts();
                     self.queues.insert(0, queue);

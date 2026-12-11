@@ -348,7 +348,7 @@ faulting load 还原为损坏的 `ThreadCore.state` 引用，而不是 IRQ wait 
 ### 5.2 ax-mm kernel stage-1
 
 ax-mm 的 gather 面向所有可能使用全局 kernel root 的在线 CPU，跨 CPU 失效由 ax-hal/runtime
-完成。kmod、kprobe、eBPF、perf/JIT、kernel text patch、DMA alias 和 kernel page fault 不再取得
+完成。kmod、kprobe、eBPF、perf/JIT、kernel text patch 和 kernel page fault 不再取得
 `kernel_aspace` 的裸 mutable 入口，而是通过 `ax_runtime::kernel_mapping` 的
 `map/protect/unmap/query` 门面。
 
@@ -364,6 +364,10 @@ mutation、kernel mm teardown 和 CPU offline 的 active-mm 撤销之前；只�
 offline commit 才安装安全 root、撤 active handle/CPU bit 并停止本地 clock event。overwrite mapping
 在 unmap 与同 VA 安装之间还会显式重试一次，确认前 VA 和 frame
 都不能复用。
+
+动态 DMA 内存属性转换是独立的规范直映事务，不经通用 \`protect()\` 修改
+带活跃邻页的大映射。其整叶所有权、cache maintenance、BBM、全作用域失效和
+失败隔离约束见[共享 DMA 设计](dma-coherent-remap.md#属性转换事务)。
 
 ### 5.3 Starry user stage-1
 
@@ -473,7 +477,7 @@ TGOSKits 不照搬 Linux 的散布式 C 宏和隐式约定，而是保留其语�
 确定性低层回归包括：
 
 - ax-mm：shootdown 失败时 frame 不 reclaim，重试确认后才 reclaim；partial populate rollback 中
-  已发布 frame 同样 deferred；DMA alias 的 confirmed unmap 失败必须阻止原物理页回到 allocator；
+  已发布 frame 同样 deferred；动态属性转换无法确认恢复时必须阻止原物理页回到 allocator；
   page-table-generic 的 red/green 回归证明普通 range unmap 和未发布 map rollback 不积累空表，
   普通单页 unmap 保留空子表供后续复用或 root 销毁，deferred leaf 删除在确认前也不释放
   变空的中间页表；AArch64 源级合同固定发起 CPU 的

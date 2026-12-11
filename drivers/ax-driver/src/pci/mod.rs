@@ -85,6 +85,7 @@ fn raw_lock<T>(lock: &RawSpinLock<T>) -> RawSpinLockUnpinnedGuard<'_, T> {
 const PCI_INTX_LINES: usize = 4;
 
 #[cfg(any(
+    feature = "arm-smmu-v3",
     feature = "ahci",
     feature = "intel-net",
     feature = "nvme",
@@ -96,7 +97,7 @@ const PCI_INTX_LINES: usize = 4;
 pub(crate) fn device_dma(info: PciInfo, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
     #[cfg(feature = "arm-smmu-v3")]
     if info.iommu.is_some() {
-        return bound_dma_with_coherency(info.address, dma_mask, dma_coherency(info));
+        return Ok(requester_dma(info)?.capability_with_mask(dma_mask));
     }
     if info.iommu.is_some() {
         return Err(OnProbeError::other(format!(
@@ -111,58 +112,154 @@ pub(crate) fn device_dma(info: PciInfo, dma_mask: u64) -> Result<DeviceDma, OnPr
     )))
 }
 
+/// One published DMA binding of a translated PCI requester.
+///
+/// The record keeps the domain instance the requester was bound to, the IOVA
+/// allocator shared by every capability and MSI lease of the function, and the
+/// capability published first. Later requests derive their capability from
+/// that one, so a requester never claims two DMA devices.
 #[cfg(feature = "arm-smmu-v3")]
-static IOMMU_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<iommu_dma::IommuDma>>> =
+struct PciRequesterDma {
+    /// Firmware route and coherency this binding was published for.
+    info: PciInfo,
+    /// Domain instance that owns this requester's translations.
+    domain: Arc<dyn rdif_iommu::IommuDomain>,
+    /// IOVA allocator and mapping backend shared inside the requester.
+    backend: Arc<iommu_dma::IommuDma>,
+    /// First published capability; every later request derives from it.
+    capability: DeviceDma,
+}
+
+#[cfg(feature = "arm-smmu-v3")]
+impl PciRequesterDma {
+    /// Restricts the published capability to `dma_mask`.
+    ///
+    /// The published capability carries no address mask because the IOVA
+    /// aperture of the bound domain already bounds every allocation, so a mask
+    /// tightens one capability instead of naming a second device.
+    fn capability_with_mask(&self, dma_mask: u64) -> DeviceDma {
+        self.capability
+            .with_constraints(dma_api::DmaConstraints::new(dma_mask))
+    }
+
+    /// Rejects a request that describes a different device than this binding.
+    ///
+    /// `domain` is the domain the registry binds to the requester right now.
+    /// The record's own reference is never accepted as that evidence.
+    fn verify(
+        &self,
+        info: PciInfo,
+        domain: &Arc<dyn rdif_iommu::IommuDomain>,
+    ) -> Result<(), OnProbeError> {
+        if info.iommu != self.info.iommu {
+            return Err(OnProbeError::other(format!(
+                "PCI endpoint {} requested DMA for a different firmware IOMMU route",
+                info.address
+            )));
+        }
+        if dma_coherency(info) != self.capability.info().coherency() {
+            return Err(OnProbeError::other(format!(
+                "PCI endpoint {} requested DMA with a different coherency",
+                info.address
+            )));
+        }
+        self.owns_domain(info.address, domain)
+    }
+
+    /// Rejects a record that no longer owns the requester's live domain.
+    fn owns_domain(
+        &self,
+        address: PciAddress,
+        domain: &Arc<dyn rdif_iommu::IommuDomain>,
+    ) -> Result<(), OnProbeError> {
+        if !Arc::ptr_eq(domain, &self.domain) {
+            return Err(OnProbeError::other(format!(
+                "PCI endpoint {address} is bound to a different IOMMU domain than its DMA record"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Returns the domain the registry binds to `address` right now.
+///
+/// Records are published and revalidated against this answer, never against a
+/// historical reference. The registry only appends bindings, and PCI discovery
+/// serializes probes, so a missing entry means the requester has no live
+/// binding to publish a capability for.
+#[cfg(feature = "arm-smmu-v3")]
+fn bound_domain(address: PciAddress) -> Result<Arc<dyn rdif_iommu::IommuDomain>, OnProbeError> {
+    rdrive::probe::pci::bound_iommu_domain(address).ok_or_else(|| {
+        OnProbeError::other(format!("PCI endpoint {address} has no bound IOMMU domain"))
+    })
+}
+
+#[cfg(feature = "arm-smmu-v3")]
+static IOMMU_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<PciRequesterDma>>> =
     RawSpinLock::new(BTreeMap::new());
 
+/// Returns the published binding of `info`, publishing it on first use.
+///
+/// The record is built under the map lock and becomes reachable only through
+/// the map, so a failed construction leaves neither a half-built candidate nor
+/// a second domain instance behind for another requester to observe.
 #[cfg(feature = "arm-smmu-v3")]
-fn iommu_backend(address: PciAddress) -> Result<Arc<iommu_dma::IommuDma>, OnProbeError> {
-    let mut backends = raw_lock(&IOMMU_DMA);
-    if let Some(backend) = backends.get(&address) {
-        return Ok(backend.clone());
+fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
+    let address = info.address;
+    if info.iommu.is_none() {
+        return Err(OnProbeError::other(format!(
+            "PCI endpoint {address} has no firmware IOMMU route for a translated DMA binding"
+        )));
     }
-    let domain = rdrive::probe::pci::bound_iommu_domain(address).ok_or_else(|| {
-        OnProbeError::other(format!("PCI endpoint {address} has no bound IOMMU domain"))
-    })?;
-    let backend = Arc::new(iommu_dma::IommuDma::new(domain));
-    backends.insert(address, backend.clone());
-    Ok(backend)
+    // Resolve the live binding before taking the record lock, so revalidating a
+    // published record never nests another registry lookup inside it.
+    let domain = bound_domain(address)?;
+    let mut bindings = raw_lock(&IOMMU_DMA);
+    if let Some(binding) = bindings.get(&address) {
+        binding.verify(info, &domain)?;
+        return Ok(binding.clone());
+    }
+    let backend = Arc::new(iommu_dma::IommuDma::new(
+        domain.clone(),
+        dma_coherency(info),
+    ));
+    let capability = backend
+        .device(dma_api::DmaDeviceInfo::new(
+            backend.domain_id(),
+            dma_coherency(info),
+            dma_api::DmaConstraints::new(u64::MAX),
+        ))
+        .map_err(|err| OnProbeError::other(format!("PCI DMA backend failed: {err}")))?;
+    let binding = Arc::new(PciRequesterDma {
+        info,
+        domain,
+        backend,
+        capability,
+    });
+    bindings.insert(address, binding.clone());
+    Ok(binding)
 }
 
+/// Shares the IOVA backend of `info` with its MSI-X doorbell mappings.
 #[cfg(feature = "arm-smmu-v3")]
-fn bound_dma_with_coherency(
-    address: PciAddress,
-    mask: u64,
-    coherency: DmaCoherency,
-) -> Result<DeviceDma, OnProbeError> {
-    let backend = iommu_backend(address)?;
-    let info = dma_api::DmaDeviceInfo::new(
-        backend.domain_id(),
-        coherency,
-        dma_api::DmaConstraints::new(mask),
-    );
-    backend
-        .device(info)
-        .map_err(|err| OnProbeError::other(format!("PCI DMA backend failed: {err}")))
+pub(crate) fn iommu_backend(info: PciInfo) -> Result<Arc<iommu_dma::IommuDma>, OnProbeError> {
+    Ok(requester_dma(info)?.backend.clone())
 }
 
-/// Returns the DMA capability already bound to a PCI requester.
+/// Returns the DMA capability already published for a PCI requester.
+///
+/// This entry serves diagnostics and tests: it reads the published binding and
+/// never creates one. The record must still own the domain the registry binds
+/// to `address`, so a requester that lost or changed its binding cannot keep
+/// using a historical capability.
 #[cfg(feature = "arm-smmu-v3")]
 pub fn bound_dma(address: PciAddress, mask: u64) -> Result<DeviceDma, OnProbeError> {
-    bound_dma_with_coherency(address, mask, DmaCoherency::Coherent)
-}
-
-#[cfg(feature = "arm-smmu-v3")]
-pub(crate) fn dma_for_info(info: dma_api::DmaDeviceInfo) -> Result<DeviceDma, dma_api::DmaError> {
-    let backend = raw_lock(&IOMMU_DMA)
-        .values()
-        .find(|backend| backend.domain_id() == info.domain())
-        .cloned()
-        .ok_or(dma_api::DmaError::DomainMismatch {
-            requested: info.domain(),
-            backend: dma_api::DmaDomainId::Direct,
-        })?;
-    backend.device(info)
+    let domain = bound_domain(address)?;
+    let binding = raw_lock(&IOMMU_DMA).get(&address).cloned().ok_or_else(|| {
+        OnProbeError::other(format!("PCI endpoint {address} has no bound DMA backend"))
+    })?;
+    binding.owns_domain(address, &domain)?;
+    Ok(binding.capability_with_mask(mask))
 }
 
 /// Diagnostics for translated PCI requesters that have acquired a DMA backend.
@@ -170,7 +267,7 @@ pub(crate) fn dma_for_info(info: dma_api::DmaDeviceInfo) -> Result<DeviceDma, dm
 pub fn bound_pci_endpoints() -> Vec<(PciAddress, dma_api::DmaDomainId)> {
     raw_lock(&IOMMU_DMA)
         .iter()
-        .map(|(address, backend)| (*address, backend.domain_id()))
+        .map(|(address, binding)| (*address, binding.capability.info().domain()))
         .collect()
 }
 
@@ -216,6 +313,7 @@ pub fn iommu_drain_faults(address: PciAddress) -> Result<Vec<PciIommuFault>, OnP
 pub use testdev::iommu_testdev_endpoint;
 
 #[cfg(any(
+    feature = "arm-smmu-v3",
     feature = "ahci",
     feature = "intel-net",
     feature = "nvme",
@@ -1232,18 +1330,18 @@ pub fn take_virtio_transport_masked(
 #[cfg(feature = "virtio-input")]
 pub(crate) fn take_virtio_input_transport(
     endpoint: &mut EndpointRc,
-) -> Result<(impl Transport + 'static, InputIntxControl), OnProbeError> {
+) -> Result<(impl Transport + 'static, VirtioPciIntxControl), OnProbeError> {
     let (transport, access) =
         take_virtio_transport_with_intx_policy(endpoint, DeviceType::Input, true)?;
-    Ok((transport, InputIntxControl(access)))
+    Ok((transport, VirtioPciIntxControl(access)))
 }
 
-/// Keeps PCI input interrupts masked until the consumer installs its action.
-#[cfg(feature = "virtio-input")]
-pub(crate) struct InputIntxControl(EndpointConfigAccess);
+/// Keeps PCI interrupts masked until the consumer installs its action.
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+pub(crate) struct VirtioPciIntxControl(EndpointConfigAccess);
 
-#[cfg(feature = "virtio-input")]
-impl InputIntxControl {
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+impl VirtioPciIntxControl {
     pub(crate) fn enable(&mut self) {
         self.0.update_command(|mut command| {
             command.remove(CommandRegister::INTERRUPT_DISABLE);
@@ -1259,8 +1357,8 @@ impl InputIntxControl {
     }
 }
 
-#[cfg(feature = "virtio-input")]
-impl Drop for InputIntxControl {
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+impl Drop for VirtioPciIntxControl {
     fn drop(&mut self) {
         self.disable();
     }
@@ -1439,53 +1537,112 @@ pub struct VirtioShmRegion {
 }
 
 /// PCI vendor-capability subtype carrying a shared memory region.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
 /// Legacy PCI capability list id for vendor-specific capabilities.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 const PCI_CAP_ID_VNDR: u8 = 0x09;
 /// Config-space offset of the first PCI BAR.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 const PCI_BAR_OFFSET: u8 = 0x10;
 /// `sizeof(struct virtio_pci_cap64)`: the only capability length Linux
 /// accepts for a `SHARED_MEMORY_CFG` region (`virtio_pci_find_shm_cap`).
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 const VIRTIO_PCI_CAP64_LEN: u8 = 24;
 
-/// Like [`take_virtio_transport_masked`], but also walks the virtio
-/// vendor capabilities and resolves the shared memory region with the
-/// requested `shm_id` (e.g. `VIRTIO_GPU_SHM_ID_HOST_VISIBLE = 1`).
-#[cfg(virtio_dev)]
-pub fn take_virtio_transport_masked_with_shm(
-    endpoint: &mut EndpointRc,
-    expected: DeviceType,
-    shm_id: u8,
-) -> Result<(PciTransport, Option<VirtioShmRegion>), OnProbeError> {
-    let (transport, shm) =
-        take_virtio_transport_with_intx_policy_and_shm(endpoint, expected, true, shm_id)?;
-    Ok((transport, shm))
+/// Takes the masked GPU function and resolves hostmem and the cursorq doorbell.
+#[cfg(feature = "virtio-gpu")]
+pub(crate) struct TakenVirtioGpu {
+    pub transport: PciTransport,
+    pub shm: Option<VirtioShmRegion>,
+    pub cursor_notify: bool,
+    pub intx: VirtioPciIntxControl,
 }
 
-#[cfg(virtio_dev)]
-fn take_virtio_transport_with_intx_policy_and_shm(
+#[cfg(feature = "virtio-gpu")]
+pub(crate) fn take_virtio_gpu_transport(
     endpoint: &mut EndpointRc,
-    expected: DeviceType,
-    mask_intx_after_match: bool,
-    shm_id: u8,
-) -> Result<(PciTransport, Option<VirtioShmRegion>), OnProbeError> {
-    let (transport, config_access) =
-        take_virtio_transport_with_intx_policy(endpoint, expected, mask_intx_after_match)?;
-    // Parse the shared-memory capability from the retained config access.
-    // QEMU exposes the virtio-gpu hostmem BAR this way; the capability
-    // walk only needs config space, which the retained access keeps.
-    let shm = parse_virtio_shm_cap(&config_access, config_access.bdf, shm_id);
-    Ok((transport, shm))
+) -> Result<TakenVirtioGpu, OnProbeError> {
+    const HOST_VISIBLE_SHM_ID: u8 = 1;
+    let (transport, access) =
+        take_virtio_transport_with_intx_policy(endpoint, DeviceType::GPU, true)?;
+    let shm = parse_virtio_shm_cap(&access, access.bdf, HOST_VISIBLE_SHM_ID);
+    let cursor_notify = pci_cursor_doorbell_available(&access).is_some();
+    Ok(TakenVirtioGpu {
+        transport,
+        shm,
+        cursor_notify,
+        intx: VirtioPciIntxControl(access),
+    })
+}
+
+// PciTransport validates and maps the regions, but notify() indexes the
+// doorbell slice with unwrap(). Check queue 1 against the same capabilities
+// before allowing that queue to publish work. This runs before the transport
+// is shared with any IRQ endpoint or config/queue selector user.
+#[cfg(feature = "virtio-gpu")]
+fn pci_cursor_doorbell_available(access: &EndpointConfigAccess) -> Option<()> {
+    use virtio_drivers::transport::pci::{VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG};
+
+    const CURSOR_QUEUE: u16 = 1;
+    const NUM_QUEUES: usize = 18;
+    const QUEUE_SELECT: usize = 22;
+    const QUEUE_NOTIFY_OFF: usize = 30;
+    const COMMON_BYTES: usize = QUEUE_NOTIFY_OFF + size_of::<u16>();
+
+    let bdf = access.bdf;
+    let root = PciRoot::new(access.clone_for_handoff());
+    let mut common = None;
+    let mut notify = None;
+    for cap in root.capabilities(bdf) {
+        let len = cap.private_header as u8;
+        let kind = (cap.private_header >> 8) as u8;
+        if cap.id != PCI_CAP_ID_VNDR || len < 16 {
+            continue;
+        }
+        match kind {
+            VIRTIO_PCI_CAP_COMMON_CFG if common.is_none() => {
+                common = Some(cap.offset);
+            }
+            VIRTIO_PCI_CAP_NOTIFY_CFG if len >= 20 && notify.is_none() => {
+                notify = Some(cap.offset);
+            }
+            _ => {}
+        }
+    }
+    let common = common?;
+    let notify = notify?;
+    let common_len = access.read_word(bdf, common.checked_add(12)?);
+    let bar = access.read_word(bdf, common.checked_add(4)?) as u8;
+    if common_len < COMMON_BYTES as u32 || bar >= 6 {
+        return None;
+    }
+    let bar_offset = u64::from(access.read_word(bdf, common.checked_add(8)?));
+    let phys =
+        usize::try_from(bar_physical_address(access, bdf, bar)?.checked_add(bar_offset)?).ok()?;
+    if !phys.is_multiple_of(size_of::<u16>()) {
+        return None;
+    }
+    let mmio = axklib::mmio::ioremap_raw(phys.into(), COMMON_BYTES).ok()?;
+    if u16::from_le(mmio.read::<u16>(NUM_QUEUES)) <= CURSOR_QUEUE {
+        return None;
+    }
+    let previous = mmio.read::<u16>(QUEUE_SELECT);
+    mmio.write(QUEUE_SELECT, CURSOR_QUEUE.to_le());
+    let queue_off = u64::from(u16::from_le(mmio.read::<u16>(QUEUE_NOTIFY_OFF)));
+    mmio.write(QUEUE_SELECT, previous);
+    let multiplier = u64::from(access.read_word(bdf, notify.checked_add(16)?));
+    let notify_len = u64::from(access.read_word(bdf, notify.checked_add(12)?));
+    let end = queue_off
+        .checked_mul(multiplier)?
+        .checked_add(size_of::<u16>() as u64)?;
+    (end <= notify_len).then_some(())
 }
 
 /// Walks the PCI capability list looking for a virtio vendor capability
 /// of subtype `SHARED_MEMORY_CFG` with the given shm id, and resolves it
 /// to a guest-physical address range.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 fn parse_virtio_shm_cap(
     access: &EndpointConfigAccess,
     bdf: DeviceFunction,
@@ -1551,7 +1708,7 @@ fn parse_virtio_shm_cap(
 
 /// Reads the assigned base address of a memory BAR from config space,
 /// reconstructing 64-bit bars from their two registers.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 fn bar_physical_address(
     access: &EndpointConfigAccess,
     bdf: DeviceFunction,

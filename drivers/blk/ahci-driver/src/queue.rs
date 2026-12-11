@@ -284,7 +284,7 @@ impl AhciQueue {
         request: &OwnedRequest,
         slot: usize,
     ) -> Result<(CommandHeader, CommandTable, bool), BlkError> {
-        validate_owned_request(self.queue_info(), request)?;
+        validate_owned_request(self.queue_info(), &self.dma, request)?;
         if request.flags.contains(RequestFlags::FUA) && request.op != RequestOp::Write {
             return Err(BlkError::InvalidRequest);
         }
@@ -559,6 +559,10 @@ impl HardwareQueue for AhciQueue {
 
     fn info(&self) -> QueueInfo {
         self.queue_info()
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        &self.dma
     }
 
     fn submit_batch_owned(

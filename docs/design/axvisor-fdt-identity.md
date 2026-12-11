@@ -42,17 +42,17 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 ## 3. 固件声明与资源授权
 
-`GuestConfig.kernel.memory_regions` 和设备选择器是启动配置的资源授权来源，DTB 属性只能描述这些资源。继续由 DTB 补齐映射会让固件输入改变授权；另建一套授权配置会重复现有边界。本轮复用现有内存配置和设备选择器，并收紧解析与输出检查。
+`GuestConfig.kernel.memory_regions` 和设备选择器只表达用户意图；映射授权由实际内存 owner、平台资源和设备 grant 签发。Guest DTB 是最终已授权布局的描述，不能通过 DTB 输入补齐 HPA 映射。
 
 ### 3.1 保留内存
 
-`/reserved-memory` 的静态 `reg` 若未被客户机内存记录完整覆盖，只记录告警并保留原节点，不阻止启动，也不自动追加 `MapReserved`。配置阶段检查固定 GPA；存在 `MapIdentical` 时覆盖诊断推迟到 `patch_guest_fdt_for_runtime()`，使用实际 `VMMemoryRegion` 地址。动态 `size` 保留区由客户机在自己的 RAM 内分配，不新增宿主映射。配置中的显式 `MapReserved` 继续表达管理员授权的 GPA=HPA 区间，并按配置权限建立映射。
+`/reserved-memory` 是 Guest 布局描述，不自动授权任何宿主物理区间。根据最终 RAM lease 校验固定/identity GPA 覆盖；动态 `size` 由客户机在其 RAM 内分配，不新增宿主映射。配置如需真实保留 RAM，必须引用由平台签发的 `AssignedRamLease`；见 [Stage-2 资源授权](axvisor-stage2-ownership.md)。
 
-保留区不等于物理授权，依据 [reserved-memory binding](https://raw.githubusercontent.com/devicetree-org/dt-schema/main/dtschema/schemas/reserved-memory/reserved-memory.yaml)。覆盖检查不是完整的地址空间授权检查：`GuestRegionPlanner` 在 passthrough 模式下还建立整体身份映射，并为已占用或排除的区间挖洞，不能把 `memory_regions` 当成全部映射清单。兼容策略保留已有地址空间行为，实际可访问性由映射规划决定；若设备确实需要当前策略未映射的区间，仍需补显式配置。地址溢出、错误 `reg` 布局和不支持的地址转换继续报错。
+保留区不等于物理授权，依据 [reserved-memory binding](https://raw.githubusercontent.com/devicetree-org/dt-schema/main/dtschema/schemas/reserved-memory/reserved-memory.yaml)。覆盖检查只诊断 Guest 布局，不提供映射证明。两种 profile 都由空 Stage-2 开始，确需访问额外区段时必须由实际资源 owner 授权。地址溢出、错误 `reg` 布局和不支持的地址转换继续报错。
 
 ### 3.2 依赖与禁用
 
-引用布局统一由 `references::reference_offsets()` 解码；导入拒绝未知绑定，发现路径保留未知普通属性，但已知引用必须完整有效。依赖闭包可以补齐描述性节点；具有寄存器、总线映射或中断资源的 provider 必须被设备选择器授权。参数值即使等于其他节点的 phandle，也不会授予那个节点的 MMIO 或 IRQ。
+引用布局统一由 `references::reference_offsets()` 解码；导入拒绝未知绑定，发现路径保留未知普通属性，但已知引用必须完整有效。依赖闭包可以补齐描述性节点；具有寄存器、总线映射或中断资源的 provider 必须被选择且取得实际资源授权。参数值即使等于其他节点的 phandle，也不会授予那个节点的 MMIO 或 IRQ。
 
 `device::provider_nodes()` 按引用绑定保留 provider 的描述性子节点：`*-supply` 保留 [regulator binding](https://raw.githubusercontent.com/torvalds/linux/v6.12/Documentation/devicetree/bindings/regulator/regulator.yaml) 定义的 `regulator-state-standby`、`regulator-state-mem`、`regulator-state-disk`；`operating-points-v2` 保留 [OPP binding](https://raw.githubusercontent.com/torvalds/linux/v6.12/Documentation/devicetree/bindings/opp/opp-v2-base.yaml) 中的 OPP 条目，并继续解析其 `required-opps` 引用。其他后代不会因为父节点被引用而自动进入客户机树。描述性子节点也经过资源授权检查；显式排除可选状态子节点时，保留仍被引用的无资源父节点身份。
 
@@ -60,7 +60,7 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 显式 `devices.disabled` 在派生与提供 DTB 两条路径都删除整棵子树，剩余启用消费者引用被删除 provider 时启动失败；别名随目标清理。机器控制器、定时器等替换节点不因物理直通排除而消失，但用户显式禁用必需机器节点属于配置冲突。检查与修改在临时树上完成，失败不发布 DTB。最终运行期拒绝设备安装重新引入配置禁用的节点。固件原有 `status = "disabled"` 的图端点可以保留引用身份，但不取得 MMIO/IRQ；这与用户显式禁止 provider 的配置语义不同。
 
-本轮不改变配置格式，不引入长期状态或后台任务。启动扫描和索引只用于当前固件，增加的临时内存随构造结束释放。回滚代码会恢复隐式授权问题，兼容旧板卡采用覆盖不足告警，保留区声明不会扩展授权。进程内真实 FDT 测试覆盖错误授权、参数碰撞和禁用一致性，QEMU 验证启动装配；实体板卡仍需实机验证。
+启动扫描和索引只用于当前固件，临时内存随构造结束释放。早期 FDT 身份重构的测试记录不证明新 Stage-2 授权和属性交接，仍需对迁移后的 QEMU 及板卡配置验证。
 
 
 ### 3.3 CPU 引用投影与迁移边界
@@ -69,7 +69,7 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 `disabled::apply()` 通过 `timer::is_architectural_timer_node()` 保护 `arm,armv8-timer` 和 `arm,armv7-timer`，不根据 `timer@...` 名称禁止用户排除普通板级定时器。`is_machine_timer_node()` 继续用于原有物理资源保护和机器定时器安装时的固件清理；允许显式禁用普通定时器不会新增物理直通能力。
 
-仓库 OrangePi 宿主 DTB 中的固定 CMA 区间为 `[0x10000000, 0x20000000)`，ramoops 为 `[0x110000, 0x1f0000)`。旧 `linux-smp1.toml`、`starry-smp1.toml` 的宿主整树派生路径保留这些节点时，覆盖不足只告警，不再要求先迁移配置才能启动。节点及引用保持原样，也不增加物理授权；不能据此断言相应驱动一定可用，实际映射及缓存属性仍由原有地址空间策略决定。新的 virtualized virtio-blk 配置不采用宿主整树直通，ROCK 4D 提供的客户机 DTS 没有这些保留区。
+仓库 OrangePi 宿主 DTB 中的固定 CMA 区间为 `[0x10000000, 0x20000000)`，ramoops 为 `[0x110000, 0x1f0000)`。这些描述不授予 `linux-smp1.toml`、`starry-smp1.toml` 对相应 HPA 的访问，也不证明旧配置中其他地址是可用的保留 RAM。若板卡用例依赖这些区域，迁移时须核对真实启动内存图、设备依赖及对应授权，不能用覆盖告警认定驱动可用。新的 virtualized virtio-blk 配置不采用宿主整树直通，ROCK 4D 提供的客户机 DTS 没有这些保留区。
 
 ### 3.4 验证结果
 

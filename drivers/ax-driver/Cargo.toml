@@ -16,7 +16,7 @@ host-test = ["ax-sync?/host-test"]
 
 pci = ["dep:ax-sync", "dep:pcie", "dep:rdif-msi", "dep:rdif-pcie"]
 ivshmem-pci = ["pci"]
-arm-smmu-v3 = ["pci", "dep:arm-smmu-v3", "dep:rdif-iommu", "dep:ax-memory-addr"]
+arm-smmu-v3 = ["pci", "dep:arm-smmu-v3", "dep:rdif-iommu", "dep:ax-memory-addr", "dep:ax-alloc"]
 iommu-dma-test = ["arm-smmu-v3"]
 
 block = ["dep:ax-sync", "dep:rdif-block"]
@@ -25,7 +25,9 @@ audio = ["dep:rdif-audio"]
 intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
 sg200x-audio = ["audio", "dep:sg200x-audio"]
 virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd"]
-display = ["dep:rdif-display", "dep:rdif-gpu"]
+# Use a weak feature edge to select the managed types without enabling the
+# same-named local feature that registers VirtIO GPU probes.
+display = ["dep:rdif-display", "dep:virtio-gpu", "virtio-gpu?/render"]
 gpu = ["display"]
 input = ["dep:rdif-input"]
 vsock = ["dep:rdif-vsock"]
@@ -36,7 +38,7 @@ virtio-core = ["dep:ax-alloc", "dep:virtio-drivers", "virtio-drivers/alloc"]
 virtio = ["virtio-core"]
 virtio-blk = ["block", "virtio", "dep:bitflags"]
 virtio-net = ["net", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
-virtio-gpu = ["gpu", "virtio", "pci", "dep:virtio-gpu", "virtio-gpu/rdif", "dep:ax-sync", "dep:zerocopy"]
+virtio-gpu = ["gpu", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
 virtio-input = ["input", "virtio", "pci"]
 virtio-socket = ["vsock", "virtio", "pci", "dep:bitflags", "dep:zerocopy"]
 
@@ -196,7 +198,6 @@ rdif-block = { workspace = true, optional = true }
 rdif-clk = { workspace = true, optional = true }
 rdif-cpufreq = { workspace = true, optional = true }
 rdif-display = { workspace = true, optional = true }
-rdif-gpu = { workspace = true, optional = true }
 rdif-input = { workspace = true, optional = true }
 rdif-serial = { workspace = true, optional = true }
 rdif-intc.workspace = true

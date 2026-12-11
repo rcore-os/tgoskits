@@ -1,7 +1,7 @@
 //! The virtio-gpu control device.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::mem::size_of;
+use core::{hint::spin_loop, mem::size_of};
 
 use virtio_drivers::{
     BufferDirection, Hal, PAGE_SIZE, read_config,
@@ -12,9 +12,11 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
     BLOB_FLAG_USE_CROSS_DEVICE, BLOB_FLAG_USE_MASK, BLOB_MEM_GUEST, BLOB_MEM_HOST3D,
-    BLOB_MEM_HOST3D_GUEST, BlobMemory, CapsetInfo, Error, IrqEvent, MAP_CACHE_MASK, OutputInfo,
-    Rect, Resource2dFormat, ResourceCreate3d, ResourceCreateBlob, Transfer3d,
+    BLOB_MEM_HOST3D_GUEST, BlobMemory, CapsetInfo, CursorCommand, CursorSubmission, Error,
+    IrqEvent, MAP_CACHE_MASK, OutputInfo, Rect, Resource2dFormat, ResourceCreate3d,
+    ResourceCreateBlob, Transfer3d,
     ctrl::ControlQueue,
+    cursor::{CURSOR_QUEUE, CursorQueue},
     dma::Dma,
     wire::{
         CmdCtxCreate, CmdCtxResource, CmdGetCapset, CmdGetCapsetInfo, CmdResourceCreate3D,
@@ -26,9 +28,18 @@ use crate::{
     },
 };
 
-/// Control queue index (the device also has a cursor queue, which this driver
-/// does not use).
 const CONTROL_QUEUE: u16 = 0;
+const RESET_READ_LIMIT: usize = 100_000;
+
+/// A device reset was requested, but status zero has not been observed.
+///
+/// Keep DMA and display resources alive; retry via [`VirtIoGpu::try_stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("virtio-gpu reset has not been confirmed (status {status:?})")]
+pub struct ResetUnconfirmed {
+    /// Last transport status observed.
+    pub status: DeviceStatus,
+}
 
 /// Receive buffer for control responses of blocking commands.
 const RECV_BUF_SIZE: usize = PAGE_SIZE;
@@ -57,6 +68,55 @@ pub struct HostMemRegion {
     pub length: u64,
 }
 
+/// Display control commands with an individually validated protocol result.
+#[derive(Debug, Clone, Copy)]
+pub enum DisplayControl {
+    /// Copy guest backing into a host 2D resource before another queue uses it.
+    Transfer2d {
+        /// Region to transfer.
+        rect: Rect,
+        /// Byte offset into the resource backing.
+        offset: u64,
+        /// Device resource ID.
+        resource_id: u32,
+    },
+    /// Bind a scanout or disable it using resource ID zero.
+    SetScanout {
+        /// Region to display, or empty when disabling.
+        rect: Rect,
+        /// Device scanout index.
+        scanout_id: u32,
+        /// Device resource ID, or zero.
+        resource_id: u32,
+    },
+    /// Bind one packed plane of a blob resource.
+    SetScanoutBlob {
+        /// Region to display.
+        rect: Rect,
+        /// Full image width, before cropping.
+        image_width: u32,
+        /// Full image height, before cropping.
+        image_height: u32,
+        /// Device scanout index.
+        scanout_id: u32,
+        /// Device blob resource ID.
+        resource_id: u32,
+        /// VirtIO GPU pixel format.
+        format: u32,
+        /// Plane row pitch in bytes.
+        stride: u32,
+        /// Plane offset in bytes.
+        offset: u32,
+    },
+    /// Flush changes in a resource to its scanouts.
+    Flush {
+        /// Region to flush.
+        rect: Rect,
+        /// Device resource ID.
+        resource_id: u32,
+    },
+}
+
 /// A virtio-gpu device driven over any [`Transport`].
 ///
 /// The driver covers the 2D display path and the virgl 3D path. Capabilities
@@ -83,6 +143,7 @@ pub struct VirtIoGpu<H: Hal, T: Transport> {
     frame_buffer_dma: Option<Dma<H>>,
     /// Queue carrying control commands, with the async submission state.
     pub(crate) ctrl: ControlQueue<H>,
+    cursor: Option<CursorQueue<H>>,
     /// Transmit buffer for control requests of blocking commands.
     ///
     /// Blocking requests are copied here before they are submitted: the
@@ -95,9 +156,10 @@ pub struct VirtIoGpu<H: Hal, T: Transport> {
     queue_buf_send: Box<[u8]>,
     /// Receive buffer for control responses of blocking commands.
     queue_buf_recv: Box<[u8]>,
-    /// Monotonic fence counter, shared by the blocking commands (response
-    /// validation) and every fenced async submit.
-    next_fence: u64,
+    /// Next per-device fence ID for the wire, shared by all control paths.
+    next_wire_fence: u64,
+    /// Driver-local completion tickets, issued only for accepted legacy async work.
+    next_legacy_completion: u64,
     /// Whether the VIRGL 3D feature was negotiated.
     has_virgl: bool,
     /// Whether `VIRTIO_GPU_F_RESOURCE_BLOB` was negotiated.
@@ -109,6 +171,7 @@ pub struct VirtIoGpu<H: Hal, T: Transport> {
     blob_alignment: Option<u32>,
     /// Device-advertised scanouts, capped to the protocol's sixteen entries.
     num_scanouts: u32,
+    reset_requested: bool,
     reset_done: bool,
     /// Shared-memory region backing mappable blob resources, when the
     /// OS adapter resolved one from the bus (PCI `SHARED_MEMORY_CFG`).
@@ -123,27 +186,40 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// waits — `wait_fence` and the teardown drains — so a stalled or dead
     /// host unwedges the caller with [`Error::TimedOut`] after a fixed time
     /// instead of spinning forever under the consumer's global lock.
-    pub fn new(mut transport: T, clock: fn() -> u64) -> Result<Self, Error> {
-        let negotiated = transport.begin_init(SUPPORTED_FEATURES);
+    pub fn new(transport: T, clock: fn() -> u64) -> Result<Self, Error> {
+        Self::initialize(transport, clock, false)
+    }
+
+    /// Requests cursorq setup in addition to the control queue.
+    ///
+    /// The adapter must supply coherent DMA and a transport with a queue-1
+    /// doorbell and completion route (a shared IRQ is sufficient). A missing
+    /// queue, legacy transport or zero scanouts leaves cursorq unavailable.
+    /// This does not advertise a display cursor plane.
+    pub fn new_with_cursor(transport: T, clock: fn() -> u64) -> Result<Self, Error> {
+        Self::initialize(transport, clock, true)
+    }
+
+    fn initialize(mut transport: T, clock: fn() -> u64, setup_cursor: bool) -> Result<Self, Error> {
+        // Unlike Transport::begin_init, wait for reset to be acknowledged
+        // before setting ACKNOWLEDGE and starting a new ring lifetime.
+        transport.set_status(DeviceStatus::empty());
+        if !read_reset(&transport).is_empty() {
+            return Err(Error::NotReady);
+        }
+        let initial = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
+        transport.set_status(initial);
+        let negotiated =
+            Features::from_bits_truncate(transport.read_device_features()) & SUPPORTED_FEATURES;
+        transport.write_driver_features(negotiated.bits());
+        transport.set_status(initial | DeviceStatus::FEATURES_OK);
+        transport.set_guest_page_size(PAGE_SIZE as u32);
 
         let events_read = read_config!(transport, Config, events_read)?;
         let num_scanouts = read_config!(transport, Config, num_scanouts)?;
         log::debug!(
             "virtio-gpu config: events_read={events_read:#x}, num_scanouts={num_scanouts:#x}"
         );
-
-        let ctrl = ControlQueue::new(
-            &mut transport,
-            CONTROL_QUEUE,
-            negotiated.contains(Features::RING_INDIRECT_DESC),
-            negotiated.contains(Features::RING_EVENT_IDX),
-            clock,
-        )?;
-
-        let queue_buf_send = alloc::vec![0u8; SEND_BUF_SIZE].into_boxed_slice();
-        let queue_buf_recv = alloc::vec![0u8; RECV_BUF_SIZE].into_boxed_slice();
-
-        transport.finish_init();
 
         let has_virgl = negotiated.contains(Features::VIRGL);
         let has_resource_blob = negotiated.contains(Features::RESOURCE_BLOB);
@@ -154,28 +230,73 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             .contains(Features::BLOB_ALIGNMENT)
             .then(|| read_config!(transport, Config, blob_alignment))
             .transpose()?;
+        let event_idx = negotiated.contains(Features::RING_EVENT_IDX);
+        let cursor = if setup_cursor
+            && num_scanouts != 0
+            && negotiated.contains(Features::VERSION_1)
+            && !transport.requires_legacy_layout()
+        {
+            if !transport.get_status().contains(DeviceStatus::FEATURES_OK) {
+                return Err(Error::NotReady);
+            }
+            let size = transport.max_queue_size(CURSOR_QUEUE);
+            if size == 0 {
+                None
+            } else if transport.queue_used(CURSOR_QUEUE) {
+                return Err(Error::NotReady);
+            } else {
+                Some(CursorQueue::allocate(size, event_idx)?)
+            }
+        } else {
+            None
+        };
+        let queue_buf_send = alloc::vec![0u8; SEND_BUF_SIZE].into_boxed_slice();
+        let queue_buf_recv = alloc::vec![0u8; RECV_BUF_SIZE].into_boxed_slice();
+        let ctrl = ControlQueue::new(
+            &mut transport,
+            CONTROL_QUEUE,
+            negotiated.contains(Features::RING_INDIRECT_DESC),
+            event_idx,
+            clock,
+        )?;
         log::info!(
             "virtio-gpu features: negotiated={negotiated:?}, has_virgl={has_virgl}, \
              has_resource_blob={has_resource_blob}, has_context_init={has_context_init}, \
              blob_alignment={blob_alignment:?}"
         );
 
-        Ok(Self {
+        let mut gpu = Self {
             transport,
             rect: None,
             frame_buffer_dma: None,
             ctrl,
+            cursor,
             queue_buf_send,
             queue_buf_recv,
-            next_fence: 1,
+            next_wire_fence: 1,
+            next_legacy_completion: 1,
             has_virgl,
             has_resource_blob,
             has_context_init,
             blob_alignment,
             num_scanouts: num_scanouts.min(16),
+            reset_requested: false,
             reset_done: false,
             hostmem: None,
-        })
+        };
+        if let Some(cursor) = &gpu.cursor {
+            cursor.publish(&mut gpu.transport)?;
+            if !gpu.transport.queue_used(CURSOR_QUEUE) {
+                // Drop rolls back both publications. It cannot free either
+                // queue if whole-device reset readback fails.
+                return Err(Error::NotReady);
+            }
+        }
+        gpu.transport.finish_init();
+        if gpu.cursor.is_some() && !gpu.transport_ready() {
+            return Err(Error::NotReady);
+        }
+        Ok(gpu)
     }
 
     /// Publishes the shared-memory region backing mappable blob resources.
@@ -204,30 +325,122 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         self.num_scanouts
     }
 
-    /// Stops all host DMA before an adapter releases backing after an
-    /// ambiguous transport failure. The device must not be used again.
+    /// Stops all host DMA before returning to a caller that releases backing.
     ///
-    /// The control queue's in-flight bookkeeping is discarded synchronously:
-    /// nothing behind a device reset can still complete, so every further
-    /// enqueue, notify, pump or wait fails fast with [`Error::DeviceLost`].
+    /// Legacy callers rely on return as stop proof. This waits indefinitely
+    /// if hardware never acknowledges reset. New owners should use
+    /// [`Self::try_stop`] and retain DMA on failure.
     pub fn reset(&mut self) {
-        if self.reset_done {
-            return;
+        if let Err(error) = self.try_stop() {
+            log::error!("virtio-gpu: {error}; holding DMA until reset completes");
+            while !self.transport.get_status().is_empty() {
+                spin_loop();
+            }
+            self.finish_reset();
         }
-        // Drop the queue bookkeeping first: with the flag set, no concurrent
-        // path can enqueue or kick between the two steps below.
-        self.ctrl.invalidate();
-        self.transport.set_status(DeviceStatus::empty());
-        // VirtIO requires reading status 0 before the driver may release
-        // queue memory or any backing the device could still access.
-        while !self.transport.get_status().is_empty() {
-            core::hint::spin_loop();
+    }
+
+    /// Requests whole-device reset and checks for status zero with a bounded
+    /// number of reads. Both queues stop accepting work immediately, but a
+    /// returned error is not hardware stop proof.
+    ///
+    /// Only `Ok(())` proves reset. On failure, keep this device and external
+    /// backing alive and retry. Unresolved display controls report
+    /// [`Error::DeviceLost`] via [`Self::take_display_result`] even if reset
+    /// is unconfirmed. Pending cursor commands are not reported consumed.
+    /// This owner cannot restart, including after a successful reset.
+    pub fn try_stop(&mut self) -> Result<(), ResetUnconfirmed> {
+        self.stop_with(read_reset)
+    }
+
+    /// Like `try_stop`, but reads status at most once so a task can retry
+    /// without waiting under the owner lock.
+    #[cfg(feature = "render")]
+    pub(crate) fn poll_stop(&mut self) -> Result<(), ResetUnconfirmed> {
+        self.stop_with(Transport::get_status)
+    }
+
+    fn stop_with(
+        &mut self,
+        read_status: impl FnOnce(&T) -> DeviceStatus,
+    ) -> Result<(), ResetUnconfirmed> {
+        if self.reset_done {
+            return Ok(());
+        }
+        if !self.reset_requested {
+            self.reset_requested = true;
+            self.ctrl.block();
+            self.transport.set_status(DeviceStatus::empty());
+        }
+        let status = read_status(&self.transport);
+        if !status.is_empty() {
+            return Err(ResetUnconfirmed { status });
+        }
+        self.finish_reset();
+        Ok(())
+    }
+
+    fn finish_reset(&mut self) {
+        if self.cursor.is_some() {
+            self.transport.queue_unset(CURSOR_QUEUE);
         }
         self.transport.queue_unset(CONTROL_QUEUE);
+        self.cursor = None;
+        self.ctrl.invalidate();
         self.reset_done = true;
     }
 
-    #[cfg(feature = "rdif")]
+    fn transport_ready(&self) -> bool {
+        let status = self.transport.get_status();
+        status.contains(DeviceStatus::DRIVER_OK | DeviceStatus::FEATURES_OK)
+            && !status.intersects(DeviceStatus::DEVICE_NEEDS_RESET | DeviceStatus::FAILED)
+    }
+
+    /// Reports whether this owner can currently submit cursorq commands.
+    pub fn has_cursor_queue(&self) -> bool {
+        !self.reset_requested
+            && self.cursor.as_ref().is_some_and(CursorQueue::is_usable)
+            && self.transport_ready()
+    }
+
+    /// Submits and notifies cursorq without waiting for controlq or a fence.
+    ///
+    /// A full queue returns [`Error::QueueBusy`] without accepting the command.
+    /// Reclaim completions and retry in task context.
+    pub fn cursor_submit(&mut self, command: CursorCommand) -> Result<CursorSubmission, Error> {
+        self.check_cursor_transport()?;
+        self.cursor.as_mut().ok_or(Error::Unsupported)?.submit(
+            &mut self.transport,
+            command,
+            self.num_scanouts,
+        )
+    }
+
+    /// Reclaims one consumed cursor descriptor in task context.
+    ///
+    /// Drain until `Ok(None)` on a shared queue interrupt. A returned ID
+    /// proves command-buffer consumption, not vblank, scanout latch, or
+    /// retirement of a display resource. An invalid used entry breaks the
+    /// queue and requires reset.
+    pub fn cursor_reclaim(&mut self) -> Result<Option<CursorSubmission>, Error> {
+        self.check_cursor_transport()?;
+        self.cursor.as_mut().ok_or(Error::Unsupported)?.reclaim()
+    }
+
+    fn check_cursor_transport(&self) -> Result<(), Error> {
+        if self.reset_requested {
+            return Err(Error::DeviceLost);
+        }
+        if self.cursor.is_none() {
+            return Err(Error::Unsupported);
+        }
+        if !self.transport_ready() {
+            return Err(Error::DeviceLost);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "render")]
     pub(crate) fn is_reset(&self) -> bool {
         self.reset_done
     }
@@ -580,6 +793,97 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             .map(|_| ())
     }
 
+    /// Accept a display command without blocking. The token must be consumed
+    /// via [`Self::take_display_result`] even when the operation fails.
+    /// Call [`Self::ctrl_notify`] after batching, then service completions with
+    /// [`Self::pump_completions`]. Queue admission does not imply completion.
+    pub fn submit_display_control(
+        &mut self,
+        control: DisplayControl,
+    ) -> Result<crate::ControlToken, Error> {
+        match control {
+            DisplayControl::Transfer2d {
+                rect,
+                offset,
+                resource_id,
+            } => self.enqueue_display_fenced(Command::TRANSFER_TO_HOST_2D, None, |header| {
+                TransferToHost2D {
+                    header,
+                    rect,
+                    offset,
+                    resource_id,
+                    _padding: 0,
+                }
+            }),
+            DisplayControl::SetScanout {
+                rect,
+                scanout_id,
+                resource_id,
+            } => self.enqueue_display_fenced(Command::SET_SCANOUT, None, |header| SetScanout {
+                header,
+                rect,
+                scanout_id,
+                resource_id,
+            }),
+            DisplayControl::SetScanoutBlob {
+                rect,
+                image_width,
+                image_height,
+                scanout_id,
+                resource_id,
+                format,
+                stride,
+                offset,
+            } => {
+                if !self.has_resource_blob {
+                    return Err(Error::Unsupported);
+                }
+                self.enqueue_display_fenced(Command::SET_SCANOUT_BLOB, None, |header| {
+                    SetScanoutBlob {
+                        header,
+                        rect,
+                        scanout_id,
+                        resource_id,
+                        width: image_width,
+                        height: image_height,
+                        format,
+                        _padding: 0,
+                        strides: [stride, 0, 0, 0],
+                        offsets: [offset, 0, 0, 0],
+                    }
+                })
+            }
+            DisplayControl::Flush { rect, resource_id } => {
+                self.enqueue_display_fenced(Command::RESOURCE_FLUSH, None, |header| ResourceFlush {
+                    header,
+                    rect,
+                    resource_id,
+                    _padding: 0,
+                })
+            }
+        }
+    }
+
+    /// Tracked commands use matching wire responses, not the legacy watermark.
+    fn enqueue_display_fenced<Req: IntoBytes + Immutable>(
+        &mut self,
+        command: Command,
+        data: Option<&[u8]>,
+        request: impl FnOnce(CtrlHeader) -> Req,
+    ) -> Result<crate::ControlToken, Error> {
+        let wire = self.wire_fence()?;
+        let req = request(CtrlHeader::with_fence(command, 0, wire));
+        let token = self.ctrl.enqueue_tracked(&mut self.transport, &req, data)?;
+        self.next_wire_fence = wire + 1;
+        Ok(token)
+    }
+
+    /// Take the terminal result once, or return `Ok(None)` if still pending.
+    /// Failure does not establish that the device stopped accessing memory.
+    pub fn take_display_result(&mut self, token: crate::ControlToken) -> Result<Option<()>, Error> {
+        self.ctrl.take_control_result(token)
+    }
+
     /// Attaches one guest-physical memory range to a resource.
     ///
     /// The device reads and writes `paddr..paddr + length` directly for as long
@@ -621,32 +925,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         resource_id: u32,
         segments: &[BlobMemory],
     ) -> Result<(), Error> {
-        if segments.is_empty() {
-            return Err(Error::InvalidParam);
-        }
-        let nr_entries = u32::try_from(segments.len()).map_err(|_| Error::Overflow)?;
-        let capacity = segments
-            .len()
-            .checked_mul(size_of::<MemEntry>())
-            .ok_or(Error::Overflow)?;
-        let mut data = Vec::with_capacity(capacity);
-        for segment in segments {
-            if segment.length == 0 {
-                return Err(Error::InvalidParam);
-            }
-            segment
-                .paddr
-                .checked_add(u64::from(segment.length))
-                .ok_or(Error::Overflow)?;
-            data.extend_from_slice(
-                MemEntry {
-                    addr: segment.paddr,
-                    length: segment.length,
-                    padding: 0,
-                }
-                .as_bytes(),
-            );
-        }
+        let (nr_entries, data) = encode_backing_segments(segments)?;
         self.ctrl
             .enqueue(
                 &mut self.transport,
@@ -659,6 +938,194 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 0,
             )
             .map(|_| ())
+    }
+
+    /// See `resource_attach_backing_segments` for the caller's DMA ownership
+    /// obligations. This version confirms the individual command response.
+    ///
+    /// # Safety
+    ///
+    /// All ranges remain mapped and allocated until confirmed detach, unref
+    /// or reset, including on ambiguous failure.
+    #[cfg(feature = "render")]
+    pub(crate) unsafe fn attach_display_backing(
+        &mut self,
+        resource_id: u32,
+        segments: &[BlobMemory],
+    ) -> Result<(), Error> {
+        let (nr_entries, data) = encode_backing_segments(segments)?;
+        let token =
+            self.enqueue_display_fenced(Command::RESOURCE_ATTACH_BACKING, Some(&data), |header| {
+                ResourceAttachBacking {
+                    header,
+                    resource_id,
+                    nr_entries,
+                }
+            })?;
+        self.wait_display_resource(token)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn enqueue_display_create(
+        &mut self,
+        resource_id: u32,
+        width: u32,
+        height: u32,
+        format: Resource2dFormat,
+    ) -> Result<crate::ControlToken, Error> {
+        self.enqueue_display_fenced(Command::RESOURCE_CREATE_2D, None, |header| {
+            ResourceCreate2D {
+                header,
+                resource_id,
+                format,
+                width,
+                height,
+            }
+        })
+    }
+
+    /// # Safety
+    ///
+    /// This exact guest range must be retained, device-readable and excluded
+    /// from CPU access until a confirmed detach or device stop.
+    #[cfg(feature = "render")]
+    pub(crate) unsafe fn enqueue_display_attach(
+        &mut self,
+        resource_id: u32,
+        memory: BlobMemory,
+    ) -> Result<crate::ControlToken, Error> {
+        let entry = MemEntry {
+            addr: memory.paddr,
+            length: memory.length,
+            padding: 0,
+        };
+        self.enqueue_display_fenced(
+            Command::RESOURCE_ATTACH_BACKING,
+            Some(entry.as_bytes()),
+            |header| ResourceAttachBacking {
+                header,
+                resource_id,
+                nr_entries: 1,
+            },
+        )
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn detach_display_backing(&mut self, resource_id: u32) -> Result<(), Error> {
+        let token = self.enqueue_display_detach(resource_id)?;
+        self.wait_display_resource(token)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn enqueue_display_detach(
+        &mut self,
+        resource_id: u32,
+    ) -> Result<crate::ControlToken, Error> {
+        self.enqueue_display_fenced(Command::RESOURCE_DETACH_BACKING, None, |header| {
+            ResourceDetachBacking {
+                header,
+                resource_id,
+                _padding: 0,
+            }
+        })
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn unref_display_resource(&mut self, resource_id: u32) -> Result<(), Error> {
+        let token = self.enqueue_display_unref(resource_id)?;
+        self.wait_display_resource(token)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn enqueue_display_unref(
+        &mut self,
+        resource_id: u32,
+    ) -> Result<crate::ControlToken, Error> {
+        self.enqueue_display_fenced(Command::RESOURCE_UNREF, None, |header| ResourceUnref {
+            header,
+            resource_id,
+            _padding: 0,
+        })
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn enqueue_teardown(
+        &mut self,
+        resource_id: u32,
+        step: crate::render::TeardownStep,
+        completion: crate::render::ResourceTeardownCompletion,
+    ) -> Result<crate::ControlToken, Error> {
+        use crate::render::TeardownStep;
+
+        let command = match step {
+            TeardownStep::Unmap => Command::RESOURCE_UNMAP_BLOB,
+            TeardownStep::Detach => Command::RESOURCE_DETACH_BACKING,
+            TeardownStep::Unref => Command::RESOURCE_UNREF,
+        };
+        // QEMU with synchronous resource command handlers can reply without
+        // creating a renderer fence, which can stall on Venus-only hosts.
+        // Either way require this descriptor's own successful response.
+        let (header, next_wire) = match completion {
+            crate::render::ResourceTeardownCompletion::Fenced => {
+                let wire = self.wire_fence()?;
+                (CtrlHeader::with_fence(command, 0, wire), Some(wire + 1))
+            }
+            crate::render::ResourceTeardownCompletion::SynchronousResponse => {
+                (CtrlHeader::with_type(command), None)
+            }
+        };
+        let token = match step {
+            TeardownStep::Unmap => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &CmdResourceUnmapBlob {
+                    header,
+                    resource_id,
+                    _padding: 0,
+                },
+                None,
+            ),
+            TeardownStep::Detach => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &ResourceDetachBacking {
+                    header,
+                    resource_id,
+                    _padding: 0,
+                },
+                None,
+            ),
+            TeardownStep::Unref => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &ResourceUnref {
+                    header,
+                    resource_id,
+                    _padding: 0,
+                },
+                None,
+            ),
+        }?;
+        if let Some(next_wire) = next_wire {
+            self.next_wire_fence = next_wire;
+        }
+        Ok(token)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn teardown_ready(&self) -> bool {
+        !self.reset_requested && self.transport_ready()
+    }
+
+    #[cfg(feature = "render")]
+    fn wait_display_resource(&mut self, token: crate::ControlToken) -> Result<(), Error> {
+        self.ctrl_notify();
+        loop {
+            let progress = self.pump_completions();
+            let result = self.take_display_result(token)?;
+            if result.is_some() {
+                return Ok(());
+            }
+            progress?;
+            spin_loop();
+        }
     }
 
     /// Detaches the backing memory from a resource.
@@ -713,42 +1180,37 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// return without the proof drain explicitly via
     /// [`VirtIoGpu::wait_idle`].
     pub fn resource_unref(&mut self, resource_id: u32) -> Result<u64, Error> {
-        let fence_id = self.alloc_fence()?;
-        self.enqueue_fenced(
+        let completion = self.enqueue_legacy(
             &ResourceUnref {
                 header: CtrlHeader::with_type(Command::RESOURCE_UNREF),
                 resource_id,
                 _padding: 0,
             },
             None,
-            fence_id,
+            None,
         )?;
         self.ctrl_notify();
-        Ok(fence_id)
+        Ok(completion)
     }
 
-    /// Enqueues a fire-and-forget command with a driver-local completion
-    /// token. Whether the *wire* header also carries the FENCE flag is the
-    /// caller's choice (encoded in the request it passes): the flag makes the
-    /// host delay its response until a host fence fires, while the token here
-    /// only drives the driver-side completion bookkeeping, which is fed by
-    /// the used-ring pop either way. On an enqueue failure the pre-allocated
-    /// fence id is retired immediately ([`ControlQueue::cancel_fence`]): a
-    /// fence the queue never saw would otherwise pin the contiguous
-    /// completion watermark forever.
-    fn enqueue_fenced<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
+    /// Issues a local ticket only after acceptance. Commands with a wire
+    /// fence also consume the ID used to build the request, including when
+    /// accepted into the parking FIFO. Neither counter advances on rejection.
+    fn enqueue_legacy<Req: IntoBytes + Immutable>(
         &mut self,
         req: &Req,
         data: Option<&[u8]>,
-        fence_id: u64,
-    ) -> Result<(), Error> {
-        match self.ctrl.enqueue(&mut self.transport, req, data, fence_id) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                self.ctrl.cancel_fence(fence_id);
-                Err(error)
-            }
+        wire: Option<u64>,
+    ) -> Result<u64, Error> {
+        let completion = self.next_legacy_completion;
+        let next = completion.checked_add(1).ok_or(Error::Overflow)?;
+        self.ctrl
+            .enqueue(&mut self.transport, req, data, completion)?;
+        self.next_legacy_completion = next;
+        if let Some(wire) = wire {
+            self.next_wire_fence = wire + 1;
         }
+        Ok(completion)
     }
 
     // --- 3D (virgl) commands ---
@@ -997,14 +1459,10 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// dma_resv deferred destruction and returns without waiting).
     pub fn transfer_from_host_3d(&mut self, params: Transfer3d) -> Result<u64, Error> {
         self.require_virgl()?;
-        let fence_id = self.alloc_fence()?;
-        self.enqueue_fenced(
+        let wire = self.wire_fence()?;
+        let completion = self.enqueue_legacy(
             &CmdTransferHost3D {
-                header: CtrlHeader::with_fence(
-                    Command::TRANSFER_FROM_HOST_3D,
-                    params.ctx_id,
-                    fence_id,
-                ),
+                header: CtrlHeader::with_fence(Command::TRANSFER_FROM_HOST_3D, params.ctx_id, wire),
                 box_: params.box_,
                 offset: params.offset,
                 resource_id: params.resource_id,
@@ -1013,21 +1471,21 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 layer_stride: params.layer_stride,
             },
             None,
-            fence_id,
+            Some(wire),
         )?;
         self.ctrl_notify();
-        Ok(fence_id)
+        Ok(completion)
     }
 
     /// Submits a virgl command stream to a rendering context and returns the
-    /// fence id the host will signal.
+    /// driver-local completion ticket.
     ///
     /// `cmds` is the encoded stream produced by the Mesa virgl Gallium driver
     /// in userspace and is sent as a second buffer next to the `SUBMIT_3D`
     /// header. The submit is fire-and-forget: it returns as soon as the stream
     /// is enqueued, not when rendering has finished. The command carries
-    /// `VIRTIO_GPU_FLAG_FENCE` with the returned id, so the host pops the used
-    /// entry — and thus advances the fence high-water mark past the id — only
+    /// `VIRTIO_GPU_FLAG_FENCE` with a separate wire ID, so the host pops the used
+    /// entry corresponding to the local ticket only
     /// when the virgl fence fires, i.e. after the host finished decoding and
     /// executing the batch (Linux fences every EXECBUFFER; `virtio_gpu_init_submit`,
     /// virtgpu_submit.c). Block on [`VirtIoGpu::wait_fence`] (which also
@@ -1040,24 +1498,23 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             return Err(Error::InvalidParam);
         }
         let size = u32::try_from(cmds.len()).map_err(|_| Error::Overflow)?;
-        let fence_id = self.alloc_fence()?;
+        let wire = self.wire_fence()?;
         let req = CmdSubmit3D {
-            header: CtrlHeader::with_fence(Command::SUBMIT_3D, ctx_id, fence_id),
+            header: CtrlHeader::with_fence(Command::SUBMIT_3D, ctx_id, wire),
             size,
             _padding: 0,
         };
         // Fire-and-forget: the popped response is dropped (the fence is the
         // completion signal), and the command stream is copied into a heap
         // box by the queue.
-        self.enqueue_fenced(&req, Some(cmds), fence_id)
-            .map(|_| fence_id)
+        self.enqueue_legacy(&req, Some(cmds), Some(wire))
     }
 
     /// Ring-aware variant of [`VirtIoGpu::submit_3d`] for contexts that
     /// declare command rings (venus and other ring-based capsets).
     ///
     /// The header sets `VIRTIO_GPU_FLAG_INFO_RING_IDX` next to the fence flag
-    /// so the host retires `fence_id` on the named ring's timeline
+    /// so the host retires the wire fence on the named ring's timeline
     /// (`virtio_gpu_fence_emit`). Semantics otherwise match
     /// [`VirtIoGpu::submit_3d`].
     pub fn submit_3d_ring(&mut self, ctx_id: u32, cmds: &[u8], ring_idx: u8) -> Result<u64, Error> {
@@ -1066,14 +1523,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             return Err(Error::InvalidParam);
         }
         let size = u32::try_from(cmds.len()).map_err(|_| Error::Overflow)?;
-        let fence_id = self.alloc_fence()?;
+        let wire = self.wire_fence()?;
         let req = CmdSubmit3D {
-            header: CtrlHeader::with_fence_ring(Command::SUBMIT_3D, ctx_id, fence_id, ring_idx),
+            header: CtrlHeader::with_fence_ring(Command::SUBMIT_3D, ctx_id, wire, ring_idx),
             size,
             _padding: 0,
         };
-        self.enqueue_fenced(&req, Some(cmds), fence_id)
-            .map(|_| fence_id)
+        self.enqueue_legacy(&req, Some(cmds), Some(wire))
     }
 
     /// Maps a host-3D blob resource into the shared-memory window at
@@ -1363,6 +1819,9 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 return Err(Error::DeviceLost);
             }
         };
+        // The queue accepted the request. If it failed to return a used
+        // entry, the error path above stops this owner instead of reusing it.
+        self.next_wire_fence = fence_id + 1;
         let response = self.finish_request(used_len, fence_id)?;
         Ok((response, used_len))
     }
@@ -1391,14 +1850,14 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         &mut self,
         req: &Req,
     ) -> Result<(usize, u64), Error> {
-        if self.reset_done {
+        if self.reset_requested {
             return Err(Error::DeviceLost);
         }
         let req_len = copy_request_into(&mut self.queue_buf_send, req)?;
         if req_len < size_of::<CtrlHeader>() {
             return Err(Error::InvalidParam);
         }
-        let fence_id = self.alloc_fence()?;
+        let fence_id = self.wire_fence()?;
         // Every synchronous operation reports synchronous completion. VirtIO
         // GPU may otherwise return a used response before host processing
         // ends.
@@ -1407,12 +1866,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         Ok((req_len, fence_id))
     }
 
-    /// Reserves the next monotonic fence id, shared by the blocking commands
-    /// and every fenced async submit so the two families can never alias.
-    fn alloc_fence(&mut self) -> Result<u64, Error> {
-        let fence_id = self.next_fence;
-        self.next_fence = fence_id.checked_add(1).ok_or(Error::Overflow)?;
-        Ok(fence_id)
+    /// The classic virgl callback only reports a uint32_t. Keep even IDs
+    /// sent to the 64-bit context callback in this common per-device sequence.
+    /// The u64 counter can represent exhaustion without wrapping to zero.
+    fn wire_fence(&self) -> Result<u64, Error> {
+        u32::try_from(self.next_wire_fence)
+            .map(u64::from)
+            .map_err(|_| Error::Overflow)
     }
 
     fn check_fence_response(&self, used_len: usize, fence_id: u64) -> Result<CtrlHeader, Error> {
@@ -1466,6 +1926,48 @@ impl<H: Hal, T: Transport> Drop for VirtIoGpu<H, T> {
         // fence before releasing it (see [`VirtIoGpu::wait_fence`]).
         self.reset();
     }
+}
+
+fn encode_backing_segments(segments: &[BlobMemory]) -> Result<(u32, Vec<u8>), Error> {
+    if segments.is_empty() {
+        return Err(Error::InvalidParam);
+    }
+    let nr_entries = u32::try_from(segments.len()).map_err(|_| Error::Overflow)?;
+    let capacity = segments
+        .len()
+        .checked_mul(size_of::<MemEntry>())
+        .ok_or(Error::Overflow)?;
+    let mut data = Vec::with_capacity(capacity);
+    for segment in segments {
+        if segment.length == 0 {
+            return Err(Error::InvalidParam);
+        }
+        segment
+            .paddr
+            .checked_add(u64::from(segment.length))
+            .ok_or(Error::Overflow)?;
+        data.extend_from_slice(
+            MemEntry {
+                addr: segment.paddr,
+                length: segment.length,
+                padding: 0,
+            }
+            .as_bytes(),
+        );
+    }
+    Ok((nr_entries, data))
+}
+
+/// Return the last status read, which is zero only on actual stop proof.
+fn read_reset(transport: &impl Transport) -> DeviceStatus {
+    for _ in 0..RESET_READ_LIMIT {
+        let status = transport.get_status();
+        if status.is_empty() {
+            return status;
+        }
+        spin_loop();
+    }
+    transport.get_status()
 }
 
 /// Size in bytes of a `width * height` `B8G8R8A8_UNORM` framebuffer.

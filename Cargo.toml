@@ -35,6 +35,7 @@ members = [
     "components/axsched",
     "components/cpumask",
     "components/kdrm-core",
+    "components/linux-drm-uapi",
     "components/drm-kapi",
     "components/crate_interface",
     "components/trait-ffi/trait-ffi",
@@ -108,8 +109,7 @@ members = [
     "os/StarryOS/vm",
     "os/arceos/api/*",
     "os/arceos/modules/axdisplay",
-    "os/arceos/modules/axdrm",
-    "os/arceos/modules/axgpu",
+    "os/arceos/modules/axgraphics",
     "os/arceos/modules/axhal",
     "os/arceos/modules/axinput",
     "os/arceos/modules/axipi",
@@ -169,9 +169,9 @@ ax-cgroup = { version = "0.3", path = "components/ax-cgroup" }
 ax-ctor-bare = { version = "0.4", path = "components/ctor_bare/ctor_bare" }
 ax-ctor-bare-macros = { version = "0.4", path = "components/ctor_bare/ctor_bare_macros" }
 ax-display = { version = "0.7", path = "os/arceos/modules/axdisplay" }
-ax-gpu = { version = "0.1", path = "os/arceos/modules/axgpu" }
-ax-drm = { version = "0.1", path = "os/arceos/modules/axdrm" }
+ax-graphics = { version = "0.1", path = "os/arceos/modules/axgraphics" }
 kdrm-core = { version = "0.1", path = "components/kdrm-core" }
+linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }
 drm-kapi = { version = "0.1", path = "components/drm-kapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
@@ -249,12 +249,13 @@ pcie = { version = "0.7", path = "drivers/pci/pcie" }
 rd-net = { version = "0.3", path = "drivers/net/rd-net" }
 rdif-audio = { version = "0.2", path = "drivers/interface/rdif-audio" }
 rdif-base = { version = "0.9", path = "drivers/interface/rdif-base" }
+rdif-blit = { version = "0.1", path = "drivers/interface/rdif-blit" }
 rdif-block = { version = "0.13", path = "drivers/interface/rdif-block" }
 rdif-clk = { version = "0.5", path = "drivers/interface/rdif-clk" }
 rdif-cpufreq = { version = "0.1", path = "drivers/interface/rdif-cpufreq" }
 rdif-def = { version = "0.4", path = "drivers/interface/rdif-def" }
 rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
-rdif-gpu = { version = "0.1", path = "drivers/interface/rdif-gpu" }
+rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
 rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }

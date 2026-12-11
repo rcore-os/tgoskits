@@ -1,3 +1,5 @@
+use core::num::NonZeroUsize;
+
 use dma_api::{DmaConstraints, DmaDeviceInfo};
 
 use crate::request::RequestFlags;
@@ -68,6 +70,9 @@ impl QueueLimits {
         let constraints = DmaConstraints {
             align,
             max_segment_size: Some(max_segment_size),
+            // This queue accepts one segment per request; the device-level
+            // bound can only be equal or wider, so state the stricter value.
+            max_segments: Some(NonZeroUsize::MIN),
             ..device_constraints
         };
         Self {
@@ -112,6 +117,7 @@ mod tests {
                 align: 1024,
                 boundary: Some(4096),
                 max_segment_size: Some(256),
+                max_segments: Some(NonZeroUsize::MIN),
             }
         );
     }

@@ -1060,8 +1060,9 @@ UEFI 配置表和 ESP cmdline 含内部 NUL 时必须拒绝，不能静默截断
 内置归档通过同一解包器，但不能代替外部传输验证。
 若阶段标记已确认内存图读取完成、但 KImage 登记失败，先打印实际映像末尾、
 物理占用范围与页表映射范围。物理占用只能按实际末尾扩到必要页，不能按
-2 MiB 映射粒度扩大后覆盖相邻 ACPI/Reserved/BootData；`kimage_range()`
-与 `kimage_mapping_range()` 的消费者必须区分占用、回收、handoff 和页表用途。
+2 MiB 映射粒度扩大后覆盖相邻 ACPI/Reserved/BootData。显式 KImage 映射也只用
+`kimage_range()`，避免在页表中重新映入占用范围外的固件 `no-map`；早期 UART
+冲突判断仍可使用 `kimage_mapping_range()` 作保守覆盖。
 合成图应覆盖非 2 MiB 对齐的映像及末尾紧邻的保留页、外部归档，并证明旧扩张
 会 Conflict、新占用可插入且保留项不变。实机 KImage 错误先用不经过 stdio、
 堆或 CPU-local 的 earlycon 输出 Conflict/Capacity 及区间，再终止；std panic
@@ -1224,3 +1225,31 @@ SMP 的 `task-stack-guard-page` 保留跨核创建与迁移，但按 QEMU profil
 所有权在主核 0 触发故障。先用 `ax_console_flush()` 排空说明输出，再屏蔽该核
 本地 IRQ，使普通 worker/IRQ 不能与紧急接管竞争；同步 page fault 仍可发生。
 紧急输出允许有界接管失败，不能靠增加重试预算、睡眠或放宽正则稳定该用例。
+
+
+## RK3588 共享 DMA 与动态 NC
+
+先核对 DTB 上启用的 `/reserved-memory` `no-map` 节点。someboot 只接受根总线下
+有完整静态 `reg` 的直属声明，按页向外取整为 `ReservedNoMap`；无有效 `reg`、
+动态 `size` 和 `no-map`/`reusable` 矛盾声明均在启用早期 UART 或分配 RAM
+之前拒绝。对照早期页表、最终直映和 allocator 范围时分别检查，不能用普通
+`Reserved` 替代。LoongArch DMW 不受页表控制，EFI handoff v4 也不能承载
+`ReservedNoMap`，遇到不能表示的交接必须报错而非降级。
+
+不声明板级固定 DMA32 池。诊断时对照真实 DTB、固件保留区、someboot
+早期页表和 ax-mm 最终直映的叶粒度；AArch64 4 KiB 粒度的可分配 RAM 直映叶
+最大为 2 MiB，固件禁映区必须先剔除。普通共享页保持 WB，非一致设备用实际
+缓存维护。只有完整独占的受管直映叶可动态转换为 Normal-NC。核对所有仍可
+使用 kernel root 的 CPU、缓存 PoC、BBM/TLB 确认，以及 NC 到 WB 恢复后
+才返还 Buddy 的顺序。验收还要分别确认设备可达性和真实停机，不以缓存属性、
+QEMU 或实际分配到低地址作为替代证明。见
+[共享 DMA 设计](../../../../docs/design/dma-coherent-remap.md)。
+
+排查 AArch64 次核在开启 MMU 后挂起时，先看启动记录中的过渡根/最终根及低 PC、
+高 PC、低栈、高栈、每 CPU metadata 的实际可达范围。过渡根只映射永久镜像和
+每 CPU 区，两者都有终跳所需的低、高入口；EL1 在过渡时两个寄存器共享一个根，
+因此四个窗口的低 48 位页表索引不能重叠。高地址入口先切到最终内核根与 EL1
+空下根，再调用通用启动逻辑；EL2 只有内核根。不要为恢复日志而向次核根添加 UART、
+普通 RAM 或固件表。验证要覆盖 EL1 和 EL2 SMP、EFI 与设备树启动、晚启动次核
+首次访问每 CPU 数据；`POST_PAGING` 发布旧启动根退役只是一项前提，不替代后续
+跨核失效确认。

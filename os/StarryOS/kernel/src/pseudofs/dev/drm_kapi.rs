@@ -21,7 +21,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
 };
 
-use ax_runtime::hal::{paging::MappingFlags, trap::PageFaultFlags};
+use ax_runtime::hal::paging::MappingFlags;
 use axfs_ng_vfs::DeviceId;
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -41,6 +41,7 @@ use linux_raw_sys::general::{
 
 use crate::{
     StarryError, StarryResult,
+    compat::drm::user_memory,
     file::{
         FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
         current_fd_table, dma_buf_seek, get_file_like,
@@ -532,7 +533,7 @@ impl FileLike for KapiFile {
         else {
             return Ok(None);
         };
-        let Some(device) = ax_drm::device() else {
+        let Some(device) = crate::compat::drm::device() else {
             return Ok(None);
         };
         // SAFETY: `device.raw()` and `dmabuf` are non-null and valid for query.
@@ -552,10 +553,12 @@ impl FileLike for KapiFile {
         // SAFETY: the verified DRM PRIME DMA-BUF file pins this exported GEM
         // object for the synchronous lease creation; mmap_gem_object takes a
         // separate GEM reference for the returned lease.
-        let lease = unsafe { ax_drm::mmap_gem_object(obj, offset, length) }.map_err(|error| {
-            let errno = error.saturating_neg();
-            StarryError::from(crate::Errno::new(errno))
-        })?;
+        let lease = unsafe { crate::compat::drm::mmap_gem_object(obj, offset, length) }.map_err(
+            |error| {
+                let errno = error.saturating_neg();
+                StarryError::from(crate::Errno::new(errno))
+            },
+        )?;
         let range = lease.physical();
         let cached = lease.cached();
         let retainer = Some(Arc::new(lease) as Arc<dyn core::any::Any + Send + Sync>);
@@ -726,12 +729,12 @@ unsafe extern "C" fn wake_poll_waiters(
     // was assigned a valid pointer to `PollSet`.
     let poll = unsafe { (*entry).private.cast::<PollSet>() };
     if !poll.is_null() {
-        // ax-drm sends RDIF completion and synthetic-vblank notifications
+        // the DRM compatibility layer sends RDIF completion and synthetic-vblank notifications
         // from task/deferred context. A future hardware IRQ path must defer
         // before entering the common DRM event-send path.
         // Preserve keyed device-terminal notifications as well as read events.
         // SAFETY: The embedded PollSet stays pinned until this wait entry is
-        // detached, and ax-drm sends completion/vblank events from
+        // detached, and the DRM compatibility layer sends completion/vblank events from
         // task/deferred context.
         let events = if key.is_null() {
             IoEvents::IN | IoEvents::RDNORM
@@ -814,33 +817,11 @@ impl UserAddressSpace for StarryAddressSpace {
     }
 
     fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
-        if dst.is_empty() {
-            return true;
-        }
-        if !self.access_range(addr, dst.len(), false) {
-            return false;
-        }
-        let mm = self.mm.lock();
-        let address = ax_memory_addr::VirtAddr::from(addr);
-        // Faulting may have dropped and reacquired the address-space lock.
-        // Recheck current policy and copy under one guard so concurrent
-        // mprotect cannot revoke access between validation and usercopy.
-        mm.can_access_range(address, dst.len(), MappingFlags::READ) && mm.read(address, dst).is_ok()
+        user_memory::read(&self.mm, addr, dst)
     }
 
     fn write(&self, addr: usize, src: &[u8]) -> bool {
-        if src.is_empty() {
-            return true;
-        }
-        if !self.access_range(addr, src.len(), true) {
-            return false;
-        }
-        let mut mm = self.mm.lock();
-        let address = ax_memory_addr::VirtAddr::from(addr);
-        // Keep the WRITE check, any COW performed by `write`, and the actual
-        // copy under the same address-space guard.
-        mm.can_access_range(address, src.len(), MappingFlags::WRITE)
-            && mm.write(address, src).is_ok()
+        user_memory::write(&self.mm, addr, src)
     }
 
     fn map_linear(&self, addr: usize, paddr: usize, size: usize, flags: VmFlags) -> bool {
@@ -875,56 +856,6 @@ impl UserAddressSpace for StarryAddressSpace {
     ) -> Result<drm_kapi::mm_native::PinnedFrames, c_int> {
         // Starry has no long-term user-page pin contract for this DRM path.
         Err(-drm_kapi::config::EOPNOTSUPP)
-    }
-}
-
-impl StarryAddressSpace {
-    fn access_range(&self, addr: usize, size: usize, write: bool) -> bool {
-        if size == 0 {
-            return true;
-        }
-        if !self.contains_range(addr, size) {
-            return false;
-        }
-        let access = if write {
-            MappingFlags::WRITE
-        } else {
-            MappingFlags::READ
-        };
-        if !self
-            .mm
-            .lock()
-            .can_access_range(ax_memory_addr::VirtAddr::from(addr), size, access)
-        {
-            return false;
-        }
-        let Some(end) = addr.checked_add(size) else {
-            return false;
-        };
-        let first = addr & !4095;
-        let last = (end - 1) & !4095;
-        let fault_flags = PageFaultFlags::USER
-            | if write {
-                PageFaultFlags::WRITE
-            } else {
-                PageFaultFlags::READ
-            };
-        let mut page = first;
-        loop {
-            if !self
-                .mm
-                .handle_page_fault(ax_memory_addr::VirtAddr::from(page), fault_flags)
-            {
-                return false;
-            }
-            if page == last {
-                return true;
-            }
-            let Some(next) = page.checked_add(4096) else {
-                return false;
-            };
-            page = next;
-        }
     }
 }
 

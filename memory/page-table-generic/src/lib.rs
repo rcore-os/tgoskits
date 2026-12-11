@@ -1,5 +1,7 @@
 #![no_std]
 
+extern crate alloc;
+
 use core::fmt::Debug;
 
 mod def;
@@ -19,6 +21,120 @@ pub type PagingResult<T = ()> = Result<T, PagingError>;
 
 /// The opaque leaf-entry configuration used by a page-table metadata type.
 pub type PteConfigOf<T> = <<T as TableMeta>::P as PageTableEntry>::PteConfig;
+
+/// Failure of a whole-leaf attribute replacement.
+///
+/// The variants differ in whether the page table still describes the original
+/// mapping, so a caller must never treat them interchangeably.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LeafReplacementError {
+    /// The replacement was rejected before any descriptor changed.
+    ///
+    /// Every leaf, page-table frame and cached translation still describes the
+    /// original mapping, so the caller may release its reservation and retry.
+    #[error("leaf replacement rejected without changing a descriptor: {0}")]
+    NotStarted(PagingError),
+    /// The original mapping was broken and the new mapping is not confirmed.
+    ///
+    /// A pre-make invalidation or the publication step failed after the old
+    /// leaves had been cleared. The caller must retire the affected physical
+    /// memory permanently: neither the old nor the new translation may be used,
+    /// the old leaves must not be restored, and the physical frames must not be
+    /// returned to an allocator.
+    #[error("leaf replacement cannot be confirmed: {0}")]
+    Unconfirmed(PagingError),
+}
+
+/// One leaf captured by [`PageTableRef::replace_whole_leaf_attributes`].
+struct LeafReplacementSlot<T: TableMeta> {
+    /// Writer handle to a live leaf descriptor inside a page-table frame.
+    leaf: core::ptr::NonNull<T::P>,
+    /// Descriptor installed after the old leaf has been cleared.
+    replacement: T::P,
+}
+
+/// Caller-owned storage for [`PageTableRef::replace_whole_leaf_attributes`].
+///
+/// A whole-leaf replacement runs while the caller holds the page-table lock
+/// (with interrupts masked on the platforms that require it), so it must not
+/// allocate. This buffer is the only storage the transaction needs: capacity is
+/// reserved through [`Self::try_reserve`] before the call, and the transaction
+/// refuses to grow it, so an exhausted reservation fails the operation before
+/// any descriptor changes instead of allocating inside the critical section.
+///
+/// The buffer stores raw writer handles to leaf descriptors owned by a page
+/// table. Every return path clears them, so no handle outlives the call that
+/// collected it and one scratch value can be reused for other ranges or tables.
+pub struct LeafReplacementScratch<T: TableMeta> {
+    slots: alloc::vec::Vec<LeafReplacementSlot<T>>,
+}
+
+impl<T: TableMeta> LeafReplacementScratch<T> {
+    /// Creates an empty reservation with no capacity.
+    pub const fn new() -> Self {
+        Self {
+            slots: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// Reserves room for `additional` more leaves, in `Vec::try_reserve`
+    /// semantics: after a successful call `capacity() >= len() + additional`.
+    ///
+    /// This is the only allocating method. A caller that cannot yet observe
+    /// the live leaf layout reserves `size / T::PAGE_SIZE` slots, which covers
+    /// every possible leaf decomposition of a base-page-aligned range. The
+    /// reservation must happen before the page table is locked; failing to
+    /// reserve enough makes the replacement fail with
+    /// [`PagingError::NoMemory`] before touching a descriptor.
+    pub fn try_reserve(&mut self, additional: usize) -> PagingResult {
+        self.slots
+            .try_reserve(additional)
+            .map_err(|_| PagingError::NoMemory)
+    }
+
+    /// Returns how many leaves the reservation can hold.
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    /// Returns how many leaves are currently captured.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns whether no leaf is currently captured.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Drops every captured leaf while keeping the reserved capacity.
+    pub(crate) fn reset(&mut self) {
+        self.slots.clear();
+    }
+
+    /// Records one leaf without ever growing the buffer.
+    ///
+    /// Returns `false` when the caller's reservation is exhausted; the caller
+    /// aborts the transaction before any descriptor is modified.
+    pub(crate) fn try_push(&mut self, leaf: core::ptr::NonNull<T::P>, replacement: T::P) -> bool {
+        if self.slots.len() == self.slots.capacity() {
+            return false;
+        }
+        self.slots.push(LeafReplacementSlot { leaf, replacement });
+        true
+    }
+
+    /// Iterates the captured leaves in the order the walk collected them.
+    pub(crate) fn slots(&self) -> impl Iterator<Item = (core::ptr::NonNull<T::P>, T::P)> + '_ {
+        self.slots.iter().map(|slot| (slot.leaf, slot.replacement))
+    }
+}
+
+impl<T: TableMeta> Default for LeafReplacementScratch<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub trait FrameAllocator: Clone + Sync + Send + 'static {
     fn alloc_frame(&self) -> Option<PhysAddr>;

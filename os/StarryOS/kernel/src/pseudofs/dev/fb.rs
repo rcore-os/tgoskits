@@ -2,7 +2,8 @@ use alloc::sync::Arc;
 use core::any::Any;
 
 use ax_display::PixelFormat;
-use ax_gpu::MappableBacking;
+use ax_graphics::{MappableBacking, SharedFramebuffer};
+use ax_runtime::hal::cpu::user::user_copy;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 
 use crate::{
@@ -92,32 +93,98 @@ async fn refresh_task() {
 }
 
 pub struct FrameBuffer {
-    mapping: Arc<MappableBacking>,
+    mapping: FrameBufferMapping,
 }
+
+enum FrameBufferMapping {
+    Shared(Arc<SharedFramebuffer>),
+    Compatibility(Arc<MappableBacking>),
+}
+
+impl FrameBufferMapping {
+    fn physical(&self) -> ax_memory_addr::PhysAddrRange {
+        match self {
+            Self::Shared(mapping) => mapping.physical(),
+            Self::Compatibility(mapping) => mapping.physical(),
+        }
+    }
+
+    fn uncached(&self) -> bool {
+        matches!(self, Self::Compatibility(_))
+    }
+
+    fn retainer(&self) -> Arc<dyn Any + Send + Sync> {
+        match self {
+            Self::Shared(mapping) => mapping.clone(),
+            Self::Compatibility(mapping) => mapping.clone(),
+        }
+    }
+}
+
 impl FrameBuffer {
-    pub fn new() -> Self {
+    pub fn open() -> Option<Self> {
+        let mapping = if let Some(shared) = ax_graphics::shared_boot_framebuffer() {
+            FrameBufferMapping::Shared(shared)
+        } else {
+            FrameBufferMapping::Compatibility(ax_display::framebuffer_mapping().ok()?)
+        };
         crate::task::kernel_thread_builder("fb-refresh".into())
             .spawn(|| crate::task::future::block_on(refresh_task()))
             .expect("failed to spawn kernel thread");
-        let mapping = ax_display::framebuffer_mapping()
-            .expect("display backing must exist when /dev/fb0 is registered");
-        Self { mapping }
+        Some(Self { mapping })
     }
 }
 impl DeviceDriver for FrameBuffer {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let off = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
-        self.mapping.read_at(buf, off).map_err(|_| VfsError::Io)
+        match &self.mapping {
+            FrameBufferMapping::Compatibility(mapping) => {
+                mapping.read_at(buf, off).map_err(|_| VfsError::Io)
+            }
+            FrameBufferMapping::Shared(mapping) => {
+                let count = buf.len().min(mapping.physical().size().saturating_sub(off));
+                if count == 0 {
+                    return Ok(0);
+                }
+                // SAFETY: the Arc retains a cacheable kernel mapping, and
+                // count lies in both buffers. The assembly copy does not
+                // borrow the shared pages as Rust references; userspace
+                // writes can change contents but cannot invalidate the map.
+                let remaining = unsafe {
+                    user_copy(buf.as_mut_ptr(), mapping.cpu_address().as_ptr().add(off), count)
+                };
+                if remaining == 0 { Ok(count) } else { Err(VfsError::Io) }
+            }
+        }
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let off = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
-        self.mapping
-            .write_at(buf, off)
-            .map_err(|error| match error {
-                ax_gpu::rdif_gpu::GpuError::InvalidArgument => VfsError::StorageFull,
-                _ => VfsError::Io,
-            })
+        match &self.mapping {
+            FrameBufferMapping::Compatibility(mapping) => mapping
+                .write_at(buf, off)
+                .map_err(|error| match error {
+                    ax_graphics::render::GpuError::InvalidArgument => VfsError::StorageFull,
+                    _ => VfsError::Io,
+                }),
+            FrameBufferMapping::Shared(mapping) => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let count = buf.len().min(mapping.physical().size().saturating_sub(off));
+                if count == 0 {
+                    return Err(VfsError::StorageFull);
+                }
+                // SAFETY: off..off+count is inside the retained allocation,
+                // and buf supplies at least count source bytes. The raw
+                // assembly copy uses the shared address without a Rust
+                // borrow of the externally accessible storage.
+                let remaining = unsafe {
+                    user_copy(mapping.cpu_address().as_ptr().add(off), buf.as_ptr(), count)
+                };
+                if remaining == 0 { Ok(count) } else { Err(VfsError::Io) }
+            }
+        }
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -183,7 +250,7 @@ impl DeviceDriver for FrameBuffer {
             0x4602 => {
                 let info = ax_display::framebuffer_info().map_err(|_| VfsError::Io)?;
                 let mut id = [0u8; 16];
-                if let Some(identity) = ax_gpu::identity() {
+                if let Some(identity) = ax_graphics::identity() {
                     let name = identity.device_name.as_bytes();
                     let len = name.len().min(id.len() - 1);
                     id[..len].copy_from_slice(&name[..len]);
@@ -233,16 +300,20 @@ impl DeviceDriver for FrameBuffer {
         if end > self.mapping.physical().size() as u64 {
             return None;
         }
-        let retainer: Arc<dyn Any + Send + Sync> = self.mapping.clone();
+        let retainer = self.mapping.retainer();
         Some(SharedMapping::linear(
             self.mapping.physical(),
             Some(retainer),
             crate::mm::OffsetMode::Resolved,
-            true,
+            self.mapping.uncached(),
         ))
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE
+        if self.mapping.uncached() {
+            NodeFlags::NON_CACHEABLE
+        } else {
+            NodeFlags::empty()
+        }
     }
 }

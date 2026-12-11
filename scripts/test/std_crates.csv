@@ -90,7 +90,6 @@ media-uvc
 sg200x-jpu
 intel-itco-watchdog
 starry-kernel
-ax-drm
 starry-signal
 starry-vm
 axbuild

@@ -2,12 +2,21 @@ use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError, DmaMapHandle,
-    DmaOp,
+    DeviceDma, DmaAddr, DmaAllocHandle, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError,
+    DmaMapHandle, DmaOp, DmaPhysAddr,
 };
 use mbarrier::mb;
 
 use crate::DmaCoherentMappingOutcome;
+
+#[path = "dma/direct.rs"]
+mod direct;
+
+#[path = "dma/placement.rs"]
+mod placement;
+
+pub use direct::{NonCacheableDmaOwner, bind_direct};
+pub use placement::DirectPagePlan;
 
 pub struct KlibDma;
 
@@ -23,7 +32,8 @@ pub fn device(info: DmaDeviceInfo) -> DeviceDma {
 
 struct DmaPages {
     cpu_addr: NonNull<u8>,
-    dma_addr: u64,
+    dma_addr: DmaAddr,
+    physical_addr: Option<DmaPhysAddr>,
     num_pages: usize,
     state: DmaPagesState,
 }
@@ -47,6 +57,7 @@ impl DmaPages {
         Self {
             cpu_addr,
             dma_addr,
+            physical_addr: None,
             num_pages,
             state: DmaPagesState::Owned,
         }
@@ -74,24 +85,30 @@ impl DmaPages {
         let align = Self::layout_align(layout, constraints);
         let cpu_addr = crate::klib::dma_alloc_pages(constraints.addr_mask, num_pages, align)
             .map_err(|_| DmaError::NoMemory)?;
-        let dma_addr = dma_addr_from_ptr(cpu_addr);
+        // A direct device consumes physical addresses, so the allocator pages are
+        // translated exactly once here. The result is the physical proof of the
+        // complete allocation and, until a direct window backend supplies a
+        // translation, also the device address.
+        let physical_addr = phys_addr_from_ptr(cpu_addr);
+        let dma_addr = DmaAddr::from(physical_addr.as_u64());
         let pages = Self {
             cpu_addr,
             dma_addr,
+            physical_addr: Some(physical_addr),
             num_pages,
             state: DmaPagesState::Owned,
         };
 
-        if !dma_range_fits_mask(dma_addr, layout.size(), constraints.addr_mask) {
+        if !dma_range_fits_mask(dma_addr.as_u64(), layout.size(), constraints.addr_mask) {
             return Err(DmaError::DmaMaskNotMatch {
-                addr: dma_addr.into(),
+                addr: dma_addr,
                 mask: constraints.addr_mask,
             });
         }
-        if !dma_addr_is_aligned(dma_addr, constraints.align.max(layout.align())) {
+        if !dma_addr_is_aligned(dma_addr.as_u64(), constraints.align.max(layout.align())) {
             return Err(DmaError::AlignMismatch {
                 required: constraints.align.max(layout.align()),
-                address: dma_addr.into(),
+                address: dma_addr,
             });
         }
 
@@ -109,11 +126,38 @@ impl DmaPages {
         crate::klib::dma_dealloc_pages(cpu_addr, num_pages);
     }
 
-    fn into_contiguous_handle(mut self, layout: Layout) -> DmaAllocHandle {
+    /// Transfers the owned pages into a published handle.
+    ///
+    /// # Safety
+    ///
+    /// `cpu_addr` must be `self.cpu_addr` or a live alias that maps the same
+    /// physical pages for the complete `layout` and stays valid until the handle
+    /// is deallocated.
+    unsafe fn into_alloc_handle(mut self, cpu_addr: NonNull<u8>, layout: Layout) -> DmaAllocHandle {
         self.state = DmaPagesState::Transferred;
-        // SAFETY: `self` owns the live allocation and its matching DMA address
-        // until this method transfers both values into the handle.
-        unsafe { DmaAllocHandle::new(self.cpu_addr, self.cpu_addr, self.dma_addr.into(), layout) }
+        // SAFETY: `self` still owns the live allocation and moves both pointers
+        // into the handle. The physical address was translated once from the
+        // allocator pages, so it covers the complete `layout`. An empty
+        // allocation owns no physical page and keeps the dangling handle without
+        // physical evidence instead of claiming address zero.
+        unsafe {
+            match self.physical_addr {
+                Some(physical_addr) => DmaAllocHandle::new_contiguous_physical(
+                    cpu_addr,
+                    self.cpu_addr,
+                    physical_addr,
+                    self.dma_addr,
+                    layout,
+                ),
+                None => DmaAllocHandle::new(cpu_addr, self.cpu_addr, self.dma_addr, layout),
+            }
+        }
+    }
+
+    fn into_contiguous_handle(self, layout: Layout) -> DmaAllocHandle {
+        let cpu_addr = self.cpu_addr;
+        // SAFETY: this handle publishes the allocator pages as its CPU address.
+        unsafe { self.into_alloc_handle(cpu_addr, layout) }
     }
 
     /// Transfers the allocator pages to a coherent handle using `alias` for CPU access.
@@ -122,12 +166,12 @@ impl DmaPages {
     ///
     /// `alias` must map the same physical pages as `self.cpu_addr` for the
     /// complete `layout` and must remain valid until coherent deallocation.
-    unsafe fn into_coherent_handle(mut self, alias: NonNull<u8>, layout: Layout) -> DmaAllocHandle {
-        self.state = DmaPagesState::Transferred;
-        unsafe { DmaAllocHandle::new(alias, self.cpu_addr, self.dma_addr.into(), layout) }
+    unsafe fn into_coherent_handle(self, alias: NonNull<u8>, layout: Layout) -> DmaAllocHandle {
+        // SAFETY: the caller proves `alias` maps the same complete pages.
+        unsafe { self.into_alloc_handle(alias, layout) }
     }
 
-    fn into_bounce_parts(mut self) -> (NonNull<u8>, u64) {
+    fn into_bounce_parts(mut self) -> (NonNull<u8>, DmaAddr) {
         self.state = DmaPagesState::Transferred;
         (self.cpu_addr, self.dma_addr)
     }
@@ -137,8 +181,8 @@ impl DmaPages {
     }
 }
 
-fn empty_dma_page_parts() -> (NonNull<u8>, u64, usize) {
-    (NonNull::dangling(), 0, 0)
+fn empty_dma_page_parts() -> (NonNull<u8>, DmaAddr, usize) {
+    (NonNull::dangling(), DmaAddr::from(0), 0)
 }
 
 impl Drop for DmaPages {
@@ -268,15 +312,15 @@ impl DmaOp for KlibDma {
     ) -> Result<DmaMapHandle, DmaError> {
         let align = constraints.align.max(1);
         let layout = Layout::from_size_align(size.get(), align)?;
-        let dma_addr = dma_addr_from_ptr(addr);
+        let dma_addr = direct_dma_addr(addr);
 
-        if dma_mapping_can_be_direct(dma_addr, size.get(), constraints) {
-            return Ok(unsafe { DmaMapHandle::new(addr, dma_addr.into(), layout, None) });
+        if dma_mapping_can_be_direct(dma_addr.as_u64(), size.get(), constraints) {
+            return Ok(unsafe { DmaMapHandle::new(addr, dma_addr, layout, None) });
         }
 
         let map_pages = DmaPages::alloc_for_layout(constraints, layout)?;
         let (bounce_ptr, bounce_dma_addr) = map_pages.into_bounce_parts();
-        Ok(unsafe { DmaMapHandle::new(addr, bounce_dma_addr.into(), layout, Some(bounce_ptr)) })
+        Ok(unsafe { DmaMapHandle::new(addr, bounce_dma_addr, layout, Some(bounce_ptr)) })
     }
 
     unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
@@ -303,8 +347,16 @@ impl DmaOp for KlibDma {
     }
 }
 
-fn dma_addr_from_ptr(ptr: NonNull<u8>) -> u64 {
-    crate::klib::mem_virt_to_phys(VirtAddr::from_usize(ptr.as_ptr() as usize)).as_usize() as u64
+fn phys_addr_from_ptr(ptr: NonNull<u8>) -> DmaPhysAddr {
+    let virt = VirtAddr::from_usize(ptr.as_ptr() as usize);
+    DmaPhysAddr::new(crate::klib::mem_virt_to_phys(virt).as_usize() as u64)
+}
+
+/// Direct devices consume physical addresses, so one translation of the CPU
+/// pointer also yields the device address of a buffer without a window between
+/// the two spaces.
+fn direct_dma_addr(ptr: NonNull<u8>) -> DmaAddr {
+    DmaAddr::from(phys_addr_from_ptr(ptr).as_u64())
 }
 
 fn dma_range_fits_mask(dma_addr: u64, size: usize, dma_mask: u64) -> bool {
@@ -430,12 +482,13 @@ mod tests {
         let (cpu_addr, dma_addr, num_pages) = empty_dma_page_parts();
 
         assert_eq!(cpu_addr, NonNull::dangling());
-        assert_eq!(dma_addr, 0);
+        assert_eq!(dma_addr.as_u64(), 0);
         assert_eq!(num_pages, 0);
 
-        let handle = unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, dma_addr.into(), layout) };
+        let handle = unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, dma_addr, layout) };
         assert_eq!(handle.as_ptr(), NonNull::dangling());
         assert_eq!(handle.dma_addr().as_u64(), 0);
+        assert!(handle.physical_addr().is_none());
         assert_eq!(handle.size(), 0);
     }
 

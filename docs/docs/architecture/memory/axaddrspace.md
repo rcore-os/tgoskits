@@ -225,7 +225,7 @@ LeveledPageTable
 axaddrspace::AddrSpace
 ```
 
-`HostPagingHandler` 最终调用 AxVM 私有 ArceOS host adapter 的 `HostMemory` 能力。`axaddrspace` 因此只知道“可申请一个宿主页”，不知道 Buddy section、内存 zone 或 `GlobalPage` 的具体表示。
+`HostPagingHandler` 最终调用 AxVM 私有 ArceOS host adapter 的 `HostMemory` 能力。`axaddrspace` 因此只知道“可申请一个宿主页”，不知道 Buddy section、半开 PA 放置范围或 `OwnedPages` 的具体表示。
 
 ### 5.3 架构差异
 
@@ -303,7 +303,7 @@ AxVM 的镜像装载由控制 owner 通过内存写入入口完成；设备和�
 
 `virtualization/axvm/src/control/memory.rs` 在任务上下文准备新的 `AddrSpace<ArchNestedPageTable>` 和 `MemoryRevision`。页表分配、失败回滚、设备回调与等待都在可睡眠层完成，硬件进入路径只取得准备好的根与 revision。
 
-映射更新使用 `VmHandle::update_memory(expected_run, MemoryUpdate)`。`Map(MappingLease)` 保留新增 RAM 的 backing；`Unmap(GuestRange)` 只允许撤销完整受控 RAM 范围。旧运行代次的请求返回错误，不能作用于 reset 后的新根。
+VM control owner 使用 revision、owner 和运行代次校验 `MappingUpdate`，从真实租约构造根；设备只可通过 `GuestMappingPort` 在自身 aperture 提交变更。GPA reservation 和模拟 trap 不产生 HPA 权限；这里的低层区域与页表操作不赋予所有权。完整契约见 [Stage-2 资源授权与退休](../../../design/axvisor-stage2-ownership.md)。
 
 ### 7.2 翻译退休
 
@@ -327,7 +327,7 @@ flowchart TB
 
 | 前置条件 | 维护者 |
 | --- | --- |
-| HPA 对应有效宿主映射 | `MemoryBacking` 与 `HostPagingHandler` |
+| Guest RAM 的有效 Host 访问 | `RamBacking` 持有真实分配或授权，lease 校验权限和范围 |
 | GPA、长度和权限可访问 | 受控映射快照与端口范围检查 |
 | 复制和 DMA 期间 backing 保持有效 | `MappingLease` 与访问租约 |
 | CPU 不再使用被移除的翻译 | 控制 owner 的安装与失效确认 |

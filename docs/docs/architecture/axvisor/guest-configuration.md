@@ -60,7 +60,7 @@ flowchart LR
 
 应用层转换本身主要是类型与所有权边界转换：
 
-- `guest_type` 转为 `AddressSpacePolicy`；`passthrough`、`disabled` 转为尚未解析的平台 selector。
+- `guest_type` 转为只选择默认设备与机器基线的 `GuestProfile`；`passthrough`、`disabled` 转为尚未解析的平台 selector。
 - `entry_point`、镜像加载地址、CPU 参数和 `memory_regions` 写入 `AxVMConfigParams`。
 - `devices.virtual` 原样保留为请求，catalog 由 AxVM 内置注册项与 Axvisor 的 `virtio-blk`、`virtio-net` 注册项组成。
 - 若 `guest_type = "passthrough"`、用户没有填写 `devices.passthrough`，且 Machine 提供 `default_passthrough_device_path`，`build_axvm_config()` 会注入一个内部 selector。当前 AArch64、RISC-V 和 LoongArch Machine 使用 `/` 作为发现根；x86_64 不注入。
@@ -74,13 +74,13 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 ### 3.1 `base`
 
-`VMBaseConfig` 描述 VM 身份及 CPU 拓扑，每个字段都有缺省值。`guest_type` 决定地址空间基线，其语义在 3.4 节展开；CPU 字段的转换目标集中在 `PhysCpuList`。
+`VMBaseConfig` 描述 VM 身份及 CPU 拓扑，每个字段都有缺省值。`guest_type` 决定默认设备与机器基线，其语义在 3.4 节展开；CPU 字段的转换目标集中在 `PhysCpuList`。
 
 | 字段 | TOML 类型 | 缺省值 | 含义与约束 |
 | --- | --- | --- | --- |
 | `id` | 非负整数 | `0` | VM ID；注册阶段还会拒绝与现有 VM 重复的 ID |
 | `name` | 字符串 | 空字符串 | VM 名称 |
-| `guest_type` | `"virtualized"` 或 `"passthrough"` | `"virtualized"` | 决定地址空间的初始策略，见 3.4 节 |
+| `guest_type` | `"virtualized"` 或 `"passthrough"` | `"virtualized"` | 决定默认设备与机器基线，见 3.4 节 |
 | `cpu_num` | 非负整数 | `0` | vCPU 数量 |
 | `phys_cpu_ids` | 整数数组或省略 | `None` | 配置 `phys_cpu_sets` 时表示各 vCPU 对客户机暴露的 ID；未配置时同时作为宿主 FDT CPU selector 与客户机 ID |
 | `phys_cpu_sets` | 整数数组或省略 | `None` | 按数组位置给出各 vCPU 的最终宿主 pCPU affinity 位图；在 FDT-backed AArch64/RISC-V 路径中必须与 `phys_cpu_ids` 等长且每项只选择一个宿主 pCPU |
@@ -108,19 +108,19 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 | `ramdisk_path` | 字符串或省略 | `None` | initramfs/ramdisk 镜像路径 |
 | `ramdisk_load_addr` | 非负整数或省略 | `None` | ramdisk 加载 GPA |
 | `cmdline` | 字符串或省略 | `None` | 客户机内核命令行；x86 Linux direct boot 要求提供，不承载宿主 `axvisor.vm_start` 选择器 |
-| `memory_regions` | 四元数组列表 | 空列表 | 客户机内存描述，格式为 `[gpa, size, flags, map_type]` |
+| `memory_regions` | 具名记录列表 | 空列表 | 表达 RAM 来源、GPA 放置、大小及分配约束 |
 
-`configured_memory_region_count` 是 `VMKernelConfig` 的运行时辅助字段，带有 `#[serde(skip)]`，不属于 TOML schema。至少一段可用内存、2 MiB 布局对齐、镜像落点等检查发生在 memory/boot prepare；因此 TOML 能解析不代表镜像和内存布局一定可执行。
+配置不直接授予宿主地址。来源默认 `allocated`，位置默认 `fixed`；常见区域只需指定 `gpa` 和 `size`，普通 RAM 默认可读、可写、可执行。
 
-`memory_regions` 的 `map_type` 使用数字表示：
+```toml
+[kernel]
+memory_regions = [
+    { gpa = 0x40000000, size = 0x10000000 },
+    { placement = "identity", size = 0x10000000, physical_range = [0, 0x100000000] },
+]
+```
 
-| 值 | 内部类型 | 作用 |
-| ---: | --- | --- |
-| `0` | `MapAlloc` | 由 VMM 分配后端内存，可使用配置的 GPA |
-| `1` | `MapIdentical` | 建立恒等映射，GPA 由所分配的宿主物理地址确定 |
-| `2` | `MapReserved` | 在指定 GPA 建立保留内存区域 |
-
-`flags` 在持久化结构中保存 `MappingFlags` 的数值，但当前 `MemoryRegionPlan` 不携带该字段。`MapAlloc`、`MapIdentical` 走分配路径，`MapReserved` 走保留路径；当前两条映射路径都使用固定的 `READ | WRITE | EXECUTE | USER` 权限。因此示例中的 `0x7` 目前不会决定最终页表权限，也不应解读为该内存区域实际采用用户配置的 RWX 位。内存布局和权限的当前实现属于 VM memory prepare。
+`identity` 使用实际获得的 HPA 作为 GPA，`physical_range` 为半开区间。`source = "assigned"` 必须通过 `region` 指向平台实际授予的命名 RAM owner，不能以 `gpa` 猜宿主位置。旧数字 RAM 模式及 flags 魔数不再使用。整段物理授权、对齐及镜像和 DTB 的最终落点在 prepare 中校验；上例不证明任何板卡能提供该 HPA 范围。
 
 ### 3.3 启动协议矩阵
 
@@ -134,18 +134,9 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 省略 `boot_protocol` 时，`enable_bios = false` 推导为 `direct`，`enable_bios = true` 推导为 `multiboot`。例如 `enable_bios = false` 配合 `boot_protocol = "uefi"` 会返回 `BootProtocolConflict`，不会等到固件加载时才失败。
 
-### 3.4 客户机类型与兼容字段
+### 3.4 客户机 profile
 
-`guest_type` 的两个值表示用户期望的物理设备基线：
-
-| 值 | 地址空间与物理设备基线 |
-| --- | --- |
-| `virtualized` | 从空的物理地址空间开始，只加入配置和平台明确提供的内存、启动区域及直通资源 |
-| `passthrough` | 从可直通的宿主物理空间开始，再为客户机内存、虚拟设备和排除项打孔 |
-
-完整的 host 设备筛选与打孔顺序见 [Machine 与资源规划架构](./machine-profile.md)。配置层只把枚举转换成 `AddressSpacePolicy`。
-
-旧配置可以把数字写在 `vm_type` 键下，也可以暂时把数字值写给 `guest_type`。反序列化兼容规则是 `0`、`1` 映射为 `passthrough`，`2` 映射为 `virtualized`，其他数字报错。这只是只读 alias：序列化始终输出字符串形式的 `guest_type`，JSON Schema 和 menuconfig 也只暴露 `guest_type`，不会生成 `vm_type`。
+`guest_type = "virtualized"` 使用默认虚拟设备及显式申请的直通资源；`guest_type = "passthrough"` 保留默认宿主设备继承及排除、替换体验。两者均从空 Stage-2 开始，只有真实授权才可映射。配置选择与硬件授权的顺序见 [Machine 与资源规划架构](./machine-profile.md#4-地址空间规划)。
 
 ### 3.5 `devices`
 

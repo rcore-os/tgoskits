@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use anyhow::{Context, Result, bail};
 use axvm::{AxVmError, AxVmResult};
 use axvm::{boot::*, config::*, *};
-use axvmconfig::{GuestConfig, GuestType, HostDeviceAssignment};
+use axvmconfig::{GuestConfig, GuestProfile, HostDeviceAssignment};
 
 pub fn load_builtin_catalog() -> Result<axvisor::builtin::BuiltinCatalog> {
     init_guest_boot_resources();
@@ -149,7 +149,7 @@ pub(crate) fn build_axvm_config(
     let machine = axvm::machine::current_machine_profile(cfg.base.cpu_num);
     let serial_profile = machine.serial;
     let mut passthrough_devices = cfg.devices.unresolved_host_devices();
-    if cfg.base.guest_type == GuestType::Passthrough
+    if cfg.base.guest_type == GuestProfile::Passthrough
         && passthrough_devices.is_empty()
         && let Some(path) = machine.default_passthrough_device_path
     {
@@ -214,7 +214,7 @@ fn vm_config_needs_host_filesystem_release(config: &GuestConfig) -> bool {
     ))]
     {
         return (ax_fs_ng::root::root_kind() == Some(ax_fs_ng::root::RootKind::Block)
-            && config.base.guest_type == GuestType::Passthrough)
+            && config.base.guest_type == GuestProfile::Passthrough)
             || !config.devices.passthrough.is_empty();
     }
     #[cfg(not(any(

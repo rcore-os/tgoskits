@@ -1,39 +1,109 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
+use core::num::NonZeroUsize;
 
-use dma_api::DeviceDma;
-use rdif_display::GpuDisplay;
-use rdif_gpu::GpuDevice;
+use dma_api::{DeviceDma, DmaMapping, DmaSharedMappingBacking};
+use rdif_display::transaction;
 use rdrive::DriverGeneric;
+use virtio_gpu::{
+    legacy_display::DisplayController,
+    render::{GpuIrqEndpoint, RenderDevice},
+};
 
 use crate::{
     BindingInfo, BindingIrq, Error,
     registration::{BoundDevice, TakeRegistered, register_bound_device, take_registered_device},
 };
 
-/// Exactly one registered owner of a GPU and its optional scanout capability.
-pub enum RegisteredGpuDevice {
-    GpuOnly(Box<dyn GpuDevice>),
-    WithDisplay(Box<dyn GpuDisplay>),
-}
-
-impl RegisteredGpuDevice {
-    fn name(&self) -> &str {
-        match self {
-            Self::GpuOnly(device) => device.name(),
-            Self::WithDisplay(device) => device.name(),
-        }
+/// A registered graphics owner exposes each capability separately. The
+/// owner, not a pair of independently registered drivers, serializes access
+/// to any shared transport and resource storage.
+pub trait GraphicsOwner: DriverGeneric {
+    fn gpu(&mut self) -> Option<&mut dyn RenderDevice> {
+        None
     }
+
+    fn display(&mut self) -> Option<&mut dyn DisplayController> {
+        None
+    }
+
+    /// Take the hard-IRQ endpoint independently of rendering support.
+    fn take_irq_endpoint(&mut self) -> Option<Box<dyn GpuIrqEndpoint>> {
+        None
+    }
+
+    /// Select the native display interface before creating any GPU resources.
+    fn select_native_display(&mut self) -> Result<(), transaction::DisplayError> {
+        Err(transaction::DisplayError::Unsupported)
+    }
+
+    /// The already-selected native interface; this does not switch modes.
+    fn native_display(&mut self) -> Option<&mut dyn transaction::DisplayController> {
+        None
+    }
+
+    /// Create a display view of a resource owned by this same registration.
+    fn render_image_view(
+        &mut self,
+        _buffer: virtio_gpu::render::BufferHandle,
+        _layout: &transaction::ImageLayout,
+    ) -> Result<transaction::DisplayImageId, transaction::DisplayError> {
+        Err(transaction::DisplayError::Unsupported)
+    }
+
+    /// Whether display service needs a timer even in the absence of an IRQ.
+    fn native_display_work_pending(&self) -> bool {
+        false
+    }
+
+    /// Allocate storage in this owner's display DMA scope.
+    fn allocate_display_mapping(
+        &self,
+        _len: NonZeroUsize,
+        _align: usize,
+    ) -> Result<DmaMapping, transaction::DisplayError> {
+        Err(transaction::DisplayError::Unsupported)
+    }
+
+    /// Import a shared byte mapping into this display's DMA scope.
+    ///
+    /// # Safety
+    /// The entire mapping must be accessible to this exact owner and its
+    /// cache policy must match every CPU alias, without streaming sync.
+    unsafe fn import_shared_display_mapping(
+        &self,
+        _backing: Box<dyn DmaSharedMappingBacking>,
+    ) -> Result<DmaMapping, transaction::DisplayError> {
+        Err(transaction::DisplayError::Unsupported)
+    }
+
+    /// Stop the selected display generation. Drive its service until stopped.
+    fn request_native_display_stop(&mut self) {}
+
+    /// Whole-device stop confirmation, distinct from operation failure.
+    fn native_display_stopped(&self) -> bool {
+        false
+    }
+
+    /// Arm the endpoint only after its platform interrupt action is enabled.
+    /// Devices whose transport has no separate mask need no transition here.
+    fn enable_irq_source(&mut self) {}
+
+    /// Closes admission and makes a bounded, task-context stop attempt.
+    /// Returns true only when the device can no longer access its DMA
+    /// mappings. On false, keep the owner and backing alive and retry.
+    /// A stopped owner cannot be restarted through this interface.
+    fn try_stop_dma(&mut self) -> bool;
 }
 
 pub struct PlatformGpuDevice {
     name: String,
     info: BindingInfo,
-    device: Option<RegisteredGpuDevice>,
+    device: Option<Box<dyn GraphicsOwner>>,
     dma: Option<DeviceDma>,
 }
 
 impl PlatformGpuDevice {
-    fn new(device: RegisteredGpuDevice, dma: DeviceDma, info: BindingInfo) -> Self {
+    fn new(device: Box<dyn GraphicsOwner>, dma: DeviceDma, info: BindingInfo) -> Self {
         Self {
             name: device.name().into(),
             info,
@@ -68,7 +138,7 @@ impl BoundDevice for PlatformGpuDevice {
 }
 
 pub struct TakenGpuDevice {
-    pub device: RegisteredGpuDevice,
+    pub device: Box<dyn GraphicsOwner>,
     pub dma: DeviceDma,
     pub irq: Option<BindingIrq>,
 }
@@ -85,69 +155,24 @@ impl TakeRegistered for PlatformGpuDevice {
     }
 }
 
-pub trait PlatformDeviceGpu {
-    fn register_gpu_with_info<T>(
+pub trait PlatformDeviceGraphics {
+    fn register_graphics(
         self,
-        device: T,
+        owner: impl GraphicsOwner + 'static,
         dma: DeviceDma,
         info: BindingInfo,
-    ) -> Option<usize>
-    where
-        T: GpuDevice + 'static;
-
-    fn register_gpu_display_with_info<T>(
-        self,
-        device: T,
-        dma: DeviceDma,
-        info: BindingInfo,
-    ) -> Option<usize>
-    where
-        T: GpuDisplay + 'static;
+    ) -> Option<usize>;
 }
 
-impl PlatformDeviceGpu for rdrive::PlatformDevice {
-    fn register_gpu_with_info<T>(
+impl PlatformDeviceGraphics for rdrive::PlatformDevice {
+    fn register_graphics(
         self,
-        device: T,
+        owner: impl GraphicsOwner + 'static,
         dma: DeviceDma,
         info: BindingInfo,
-    ) -> Option<usize>
-    where
-        T: GpuDevice + 'static,
-    {
-        register_gpu_with_info(
-            self,
-            RegisteredGpuDevice::GpuOnly(Box::new(device)),
-            dma,
-            info,
-        )
+    ) -> Option<usize> {
+        register_bound_device(self, PlatformGpuDevice::new(Box::new(owner), dma, info))
     }
-
-    fn register_gpu_display_with_info<T>(
-        self,
-        device: T,
-        dma: DeviceDma,
-        info: BindingInfo,
-    ) -> Option<usize>
-    where
-        T: GpuDisplay + 'static,
-    {
-        register_gpu_with_info(
-            self,
-            RegisteredGpuDevice::WithDisplay(Box::new(device)),
-            dma,
-            info,
-        )
-    }
-}
-
-fn register_gpu_with_info(
-    platform: rdrive::PlatformDevice,
-    device: RegisteredGpuDevice,
-    dma: DeviceDma,
-    info: BindingInfo,
-) -> Option<usize> {
-    register_bound_device(platform, PlatformGpuDevice::new(device, dma, info))
 }
 
 pub fn take_gpu_devices() -> crate::Result<Vec<TakenGpuDevice>> {

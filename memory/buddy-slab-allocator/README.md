@@ -74,7 +74,8 @@ sequenceDiagram
 - Slab allocation for 9 size classes: `8..=2048`
 - Per-CPU slab caches
 - Lock-free cross-CPU remote frees
-- DMA32 / lowmem page allocation via `alloc_pages_lowmem`
+- Constrained page blocks via `alloc_block`: half-open physical range, independent
+  physical/virtual alignment, and lowest/highest physical placement preference
 - `no_std` friendly
 - Built-in `log` integration
 - Standalone `BuddyAllocator` and `SlabAllocator` usage

@@ -1,10 +1,11 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
+    num::NonZeroUsize,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
-use ax_alloc::UsageKind;
+use ax_alloc::{PageRequest, PageSegment, UsageKind};
 use ax_block::{
     BlockError, BlockResult,
     block::runtime::{BlockIrqAction, BlockIrqSource, RdifBlockDevice, RdifBlockGroup},
@@ -43,14 +44,39 @@ struct RuntimePageProvider;
 
 impl FsPageProvider for RuntimePageProvider {
     fn alloc_page(&self) -> axfs_ng_vfs::VfsResult<FsPage> {
-        let addr = ax_alloc::global_allocator()
-            .alloc_pages(1, ax_fs_ng::os::memory::PAGE_SIZE, UsageKind::PageCache)
+        // The page-cache token carries only the kernel virtual address of its
+        // page, so the allocation moves into the single-page raw segment that
+        // `dealloc_page` returns to the allocator.
+        let pages = ax_alloc::global_allocator()
+            .allocate_pages(PageRequest::contiguous(
+                NonZeroUsize::MIN,
+                UsageKind::PageCache,
+            ))
             .map_err(|_| axfs_ng_vfs::VfsError::NoMemory)?;
-        Ok(unsafe { FsPage::from_raw(addr) })
+        let Ok(segment) = pages.into_raw_contiguous() else {
+            return Err(axfs_ng_vfs::VfsError::NoMemory);
+        };
+        // SAFETY: the segment is one writable, page-sized, page-aligned kernel
+        // mapping whose release obligation moves into the returned `FsPage`;
+        // `dealloc_page` releases exactly that segment once.
+        Ok(unsafe { FsPage::from_raw(segment.virtual_start.as_usize()) })
     }
 
     fn dealloc_page(&self, page: FsPage) {
-        ax_alloc::global_allocator().dealloc_pages(page.addr(), 1, UsageKind::PageCache);
+        let virtual_start = ax_hal::mem::VirtAddr::from(page.addr());
+        let segment = PageSegment {
+            physical_start: ax_hal::mem::virt_to_phys(virtual_start),
+            virtual_start,
+            page_count: NonZeroUsize::MIN,
+        };
+        // SAFETY: `page` holds the one-page segment that `alloc_page`
+        // transferred, restored here from its kernel virtual address and that
+        // address's direct-map physical start. The page-cache owner reaches
+        // this point only after the page was unused and evicted, so no
+        // reference into it is live, and the requested page count stays one.
+        unsafe {
+            ax_alloc::global_allocator().release_raw_contiguous(segment, UsageKind::PageCache)
+        }
     }
 
     fn virt_to_phys(&self, vaddr: usize) -> Option<usize> {
@@ -311,12 +337,10 @@ pub(super) fn init(bootargs: Option<&str>) {
     axfs_backends::register_vfat().expect("register the VFAT backend before disk discovery");
 
     ONLINE_BLOCK_CPUS.store(1, Ordering::Release);
-    ax_block::os::install_dma_device_resolver(ax_driver::dma_device_for_info);
     ax_fs_ng::os::install(
         &TIME_PROVIDER,
         &PAGE_PROVIDER,
         &TASK_OPS,
-        axklib::dma::op(),
         irq_registrar(),
         None,
     );

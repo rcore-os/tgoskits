@@ -306,6 +306,7 @@ impl PhytiumMci {
                     .unwrap_or(IDMAC_MAX_TRANSFER_SIZE)
                     .min(IDMAC_MAX_TRANSFER_SIZE),
             ),
+            max_segments: inherited.max_segments,
         });
         let ring = IdmacRing::allocate(&dma)?;
         self.dma_mask = hardware_mask;

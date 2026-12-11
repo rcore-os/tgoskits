@@ -12,7 +12,10 @@ use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
 
 use crate::{
     align_up,
-    buddy::{BuddyAllocator, BuddySection, ManagedSection, PageFlags, SectionInitSpec},
+    buddy::{
+        AllocatedBlock, BuddyAllocator, BuddySection, ManagedSection, PageConstraints, PageFlags,
+        PlacementPreference, SectionInitSpec,
+    },
     error::{AllocError, AllocResult},
     interface,
     slab::{
@@ -69,6 +72,9 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
     ///
     /// # Safety
     /// - `region` must be writable and remain valid for the lifetime of this allocator.
+    /// - The whole region must be linearly mapped by
+    ///   [`interface::virt_to_phys`]: registration caches one physical base and
+    ///   derives every block address from it.
     /// - Any bytes consumed by metadata or alignment padding become unavailable for allocation.
     pub unsafe fn init(&self, region: &mut [u8]) -> AllocResult {
         unsafe {
@@ -135,7 +141,11 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
     ///
     /// # Safety
     /// - `region` must be writable and remain valid for the lifetime of this allocator.
-    /// - The region must not overlap any already managed region.
+    /// - The whole region must be linearly mapped by
+    ///   [`interface::virt_to_phys`].
+    /// - The region must not overlap any already managed region, virtually or
+    ///   physically; overlapping spans are rejected with
+    ///   [`AllocError::MemoryOverlap`].
     pub unsafe fn add_region(&self, region: &mut [u8]) -> AllocResult {
         unsafe { self.add_region_with_heap_align(region, REGION_GRANULE) }.map(|_| ())
     }
@@ -218,7 +228,7 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
         self.buddy().section_count()
     }
 
-    /// Read-only summary for a managed section.
+    /// Read-only summary for a managed section by physical address order.
     pub fn managed_section(&self, index: usize) -> Option<ManagedSection> {
         self.buddy().section(index)
     }
@@ -255,9 +265,29 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
         self.buddy().dealloc_pages(addr, count);
     }
 
-    /// Allocate pages with physical address below 4 GiB.
-    pub fn alloc_pages_lowmem(&self, count: usize, align: usize) -> AllocResult<usize> {
-        self.buddy().alloc_pages_lowmem(count, align)
+    /// Allocate one block of `1 << order` pages under explicit placement constraints.
+    ///
+    /// See [`BuddyAllocator::alloc_block`] for the constraint and preference
+    /// semantics; this entry only adds the allocator-wide lock.
+    pub fn alloc_block(
+        &self,
+        order: usize,
+        req: PageConstraints,
+        preference: PlacementPreference,
+    ) -> AllocResult<AllocatedBlock> {
+        self.buddy().alloc_block(order, req, preference)
+    }
+
+    /// Release a block obtained from [`alloc_block`](Self::alloc_block).
+    ///
+    /// # Safety
+    /// - `block` must have been returned by this allocator instance and must
+    ///   not have been released already.
+    /// - No mapping, reference, or other access may still reach the block.
+    pub unsafe fn dealloc_block(&self, block: AllocatedBlock) {
+        // SAFETY: the caller transfers the same block ownership that the buddy
+        // backend requires, and the allocator-wide lock protects its metadata.
+        unsafe { self.buddy().dealloc_block(block) };
     }
 
     /// Allocate memory for `layout`. Returns a pointer on success.

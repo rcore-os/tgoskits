@@ -10,42 +10,34 @@ pub(crate) fn probe_all_devices() {
 
 #[cfg(feature = "display")]
 pub(crate) fn init_gpu() {
+    let boot_display = if cfg!(feature = "starry-init") {
+        ax_graphics::BootDisplay::Compatibility
+    } else {
+        ax_graphics::BootDisplay::Native
+    };
     if !rdrive::is_initialized() {
-        ax_gpu::init_gpu(core::iter::empty::<ax_gpu::GpuRegistration>());
+        ax_graphics::init_gpu(
+            core::iter::empty::<ax_graphics::GpuRegistration>(),
+            boot_display,
+        );
         return;
     }
-    let mut devices = ax_driver::display::take_gpu_devices()
+    let devices = ax_driver::display::take_gpu_devices()
         .unwrap_or_else(|err| panic!("failed to open GPU devices: {err:?}"))
-        .into_iter();
-    let active = devices.next().map(|device| adapt_gpu_device(device, true));
-    let retained = devices.map(|device| adapt_gpu_device(device, false));
-    ax_gpu::init_gpu(active.into_iter().chain(retained));
+        .into_iter()
+        .map(adapt_gpu_device);
+    ax_graphics::init_gpu(devices, boot_display);
 }
 
 #[cfg(feature = "display")]
-fn adapt_gpu_device(
-    taken: ax_driver::display::TakenGpuDevice,
-    resolve_irq: bool,
-) -> ax_gpu::GpuRegistration {
-    let device = match taken.device {
-        ax_driver::display::RegisteredGpuDevice::GpuOnly(device) => {
-            ax_gpu::ErasedGpuDevice::GpuOnly(device)
-        }
-        ax_driver::display::RegisteredGpuDevice::WithDisplay(device) => {
-            ax_gpu::ErasedGpuDevice::WithDisplay(device)
-        }
-    };
-    let irq = if resolve_irq {
-        taken
-            .irq
-            .map(crate::irq::resolve_binding_irq)
-            .transpose()
-            .unwrap_or_else(|err| panic!("failed to resolve GPU IRQ: {err:?}"))
-    } else {
-        None
-    };
-    ax_gpu::GpuRegistration {
-        device,
+fn adapt_gpu_device(taken: ax_driver::display::TakenGpuDevice) -> ax_graphics::GpuRegistration {
+    let irq = taken
+        .irq
+        .map(crate::irq::resolve_binding_irq)
+        .transpose()
+        .unwrap_or_else(|err| panic!("failed to resolve GPU IRQ: {err:?}"));
+    ax_graphics::GpuRegistration {
+        device: taken.device,
         dma: taken.dma,
         irq,
     }

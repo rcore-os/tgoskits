@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, collections::VecDeque};
 
-use dma_api::{CompletedDma, PreparedDma};
+use dma_api::{CompletedDma, DeviceDma, PreparedDma};
 
 use crate::{BlkError, DeviceInfo, QueueInfo, QueueLimits};
 
@@ -267,11 +267,37 @@ impl CompletedRequest {
     }
 }
 
-pub fn validate_owned_request(info: QueueInfo, request: &OwnedRequest) -> Result<(), BlkError> {
+/// Validates one request against the queue that would accept it.
+///
+/// `dma` is the capability returned by
+/// [`HardwareQueue::dma`](crate::HardwareQueue::dma). Besides the flag,
+/// capacity and shape checks, a request carrying backing from a different DMA
+/// capability is rejected with [`BlkError::InvalidRequest`] even when its
+/// `DeviceInfo` and constraints are identical. Rejection never transfers
+/// ownership: the request and its backing stay with the caller.
+pub fn validate_owned_request(
+    info: QueueInfo,
+    dma: &DeviceDma,
+    request: &OwnedRequest,
+) -> Result<(), BlkError> {
     validate_request_flags(info, request.flags)?;
-    validate_owned_request_shape(info.device, info.limits, request)
+    validate_owned_request_shape(info.device, info.limits, request)?;
+    if request
+        .data
+        .as_ref()
+        .is_some_and(|data| !data.belongs_to(dma))
+    {
+        return Err(BlkError::InvalidRequest);
+    }
+    Ok(())
 }
 
+/// Validates the request range, capacity and payload shape.
+///
+/// This is the pure geometry check used for diagnostics and unit tests. It
+/// cannot see which capability produced the request backing, so it must not be
+/// the final admission test before a queue takes ownership; use
+/// [`validate_owned_request`] for that.
 pub fn validate_owned_request_shape(
     info: DeviceInfo,
     limits: QueueLimits,
@@ -524,6 +550,18 @@ mod tests {
         }
     }
 
+    /// Creates one queue-side capability for metadata-only admission tests.
+    fn test_capability() -> dma_api::DeviceDma {
+        static OP: TestDma = TestDma { addr: 0x1000 };
+        dma_api::DeviceDma::new(
+            dma_info(
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &OP,
+        )
+    }
+
     #[test]
     fn request_shape_rejects_dma_address_outside_mask() {
         let limits = queue_limits_with(
@@ -724,8 +762,88 @@ mod tests {
         };
 
         assert_eq!(
-            validate_owned_request(info_with(limits), &request),
+            validate_owned_request(info_with(limits), &test_capability(), &request),
             Err(BlkError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn request_validation_rejects_backing_from_another_capability() {
+        static BACKEND: TestDma = TestDma { addr: 0x1000 };
+        let limits = queue_limits(dma_api::DmaCoherency::NonCoherent);
+        let queue_info = info_with(limits);
+        let device = dma_api::DeviceDma::new(
+            dma_info(
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &BACKEND,
+        );
+        let request = OwnedRequest {
+            op: RequestOp::Write,
+            lba: 0,
+            block_count: 1,
+            data: Some(
+                dma_api::CpuDmaBuffer::new_zero(
+                    &device,
+                    NonZeroUsize::new(512).unwrap(),
+                    1,
+                    DmaDirection::ToDevice,
+                )
+                .unwrap()
+                .prepare_for_device(),
+            ),
+            flags: RequestFlags::NONE,
+        };
+
+        assert_eq!(
+            validate_owned_request(queue_info, &device, &request),
+            Ok(())
+        );
+        assert_eq!(
+            validate_owned_request(queue_info, &device.clone(), &request),
+            Ok(()),
+            "a clone of the owning capability keeps the device scope"
+        );
+        assert_eq!(
+            validate_owned_request(
+                queue_info,
+                &device.with_constraints(DmaConstraints::new(u64::MAX).with_align(512)),
+                &request,
+            ),
+            Ok(()),
+            "a narrowed capability keeps the device scope"
+        );
+
+        // Identical metadata and the same backend, but a freshly minted scope.
+        let other_device = dma_api::DeviceDma::new(device.info(), &BACKEND);
+        assert_eq!(
+            validate_owned_request(queue_info, &other_device, &request),
+            Err(BlkError::InvalidRequest)
+        );
+        assert!(
+            request.data.is_some(),
+            "rejection leaves the request and its backing with the caller"
+        );
+
+        let flush = OwnedRequest {
+            op: RequestOp::Flush,
+            lba: 0,
+            block_count: 0,
+            data: None,
+            flags: RequestFlags::NONE,
+        };
+        assert_eq!(
+            validate_owned_request(
+                info_with(QueueLimits {
+                    supports_flush: true,
+                    ..limits
+                }),
+                &other_device,
+                &flush,
+            ),
+            Ok(()),
+            "operations without a DMA payload keep their original semantics"
         );
     }
 }

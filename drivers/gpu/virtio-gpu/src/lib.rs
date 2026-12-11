@@ -16,30 +16,27 @@
 //!   the host-visible shared memory BAR, `SET_SCANOUT_BLOB`, and fenced
 //!   submissions whose responses the host defers until the fence retires.
 //!
-//! Everything else the upstream GPU driver carries — EDID, the cursor queue
-//! and its shapes, multi-scanout helpers — is deliberately absent: nothing in
-//! this workspace calls it, and the display stack above this crate owns those
-//! semantics.
+//! The independent cursor queue provides hardware cursor commands and
+//! descriptor consumption evidence. Image lifetime and display transactions
+//! are the responsibility of the display owner.
 //!
-//! Transport access, virtqueue handling and DMA mapping are not reimplemented
-//! here. The device is built on the published `virtio-drivers` 0.13.0 surface
+//! Transport access and the control virtqueue use the `virtio-drivers` surface
 //! ([`virtio_drivers::Hal`], [`virtio_drivers::Transport`],
-//! [`virtio_drivers::queue::VirtQueue`], the config-space macros and
-//! [`virtio_drivers::Error`]); this crate adds the virtio-gpu domain types, the
-//! wire encoding and the response validation on top of it.
+//! [`virtio_drivers::queue::VirtQueue`]). The cursor split ring validates
+//! the entire 32-bit used descriptor ID before reclaiming command memory.
 //!
 //! # Two faces, one device
 //!
 //! OS kernels drive the 2D/virgl commands through their display adapter and
-//! the venus commands through the rdif `VirglOps` face. Both reach the same
+//! the venus commands through the managed `render::VirtGpuRender` interface. Both reach the same
 //! control queue: a second driver on the same device would keep private
 //! avail/used indices and corrupt the queue, so the crate owns one transport
 //! and serializes on it.
 //!
 //! The crate is `#![no_std]` and only needs `alloc`. It has no dependency on
-//! `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI. The optional `rdif`
-//! feature implements the OS-independent GPU and display capabilities over
-//! the same protocol object.
+//! `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI. The optional `render`
+//! feature provides managed VirtIO resources and contexts, plus the native display
+//! transaction implementation over the same protocol object.
 //!
 //! The control queue runs in the Linux virtio_gpu submission model (see the
 //! `ctrl` module): fire-and-forget commands enqueue and return immediately,
@@ -64,19 +61,22 @@ extern crate std;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 mod ctrl;
+mod cursor;
 mod device;
 mod dma;
 mod error;
-#[cfg(feature = "rdif")]
-mod rdif;
-#[cfg(all(feature = "rdif", test))]
-mod rdif_test;
+#[cfg(feature = "render")]
+pub mod legacy_display;
+#[cfg(feature = "render")]
+pub mod render;
+#[cfg(all(feature = "render", test))]
+mod render_test;
 mod wire;
 
-pub use device::{HostMemRegion, VirtIoGpu};
+pub use ctrl::ControlToken;
+pub use cursor::{CursorCommand, CursorSubmission};
+pub use device::{DisplayControl, HostMemRegion, ResetUnconfirmed, VirtIoGpu};
 pub use error::Error;
-#[cfg(feature = "rdif")]
-pub use rdif::VirtIoGpuDevice;
 pub use wire::Resource2dFormat;
 
 /// Current host-reported state of one display output.

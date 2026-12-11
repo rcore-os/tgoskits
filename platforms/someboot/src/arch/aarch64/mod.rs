@@ -53,14 +53,12 @@ impl ArchTrait for Arch {
         (paddr + PAGE_OFFSET + 0xFF00_0000_0000) as *mut u8
     }
 
-    fn per_cpu_trap_init(is_primary: bool) {
+    fn per_cpu_trap_init(_is_primary: bool) {
+        // The empty lower root installed by the EL1 high entry stays in
+        // `TTBR0_EL1` until the runtime installs a user address space. This
+        // hook used to rewrite it with physical address zero, which would put
+        // firmware memory back behind every unmapped low address.
         trap::setup();
-        if is_primary {
-            println!("Disable user page table");
-        }
-        #[cfg(uspace)]
-        elx::set_user_table(PageTableInfo { asid: 0, addr: 0 });
-        elx::flush_tlb(None);
     }
 
     fn systimer_tick() -> usize {
@@ -82,6 +80,14 @@ impl ArchTrait for Arch {
 
     fn secondary_entry_fn_address() -> *const () {
         _secondary_entry as *const ()
+    }
+
+    fn secondary_kernel_entry_fn_address() -> *const () {
+        entry::secondary_kernel_entry as *const ()
+    }
+
+    fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> Option<usize> {
+        paging::secondary::secondary_boot_root(boot_table, final_table)
     }
 
     fn kernel_page_table() -> PageTableInfo {

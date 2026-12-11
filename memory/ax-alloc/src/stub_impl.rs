@@ -7,7 +7,10 @@ use core::{
 
 use ax_sync::RawSpinLock;
 
-use super::{AllocResult, AllocatorOps, UsageKind, Usages};
+use super::{
+    AllocError, AllocResult, UsageKind, Usages,
+    page::{OwnedPages, PageRequest, PageSegment},
+};
 
 /// The global allocator instance (stub).
 #[cfg_attr(
@@ -49,7 +52,7 @@ impl GlobalAllocator {
 
     /// Initializes the allocator (stub).
     pub fn init(&self, _start_vaddr: usize, _size: usize) -> AllocResult {
-        unimplemented!("no allocator backend enabled, enable 'tlsf' or 'buddy-slab' feature")
+        unimplemented!("no allocator backend enabled, enable the 'buddy-slab' feature")
     }
 
     /// Add memory (stub).
@@ -67,42 +70,24 @@ impl GlobalAllocator {
         unimplemented!("no allocator backend enabled")
     }
 
-    /// Allocate pages (stub).
-    pub fn alloc_pages(
-        &self,
-        _num_pages: usize,
-        _align: usize,
-        _kind: UsageKind,
-    ) -> AllocResult<usize> {
-        unimplemented!("no allocator backend enabled")
+    /// Allocates the pages described by `request`.
+    ///
+    /// A build without a page backend has no pages to hand out, so a valid
+    /// request reports [`AllocError::NotInitialized`] while an invalid one is
+    /// still rejected instead of silently succeeding.
+    pub fn allocate_pages(&'static self, request: PageRequest) -> AllocResult<OwnedPages> {
+        request.validate()?;
+        Err(AllocError::NotInitialized)
     }
 
-    /// Allocate DMA32 pages (stub).
-    pub fn alloc_dma32_pages(
-        &self,
-        _num_pages: usize,
-        _alignment: usize,
-        _kind: UsageKind,
-    ) -> AllocResult<usize> {
+    /// Releases a raw page segment.
+    ///
+    /// # Safety
+    ///
+    /// Only a page backend can hand out a segment to release.
+    pub unsafe fn release_raw_contiguous(&self, _segment: PageSegment, _usage: UsageKind) {
         unimplemented!("no allocator backend enabled")
     }
-
-    /// Allocate pages at address (stub).
-    pub fn alloc_pages_at(
-        &self,
-        _start: usize,
-        _num_pages: usize,
-        _alignment: usize,
-        _kind: UsageKind,
-    ) -> AllocResult<usize> {
-        unimplemented!("no allocator backend enabled")
-    }
-
-    /// Deallocate pages (stub).
-    pub fn dealloc_pages(&self, _pos: usize, _num_pages: usize, _kind: UsageKind) {
-        unimplemented!("no allocator backend enabled")
-    }
-
     /// Returns used bytes (stub).
     pub fn used_bytes(&self) -> usize {
         0
@@ -126,80 +111,6 @@ impl GlobalAllocator {
     /// Returns usage statistics.
     pub fn usages(&self) -> Usages {
         *self.usages.lock_irqsave()
-    }
-}
-
-impl AllocatorOps for GlobalAllocator {
-    fn name(&self) -> &'static str {
-        GlobalAllocator::name(self)
-    }
-
-    fn init(&self, start_vaddr: usize, size: usize) -> AllocResult {
-        GlobalAllocator::init(self, start_vaddr, size)
-    }
-
-    fn add_memory(&self, start_vaddr: usize, size: usize) -> AllocResult {
-        GlobalAllocator::add_memory(self, start_vaddr, size)
-    }
-
-    fn alloc(&self, layout: Layout) -> AllocResult<NonNull<u8>> {
-        GlobalAllocator::alloc(self, layout)
-    }
-
-    fn dealloc(&self, pos: NonNull<u8>, layout: Layout) {
-        GlobalAllocator::dealloc(self, pos, layout)
-    }
-
-    fn alloc_pages(
-        &self,
-        num_pages: usize,
-        alignment: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize> {
-        GlobalAllocator::alloc_pages(self, num_pages, alignment, kind)
-    }
-
-    fn alloc_dma32_pages(
-        &self,
-        num_pages: usize,
-        alignment: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize> {
-        GlobalAllocator::alloc_dma32_pages(self, num_pages, alignment, kind)
-    }
-
-    fn alloc_pages_at(
-        &self,
-        start: usize,
-        num_pages: usize,
-        alignment: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize> {
-        GlobalAllocator::alloc_pages_at(self, start, num_pages, alignment, kind)
-    }
-
-    fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind) {
-        GlobalAllocator::dealloc_pages(self, pos, num_pages, kind)
-    }
-
-    fn used_bytes(&self) -> usize {
-        GlobalAllocator::used_bytes(self)
-    }
-
-    fn available_bytes(&self) -> usize {
-        GlobalAllocator::available_bytes(self)
-    }
-
-    fn used_pages(&self) -> usize {
-        GlobalAllocator::used_pages(self)
-    }
-
-    fn available_pages(&self) -> usize {
-        GlobalAllocator::available_pages(self)
-    }
-
-    fn usages(&self) -> Usages {
-        GlobalAllocator::usages(self)
     }
 }
 
@@ -230,5 +141,40 @@ unsafe impl GlobalAlloc for GlobalAllocator {
 
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
         unimplemented!("no allocator backend enabled")
+    }
+}
+
+/// Absent page storage: without a page backend no owner can be constructed, so
+/// this type has no values at all.
+pub(crate) enum PagesStorage {}
+
+impl PagesStorage {
+    pub(crate) fn allocated_pages(&self) -> usize {
+        match *self {}
+    }
+
+    /// A storage value cannot exist, so this iterator is never produced; it is
+    /// empty rather than unreachable so the signature stays a plain iterator.
+    pub(crate) fn segments(
+        &self,
+        _requested_pages: usize,
+    ) -> impl Iterator<Item = PageSegment> + '_ {
+        core::iter::empty()
+    }
+
+    pub(crate) fn contiguous_segment(&self, _requested_pages: usize) -> Option<PageSegment> {
+        match *self {}
+    }
+
+    pub(crate) fn zero(&mut self, _requested_pages: usize) {
+        match *self {}
+    }
+
+    pub(crate) fn into_single_segment(self, _requested_pages: usize) -> Result<PageSegment, Self> {
+        match self {}
+    }
+
+    pub(crate) fn release(self, _allocator: &GlobalAllocator, _usage: UsageKind) {
+        match self {}
     }
 }
