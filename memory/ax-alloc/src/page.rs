@@ -5,6 +5,8 @@ use core::{mem::ManuallyDrop, num::NonZeroUsize};
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
 
 #[cfg(buddy_slab)]
+use crate::PhysicalBoundary;
+#[cfg(buddy_slab)]
 use crate::buddy_slab::PagesStorage;
 #[cfg(not(buddy_slab))]
 use crate::stub_impl::PagesStorage;
@@ -60,6 +62,19 @@ pub struct PageRequest {
     pub physical_alignment_offset: usize,
     /// Required byte alignment of every block's virtual start address.
     pub virtual_alignment: usize,
+    /// Periodic start window of a contiguous block's physical start.
+    ///
+    /// `None` places no boundary. The boundary covers only the transfer that
+    /// starts at the block, so it may be shorter than a page and shorter than
+    /// the request, while the whole block still has to satisfy the placement and
+    /// both alignments. Only [`PageLayout::Contiguous`] accepts one: a scatter
+    /// request is filled from several independent blocks, and each of them has
+    /// to be planned against its own transfer by its caller.
+    ///
+    /// It is compiled in together with the page backend that owns the type; a
+    /// build without that backend has no block starts to constrain.
+    #[cfg(buddy_slab)]
+    pub physical_boundary: Option<PhysicalBoundary>,
     /// Whether a single block must cover the request.
     pub layout: PageLayout,
     /// Usage the allocation is accounted against.
@@ -75,6 +90,8 @@ impl PageRequest {
             physical_alignment: PAGE_SIZE,
             physical_alignment_offset: 0,
             virtual_alignment: PAGE_SIZE,
+            #[cfg(buddy_slab)]
+            physical_boundary: None,
             layout: PageLayout::Contiguous,
             usage,
         }
@@ -90,6 +107,11 @@ impl PageRequest {
     ///
     /// A physical alignment remainder must be a base-page multiple smaller than
     /// its alignment; every other remainder is unrepresentable and rejected.
+    ///
+    /// A periodic boundary must name a power-of-two period with its offset
+    /// inside it, and it may not describe more bytes than the request asks for.
+    /// It is refused for a [`PageLayout::Scatter`] request, which is spread over
+    /// blocks that are planned one by one.
     pub(crate) fn validate(&self) -> AllocResult {
         self.count
             .get()
@@ -107,6 +129,19 @@ impl PageRequest {
             // backend both insets candidates and verifies the whole block.
             if range.start >= range.end {
                 return Err(AllocError::InvalidParam);
+            }
+        }
+        #[cfg(buddy_slab)]
+        {
+            if let Some(boundary) = self.physical_boundary.as_ref() {
+                // A scatter request spans several blocks, and each block's own
+                // transfer decides its window, so one boundary cannot describe
+                // the request.
+                if matches!(self.layout, PageLayout::Scatter) {
+                    return Err(AllocError::InvalidParam);
+                }
+                // The page count was just checked against this multiplication.
+                validate_physical_boundary(boundary, self.count.get() * PAGE_SIZE)?;
             }
         }
         Ok(())
@@ -129,6 +164,27 @@ fn validate_alignment(alignment: usize) -> AllocResult {
 /// different grid, so it is a parameter error rather than a constraint.
 fn validate_physical_alignment_offset(offset: usize, alignment: usize) -> AllocResult {
     if offset >= alignment || !offset.is_multiple_of(PAGE_SIZE) {
+        return Err(AllocError::InvalidParam);
+    }
+    Ok(())
+}
+
+/// Rejects a periodic boundary that the page backend cannot honour.
+///
+/// The period must be a power of two so its mask is exact, the offset has to
+/// stay below one period, and the transfer may not describe more bytes than the
+/// request asks for: bytes the request does not own cannot be promised to a
+/// device. The backend additionally refuses a transfer longer than the rounded
+/// block it hands out.
+#[cfg(buddy_slab)]
+fn validate_physical_boundary(boundary: &PhysicalBoundary, requested_bytes: usize) -> AllocResult {
+    let period = boundary.period.get();
+    let length = boundary.length.get();
+    if !period.is_power_of_two()
+        || boundary.offset >= period
+        || length > period
+        || length > requested_bytes
+    {
         return Err(AllocError::InvalidParam);
     }
     Ok(())

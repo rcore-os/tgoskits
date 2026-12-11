@@ -1,12 +1,15 @@
 //! Tests for constrained page-block placement: physical ranges, independent
-//! physical and virtual alignment, section preference, and block release.
+//! physical and virtual alignment, periodic physical boundaries, section
+//! preference, and block release.
 
 extern crate buddy_slab_allocator;
 
 mod common;
 
+use core::num::NonZeroUsize;
+
 use buddy_slab_allocator::{
-    AllocError, BuddyAllocator, GlobalAllocator, ManagedSection, PageConstraints,
+    AllocError, BuddyAllocator, GlobalAllocator, ManagedSection, PageConstraints, PhysicalBoundary,
     PlacementPreference,
 };
 use common::{HostRegion, buddy_section_in, init_global, virt_to_phys};
@@ -17,6 +20,13 @@ const ALIGN_2M: usize = 2 * 1024 * 1024;
 const OFFSET_ALIGN: usize = 4 * PAGE_SIZE;
 /// Requested remainder inside `OFFSET_ALIGN`.
 const OFFSET: usize = PAGE_SIZE;
+/// Period of the periodic-boundary tests: eight pages.
+const PERIOD_PAGES: usize = 8;
+/// Bytes the boundary test transfers from a block start: four pages.
+const TRANSFER_PAGES: usize = 4;
+/// Sub-page translation residue, so the accepted pages of a period are not
+/// period-aligned starts and a page remainder has to be carried through.
+const TRANSLATION_RESIDUE: usize = 1234;
 
 fn region_size(heap_size: usize) -> usize {
     heap_size + BuddyAllocator::<PAGE_SIZE>::required_meta_size(heap_size) + PAGE_SIZE * 4
@@ -37,7 +47,21 @@ fn constraints(range: Option<core::ops::Range<usize>>) -> PageConstraints {
         physical_range: range,
         physical_alignment: PAGE_SIZE,
         physical_alignment_offset: 0,
+        physical_boundary: None,
         virtual_alignment: PAGE_SIZE,
+    }
+}
+
+/// Boundary whose period begins `phase` bytes after `physical_base + page * PAGE_SIZE`.
+fn boundary_with_phase_at(physical_base: usize, page: usize, phase: usize) -> PhysicalBoundary {
+    let address = physical_base + page * PAGE_SIZE;
+    PhysicalBoundary {
+        period: NonZeroUsize::new(PERIOD_PAGES * PAGE_SIZE).expect("the period is not zero"),
+        // The translation is chosen so `address` sits at `phase` in its period.
+        // Subtracting through the mask is exact because the period is a power of
+        // two, so the offset also stays below the period.
+        offset: phase.wrapping_sub(address) & (PERIOD_PAGES * PAGE_SIZE - 1),
+        length: NonZeroUsize::new(TRANSFER_PAGES * PAGE_SIZE).expect("the transfer is not zero"),
     }
 }
 
@@ -139,6 +163,7 @@ fn physical_and_virtual_alignment_are_independent() {
                 physical_range: None,
                 physical_alignment: ALIGN_2M,
                 physical_alignment_offset: 0,
+                physical_boundary: None,
                 virtual_alignment: PAGE_SIZE,
             },
             PlacementPreference::LowestPhysical,
@@ -156,6 +181,7 @@ fn physical_and_virtual_alignment_are_independent() {
                 physical_range: None,
                 physical_alignment: PAGE_SIZE,
                 physical_alignment_offset: 0,
+                physical_boundary: None,
                 virtual_alignment: ALIGN_2M,
             },
             PlacementPreference::LowestPhysical,
@@ -192,6 +218,7 @@ fn contradictory_range_and_alignment_report_no_memory() {
             physical_range: Some(window),
             physical_alignment: 4 * PAGE_SIZE,
             physical_alignment_offset: 0,
+            physical_boundary: None,
             virtual_alignment: PAGE_SIZE,
         },
         PlacementPreference::LowestPhysical,
@@ -210,6 +237,7 @@ fn invalid_requests_leave_the_allocator_untouched() {
         physical_range: None,
         physical_alignment: 3 * PAGE_SIZE,
         physical_alignment_offset: 0,
+        physical_boundary: None,
         virtual_alignment: PAGE_SIZE,
     };
     assert_eq!(
@@ -265,10 +293,38 @@ fn invalid_requests_leave_the_allocator_untouched() {
         Some(AllocError::InvalidParam)
     );
 
+    // A periodic boundary has to name a power-of-two period with its offset
+    // inside it, and it may not describe more bytes than the period and the
+    // two-page block hold.
+    let boundary_with = |period: usize, offset: usize, length: usize| PhysicalBoundary {
+        period: NonZeroUsize::new(period).expect("the period is not zero"),
+        offset,
+        length: NonZeroUsize::new(length).expect("the transfer is not zero"),
+    };
+    let mut bounded = constraints(None);
+    let rejected = |constraints: PageConstraints| {
+        buddy
+            .alloc_block(1, constraints, PlacementPreference::LowestPhysical)
+            .err()
+    };
+    // A period that is not a power of two has no exact mask.
+    bounded.physical_boundary = Some(boundary_with(3 * PAGE_SIZE, 0, PAGE_SIZE));
+    assert_eq!(rejected(bounded.clone()), Some(AllocError::InvalidParam));
+    // An offset of one whole period only names the same window again.
+    bounded.physical_boundary = Some(boundary_with(4 * PAGE_SIZE, 4 * PAGE_SIZE, PAGE_SIZE));
+    assert_eq!(rejected(bounded.clone()), Some(AllocError::InvalidParam));
+    // A transfer longer than the period cannot stay inside one period.
+    bounded.physical_boundary = Some(boundary_with(PAGE_SIZE, 0, 2 * PAGE_SIZE));
+    assert_eq!(rejected(bounded.clone()), Some(AllocError::InvalidParam));
+    // A transfer longer than the block would promise bytes the block does not own.
+    bounded.physical_boundary = Some(boundary_with(4 * PAGE_SIZE, 0, 3 * PAGE_SIZE));
+    assert_eq!(rejected(bounded), Some(AllocError::InvalidParam));
+
     let oversized = PageConstraints {
         physical_range: None,
         physical_alignment: PAGE_SIZE,
         physical_alignment_offset: 0,
+        physical_boundary: None,
         virtual_alignment: PAGE_SIZE,
     };
     assert_eq!(
@@ -427,6 +483,7 @@ fn unreachable_residue_inside_a_one_page_window_reports_no_memory() {
             physical_range: Some(window.clone()),
             physical_alignment: alignment_pages * PAGE_SIZE,
             physical_alignment_offset: 0,
+            physical_boundary: None,
             virtual_alignment: PAGE_SIZE,
         },
         PlacementPreference::HighestPhysical,
@@ -440,6 +497,7 @@ fn unreachable_residue_inside_a_one_page_window_reports_no_memory() {
             physical_range: Some(window),
             physical_alignment: alignment_pages * PAGE_SIZE,
             physical_alignment_offset: 0,
+            physical_boundary: None,
             virtual_alignment: PAGE_SIZE,
         },
         PlacementPreference::LowestPhysical,
@@ -517,6 +575,7 @@ fn global_allocator_serves_and_releases_constrained_blocks() {
                 physical_range: Some(window.clone()),
                 physical_alignment: PAGE_SIZE,
                 physical_alignment_offset: 0,
+                physical_boundary: None,
                 virtual_alignment: 2 * PAGE_SIZE,
             },
             PlacementPreference::HighestPhysical,
@@ -554,6 +613,7 @@ fn physical_offset_selects_a_shifted_grid_start() {
                 physical_range: None,
                 physical_alignment: OFFSET_ALIGN,
                 physical_alignment_offset: OFFSET,
+                physical_boundary: None,
                 virtual_alignment: 2 * PAGE_SIZE,
             },
             PlacementPreference::LowestPhysical,
@@ -580,6 +640,7 @@ fn physical_offset_selects_a_shifted_grid_start() {
                 physical_range: Some(window),
                 physical_alignment: OFFSET_ALIGN,
                 physical_alignment_offset: OFFSET,
+                physical_boundary: None,
                 virtual_alignment: PAGE_SIZE,
             },
             PlacementPreference::LowestPhysical,
@@ -638,12 +699,126 @@ fn window_whose_offset_page_fails_virtual_alignment_reports_no_memory() {
                 physical_range: Some(window.clone()),
                 physical_alignment: OFFSET_ALIGN,
                 physical_alignment_offset: OFFSET,
+                physical_boundary: None,
                 virtual_alignment,
             },
             preference,
         );
         assert_eq!(result.err(), Some(AllocError::NoMemory));
     }
+    assert_eq!(buddy.free_pages(), free_pages);
+    assert_eq!(buddy.allocated_bytes(), 0);
+}
+
+#[test]
+fn physical_boundary_moves_both_ends_onto_accepted_starts() {
+    let mut region = HostRegion::new(region_size(64 * PAGE_SIZE), PAGE_SIZE);
+    let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
+    let (section, physical_base) = init_buddy(&mut buddy, &mut region);
+    let free_pages = buddy.free_pages();
+
+    // A fresh section holds one large free block, so both preferences start at an
+    // end of the window instead of at a page an earlier split left free. Its page
+    // 8 sits six pages and 1234 bytes into a period, which the boundary refuses:
+    // the four-page transfer would cross the next period. Two-page blocks advance
+    // the phase by two pages, so the accepted pages of the window start 1234
+    // bytes into a period and last for four pages.
+    let boundary = boundary_with_phase_at(physical_base, 8, 6 * PAGE_SIZE + TRANSLATION_RESIDUE);
+    let window = physical_base + 8 * PAGE_SIZE..physical_base + 16 * PAGE_SIZE;
+    let request = || PageConstraints {
+        physical_range: Some(window.clone()),
+        physical_alignment: PAGE_SIZE,
+        physical_alignment_offset: 0,
+        physical_boundary: Some(boundary),
+        virtual_alignment: PAGE_SIZE,
+    };
+
+    // The lowest accepted start is page 10: pages 8 and the phase of page 8 are
+    // refused, and the next two-page step lands on the accepted phase.
+    let low = buddy
+        .alloc_block(1, request(), PlacementPreference::LowestPhysical)
+        .unwrap();
+    assert_eq!(low.order(), 1);
+    assert_eq!(low.physical_start(), physical_base + 10 * PAGE_SIZE);
+    // The linear map relates both addresses through the section's own offset.
+    assert_eq!(low.virtual_start(), section.start + 10 * PAGE_SIZE);
+
+    // The highest two-page start of the window is page 14, which is refused as
+    // well, so the search has to step down to page 12 instead of reporting no
+    // memory.
+    let high = buddy
+        .alloc_block(1, request(), PlacementPreference::HighestPhysical)
+        .unwrap();
+    assert_eq!(high.order(), 1);
+    assert_eq!(high.physical_start(), physical_base + 12 * PAGE_SIZE);
+    assert_eq!(high.virtual_start(), section.start + 12 * PAGE_SIZE);
+
+    unsafe {
+        buddy.dealloc_block(low);
+        buddy.dealloc_block(high);
+    }
+    assert_eq!(buddy.free_pages(), free_pages);
+}
+
+#[test]
+fn unsatisfiable_physical_boundary_reports_no_memory() {
+    let mut region = HostRegion::new(region_size(64 * PAGE_SIZE), PAGE_SIZE);
+    let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
+    let (_section, physical_base) = init_buddy(&mut buddy, &mut region);
+    let free_pages = buddy.free_pages();
+
+    // A two-page block advances the phase by a whole period, so every accepted
+    // page of this section repeats the refused phase: no start is legal even
+    // though a one-page transfer would have fitted most of them.
+    let period = 2 * PAGE_SIZE;
+    let repeated_phase = 6000;
+    let repeated = PageConstraints {
+        physical_range: None,
+        physical_alignment: PAGE_SIZE,
+        physical_alignment_offset: 0,
+        physical_boundary: Some(PhysicalBoundary {
+            period: NonZeroUsize::new(period).expect("the period is not zero"),
+            // `physical_base` sits at `repeated_phase` in its period.
+            offset: repeated_phase.wrapping_sub(physical_base) & (period - 1),
+            length: NonZeroUsize::new(PAGE_SIZE).expect("the transfer is not zero"),
+        }),
+        virtual_alignment: PAGE_SIZE,
+    };
+    assert!(
+        repeated_phase > period - PAGE_SIZE,
+        "the refused phase must sit in the transfer-sized tail"
+    );
+    assert_eq!(
+        buddy
+            .alloc_block(1, repeated, PlacementPreference::LowestPhysical)
+            .err(),
+        Some(AllocError::NoMemory)
+    );
+
+    // The accepted start can also lie outside the requested window: pages 8 and
+    // 10 are the only ones this two-page stride reaches before the next period
+    // start, and both of them are refused, so neither direction may widen the
+    // window to page 12.
+    let boundary = boundary_with_phase_at(physical_base, 8, 4 * PAGE_SIZE + TRANSLATION_RESIDUE);
+    let refused = PageConstraints {
+        physical_range: Some(physical_base + 8 * PAGE_SIZE..physical_base + 12 * PAGE_SIZE),
+        physical_alignment: PAGE_SIZE,
+        physical_alignment_offset: 0,
+        physical_boundary: Some(boundary),
+        virtual_alignment: PAGE_SIZE,
+    };
+    for preference in [
+        PlacementPreference::LowestPhysical,
+        PlacementPreference::HighestPhysical,
+    ] {
+        assert_eq!(
+            buddy.alloc_block(1, refused.clone(), preference).err(),
+            Some(AllocError::NoMemory)
+        );
+    }
+
+    // The refused requests leave the heap, its free lists and the page metadata
+    // exactly as they were.
     assert_eq!(buddy.free_pages(), free_pages);
     assert_eq!(buddy.allocated_bytes(), 0);
 }

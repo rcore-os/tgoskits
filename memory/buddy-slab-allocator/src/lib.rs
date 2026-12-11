@@ -15,7 +15,8 @@ pub use error::{AllocError, AllocResult};
 
 pub mod buddy;
 pub use buddy::{
-    AllocatedBlock, BuddyAllocator, ManagedSection, PageConstraints, PlacementPreference,
+    AllocatedBlock, BuddyAllocator, ManagedSection, PageConstraints, PhysicalBoundary,
+    PlacementPreference,
 };
 
 pub mod slab;

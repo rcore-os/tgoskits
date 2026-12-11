@@ -763,6 +763,7 @@ fn block_constraints(
         physical_alignment: request.physical_alignment,
         physical_alignment_offset: request.physical_alignment_offset,
         virtual_alignment: request.virtual_alignment,
+        physical_boundary: request.physical_boundary,
     }
 }
 

@@ -18,7 +18,7 @@ use core::ptr;
 
 pub use page_meta::{PFN_NONE, PageFlags, PageMeta};
 use page_meta::{free_list_push, free_list_remove};
-pub use request::{AllocatedBlock, PageConstraints, PlacementPreference};
+pub use request::{AllocatedBlock, PageConstraints, PhysicalBoundary, PlacementPreference};
 use request::{PagePlan, SectionPlan};
 
 use crate::{
@@ -659,6 +659,7 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                 physical_alignment: PAGE_SIZE,
                 physical_alignment_offset: 0,
                 virtual_alignment: align,
+                physical_boundary: None,
             },
             PlacementPreference::LowestPhysical,
         )?;
@@ -680,7 +681,9 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
     /// - [`AllocError::InvalidParam`] for an order above [`MAX_ORDER`], an
     ///   alignment that is not a power of two of at least one page, a physical
     ///   alignment remainder that is not a whole number of pages below its
-    ///   alignment, or an empty physical range.
+    ///   alignment, an empty physical range, or a periodic boundary whose period
+    ///   is not a power of two, whose offset is not below that period, or whose
+    ///   transfer is longer than the period or the allocated block.
     /// - [`AllocError::NoMemory`] when no free block satisfies the request,
     ///   including requests whose range and alignments cannot overlap.
     pub fn alloc_block(
