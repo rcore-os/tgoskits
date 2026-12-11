@@ -254,6 +254,7 @@ unsafe impl<T: Copy> DmaPod for T {}
 pub struct DmaAllocHandle {
     pub(crate) cpu_addr: NonNull<u8>,
     pub(crate) allocation_addr: NonNull<u8>,
+    pub(crate) physical_addr: Option<DmaPhysAddr>,
     pub(crate) dma_addr: DmaAddr,
     pub(crate) layout: Layout,
 }
@@ -267,6 +268,9 @@ impl DmaAllocHandle {
     /// allocation described by `layout`. `cpu_addr` must remain the only CPU
     /// mapping exposed to the allocation owner until deallocation, and
     /// `dma_addr` must be the device-visible address for those pages.
+    ///
+    /// The returned handle carries no physical address: backends that can prove
+    /// the physical backing use [`Self::new_contiguous_physical`] instead.
     pub unsafe fn new(
         cpu_addr: NonNull<u8>,
         allocation_addr: NonNull<u8>,
@@ -276,6 +280,35 @@ impl DmaAllocHandle {
         Self {
             cpu_addr,
             allocation_addr,
+            physical_addr: None,
+            dma_addr,
+            layout,
+        }
+    }
+
+    /// Creates a handle for an allocation backed by contiguous physical pages.
+    ///
+    /// # Safety
+    ///
+    /// The caller must satisfy every requirement of [`Self::new`]. In addition,
+    /// `physical_addr` must be the first physical address of the complete,
+    /// page-aligned run of system pages that backs the whole `layout`, so that
+    /// every byte of the allocation is reachable through it. It must be obtained
+    /// from the allocator or an equivalent translation of the allocation itself,
+    /// never from `dma_addr` and never from a device or user supplied address: a
+    /// device address may be translated, relocated, recycled or aliased while the
+    /// physical pages stay the same.
+    pub unsafe fn new_contiguous_physical(
+        cpu_addr: NonNull<u8>,
+        allocation_addr: NonNull<u8>,
+        physical_addr: DmaPhysAddr,
+        dma_addr: DmaAddr,
+        layout: Layout,
+    ) -> Self {
+        Self {
+            cpu_addr,
+            allocation_addr,
+            physical_addr: Some(physical_addr),
             dma_addr,
             layout,
         }
@@ -301,6 +334,16 @@ impl DmaAllocHandle {
 
     pub fn dma_addr(&self) -> DmaAddr {
         self.dma_addr
+    }
+
+    /// Returns the physical address of the backing allocation when its creator
+    /// proved that the complete `layout` is contiguous system pages.
+    ///
+    /// Address-translating backends program device translations from this value.
+    /// `None` means the physical backing is unknown and must not be reconstructed
+    /// from [`Self::dma_addr`].
+    pub fn physical_addr(&self) -> Option<DmaPhysAddr> {
+        self.physical_addr
     }
 
     pub fn layout(&self) -> Layout {
