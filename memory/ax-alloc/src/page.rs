@@ -4,11 +4,11 @@ use core::{mem::ManuallyDrop, num::NonZeroUsize};
 
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
 
-#[cfg(buddy_slab)]
-use crate::buddy_slab::PagesStorage;
 #[cfg(not(buddy_slab))]
 use crate::stub_impl::PagesStorage;
-use crate::{AllocError, AllocResult, GlobalAllocator, PAGE_SIZE, PhysicalBoundary, UsageKind};
+use crate::{AllocError, AllocResult, PAGE_SIZE, PhysicalBoundary, UsageKind};
+#[cfg(buddy_slab)]
+use crate::{GlobalAllocator, buddy_slab::PagesStorage};
 
 /// Where the physical memory of a request may be placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +186,7 @@ pub struct PageSegment {
 /// control: zero first, and stop initializing once another agent can write.
 #[must_use = "dropping the owner releases the pages"]
 pub struct OwnedPages {
+    #[cfg(buddy_slab)]
     allocator: &'static GlobalAllocator,
     usage: UsageKind,
     requested_pages: usize,

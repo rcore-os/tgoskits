@@ -169,12 +169,4 @@ impl PagesStorage {
     pub(crate) fn zero(&mut self, _requested_pages: usize) {
         match *self {}
     }
-
-    pub(crate) fn into_single_segment(self, _requested_pages: usize) -> Result<PageSegment, Self> {
-        match self {}
-    }
-
-    pub(crate) fn release(self, _allocator: &GlobalAllocator, _usage: UsageKind) {
-        match self {}
-    }
 }
