@@ -92,6 +92,16 @@ iommu-dma = [
     "dep:rdrive",
     "dep:rdif-iommu",
 ]
+nvme-direct-dma = [
+    "ax-std",
+    "ax-driver/nvme",
+    "ax-std/alloc",
+    "ax-std/fatfs",
+    "dep:ax-fs-ng",
+    "dep:ax-block",
+    "dep:dma-api",
+    "dep:rdrive",
+]
 debug-backtrace = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
 debug-panic-path = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
 display-basic = ["ax-std", "ax-driver/virtio-gpu", "ax-std/display"]

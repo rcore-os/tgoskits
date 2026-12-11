@@ -300,6 +300,43 @@ pub fn bound_pci_endpoints() -> Vec<(PciAddress, dma_api::DmaDomainId)> {
         .collect()
 }
 
+/// Lists the PCI requesters bound from their own tagged root `dma-ranges`.
+///
+/// The answer carries the device address windows each binding was proven for, so a
+/// caller can tell a window-scoped direct binding apart from a requester that kept
+/// the platform binding.
+#[cfg(any(
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+))]
+pub fn bound_direct_endpoints() -> alloc::vec::Vec<(PciAddress, alloc::vec::Vec<(u64, u64)>)> {
+    endpoint_dma::published_bindings()
+}
+
+/// Returns the direct DMA capability already published for `address`.
+///
+/// This reads the published binding and never creates one: an address without a
+/// proven tagged root window set has no capability here.
+#[cfg(any(
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+))]
+pub fn bound_direct_dma(address: PciAddress) -> Option<DeviceDma> {
+    endpoint_dma::published_capability(address)
+}
+
 /// Drains the controller event queue and returns its cumulative fault count.
 #[cfg(feature = "arm-smmu-v3")]
 pub fn iommu_fault_count(address: PciAddress) -> Result<u64, OnProbeError> {

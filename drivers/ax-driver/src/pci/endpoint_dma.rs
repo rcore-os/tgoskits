@@ -15,11 +15,11 @@
 //! identity, and a chain whose coherency is absent or declared against the windows
 //! this reader binds.
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
 use ax_sync::RawSpinLock;
 use dma_api::{DeviceDma, DirectWindows, DmaCoherency, DmaConstraints};
-use log::debug;
+use log::{debug, info};
 use rdrive::{
     DeviceId, FdtNodeIdentity,
     probe::{
@@ -89,6 +89,20 @@ pub(super) fn direct_dma(
     };
     let root = recorded_root(identity)?;
     if route.bridge_depth() != 0 {
+        // A root that states a tagged window set is a positive contract for the
+        // functions it parents. This reader cannot enforce that contract for a
+        // function behind a bridge, so it refuses instead of leaving the requester
+        // on a binding the firmware has just contradicted.
+        if declares_windows(root) {
+            return Err(OnProbeError::other(format!(
+                "PCI endpoint {} sits behind {} PCI-to-PCI bridge(s) under {}, which declares \
+                 dma-ranges for its own bus, and this reader cannot prove a bridged requester's \
+                 windows",
+                info.address,
+                route.bridge_depth(),
+                root.path()
+            )));
+        }
         debug!(
             "PCI endpoint {} sits behind {} PCI-to-PCI bridge(s), and this reader models only a \
              root that directly parents its functions",
@@ -173,6 +187,9 @@ struct PciDirectDma {
     root_device: DeviceId,
     root_node: NodeId,
     root_path: String,
+    /// Device address windows this binding was published for, as
+    /// `(device start, length)`.
+    windows: Vec<(u64, u64)>,
     ceiling: DmaConstraints,
     capability: DeviceDma,
 }
@@ -196,6 +213,8 @@ impl PciDirectDma {
         root_device: DeviceId,
         identity: &FdtNodeIdentity,
         info: PciInfo,
+        ceiling: DmaConstraints,
+        windows: &[(u64, u64)],
     ) -> Result<(), OnProbeError> {
         if self.root_device != root_device {
             return Err(OnProbeError::other(format!(
@@ -214,6 +233,16 @@ impl PciDirectDma {
         if info.iommu.is_some() {
             return Err(OnProbeError::other(format!(
                 "PCI endpoint {} acquired a firmware IOMMU route after a direct binding",
+                info.address
+            )));
+        }
+        // The published capability keeps the windows it was bound to. A tree or
+        // window set that changed after enumeration is a different contract, so the
+        // old capability is never reused for it.
+        if self.ceiling != ceiling || self.windows != windows {
+            return Err(OnProbeError::other(format!(
+                "PCI endpoint {} now describes windows its published direct binding was not \
+                 proven for",
                 info.address
             )));
         }
@@ -238,9 +267,14 @@ fn publish(
     windows: DirectWindows,
     dma_mask: u64,
 ) -> Result<DeviceDma, OnProbeError> {
+    let bounds: Vec<(u64, u64)> = windows
+        .windows()
+        .iter()
+        .map(|window| (window.dma_start().as_u64(), window.len().get()))
+        .collect();
     let mut bindings = raw_lock(&DIRECT_DMA);
     if let Some(binding) = bindings.get(&info.address) {
-        binding.verify(root_device, identity, info)?;
+        binding.verify(root_device, identity, info, ceiling, &bounds)?;
         return Ok(binding.capability_with_mask(dma_mask));
     }
     // SAFETY: this runs in the probe of the requester itself. `windows` carries
@@ -259,9 +293,37 @@ fn publish(
         root_device,
         root_node: identity.node_id(),
         root_path: identity.path().into(),
+        windows: bounds,
         ceiling,
         capability,
     });
+    // One line per proven window, so a log reader can tell a requester bound from
+    // its own tagged root windows apart from one that kept the platform binding.
+    for (dma_start, len) in &binding.windows {
+        info!(
+            "PCI_DIRECT_DMA_BIND address={} dma_start={dma_start:#012x} len={len:#012x} \
+             ceiling={:#018x}",
+            info.address, binding.ceiling.addr_mask
+        );
+    }
     bindings.insert(info.address, binding.clone());
     Ok(binding.capability_with_mask(dma_mask))
+}
+
+/// Lists the windows of every direct binding published from a tagged root.
+pub(super) fn published_bindings() -> Vec<(PciAddress, Vec<(u64, u64)>)> {
+    raw_lock(&DIRECT_DMA)
+        .iter()
+        .map(|(address, binding)| (*address, binding.windows.clone()))
+        .collect()
+}
+
+/// Returns the direct DMA capability already published for `address`.
+///
+/// This reads the published binding and never creates one: a requester without a
+/// proven tagged root window set has no capability here.
+pub(super) fn published_capability(address: PciAddress) -> Option<DeviceDma> {
+    raw_lock(&DIRECT_DMA)
+        .get(&address)
+        .map(|binding| binding.capability.clone())
 }

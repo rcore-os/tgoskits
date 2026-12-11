@@ -86,8 +86,18 @@ pub mod mem;
     feature = "ax-std"
 ))]
 pub mod net;
-#[cfg(all(feature = "nvme-qemu", feature = "ax-std", target_arch = "x86_64"))]
+#[cfg(all(
+    any(feature = "nvme-qemu", feature = "nvme-direct-dma"),
+    feature = "ax-std",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod nvme;
+#[cfg(all(
+    feature = "nvme-direct-dma",
+    feature = "ax-std",
+    target_arch = "aarch64"
+))]
+pub mod nvme_direct_dma;
 #[cfg(all(
     feature = "ax-std",
     any(

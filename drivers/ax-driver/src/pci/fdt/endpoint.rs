@@ -85,38 +85,37 @@ fn declares_function(node: NodeType<'_>, address: PciAddress) -> Result<bool, On
         return Ok(false);
     };
     let cells: Vec<u32> = reg.get_u32_iter().collect();
-    let mut declared = false;
-    for entry in cells.chunks(PCI_CHILD_REG_CELLS) {
-        // A PCI identity is exactly five cells. Any other length is a numeric
-        // address that cannot name a function, so nothing is claimed by it.
-        if entry.len() != PCI_CHILD_REG_CELLS {
-            continue;
-        }
-        let tag = entry[0];
-        let bus = ((tag >> 16) & 0xff) as u8;
-        let device = ((tag >> 11) & 0x1f) as u8;
-        let function = ((tag >> 8) & 0x07) as u8;
-        if (bus, device, function) != (address.bus(), address.device(), address.function()) {
-            continue;
-        }
-        if tag & PCI_SPACE_MASK != PCI_CONFIG_SPACE {
-            return Err(OnProbeError::other(format!(
-                "[{}] declares endpoint {address} in PCI space class {:#04b}, which describes a \
-                 resource window instead of the function's configuration address",
-                node.path(),
-                (tag & PCI_SPACE_MASK) >> 24
-            )));
-        }
-        if tag & PCI_REGISTER_MASK != 0 || entry[1] != 0 || entry[2] != 0 {
-            return Err(OnProbeError::other(format!(
-                "[{}] declares endpoint {address} at a configuration space address that is not \
-                 its function header",
-                node.path()
-            )));
-        }
-        declared = true;
+    // A PCI function's node identity is the five-cell configuration space address
+    // in the first `reg` entry. Linux reads exactly those five cells
+    // (`of_property_read_u32_array(np, "reg", reg, 5)` in `of_pci_get_devfn`), so a
+    // numeric address of another length is not an identity and any further entry is
+    // some other description of the node, not its function.
+    let Some(entry) = cells.get(..PCI_CHILD_REG_CELLS) else {
+        return Ok(false);
+    };
+    let tag = entry[0];
+    let bus = ((tag >> 16) & 0xff) as u8;
+    let device = ((tag >> 11) & 0x1f) as u8;
+    let function = ((tag >> 8) & 0x07) as u8;
+    if (bus, device, function) != (address.bus(), address.device(), address.function()) {
+        return Ok(false);
     }
-    Ok(declared)
+    if tag & PCI_SPACE_MASK != PCI_CONFIG_SPACE {
+        return Err(OnProbeError::other(format!(
+            "[{}] declares endpoint {address} in PCI space class {:#04b}, which describes a \
+             resource window instead of the function's configuration address",
+            node.path(),
+            (tag & PCI_SPACE_MASK) >> 24
+        )));
+    }
+    if tag & PCI_REGISTER_MASK != 0 || entry[1] != 0 || entry[2] != 0 {
+        return Err(OnProbeError::other(format!(
+            "[{}] declares endpoint {address} at a configuration space address that is not its \
+             function header",
+            node.path()
+        )));
+    }
+    Ok(true)
 }
 
 /// Reports the coherency the firmware declares on one endpoint's DMA chain.
@@ -302,7 +301,29 @@ mod tests {
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         add(&mut fdt, root, "ethernet@1,0", vec![config_reg(0, 1, 0)]);
-        let wanted = add(&mut fdt, root, "storage", vec![config_reg(0, 2, 0)]);
+        // A legal node may describe more than its function identity: the first five
+        // cells are the identity, and further entries of that same property must not
+        // make the node unusable.
+        let wanted = add(
+            &mut fdt,
+            root,
+            "storage",
+            vec![u32_cells(
+                "reg",
+                &[
+                    (0 << 16) | (2 << 11) | (0 << 8),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x8200_0000,
+                    0,
+                    0x8000_0000,
+                    0,
+                    0x1000,
+                ],
+            )],
+        );
         // Another function's BAR is a resource entry, not this requester.
         add(&mut fdt, root, "usb", vec![resource_reg(0, 3, 0)]);
         // A numeric `reg` from a non-PCI child is never read as an identity.
