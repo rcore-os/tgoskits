@@ -19,7 +19,7 @@ import unittest
 
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
-APPLICATION_ROOT = Path("apps/axvisor/normal/board-ballpick-robot")
+BOARD_SUITE_ROOT = Path("test-suit/axvisor/board/orangepi-5-plus")
 
 
 def boot_option(cmdline: str, name: str) -> str | None:
@@ -35,7 +35,7 @@ def boot_option(cmdline: str, name: str) -> str | None:
 class RobotRuntimeIntegrationTests(unittest.TestCase):
     def applications(self):
         for system in ("linux", "starry"):
-            application = WORKSPACE_ROOT / APPLICATION_ROOT / f"robot-real-{system}"
+            application = WORKSPACE_ROOT / BOARD_SUITE_ROOT / f"robot-real-{system}"
             build = tomllib.loads(
                 (application / "build-aarch64-unknown-none-softfloat.toml").read_text()
             )
@@ -60,7 +60,7 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
                     (application / "configs/uboot-shell.toml").read_text()
                 )
                 root = boot_option(guest["kernel"]["cmdline"], "root")
-                self.assertEqual(root, "/dev/vda" if system == "linux" else "/dev/sda")
+                self.assertEqual(root, "/dev/vda")
                 for board in [interactive, *(config for _, config in boards)]:
                     self.assertEqual(board["board_type"], "BallPick-Robot")
                     self.assertEqual(

@@ -1,96 +1,80 @@
-# AxVisor 客户机任务切换测量
+# BallPick-Robot Zephyr 任务切换测试
 
-## 测试用途
+在 RK3588 的同一颗 Cortex-A76 上，从 Zephyr Shell 执行 `run_task_switch`，测量两个同优先级协作线程交替让出 CPU 的开销。用例执行 10 组，每组 1 亿次切换，同时从 GPIO3_A0 输出波形。
 
-通过 AxVisor 在 RK3588 上启动一个 ArceOS 客户机，测量两个同优先级 FIFO(80) 任务的 `yield` 往返开销。客户机运行30轮，每轮1,000万次切换，记录纳秒、PMU 周期和 GPIO3_C6 时序。本用例的构建配置只适用于固定在 `cpu@400`（实板 Cortex-A76）的客户机，不可迁移到 Cortex-A55 或笼统视为任意 ARMv8 CPU；AxVisor 宿主仍使用通用目标配置，不继承这些客户机专属 flags。
+## 开发阶段准备
 
-## 边界
-
-这个场景由 `axvm` 的 `task_switch` 内核测试目标驱动。它用 `VmCreatePlan` 为宿主 vCPU 任务安装 FIFO 策略，并检查客户机汇总结果，因此正式测量使用 `cargo xtask ktest board`。手动启动一个普通 VM 不能替代这份调度策略和判定。
-
-客户机在 EL1 读取 `CNTVCT_EL0`、`CNTFRQ_EL0`、`PMCCNTR_EL0`。固件须允许对应 PMU 访问，`configs/task-switch.toml` 须正确分配 GPIO3_C6 的物理窗口。GPIO 或计时器初始化失败时，应停止测量，不能接受零值结果。客户机构建保留 soft-float ABI 与 `-neon`，并启用 stack protector；严格对齐来自共享 AArch64 目标 JSON，不在命令行重复传递 `+strict-align`。短复制内联参数 `--max-store-memcpy=16` 遵循[短复制内联设计](../../../../../docs/design/aarch64-inline-copy.md)，但此处仅是固定 Cortex-A76 客户机的专属配置，不改变 axbuild 或全局目标默认值。
-
-## 运行前确认
-
-客户机 CPU 与短复制参数由 `configs/guest-build.toml` 的根级 `rustflags` 数组追加；栈保护由 axbuild 自动计算，不在配置中重复。需要调试信息时可在 `[env]` 中设置 `DWARF = "y"`，只需要帧指针时设置 `BACKTRACE = "y"`。不要再设置会覆盖生成参数的 `[env] RUSTFLAGS`，详见 [构建参数追加契约](../../../../../docs/design/axbuild-rustflags.md)。
-
-从 TGOSKits 仓库根目录执行，使用仓库固定工具链及 AArch64 musl 交叉工具链。客户机由本次源码构建，随宿主打包，不需要预装板端 task-switch BIN。
-
-### 构建输入
-
-[configs/guest-build.toml](configs/guest-build.toml) 选择 `task-switch` 软件包、`bench-fifo-policy` 和单 CPU；[guest-builds.toml](guest-builds.toml) 让正式入口在宿主之前构建客户机。需要单独检查构建时执行：
-
-以下命令从 TGOSKits 仓库根目录执行，配置文件直接使用仓库内路径。
+[build-guest.sh](zephyr/build-guest.sh) 使用包含 `orangepi_5_plus_rk3588` 板级支持的 Zephyr 源码树。可用 tgosimages 的 `scripts/os/zephyr.sh orangepi-5-plus` 准备 Zephyr 源码、SDK 和 Python 依赖。构建机还需要 CMake、Ninja、`dtc` 和 `fdtput`。在 TGOSKits 根目录设好实际路径后构建。
 
 ```bash
-cargo xtask arceos build --config apps/axvisor/normal/board-ballpick-robot/task-switch/configs/guest-build.toml
+export ZEPHYR_BASE=/path/to/tgosimages/build/zephyr
+export ZEPHYR_TOOLCHAIN_VARIANT=cross-compile
+export CROSS_COMPILE=/path/to/tgosimages/build/zephyr-sdk/bin/aarch64-zephyr-elf-
+apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/build-guest.sh \
+  -DPython3_EXECUTABLE=/path/to/zephyr-pyenv/bin/python
+sha256sum target/ballpick-zephyr-task-switch/zephyr/{zephyr.bin,zephyr.dtb}
 ```
 
-[build-aarch64-unknown-none-softfloat.toml](build-aarch64-unknown-none-softfloat.toml) 包含 `host-fs` 和存储驱动，宿主仍依赖板卡启动配置中的根分区。客户机固定单 vCPU、MPIDR `0x400`，两个测量任务在同一物理核上切换。
-
-### 服务与设备
-
-板卡类型、服务地址和端口按当前环境填写。`--board-type` 选择实体板卡，ktest 的 `-b orangepi-5-plus` 选择逻辑板卡配置；需要外部时序旁证时，按 GPIO3_C6 的设备连接准备示波器。
+将同一批 `zephyr.bin` 和 `zephyr.dtb` 上传到板卡原生 Ubuntu 的登录用户目录。已有文件需要更新时先备份，随后在原生 Ubuntu 中执行以下命令，并与构建机的 SHA-256 输出核对。
 
 ```bash
-export PATH=/opt/aarch64-linux-musl-cross/bin:$PATH
-cargo xtask board ls --server <服务地址> --port <端口>
+cd ~
+sudo install -D -m 0644 zephyr.bin /guest/zephyr/task-switch/zephyr.bin
+sudo install -m 0644 zephyr.dtb /guest/zephyr/task-switch/zephyr.dtb
+sha256sum /guest/zephyr/task-switch/zephyr.bin /guest/zephyr/task-switch/zephyr.dtb
 ```
 
-## 启动
+AxVisor 从该路径读入镜像和设备树，再将它们加载到 Zephyr 客户机内存。客户机无需根盘。验收人员使用预置镜像。
 
-正式入口自动准备客户机并创建 VM，不需要向管理控制台输入 `vm start` 或 `vm console`。在构建机执行：
+## 人工验收
 
-```bash
-cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
-  --config apps/axvisor/normal/board-ballpick-robot/task-switch/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/task-switch/board-ballpick-robot-task-switch.toml \
-  --board-type <板卡类型> --server <服务地址> --port <端口>
-```
+1. 将示波器探头接到排针物理 **29 脚（GPIO3_A0）**，地夹接 **30 脚（GND）**。配置正、负脉宽测量。
+2. 在开发主机进入 TGOSKits 根目录，执行下面的命令。板测程序挂载板卡存储、读取预部署镜像，并创建 Zephyr 客户机。命令使用已配置的默认板卡服务，也可显式指定 `--board-type BallPick-Robot --server <服务地址> --port <端口>`。
 
-## 场景：观察完整测量
+   ```bash
+   case_dir=apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr
+   cargo xtask ktest board -p ballpick-zephyr-task-switch --test zephyr_task_switch \
+     -b orangepi-5-plus \
+     --config "$case_dir/build-aarch64-unknown-none-softfloat.toml" \
+     --board-config "$case_dir/configs/ktest-manual.toml"
+   ```
 
-客户机先测 `rdtsc` 和任务创建，再进行30轮切换，保持完整工作量，不提前截取部分结果作为最终值。
+3. 终端直接显示 Zephyr 串口。看到 `zephyr:~$` 后执行下列命令。确认输出中的核标识为 `mpidr=0x400`、异常级为 `el=1`，并看到 GPIO 高低电平读回标记。
 
-### 等待任务创建阶段
+   ```text
+   run_task_switch
+   ```
 
-`bench_spawn()` 可能长时间不打印输出，`rdtsc` 结果之后静默不一定是挂起。整次执行仍受板卡配置的3600秒超时约束，超过上限应保留日志并判定本轮未完成。
+4. 按组记录正式采样的波形，避开初始化翻转和组间静止。每组结束后串口输出一组统计，组内连续采样。看到 `Bencher end` 和 `AXTEST_SUITE_OK` 后，保存串口日志和示波器截图。板测程序结束客户机，随后释放板卡。
 
-### 核对逐轮结果
+## 结果判定
 
-每轮应有 `AXVISOR_TASK_SWITCH_GROUP_SUMMARY`，index 从0到29。`samples_per_direction=5000000` 表示单方向采样数，每轮合计1,000万次切换；`avg_cycles` 是每次切换的平均周期数。最后的 `TASK_SWITCH_SUMMARY` 聚合全部轮次。
+每组运行 5,000 万次往返，合计 1 亿次切换。主线程让出之前先读通用计数器，再用 `ISB` 和 `PMCCNTR_EL0` 读取 PMU。对端让回后以相反的顺序读取。每次往返的 CPU 周期差折半后统计最小值和最大值。总采样时间及累计 CPU 周期分别除以切换次数得到单次切换的平均值。
 
-```text
-AXVISOR_TASK_SWITCH_GROUP_SUMMARY index=0 samples_per_direction=5000000 avg_cycles=... min_cycles=... max_cycles=...
-...
-TASK_SWITCH_SUMMARY rounds=30 samples_per_round=10000000 avg_ns=... avg_cycles=...
-AXTEST_SUITE_OK
-```
+确认串口打印编号 0 到 9 的完整结果，每组 `Max CPU cycles` 不超过 800，最后打印 `AXTEST_SUITE_OK`，构建机命令返回 0。示波器数据单列正、负脉宽和最大值。需要判定整组最大脉宽时使用门控或组内采集窗口。中段截图用于展示连续波形。
 
-这里的省略号是输出格式示意，实际日志必须包含非零数值。`convert::ticks_to_nanos()` 等函数负责单位换算，往返包含两次上下文切换，不能把每次与每往返的开销混为一谈。`AXTEST_SUITE_OK` 只证明完整有效测量完成，不表示性能达标；`avg_cycles` 的每次切换平均值以小于 800 周期为目标，最大值仍须单独报告，不能把平均目标解释为最大时延保证。
+测量结束后额外打印两条 `ZEPHYR_TASK_SWITCH_PEAK`。一条定位 PMU 周期差最大的往返，另一条定位通用计数器差最大的往返。每条都保留该次的组号、往返编号、原始 CPU 周期差和计数器差。组号和往返编号都从 0 开始。`pmu_cycles` 和 `timer_ticks` 都对应完整往返。按图示口径比较单次切换的周期时，将 `pmu_cycles` 除以二。
 
-## 判定
+[宿主构建配置](zephyr/build-aarch64-unknown-none-softfloat.toml) 保留 60 秒常规调度周期，并通过 #3128 的 `nohz_full` 允许逻辑 CPU 4 按需停 tick。[板测程序](zephyr/host/tests/zephyr_task_switch.rs) 创建单 vCPU 客户机并检查宿主 vCPU 的 FIFO(80) 策略，绑核来自 [Zephyr 配置](zephyr/configs/zephyr.toml)。这个入口未配置按核逐组 tick 计数。测量期间暂停 Zephyr Shell 的串口接收轮询，命令结束后恢复。每组开测前留出串口发送时间，全部初始化和打印均在采样窗口之外。
 
-30轮全部完成、汇总值非零、出现 `AXTEST_SUITE_OK` 且外层命令返回0才表示取得完整有效测量；这不是性能达标结论。性能目标是聚合 `avg_cycles < 800`，并同时报告逐轮最大值及其他统计量。测量边界与设计约束见[任务切换测量契约](../../../../../docs/design/task-switch-measurement.md)。`BENCHER_GPIO_FAILED`、`BENCHER_MEASUREMENT_FAILED`、panic、提前退出或超时均不通过。
+## 自动执行
 
-测量区间中的 GPIO 信号必须保留；GPIO 单引脚访问优化只减少仪器成本，通用 `memcpy` 的变化属于客户机通用运行成本，两类收益须与调度收益分开归因。不得以删除信号或扣除观测开销改写正式测量结果。
+将人工步骤中的 `--board-config` 改为 `"$case_dir/configs/ktest-automatic.toml"`。串口驱动看到 Zephyr 提示符后发送同一条 `run_task_switch` 命令，等待同一套结果和测试判定。
 
-纯算术换算可以另用 `cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features` 检查，但不能代替板卡上的调度、PMU 和 GPIO 测量。
+## 实板结果
 
-## 结束
+在同一块 BallPick-Robot 上，用同一份 Zephyr 测量源码对照裸机与 AxVisor 客户机。两边均在 MPIDR `0x400` 的 A76 核上运行，测前和测后的估算频率均约 816 MHz。每次完整运行 10 组，每组 1 亿次切换。
 
-正常完成后运行器释放会话。若提前中断，记录已完成轮次、最后输出和退出码，确认租约结束再重新启动。保存源码版本、镜像摘要、CPU 频率、每轮采样数和最终均值，作为本次结果的依据。
+| 实板环境 | 平均往返 | 最长往返 | PMU 最小 / 平均 / 峰值 |
+| --- | ---: | ---: | ---: |
+| 裸机 Zephyr | 497 ns | 583 ns | 152 / 155 / 211 周期 |
+| AxVisor + Zephyr，人工入口 | 498 ns | 875 ns | 150 / 155 / 379 周期 |
 
-## 配置说明
+PMU 列按一次切换折算，平均和最长往返仍为完整的 `A → B → A` 时间。三次测量的 PMU 峰值均低于 800 周期。人工和自动入口均只执行本用例，输出 `AXTEST_SUITE_OK` 并返回 0。
 
-本目录与同板卡的应用集中维护，CI 仍在 benchmark 阶段使用同一份 ktest 入口和性能报告字段。
+| 实板环境 | 峰值依据 | 组号 / 往返编号 | 同一次往返的 PMU 周期差 | 同一次往返的通用计数器差 |
+| --- | --- | --- | ---: | ---: |
+| 裸机 Zephyr | PMU 与计时器峰值 | 0 / 0 | 423 周期 | 14 ticks |
+| AxVisor + Zephyr，人工入口 | PMU 与计时器峰值 | 0 / 0 | 759 周期 | 21 ticks |
 
-原 [benchmarks 副本](../../../../../benchmarks/axvisor/board-orangepi-5-plus/task-switch/README.md) 保留现有 CI 性能入口；本目录提供当前应用板卡的运行入口。修改任务切换工作量、客户机构建参数或汇总判定时，修改者须同步核对两份配置；板卡类型和相对资源路径分别按各自场景维护。
-
-| 文件 | 作用 |
-| --- | --- |
-| [configs/guest-build.toml](configs/guest-build.toml) | 客户机软件包、目标、FIFO 功能及固定 Cortex-A76 专属 flags |
-| [guest-builds.toml](guest-builds.toml) | 宿主之前的客户机构建声明 |
-| [build-aarch64-unknown-none-softfloat.toml](build-aarch64-unknown-none-softfloat.toml) | AxVisor 宿主构建和打包输入 |
-| [configs/task-switch.toml](configs/task-switch.toml) | 单 vCPU、镜像、内存和直通资源 |
-| [board-ballpick-robot-task-switch.toml](board-ballpick-robot-task-switch.toml) | 启动环境、超时及成功与失败匹配 |
+通用计数器为 24 MHz，14 和 21 ticks 分别约为 583 ns 和 875 ns。三次运行的两种峰值都出现在第 0 组首次正式往返。相对裸机，人工和自动入口的平均往返分别相差 +1 ns 和 −1 ns，观察到的最长往返均多 292 ns。三次均通过 GPIO 高低电平读回，此次结果未采集示波器波形。

@@ -29,7 +29,7 @@ USB 控制器仍可能在系统中呈现 USB 串口节点。VM 配置也不注�
 ## 2. CI 矩阵
 
 本目录相关的最终矩阵把同一块板上的 Starry 原生 board suite 注册到普通 CI；
-AxVisor Linux 和 AxVisor Starry guest 由三客户机功能检查、机器人 guest 链路与
+AxVisor Linux 和 AxVisor Starry guest 由机器人 guest 链路与
 AxVisor Nightly 覆盖，普通 CI 的 Starry 检查不再重复运行单客户机 AxVisor smoke：
 
 | check id | 调度 | board selector | board_type | 入口 |
@@ -37,8 +37,8 @@ AxVisor Nightly 覆盖，普通 CI 的 Starry 检查不再重复运行单客户�
 | `test-starry-self-hosted-board-orangepi-5-plus` | 普通 CI | `orangepi-5-plus` | `OrangePi-5-Plus` | 运行原生 StarryOS board suites；不再重复执行单客户机 AxVisor Linux 和 Starry smoke |
 | `test-orangepi-5-plus-robot-axvisor-guests` | 普通 CI | `orangepi-5-plus-robot`、`orangepi-5-plus-robot-starry`、`orangepi-5-plus-robot-linux` | `OrangePi-5-Plus` | 同一 runner 先运行 virtual Starry suites，再用共享 AxVisor 构建运行 Linux 和 StarryOS guest |
 | `test-orangepi-5-plus-robot-real-native-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real` | `OrangePi-5-Plus-robot` | 原生 StarryOS 完整机器人流程 |
-| `test-orangepi-5-plus-robot-real-axvisor-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real-starry` | `BallPick-Robot` | `board-ballpick-robot/robot-real-starry` 单客户机硬件动作流程 |
-| `test-orangepi-5-plus-robot-real-axvisor-linux` | AxVisor Nightly | `orangepi-5-plus-robot-real-linux` | `BallPick-Robot` | `board-ballpick-robot/robot-real-linux` 单客户机硬件动作流程 |
+| `test-orangepi-5-plus-robot-real-axvisor-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real-starry` | `BallPick-Robot` | [StarryOS 单客户机硬件动作流程](../../../test-suit/axvisor/board/orangepi-5-plus/robot-real-starry/) |
+| `test-orangepi-5-plus-robot-real-axvisor-linux` | AxVisor Nightly | `orangepi-5-plus-robot-real-linux` | `BallPick-Robot` | [Linux 单客户机硬件动作流程](../../../test-suit/axvisor/board/orangepi-5-plus/robot-real-linux/) |
 
 三条 real 夜测分别使用独立 job、超时和日志。原生 StarryOS 使用 `run_robot_ci_once.sh 28.0`，
 两种 AxVisor 客户机使用 `run_single_pick_ci_once.sh 28.0`，均设置 `FEETECH_DEV=auto`。

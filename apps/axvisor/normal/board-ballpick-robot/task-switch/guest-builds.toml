@@ -1,2 +1,0 @@
-# Build the benchmark guest from this checkout before the AxVisor host.
-arceos_build_configs = ["configs/guest-build.toml"]

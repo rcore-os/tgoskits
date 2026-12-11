@@ -107,8 +107,7 @@ cache_key = ""
 resource_group = "orangepi-5-plus-robot"
 timeout_minutes = 90
 command = '''
-cargo xtask axvisor app board \
-  -t board-ballpick-robot/robot-real-starry \
+cargo xtask axvisor test board \
   --board orangepi-5-plus-robot-real-starry
 '''
 
@@ -125,8 +124,7 @@ cache_key = ""
 resource_group = "orangepi-5-plus-robot"
 timeout_minutes = 90
 command = '''
-cargo xtask axvisor app board \
-  -t board-ballpick-robot/robot-real-linux \
+cargo xtask axvisor test board \
   --board orangepi-5-plus-robot-real-linux
 '''
 

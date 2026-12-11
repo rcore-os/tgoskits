@@ -371,3 +371,59 @@ setpriority02 7
 inotify_init1_01 4
 # inotify_init1_02: two descriptors and their nonblocking states.
 inotify_init1_02 4
+# fstatfs01: one regular file and one pipe on ext4, vfat and tmpfs.
+fstatfs01 6
+# sync_file_range01: invalid descriptor, file type, offset, length and flags.
+sync_file_range01 5
+# clone302: struct size and eleven argument validation cases.
+clone302 12
+# getpeername01: seven descriptor, connection, length and address errors.
+getpeername01 7
+# getsockname01: six descriptor, address and length errors.
+getsockname01 6
+# ioctl03: four features advertised by TUNGETFEATURES.
+ioctl03 4
+# memfd_create02: fourteen name and flag cases.
+memfd_create02 14
+# setgid01: changing to the current group succeeds.
+setgid01 1
+# setgid02: an unprivileged caller cannot change to the root group.
+setgid02 1
+# setns02: UTS and IPC checks on clone and unshare paths.
+setns02 8
+# delete_module02: five errno checks for names, bad memory and permission.
+delete_module02 5
+# fsopen01: two mount sequences per filesystem, with and without FSOPEN_CLOEXEC.
+fsopen01 6
+# shmctl08: six checks while changing and restoring mode and observing ctime.
+shmctl08 6
+# shmdt01: attachment count decrements and the mapping is removed.
+shmdt01 2
+# shmdt02: reject an unmapped address and an unaligned address.
+shmdt02 2
+# shmget04: read, write and read/write permission failures.
+shmget04 3
+# setns01: five error cases across IPC, mount, net, PID and UTS namespaces.
+setns01 25
+# listen01: three invalid descriptor, file-type and UDP socket checks.
+listen01 3
+# open_tree01: two open_tree flag combinations per filesystem.
+open_tree01 6
+# LTP 20260529 testcases/kernel/syscalls/chdir/chdir04.c: complete upstream assertions.
+chdir04 3
+# LTP 20260529 testcases/kernel/syscalls/chroot/chroot03.c: complete upstream assertions.
+chroot03 5
+# LTP 20260529 testcases/kernel/syscalls/connect/connect01.c: complete upstream assertions.
+connect01 7
+# LTP 20260529 testcases/kernel/syscalls/name_to_handle_at/name_to_handle_at02.c: complete upstream assertions.
+name_to_handle_at02 9
+# LTP 20260529 testcases/kernel/syscalls/pause/pause02.c: complete upstream assertions.
+pause02 1
+# LTP 20260529 testcases/kernel/syscalls/socket/socket01.c: complete upstream assertions.
+socket01 9
+# LTP 20260529 testcases/kernel/syscalls/mknod/mknod01.c: complete upstream assertions.
+mknod01 7
+# LTP 20260529 testcases/kernel/syscalls/stat/stat02.c: complete upstream assertions.
+stat02 2
+# LTP 20260529 testcases/kernel/syscalls/statfs/statfs02.c: complete upstream assertions.
+statfs02 6
