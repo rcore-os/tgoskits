@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod pte;
+pub(super) mod secondary;
 
 pub use pte::{Entry, Generic};
 
@@ -188,6 +189,11 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
     });
 
     let tb_addr = table.root_paddr();
+
+    // The retained transition roots are allocated here: the boot RAM allocator
+    // is still the only allocator and `memory_map_setup` has not booked the
+    // boot data yet, so their frames stay reserved for the whole boot.
+    secondary::reserve_transition_roots()?;
 
     println!("Boot page table at physical address: {:#x}", tb_addr);
     crate::mem::mmu::set_boot_table(table);

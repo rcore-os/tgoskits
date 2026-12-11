@@ -153,6 +153,29 @@ cfg_select! {
             }
             fn secondary_entry_fn_address() -> *const ();
 
+            /// Returns the entry a secondary CPU calls once it runs at its final
+            /// virtual address.
+            ///
+            /// The default is the shared secondary entry. An architecture that
+            /// must install its final address-space root before any shared code
+            /// runs overrides this with its own transition entry.
+            fn secondary_kernel_entry_fn_address() -> *const () {
+                crate::entry::secondary_entry as *const ()
+            }
+
+            /// Selects the page-table root recorded for secondary CPU startup.
+            ///
+            /// `None` keeps the boot root, which is what every architecture
+            /// hands to a secondary CPU today and what a build without an
+            /// independent final page table must keep. An architecture that
+            /// keeps a smaller permanent root for the transition window returns
+            /// that root; the caller reports that same decision as the boot
+            /// root's retirement instead of republishing it elsewhere.
+            fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> Option<usize> {
+                let _ = (boot_table, final_table);
+                None
+            }
+
             /// Delivers the architecture-specific wake request to one secondary CPU.
             ///
             /// # Safety
@@ -281,11 +304,15 @@ cfg_select! {
 
         /// Finalizes secondary page-table metadata on the primary CPU.
         ///
+        /// Returns whether the recorded secondary root replaced the boot root:
+        /// `true` states that every kickable record now names the minimal
+        /// transition root and no later CPU startup loads the wide boot root.
+        ///
         /// # Safety
         /// Call once with local IRQs masked, after installing the primary page
         /// table and before any secondary can access its boot metadata.
-        pub unsafe fn post_allocator() {
-            smp::finalize_secondary_boot_metadata();
+        pub unsafe fn post_allocator() -> bool {
+            smp::finalize_secondary_boot_metadata()
         }
 
         /// Returns boot arguments captured from FDT, UEFI load options, or built into the image.
