@@ -5,18 +5,24 @@ use core::{
     alloc::Layout,
     num::NonZeroUsize,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use dma_api::{DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp};
+use dma_api::{
+    DmaAddr, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
+};
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
-use super::{IommuDma, PAGE_SIZE};
+use super::{IommuDma, PAGE_SIZE, RecordKind};
 
 static PHYSICAL: CountingPhysical = CountingPhysical {
     released: AtomicUsize::new(0),
 };
 static DIRTY_PHYSICAL: DirtyPhysical = DirtyPhysical;
+static REMAPPED_PHYSICAL: RemappedPhysical = RemappedPhysical;
+
+/// Device-address offset of the relocated window used by [`RemappedPhysical`].
+const RELOCATED_DEVICE_OFFSET: u64 = 0x4000_0000;
 
 /// Returns live DMA pages filled with a recognizable previous-owner value.
 struct DirtyPhysical;
@@ -122,11 +128,88 @@ impl DmaOp for CountingPhysical {
     unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
 }
 
+/// Presents delegated allocations under a relocated device address, like a
+/// platform DMA window, while keeping the physical evidence of the pages.
+struct RemappedPhysical;
+
+impl DmaOp for RemappedPhysical {
+    fn page_size(&self) -> usize {
+        PAGE_SIZE
+    }
+
+    unsafe fn alloc_contiguous(
+        &self,
+        constraints: DmaConstraints,
+        layout: Layout,
+    ) -> Option<DmaAllocHandle> {
+        // SAFETY: this wrapper preserves the allocation contract of axklib.
+        let handle = unsafe { axklib::dma::op().alloc_contiguous(constraints, layout) }?;
+        // SAFETY: `handle` owns the live allocation described by `layout`.
+        Some(unsafe { relocated(handle, layout) })
+    }
+
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        // SAFETY: the handle still describes the delegated axklib allocation.
+        unsafe { axklib::dma::op().dealloc_contiguous(handle) };
+    }
+
+    unsafe fn alloc_coherent(
+        &self,
+        constraints: DmaConstraints,
+        layout: Layout,
+    ) -> Option<DmaAllocHandle> {
+        // SAFETY: this wrapper preserves the allocation contract of axklib.
+        let handle = unsafe { axklib::dma::op().alloc_coherent(constraints, layout) }?;
+        // SAFETY: `handle` owns the live allocation described by `layout`.
+        Some(unsafe { relocated(handle, layout) })
+    }
+
+    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        // SAFETY: the handle still describes the delegated axklib allocation.
+        unsafe { axklib::dma::op().dealloc_coherent(handle) }
+    }
+
+    unsafe fn map_streaming(
+        &self,
+        _constraints: DmaConstraints,
+        _addr: NonNull<u8>,
+        _size: NonZeroUsize,
+        _direction: DmaDirection,
+    ) -> Result<DmaMapHandle, DmaError> {
+        Err(DmaError::MappingFailed)
+    }
+
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+}
+
+/// Re-declares one delegated allocation under a relocated device address.
+///
+/// # Safety
+///
+/// `handle` must own a live axklib allocation for exactly `layout`.
+unsafe fn relocated(handle: DmaAllocHandle, layout: Layout) -> DmaAllocHandle {
+    let Some(physical) = handle.physical_addr() else {
+        return handle;
+    };
+    // SAFETY: the same pages are described by a new handle whose device address
+    // differs from the physical one; the CPU and allocator pointers are kept.
+    unsafe {
+        DmaAllocHandle::new_contiguous_physical(
+            handle.as_ptr(),
+            handle.allocation_ptr(),
+            physical,
+            DmaAddr::from(physical.as_u64() + RELOCATED_DEVICE_OFFSET),
+            layout,
+        )
+    }
+}
+
 struct FailingDomain {
     id: u64,
     window: IovaWindow,
     map_calls: AtomicUsize,
     mapped_pages: AtomicUsize,
+    first_physical: AtomicU64,
     unmap_calls: AtomicUsize,
     fail_second_map: bool,
     fail_unmap: AtomicBool,
@@ -139,6 +222,7 @@ impl FailingDomain {
             window,
             map_calls: AtomicUsize::new(0),
             mapped_pages: AtomicUsize::new(0),
+            first_physical: AtomicU64::new(u64::MAX),
             unmap_calls: AtomicUsize::new(0),
             fail_second_map,
             fail_unmap: AtomicBool::new(false),
@@ -158,7 +242,7 @@ impl IommuDomain for FailingDomain {
     fn map_pages(
         &self,
         _iova: u64,
-        _physical: u64,
+        physical: u64,
         len: usize,
         _permissions: MapPermissions,
     ) -> Result<(), IommuError> {
@@ -166,6 +250,12 @@ impl IommuDomain for FailingDomain {
         if self.fail_second_map && call == 2 {
             return Err(IommuError::OutOfMemory);
         }
+        let _ = self.first_physical.compare_exchange(
+            u64::MAX,
+            physical,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         self.mapped_pages
             .fetch_add(len / PAGE_SIZE, Ordering::SeqCst);
         Ok(())
@@ -185,6 +275,8 @@ impl IommuDomain for FailingDomain {
 /// Runs adapter failure paths with real ArceOS physical page allocation.
 pub fn verify_failure_paths() -> Result<(), &'static str> {
     verify_zeroed_backing()?;
+    verify_relocated_backing_maps_physical_pages()?;
+    verify_missing_physical_evidence_releases_backing()?;
     let before = PHYSICAL.released.load(Ordering::SeqCst);
     let domain = Arc::new(FailingDomain::new(
         9001,
@@ -253,6 +345,99 @@ pub fn verify_failure_paths() -> Result<(), &'static str> {
     }
     if PHYSICAL.released.load(Ordering::SeqCst) != before + 3 {
         return Err("failed IOVA allocation did not free its new physical pages");
+    }
+    Ok(())
+}
+
+/// Proves the IOMMU programs the proven physical pages of a backing whose device
+/// address is relocated by a window, and never that relocated address.
+fn verify_relocated_backing_maps_physical_pages() -> Result<(), &'static str> {
+    let domain = Arc::new(FailingDomain::new(
+        9004,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x3000,
+        },
+        false,
+    ));
+    let dma = IommuDma::with_physical(domain.clone(), &REMAPPED_PHYSICAL);
+    let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE)
+        .map_err(|_| "invalid relocated-page layout")?;
+    // SAFETY: the test owns the returned handle until synchronized release.
+    let mapped = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
+        .map_err(|_| "relocated-window contiguous allocation failed")?;
+    let physical = mapped
+        .physical_addr()
+        .ok_or("published IOMMU handle lost its physical backing")?;
+    let iova = mapped.dma_addr().as_u64();
+    if !(0x1000..0x3000).contains(&iova) || !iova.is_multiple_of(PAGE_SIZE as u64) {
+        return Err("translated handle did not publish a page-aligned IOVA in its window");
+    }
+    if physical.as_u64() == mapped.dma_addr().as_u64() {
+        return Err("relocated fixture did not separate physical and device addresses");
+    }
+    if domain.first_physical.load(Ordering::SeqCst) != physical.as_u64() {
+        return Err("IOMMU programmed the device address instead of the physical page");
+    }
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1 {
+        return Err("relocated backing did not map exactly one physical page");
+    }
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_dealloc_contiguous(mapped) }.map_err(|_| "relocated-window release failed")?;
+    Ok(())
+}
+
+/// Proves a backing without physical evidence is released through the backend
+/// before any translation is programmed, instead of being mapped through its
+/// device address.
+fn verify_missing_physical_evidence_releases_backing() -> Result<(), &'static str> {
+    let before = PHYSICAL.released.load(Ordering::SeqCst);
+    let domain = Arc::new(FailingDomain::new(
+        9005,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x2000,
+        },
+        false,
+    ));
+    let dma = IommuDma::with_physical(domain.clone(), &PHYSICAL);
+    let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE)
+        .map_err(|_| "invalid evidence-free layout")?;
+    // SAFETY: the test owns the delegated pages until synchronized release.
+    let owned =
+        unsafe { axklib::dma::op().try_alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
+            .map_err(|_| "missing-evidence fixture allocation failed")?;
+    let physical = owned
+        .physical_addr()
+        .ok_or("delegated axklib allocation lost its physical backing")?;
+    // SAFETY: the same live pages are described by a handle that only knows a
+    // device address, like an externally translated or bounce allocation.
+    let direct = unsafe {
+        DmaAllocHandle::new(
+            owned.as_ptr(),
+            owned.allocation_ptr(),
+            DmaAddr::from(physical.as_u64() + RELOCATED_DEVICE_OFFSET),
+            layout,
+        )
+    };
+    // `direct` owns the live pages and no record refers to them yet.
+    let mapped = dma.map_backing(
+        direct,
+        layout,
+        DmaConstraints::new(u64::MAX),
+        RecordKind::Contiguous,
+        MapPermissions::READ | MapPermissions::WRITE,
+    );
+    if !matches!(mapped, Err(DmaError::MappingFailed)) {
+        return Err("backing without physical evidence was not rejected");
+    }
+    if domain.map_calls.load(Ordering::SeqCst) != 0
+        || domain.mapped_pages.load(Ordering::SeqCst) != 0
+    {
+        return Err("backing without physical evidence still programmed a translation");
+    }
+    if PHYSICAL.released.load(Ordering::SeqCst) != before + 1 {
+        return Err("backing without physical evidence was not released");
     }
     Ok(())
 }

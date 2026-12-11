@@ -178,6 +178,16 @@ impl IommuDma {
         permissions: MapPermissions,
     ) -> Result<DmaAllocHandle, DmaError> {
         let mapped_len = direct.size();
+        // The IOMMU translates physical pages, so the adapter needs the proven
+        // physical address of the complete backing allocation. A device address
+        // is never a substitute: it may be translated, relocated or reused.
+        let physical = match backing_physical_addr(&direct) {
+            Ok(physical) => physical,
+            Err(error) => {
+                self.release_direct(direct, kind)?;
+                return Err(error);
+            }
+        };
         // The IOMMU exposes complete pages, including bytes beyond the
         // caller's requested length. Clear the full backing allocation before
         // any PTE is published so a device cannot read a previous owner's
@@ -188,7 +198,6 @@ impl IommuDma {
         if kind != RecordKind::Coherent {
             self.physical.flush(direct.as_ptr(), mapped_len);
         }
-        let physical = direct.dma_addr().as_u64();
         let iova = match self.reserve(
             mapped_len,
             constraints,
@@ -475,6 +484,34 @@ fn page_layout(layout: Layout) -> Result<Layout, DmaError> {
 
 fn physical_constraints(layout: Layout) -> DmaConstraints {
     DmaConstraints::new(u64::MAX).with_align(layout.align())
+}
+
+/// Returns the physical address the IOMMU may translate for `handle`.
+///
+/// Translations are programmed per complete page, so the backing allocation must
+/// be a page-aligned run of whole physical pages. A handle without physical
+/// evidence is rejected instead of falling back to its device address, which may
+/// be an IOVA, a relocated window address or a recycled value.
+fn backing_physical_addr(handle: &DmaAllocHandle) -> Result<u64, DmaError> {
+    let Some(physical) = handle.physical_addr() else {
+        log::error!("IOMMU DMA backing has no proven physical address; refusing to map it");
+        return Err(DmaError::MappingFailed);
+    };
+    let len = handle.size();
+    if len == 0
+        || !len.is_multiple_of(PAGE_SIZE)
+        || !physical.as_u64().is_multiple_of(PAGE_SIZE as u64)
+    {
+        log::error!("IOMMU DMA backing {physical} with length {len:#X} is not page aligned");
+        return Err(DmaError::MappingFailed);
+    }
+    if physical.checked_add(len as u64 - 1).is_none() {
+        log::error!(
+            "IOMMU DMA backing {physical} with length {len:#X} overflows the address space"
+        );
+        return Err(DmaError::MappingFailed);
+    }
+    Ok(physical.as_u64())
 }
 
 fn check_segment_size(size: usize, constraints: DmaConstraints) -> Result<(), DmaError> {
