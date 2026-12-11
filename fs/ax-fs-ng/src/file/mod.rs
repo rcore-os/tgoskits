@@ -20,7 +20,7 @@ pub use cache::{
 };
 #[cfg(feature = "vfs")]
 pub use cache::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
-pub use handle::{File, FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
+pub use handle::{File, FileBackend, FileDataHandle, MAX_PACKET_RECORD, OpenedFileIo};
 #[cfg(feature = "native-resident")]
 pub use native_resident::resident_file;
 pub use native_resident::{NativeLoopEndpoint, ResidentLoopBinding};
