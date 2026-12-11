@@ -1,5 +1,7 @@
 //! Selected lower-directory contexts and the first missing upper slot.
 
+use alloc::sync::Weak;
+
 use axfs_ng_vfs::{NativeDirectoryCopy, NativeTreeInstallation, NativeTreeSpec};
 
 use super::*;
@@ -8,15 +10,16 @@ use super::*;
 struct LowerDirectory {
     name: String,
     source: Location,
+    selection: Weak<Selection>,
 }
 
 /// The names here are the actual selected components and role handles, not
 /// self.path to replay during commit. Every strong use reserves these proofs.
+#[derive(Clone)]
 pub(super) struct UpperGap {
     parent: Location,
     directories: Vec<LowerDirectory>,
     first: NativeNameObservation,
-    proofs: Vec<NativeNameObservation>,
 }
 
 impl UpperGap {
@@ -30,6 +33,7 @@ impl UpperGap {
         let selected = LowerDirectory {
             name: name.to_owned(),
             source: lower.clone(),
+            selection: Weak::new(),
         };
         if let Some(parent) = upper_parent {
             let first = proofs.first()?.clone();
@@ -40,21 +44,75 @@ impl UpperGap {
                 parent: parent.clone(),
                 directories: alloc::vec![selected],
                 first,
-                proofs: proofs.to_vec(),
             }))
         } else {
             let previous = directory.selection.as_ref()?.gap.as_ref()?;
             let mut directories = previous.directories.clone();
             directories.push(selected);
-            let mut combined = previous.proofs.clone();
-            combined.extend_from_slice(proofs);
             Some(Arc::new(Self {
                 parent: previous.parent.clone(),
                 directories,
                 first: previous.first.clone(),
-                proofs: combined,
             }))
         }
+    }
+
+    pub(super) fn bind(&self, selection: &Weak<Selection>) -> Arc<Self> {
+        let mut bound = self.clone();
+        bound
+            .directories
+            .last_mut()
+            .expect("nonempty selected chain")
+            .selection = selection.clone();
+        Arc::new(bound)
+    }
+
+    /// Advance only through exact handles published for this actual chain.
+    /// An independently looked-up same-name wrapper supplies no transfer.
+    fn rebase(&self) -> Result<Arc<Self>, TerminalSlotError> {
+        let mut parent = self.parent.clone();
+        let mut prefix = 0;
+        for directory in &self.directories {
+            let Some(upper) = directory
+                .selection
+                .upgrade()
+                .and_then(|selected| selected.upper())
+            else {
+                break;
+            };
+            parent = upper;
+            prefix += 1;
+        }
+        if prefix == 0 {
+            return Ok(Arc::new(self.clone()));
+        }
+        let remaining = &self.directories[prefix..];
+        let Some(first_directory) = remaining.first() else {
+            return Err(TerminalSlotError::Reobserve);
+        };
+        let first = parent
+            .observe_native_missing(&first_directory.name)?
+            .filter(NativeNameObservation::supports_tree)
+            .ok_or(TerminalSlotError::Unsupported)?;
+        Ok(Arc::new(Self {
+            parent,
+            directories: remaining.to_vec(),
+            first,
+        }))
+    }
+
+    fn publish_selections(&self, installed: &NativeTreeInstallation) -> VfsResult<()> {
+        if self.directories.len() != installed.directories.len() {
+            return Err(VfsError::BadState);
+        }
+        let mut parent = &self.parent;
+        for (selected, upper) in self.directories.iter().zip(&installed.directories) {
+            if let Some(selection) = selected.selection.upgrade() {
+                selection.publish(parent, upper)?;
+            }
+            parent = upper;
+        }
+        Ok(())
     }
 
     /// Ordinary dynamic reading only. This is never a publication witness or
@@ -144,8 +202,8 @@ impl NativeNameObservationOps for StagedObservation {
         names: &mut NativeNameLeases,
     ) -> Result<Box<dyn NativeNameLeaseOps>, TerminalSlotError> {
         let mut proofs = Vec::new();
-        for proof in &self.gap.proofs {
-            proofs.push(names.reserve(proof)?);
+        if let Some(selection) = &self.directory.selection {
+            proofs.extend(selection.reserve(names)?);
         }
         proofs.push(names.reserve(&self.leaf)?);
         let first = names.reserve(&self.gap.first)?;
@@ -175,8 +233,10 @@ impl NativeNameLeaseOps for StagedLease {
             .clone();
         let leaf = installed.leaf.clone();
         let status = installed.status;
+        let publication = self.gap.publish_selections(&installed);
         let retired = self.installed.lock().replace(installed);
         drop(retired);
+        publication.map_err(TerminalSlotError::Committed)?;
         self.directory.retire_root(&self.name);
         let entry = self
             .directory
@@ -197,6 +257,7 @@ pub(super) fn observe(
     else {
         return Ok(None);
     };
+    let gap = gap.rebase()?;
     let Some(lower) = directory.lower_dirs.first() else {
         return Ok(None);
     };

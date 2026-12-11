@@ -253,11 +253,11 @@ impl<'path> RootAncestry<'path> {
             RootStart::ObservedSelected {
                 observation: Ok(start),
                 ..
-            } if in_root => TerminalPathScope::in_root(*start, request).ok(),
+            } if in_root => TerminalPathScope::in_root(start.clone(), request).ok(),
             RootStart::ObservedSelected {
                 observation: Ok(start),
                 ..
-            } => TerminalPathScope::observed_start(*start, request).ok(),
+            } => TerminalPathScope::observed_start(start.clone(), request).ok(),
             RootStart::ObservedCovered {
                 observation: Ok(start),
                 ..
@@ -284,7 +284,7 @@ impl<'path> RootAncestry<'path> {
             RootStart::ObservedSelected {
                 observation: Ok(start),
                 ..
-            } => observation.with_observed_start(*start, &self.edges),
+            } => observation.with_observed_start(start.clone(), &self.edges),
             RootStart::ObservedCovered {
                 observation: Ok(start),
                 ..

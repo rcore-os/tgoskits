@@ -8,7 +8,10 @@ use axfs_ng_vfs::{
 };
 
 use super::*;
+mod selection;
 mod staged;
+use selection::SelectedObservation;
+pub(super) use selection::Selection;
 
 struct RootClaim {
     fs: Arc<OverlayFs>,
@@ -33,45 +36,6 @@ impl Drop for RootClaim {
     fn drop(&mut self) {
         let retired = self.fs.root_bindings.lock().claimed.take(&self.name);
         drop(retired);
-    }
-}
-
-/// Captures the real decisions of one lookup. The walk reserves every
-/// selected ancestor separately; a historical path is never replayed here.
-pub(super) struct Selection {
-    parent: DirEntry,
-    name: String,
-    decisions: Vec<NativeNameObservation>,
-    gap: Option<Arc<staged::UpperGap>>,
-}
-
-impl Selection {
-    fn reserve(
-        &self,
-        names: &mut NativeNameLeases,
-    ) -> Result<Vec<NativeNameLease>, TerminalSlotError> {
-        let mut leases = Vec::new();
-        for decision in &self.decisions {
-            leases.push(names.reserve(decision)?);
-        }
-        Ok(leases)
-    }
-}
-
-struct SelectedObservation(Arc<Selection>);
-struct SelectedLease {
-    _decisions: Vec<NativeNameLease>,
-}
-impl NativeNameLeaseOps for SelectedLease {}
-
-impl NativeNameObservationOps for SelectedObservation {
-    fn reserve(
-        &self,
-        names: &mut NativeNameLeases,
-    ) -> Result<Box<dyn NativeNameLeaseOps>, TerminalSlotError> {
-        Ok(Box::new(SelectedLease {
-            _decisions: self.0.reserve(names)?,
-        }))
     }
 }
 
@@ -183,8 +147,15 @@ fn decision(
 }
 
 impl OverlayDir {
+    fn selected_upper_dir(&self) -> Option<Location> {
+        self.selection
+            .as_ref()
+            .and_then(|selection| selection.upper())
+            .or_else(|| self.existing_upper_dir())
+    }
+
     pub(super) fn observed_upper_dir(&self) -> VfsResult<Option<Location>> {
-        if let Some(upper) = self.existing_upper_dir() {
+        if let Some(upper) = self.selected_upper_dir() {
             return Ok(Some(upper));
         }
         match self
@@ -223,7 +194,7 @@ impl OverlayDir {
         }
         // An upper non-directory wins independently of every lower decision.
         if upper.as_ref().is_some_and(|entry| !entry.is_dir()) {
-            let proof = self.selection_from(name, decisions, None);
+            let proof = self.selection_from(name, decisions, None, upper_parent.is_some());
             return self.build_entry_selected(
                 name,
                 upper_parent.as_ref().zip(upper),
@@ -296,7 +267,7 @@ impl OverlayDir {
         } else {
             None
         };
-        let proof = self.selection_from(name, decisions, gap);
+        let proof = self.selection_from(name, decisions, gap, upper_parent.is_some());
         self.build_entry_selected(
             name,
             upper_parent.as_ref().zip(upper),
@@ -311,13 +282,22 @@ impl OverlayDir {
         name: &str,
         decisions: Option<Vec<NativeNameObservation>>,
         gap: Option<Arc<staged::UpperGap>>,
+        upper_observed: bool,
     ) -> Option<Arc<Selection>> {
-        Some(Arc::new(Selection {
-            parent: self.this.as_ref()?.upgrade()?,
-            name: name.to_owned(),
-            decisions: decisions?,
+        let decisions = decisions?;
+        let original_upper = if upper_observed {
+            decisions.first().cloned()
+        } else {
+            None
+        };
+        Some(Selection::new(
+            self.this.as_ref()?.upgrade()?,
+            name.to_owned(),
+            decisions,
             gap,
-        }))
+            self.selection.clone(),
+            original_upper,
+        ))
     }
 
     pub(super) fn observe_borrowed_name(
@@ -365,10 +345,8 @@ impl OverlayDir {
         if !self.path.is_empty() && self.selection.is_none() {
             return Ok(None);
         }
-        let Some(upper) = self
-            .observed_upper_dir()
-            .map_err(TerminalSlotError::Rejected)?
-        else {
+        // Strong admission never restores a parent by a dynamic same-name read.
+        let Some(upper) = self.selected_upper_dir() else {
             return staged::observe(self, name);
         };
         let target = lookup_optional(&upper, name).map_err(TerminalSlotError::Rejected)?;

@@ -35,6 +35,14 @@ pub(super) enum TerminalStartCover {
         directory: DentryId,
         name: Arc<str>,
     },
+    /// Certified by an actual native expected-entry observation, not ordered
+    /// backing. Keep the real namespace key as well as the selected identity.
+    Native {
+        entry: DentryId,
+        directory: DentryId,
+        name: Arc<str>,
+        key: ReferenceKey,
+    },
 }
 
 pub(super) enum TerminalStartRelation<'a> {
@@ -82,6 +90,7 @@ impl TerminalStartCover {
         match self {
             Self::Root => MountAnchor::ROOT_KEY,
             Self::Named { entry, .. } => ReferenceKey::Entry(*entry),
+            Self::Native { key, .. } => key.clone(),
         }
     }
 
@@ -91,6 +100,15 @@ impl TerminalStartCover {
             Self::Named {
                 directory, name, ..
             } => Some(ReferenceKey::LegacySlot(Some(*directory), name.clone())),
+            Self::Native {
+                directory,
+                name,
+                key,
+                ..
+            } => {
+                let legacy = ReferenceKey::LegacySlot(Some(*directory), name.clone());
+                (key != &legacy).then_some(legacy)
+            }
         }
     }
 
@@ -107,6 +125,9 @@ impl TerminalStartCover {
         let name = match self {
             Self::Root => None,
             Self::Named {
+                directory, name, ..
+            }
+            | Self::Native {
                 directory, name, ..
             } => Some(CoverSlot::Name(directory, name)),
         };
@@ -171,6 +192,9 @@ impl ObservedStartCover {
             topology.keep_mount(&containing);
             let named_matches = match slot {
                 TerminalStartCover::Named {
+                    directory, name, ..
+                }
+                | TerminalStartCover::Native {
                     directory, name, ..
                 } if chain.is_empty() => {
                     anchor.directory_id() == Some(*directory)

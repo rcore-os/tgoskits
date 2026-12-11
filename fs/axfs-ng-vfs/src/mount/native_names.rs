@@ -316,6 +316,41 @@ impl Location {
 }
 
 impl NativeNameObservation {
+    /// Pure identity check usable under topology. No provider call or lookup.
+    pub(super) fn held_cover(
+        &self,
+        start: &Location,
+        position: &crate::DentryPosition,
+    ) -> Result<super::admission::TerminalStartCover, TerminalSlotError> {
+        let crate::DentryPosition::Linked { parent, name } = position else {
+            return Err(TerminalSlotError::Reobserve);
+        };
+        if !start.is_dir()
+            || !self
+                .expected
+                .as_ref()
+                .is_some_and(|expected| expected.ptr_eq(start))
+            || !self.parent.entry().ptr_eq(parent)
+            || self.name != name.as_ref()
+        {
+            return Err(TerminalSlotError::Reobserve);
+        }
+        // Derive the actual mount key from this same retained position and
+        // the entry's immutable binding kind. A borrowed projection is not
+        // an ordered dentry merely because its native owner can reserve it.
+        let key = if start.entry().has_ordered_backing_binding() {
+            super::ReferenceKey::Entry(start.entry().id())
+        } else {
+            super::ReferenceKey::LegacySlot(Some(parent.id()), name.clone())
+        };
+        Ok(super::admission::TerminalStartCover::Native {
+            entry: start.entry().id(),
+            directory: parent.id(),
+            name: name.clone(),
+            key,
+        })
+    }
+
     pub fn supports_tree(&self) -> bool {
         self.backend.supports_tree()
     }

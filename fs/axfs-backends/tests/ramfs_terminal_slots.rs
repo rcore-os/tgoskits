@@ -220,7 +220,8 @@ fn in_root_absolute_link_uses_the_selected_root_and_keeps_prior_bindings() {
     let namespace = MountNamespace::from_location(&namespace_root);
     let pin = PinnedLocation::new(logical.clone()).unwrap();
     let selected = namespace.observe_terminal_start(&pin).unwrap();
-    let relative_only = TerminalPathScope::observed_start(selected, "via/link/new").unwrap();
+    let relative_only =
+        TerminalPathScope::observed_start(selected.clone(), "via/link/new").unwrap();
     assert!(matches!(
         TerminalComponent::lookup(&via, "link")
             .unwrap()
@@ -281,7 +282,8 @@ fn in_root_parent_clamp_keeps_the_selected_root_after_returning_to_it() {
     let namespace = MountNamespace::from_location(&root);
     let pin = PinnedLocation::new(logical.clone()).unwrap();
     let selected = namespace.observe_terminal_start(&pin).unwrap();
-    let relative_only = TerminalPathScope::observed_start(selected, "visited/../../new").unwrap();
+    let relative_only =
+        TerminalPathScope::observed_start(selected.clone(), "visited/../../new").unwrap();
     assert!(relative_only.observe_root_clamp(&logical).is_none());
 
     let scope = TerminalPathScope::in_root(selected, "visited/../../new").unwrap();
@@ -639,7 +641,7 @@ fn terminal_selected_start_reserves_its_binding_and_direct_cover() {
         namespace
             .terminal_observation(&parent, "wrong-parent", None)
             .unwrap()
-            .with_observed_start(observed, &[])
+            .with_observed_start(observed.clone(), &[])
             .create_missing(ATTR, &no_policy),
         Err(TerminalSlotError::Reobserve)
     ));
@@ -674,7 +676,7 @@ fn terminal_selected_start_reserves_its_binding_and_direct_cover() {
     let created = namespace
         .terminal_observation(&start, "direct", None)
         .unwrap()
-        .with_observed_start(observed, &[])
+        .with_observed_start(observed.clone(), &[])
         .create_missing(ATTR, &during_empty)
         .unwrap();
     assert!(start.lookup_no_follow("direct").unwrap().ptr_eq(&created));
@@ -698,7 +700,7 @@ fn terminal_selected_start_reserves_its_binding_and_direct_cover() {
     let created = namespace
         .terminal_observation(&child, "nested", None)
         .unwrap()
-        .with_observed_start(observed, &edges)
+        .with_observed_start(observed.clone(), &edges)
         .create_missing(ATTR, &during_descent)
         .unwrap();
     assert!(child.lookup_no_follow("nested").unwrap().ptr_eq(&created));
@@ -721,7 +723,7 @@ fn terminal_selected_start_reserves_its_binding_and_direct_cover() {
             namespace
                 .terminal_observation(directory, "covered", None)
                 .unwrap()
-                .with_observed_start(observed, chain)
+                .with_observed_start(observed.clone(), chain)
                 .create_missing(ATTR, &no_policy),
             Err(TerminalSlotError::Reobserve)
         ));

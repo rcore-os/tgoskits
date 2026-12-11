@@ -872,6 +872,14 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         .unwrap()
         .create("deep", CreateSpec::Directory, ATTR)
         .unwrap();
+    let held_lower = lower.create("held", CreateSpec::Directory, ATTR).unwrap();
+    for branch in ["a", "c"] {
+        held_lower
+            .create(branch, CreateSpec::Directory, ATTR)
+            .unwrap()
+            .create("deep", CreateSpec::Directory, ATTR)
+            .unwrap();
+    }
     unstaged
         .update_metadata(MetadataUpdate {
             mode: Some(NodePermission::from_bits_truncate(0o750)),
@@ -1070,5 +1078,131 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         Ok(6)
     );
     assert_eq!(&content, b"staged");
+
+    // Select once and keep exactly this non-root merged directory for both
+    // dirfd and cwd operations across several native tree publications.
+    let held = merged.lookup_no_follow("held").unwrap();
+    let dirfd = context.with_dirfd(held.clone()).unwrap();
+    let cwd = context.with_current_dir(held.clone()).unwrap();
+    let pending = held
+        .lookup_no_follow("c")
+        .unwrap()
+        .lookup_no_follow("deep")
+        .unwrap();
+    let pending_dirfd = context.with_dirfd(pending.clone()).unwrap();
+    let held_open = |context: &FsContext, path: &str, flags| {
+        options.open_with_options_and_status(
+            context,
+            path,
+            &AllowAllPolicy,
+            flags,
+            &mut ax_fs_ng::DefaultLinkResolver as &mut dyn ax_fs_ng::LinkResolver,
+        )
+    };
+    let occupied = upper
+        .observe_native_missing("held")
+        .unwrap()
+        .unwrap()
+        .reserve()
+        .unwrap();
+    assert!(matches!(
+        held_open(&dirfd, "a/deep/new", ResolveFlags::BENEATH),
+        Err(VfsError::ResourceBusy)
+    ));
+    assert!(matches!(
+        upper.lookup_no_follow("held"),
+        Err(VfsError::NotFound)
+    ));
+    drop(occupied);
+    root.mountpoint().set_readonly(true).unwrap();
+    assert!(matches!(
+        held_open(&cwd, "a/deep/new", ResolveFlags::BENEATH),
+        Err(VfsError::ReadOnlyFilesystem)
+    ));
+    assert!(matches!(
+        upper.lookup_no_follow("held"),
+        Err(VfsError::NotFound)
+    ));
+    root.mountpoint().set_readonly(false).unwrap();
+    for (snapshot, path, flags, relative) in [
+        (
+            &dirfd,
+            "a/deep/new",
+            ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
+            "a/deep/new",
+        ),
+        (&pending_dirfd, "next", ResolveFlags::BENEATH, "c/deep/next"),
+        (
+            &pending_dirfd,
+            "again",
+            ResolveFlags::BENEATH,
+            "c/deep/again",
+        ),
+        (&dirfd, "../clamped", ResolveFlags::IN_ROOT, "clamped"),
+        (&cwd, "after", ResolveFlags::BENEATH, "after"),
+    ] {
+        let ControlFlow::Continue((opened, created)) = held_open(snapshot, path, flags).unwrap();
+        assert!(created);
+        let opened = opened.into_file().unwrap();
+        let mut expected = upper.lookup_no_follow("held").unwrap();
+        let mut visible = held.clone();
+        for component in relative.split('/') {
+            expected = expected.lookup_no_follow(component).unwrap();
+            visible = visible.lookup_no_follow(component).unwrap();
+        }
+        assert!(
+            backing_entry(opened.location().entry())
+                .unwrap()
+                .ptr_eq(expected.entry())
+        );
+        assert_eq!(opened.write_at(&b"held"[..], 0), Ok(4));
+        let mut bytes = [0; 4];
+        assert_eq!(
+            open_read(visible).unwrap().read_at(&mut bytes[..], 0),
+            Ok(4)
+        );
+        assert_eq!(&bytes, b"held");
+    }
+    assert!(pending_dirfd.current_dir().ptr_eq(&pending));
+    assert!(dirfd.current_dir().ptr_eq(&held));
+    assert!(cwd.current_dir().ptr_eq(&held));
+    // A real cover leaves the held backing object selected, rather than
+    // replacing it with the covering filesystem's root or a synthetic descent.
+    let cover = held.mount(&crate::memory::tmpfs()).unwrap();
+    let ControlFlow::Continue((backing, created)) =
+        held_open(&dirfd, "backing", ResolveFlags::BENEATH).unwrap();
+    assert!(created);
+    let backing = backing.into_file().unwrap();
+    assert!(
+        backing_entry(backing.location().entry()).unwrap().ptr_eq(
+            upper
+                .lookup_no_follow("held")
+                .unwrap()
+                .lookup_no_follow("backing")
+                .unwrap()
+                .entry()
+        )
+    );
+    assert!(matches!(
+        cover.root_location().lookup_no_follow("backing"),
+        Err(VfsError::NotFound)
+    ));
+    cover.root_location().unmount().unwrap();
+    let mut names = Vec::new();
+    held.read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
+        names.push(name.to_vec());
+        true
+    })
+    .unwrap();
+    assert_eq!(
+        names,
+        [
+            b"a".to_vec(),
+            b"after".to_vec(),
+            b"backing".to_vec(),
+            b"c".to_vec(),
+            b"clamped".to_vec()
+        ]
+    );
     CONTEXT.with(|slot| slot.borrow_mut().take());
 }

@@ -13,6 +13,9 @@ use crate::{
     path::ValidatedName,
 };
 
+mod held_start;
+use held_start::HeldStartBinding;
+
 mod path_steps;
 pub use path_steps::{
     TerminalAscent, TerminalComponent, TerminalDirectoryCheck, TerminalInRootSymlink,
@@ -142,10 +145,11 @@ pub(super) struct TerminalPathTrace<'a> {
 
 /// A caller-selected and pinned directory whose direct cover slot was empty.
 /// This observation does not reserve the slot or authorize access.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct TerminalStart<'a> {
     namespace: &'a MountNamespace,
     pinned: &'a PinnedLocation,
+    binding: HeldStartBinding,
 }
 
 /// One ordered backing directory explicitly selected by the caller even
@@ -156,6 +160,7 @@ pub struct TerminalCoveredStart<'a> {
     namespace: &'a MountNamespace,
     pinned: &'a PinnedLocation,
     cover: ObservedStartCover,
+    binding: HeldStartBinding,
 }
 
 impl TerminalCoveredStart<'_> {
@@ -165,7 +170,7 @@ impl TerminalCoveredStart<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum AncestorStart<'a> {
     MountRoot(&'a Location),
     NamespaceRoot(&'a Location),
@@ -201,6 +206,7 @@ struct ReservedTerminal<'a> {
     pin: PinnedLocation,
     slot: SlotReservation<'a>,
     _ancestors: Vec<SlotReservation<'a>>,
+    _start: Option<super::NativeNameLease>,
 }
 
 /// A caller's terminal observation from a read-only walk, not permission to
@@ -221,7 +227,7 @@ pub struct TerminalObservation<'a> {
 impl MountNamespace {
     /// Observes a held directory and its visible mount lineage without
     /// resolving a covering mount. A non-root directory also needs an
-    /// ordered backing binding; a mount root is identified by its mount.
+    /// ordered or native backing evidence; a mount root is identified by its mount.
     ///
     /// An already covered start is unsupported by this entry point. Use
     /// [`Self::observe_terminal_covered_start`] to record an explicitly
@@ -234,17 +240,21 @@ impl MountNamespace {
         if !Arc::ptr_eq(mount.domain(), self.root_mount().domain()) {
             return Err(TerminalSlotError::Unsupported);
         }
-        // A concurrent rename can retire the snapshot's enclosing dentry.
-        // Keep that owner until the topology lock has been released.
-        let position;
+        let binding = HeldStartBinding::capture(start)?;
+        let position = start.entry().position();
+        let cover = binding.cover_at(start, &position)?;
+        // Capture provider evidence and retain position owners before topology.
         let mut topology = TopologyUpdate::new(mount.domain());
         if start.is_root_of_mount() {
             if start.is_mountpoint() {
                 return Err(TerminalSlotError::Unsupported);
             }
         } else {
-            position = start.entry().position();
-            let cover = TerminalStartCover::from_position(start, &position)?;
+            if let crate::DentryPosition::Linked { parent, name } = &position
+                && !start.entry().is_linked_at(parent, name)
+            {
+                return Err(TerminalSlotError::Reobserve);
+            }
             if cover.is_covered_locked(mount) {
                 return Err(TerminalSlotError::Unsupported);
             }
@@ -260,6 +270,7 @@ impl MountNamespace {
         Ok(TerminalStart {
             namespace: self,
             pinned: start,
+            binding,
         })
     }
 
@@ -274,12 +285,17 @@ impl MountNamespace {
         if !Arc::ptr_eq(mount.domain(), self.root_mount().domain()) {
             return Err(TerminalSlotError::Unsupported);
         }
-        let position;
+        let binding = HeldStartBinding::capture(start)?;
+        let position = start.entry().position();
+        let slot = binding.cover_at(start, &position)?;
         let mut topology = TopologyUpdate::new(mount.domain());
-        position = start.entry().position();
+        if let crate::DentryPosition::Linked { parent, name } = &position
+            && !start.entry().is_linked_at(parent, name)
+        {
+            return Err(TerminalSlotError::Reobserve);
+        }
         let root = self.root_mount();
         topology.keep_mount(&root);
-        let slot = TerminalStartCover::from_position(start, &position)?;
         let cover = ObservedStartCover::capture_locked(start, slot, &mut topology)?;
         if cover.lineage_locked(&root, start, &mut topology).is_err() {
             return Err(TerminalSlotError::Unsupported);
@@ -288,6 +304,7 @@ impl MountNamespace {
             namespace: self,
             pinned: start,
             cover,
+            binding,
         })
     }
 
@@ -394,7 +411,7 @@ impl<'a> TerminalObservation<'a> {
         steps: &'a [TerminalPathStep<'a>],
     ) -> Self {
         self.ancestors = Some(AncestorChain {
-            start: scope.start,
+            start: scope.start.clone(),
             evidence: AncestorEvidence::Relative { scope, steps },
         });
         self
@@ -476,16 +493,15 @@ impl<'a> TerminalObservation<'a> {
         }
         let selected_start = match chain.map(|chain| &chain.start) {
             Some(AncestorStart::Selected(start)) if !start.pinned.is_root_of_mount() => {
-                Some(start.pinned)
+                Some((start.pinned, &start.binding))
             }
-            Some(AncestorStart::Covered(start)) => Some(start.pinned),
+            Some(AncestorStart::Covered(start)) => Some((start.pinned, &start.binding)),
             _ => None,
         };
         let selected_cover = match selected_start {
-            Some(start) if crosses_mount => Some((
-                start,
-                TerminalStartCover::from_position(start, &start.entry().position())?,
-            )),
+            Some((start, binding)) if crosses_mount || binding.native().is_some() => {
+                Some((start, binding, binding.cover(start)?))
+            }
             _ => None,
         };
         if !Arc::ptr_eq(location.mountpoint(), self.parent.mountpoint()) {
@@ -496,10 +512,14 @@ impl<'a> TerminalObservation<'a> {
         let (pin, relations) = self.pin_visible(
             location,
             &trace,
-            selected_cover.as_ref().map(|(_, cover)| cover),
+            selected_cover.as_ref().map(|(_, _, cover)| cover),
         )?;
         let relations = Arc::new(relations);
         let mut native_names = super::NativeNameLeases::new();
+        let native_start = match selected_start.and_then(|(_, binding)| binding.native()) {
+            Some(observed) => Some(native_names.reserve_terminal(observed, &relations)?),
+            None => None,
+        };
         let mut ancestors = Vec::new();
         let mut legacy = Vec::new();
         for binding in bindings {
@@ -522,8 +542,8 @@ impl<'a> TerminalObservation<'a> {
         }
         ancestors.extend(crate::DirNode::reserve_path_slots(legacy.into_iter())?);
         let slot = self.reserve(&mut native_names, &relations)?;
-        if let Some((start, cover)) = selected_cover
-            && TerminalStartCover::from_position(start, &start.entry().position())? != cover
+        if let Some((start, binding, cover)) = selected_cover
+            && binding.cover(start)? != cover
         {
             return Err(TerminalSlotError::Reobserve);
         }
@@ -532,6 +552,7 @@ impl<'a> TerminalObservation<'a> {
             pin,
             slot,
             _ancestors: ancestors,
+            _start: native_start,
         })
     }
 
@@ -675,10 +696,7 @@ impl<'a> TerminalObservation<'a> {
                     start.pinned.mountpoint(),
                     match selected_cover {
                         Some(cover) => cover.clone(),
-                        None => TerminalStartCover::from_position(
-                            start.pinned,
-                            &start.pinned.entry().position(),
-                        )?,
+                        None => start.binding.cover(start.pinned)?,
                     },
                 ))
             }
@@ -688,10 +706,7 @@ impl<'a> TerminalObservation<'a> {
                 // Otherwise the terminal name reservation already holds it.
                 let slot = match selected_cover {
                     Some(cover) => cover.clone(),
-                    None => TerminalStartCover::from_position(
-                        start.pinned,
-                        &start.pinned.entry().position(),
-                    )?,
+                    None => start.binding.cover(start.pinned)?,
                 };
                 if !start.cover.matches_slot(&slot) {
                     return Err(TerminalSlotError::Reobserve);
