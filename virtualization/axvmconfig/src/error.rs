@@ -2,7 +2,7 @@
 
 use alloc::string::{String, ToString};
 
-use crate::{GuestType, VMBootProtocol};
+use crate::{GuestProfile, VMBootProtocol};
 
 /// Result type returned by AxVM configuration operations.
 pub type AxVmConfigResult<T = ()> = Result<T, AxVmConfigError>;
@@ -56,8 +56,8 @@ pub enum AxVmConfigError {
          guest does not have; list concrete device paths instead of \"/\""
     )]
     RootBaselineSelectorNotAllowed {
-        /// The guest type that rejected the root selector.
-        guest_type: GuestType,
+        /// The guest profile that rejected the root selector.
+        guest_type: GuestProfile,
     },
     /// The root selector was written into the disabled list.
     #[error(

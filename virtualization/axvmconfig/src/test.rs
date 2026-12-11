@@ -46,7 +46,7 @@ fn parses_structured_guest_config() {
 
     assert_eq!(config.base.id, 12);
     assert_eq!(config.base.name, "test-guest");
-    assert_eq!(config.base.guest_type, GuestType::Passthrough);
+    assert_eq!(config.base.guest_type, GuestProfile::Passthrough);
     assert_eq!(config.base.cpu_num, 2);
     assert_eq!(config.base.phys_cpu_ids, Some(vec![0x500, 0x501]));
     assert_eq!(config.base.phys_cpu_sets, Some(vec![3, 4]));
@@ -138,13 +138,13 @@ irq_id = 32
 }
 
 #[test]
-fn guest_type_owns_address_space_policy() {
+fn guest_profile_owns_address_space_policy() {
     assert_eq!(
-        GuestType::Virtualized.address_space_policy(),
+        GuestProfile::Virtualized.address_space_policy(),
         AddressSpacePolicy::Virtualized
     );
     assert_eq!(
-        GuestType::Passthrough.address_space_policy(),
+        GuestProfile::Passthrough.address_space_policy(),
         AddressSpacePolicy::Passthrough
     );
 
@@ -275,7 +275,7 @@ passthrough = [{ path = "/" }]
     assert_eq!(
         virtualized,
         AxVmConfigError::RootBaselineSelectorNotAllowed {
-            guest_type: GuestType::Virtualized,
+            guest_type: GuestProfile::Virtualized,
         }
     );
 
@@ -289,7 +289,7 @@ passthrough = [{ path = "/" }]
     assert_eq!(
         default_guest_type,
         AxVmConfigError::RootBaselineSelectorNotAllowed {
-            guest_type: GuestType::Virtualized,
+            guest_type: GuestProfile::Virtualized,
         }
     );
 }

@@ -137,27 +137,27 @@ mod guest_type_serde {
 
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
-    enum GuestTypeInput {
-        Named(GuestType),
+    enum GuestProfileInput {
+        Named(GuestProfile),
         LegacyVmType(u8),
     }
 
-    pub fn serialize<S>(value: &GuestType, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(value: &GuestProfile, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         value.serialize(serializer)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<GuestType, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<GuestProfile, D::Error>
     where
         D: Deserializer<'de>,
     {
-        match GuestTypeInput::deserialize(deserializer)? {
-            GuestTypeInput::Named(guest_type) => Ok(guest_type),
-            GuestTypeInput::LegacyVmType(0 | 1) => Ok(GuestType::Passthrough),
-            GuestTypeInput::LegacyVmType(2) => Ok(GuestType::Virtualized),
-            GuestTypeInput::LegacyVmType(value) => Err(de::Error::custom(alloc::format!(
+        match GuestProfileInput::deserialize(deserializer)? {
+            GuestProfileInput::Named(guest_type) => Ok(guest_type),
+            GuestProfileInput::LegacyVmType(0 | 1) => Ok(GuestProfile::Passthrough),
+            GuestProfileInput::LegacyVmType(2) => Ok(GuestProfile::Virtualized),
+            GuestProfileInput::LegacyVmType(value) => Err(de::Error::custom(alloc::format!(
                 "unsupported legacy vm_type {value}"
             ))),
         }
@@ -275,10 +275,13 @@ pub struct VMBaseConfig {
     pub id: usize,
     /// VM name.
     pub name: String,
-    /// Guest address-space and physical-device assignment model.
+    /// Guest profile selecting the default devices and machine baseline.
     #[serde(alias = "vm_type", with = "guest_type_serde")]
-    #[cfg_attr(all(feature = "std", any(windows, unix)), schemars(with = "GuestType"))]
-    pub guest_type: GuestType,
+    #[cfg_attr(
+        all(feature = "std", any(windows, unix)),
+        schemars(with = "GuestProfile")
+    )]
+    pub guest_type: GuestProfile,
     // Resources.
     /// The number of virtual CPUs.
     pub cpu_num: usize,
@@ -468,7 +471,11 @@ const BUILD_TARGET_ARCH: &str = "loongarch64";
 )))]
 const BUILD_TARGET_ARCH: &str = "unknown";
 
-/// Determines how the guest receives physical devices.
+/// Selects the default devices and machine baseline of a guest.
+///
+/// The TOML key `guest_type` keeps its name and its `"virtualized"` and
+/// `"passthrough"` values. A profile only decides what discovery and
+/// configuration start from; it grants no address, IRQ, or mapping permission.
 ///
 /// Virtualized guests start with no physical-device mappings. Passthrough
 /// guests start with all guest-assignable physical devices and then remove the
@@ -476,7 +483,7 @@ const BUILD_TARGET_ARCH: &str = "unknown";
 #[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GuestType {
+pub enum GuestProfile {
     /// Only explicitly selected physical devices are mapped into the guest.
     #[default]
     Virtualized,
@@ -484,8 +491,12 @@ pub enum GuestType {
     Passthrough,
 }
 
-impl GuestType {
-    /// Returns AxVM's internal address-space population policy.
+impl GuestProfile {
+    /// Returns the address-space population policy the interim layout planner
+    /// reads.
+    ///
+    /// Mapping width stays a layout decision, so this conversion only serves
+    /// callers that still build that planner input.
     pub const fn address_space_policy(self) -> AddressSpacePolicy {
         match self {
             Self::Virtualized => AddressSpacePolicy::Virtualized,
@@ -553,14 +564,16 @@ pub struct GuestDevices {
 }
 
 impl GuestDevices {
-    fn validate(&self, guest_type: GuestType) -> AxVmConfigResult {
+    fn validate(&self, profile: GuestProfile) -> AxVmConfigResult {
         // The root selector `/` names the passthrough root baseline, which a
         // virtualized guest does not have. Reject it here with a targeted error
         // instead of relying on the parser's runtime root-selector guard.
-        if guest_type != GuestType::Passthrough
+        if profile != GuestProfile::Passthrough
             && self.passthrough.iter().any(|device| device.path == "/")
         {
-            return Err(AxVmConfigError::RootBaselineSelectorNotAllowed { guest_type });
+            return Err(AxVmConfigError::RootBaselineSelectorNotAllowed {
+                guest_type: profile,
+            });
         }
 
         for device in self.passthrough.iter().chain(&self.disabled) {
