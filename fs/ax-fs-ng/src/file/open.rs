@@ -290,8 +290,9 @@ impl OpenOptions {
                 FileBackend::new_direct(loc)
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
+                super::handle::clear_file_privs(backend.location())?;
                 backend.set_len(0)?;
-                super::handle::touch_file_modified(backend.location(), true);
+                super::handle::touch_file_modified_time(backend.location());
             }
             let mut file = File::new(backend, flags);
             if flags.contains(FileFlags::WRITE) {

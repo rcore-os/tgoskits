@@ -973,9 +973,15 @@ impl CachedFile {
         &self.location
     }
 
-    /// Records logical file modification metadata on this cached location.
+    /// Clears `S_ISUID` and executable `S_ISGID` on this cached location before
+    /// a logical content modification.
+    pub fn clear_privs(&self) -> VfsResult<()> {
+        super::handle::clear_file_privs(&self.location)
+    }
+
+    /// Records logical file modification timestamp on this cached location.
     pub fn touch_modified(&self) {
-        super::handle::touch_file_modified(&self.location, true);
+        super::handle::touch_file_modified_time(&self.location);
     }
 
     /// Marks one cached mmap page dirty through the shared cached-I/O protocol.
@@ -1008,7 +1014,7 @@ impl CachedFile {
         }
         // Commit mtime/ctime before setting `page.dirty` so concurrent writeback
         // cannot clean the page during metadata I/O before PTE publication.
-        super::handle::touch_file_modified(&self.location, false);
+        super::handle::touch_file_modified_time(&self.location);
         if !self.io.in_memory() {
             let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.io.file.filesystem())?;
             if self
