@@ -9,6 +9,11 @@ use mbarrier::mb;
 
 use crate::DmaCoherentMappingOutcome;
 
+#[path = "dma/placement.rs"]
+mod placement;
+
+pub use placement::DirectPagePlan;
+
 pub struct KlibDma;
 
 static DMA: KlibDma = KlibDma;
