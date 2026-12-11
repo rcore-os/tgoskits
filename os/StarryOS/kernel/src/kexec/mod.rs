@@ -412,7 +412,17 @@ fn build_image(
     // and the receiver must not hand it to another owner.
     let image_range =
         someboot::boot_resources::PhysicalRange::new(base, page.size() as u64);
-    let map = build_record_map(image_range, window_paddr, initrd_range, fdt)?;
+    let trampoline_range = someboot::boot_resources::PhysicalRange::new(
+        trampoline_paddr,
+        PAGE_SIZE_4K as u64,
+    );
+    let map = build_record_map(
+        image_range,
+        window_paddr,
+        initrd_range,
+        fdt,
+        trampoline_range,
+    )?;
     let mut boot_info = someboot::kexec::KexecBootInfo::empty();
     boot_info.image = image_range;
     boot_info.entry = entry;
@@ -456,6 +466,7 @@ fn build_record_map(
     window: u64,
     initrd: someboot::boot_resources::PhysicalRange,
     fdt: someboot::boot_resources::PhysicalRange,
+    trampoline: someboot::boot_resources::PhysicalRange,
 ) -> StarryResult<Vec<someboot::kexec::MapEntry>> {
     let mut map: Vec<someboot::kexec::MapEntry> = someboot::mem::memory_map()
         .iter()
@@ -489,6 +500,13 @@ fn build_record_map(
         fdt.start,
         fdt.len,
         someboot::kexec::map_kind::RESERVED,
+    )
+    .map_err(|_| StarryError::NoMemory)?;
+    overlay_map(
+        &mut map,
+        trampoline.start,
+        trampoline.len,
+        someboot::kexec::map_kind::RECLAIMABLE,
     )
     .map_err(|_| StarryError::NoMemory)?;
     // Each commit-time reclaim overlay can split one descriptor into three.
@@ -815,6 +833,15 @@ pub fn sys_reboot_kexec(current: &crate::task::UserTaskRef) -> StarryResult<isiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transaction_is_a_trylock() {
+        let first = Transaction::try_acquire().expect("initial transaction");
+        assert!(Transaction::try_acquire().is_none());
+        drop(first);
+        let second = Transaction::try_acquire().expect("released transaction");
+        drop(second);
+    }
 
     #[test]
     fn reads_unaligned_initrd_and_zeroes_page_tail() {

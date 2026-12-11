@@ -38,6 +38,10 @@ pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
                 }
             };
             push(old_image);
+            push(PhysicalRange::new(
+                image.trampoline_paddr,
+                image.trampoline.size() as u64,
+            ));
             for range in snapshot.ranges() {
                 push(*range);
             }
