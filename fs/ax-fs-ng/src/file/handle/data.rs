@@ -195,7 +195,9 @@ mod tests {
             .unwrap()
             .into_file()
             .unwrap();
-        opened.set_len(8192).unwrap();
+        // Leave room for a replacement: the unlinked original must continue
+        // charging its own pages while the prepared handle retains it.
+        opened.set_len(4096).unwrap();
         let handle = FileDataHandle::from_prepared_backing(&opened).unwrap();
         assert_eq!(handle.write_at(b"owner", 0), Ok(5));
         let mut bytes = [0; 5];
@@ -224,7 +226,7 @@ mod tests {
         root.detach_mount().unwrap();
         let alias = handle.clone();
         drop(handle);
-        assert_eq!(alias.len(), Ok(8192));
+        assert_eq!(alias.len(), Ok(4096));
         assert_eq!(alias.read_at(&mut bytes, 0), Ok(5));
         assert_eq!(&bytes, b"owner");
         alias.sync(false).unwrap();
