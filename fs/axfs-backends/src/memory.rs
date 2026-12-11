@@ -15,7 +15,7 @@ pub fn tmpfs() -> Filesystem {
 
 /// Creates a tmpfs instance with explicitly configured limits.
 pub fn tmpfs_with_limits(bytes: Option<u64>, inodes: Option<NonZeroU64>) -> Filesystem {
-    MemoryFs::create_with_ordered_names(
+    MemoryFs::create(
         filesystem_domain(),
         MemoryKind::Tmpfs { bytes, inodes },
         resident_file,
@@ -29,12 +29,12 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
         bytes: None,
         inodes: None,
     };
-    MemoryFs::create_with_ordered_names(filesystem_domain(), kind, resident_file)
+    MemoryFs::create(filesystem_domain(), kind, resident_file)
 }
 
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
-    MemoryFs::create_with_ordered_names(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
+    MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
 }
 
 #[cfg(all(test, feature = "host-test"))]
@@ -49,9 +49,9 @@ mod tests {
             InstallEffect, Location, Mountpoint, RemoveEffect, RenameOptions, SlotAfter, VfsDomain,
         };
 
-        let domain = VfsDomain::new();
-        let (fs, _) = MemoryFs::create_transactional(&domain, MemoryKind::Ramfs, resident_file);
+        let fs = ramfs();
         let root = Mountpoint::new_root(&fs).root_location();
+        let domain = root.mountpoint().domain().clone();
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
         let ancestor = root.create("old", CreateSpec::Directory, attr).unwrap();
         let destination = root
@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn rename_rejects_a_removed_destination_without_moving_the_source() {
-        use axfs_ng_vfs::{Mountpoint, RenameOptions, RenameSlotEffect};
+        use axfs_ng_vfs::{Mountpoint, RenameOptions, SlotAfter};
 
         let root = Mountpoint::new_root(&tmpfs()).root_location();
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
@@ -184,14 +184,14 @@ mod tests {
             removed.lookup_no_follow("target"),
             Err(VfsError::NotFound)
         ));
+        let mut txn = root.mountpoint().domain().write_namespace();
         let rejected = root
-            .rename_with_report("source", &live, "target", RenameOptions::WHITEOUT)
+            .rename_in(&mut txn, "source", &live, "target", RenameOptions::WHITEOUT)
             .unwrap();
         assert_eq!(rejected.status, Err(VfsError::OperationNotSupported));
-        assert!(matches!(
-            rejected.slots,
-            [RenameSlotEffect::Unchanged, RenameSlotEffect::Unchanged]
-        ));
+        assert!(matches!(rejected.effect.source, SlotAfter::Source));
+        assert!(matches!(rejected.effect.target, SlotAfter::Absent));
+        drop(txn);
         assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
         assert!(matches!(
             live.lookup_no_follow("target"),
@@ -202,41 +202,59 @@ mod tests {
     }
 
     #[test]
-    fn symlink_quota_failure_preserves_the_directory() {
-        assert!(failed_symlink_capacity_reservation_does_not_publish_name_for_test());
-    }
+    fn quota_failures_preserve_names_and_anonymous_files_release_their_charge() {
+        use axfs_ng_vfs::{InstallEffect, Mountpoint};
 
-    fn failed_symlink_capacity_reservation_does_not_publish_name_for_test() -> bool {
         let filesystem = tmpfs_with_limits(Some(3), None);
-        let root = filesystem.root_dir();
-        let Ok(directory) = root.as_dir() else {
-            return false;
-        };
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001);
+        let mut txn = root.mountpoint().domain().write_namespace();
+        let failed = root.create_in(
+            &mut txn,
+            "link",
+            CreateSpec::Symlink { target: "four" },
+            attr,
+        );
+        assert_eq!(failed.status, Err(VfsError::StorageFull));
+        assert!(matches!(failed.effect, InstallEffect::Unchanged));
+        assert!(matches!(
+            root.lookup_no_follow_in(txn.access(), "link"),
+            Err(VfsError::NotFound)
+        ));
+        drop(txn);
+        let link = root
+            .create("link", CreateSpec::Symlink { target: "abc" }, attr)
+            .unwrap();
+        assert_eq!(link.entry().read_link().unwrap(), "abc");
 
-        let capacity_failure_is_atomic =
-            matches!(
-                directory.create(
-                    "link",
-                    CreateSpec::Symlink { target: "four" },
-                    CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001)
-                ),
-                Err(VfsError::StorageFull)
-            ) && matches!(directory.lookup("link"), Err(VfsError::NotFound));
+        let filesystem = tmpfs_with_limits(None, NonZeroU64::new(1));
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        assert!(matches!(
+            root.create("file", CreateSpec::Regular, attr),
+            Err(VfsError::StorageFull)
+        ));
+        assert!(matches!(
+            root.lookup_no_follow("file"),
+            Err(VfsError::NotFound)
+        ));
 
-        let filesystem = tmpfs_with_limits(Some(64), None);
-        let root = filesystem.root_dir();
-        let Ok(directory) = root.as_dir() else {
-            return false;
-        };
-        let successful_create_is_readable = directory
-            .create(
-                "link",
-                CreateSpec::Symlink { target: "target" },
-                CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001),
-            )
-            .and_then(|entry| entry.read_link())
-            .is_ok_and(|target| target == "target");
-
-        capacity_failure_is_atomic && successful_create_is_readable
+        let (filesystem, handle) = tmpfs_with_handle();
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        let before = filesystem.stat().unwrap().blocks_free;
+        let anonymous = handle
+            .create_anonymous_file("anonymous", attr.permission, attr.uid, attr.gid)
+            .unwrap();
+        let file = anonymous.as_file().unwrap();
+        file.write_at(b"private", 0).unwrap();
+        assert!(matches!(
+            root.lookup_no_follow("anonymous"),
+            Err(VfsError::NotFound)
+        ));
+        assert_eq!(filesystem.stat().unwrap().blocks_free, before - 1);
+        let mut bytes = [0; 7];
+        assert_eq!(file.read_at(&mut bytes, 0).unwrap(), 7);
+        assert_eq!(&bytes, b"private");
+        drop(anonymous);
+        assert_eq!(filesystem.stat().unwrap().blocks_free, before);
     }
 }

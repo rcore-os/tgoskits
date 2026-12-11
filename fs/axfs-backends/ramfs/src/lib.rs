@@ -5,7 +5,6 @@
 
 extern crate alloc;
 
-mod native_names;
 mod transaction;
 use alloc::{
     borrow::ToOwned,
@@ -26,15 +25,14 @@ use core::{
 
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
-    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RegularFileOps, RenameCommit, RenameOptions, StatFs, SymlinkOps, TypeMap, UnlinkOutcome,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
+    FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps, Metadata, MetadataUpdate,
+    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, SymlinkOps,
+    TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
-use native_names::retire_directory;
 use slab::Slab;
+use transaction::retire_directory;
 
 const TMPFS_MAGIC: u32 = 0x0102_1994;
 const RAMFS_MAGIC: u32 = 0x8584_58f6;
@@ -127,8 +125,6 @@ pub enum MemoryKind {
 pub struct MemoryFs {
     domain: Arc<VfsDomain>,
     storage: StorageFactory,
-    ordered_names: Option<Arc<Mutex<()>>>,
-    namespace_domain: Option<Arc<VfsDomain>>,
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
@@ -191,45 +187,14 @@ impl Drop for MemoryFs {
 }
 
 impl MemoryFs {
-    /// Creates an empty filesystem and its instance handle.
+    /// Creates a filesystem whose namespace uses the supplied domain.
+    ///
+    /// The storage factory and its storage must not re-enter VFS namespace
+    /// operations on construction or retirement.
     pub fn create(
         domain: &Arc<VfsDomain>,
         kind: MemoryKind,
         storage: StorageFactory,
-    ) -> (Filesystem, Arc<Self>) {
-        Self::create_inner(domain, kind, storage, None, None)
-    }
-
-    /// Creates a memory filesystem with stable names. The embedding storage
-    /// factory and the storage it returns must not enter VFS pathname
-    /// operations on construction or retirement.
-    pub fn create_with_ordered_names(
-        domain: &Arc<VfsDomain>,
-        kind: MemoryKind,
-        storage: StorageFactory,
-    ) -> (Filesystem, Arc<Self>) {
-        Self::create_inner(domain, kind, storage, Some(Arc::new(Mutex::new(()))), None)
-    }
-
-    /// Creates a filesystem whose pathname operations use the domain writer.
-    ///
-    /// Use this constructor with transaction-aware consumers. Terminal name
-    /// reservations are intentionally unavailable on this instance: an
-    /// instance cannot admit native writers using two different protocols.
-    pub fn create_transactional(
-        domain: &Arc<VfsDomain>,
-        kind: MemoryKind,
-        storage: StorageFactory,
-    ) -> (Filesystem, Arc<Self>) {
-        Self::create_inner(domain, kind, storage, None, Some(domain.clone()))
-    }
-
-    fn create_inner(
-        domain: &Arc<VfsDomain>,
-        kind: MemoryKind,
-        storage: StorageFactory,
-        ordered_names: Option<Arc<Mutex<()>>>,
-        namespace_domain: Option<Arc<VfsDomain>>,
     ) -> (Filesystem, Arc<Self>) {
         let (name, fs_type, size_limit, inode_limit) = match kind {
             MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
@@ -239,8 +204,6 @@ impl MemoryFs {
             domain: domain.clone(),
             self_ref: this.clone(),
             storage,
-            ordered_names,
-            namespace_domain,
             name,
             fs_type,
             size_limit,
@@ -265,6 +228,24 @@ impl MemoryFs {
         );
         *handle.root.lock_irqsave() = Some(root.downgrade());
         (Filesystem::new(domain, handle.clone()), handle)
+    }
+
+    /// Compatibility spelling for `create`; no ordered-name gate is installed.
+    pub fn create_with_ordered_names(
+        domain: &Arc<VfsDomain>,
+        kind: MemoryKind,
+        storage: StorageFactory,
+    ) -> (Filesystem, Arc<Self>) {
+        Self::create(domain, kind, storage)
+    }
+
+    /// Compatibility spelling for `create`; all instances are transactional.
+    pub fn create_transactional(
+        domain: &Arc<VfsDomain>,
+        kind: MemoryKind,
+        storage: StorageFactory,
+    ) -> (Filesystem, Arc<Self>) {
+        Self::create(domain, kind, storage)
     }
 
     fn get(&self, ino: u64) -> Arc<Inode> {
@@ -429,7 +410,6 @@ struct DirContent {
     // mutex.
     entries: RawSpinLock<DirectoryNames>,
     next_cookie: AtomicU64,
-    identity: axfs_ng_vfs::NativeDirectoryIdentity,
 }
 
 impl Default for DirContent {
@@ -437,7 +417,6 @@ impl Default for DirContent {
         Self {
             entries: RawSpinLock::new(DirectoryNames::default()),
             next_cookie: AtomicU64::new(3),
-            identity: axfs_ng_vfs::NativeDirectoryIdentity::new(),
         }
     }
 }
@@ -445,10 +424,7 @@ impl Default for DirContent {
 #[derive(Default)]
 struct DirectoryNames {
     entries: HashMap<FileName, InodeRef>,
-    claims: HashMap<String, Arc<()>>,
     retiring: bool,
-    observers: usize,
-    attribute_writer: bool,
 }
 
 impl core::ops::Deref for DirectoryNames {
@@ -491,28 +467,6 @@ impl Inode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
         dir_entries_subclass: u32,
-    ) -> VfsResult<Arc<Inode>> {
-        Self::new_inner(fs, parent, spec, attr, dir_entries_subclass, true)
-    }
-
-    fn new_unlinked_directory(fs: &Arc<MemoryFs>, attr: CreateAttr) -> VfsResult<Arc<Inode>> {
-        Self::new_inner(
-            fs,
-            None,
-            CreateSpec::Directory,
-            attr,
-            TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
-            false,
-        )
-    }
-
-    fn new_inner(
-        fs: &Arc<MemoryFs>,
-        parent: Option<u64>,
-        spec: CreateSpec<'_>,
-        attr: CreateAttr,
-        dir_entries_subclass: u32,
-        include_parent: bool,
     ) -> VfsResult<Arc<Inode>> {
         fs.reserve_inode()?;
         let mut user_data = TypeMap::new();
@@ -569,12 +523,10 @@ impl Inode {
                 ".".into(),
                 InodeRef::new(fs.clone(), ino, NodeType::Directory, 1),
             );
-            if include_parent {
-                entries.insert(
-                    "..".into(),
-                    InodeRef::new(fs.clone(), parent.unwrap_or(ino), NodeType::Directory, 2),
-                );
-            }
+            entries.insert(
+                "..".into(),
+                InodeRef::new(fs.clone(), parent.unwrap_or(ino), NodeType::Directory, 2),
+            );
         }
         Ok(result)
     }
@@ -631,7 +583,6 @@ impl XattrOps for Inode {
     }
 
     fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
-        let _change = native_names::AttributeMutation::acquire(self)?;
         if name.is_empty() {
             return Err(VfsError::InvalidInput);
         }
@@ -648,7 +599,6 @@ impl XattrOps for Inode {
     }
 
     fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
-        let _change = native_names::AttributeMutation::acquire(self)?;
         self.xattrs
             .lock()
             .remove(name)
@@ -662,8 +612,6 @@ struct InodeRef {
     ino: u64,
     node_type: NodeType,
     cookie: u64,
-    published: Option<WeakDirEntry>,
-    binding: Arc<()>,
 }
 
 impl InodeRef {
@@ -674,8 +622,6 @@ impl InodeRef {
             ino,
             node_type,
             cookie,
-            published: None,
-            binding: Arc::new(()),
         }
     }
 
@@ -694,8 +640,6 @@ impl InodeRef {
             ino: inode.ino,
             node_type: metadata.node_type,
             cookie,
-            published: None,
-            binding: Arc::new(()),
         })
     }
 
@@ -836,18 +780,6 @@ impl NodeOps for MemoryNode {
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        // Mode/ownership affect admission for every claimed name. Pair their
-        // edit with the same canonical directory boundary, without callbacks.
-        let names = match &self.inode.content {
-            NodeContent::Dir(dir) => Some(dir.entries.lock_irqsave()),
-            _ => None,
-        };
-        if names
-            .as_ref()
-            .is_some_and(|names| !names.claims.is_empty() || names.observers != 0)
-        {
-            return Err(VfsError::ResourceBusy);
-        }
         let mut metadata = self.inode.metadata.lock_irqsave();
         if let Some(mode) = update.mode {
             metadata.mode = mode;
@@ -895,7 +827,7 @@ impl SymlinkOps for MemoryNode {
     }
 
     fn has_immutable_target(&self) -> bool {
-        self.fs.ordered_names.is_some() || self.fs.namespace_domain.is_some()
+        true
     }
 }
 
@@ -923,23 +855,8 @@ impl RegularFileOps for MemoryNode {
     }
 }
 impl DirNodeOps for MemoryNode {
-    fn observe_native_name(
-        &self,
-        name: axfs_ng_vfs::path::ValidatedName<'_>,
-        expected: Option<&DirEntry>,
-    ) -> Result<
-        Option<Box<dyn axfs_ng_vfs::NativeNameObservationOps>>,
-        axfs_ng_vfs::TerminalSlotError,
-    > {
-        self.observe_name(name.as_str(), expected)
-    }
-
-    fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
-        self.fs.ordered_names.as_ref()
-    }
-
     fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        self.fs.namespace_domain.as_ref()
+        Some(&self.fs.domain)
     }
 
     fn lookup_in(
@@ -947,12 +864,7 @@ impl DirNodeOps for MemoryNode {
         access: axfs_ng_vfs::NamespaceAccess<'_>,
         key: &axfs_ng_vfs::NameKey,
     ) -> VfsResult<DirEntry> {
-        access.check_domain(
-            self.fs
-                .namespace_domain
-                .as_deref()
-                .ok_or(VfsError::OperationNotSupported)?,
-        )?;
+        access.check_domain(&self.fs.domain)?;
         let dir = self.inode.as_dir()?;
         let (inode, node_type) = {
             let names = dir.entries.lock_irqsave();
@@ -963,9 +875,6 @@ impl DirNodeOps for MemoryNode {
     }
 
     fn namespace_mut_ops(&self) -> VfsResult<&dyn axfs_ng_vfs::NamespaceDirMutOps> {
-        if self.fs.namespace_domain.is_none() {
-            return Err(VfsError::OperationNotSupported);
-        }
         Ok(self)
     }
 
@@ -1019,127 +928,9 @@ impl DirNodeOps for MemoryNode {
         Ok(count)
     }
 
-    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
-        let name = name.as_str();
-        let dir = self.inode.as_dir()?;
-        let entries = dir.entries.lock_irqsave();
-
-        let entry = entries.get(name).ok_or(VfsError::NotFound)?;
-        if let Some(entry) = entry.published.as_ref().and_then(WeakDirEntry::upgrade) {
-            return Ok(entry);
-        }
-        let inode = entry.get();
-        let node_type = entry.node_type;
-        let binding = entry.binding.clone();
-        drop(entries);
-        let selected = self.new_entry(name, node_type, inode)?;
-        if self.fs.ordered_names.is_none() {
-            return Ok(selected);
-        }
-        let retired;
-        {
-            let mut names = dir.entries.lock_irqsave();
-            let native = names.get_mut(name).ok_or(VfsError::WouldBlock)?;
-            if !Arc::ptr_eq(&binding, &native.binding) {
-                return Err(VfsError::WouldBlock);
-            }
-            if let Some(winner) = native.published.as_ref().and_then(WeakDirEntry::upgrade) {
-                return Ok(winner);
-            }
-            retired = native.published.replace(selected.downgrade());
-        }
-        drop(retired);
-        Ok(selected)
-    }
-
-    // TODO: atomicity
-
-    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
-        if self.fs.namespace_domain.is_some() {
-            return Err(VfsError::OperationNotSupported);
-        }
-        Ok(self)
-    }
-}
-
-impl DirMutOps for MemoryNode {
-    fn create(
-        &self,
-        name: axfs_ng_vfs::path::ValidatedName<'_>,
-        spec: CreateSpec<'_>,
-        attr: CreateAttr,
-    ) -> VfsResult<DirEntry> {
-        let claim = self.claim(name.as_str())?;
-        self.create_claimed(&claim, spec, attr)
-    }
-
-    fn link(&self, name: &str, target: &DirEntry) -> VfsResult<DirEntry> {
-        let _claim = self.claim(name)?;
-        self.install_link(name, target)
-    }
-
-    fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        let _claim = self.claim(name)?;
-        self.remove_link(name, is_dir)
-    }
-
-    fn unlink_with_outcome(&self, name: &str, is_dir: bool) -> UnlinkOutcome {
-        match self.unlink(name, is_dir) {
-            Ok(()) => UnlinkOutcome::Removed(Ok(())),
-            Err(error) => UnlinkOutcome::Unchanged(error),
-        }
-    }
-
-    fn rename(
-        &self,
-        src_name: &str,
-        dst_dir: &DirNode,
-        dst_name: &str,
-        options: RenameOptions,
-    ) -> VfsResult<()> {
-        self.rename_with_publication(src_name, dst_dir, dst_name, options, &mut |_| {})
-            .map(|_| ())
-    }
-
-    fn rename_with_publication(
-        &self,
-        src_name: &str,
-        dst_dir: &DirNode,
-        dst_name: &str,
-        options: RenameOptions,
-        publish: &mut dyn FnMut(RenameCommit),
-    ) -> VfsResult<Option<RenameCommit>> {
-        if options.exchange() || options.whiteout() {
-            if self.fs.ordered_names.is_some() {
-                publish(RenameCommit::Unchanged);
-            }
-            return Err(VfsError::OperationNotSupported);
-        }
-        let dst_node = dst_dir.downcast::<Self>()?;
-        let _source_claim = self.claim(src_name)?;
-        if Arc::ptr_eq(&self.inode, &dst_node.inode) && src_name == dst_name {
-            self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
-            return if options.no_replace() {
-                Err(VfsError::AlreadyExists)
-            } else {
-                Ok(Some(RenameCommit::Unchanged))
-            };
-        }
-        let _target_claim = dst_node.claim(dst_name)?;
-
-        if let Ok(entry) = dst_node.lookup(axfs_ng_vfs::path::ValidatedName::parse(dst_name)?) {
-            let src_entry = self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
-            if options.no_replace() {
-                return Err(VfsError::AlreadyExists);
-            }
-            if entry.inode() == src_entry.inode() {
-                return Ok(Some(RenameCommit::Unchanged));
-            }
-        }
-
-        self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
-        let (source, replaced) = self.move_link(src_name, &dst_node, dst_name)?;
-        Ok(Some(RenameCommit::Moved { source, replaced }))
+    fn lookup(&self, _name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        // Standalone callers must use DirNode's transaction-aware entry point.
+        Err(VfsError::OperationNotSupported)
     }
 }
 
@@ -1159,11 +950,8 @@ impl MemoryNode {
         let inode = target.inode.clone();
         let node_type = inode.metadata.lock_irqsave().node_type;
         let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        let mut link = InodeRef::new_hard_link(self.fs.clone(), &inode, cookie)?;
+        let link = InodeRef::new_hard_link(self.fs.clone(), &inode, cookie)?;
         let entry = self.new_entry(name, node_type, inode)?;
-        if self.fs.ordered_names.is_some() {
-            link.published = Some(entry.downgrade());
-        }
         let key = name.into();
         let retired = dir.entries.lock_irqsave().insert(key, link);
         drop(retired);
