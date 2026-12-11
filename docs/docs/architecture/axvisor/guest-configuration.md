@@ -31,7 +31,7 @@ sidebar_label: "客户机配置"
 
 ## 2. 从 TOML 到设备图
 
-`GuestConfig::from_toml()` 的顺序固定在 `axvmconfig/src/lib.rs`：先调用 `toml::from_str`，再执行 `validate_boot_config()` 和 `GuestDevices::validate()`，最后记录用户提供的 `memory_regions` 数量。这个计数不序列化，用于 boot prepare 区分用户内存和准备阶段追加的区域。
+`GuestConfig::from_toml()` 的顺序固定在 `axvmconfig/src/lib.rs`：先调用 `toml::from_str`，再执行 `validate_boot_config()`、`validate_memory_region_sources()` 和 `GuestDevices::validate()`，最后记录用户提供的 `memory_regions` 数量。这个计数不序列化，用于 boot prepare 区分用户内存和准备阶段追加的区域。
 
 ```mermaid
 flowchart LR
@@ -120,7 +120,9 @@ memory_regions = [
 ]
 ```
 
-`identity` 使用实际获得的 HPA 作为 GPA，`physical_range` 为半开区间。`source = "assigned"` 必须通过 `region` 指向平台实际授予的命名 RAM owner，不能以 `gpa` 猜宿主位置。旧数字 RAM 模式及 flags 魔数不再使用。整段物理授权、对齐及镜像和 DTB 的最终落点在 prepare 中校验；上例不证明任何板卡能提供该 HPA 范围。
+`identity` 使用实际获得的 HPA 作为 GPA，`physical_range` 为半开区间。`source = "assigned"` 必须通过 `region` 指向平台实际授予的命名 RAM owner，不能以 `gpa` 猜宿主位置；在没有真实 provider 签发 lease 之前，这类配置在解析阶段就被显式拒绝，不会退回成普通 reserved 映射。
+
+旧的数字记录 `[gpa, size, flags, map_type]` 暂时仍被接受，只用于尚未取得具名证据的历史区域（典型是依赖宿主保留区的 `map_type = 2` 条目），它们在运行时保持原有映射语义，不被解释成 `assigned`。新写或已核对过宿主席位的配置应改用具名记录；数字形式待对应硬件证据逐条迁移完成后再删除。整段物理授权、对齐及镜像和 DTB 的最终落点在 prepare 中校验；上例不证明任何板卡能提供该 HPA 范围。
 
 ### 3.3 启动协议矩阵
 

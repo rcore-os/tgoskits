@@ -2,7 +2,7 @@
 
 use std::vec::Vec;
 
-use axvmconfig::{GuestConfig, VmMemMappingType};
+use axvmconfig::GuestConfig;
 use fdt_edit::Fdt;
 
 use super::device::node_enabled;
@@ -13,8 +13,8 @@ pub(super) fn validate_configured(fdt: &Fdt, config: &GuestConfig) -> AxVmResult
         .kernel
         .memory_regions
         .iter()
-        .filter(|region| region.map_type != VmMemMappingType::MapIdentical)
-        .map(|region| checked_range(region.gpa as u64, region.size as u64))
+        .filter_map(|region| region.configured_range())
+        .map(|(base, end)| checked_range(base, end - base))
         .collect::<AxVmResult<Vec<_>>>()?;
     // Identity allocations acquire their GPA from the allocator. Only the
     // runtime check can decide coverage, but malformed reservations fail now.
@@ -22,7 +22,7 @@ pub(super) fn validate_configured(fdt: &Fdt, config: &GuestConfig) -> AxVmResult
         .kernel
         .memory_regions
         .iter()
-        .any(|region| region.map_type == VmMemMappingType::MapIdentical);
+        .any(|region| region.is_identity());
     validate(fdt, &regions, deferred)
 }
 

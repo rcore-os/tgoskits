@@ -245,12 +245,15 @@ mod tests {
         let config = AxVMConfig::new(AxVMConfigParams {
             id: 1,
             phys_cpu_ls: PhysCpuList::new(1, None, None),
-            memory_regions: vec![VmMemConfig {
-                gpa: 0x8000_0000,
-                size: 0x2000,
-                flags: 0x7,
-                map_type: VmMemMappingType::MapIdentical,
-            }],
+            memory_regions: vec![
+                VmMemConfig {
+                    gpa: 0x8000_0000,
+                    size: 0x2000,
+                    flags: 0x7,
+                    map_type: VmMemMappingType::MapIdentical,
+                }
+                .into(),
+            ],
             ..Default::default()
         });
         let nodes = vec![DeviceNodeSpec::virtual_device(

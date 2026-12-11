@@ -302,8 +302,7 @@ fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> Arc<[FwCfgRamRegion]> {
     let mut regions = loader
         .config
         .kernel
-        .memory_regions
-        .iter()
+        .legacy_memory_regions()
         .filter(|region| region.map_type == VmMemMappingType::MapAlloc && region.size != 0)
         .map(|region| FwCfgRamRegion {
             base: region.gpa as u64,
@@ -403,7 +402,7 @@ fn build_boot_params(
         firmware.direct_acpi.load_gpa() as usize,
         firmware.direct_acpi.bytes().len(),
     ));
-    for memory in &loader.config.kernel.memory_regions {
+    for memory in loader.config.kernel.legacy_memory_regions() {
         if memory.map_type == VmMemMappingType::MapAlloc {
             builder.add_ram_range(linux::X86LinuxRange::new(memory.gpa, memory.size));
         }

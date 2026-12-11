@@ -650,8 +650,7 @@ fn load_uefi_firmware_image(loader: &mut ImageLoaderCore<'_>, firmware: &[u8]) -
     let flash_len = loader
         .config
         .kernel
-        .memory_regions
-        .iter()
+        .legacy_memory_regions()
         .find(|region| region.gpa == load_gpa.as_usize())
         .map_or(firmware.len(), |region| region.size);
     fill_vm_region(load_gpa, flash_len, 0xff, &mut *loader.vm)?;

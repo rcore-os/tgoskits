@@ -22,6 +22,7 @@ pub use axvm_types::{
     AddressSpacePolicy, GuestPhysAddr, HostAddressAssignment, HostDeviceAssignment,
     HostPortAssignment, ReservedAddressConfig, VMBootProtocol, VmMemConfig, VmMemMappingType,
 };
+pub use axvmconfig::MemoryRegionConfig;
 use axvmconfig::VirtualDeviceRequest;
 
 use crate::{arch::current::CurrentArch, architecture::MachinePlatform, machine::*};
@@ -95,7 +96,7 @@ pub struct AxVMConfig {
     reserved_address_ranges: Vec<ReservedAddressConfig>,
     pass_through_ports: Vec<HostPortAssignment>,
     address_space_policy: AddressSpacePolicy,
-    memory_regions: Vec<VmMemConfig>,
+    memory_regions: Vec<MemoryRegionConfig>,
     boot_policy: GuestBootPolicy,
     // Physical interrupt sources forwarded to the guest in passthrough mode.
     passthrough_irq_list: Vec<PassthroughInterrupt>,
@@ -125,7 +126,7 @@ pub struct AxVMConfigParams {
     pub reserved_address_ranges: Vec<ReservedAddressConfig>,
     pub pass_through_ports: Vec<HostPortAssignment>,
     pub address_space_policy: AddressSpacePolicy,
-    pub memory_regions: Vec<VmMemConfig>,
+    pub memory_regions: Vec<MemoryRegionConfig>,
     pub boot_policy: GuestBootPolicy,
     /// Machine-owned virtual serial resources.
     pub serial_profile: Option<GuestSerialProfile>,
@@ -288,12 +289,12 @@ impl AxVMConfig {
     }
 
     /// Returns configurations related to VM memory regions.
-    pub fn memory_regions(&self) -> &[VmMemConfig] {
+    pub fn memory_regions(&self) -> &[MemoryRegionConfig] {
         &self.memory_regions
     }
 
     /// Replaces configurations related to VM memory regions.
-    pub fn set_memory_regions(&mut self, memory_regions: Vec<VmMemConfig>) {
+    pub fn set_memory_regions(&mut self, memory_regions: Vec<MemoryRegionConfig>) {
         self.memory_regions = memory_regions;
     }
 
@@ -575,16 +576,17 @@ mod tests {
         let reserved_memory = memory_region(0x110000, 0x10000, VmMemMappingType::MapReserved);
         let mut config = AxVMConfig::default_for_test(1, "linux");
 
-        config.set_memory_regions(vec![main_memory.clone()]);
+        config.set_memory_regions(vec![main_memory.clone().into()]);
         assert_eq!(config.memory_regions().len(), 1);
 
-        config.set_memory_regions(vec![main_memory, reserved_memory]);
+        config.set_memory_regions(vec![main_memory.into(), reserved_memory.into()]);
 
         let regions = config.memory_regions();
         assert_eq!(regions.len(), 2);
-        assert_eq!(regions[1].gpa, 0x110000);
-        assert_eq!(regions[1].size, 0x10000);
-        assert_eq!(regions[1].map_type, VmMemMappingType::MapReserved);
+        let reserved = regions[1].legacy().expect("reserved stays a legacy record");
+        assert_eq!(reserved.gpa, 0x110000);
+        assert_eq!(reserved.size, 0x10000);
+        assert_eq!(reserved.map_type, VmMemMappingType::MapReserved);
     }
 
     #[cfg(target_arch = "x86_64")]

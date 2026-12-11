@@ -191,6 +191,15 @@ pub(crate) trait HostMemory {
     fn phys_to_virt(&self, paddr: HostPhysAddr) -> HostVirtAddr;
 
     /// Convert a host virtual address to a host physical address.
+    ///
+    /// Only the x86 machine model still asks for this conversion; guest RAM
+    /// records its served host physical start instead of translating the
+    /// virtual view back.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "loongarch64",
+        target_arch = "riscv64"
+    ))]
     fn virt_to_phys(&self, vaddr: HostVirtAddr) -> HostPhysAddr;
 }
 

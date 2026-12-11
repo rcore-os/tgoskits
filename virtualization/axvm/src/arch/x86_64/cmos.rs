@@ -9,6 +9,7 @@ pub(super) fn guest_low_memory_size(config: &AxVMConfig) -> AxVmResult<u64> {
     config
         .memory_regions()
         .iter()
+        .filter_map(|region| region.legacy())
         .filter(|region| region.map_type == VmMemMappingType::MapAlloc && region.gpa == 0)
         .map(|region| {
             u64::try_from(region.size)

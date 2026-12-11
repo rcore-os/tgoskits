@@ -54,7 +54,10 @@ fn parses_structured_guest_config() {
     assert_eq!(config.kernel.entry_point, 0xdeadbeef);
     assert_eq!(config.kernel.configured_memory_region_count, 1);
     assert_eq!(
-        config.kernel.memory_regions[0].map_type,
+        config.kernel.memory_regions[0]
+            .legacy()
+            .expect("positional record")
+            .map_type,
         VmMemMappingType::MapIdentical
     );
 
@@ -404,4 +407,137 @@ fn boot_config_validation_preserves_typed_errors() {
 fn rejects_invalid_toml_with_public_error() {
     let result = GuestConfig::from_toml("[base");
     assert!(matches!(result, Err(AxVmConfigError::TomlParse { .. })));
+}
+
+fn config_with_memory_regions(records: &str) -> String {
+    format!(
+        r#"
+[base]
+id = 1
+name = "named-ram"
+guest_type = "passthrough"
+cpu_num = 1
+
+[kernel]
+entry_point = 0x4008_0000
+kernel_path = "guest.bin"
+kernel_load_addr = 0x4008_0000
+memory_regions = [
+{records}
+]
+"#
+    )
+}
+
+#[test]
+fn named_and_positional_records_share_one_ordered_list() {
+    let text = config_with_memory_regions(
+        r#"    [0xb000_0000, 0x1000_0000, 0x7, 2],
+    { gpa = 0x4000_0000, size = 0x20_0000, physical_range = [0x4000_0000, 0x4020_0000] },
+    { size = 0x2000_0000, placement = "identity" },"#,
+    );
+    let config = GuestConfig::from_toml(&text).unwrap();
+
+    assert_eq!(config.kernel.memory_regions.len(), 3);
+    assert_eq!(config.kernel.configured_memory_region_count, 3);
+
+    let legacy = config.kernel.memory_regions[0]
+        .legacy()
+        .expect("first entry stays positional");
+    assert_eq!(legacy.gpa, 0xb000_0000);
+    assert_eq!(legacy.map_type, VmMemMappingType::MapReserved);
+
+    let named = config.kernel.memory_regions[1]
+        .named()
+        .expect("second entry is named");
+    assert_eq!(
+        named.fixed_gpa().map(|gpa| gpa.as_usize()),
+        Some(0x4000_0000)
+    );
+    assert_eq!(named.size_bytes(), 0x20_0000);
+    match named.source() {
+        RamSource::Allocate { constraints } => {
+            assert_eq!(constraints.alignment(), 0x20_0000);
+            let range = constraints.physical_range().expect("window is configured");
+            assert_eq!(
+                (range.start.as_usize(), range.end.as_usize()),
+                (0x4000_0000, 0x4020_0000)
+            );
+        }
+        other => panic!("expected an allocation, got {other:?}"),
+    }
+    assert!(
+        named.permissions().read() && named.permissions().write() && named.permissions().execute()
+    );
+
+    let identity = config.kernel.memory_regions[2]
+        .named()
+        .expect("third entry is named");
+    assert_eq!(identity.placement(), GuestPlacement::Identity);
+    assert!(identity.fixed_gpa().is_none());
+    match identity.source() {
+        RamSource::Allocate { constraints } => {
+            assert_eq!(constraints.alignment(), 2 * 1024 * 1024);
+            assert!(constraints.physical_range().is_none());
+        }
+        other => panic!("expected an allocation, got {other:?}"),
+    }
+}
+
+#[test]
+fn named_record_rejects_modifiers_of_another_source_or_placement() {
+    let identity_with_gpa = config_with_memory_regions(
+        r#"    { gpa = 0x4000_0000, size = 0x20_0000, placement = "identity" },"#,
+    );
+    assert!(GuestConfig::from_toml(&identity_with_gpa).is_err());
+
+    let fixed_without_gpa =
+        config_with_memory_regions(r#"    { size = 0x20_0000, placement = "fixed" },"#);
+    assert!(GuestConfig::from_toml(&fixed_without_gpa).is_err());
+
+    let assigned_with_range = config_with_memory_regions(
+        r#"    { size = 0x20_0000, source = "assigned", region = "dram", physical_range = [0x0, 0x1000] },"#,
+    );
+    assert!(GuestConfig::from_toml(&assigned_with_range).is_err());
+
+    let allocated_with_region = config_with_memory_regions(
+        r#"    { gpa = 0x4000_0000, size = 0x20_0000, region = "dram" },"#,
+    );
+    assert!(GuestConfig::from_toml(&allocated_with_region).is_err());
+
+    let unknown_field =
+        config_with_memory_regions(r#"    { gpa = 0x4000_0000, size = 0x20_0000, cache = "wb" },"#);
+    assert!(GuestConfig::from_toml(&unknown_field).is_err());
+
+    let misaligned_range = config_with_memory_regions(
+        r#"    { gpa = 0x4000_0000, size = 0x20_0000, physical_range = [0x4000_0800, 0x4020_0000] },"#,
+    );
+    assert!(GuestConfig::from_toml(&misaligned_range).is_err());
+
+    let narrow_range = config_with_memory_regions(
+        r#"    { gpa = 0x4000_0000, size = 0x20_0000, physical_range = [0x4000_0000, 0x4010_0000] },"#,
+    );
+    assert!(GuestConfig::from_toml(&narrow_range).is_err());
+}
+
+#[test]
+fn assigned_region_without_a_provider_is_rejected() {
+    let text = config_with_memory_regions(
+        r#"    { gpa = 0x4000_0000, size = 0x20_0000, source = "assigned", region = "dram" },"#,
+    );
+    assert!(matches!(
+        GuestConfig::from_toml(&text),
+        Err(AxVmConfigError::UnsupportedGuestRamSource { .. })
+    ));
+}
+
+#[test]
+fn named_record_round_trips_through_serialization() {
+    let text = config_with_memory_regions(
+        r#"    { gpa = 0x4000_0000, size = 0x20_0000, physical_range = [0x4000_0000, 0x4020_0000], permissions = { execute = false } },"#,
+    );
+    let config = GuestConfig::from_toml(&text).unwrap();
+    let encoded = toml::to_string(&config).unwrap();
+    let again = GuestConfig::from_toml(&encoded).unwrap();
+    assert_eq!(config.kernel.memory_regions, again.kernel.memory_regions);
 }

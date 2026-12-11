@@ -77,8 +77,7 @@ fn passthrough_range_is_occupied(
 ) -> bool {
     vm_create_config
         .kernel
-        .memory_regions
-        .iter()
+        .legacy_memory_regions()
         .any(|memory| ranges_overlap(range.base, range.size, memory.gpa, memory.size))
 }
 

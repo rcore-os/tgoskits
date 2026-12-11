@@ -3,7 +3,8 @@
 use std::{alloc::Layout, vec::Vec};
 
 use axaddrspace::MappingFlags;
-use axvm_types::{GuestPhysAddr, VmMemConfig, VmMemMappingType};
+use axvm_types::{GuestPhysAddr, GuestRamRequest, RamSource, VmMemConfig, VmMemMappingType};
+use axvmconfig::MemoryRegionConfig;
 
 use super::{AxVM, VMMemoryRegion};
 use crate::{AxVmResult, ax_err_type};
@@ -53,6 +54,7 @@ pub(crate) trait MemoryRegionMapper {
         gpa: Option<GuestPhysAddr>,
         flags: MappingFlags,
     ) -> AxVmResult;
+    fn allocate_ram_request(&mut self, request: &GuestRamRequest) -> AxVmResult<()>;
 }
 
 impl MemoryRegionMapper for AxVM {
@@ -76,15 +78,19 @@ impl MemoryRegionMapper for AxVM {
     ) -> AxVmResult {
         self.map_reserved_memory_region(layout, gpa, flags)
     }
+
+    fn allocate_ram_request(&mut self, request: &GuestRamRequest) -> AxVmResult<()> {
+        self.allocate_ram_request(request)
+    }
 }
 
 pub(crate) struct MemoryLayoutBuilder<'a, M: MemoryRegionMapper + ?Sized> {
     mapper: &'a mut M,
-    configs: &'a [VmMemConfig],
+    configs: &'a [MemoryRegionConfig],
 }
 
 impl<'a, M: MemoryRegionMapper + ?Sized> MemoryLayoutBuilder<'a, M> {
-    pub(crate) const fn new(mapper: &'a mut M, configs: &'a [VmMemConfig]) -> Self {
+    pub(crate) const fn new(mapper: &'a mut M, configs: &'a [MemoryRegionConfig]) -> Self {
         Self { mapper, configs }
     }
 
@@ -95,16 +101,29 @@ impl<'a, M: MemoryRegionMapper + ?Sized> MemoryLayoutBuilder<'a, M> {
         }
 
         for config in self.configs {
-            let plan = MemoryRegionPlan::from_config(config)?;
-            if plan.maps_reserved_memory() {
-                self.mapper.map_reserved_memory_region(
-                    plan.layout(),
-                    plan.configured_gpa(),
-                    plan.flags,
-                )?;
-            } else {
-                self.mapper
-                    .allocate_memory_region(plan.layout(), plan.configured_gpa())?;
+            match config {
+                MemoryRegionConfig::Legacy(config) => {
+                    let plan = MemoryRegionPlan::from_config(config)?;
+                    if plan.maps_reserved_memory() {
+                        self.mapper.map_reserved_memory_region(
+                            plan.layout(),
+                            plan.configured_gpa(),
+                            plan.flags,
+                        )?;
+                    } else {
+                        self.mapper
+                            .allocate_memory_region(plan.layout(), plan.configured_gpa())?;
+                    }
+                }
+                MemoryRegionConfig::Named(request) => {
+                    if matches!(request.source(), RamSource::Assigned { .. }) {
+                        return Err(ax_err_type!(
+                            Unsupported,
+                            "assigned guest RAM needs a platform owner that signs a lease"
+                        ));
+                    }
+                    self.mapper.allocate_ram_request(request)?;
+                }
             }
         }
 
@@ -187,6 +206,7 @@ mod tests {
             self.regions.borrow_mut().push(VMMemoryRegion {
                 gpa,
                 hva: gpa.as_usize().into(),
+                hpa: gpa.as_usize().into(),
                 layout,
                 needs_dealloc: true,
             });
@@ -206,8 +226,25 @@ mod tests {
             self.regions.borrow_mut().push(VMMemoryRegion {
                 gpa,
                 hva: gpa.as_usize().into(),
+                hpa: gpa.as_usize().into(),
                 layout,
                 needs_dealloc: false,
+            });
+            Ok(())
+        }
+
+        fn allocate_ram_request(&mut self, request: &GuestRamRequest) -> AxVmResult<()> {
+            let size = request.size_bytes();
+            let gpa = request
+                .fixed_gpa()
+                .unwrap_or_else(|| GuestPhysAddr::from(0x6000_0000));
+            let layout = Layout::from_size_align(size, 0x20_0000).unwrap();
+            self.regions.borrow_mut().push(VMMemoryRegion {
+                gpa,
+                hva: gpa.as_usize().into(),
+                hpa: 0x1_0000_0000usize.into(),
+                layout,
+                needs_dealloc: true,
             });
             Ok(())
         }
@@ -261,12 +298,15 @@ mod tests {
     #[test]
     fn prepare_memory_layout_maps_configured_reserved_region_once() {
         let mut mapper = FakeMemoryMapper::default();
-        let configs = vec![VmMemConfig {
-            gpa: 0x4000_0000,
-            size: 0x20_0000,
-            flags: MappingFlags::READ.bits(),
-            map_type: VmMemMappingType::MapReserved,
-        }];
+        let configs = vec![
+            VmMemConfig {
+                gpa: 0x4000_0000,
+                size: 0x20_0000,
+                flags: MappingFlags::READ.bits(),
+                map_type: VmMemMappingType::MapReserved,
+            }
+            .into(),
+        ];
         let mut builder = MemoryLayoutBuilder::new(&mut mapper, &configs);
 
         let layout = builder.prepare().unwrap();
@@ -277,5 +317,31 @@ mod tests {
         assert_eq!(again.regions().len(), 1);
         assert_eq!(mapper.map_reserved_calls.get(), 1);
         assert_eq!(mapper.reserved_flags.get(), Some(MappingFlags::READ));
+    }
+
+    #[test]
+    fn prepare_memory_layout_reaches_the_named_allocation_path() {
+        let request = GuestRamRequest::try_new(
+            core::num::NonZeroUsize::new(0x20_0000).unwrap(),
+            RamSource::Allocate {
+                constraints: axvm_types::PageConstraints::from_bounds(
+                    0x20_0000,
+                    Some((0x4000_0000, 0x4020_0000)),
+                ),
+            },
+            axvm_types::GuestPlacement::Fixed(GuestPhysAddr::from(0x4000_0000)),
+            axvm_types::GuestPermissions::read_write_execute(),
+        )
+        .unwrap();
+        let configs = vec![MemoryRegionConfig::Named(request)];
+        let mut mapper = FakeMemoryMapper::default();
+
+        let layout = MemoryLayoutBuilder::new(&mut mapper, &configs)
+            .prepare()
+            .unwrap();
+
+        assert_eq!(layout.main_memory().gpa, GuestPhysAddr::from(0x4000_0000));
+        assert_eq!(layout.main_memory().host_paddr(), 0x1_0000_0000usize.into());
+        assert!(!layout.main_memory().is_identical());
     }
 }

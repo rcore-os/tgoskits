@@ -196,8 +196,7 @@ fn align_reserved_region_4k(gpa: usize, size: usize) -> Option<(usize, usize)> {
 fn reserved_memory_regions(crate_cfg: &GuestConfig) -> impl Iterator<Item = &VmMemConfig> {
     crate_cfg
         .kernel
-        .memory_regions
-        .iter()
+        .legacy_memory_regions()
         .filter(|region| region.map_type == VmMemMappingType::MapReserved)
 }
 
