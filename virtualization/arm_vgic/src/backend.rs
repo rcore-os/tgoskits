@@ -315,9 +315,21 @@ pub trait GicV3Backend: Send + Sync {
     #[cfg(feature = "rt-trace")]
     fn trace_vcpu_lock(&self, _vcpu: GicVcpuId, _wait: u64, _hold: u64) {}
 
-    /// Receives the number of resident and selected deliveries for one refill.
+    /// Receives acquisition and hold times for a shared delivery record.
     #[cfg(feature = "rt-trace")]
-    fn trace_refill(&self, _vcpu: GicVcpuId, _resident: usize, _loaded: usize, _elapsed: u64) {}
+    fn trace_shared_irq_lock(&self, _intid: IntId, _wait: u64, _hold: u64) {}
+
+    /// Receives examined, selected and spilled delivery counts and elapsed ticks.
+    #[cfg(feature = "rt-trace")]
+    fn trace_refill(
+        &self,
+        _vcpu: GicVcpuId,
+        _examined: usize,
+        _loaded: usize,
+        _spilled: usize,
+        _elapsed: u64,
+    ) {
+    }
 
     /// Loads saved ICH state before guest entry.
     fn load_cpu_interface(

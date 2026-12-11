@@ -588,8 +588,8 @@ fn trace_capture(args: &[String]) {
             for record in cpu.records {
                 writeln!(
                     file,
-                    "{} {:?} {} {}",
-                    record.counter, record.event, record.a, record.b
+                    "{} {:?} {} {} {}",
+                    record.counter, record.event, record.a, record.b, record.elapsed
                 )?;
             }
         }

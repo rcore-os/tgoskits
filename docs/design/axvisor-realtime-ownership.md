@@ -48,6 +48,6 @@ vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表�
 
 ### 3.3 追踪记录
 
-AArch64 构建可启用 `rt-trace`。在 Axvisor shell 执行 `rt-trace start 100` 后开始采样。每个 CPU 先保留最近事件，硬定时器回调迟到或记录的临界区超过 100 微秒时，再保留 128 条事件并冻结该 CPU 的缓冲区。省略阈值会保留循环记录。采样结束后执行 `rt-trace stop /tmp/rt-trace.txt`，文件记录计数器频率、各 CPU 的覆盖和冻结丢弃计数，以及定时器、IRQ、VGIC、WFI 和串口事件。普通构建不包含这些记录代码。
+AArch64 构建可启用 `rt-trace`。在 Axvisor shell 执行 `rt-trace start 100` 后开始采样。每个 CPU 先保留最近事件，硬定时器回调迟到或记录的临界区超过 100 微秒时，再保留 128 条事件并冻结该 CPU 的缓冲区。省略阈值会保留循环记录。采样结束后执行 `rt-trace stop /tmp/rt-trace.txt`，文件记录计数器频率、各 CPU 的覆盖和冻结丢弃计数，以及定时器、IRQ、VGIC、WFI 和串口事件。事件行包含计数器、事件名、两个事件参数及耗时。锁事件记录 vCPU ID 或 INTID、等待时间以及等待与持锁时间之和。补充 LR 的事件记录 vCPU ID、实际检查次数、选中数、回退数和耗时。vCPU 执行事件标记入客前所在 CPU，迁核事件另带上次执行的 CPU。普通构建不包含这些记录代码。
 
 完整验收和回归矩阵见 [PR #3285 实施方案](https://github.com/rcore-os/tgoskits/pull/3285#issuecomment-7612191760)。

@@ -897,6 +897,36 @@ impl Drop for DeliveryTrace<'_> {
     }
 }
 
+#[cfg(feature = "rt-trace")]
+struct SharedIrqTrace<'a> {
+    backend: &'a dyn crate::GicV3Backend,
+    intid: IntId,
+    acquired: u64,
+    wait: u64,
+}
+
+#[cfg(feature = "rt-trace")]
+impl SharedIrqTrace<'_> {
+    fn acquired(backend: &dyn crate::GicV3Backend, intid: IntId, start: u64) -> SharedIrqTrace<'_> {
+        let acquired = backend.trace_counter();
+        SharedIrqTrace {
+            backend,
+            intid,
+            acquired,
+            wait: acquired.wrapping_sub(start),
+        }
+    }
+}
+
+#[cfg(feature = "rt-trace")]
+impl Drop for SharedIrqTrace<'_> {
+    fn drop(&mut self) {
+        let hold = self.backend.trace_counter().wrapping_sub(self.acquired);
+        self.backend
+            .trace_shared_irq_lock(self.intid, self.wait, hold);
+    }
+}
+
 impl VcpuDelivery<'_> {
     fn local_irq(
         &mut self,
@@ -1025,10 +1055,14 @@ impl VcpuDelivery<'_> {
     ) -> Result<(), LoadPathFailure> {
         let intid = entry.intid();
         let (state, priority) = if let IntId::Spi(spi) = intid {
+            #[cfg(feature = "rt-trace")]
+            let started = self.trace.backend.trace_counter();
             let mut record = self
                 .distributor
                 .interrupt(spi)
                 .map_err(|_| LoadPathFailure::InvalidSpi { spi })?;
+            #[cfg(feature = "rt-trace")]
+            let _timing = SharedIrqTrace::acquired(self.trace.backend, intid, started);
             let state = record.synchronize_inflight(entry.state());
             if state == InterruptState::Pending && entry.backing() == ListRegisterBacking::Software
             {
@@ -1047,6 +1081,8 @@ impl VcpuDelivery<'_> {
             (state, record.priority())
         } else if let IntId::Lpi(lpi) = intid {
             let (state, priority, target) = {
+                #[cfg(feature = "rt-trace")]
+                let started = self.trace.backend.trace_counter();
                 let mut record = self
                     .state
                     .lpi(lpi)
@@ -1055,6 +1091,8 @@ impl VcpuDelivery<'_> {
                         lpi,
                     })?
                     .lock_irqsave();
+                #[cfg(feature = "rt-trace")]
+                let _timing = SharedIrqTrace::acquired(self.trace.backend, intid, started);
                 let state = record.interrupt.synchronize_inflight(entry.state());
                 let target = record.target;
                 let priority = record.interrupt.priority();
@@ -1092,22 +1130,15 @@ impl VcpuDelivery<'_> {
 
     pub(super) fn refill(&mut self) -> Result<CpuInterfaceState, LoadPathFailure> {
         #[cfg(feature = "rt-trace")]
-        let before = (
-            self.trace.backend.trace_counter(),
-            self.state
-                .cpu_interface()
-                .list_registers()
-                .iter()
-                .flatten()
-                .count(),
-        );
+        let started = self.trace.backend.trace_counter();
         let refill = self.state.refill_list_registers();
         #[cfg(feature = "rt-trace")]
         self.trace.backend.trace_refill(
             self.vcpu,
-            before.1,
+            refill.examined,
             refill.loaded().count(),
-            self.trace.backend.trace_counter().wrapping_sub(before.0),
+            refill.spilled_pending().count(),
+            self.trace.backend.trace_counter().wrapping_sub(started),
         );
         for intid in refill.spilled_pending() {
             self.with_irq(

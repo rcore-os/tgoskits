@@ -427,6 +427,8 @@ fn run_owner(
     });
     // Hardware is initialized, but the control owner has not opened admission.
     let mut parked = true;
+    #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+    let mut last_host_cpu = None;
     let outcome = loop {
         if port.signals.stop_requested() {
             break VcpuExitOutcome::Stopped;
@@ -556,6 +558,19 @@ fn run_owner(
             if parked || !task.entry.admission.load(Ordering::Acquire) {
                 port.wait_control(&task.entry);
                 continue;
+            }
+            #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+            {
+                use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+                let cpu = crate::host::task::current_cpu_id();
+                let vm = port.instance.run.vm().vm_id() as u64;
+                let vcpu = port.instance.vcpu_id as u64;
+                if let Some(previous) = last_host_cpu.replace(cpu)
+                    && previous != cpu
+                {
+                    record(Event::VcpuMigration, (vm << 32) | vcpu, previous as u64);
+                }
+                record(Event::VcpuRun, vm, vcpu);
             }
             let result = task
                 .services

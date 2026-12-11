@@ -138,6 +138,8 @@ impl QueuedDelivery {
 /// Both lists hold at most one entry per list register, so they are fixed
 /// arrays: a CPU-pinned refill neither allocates nor frees its output.
 pub(crate) struct RefillOutcome {
+    #[cfg(feature = "rt-trace")]
+    pub(crate) examined: usize,
     loaded: [Option<IntId>; MAX_REFILL_OUTCOME],
     spilled_pending: [Option<IntId>; MAX_REFILL_OUTCOME],
 }
@@ -146,6 +148,8 @@ impl RefillOutcome {
     /// Builds an empty outcome for a refill with nothing to rank.
     fn empty() -> Self {
         Self {
+            #[cfg(feature = "rt-trace")]
+            examined: 0,
             loaded: [None; MAX_REFILL_OUTCOME],
             spilled_pending: [None; MAX_REFILL_OUTCOME],
         }
@@ -606,6 +610,10 @@ impl VcpuInterruptState {
             // Keep resident deliveries ahead of equally-ranked queued ones.
             // Reverse insertion at the front preserves the original LR order.
             for entry in previous.iter().rev().flatten() {
+                #[cfg(feature = "rt-trace")]
+                {
+                    outcome.examined += 1;
+                }
                 self.deliveries.push(
                     QueuedDelivery::from_list_register(*entry),
                     entry.priority(),
@@ -613,6 +621,10 @@ impl VcpuInterruptState {
                 );
             }
             for (slot, loaded) in lrs.iter_mut().zip(&mut outcome.loaded) {
+                #[cfg(feature = "rt-trace")]
+                {
+                    outcome.examined += 1;
+                }
                 *slot = self.deliveries.pop().map(|(delivery, priority)| {
                     *loaded = Some(delivery.intid());
                     delivery.list_register(priority)

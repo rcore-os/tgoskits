@@ -34,6 +34,8 @@ pub enum Event {
     VmExit,
     /// A vCPU delivery lock was acquired and released.
     VcpuLock,
+    /// A shared SPI or LPI record was acquired and released.
+    SharedIrqLock,
     /// The resident and selected LR counts for one refill.
     Refill,
     /// A vCPU's task entered its WFI wait.
@@ -42,6 +44,10 @@ pub enum Event {
     VcpuKick,
     /// The owner running a new vCPU activation and its placement.
     VcpuPlacement,
+    /// A running vCPU task is about to attempt guest entry.
+    VcpuRun,
+    /// A running vCPU task changed CPU since its previous entry attempt.
+    VcpuMigration,
     /// A virtual UART published register work.
     UartMmio,
     /// The console worker accepted a UART output batch.
@@ -59,6 +65,8 @@ pub struct Record {
     pub a: u64,
     /// Second event parameter.
     pub b: u64,
+    /// Elapsed counter ticks, or zero for a point event.
+    pub elapsed: u64,
 }
 
 struct Ring {
@@ -81,6 +89,7 @@ impl Ring {
                 event: Event::EntryBegin,
                 a: 0,
                 b: 0,
+                elapsed: 0,
             }; CAPACITY],
         }
     }
@@ -158,6 +167,7 @@ pub fn record_span(event: Event, a: u64, b: u64, elapsed: u64) {
                 event,
                 a,
                 b,
+                elapsed,
             },
             threshold != 0 && elapsed >= threshold,
         );

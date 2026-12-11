@@ -172,18 +172,34 @@ impl GicV3Backend for AxvmVgicBackend {
 
     #[cfg(feature = "rt-trace")]
     fn trace_vcpu_lock(&self, vcpu: GicVcpuId, wait: u64, hold: u64) {
-        let _ = vcpu;
         super::rt_trace::record_span(
             super::rt_trace::Event::VcpuLock,
+            vcpu.raw() as u64,
             wait,
-            hold,
             wait.saturating_add(hold),
         );
     }
 
     #[cfg(feature = "rt-trace")]
-    fn trace_refill(&self, vcpu: GicVcpuId, resident: usize, loaded: usize, elapsed: u64) {
-        let counts = ((resident as u64) << 32) | loaded as u64;
+    fn trace_shared_irq_lock(&self, intid: IntId, wait: u64, hold: u64) {
+        super::rt_trace::record_span(
+            super::rt_trace::Event::SharedIrqLock,
+            u64::from(intid.raw()),
+            wait,
+            wait.saturating_add(hold),
+        );
+    }
+
+    #[cfg(feature = "rt-trace")]
+    fn trace_refill(
+        &self,
+        vcpu: GicVcpuId,
+        examined: usize,
+        loaded: usize,
+        spilled: usize,
+        elapsed: u64,
+    ) {
+        let counts = ((examined as u64) << 32) | ((loaded as u64) << 16) | spilled as u64;
         super::rt_trace::record_span(
             super::rt_trace::Event::Refill,
             vcpu.raw() as u64,
