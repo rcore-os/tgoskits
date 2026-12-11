@@ -25,22 +25,30 @@ use crate::{MmError, MmResult};
 ///
 /// Two lengths describe the storage, and they differ:
 ///
-/// * the logical length reported by `len()` is what an ABI publishes to peers.
-///   It may shorten the mapping, and the bytes between it and the mapped
-///   length must stay invisible.
+/// * the logical length reported by `len()` is the byte range an ABI publishes
+///   to peers and the only range that carries defined data. It may shorten the
+///   mapping.
 /// * the mapped length reported by `mapped_len()` is the whole page-aligned
 ///   mapping a consumer installs, one base page per requested page.
+///
+/// A shorter logical length does not make the remaining bytes unreachable from
+/// the CPU: a mapping of these pages still covers the in-page tail after `len()`,
+/// which is why the whole requested run is initialized as zeroed pages rather
+/// than only the published prefix. Only the rounded padding of the last
+/// allocator block stays outside both lengths, so no mapping ever describes it.
 ///
 /// # Contract
 ///
 /// The descriptors returned by `segments()` and `contiguous_segment()` are raw
 /// addresses, not borrows. A consumer that installs them in a page table,
 /// hands them to a device or exposes them to userspace must keep this owner
-/// alive and must not assume exclusive access: another agent may write the
-/// bytes at any time, so these pages must not back a Rust reference, slice or
-/// other value whose validity depends on exclusive access. CPU reads and
-/// writes use bounded raw operations that tolerate concurrent writers, or they
-/// take the gate returned by `access_gate()`.
+/// alive. Such a hand-off never becomes an exclusive Rust borrow of the bytes,
+/// and `access_gate()` excludes only the agents that use it: a CPU alias that
+/// does not participate in the gate, a userspace mapping for example, can still
+/// write these pages at any time. Raw CPU operations therefore have to tolerate
+/// concurrent writers, and the gate is no justification for forming an ordinary
+/// Rust reference, slice or other value whose validity depends on exclusive
+/// access.
 #[must_use = "dropping the owner releases the shared pages"]
 pub struct SharedBuffer {
     pages: OwnedPages,
@@ -55,11 +63,13 @@ impl SharedBuffer {
     /// than the allocation and must not describe more bytes than the request
     /// owns.
     ///
-    /// The requested pages are zeroed here, before any address leaves this
-    /// owner, so a later mapping never exposes another object's bytes. The
-    /// rounded padding of the last allocator block keeps its contents and is
-    /// never described either, because the kept descriptors end exactly at the
-    /// requested page count.
+    /// The whole requested page run is zeroed here, before any address leaves
+    /// this owner, so a later mapping of these pages cannot expose another
+    /// object's bytes. That includes the in-page tail a mapping can still reach
+    /// after `len`: it does not widen the logical range a device or an ABI peer
+    /// may use, and it never reaches the rounded padding of the last allocator
+    /// block, because the kept descriptors end exactly at the requested page
+    /// count.
     ///
     /// # Errors
     ///
@@ -67,24 +77,31 @@ impl SharedBuffer {
     /// or a logical length larger than the pages this allocation owns.
     /// [`MmError::BadState`] reports allocator descriptors that do not describe
     /// exactly those pages: an unaligned start, a range end that overflows, or
-    /// a truncated or padded run. A rejected buffer leaves the allocation with
-    /// its owner, whose destructor returns the pages.
+    /// a truncated or padded run. [`MmError::NoMemory`] reports a failed gate
+    /// allocation. A rejected buffer leaves the allocation with its owner, whose
+    /// destructor returns the pages.
     ///
-    /// # Fresh pages
+    /// # Safety
     ///
-    /// `pages` must be an allocation that no other agent can reach yet: no page
-    /// table entry, device, user mapping or other CPU has been given any of its
-    /// addresses. [`OwnedPages`] cannot check this by itself, because publishing
-    /// a [`PageSegment`] ends that exclusivity without telling the owner; the
-    /// same requirement guards its own initialization step. Handing over pages
-    /// that were already published would make the initialization below race the
-    /// existing writer.
+    /// The caller must guarantee both of the following.
     ///
-    /// The pages must also be the ordinary write-back frames this allocator
-    /// hands out, which is what makes `cpu_memory_type()` truthful. A
-    /// non-cacheable request needs a separate owner that can describe every
-    /// alias of its storage.
-    pub fn from_fresh_pages(mut pages: OwnedPages, len: NonZeroUsize) -> MmResult<Self> {
+    /// * No other agent can reach these pages yet: no page table entry, device,
+    ///   user mapping or other CPU has been given any of their addresses.
+    ///   [`OwnedPages`] cannot check this, because publishing a [`PageSegment`]
+    ///   ends that exclusivity without telling the owner. Taking over pages that
+    ///   are already published would let the initialization below race the
+    ///   existing writer, and nothing can restore freshness afterwards.
+    /// * These pages are ordinary write-back memory that every CPU alias,
+    ///   including the kernel direct map and any second-level mapping that
+    ///   exists right now, already maps with the canonical write-back
+    ///   attributes. This owner publishes `CpuMemoryType::WriteBack` for them
+    ///   and can neither inspect nor change an existing mapping, so pages that
+    ///   are mapped differently, or not mapped yet, would make that report
+    ///   false.
+    ///
+    /// A non-cacheable shared buffer needs a separate owner that can make the
+    /// same statement about every alias of its storage.
+    pub unsafe fn from_fresh_pages(mut pages: OwnedPages, len: NonZeroUsize) -> MmResult<Self> {
         // A request whose page count does not fit in bytes cannot be described,
         // so refuse it before deriving any address from it.
         let capacity = pages
@@ -125,14 +142,15 @@ impl SharedBuffer {
         if covered != capacity {
             return Err(MmError::BadState("shared buffer segment coverage"));
         }
-        // No other writer can reach these pages yet, so this initialization
-        // cannot race one and runs before any address is published.
+        // The gate must exist before any address leaves this owner. Allocating
+        // it before the initialization only avoids zeroing pages that a failed
+        // allocation returns immediately.
+        let access = Arc::try_new(DmaMemoryAccess::default()).map_err(|_| MmError::NoMemory)?;
+        // No other writer can reach these pages yet, per the caller's guarantee,
+        // so this initialization cannot race one and runs before any address is
+        // published.
         pages.zero();
-        Ok(Self {
-            pages,
-            len,
-            access: Arc::default(),
-        })
+        Ok(Self { pages, len, access })
     }
 
     /// The logical byte length this buffer publishes to peers.
