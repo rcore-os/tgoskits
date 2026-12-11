@@ -1,4 +1,9 @@
-use core::{alloc::Layout, cmp::PartialOrd, num::NonZeroU64, ptr::NonNull};
+use core::{
+    alloc::Layout,
+    cmp::PartialOrd,
+    num::{NonZeroU64, NonZeroUsize},
+    ptr::NonNull,
+};
 
 use derive_more::{
     Add, AddAssign, Debug, Display, Div, From, Into, Mul, MulAssign, Sub, SubAssign,
@@ -70,6 +75,8 @@ pub struct DmaConstraints {
     pub align: usize,
     pub boundary: Option<usize>,
     pub max_segment_size: Option<usize>,
+    /// Maximum number of device-visible segments one mapping may contain.
+    pub max_segments: Option<NonZeroUsize>,
 }
 
 /// Cache-coherency relationship between one DMA device and the CPU.
@@ -93,6 +100,7 @@ impl DmaConstraints {
             align: 1,
             boundary: None,
             max_segment_size: None,
+            max_segments: None,
         }
     }
 
@@ -108,6 +116,11 @@ impl DmaConstraints {
 
     pub const fn with_max_segment_size(mut self, max_segment_size: usize) -> Self {
         self.max_segment_size = Some(max_segment_size);
+        self
+    }
+
+    pub const fn with_max_segments(mut self, max_segments: NonZeroUsize) -> Self {
+        self.max_segments = Some(max_segments);
         self
     }
 }

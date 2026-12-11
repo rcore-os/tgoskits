@@ -369,6 +369,7 @@ impl DwMmc {
                     .unwrap_or(crate::dma::IDMAC_MAX_TRANSFER_SIZE)
                     .min(crate::dma::IDMAC_MAX_TRANSFER_SIZE),
             ),
+            max_segments: inherited.max_segments,
         };
         let dma = dma.with_constraints(constraints);
         let ring = IdmacRing::allocate(&dma)?;
