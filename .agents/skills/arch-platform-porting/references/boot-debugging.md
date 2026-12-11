@@ -287,6 +287,12 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 11. 启动参数与页表对其他处理器可见后才释放次处理器。
 12. someboot 的体系结构钩子负责唤醒传输。`somehal::power` 在调用前发布逐处理器 `KICKED`，等待次处理器在平台入口报告 `ALIVE`，再把该处理器释放为 `SHOULD_ONLINE`。握手状态由 `ax-percpu` 安装，与跳板记录及稍后的调度器在线状态各自独立。详见 `docs/design/someboot-secondary-cpu-startup.md`。
 
+RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇编中开放
+`sstatus.FS` 并清零 `fcsr`，再进入 Rust。Linux kexec 可以在 `FS=Off` 时交接，
+而 RV64GC 早期 Rust（包括内存图的大小格式化）可在运行时初始化前执行浮点指令。
+冷启动通过不能证明这项入口契约。使用 [Linux kexec 接收用例](../../../../test-suit/starryos/qemu/linux-kexec/run.sh)
+在同一个 RISC-V QEMU 实例确认 Linux 装载镜像后，Starry 的 PID 1 收到新启动参数并读取新初始内存文件系统。
+
 ### 启动资源和逐处理器状态的所有权
 
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。

@@ -1,7 +1,15 @@
-# One attach/PASS step and one READY/detach step for VMs 1..3. VM 3 must match
-# its permission marker and full pairwise PASS as one adjacent output sequence.
+# VM 1, VM 3, and VM 4 start at boot; VM 2 is only prepared. Attach VM 1 first,
+# wait for peer 0's START marker after the dropped lane is reopened, and
+# detach at that event. Starting prepared VM 2 then joins Zephyr to the final
+# lane incarnation before the existing console/PASS checks resume. VM 3 must
+# match its permission marker and full pairwise PASS as one adjacent sequence.
 # VM 4 only needs its exact console PASS because it is the final guest inspected.
 shell_check_steps = [
+    # Attach success is printed before console activation replays buffered
+    # output, leaving the following START marker available as the detach trigger.
+    { shell_prefix = "axvisor:/$", shell_cmd = "vm console 1", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*✓ Attached VM\\[1\\] console"] },
+    { shell_prefix = "IVSHMEM_PAIRWISE_START peer=0 peers=4 handles=3", shell_cmd = "\u0018h", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*axvisor:/\\$\\s*$"] },
+    { shell_prefix = "axvisor:/$", shell_cmd = "vm start 2", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*✓ VM\\[2\\] started successfully\\s*$"] },
     { shell_prefix = "axvisor:/$", shell_cmd = "vm console 1", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*(?:\\[VM 1\\] )?IVSHMEM_PAIRWISE_PASS peer=0 peers=4 rx=3 ack=3\\s*$"] },
     { shell_prefix = "IVSHMEM_PAIRWISE_READY peer=0", shell_cmd = "\u0018h", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*axvisor:/\\$\\s*$"] },
     { shell_prefix = "axvisor:/$", shell_cmd = "vm console 2", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*(?:\\[VM 2\\] )?IVSHMEM_PAIRWISE_PASS peer=1 peers=4 rx=3 ack=3\\s*$"] },
