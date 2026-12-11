@@ -176,10 +176,6 @@ impl rdif_block::DriverGeneric for DirectIntxNvme {
 }
 
 impl rdif_block::BlockController for DirectIntxNvme {
-    fn namespace_independent_io(&self) -> bool {
-        true
-    }
-
     fn device_info(&self) -> rdif_block::DeviceInfo {
         self.0.device_info()
     }

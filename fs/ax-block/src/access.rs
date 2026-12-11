@@ -221,10 +221,6 @@ impl VolumeLease {
 }
 
 impl BlockDevice for VolumeLease {
-    fn namespace_independent_io(&self) -> bool {
-        self.backend.namespace_independent_io()
-    }
-
     fn name(&self) -> &str {
         self.backend.name()
     }
