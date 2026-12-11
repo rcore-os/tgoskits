@@ -28,7 +28,8 @@ pub enum NamespaceLookupPolicy {
     Permanent,
     /// Another view can mutate the native slot. Check identity on each hit.
     Revalidate,
-    /// The result has no reusable identity and cannot prove ancestry.
+    /// The result has no reusable cache identity. A held result can prove
+    /// its binding only through a backend owner check.
     Ephemeral,
 }
 
@@ -179,6 +180,10 @@ impl DirNode {
         self.ops.namespace_domain()
     }
 
+    pub(crate) fn namespace_lookup_supported(&self, name: &str) -> bool {
+        self.ops.namespace_lookup_supported(name)
+    }
+
     fn namespace_parent(&self, access: NamespaceAccess<'_>) -> VfsResult<DirEntry> {
         access.check_domain(
             self.namespace_domain()
@@ -223,6 +228,9 @@ impl DirNode {
         name: &str,
     ) -> VfsResult<DirEntry> {
         let key = self.ops.name_key(access, ValidatedName::parse(name)?)?;
+        if !self.namespace_lookup_supported(key.as_str()) {
+            return Err(VfsError::OperationNotSupported);
+        }
         let policy = self.ops.namespace_lookup_policy(key.as_str());
         self.lookup_key_in(access, parent, &key, policy)
     }
@@ -277,8 +285,10 @@ impl DirNode {
         }
         match self.ops.namespace_lookup_policy(name) {
             NamespaceLookupPolicy::Permanent => Ok(()),
-            NamespaceLookupPolicy::Ephemeral => Err(VfsError::OperationNotSupported),
-            NamespaceLookupPolicy::Revalidate => {
+            NamespaceLookupPolicy::Ephemeral | NamespaceLookupPolicy::Revalidate => {
+                if !self.namespace_lookup_supported(name) {
+                    return Err(VfsError::OperationNotSupported);
+                }
                 self.check_known_transaction_slot(name)?;
                 let key = NameKey::exact(ValidatedName::parse(name)?);
                 if self.ops.revalidate_child_in(access, &key, child)? {
@@ -316,6 +326,9 @@ impl DirNode {
         let spelling = ValidatedName::parse(name)?;
         let key = self.ops.name_key(access, spelling)?;
         self.check_transaction_slot(key.as_str())?;
+        if !self.namespace_lookup_supported(key.as_str()) {
+            return Err(VfsError::OperationNotSupported);
+        }
         let policy = self.ops.namespace_lookup_policy(key.as_str());
         let entry = match self.lookup_key_in(access, &parent, &key, policy) {
             Ok(entry) => Some(entry),

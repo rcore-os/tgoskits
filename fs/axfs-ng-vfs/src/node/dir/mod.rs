@@ -290,7 +290,9 @@ pub trait DirNodeOps: NodeOps {
     /// Revalidates this exact dentry against its native slot in this view.
     ///
     /// `Revalidate` implementations compare the native owner, not inode
-    /// numbers. `Ok(false)` proves absence or replacement; an error does not.
+    /// numbers. `Ephemeral` can opt into held origin checks with the same
+    /// proof, without gaining any cached identity. `Ok(false)` proves absence
+    /// or replacement; an error does not.
     /// Do not reopen the namespace or invoke pathname convenience methods.
     fn revalidate_child_in(
         &self,
@@ -299,6 +301,13 @@ pub trait DirNodeOps: NodeOps {
         _expected: &DirEntry,
     ) -> VfsResult<bool> {
         Err(VfsError::OperationNotSupported)
+    }
+
+    /// Whether this name's lookup factory can run within the namespace gate.
+    /// A false result keeps only that explicitly excluded factory on its
+    /// unlocked convenience entry point; transaction callers get unsupported.
+    fn namespace_lookup_supported(&self, _name: &str) -> bool {
+        true
     }
 
     /// Resolves a validated spelling to the canonical native slot key.
@@ -818,7 +827,9 @@ impl DirNode {
 
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
-        if let Some(domain) = self.namespace_domain() {
+        if let Some(domain) = self.namespace_domain()
+            && self.namespace_lookup_supported(name)
+        {
             return self.lookup_from_origin_in(domain.read_namespace().access(), name);
         }
         let name = ValidatedName::parse(name)?;
