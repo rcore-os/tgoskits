@@ -4,7 +4,7 @@
             feature = "virtio-block-lifecycle",
             feature = "virtio-block-lifecycle-legacy"
         ),
-        target_arch = "aarch64"
+        any(target_arch = "aarch64", target_arch = "riscv64")
     ),
     feature(used_with_arg)
 )]
@@ -23,7 +23,7 @@ pub mod serial_rx;
         feature = "virtio-block-lifecycle",
         feature = "virtio-block-lifecycle-legacy"
     ),
-    target_arch = "aarch64"
+    any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
 mod virtio_block_lifecycle;
 

@@ -32,8 +32,13 @@ modern 启动覆盖，那里保留原有判定。
 
 ```bash
 cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case virtio-block-lifecycle-legacy
+cargo xtask arceos test qemu --arch riscv64 --test-group rust --test-case virtio-block-lifecycle-legacy
 ```
 
 输出必须包含 `ARCEOS_TEST_END feature=virtio-block-lifecycle-legacy` 与
-`ArceOS test suite run OK!`，失败匹配沿用 panic 传播。本启动只登记 AArch64 QEMU `virt`，
+`ArceOS test suite run OK!`，失败匹配沿用 panic 传播。
+
+本启动登记 AArch64 与 RISC-V 的 QEMU `virt`。两个机型都提供 legacy virtio-mmio 设备；
+RISC-V 侧设备嵌套在顶层 `soc`（`simple-bus`）里、中断由 `interrupt-parent`（PLIC）声明、
+requester 上没有 `dma-coherent`，可达范围与一致性同样由平台直连 DMA provider 证明。
 其他架构、PCI transport 与实板不由此用例证明。

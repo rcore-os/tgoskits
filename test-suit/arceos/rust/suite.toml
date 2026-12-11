@@ -250,7 +250,7 @@ entry = "crate::serial_rx::run"
 category = "serial_rx"
 
 [batches.virtio-block-lifecycle]
-arches = ["aarch64"]
+arches = ["aarch64", "riscv64"]
 
 [[batches.virtio-block-lifecycle.tests]]
 id = "virtio-block-lifecycle"
@@ -259,7 +259,7 @@ entry = "crate::virtio_block_lifecycle::run_modern"
 category = "virtio_block_lifecycle"
 
 [batches.virtio-block-lifecycle-legacy]
-arches = ["aarch64"]
+arches = ["aarch64", "riscv64"]
 
 [[batches.virtio-block-lifecycle-legacy.tests]]
 id = "virtio-block-lifecycle-legacy"
