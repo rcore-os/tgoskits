@@ -273,25 +273,50 @@ pub fn visit_active_table_frames<E>(
     Ok(aspace.visit_table_frames(visit))
 }
 
-/// Visits the root and non-leaf frames of the page table currently installed
-/// in hardware.
-///
-/// A userspace process runs with a user root whose kernel half is shared; the
-/// global kernel address space root is not necessarily active. The caller must
-/// own the current CPU at a terminal handoff boundary where no concurrent
-/// mutation can occur.
-/// Maps one physical page at its own address in the kernel page table.
+/// Counts the coalesced runs of the kernel address space's page-table frames
+/// under its lock. Adjacent or overlapping frames merge exactly like the
+/// commit snapshot's `protect`, so the count predicts the sealed range count.
+pub fn kernel_table_frame_runs() -> usize {
+    let aspace = kernel_aspace().lock_irqsave();
+    let mut frames = alloc::vec::Vec::new();
+    let _ = aspace.visit_table_frames(|frame, bytes| {
+        frames.push((frame.as_usize(), bytes));
+        Ok::<(), ()>(())
+    });
+    frames.sort_unstable();
+    let mut runs = 0usize;
+    let mut end = 0usize;
+    for (start, bytes) in frames {
+        if runs == 0 || start > end {
+            runs += 1;
+        }
+        end = end.max(start.saturating_add(bytes));
+    }
+    runs
+}
+
+/// Maps one physical page at its own address in the kernel page table and
+/// returns the owner that rolls the mapping back on drop.
 ///
 /// Used by the terminal kexec handoff: the trampoline must execute at a
 /// physical PC while translation is still enabled, then disable it in place.
-pub fn map_kernel_identity_page(paddr: PhysAddr) -> MmResult<()> {
-    let mut table = unsafe { PageTableRef::from_paddr(kernel_page_table_root(), PagingAllocator) };
+/// The mutation runs under the kernel address-space lock, serializing with
+/// every other kernel table mutation (`PageTableRef`'s mutable-access
+/// contract); candidates that fail, are replaced or unload drop the owner and
+/// the mapping disappears with a TLB invalidation.
+pub fn map_kernel_identity_page(paddr: PhysAddr) -> MmResult<KernelIdentityPage> {
+    let guard = kernel_aspace().lock_irqsave();
+    let root = guard.page_table_root();
+    // SAFETY: the guard serializes mutable table access with every kernel
+    // mapping mutation; the allocator serves the shared paging pool.
+    let mut table = unsafe { PageTableRef::from_paddr(root, PagingAllocator) };
     let vaddr = VirtAddr::from_usize(paddr.as_usize());
     if let Ok((mapped, ..)) = table.query(vaddr) {
         if mapped == paddr {
-            // A previous image already mapped this page; the allocator may
-            // reuse the same trampoline page for a replacement load.
-            return Ok(());
+            // A stale mapping of the same page (e.g. a leaked predecessor)
+            // becomes this owner's responsibility to remove on drop.
+            drop(guard);
+            return Ok(KernelIdentityPage { vaddr });
         }
         warn!("kexec trampoline identity VA {vaddr:?} already maps {mapped:?}, not {paddr:?}");
         return Err(MmError::BadState("kexec trampoline identity conflict"));
@@ -308,7 +333,30 @@ pub fn map_kernel_identity_page(paddr: PhysAddr) -> MmResult<()> {
         .map_err(|error| {
             warn!("kexec trampoline identity map at {paddr:?} failed: {error:?}");
             MmError::BadState("cannot map kexec trampoline page")
-        })
+        })?;
+    drop(guard);
+    Ok(KernelIdentityPage { vaddr })
+}
+
+/// Owner of a RISC-V trampoline identity mapping in the kernel page table.
+pub struct KernelIdentityPage {
+    vaddr: VirtAddr,
+}
+
+impl Drop for KernelIdentityPage {
+    fn drop(&mut self) {
+        let guard = kernel_aspace().lock_irqsave();
+        let root = guard.page_table_root();
+        // SAFETY: the guard serializes mutable table access; the page-table
+        // allocator owns any frames detached by the unmap.
+        let mut table = unsafe { PageTableRef::from_paddr(root, PagingAllocator) };
+        if let Err(error) = table.unmap(self.vaddr, PAGE_SIZE_4K) {
+            warn!(
+                "kexec trampoline identity unmap at {:?} failed: {:?}",
+                self.vaddr, error
+            );
+        }
+    }
 }
 
 /// Installs the global kernel page-table root before a terminal handoff.
@@ -369,6 +417,13 @@ pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<KexecIdentityPag
     Ok(KexecIdentityPage { aspace })
 }
 
+/// Visits the root and non-leaf frames of the page table currently installed
+/// in hardware.
+///
+/// A userspace process runs with a user root whose kernel half is shared; the
+/// global kernel address space root is not necessarily active. The caller must
+/// own the current CPU at a terminal handoff boundary where no concurrent
+/// mutation can occur.
 pub fn visit_current_table_frames<E>(
     visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
 ) -> Result<(), E> {

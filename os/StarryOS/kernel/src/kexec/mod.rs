@@ -26,7 +26,7 @@ use crate::{
 mod handoff;
 mod image;
 
-use image::{Layout, parse_layout};
+use image::Layout;
 
 const KEXEC_FILE_UNLOAD: u64 = 0x1;
 const KEXEC_FILE_ON_CRASH: u64 = 0x2;
@@ -101,6 +101,8 @@ struct KexecImage {
     trampoline_paddr: u64,
     #[cfg(target_arch = "aarch64")]
     identity: Option<ax_mm::KexecIdentityPage>,
+    #[cfg(target_arch = "riscv64")]
+    _identity: ax_mm::KernelIdentityPage,
     boot_info: someboot::kexec::KexecBootInfo,
 }
 
@@ -131,6 +133,30 @@ fn reclaimed_initrd() -> Option<someboot::boot_resources::PhysicalRange> {
 
 fn physical_address(page: &GlobalPage) -> u64 {
     ax_runtime::hal::mem::virt_to_phys(page.start_vaddr()).as_usize() as u64
+}
+
+/// The commit snapshot must fit the record's reclaim-range capacity: the
+/// kernel table frames plus the fixed handoff ranges (image, stack, trampoline,
+/// window, identity frames) and margin for post-load growth. Both the load
+/// path and the commit path run this while `Ready` is still restorable.
+#[cfg(all(not(test), any(target_arch = "aarch64", target_arch = "riscv64")))]
+fn check_snapshot_capacity() -> StarryResult<()> {
+    // Fixed snapshot sources: old image, stack (two spans), trampoline,
+    // window and up to four AArch64 identity table frames; plus margin for
+    // post-load growth. Coalescing can only lower the sealed count.
+    const FIXED_SNAPSHOT_RANGES: usize = 10;
+    const GROWTH_MARGIN: usize = 4;
+    if ax_mm::kernel_table_frame_runs().saturating_add(FIXED_SNAPSHOT_RANGES + GROWTH_MARGIN)
+        > someboot::kexec::MAX_RECLAIM_RANGES
+    {
+        return Err(StarryError::NoMemory);
+    }
+    Ok(())
+}
+
+#[cfg(not(all(not(test), any(target_arch = "aarch64", target_arch = "riscv64"))))]
+fn check_snapshot_capacity() -> StarryResult<()> {
+    Ok(())
 }
 
 fn unsupported() -> StarryError {
@@ -408,15 +434,16 @@ fn build_image(
     let identity = Some(ax_mm::prepare_kexec_identity_page(
         ax_memory_addr::PhysAddr::from(trampoline_paddr as usize),
     )?);
-    #[cfg(all(not(test), not(target_arch = "aarch64")))]
-    ax_mm::map_kernel_identity_page(ax_memory_addr::PhysAddr::from(
+    #[cfg(all(not(test), target_arch = "riscv64"))]
+    let identity = ax_mm::map_kernel_identity_page(ax_memory_addr::PhysAddr::from(
         trampoline_paddr as usize,
     ))?;
     #[cfg(all(test, target_arch = "aarch64"))]
     let identity = None;
 
-    // Reserve every allocated page: the loader zeroed the page-rounded tail
-    // and the receiver must not hand it to another owner.
+    // The commit snapshot must fit the record's reclaim capacity; checked
+    // before any allocation so a rejection preserves the existing `Ready`.
+    check_snapshot_capacity()?;
     let image_range =
         someboot::boot_resources::PhysicalRange::new(base, page.size() as u64);
     let trampoline_range = someboot::boot_resources::PhysicalRange::new(
@@ -446,6 +473,8 @@ fn build_image(
         trampoline_paddr,
         #[cfg(target_arch = "aarch64")]
         identity,
+        #[cfg(target_arch = "riscv64")]
+        _identity: identity,
         boot_info,
     })
 }
@@ -504,7 +533,10 @@ fn load_image(
     };
     let spec = image::native_spec();
     LOAD_STAGE.store(2, Ordering::Relaxed);
-    let layout = parse_layout(&reader, spec)?;
+    // Probe only the image identity and hot-entry declaration first: a
+    // recognizable kernel keeps fd-order errors (EBADF) ahead of relocation
+    // validation.
+    let probe = image::probe_layout(&reader, spec)?;
 
     let no_initramfs = flags & KEXEC_FILE_NO_INITRAMFS != 0;
     let (initrd, initrd_range) = if no_initramfs {
@@ -523,6 +555,7 @@ fn load_image(
     LOAD_STAGE.store(3, Ordering::Relaxed);
     let cmdline = read_cmdline(current, cmdline_len, cmdline_ptr)?;
     LOAD_STAGE.store(4, Ordering::Relaxed);
+    let layout = probe.finalize(&reader)?;
     let fdt = someboot::kexec::current_fdt_range().ok_or_else(unsupported)?;
     LOAD_STAGE.store(5, Ordering::Relaxed);
     let candidate = build_image(&layout, spec, &reader, initrd, initrd_range, cmdline, fdt)?;
@@ -656,6 +689,14 @@ pub fn sys_reboot_kexec(current: &crate::task::UserTaskRef) -> StarryResult<isiz
     FIRMWARE_ACCESS.compare_exchange(
         FIRMWARE_UNTOUCHED, FIRMWARE_CLOSED, Ordering::AcqRel, Ordering::Acquire,
     ).map_err(|_| unsupported())?;
+    // Freeze user file writes and recheck snapshot capacity before taking the
+    // image: both failures remain recoverable and keep `Ready` intact.
+    ax_runtime::write_admission::freeze_write_admission();
+    if let Err(error) = check_snapshot_capacity() {
+        ax_runtime::write_admission::unfreeze_write_admission();
+        FIRMWARE_ACCESS.store(FIRMWARE_UNTOUCHED, Ordering::Release);
+        return Err(error);
+    }
     let image = IMAGE
         .lock_irqsave()
         .take()

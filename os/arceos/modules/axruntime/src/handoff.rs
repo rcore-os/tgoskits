@@ -114,6 +114,10 @@ pub unsafe fn enter_uspace<E: core::fmt::Display>(
     if crate::hal::cpu_num() != 1 {
         reset_with_error("unsupported kexec runtime configuration");
     }
+    // The first handoff step can discard dirty cache pages, so user file
+    // writes are rejected before any device quiesce begins. Kernel workers
+    // and IRQs keep running for the shutdown itself.
+    crate::write_admission::freeze_write_admission();
 
     #[cfg(feature = "fs")]
     if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {

@@ -179,7 +179,8 @@ pub(crate) fn mmu_entry() -> ! {
     super::trap::setup();
 
     // crate::mem::reset_memory_map();
-    crate::arch::relocate::reset_hot();
+    // The virtual-stage relocation already ran from the hot record before the
+    // jump (see `paging::enable_mmu`); no second reset here.
     crate::prime_entry()
 }
 

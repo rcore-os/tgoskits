@@ -89,9 +89,12 @@ AArch64 和 RISC-V64 在显式启用 `kexec` 功能、单核 QEMU `virt`、NVMe 
 加 `StarryOS` `PT_NOTE` 热入口声明，不是 Linux bzImage、arm64 `Image`、PE 或普通可执行 ELF；
 `kexec-tools`、kdump、签名验证、SMP、设备热插拔和 x86_64 不在该能力范围内。
 
-该能力目前没有 `cargo xtask starry test` 集成用例。手动验证需要在根盘内提供通过宿主构建或客体自编译得到的
-带 note ELF，并在切换后由新内核输出 `KEXEC_HOP2_START` 和实际测例完成标记；仅看到旧内核返回或 shell
-提示符不构成切换成功。设备停运失败时必须复位或停机，不能用冷启动成功替代热切换证据。
+该能力有 `cargo xtask starry test qemu` 集成用例：`kexec-abi`（ABI 与错误顺序）、`kexec-two-hop`
+（同一 QEMU 进程内两次真实切换）、`kexec-its`/`kexec-unsupported`（客体设备门禁），均通过宿主准入的
+固定 QEMU 配置运行。手动验证需要在根盘内提供带 note ELF，并在切换后由新内核输出完成标记；仅看到旧内核
+返回或 shell 提示符不构成切换成功。设备停运失败时必须复位或停机，不能用冷启动成功替代热切换证据。
+成功加载任意内核模块后，`kexec_file_load` 永久返回 `EOPNOTSUPP`：外部内核代码不再受本能力的安全
+边界约束。
 
 ## 3. 文档
 

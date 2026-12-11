@@ -284,7 +284,18 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
         .map(|value| value & !(align - 1))
 }
 
-pub(crate) fn parse_layout(reader: &impl ImageReader, spec: ArchSpec) -> StarryResult<Layout> {
+/// Everything the hot-entry probe must establish before any input fd is
+/// consumed: a recognizable StarryOS image with a valid entry declaration.
+pub(crate) struct Probe {
+    min_vaddr: u64,
+    span: u64,
+    entry_offset: u64,
+    first_instruction_len: u8,
+    segments: Vec<Segment>,
+    dynamic: Option<Segment>,
+}
+
+pub(crate) fn probe_layout(reader: &impl ImageReader, spec: ArchSpec) -> StarryResult<Probe> {
     let file_size = reader.file_size();
     if file_size < ELF_HEADER_SIZE as u64 {
         return Err(enoexec());
@@ -395,53 +406,79 @@ pub(crate) fn parse_layout(reader: &impl ImageReader, spec: ArchSpec) -> StarryR
         previous_end = segment.end();
         max_end = max_end.max(segment.end().ok_or_else(enoexec)?);
     }
-    let span = max_end.checked_sub(min_vaddr).ok_or_else(enoexec)?;
+    let span = max_end.checked_sub(min_vaddr).ok_or(enoexec())?;
     if span == 0 {
+        return Err(enoexec());
+    }
+    if min_vaddr != someboot::kexec::VM_LOAD_ADDRESS as u64 {
+        // Hot relocations convert writes with `image_start - VM_LOAD_ADDRESS`;
+        // a different link base would move them outside the validated range.
         return Err(enoexec());
     }
 
     let note = parse_hot_note(reader, &note_segments, machine)?;
-    let (rela_vaddr, rela_len) = parse_dynamic(reader, dynamic.as_ref())?;
-    if rela_len % RELA_SIZE as u64 != 0 || rela_vaddr % 8 != 0 {
-        return Err(enoexec());
-    }
-    let rela_offset = rela_vaddr.checked_sub(min_vaddr).ok_or_else(enoexec)?;
-    let rela_end = rela_vaddr.checked_add(rela_len).ok_or_else(enoexec)?;
-    let rela_segment = segments
-        .iter()
-        .find(|segment| {
-            segment.vaddr <= rela_vaddr && segment.file_end().is_some_and(|end| rela_end <= end)
-        })
-        .ok_or_else(enoexec)?;
-    let _ = rela_segment;
-    if rela_offset
-        .checked_add(rela_len)
-        .is_none_or(|end| end > span)
-    {
-        return Err(enoexec());
-    }
 
     let entry_vaddr = min_vaddr
         .checked_add(note.entry_offset)
-        .ok_or_else(enoexec)?;
+        .ok_or(enoexec())?;
     let executable = segments
         .iter()
         .find(|segment| segment.flags & PF_X != 0 && segment.contains_file(entry_vaddr, 1))
-        .ok_or_else(enoexec)?;
+        .ok_or(enoexec())?;
     let first_instruction_len = first_instruction_len(reader, executable, entry_vaddr, spec)?;
     if !executable.contains_file(entry_vaddr, first_instruction_len as u64) {
         return Err(enoexec());
     }
 
-    Ok(Layout {
+    Ok(Probe {
         min_vaddr,
         span,
         entry_offset: note.entry_offset,
-        rela_offset,
-        rela_len,
         first_instruction_len,
         segments,
+        dynamic,
     })
+}
+
+impl Probe {
+    /// Validates the relocation table and its placement against the same
+    /// conversion the hot relocations use (`r_offset - VM_LOAD_ADDRESS`).
+    pub(crate) fn finalize(self, reader: &impl ImageReader) -> StarryResult<Layout> {
+        let (rela_vaddr, rela_len) = parse_dynamic(reader, self.dynamic.as_ref())?;
+        if rela_len % RELA_SIZE as u64 != 0 || rela_vaddr % 8 != 0 {
+            return Err(enoexec());
+        }
+        let rela_offset = rela_vaddr.checked_sub(self.min_vaddr).ok_or(enoexec())?;
+        let rela_end = rela_vaddr.checked_add(rela_len).ok_or(enoexec())?;
+        self.segments
+            .iter()
+            .find(|segment| {
+                segment.vaddr <= rela_vaddr && segment.file_end().is_some_and(|end| rela_end <= end)
+            })
+            .ok_or(enoexec())?;
+        if rela_offset
+            .checked_add(rela_len)
+            .is_none_or(|end| end > self.span)
+        {
+            return Err(enoexec());
+        }
+        // The unique RELA table is defined by the linker symbols
+        // `__rela_dyn_begin..__rela_dyn_end`, not only by DT_RELA*: a
+        // mismatch would invalidate the proven writable range.
+        let (begin, end) = rela_symbol_range(reader)?;
+        if begin != rela_vaddr || end != rela_end {
+            return Err(enoexec());
+        }
+        Ok(Layout {
+            min_vaddr: self.min_vaddr,
+            span: self.span,
+            entry_offset: self.entry_offset,
+            rela_offset,
+            rela_len,
+            first_instruction_len: self.first_instruction_len,
+            segments: self.segments,
+        })
+    }
 }
 
 fn first_instruction_len(
@@ -537,7 +574,11 @@ fn parse_hot_note(
             offset = align_up(desc_end, 4).ok_or_else(enoexec)?;
         }
         // Toolchains may pad the final note to the section alignment; accept
-        // only zero padding and never interpret it as a note header.
+        // only zero padding and never interpret it as a note header. An
+        // unpadded tail (offset past the buffer) is malformed, not padding.
+        if offset > bytes.len() {
+            return Err(enoexec());
+        }
         if offset != bytes.len() && bytes[offset..].iter().any(|byte| *byte != 0) {
             return Err(enoexec());
         }
@@ -564,6 +605,146 @@ fn parse_note_descriptor(desc: &[u8], machine: u16) -> StarryResult<HotNote> {
         entry_offset: get_u64(desc, 12),
     })
 }
+
+/// Resolves `__rela_dyn_begin..__rela_dyn_end` from the ELF symbol table.
+fn rela_symbol_range(reader: &impl ImageReader) -> StarryResult<(u64, u64)> {
+    const SECTION_HEADER_SIZE: usize = 64;
+    const SYMBOL_SIZE: u64 = 24;
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_STRTAB: u32 = 3;
+    const MAX_SECTION_HEADERS: u64 = 256;
+    // Streaming scan bounds memory; the size caps only reject absurd tables.
+    const MAX_TABLE_BYTES: u64 = 256 * 1024 * 1024;
+
+    let mut header = [0u8; ELF_HEADER_SIZE];
+    reader.read_exact_at(0, &mut header)?;
+    let shoff = get_u64(&header, 40);
+    let shentsize = get_u16(&header, 58) as usize;
+    let shnum = get_u16(&header, 60) as u64;
+    if shentsize != SECTION_HEADER_SIZE || shnum == 0 || shnum > MAX_SECTION_HEADERS {
+        return Err(enoexec());
+    }
+    let sh_bytes = shnum
+        .checked_mul(SECTION_HEADER_SIZE as u64)
+        .ok_or(enoexec())?;
+    if shoff
+        .checked_add(sh_bytes)
+        .is_none_or(|end| end > reader.file_size())
+    {
+        return Err(enoexec());
+    }
+    let shdrs = read_vec(reader, shoff, sh_bytes)?;
+    let mut table: Option<(usize, u64, u64)> = None;
+    for index in 0..shnum as usize {
+        let sh = &shdrs[index * SECTION_HEADER_SIZE..][..SECTION_HEADER_SIZE];
+        if get_u32(sh, 4) == SHT_SYMTAB {
+            if table.is_some() {
+                return Err(enoexec());
+            }
+            table = Some((get_u32(sh, 40) as usize, get_u64(sh, 24), get_u64(sh, 32)));
+        }
+    }
+    let (link, sym_offset, sym_size) = table.ok_or(enoexec())?;
+    if (link as u64) >= shnum
+        || sym_size == 0
+        || sym_size % SYMBOL_SIZE != 0
+        || sym_size > MAX_TABLE_BYTES
+    {
+        return Err(enoexec());
+    }
+    let strtab = &shdrs[link * SECTION_HEADER_SIZE..][..SECTION_HEADER_SIZE];
+    if get_u32(strtab, 4) != SHT_STRTAB {
+        return Err(enoexec());
+    }
+    let str_offset = get_u64(strtab, 24);
+    let str_size = get_u64(strtab, 32);
+    if str_size > MAX_TABLE_BYTES
+        || sym_offset
+            .checked_add(sym_size)
+            .is_none_or(|end| end > reader.file_size())
+        || str_offset
+            .checked_add(str_size)
+            .is_none_or(|end| end > reader.file_size())
+    {
+        return Err(enoexec());
+    }
+    // Locate the two names in the string table first, then match symbol
+    // entries by `st_name` offset: linked kernels can carry millions of
+    // symbols, so per-entry string reads are far too slow on emulated CPUs.
+    let mut begin_names = alloc::vec::Vec::new();
+    let mut end_names = alloc::vec::Vec::new();
+    let mut window = [0u8; CHUNK + NAME_OVERLAP];
+    let mut base = 0u64;
+    while base < str_size {
+        let take = (str_size - base).min((CHUNK + NAME_OVERLAP) as u64) as usize;
+        reader.read_exact_at(str_offset + base, &mut window[..take])?;
+        let text = &window[..take];
+        // Names start at the table start or right after a NUL; testing those
+        // boundaries with a NUL-terminated pattern is an exact name match.
+        let mut starts = alloc::vec![0usize];
+        starts.extend(
+            text.iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == 0)
+                .map(|(at, _)| at + 1),
+        );
+        for start in starts {
+            if start >= text.len() {
+                continue;
+            }
+            let name_off = base + start as u64;
+            for (pattern, sink) in [
+                (b"__rela_dyn_begin\0".as_slice(), &mut begin_names),
+                (b"__rela_dyn_end\0".as_slice(), &mut end_names),
+            ] {
+                if text[start..].starts_with(pattern) && !sink.contains(&name_off) {
+                    sink.push(name_off);
+                }
+            }
+        }
+        if take <= CHUNK {
+            break;
+        }
+        base += CHUNK as u64;
+    }
+    // Every referenced name must exist, and a name appearing at more than two
+    // string-table offsets cannot describe a unique table honestly.
+    if begin_names.is_empty() || end_names.is_empty() {
+        return Err(enoexec());
+    }
+    if begin_names.len() > 2 || end_names.len() > 2 {
+        return Err(enoexec());
+    }
+    // Stream the symbol entries in chunks and keep only matching names.
+    let mut begin = None;
+    let mut end = None;
+    let mut chunk = [0u8; CHUNK];
+    let mut offset = 0u64;
+    while offset < sym_size {
+        let take = (sym_size - offset).min(CHUNK as u64) as usize;
+        reader.read_exact_at(sym_offset + offset, &mut chunk[..take])?;
+        offset += take as u64;
+        for entry in chunk[..take].as_chunks::<{ SYMBOL_SIZE as usize }>().0 {
+            let name_off = get_u32(entry, 0) as u64;
+            let value = get_u64(entry, 8);
+            if begin_names.contains(&name_off) && begin.replace(value).is_some() {
+                return Err(enoexec());
+            }
+            if end_names.contains(&name_off) && end.replace(value).is_some() {
+                return Err(enoexec());
+            }
+        }
+    }
+    // Every referenced name must exist; the symbol scan below must resolve
+    // exactly one value for each side of the unique table.
+    match (begin, end) {
+        (Some(begin), Some(end)) if end >= begin => Ok((begin, end)),
+        _ => Err(enoexec()),
+    }
+}
+
+const NAME_OVERLAP: usize = 32;
+const CHUNK: usize = 64 * 1024;
 
 fn parse_dynamic(reader: &impl ImageReader, dynamic: Option<&Segment>) -> StarryResult<(u64, u64)> {
     let dynamic = dynamic.ok_or_else(enoexec)?;
@@ -602,7 +783,7 @@ mod tests {
 
     use super::*;
 
-    const BASE: u64 = 0x1_0000_0000;
+    const BASE: u64 = someboot::kexec::VM_LOAD_ADDRESS as u64;
     const TEXT_OFFSET: u64 = 0x1000;
     const DATA_OFFSET: u64 = 0x1200;
     const NOTE_OFFSET: u64 = 0x1400;
@@ -674,6 +855,10 @@ mod tests {
         write_u16(&mut file, 52, 64);
         write_u16(&mut file, 54, 56);
         write_u16(&mut file, 56, 4);
+        write_u64(&mut file, 40, 0x1900);
+        write_u16(&mut file, 58, 64);
+        write_u16(&mut file, 60, 3);
+        write_u16(&mut file, 62, 2);
 
         write_phdr(
             &mut file,
@@ -749,7 +934,37 @@ mod tests {
         let note_bytes = note(spec.machine, 0x10);
         let note_at = NOTE_OFFSET as usize;
         file[note_at..note_at + note_bytes.len()].copy_from_slice(&note_bytes);
+        write_symtab(&mut file, RELA_VADDR, 48);
         file
+    }
+
+    /// `.symtab`/`.strtab`/section headers declaring `__rela_dyn_begin..end`.
+    fn write_symtab(file: &mut [u8], rela_vaddr: u64, rela_len: u64) {
+        const SYMTAB: usize = 0x1800;
+        const STRTAB: usize = 0x1880;
+        const SHDRS: usize = 0x1900;
+        file[STRTAB] = 0;
+        file[STRTAB + 1..STRTAB + 17].copy_from_slice(b"__rela_dyn_begin");
+        file[STRTAB + 17] = 0;
+        file[STRTAB + 18..STRTAB + 32].copy_from_slice(b"__rela_dyn_end");
+        file[STRTAB + 32] = 0;
+        // Symbol 1: __rela_dyn_begin.
+        write_u32(file, SYMTAB + 24, 1);
+        write_u64(file, SYMTAB + 32, rela_vaddr);
+        // Symbol 2: __rela_dyn_end.
+        write_u32(file, SYMTAB + 48, 18);
+        write_u64(file, SYMTAB + 56, rela_vaddr + rela_len);
+        // Section 1: SHT_SYMTAB linked to section 2 (SHT_STRTAB).
+        write_u32(file, SHDRS + 64 + 4, 2);
+        write_u64(file, SHDRS + 64 + 24, SYMTAB as u64);
+        write_u64(file, SHDRS + 64 + 32, 72);
+        write_u32(file, SHDRS + 64 + 40, 2);
+        write_u64(file, SHDRS + 64 + 48, 8);
+        write_u64(file, SHDRS + 64 + 56, 24);
+        // Section 2: SHT_STRTAB.
+        write_u32(file, SHDRS + 128 + 4, 3);
+        write_u64(file, SHDRS + 128 + 24, STRTAB as u64);
+        write_u64(file, SHDRS + 128 + 32, 33);
     }
 
     fn copied_image(layout: &Layout, file: &[u8]) -> Vec<u8> {
@@ -764,7 +979,7 @@ mod tests {
     }
 
     fn parse(file: &[u8], spec: ArchSpec) -> StarryResult<Layout> {
-        parse_layout(&file, spec)
+        probe_layout(&file, spec)?.finalize(&file)
     }
 
     #[test]
@@ -909,6 +1124,57 @@ mod tests {
                 .validate_image_bytes(&image, BASE, RISCV_SPEC)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_note_with_unpadded_tail() {
+        let mut file = valid_file(RISCV_SPEC);
+        // A descriptor ending three bytes before the end of PT_NOTE walks the
+        // note cursor past the buffer; malformed tails must be ENOEXEC, not a
+        // slice panic.
+        write_u32(&mut file, NOTE_OFFSET as usize, 1);
+        write_u32(&mut file, NOTE_OFFSET as usize + 4, 30);
+        write_u32(&mut file, NOTE_OFFSET as usize + 8, 1);
+        write_phdr(
+            &mut file,
+            2,
+            PT_NOTE,
+            0,
+            NOTE_OFFSET,
+            BASE + 0x400,
+            47,
+            0x40,
+            4,
+        );
+        assert!(parse(&file, RISCV_SPEC).is_err());
+    }
+
+    #[test]
+    fn rejects_rela_symbol_mismatch() {
+        let mut file = valid_file(RISCV_SPEC);
+        // __rela_dyn_end disagrees with DT_RELASZ: the proven write range
+        // would no longer describe the consumed table.
+        write_u64(&mut file, 0x1838, RELA_VADDR + 24 + 8);
+        assert!(parse(&file, RISCV_SPEC).is_err());
+    }
+
+    #[test]
+    fn rejects_foreign_load_base() {
+        let mut file = valid_file(RISCV_SPEC);
+        // Shift every vaddr consistently: an image not linked at
+        // VM_LOAD_ADDRESS moves hot writes outside the validated range.
+        let shift = |file: &mut [u8], at: usize| {
+            write_u64(file, at, get_u64(file, at) + 0x1000);
+        };
+        shift(&mut file, 24);
+        for ph in 0..4 {
+            shift(&mut file, ELF_HEADER_SIZE + ph * PROGRAM_HEADER_SIZE as usize + 16);
+            shift(&mut file, ELF_HEADER_SIZE + ph * PROGRAM_HEADER_SIZE as usize + 24);
+        }
+        shift(&mut file, DATA_OFFSET as usize + 8);
+        shift(&mut file, 0x1820);
+        shift(&mut file, 0x1838);
+        assert!(parse(&file, RISCV_SPEC).is_err());
     }
 
     #[test]

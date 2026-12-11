@@ -73,6 +73,17 @@ impl KexecBootInfo {
         if map.len + 2 * MAX_RECLAIM_RANGES > MAX_MAP_ENTRIES {
             return Err(KexecError::Capacity);
         }
+        // The receiver's boot allocator only starts from the first Free region
+        // above 8 MiB (`mem::start_boot_allocation`). The sealed reclaim
+        // overlay shrinks Free regions only by the snapshot stack/table pages,
+        // so a prepare-time floor with that margin keeps the receiver bootable.
+        const BOOT_ALLOC_FLOOR: u64 = 8 * 1024 * 1024 + 2 * 1024 * 1024;
+        if !map.regions[..map.len]
+            .iter()
+            .any(|entry| entry.kind == FREE && entry.range.len > BOOT_ALLOC_FLOOR)
+        {
+            return Err(KexecError::Capacity);
+        }
         self.store_map(&map);
         Ok(())
     }
@@ -283,6 +294,9 @@ mod tests {
             MemoryDescriptor::new_with_range(0x5000..0x6000, MemoryType::Reserved),
             MemoryDescriptor::new_with_range(0x6000..0x8000, MemoryType::Free),
             MemoryDescriptor::new_with_range(0x8000..0x9000, MemoryType::BootData),
+            // The receiver's boot allocator needs a Free region above its
+            // floor; unrelated to the window ownership assertions.
+            MemoryDescriptor::new_with_range(0x100000..0xC00000, MemoryType::Free),
         ];
         let trampoline = PhysicalRange::new(0x6000, 0x1000);
         for start in [0x1000, 0x4000, 0x4800, 0x7000] {

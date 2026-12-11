@@ -155,10 +155,12 @@ pub unsafe extern "C" fn _kexec_entry() -> ! {
         ".option norelax",
         "lla gp, __global_pointer$",
         ".option pop",
+        // Clear BSS before the physical relocation pass: RELATIVE targets in
+        // BSS must not be zeroed after the relocations write them.
+        "call {clear_bss}",
         "mv a0, s1",
         "call {apply_hot}",
         "bnez a0, 9f",
-        "call {clear_bss}",
         "mv a0, s0",
         "mv a1, s1",
         "call {primary}",

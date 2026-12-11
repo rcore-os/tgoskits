@@ -35,7 +35,7 @@ success_regex = ['(?m)^RISC-V64 kexec entry\.\r*$']
 success_regex = ['(?m)^log_level = info\r*$']
 
 [[shell_check_steps]]
-success_regex = ['kexec reclaimed [1-9][0-9]* of [0-9]+ bytes at 0x[0-9a-f]+']
+success_regex = ['kexec reclaimed [1-9][0-9]* of [0-9]+ bytes \(verified\) at 0x[0-9a-f]+']
 
 [[shell_check_steps]]
 success_regex = ['host initramfs unpacked: UnpackReport \{ archives: 1, entries: 2 \}']
@@ -55,7 +55,7 @@ success_regex = ['(?m)^log_level = debug\r*$']
 
 [[shell_check_steps]]
 fail_regex = ['host initramfs (unpacked|reclaimed|pages retained)']
-success_regex = ['kexec reclaimed [1-9][0-9]* of [0-9]+ bytes at 0x[0-9a-f]+']
+success_regex = ['kexec reclaimed [1-9][0-9]* of [0-9]+ bytes \(verified\) at 0x[0-9a-f]+']
 
 [[shell_check_steps]]
 fail_regex = ['host initramfs (unpacked|reclaimed|pages retained)']

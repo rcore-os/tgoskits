@@ -300,6 +300,10 @@ int main(int argc, char **argv)
         goto done;
 
     if (unsupported) {
+        CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == -1,
+              "the configuration gate runs before fd resolution");
+        expect_errno("a missing kernel fd still returns EOPNOTSUPP in an unsupported topology",
+                     EOPNOTSUPP);
         CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == -1,
               "an unsupported device topology rejects a load");
         expect_errno("unsupported topology returns EOPNOTSUPP", EOPNOTSUPP);

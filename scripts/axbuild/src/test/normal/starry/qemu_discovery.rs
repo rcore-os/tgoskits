@@ -117,7 +117,15 @@ fn load_qemu_cases_for_selection(
                     ltp_case_id,
                 )
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .into_iter()
+            // A case marked `explicit-only` prepares fixtures outside the
+            // case tree (see its README) and runs only through an explicit
+            // selection such as `run.sh` or `-c <case>`.
+            .filter(|case| {
+                selected_case.is_some() || !case.case.case_dir.join("explicit-only").exists()
+            })
+            .collect::<Vec<_>>();
     if cases.is_empty() {
         // Preserve the existing missing-architecture diagnostic where possible.
         let _ = qemu_test::discover_qemu_cases(

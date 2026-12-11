@@ -40,7 +40,10 @@ pub fn enable_mmu(early_mmio: Option<MemoryDescriptor>) -> ! {
     unsafe { crate::entry::begin_mmu_switch(uart_mapping) };
     setup_sctlr();
 
-    super::relocate::reset();
+    // One virtual-stage relocation pass from the hot record (falling back to
+    // the linker table on cold boot) before the jump; `mmu_entry` must not
+    // run a second reset from a second source.
+    super::relocate::reset_hot();
     ax_cpu::barrier::data_sync_system();
     ax_cpu::barrier::instruction_sync();
 

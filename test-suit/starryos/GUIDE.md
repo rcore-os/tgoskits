@@ -703,12 +703,15 @@ cargo xtask starry app qemu -t k230-qemu/qemu-k230/kpu-smoke --arch riscv64
 ## kexec 验证
 
 kexec 自动用例在受控的单核 QEMU `virt`、NVMe 根、无额外设备拓扑下运行，宿主由 `kexec_qemu = true`
-的 profile 走固定 QEMU 11.1.2 准入（未准入的宿主配置在启动前拒绝，QEMU 不会启动）：
+的 profile 走固定 QEMU 11.1.2 准入（未准入的宿主配置在启动前拒绝，QEMU 不会启动）。准入后端以
+Nix store 固定路径 `/nix/store/c1qqfhwjfxrg1cr7cngz02f5a5bz1f7z-qemu-11.1.2` 为明确来源
+（入口与模拟器均校验 SHA-256）；宿主必须先在该路径提供获批的 QEMU 11.1.2。
 
 - `qemu/kexec-abi`：直接系统调用 ABI 用例（错误顺序、flag 组合、Ready 保留、命名空间能力）。
 - `qemu/kexec-two-hop`：同一 QEMU 进程内两次真实切换，两个不同构建身份的目标 ELF 仅经 kexec 交接注入，
   首跳领取数据归档并核对 NVMe 根，第二跳零 cmdline + `KEXEC_FILE_NO_INITRAMFS` 并断言未重新领取旧归档。
-  目标 ELF 由 `c/run.sh <arch>` 显式构建/注入，不复用上次运行或 `target/` 中的镜像。
+  目标 ELF 由 `run.sh <arch>` 显式构建/注入，不复用上次运行或 `target/` 中的镜像；该用例标记
+  `explicit-only`，不进入默认批次，需显式运行（`run.sh` 或 `-c kexec-two-hop`）。
 - `qemu/kexec-its`、`qemu/kexec-unsupported`：客体设备门禁（额外 PCIe 端点、ITS 启用等返回 `EOPNOTSUPP`）。
 
 镜像必须是带 `StarryOS` `PT_NOTE` 的私有 ELF64，不能用 Linux bzImage/Image、PE、普通 ELF 或

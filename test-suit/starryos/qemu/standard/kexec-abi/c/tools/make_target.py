@@ -6,21 +6,23 @@ import sys
 arch, output, *variants = sys.argv[1:]
 variant, = variants or ["target"]
 machine = {"aarch64": 183, "riscv64": 243}[arch]
-base = 0x1000
+# Must match someboot's VM_LOAD_ADDRESS: hot relocations convert with
+# `image_start - VM_LOAD_ADDRESS`, so a different base would be rejected.
+base = 0xFFFFFFFF80000000
 entry_offset = 0x180
 note_offset = 0x300
 data_offset = 0x800
 rela_offset = data_offset + 0x48
 relative = {"aarch64": 1027, "riscv64": 3}[arch]
 
-image = bytearray(0x1000)
+image = bytearray(0x1200)
 
 # ELF64 ET_DYN with RX text, RW data, PT_NOTE and PT_DYNAMIC.
 ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
 header = struct.pack(
     "<16sHHIQQQIHHHHHH",
-    ident, 3, machine, 1, base + entry_offset, 64, 0, 0,
-    64, 56, 4, 0, 0, 0,
+    ident, 3, machine, 1, base + entry_offset, 64, 0x10C0, 0,
+    64, 56, 4, 64, 3, 2,
 )
 image[:64] = header
 phdrs = [
@@ -56,6 +58,23 @@ image[note_offset:note_offset + len(note)] = note
 image[entry_offset:entry_offset + 4] = (
     b"\x67\x80\x00\x00" if arch == "riscv64" else b"\xc0\x03\x5f\xd6"
 )
+
+# .symtab/.strtab declare the unique RELA table via __rela_dyn_begin..end;
+# the loader rejects images whose DT_RELA* disagrees with these symbols.
+symtab, strtab, shdrs = 0x1000, 0x1080, 0x10C0
+image[strtab] = 0
+image[strtab + 1:strtab + 17] = b"__rela_dyn_begin"
+image[strtab + 17] = 0
+image[strtab + 18:strtab + 32] = b"__rela_dyn_end"
+image[strtab + 32] = 0
+struct.pack_into("<IBBHQQ", image, symtab + 24, 1, 0, 0, 0, base + rela_offset, 0)
+struct.pack_into("<IBBHQQ", image, symtab + 48, 18, 0, 0, 0, base + rela_offset + 24, 0)
+# Section 1: SHT_SYMTAB linked to section 2 (SHT_STRTAB).
+struct.pack_into("<IIQQQQIIQQ", image, shdrs + 64,
+                 0, 2, 0, 0, symtab, 72, 2, 0, 8, 24)
+# Section 2: SHT_STRTAB.
+struct.pack_into("<IIQQQQIIQQ", image, shdrs + 128,
+                 0, 3, 0, 0, strtab, 33, 0, 0, 1, 0)
 
 # Each negative fixture changes only the field or bytes under test.
 if variant == "wrong-machine":

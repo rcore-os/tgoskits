@@ -1,0 +1,3 @@
+# Extra source trees this case's build references outside its own directory.
+# Relative to the case directory; edits there must invalidate the cached overlay.
+../kexec-abi/c

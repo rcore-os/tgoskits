@@ -1,0 +1,4 @@
+# This case needs target ELFs built from the full kernel tree before the run.
+# `run.sh <arch>` builds and injects them (they are gitignored build products);
+# a clean checkout therefore keeps this case out of the default batch and runs
+# it only through an explicit selection (`-c kexec-two-hop` or run.sh).

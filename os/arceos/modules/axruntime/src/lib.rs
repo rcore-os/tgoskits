@@ -92,6 +92,7 @@ mod raw_console;
 mod registers;
 pub mod serial;
 mod sync_provider;
+pub mod write_admission;
 
 /// OS-independent scheduler capabilities.
 pub use ax_task as task;

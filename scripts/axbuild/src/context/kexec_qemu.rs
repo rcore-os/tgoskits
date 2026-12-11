@@ -85,11 +85,21 @@ mod linux {
         fn select_backend(self, path: &OsStr) -> anyhow::Result<PathBuf> {
             let package = Path::new(QEMU_PACKAGE);
             let expected = package.join("bin").join(self.program());
-            let selected = find_executable(path, self.program())?;
-            ensure!(
-                selected == expected,
-                "{selected:?} is not the approved {expected:?}"
-            );
+            // The approved Nix store path is the explicit backend source:
+            // prefer it directly so PATH contents cannot shadow the pinned
+            // emulator. The PATH lookup stays as a diagnostic for hosts that
+            // have not provisioned the approved package yet.
+            let selected = if expected.is_file() {
+                expected.clone()
+            } else {
+                let found = find_executable(path, self.program())?;
+                ensure!(
+                    found == expected,
+                    "{found:?} is not the approved {expected:?}; provision QEMU 11.1.2 at the \
+                     approved store path"
+                );
+                found
+            };
 
             // Nix's public entry is a launcher. Check it and the real emulator,
             // then bypass the launcher and run that exact emulator ourselves.

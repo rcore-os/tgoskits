@@ -65,6 +65,8 @@ pub const MAX_CMDLINE: usize = 4095;
 
 /// Wire values shared with ELF note consumers.
 pub const NOTE_NAME: &[u8] = b"StarryOS\0";
+/// The link-time load base; hot relocations convert `r_offset` with it.
+pub const VM_LOAD_ADDRESS: usize = crate::consts::VM_LOAD_ADDRESS;
 pub const NOTE_TYPE: u32 = 0x5354_4B58;
 pub const NOTE_VERSION: u16 = 1;
 pub const NOTE_DESC_SIZE: u16 = 24;
