@@ -302,7 +302,8 @@ fn invalid_requests_leave_the_allocator_untouched() {
         length: NonZeroUsize::new(length).expect("the transfer is not zero"),
     };
     let mut bounded = constraints(None);
-    let rejected = |constraints: PageConstraints| {
+    // The closure holds a `&mut buddy`, so invoking it needs a mutable binding.
+    let mut rejected = |constraints: PageConstraints| {
         buddy
             .alloc_block(1, constraints, PlacementPreference::LowestPhysical)
             .err()
@@ -720,11 +721,11 @@ fn physical_boundary_moves_both_ends_onto_accepted_starts() {
     // A fresh section holds one large free block, so both preferences start at an
     // end of the window instead of at a page an earlier split left free. Its page
     // 8 sits six pages and 1234 bytes into a period, which the boundary refuses:
-    // the four-page transfer would cross the next period. Two-page blocks advance
-    // the phase by two pages, so the accepted pages of the window start 1234
-    // bytes into a period and last for four pages.
+    // the four-page transfer would cross the next period. A four-page block is
+    // the carrier that transfer needs, so every accepted block starts 1234 bytes
+    // into a period and the next four-page step repeats the refused phase.
     let boundary = boundary_with_phase_at(physical_base, 8, 6 * PAGE_SIZE + TRANSLATION_RESIDUE);
-    let window = physical_base + 8 * PAGE_SIZE..physical_base + 16 * PAGE_SIZE;
+    let window = physical_base + 8 * PAGE_SIZE..physical_base + 28 * PAGE_SIZE;
     let request = || PageConstraints {
         physical_range: Some(window.clone()),
         physical_alignment: PAGE_SIZE,
@@ -733,25 +734,25 @@ fn physical_boundary_moves_both_ends_onto_accepted_starts() {
         virtual_alignment: PAGE_SIZE,
     };
 
-    // The lowest accepted start is page 10: pages 8 and the phase of page 8 are
-    // refused, and the next two-page step lands on the accepted phase.
+    // The lowest accepted start is page 12: page 8 is refused, and the next
+    // four-page step lands on the accepted phase.
     let low = buddy
-        .alloc_block(1, request(), PlacementPreference::LowestPhysical)
+        .alloc_block(2, request(), PlacementPreference::LowestPhysical)
         .unwrap();
-    assert_eq!(low.order(), 1);
-    assert_eq!(low.physical_start(), physical_base + 10 * PAGE_SIZE);
+    assert_eq!(low.order(), 2);
+    assert_eq!(low.physical_start(), physical_base + 12 * PAGE_SIZE);
     // The linear map relates both addresses through the section's own offset.
-    assert_eq!(low.virtual_start(), section.start + 10 * PAGE_SIZE);
+    assert_eq!(low.virtual_start(), section.start + 12 * PAGE_SIZE);
 
-    // The highest two-page start of the window is page 14, which is refused as
-    // well, so the search has to step down to page 12 instead of reporting no
-    // memory.
+    // The highest four-page start of the window is page 24, which is refused as
+    // well, so the search steps down to the accepted phase at page 20 instead of
+    // reporting no memory.
     let high = buddy
-        .alloc_block(1, request(), PlacementPreference::HighestPhysical)
+        .alloc_block(2, request(), PlacementPreference::HighestPhysical)
         .unwrap();
-    assert_eq!(high.order(), 1);
-    assert_eq!(high.physical_start(), physical_base + 12 * PAGE_SIZE);
-    assert_eq!(high.virtual_start(), section.start + 12 * PAGE_SIZE);
+    assert_eq!(high.order(), 2);
+    assert_eq!(high.physical_start(), physical_base + 20 * PAGE_SIZE);
+    assert_eq!(high.virtual_start(), section.start + 20 * PAGE_SIZE);
 
     unsafe {
         buddy.dealloc_block(low);
@@ -771,7 +772,9 @@ fn unsatisfiable_physical_boundary_reports_no_memory() {
     // page of this section repeats the refused phase: no start is legal even
     // though a one-page transfer would have fitted most of them.
     let period = 2 * PAGE_SIZE;
-    let repeated_phase = 6000;
+    // The phase is compared against `usize` addresses below, so it must carry a
+    // concrete width instead of an inferred integer literal.
+    let repeated_phase: usize = 6000;
     let repeated = PageConstraints {
         physical_range: None,
         physical_alignment: PAGE_SIZE,
@@ -795,10 +798,10 @@ fn unsatisfiable_physical_boundary_reports_no_memory() {
         Some(AllocError::NoMemory)
     );
 
-    // The accepted start can also lie outside the requested window: pages 8 and
-    // 10 are the only ones this two-page stride reaches before the next period
-    // start, and both of them are refused, so neither direction may widen the
-    // window to page 12.
+    // The accepted start can also lie outside the requested window: page 8 is the
+    // only four-page start the window holds and it is refused, while the next
+    // candidate (page 12) already sits outside it, so neither direction may widen
+    // the window.
     let boundary = boundary_with_phase_at(physical_base, 8, 4 * PAGE_SIZE + TRANSLATION_RESIDUE);
     let refused = PageConstraints {
         physical_range: Some(physical_base + 8 * PAGE_SIZE..physical_base + 12 * PAGE_SIZE),
@@ -812,7 +815,7 @@ fn unsatisfiable_physical_boundary_reports_no_memory() {
         PlacementPreference::HighestPhysical,
     ] {
         assert_eq!(
-            buddy.alloc_block(1, refused.clone(), preference).err(),
+            buddy.alloc_block(2, refused.clone(), preference).err(),
             Some(AllocError::NoMemory)
         );
     }
