@@ -1628,6 +1628,7 @@ dependencies = [
  "cpu-local",
  "heapless",
  "log",
+ "mmio-api",
  "rdrive",
  "someboot",
  "somehal",
