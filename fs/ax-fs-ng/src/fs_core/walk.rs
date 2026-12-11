@@ -285,7 +285,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         // Namespace instability can explain topology/lookup errors, not DAC
         // errors or link policy failures. Do not turn arbitrary errors into retries.
         let target = match result {
-            Err((VfsError::NotFound | VfsError::NotADirectory | VfsError::CrossesDevices))
+            Err(VfsError::NotFound | VfsError::NotADirectory | VfsError::CrossesDevices)
                 if self.scoped() && domain.namespace_epoch() != epoch =>
             {
                 return Err(VfsError::WouldBlock);
