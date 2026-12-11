@@ -260,6 +260,15 @@ int main(void) {
               "getsockname round-trip");
     CHECK(got.nl_family == AF_NETLINK, "getsockname: nl_family == AF_NETLINK");
 
+    unsigned char rejected_addr[sizeof(struct sockaddr_storage)] = {0};
+    const unsigned char untouched[sizeof(rejected_addr)] = {0};
+    socklen_t rejected_len = (socklen_t)-1;
+    CHECK_ERR(syscall(SYS_getsockname, fd, rejected_addr, &rejected_len), EINVAL,
+              "Netlink getsockname rejects a negative output length");
+    CHECK(rejected_len == (socklen_t)-1 &&
+              memcmp(rejected_addr, untouched, sizeof(rejected_addr)) == 0,
+          "Netlink getsockname preserves both outputs on length rejection");
+
     // Send a well-formed RTM_GETLINK dump request. The kernel must return
     // at least one RTM_NEWLINK and terminate the multipart dump.
     struct {

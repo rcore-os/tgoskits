@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef AF_NETLINK
@@ -295,6 +296,18 @@ int main(void)
         return 1;
     }
     if (check(local.sll_hatype == ARPHRD_ETHER && local.sll_halen == ETH_ALEN, "ethernet lladdr")) {
+        close(fd);
+        return 1;
+    }
+
+    unsigned char rejected_addr[sizeof(struct sockaddr_storage)] = {0};
+    const unsigned char untouched[sizeof(rejected_addr)] = {0};
+    socklen_t rejected_len = (socklen_t)-1;
+    long ret = syscall(SYS_getsockname, fd, rejected_addr, &rejected_len);
+    if (check(ret == -1 && errno == EINVAL, "AF_PACKET getsockname rejects a negative output length") ||
+        check(rejected_len == (socklen_t)-1 &&
+                  memcmp(rejected_addr, untouched, sizeof(rejected_addr)) == 0,
+              "AF_PACKET getsockname preserves both outputs on length rejection")) {
         close(fd);
         return 1;
     }
