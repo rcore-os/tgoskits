@@ -280,10 +280,17 @@ impl<T: Transport> Drop for RawBlock<T> {
 /// `transport` must drive the live block function described by `info`, and
 /// `platform` must be the registration destination from the same probe.
 /// The caller must transfer the sole queue-programming access to that function
-/// to this controller; no second driver may reconfigure or reset it. In
-/// particular, a transport for another node cannot use this requester's DMA
-/// windows or cache-coherency declaration, even when both nodes have the same
-/// compatible string.
+/// to this controller. No second driver may reconfigure or reset the function
+/// while the controller owns it, including during shutdown. A transport for
+/// another node cannot use this requester's DMA windows or cache-coherency
+/// declaration, even when both nodes have the same compatible string.
+///
+/// The transport's register accesses must preserve the device's queue and
+/// reset guarantees. In particular, it must not report status zero until
+/// reset is complete and the device can no longer access the old queues or
+/// any of their DMA backing. The controller can release that backing as soon
+/// as reset is confirmed. Reporting that reset is still pending after the
+/// device stopped is conservative and does not permit any memory to be freed.
 pub unsafe fn register_fdt_transport<T: Transport + Send + 'static>(
     info: &rdrive::register::FdtInfo<'_>,
     platform: PlatformDevice,
