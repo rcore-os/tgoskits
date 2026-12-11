@@ -127,12 +127,12 @@ struct MovableScratch(LeafReplacementScratch<ArchPagingMeta>);
 // because a call holds the only mutable borrow and clears the slots.
 unsafe impl Send for MovableScratch {}
 
-/// Sole owner of one DMA page run whose direct-map leaves are non-cacheable.
+/// Sole owner of one page run whose direct-map leaves are non-cacheable.
 ///
 /// The value exposes the physical and virtual range of the run, but never a slice
-/// or a reference over it: while it lives the pages belong to a device and to
-/// non-cacheable CPU accesses, so an ordinary `&[u8]` would claim an exclusivity
-/// the owner does not have.
+/// or a reference over it: while it lives the pages belong to whoever the caller
+/// handed them to and to non-cacheable CPU accesses, so an ordinary `&[u8]` would
+/// claim an exclusivity the owner does not have.
 #[must_use = "dropping the owner quarantines the pages instead of restoring them"]
 pub struct NonCacheablePages {
     segment: PageSegment,
@@ -146,17 +146,25 @@ pub struct NonCacheablePages {
 }
 
 impl NonCacheablePages {
-    /// Switches one exclusively owned DMA page run to Normal non-cacheable
-    /// direct-map leaves.
+    /// Switches one exclusively owned page run to Normal non-cacheable direct-map
+    /// leaves.
+    ///
+    /// The invariant is runtime exclusivity of the whole converted run: every
+    /// direct-map leaf this call covers has no valid reference, alias, guest or
+    /// DMA-reachable grant left except the canonical write-back direct-map mapping,
+    /// which the switch replaces. A run handed in here may have been mapped and
+    /// dropped earlier; what has to hold is that nothing valid reaches its frames
+    /// now, not that they were never mapped.
     ///
     /// Three parties prove three things.
     ///
-    /// This caller proves that no CPU and no device actually accesses the run
-    /// while the call runs, and that no agent holds another *usable* view of these
-    /// frames: no other kernel mapping such as an `iomap_*` result, no user or
-    /// guest mapping, no mapping in another address space, no stage-2 alias, and no
-    /// page-table root that could still be loaded with a differently attributed
-    /// mapping of the same frames.
+    /// This caller proves, for the *whole* converted run and not only for the pages
+    /// it asked for, that no CPU and no device actually accesses the run while the
+    /// call runs, and that no agent holds another *usable* view of these frames: no
+    /// other kernel mapping such as an `iomap_*` result, no user or guest mapping,
+    /// no mapping in another address space, no stage-2 alias, no DMA-reachable
+    /// grant, and no page-table root that could still be loaded with a differently
+    /// attributed mapping of the same frames.
     ///
     /// The owner side proves only what the kernel address space records: the pages
     /// are free RAM, and the run is covered by whole live write-back leaves of the
@@ -167,7 +175,13 @@ impl NonCacheablePages {
     /// run in the metadata's domain, which is what covers stale canonical
     /// direct-map translations already in the inner-shareable domain: the caller
     /// need not enumerate them, nor exclude a quiescent cached entry of that same
-    /// mapping.
+    /// mapping. Everything outside that domain, and every grant no kernel structure
+    /// records, stays the caller's obligation: nothing here pretends to have
+    /// checked hardware state it cannot observe.
+    ///
+    /// The run keeps the usage of the request that produced `pages`; the attribute
+    /// switch itself is indifferent to it, and the pages return to the allocator
+    /// under that same usage.
     ///
     /// While the returned owner lives, no second mapping of the run may be
     /// created, and every software path that touches the frames must know they
@@ -175,17 +189,12 @@ impl NonCacheablePages {
     /// core that expects non-cacheable memory, is the intended use and is allowed
     /// once this call returned.
     pub unsafe fn convert(pages: OwnedPages) -> MmResult<Self> {
-        if pages.usage() != UsageKind::Dma {
-            return Err(MmError::InvalidInput(
-                "only a DMA page request can become non-cacheable",
-            ));
-        }
         // `contiguous_segment` refuses a layout spread over several blocks and
         // cuts the run at the requested pages, so the rounded tail of the last
         // block is not part of this request.
         let Some(segment) = pages.contiguous_segment() else {
             return Err(MmError::InvalidInput(
-                "DMA page request is not one contiguous block",
+                "page request is not one contiguous block",
             ));
         };
         let size = run_size(segment)?;
@@ -246,6 +255,12 @@ impl NonCacheablePages {
     /// owner lives, so no slice or reference over them can be formed.
     pub const fn segment(&self) -> PageSegment {
         self.segment
+    }
+
+    /// Usage the run is accounted against, which is the usage its pages return to
+    /// the allocator under.
+    pub(crate) fn usage(&self) -> UsageKind {
+        self.pages.usage()
     }
 
     /// Restores Normal write-back attributes and releases the pages.
