@@ -256,5 +256,70 @@ fn failed_direct_restoration_is_unknown_without_lookup_or_replay() {
             .live_refs
             .contains_key(&identity.inode)
     );
+    assert!(matches!(
+        outcome.into_vfs_outcome(),
+        axfs_ng_vfs::CreateOutcome::Indeterminate(VfsError::Io)
+    ));
     assert_admission_released(&filesystem);
+}
+
+// Public terminal publication must consume the retained adapter result before
+// dropping the allocation pin or losing the completion/effect distinction.
+#[test]
+fn vfs_create_publishes_exact_entry_on_completion_error_but_never_guesses_after_pin_failure() {
+    use axfs_ng_vfs::{AllowAllPolicy, MountNamespace, TerminalSlotError};
+
+    for pin_failure in [false, true] {
+        let (filesystem, root, _) = super::super::sync_policy::background_mount();
+        let ns = MountNamespace::from_location(&root);
+        if !pin_failure {
+            filesystem
+                .with_writeback_progress(|state| {
+                    state.ext4.update_inode_metadata(
+                        InodeNumber::new(root.inode().try_into().unwrap()).unwrap(),
+                        InodeMetadataUpdate {
+                            flags: Some(InodeFlags::DIRECTORY_SYNC),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .unwrap();
+            filesystem.sync_to_disk().unwrap();
+        }
+        let completion = (!pin_failure).then(|| watch_flush(|| Err(BlockError::Io)));
+        let failure = FailureGuard::arm(pin_failure, false);
+        let result = ns
+            .terminal_observation(&root, "created", None)
+            .unwrap()
+            .create_missing(
+                CreateAttr::new(NodePermission::default(), 0, 0),
+                &AllowAllPolicy,
+            );
+        drop(failure);
+        if let Some(completion) = completion {
+            completion.finish();
+        }
+        let error = if pin_failure {
+            VfsError::NoMemory
+        } else {
+            VfsError::Io
+        };
+        assert_eq!(result.unwrap_err(), TerminalSlotError::Committed(error));
+        let cached = root.entry().as_dir().unwrap().lookup_cache("created");
+        if pin_failure {
+            assert!(
+                cached.is_none(),
+                "no exact entry can be published without a pin"
+            );
+        } else {
+            let cached = cached.expect("installed result survives failed completion");
+            assert!(
+                root.lookup_no_follow("created")
+                    .unwrap()
+                    .entry()
+                    .ptr_eq(&cached)
+            );
+        }
+        assert_admission_released(&filesystem);
+    }
 }

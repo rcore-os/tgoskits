@@ -19,6 +19,8 @@ mod metadata;
 mod namespace;
 mod persistence;
 mod read;
+#[cfg(all(feature = "memory", feature = "vfs"))]
+mod resident_create;
 mod sync_policy;
 mod write;
 mod writeback;

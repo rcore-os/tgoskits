@@ -143,12 +143,26 @@ impl DirMutOps for Inode {
         self.create_with_outcome(name, spec, attr)?.into_result()
     }
 
+    fn create_regular_with_outcome(
+        &self,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        attr: CreateAttr,
+    ) -> axfs_ng_vfs::CreateOutcome {
+        let outcome: super::RegularCreateOutcome<'_> = self.create_regular_with_effect(name, attr);
+        outcome.into_vfs_outcome()
+    }
+
     fn create_with_outcome(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<InstalledEntry> {
+        if matches!(spec, CreateSpec::Regular) {
+            return self
+                .create_regular_with_outcome(name, attr)
+                .into_legacy_result();
+        }
         let name = name.as_str();
         let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
         let permissions = FilePermissions::new(attr.permission.bits()).map_err(into_vfs_err)?;
@@ -159,9 +173,7 @@ impl DirMutOps for Inode {
             .mutate_namespace(NamespaceChange::Directory, |state| {
                 let fs = &mut state.ext4;
                 let info = match spec {
-                    CreateSpec::Regular => {
-                        fs.create_regular_file(context, parent, raw_name, permissions)
-                    }
+                    CreateSpec::Regular => unreachable!("regular create uses its effect boundary"),
                     CreateSpec::Directory => {
                         fs.create_directory(context, parent, raw_name, permissions)
                     }

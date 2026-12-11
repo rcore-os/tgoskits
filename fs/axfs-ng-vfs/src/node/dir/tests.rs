@@ -236,6 +236,61 @@ fn terminal_capability_does_not_follow_backend_errno() {
     assert!(root.lookup_no_follow("installed").is_ok());
 }
 
+// Errors with the same errno must not select a different publication/fallback
+// path. The backend records the real namespace independently of cache state.
+#[test]
+fn regular_create_effects_control_publication_not_errno() {
+    let domain = VfsDomain::new();
+    let completion = Arc::new(RawSpinLock::new(None));
+    let fs = ordered_filesystem(&domain, completion.clone());
+    let root = Mountpoint::new_root(&fs).root_location();
+    let ns = MountNamespace::from_location(&root);
+    let backend = root.entry().downcast::<ScriptedDirectory>().unwrap();
+    let directory = root.entry().as_dir().unwrap();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    for (mode, name, expected) in [
+        (
+            1,
+            "without-entry",
+            TerminalSlotError::Committed(VfsError::Io),
+        ),
+        (
+            2,
+            "uncertain",
+            TerminalSlotError::Indeterminate(VfsError::AlreadyExists),
+        ),
+    ] {
+        backend.create_effect.store(mode, Ordering::Relaxed);
+        assert_eq!(
+            ns.terminal_observation(&root, name, None)
+                .unwrap()
+                .create_missing(attr, &AllowAllPolicy)
+                .unwrap_err(),
+            expected,
+        );
+        assert!(directory.lookup_cache(name).is_none());
+        let actual = backend.entries.lock().get(name).unwrap().clone();
+        assert!(actual.is_linked_at(root.entry(), name));
+        assert!(root.lookup_no_follow(name).unwrap().entry().ptr_eq(&actual));
+    }
+    backend.create_effect.store(0, Ordering::Relaxed);
+    // Ordinary open must not mistake a post-install AlreadyExists completion
+    // error for a proven pre-create collision and silently reopen the name.
+    *completion.lock() = Some(Box::new(|| Err(VfsError::AlreadyExists)));
+    let before = backend.lookups.load(Ordering::Relaxed);
+    let options = OpenOptions {
+        create: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        directory.open_file("completion", &options),
+        Err(VfsError::AlreadyExists)
+    ));
+    assert_eq!(backend.lookups.load(Ordering::Relaxed), before + 1);
+    let cached = directory.lookup_cache("completion").unwrap();
+    assert!(cached.ptr_eq(backend.entries.lock().get("completion").unwrap()));
+}
+
 #[test]
 fn terminal_create_arbitrates_readonly_publication_through_completion() {
     let domain = VfsDomain::new();
@@ -480,6 +535,7 @@ struct ScriptedDirectory {
     after_lookup: RawSpinLock<Option<Box<dyn FnOnce() + Send>>>,
     create_error: RawSpinLock<Option<VfsError>>,
     fail_after_create: AtomicBool,
+    create_effect: AtomicUsize,
     policy: CachePolicy,
     generation: RawSpinLock<VfsResult<Option<u64>>>,
     ordered_create: Option<OrderedCreate>,
@@ -494,6 +550,7 @@ impl Default for ScriptedDirectory {
             after_lookup: RawSpinLock::new(None),
             create_error: RawSpinLock::new(None),
             fail_after_create: AtomicBool::new(false),
+            create_effect: AtomicUsize::new(0),
             policy: CachePolicy::default(),
             generation: RawSpinLock::new(Ok(Some(0))),
             ordered_create: None,
@@ -571,6 +628,25 @@ impl DirNodeOps for ScriptedDirectory {
 }
 
 impl DirMutOps for ScriptedDirectory {
+    fn create_regular_with_outcome(
+        &self,
+        name: ValidatedName<'_>,
+        attr: CreateAttr,
+    ) -> CreateOutcome {
+        if let Some(error) = *self.create_error.lock() {
+            return CreateOutcome::NotInstalled(error);
+        }
+        match self.create_with_outcome(name, CreateSpec::Regular, attr) {
+            Ok(installed) => match self.create_effect.load(Ordering::Relaxed) {
+                0 => CreateOutcome::Installed(installed),
+                1 => CreateOutcome::InstalledWithoutEntry(VfsError::Io),
+                2 => CreateOutcome::Indeterminate(VfsError::AlreadyExists),
+                _ => unreachable!(),
+            },
+            Err(error) => CreateOutcome::Indeterminate(error),
+        }
+    }
+
     fn create_with_outcome(
         &self,
         name: ValidatedName<'_>,

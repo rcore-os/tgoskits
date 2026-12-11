@@ -148,7 +148,9 @@ fn rejected(error: TerminalSlotError) -> VfsError {
     match error {
         TerminalSlotError::Unsupported => VfsError::OperationNotSupported,
         TerminalSlotError::Reobserve => VfsError::WouldBlock,
-        TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error) => error,
+        TerminalSlotError::Rejected(error)
+        | TerminalSlotError::Committed(error)
+        | TerminalSlotError::Indeterminate(error) => error,
     }
 }
 

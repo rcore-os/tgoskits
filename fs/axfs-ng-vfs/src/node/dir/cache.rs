@@ -71,14 +71,13 @@ impl SlotReservation<'_> {
             .mountpoint()
             .reserve_terminal_write()
             .map_err(TerminalSlotError::Rejected)?;
-        let (installed, retired) = self
-            .directory
-            .create_committed(self.name, CreateSpec::Regular, attr)
-            .map_err(TerminalSlotError::Rejected)?;
+        let (installed, retired) =
+            self.directory
+                .create_committed(self.name, CreateSpec::Regular, attr);
         drop(write);
         drop(names);
         drop(retired);
-        Ok(installed)
+        installed
     }
 }
 

@@ -17,8 +17,10 @@ use crate::{
 };
 
 mod cache;
+mod create;
 use cache::DirectoryCache;
 pub(crate) use cache::SlotReservation;
+pub use create::CreateOutcome;
 
 /// A trait for a sink that can receive directory entries.
 pub trait DirEntrySink {
@@ -540,6 +542,19 @@ pub trait DirMutOps: Send + Sync {
         })
     }
 
+    /// Regular-only effect boundary. Legacy errors carry no proof of absence.
+    /// Non-regular creation continues to use `create_with_outcome` unchanged.
+    fn create_regular_with_outcome(
+        &self,
+        name: ValidatedName<'_>,
+        attr: CreateAttr,
+    ) -> CreateOutcome {
+        match self.create_with_outcome(name, CreateSpec::Regular, attr) {
+            Ok(installed) => CreateOutcome::Installed(installed),
+            Err(error) => CreateOutcome::Indeterminate(error),
+        }
+    }
+
     /// Reports installation even when an error occurs after publishing the link.
     fn link_with_outcome(&self, name: &str, node: &DirEntry) -> VfsResult<InstalledEntry> {
         self.link(name, node).map(|entry| InstalledEntry {
@@ -894,13 +909,9 @@ impl DirNode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
-        let name = ValidatedName::parse(name)?;
-        let names = self.lock_names();
-        self.check_mutation_slot(name.as_str())?;
-        let (installed, retired) = self.create_committed(name, spec, attr)?;
-        drop(names);
-        drop(retired);
-        installed.into_result()
+        self.create_classified(ValidatedName::parse(name)?, spec, attr)
+            .map_err(Self::create_error)?
+            .into_result()
     }
 
     pub(crate) fn publish_native_entry(
@@ -916,21 +927,6 @@ impl DirNode {
         let retired = self.install_committed(name.into(), entry);
         drop(names);
         retired
-    }
-
-    fn create_committed(
-        &self,
-        name: ValidatedName<'_>,
-        spec: CreateSpec<'_>,
-        attr: CreateAttr,
-    ) -> VfsResult<(InstalledEntry, Option<DirEntry>)> {
-        let installed = self
-            .ops
-            .mut_ops()?
-            .create_with_outcome(name, spec, attr)
-            .inspect_err(|_| self.invalidate_missing_entries())?;
-        let retired = self.install_committed(name.as_str().to_owned(), installed.entry.clone());
-        Ok((installed, retired))
     }
 
     fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
@@ -1332,6 +1328,22 @@ impl DirNode {
             Err(err) => return Err(err),
         }
         let (uid, gid) = options.user.unwrap_or((0, 0));
+        if matches!(options.create_kind, OpenCreateKind::Regular) {
+            return match self.create_classified(
+                validated,
+                CreateSpec::Regular,
+                CreateAttr::new(options.permission, uid, gid),
+            ) {
+                // Completion failure is already terminal, even AlreadyExists.
+                Ok(installed) => installed.into_result().map(|entry| (entry, true)),
+                Err(crate::TerminalSlotError::Rejected(VfsError::AlreadyExists))
+                    if !options.create_new =>
+                {
+                    self.lookup(validated.as_str()).map(|entry| (entry, false))
+                }
+                Err(error) => Err(Self::create_error(error)),
+            };
+        }
         let entry = match self.create(
             name,
             options.create_kind.into(),

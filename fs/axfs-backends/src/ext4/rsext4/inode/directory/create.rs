@@ -1,4 +1,4 @@
-//! Lossless regular-create boundary pending a shared VFS uncertain-effect carrier.
+//! Lossless regular-create evidence and its shared VFS effect conversion.
 
 use alloc::sync::Arc;
 
@@ -16,9 +16,9 @@ use crate::ext4::rsext4::{Ext4Filesystem, util::into_vfs_err};
 /// `Unknown` must not update an exact-name cache or be retried as uncommitted.
 /// The core generations are snapshots, not newly invented allocation epochs.
 ///
-/// This is intentionally not converted into `VfsResult<InstalledEntry>`:
-/// that legacy carrier cannot distinguish uncertainty or failed post-install
-/// pin acquisition from a failure known to leave no entry.
+/// The shared conversion uses `CreateOutcome`, not a bare legacy
+/// `VfsResult<InstalledEntry>`, preserving uncertainty and post-install pin
+/// failure until the VFS has synchronized its cache and terminal status.
 #[must_use]
 pub struct RegularCreateOutcome<'a> {
     pub owner: Arc<Ext4Filesystem>,
@@ -82,6 +82,38 @@ impl Inode {
             effect: retained.effect,
             entry,
             completion,
+        }
+    }
+}
+
+impl RegularCreateOutcome<'_> {
+    /// Consume retained evidence, never look up a name/inode to repair a
+    /// missing handle. Core journal-pressure retries have already finished.
+    pub(crate) fn into_vfs_outcome(self) -> axfs_ng_vfs::CreateOutcome {
+        use axfs_ng_vfs::{CreateOutcome, InstalledEntry, VfsError};
+        match self.effect {
+            CreateEffect::NotInstalled => {
+                CreateOutcome::NotInstalled(self.completion.err().unwrap_or(VfsError::BadState))
+            }
+            CreateEffect::RolledBack(_) => {
+                CreateOutcome::RolledBack(self.completion.err().unwrap_or(VfsError::BadState))
+            }
+            CreateEffect::Installed(_) => match self.entry {
+                Some(Ok(entry)) => {
+                    if !core::ptr::addr_eq(entry.filesystem(), Arc::as_ptr(&self.owner)) {
+                        return CreateOutcome::InstalledWithoutEntry(VfsError::BadState);
+                    }
+                    CreateOutcome::Installed(InstalledEntry {
+                        entry,
+                        status: self.completion,
+                    })
+                }
+                Some(Err(error)) => CreateOutcome::InstalledWithoutEntry(error),
+                None => CreateOutcome::InstalledWithoutEntry(VfsError::BadState),
+            },
+            CreateEffect::Unknown(_) => {
+                CreateOutcome::Indeterminate(self.completion.err().unwrap_or(VfsError::BadState))
+            }
         }
     }
 }

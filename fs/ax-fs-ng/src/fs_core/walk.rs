@@ -302,6 +302,9 @@ impl<'path> RootAncestry<'path> {
                     TerminalSlotError::Reobserve => TerminalSlotError::Reobserve,
                     TerminalSlotError::Rejected(error) => TerminalSlotError::Rejected(*error),
                     TerminalSlotError::Committed(error) => TerminalSlotError::Committed(*error),
+                    TerminalSlotError::Indeterminate(error) => {
+                        TerminalSlotError::Indeterminate(*error)
+                    }
                 });
             }
         })
@@ -328,7 +331,11 @@ impl<'path> RootAncestry<'path> {
         };
         let (visible, edge) = match TerminalAncestor::lookup_component(parent, original) {
             Ok(result) => result,
-            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
+            Err(
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error),
+            ) => {
                 return Err(error);
             }
             // The observation currently only returns Rejected on failure.
@@ -880,7 +887,8 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 }
                                 Err(
                                     TerminalSlotError::Rejected(error)
-                                    | TerminalSlotError::Committed(error),
+                                    | TerminalSlotError::Committed(error)
+                                    | TerminalSlotError::Indeterminate(error),
                                 ) => return Err(error),
                             }
                         }
@@ -973,7 +981,8 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             match error {
                                 TerminalSlotError::Reobserve => return Err(VfsError::WouldBlock),
                                 TerminalSlotError::Rejected(error)
-                                | TerminalSlotError::Committed(error) => return Err(*error),
+                                | TerminalSlotError::Committed(error)
+                                | TerminalSlotError::Indeterminate(error) => return Err(*error),
                                 TerminalSlotError::Unsupported => {}
                             }
                         }

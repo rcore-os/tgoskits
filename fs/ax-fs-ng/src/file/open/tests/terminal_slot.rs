@@ -370,6 +370,25 @@ fn prepared_terminal_slot_reports_committed_error_without_retrying() {
     );
     let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
     assert_eq!(backend.state.lock().unwrap().attempts, 2);
+    let uncertain = prepare(&fs, &options, "uncertain", &owner);
+    assert_eq!(
+        options
+            .admit_prepared_terminal(&ns, &uncertain, &owner)
+            .err(),
+        Some(TerminalSlotError::Indeterminate(
+            VfsError::OperationNotSupported
+        ))
+    );
+    let result = options.open_with_options_and_status(
+        &fs,
+        "uncertain",
+        &owner,
+        ResolveFlags::empty(),
+        &mut crate::fs_core::DefaultLinkResolver as &mut dyn crate::fs_core::LinkResolver,
+    );
+    assert!(matches!(result, Err(VfsError::OperationNotSupported)));
+    // Exactly one mutation for each explicit call; no compatibility create.
+    assert_eq!(backend.state.lock().unwrap().attempts, 4);
 }
 
 #[cfg(feature = "vfs")]
@@ -1790,6 +1809,24 @@ impl DirNodeOps for CompletionFaultDir {
 }
 
 impl DirMutOps for CompletionFaultDir {
+    fn create_regular_with_outcome(
+        &self,
+        name: ValidatedName<'_>,
+        attr: CreateAttr,
+    ) -> axfs_ng_vfs::CreateOutcome {
+        use axfs_ng_vfs::CreateOutcome;
+        if name.as_str() == "uncertain" {
+            self.state.lock().unwrap().attempts += 1;
+            return CreateOutcome::Indeterminate(VfsError::OperationNotSupported);
+        }
+        // This fixture's remaining errors precede installation; successful
+        // results separately record any completion failure.
+        match self.create_with_outcome(name, CreateSpec::Regular, attr) {
+            Ok(installed) => CreateOutcome::Installed(installed),
+            Err(error) => CreateOutcome::NotInstalled(error),
+        }
+    }
+
     fn create(
         &self,
         name: ValidatedName<'_>,

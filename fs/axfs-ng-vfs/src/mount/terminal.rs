@@ -39,6 +39,10 @@ pub enum TerminalSlotError {
     /// Backend creation published a name, but completion failed. Do not retry.
     #[error("terminal creation committed before completion failed: {0}")]
     Committed(VfsError),
+    /// Backend creation ran but its namespace effect could not be proved.
+    /// Terminal: no retry, capability fallback, or inferred publication.
+    #[error("terminal creation effect is indeterminate: {0}")]
+    Indeterminate(VfsError),
 }
 
 /// One ordinary downward directory lookup, preserving the exact component

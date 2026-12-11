@@ -64,6 +64,15 @@ pub trait NativeNameLeaseOps: Send + Sync {
         Err(TerminalSlotError::Rejected(VfsError::InvalidInput))
     }
 
+    /// Effect-preserving extension; legacy Rejected still promises absence.
+    fn create_regular_with_outcome(
+        &self,
+        attr: CreateAttr,
+    ) -> Result<crate::CreateOutcome, TerminalSlotError> {
+        self.create_regular(attr)
+            .map(crate::CreateOutcome::Installed)
+    }
+
     /// Atomically replaces the exact expected whiteout, if supported.
     fn replace_whiteout(&self, _attr: CreateAttr) -> Result<InstalledEntry, TerminalSlotError> {
         Err(TerminalSlotError::Rejected(VfsError::OperationNotSupported))
@@ -297,9 +306,11 @@ impl Location {
             Ok(observation) => Ok(observation.is_some()),
             Err(TerminalSlotError::Unsupported) => Ok(false),
             Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
-            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
-                Err(error)
-            }
+            Err(
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error),
+            ) => Err(error),
         }
     }
 }
@@ -352,16 +363,34 @@ impl NativeNameLease {
             .reserve_terminal_write()
             .map_err(TerminalSlotError::Rejected)?;
         let installed = if replace {
-            self.backend.replace_whiteout(attr)
+            self.backend
+                .replace_whiteout(attr)
+                .map(crate::CreateOutcome::Installed)
         } else {
-            self.backend.create_regular(attr)
+            self.backend.create_regular_with_outcome(attr)
         }
         .map_err(|error| match error {
             TerminalSlotError::Unsupported | TerminalSlotError::Reobserve => {
-                TerminalSlotError::Committed(VfsError::BadState)
+                TerminalSlotError::Indeterminate(VfsError::BadState)
             }
             error => error,
-        })?;
+        })
+        .and_then(crate::CreateOutcome::into_terminal_result);
+        let installed = match installed {
+            Ok(installed) => installed,
+            Err(error) => {
+                let retired = self
+                    .parent
+                    .entry()
+                    .as_dir()
+                    .map_err(TerminalSlotError::Rejected)?
+                    .invalidate_create_error(&self.name, &error);
+                drop(write);
+                drop(change);
+                drop(retired);
+                return Err(error);
+            }
+        };
         if !installed
             .entry
             .is_linked_at(self.parent.entry(), &self.name)
@@ -371,7 +400,17 @@ impl NativeNameLease {
                 self.parent.entry().filesystem(),
             )
         {
-            return Err(TerminalSlotError::Committed(VfsError::BadState));
+            let error = TerminalSlotError::Committed(VfsError::BadState);
+            let retired = self
+                .parent
+                .entry()
+                .as_dir()
+                .map_err(TerminalSlotError::Committed)?
+                .invalidate_create_error(&self.name, &error);
+            drop(write);
+            drop(change);
+            drop(retired);
+            return Err(error);
         }
         let retired = self
             .parent

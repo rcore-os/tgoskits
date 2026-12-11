@@ -444,7 +444,8 @@ impl OpenOptions {
                             }
                             Err(
                                 TerminalSlotError::Rejected(error)
-                                | TerminalSlotError::Committed(error),
+                                | TerminalSlotError::Committed(error)
+                                | TerminalSlotError::Indeterminate(error),
                             ) => {
                                 return Err(error);
                             }
@@ -496,7 +497,11 @@ impl OpenOptions {
                 Ok(pinned) => return pinned.open().map(ControlFlow::Continue),
                 Err(TerminalSlotError::Unsupported) => {}
                 Err(TerminalSlotError::Reobserve) => return Err(VfsError::WouldBlock),
-                Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
+                Err(
+                    TerminalSlotError::Rejected(error)
+                    | TerminalSlotError::Committed(error)
+                    | TerminalSlotError::Indeterminate(error),
+                ) => {
                     return Err(error);
                 }
             }
@@ -649,9 +654,11 @@ impl OpenOptions {
             Err(TerminalSlotError::Unsupported) if !self.truncate => Ok(None),
             Err(TerminalSlotError::Unsupported) => Err(VfsError::OperationNotSupported),
             Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
-            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
-                Err(error)
-            }
+            Err(
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error),
+            ) => Err(error),
         }
     }
 
@@ -1163,9 +1170,11 @@ impl WalkEnd for CheckedCreateEnd<'_> {
             Ok(pin) => Ok(FinalLookup::AdmittedCreate(pin)),
             Err(TerminalSlotError::Unsupported) => self.lookup_after_unsupported(directory, name),
             Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
-            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
-                Err(error)
-            }
+            Err(
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error),
+            ) => Err(error),
         }
     }
 
@@ -1206,9 +1215,11 @@ impl WalkEnd for CheckedCreateEnd<'_> {
             // Feed the legacy result back to this walk's normal final checks.
             Err(TerminalSlotError::Unsupported) => self.lookup(directory, name, false),
             Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
-            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
-                Err(error)
-            }
+            Err(
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error),
+            ) => Err(error),
         }
     }
 }
