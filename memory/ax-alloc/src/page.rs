@@ -17,7 +17,12 @@ pub enum Placement {
     /// from high physical memory and only then allocates anywhere; an explicit
     /// [`Placement::Within`] is never widened.
     Anywhere,
-    /// Every block must lie inside this half-open physical address range.
+    /// Every block must lie inside this half-open physical byte range.
+    ///
+    /// The bounds need not be page aligned: a hardware window may start or end
+    /// inside a page. The range reaches the backend unchanged, which only insets
+    /// candidates into it and verifies that the whole allocated block lies
+    /// inside; it is never widened.
     Within(PhysAddrRange),
 }
 
@@ -67,8 +72,9 @@ impl PageRequest {
     ///
     /// The page count is converted with checked arithmetic, alignments must be
     /// powers of two of at least one base page, and an explicit placement range
-    /// must be a non-empty page-aligned half-open interval. Nothing is rounded
-    /// or truncated on behalf of the caller.
+    /// must be non-empty. Its byte bounds are passed on unchanged, aligning no
+    /// page and rounding no bound on behalf of the caller: the backend decides
+    /// which candidates fit and verifies the whole block inside the range.
     pub(crate) fn validate(&self) -> AllocResult {
         self.count
             .get()
@@ -77,9 +83,10 @@ impl PageRequest {
         validate_alignment(self.physical_alignment)?;
         validate_alignment(self.virtual_alignment)?;
         if let Placement::Within(range) = self.placement {
-            let start = range.start.as_usize();
-            let end = range.end.as_usize();
-            if start >= end || !start.is_multiple_of(PAGE_SIZE) || !end.is_multiple_of(PAGE_SIZE) {
+            // Only emptiness is checkable here. A hardware window may begin or
+            // end inside a page, so the byte bounds stay as requested and the
+            // backend both insets candidates and verifies the whole block.
+            if range.start >= range.end {
                 return Err(AllocError::InvalidParam);
             }
         }
@@ -113,7 +120,9 @@ pub struct PageSegment {
 /// the owner deliberately exposes neither slices nor references over the pages,
 /// because neither the allocator nor a shared page can prove initialization.
 /// [`OwnedPages::zero`] is the explicit initialization step for an owner that
-/// is still exclusively accessing its pages.
+/// is still exclusively accessing its pages. Publishing a [`PageSegment`] to a
+/// device, a page table or a user mapping moves the pages out of that exclusive
+/// control: zero first, and stop initializing once another agent can write.
 #[must_use = "dropping the owner releases the pages"]
 pub struct OwnedPages {
     allocator: &'static GlobalAllocator,
@@ -157,7 +166,9 @@ impl OwnedPages {
     /// Iterates the segments serving the request, in allocation order.
     ///
     /// Each segment is cut at the requested page count, so the rounded padding
-    /// of the last block is never exposed.
+    /// of the last block is never exposed. Handing these addresses to another
+    /// writing agent ends this owner's exclusive access, so
+    /// [`OwnedPages::zero`] belongs before that hand-off.
     pub fn segments(&self) -> impl Iterator<Item = PageSegment> + '_ {
         self.storage.segments(self.requested_pages)
     }
@@ -170,9 +181,16 @@ impl OwnedPages {
 
     /// Writes zeros over the requested pages.
     ///
-    /// The owner exclusively accesses its pages through `&mut self`, so this is
-    /// the initialization step for a fresh allocation. Only the requested pages
-    /// are written; the rounded padding of the last block keeps its contents.
+    /// This is the initialization step for a fresh allocation. `&mut self` makes
+    /// the write exclusive in Rust terms and the owner hands out no slice or
+    /// reference, so zeroing cannot invalidate a borrow on its own.
+    ///
+    /// It is only sound while this owner is the sole writer. Once the pages are
+    /// published to another writer — a device, a page table, a user mapping or
+    /// another CPU — the allocator cannot notice the sharing, and a later call
+    /// would race that writer; zero before publication instead of after. Only
+    /// the requested pages are written, and the rounded padding of the last
+    /// block keeps its contents.
     pub fn zero(&mut self) {
         self.storage.zero(self.requested_pages);
     }

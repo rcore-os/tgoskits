@@ -315,8 +315,9 @@ impl GlobalAllocator {
     /// Acquires one block of `order` under the request's placement rule.
     ///
     /// [`Placement::Anywhere`] tries high physical memory first and only then
-    /// allocates anywhere. An explicit [`Placement::Within`] is never widened,
-    /// so a request that does not fit its range fails.
+    /// allocates anywhere. An explicit [`Placement::Within`] is passed to the
+    /// backend as the requested byte range and is never widened, so a request
+    /// that does not fit its range fails.
     fn acquire_block(&self, order: usize, request: &PageRequest) -> AllocResult<AllocatedBlock> {
         match request.placement {
             Placement::Within(range) => self.acquire_placed_block(
@@ -325,23 +326,36 @@ impl GlobalAllocator {
                 PlacementPreference::HighestPhysical,
                 request.usage,
             ),
-            Placement::Anywhere => {
-                match self.acquire_placed_block(
+            Placement::Anywhere => match preferred_high_physical_range() {
+                Some(window) => match self.acquire_placed_block(
                     order,
-                    block_constraints(request, preferred_high_physical_range()),
+                    block_constraints(request, Some(window)),
                     PlacementPreference::HighestPhysical,
                     request.usage,
                 ) {
-                    Err(AllocError::NoMemory) => self.acquire_placed_block(
-                        order,
-                        block_constraints(request, None),
-                        PlacementPreference::LowestPhysical,
-                        request.usage,
-                    ),
+                    Err(AllocError::NoMemory) => self.acquire_unrestricted_block(order, request),
                     result => result,
-                }
-            }
+                },
+                // The preferred window does not fit this address width, so
+                // there is nothing to prefer: go straight to the unrestricted
+                // placement instead of repeating the same request.
+                None => self.acquire_unrestricted_block(order, request),
+            },
         }
+    }
+
+    /// Allocates one block without a physical placement restriction.
+    fn acquire_unrestricted_block(
+        &self,
+        order: usize,
+        request: &PageRequest,
+    ) -> AllocResult<AllocatedBlock> {
+        self.acquire_placed_block(
+            order,
+            block_constraints(request, None),
+            PlacementPreference::LowestPhysical,
+            request.usage,
+        )
     }
 
     /// Allocates one block from the backend and accounts its real page count.
@@ -753,6 +767,10 @@ fn block_constraints(
 
 /// Physical window [`Placement::Anywhere`] prefers: above the 32-bit DMA window,
 /// so DMA requests keep the low physical memory available.
+///
+/// `None` when that window does not fit the target's address width. There is
+/// then nothing to prefer, and the caller uses the unrestricted placement
+/// directly rather than asking the backend for the same memory twice.
 fn preferred_high_physical_range() -> Option<Range<usize>> {
     let start = usize::try_from(1u64 << 32).ok()?;
     (start < usize::MAX).then_some(start..usize::MAX)

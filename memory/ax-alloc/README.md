@@ -5,9 +5,13 @@ ArceOS global memory allocator. Provides [`GlobalAllocator`] implementing [`core
 Pages are allocated through [`GlobalAllocator::allocate_pages`], which takes a
 [`PageRequest`] and returns a move-only [`OwnedPages`] owner: contiguous or
 scattered, placed anywhere or inside an explicit physical range, and accounted
-against a [`UsageKind`]. Allocation does not zero memory; [`OwnedPages::zero`]
-is the explicit initialization step, and the owner exposes neither slices nor
-references over uninitialized or shared pages.
+against a [`UsageKind`]. An explicit placement range is a half-open physical
+byte range: its bounds need not be page aligned, and the allocator only insets
+candidates into it instead of widening it. Allocation does not zero memory;
+[`OwnedPages::zero`] is the explicit initialization step, and the owner exposes
+neither slices nor references over uninitialized or shared pages. Zero before
+publishing the addresses to another writer; once a device or page table can
+write them, this owner is no longer the only writer.
 
 ## Features
 
