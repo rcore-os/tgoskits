@@ -1,9 +1,22 @@
 use alloc::{boxed::Box, vec::Vec};
-use core::{marker::PhantomData, ptr, sync::atomic::Ordering};
+use core::{cell::RefCell, marker::PhantomData, ptr, sync::atomic::Ordering};
 
 use ax_sync::MutexGuard;
 
 use crate::{VfsDomain, VfsError, VfsResult};
+
+type DeferredAction<'a> = Box<dyn FnOnce() + 'a>;
+
+#[derive(Default)]
+struct DeferredOwners(RefCell<Vec<DeferredAction<'static>>>);
+
+impl Drop for DeferredOwners {
+    fn drop(&mut self) {
+        for action in self.0.get_mut().drain(..) {
+            action();
+        }
+    }
+}
 
 /// A borrowed capability for namespace queries in one VFS domain.
 ///
@@ -12,6 +25,7 @@ use crate::{VfsDomain, VfsError, VfsResult};
 #[derive(Clone, Copy)]
 pub struct NamespaceAccess<'a> {
     domain: &'a VfsDomain,
+    retired: &'a DeferredOwners,
     _guard: PhantomData<&'a MutexGuard<'a, ()>>,
 }
 
@@ -24,13 +38,24 @@ impl NamespaceAccess<'_> {
             Err(VfsError::CrossesDevices)
         }
     }
+
+    /// Keeps an owned value alive until after this transaction unlocks.
+    pub fn defer_drop<T: 'static>(self, owner: T) {
+        self.defer_owned(move || drop(owner));
+    }
+
+    pub(crate) fn defer_owned(self, action: impl FnOnce() + 'static) {
+        self.retired.0.borrow_mut().push(Box::new(action));
+    }
 }
 
 /// Serializes a namespace query with mutations in the same domain.
 #[must_use]
 pub struct NamespaceRead<'d> {
     domain: &'d VfsDomain,
+    // Unlock before running the retirement queue (field declaration order).
     _guard: MutexGuard<'d, ()>,
+    retired: DeferredOwners,
 }
 
 impl NamespaceRead<'_> {
@@ -38,6 +63,7 @@ impl NamespaceRead<'_> {
     pub fn access(&self) -> NamespaceAccess<'_> {
         NamespaceAccess {
             domain: self.domain,
+            retired: &self.retired,
             _guard: PhantomData,
         }
     }
@@ -58,7 +84,8 @@ pub struct NamespaceWrite<'d> {
     domain: &'d VfsDomain,
     guard: Option<MutexGuard<'d, ()>>,
     next_epoch: u64,
-    deferred: Vec<Box<dyn FnOnce() + 'd>>,
+    deferred: Vec<DeferredAction<'d>>,
+    retired: DeferredOwners,
 }
 
 impl<'d> NamespaceWrite<'d> {
@@ -66,6 +93,7 @@ impl<'d> NamespaceWrite<'d> {
     pub fn access(&self) -> NamespaceAccess<'_> {
         NamespaceAccess {
             domain: self.domain,
+            retired: &self.retired,
             _guard: PhantomData,
         }
     }
@@ -102,6 +130,7 @@ impl VfsDomain {
         NamespaceRead {
             domain: self,
             _guard: self.namespace.lock(),
+            retired: DeferredOwners::default(),
         }
     }
 
@@ -148,6 +177,7 @@ impl VfsDomain {
             guard: Some(guard),
             next_epoch,
             deferred: Vec::new(),
+            retired: DeferredOwners::default(),
         }
     }
 }
@@ -160,7 +190,18 @@ mod tests {
     fn publication_rejects_stale_admission_and_retires_outside_the_gate() {
         let domain = VfsDomain::new();
         let unrelated = VfsDomain::new();
-        let prepared_epoch = domain.read_namespace().epoch();
+        struct MustDropUnlocked(alloc::sync::Arc<VfsDomain>);
+
+        impl Drop for MustDropUnlocked {
+            fn drop(&mut self) {
+                assert!(self.0.namespace.try_lock().is_some());
+            }
+        }
+
+        let read = domain.read_namespace();
+        read.access().defer_drop(MustDropUnlocked(domain.clone()));
+        let prepared_epoch = read.epoch();
+        drop(read);
         let mut write = domain.write_if_epoch(prepared_epoch).unwrap();
         assert_eq!(domain.namespace_epoch(), prepared_epoch + 1);
         assert_eq!(unrelated.read_namespace().epoch(), 0);
@@ -168,6 +209,7 @@ mod tests {
             write.access().check_domain(&unrelated),
             Err(VfsError::CrossesDevices)
         );
+        write.access().defer_drop(MustDropUnlocked(domain.clone()));
         write.defer(|| {
             assert_eq!(domain.read_namespace().epoch(), prepared_epoch + 2);
         });

@@ -23,8 +23,8 @@ use cache::DirectoryCache;
 pub(crate) use cache::SlotReservation;
 pub use create::CreateOutcome;
 pub use transaction::{
-    CanonicalSlot, InstallEffect, NameKey, NamespaceDirMutOps, NamespaceOutcome, RemoveEffect,
-    RenameEffect, SlotAfter,
+    CanonicalSlot, InstallEffect, NameKey, NamespaceDirMutOps, NamespaceLookupPolicy,
+    NamespaceOutcome, RemoveEffect, RenameEffect, SlotAfter,
 };
 
 /// A trait for a sink that can receive directory entries.
@@ -275,6 +275,30 @@ pub trait DirNodeOps: NodeOps {
     /// This migration hook will be replaced by `FilesystemOps::domain`.
     fn namespace_domain(&self) -> Option<&Arc<crate::VfsDomain>> {
         None
+    }
+
+    /// Determines identity reuse for this canonical name in a transaction.
+    /// The policy must not change over the lifetime of the view.
+    fn namespace_lookup_policy(&self, name: &str) -> NamespaceLookupPolicy {
+        if self.is_cacheable_child(name) {
+            NamespaceLookupPolicy::Permanent
+        } else {
+            NamespaceLookupPolicy::Ephemeral
+        }
+    }
+
+    /// Revalidates this exact dentry against its native slot in this view.
+    ///
+    /// `Revalidate` implementations compare the native owner, not inode
+    /// numbers. `Ok(false)` proves absence or replacement; an error does not.
+    /// Do not reopen the namespace or invoke pathname convenience methods.
+    fn revalidate_child_in(
+        &self,
+        _access: crate::NamespaceAccess<'_>,
+        _key: &NameKey,
+        _expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        Err(VfsError::OperationNotSupported)
     }
 
     /// Resolves a validated spelling to the canonical native slot key.

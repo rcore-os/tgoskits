@@ -573,6 +573,136 @@ fn scripted_transaction_dir(
     })
 }
 
+#[test]
+fn shared_native_slot_revalidation_retires_only_the_old_view_binding() {
+    let domain = VfsDomain::new();
+    let initial = Arc::new(());
+    let native = Arc::new(RawSpinLock::new(Some(initial.clone())));
+    let view = || {
+        let native = native.clone();
+        let fs = SimpleFs::new_with(&domain, "shared-slot".into(), 0, move |fs| {
+            Arc::new(move |this| {
+                Arc::new(SharedSlotView {
+                    fs: fs.clone(),
+                    this,
+                    native: native.clone(),
+                })
+            })
+        });
+        Mountpoint::new_root(&fs).root_location()
+    };
+    let left = view();
+    let right = view();
+    let left_old = left.lookup_no_follow("slot").unwrap().entry().downgrade();
+    let right_old = right.lookup_no_follow("slot").unwrap();
+    right.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(right.lookup_no_follow("slot").unwrap().ptr_eq(&right_old));
+
+    // Model a native writer acting through another view of the same slot.
+    {
+        let _txn = domain.write_namespace();
+        let removed = native.lock().take();
+        assert!(Arc::ptr_eq(&removed.unwrap(), &initial));
+    }
+    let read = domain.read_namespace();
+    assert!(matches!(
+        left.lookup_no_follow_in(read.access(), "slot"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(left_old.upgrade().is_some_and(|old| !old.is_linked()));
+    drop(read);
+    assert!(
+        left_old.upgrade().is_none(),
+        "retirement runs after the read gate is released"
+    );
+
+    let replacement = Arc::new(());
+    {
+        let _txn = domain.write_namespace();
+        *native.lock() = Some(replacement.clone());
+    }
+    let read = domain.read_namespace();
+    assert_eq!(
+        right_old.validate_namespace_origin_in(read.access()),
+        Err(VfsError::NotFound)
+    );
+    assert!(!right_old.entry().is_linked());
+    let right_new = right.lookup_no_follow_in(read.access(), "slot").unwrap();
+    assert!(!right_new.ptr_eq(&right_old));
+    assert!(Arc::ptr_eq(
+        &*right_new.user_data().get::<Arc<()>>().unwrap(),
+        &replacement
+    ));
+    assert!(Arc::ptr_eq(
+        &*right_old.user_data().get::<Arc<()>>().unwrap(),
+        &initial
+    ));
+}
+
+struct SharedSlotView {
+    fs: Arc<SimpleFs>,
+    this: crate::WeakDirEntry,
+    native: Arc<RawSpinLock<Option<Arc<()>>>>,
+}
+
+impl NodeOps for SharedSlotView {
+    fn inode(&self) -> u64 {
+        1
+    }
+    fn metadata(&self) -> VfsResult<Metadata> {
+        Err(VfsError::Unsupported)
+    }
+    fn update_metadata(&self, _: MetadataUpdate) -> VfsResult<()> {
+        Err(VfsError::Unsupported)
+    }
+    fn filesystem(&self) -> &dyn FilesystemOps {
+        self.fs.as_ref()
+    }
+    fn sync(&self, _: bool) -> VfsResult<()> {
+        Ok(())
+    }
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+impl DirNodeOps for SharedSlotView {
+    fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        Err(VfsError::Unsupported)
+    }
+    fn lookup(&self, _: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        Err(VfsError::Unsupported)
+    }
+    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
+        Some(self.fs.domain())
+    }
+    fn namespace_lookup_policy(&self, _: &str) -> NamespaceLookupPolicy {
+        NamespaceLookupPolicy::Revalidate
+    }
+    fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
+        let owner = self.native.lock().clone().ok_or(VfsError::NotFound)?;
+        let entry = DirEntry::new_file(
+            FileNode::new(SimpleFile::new_regular(self.fs.clone(), || Ok(""))),
+            Reference::new(Some(self.this.upgrade().unwrap()), key.as_str().into()),
+        );
+        entry.user_data().insert(owner);
+        Ok(entry)
+    }
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        _: &NameKey,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let expected = expected.user_data().get::<Arc<()>>().unwrap();
+        Ok(self
+            .native
+            .lock()
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &expected)))
+    }
+}
+
 struct CheckParent<F>(F);
 
 impl<F: Fn()> AccessPolicy for CheckParent<F> {
