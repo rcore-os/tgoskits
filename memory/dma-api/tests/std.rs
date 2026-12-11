@@ -1,5 +1,8 @@
 extern crate alloc;
 
+#[path = "support/host_sync.rs"]
+mod host_sync;
+
 use alloc::{
     alloc::{alloc_zeroed, dealloc},
     boxed::Box,

@@ -2,6 +2,9 @@
 
 mod test_helpers;
 
+#[path = "support/host_sync.rs"]
+mod host_sync;
+
 use dma_api::*;
 use test_helpers::{
     DmaOperation, RecordingSharedStorage, SharedCacheOp, TrackingDmaOp, shared_backing,
