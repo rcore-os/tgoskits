@@ -88,16 +88,30 @@ struct BouncePages {
     _pages: OwnedPages,
 }
 
+/// One allocation the page backend proved it can carry.
+///
+/// The owner is the only release path while nothing is published, and the segment
+/// is the allocator's own description of the same pages, so no address has to be
+/// reconstructed later.
+struct Allocation {
+    /// Owner of the pages.
+    pages: OwnedPages,
+    /// Allocator-provided physical and virtual start of those pages.
+    segment: PageSegment,
+    /// Alignment the request was built from and the allocation proves.
+    ///
+    /// A second mapping of the same pages, such as a coherent alias, is checked
+    /// against this value instead of a weaker one computed again.
+    align: usize,
+}
+
 /// Allocates the pages of one layout and proves they can carry it.
 ///
 /// The request describes placement, both alignments and the usage to the page
 /// allocator, which hands back an owner together with its own description of the
 /// pages. Nothing here translates a device address back into a physical one,
 /// invents a window, or reconstructs ownership from a virtual address.
-fn allocate_pages(
-    constraints: DmaConstraints,
-    layout: Layout,
-) -> Result<(OwnedPages, PageSegment), DmaError> {
+fn allocate_pages(constraints: DmaConstraints, layout: Layout) -> Result<Allocation, DmaError> {
     let align = layout_align(layout, constraints)?;
     let request = PageRequest {
         count: layout_page_count(layout)?,
@@ -120,7 +134,32 @@ fn allocate_pages(
     // dropped.
     let segment = pages.contiguous_segment().ok_or(DmaError::NoMemory)?;
     validate_allocated_segment(segment, constraints, align)?;
-    Ok((pages, segment))
+    Ok(Allocation {
+        pages,
+        segment,
+        align,
+    })
+}
+
+/// Proves that a CPU mapping of an allocation keeps the alignment it was planned
+/// with.
+///
+/// A platform installs a coherent alias for the page-aligned extent, which is
+/// weaker than the alignment this request was planned with, while callers receive
+/// the alias as the typed buffer of the allocation. An alias below that alignment
+/// therefore cannot be published: writing through it would break the alignment the
+/// allocation promised.
+fn require_alias_alignment(alias: NonNull<u8>, align: usize) -> Result<(), DmaError> {
+    let address = alias.as_ptr() as usize;
+    if address.is_multiple_of(align) {
+        return Ok(());
+    }
+    Err(DmaError::AlignMismatch {
+        required: align,
+        // The reported value is a plain CPU address here, not a device address: the
+        // caller writes through this alias.
+        address: DmaAddr::from(address as u64),
+    })
 }
 
 /// Number of base pages one nonzero layout needs.
@@ -317,9 +356,12 @@ impl DmaOp for KlibDma {
             // A zero-sized request owns no page and carries no release record.
             return Some(empty_handle(layout));
         }
-        let (pages, segment) = allocate_pages(constraints, layout).ok()?;
-        let cpu_addr = cpu_pointer(segment).ok()?;
-        let owner: Box<dyn Any + Send> = Box::try_new(WriteBackPages { _pages: pages }).ok()?;
+        let allocation = allocate_pages(constraints, layout).ok()?;
+        let cpu_addr = cpu_pointer(allocation.segment).ok()?;
+        let owner: Box<dyn Any + Send> = Box::try_new(WriteBackPages {
+            _pages: allocation.pages,
+        })
+        .ok()?;
         // SAFETY: the record is the only owner of the pages, `cpu_addr` is that
         // owner's CPU mapping and the device address comes from the same allocator
         // segment.
@@ -327,8 +369,8 @@ impl DmaOp for KlibDma {
             DmaAllocHandle::new_contiguous_physical_with_owner(
                 cpu_addr,
                 cpu_addr,
-                DmaPhysAddr::new(segment.physical_start.as_usize() as u64),
-                segment_dma_addr(segment),
+                DmaPhysAddr::new(allocation.segment.physical_start.as_usize() as u64),
+                segment_dma_addr(allocation.segment),
                 layout,
                 owner,
             )
@@ -354,9 +396,9 @@ impl DmaOp for KlibDma {
         if layout.size() == 0 {
             return Some(empty_handle(layout));
         }
-        let (pages, segment) = allocate_pages(constraints, layout).ok()?;
-        let allocation_ptr = cpu_pointer(segment).ok()?;
-        let num_pages = segment.page_count.get();
+        let allocation = allocate_pages(constraints, layout).ok()?;
+        let allocation_ptr = cpu_pointer(allocation.segment).ok()?;
+        let num_pages = allocation.segment.page_count.get();
         // The record is reserved before the platform installs the alias: no
         // allocation may fail after that point, because losing the record would
         // leave an extent that no release path can find.
@@ -373,12 +415,31 @@ impl DmaOp for KlibDma {
             // instead of returning to the allocator while a mapping may still reach
             // them.
             Err(CoherentMappingFailure::Quarantine) => {
-                core::mem::forget(pages);
+                core::mem::forget(allocation.pages);
                 return None;
             }
         };
+        // The runtime only page-aligns the alias, while this allocation was planned
+        // with a stronger CPU alignment that its callers rely on, so the alias is
+        // checked before anything is published.
+        if require_alias_alignment(alias, allocation.align).is_err() {
+            // The alias is installed but was never published. It is released through
+            // the same record a published handle uses, so the unmap runs before the
+            // pages return to the allocator, and a release whose unmap cannot be
+            // confirmed keeps the owner instead of dropping the pages.
+            record.write(CoherentPages {
+                pages: allocation.pages,
+                alias: alias.as_ptr() as usize,
+                num_pages,
+            });
+            // SAFETY: the record was initialized exactly once and owns the pages and
+            // the alias of this unpublished allocation.
+            let unpublished: Box<CoherentPages> = unsafe { record.assume_init() };
+            let _ = (*unpublished).release();
+            return None;
+        }
         record.write(CoherentPages {
-            pages,
+            pages: allocation.pages,
             alias: alias.as_ptr() as usize,
             num_pages,
         });
@@ -392,8 +453,8 @@ impl DmaOp for KlibDma {
             DmaAllocHandle::new_contiguous_physical_with_owner(
                 alias,
                 allocation_ptr,
-                DmaPhysAddr::new(segment.physical_start.as_usize() as u64),
-                segment_dma_addr(segment),
+                DmaPhysAddr::new(allocation.segment.physical_start.as_usize() as u64),
+                segment_dma_addr(allocation.segment),
                 layout,
                 owner,
             )
@@ -433,17 +494,23 @@ impl DmaOp for KlibDma {
             return Ok(unsafe { DmaMapHandle::new(addr, dma_addr, layout, None) });
         }
 
-        let (pages, segment) = allocate_pages(constraints, layout)?;
-        let bounce = cpu_pointer(segment)?;
-        let owner: Box<dyn Any + Send> =
-            Box::try_new(BouncePages { _pages: pages }).map_err(|_| DmaError::NoMemory)?;
+        let mut allocation = allocate_pages(constraints, layout)?;
+        let bounce = cpu_pointer(allocation.segment)?;
+        // Every byte of the bounce extent gets defined contents while the CPU is its
+        // only owner: a device that writes only part of a `FromDevice` mapping must
+        // not hand another owner's previous bytes to the copied-back range.
+        allocation.pages.zero();
+        let owner: Box<dyn Any + Send> = Box::try_new(BouncePages {
+            _pages: allocation.pages,
+        })
+        .map_err(|_| DmaError::NoMemory)?;
         // SAFETY: `bounce` is the CPU mapping of the pages moved into `owner`, `addr`
         // stays caller-owned for the mapping lifetime by the `DmaOp` contract, and
         // the device address comes from the same segment.
         Ok(unsafe {
             DmaMapHandle::new_with_owner(
                 addr,
-                segment_dma_addr(segment),
+                segment_dma_addr(allocation.segment),
                 layout,
                 Some(bounce),
                 owner,
@@ -573,6 +640,39 @@ mod tests {
         ));
 
         assert_eq!(result, Err(CoherentMappingFailure::Reclaim));
+    }
+
+    #[test]
+    fn unaligned_coherent_alias_is_never_published_and_unmaps_before_reclaim() {
+        let alias = NonNull::new(0x1000 as *mut u8).unwrap();
+
+        // A platform installs the page-aligned alias, which does not satisfy the
+        // stronger alignment this allocation was planned with, so it must not reach a
+        // typed handle.
+        assert_eq!(
+            require_alias_alignment(alias, 0x2000),
+            Err(DmaError::AlignMismatch {
+                required: 0x2000,
+                address: DmaAddr::from(0x1000),
+            })
+        );
+        assert_eq!(require_alias_alignment(alias, PAGE_SIZE_4K), Ok(()));
+
+        // Releasing that unpublished alias reuses the coherent sequence: the unmap
+        // runs first, and only then may the pages be reclaimed.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let unmap_events = events.clone();
+        let reclaim_events = events.clone();
+        let released = release_coherent_pages(
+            move || {
+                unmap_events.borrow_mut().push("unmap_alias");
+                Ok(())
+            },
+            move || reclaim_events.borrow_mut().push("reclaim_pages"),
+        );
+
+        assert_eq!(released, Ok(()));
+        assert_eq!(*events.borrow(), ["unmap_alias", "reclaim_pages"]);
     }
 
     #[test]
