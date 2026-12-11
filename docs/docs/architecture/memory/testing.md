@@ -163,7 +163,7 @@ cargo test -p ax-memory-set
 cargo test -p dma-api
 ```
 
-修改公共 walker 时运行 `page-table-generic` 测试；修改主机页表时按目标架构验证 `ax-cpu`；修改第二阶段或启动页表时分别验证 `axvm` 或 `someboot`。修改 `ax-alloc` 时覆盖实际存在的 feature 组合：`global-allocator`、`tlsf`、`buddy-slab` 与 `tracking`。hard-实时 与 reserve 尚不是 Cargo feature，只有增加真实消费者和构建配置后才加入对应矩阵。
+修改公共 walker 时运行 `page-table-generic` 测试；修改主机页表时按目标架构验证 `ax-cpu`；修改第二阶段或启动页表时分别验证 `axvm` 或 `someboot`。修改 `ax-alloc` 时覆盖实际存在的 feature 组合：`global-allocator`、`buddy-slab`、`tracking` 与 `alloc-audit`。hard-实时 与 reserve 尚不是 Cargo feature，只有增加真实消费者和构建配置后才加入对应矩阵。
 
 ### 4.2 工作区与系统测试
 
