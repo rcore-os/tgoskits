@@ -962,6 +962,7 @@ dependencies = [
  "intel-hda",
  "irq-framework",
  "log",
+ "mbarrier",
  "mmio-api",
  "motorcomm-yt6801",
  "nvme-driver",

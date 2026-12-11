@@ -11,10 +11,7 @@ extern crate alloc;
 mod queue;
 
 use alloc::{boxed::Box, format, sync::Arc, vec};
-use core::{
-    mem::{self, ManuallyDrop},
-    time::Duration,
-};
+use core::{mem::ManuallyDrop, time::Duration};
 
 use ax_sync::RawSpinLock;
 use bitflags::bitflags;
@@ -33,7 +30,7 @@ use virtio_drivers::{
     transport::{DeviceStatus, Transport},
 };
 
-use self::queue::{Buffer, SplitQueue};
+use self::queue::{Buffer, SplitQueue, UsedState};
 use crate::{binding_info_from_fdt, block::PlatformDeviceBlock};
 
 const INTERRUPT_STATUS: usize = 0x60;
@@ -101,11 +98,22 @@ bitflags! {
     }
 }
 
+/// Everything the device can still reach until a reset is confirmed.
+///
+/// The rings, the request header and the response are allocated once from the
+/// probed capability and released together, so a reset that the device never
+/// acknowledges cannot free any of them through an ordinary field drop.
+struct QueueBacking {
+    /// Request header of the single outstanding request.
+    header: ContiguousBox<[u8; HEADER_LEN]>,
+    /// Response byte of the single outstanding request.
+    response: ContiguousBox<u8>,
+    rings: SplitQueue,
+}
+
 struct RawBlock<T: Transport> {
     control: Arc<RawSpinLock<TransportControl<T>>>,
-    // The device may still reach these rings until a reset is confirmed, so the
-    // queue is released explicitly instead of by `Drop`.
-    queue: ManuallyDrop<SplitQueue>,
+    backing: ManuallyDrop<QueueBacking>,
     device: DeviceInfo,
     flush_supported: bool,
 }
@@ -129,7 +137,18 @@ impl<T: Transport> RawBlock<T> {
             let high: u32 = transport.read_config_space(4)?;
             Ok(u64::from(low) | (u64::from(high) << 32))
         })?;
-        let queue = SplitQueue::new(&mut transport, 0, dma)?;
+        // The header and the response are the only per-request backing this
+        // driver owns, and both are allocated once here — before the queue
+        // registers are written — from the same probed capability. Every later
+        // submission rewrites them in place at the exclusive queue boundary, so a
+        // request costs no additional DMA allocation.
+        let header = dma
+            .contiguous_box_zero::<[u8; HEADER_LEN]>(DmaDirection::ToDevice)
+            .map_err(|_| VirtIoError::DmaError)?;
+        let response = dma
+            .contiguous_box_zero::<u8>(DmaDirection::FromDevice)
+            .map_err(|_| VirtIoError::DmaError)?;
+        let rings = SplitQueue::new(&mut transport, 0, dma)?;
         transport.finish_init();
         let mut device = DeviceInfo::new(capacity, SECTOR_SIZE);
         device.read_only = features.contains(BlockFeatures::READ_ONLY);
@@ -139,18 +158,50 @@ impl<T: Transport> RawBlock<T> {
                 transport,
                 state: ResetState::Running,
             })),
-            queue: ManuallyDrop::new(queue),
+            backing: ManuallyDrop::new(QueueBacking {
+                header,
+                response,
+                rings,
+            }),
             device,
             flush_supported: features.contains(BlockFeatures::FLUSH),
         })
     }
 
     fn has_completion(&self) -> bool {
-        self.queue.has_used_entry()
+        self.backing.rings.used_state() == UsedState::Ready
+    }
+
+    /// Reports whether the used ring advanced by something this queue never
+    /// submitted.
+    fn used_violated(&self) -> bool {
+        self.backing.rings.used_state() == UsedState::Violated
     }
 
     fn submit(&mut self, pending: &mut PendingRequest) -> Result<u16, VirtIoError> {
-        let header = Buffer::new(pending.header.dma_addr(), HEADER_LEN, false)?;
+        let request_type: u32 = match pending.op {
+            RequestOp::Read => 0,
+            RequestOp::Write => 1,
+            RequestOp::Flush => 4,
+            RequestOp::WriteZeroes => return Err(VirtIoError::Unsupported),
+        };
+        // The header and the response are rewritten at the same exclusive
+        // boundary that publishes this chain, so the previous request can never
+        // leave its status behind for this one. This requester is proven coherent
+        // at queue construction, so no cache maintenance is involved; the
+        // required ordering is the publication barrier inside the queue.
+        let backing = &mut self.backing;
+        let mut header = [0_u8; HEADER_LEN];
+        header[..4].copy_from_slice(&request_type.to_le_bytes());
+        // Flush addresses the whole device and requires sector zero.
+        if transfers_data(pending.op) {
+            header[8..].copy_from_slice(&pending.lba.to_le_bytes());
+        }
+        backing.header.write_cpu(header);
+        // An unwritten response must not be mistaken for a success.
+        backing.response.write_cpu(RESPONSE_UNWRITTEN);
+
+        let header_buffer = Buffer::new(backing.header.dma_addr(), HEADER_LEN, false)?;
         // A read moves data into the caller's buffer, a write moves it out.
         let payload = match (pending.op, pending.data.as_ref()) {
             (RequestOp::Read, Some(data)) => {
@@ -162,8 +213,8 @@ impl<T: Transport> RawBlock<T> {
             (RequestOp::Flush, None) => None,
             _ => return Err(VirtIoError::InvalidParam),
         };
-        let response = Buffer::new(pending.response.dma_addr(), RESPONSE_LEN, true)?;
-        let mut chain = [header; 3];
+        let response = Buffer::new(backing.response.dma_addr(), RESPONSE_LEN, true)?;
+        let mut chain = [header_buffer; 3];
         let len = match payload {
             Some(payload) => {
                 chain[1] = payload;
@@ -175,35 +226,36 @@ impl<T: Transport> RawBlock<T> {
                 2
             }
         };
-        // SAFETY: the pending request owns the header, the response and, for a
-        // data transfer, the in-flight backing. It keeps all of them until the
+        // SAFETY: the retained backing owns the header and the response, and the
+        // pending request owns the in-flight payload. All three live until the
         // token returned here is reclaimed, and every buffer names a device range
         // of the capability that validated this request.
-        unsafe { self.queue.add(&chain[..len]) }
+        unsafe { backing.rings.add(&chain[..len]) }
     }
 
     fn complete(&mut self, pending: &mut PendingRequest) -> Result<(), VirtIoError> {
         // The sole queue owner reclaims exactly this token; a used entry for any
-        // other chain is refused instead of retiring this request.
-        self.queue.pop_used(pending.token)?;
-        match pending.response.read_from_device() {
-            0 => Ok(()),
-            2 => Err(VirtIoError::Unsupported),
-            _ => Err(VirtIoError::IoError),
-        }
+        // other chain, an index jump or an impossible length is refused instead of
+        // retiring this request.
+        let used = self
+            .backing
+            .rings
+            .pop_used(pending.token, pending.writable)?;
+        request_outcome(self.backing.response.read_cpu(), used, pending.writable)
     }
 }
 
 impl<T: Transport> Drop for RawBlock<T> {
     fn drop(&mut self) {
         // Drop must never spin waiting for hardware. If the single reset
-        // observation is inconclusive, ManuallyDrop retains the DMA rings, which
-        // leaves their device-visible addresses with their owner.
+        // observation is inconclusive, ManuallyDrop retains the rings, the header
+        // and the response together, which leaves every device-visible address
+        // with its owner.
         if self.control.lock().stop() == ControllerState::Shutdown {
             // SAFETY: Reset completion was observed under the same lock that
             // excludes publication. No endpoint can restart this transport, so no
-            // device access to the rings can follow this release.
-            unsafe { ManuallyDrop::drop(&mut self.queue) }
+            // device access to this backing can follow this release.
+            unsafe { ManuallyDrop::drop(&mut self.backing) }
         }
     }
 }
@@ -371,9 +423,43 @@ struct PendingRequest {
     id: RequestId,
     token: u16,
     op: RequestOp,
-    header: ContiguousBox<[u8; HEADER_LEN]>,
-    response: ContiguousBox<u8>,
+    /// First sector the request addresses; flush carries zero.
+    lba: u64,
+    /// Bytes the device may write into this chain: the response byte and, for a
+    /// read, the payload it fills.
+    writable: u32,
     data: Option<InFlightDma>,
+}
+
+/// Whether this operation transfers a DMA payload.
+fn transfers_data(op: RequestOp) -> bool {
+    matches!(op, RequestOp::Read | RequestOp::Write)
+}
+
+/// Bytes the device may write into the chain of one request.
+fn writable_bytes(op: RequestOp, data_len: usize) -> Result<u32, VirtIoError> {
+    // Only a read lets the device fill the payload; a write returns the status
+    // byte alone, and flush carries no payload at all.
+    let payload = if op == RequestOp::Read { data_len } else { 0 };
+    u32::try_from(RESPONSE_LEN + payload).map_err(|_| VirtIoError::InvalidParam)
+}
+
+/// Maps the device status and the reported used length to the request outcome.
+///
+/// A completed status still has to report every writable byte of the chain: a
+/// read whose payload the device left partially written is reported as a failure
+/// instead of a successful transfer, and a chain whose status byte was never
+/// written cannot be a success either.
+fn request_outcome(status: u8, used_len: u32, writable: u32) -> Result<(), VirtIoError> {
+    match status {
+        // VIRTIO_BLK_S_OK
+        0 if used_len == writable => Ok(()),
+        0 => Err(VirtIoError::IoError),
+        // VIRTIO_BLK_S_UNSUPP
+        2 => Err(VirtIoError::Unsupported),
+        // VIRTIO_BLK_S_IOERR and any unknown status.
+        _ => Err(VirtIoError::IoError),
+    }
 }
 
 fn validate_request_direction(request: &rdif_block::OwnedRequest) -> Result<(), BlkError> {
@@ -453,36 +539,18 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
         if let Err(error) = validate_request_direction(request) {
             return BatchSubmitResult::new(0, BatchSubmitDisposition::Fatal(error));
         }
-        let request_type: u32 = match request.op {
-            RequestOp::Read => 0,
-            RequestOp::Write => 1,
-            RequestOp::Flush => 4,
-            RequestOp::WriteZeroes => {
-                return BatchSubmitResult::new(
-                    0,
-                    BatchSubmitDisposition::Fatal(BlkError::NotSupported),
-                );
-            }
-        };
-        // The header and the response are request backing as well: both come from
-        // the same capability and stay owned by this request until the device is
-        // done with them.
-        let Ok(mut header) = dma.contiguous_box_zero::<[u8; HEADER_LEN]>(DmaDirection::ToDevice)
-        else {
-            return BatchSubmitResult::new(0, BatchSubmitDisposition::Fatal(BlkError::Io));
-        };
-        let Ok(mut response) = dma.contiguous_box_zero::<u8>(DmaDirection::FromDevice) else {
-            return BatchSubmitResult::new(0, BatchSubmitDisposition::Fatal(BlkError::Io));
-        };
-        let mut header_value = [0_u8; HEADER_LEN];
-        header_value[..4].copy_from_slice(&request_type.to_le_bytes());
-        // Flush addresses the whole device and requires sector zero.
-        if request.is_data_op() {
-            header_value[8..].copy_from_slice(&request.lba.to_le_bytes());
+        if request.op == RequestOp::WriteZeroes {
+            return BatchSubmitResult::new(
+                0,
+                BatchSubmitDisposition::Fatal(BlkError::NotSupported),
+            );
         }
-        header.write_for_device(header_value);
-        // An unwritten response must not be mistaken for a success.
-        response.write_for_device(RESPONSE_UNWRITTEN);
+        let Ok(writable) = writable_bytes(request.op, request.data_len()) else {
+            return BatchSubmitResult::new(
+                0,
+                BatchSubmitDisposition::Fatal(BlkError::InvalidRequest),
+            );
+        };
         let descriptors_needed = if request.is_data_op() { 3 } else { 2 };
 
         let control = Arc::clone(&raw.control);
@@ -490,7 +558,7 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
         if let Err(error) = control.ensure_running() {
             return BatchSubmitResult::new(0, BatchSubmitDisposition::Fatal(error));
         }
-        if raw.queue.available_desc() < descriptors_needed {
+        if raw.backing.rings.available_desc() < descriptors_needed {
             return BatchSubmitResult::new(0, BatchSubmitDisposition::QueueFull);
         }
         let mut request = requests
@@ -506,8 +574,8 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
             id: RequestId::new(*next_id),
             token: 0,
             op: request.op,
-            header,
-            response,
+            lba: request.lba,
+            writable,
             data,
         };
         let token = match raw.submit(&mut request_pending) {
@@ -543,7 +611,10 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
         let raw = self.raw.as_mut().ok_or(BlkError::Io)?;
         let mut control = raw.control.lock();
         control.ensure_running()?;
-        if raw.queue.should_notify() {
+        if raw.backing.rings.should_notify() {
+            // The notification is a memory-mapped register write, so the
+            // published available index has to reach memory before it.
+            raw.backing.rings.order_before_notify();
             control.transport.notify(0);
         }
         Ok(())
@@ -556,8 +627,16 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
         let Some(pending) = self.pending.as_mut() else {
             return Ok(());
         };
+        // One outstanding request can only produce one used entry. No entry is
+        // not a completion, and a larger advance means the used ring moved for
+        // something this queue never submitted: the runtime is told instead of
+        // retiring the pending request on a guessed token.
         if !raw.has_completion() {
-            return Ok(());
+            return if raw.used_violated() {
+                Err(BlkError::Io)
+            } else {
+                Ok(())
+            };
         }
         let control = Arc::clone(&raw.control);
         let control = control.lock();
@@ -595,8 +674,8 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
             return Err(BlkError::TimedOut);
         }
         // A reset invalidates the used ring. Do not fabricate a used token or
-        // reclaim an aborted request: the queue and the request backing stay
-        // retained so nothing still reachable by the device is released.
+        // reclaim an aborted request: the rings, the header and the response stay
+        // retained together so nothing still reachable by the device is released.
         self.raw.take();
         if let Some(pending) = self.pending.take() {
             // SAFETY: The controller confirmed reset before queue teardown;
@@ -616,22 +695,21 @@ impl<T: Transport + Send + 'static> Drop for VirtioBlockQueue<T> {
             .raw
             .as_ref()
             .is_none_or(|raw| raw.control.lock().stop() == ControllerState::Shutdown);
-        if let Some(pending) = self.pending.take() {
-            if stopped {
-                // SAFETY: The reset read-back above proves that no DMA can reach
-                // this backing, and no endpoint can restart the device.
-                drop(
-                    pending
-                        .data
-                        .map(|data| unsafe { data.complete_after_quiesce() }),
-                );
-            } else {
-                // A failed reset retains the header and response storage as well
-                // as the rings, because the device may still name them.
-                mem::forget(pending);
-            }
+        // Without a confirmed reset the payload keeps its owner: dropping an
+        // in-flight value quarantines it instead of releasing it, and the rings,
+        // the header and the response stay retained by `QueueBacking`, which
+        // `RawBlock` releases only after a confirmed reset.
+        if let Some(pending) = self.pending.take()
+            && stopped
+        {
+            // SAFETY: The reset read-back above proves that no DMA can reach this
+            // backing, and no endpoint can restart the device.
+            drop(
+                pending
+                    .data
+                    .map(|data| unsafe { data.complete_after_quiesce() }),
+            );
         }
-        // RawBlock retains the rings unless reset completion is confirmed.
     }
 }
 
@@ -639,9 +717,11 @@ impl<T: Transport + Send + 'static> Drop for VirtioBlockQueue<T> {
 pub(super) mod test_support {
     //! Host-side doubles for one transport and one direct DMA capability.
     //!
-    //! Neither models hardware. The DMA backend reports identity device
-    //! addresses, so a test can act as the device on the same bytes, and the
-    //! transport records the addresses a real MMIO transport would program.
+    //! Neither models hardware. The DMA backend hands out device addresses from
+    //! its own page-granular window, which is deliberately *not* the CPU pointer
+    //! of the allocation: a test therefore addresses the rings through the queue
+    //! it built, and any descriptor that leaked a CPU pointer stays visible. The
+    //! transport records the placement a real MMIO transport would program.
 
     use alloc::alloc::{alloc_zeroed, dealloc};
     use core::{
@@ -661,21 +741,30 @@ pub(super) mod test_support {
     };
     use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-    struct IdentityDma;
-
-    /// First device address handed out by the fake backend.
-    static NEXT_DEVICE_ADDRESS: AtomicU64 = AtomicU64::new(0x1000_0000);
-
-    /// Reserves a page-granular device range for one allocation.
-    ///
-    /// Page granularity keeps every reported address aligned the way the legacy
-    /// page frame number requires, and keeps two allocations distinguishable.
-    fn reserve_device_range(len: usize) -> u64 {
-        let len = (len.max(1) as u64).div_ceil(4096) * 4096;
-        NEXT_DEVICE_ADDRESS.fetch_add(len, Ordering::Relaxed)
+    /// Backend that publishes a reserved device window over host allocations.
+    struct ReservedWindowDma {
+        /// Next device address this backend hands out.
+        next_address: AtomicU64,
     }
 
-    impl DmaOp for IdentityDma {
+    impl ReservedWindowDma {
+        const fn new(first_address: u64) -> Self {
+            Self {
+                next_address: AtomicU64::new(first_address),
+            }
+        }
+
+        /// Reserves a page-granular device range for one allocation.
+        ///
+        /// Page granularity keeps every reported address aligned the way the
+        /// legacy page frame number requires, and keeps two allocations apart.
+        fn reserve(&self, len: usize) -> u64 {
+            let len = (len.max(1) as u64).div_ceil(4096) * 4096;
+            self.next_address.fetch_add(len, Ordering::Relaxed)
+        }
+    }
+
+    impl DmaOp for ReservedWindowDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -687,9 +776,10 @@ pub(super) mod test_support {
         ) -> Option<DmaAllocHandle> {
             let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
             // The host heap is far above the address space a legacy page frame
-            // number can express, so the fake publishes a reserved low device
-            // range while the bytes stay where the allocator placed them.
-            let device = reserve_device_range(layout.size());
+            // number can express, and the device side of a real window is a
+            // translation rather than the CPU pointer, so the fake publishes its
+            // own device range while the bytes stay where the allocator put them.
+            let device = self.reserve(layout.size());
             Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(device), layout) })
         }
 
@@ -722,17 +812,43 @@ pub(super) mod test_support {
         unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
     }
 
-    static IDENTITY_DMA: IdentityDma = IdentityDma;
+    /// Coherent backend whose device window starts at 1 GiB.
+    static TEST_DMA: ReservedWindowDma = ReservedWindowDma::new(0x1000_0000);
 
-    /// Creates one coherent direct capability over the identity backend.
-    pub(super) fn identity_dma() -> dma_api::DeviceDma {
-        dma_api::DeviceDma::new(
+    /// Coherent backend whose first device address is page frame zero.
+    static ZERO_WINDOW_DMA: ReservedWindowDma = ReservedWindowDma::new(0);
+
+    fn device(info: DmaDeviceInfo, backend: &'static ReservedWindowDma) -> dma_api::DeviceDma {
+        dma_api::DeviceDma::new(info, backend)
+    }
+
+    fn coherent_info() -> DmaDeviceInfo {
+        DmaDeviceInfo::new(
+            DmaDomainId::Direct,
+            DmaCoherency::Coherent,
+            DmaConstraints::new(u64::MAX),
+        )
+    }
+
+    /// The coherent capability a probed block device would receive.
+    pub(super) fn test_dma() -> dma_api::DeviceDma {
+        device(coherent_info(), &TEST_DMA)
+    }
+
+    /// A coherent capability whose first device address is page frame zero.
+    pub(super) fn zero_window_dma() -> dma_api::DeviceDma {
+        device(coherent_info(), &ZERO_WINDOW_DMA)
+    }
+
+    /// A requester the device tree described as cache-incoherent.
+    pub(super) fn non_coherent_dma() -> dma_api::DeviceDma {
+        device(
             DmaDeviceInfo::new(
                 DmaDomainId::Direct,
-                DmaCoherency::Coherent,
+                DmaCoherency::NonCoherent,
                 DmaConstraints::new(u64::MAX),
             ),
-            &IDENTITY_DMA,
+            &TEST_DMA,
         )
     }
 
@@ -887,5 +1003,35 @@ mod tests {
         };
         assert!(matches!(control.stop(), ControllerState::Shutdown));
         assert_eq!(control.state, ResetState::Stopped);
+    }
+
+    #[test]
+    fn completed_status_requires_the_whole_writable_chain() {
+        // A read that reports fewer bytes than its writable payload is not a
+        // successful transfer, even when the device reports completion.
+        assert_eq!(request_outcome(0, 512, 513), Err(VirtIoError::IoError));
+        assert_eq!(request_outcome(0, 513, 513), Ok(()));
+        // A write, flush or zero-range request only ever writes the status byte.
+        assert_eq!(request_outcome(0, 1, 1), Ok(()));
+        assert_eq!(request_outcome(0, 0, 1), Err(VirtIoError::IoError));
+        // Device-reported failures stay failures whatever the length is.
+        assert_eq!(request_outcome(1, 1, 1), Err(VirtIoError::IoError));
+        assert_eq!(request_outcome(2, 1, 1), Err(VirtIoError::Unsupported));
+        assert_eq!(request_outcome(2, 1, 513), Err(VirtIoError::Unsupported));
+        // An unknown status is never read as a success.
+        assert_eq!(request_outcome(9, 513, 513), Err(VirtIoError::IoError));
+    }
+
+    #[test]
+    fn writable_bytes_covers_the_status_byte_and_read_payloads() {
+        assert_eq!(writable_bytes(RequestOp::Flush, 0), Ok(RESPONSE_LEN as u32));
+        assert_eq!(writable_bytes(RequestOp::WriteZeroes, 0), Ok(1));
+        assert_eq!(writable_bytes(RequestOp::Write, 512), Ok(1));
+        assert_eq!(writable_bytes(RequestOp::Read, 512), Ok(1 + 512));
+        // A payload that the used-length field cannot express is refused.
+        assert_eq!(
+            writable_bytes(RequestOp::Read, u32::MAX as usize),
+            Err(VirtIoError::InvalidParam)
+        );
     }
 }
