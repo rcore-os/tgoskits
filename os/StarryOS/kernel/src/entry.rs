@@ -148,8 +148,9 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     let mut scope = scope_local::Scope::new();
     let mut fd_table = FileTable::try_new().expect("init file table allocation failed");
     crate::file::add_stdio(&mut fd_table).expect("Failed to add stdio");
-    *FD_TABLE.scope_mut(&mut scope) =
-        Some(FileTableScope::try_from_table(fd_table).expect("init file table scope allocation failed"));
+    *FD_TABLE.scope_mut(&mut scope) = Some(
+        FileTableScope::try_from_table(fd_table).expect("init file table scope allocation failed"),
+    );
 
     let thr = Thread::new(
         identity.clone(),

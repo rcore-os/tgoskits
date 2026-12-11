@@ -347,9 +347,7 @@ impl FileTable {
         start: usize,
         end_inclusive: usize,
     ) -> Option<usize> {
-        let end_exclusive = end_inclusive
-            .saturating_add(1)
-            .min(self.storage.capacity());
+        let end_exclusive = end_inclusive.saturating_add(1).min(self.storage.capacity());
         first_set_bit(&self.storage.installed, start, end_exclusive)
     }
 
@@ -666,7 +664,12 @@ pub(super) mod tests {
             IoEvents::empty()
         }
 
-        unsafe fn register_shared(&self, _sink: &mut dyn SharedRegistrationSink, _events: IoEvents) {}
+        unsafe fn register_shared(
+            &self,
+            _sink: &mut dyn SharedRegistrationSink,
+            _events: IoEvents,
+        ) {
+        }
     }
 
     impl FileLike for DummyFile {

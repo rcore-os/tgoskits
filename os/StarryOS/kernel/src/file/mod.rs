@@ -556,9 +556,9 @@ impl FileTableScope {
 /// failure while the calling task still owns the table.
 pub(crate) fn prepare_child_file_table(share: bool) -> StarryResult<FileTableScope> {
     if share {
-        return Ok(FD_TABLE.with(|scope| {
-            scope.as_ref().expect("live task has no fd table").share()
-        }));
+        return Ok(
+            FD_TABLE.with(|scope| scope.as_ref().expect("live task has no fd table").share())
+        );
     }
     let source = current_fd_table();
     FileTableScope::try_from_table(table::clone_file_table(&source)?)
@@ -584,7 +584,8 @@ pub(crate) fn prepare_private_file_table(
 /// Installs a prepared owner and releases the retired owner outside the
 /// scope mutation guard.
 pub(crate) fn replace_current_file_table(thread: &Thread, replacement: FileTableScope) {
-    let retired = thread.with_current_scope_mut(|scope| FD_TABLE.scope_mut(scope).replace(replacement));
+    let retired =
+        thread.with_current_scope_mut(|scope| FD_TABLE.scope_mut(scope).replace(replacement));
     release_file_table_scope(retired.expect("live task has no fd table"));
 }
 
@@ -985,9 +986,12 @@ fn prepared_descriptor_stays_hidden_until_install_for_test() -> bool {
     }
 
     let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
-    let prepared =
-        PreparedFileDescriptor::prepare_in(table.clone(), || Ok(descriptor()), crate::task::AX_FILE_LIMIT)
-            .unwrap();
+    let prepared = PreparedFileDescriptor::prepare_in(
+        table.clone(),
+        || Ok(descriptor()),
+        crate::task::AX_FILE_LIMIT,
+    )
+    .unwrap();
     let reserved_fd = prepared.fd;
     let hidden = table.read().get(reserved_fd).is_none();
     let counted_against_limit =
@@ -1131,7 +1135,8 @@ fn cloned_table_scope_invalidates_after_fd_reuse_for_test() -> bool {
             .is_ok()
     );
 
-    let child = FileTableScope::try_from_table(table::clone_file_table(&parent.table).unwrap()).unwrap();
+    let child =
+        FileTableScope::try_from_table(table::clone_file_table(&parent.table).unwrap()).unwrap();
     let first = child.lookup(0).ok();
     assert!(child.table.write().remove(0).is_some());
     let (child_read, _child_write) = Pipe::new();
@@ -1180,17 +1185,22 @@ mod tests {
         let original = files.table();
         let (read_end, _write_end) = Pipe::new();
         let file: Arc<dyn FileLike> = Arc::new(read_end);
-        assert!(original.write().add(FileDescriptor {
-            inner: file.clone(),
-            cloexec: true,
-        }).is_ok());
+        assert!(
+            original
+                .write()
+                .add(FileDescriptor {
+                    inner: file.clone(),
+                    cloexec: true,
+                })
+                .is_ok()
+        );
         *FD_TABLE.scope_mut(&mut scope) = Some(files);
         let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
         let prepared = prepare_user_thread(
             move || {
                 let current = current_user_task();
                 let probe = ThreadAllocationProbe::fail_at(0).unwrap();
-                assert_eq!(sys_unshare(&current, CLONE_FILES as usize), Ok(0));
+                assert!(matches!(sys_unshare(&current, CLONE_FILES as usize), Ok(0)));
                 assert_eq!(probe.attempts(), 0, "private unshare must not allocate");
                 drop(probe);
                 assert!(Arc::ptr_eq(&original, &current_fd_table()));
@@ -1199,10 +1209,10 @@ mod tests {
                 // Inject failure in table storage, generation, table Arc, and owner Arc.
                 for failure in 0..4 {
                     let probe = ThreadAllocationProbe::fail_at(failure).unwrap();
-                    assert_eq!(
-                        sys_unshare(&current, CLONE_FILES as usize),
-                        Err(StarryError::NoMemory),
-                        "allocation {failure} must fail before publication"
+                    let result = sys_unshare(&current, CLONE_FILES as usize);
+                    assert!(
+                        matches!(result, Err(StarryError::NoMemory)),
+                        "allocation {failure} must fail before publication: {result:?}"
                     );
                     drop(probe);
                     assert!(Arc::ptr_eq(&original, &current_fd_table()));
@@ -1212,11 +1222,12 @@ mod tests {
                     assert!(descriptor.cloexec);
                 }
 
-                assert_eq!(sys_unshare(&current, CLONE_FILES as usize), Ok(0));
+                assert!(matches!(sys_unshare(&current, CLONE_FILES as usize), Ok(0)));
                 assert!(!Arc::ptr_eq(&original, &current_fd_table()));
                 release_file_table_scope(sibling);
                 assert_eq!(original.read().count(), 0);
                 assert!(current_fd_table().read().get(0).unwrap().cloexec);
+                close_all_fds();
             },
             thread,
             UserThreadOptions::new("fd-unshare-allocation").unwrap(),
@@ -1354,7 +1365,9 @@ mod scope_sharing_tests {
                 threads.spawn(move || {
                     start.wait();
                     release_file_table_scope_with(owner, |fd| {
-                        let table = snapshot.try_write().expect("close must not hold table lock");
+                        let table = snapshot
+                            .try_write()
+                            .expect("close must not hold table lock");
                         assert_eq!(table.count(), 0);
                         closed[usize::from(fd.cloexec)].fetch_add(1, Ordering::Relaxed);
                     });

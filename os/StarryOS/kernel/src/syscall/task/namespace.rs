@@ -38,7 +38,9 @@ fn join_mount_namespace(
     if !thread.cred().has_cap_sys_chroot() {
         return Err(StarryError::OperationNotPermitted);
     }
-    exclusive_fs_context()?.lock().set_mount_namespace(namespace)?;
+    exclusive_fs_context()?
+        .lock()
+        .set_mount_namespace(namespace)?;
     thread.proc_data.set_root_path("/".into());
     thread.proc_data.set_cwd_path("/".into());
     Ok(())
@@ -114,7 +116,10 @@ impl PreparedUnshare {
         let (retired_files, retired_fs) = if file_table.is_some() || fs_context.is_some() {
             thread.with_current_scope_mut(|scope| {
                 let files = file_table.map(|replacement| {
-                    FD_TABLE.scope_mut(scope).replace(replacement).expect("live task has no fd table")
+                    FD_TABLE
+                        .scope_mut(scope)
+                        .replace(replacement)
+                        .expect("live task has no fd table")
                 });
                 let fs =
                     fs_context.map(|replacement| FS_CONTEXT.scope_mut(scope).replace(replacement));
