@@ -14,7 +14,7 @@
 
 ### 1.2 CPU 租约与配置迁移
 
-宿主的 `exclusive_cpu_pool` 使用逻辑 CPU 编号。客户机的 `exclusive_vcpus` 使用 vCPU 索引，并取代 `direct_timer_vcpus`。现有 `phys_cpu_ids` 仍按平台拓扑解析。单核 affinity 本身是共有资源上的放置限制。
+宿主的 `exclusive_cpu_pool` 使用逻辑 CPU 编号。客户机的 `exclusive_vcpus` 使用 vCPU 索引。现有 `phys_cpu_ids` 仍按平台拓扑解析。单核 affinity 本身是共有资源上的放置限制。
 
 任务系统是唯一的 CPU 租约颁发者。VM 准备阶段一次取得全部资源，再通过一次性许可创建对应线程。线程阻塞或客户机 CPU_OFF 时保留 VM 的租约。停止 VM 后，待运行线程退休和定时器、中断回调完成，再释放租约。未完成的清理保留所有权，尝试重新获取时返回明确错误。普通宿主任务和设备中断投递到 housekeeping，必要的本地定时器和控制 IPI 按各自契约运行。
 
@@ -45,5 +45,9 @@ vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表�
 ### 3.2 性能
 
 固定板号、CPU 和客户机镜像，并记录时钟、模式、IRQ 路由和所有负载。至少比较裸机 Linux RT、dev、旧 PR 以及新 Shared 和 Exclusive。报告每轮均值、分位数、峰值、超限和 deadline miss。串口压力分别由其他 vCPU、其他 VM 和测速 vCPU 产生。追踪由每 CPU 固定容量缓冲记录，在采样结束后导出，统计丢失记录及追踪开销。
+
+### 3.3 追踪记录
+
+AArch64 构建可启用 `rt-trace`。在 Axvisor shell 执行 `rt-trace start 100` 后开始采样。每个 CPU 先保留最近事件，硬定时器回调迟到或记录的临界区超过 100 微秒时，再保留 128 条事件并冻结该 CPU 的缓冲区。省略阈值会保留循环记录。采样结束后执行 `rt-trace stop /tmp/rt-trace.txt`，文件记录计数器频率、各 CPU 的覆盖和冻结丢弃计数，以及定时器、IRQ、VGIC、WFI 和串口事件。普通构建不包含这些记录代码。
 
 完整验收和回归矩阵见 [PR #3285 实施方案](https://github.com/rcore-os/tgoskits/pull/3285#issuecomment-7612191760)。

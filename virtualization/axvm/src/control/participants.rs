@@ -31,6 +31,27 @@ impl Owner {
                 "old activation has not retired",
             ));
         }
+        let lease = run
+            .exclusive_cpus
+            .get(id)
+            .ok_or_else(|| AxVmError::invalid_config("invalid vCPU placement index"))?
+            .as_ref();
+        let placement = self.vm.resources.vcpu_placements[id].placement;
+        #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+        {
+            use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+            record(Event::VcpuPlacement, id as u64, placement.affinity() as u64);
+        }
+        if placement.exclusive_cpu() != lease.map(|lease| lease.cpu().as_usize()) {
+            return Err(AxVmError::invalid_state(
+                "start vCPU",
+                "exclusive CPU lease does not match placement",
+            ));
+        }
+        let permit = lease
+            .map(|lease| lease.permit())
+            .transpose()
+            .map_err(|error| AxVmError::host("reserve vCPU thread permit", error))?;
         let activation = next_generation(
             run.activations
                 .get_mut(id)
@@ -67,6 +88,7 @@ impl Owner {
         }
         let entry = ExecutionEntry::<CurrentArch> {
             root: self.vm.resources.nested_paging,
+            exclusive_cpu: lease.map(|lease| lease.cpu().as_usize()),
             revision: run.revision,
             decode: run.decode.clone(),
             architecture: run.architecture.clone(),
@@ -82,6 +104,7 @@ impl Owner {
             self.shared.clone(),
             VcpuTaskOptions {
                 cpu_on,
+                permit,
                 schedule_policy: self.vcpu_schedule_policy,
             },
         ) {

@@ -24,6 +24,8 @@ impl CommonDefaults {
             task_stack_size: None,
             scheduler_tick_ms: None,
             nohz_full: None,
+            exclusive_cpu_pool: None,
+            housekeeping_cpus: None,
         },
     };
 }

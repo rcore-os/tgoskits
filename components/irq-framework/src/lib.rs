@@ -8,7 +8,7 @@ mod lock;
 mod registry;
 mod types;
 
-pub use registry::Registry;
+pub use registry::{Registry, ThreadedIrq};
 pub use types::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     ConcurrentBoxedIrqHandler, CpuId, CpuMask, CpuMaskIter, HwIrq, IrqAffinity, IrqContext,

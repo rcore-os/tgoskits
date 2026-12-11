@@ -12,7 +12,6 @@ pub trait ConsoleService {
     /// Consumes one ordered output record or drop report, if available.
     fn try_output(&mut self) -> bool;
     /// Publishes retries for producers whose output submissions were blocked.
-    fn flush_output_retries(&mut self);
     /// Consumes at most one input item without blocking.
     fn try_input(&mut self) -> Option<Self::Input>;
     /// Waits without a timer for input, output, or a lifecycle invalidation.
@@ -44,7 +43,6 @@ impl ConsolePump {
         if output_progress {
             // A command can wait for a guest, so retry publication must precede
             // handing input back to its interpreter, including newline bytes.
-            service.flush_output_retries();
         }
         let input = service.try_input();
         if input.is_none() && !output_progress {
@@ -87,10 +85,6 @@ mod tests {
                 self.retries_pending = true;
             }
             self.output_ready
-        }
-        fn flush_output_retries(&mut self) {
-            self.retry_batches += 1;
-            self.retries_pending = false;
         }
         fn try_input(&mut self) -> Option<u8> {
             // A returned command may block: producers must already be runnable.

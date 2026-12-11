@@ -44,11 +44,14 @@ impl RunSignalWorker {
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_signals = Arc::clone(&signals);
         let worker_stopping = Arc::clone(&stopping);
+        let cpus = task::housekeeping_cpu_set()
+            .map_err(|error| AxVmError::host("read housekeeping CPU availability", error))?;
         let worker = task::builder(std::format!(
             "VM[{}:run:{}]-signal-worker",
             signals.run_id().vm().vm_id(),
             signals.run_id().generation()
         ))
+        .affinity(cpus)
         .stack_size(SIGNAL_WORKER_STACK_SIZE)
         .spawn(move || run_worker(worker_signals, worker_stopping))
         .map_err(|error| AxVmError::host("start run signal worker", error))?;

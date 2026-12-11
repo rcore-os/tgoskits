@@ -53,10 +53,6 @@ mod tests {
     }
 
     impl SerialBackend for TestBackend {
-        fn write(&self, bytes: &[u8]) {
-            let _ = self.try_write(bytes);
-        }
-
         fn try_write(&self, bytes: &[u8]) -> usize {
             let blocked = self.blocked.load(Ordering::Acquire);
             let pause = self.write_pause.lock().unwrap().take();
@@ -71,7 +67,7 @@ mod tests {
             bytes.len()
         }
 
-        fn read(&self, buffer: &mut [u8]) -> usize {
+        fn try_read(&self, buffer: &mut [u8]) -> usize {
             let mut input = self.input.lock().unwrap();
             let count = buffer.len().min(input.len());
             for target in &mut buffer[..count] {
@@ -440,16 +436,16 @@ mod tests {
     }
 
     impl SerialBackend for PausedReadBackend {
-        fn write(&self, bytes: &[u8]) {
-            self.bytes.write(bytes);
+        fn try_write(&self, bytes: &[u8]) -> usize {
+            self.bytes.try_write(bytes)
         }
 
-        fn read(&self, buffer: &mut [u8]) -> usize {
+        fn try_read(&self, buffer: &mut [u8]) -> usize {
             assert!(
                 !self.panic_next.swap(false, Ordering::AcqRel),
                 "injected RX unwind"
             );
-            let count = self.bytes.read(buffer);
+            let count = self.bytes.try_read(buffer);
             let callback = self.reset_and_loopback.lock().unwrap().take();
             if let Some(uart) = callback.and_then(|uart| uart.upgrade()) {
                 uart.write(2, AccessWidth::Byte, 1 << 1).unwrap();

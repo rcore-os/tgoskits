@@ -54,9 +54,20 @@ pub fn active_cpu_set() -> Result<CpuSet, TaskError> {
     Ok(runtime_task_system()?.active_cpu_set())
 }
 
+/// Returns currently active CPUs allowed to run housekeeping services.
+pub fn housekeeping_cpu_set() -> Result<CpuSet, TaskError> {
+    validate_task_context()?;
+    Ok(runtime_task_system()?.housekeeping_cpu_set())
+}
+
 /// Acquires a CPU reservation in the current scheduler's exclusive pool.
 pub fn lease_exclusive_cpu(cpu: CpuId) -> Result<crate::runtime::ExclusiveCpuLease, TaskError> {
     runtime_task_system()?.lease_exclusive_cpu(cpu)
+}
+
+/// Returns the statically configured pool of logical CPUs available for leases.
+pub fn exclusive_cpu_pool() -> Result<u128, TaskError> {
+    Ok(runtime_task_system()?.exclusive_cpu_pool())
 }
 
 /// Acquires the requested exclusive CPUs in one scheduler transaction.

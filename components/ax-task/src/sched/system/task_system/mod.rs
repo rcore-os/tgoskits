@@ -394,14 +394,20 @@ fn validate_config(config: TaskSystemConfig) -> Result<(), TaskError> {
         || config.deadline_cap_percent() > 100
         || config.rt_period_ns() == 0
         || config.rt_runtime_ns() > config.rt_period_ns()
+        || config
+            .exclusive_rt_bandwidth()
+            .is_some_and(|(period, runtime)| period == 0 || runtime > period)
         || config.balance_interval_ns() == 0
         || config.thread_capacity() == 0
         || config.thread_capacity() > u32::MAX as usize
         || config.batch_limit() == 0
         || config.batch_limit() > crate::runtime::config::DEFAULT_BATCH_LIMIT
         || config.pi_chain_limit() == 0
+        || config.housekeeping_cpus() & config.exclusive_cpu_pool() != 0
         || (config.cpu_count() < u128::BITS as usize
-            && (config.nohz_full_mask() | config.exclusive_cpu_pool()) >> config.cpu_count() != 0)
+            && (config.nohz_full_mask() | config.exclusive_cpu_pool() | config.housekeeping_cpus())
+                >> config.cpu_count()
+                != 0)
     {
         return Err(TaskError::InvalidConfiguration);
     }

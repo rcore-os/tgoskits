@@ -104,6 +104,7 @@ pub(crate) struct CpuOnArgs {
 
 pub(crate) struct VcpuTaskOptions {
     pub(crate) cpu_on: Option<CpuOnArgs>,
+    pub(crate) permit: Option<crate::host::task::ExclusiveThreadPermit>,
     pub(crate) schedule_policy: crate::SchedulePolicy,
 }
 
@@ -258,6 +259,7 @@ pub(crate) fn prepare_vcpu_thread(
 ) -> Result<PreparedVcpuThread, (Box<AxVmError>, StartupOwnership)> {
     let VcpuTaskOptions {
         cpu_on,
+        permit,
         schedule_policy,
     } = options;
     let signals = backend.run_state();
@@ -268,7 +270,9 @@ pub(crate) fn prepare_vcpu_thread(
         .as_ref()
         .and_then(|backend| backend.phys_cpu_set());
     let available = crate::percpu::enabled_cpu_mask();
-    let selected = requested_affinity.unwrap_or(available) & available;
+    let selected = requested_affinity
+        .filter(|mask| *mask & available == *mask)
+        .unwrap_or(0);
     if selected == 0 {
         return Err((
             Box::new(AxVmError::invalid_config(
@@ -294,6 +298,9 @@ pub(crate) fn prepare_vcpu_thread(
     .extension(extension)
     .policy(schedule_policy);
     builder = builder.affinity(affinity);
+    if let Some(permit) = permit {
+        builder = builder.exclusive_permit(permit);
+    }
     let task_port = port.clone();
     let task_transfer = transfer.clone();
     let prepared = match builder.prepare(move || {
@@ -370,7 +377,9 @@ fn run_owner(
         backend.with_engine_scope(&entry.decode, &entry.signals, |backend| {
             backend.set_nested_page_table(entry.root)
         })?;
-        backend.with_backend(|backend| CurrentArch::prepare_vcpu(backend, &entry.architecture))
+        backend.with_backend(|backend| {
+            CurrentArch::prepare_vcpu(backend, &entry.architecture, entry.exclusive_cpu)
+        })
     })();
     if let Err(mut error) = initialized {
         backend.rollback_cpu_on();
@@ -587,6 +596,15 @@ fn run_owner(
                     break VcpuExitOutcome::Fault(error);
                 }
                 let vcpu_id = port.instance.vcpu_id;
+                #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+                {
+                    use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+                    record(
+                        Event::WfiPark,
+                        port.instance.run.vm().vm_id() as u64,
+                        vcpu_id as u64,
+                    );
+                }
                 let result = task.engine.vcpu_mut().with_backend(|backend| {
                     CurrentArch::wait_for_event(
                         backend,

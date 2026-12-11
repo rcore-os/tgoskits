@@ -5,24 +5,29 @@ mod its_service;
 mod mmio;
 mod physical;
 mod slots;
-mod state;
+pub(crate) mod state;
 mod v2;
+mod vcpus;
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::ops::Deref;
 
-use ax_sync::RawSpinLock;
+use ax_sync::{Mutex, RawSpinLock};
 use axdevice_base::{InterruptControllerId, ItsId};
-pub use binding::{GicV3VcpuBinding, LoadedLocalPpi};
+#[cfg(any(test, feature = "host-test"))]
+pub use binding::LoadedLocalPpi;
+pub use binding::{EntryInputs, LoadedCpuInterface, LocalCpuContext, VcpuInterruptBinding};
 use its_service::ItsService;
-use slots::{CanonicalMap, CanonicalSet};
+use slots::CanonicalMap;
 pub use state::PhysicalRecordFailure;
+use vcpus::{VcpuInterruptGuard, VcpuInterrupts};
 
 use crate::{
     ArmVgicConfig, DistributorState, EventId, GicAffinity, GicV3Backend, GicV3Config,
     GicV3MmioRegion, GicV3SpiOwnership, GicVcpuId, GuestMemory, IntId, InterruptState, ItsDeviceId,
-    LPI_INTID_MAX, LpiId, PhysicalInterruptBinding, PhysicalMsiBinding, PpiId, RedistributorState,
-    SgiId, SgiTarget, SpiId, TriggerMode, VgicError, VgicResult, backend_result,
+    LPI_INTID_MAX, LpiId, PhysicalInterruptBinding, PhysicalMsiBinding, PpiId, SgiId, SgiTarget,
+    SpiId, TriggerMode, VcpuInterruptState, VgicError, VgicResult, backend_result,
+    redistributor::lpi::{LpiRecord, LpiSlot},
 };
 
 /// Runtime wake capability associated with one attached vCPU.
@@ -33,11 +38,9 @@ pub trait GicV3VcpuWake: Send + Sync {
 
 /// Native delivery and CPU-interface port.
 ///
-/// Holds only the canonical raw interrupt state, the checked backend, and the
-/// immutable configuration. It deliberately contains no guest-memory
-/// capability, task-side mutex, resolver map, or full controller. A hardware
-/// entry, CPU-interface binding, or wired IRQ sink that a hard IRQ can reach
-/// therefore cannot observe a sleepable lock transitively through this type.
+/// CPU interfaces, wired inputs, and physical acknowledgements use the
+/// stable vCPU and shared IRQ owners directly. The configuration methods
+/// acquire the control-plane gate only in task context.
 #[derive(Clone)]
 pub struct GicV3Native {
     inner: Arc<ControllerInner>,
@@ -89,11 +92,11 @@ struct ControllerInner {
     config: ControllerConfig,
     gicv3_config: Option<GicV3Config>,
     backend: Arc<dyn GicV3Backend>,
-    // Wired inputs and physical IRQ forwarding can enter from a hard IRQ
-    // while the vCPU run path is folding LR state on the same CPU. Saving
-    // local IRQ state before taking the canonical state lock prevents that
-    // re-entry from spinning on a lock interrupted code already owns.
-    state: RawSpinLock<ControllerState>,
+    // Attachment, distributor MMIO and ITS configuration are task-side
+    // operations. IRQ delivery uses only the owners published below.
+    control: Mutex<ControllerState>,
+    vcpus: Arc<VcpuInterrupts>,
+    distributor: Arc<DistributorState>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,93 +201,33 @@ impl ControllerConfig {
 }
 
 struct ControllerState {
-    distributor: DistributorState,
-    redistributors: CanonicalMap<GicVcpuId, RedistributorState>,
-    spi_backings: CanonicalMap<SpiId, SpiBacking>,
-    /// Host acknowledgements that still need a delivery slot, ordered by owner.
-    physical_spi_acknowledged: CanonicalSet<(GicVcpuId, SpiId)>,
-    releasing_physical_spis: CanonicalSet<SpiId>,
+    distributor: Arc<DistributorState>,
+    redistributors: Arc<VcpuInterrupts>,
     msi_backings: CanonicalMap<(ItsId, ItsDeviceId, EventId), MsiBacking>,
-    cpu_interfaces: CpuInterfacePhases,
-    /// Preallocated sweep buffer for one CPU-interface refill.
-    ///
-    /// The refill snapshots only deferred SPIs for the selected vCPU before
-    /// staging them can mutate their canonical set.
-    acknowledged_scratch: Vec<SpiId>,
-}
-
-/// Fixed per-vCPU CPU-interface phases.
-///
-/// The array is sized once from immutable configuration, so folding a hardware
-/// load or save writes a slot instead of inserting or removing a map entry. The
-/// CPU-pinned, IRQ-masked load/save path therefore never allocates or frees
-/// while the canonical state lock is held.
-struct CpuInterfacePhases {
-    slots: Vec<CpuInterfacePhase>,
-}
-
-impl CpuInterfacePhases {
-    fn new(vcpu_count: usize) -> Self {
-        Self {
-            slots: alloc::vec![CpuInterfacePhase::Idle; vcpu_count],
-        }
-    }
-
-    /// Returns one vCPU's phase.
-    ///
-    /// An id without a Redistributor is `Idle`: `attach_vcpu` rejects ids at or
-    /// above the configured vCPU count, so the slots cover every attachable id.
-    fn phase(&self, vcpu: GicVcpuId) -> CpuInterfacePhase {
-        self.slots
-            .get(vcpu.raw())
-            .copied()
-            .unwrap_or(CpuInterfacePhase::Idle)
-    }
-
-    fn set(&mut self, vcpu: GicVcpuId, phase: CpuInterfacePhase) {
-        if let Some(slot) = self.slots.get_mut(vcpu.raw()) {
-            *slot = phase;
-        }
-    }
-
-    /// Whether any vCPU still owns a loaded or retiring CPU interface.
-    fn any_active(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|phase| *phase != CpuInterfacePhase::Idle)
-    }
+    lpi_records: BTreeMap<LpiId, Arc<RawSpinLock<LpiRecord>>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum CpuInterfacePhase {
+pub(crate) enum CpuInterfacePhase {
     /// No CPU interface is loaded for this vCPU.
     Idle,
     Loaded,
     // Hardware state is saved, but lock-free backing retirements still own it.
     Retiring,
+    Faulted,
 }
 
 impl ControllerState {
-    fn cpu_interface_phase(&self, vcpu: GicVcpuId) -> CpuInterfacePhase {
-        self.cpu_interfaces.phase(vcpu)
-    }
-
-    fn set_cpu_interface_phase(&mut self, vcpu: GicVcpuId, phase: CpuInterfacePhase) {
-        self.cpu_interfaces.set(vcpu, phase);
-    }
-
-    fn cpu_interface_loaded(&self, vcpu: GicVcpuId) -> bool {
-        self.cpu_interface_phase(vcpu) == CpuInterfacePhase::Loaded
-    }
-
     /// Whether any vCPU still owns a loaded or retiring CPU interface.
     fn any_cpu_interface_active(&self) -> bool {
-        self.cpu_interfaces.any_active()
+        self.redistributors
+            .iter()
+            .any(|(_, state)| state.phase != CpuInterfacePhase::Idle)
     }
 }
 
 #[derive(Clone, Copy)]
-enum SpiBacking {
+pub(crate) enum SpiBacking {
     Software,
     Physical(PhysicalInterruptBinding),
 }
@@ -303,28 +246,21 @@ impl GicV3Native {
         gicv3_config: Option<GicV3Config>,
         backend: Arc<dyn GicV3Backend>,
     ) -> VgicResult<Self> {
-        let distributor = DistributorState::new(config.spi_count())?;
-        let cpu_interfaces = CpuInterfacePhases::new(config.vcpu_count());
-        let acknowledged_scratch = Vec::with_capacity(config.spi_count());
-        let redistributors = CanonicalMap::with_capacity(config.vcpu_count());
-        let spi_backings = CanonicalMap::with_capacity(config.spi_count());
-        let physical_spi_acknowledged = CanonicalSet::with_capacity(config.spi_count());
-        let releasing_physical_spis = CanonicalSet::with_capacity(config.spi_count());
+        let distributor = Arc::new(DistributorState::new(config.spi_count())?);
+        let redistributors = Arc::new(VcpuInterrupts::new(config.vcpu_count()));
         Ok(Self {
             inner: Arc::new(ControllerInner {
                 id,
                 config,
                 gicv3_config,
                 backend,
-                state: RawSpinLock::new(ControllerState {
+                vcpus: redistributors.clone(),
+                distributor: distributor.clone(),
+                control: Mutex::new(ControllerState {
                     distributor,
                     redistributors,
-                    spi_backings,
-                    physical_spi_acknowledged,
-                    releasing_physical_spis,
                     msi_backings: CanonicalMap::with_capacity(0),
-                    cpu_interfaces,
-                    acknowledged_scratch,
+                    lpi_records: BTreeMap::new(),
                 }),
             }),
         })
@@ -382,6 +318,17 @@ impl GicV3Controller {
 }
 
 impl GicV3Native {
+    fn local_state(
+        &self,
+        vcpu: GicVcpuId,
+        operation: &'static str,
+    ) -> VgicResult<VcpuInterruptGuard<'_>> {
+        self.inner
+            .vcpus
+            .get(vcpu)
+            .ok_or_else(|| state::missing_redistributor(vcpu, operation))
+    }
+
     /// Returns the VM-local controller identifier.
     pub fn id(&self) -> InterruptControllerId {
         self.inner.id
@@ -406,22 +353,30 @@ impl GicV3Native {
         vcpu: GicVcpuId,
         affinity: GicAffinity,
         wake: Arc<dyn GicV3VcpuWake>,
-    ) -> VgicResult<GicV3VcpuBinding> {
+    ) -> VgicResult<VcpuInterruptBinding> {
         if vcpu.raw() >= self.inner.config.vcpu_count() {
             return Err(VgicError::ResourceNotFound {
                 resource: alloc::format!("vCPU {}", vcpu.raw()),
                 operation: "attach GICv3 vCPU",
             });
         }
-        let redistributor = RedistributorState::new(
+        // The GICv2 guest CPU interface interprets PMR and BPR in software.
+        // Its full guest priority byte is independent of the host LR encoding.
+        let priority_bits = self
+            .inner
+            .gicv3_config
+            .as_ref()
+            .map_or(8, |_| self.inner.backend.capabilities().priority_bits());
+        let redistributor = VcpuInterruptState::new(
             vcpu,
             affinity,
             self.inner.config.list_register_count(),
             self.inner.config.spi_count(),
+            priority_bits,
             wake,
         )?;
-        let mut state = self.inner.state.lock_irqsave();
-        if state.redistributors.contains_key(&vcpu) {
+        let mut state = self.inner.control.lock();
+        if state.redistributors.contains(vcpu) {
             return Err(VgicError::NativeState {
                 operation: "attach GICv3 vCPU",
                 vcpu: Some(vcpu.raw()),
@@ -433,8 +388,8 @@ impl GicV3Native {
         }
         if state
             .redistributors
-            .values()
-            .any(|redistributor| redistributor.affinity() == affinity)
+            .ids()
+            .any(|id| state.redistributors.affinity(id) == Some(affinity))
         {
             return Err(VgicError::NativeState {
                 operation: "attach GICv3 vCPU",
@@ -447,12 +402,12 @@ impl GicV3Native {
         }
         state.redistributors.insert(vcpu, redistributor);
         if let Err(error) = state.queue_pending_spis_for_vcpu(vcpu, &self.inner.config) {
-            let retired = state.redistributors.remove(&vcpu);
+            let retired = state.redistributors.remove(vcpu);
             drop(state);
             drop(retired);
             return Err(error);
         }
-        Ok(GicV3VcpuBinding::new(self.clone(), vcpu))
+        Ok(VcpuInterruptBinding::new(self.clone(), vcpu))
     }
 
     /// Applies one task-side MSI table transaction with a prepared spare slot.
@@ -467,7 +422,7 @@ impl GicV3Native {
         loop {
             let required =
                 {
-                    let mut state = self.inner.state.lock_irqsave();
+                    let mut state = self.inner.control.lock();
                     if state.msi_backings.entries.len() < state.msi_backings.entries.capacity() {
                         return update(&mut state.msi_backings);
                     }
@@ -484,7 +439,7 @@ impl GicV3Native {
                 };
             let capacity = required.checked_mul(2).unwrap_or(required);
             let mut prepared = Vec::with_capacity(capacity);
-            let mut state = self.inner.state.lock_irqsave();
+            let mut state = self.inner.control.lock();
             if state.msi_backings.entries.len() < state.msi_backings.entries.capacity() {
                 drop(state);
                 continue;
@@ -511,10 +466,22 @@ impl GicV3Native {
         if lpis.is_empty() {
             return;
         }
+        let prepared: Vec<LpiSlot> = {
+            let mut control = self.inner.control.lock();
+            lpis.iter()
+                .copied()
+                .map(|lpi| {
+                    let record = control
+                        .lpi_records
+                        .entry(lpi)
+                        .or_insert_with(|| Arc::new(RawSpinLock::new(LpiRecord::new(lpi, vcpu))));
+                    (lpi, record.clone())
+                })
+                .collect()
+        };
         loop {
             let (records, queue_capacity, missing) = {
-                let state = self.inner.state.lock_irqsave();
-                let Some(redistributor) = state.redistributors.get(&vcpu) else {
+                let Some(redistributor) = self.inner.vcpus.get(vcpu) else {
                     return;
                 };
                 let missing = lpis
@@ -531,13 +498,12 @@ impl GicV3Native {
                 return;
             }
             let mut capacity =
-                RedistributorState::reserve_lpi_capacity(records, queue_capacity, missing);
+                VcpuInterruptState::reserve_lpi_capacity(records, queue_capacity, missing);
             let displaced = {
-                let mut state = self.inner.state.lock_irqsave();
-                let Some(redistributor) = state.redistributors.get_mut(&vcpu) else {
+                let Some(mut redistributor) = self.inner.vcpus.get(vcpu) else {
                     return;
                 };
-                redistributor.try_install_lpis(&mut capacity, lpis)
+                redistributor.try_install_lpis(&mut capacity, &prepared)
             };
             match displaced {
                 Some(displaced) => {
@@ -553,9 +519,9 @@ impl GicV3Native {
 
     /// Validates and records the trigger mode of one software SPI input.
     pub fn configure_spi_input(&self, spi: SpiId, trigger: TriggerMode) -> VgicResult {
-        let mut state = self.inner.state.lock_irqsave();
+        let state = self.inner.control.lock();
         state.distributor.interrupt(spi)?;
-        match state.spi_backings.get(&spi).copied() {
+        match state.distributor.backing(spi) {
             Some(SpiBacking::Software) => {}
             Some(SpiBacking::Physical(_)) => {
                 return Err(VgicError::NativeState {
@@ -569,7 +535,7 @@ impl GicV3Native {
             }
             None => {
                 state.distributor.claim_software_spi(spi)?;
-                state.spi_backings.insert(spi, SpiBacking::Software);
+                state.distributor.interrupt(spi)?.backing = Some(SpiBacking::Software);
             }
         }
         state.distributor.set_trigger(spi, trigger)
@@ -577,37 +543,24 @@ impl GicV3Native {
 
     /// Updates the aggregate electrical level of one SPI input.
     pub fn set_spi_level(&self, spi: SpiId, asserted: bool) -> VgicResult {
-        let wake = {
-            let mut state = self.inner.state.lock_irqsave();
-            state.require_software_spi(spi, &self.inner.config, "set SPI level")?;
-            state.distributor.set_level(spi, asserted)?;
-            if !asserted {
-                let mut canceled = false;
-                let state = &mut *state;
-                let cpu_interfaces = &state.cpu_interfaces;
-                for (vcpu, redistributor) in state.redistributors.iter_mut() {
-                    let loaded = cpu_interfaces.phase(*vcpu) == CpuInterfacePhase::Loaded;
-                    canceled |= redistributor.withdraw_pending_delivery(IntId::Spi(spi), loaded);
-                }
-                if canceled {
-                    state.distributor.interrupt_mut(spi)?.cancel_inflight();
-                }
-                return Ok(());
-            }
-            state.queue_spi_if_deliverable(spi)?
-        };
-        wake_vcpu(wake)
+        {
+            let mut record = self.inner.distributor.interrupt(spi)?;
+            require_software_spi(record.backing, spi, &self.inner.config, "set SPI level")?;
+            record.set_level(asserted);
+        }
+        let wake = state::reconcile_spi(&self.inner.distributor, &self.inner.vcpus, spi)?;
+        wake_vcpu(wake.map(|(_, wake)| wake))
     }
 
     /// Delivers one edge on an SPI input.
     pub fn pulse_spi(&self, spi: SpiId) -> VgicResult {
-        let wake = {
-            let mut state = self.inner.state.lock_irqsave();
-            state.require_software_spi(spi, &self.inner.config, "pulse SPI")?;
-            state.distributor.pulse(spi)?;
-            state.queue_spi_if_deliverable(spi)?
-        };
-        wake_vcpu(wake)
+        {
+            let mut record = self.inner.distributor.interrupt(spi)?;
+            require_software_spi(record.backing, spi, &self.inner.config, "pulse SPI")?;
+            record.pulse();
+        }
+        let wake = state::reconcile_spi(&self.inner.distributor, &self.inner.vcpus, spi)?;
+        wake_vcpu(wake.map(|(_, wake)| wake))
     }
 
     /// Updates one vCPU-private PPI input.
@@ -620,9 +573,8 @@ impl GicV3Native {
     /// including when a later input in the batch fails to queue.
     pub fn set_ppi_levels(&self, vcpu: GicVcpuId, levels: &[(PpiId, bool)]) -> VgicResult {
         let (result, wake) = {
-            let mut state = self.inner.state.lock_irqsave();
-            let loaded = state.cpu_interface_loaded(vcpu);
-            let redistributor = state.redistributor_mut(vcpu, "set PPI level")?;
+            let mut redistributor = self.local_state(vcpu, "set PPI level")?;
+            let loaded = redistributor.phase == CpuInterfacePhase::Loaded;
             let (result, should_wake) = redistributor.set_ppi_levels(levels, loaded);
             (result, should_wake.then(|| redistributor.wake()))
         };
@@ -637,10 +589,7 @@ impl GicV3Native {
         ppi: PpiId,
         trigger: TriggerMode,
     ) -> VgicResult {
-        self.inner
-            .state
-            .lock_irqsave()
-            .redistributor_mut(vcpu, "configure PPI input")?
+        self.local_state(vcpu, "configure PPI input")?
             .set_ppi_trigger(ppi, trigger);
         Ok(())
     }
@@ -648,38 +597,36 @@ impl GicV3Native {
     /// Pulses one vCPU-private PPI input.
     pub fn pulse_ppi(&self, vcpu: GicVcpuId, ppi: PpiId) -> VgicResult {
         let wake = {
-            let mut state = self.inner.state.lock_irqsave();
-            state.redistributor_mut(vcpu, "pulse PPI")?.pulse_ppi(ppi);
-            state.queue_local_if_deliverable(vcpu, IntId::Ppi(ppi))?
+            let mut redistributor = self.local_state(vcpu, "pulse PPI")?;
+            redistributor.pulse_ppi(ppi);
+            redistributor.queue_local_if_deliverable(IntId::Ppi(ppi))?
         };
         wake_vcpu(wake)
     }
 
     /// Sends an SGI using explicit architectural target semantics.
     pub fn send_sgi(&self, source: GicVcpuId, sgi: SgiId, targets: SgiTarget) -> VgicResult {
-        // Both buffers are bounded by the configured vCPU count and reserved
-        // before the raw guard, so the hard-IRQ SGI path never allocates while
-        // canonical state is held.
-        let vcpu_count = self.inner.config.vcpu_count();
-        let mut target_ids: Vec<GicVcpuId> = Vec::with_capacity(vcpu_count);
-        let mut wakes: Vec<Arc<dyn GicV3VcpuWake>> = Vec::with_capacity(vcpu_count);
-        {
-            let state = self.inner.state.lock_irqsave();
-            state.resolve_sgi_targets_into(source, &targets, &mut target_ids)?;
+        if !self.inner.vcpus.contains(source) {
+            return Err(state::missing_redistributor(source, "send SGI"));
         }
-        {
-            let mut state = self.inner.state.lock_irqsave();
-            for target in &target_ids {
-                state
-                    .redistributor_mut(*target, "send SGI")?
-                    .pend_sgi(source, sgi);
-                if let Some(wake) = state.queue_local_if_deliverable(*target, IntId::Sgi(sgi))? {
-                    wakes.push(wake);
-                }
+        for vcpu in self.inner.vcpus.ids() {
+            let selected = match &targets {
+                SgiTarget::SelfOnly => vcpu == source,
+                SgiTarget::AllExceptSelf => vcpu != source,
+                SgiTarget::Affinities(affinities) => self
+                    .inner
+                    .vcpus
+                    .affinity(vcpu)
+                    .is_some_and(|affinity| affinities.contains(&affinity)),
+            };
+            if selected {
+                let wake = {
+                    let mut state = self.local_state(vcpu, "send SGI")?;
+                    state.pend_sgi(source, sgi);
+                    state.queue_local_if_deliverable(IntId::Sgi(sgi))?
+                };
+                wake_vcpu(wake)?;
             }
-        }
-        for wake in &wakes {
-            wake.wake()?;
         }
         Ok(())
     }
@@ -773,26 +720,20 @@ impl GicV3Native {
         vcpu: Option<GicVcpuId>,
         intid: IntId,
     ) -> VgicResult<InterruptState> {
-        self.inner.state.lock_irqsave().interrupt_state(vcpu, intid)
+        self.inner.interrupt_state(vcpu, intid)
     }
 
     /// Returns the number of pending entries waiting for an LR on one vCPU.
     pub fn software_pending_count(&self, vcpu: GicVcpuId) -> VgicResult<usize> {
         Ok(self
-            .inner
-            .state
-            .lock_irqsave()
-            .redistributor(vcpu, "query pending count")?
+            .local_state(vcpu, "query pending count")?
             .pending_count())
     }
 
     /// Returns whether one vCPU has a pending delivery in or outside its LRs.
     pub fn has_pending_interrupt(&self, vcpu: GicVcpuId) -> VgicResult<bool> {
         Ok(self
-            .inner
-            .state
-            .lock_irqsave()
-            .redistributor(vcpu, "query pending interrupt")?
+            .local_state(vcpu, "query pending interrupt")?
             .has_pending_delivery())
     }
 }
@@ -811,7 +752,7 @@ impl GicV3Controller {
     /// released.
     pub fn signal_msi_for(&self, its: ItsId, device: ItsDeviceId, event: EventId) -> VgicResult {
         let backing = {
-            let state = self.native.inner.state.lock_irqsave();
+            let state = self.native.inner.control.lock();
             state.msi_backings.get(&(its, device, event)).copied()
         };
         match backing {
@@ -866,49 +807,47 @@ impl GicV3Controller {
         // The raw guard owns only the short pending update: a detached target
         // is reported after the guard, so no error message is formatted while
         // the canonical state is locked.
-        let delivery = {
-            let mut state = self.native.inner.state.lock_irqsave();
-            state.set_lpi_pending(target, lpi, true)
-        };
+        let delivery = self.native.inner.set_lpi_pending(target, lpi, true);
         let wake = delivery.map_err(state::LpiDeliveryFailure::into_vgic_error)?;
         wake_vcpu(wake)
     }
 }
 
 impl ControllerState {
-    fn require_software_spi(
-        &self,
-        spi: SpiId,
-        config: &ControllerConfig,
-        operation: &'static str,
-    ) -> VgicResult {
-        self.distributor.interrupt(spi)?;
-        match self.spi_backings.get(&spi).copied() {
-            Some(SpiBacking::Software) => Ok(()),
-            Some(SpiBacking::Physical(_)) => Err(VgicError::NativeState {
-                operation,
-                vcpu: None,
-                intid: Some(IntId::Spi(spi)),
-                reason: "the SPI is electrically driven by its physical backing",
-                kind: crate::StateErrorKind::Unsupported,
-                detail: crate::NativeStateDetail::None,
-            }),
-            None if config.spi_ownership() == GicV3SpiOwnership::AllGuestOwned => Ok(()),
-            None => Err(VgicError::NativeState {
-                operation,
-                vcpu: None,
-                intid: Some(IntId::Spi(spi)),
-                reason: "the SPI is not owned by this VM",
-                kind: crate::StateErrorKind::InvalidState,
-                detail: crate::NativeStateDetail::None,
-            }),
+    fn has_software_backing(&self, spi: SpiId, config: &ControllerConfig) -> bool {
+        match self.distributor.backing(spi) {
+            Some(SpiBacking::Software) => true,
+            None => config.spi_ownership() == GicV3SpiOwnership::AllGuestOwned,
+            Some(SpiBacking::Physical(_)) => false,
         }
     }
+}
 
-    fn has_software_backing(&self, spi: SpiId, config: &ControllerConfig) -> bool {
-        matches!(self.spi_backings.get(&spi), Some(SpiBacking::Software))
-            || (config.spi_ownership() == GicV3SpiOwnership::AllGuestOwned
-                && !self.spi_backings.contains_key(&spi))
+fn require_software_spi(
+    backing: Option<SpiBacking>,
+    spi: SpiId,
+    config: &ControllerConfig,
+    operation: &'static str,
+) -> VgicResult {
+    match backing {
+        Some(SpiBacking::Software) => Ok(()),
+        Some(SpiBacking::Physical(_)) => Err(VgicError::NativeState {
+            operation,
+            vcpu: None,
+            intid: Some(IntId::Spi(spi)),
+            reason: "the SPI is electrically driven by its physical backing",
+            kind: crate::StateErrorKind::Unsupported,
+            detail: crate::NativeStateDetail::None,
+        }),
+        None if config.spi_ownership() == GicV3SpiOwnership::AllGuestOwned => Ok(()),
+        None => Err(VgicError::NativeState {
+            operation,
+            vcpu: None,
+            intid: Some(IntId::Spi(spi)),
+            reason: "the SPI is not owned by this VM",
+            kind: crate::StateErrorKind::InvalidState,
+            detail: crate::NativeStateDetail::None,
+        }),
     }
 }
 

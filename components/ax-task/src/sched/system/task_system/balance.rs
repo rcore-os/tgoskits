@@ -72,6 +72,22 @@ impl TaskSystem {
         self.partitions.shared.lock().online.clone()
     }
 
+    /// Returns the configured span, including CPUs that may come online later.
+    pub(crate) fn housekeeping_cpu_span(&self) -> CpuSet {
+        self.partitions.housekeeping.clone()
+    }
+
+    /// Returns the currently online CPUs available for housekeeping services.
+    pub fn housekeeping_cpu_set(&self) -> CpuSet {
+        let mut online = self.active_cpu_set();
+        for remote in self.partitions.shared.runqueues() {
+            if !self.partitions.housekeeping.contains(remote.owner()) {
+                online.remove(remote.owner());
+            }
+        }
+        online
+    }
+
     #[inline]
     pub(crate) fn publish_run_queue_summary(
         &self,

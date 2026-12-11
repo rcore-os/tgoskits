@@ -209,6 +209,30 @@ fn checked_host_cpu_interface(
     Ok(host)
 }
 
+pub(super) fn reset(
+    capabilities: VgicBackendCapabilities,
+    vcpu: GicVcpuId,
+) -> Result<(), GicV3BackendError> {
+    require_current_vcpu(vcpu, "reset virtual CPU interface")?;
+    let host = checked_host_cpu_interface(capabilities, "reset virtual CPU interface")?;
+    match host {
+        HostCpuInterface::V2 { hypervisor, .. } => {
+            let interface = hypervisor.lock_irqsave();
+            interface.set_hcr_raw(0);
+            for index in 0..capabilities.list_register_count() {
+                interface
+                    .set_list_register_raw(index, 0)
+                    .map_err(|reason| {
+                        GicV3BackendError::new("reset GICv2 list register", reason)
+                    })?;
+            }
+            instruction_sync_barrier();
+        }
+        HostCpuInterface::V3 { .. } => clear_v3_cpu_interface(capabilities.list_register_count()),
+    }
+    Ok(())
+}
+
 fn load_v2(
     hypervisor: &RawSpinLock<arm_gic_driver::v2::HypervisorInterface>,
     state: &CpuInterfaceState,

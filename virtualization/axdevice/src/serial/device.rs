@@ -3,12 +3,13 @@
 use alloc::{boxed::Box, sync::Arc};
 
 use axdevice_base::{
-    AccessWidth, BusKind, Device, DeviceAccess, DeviceContext, DeviceError, InterruptTriggerMode,
-    IrqLine, Resource,
+    AccessWidth, BusKind, Device, DeviceAccess, DeviceContext, DeviceError, DeviceId,
+    InterruptTriggerMode, IrqLine, Resource,
 };
 
 use crate::{
-    DeviceBundle, DeviceManagerResult, DeviceRegistration, PollableDeviceOps,
+    DeviceBundle, DeviceLifecycle, DeviceManagerResult, DeviceRegistration, PollableDeviceOps,
+    WorkAccessPort,
     serial::{Pl011, SerialBackend, Uart16550},
 };
 
@@ -269,10 +270,11 @@ pub fn build_16550_port(
     irq_id: usize,
     backend: Arc<dyn SerialBackend>,
     irq: IrqLine,
+    work: Option<(DeviceId, Arc<dyn WorkAccessPort>)>,
 ) -> DeviceBundle {
-    bundle(Arc::new(Uart16550PortDevice::new(
-        base, length, irq_id, backend, irq,
-    )))
+    let mut device = Uart16550PortDevice::new(base, length, irq_id, backend.clone(), irq);
+    device.core.attach_work(work);
+    bundle(Arc::new(device), &*backend)
 }
 
 /// Builds a memory-mapped 16550 UART bundle.
@@ -283,15 +285,12 @@ pub fn build_16550_mmio(
     irq_id: usize,
     backend: Arc<dyn SerialBackend>,
     irq: IrqLine,
+    work: Option<(DeviceId, Arc<dyn WorkAccessPort>)>,
 ) -> DeviceBundle {
-    bundle(Arc::new(Uart16550MmioDevice::new(
-        base,
-        length,
-        register_shift,
-        irq_id,
-        backend,
-        irq,
-    )))
+    let mut device =
+        Uart16550MmioDevice::new(base, length, register_shift, irq_id, backend.clone(), irq);
+    device.core.attach_work(work);
+    bundle(Arc::new(device), &*backend)
 }
 
 /// Builds a memory-mapped PL011 UART bundle.
@@ -301,19 +300,53 @@ pub fn build_pl011_mmio(
     irq_id: usize,
     backend: Arc<dyn SerialBackend>,
     irq: IrqLine,
+    work: Option<(DeviceId, Arc<dyn WorkAccessPort>)>,
 ) -> DeviceBundle {
-    bundle(Arc::new(Pl011MmioDevice::new(
-        base, length, irq_id, backend, irq,
-    )))
+    let mut device = Pl011MmioDevice::new(base, length, irq_id, backend.clone(), irq);
+    device.core.attach_work(work);
+    bundle(Arc::new(device), &*backend)
 }
 
-fn bundle<D>(device: Arc<D>) -> DeviceBundle
+// All transports have the same lifecycle. The worker must be quiescent
+// before the VM releases interrupt routes, including a poll already in flight.
+macro_rules! impl_lifecycle {
+    ($($device:ty),+ $(,)?) => {
+        $(impl DeviceLifecycle for $device {
+            fn reset(&self) -> DeviceManagerResult {
+                self.core.reset().map_err(Into::into)
+            }
+
+            fn suspend(&self) -> DeviceManagerResult {
+                self.core.suspend(false);
+                Ok(())
+            }
+
+            fn resume(&self) -> DeviceManagerResult {
+                self.core.resume().map_err(Into::into)
+            }
+
+            fn stop(&self) -> DeviceManagerResult {
+                self.core.suspend(true);
+                Ok(())
+            }
+        })+
+    };
+}
+impl_lifecycle!(Uart16550PortDevice, Uart16550MmioDevice, Pl011MmioDevice);
+
+fn bundle<D>(device: Arc<D>, backend: &dyn SerialBackend) -> DeviceBundle
 where
-    D: Device + PollableDeviceOps + 'static,
+    D: Device + PollableDeviceOps + DeviceLifecycle + 'static,
 {
-    DeviceBundle::new()
+    let bundle = DeviceBundle::new()
         .with_registration(DeviceRegistration::Device(device.clone()))
-        .with_registration(DeviceRegistration::Pollable(device))
+        .with_lifecycle(device.clone());
+    let poller: Arc<dyn PollableDeviceOps> = device;
+    if backend.bind_poller(Arc::downgrade(&poller)) {
+        bundle
+    } else {
+        bundle.with_registration(DeviceRegistration::Pollable(poller))
+    }
 }
 
 fn irq_resource(irq_id: usize) -> Resource {
@@ -347,11 +380,12 @@ mod tests {
     }
 
     impl SerialBackend for RecordingBackend {
-        fn write(&self, bytes: &[u8]) {
+        fn try_write(&self, bytes: &[u8]) -> usize {
             self.output.lock().unwrap().extend_from_slice(bytes);
+            bytes.len()
         }
 
-        fn read(&self, _buffer: &mut [u8]) -> usize {
+        fn try_read(&self, _buffer: &mut [u8]) -> usize {
             0
         }
     }

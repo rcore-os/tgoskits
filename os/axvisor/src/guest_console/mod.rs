@@ -12,6 +12,6 @@ pub(crate) use host::{
 pub(crate) use mux::route_network_input;
 pub(crate) use mux::{
     ConsoleAttachment, ConsoleInputEvent, activate, attach, attached_vm, backend_identity,
-    mark_running, mark_stopped, notify_retained_tx_retries, reconcile_vm_states, remove_if_backend,
-    replay_guest_output, route_host_byte, route_host_log, serial_backend_factory,
+    mark_running, mark_stopped, reconcile_vm_states, remove_if_backend, route_host_byte,
+    route_host_log, serial_backend_factory,
 };

@@ -86,6 +86,7 @@ impl Owner {
             revision,
             decode: Arc::new(DecodeMemory::new(self.vm.resources.memory_leases.clone())),
             participants: BTreeMap::new(),
+            exclusive_cpus: (0..count).map(|_| None).collect(),
             cancelled_startups: Vec::new(),
             startup_replies: BTreeMap::new(),
             activations: vec![0; count],
@@ -118,7 +119,31 @@ impl Owner {
         }
         let run = self.run.as_mut().expect("prepared run");
         let id = run.id;
-        run.worker = Some(RunSignalWorker::start(run.signals.clone())?);
+        let exclusive: Vec<_> = self
+            .vm
+            .resources
+            .vcpu_placements
+            .iter()
+            .filter_map(|p| p.placement.exclusive_cpu().map(|cpu| (p.id, cpu)))
+            .collect();
+        let cpus: Vec<_> = exclusive.iter().map(|&(_, cpu)| cpu).collect();
+        let leases = crate::host::task::reserve_exclusive_cpus(&cpus)?;
+        for ((id, _), lease) in exclusive.into_iter().zip(leases) {
+            assert!(run.exclusive_cpus[id].replace(lease).is_none());
+        }
+        match RunSignalWorker::start(run.signals.clone()) {
+            Ok(worker) => run.worker = Some(worker),
+            Err(error) => {
+                return match self.stop(operation) {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(AxVmError::lifecycle_rollback(
+                        "start VM signal worker",
+                        error,
+                        cleanup,
+                    )),
+                };
+            }
+        }
         if let Err(error) = CurrentArch::enter_runtime(&mut self.vm, &run.signals) {
             return match self.stop(operation) {
                 Ok(()) => Err(error),
@@ -356,7 +381,16 @@ impl Owner {
         self.shared.publish_run_services(None);
         // Device routes, decode views and workers are now quiet. New starts
         // prepare fresh controllers and fresh ports for another RunId.
-        self.run.as_ref().expect("close stopped run").ports.close();
+        let run = self.run.as_mut().expect("close stopped run");
+        run.ports.close();
+        for lease in &mut run.exclusive_cpus {
+            if let Some(owned) = lease {
+                owned
+                    .release()
+                    .map_err(|error| AxVmError::host("release retired vCPU CPU", error))?;
+                *lease = None;
+            }
+        }
         self.run = None;
         self.state = VmStatus::Stopped;
         Ok(())

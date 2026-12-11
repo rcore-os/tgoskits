@@ -2,7 +2,7 @@
 
 use alloc::sync::Arc;
 
-use ax_sync::{Mutex, MutexGuard};
+use ax_sync::{RawSpinLock, RawSpinLockIrqSaveGuard};
 use axdevice_base::{AccessWidth, DeviceError, DeviceResult, IrqLine};
 
 use super::{
@@ -58,7 +58,7 @@ struct Uart16550State {
     tx_interrupt_pending: bool,
     tx_fifo: ByteFifo<TX_FIFO_CAPACITY>,
     tx_drain_active: bool,
-    tx_drain_requested: bool,
+    loopback_tx_pending: bool,
     tx_reset_during_drain: bool,
     rx_fifo: RxFifo<FIFO_CAPACITY>,
 }
@@ -77,7 +77,7 @@ impl Uart16550State {
             tx_interrupt_pending: true,
             tx_fifo: ByteFifo::new(),
             tx_drain_active: false,
-            tx_drain_requested: false,
+            loopback_tx_pending: false,
             tx_reset_during_drain: false,
             rx_fifo: RxFifo::new(),
         }
@@ -136,7 +136,7 @@ impl Uart16550State {
 
 /// 16550-compatible UART core with an external byte backend and virtual IRQ.
 pub struct Uart16550 {
-    state: Mutex<Uart16550State>,
+    state: RawSpinLock<Uart16550State>,
     endpoint: SerialEndpoint,
 }
 
@@ -144,76 +144,76 @@ impl Uart16550 {
     /// Creates a powered-on 16550 UART.
     pub fn new(backend: Arc<dyn SerialBackend>, irq: IrqLine) -> Self {
         Self {
-            state: Mutex::new(Uart16550State::new()),
+            state: RawSpinLock::new(Uart16550State::new()),
             endpoint: SerialEndpoint::new(backend, irq, "signal 16550 IRQ"),
         }
     }
 
-    /// Locks the register/FIFO state.
-    ///
-    /// The state is task-sleepable: a vCPU's MMIO/poll entry runs in ordinary
-    /// task context, and every backend/IRQ callback is invoked only after this
-    /// guard is dropped.
-    fn state(&self) -> MutexGuard<'_, Uart16550State> {
-        self.state.lock()
+    pub(super) fn attach_work(
+        &mut self,
+        work: Option<(axdevice_base::DeviceId, Arc<dyn crate::WorkAccessPort>)>,
+    ) {
+        self.endpoint.attach_work(work);
+    }
+
+    fn state(&self) -> RawSpinLockIrqSaveGuard<'_, Uart16550State> {
+        self.state.lock_irqsave()
     }
 
     fn drain_tx(&self) -> DeviceResult {
-        {
+        let mut bytes = [0; TX_FIFO_CAPACITY];
+        let count = {
             let mut state = self.state();
             if state.tx_drain_active {
-                // A poll may carry the only capacity-release notification.
-                // Its request belongs to the active drainer until completion.
-                state.tx_drain_requested = true;
                 return Ok(());
             }
-            if state.tx_fifo.is_empty() {
-                return Ok(());
+            if core::mem::take(&mut state.loopback_tx_pending) {
+                state.tx_interrupt_pending = true;
             }
-            state.tx_drain_active = true;
-        }
-
-        loop {
-            let mut byte = [0];
-            {
-                let mut state = self.state();
-                if state.tx_fifo.copy_to(&mut byte) == 0 {
-                    state.tx_drain_active = false;
-                    state.tx_drain_requested = false;
-                    state.tx_interrupt_pending = true;
-                    drop(state);
-                    return self.refresh_irq();
-                }
+            let count = state.tx_fifo.copy_to(&mut bytes);
+            if count != 0 {
+                state.tx_drain_active = true;
                 state.tx_reset_during_drain = false;
             }
-
-            // Only one byte is in flight, like a shift register. FCR may clear
-            // queued bytes during this callback, but cannot retract this byte.
-            let accepted = self.endpoint.try_write(&byte);
+            count
+        };
+        if count != 0 {
+            let accepted = self.endpoint.try_write(&bytes[..count]);
             let mut state = self.state();
-            let reset = core::mem::take(&mut state.tx_reset_during_drain);
-            if !reset {
+            if !core::mem::take(&mut state.tx_reset_during_drain) {
                 state.tx_fifo.discard(accepted);
             }
-            let requested = core::mem::take(&mut state.tx_drain_requested);
-            if accepted == 0 && !reset && !requested {
-                state.tx_drain_active = false;
-                drop(state);
-                return self.refresh_irq();
+            state.tx_drain_active = false;
+            if state.tx_fifo.is_empty() {
+                state.tx_interrupt_pending = true;
             }
         }
+        self.refresh_irq()
     }
 
-    /// Polls backend input into the receive FIFO and refreshes the level IRQ.
-    ///
-    /// Concurrent polls wait for the active backend read. A backend may access
-    /// registers, but must not recursively poll the UART from its read callback.
+    /// Runs one worker batch of TX and RX, then publishes the virtual IRQ.
     pub fn poll(&self) -> DeviceResult {
-        self.drain_tx()?;
-        self.fill_rx(self.endpoint.lock_rx())
+        self.endpoint.while_running(|| {
+            self.refresh_irq()?;
+            self.drain_tx()?;
+            self.fill_rx()
+        })
     }
 
-    fn fill_rx(&self, _read: MutexGuard<'_, ()>) -> DeviceResult {
+    pub(super) fn reset(&self) -> DeviceResult {
+        self.endpoint
+            .reset(|| *self.state() = Uart16550State::new())
+    }
+
+    pub(super) fn suspend(&self, stopping: bool) {
+        self.endpoint.suspend(stopping);
+    }
+
+    pub(super) fn resume(&self) -> DeviceResult {
+        self.endpoint.resume()
+    }
+
+    fn fill_rx(&self) -> DeviceResult {
         let capacity = self.state().rx_fifo.begin_read(RX_POLL_BUFFER_SIZE);
         let Some(capacity) = capacity else {
             return self.refresh_irq();
@@ -262,12 +262,8 @@ impl Uart16550 {
             };
             (value, receive && state.rx_fifo.is_empty())
         };
-        if refill && let Some(read) = self.endpoint.try_lock_rx() {
-            // Consuming the last byte makes room for the next bounded batch.
-            // Progress must not depend on another coalesced device-work wake.
-            self.fill_rx(read)?;
-        } else {
-            self.refresh_irq()?;
+        if refill || register == REG_IIR_FCR {
+            self.endpoint.notify()?;
         }
         Ok(value as u64)
     }
@@ -282,11 +278,7 @@ impl Uart16550 {
         }
 
         let byte = value as u8;
-        let mut drain_tx = false;
-        let mut completes_loopback = false;
-        // Publish the consumed level before a concurrent drainer can publish
-        // completion, so an edge-triggered controller can rearm THRE.
-        let consumed_result = self.endpoint.refresh_irq(|| {
+        {
             let mut state = self.state();
             match register {
                 REG_RBR_THR_DLL if state.dlab() => state.dll = byte,
@@ -294,7 +286,7 @@ impl Uart16550 {
                     state.tx_interrupt_pending = false;
                     if state.mcr & MCR_LOOPBACK != 0 {
                         state.push_rx(byte);
-                        completes_loopback = true;
+                        state.loopback_tx_pending = true;
                     } else {
                         // This model retains at most 16 queued TX bytes and,
                         // with FIFOs disabled, admits a byte only when empty.
@@ -304,7 +296,6 @@ impl Uart16550 {
                         if state.fcr & FCR_ENABLE_FIFO != 0 || state.tx_fifo.is_empty() {
                             state.tx_fifo.push(byte);
                         }
-                        drain_tx = true;
                     }
                 }
                 REG_IER_DLM if state.dlab() => state.dlm = byte,
@@ -334,30 +325,10 @@ impl Uart16550 {
                 REG_SCR => state.scr = byte,
                 _ => {}
             }
-            state.irq_asserted()
-        });
-        if drain_tx {
-            return consumed_result.and(self.drain_tx());
         }
-        if !completes_loopback {
-            if register == REG_IIR_FCR
-                && byte & FCR_CLEAR_RX != 0
-                && let Some(read) = self.endpoint.try_lock_rx()
-            {
-                // Reset also releases RX capacity. Bytes still in the backend
-                // are subsequent arrivals, not part of the discarded FIFO.
-                return consumed_result.and(self.fill_rx(read));
-            }
-            return consumed_result;
+        if matches!(register, REG_RBR_THR_DLL | REG_IER_DLM | REG_IIR_FCR) {
+            self.endpoint.notify()?;
         }
-
-        // Loopback completes when the byte reaches the receive FIFO. The
-        // explicit low/high sequence is required even though no guest instruction runs
-        // between the two phases: an edge-configured IOAPIC must observe THRE being
-        // consumed before it can deliver the next empty interrupt. Deferring this phase
-        // to DeviceRuntime::poll would make TX progress depend on unrelated RX polling.
-        self.state().tx_interrupt_pending = true;
-        let completed_result = self.refresh_irq();
-        consumed_result.and(completed_result)
+        Ok(())
     }
 }

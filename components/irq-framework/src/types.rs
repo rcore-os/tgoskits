@@ -387,6 +387,11 @@ pub trait IrqOps {
 
     /// Relaxes a spin wait.
     fn relax(&self);
+
+    /// Gives a task-context dispatch owner an opportunity to complete.
+    fn wait_for_dispatch(&self) {
+        self.relax();
+    }
 }
 
 /// Request parameters for an IRQ action.

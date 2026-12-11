@@ -41,8 +41,10 @@ pub struct TaskSystemConfig {
     rr_quantum_ns: u64,
     rt_period_ns: u64,
     rt_runtime_ns: u64,
+    exclusive_rt_bandwidth: Option<(u64, u64)>,
     nohz_full_mask: u128,
     exclusive_cpu_pool: u128,
+    housekeeping_cpus: u128,
     deadline_cap_percent: u8,
     thread_capacity: usize,
     batch_limit: usize,
@@ -60,8 +62,10 @@ impl TaskSystemConfig {
             rr_quantum_ns: DEFAULT_RR_QUANTUM_NS,
             rt_period_ns: DEFAULT_RT_PERIOD_NS,
             rt_runtime_ns: DEFAULT_RT_RUNTIME_NS,
+            exclusive_rt_bandwidth: None,
             nohz_full_mask: 0,
             exclusive_cpu_pool: 0,
+            housekeeping_cpus: 0,
             deadline_cap_percent: DEFAULT_DEADLINE_CAP_PERCENT,
             thread_capacity: DEFAULT_THREAD_CAPACITY,
             batch_limit: DEFAULT_BATCH_LIMIT,
@@ -132,6 +136,17 @@ impl TaskSystemConfig {
         self
     }
 
+    /// Returns the housekeeping mask, or zero to use the full shared domain.
+    pub const fn housekeeping_cpus(self) -> u128 {
+        self.housekeeping_cpus
+    }
+
+    /// Limits housekeeping work to a subset of the shared CPUs.
+    pub const fn with_housekeeping_cpus(mut self, mask: u128) -> Self {
+        self.housekeeping_cpus = mask;
+        self
+    }
+
     /// Returns the Deadline admission cap in percent.
     pub const fn deadline_cap_percent(self) -> u8 {
         self.deadline_cap_percent
@@ -169,6 +184,17 @@ impl TaskSystemConfig {
         self.rt_period_ns = period_ns;
         self.rt_runtime_ns = runtime_ns;
         self
+    }
+
+    /// Sets a period and quota for the singleton exclusive domains.
+    pub const fn with_exclusive_rt_bandwidth(mut self, period_ns: u64, runtime_ns: u64) -> Self {
+        self.exclusive_rt_bandwidth = Some((period_ns, runtime_ns));
+        self
+    }
+
+    /// Returns the override for exclusive domains. The shared quota is the default.
+    pub const fn exclusive_rt_bandwidth(self) -> Option<(u64, u64)> {
+        self.exclusive_rt_bandwidth
     }
 
     /// Overrides the scheduler thread capacity prepared by every CPU.

@@ -7,7 +7,7 @@ pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     CpuId, CpuMask, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError, IrqExecution, IrqHandle,
     IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus,
-    IrqTrigger, Registry, ShareMode, TrapVector,
+    IrqTrigger, Registry, ShareMode, ThreadedIrq, TrapVector,
 };
 
 #[cfg(target_arch = "loongarch64")]
@@ -96,7 +96,8 @@ pub unsafe fn run_on_cpu_sync(
     PlatIrqOps.run_on_cpu_sync(cpu, f, arg)
 }
 
-struct PlatIrqOps;
+/// Platform implementation of the IRQ registry capabilities.
+pub struct PlatIrqOps;
 
 impl IrqOps for PlatIrqOps {
     type LocalIrqState = usize;
@@ -162,9 +163,29 @@ impl IrqOps for PlatIrqOps {
         Err(IrqError::Unsupported)
     }
 
+    fn wait_for_dispatch(&self) {
+        if let Some(wait) = WAIT_THREADED_IRQ.get() {
+            wait();
+        } else {
+            self.relax();
+        }
+    }
+
     fn relax(&self) {
         core::hint::spin_loop();
     }
+}
+
+static WAIT_THREADED_IRQ: OnceLock<fn()> = OnceLock::new();
+
+/// Enables scheduler progress during task-context IRQ synchronization.
+pub fn set_threaded_irq_wait(wait: fn()) {
+    WAIT_THREADED_IRQ.call_once(|| wait);
+}
+
+/// Pins the IRQ registration generation until its deferred callback ends.
+pub fn reserve_threaded_irq(irq: IrqId) -> Option<ThreadedIrq<'static, PlatIrqOps>> {
+    registry().reserve_threaded(irq, PlatIrqOps.current_cpu(), IrqOrigin::Kernel)
 }
 
 static IRQ_REGISTRY: OnceLock<Registry<PlatIrqOps>> = OnceLock::new();
@@ -175,6 +196,35 @@ static IRQ_CONTEXT_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 fn registry() -> &'static Registry<PlatIrqOps> {
     IRQ_REGISTRY.call_once(|| Registry::new(PlatIrqOps))
+}
+
+/// Confines global host IRQ routes before the first registry user initializes it.
+pub fn initialize_housekeeping_irqs(cpus: CpuMask, default_cpu: CpuId) -> Result<(), IrqError> {
+    let mut installed = false;
+    IRQ_REGISTRY.get_or_try_init(|| -> Result<_, IrqError> {
+        let registry = Registry::with_housekeeping(PlatIrqOps, cpus, default_cpu)?;
+        installed = true;
+        Ok(registry)
+    })?;
+    if installed {
+        Ok(())
+    } else {
+        Err(IrqError::Busy)
+    }
+}
+
+/// Rejects CPU offline while a global IRQ route still needs the CPU.
+pub fn close_global_irq_target(cpu: CpuId) -> Result<(), IrqError> {
+    IRQ_REGISTRY
+        .get()
+        .map_or(Ok(()), |registry| registry.close_global_target(cpu))
+}
+
+/// Permits new global IRQ routes to an online CPU.
+pub fn reopen_global_irq_target(cpu: CpuId) {
+    if let Some(registry) = IRQ_REGISTRY.get() {
+        registry.reopen_global_target(cpu);
+    }
 }
 
 /// Returns whether the current CPU is dispatching an IRQ action.

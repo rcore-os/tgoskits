@@ -23,6 +23,7 @@ host-test = [
 ]
 fault-injection = ["ax-task/fault-injection"]
 irq-time-accounting = []
+rt-trace = []
 scheduler-tick-pause = ["ax-task/current-thread-exit-hook"]
 ipi = ["dep:ax-ipi", "ax-hal/ipi"]
 # Scheduler-only users still share ax-ipi's typed, coalescible physical edge;

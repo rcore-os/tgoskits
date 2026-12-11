@@ -11,6 +11,7 @@ fn runtime_resolution_uses_only_each_winning_source() {
         task_stack_size: Some("0x_1_010".into()),
         scheduler_tick_ms: Some("2_0".into()),
         nohz_full: Some("0,2-3".into()),
+        ..Default::default()
     };
     let values = resolve_runtime(None, RuntimeOptions::default(), &env).unwrap();
     assert_eq!(values.cpu_capacity, 4);
@@ -23,11 +24,13 @@ fn runtime_resolution_uses_only_each_winning_source() {
         task_stack_size: Some("not-a-number".into()),
         scheduler_tick_ms: Some("not-a-number".into()),
         nohz_full: Some("3-1".into()),
+        ..Default::default()
     };
     let typed = RuntimeOptions {
         task_stack_size: Some(16),
         scheduler_tick_ms: Some(3),
         nohz_full: Some("1".parse().unwrap()),
+        ..Default::default()
     };
     let values = resolve_runtime(Some(2), typed, &malformed).unwrap();
     assert_eq!(values.cpu_capacity, 2);

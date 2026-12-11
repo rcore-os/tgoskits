@@ -13,7 +13,11 @@ use crate::{
     machine::GuestTimerProfile,
     vm::{
         AxVM, AxVMResources,
-        prepare::{PreparedVm, devices::PreparedDevices, vcpus::PreparedVcpus},
+        prepare::{
+            PreparedVm,
+            devices::PreparedDevices,
+            vcpus::{PreparedVcpus, VcpuPlacement},
+        },
     },
 };
 
@@ -21,13 +25,13 @@ impl Aarch64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         _fw_cfg_payload: Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
         let device_plan = Aarch64VmPlan::new(config)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = npt::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
-            nested_paging_config(root_paddr, levels, &placements)
+            nested_paging_config(root_paddr, levels, vcpu_mappings)
         })
     }
 
@@ -35,21 +39,16 @@ impl Aarch64Arch {
         let vm_id = vm.id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let vcpu_mappings = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-            let placements = resources.vcpu_placements(config);
+            let placements = &resources.vcpu_placements;
+            let vcpu_mappings = VcpuPlacement::mappings(placements);
             let timer_profile = config.timer_profile().cloned().ok_or_else(|| {
                 AxVmError::invalid_config("AArch64 machine profile has no architectural timer")
             })?;
             let timer_config = timer_vm_config(&timer_profile, &vcpu_mappings)?;
             let host_irq_config = super::gic::host_irq_config()
                 .map_err(|error| AxVmError::interrupt("discover host IRQ CPU interface", error))?;
-            let direct_timer_cpus = direct_timer_placement(
-                config.phys_cpu_ls.direct_timer_vcpus(),
-                &placements,
-                host_irq_config,
-            )?;
             let dtb_addr = config.image_config().dtb_load_gpa.unwrap_or_default();
-            let mut vcpus = PreparedVcpus::create(vm_id, &placements, |placement| {
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(ArmVcpuCreateConfig {
                     mpidr_el1: placement.phys_cpu_id as _,
                     dtb_addr: dtb_addr.as_usize(),
@@ -66,10 +65,8 @@ impl Aarch64Arch {
                     .map_err(|error| {
                         crate::AxVmError::interrupt("attach vCPU to virtual GIC", error)
                     })?;
-                let direct_timer_cpu = direct_timer_cpus[vcpu.id()];
                 vcpu.with_backend(|backend| {
                     backend.attach_vgic(vgic_runtime.native().clone(), binding, timer_config)?;
-                    backend.set_direct_timer_cpu(direct_timer_cpu);
                     Ok::<_, AxVmError>(())
                 })?;
             }
@@ -94,46 +91,6 @@ impl Aarch64Arch {
             Ok(PreparedVm::new(vcpus, devices, interrupt_controller))
         })
     }
-}
-
-fn direct_timer_placement(
-    vcpus: &[usize],
-    placements: &[crate::vm::prepare::vcpus::VcpuPlacement],
-    host_irq: ax_cpu::virtualization::HostIrqConfig,
-) -> AxVmResult<Vec<Option<usize>>> {
-    let mut cpus = std::vec![None; placements.len()];
-    if !vcpus.is_empty() && host_irq != ax_cpu::virtualization::HostIrqConfig::gicv3() {
-        return Err(AxVmError::invalid_config(
-            "direct_timer_vcpus requires GICv3",
-        ));
-    }
-    for &id in vcpus {
-        let Some(placement) = placements.get(id).filter(|placement| placement.id == id) else {
-            return Err(AxVmError::invalid_config(std::format!(
-                "direct_timer_vcpus names nonexistent vCPU {id}"
-            )));
-        };
-        let mask = placement
-            .phys_cpu_set
-            .filter(|mask| mask.is_power_of_two())
-            .ok_or_else(|| {
-                AxVmError::invalid_config(std::format!(
-                    "direct timer vCPU {id} requires single-CPU affinity"
-                ))
-            })?;
-        if placements.iter().any(|other| {
-            other.id != id
-                && other
-                    .phys_cpu_set
-                    .is_none_or(|affinity| affinity & mask != 0)
-        }) {
-            return Err(AxVmError::invalid_config(std::format!(
-                "direct timer vCPU {id} shares its host CPU with another vCPU of the VM"
-            )));
-        }
-        cpus[id] = Some(mask.trailing_zeros() as usize);
-    }
-    Ok(cpus)
 }
 
 fn guest_page_table_levels(vcpu_mappings: &[(usize, Option<usize>, usize)]) -> AxVmResult<usize> {

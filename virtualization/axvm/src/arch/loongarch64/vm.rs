@@ -38,11 +38,11 @@ impl LoongArch64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         fw_cfg_payload: Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
         super::boot::probe::apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = npt::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
             let gpa_bits = match levels {
@@ -63,7 +63,7 @@ impl LoongArch64Arch {
         let vm_id = vm.id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let placements = resources.vcpu_placements(config);
+            let placements = &resources.vcpu_placements;
             let state_ids: std::vec::Vec<_> =
                 placements.iter().map(|placement| placement.id).collect();
             let iocsr_state = loongarch_result(super::policy::LoongArchIocsrState::new(&state_ids))
@@ -71,7 +71,7 @@ impl LoongArch64Arch {
             let dtb_addr = config.image_config().dtb_load_gpa.unwrap_or_default();
             let firmware_boot = uses_firmware_boot(config);
             let boot_args = direct_boot_args(firmware_boot);
-            let mut vcpus = PreparedVcpus::create(vm_id, &placements, |placement| {
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(LoongArchVCpuCreateConfig {
                     cpu_id: placement.id,
                     dtb_addr: dtb_addr.as_usize(),

@@ -1,23 +1,35 @@
 //! VM-local interrupt delivery and CPU-interface state transitions.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 
-use super::{ControllerConfig, ControllerState, GicV3VcpuWake, SpiBacking};
+use super::{
+    ControllerConfig, ControllerInner, ControllerState, CpuInterfacePhase, GicV3Native,
+    GicV3VcpuWake, SpiBacking, VcpuInterruptGuard, VcpuInterrupts,
+};
 use crate::{
     CpuInterfaceState, GicVcpuId, IntId, InterruptState, ListRegisterBacking, ListRegisterFailure,
     ListRegisterState, LpiId, PhysicalInterruptBinding, PhysicalIrqId, PpiId, QueuedDelivery,
-    RedistributorState, RefillFailure, SgiTarget, SpiId, TriggerMode, VgicError, VgicResult,
-    cpu_interface::MAX_LIST_REGISTERS,
+    RefillFailure, SpiId, TriggerMode, VgicError, VgicResult, cpu_interface::MAX_LIST_REGISTERS,
+    distributor::DistributorState, redistributor::lpi::LpiRecord,
 };
+
+type DeliveryWake = (GicVcpuId, Arc<dyn GicV3VcpuWake>);
 
 pub(super) enum DeliveryRetirement {
     Emulated {
         intid: IntId,
-        wake: Option<Arc<dyn GicV3VcpuWake>>,
+        repend: Option<Repend>,
     },
+    Reroute(Repend),
     Physical {
         binding: PhysicalInterruptBinding,
+        needs_dir: bool,
     },
+}
+
+pub(super) enum Repend {
+    Spi(SpiId),
+    Lpi { id: LpiId, target: GicVcpuId },
 }
 
 /// Upper bound on the retirements one CPU-interface merge can decode beyond the
@@ -29,21 +41,23 @@ const MAX_VIRTUAL_EOI_RETIREMENTS: usize = 31;
 
 /// One decoded retirement per list register, one per virtual EOI, and one for a
 /// trapped deactivation applied in the same batch.
-const MAX_RETIREMENTS: usize = MAX_LIST_REGISTERS + MAX_VIRTUAL_EOI_RETIREMENTS + 1;
+const MAX_RETIREMENTS: usize = 2 * MAX_LIST_REGISTERS + MAX_VIRTUAL_EOI_RETIREMENTS + 1;
 
 /// Fixed-capacity batch of decoded CPU-interface retirements.
 ///
 /// The owner creates it on the stack inside the CPU-pinned load/save path, so a
 /// merge neither allocates nor frees heap storage while the canonical raw lock
 /// is held. The binding still runs every callback after it releases that lock.
-pub(super) struct RetirementBatch {
+pub(crate) struct RetirementBatch {
     slots: [Option<DeliveryRetirement>; MAX_RETIREMENTS],
+    len: usize,
 }
 
 impl RetirementBatch {
     pub(super) fn new() -> Self {
         Self {
             slots: core::array::from_fn(|_| None),
+            len: 0,
         }
     }
 
@@ -52,21 +66,26 @@ impl RetirementBatch {
     /// The array length is a structural upper bound on what one merge can
     /// decode, so a push never has to drop a retirement.
     pub(super) fn push(&mut self, retirement: DeliveryRetirement) {
-        let slot = self
-            .slots
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .expect("one CPU-interface merge cannot exceed the retirement bound");
-        *slot = Some(retirement);
+        self.slots[self.len] = Some(retirement);
+        self.len += 1;
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+        self.len == 0
     }
 
-    /// Iterates the decoded retirements in the order the merge produced them.
-    pub(super) fn iter(&self) -> impl Iterator<Item = &DeliveryRetirement> {
-        self.slots.iter().flatten()
+    /// Consumes completed effects while preserving any failed obligations.
+    pub(super) fn complete(
+        &mut self,
+        mut complete: impl FnMut(&mut DeliveryRetirement) -> VgicResult,
+    ) -> VgicResult {
+        for slot in &mut self.slots[..self.len] {
+            if let Some(retirement) = slot {
+                complete(retirement)?;
+                *slot = None;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -260,6 +279,8 @@ pub(super) enum LoadPathFailure {
         operation: &'static str,
     },
     /// The vCPU has no loaded CPU interface for the operation.
+    #[cfg(not(target_os = "none"))]
+    #[cfg(any(test, feature = "host-test"))]
     CpuInterfaceNotLoaded {
         /// vCPU whose CPU interface is idle.
         vcpu: GicVcpuId,
@@ -353,6 +374,8 @@ impl LoadPathFailure {
                 kind: crate::StateErrorKind::NotFound,
                 detail: crate::NativeStateDetail::None,
             },
+            #[cfg(not(target_os = "none"))]
+            #[cfg(any(test, feature = "host-test"))]
             Self::CpuInterfaceNotLoaded {
                 vcpu,
                 intid,
@@ -480,8 +503,9 @@ impl ControllerState {
         }
         for raw in 32..config.spi_limit() {
             let spi = SpiId::new(raw)?;
+            let deliverable = self.distributor.interrupt(spi)?.deliverable();
             if self.has_software_backing(spi, config)
-                && self.distributor.interrupt(spi)?.deliverable()
+                && deliverable
                 && self.spi_target(spi)? == Some(vcpu)
             {
                 // The new binding is not published yet; its first load will
@@ -492,233 +516,32 @@ impl ControllerState {
         Ok(())
     }
 
-    pub(super) fn redistributor(
-        &self,
-        vcpu: GicVcpuId,
-        operation: &'static str,
-    ) -> VgicResult<&RedistributorState> {
-        self.redistributors
-            .get(&vcpu)
-            .ok_or(VgicError::NativeState {
-                operation,
-                vcpu: Some(vcpu.raw()),
-                intid: None,
-                reason: "the vCPU has no attached Redistributor",
-                kind: crate::StateErrorKind::NotFound,
-                detail: crate::NativeStateDetail::None,
-            })
-    }
-
-    pub(super) fn redistributor_mut(
-        &mut self,
-        vcpu: GicVcpuId,
-        operation: &'static str,
-    ) -> VgicResult<&mut RedistributorState> {
-        self.redistributors
-            .get_mut(&vcpu)
-            .ok_or(VgicError::NativeState {
-                operation,
-                vcpu: Some(vcpu.raw()),
-                intid: None,
-                reason: "the vCPU has no attached Redistributor",
-                kind: crate::StateErrorKind::NotFound,
-                detail: crate::NativeStateDetail::None,
-            })
-    }
-
-    /// Non-allocating Redistributor lookup for the CPU-pinned load/refill path.
-    pub(super) fn redistributor_load(
-        &self,
-        vcpu: GicVcpuId,
-        operation: &'static str,
-    ) -> Result<&RedistributorState, LoadPathFailure> {
-        self.redistributors
-            .get(&vcpu)
-            .ok_or(LoadPathFailure::RedistributorMissing { vcpu, operation })
-    }
-
-    /// Non-allocating mutable Redistributor lookup for the load/refill path.
-    pub(super) fn redistributor_load_mut(
-        &mut self,
-        vcpu: GicVcpuId,
-        operation: &'static str,
-    ) -> Result<&mut RedistributorState, LoadPathFailure> {
-        self.redistributors
-            .get_mut(&vcpu)
-            .ok_or(LoadPathFailure::RedistributorMissing { vcpu, operation })
-    }
-
-    /// Non-allocating mutable interrupt lookup for the load/refill path.
-    pub(super) fn interrupt_mut_for(
-        &mut self,
-        vcpu: GicVcpuId,
-        intid: IntId,
-        operation: &'static str,
-    ) -> Result<&mut crate::InterruptRecord, LoadPathFailure> {
-        match intid {
-            IntId::Spi(spi) => self
-                .distributor
-                .interrupt_mut(spi)
-                .map_err(|_| LoadPathFailure::InvalidSpi { spi }),
-            IntId::Sgi(_) | IntId::Ppi(_) => self
-                .redistributor_load_mut(vcpu, operation)?
-                .private_mut(intid)
-                .map_err(|_| LoadPathFailure::WrongIntIdClass { intid, operation }),
-            IntId::Lpi(lpi) => self
-                .redistributor_load_mut(vcpu, operation)?
-                .lpi_mut(lpi)
-                .ok_or(LoadPathFailure::UnpreparedLpi { vcpu, lpi }),
-        }
-    }
-
     pub(super) fn queue_spi_if_deliverable(
-        &mut self,
+        &self,
         spi: SpiId,
     ) -> VgicResult<Option<Arc<dyn GicV3VcpuWake>>> {
-        let trigger = {
-            let interrupt = self.distributor.interrupt(spi)?;
-            if !self.distributor.enabled() || !interrupt.deliverable() {
-                return Ok(None);
-            }
-            interrupt.trigger()
-        };
-        let target = self.spi_target(spi)?.ok_or(VgicError::NativeState {
-            operation: "queue SPI",
-            vcpu: None,
-            intid: Some(IntId::Spi(spi)),
-            reason: "the SPI has no target Redistributor",
-            kind: crate::StateErrorKind::NotFound,
-            detail: crate::NativeStateDetail::None,
-        })?;
-        let mut canceled_inflight = false;
-        let cpu_interfaces = &self.cpu_interfaces;
-        for (vcpu, redistributor) in self.redistributors.iter_mut() {
-            if *vcpu != target {
-                let loaded = cpu_interfaces.phase(*vcpu) == super::CpuInterfacePhase::Loaded;
-                canceled_inflight |=
-                    redistributor.withdraw_pending_delivery(IntId::Spi(spi), loaded);
-            }
-        }
-        if canceled_inflight {
-            self.distributor.interrupt_mut(spi)?.cancel_inflight();
-        }
-        let redistributor = self.redistributor_mut(target, "queue SPI")?;
-        redistributor.queue(IntId::Spi(spi), trigger)?;
-        Ok(Some(redistributor.wake()))
+        Ok(reconcile_spi(&self.distributor, &self.redistributors, spi)?.map(|(_, wake)| wake))
     }
 
     fn spi_target(&self, spi: SpiId) -> VgicResult<Option<GicVcpuId>> {
-        let interrupt = self.distributor.interrupt(spi)?;
-        let route = interrupt.route();
-        let cpu_target_mask = interrupt.cpu_target_mask();
-        let target = if let Some(mask) = cpu_target_mask {
-            self.redistributors
-                .keys()
-                .copied()
-                .find(|vcpu| vcpu.raw() < 8 && mask & (1 << vcpu.raw()) != 0)
-        } else if let Some(route) = route {
-            self.redistributors
-                .iter()
-                .find(|(_, redistributor)| redistributor.affinity() == route)
-                .map(|(vcpu, _)| *vcpu)
-        } else {
-            self.redistributors.keys().next().copied()
-        };
-        Ok(target)
+        let irq = self.distributor.interrupt(spi)?;
+        Ok(spi_target(
+            &self.redistributors,
+            irq.route(),
+            irq.cpu_target_mask(),
+        ))
     }
+}
 
-    /// Records one acknowledged assigned SPI without allocating.
-    ///
-    /// The hard-IRQ caller holds its own delivery gate here, so every failure
-    /// is a `Copy` value formatted after the caller releases that gate.
-    pub(super) fn record_physical_spi(
-        &mut self,
-        spi: SpiId,
-        binding: PhysicalInterruptBinding,
-    ) -> Result<Option<Arc<dyn GicV3VcpuWake>>, PhysicalRecordFailure> {
-        if self.releasing_physical_spis.contains(&spi) {
-            return Err(PhysicalRecordFailure::Releasing { spi });
-        }
-        if binding.guest() != IntId::Spi(spi) {
-            return Err(PhysicalRecordFailure::BindingMismatch {
-                spi,
-                guest: binding.guest(),
-            });
-        }
-        self.physical_spi_acknowledged
-            .insert((binding.target(), spi));
-        self.stage_acknowledged_physical_spi(spi)
-    }
-
-    /// Stages one acknowledged assigned SPI without allocating.
-    // The hard-IRQ caller holds its own delivery gate here, so every failure is
-    // a `Copy` value formatted after the caller releases that gate.
-    pub(super) fn stage_acknowledged_physical_spi(
-        &mut self,
-        spi: SpiId,
-    ) -> Result<Option<Arc<dyn GicV3VcpuWake>>, PhysicalRecordFailure> {
-        let binding = match self.spi_backings.get(&spi).copied() {
-            Some(SpiBacking::Physical(binding)) => binding,
-            _ => {
-                return Err(PhysicalRecordFailure::NoBinding { spi });
-            }
-        };
-        let target = binding.target();
-        if !self.physical_spi_acknowledged.contains(&(target, spi)) {
-            return Ok(None);
-        }
-        let distributor_enabled = self.distributor.enabled();
-        let interrupt = self
-            .distributor
-            .interrupt_mut(spi)
-            .map_err(|_| PhysicalRecordFailure::InvalidSpi { spi })?;
-        // A host acknowledge is an architectural pending latch even when the
-        // guest races to mask the input. Keep it outside the LR queues until
-        // both guest enable gates reopen.
-        interrupt.set_pending(true);
-        if !distributor_enabled || !interrupt.enabled() {
-            return Ok(None);
-        }
-        let Some(redistributor) = self.redistributors.get_mut(&target) else {
-            return Err(PhysicalRecordFailure::DetachedTarget { spi, vcpu: target });
-        };
-        let queued = redistributor
-            .queue_physical(IntId::Spi(spi), binding.host())
-            .map_err(|_| PhysicalRecordFailure::QueueFull { spi, vcpu: target })?;
-        let wake = redistributor.wake();
-        if queued {
-            self.physical_spi_acknowledged.remove(&(target, spi));
-        }
-        Ok(Some(wake))
-    }
-
-    pub(super) fn queue_local_if_deliverable(
-        &mut self,
+impl ControllerInner {
+    fn vcpu_state(
+        &self,
         vcpu: GicVcpuId,
-        intid: IntId,
-    ) -> VgicResult<Option<Arc<dyn GicV3VcpuWake>>> {
-        let redistributor = self.redistributor_mut(vcpu, "queue local interrupt")?;
-        let (deliverable, trigger) = match intid {
-            IntId::Sgi(_) | IntId::Ppi(_) => {
-                let interrupt = redistributor.private(intid)?;
-                (interrupt.deliverable(), interrupt.trigger())
-            }
-            IntId::Lpi(lpi) => match redistributor.lpi(lpi) {
-                Some(interrupt) => (interrupt.deliverable(), interrupt.trigger()),
-                None => (false, TriggerMode::Edge),
-            },
-            IntId::Spi(_) => {
-                return Err(VgicError::WrongIntIdClass {
-                    intid,
-                    operation: "queue Redistributor interrupt",
-                });
-            }
-        };
-        if !deliverable {
-            return Ok(None);
-        }
-        redistributor.queue(intid, trigger)?;
-        Ok(Some(redistributor.wake()))
+        operation: &'static str,
+    ) -> VgicResult<VcpuInterruptGuard<'_>> {
+        self.vcpus
+            .get(vcpu)
+            .ok_or_else(|| missing_redistributor(vcpu, operation))
     }
 
     /// Applies one decoded LPI delivery effect.
@@ -727,45 +550,99 @@ impl ControllerState {
     /// Redistributor or the record was never materialized, so a raw-guard
     /// caller never formats an error message while canonical state is held.
     pub(super) fn set_lpi_pending(
-        &mut self,
+        &self,
         target: GicVcpuId,
         lpi: LpiId,
         pending: bool,
     ) -> Result<Option<Arc<dyn GicV3VcpuWake>>, LpiDeliveryFailure> {
-        let loaded = self.cpu_interface_phase(target) == super::CpuInterfacePhase::Loaded;
-        let Some(redistributor) = self.redistributors.get_mut(&target) else {
+        let record = self.lpi_record(target, lpi)?;
+        {
+            let mut record = record.lock_irqsave();
+            if pending {
+                record.target = target;
+                record.interrupt.pulse();
+            } else {
+                record.interrupt.set_pending(false);
+            }
+        }
+        Ok(self.reconcile_lpi(lpi, &record)?.map(|(_, wake)| wake))
+    }
+
+    pub(super) fn move_lpi(
+        &self,
+        target: GicVcpuId,
+        lpi: LpiId,
+    ) -> Result<Option<Arc<dyn GicV3VcpuWake>>, LpiDeliveryFailure> {
+        let record = self.lpi_record(target, lpi)?;
+        record.lock_irqsave().target = target;
+        Ok(self.reconcile_lpi(lpi, &record)?.map(|(_, wake)| wake))
+    }
+
+    fn lpi_record(
+        &self,
+        target: GicVcpuId,
+        lpi: LpiId,
+    ) -> Result<Arc<ax_sync::RawSpinLock<LpiRecord>>, LpiDeliveryFailure> {
+        let state = self
+            .vcpus
+            .get(target)
+            .ok_or(LpiDeliveryFailure::Detached { vcpu: target })?;
+        state
+            .lpi(lpi)
+            .cloned()
+            .ok_or(LpiDeliveryFailure::Unprepared { vcpu: target, lpi })
+    }
+
+    fn reconcile_lpi(
+        &self,
+        lpi: LpiId,
+        record: &ax_sync::RawSpinLock<LpiRecord>,
+    ) -> Result<Option<DeliveryWake>, LpiDeliveryFailure> {
+        let intid = IntId::Lpi(lpi);
+        let owner = record.lock_irqsave().owner;
+        if let Some(owner) = owner
+            && let Some(mut state) = self.vcpus.get(owner)
+        {
+            let mut record = record.lock_irqsave();
+            if record.owner == Some(owner) {
+                if record.target == owner && state.lpis_enabled() && record.interrupt.pending() {
+                    state
+                        .queue(intid, TriggerMode::Edge, record.interrupt.priority())
+                        .map_err(|_| LpiDeliveryFailure::QueueFull { vcpu: owner, lpi })?;
+                    return Ok(Some((owner, state.wake())));
+                }
+                if state.phase == CpuInterfacePhase::Loaded && state.has_delivery(intid) {
+                    if !record.interrupt.pending() {
+                        state.withdraw_pending_delivery(intid, true);
+                    }
+                    return Ok(Some((owner, state.wake())));
+                }
+                if state.take_pending_delivery(intid).is_some() {
+                    record.interrupt.cancel_inflight();
+                }
+                if state.has_delivery(intid) {
+                    return Ok(Some((owner, state.wake())));
+                }
+                record.owner = None;
+            }
+        }
+        let target = record.lock_irqsave().target;
+        let Some(mut state) = self.vcpus.get(target) else {
             return Err(LpiDeliveryFailure::Detached { vcpu: target });
         };
-        let canceled = !pending && redistributor.withdraw_pending_delivery(IntId::Lpi(lpi), loaded);
-        let deliverable = {
-            let Some(interrupt) = redistributor.lpi_mut(lpi) else {
-                // Task-side prepare materializes every deliverable LPI before
-                // the raw guard, so an unmaterialized record is an invariant
-                // violation rather than a delivery that can quietly be
-                // dropped.
-                return Err(LpiDeliveryFailure::Unprepared { vcpu: target, lpi });
-            };
-            interrupt.set_pending(pending);
-            if canceled {
-                interrupt.cancel_inflight();
-            }
-            interrupt.deliverable()
-        };
-        if !pending {
+        let mut record = record.lock_irqsave();
+        if record.target != target
+            || record.owner.is_some_and(|owner| owner != target)
+            || !state.lpis_enabled()
+            || !record.interrupt.pending()
+        {
             return Ok(None);
         }
-        if !deliverable {
-            return Ok(None);
-        }
-        // Re-pending an already-queued LPI reuses its delivery slot, and the
-        // task-side prepare reserved one slot per materialized LPI, so this
-        // only fails if the queue invariant was already broken. That failure is
-        // reported rather than swallowed: a silently dropped pending LPI would
-        // never be retried.
-        redistributor
-            .queue(IntId::Lpi(lpi), TriggerMode::Edge)
+        state
+            .queue(intid, TriggerMode::Edge, record.interrupt.priority())
             .map_err(|_| LpiDeliveryFailure::QueueFull { vcpu: target, lpi })?;
-        Ok(Some(redistributor.wake()))
+        record.owner = Some(target);
+        Ok(Some((target, state.wake())))
     }
 
     pub(super) fn interrupt_state(
@@ -776,7 +653,7 @@ impl ControllerState {
         match intid {
             IntId::Spi(spi) => self.distributor.state(spi),
             IntId::Sgi(_) | IntId::Ppi(_) => Ok(self
-                .redistributor(
+                .vcpu_state(
                     require_vcpu(vcpu, intid, "query private interrupt")?,
                     "query private interrupt",
                 )?
@@ -784,9 +661,9 @@ impl ControllerState {
                 .state()),
             IntId::Lpi(lpi) => {
                 let vcpu = require_vcpu(vcpu, intid, "query LPI")?;
-                self.redistributor(vcpu, "query LPI")?
+                self.vcpu_state(vcpu, "query LPI")?
                     .lpi(lpi)
-                    .map(|record| record.state())
+                    .map(|record| record.lock_irqsave().interrupt.state())
                     .ok_or(VgicError::NativeState {
                         operation: "query LPI",
                         vcpu: Some(vcpu.raw()),
@@ -798,391 +675,599 @@ impl ControllerState {
             }
         }
     }
+}
 
-    /// Fills `targets_out` with the vCPUs one SGI should reach.
-    ///
-    /// `targets_out` is reserved by the caller for one entry per configured
-    /// vCPU, so resolving a target set never allocates while the raw lock is
-    /// held.
-    pub(super) fn resolve_sgi_targets_into(
-        &self,
-        source: GicVcpuId,
-        targets: &SgiTarget,
-        targets_out: &mut Vec<GicVcpuId>,
-    ) -> VgicResult<()> {
-        self.redistributor(source, "send SGI")?;
-        targets_out.clear();
-        match targets {
-            SgiTarget::SelfOnly => targets_out.extend(
-                self.redistributors
-                    .keys()
-                    .copied()
-                    .filter(|vcpu| *vcpu == source),
-            ),
-            SgiTarget::AllExceptSelf => targets_out.extend(
-                self.redistributors
-                    .keys()
-                    .copied()
-                    .filter(|vcpu| *vcpu != source),
-            ),
-            SgiTarget::Affinities(affinities) => targets_out.extend(
-                self.redistributors
-                    .iter()
-                    .filter(|(_, redistributor)| affinities.contains(&redistributor.affinity()))
-                    .map(|(vcpu, _)| *vcpu),
-            ),
+/// Reconciles at most the existing owner and the selected target. The
+/// architectural record remains the source of truth during either handoff.
+pub(super) fn reconcile_spi(
+    distributor: &DistributorState,
+    vcpus: &VcpuInterrupts,
+    spi: SpiId,
+) -> VgicResult<Option<DeliveryWake>> {
+    let intid = IntId::Spi(spi);
+    let owner = distributor.interrupt(spi)?.delivery_owner;
+    if let Some(owner) = owner
+        && let Some(mut state) = vcpus.get(owner)
+    {
+        let mut irq = distributor.interrupt(spi)?;
+        if irq.delivery_owner == Some(owner) {
+            let target = spi_target(vcpus, irq.route(), irq.cpu_target_mask());
+            let enabled = irq.enabled() && distributor.enabled();
+            let keep = enabled && irq.pending() && target == Some(owner);
+            if keep {
+                if irq.deliverable() {
+                    state.queue(intid, irq.trigger(), irq.priority())?;
+                }
+                return Ok(Some((owner, state.wake())));
+            }
+            if state.phase == CpuInterfacePhase::Loaded && state.has_delivery(intid) {
+                if !irq.pending() {
+                    state.withdraw_pending_delivery(intid, true);
+                }
+                return Ok(Some((owner, state.wake())));
+            }
+            if state.take_pending_delivery(intid).is_some() {
+                irq.cancel_inflight();
+            }
+            if state.has_delivery(intid) {
+                // Active and ActivePending are still owned by this vCPU.
+                return Ok(Some((owner, state.wake())));
+            }
+            irq.delivery_owner = None;
+        }
+    }
+    let target = {
+        let irq = distributor.interrupt(spi)?;
+        if !irq.enabled() || !distributor.enabled() || !irq.deliverable() {
+            return Ok(None);
+        }
+        spi_target(vcpus, irq.route(), irq.cpu_target_mask())
+    };
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let Some(mut state) = vcpus.get(target) else {
+        return Ok(None);
+    };
+    let mut irq = distributor.interrupt(spi)?;
+    if spi_target(vcpus, irq.route(), irq.cpu_target_mask()) != Some(target)
+        || irq.delivery_owner.is_some_and(|owner| owner != target)
+        || !irq.enabled()
+        || !distributor.enabled()
+        || !irq.deliverable()
+        || matches!(irq.backing, Some(SpiBacking::Physical(_)))
+    {
+        // A concurrent configuration or owner transaction is responsible for
+        // publishing against the new state. Never spin with IRQs disabled.
+        return Ok(None);
+    }
+    state.queue(intid, irq.trigger(), irq.priority())?;
+    irq.delivery_owner = Some(target);
+    Ok(Some((target, state.wake())))
+}
+
+impl GicV3Native {
+    fn repend(&self, vcpu: GicVcpuId, repend: &Repend) -> VgicResult {
+        let destination = match *repend {
+            Repend::Spi(spi) => reconcile_spi(&self.inner.distributor, &self.inner.vcpus, spi)?,
+            Repend::Lpi { id, target } => {
+                let record = self
+                    .inner
+                    .lpi_record(target, id)
+                    .map_err(LpiDeliveryFailure::into_vgic_error)?;
+                self.inner
+                    .reconcile_lpi(id, &record)
+                    .map_err(LpiDeliveryFailure::into_vgic_error)?
+            }
+        };
+        if let Some((target, wake)) = destination
+            && target != vcpu
+        {
+            wake.wake()?;
         }
         Ok(())
     }
 
-    /// Starts a CPU-pinned run with its current device inputs.
-    pub(super) fn load_vcpu_interface(
-        &mut self,
+    pub(super) fn retire_saved_interrupt(
+        &self,
         vcpu: GicVcpuId,
+        intid: IntId,
+        operation: &'static str,
+        retire: impl FnOnce(
+            &mut VcpuDelivery<'_>,
+        ) -> Result<Option<DeliveryRetirement>, LoadPathFailure>,
+    ) -> VgicResult {
+        let retired = self
+            .delivery(vcpu, operation)
+            .and_then(|mut delivery| {
+                if delivery.state.phase != CpuInterfacePhase::Idle {
+                    return Err(LoadPathFailure::CpuInterfaceStillLoaded {
+                        vcpu,
+                        intid,
+                        operation,
+                    });
+                }
+                let retired = retire(&mut delivery)?;
+                if retired.is_some() {
+                    delivery.state.phase = CpuInterfacePhase::Retiring;
+                }
+                Ok(retired)
+            })
+            .map_err(LoadPathFailure::into_vgic_error)?;
+        let Some(retired) = retired else {
+            return Ok(());
+        };
+        let mut retirements = RetirementBatch::new();
+        retirements.push(retired);
+        let completion = retirements.complete(|retirement| self.apply_retirement(vcpu, retirement));
+        let mut state = self.local_state(vcpu, "finish saved interrupt retirement")?;
+        match completion {
+            Ok(()) => state.phase = CpuInterfacePhase::Idle,
+            Err(_) => {
+                state.fault_retirements = Some(retirements);
+                state.phase = CpuInterfacePhase::Faulted;
+            }
+        }
+        completion
+    }
+
+    pub(super) fn apply_retirement(
+        &self,
+        vcpu: GicVcpuId,
+        retirement: &mut DeliveryRetirement,
+    ) -> VgicResult {
+        match retirement {
+            DeliveryRetirement::Emulated { intid, repend } => {
+                let result = crate::backend_result(
+                    self.inner.backend.retire_emulated_interrupt(vcpu, *intid),
+                );
+                let queued = repend
+                    .as_ref()
+                    .map_or(Ok(()), |queued| self.repend(vcpu, queued));
+                result.and(queued)
+            }
+            DeliveryRetirement::Reroute(repend) => self.repend(vcpu, repend),
+            DeliveryRetirement::Physical { binding, needs_dir } => {
+                if *needs_dir {
+                    self.complete_physical_spi(vcpu, *binding)?;
+                    *needs_dir = false;
+                }
+                let IntId::Spi(spi) = binding.guest() else {
+                    unreachable!("physical binding belongs to an SPI");
+                };
+                self.stage_physical_spi(spi, false)
+                    .map_err(PhysicalRecordFailure::into_vgic_error)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn delivery(
+        &self,
+        vcpu: GicVcpuId,
+        operation: &'static str,
+    ) -> Result<VcpuDelivery<'_>, LoadPathFailure> {
+        #[cfg(feature = "rt-trace")]
+        let started = self.inner.backend.trace_counter();
+        let state = self
+            .inner
+            .vcpus
+            .get(vcpu)
+            .ok_or(LoadPathFailure::RedistributorMissing { vcpu, operation })?;
+        #[cfg(feature = "rt-trace")]
+        let acquired = self.inner.backend.trace_counter();
+        Ok(VcpuDelivery {
+            #[cfg(feature = "rt-trace")]
+            trace: DeliveryTrace {
+                backend: &*self.inner.backend,
+                vcpu,
+                acquired,
+                wait: acquired.wrapping_sub(started),
+            },
+            vcpu,
+            state,
+            distributor: &self.inner.distributor,
+            vcpus: &self.inner.vcpus,
+        })
+    }
+}
+
+/// One vCPU guard forms the transaction boundary. Shared state is touched
+/// only by a delivery whose INTID resolves to an individual shared record.
+pub(super) struct VcpuDelivery<'a> {
+    pub(super) vcpu: GicVcpuId,
+    pub(super) state: VcpuInterruptGuard<'a>,
+    #[cfg(feature = "rt-trace")]
+    trace: DeliveryTrace<'a>,
+    pub(super) distributor: &'a DistributorState,
+    vcpus: &'a VcpuInterrupts,
+}
+
+#[cfg(feature = "rt-trace")]
+struct DeliveryTrace<'a> {
+    backend: &'a dyn crate::GicV3Backend,
+    vcpu: GicVcpuId,
+    acquired: u64,
+    wait: u64,
+}
+
+#[cfg(feature = "rt-trace")]
+impl Drop for DeliveryTrace<'_> {
+    fn drop(&mut self) {
+        let hold = self.backend.trace_counter().wrapping_sub(self.acquired);
+        self.backend.trace_vcpu_lock(self.vcpu, self.wait, hold);
+    }
+}
+
+impl VcpuDelivery<'_> {
+    fn local_irq(
+        &mut self,
+        intid: IntId,
+        operation: &'static str,
+    ) -> Result<&mut crate::InterruptRecord, LoadPathFailure> {
+        match intid {
+            IntId::Sgi(_) | IntId::Ppi(_) => self
+                .state
+                .private_mut(intid)
+                .map_err(|_| LoadPathFailure::WrongIntIdClass { intid, operation }),
+            IntId::Spi(_) | IntId::Lpi(_) => {
+                Err(LoadPathFailure::WrongIntIdClass { intid, operation })
+            }
+        }
+    }
+
+    fn with_irq<T>(
+        &mut self,
+        intid: IntId,
+        operation: &'static str,
+        apply: impl FnOnce(&mut crate::InterruptRecord) -> T,
+    ) -> Result<T, LoadPathFailure> {
+        match intid {
+            IntId::Spi(spi) => self
+                .distributor
+                .interrupt(spi)
+                .map(|mut record| apply(&mut record))
+                .map_err(|_| LoadPathFailure::InvalidSpi { spi }),
+            IntId::Lpi(id) => {
+                let record = self.state.lpi(id).ok_or(LoadPathFailure::UnpreparedLpi {
+                    vcpu: self.vcpu,
+                    lpi: id,
+                })?;
+                Ok(apply(&mut record.lock_irqsave().interrupt))
+            }
+            _ => self.local_irq(intid, operation).map(apply),
+        }
+    }
+
+    pub(super) fn load(
+        &mut self,
         levels: &[(PpiId, bool)],
     ) -> Result<CpuInterfaceState, LoadPathFailure> {
-        if self.cpu_interface_phase(vcpu) != super::CpuInterfacePhase::Idle {
+        if self.state.phase != CpuInterfacePhase::Idle {
             return Err(LoadPathFailure::NativeState {
                 operation: "load CPU interface",
-                vcpu: vcpu.raw(),
+                vcpu: self.vcpu.raw(),
                 intid: None,
-                reason: "the vCPU is already loaded",
+                reason: "the CPU interface is unavailable",
             });
         }
-        self.redistributor_load_mut(vcpu, "load CPU interface")?
-            .set_ppi_levels(levels, false)
-            .0?;
-        self.set_cpu_interface_phase(vcpu, super::CpuInterfacePhase::Loaded);
-        match self.refill_cpu_interface(vcpu) {
-            Ok(state) => Ok(state),
-            Err(error) => {
-                let rollback = self.rollback_cpu_interface_load(vcpu);
-                self.set_cpu_interface_phase(vcpu, super::CpuInterfacePhase::Idle);
-                rollback?;
-                Err(error)
-            }
-        }
-    }
-
-    /// Commits the vCPU's device samples and the corresponding hardware
-    /// observation without publishing an intermediate delivery state.
-    ///
-    /// Even if a sample cannot be queued, fold the hardware image and
-    /// complete its retirements before reporting that input failure.
-    pub(super) fn fold_vcpu_exit<const N: usize>(
-        &mut self,
-        vcpu: GicVcpuId,
-        saved: CpuInterfaceState,
-        levels: [(PpiId, bool); N],
-        retirements: &mut RetirementBatch,
-    ) -> Result<(Result<(), LoadPathFailure>, [InterruptState; N]), LoadPathFailure> {
-        let samples = if levels.is_empty() {
-            Ok(())
-        } else {
-            let loaded = self.cpu_interface_loaded(vcpu);
-            self.redistributor_load_mut(vcpu, "sample private PPI levels")?
-                .set_ppi_levels(&levels, loaded)
-                .0
-                .map_err(LoadPathFailure::from)
-        };
-        self.merge_cpu_interface(vcpu, saved, false, retirements)?;
-        let mut observed = [InterruptState::Inactive; N];
-        if !levels.is_empty() {
-            let redistributor = self.redistributor_load(vcpu, "observe private PPI state")?;
-            for (state, (ppi, _)) in observed.iter_mut().zip(levels) {
-                *state = redistributor.ppi_state(ppi);
-            }
-        }
-        Ok((samples, observed))
-    }
-
-    /// Folds one harvested CPU-interface image back into canonical state.
-    ///
-    /// Decoded retirements are appended to the caller-owned [`RetirementBatch`],
-    /// which the binding creates on the stack before it takes the canonical raw
-    /// lock. The merge therefore neither allocates nor frees heap storage while
-    /// raw state is locked, and the caller applies the batch after releasing
-    /// the lock.
-    pub(super) fn merge_cpu_interface(
-        &mut self,
-        vcpu: GicVcpuId,
-        mut saved: CpuInterfaceState,
-        refill: bool,
-        retirements: &mut RetirementBatch,
-    ) -> Result<(), LoadPathFailure> {
-        let mut previous_list_registers = [None; MAX_LIST_REGISTERS];
-        let mut current_list_registers = [None; MAX_LIST_REGISTERS];
-        let count = saved.list_registers().len();
-        let canonical = self
-            .redistributor_load(vcpu, "merge CPU interface")?
-            .cpu_interface();
-        canonical.reconcile_withdrawn_pending(&mut saved)?;
-        previous_list_registers[..count].copy_from_slice(canonical.list_registers());
-        current_list_registers[..count].copy_from_slice(saved.list_registers());
-        self.redistributor_load_mut(vcpu, "merge CPU interface")?
-            .replace_cpu_interface(saved);
-        for (index, (old, current)) in previous_list_registers[..count]
-            .iter()
-            .zip(&current_list_registers[..count])
-            .enumerate()
-        {
-            let synchronized = match (old, current) {
-                (Some(old), Some(current)) if current.intid() == old.intid() => {
-                    if current.backing() != old.backing() {
-                        return Err(LoadPathFailure::BackingChanged {
-                            intid: current.intid(),
-                            from: old.backing(),
-                            to: current.backing(),
-                        });
-                    }
-                    Some((
-                        current.intid(),
-                        self.synchronize_inflight(vcpu, current.intid(), current.state())?,
-                    ))
-                }
-                (Some(old), Some(current)) => {
-                    if let Some(retirement) = self.complete_interrupt(vcpu, *old)? {
-                        retirements.push(retirement);
-                    }
-                    Some((
-                        current.intid(),
-                        self.synchronize_inflight(vcpu, current.intid(), current.state())?,
-                    ))
-                }
-                (Some(old), None) => {
-                    if let Some(retirement) = self.complete_interrupt(vcpu, *old)? {
-                        retirements.push(retirement);
-                    }
-                    None
-                }
-                (None, Some(current)) => Some((
-                    current.intid(),
-                    self.synchronize_inflight(vcpu, current.intid(), current.state())?,
-                )),
-                (None, None) => None,
-            };
-            if let Some((intid, state)) = synchronized {
-                self.redistributor_load_mut(vcpu, "synchronize CPU interface")?
-                    .update_list_register_state(index, intid, state)?;
-            }
-        }
-        let eoi_count = self
-            .redistributor_load_mut(vcpu, "consume virtual EOI count")?
-            .take_eoi_count();
-        for _ in 0..eoi_count {
-            let Some(delivery) = self
-                .redistributor_load_mut(vcpu, "consume virtual EOI count")?
-                .take_next_active_outside()
-            else {
-                break;
-            };
-            if let Some(retirement) = self.deactivate_delivery(vcpu, delivery)? {
-                retirements.push(retirement);
-            }
-        }
-        if refill {
-            self.refill_cpu_interface(vcpu)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn refill_cpu_interface(
-        &mut self,
-        vcpu: GicVcpuId,
-    ) -> Result<CpuInterfaceState, LoadPathFailure> {
-        let mut acknowledged = core::mem::take(&mut self.acknowledged_scratch);
-        acknowledged.clear();
-        acknowledged.extend(
-            self.physical_spi_acknowledged
-                .iter_after_prefix(|(owner, _)| *owner < vcpu)
-                .take_while(|(owner, _)| *owner == vcpu)
-                .map(|(_, spi)| *spi),
-        );
-        let result = acknowledged
-            .iter()
-            .try_for_each(|&spi| self.stage_acknowledged_physical_spi(spi).map(drop));
-        self.acknowledged_scratch = acknowledged;
-        result?;
-        let (loaded, snapshot) = {
-            let distributor = &self.distributor;
-            let redistributor = self.redistributors.get_mut(&vcpu).ok_or(
-                LoadPathFailure::RedistributorMissing {
-                    vcpu,
-                    operation: "refill CPU interface",
-                },
-            )?;
-            let outcome = redistributor
-                .refill_list_registers(|spi| Ok(distributor.interrupt(spi)?.priority()))
-                .map_err(LoadPathFailure::Refill)?;
-            (outcome, redistributor.cpu_interface().clone())
-        };
-        for intid in loaded.spilled_pending() {
-            self.cancel_inflight(vcpu, intid)?;
-        }
-        for intid in loaded.loaded() {
-            self.mark_inflight(vcpu, intid)?;
-        }
+        self.state.set_ppi_levels(levels, false).0?;
+        let snapshot = self.refill()?;
+        self.state.phase = CpuInterfacePhase::Loaded;
         Ok(snapshot)
     }
 
-    pub(super) fn rollback_cpu_interface_load(
+    pub(super) fn fold<const N: usize>(
         &mut self,
-        vcpu: GicVcpuId,
+        saved: CpuInterfaceState,
+        levels: Option<[(PpiId, bool); N]>,
+        retirements: &mut RetirementBatch,
+    ) -> Result<(Result<(), LoadPathFailure>, [InterruptState; N]), LoadPathFailure> {
+        let loaded = self.state.phase == CpuInterfacePhase::Loaded;
+        let samples = levels.as_ref().map_or(Ok(()), |levels| {
+            self.state
+                .set_ppi_levels(levels, loaded)
+                .0
+                .map_err(LoadPathFailure::from)
+        });
+        self.merge(saved, retirements)?;
+        let observations = levels.map_or([InterruptState::Inactive; N], |levels| {
+            levels.map(|(ppi, _)| self.state.ppi_state(ppi))
+        });
+        Ok((samples, observations))
+    }
+
+    pub(super) fn merge(
+        &mut self,
+        mut saved: CpuInterfaceState,
+        retirements: &mut RetirementBatch,
     ) -> Result<(), LoadPathFailure> {
-        let (spilled, spill_error) = self
-            .redistributor_load_mut(vcpu, "roll back CPU-interface load")?
-            .spill_cpu_interface();
-        let mut first_error = spill_error.map(LoadPathFailure::Refill);
-        for intid in spilled.iter().flatten().copied() {
-            if let Err(error) = self.cancel_inflight(vcpu, intid)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+        let mut previous = [None; MAX_LIST_REGISTERS];
+        let mut current = [None; MAX_LIST_REGISTERS];
+        let count = saved.list_registers().len();
+        let old = self.state.cpu_interface();
+        old.reconcile_withdrawn_pending(&mut saved)?;
+        previous[..count].copy_from_slice(old.list_registers());
+        current[..count].copy_from_slice(saved.list_registers());
+        self.state.replace_cpu_interface(saved);
+        for (index, (old, new)) in previous[..count].iter().zip(&current[..count]).enumerate() {
+            if let Some(old) = old {
+                if let Some(new) = new.filter(|new| new.intid() == old.intid()) {
+                    if new.backing() != old.backing() {
+                        return Err(LoadPathFailure::BackingChanged {
+                            intid: new.intid(),
+                            from: old.backing(),
+                            to: new.backing(),
+                        });
+                    }
+                } else {
+                    let delivery = QueuedDelivery::from_list_register(*old);
+                    retirements.push(self.retire(delivery, false)?);
+                }
+            }
+            if let Some(new) = new {
+                self.fold_resident(index, *new, retirements)?;
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        let eoi_count = self.state.take_eoi_count();
+        for _ in 0..eoi_count {
+            let Some(delivery) = self.state.take_next_active_outside() else {
+                break;
+            };
+            retirements.push(self.retire(delivery, true)?);
         }
+        Ok(())
     }
 
-    pub(super) fn mark_inflight(
+    fn fold_resident(
         &mut self,
-        vcpu: GicVcpuId,
-        intid: IntId,
+        index: usize,
+        entry: ListRegisterState,
+        retirements: &mut RetirementBatch,
     ) -> Result<(), LoadPathFailure> {
-        self.interrupt_mut_for(vcpu, intid, "update interrupt state")?
-            .mark_inflight();
+        let intid = entry.intid();
+        let (state, priority) = if let IntId::Spi(spi) = intid {
+            let mut record = self
+                .distributor
+                .interrupt(spi)
+                .map_err(|_| LoadPathFailure::InvalidSpi { spi })?;
+            let state = record.synchronize_inflight(entry.state());
+            if state == InterruptState::Pending && entry.backing() == ListRegisterBacking::Software
+            {
+                let target = spi_target(self.vcpus, record.route(), record.cpu_target_mask());
+                if !record.enabled() || !self.distributor.enabled() || target != Some(self.vcpu) {
+                    record.cancel_inflight();
+                    record.delivery_owner = None;
+                    self.state.cpu_interface_mut().list_registers_mut()[index] = None;
+                    if record.enabled() && self.distributor.enabled() && target.is_some() {
+                        retirements.push(DeliveryRetirement::Reroute(Repend::Spi(spi)));
+                    }
+                    return Ok(());
+                }
+            }
+            record.delivery_owner = Some(self.vcpu);
+            (state, record.priority())
+        } else if let IntId::Lpi(lpi) = intid {
+            let (state, priority, target) = {
+                let mut record = self
+                    .state
+                    .lpi(lpi)
+                    .ok_or(LoadPathFailure::UnpreparedLpi {
+                        vcpu: self.vcpu,
+                        lpi,
+                    })?
+                    .lock_irqsave();
+                let state = record.interrupt.synchronize_inflight(entry.state());
+                let target = record.target;
+                let priority = record.interrupt.priority();
+                if state == InterruptState::Pending
+                    && (target != self.vcpu || !self.state.lpis_enabled())
+                {
+                    record.interrupt.cancel_inflight();
+                    record.owner = None;
+                } else {
+                    record.owner = Some(self.vcpu);
+                }
+                (state, priority, target)
+            };
+            if state == InterruptState::Pending
+                && (target != self.vcpu || !self.state.lpis_enabled())
+            {
+                self.state.cpu_interface_mut().list_registers_mut()[index] = None;
+                if target != self.vcpu {
+                    retirements.push(DeliveryRetirement::Reroute(Repend::Lpi { id: lpi, target }));
+                }
+                return Ok(());
+            }
+            (state, priority)
+        } else {
+            let record = self.local_irq(intid, "fold private LR")?;
+            (
+                record.synchronize_inflight(entry.state()),
+                record.priority(),
+            )
+        };
+        self.state
+            .update_list_register_state(index, intid, state, priority)?;
         Ok(())
     }
 
-    fn cancel_inflight(&mut self, vcpu: GicVcpuId, intid: IntId) -> Result<(), LoadPathFailure> {
-        self.interrupt_mut_for(vcpu, intid, "spill interrupt from CPU interface")?
-            .cancel_inflight();
+    pub(super) fn refill(&mut self) -> Result<CpuInterfaceState, LoadPathFailure> {
+        #[cfg(feature = "rt-trace")]
+        let before = (
+            self.trace.backend.trace_counter(),
+            self.state
+                .cpu_interface()
+                .list_registers()
+                .iter()
+                .flatten()
+                .count(),
+        );
+        let refill = self.state.refill_list_registers();
+        #[cfg(feature = "rt-trace")]
+        self.trace.backend.trace_refill(
+            self.vcpu,
+            before.1,
+            refill.loaded().count(),
+            self.trace.backend.trace_counter().wrapping_sub(before.0),
+        );
+        for intid in refill.spilled_pending() {
+            self.with_irq(
+                intid,
+                "spill interrupt",
+                crate::InterruptRecord::cancel_inflight,
+            )?;
+        }
+        for intid in refill.loaded() {
+            self.mark_inflight(intid)?;
+        }
+        Ok(self.state.cpu_interface().clone())
+    }
+
+    pub(super) fn rollback_load(&mut self) -> Result<(), LoadPathFailure> {
+        let spilled = self.state.spill_cpu_interface();
+        for intid in spilled.iter().flatten().copied() {
+            self.with_irq(
+                intid,
+                "roll back CPU interface",
+                crate::InterruptRecord::cancel_inflight,
+            )?;
+        }
         Ok(())
+    }
+
+    pub(super) fn mark_inflight(&mut self, intid: IntId) -> Result<(), LoadPathFailure> {
+        if let IntId::Spi(spi) = intid {
+            let mut record = self
+                .distributor
+                .interrupt(spi)
+                .map_err(|_| LoadPathFailure::InvalidSpi { spi })?;
+            record.delivery_owner = Some(self.vcpu);
+            record.mark_inflight();
+            Ok(())
+        } else {
+            self.local_irq(intid, "mark local interrupt in flight")?
+                .mark_inflight();
+            Ok(())
+        }
     }
 
     pub(super) fn synchronize_inflight(
         &mut self,
-        vcpu: GicVcpuId,
         intid: IntId,
         state: InterruptState,
     ) -> Result<InterruptState, LoadPathFailure> {
-        Ok(self
-            .interrupt_mut_for(vcpu, intid, "synchronize interrupt state")?
-            .synchronize_inflight(state))
+        self.with_irq(intid, "synchronize interrupt state", |irq| {
+            irq.synchronize_inflight(state)
+        })
     }
 
-    fn complete_interrupt(
+    pub(super) fn deactivate(
         &mut self,
-        vcpu: GicVcpuId,
-        delivery: ListRegisterState,
-    ) -> Result<Option<DeliveryRetirement>, LoadPathFailure> {
-        let intid = delivery.intid();
-        let repend = {
-            let interrupt = self.interrupt_mut_for(vcpu, intid, "complete interrupt")?;
-            interrupt.finish_inflight();
-            interrupt.deliverable()
-        };
-        let wake = if repend && delivery.backing() == ListRegisterBacking::Software {
-            self.requeue_software_delivery(vcpu, intid, delivery.maintenance_on_eoi())?
-        } else {
-            None
-        };
-        self.retirement_for(delivery.backing(), intid, false, wake)
-    }
-
-    pub(super) fn deactivate_interrupt(
-        &mut self,
-        vcpu: GicVcpuId,
         intid: IntId,
     ) -> Result<Option<DeliveryRetirement>, LoadPathFailure> {
-        let Some(delivery) = self
-            .redistributor_load_mut(vcpu, "deactivate virtual interrupt")?
+        self.state
             .take_active_delivery(intid)
-        else {
-            return Ok(None);
-        };
-        self.deactivate_delivery(vcpu, delivery)
+            .map(|delivery| self.retire(delivery, true))
+            .transpose()
     }
 
-    fn deactivate_delivery(
+    fn retire(
         &mut self,
-        vcpu: GicVcpuId,
         delivery: QueuedDelivery,
-    ) -> Result<Option<DeliveryRetirement>, LoadPathFailure> {
+        explicit: bool,
+    ) -> Result<DeliveryRetirement, LoadPathFailure> {
         let intid = delivery.intid();
-        let pending_in_delivery = delivery.state() == InterruptState::ActivePending
-            && delivery.backing() == ListRegisterBacking::Software;
-        let repend = {
-            let interrupt = self.interrupt_mut_for(vcpu, intid, "deactivate interrupt")?;
-            interrupt.deactivate_inflight(pending_in_delivery);
-            interrupt.deliverable()
+        let finish = |record: &mut crate::InterruptRecord| {
+            if explicit {
+                let pending = delivery.state() == InterruptState::ActivePending
+                    && delivery.backing() == ListRegisterBacking::Software;
+                record.deactivate_inflight(pending);
+            } else {
+                record.finish_inflight();
+            }
+            record.deliverable()
         };
-        let wake = if repend && delivery.backing() == ListRegisterBacking::Software {
-            self.requeue_software_delivery(vcpu, intid, delivery.maintenance_on_eoi())?
+        if let IntId::Spi(spi) = intid {
+            let mut record = self
+                .distributor
+                .interrupt(spi)
+                .map_err(|_| LoadPathFailure::InvalidSpi { spi })?;
+            let retirement = match delivery.backing() {
+                ListRegisterBacking::Software => {
+                    let repend = finish(&mut record).then_some(Repend::Spi(spi));
+                    DeliveryRetirement::Emulated { intid, repend }
+                }
+                ListRegisterBacking::Physical(host) => {
+                    let Some(SpiBacking::Physical(binding)) = record.backing else {
+                        return Err(LoadPathFailure::DeactivateWithoutBinding { intid });
+                    };
+                    if binding.host() != host || binding.target() != self.vcpu {
+                        return Err(LoadPathFailure::PhysicalHostMismatch {
+                            intid,
+                            host,
+                            owned: binding.host(),
+                        });
+                    }
+                    finish(&mut record);
+                    DeliveryRetirement::Physical {
+                        binding,
+                        needs_dir: explicit,
+                    }
+                }
+            };
+            record.delivery_owner = None;
+            Ok(retirement)
+        } else if let IntId::Lpi(lpi) = intid {
+            let mut record = self
+                .state
+                .lpi(lpi)
+                .ok_or(LoadPathFailure::UnpreparedLpi {
+                    vcpu: self.vcpu,
+                    lpi,
+                })?
+                .lock_irqsave();
+            let target = record.target;
+            let repend = finish(&mut record.interrupt).then_some(Repend::Lpi { id: lpi, target });
+            record.owner = None;
+            Ok(DeliveryRetirement::Emulated { intid, repend })
         } else {
-            None
-        };
-        self.retirement_for(delivery.backing(), intid, true, wake)
-    }
-
-    fn requeue_software_delivery(
-        &mut self,
-        vcpu: GicVcpuId,
-        intid: IntId,
-        maintenance_on_eoi: bool,
-    ) -> Result<Option<Arc<dyn GicV3VcpuWake>>, LoadPathFailure> {
-        let target = match intid {
-            IntId::Spi(spi) => {
-                match self
-                    .spi_target(spi)
-                    .map_err(|_| LoadPathFailure::InvalidSpi { spi })?
-                {
-                    Some(target) => target,
-                    None => return Ok(None),
-                }
+            if delivery.backing() != ListRegisterBacking::Software {
+                return Err(LoadPathFailure::WrongIntIdClass {
+                    intid,
+                    operation: "retire physical delivery",
+                });
             }
-            IntId::Sgi(_) | IntId::Ppi(_) | IntId::Lpi(_) => vcpu,
-        };
-        let redistributor = self.redistributor_load_mut(target, "requeue software interrupt")?;
-        redistributor
-            .requeue_software(intid, maintenance_on_eoi)
-            .map_err(LoadPathFailure::Refill)?;
-        Ok((target != vcpu).then(|| redistributor.wake()))
-    }
-
-    fn retirement_for(
-        &self,
-        backing: ListRegisterBacking,
-        intid: IntId,
-        explicit_deactivation: bool,
-        wake: Option<Arc<dyn GicV3VcpuWake>>,
-    ) -> Result<Option<DeliveryRetirement>, LoadPathFailure> {
-        match backing {
-            ListRegisterBacking::Software => Ok(Some(DeliveryRetirement::Emulated { intid, wake })),
-            ListRegisterBacking::Physical(_) if !explicit_deactivation => Ok(None),
-            ListRegisterBacking::Physical(host) => {
-                let IntId::Spi(spi) = intid else {
-                    return Err(LoadPathFailure::WrongIntIdClass {
-                        intid,
-                        operation: "deactivate physical interrupt",
-                    });
-                };
-                let Some(SpiBacking::Physical(binding)) = self.spi_backings.get(&spi).copied()
-                else {
-                    return Err(LoadPathFailure::DeactivateWithoutBinding { intid });
-                };
-                if binding.host() != host {
-                    return Err(LoadPathFailure::PhysicalHostMismatch {
-                        intid,
-                        host,
-                        owned: binding.host(),
-                    });
-                }
-                Ok(Some(DeliveryRetirement::Physical { binding }))
+            let record = self.local_irq(intid, "retire local delivery")?;
+            let repend = finish(record);
+            let priority = record.priority();
+            if repend {
+                self.state
+                    .requeue_software(intid, delivery.maintenance_on_eoi(), priority)?;
             }
+            Ok(DeliveryRetirement::Emulated {
+                intid,
+                repend: None,
+            })
         }
+    }
+}
+
+fn spi_target(
+    vcpus: &VcpuInterrupts,
+    route: Option<crate::GicAffinity>,
+    cpu_target_mask: Option<u8>,
+) -> Option<GicVcpuId> {
+    if let Some(mask) = cpu_target_mask {
+        vcpus
+            .ids()
+            .find(|vcpu| vcpu.raw() < 8 && mask & (1 << vcpu.raw()) != 0)
+    } else if let Some(route) = route {
+        vcpus
+            .ids()
+            .find(|&vcpu| vcpus.affinity(vcpu) == Some(route))
+    } else {
+        vcpus.ids().next()
     }
 }
 
@@ -1199,4 +1284,15 @@ fn require_vcpu(
         kind: crate::StateErrorKind::InvalidInput,
         detail: crate::NativeStateDetail::None,
     })
+}
+
+pub(super) fn missing_redistributor(vcpu: GicVcpuId, operation: &'static str) -> VgicError {
+    VgicError::NativeState {
+        operation,
+        vcpu: Some(vcpu.raw()),
+        intid: None,
+        reason: "the vCPU has no attached Redistributor",
+        kind: crate::StateErrorKind::NotFound,
+        detail: crate::NativeStateDetail::None,
+    }
 }

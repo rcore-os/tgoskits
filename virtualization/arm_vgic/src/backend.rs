@@ -305,6 +305,20 @@ pub trait GicV3Backend: Send + Sync {
         VgicBackendCapabilities::new(HostGicVersion::V3, 16, 5, false)
     }
 
+    /// Returns the platform counter for optional real-time tracing.
+    #[cfg(feature = "rt-trace")]
+    fn trace_counter(&self) -> u64 {
+        0
+    }
+
+    /// Receives one vCPU lock's acquisition wait and hold times.
+    #[cfg(feature = "rt-trace")]
+    fn trace_vcpu_lock(&self, _vcpu: GicVcpuId, _wait: u64, _hold: u64) {}
+
+    /// Receives the number of resident and selected deliveries for one refill.
+    #[cfg(feature = "rt-trace")]
+    fn trace_refill(&self, _vcpu: GicVcpuId, _resident: usize, _loaded: usize, _elapsed: u64) {}
+
     /// Loads saved ICH state before guest entry.
     fn load_cpu_interface(
         &self,
@@ -318,6 +332,17 @@ pub trait GicV3Backend: Send + Sync {
         vcpu: GicVcpuId,
         state: &mut CpuInterfaceState,
     ) -> Result<(), GicV3BackendError>;
+
+    /// Disables and clears the current hardware interface after a failed transfer.
+    ///
+    /// Success proves the CPU bank can be reused. It does not complete any
+    /// physical activation or authorize a faulted vCPU to reenter.
+    fn reset_cpu_interface(&self, _vcpu: GicVcpuId) -> Result<(), GicV3BackendError> {
+        Err(GicV3BackendError::new(
+            "reset virtual CPU interface",
+            "backend has no reset primitive",
+        ))
+    }
 
     /// Notifies the platform after a software LR no longer owns an interrupt.
     ///

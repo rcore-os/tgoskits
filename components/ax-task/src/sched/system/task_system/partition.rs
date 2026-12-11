@@ -8,6 +8,7 @@ use super::*;
 pub(super) struct CpuPartitionTable {
     pub(super) shared: Arc<RootDomain>,
     pub(super) shared_affinity: CpuSet,
+    pub(super) housekeeping: CpuSet,
     by_cpu: Vec<Arc<RootDomain>>,
     exclusive: Vec<Option<Arc<ExclusiveCpuSlot>>>,
 }
@@ -27,6 +28,17 @@ impl CpuPartitionTable {
         if shared_affinity.count() == 0 {
             return Err(TaskError::InvalidConfiguration);
         }
+        let mut housekeeping = shared_affinity.try_clone()?;
+        if config.housekeeping_cpus() != 0 {
+            for remote in cpus {
+                if !cpu_selected(config.housekeeping_cpus(), remote.owner()) {
+                    housekeeping.remove(remote.owner());
+                }
+            }
+        }
+        if housekeeping.count() == 0 {
+            return Err(TaskError::InvalidConfiguration);
+        }
         let shared = Arc::new(RootDomain::new(
             config,
             cpus.iter()
@@ -34,6 +46,11 @@ impl CpuPartitionTable {
                 .cloned()
                 .collect(),
         ));
+        let exclusive_config = config
+            .exclusive_rt_bandwidth()
+            .map_or(config, |(period, runtime)| {
+                config.with_rt_bandwidth(period, runtime)
+            });
         let mut by_cpu = crate::thread::allocation::try_vec(cpus.len())?;
         let mut exclusive = crate::thread::allocation::try_vec(cpus.len())?;
         for remote in cpus {
@@ -43,7 +60,7 @@ impl CpuPartitionTable {
                 exclusive.push(None);
             } else {
                 by_cpu.push(Arc::new(RootDomain::new(
-                    config,
+                    exclusive_config,
                     alloc::vec![Arc::clone(remote)],
                 )));
                 exclusive.push(Some(crate::thread::allocation::try_arc(
@@ -57,6 +74,7 @@ impl CpuPartitionTable {
         Ok(Self {
             shared,
             shared_affinity,
+            housekeeping,
             by_cpu,
             exclusive,
         })
@@ -216,6 +234,11 @@ impl TaskSystem {
         let lease = self.prepare_exclusive_lease(cpu)?;
         self.publish_exclusive_leases(core::slice::from_ref(&lease))?;
         Ok(lease)
+    }
+
+    /// Returns the configured pool of logical exclusive CPUs.
+    pub const fn exclusive_cpu_pool(&self) -> u128 {
+        self.config.exclusive_cpu_pool()
     }
 
     /// Acquires one lease per requested CPU in the supplied order.

@@ -150,6 +150,7 @@ fn independent_cargo_environments_keep_runtime_fallback_local() {
         task_stack_size: Some("0x60000".into()),
         scheduler_tick_ms: Some("7".into()),
         nohz_full: Some("1-3".into()),
+        ..Default::default()
     };
     let first_runtime =
         resolve_runtime(first.common.max_cpu_num, first.common.runtime, &env).unwrap();

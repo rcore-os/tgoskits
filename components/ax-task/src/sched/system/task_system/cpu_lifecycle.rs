@@ -225,6 +225,15 @@ impl TaskSystem {
             if self.partitions.contains_lease(id) {
                 return Err(TaskError::CpuNotQuiescent(id.as_u32()));
             }
+            if self.partitions.housekeeping.contains(id)
+                && !domain.runqueues().iter().any(|remote| {
+                    remote.owner() != id
+                        && root_domain.online.contains(remote.owner())
+                        && self.partitions.housekeeping.contains(remote.owner())
+                })
+            {
+                return Err(TaskError::LastOnlineCpu(id.as_u32()));
+            }
             if core::ptr::eq(domain, self.partitions.shared.as_ref())
                 && root_domain.online.count() <= 1
             {

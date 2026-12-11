@@ -300,13 +300,45 @@ impl Drop for AssignedSpiRouteRegistration {
 
 pub(super) fn route_acknowledged_host_irq(token: usize) -> Result<(), GicV3BackendError> {
     let intid = host_irq_intid(token) as usize;
+    #[cfg(feature = "rt-trace")]
+    crate::arch::aarch64::rt_trace::record(
+        crate::arch::aarch64::rt_trace::Event::HostIrq,
+        intid as u64,
+        0,
+    );
     let published = ASSIGNED_SPI_ROUTES
         .get(intid)
         .and_then(|route| route.with_binding(|binding| binding.publish_from_irq(token)))
         .unwrap_or(false);
-    if !published {
-        dispatch_acknowledged_host_irq(token);
+    if published {
+        return Ok(());
     }
+    if (32..1020).contains(&intid) {
+        use ax_std::os::arceos::modules::{ax_hal::irq, ax_runtime};
+        let Ok(irq) = irq::resolve_percpu_irq(irq::HwIrq(intid as u32)) else {
+            super::complete_local_irq(token)?;
+            return Err(GicV3BackendError::value(
+                "dispatch host SPI",
+                "invalid interrupt domain",
+                intid as u64,
+            ));
+        };
+        return match ax_runtime::irq::publish_threaded_spi(irq, token) {
+            Ok(true) => Ok(()),
+            Ok(false) => super::complete_local_irq(token),
+            Err(_) => {
+                super::complete_local_irq(token)?;
+                Err(GicV3BackendError::value(
+                    "dispatch host SPI",
+                    "no housekeeping owner for acknowledgement",
+                    intid as u64,
+                ))
+            }
+        };
+    }
+    // SGIs and PPIs are CPU-local services. Their callbacks and DIR must
+    // finish before releasing this CPU's IRQ exclusion.
+    dispatch_acknowledged_host_irq(token);
     Ok(())
 }
 

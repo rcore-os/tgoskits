@@ -488,7 +488,7 @@ pub struct PhysCpuList {
     cpu_num: usize,
     phys_cpu_ids: Option<Vec<usize>>,
     phys_cpu_sets: Option<Vec<usize>>,
-    direct_timer_vcpus: Vec<usize>,
+    exclusive_vcpus: Vec<usize>,
 }
 
 impl PhysCpuList {
@@ -502,19 +502,19 @@ impl PhysCpuList {
             cpu_num,
             phys_cpu_ids,
             phys_cpu_sets,
-            direct_timer_vcpus: Vec::new(),
+            exclusive_vcpus: Vec::new(),
         }
     }
 
-    /// Requests GICv3 virtual timer delivery for the selected AArch64 vCPUs.
-    /// Placement and hardware compatibility are validated when the VM is prepared.
-    pub fn with_direct_timer_vcpus(mut self, vcpus: Vec<usize>) -> Self {
-        self.direct_timer_vcpus = vcpus;
+    /// Requests exclusive CPU leases for the selected vCPUs.
+    /// Placement and host capabilities are validated during VM preparation.
+    pub fn with_exclusive_vcpus(mut self, vcpus: Vec<usize>) -> Self {
+        self.exclusive_vcpus = vcpus;
         self
     }
 
-    pub(crate) fn direct_timer_vcpus(&self) -> &[usize] {
-        &self.direct_timer_vcpus
+    pub(crate) fn exclusive_vcpus(&self) -> &[usize] {
+        &self.exclusive_vcpus
     }
 
     /// Returns vCpu id list and its corresponding pCpu affinity list, as well as its physical id.

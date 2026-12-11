@@ -2,23 +2,28 @@
 
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 
 use anyhow::{Result, bail};
-use ax_std::os::arceos::modules::ax_runtime::RuntimeError;
-use axvm::{SerialBackend, SerialBackendFactory, VMId, VmStatus};
-use core::ops::Bound::{Excluded, Unbounded};
+use ax_std::os::arceos::{modules::ax_runtime::RuntimeResult, sync::RawSpinLock};
+use axvm::{PollableDeviceOps, SerialBackend, SerialBackendFactory, VMId, VmStatus};
+use core::{
+    ops::Bound::{Excluded, Unbounded},
+    sync::atomic::{AtomicBool, Ordering},
+};
 use log::warn;
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::host::{submit_host_bytes, submit_host_transaction};
+use super::host::{notify_serial_worker, submit_host_bytes};
 
 use axvisor::console_mux::{GuestOutputMux, HostLogBacklog};
 
 const CTRL_X: u8 = 0x18;
 const INPUT_QUEUE_CAPACITY: usize = 4096;
+const OUTPUT_QUEUE_CAPACITY: usize = 4096;
+const SERIAL_BATCH: usize = 128;
 
 static GUEST_CONSOLE_MUX: LazyLock<GuestConsoleMux> = LazyLock::new(GuestConsoleMux::new);
 
@@ -68,13 +73,12 @@ pub struct GuestConsoleMux {
 
 #[derive(Debug)]
 struct ConsoleCore {
-    /// Task and vCPU callbacks use this lock; hard IRQ handlers never do.
+    /// Console control and the output worker own formatting and routing.
     state: Mutex<ConsoleState>,
     /// Serializes host writes with backend replacement and invalidation.
     ///
     /// Code that needs both locks must acquire `output_lock` before `state`.
-    /// The guest callback additionally acquires the fixed host transport before
-    /// `state`. These callbacks run after the vCPU backend is unloaded.
+    /// UART producers only use their individual transport.
     output_lock: Mutex<()>,
 }
 
@@ -106,25 +110,17 @@ struct GuestState {
     backend_identity: Option<BackendGeneration>,
     /// Generation currently admitted for guest input and output.
     backend_generation: Option<BackendGeneration>,
-    input: VecDeque<u8>,
+    transport: Arc<GuestSerialTransport>,
     input_overflow_reported: bool,
-    /// Generation whose ordered-queue submission last reported `WouldBlock`.
-    ///
-    /// The rejected bytes are retained by the UART model, not here; this only
-    /// records that releasing ordered-queue capacity must ask the VM to poll
-    /// its devices again. It is stored on the existing `GuestState` so the
-    /// atomic producer callback only flips a flag and never allocates.
-    retained_tx: Option<BackendGeneration>,
-    /// Accepted output bytes not yet replayed from the ordered queue.
-    queued_output_bytes: usize,
 }
 
 impl GuestState {
     fn invalidate_backend(&mut self) {
         self.backend_generation = None;
-        self.input.clear();
+        let mut queues = self.transport.queues.lock_irqsave();
+        queues.alive = false;
+        queues.rx.clear();
         self.input_overflow_reported = false;
-        self.retained_tx = None;
     }
 
     fn invalidate_backend_generation(&mut self, generation: BackendGeneration) {
@@ -135,10 +131,56 @@ impl GuestState {
 }
 
 #[derive(Debug)]
+struct GuestSerialQueues {
+    alive: bool,
+    rx: VecDeque<u8>,
+    tx: VecDeque<u8>,
+}
+
+struct GuestSerialTransport {
+    queues: RawSpinLock<GuestSerialQueues>,
+    poller: OnceLock<Weak<dyn PollableDeviceOps>>,
+    pending: AtomicBool,
+}
+
+impl core::fmt::Debug for GuestSerialTransport {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("GuestSerialTransport")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for GuestSerialTransport {
+    fn default() -> Self {
+        Self {
+            queues: RawSpinLock::new(GuestSerialQueues {
+                alive: true,
+                rx: VecDeque::with_capacity(INPUT_QUEUE_CAPACITY),
+                tx: VecDeque::with_capacity(OUTPUT_QUEUE_CAPACITY),
+            }),
+            poller: OnceLock::new(),
+            pending: AtomicBool::new(false),
+        }
+    }
+}
+
+impl GuestSerialTransport {
+    fn notify(&self) {
+        self.pending.store(true, Ordering::Release);
+        notify_serial_worker();
+    }
+
+    fn has_output(&self) -> bool {
+        !self.queues.lock_irqsave().tx.is_empty()
+    }
+}
+
+#[derive(Debug)]
 struct GuestSerialBackend {
-    vm_id: VMId,
+    transport: Arc<GuestSerialTransport>,
+    #[cfg(any(test, axtest))]
     generation: BackendGeneration,
-    core: Arc<ConsoleCore>,
 }
 
 #[derive(Debug)]
@@ -233,7 +275,7 @@ impl GuestConsoleMux {
             state
                 .guests
                 .get(vm_id)
-                .is_some_and(|guest| guest.queued_output_bytes != 0)
+                .is_some_and(|guest| guest.transport.has_output())
         });
         let detached = state
             .attached
@@ -254,6 +296,7 @@ impl GuestConsoleMux {
         state.output.reconcile_running(&output_active);
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         detached
     }
 
@@ -287,6 +330,7 @@ impl GuestConsoleMux {
         };
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         detached
     }
 
@@ -297,6 +341,7 @@ impl GuestConsoleMux {
         let (detached, host_output) = remove_guest_state(&mut state, vm_id);
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         detached
     }
 
@@ -322,6 +367,7 @@ impl GuestConsoleMux {
         let (_, host_output) = remove_guest_state(&mut state, identity.vm_id);
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         true
     }
 
@@ -337,6 +383,7 @@ impl GuestConsoleMux {
         let host_output = state.output.buffer_all();
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         true
     }
 
@@ -351,6 +398,7 @@ impl GuestConsoleMux {
         };
         drop(state);
         submit_host_bytes(&host_output);
+        notify_serial_worker();
         true
     }
 
@@ -454,7 +502,9 @@ impl GuestConsoleMux {
 fn remove_guest_state(state: &mut ConsoleState, vm_id: VMId) -> (bool, Vec<u8>) {
     state.running.remove(&vm_id);
     state.output_active.remove(&vm_id);
-    state.guests.remove(&vm_id);
+    if let Some(mut guest) = state.guests.remove(&vm_id) {
+        guest.invalidate_backend();
+    }
     state.output.reset_guest(vm_id);
     if state.last_attached == Some(vm_id) {
         state.last_attached = None;
@@ -578,7 +628,8 @@ impl ConsoleCore {
 
     fn create_serial_backend(self: &Arc<Self>, vm_id: VMId) -> Arc<GuestSerialBackend> {
         let _output_guard = self.lock_output();
-        let generation = {
+        let transport = Arc::new(GuestSerialTransport::default());
+        let _generation = {
             let mut state = self.lock_state();
             state.next_backend_generation = state
                 .next_backend_generation
@@ -588,46 +639,22 @@ impl ConsoleCore {
             let guest = GuestState {
                 backend_identity: Some(generation),
                 backend_generation: Some(generation),
-                ..GuestState::default()
+                transport: transport.clone(),
+                input_overflow_reported: false,
             };
-            state.guests.insert(vm_id, guest);
+            if let Some(mut replaced) = state.guests.insert(vm_id, guest) {
+                replaced.invalidate_backend();
+            }
             state.output_active.remove(&vm_id);
             state.output.reset_guest(vm_id);
             state.output.register_guest(vm_id);
             generation
         };
         Arc::new(GuestSerialBackend {
-            vm_id,
-            generation,
-            core: self.clone(),
+            transport,
+            #[cfg(any(test, axtest))]
+            generation: _generation,
         })
-    }
-
-    fn read_guest_input(
-        &self,
-        vm_id: VMId,
-        generation: BackendGeneration,
-        buffer: &mut [u8],
-    ) -> usize {
-        let mut state = self.lock_state();
-        let Some(guest) = state
-            .guests
-            .get_mut(&vm_id)
-            .filter(|guest| guest.backend_generation == Some(generation))
-        else {
-            return 0;
-        };
-        let read_len = buffer.len().min(guest.input.len());
-        for byte in &mut buffer[..read_len] {
-            *byte = guest
-                .input
-                .pop_front()
-                .expect("guest input queue length was checked");
-        }
-        if read_len != 0 {
-            guest.input_overflow_reported = false;
-        }
-        read_len
     }
 
     #[cfg(any(test, axtest))]
@@ -646,150 +673,37 @@ impl ConsoleCore {
         Some(state.output.format(vm_id, multiple_running, bytes))
     }
 
-    fn write_guest_output(
+    /// Formats only the bytes admitted by this guest's stream. Producer tasks
+    /// never enter this lock or invoke the output formatter.
+    fn format_output(
         &self,
         vm_id: VMId,
         generation: BackendGeneration,
         bytes: &[u8],
+        output: &mut Vec<u8>,
     ) -> usize {
-        if bytes.is_empty() {
-            return 0;
-        }
-        // Hold `output_lock` across admission, the ordered-queue submit and the
-        // retained-TX bookkeeping. A pop that frees queue capacity is drained by
-        // `take_retained_tx_retry_vms` under the same lock, so a `WouldBlock`
-        // result cannot be followed by a capacity release that consults the
-        // pending set before this backend is recorded.
-        let guard = self.lock_output();
-        if !self
-            .lock_state()
-            .guests
-            .get(&vm_id)
-            .is_some_and(|guest| guest.backend_generation == Some(generation))
-        {
-            return 0;
-        }
-        let tag = ((vm_id as u128) << 64) | generation.0 as u128;
-        match super::host::queue_guest_output(tag, bytes) {
-            Ok(true) => {
-                let mut state = self.lock_state();
-                let guest = state
-                    .guests
-                    .get_mut(&vm_id)
-                    .expect("the output lock protects admitted backend identity");
-                guest.retained_tx = None;
-                guest.queued_output_bytes = guest
-                    .queued_output_bytes
-                    .checked_add(bytes.len())
-                    .expect("bounded ordered output queue cannot overflow byte count");
-                return bytes.len();
-            }
-            Err(RuntimeError::WouldBlock) => {
-                self.set_retained_tx(vm_id, generation, true);
-                return 0;
-            }
-            Err(_) => return 0,
-            Ok(false) => {}
-        }
-        // No ordered subscription: the byte replays directly onto the host
-        // transport, so any earlier backpressure marker is stale.
-        self.set_retained_tx(vm_id, generation, false);
-        drop(guard);
-        usize::from(self.replay_guest_output(vm_id, generation, bytes)) * bytes.len()
-    }
-
-    /// Records or clears the retained-TX retry marker of one live backend.
-    ///
-    /// Callers already hold `output_lock`; this only takes `state`, preserving
-    /// the `output_lock` → `state` order. The marker is ignored once the
-    /// generation is no longer active, so the producer never needs a fallible
-    /// path.
-    fn set_retained_tx(&self, vm_id: VMId, generation: BackendGeneration, retained: bool) {
-        let mut state = self.lock_state();
-        if let Some(guest) = state.guests.get_mut(&vm_id)
-            && guest.backend_generation == Some(generation)
-        {
-            guest.retained_tx = retained.then_some(generation);
-        }
-    }
-
-    /// Drains the VMs that must poll their devices after ordered-queue capacity
-    /// was released.
-    ///
-    /// Capacity is shared by every producer, so a freed slot may be retried by
-    /// a blocked backend that is not the owner of the consumed record; the
-    /// targets therefore come from the recorded backends themselves. Stale
-    /// markers are cleared without being returned, so a stopped or replaced
-    /// generation is never woken.
-    fn take_retained_tx_retry_vms(&self) -> Vec<VMId> {
         let _output_guard = self.lock_output();
         let mut state = self.lock_state();
-        let mut retry = Vec::new();
-        for (vm_id, guest) in state.guests.iter_mut() {
-            if let Some(generation) = guest.retained_tx.take()
-                && guest.backend_generation == Some(generation)
-            {
-                retry.push(*vm_id);
-            }
+        let Some(guest) = state.guests.get(&vm_id) else {
+            return 0;
+        };
+        if guest.backend_identity != Some(generation) {
+            return 0;
         }
-        retry
-    }
-
-    fn replay_guest_output(
-        &self,
-        vm_id: VMId,
-        generation: BackendGeneration,
-        bytes: &[u8],
-    ) -> bool {
-        self.replay_guest_output_with_origin(vm_id, generation, bytes, false)
-    }
-
-    fn replay_guest_output_with_origin(
-        &self,
-        vm_id: VMId,
-        generation: BackendGeneration,
-        bytes: &[u8],
-        from_ordered_queue: bool,
-    ) -> bool {
-        if bytes.is_empty() {
-            return false;
+        let multiple_running = state.running.len() > 1;
+        state.output.register_guest(vm_id);
+        let accepted = state.output.accepted_prefix(vm_id, bytes);
+        if accepted != 0 {
+            state.output.format_registered_into(
+                vm_id,
+                multiple_running,
+                &bytes[..accepted],
+                &mut |bytes| {
+                    output.extend_from_slice(bytes);
+                },
+            );
         }
-
-        let _output_guard = self.lock_output();
-        {
-            let mut state = self.lock_state();
-            let Some(guest) = state.guests.get_mut(&vm_id) else {
-                return false;
-            };
-            // Admission is checked against the active generation before the
-            // tagged record enters the ordered host-console queue. Preserve
-            // that accepted record across a later stop transition, while the
-            // stable identity still rejects replaced or removed incarnations.
-            if guest.backend_identity != Some(generation) {
-                return false;
-            }
-            if from_ordered_queue {
-                guest.queued_output_bytes = guest
-                    .queued_output_bytes
-                    .checked_sub(bytes.len())
-                    .expect("an ordered record cannot exceed the accepted output");
-            }
-            // Reconciliation may discard formatting state while a live
-            // backend still has queued output. Register in task context before
-            // entering the allocation-free host-output transaction.
-            state.output.register_guest(vm_id);
-        }
-        submit_host_transaction(|emit| {
-            let mut state = self.lock_state();
-            let multiple_running = state.running.len() > 1;
-            let formatted =
-                state
-                    .output
-                    .format_registered_into(vm_id, multiple_running, bytes, emit);
-            debug_assert!(formatted, "validated backend output must be registered");
-        });
-        drop(_output_guard);
-        true
+        accepted
     }
 
     #[cfg(any(feature = "web", test, axtest))]
@@ -808,61 +722,99 @@ impl ConsoleCore {
 }
 
 impl SerialBackend for GuestSerialBackend {
-    fn write(&self, bytes: &[u8]) {
-        let _ = self.try_write(bytes);
-    }
-
     fn try_write(&self, bytes: &[u8]) -> usize {
-        let accepted = self
-            .core
-            .write_guest_output(self.vm_id, self.generation, bytes);
-        #[cfg(any(feature = "web", all(test, axtest)))]
-        if accepted != 0 {
-            // Submitted with no connection attached too: the network hub's
-            // per-lane queue retains these bytes so a browser that attaches
-            // later replays the console history it missed.
-            crate::control::network_console::submit_guest_output(self.vm_id, &bytes[..accepted]);
+        let mut queues = self.transport.queues.lock_irqsave();
+        if !queues.alive {
+            return 0;
         }
+        let accepted = bytes
+            .len()
+            .min(SERIAL_BATCH)
+            .min(OUTPUT_QUEUE_CAPACITY - queues.tx.len());
+        queues.tx.extend(bytes[..accepted].iter().copied());
         accepted
     }
 
-    fn read(&self, buffer: &mut [u8]) -> usize {
-        self.core
-            .read_guest_input(self.vm_id, self.generation, buffer)
-    }
-}
-
-pub(crate) fn replay_guest_output(tag: u128, bytes: &[u8]) {
-    let vm_id = (tag >> 64) as usize;
-    let generation = BackendGeneration(tag as u64);
-    GUEST_CONSOLE_MUX
-        .core
-        .replay_guest_output_with_origin(vm_id, generation, bytes, true);
-}
-
-/// Drains the retry targets collected during an output service batch.
-///
-/// Kept separate from those entry points so both of them release every mux lock
-/// before the device-poll requests are published.
-fn take_retained_tx_retry_vms() -> Vec<VMId> {
-    GUEST_CONSOLE_MUX.take_retained_tx_retry_vms()
-}
-
-/// Asks every backend whose ordered-queue submission hit `WouldBlock` to poll
-/// its devices again.
-///
-/// Consuming ordered records releases capacity that any blocked producer can
-/// use, so the request is published to the blocked VMs themselves instead of the
-/// consumed record's tag. The mux drains the pending set under `output_lock` and
-/// `state` and drops both before the manager call, and a retry request published
-/// before the vCPU parks keeps a guest from sleeping with bytes still retained
-/// in its TX FIFO.
-pub(crate) fn notify_retained_tx_retries() {
-    for vm_id in take_retained_tx_retry_vms() {
-        if let Err(error) = crate::manager::manager().notify_vm(vm_id) {
-            warn!("failed to wake VM[{vm_id}] for retained console output: {error:#}");
+    fn try_read(&self, buffer: &mut [u8]) -> usize {
+        let mut queues = self.transport.queues.lock_irqsave();
+        let count = buffer.len().min(SERIAL_BATCH).min(queues.rx.len());
+        for byte in &mut buffer[..count] {
+            *byte = queues
+                .rx
+                .pop_front()
+                .expect("reserved guest serial RX byte");
         }
+        count
     }
+
+    fn bind_poller(&self, poller: Weak<dyn PollableDeviceOps>) -> bool {
+        self.transport.poller.set(poller).is_ok()
+    }
+
+    fn notify_poller(&self) -> bool {
+        if self.transport.poller.get().is_none() {
+            return false;
+        }
+        #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+        {
+            use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+            record(Event::UartMmio, 0, 0);
+        }
+        self.transport.notify();
+        true
+    }
+}
+
+/// Drains at most one batch from each UART per worker sweep.
+pub(super) fn service_serial_output(
+    mut emit: impl FnMut(&[u8]) -> RuntimeResult,
+) -> RuntimeResult<bool> {
+    let core = &GUEST_CONSOLE_MUX.core;
+    let streams: Vec<_> = core
+        .lock_state()
+        .guests
+        .iter()
+        .filter_map(|(&id, guest)| Some((id, guest.backend_identity?, guest.transport.clone())))
+        .collect();
+    let mut progress = false;
+    let mut bytes = [0u8; SERIAL_BATCH];
+    let mut formatted = Vec::new();
+    for (vm_id, generation, transport) in streams {
+        if transport.pending.swap(false, Ordering::AcqRel)
+            && let Some(poller) = transport.poller.get().and_then(Weak::upgrade)
+            && let Err(error) = poller.poll(0)
+        {
+            warn!("failed to service virtual serial device for VM[{vm_id}]: {error}");
+        }
+        let count = {
+            let queues = transport.queues.lock_irqsave();
+            let count = queues.tx.len().min(bytes.len());
+            for (byte, queued) in bytes[..count].iter_mut().zip(&queues.tx) {
+                *byte = *queued;
+            }
+            count
+        };
+        if count == 0 {
+            continue;
+        }
+        formatted.clear();
+        let accepted = core.format_output(vm_id, generation, &bytes[..count], &mut formatted);
+        if accepted == 0 {
+            continue;
+        }
+        #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+        {
+            use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+            record(Event::UartBatch, vm_id as u64, accepted as u64);
+        }
+        emit(&formatted)?;
+        #[cfg(any(feature = "web", all(test, axtest)))]
+        crate::control::network_console::submit_guest_output(vm_id, &bytes[..accepted]);
+        transport.queues.lock_irqsave().tx.drain(..accepted);
+        transport.pending.store(true, Ordering::Release);
+        progress = true;
+    }
+    Ok(progress)
 }
 
 impl SerialBackendFactory for GuestSerialBackendFactory {
@@ -873,9 +825,23 @@ impl SerialBackendFactory for GuestSerialBackendFactory {
 
 fn enqueue_guest_input(state: &mut ConsoleState, vm_id: VMId, bytes: &[u8]) -> bool {
     let guest = state.guests.entry(vm_id).or_default();
-    let available = INPUT_QUEUE_CAPACITY.saturating_sub(guest.input.len());
-    let accepted = bytes.len().min(available);
-    guest.input.extend(bytes.iter().copied().take(accepted));
+    let (accepted, empty) = {
+        let mut queues = guest.transport.queues.lock_irqsave();
+        if !queues.alive {
+            return false;
+        }
+        let empty = queues.rx.is_empty();
+        let available = INPUT_QUEUE_CAPACITY - queues.rx.len();
+        let accepted = bytes.len().min(available);
+        queues.rx.extend(bytes[..accepted].iter().copied());
+        (accepted, empty)
+    };
+    if empty {
+        guest.input_overflow_reported = false;
+    }
+    if accepted != 0 {
+        guest.transport.notify();
+    }
     if accepted == bytes.len() || guest.input_overflow_reported {
         return false;
     }

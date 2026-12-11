@@ -222,3 +222,8 @@ pub fn notify_cpu(cpu_id: usize) -> Result<(), ax_hal::irq::IrqError> {
 
 mod worker;
 pub use worker::FixedIrqWorkerSignal;
+
+#[cfg(target_arch = "aarch64")]
+mod threaded;
+#[cfg(target_arch = "aarch64")]
+pub use threaded::{publish_threaded_spi, start_threaded_irqs};
