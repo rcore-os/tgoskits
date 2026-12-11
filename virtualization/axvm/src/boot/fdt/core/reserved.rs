@@ -2,27 +2,32 @@
 
 use std::vec::Vec;
 
-use axvmconfig::{GuestConfig, VmMemMappingType};
+use axvmconfig::GuestConfig;
 use fdt_edit::Fdt;
 
 use super::device::node_enabled;
 use crate::{AxVmResult, VMMemoryRegion, ax_err_type};
 
 pub(super) fn validate_configured(fdt: &Fdt, config: &GuestConfig) -> AxVmResult {
-    let regions = config
-        .kernel
-        .memory_regions
-        .iter()
-        .filter(|region| region.map_type != VmMemMappingType::MapIdentical)
-        .map(|region| checked_range(region.gpa as u64, region.size as u64))
-        .collect::<AxVmResult<Vec<_>>>()?;
+    let mut regions = Vec::new();
+    for region in &config.kernel.memory_regions {
+        let range = region.configured_range().map_err(|overflow| {
+            ax_err_type!(
+                InvalidData,
+                std::format!("guest RAM range overflows: {overflow}")
+            )
+        })?;
+        if let Some((base, end)) = range {
+            regions.push(checked_range(base, end - base)?);
+        }
+    }
     // Identity allocations acquire their GPA from the allocator. Only the
     // runtime check can decide coverage, but malformed reservations fail now.
     let deferred = config
         .kernel
         .memory_regions
         .iter()
-        .any(|region| region.map_type == VmMemMappingType::MapIdentical);
+        .any(|region| region.is_identity());
     validate(fdt, &regions, deferred)
 }
 
@@ -118,4 +123,43 @@ fn validate(fdt: &Fdt, regions: &[(u64, u64)], deferred: bool) -> AxVmResult {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use axvmconfig::{GuestConfig, VmMemConfig, VmMemMappingType};
+    use fdt_edit::Fdt;
+
+    use super::validate_configured;
+
+    fn config_with(region: VmMemConfig) -> GuestConfig {
+        let mut config = GuestConfig::default();
+        config.kernel.memory_regions.push(region.into());
+        config
+    }
+
+    #[test]
+    fn overflowing_configured_range_is_a_typed_error_before_fdt_validation() {
+        let config = config_with(VmMemConfig {
+            gpa: usize::MAX - 0x1000,
+            size: 0x2000,
+            flags: 0x7,
+            map_type: VmMemMappingType::MapAlloc,
+        });
+        let error = validate_configured(&Fdt::new(), &config)
+            .expect_err("overflowing configured RAM must fail the preflight");
+        let text = std::format!("{error}");
+        assert!(text.contains("overflows"), "unexpected error: {text}");
+    }
+
+    #[test]
+    fn in_range_legacy_record_still_passes_the_preflight() {
+        let config = config_with(VmMemConfig {
+            gpa: 0x4000_0000,
+            size: 0x1000_0000,
+            flags: 0x7,
+            map_type: VmMemMappingType::MapAlloc,
+        });
+        assert!(validate_configured(&Fdt::new(), &config).is_ok());
+    }
 }

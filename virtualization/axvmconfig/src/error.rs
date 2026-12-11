@@ -83,6 +83,12 @@ pub enum AxVmConfigError {
     /// A model option attempts to specify a framework-owned numeric resource.
     #[error("virtual device {id} cannot configure framework-owned resource option {option}")]
     ForbiddenVirtualDeviceResourceOption { id: String, option: String },
+    /// The configuration requests a guest RAM source no provider serves yet.
+    #[error("guest RAM source is not supported yet: {detail}")]
+    UnsupportedGuestRamSource {
+        /// Why the configuration cannot be served.
+        detail: String,
+    },
 }
 
 impl From<toml::de::Error> for AxVmConfigError {

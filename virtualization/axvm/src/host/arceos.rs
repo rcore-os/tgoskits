@@ -150,6 +150,11 @@ impl HostMemory for ArceOsHost {
         modules::ax_hal::mem::phys_to_virt(paddr)
     }
 
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "loongarch64",
+        target_arch = "riscv64"
+    ))]
     fn virt_to_phys(&self, vaddr: HostVirtAddr) -> HostPhysAddr {
         #[cfg(all(feature = "host-test", not(target_os = "none")))]
         {

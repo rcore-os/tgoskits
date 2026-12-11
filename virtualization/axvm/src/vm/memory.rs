@@ -3,7 +3,8 @@
 use std::{alloc::Layout, vec::Vec};
 
 use axaddrspace::MappingFlags;
-use axvm_types::{GuestPhysAddr, VmMemConfig, VmMemMappingType};
+use axvm_types::{GuestPhysAddr, GuestRamRequest, RamSource, VmMemConfig, VmMemMappingType};
+use axvmconfig::MemoryRegionConfig;
 
 use super::{AxVM, VMMemoryRegion};
 use crate::{AxVmResult, ax_err_type};
@@ -53,6 +54,7 @@ pub(crate) trait MemoryRegionMapper {
         gpa: Option<GuestPhysAddr>,
         flags: MappingFlags,
     ) -> AxVmResult;
+    fn allocate_ram_request(&mut self, request: &GuestRamRequest) -> AxVmResult<()>;
 }
 
 impl MemoryRegionMapper for AxVM {
@@ -76,15 +78,19 @@ impl MemoryRegionMapper for AxVM {
     ) -> AxVmResult {
         self.map_reserved_memory_region(layout, gpa, flags)
     }
+
+    fn allocate_ram_request(&mut self, request: &GuestRamRequest) -> AxVmResult<()> {
+        self.allocate_ram_request(request)
+    }
 }
 
 pub(crate) struct MemoryLayoutBuilder<'a, M: MemoryRegionMapper + ?Sized> {
     mapper: &'a mut M,
-    configs: &'a [VmMemConfig],
+    configs: &'a [MemoryRegionConfig],
 }
 
 impl<'a, M: MemoryRegionMapper + ?Sized> MemoryLayoutBuilder<'a, M> {
-    pub(crate) const fn new(mapper: &'a mut M, configs: &'a [VmMemConfig]) -> Self {
+    pub(crate) const fn new(mapper: &'a mut M, configs: &'a [MemoryRegionConfig]) -> Self {
         Self { mapper, configs }
     }
 
@@ -95,21 +101,68 @@ impl<'a, M: MemoryRegionMapper + ?Sized> MemoryLayoutBuilder<'a, M> {
         }
 
         for config in self.configs {
-            let plan = MemoryRegionPlan::from_config(config)?;
-            if plan.maps_reserved_memory() {
-                self.mapper.map_reserved_memory_region(
-                    plan.layout(),
-                    plan.configured_gpa(),
-                    plan.flags,
-                )?;
-            } else {
-                self.mapper
-                    .allocate_memory_region(plan.layout(), plan.configured_gpa())?;
+            match config {
+                MemoryRegionConfig::Legacy(config) => {
+                    let plan = MemoryRegionPlan::from_config(config)?;
+                    if plan.maps_reserved_memory() {
+                        self.mapper.map_reserved_memory_region(
+                            plan.layout(),
+                            plan.configured_gpa(),
+                            plan.flags,
+                        )?;
+                    } else {
+                        self.mapper
+                            .allocate_memory_region(plan.layout(), plan.configured_gpa())?;
+                    }
+                }
+                MemoryRegionConfig::Named(request) => {
+                    if matches!(request.source(), RamSource::Assigned { .. }) {
+                        return Err(ax_err_type!(
+                            Unsupported,
+                            "assigned guest RAM needs a platform owner that signs a lease"
+                        ));
+                    }
+                    self.mapper.allocate_ram_request(request)?;
+                }
             }
         }
 
         PreparedMemoryLayout::new(self.mapper.prepared_memory_regions())
     }
+}
+
+/// Rejects named RAM placements a target cannot complete before any mapping or
+/// firmware publication.
+///
+/// A target without an identity-capable guest layout cannot turn an identity
+/// placement into a configured guest address, so accepting one would leave the
+/// firmware, the device plan and the committed stage-two mappings describing
+/// different memory. The configuration is rejected instead.
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+pub(crate) fn validate_named_ram_support(
+    regions: &[MemoryRegionConfig],
+    allow_identity: bool,
+    target: &'static str,
+) -> AxVmResult<()> {
+    use axvm_types::GuestPlacement;
+
+    if allow_identity {
+        return Ok(());
+    }
+    for region in regions {
+        if let Some(request) = region.named()
+            && request.placement() == GuestPlacement::Identity
+        {
+            return Err(ax_err_type!(
+                Unsupported,
+                std::format!(
+                    "{target} cannot place named guest RAM at its served host physical address; \
+                     the firmware and device layout need a configured GPA"
+                )
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One planned guest memory mapping operation.
@@ -187,6 +240,7 @@ mod tests {
             self.regions.borrow_mut().push(VMMemoryRegion {
                 gpa,
                 hva: gpa.as_usize().into(),
+                hpa: gpa.as_usize().into(),
                 layout,
                 needs_dealloc: true,
             });
@@ -206,8 +260,25 @@ mod tests {
             self.regions.borrow_mut().push(VMMemoryRegion {
                 gpa,
                 hva: gpa.as_usize().into(),
+                hpa: gpa.as_usize().into(),
                 layout,
                 needs_dealloc: false,
+            });
+            Ok(())
+        }
+
+        fn allocate_ram_request(&mut self, request: &GuestRamRequest) -> AxVmResult<()> {
+            let size = request.size_bytes();
+            let gpa = request
+                .fixed_gpa()
+                .unwrap_or_else(|| GuestPhysAddr::from(0x6000_0000));
+            let layout = Layout::from_size_align(size, 0x20_0000).unwrap();
+            self.regions.borrow_mut().push(VMMemoryRegion {
+                gpa,
+                hva: gpa.as_usize().into(),
+                hpa: 0x1_0000_0000usize.into(),
+                layout,
+                needs_dealloc: true,
             });
             Ok(())
         }
@@ -261,12 +332,15 @@ mod tests {
     #[test]
     fn prepare_memory_layout_maps_configured_reserved_region_once() {
         let mut mapper = FakeMemoryMapper::default();
-        let configs = vec![VmMemConfig {
-            gpa: 0x4000_0000,
-            size: 0x20_0000,
-            flags: MappingFlags::READ.bits(),
-            map_type: VmMemMappingType::MapReserved,
-        }];
+        let configs = vec![
+            VmMemConfig {
+                gpa: 0x4000_0000,
+                size: 0x20_0000,
+                flags: MappingFlags::READ.bits(),
+                map_type: VmMemMappingType::MapReserved,
+            }
+            .into(),
+        ];
         let mut builder = MemoryLayoutBuilder::new(&mut mapper, &configs);
 
         let layout = builder.prepare().unwrap();
@@ -277,5 +351,66 @@ mod tests {
         assert_eq!(again.regions().len(), 1);
         assert_eq!(mapper.map_reserved_calls.get(), 1);
         assert_eq!(mapper.reserved_flags.get(), Some(MappingFlags::READ));
+    }
+
+    #[test]
+    fn prepare_memory_layout_reaches_the_named_allocation_path() {
+        let request = GuestRamRequest::try_new(
+            core::num::NonZeroUsize::new(0x20_0000).unwrap(),
+            RamSource::Allocate {
+                constraints: axvm_types::PageConstraints::from_bounds(
+                    0x20_0000,
+                    Some((0x4000_0000, 0x4020_0000)),
+                ),
+            },
+            axvm_types::GuestPlacement::Fixed(GuestPhysAddr::from(0x4000_0000)),
+            axvm_types::GuestPermissions::read_write_execute(),
+        )
+        .unwrap();
+        let configs = vec![MemoryRegionConfig::Named(request)];
+        let mut mapper = FakeMemoryMapper::default();
+
+        let layout = MemoryLayoutBuilder::new(&mut mapper, &configs)
+            .prepare()
+            .unwrap();
+
+        assert_eq!(layout.main_memory().gpa, GuestPhysAddr::from(0x4000_0000));
+        assert_eq!(layout.main_memory().host_paddr(), 0x1_0000_0000usize.into());
+        assert!(!layout.main_memory().is_identical());
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+    fn request_with(placement: axvm_types::GuestPlacement) -> GuestRamRequest {
+        GuestRamRequest::try_new(
+            core::num::NonZeroUsize::new(0x20_0000).unwrap(),
+            RamSource::Allocate {
+                constraints: axvm_types::PageConstraints::new(0x20_0000, None),
+            },
+            placement,
+            axvm_types::GuestPermissions::read_write_execute(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+    #[test]
+    fn named_identity_needs_a_target_that_can_serve_it() {
+        use axvm_types::GuestPlacement;
+
+        let fixed = MemoryRegionConfig::Named(request_with(GuestPlacement::Fixed(
+            GuestPhysAddr::from(0x4000_0000),
+        )));
+        assert!(validate_named_ram_support(&[fixed], false, "test-target").is_ok());
+
+        let identity = MemoryRegionConfig::Named(request_with(GuestPlacement::Identity));
+        assert!(
+            validate_named_ram_support(std::slice::from_ref(&identity), false, "test-target")
+                .is_err(),
+            "a target without identity support must reject the named identity placement"
+        );
+        assert!(
+            validate_named_ram_support(&[identity], true, "test-target").is_ok(),
+            "a target with identity support accepts it"
+        );
     }
 }

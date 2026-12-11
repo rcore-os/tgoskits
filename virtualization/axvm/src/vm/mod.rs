@@ -17,7 +17,7 @@ use crate::{
     boot::GuestBootDescription,
     config::{AxVMConfig, PhysCpuList},
     guest_memory::{GuestRange, MappingLease, RamBacking},
-    host::{HostMemory, default_host, paging::virt_to_phys, traits::HostRamRequest},
+    host::{HostMemory, default_host, traits::HostRamRequest},
     layout::VmAddressLayout,
     vcpu::AxVCpu,
 };
@@ -186,6 +186,11 @@ pub struct VMMemoryRegion {
     pub gpa: GuestPhysAddr,
     /// Host virtual address.
     pub hva: HostVirtAddr,
+    /// Host physical address the provider really served for this region.
+    ///
+    /// This is recorded from the mapping lease and never derived from the guest
+    /// address or translated back from the host virtual view.
+    pub hpa: HostPhysAddr,
     /// Memory layout of the region.
     pub layout: Layout,
     /// Whether this region was allocated by the allocator and needs to be deallocated
@@ -200,7 +205,7 @@ impl VMMemoryRegion {
 
     /// Returns the host physical address backing this guest memory region.
     pub fn host_paddr(&self) -> HostPhysAddr {
-        virt_to_phys(self.hva)
+        self.hpa
     }
 
     /// Returns `true` if the guest physical address is identical to the host physical address.
@@ -390,6 +395,76 @@ impl AxVM {
         self.resources.memory_regions.push(VMMemoryRegion {
             gpa: guest,
             hva: backing.address(),
+            hpa: lease.host,
+            layout,
+            needs_dealloc: true,
+        });
+        self.resources.memory_leases.push(lease);
+        Ok(())
+    }
+
+    /// Allocates and maps one named guest RAM region.
+    ///
+    /// The named schema separates where the bytes come from from where the
+    /// guest sees them: an allocation request becomes one [`HostRamRequest`]
+    /// carrying the configured alignment and half-open range, the served block
+    /// stays the published extent, and an identity placement takes the guest
+    /// address from that served host physical start instead of a configured
+    /// value. An assigned region is rejected: a name alone does not prove that
+    /// any platform owner holds those bytes.
+    pub(crate) fn allocate_ram_request(&mut self, request: &GuestRamRequest) -> AxVmResult<()> {
+        let constraints = match request.source() {
+            RamSource::Allocate { constraints } => *constraints,
+            RamSource::Assigned { region } => {
+                return Err(ax_err_type!(
+                    Unsupported,
+                    std::format!(
+                        "assigned guest RAM region \"{}\" has no platform owner that signs a lease",
+                        region.as_str()
+                    )
+                ));
+            }
+        };
+        let size = request.size_bytes();
+        let pages = NonZeroUsize::new(size / PAGE_SIZE_4K)
+            .filter(|_| size.is_multiple_of(PAGE_SIZE_4K))
+            .ok_or_else(|| ax_err_type!(InvalidInput, "guest RAM size must be a page multiple"))?;
+        let alignment = constraints.alignment().max(PAGE_SIZE_4K);
+        let host_request =
+            HostRamRequest::new(pages, alignment, alignment, constraints.physical_range())?;
+        let backing = RamBacking::allocate(host_request)?;
+        let host = backing.physical_start();
+        let guest = match request.placement() {
+            GuestPlacement::Fixed(gpa) => gpa,
+            GuestPlacement::Identity => GuestPhysAddr::from(host.as_usize()),
+        };
+        let permissions = request.permissions();
+        let mut flags = MappingFlags::USER;
+        if permissions.read() {
+            flags |= MappingFlags::READ;
+        }
+        if permissions.write() {
+            flags |= MappingFlags::WRITE;
+        }
+        if permissions.execute() {
+            flags |= MappingFlags::EXECUTE;
+        }
+        let layout = Layout::from_size_align(size, alignment).map_err(|error| {
+            ax_err_type!(
+                InvalidInput,
+                std::format!("invalid guest RAM layout: {error:?}")
+            )
+        })?;
+        let lease = MappingLease::new(GuestRange::new(guest, size)?, flags, backing.clone(), 0)?;
+        self.resources
+            .address_space
+            .lock_irqsave()
+            .map_linear(guest, lease.host, size, flags)
+            .map_err(|error| AxVmError::from_addrspace("map allocated guest RAM", error))?;
+        self.resources.memory_regions.push(VMMemoryRegion {
+            gpa: guest,
+            hva: backing.address(),
+            hpa: lease.host,
             layout,
             needs_dealloc: true,
         });
@@ -429,6 +504,7 @@ impl AxVM {
         self.resources.memory_regions.push(VMMemoryRegion {
             gpa: guest,
             hva: virtual_address,
+            hpa: host,
             layout,
             needs_dealloc: false,
         });

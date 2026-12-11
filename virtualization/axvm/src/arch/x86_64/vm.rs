@@ -32,6 +32,9 @@ impl X86_64Arch {
         config: &mut AxVMConfig,
         fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
     ) -> AxVmResult<AxVMResources> {
+        // Reject a placement this target cannot describe before the device plan
+        // or any firmware artifact embeds a different memory picture.
+        crate::vm::memory::validate_named_ram_support(config.memory_regions(), false, "x86_64")?;
         #[cfg(feature = "host-fs")]
         apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
@@ -313,12 +316,15 @@ mod tests {
             id: 1,
             name: "x86-amd-fch-mmio-test".into(),
             phys_cpu_ls: PhysCpuList::new(1, None, None),
-            memory_regions: std::vec![VmMemConfig {
-                gpa: 0,
-                size: 0x2000_0000,
-                flags: 0x7,
-                map_type: VmMemMappingType::MapAlloc,
-            }],
+            memory_regions: std::vec![
+                VmMemConfig {
+                    gpa: 0,
+                    size: 0x2000_0000,
+                    flags: 0x7,
+                    map_type: VmMemMappingType::MapAlloc,
+                }
+                .into()
+            ],
             virtual_device_catalog: std::sync::Arc::new(catalog),
             ..Default::default()
         });

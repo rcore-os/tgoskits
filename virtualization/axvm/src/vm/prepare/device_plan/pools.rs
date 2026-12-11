@@ -14,7 +14,24 @@ pub(super) fn reserve_guest_memory(
     let mut ranges = config
         .memory_regions()
         .iter()
-        .map(|region| checked_u64_range(region.gpa, region.size, "guest memory"))
+        .filter_map(|region| match region {
+            // A positional record keeps its declared base, including the
+            // informational one of an identity allocation, so device planning
+            // sees the same reservation it saw before the named form existed.
+            axvmconfig::MemoryRegionConfig::Legacy(region) => {
+                Some(checked_u64_range(region.gpa, region.size, "guest memory"))
+            }
+            axvmconfig::MemoryRegionConfig::Named(request) => match request.placement() {
+                axvm_types::GuestPlacement::Fixed(gpa) => Some(checked_u64_range(
+                    gpa.as_usize(),
+                    request.size_bytes(),
+                    "guest memory",
+                )),
+                // An identity named region takes its GPA from the allocator;
+                // the runtime device check decides overlap for it.
+                axvm_types::GuestPlacement::Identity => None,
+            },
+        })
         .collect::<AxVmResult<Vec<_>>>()?;
     ranges.sort_by_key(|range| range.start);
 

@@ -290,11 +290,10 @@ mod tests {
     #[test]
     fn sync_axvm_config_keeps_fdt_reserved_memory_regions() {
         let mut crate_config = GuestConfig::default();
-        crate_config.kernel.memory_regions.push(memory_region(
-            0x8000_0000,
-            0x200000,
-            VmMemMappingType::MapIdentical,
-        ));
+        crate_config
+            .kernel
+            .memory_regions
+            .push(memory_region(0x8000_0000, 0x200000, VmMemMappingType::MapIdentical).into());
         let mut vm_config = build_axvm_config(
             &crate_config,
             &alloc::sync::Arc::new(axvm::IvshmemLinkRegistry::new(
@@ -303,19 +302,19 @@ mod tests {
         )
         .unwrap();
 
-        crate_config.kernel.memory_regions.push(memory_region(
-            0x110000,
-            0x10000,
-            VmMemMappingType::MapReserved,
-        ));
+        crate_config
+            .kernel
+            .memory_regions
+            .push(memory_region(0x110000, 0x10000, VmMemMappingType::MapReserved).into());
         assert_eq!(vm_config.memory_regions().len(), 1);
 
         sync_axvm_config_from_crate_config(&mut vm_config, &crate_config);
 
         let regions = vm_config.memory_regions();
         assert_eq!(regions.len(), 2);
-        assert_eq!(regions[1].gpa, 0x110000);
-        assert_eq!(regions[1].size, 0x10000);
-        assert_eq!(regions[1].map_type, VmMemMappingType::MapReserved);
+        let reserved = regions[1].legacy().expect("reserved stays a legacy record");
+        assert_eq!(reserved.gpa, 0x110000);
+        assert_eq!(reserved.size, 0x10000);
+        assert_eq!(reserved.map_type, VmMemMappingType::MapReserved);
     }
 }

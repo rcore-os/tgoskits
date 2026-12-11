@@ -23,11 +23,17 @@ extern crate alloc;
 #[macro_use]
 extern crate log;
 
-use alloc::{collections::BTreeSet, string::String, vec, vec::Vec};
+use alloc::{
+    collections::BTreeSet,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 pub use axvm_types::{
-    AddressSpacePolicy, HostAddressAssignment, HostDeviceAssignment, HostPortAssignment,
-    ReservedAddressConfig, VMBootProtocol, VmMemConfig, VmMemMappingType,
+    AddressSpacePolicy, GuestPermissions, GuestPlacement, GuestRamRequest, GuestRamRequestError,
+    HostAddressAssignment, HostDeviceAssignment, HostPortAssignment, PageConstraints, RamRegionId,
+    RamSource, ReservedAddressConfig, VMBootProtocol, VmMemConfig, VmMemMappingType,
 };
 
 mod error;
@@ -75,58 +81,415 @@ impl From<&VmMemMappingType> for VmMemMappingTypeSerde {
     }
 }
 
+/// Default allocation alignment of one guest RAM region.
+const DEFAULT_GUEST_RAM_ALIGNMENT: usize = 2 * 1024 * 1024;
+
+/// Exact kind of one configured guest RAM region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestRamKind {
+    /// Allocated RAM mapped at a configured GPA.
+    AllocatedFixed,
+    /// Allocated RAM mapped at the served host physical address.
+    AllocatedIdentity,
+    /// Legacy reserved mapping that allocates nothing.
+    Reserved,
+}
+
+/// A configured guest RAM range whose end does not fit the address width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestRamRangeOverflow {
+    /// Configured base address.
+    pub base: usize,
+    /// Configured length in bytes.
+    pub size: usize,
+}
+
+impl core::fmt::Display for GuestRamRangeOverflow {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            formatter,
+            "guest RAM range at {:#x} with size {:#x} overflows the address space",
+            self.base, self.size
+        )
+    }
+}
+
+/// One `[kernel] memory_regions` entry.
+///
+/// The positional numeric form carries the historical `map_type` value and is
+/// still accepted; the named form states source, placement and permissions
+/// explicitly. Both forms are the same configuration list, so their order
+/// stays the declaration order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemoryRegionConfig {
+    /// Legacy positional record `[gpa, size, flags, map_type]`.
+    Legacy(VmMemConfig),
+    /// Named record describing source, placement and permissions.
+    Named(GuestRamRequest),
+}
+
+impl MemoryRegionConfig {
+    /// Returns the legacy record when this entry uses the positional form.
+    pub fn legacy(&self) -> Option<&VmMemConfig> {
+        match self {
+            Self::Legacy(region) => Some(region),
+            Self::Named(_) => None,
+        }
+    }
+
+    /// Returns the named request when this entry uses the named form.
+    pub fn named(&self) -> Option<&GuestRamRequest> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Named(request) => Some(request),
+        }
+    }
+
+    /// Exact kind of this entry.
+    ///
+    /// An `assigned` region has no provider in this integration, so it has no
+    /// committed kind.
+    pub fn ram_kind(&self) -> Option<GuestRamKind> {
+        match self {
+            Self::Legacy(region) => Some(match region.map_type {
+                VmMemMappingType::MapAlloc => GuestRamKind::AllocatedFixed,
+                VmMemMappingType::MapIdentical => GuestRamKind::AllocatedIdentity,
+                VmMemMappingType::MapReserved => GuestRamKind::Reserved,
+            }),
+            Self::Named(request) => match request.source() {
+                RamSource::Allocate { .. } => Some(match request.placement() {
+                    GuestPlacement::Fixed(_) => GuestRamKind::AllocatedFixed,
+                    GuestPlacement::Identity => GuestRamKind::AllocatedIdentity,
+                }),
+                RamSource::Assigned { .. } => None,
+            },
+        }
+    }
+
+    /// Configured GPA of an allocated region that fixes one.
+    pub fn configured_gpa(&self) -> Option<usize> {
+        match self {
+            Self::Legacy(region) if region.map_type == VmMemMappingType::MapAlloc => {
+                Some(region.gpa)
+            }
+            Self::Named(request) => request.fixed_gpa().map(|gpa| gpa.as_usize()),
+            _ => None,
+        }
+    }
+
+    /// Half-open range of one allocated region whose GPA is configured.
+    ///
+    /// `Ok(None)` means the entry has no statically known guest range. A range
+    /// whose end does not fit the address width is an explicit error instead of
+    /// a wrapped or silently absent range.
+    pub fn allocated_fixed_range(&self) -> Result<Option<(u64, u64)>, GuestRamRangeOverflow> {
+        if self.ram_kind() != Some(GuestRamKind::AllocatedFixed) {
+            return Ok(None);
+        }
+        match self.declared_extent() {
+            Some((base, size)) => checked_extent(base, size).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Base and length this entry declares, if it declares any.
+    fn declared_extent(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Legacy(region) => Some((region.gpa, region.size)),
+            Self::Named(request) => request
+                .fixed_gpa()
+                .map(|gpa| (gpa.as_usize(), request.size_bytes())),
+        }
+    }
+
+    /// Bytes this entry configures.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Legacy(region) => region.size,
+            Self::Named(request) => request.size_bytes(),
+        }
+    }
+
+    /// Whether the entry acquires its guest address from the host allocator.
+    pub fn is_identity(&self) -> bool {
+        match self {
+            Self::Legacy(region) => region.map_type == VmMemMappingType::MapIdentical,
+            Self::Named(request) => matches!(request.placement(), GuestPlacement::Identity),
+        }
+    }
+
+    /// Half-open range this entry already fixes, if it fixes one.
+    ///
+    /// `Ok(None)` means the entry has no statically known range: an identity
+    /// placement acquires its guest address at runtime, and an assigned region
+    /// has no provider yet. A range whose end does not fit the address width is
+    /// an explicit error instead of a wrapped or silently absent range.
+    pub fn configured_range(&self) -> Result<Option<(u64, u64)>, GuestRamRangeOverflow> {
+        if self.is_identity() {
+            return Ok(None);
+        }
+        match self.declared_extent() {
+            Some((base, size)) => checked_extent(base, size).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+fn checked_extent(base: usize, size: usize) -> Result<(u64, u64), GuestRamRangeOverflow> {
+    let base = base as u64;
+    let size = size as u64;
+    base.checked_add(size)
+        .map(|end| (base, end))
+        .ok_or(GuestRamRangeOverflow {
+            base: base as usize,
+            size: size as usize,
+        })
+}
+
+impl From<VmMemConfig> for MemoryRegionConfig {
+    fn from(value: VmMemConfig) -> Self {
+        Self::Legacy(value)
+    }
+}
+
+impl From<GuestRamRequest> for MemoryRegionConfig {
+    fn from(value: GuestRamRequest) -> Self {
+        Self::Named(value)
+    }
+}
+
 #[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct VmMemConfigSerde {
-    gpa: usize,
+#[serde(untagged)]
+enum MemoryRegionConfigSerde {
+    /// Positional record, the historical form.
+    Legacy([usize; 4]),
+    /// Named record.
+    Named(GuestRamRequestSerde),
+}
+
+impl TryFrom<MemoryRegionConfigSerde> for MemoryRegionConfig {
+    type Error = String;
+
+    fn try_from(value: MemoryRegionConfigSerde) -> Result<Self, Self::Error> {
+        match value {
+            MemoryRegionConfigSerde::Legacy([gpa, size, flags, map_type]) => {
+                let map_type = match map_type {
+                    0 => VmMemMappingType::MapAlloc,
+                    1 => VmMemMappingType::MapIdentical,
+                    2 => VmMemMappingType::MapReserved,
+                    other => return Err(alloc::format!("unsupported memory map type {other}")),
+                };
+                Ok(Self::Legacy(VmMemConfig {
+                    gpa,
+                    size,
+                    flags,
+                    map_type,
+                }))
+            }
+            MemoryRegionConfigSerde::Named(named) => Ok(Self::Named(named.try_into()?)),
+        }
+    }
+}
+
+impl From<&MemoryRegionConfig> for MemoryRegionConfigSerde {
+    fn from(value: &MemoryRegionConfig) -> Self {
+        match value {
+            MemoryRegionConfig::Legacy(region) => {
+                let map_type = match region.map_type {
+                    VmMemMappingType::MapAlloc => 0,
+                    VmMemMappingType::MapIdentical => 1,
+                    VmMemMappingType::MapReserved => 2,
+                };
+                Self::Legacy([region.gpa, region.size, region.flags, map_type])
+            }
+            MemoryRegionConfig::Named(request) => Self::Named(request.into()),
+        }
+    }
+}
+
+/// One named guest RAM record as written in a guest TOML file.
+///
+/// The fields stay flat so every source and placement rejects the modifiers
+/// that do not belong to it instead of silently ignoring them.
+#[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GuestRamRequestSerde {
+    gpa: Option<usize>,
     size: usize,
-    flags: usize,
-    map_type: VmMemMappingTypeSerde,
+    source: RamSourceKindSerde,
+    placement: GuestPlacementKindSerde,
+    region: Option<String>,
+    alignment: Option<usize>,
+    physical_range: Option<[usize; 2]>,
+    permissions: GuestPermissionsSerde,
 }
 
-impl From<VmMemConfigSerde> for VmMemConfig {
-    fn from(value: VmMemConfigSerde) -> Self {
+#[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RamSourceKindSerde {
+    #[default]
+    Allocated,
+    Assigned,
+}
+
+#[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GuestPlacementKindSerde {
+    #[default]
+    Fixed,
+    Identity,
+}
+
+#[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GuestPermissionsSerde {
+    read: bool,
+    write: bool,
+    execute: bool,
+}
+
+impl Default for GuestPermissionsSerde {
+    fn default() -> Self {
         Self {
-            gpa: value.gpa,
-            size: value.size,
-            flags: value.flags,
-            map_type: value.map_type.into(),
+            read: true,
+            write: true,
+            execute: true,
         }
     }
 }
 
-impl From<&VmMemConfig> for VmMemConfigSerde {
-    fn from(value: &VmMemConfig) -> Self {
+impl TryFrom<GuestRamRequestSerde> for GuestRamRequest {
+    type Error = String;
+
+    fn try_from(value: GuestRamRequestSerde) -> Result<Self, Self::Error> {
+        let size = core::num::NonZeroUsize::new(value.size)
+            .ok_or("guest RAM `size` must be non-zero".to_string())?;
+        let permissions = GuestPermissions::new(
+            value.permissions.read,
+            value.permissions.write,
+            value.permissions.execute,
+        );
+        let placement = match value.placement {
+            GuestPlacementKindSerde::Fixed => GuestPlacement::Fixed(
+                value
+                    .gpa
+                    .ok_or("fixed guest RAM requires `gpa`".to_string())?
+                    .into(),
+            ),
+            GuestPlacementKindSerde::Identity => {
+                if value.gpa.is_some() {
+                    return Err(
+                        "identity guest RAM must not set `gpa`; its GPA is the served HPA"
+                            .to_string(),
+                    );
+                }
+                GuestPlacement::Identity
+            }
+        };
+        let source = match value.source {
+            RamSourceKindSerde::Allocated => {
+                if value.region.is_some() {
+                    return Err("`region` is only valid with source \"assigned\"".to_string());
+                }
+                let alignment = value.alignment.unwrap_or(DEFAULT_GUEST_RAM_ALIGNMENT);
+                RamSource::Allocate {
+                    constraints: PageConstraints::from_bounds(
+                        alignment,
+                        value.physical_range.map(|[start, end]| (start, end)),
+                    ),
+                }
+            }
+            RamSourceKindSerde::Assigned => {
+                if value.alignment.is_some() || value.physical_range.is_some() {
+                    return Err(
+                        "`alignment` and `physical_range` are only valid with source \"allocated\""
+                            .to_string(),
+                    );
+                }
+                let region = value
+                    .region
+                    .filter(|name| !name.is_empty())
+                    .ok_or("assigned guest RAM requires a non-empty `region`".to_string())?;
+                RamSource::Assigned {
+                    region: RamRegionId::new(region),
+                }
+            }
+        };
+        GuestRamRequest::try_new(size, source, placement, permissions)
+            .map_err(|error: GuestRamRequestError| error.to_string())
+    }
+}
+
+impl From<&GuestRamRequest> for GuestRamRequestSerde {
+    fn from(value: &GuestRamRequest) -> Self {
+        let (source, region, alignment, physical_range) = match value.source() {
+            RamSource::Allocate { constraints } => (
+                RamSourceKindSerde::Allocated,
+                None,
+                Some(constraints.alignment()).filter(|value| *value != DEFAULT_GUEST_RAM_ALIGNMENT),
+                constraints
+                    .physical_range()
+                    .map(|range| [range.start.as_usize(), range.end.as_usize()]),
+            ),
+            RamSource::Assigned { region } => (
+                RamSourceKindSerde::Assigned,
+                Some(String::from(region.as_str())),
+                None,
+                None,
+            ),
+        };
+        let permissions = value.permissions();
         Self {
-            gpa: value.gpa,
-            size: value.size,
-            flags: value.flags,
-            map_type: (&value.map_type).into(),
+            gpa: value.fixed_gpa().map(|gpa| gpa.as_usize()),
+            size: value.size_bytes(),
+            source,
+            placement: if value.fixed_gpa().is_some() {
+                GuestPlacementKindSerde::Fixed
+            } else {
+                GuestPlacementKindSerde::Identity
+            },
+            region,
+            alignment,
+            physical_range,
+            permissions: GuestPermissionsSerde {
+                read: permissions.read(),
+                write: permissions.write(),
+                execute: permissions.execute(),
+            },
         }
     }
 }
 
-mod vm_mem_config_vec_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+mod memory_region_vec_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
     use super::*;
 
-    pub fn serialize<S>(value: &[VmMemConfig], serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(value: &[MemoryRegionConfig], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let value = value.iter().map(VmMemConfigSerde::from).collect::<Vec<_>>();
+        let value = value
+            .iter()
+            .map(MemoryRegionConfigSerde::from)
+            .collect::<Vec<_>>();
         value.serialize(serializer)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<VmMemConfig>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<MemoryRegionConfig>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Ok(Vec::<VmMemConfigSerde>::deserialize(deserializer)?
+        Vec::<MemoryRegionConfigSerde>::deserialize(deserializer)?
             .into_iter()
-            .map(Into::into)
-            .collect())
+            .map(MemoryRegionConfig::try_from)
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(de::Error::custom)
     }
 }
 
@@ -347,16 +710,30 @@ pub struct VMKernelConfig {
     /// Memory Information
     #[cfg_attr(
         all(feature = "std", any(windows, unix)),
-        schemars(with = "Vec<VmMemConfigSerde>")
+        schemars(with = "Vec<MemoryRegionConfigSerde>")
     )]
-    #[serde(with = "vm_mem_config_vec_serde")]
-    pub memory_regions: Vec<VmMemConfig>,
+    #[serde(with = "memory_region_vec_serde")]
+    pub memory_regions: Vec<MemoryRegionConfig>,
     /// Number of memory_regions that came directly from the user-provided config.
     #[serde(skip)]
     pub configured_memory_region_count: usize,
 }
 
 impl VMKernelConfig {
+    /// Returns the entries that still use the legacy positional record.
+    pub fn legacy_memory_regions(&self) -> impl Iterator<Item = &VmMemConfig> {
+        self.memory_regions
+            .iter()
+            .filter_map(MemoryRegionConfig::legacy)
+    }
+
+    /// Returns the entries written in the named form.
+    pub fn ram_requests(&self) -> impl Iterator<Item = &GuestRamRequest> {
+        self.memory_regions
+            .iter()
+            .filter_map(MemoryRegionConfig::named)
+    }
+
     /// Returns every configured boot file, including firmware and guest initrd.
     pub fn boot_image_paths(&self) -> impl Iterator<Item = &str> {
         [
@@ -398,6 +775,25 @@ impl VMKernelConfig {
     /// Validate that the configured boot protocol has the firmware inputs it needs.
     pub fn validate_boot_config(&self) -> AxVmConfigResult {
         self.validate_boot_config_for_arch(BUILD_TARGET_ARCH)
+    }
+
+    /// Rejects named RAM sources that have no provider in this integration.
+    ///
+    /// An assigned region needs a platform owner that recognizes the name and
+    /// signs a lease for the bytes behind it. No such provider exists here, so
+    /// the configuration is rejected instead of mapping a bare name.
+    fn validate_memory_region_sources(&self) -> AxVmConfigResult {
+        for request in self.ram_requests() {
+            if let RamSource::Assigned { region } = request.source() {
+                return Err(AxVmConfigError::UnsupportedGuestRamSource {
+                    detail: alloc::format!(
+                        "assigned region \"{}\" needs a platform RAM owner that signs a lease",
+                        region.as_str()
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn validate_boot_config_for_arch(&self, arch: &str) -> AxVmConfigResult {
@@ -746,6 +1142,7 @@ impl GuestConfig {
     pub fn from_toml(raw_cfg_str: &str) -> AxVmConfigResult<Self> {
         let mut config: Self = toml::from_str(raw_cfg_str)?;
         config.kernel.validate_boot_config()?;
+        config.kernel.validate_memory_region_sources()?;
         config.devices.validate(config.base.guest_type)?;
         config.kernel.configured_memory_region_count = config.kernel.memory_regions.len();
         Ok(config)

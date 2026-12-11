@@ -256,12 +256,15 @@ fn form_config(params: FormParams, rootfs_path: Option<&str>) -> Result<GuestCon
             kernel_path: params.kernel_path,
             kernel_load_addr: params.kernel_load_addr,
             cmdline: params.cmdline,
-            memory_regions: vec![VmMemConfig {
-                gpa: params.memory_base,
-                size: params.memory_bytes,
-                flags: GUEST_RAM_FLAGS,
-                map_type: VmMemMappingType::MapAlloc,
-            }],
+            memory_regions: vec![
+                VmMemConfig {
+                    gpa: params.memory_base,
+                    size: params.memory_bytes,
+                    flags: GUEST_RAM_FLAGS,
+                    map_type: VmMemMappingType::MapAlloc,
+                }
+                .into(),
+            ],
             configured_memory_region_count: 1,
             ..Default::default()
         },
