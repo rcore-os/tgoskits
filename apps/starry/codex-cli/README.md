@@ -76,9 +76,16 @@ python3 apps/starry/codex-cli/tests/run.py \
 
 两边都要求六次模型请求、五次工具调用、HTTP 资源实际被请求以及客机或宿主脚本的
 全部后置条件成功，最终输出 `CODEX_NONINTERACTIVE_SUITE_PASSED platform=...`。
-每次运行在输出目录下创建独立子目录，保存 `run.log`、`requests.jsonl` 和 `result.json`。
-任一步失败均返回非零，不把超时或缺少工具结果当作跳过。
-Codex 子进程另设 120 秒上限，超时后打印已收集的 JSON 进度和错误日志。
+每次运行在输出目录下创建独立子目录。失败时可以对照这些文件：
+
+- `requests.jsonl` 保存模型请求，包含 Codex 已回传的工具结果。
+- `responses.jsonl` 按响应和工具调用 ID 记录模拟服务的写入起止、请求校验错误和 I/O 错误。`send_finished` 表示宿主写入 socket 完成，客机是否处理了响应要看 Codex 事件。
+- `run.log` 实时保存 Codex 的 JSON 事件。用 `item.started`、`item.completed` 和 `exit_code` 查看命令的执行情况。客机脚本失败时会立即通知 QEMU 停止等待。
+- `result.json` 汇总退出状态、模拟服务错误或 QEMU 超时。只有完整流程和后置条件都通过时，`passed` 才是 `true`。
+
+模拟 SSE 流空闲 30 秒时由 Codex 报错，`exec` 进程另有 120 秒总时限。
+如果客机没有发出成功或失败信号，QEMU 仍以 420 秒为上限。发生超时时，
+可对照最后一条模型请求、响应写入记录和最后一个 Codex 事件，判断停在哪一步。
 
 测试使用独立 `CODEX_HOME` 和临时 git 仓库，不需要真实 API 或登录文件。
 它沿用现有在线示例的 `--dangerously-bypass-approvals-and-sandbox`，
@@ -172,7 +179,7 @@ codex exec \
 当前提供 x86_64 QEMU 离线 smoke、显式执行的模拟 API 非交互和 TUI 回归，以及手动在线 demo。
 默认 Linux sandbox、CI 真实模型请求和其他架构上的 Codex CLI 仍未覆盖。
 
-初次验证时有一次复跑在读取文件、完成 `apply_patch` 后停住，最终触发 420 秒客机超时。
-后续带进度日志、文件输出捕获和进程监测的对照均通过，但尚未确定这次停顿的根因，
-本轮没有据此修改内核。后续复现时应保留模型往返记录及 Codex JSON 日志，
-不能用重跑通过的结果替代失败记录。
+初次验证时有一次运行触发了 420 秒 QEMU 超时。第三次模型请求带回了成功的
+`apply_patch` 结果，随后没有收到执行 `sh hello.sh` 和 `git diff` 的工具结果。
+当时的日志没有记录第三次响应的写入状态，Codex JSON 也只留在了临时客机镜像里。
+现有记录还不足以判断当时卡在响应传输、命令执行还是结果回传。

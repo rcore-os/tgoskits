@@ -10,6 +10,7 @@ import shlex
 import signal
 import subprocess
 import threading
+import time
 import uuid
 
 
@@ -72,7 +73,18 @@ class Scenario:
                 if item['name'] not in advertised:
                     raise ValueError(f"tool {item['name']} not advertised: {advertised}")
             self.step += 1
-            return response_events(item, f'resp-{self.step}')
+            response_id = f'resp-{self.step}'
+            return response_id, item.get('call_id'), response_events(item, response_id)
+
+    def trace_response(self, event, response_id, call_id, error=None):
+        record = {'event': event, 'response_id': response_id, 'call_id': call_id,
+                  'time': time.time()}
+        with self.lock:
+            if error is not None:
+                self.error = error
+                record['error'] = error
+            with (self.output / 'responses.jsonl').open('a') as trace:
+                trace.write(json.dumps(record) + '\n')
 
     def next_item(self, request):
         if self.step:
@@ -136,6 +148,8 @@ class InteractiveScenario(Scenario):
 
 def handler_for(scenario, prefix):
     class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, *_):
             pass
 
@@ -157,16 +171,29 @@ def handler_for(scenario, prefix):
                 size = int(self.headers['Content-Length'])
                 if not 0 < size <= 4 * 1024 * 1024:
                     raise ValueError('invalid request size')
-                body = scenario.respond(json.loads(self.rfile.read(size)))
-            except Exception as error:
-                scenario.error = str(error)
-                self.send_error(400, str(error))
+                request = self.rfile.read(size)
+                if len(request) != size:
+                    raise ValueError('incomplete request body')
+                response_id, call_id, body = scenario.respond(json.loads(request))
+            except OSError as error:
+                scenario.trace_response('request_io_error', None, None, str(error))
                 return
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            except (KeyError, TypeError, ValueError) as error:
+                scenario.trace_response('request_rejected', None, None, str(error))
+                self.send_error(400)
+                return
+            scenario.trace_response('send_started', response_id, call_id)
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError as error:
+                scenario.trace_response('send_io_error', response_id, call_id, str(error))
+                return
+            # Use Codex events to tell which socket writes the client processed.
+            scenario.trace_response('send_finished', response_id, call_id)
     return Handler
 
 
@@ -231,22 +258,29 @@ def main():
                 exit_status = process.wait(timeout=1200)
             except subprocess.TimeoutExpired:
                 stop_process(process)
-                scenario.error = scenario.error or 'test command timed out'
+                scenario.error = scenario.error or 'test command timed out after 1200s'
                 exit_status = 124
             except BaseException:
                 stop_process(process)
                 raise
         completed = scenario.step == 3 if args.tui else scenario.step == 6 and scenario.resource_read
-        passed = exit_status == 0 and completed and scenario.error is None
+        error = scenario.error
+        if error is None and exit_status:
+            log_text = (output / 'run.log').read_text(errors='replace')
+            runner_error = re.search(r'^Error: (QEMU timed out after \d+s)$', log_text, re.M)
+            error = runner_error[1] if runner_error else f'test command exited with status {exit_status}'
+        if error is None and not completed:
+            error = 'incomplete mock scenario'
+        passed = error is None
         report = {'platform': args.platform, 'suite': 'tui' if args.tui else 'noninteractive',
                   'exit_status': exit_status, 'model_requests': scenario.step,
-                  'error': scenario.error, 'passed': passed}
+                  'error': error, 'passed': passed}
         if not args.tui:
             report['resource_fetched'] = scenario.resource_read
         (output / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report), flush=True)
         if not passed:
-            print((output / 'run.log').read_text()[-16000:])
+            print((output / 'run.log').read_text(errors='replace')[-16000:])
             raise SystemExit(1)
         suite = 'TUI' if args.tui else 'NONINTERACTIVE'
         print(f'CODEX_{suite}_SUITE_PASSED platform={args.platform}')

@@ -27,6 +27,7 @@ requires_openai_auth = false
 supports_websockets = false
 request_max_retries = 0
 stream_max_retries = 0
+stream_idle_timeout_ms = 30000
 EOF
 
 cd "$test_root/repo"
@@ -49,14 +50,16 @@ EOF
     exit 0
 fi
 
-if ! timeout -k 5 120 "$codex_bin" exec --dangerously-bypass-approvals-and-sandbox \
+# Stream progress to the host log even if QEMU terminates before the guest exits.
+timeout -k 5 120 "$codex_bin" exec --dangerously-bypass-approvals-and-sandbox \
     --color never --json -C "$test_root/repo" \
     'Read and search input.txt, edit it, create and run hello.sh, commit the changes, and fetch the test resource. Follow the test model instructions.' \
-    > "$test_root/events.jsonl" 2> "$test_root/stderr.log"; then
-    cat "$test_root/stderr.log" "$test_root/events.jsonl"
-    exit 1
-fi
-cat "$test_root/events.jsonl"
+    2> "$test_root/stderr.log" || {
+    status=$?
+    cat "$test_root/stderr.log"
+    printf 'CODEX_NONINTERACTIVE_CLIENT_EXIT status=%s\n' "$status"
+    exit "$status"
+}
 
 # Assert real side effects; a model message claiming success is insufficient.
 printf 'CODEX_EDITED_%s\n' "$token" > "$test_root/expected.txt"
