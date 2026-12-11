@@ -1087,16 +1087,26 @@ fn path_only_ignores_creation_and_io_flags_without_mutating() {
     ));
 }
 
+#[cfg(feature = "native-resident")]
 #[test]
 fn returned_descriptions_retain_admission_until_the_last_consumer() {
+    use axfs_ramfs::{MemoryFs, MemoryKind};
+
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
     for directory in [false, true] {
         let anchor = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
         let at = anchor.create("mnt", CreateSpec::Directory, attr).unwrap();
-        let root = at
-            .mount(&crate::test_memory::tmpfs())
-            .unwrap()
-            .root_location();
+        // Exercise the qualified native data owner, not test_memory's
+        // intentionally opaque FileStorage adapter.
+        let (filesystem, _) = MemoryFs::create_transactional(
+            crate::filesystem_domain(),
+            MemoryKind::Tmpfs {
+                bytes: None,
+                inodes: None,
+            },
+            crate::file::resident_file,
+        );
+        let root = at.mount(&filesystem).unwrap().root_location();
         root.create("file", CreateSpec::Regular, attr).unwrap();
         let context = FsContext::new(anchor).unwrap();
         let mut options = OpenOptions::new();
