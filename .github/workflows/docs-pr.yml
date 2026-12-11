@@ -58,10 +58,9 @@ jobs:
         working-directory: docs
         run: yarn build
 
-      - name: Install locked Playwright Chromium
-        working-directory: docs
-        run: yarn playwright-core install --with-deps chromium
-
       - name: Verify benchmark routes and run browser regression
         working-directory: docs
-        run: yarn test:browser
+        run: |
+          # Use the installed browser maintained by the GitHub-hosted runner image.
+          chrome="$(command -v google-chrome)"
+          BENCHMARK_CHROMIUM="$chrome" yarn test:browser

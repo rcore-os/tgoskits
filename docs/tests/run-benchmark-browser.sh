@@ -14,7 +14,17 @@ if [[ ! -s "$build_dir/benchmark.html" ]] ||
 fi
 echo "Benchmark route artifacts are identical."
 
-export BENCHMARK_PLAYWRIGHT="${BENCHMARK_PLAYWRIGHT:-$(node -p "require.resolve('playwright-core')")}"
+if [[ -z "${BENCHMARK_CHROMIUM:-}" ]]; then
+  BENCHMARK_CHROMIUM="$(command -v google-chrome || command -v chromium || command -v chromium-browser)" || {
+    echo "Set BENCHMARK_CHROMIUM to an installed Chrome or Chromium executable." >&2
+    exit 1
+  }
+fi
+if [[ "$BENCHMARK_CHROMIUM" != /* || ! -f "$BENCHMARK_CHROMIUM" || ! -x "$BENCHMARK_CHROMIUM" ]]; then
+  echo "BENCHMARK_CHROMIUM must be an absolute path to an executable file." >&2
+  exit 1
+fi
+export BENCHMARK_CHROMIUM
 export BENCHMARK_URL="http://127.0.0.1:$port/tgoskits/benchmark"
 if curl --noproxy '*' --silent --max-time 1 --output /dev/null "$BENCHMARK_URL"; then
   echo "Port $port already has an HTTP server; set BENCHMARK_PORT to a free port." >&2
@@ -25,12 +35,22 @@ fi
 CI=true node node_modules/@docusaurus/core/bin/docusaurus.mjs serve \
   --dir "$build_dir" --host 127.0.0.1 --port "$port" --no-open &
 server_pid=$!
-trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+stop_preview() {
+  if kill "$server_pid" 2>/dev/null; then
+    for ((attempt = 0; attempt < 20; attempt++)); do
+      kill -0 "$server_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$server_pid" 2>/dev/null || true
+  fi
+  wait "$server_pid" 2>/dev/null || true
+}
+trap stop_preview EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 deadline=$((SECONDS + 30))
-until curl --noproxy '*' --fail --silent --location --max-time 1 "$BENCHMARK_URL" |
+until curl --noproxy '*' --fail --silent --max-time 1 "$BENCHMARK_URL" |
   cmp -s "$build_dir/benchmark.html" -; do
   if ! kill -0 "$server_pid" 2>/dev/null || (( SECONDS >= deadline )); then
     echo "Docusaurus did not serve the production benchmark page at $BENCHMARK_URL." >&2
@@ -39,4 +59,4 @@ until curl --noproxy '*' --fail --silent --location --max-time 1 "$BENCHMARK_URL
   sleep 0.2
 done
 kill -0 "$server_pid"
-node --test tests/benchmark-legend.browser.test.cjs
+node --test --test-isolation=none tests/benchmark-legend.browser.test.cjs

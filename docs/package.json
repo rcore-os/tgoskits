@@ -29,8 +29,7 @@
   "devDependencies": {
     "@docusaurus/module-type-aliases": "^3.10.2",
     "@docusaurus/types": "^3.10.2",
-    "@types/react": "^18.0.0",
-    "playwright-core": "1.61.1"
+    "@types/react": "^18.0.0"
   },
   "browserslist": {
     "production": [
