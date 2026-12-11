@@ -268,6 +268,12 @@ mappings, cache sync gives ownership to the device before the first lease and
 returns it to the CPU after the last lease. This does not guarantee contents
 after device failure or replace device barriers.
 
+A byte-exclusive epoch runs its cache transition once, because its reservation
+also keeps CPU writers out. Write-back shared bytes behind a non-coherent
+device clean again for every new device request, even while an earlier read
+lease is still live: a userspace alias may write in between, so the new request
+cannot assume the user synchronized.
+
 The pool preallocates its slot budget for both live and quarantined accesses.
 Dropping a mapping handle or losing a lease ID does not end a hardware access:
 the pool retains the backing, backend, and storage reservation. If a caller
@@ -301,9 +307,16 @@ gate 和底层 owner。`with_cpu_bytes` 不为共享导入提供引用或切片�
 
 是否需要 streaming 缓存维护由后端报告的 `CpuMemoryType` 与设备一致性
 共同推导，调用方不能用布尔值声明缓存策略。写回内存配非一致性设备时，
-新读租约在发布前只 clean CPU 已写字节（此时可能有相容的设备读，不得
-invalidate），写租约的首次准备同样调用真实 provider，写租约退休时再
-交回 CPU 所有权；设备读退休没有读回同步。写回内存配一致性设备，或用
-非缓存属性覆盖所有 CPU 别名时不做 streaming 维护。这些钩子只做真实
-缓存操作，绝不以 fence 冒充；发布和完成屏障仍由驱动负责，并按硬件
-协议证明访问已结束。操作系统的隐式/显式等待策略不属于该 API。
+每一个新的设备读请求都要在地址发布前 clean CPU 已写字节，即使同一
+mapping 的读租约仍在：合法用户态映射可以在旧租约存活时写入，新请求
+不能依赖用户恰好调用同步接口。clean 只发布 CPU 写，不 invalidate——此时
+可能有相容的设备读，而且 invalidate 丢掉的是尚未写到内存的 CPU 脏数据。
+写租约的首次准备同样调用真实 provider，写租约退休时再交回 CPU 所有权；
+设备读退休没有读回同步。写回内存配一致性设备，或用非缓存属性覆盖所有
+CPU 别名时不做 streaming 维护。
+
+字节独占的存储只在 epoch 第一次同步，因为它的租约本身排斥 CPU 写入。
+gate 只约束协作的设备写者和 CPU 会话，不受 gate 约束的共享 CPU 别名仍
+可能写入，内存安全与数据一致性由 provider 和上层 ABI 负责。这些钩子只
+做真实缓存操作，绝不以 fence 冒充；发布和完成屏障仍由驱动负责，并按
+硬件协议证明访问已结束。操作系统的隐式/显式等待策略不属于该 API。

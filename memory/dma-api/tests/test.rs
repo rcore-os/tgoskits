@@ -560,19 +560,17 @@ fn shared_device_reads_share_the_storage_while_writes_keep_it_alone() {
         .unwrap();
     assert_eq!(
         storage.cache_ops(),
-        vec![SharedCacheOp::ForDevice(DmaDirection::ToDevice)],
-        "a repeated read of one mapping reuses the reservation instead of cleaning twice"
+        vec![SharedCacheOp::ForDevice(DmaDirection::ToDevice); 2],
+        "a second read of one mapping reuses the reservation but still cleans the writes a live \
+         userspace alias may make"
     );
     let second_id = second_pool
         .begin_access(&second, DmaDirection::ToDevice)
         .unwrap();
     assert_eq!(
         storage.cache_ops(),
-        vec![
-            SharedCacheOp::ForDevice(DmaDirection::ToDevice),
-            SharedCacheOp::ForDevice(DmaDirection::ToDevice),
-        ],
-        "each new read epoch cleans CPU-written bytes before publication"
+        vec![SharedCacheOp::ForDevice(DmaDirection::ToDevice); 3],
+        "every new shared device read cleans before its address is published"
     );
 
     // A write of the same real storage conflicts with both readers, even
@@ -594,7 +592,7 @@ fn shared_device_reads_share_the_storage_while_writes_keep_it_alone() {
         write_pool.begin_access(&write, DmaDirection::FromDevice),
         Err(DmaAccessError::Busy)
     ));
-    assert_eq!(storage.cache_ops().len(), 2);
+    assert_eq!(storage.cache_ops().len(), 3);
     unsafe { second_pool.retire_after_stop(&second_id) }.unwrap();
 
     // The write epoch runs only after the last reader stopped, and ending it

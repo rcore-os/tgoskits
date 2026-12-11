@@ -227,9 +227,10 @@ impl CacheMaintenance {
 ///
 /// Unlike [`DmaMappingBacking`], this grants no exclusive CPU ownership between
 /// leases and supplies no CPU byte access. Device reads of the same real
-/// storage may be active together, so the streaming hooks below also run
-/// beside other compatible device reads. Device publication and completion
-/// still require the usual driver barriers.
+/// storage may be active together, and a CPU alias outside the gate may write
+/// while they run, so the streaming hooks below must stay memory-safe beside
+/// both. Device publication and completion still require the usual driver
+/// barriers.
 ///
 /// # Safety
 ///
@@ -262,23 +263,28 @@ pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
     fn segments(&self) -> &[DmaSegment];
     fn access_gate(&self) -> &Arc<DmaMemoryAccess>;
 
-    /// Gives write-back shared bytes to the device at the start of an epoch.
+    /// Gives write-back shared bytes to the device before one device request.
     ///
-    /// Called once per storage reservation, before any address of the epoch is
-    /// published, when the CPU memory is write-back and the device is
-    /// non-coherent. It must run the real clean for the whole mapped range at
-    /// the architecture's point of coherency, never a plain fence.
+    /// Called before any address of that request is published, when the CPU
+    /// memory is write-back and the device is non-coherent. It runs for the
+    /// first lease of an epoch and again for every new device read that joins
+    /// live reads of the same reservation, because a CPU alias may have written
+    /// meanwhile. It must run the real clean for the whole mapped range at the
+    /// architecture's point of coherency, never a plain fence.
     ///
     /// # Safety
     ///
-    /// The caller holds a storage reservation that no writer shares, passes an
-    /// allowed direction, and has published no address of this epoch. Only CPU
-    /// written data may be cleaned: a device read epoch may run beside other
-    /// compatible device reads, so invalidating here would discard data those
-    /// reads still need. Every cache line touched by the range, including lines
-    /// shared with neighbouring bytes, must be handled without losing data
-    /// outside the mapping, and any CPU that can cache the storage must keep a
-    /// consistent view rather than a stale or dirty copy.
+    /// The caller holds the storage reservation of this epoch, passes an
+    /// allowed direction, and has published no address of this request. A
+    /// device read epoch may run beside compatible device reads, and ungated
+    /// CPU aliases, including a legitimate userspace mapping, may still write
+    /// these bytes, so the provider must keep them memory-safe and clean only
+    /// CPU-written data: an invalidate here would drop CPU dirty lines that
+    /// have not reached the memory the device reads instead of publishing them.
+    /// Every cache line touched by the range, including lines shared with
+    /// neighbouring bytes, must be handled without losing data outside the
+    /// mapping, and any CPU that can cache the storage must keep a consistent
+    /// view rather than a stale or dirty copy.
     unsafe fn sync_for_device(&self, direction: DmaDirection);
 
     /// Returns write-back shared bytes to the CPU at the end of an epoch.
@@ -480,6 +486,22 @@ impl DmaMapping {
                 self.0.gate.reserve_shared()
             }
             _ => self.0.gate.reserve(),
+        }
+    }
+
+    /// Whether one more device read of this mapping must clean CPU-written
+    /// bytes even though its epoch already holds the reservation.
+    ///
+    /// Only write-back shared bytes behind a non-coherent device qualify. An
+    /// ungated CPU alias, including a legitimate userspace mapping, may write
+    /// while an earlier read lease is still live, so each new device request
+    /// needs its own clean. Byte-exclusive storage keeps one transition per
+    /// epoch because its reservation excludes CPU writing, and coherent or
+    /// non-cacheable bytes never entered an explicit transition.
+    pub(crate) fn shared_read_requires_clean(&self) -> bool {
+        match &self.0.backing {
+            Backing::Shared { cache, .. } => *cache == CacheMaintenance::Explicit,
+            Backing::Owned { .. } | Backing::Imported(_) => false,
         }
     }
 
