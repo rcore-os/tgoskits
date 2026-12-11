@@ -11,7 +11,7 @@ use page_table_generic::*;
 
 mod mocks;
 
-use mocks::{Fram4k, MappingFlags, PteImpl};
+use mocks::{Fram4k, MappingFlags, PteConfig, PteImpl};
 
 static FULL_FLUSHES: AtomicUsize = AtomicUsize::new(0);
 static ADDRESS_FLUSHES: AtomicUsize = AtomicUsize::new(0);
@@ -236,4 +236,409 @@ fn failed_pre_make_sync_republishes_the_old_mapping() {
     ));
     assert_eq!(page_table.query(address).unwrap(), original_mapping);
     assert_eq!(FAILED_PRE_MAKE_RESTORES.load(Ordering::Relaxed), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Whole-leaf attribute replacement.
+//
+// One bounded transaction: preflight every leaf, break with one metadata-wide
+// invalidation over the batch, publish through the same hook. These tests pin
+// the AArch64 EL1 kernel-half geometry, the necessary rejection boundaries and
+// both unconfirmed outcomes.
+// ---------------------------------------------------------------------------
+
+const REPLACE_PAGE: usize = 0x1000;
+const REPLACE_BLOCK: usize = 0x20_0000;
+/// A canonical AArch64 EL1 kernel-half address under 4 KiB, 4-level metadata.
+const REPLACE_KERNEL_VA: usize = 0xffff_8000_4000_0000;
+
+static REPLACE_PREPARES: AtomicUsize = AtomicUsize::new(0);
+static REPLACE_FLUSHES: AtomicUsize = AtomicUsize::new(0);
+static REPLACE_HOOKS: AtomicUsize = AtomicUsize::new(0);
+static REPLACE_REPLACEMENTS: AtomicUsize = AtomicUsize::new(0);
+static REPLACE_FAIL_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// 4 KiB pages with nine index bits per level: the AArch64 EL1 48-bit geometry.
+/// Records the transaction's preflight and flush domain and can fail one chosen
+/// `flush_before_make` call.
+#[derive(Clone, Copy)]
+struct ReplaceMeta;
+
+impl TableMeta for ReplaceMeta {
+    type P = PteImpl;
+
+    const PAGE_SIZE: usize = 0x1000;
+    const LEVEL_BITS: &[usize] = &[9, 9, 9, 9];
+    const MAX_BLOCK_LEVEL: usize = 3;
+
+    fn flush(_vaddr: Option<VirtAddr>) {}
+
+    fn prepare_break_before_make() -> page_table_generic::PagingResult {
+        REPLACE_PREPARES.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn flush_before_make(_vaddr: VirtAddr, _page_size: usize) -> page_table_generic::PagingResult {
+        let call = REPLACE_FLUSHES.fetch_add(1, Ordering::Relaxed) + 1;
+        if call == REPLACE_FAIL_AT.load(Ordering::Relaxed) {
+            Err(PagingError::BreakBeforeMakeShootdownFailed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Metadata whose architecture cannot confirm the break-before-make domain.
+#[derive(Clone, Copy)]
+struct UnavailableBreakBeforeMakeMeta;
+
+impl TableMeta for UnavailableBreakBeforeMakeMeta {
+    type P = PteImpl;
+
+    const PAGE_SIZE: usize = 0x1000;
+    const LEVEL_BITS: &[usize] = &[9, 9, 9, 9];
+    const MAX_BLOCK_LEVEL: usize = 3;
+
+    fn flush(_vaddr: Option<VirtAddr>) {}
+
+    fn prepare_break_before_make() -> page_table_generic::PagingResult {
+        Err(PagingError::BreakBeforeMakeDomainUnavailable)
+    }
+
+    fn flush_before_make(_vaddr: VirtAddr, _page_size: usize) -> page_table_generic::PagingResult {
+        REPLACE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn reset_replace_state() {
+    REPLACE_PREPARES.store(0, Ordering::Relaxed);
+    REPLACE_FLUSHES.store(0, Ordering::Relaxed);
+    REPLACE_HOOKS.store(0, Ordering::Relaxed);
+    REPLACE_REPLACEMENTS.store(0, Ordering::Relaxed);
+    REPLACE_FAIL_AT.store(usize::MAX, Ordering::Relaxed);
+}
+
+/// Counts one replacement decision and keeps the observed configuration.
+fn assume_replacement(config: PteConfig) -> PagingResult<PteConfig> {
+    REPLACE_REPLACEMENTS.fetch_add(1, Ordering::Relaxed);
+    Ok(config)
+}
+
+/// Maps two adjacent base pages that no block leaf covers.
+fn map_two_pages(
+    page_table: &mut PageTable<ReplaceMeta, Fram4k>,
+    first: VirtAddr,
+    physical: PhysAddr,
+) {
+    let read_write: PteConfig = (MappingFlags::READ | MappingFlags::WRITE).into();
+    page_table
+        .map_page(first, physical, REPLACE_PAGE, read_write)
+        .unwrap();
+    page_table
+        .map_page(
+            first + REPLACE_PAGE,
+            physical + REPLACE_PAGE,
+            REPLACE_PAGE,
+            read_write,
+        )
+        .unwrap();
+}
+
+#[test]
+fn leaf_replacement_walks_the_aarch64_el1_kernel_half() {
+    let _lock = FLUSH_TEST_LOCK.lock().unwrap();
+    reset_replace_state();
+    let mut page_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let first = VirtAddr::from_usize(REPLACE_KERNEL_VA);
+    let second = first + REPLACE_PAGE;
+    let physical = PhysAddr::from_usize(0x40_0000);
+    // A hardware walk indexes the low 48 bits only. Rebuilding entry addresses
+    // from zero -- what this call must never do -- would compare this low alias
+    // against the request and reject a legitimate kernel-half replacement.
+    assert_ne!(
+        VirtAddr::from_usize(REPLACE_KERNEL_VA & 0x0000_ffff_ffff_ffff),
+        first
+    );
+    map_two_pages(&mut page_table, first, physical);
+    let first_original = page_table.query(first).unwrap();
+    let second_original = page_table.query(second).unwrap();
+    reset_replace_state();
+
+    let mut scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    scratch.try_reserve(2).unwrap();
+    unsafe {
+        page_table
+            .replace_whole_leaf_attributes(
+                first,
+                physical,
+                2 * REPLACE_PAGE,
+                &mut scratch,
+                |config| {
+                    Ok(PteConfig {
+                        writable: false,
+                        dirty: false,
+                        ..config
+                    })
+                },
+                || {
+                    // Every old leaf is still live; nothing was invalidated yet.
+                    assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 0);
+                    REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+    }
+
+    assert_eq!(REPLACE_HOOKS.load(Ordering::Relaxed), 1);
+    assert_eq!(REPLACE_PREPARES.load(Ordering::Relaxed), 1);
+    // One batch-wide break flush plus one publication flush.
+    assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 2);
+    assert!(scratch.is_empty());
+    for (vaddr, original) in [(first, first_original), (second, second_original)] {
+        let (paddr, config, size) = page_table.query(vaddr).unwrap();
+        assert_eq!(paddr, original.0);
+        assert_eq!(size, original.2);
+        assert_eq!(size, REPLACE_PAGE);
+        assert!(config.read);
+        assert!(!config.writable);
+    }
+}
+
+#[test]
+fn leaf_replacement_rejects_incomplete_requests_before_any_change() {
+    let _lock = FLUSH_TEST_LOCK.lock().unwrap();
+    reset_replace_state();
+    let hook = || {
+        REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+    };
+    let mut page_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let first = VirtAddr::from_usize(REPLACE_KERNEL_VA);
+    let physical = PhysAddr::from_usize(0x40_0000);
+    map_two_pages(&mut page_table, first, physical);
+    let originals = [
+        page_table.query(first).unwrap(),
+        page_table.query(first + REPLACE_PAGE).unwrap(),
+    ];
+    reset_replace_state();
+    let mut scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    scratch.try_reserve(2).unwrap();
+
+    // The second page's frame claimed for the first leaf.
+    let result = unsafe {
+        page_table.replace_whole_leaf_attributes(
+            first,
+            PhysAddr::from_usize(physical.as_usize() + REPLACE_PAGE),
+            2 * REPLACE_PAGE,
+            &mut scratch,
+            assume_replacement,
+            hook,
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(LeafReplacementError::NotStarted(
+            PagingError::InvalidRange { .. }
+        ))
+    ));
+
+    assert_eq!(
+        [
+            page_table.query(first).unwrap(),
+            page_table.query(first + REPLACE_PAGE).unwrap()
+        ],
+        originals
+    );
+    // The physical-address mismatch is rejected before any leaf decision.
+    assert_eq!(REPLACE_REPLACEMENTS.load(Ordering::Relaxed), 0);
+
+    // The last base page of a 2 MiB block is not a whole leaf.
+    let mut block_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let block_paddr = PhysAddr::from_usize(0x1000_0000);
+    block_table
+        .map(&MapConfig {
+            vaddr: first,
+            paddr: block_paddr,
+            size: REPLACE_BLOCK,
+            pte: MappingFlags::READ.into(),
+            allow_huge: true,
+            flush: false,
+        })
+        .unwrap();
+    let block_original = block_table.query(first).unwrap();
+    let mut block_scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    block_scratch.try_reserve(1).unwrap();
+    let result = unsafe {
+        block_table.replace_whole_leaf_attributes(
+            first + (REPLACE_BLOCK - REPLACE_PAGE),
+            PhysAddr::from_usize(block_paddr.as_usize() + REPLACE_BLOCK - REPLACE_PAGE),
+            REPLACE_PAGE,
+            &mut block_scratch,
+            assume_replacement,
+            hook,
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(LeafReplacementError::NotStarted(
+            PagingError::InvalidRange { .. }
+        ))
+    ));
+    assert_eq!(block_table.query(first).unwrap(), block_original);
+    assert_eq!(REPLACE_REPLACEMENTS.load(Ordering::Relaxed), 0);
+
+    // An architecture that cannot confirm the break-before-make domain.
+    let mut unavailable = PageTable::<UnavailableBreakBeforeMakeMeta, Fram4k>::new(Fram4k).unwrap();
+    unavailable
+        .map_page(first, physical, REPLACE_PAGE, MappingFlags::READ.into())
+        .unwrap();
+    let unavailable_original = unavailable.query(first).unwrap();
+    let mut unavailable_scratch = LeafReplacementScratch::<UnavailableBreakBeforeMakeMeta>::new();
+    unavailable_scratch.try_reserve(1).unwrap();
+    let result = unsafe {
+        unavailable.replace_whole_leaf_attributes(
+            first,
+            physical,
+            REPLACE_PAGE,
+            &mut unavailable_scratch,
+            assume_replacement,
+            hook,
+        )
+    };
+    assert_eq!(
+        result,
+        Err(LeafReplacementError::NotStarted(
+            PagingError::BreakBeforeMakeDomainUnavailable
+        ))
+    );
+    assert_eq!(unavailable.query(first).unwrap(), unavailable_original);
+
+    // A reservation for one leaf cannot cover two leaves. The decision for the
+    // first leaf may already have run, but nothing is recorded or published.
+    let mut short = LeafReplacementScratch::<ReplaceMeta>::new();
+    short.try_reserve(1).unwrap();
+    let result = unsafe {
+        page_table.replace_whole_leaf_attributes(
+            first,
+            physical,
+            2 * REPLACE_PAGE,
+            &mut short,
+            assume_replacement,
+            hook,
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(LeafReplacementError::NotStarted(PagingError::NoMemory))
+    ));
+    assert_eq!(
+        [
+            page_table.query(first).unwrap(),
+            page_table.query(first + REPLACE_PAGE).unwrap()
+        ],
+        originals
+    );
+
+    // Nothing was invalidated or published by any rejection.
+    assert_eq!(REPLACE_HOOKS.load(Ordering::Relaxed), 0);
+    assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 0);
+    assert!(scratch.is_empty() && short.is_empty() && block_scratch.is_empty());
+}
+
+#[test]
+fn leaf_replacement_keeps_leaves_invalid_when_the_break_flush_fails() {
+    let _lock = FLUSH_TEST_LOCK.lock().unwrap();
+    reset_replace_state();
+    let mut page_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let first = VirtAddr::from_usize(REPLACE_KERNEL_VA);
+    let physical = PhysAddr::from_usize(0x40_0000);
+    map_two_pages(&mut page_table, first, physical);
+    reset_replace_state();
+    REPLACE_FAIL_AT.store(1, Ordering::Relaxed);
+
+    let mut scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    scratch.try_reserve(2).unwrap();
+    let result = unsafe {
+        page_table.replace_whole_leaf_attributes(
+            first,
+            physical,
+            2 * REPLACE_PAGE,
+            &mut scratch,
+            |config| {
+                Ok(PteConfig {
+                    writable: false,
+                    ..config
+                })
+            },
+            || {
+                REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+    };
+
+    assert_eq!(
+        result,
+        Err(LeafReplacementError::Unconfirmed(
+            PagingError::BreakBeforeMakeShootdownFailed
+        ))
+    );
+    // No replacement may be published after an incomplete invalidation, and the
+    // old translation must not come back either.
+    assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 1);
+    assert!(!page_table.is_mapped(first));
+    assert!(!page_table.is_mapped(first + REPLACE_PAGE));
+    assert!(scratch.is_empty());
+}
+
+#[test]
+fn leaf_replacement_is_unconfirmed_after_the_publication_flush_fails() {
+    let _lock = FLUSH_TEST_LOCK.lock().unwrap();
+    reset_replace_state();
+    let mut page_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let first = VirtAddr::from_usize(REPLACE_KERNEL_VA);
+    let physical = PhysAddr::from_usize(0x40_0000);
+    map_two_pages(&mut page_table, first, physical);
+    reset_replace_state();
+    REPLACE_FAIL_AT.store(2, Ordering::Relaxed);
+
+    let mut scratch = LeafReplacementScratch::<ReplaceMeta>::new();
+    scratch.try_reserve(2).unwrap();
+    let result = unsafe {
+        page_table.replace_whole_leaf_attributes(
+            first,
+            physical,
+            2 * REPLACE_PAGE,
+            &mut scratch,
+            |config| {
+                Ok(PteConfig {
+                    writable: false,
+                    ..config
+                })
+            },
+            || {
+                REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+    };
+
+    assert_eq!(
+        result,
+        Err(LeafReplacementError::Unconfirmed(
+            PagingError::BreakBeforeMakeShootdownFailed
+        ))
+    );
+    assert_eq!(REPLACE_FLUSHES.load(Ordering::Relaxed), 2);
+    // The new descriptors are installed; only their publication is unconfirmed.
+    let (paddr, config, size) = page_table.query(first).unwrap();
+    assert_eq!(paddr, physical);
+    assert_eq!(size, REPLACE_PAGE);
+    assert!(!config.writable);
+    let (paddr, config, size) = page_table.query(first + REPLACE_PAGE).unwrap();
+    assert_eq!(
+        paddr,
+        PhysAddr::from_usize(physical.as_usize() + REPLACE_PAGE)
+    );
+    assert_eq!(size, REPLACE_PAGE);
+    assert!(!config.writable);
+    assert!(scratch.is_empty());
 }
