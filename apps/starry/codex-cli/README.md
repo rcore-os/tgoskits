@@ -1,6 +1,6 @@
 # StarryOS Codex CLI Example
 
-这个目录提供 StarryOS x86_64 QEMU 中运行 Codex CLI 的手动示例。它不是 `test-suit/starryos` 用例，也不会进入 CI；下载 Codex CLI、注入 rootfs、在线请求模型都只会在用户显式执行本目录脚本或 QEMU 配置时发生。
+这个目录提供 StarryOS x86_64 QEMU 中运行 Codex CLI 的 app。默认配置执行离线 smoke，供 nightly 使用；在线模型请求和模拟 API 功能回归使用各自的显式入口，真实 API 请求不放入 nightly。
 
 ## 准备 Codex Rootfs
 
@@ -39,6 +39,69 @@ cargo xtask starry qemu \
 ```text
 STARRY_CODEX_STAGE_G_CODEX_HELP_PASSED
 ```
+
+## 非交互功能回归
+
+`tests/run.py` 启动本地模拟 Responses API，再运行真实的 Codex 0.115.0。
+模型依次要求 Codex 读取和搜索文件、通过 `apply_patch` 编辑文件并创建脚本、
+执行脚本和检查 diff、git 提交、请求本地 HTTP 资源。模拟服务核对每次工具结果，
+`tests/noninteractive.sh` 再检查真实文件、脚本输出和 git 历史。
+模型只回复“已完成”不能使测试通过。
+
+### Linux 基线
+
+先使用前面的资产准备脚本取得固定版本的 `codex` 和 `rg`，再运行共同测试。
+Python 3 只用于宿主机上的模拟服务，不需要在客机里安装。
+两端都需要 `git`、`rg`、`timeout` 和 `curl` 或 `wget`。
+
+```bash
+python3 apps/starry/codex-cli/tests/run.py \
+  --platform linux \
+  --codex target/codex/assets/codex \
+  --output-dir target/codex/test-results/linux
+```
+
+### StarryOS 对比
+
+同一个 shell 测试经 `prebuild.sh` 注入客机。驱动程序启动模拟服务，
+再通过现有 `cargo xtask starry app qemu` 入口选择
+`qemu-x86_64-noninteractive.toml`，只启动一次 QEMU。
+客机使用 `10.0.2.2` 访问宿主机服务，因此测试驱动和 QEMU 应在同一宿主环境中运行。
+
+```bash
+python3 apps/starry/codex-cli/tests/run.py \
+  --platform starry \
+  --output-dir target/codex/test-results/starry
+```
+
+两边都要求六次模型请求、五次工具调用、HTTP 资源实际被请求以及客机或宿主脚本的
+全部后置条件成功，最终输出 `CODEX_NONINTERACTIVE_SUITE_PASSED platform=...`。
+每次运行在输出目录下创建独立子目录，保存 `run.log`、`requests.jsonl` 和 `result.json`。
+任一步失败均返回非零，不把超时或缺少工具结果当作跳过。
+Codex 子进程另设 120 秒上限，超时后打印已收集的 JSON 进度和错误日志。
+
+测试使用独立 `CODEX_HOME` 和临时 git 仓库，不需要真实 API 或登录文件。
+它沿用现有在线示例的 `--dangerously-bypass-approvals-and-sandbox`，
+验证结果不代表默认 Linux sandbox 已适配。
+
+## 交互终端回归
+
+`--tui` 用同一个模拟服务验证交互模式。`tests/tui.c` 在伪终端中启动 Codex，
+等界面就绪后送入两轮文本，检查两次回复确实出现在终端输出里。
+第二轮要求保留第一轮对话上下文，并实际执行一条写文件的 shell 命令。
+用 `/exit` 退出后，驱动对比启动前后的终端属性，测试脚本核对命令写出的文件内容。
+
+```bash
+python3 apps/starry/codex-cli/tests/run.py --platform linux --tui \
+  --codex target/codex/assets/codex --output-dir target/codex/test-results/linux-tui
+python3 apps/starry/codex-cli/tests/run.py --platform starry --tui \
+  --output-dir target/codex/test-results/starry-tui
+```
+
+Linux 使用系统 C 编译器，StarryOS 使用开发容器中的 `x86_64-linux-musl-gcc`。
+两端使用相同的终端驱动。模拟服务须收到三次请求，最后输出
+`CODEX_TUI_SUITE_PASSED platform=...`。这里检查基本交互、命令执行和退出恢复，
+终端缩放、Ctrl+C 中断和默认沙箱仍待单独验证。
 
 ## 在线仓库 Demo
 
@@ -106,4 +169,10 @@ codex exec \
 
 ## 边界
 
-这个 example 只声明 x86_64 QEMU 下的手动演示流程。它不覆盖 Codex TUI、默认 Linux sandbox、CI 在线请求模型，或其他架构上的 Codex CLI。
+当前提供 x86_64 QEMU 离线 smoke、显式执行的模拟 API 非交互和 TUI 回归，以及手动在线 demo。
+默认 Linux sandbox、CI 真实模型请求和其他架构上的 Codex CLI 仍未覆盖。
+
+初次验证时有一次复跑在读取文件、完成 `apply_patch` 后停住，最终触发 420 秒客机超时。
+后续带进度日志、文件输出捕获和进程监测的对照均通过，但尚未确定这次停顿的根因，
+本轮没有据此修改内核。后续复现时应保留模型往返记录及 Codex JSON 日志，
+不能用重跑通过的结果替代失败记录。

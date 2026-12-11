@@ -87,6 +87,13 @@ install_codex_assets() {
 
     mkdir -p "$asset_dir"
 
+    if [[ -x "$asset_dir/codex" && -x "$asset_dir/rg" ]] &&
+        verify_sha256 "$codex_sha256" "$asset_dir/codex" &&
+        verify_sha256 "$rg_sha256" "$asset_dir/rg"; then
+        echo "Using verified Codex CLI assets in $asset_dir"
+        return
+    fi
+
     echo "Preparing Codex CLI assets from npm package $package"
     local pack_output tarball codex_src rg_src
     pack_output="$(npm pack "$package" --pack-destination "$tmp_dir" --silent)"
@@ -128,6 +135,27 @@ populate_overlay() {
 
     install -Dm0755 "$codex_bin" "$overlay_dir/usr/local/bin/codex"
     install -Dm0755 "$rg_bin" "$overlay_dir/usr/local/bin/rg"
+    install -Dm0755 "$app_dir/tests/noninteractive.sh" \
+        "$overlay_dir/usr/bin/codex-noninteractive.sh"
+
+    if [[ -n "${CODEX_TEST_API_URL:-}" ]]; then
+        : "${CODEX_TEST_TOKEN:?CODEX_TEST_TOKEN is required for the mock API test}"
+        mkdir -p "$overlay_dir/etc"
+        {
+            printf 'export CODEX_TEST_API_URL=%s\n' "$(shell_quote "$CODEX_TEST_API_URL")"
+            printf 'export CODEX_TEST_TOKEN=%s\n' "$(shell_quote "$CODEX_TEST_TOKEN")"
+            printf 'export CODEX_BIN=/usr/local/bin/codex\n'
+            printf 'export CODEX_TEST_BIN_DIR=/usr/local/bin\n'
+        } > "$overlay_dir/etc/codex-test-env"
+        if [[ "${CODEX_TEST_TUI:-}" == 1 ]]; then
+            x86_64-linux-musl-gcc -static -O2 -Wall -Wextra -Werror \
+                "$app_dir/tests/tui.c" -o "$overlay_dir/usr/bin/codex-tui-drive"
+        fi
+        # Mock runs use a fresh CODEX_HOME and must not inject real credentials.
+        auth_json=""
+        proxy_url=""
+        env_file=""
+    fi
 
     install -Dm0755 /dev/stdin "$overlay_dir/usr/bin/codex-offline-smoke.sh" <<\SMOKEEOF
 #!/bin/sh
