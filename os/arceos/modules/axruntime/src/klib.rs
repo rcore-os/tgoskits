@@ -9,13 +9,19 @@
 //! shims expected by consumers. Documentation here focuses on the behavior
 //! and expectations of each exported function.
 
+use alloc::boxed::Box;
+#[cfg(feature = "paging")]
+use core::mem::MaybeUninit;
 use core::{ptr::NonNull, time::Duration};
 
+#[cfg(feature = "paging")]
+use ax_alloc::PageSegment;
 #[cfg(feature = "paging")]
 use ax_memory_addr::MemoryAddr;
 use axklib::{
     BoxedIrqHandler, ConcurrentBoxedIrqHandler, DmaCoherentMappingOutcome, IrqCpuId, IrqCpuMask,
-    IrqError, IrqHandle, IrqId, KlibError, KlibResult, PhysAddr, VirtAddr, klib::impl_trait,
+    IrqError, IrqHandle, IrqId, KlibError, KlibResult, PageRequest, PhysAddr, VirtAddr,
+    dma::NonCacheableDmaOwner, klib::impl_trait,
 };
 
 struct KlibImpl;
@@ -120,6 +126,62 @@ fn dma_cache_range(op: ax_hal::mem::DCacheOp, addr: VirtAddr, size: usize) {
     ax_hal::mem::dcache_range(op, addr, size);
 }
 
+/// Non-cacheable DMA backing whose only owner is the lease the kernel produced.
+///
+/// The wrapper adds no attribute of its own. The run it reports was already converted by
+/// the provider that produced the lease, so this value never turns write-back pages into
+/// non-cacheable ones and never keeps a second alias of the extent.
+#[cfg(feature = "paging")]
+struct NonCacheableLeaseOwner {
+    /// The single owner of the converted leaves.
+    lease: ax_mm::NonCacheableAllocation,
+}
+
+#[cfg(feature = "paging")]
+fn allocate_non_cacheable_owner(request: PageRequest) -> KlibResult<Box<dyn NonCacheableDmaOwner>> {
+    // The wrapper is reserved before the kernel is asked for a run. Once a lease exists
+    // only its own release may give the extent back, so no allocation may fail afterwards
+    // and strand an extent that nothing here can return.
+    let mut slot: Box<MaybeUninit<NonCacheableLeaseOwner>> =
+        Box::try_new_uninit().map_err(|_| KlibError::NoMemory)?;
+    let lease = ax_mm::allocate_non_cacheable(request).map_err(map_mm_error)?;
+    slot.write(NonCacheableLeaseOwner { lease });
+    // SAFETY: the slot was written exactly once above and held no value before it, so the
+    // box now contains one initialized owner and no uninitialized byte is read. The
+    // unsizing to the trait object below only changes the type of that same box.
+    Ok(unsafe { slot.assume_init() })
+}
+
+// SAFETY: the run and the release path below are the lease's own, and neither is
+// re-derived here.
+//
+// - `segment` reports the run the lease was converted for and nothing else: the lease
+//   keeps exactly the requested pages, never the leaf padding around them, and their
+//   addresses are the canonical non-cacheable direct-map mappings the conversion left in
+//   place.
+// - `release` is the only path that returns the extent, and it is the lease's own release.
+//   A dropped wrapper therefore neither restores the attributes nor hands the pages to
+//   anything else: `NonCacheableAllocation` quarantines a run dropped without release,
+//   which is the isolation the DMA backend relies on when no handle matches.
+// - a refused release stays quarantined inside the lease and is only reported here. This
+//   wrapper retries nothing and never recycles the extent.
+#[cfg(feature = "paging")]
+unsafe impl NonCacheableDmaOwner for NonCacheableLeaseOwner {
+    fn segment(&self) -> PageSegment {
+        self.lease.segment()
+    }
+
+    unsafe fn release(self: Box<Self>) -> KlibResult {
+        let Self { lease } = *self;
+        // SAFETY: the caller of this method proves that the device that used the run is
+        // stopped, that no CPU and no other mapping reaches it and that no published
+        // handle of the extent is left. That is exactly the proof
+        // `NonCacheableAllocation::release` needs, so it is forwarded unchanged; this
+        // wrapper owns no access to the run and keeps no copy of its extent.
+        unsafe { lease.release() }.map_err(map_mm_error)
+    }
+}
+
 impl_trait! {
     impl Klib for KlibImpl {
         /// Map a physical region by delegating to the memory manager (`axmm`).
@@ -160,6 +222,27 @@ impl_trait! {
 
         fn dma_cache_clean_invalidate(addr: VirtAddr, size: usize) {
             dma_cache_range(ax_hal::mem::DCacheOp::CleanInvalidate, addr, size);
+        }
+
+        /// Allocates one non-cacheable run from the provider this kernel installed.
+        ///
+        /// `ax-mm` owns the one capability that may convert direct-map leaves and the
+        /// proof behind it, so this bridge performs no attribute switch of its own: it
+        /// asks the provider and wraps the lease it receives. Without a provider the
+        /// request is refused as unsupported instead of being served with write-back
+        /// pages, an uncached alias of them or a fixed pool.
+        fn dma_alloc_non_cacheable(
+            request: PageRequest,
+        ) -> KlibResult<Box<dyn NonCacheableDmaOwner>> {
+            #[cfg(feature = "paging")]
+            {
+                allocate_non_cacheable_owner(request)
+            }
+            #[cfg(not(feature = "paging"))]
+            {
+                let _ = request;
+                Err(KlibError::Unsupported)
+            }
         }
 
         fn mem_map_dma_coherent_uncached(
