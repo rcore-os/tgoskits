@@ -22,9 +22,10 @@ add_custom_command(
 add_custom_target(kexec-target ALL DEPENDS "${KEXEC_TARGET_ELF}")
 
 add_executable(starry-kexec-abi src/main.c)
+target_link_options(starry-kexec-abi PRIVATE -static)
 target_compile_options(starry-kexec-abi PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(starry-kexec-abi PRIVATE)
 add_dependencies(starry-kexec-abi kexec-target)
 set_target_properties(starry-kexec-abi PROPERTIES OUTPUT_NAME kexec-abi)
-install(TARGETS starry-kexec-abi RUNTIME DESTINATION bin)
-install(FILES "${KEXEC_TARGET_ELF}" DESTINATION share/kexec RENAME target.elf)
+install(TARGETS starry-kexec-abi RUNTIME DESTINATION usr/bin)
+install(FILES "${KEXEC_TARGET_ELF}" DESTINATION usr/share/kexec RENAME target.elf)

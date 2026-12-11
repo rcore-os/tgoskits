@@ -23,8 +23,9 @@ add_custom_target(kexec-unsupported-target ALL DEPENDS "${KEXEC_TARGET_ELF}")
 
 add_executable(starry-kexec-unsupported
     "${CMAKE_CURRENT_LIST_DIR}/../../kexec-abi/c/src/main.c")
+target_link_options(starry-kexec-unsupported PRIVATE -static)
 target_compile_options(starry-kexec-unsupported PRIVATE -Wall -Wextra -Werror)
 add_dependencies(starry-kexec-unsupported kexec-unsupported-target)
 set_target_properties(starry-kexec-unsupported PROPERTIES OUTPUT_NAME kexec-abi)
-install(TARGETS starry-kexec-unsupported RUNTIME DESTINATION bin)
-install(FILES "${KEXEC_TARGET_ELF}" DESTINATION share/kexec RENAME target.elf)
+install(TARGETS starry-kexec-unsupported RUNTIME DESTINATION usr/bin)
+install(FILES "${KEXEC_TARGET_ELF}" DESTINATION usr/share/kexec RENAME target.elf)

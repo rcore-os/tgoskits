@@ -21,8 +21,9 @@ add_custom_target(kexec-its-target ALL DEPENDS "${KEXEC_TARGET_ELF}")
 
 add_executable(starry-kexec-its
     "${CMAKE_CURRENT_LIST_DIR}/../../kexec-abi/c/src/main.c")
+target_link_options(starry-kexec-its PRIVATE -static)
 target_compile_options(starry-kexec-its PRIVATE -Wall -Wextra -Werror)
 add_dependencies(starry-kexec-its kexec-its-target)
 set_target_properties(starry-kexec-its PROPERTIES OUTPUT_NAME kexec-abi)
-install(TARGETS starry-kexec-its RUNTIME DESTINATION bin)
-install(FILES "${KEXEC_TARGET_ELF}" DESTINATION share/kexec RENAME target.elf)
+install(TARGETS starry-kexec-its RUNTIME DESTINATION usr/bin)
+install(FILES "${KEXEC_TARGET_ELF}" DESTINATION usr/share/kexec RENAME target.elf)
