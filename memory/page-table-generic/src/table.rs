@@ -2564,6 +2564,7 @@ enum LeafDecision<C> {
 struct WholeLeafRange {
     start_vaddr: VirtAddr,
     start_paddr: PhysAddr,
+    size: usize,
     end_vaddr: VirtAddr,
 }
 
@@ -2605,6 +2606,7 @@ fn whole_leaf_range<T: TableMeta>(
     Ok(WholeLeafRange {
         start_vaddr,
         start_paddr,
+        size,
         end_vaddr: VirtAddr::from_usize(end),
     })
 }
@@ -2733,6 +2735,101 @@ fn collect_whole_leaves<T: TableMeta, A: FrameAllocator>(
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
+    /// Runs the phases every whole-leaf transaction shares.
+    ///
+    /// The caller holds the page-table writer authority for the whole call and has
+    /// already validated the request arithmetic through [`whole_leaf_range`].
+    /// This helper applies the metadata's address-width rule and then captures
+    /// every covered leaf before any descriptor changes, so a rejection returns
+    /// [`LeafReplacementError::NotStarted`] with the mapping untouched. The
+    /// architecture preflight then runs, `before_break` runs exactly once with
+    /// every old leaf still live, every captured leaf is cleared, and one
+    /// [`TableMeta::flush_before_make`] covers the whole request range.
+    ///
+    /// `Ok` is returned only after that invalidation completed, with `scratch`
+    /// still holding the captured leaves: the caller decides what follows the
+    /// break (install replacements, or report the withdrawn extent) and empties
+    /// the scratch itself. Every error path empties it. A failed flush reports
+    /// [`LeafReplacementError::Unconfirmed`] with every captured leaf left
+    /// cleared, because this helper never restores a descriptor.
+    ///
+    /// This is the only place that orders capture, preflight, maintenance, clear
+    /// and the break flush, so the replacement and revocation entry points cannot
+    /// drift apart. `operation` only names the entry point in the address-width
+    /// diagnostic.
+    fn begin_whole_leaf_break(
+        &mut self,
+        range: &WholeLeafRange,
+        scratch: &mut LeafReplacementScratch<T>,
+        mut capture: impl FnMut(PteConfigOf<T>) -> PagingResult<LeafDecision<PteConfigOf<T>>>,
+        before_break: impl FnOnce(),
+        operation: &'static str,
+    ) -> Result<(), LeafReplacementError> {
+        scratch.reset();
+        // Reuse the metadata's own width rule instead of inventing one: strict
+        // metadata rejects an address the hardware could not form.
+        self.validate_address_width(range.start_vaddr, range.size, operation)
+            .map_err(LeafReplacementError::NotStarted)?;
+
+        let mut cursor = range.start_vaddr;
+        if let Err(error) = collect_whole_leaves(
+            &mut self.root,
+            Frame::<T, A>::PT_LEVEL,
+            range,
+            range.end_vaddr,
+            &mut cursor,
+            scratch,
+            &mut capture,
+        ) {
+            scratch.reset();
+            return Err(LeafReplacementError::NotStarted(error));
+        }
+        if cursor != range.end_vaddr {
+            // Every covered entry either advances the cursor or fails, so this
+            // guards the "exactly covers" rule rather than a reachable state.
+            scratch.reset();
+            return Err(LeafReplacementError::NotStarted(
+                PagingError::invalid_range(
+                    "Whole-leaf transaction range is not covered by live leaves",
+                ),
+            ));
+        }
+
+        // Architecture preflight: metadata that cannot confirm the
+        // break-before-make domain reports it here, before any descriptor is
+        // touched, and the mapping is still complete.
+        if let Err(error) = T::prepare_break_before_make() {
+            scratch.reset();
+            return Err(LeafReplacementError::NotStarted(error));
+        }
+
+        // The caller quiesces externally managed state with every old leaf still
+        // live. It runs exactly once, after the preflight succeeded.
+        before_break();
+
+        // Break: every captured leaf becomes invalid. Nothing is reclaimed; this
+        // layer never owned the physical frames.
+        for (leaf, _) in scratch.slots() {
+            // SAFETY: `leaf` still designates the descriptor captured above, in a
+            // frame this call owns. Clearing it is the documented writer
+            // operation on that frame.
+            unsafe {
+                let mut cleared = leaf.as_ptr().read();
+                cleared.clear();
+                leaf.as_ptr().write(cleared);
+            }
+        }
+
+        if let Err(error) = T::flush_before_make(range.start_vaddr, range.size) {
+            // The mapping is already broken. Reporting the transaction as
+            // complete without a completed pre-make invalidation could revive a
+            // stale translation, so every leaf stays invalid.
+            scratch.reset();
+            return Err(LeafReplacementError::Unconfirmed(error));
+        }
+        Ok(())
+    }
+
     /// Replaces the attributes of every live leaf covering
     /// `start_vaddr..start_vaddr + size` as one bounded transaction.
     ///
@@ -2839,72 +2936,16 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         replacement: impl FnMut(PteConfigOf<T>) -> PagingResult<PteConfigOf<T>>,
         before_break: impl FnOnce(),
     ) -> Result<(), LeafReplacementError> {
-        scratch.reset();
+        let mut replacement = replacement;
         let range = whole_leaf_range::<T>(start_vaddr, start_paddr, size)
             .map_err(LeafReplacementError::NotStarted)?;
-        // Reuse the metadata's own width rule instead of inventing one: strict
-        // metadata rejects an address the hardware could not form.
-        self.validate_address_width(start_vaddr, size, "replace_whole_leaf_attributes")
-            .map_err(LeafReplacementError::NotStarted)?;
-
-        let mut replacement = replacement;
-        let mut capture = |config: PteConfigOf<T>| -> PagingResult<LeafDecision<PteConfigOf<T>>> {
-            replacement(config).map(LeafDecision::Replace)
-        };
-        let mut cursor = start_vaddr;
-        if let Err(error) = collect_whole_leaves(
-            &mut self.root,
-            Frame::<T, A>::PT_LEVEL,
+        self.begin_whole_leaf_break(
             &range,
-            range.end_vaddr,
-            &mut cursor,
             scratch,
-            &mut capture,
-        ) {
-            scratch.reset();
-            return Err(LeafReplacementError::NotStarted(error));
-        }
-        if cursor != range.end_vaddr {
-            // Every covered entry either advances the cursor or fails, so this
-            // guards the "exactly covers" rule rather than a reachable state.
-            scratch.reset();
-            return Err(LeafReplacementError::NotStarted(
-                PagingError::invalid_range("Leaf replacement range is not covered by live leaves"),
-            ));
-        }
-
-        // Architecture preflight: metadata that cannot confirm the
-        // break-before-make domain reports it here, before any descriptor is
-        // touched, and the mapping is still complete.
-        if let Err(error) = T::prepare_break_before_make() {
-            scratch.reset();
-            return Err(LeafReplacementError::NotStarted(error));
-        }
-
-        // The caller quiesces externally managed state with every old leaf still
-        // live. It runs exactly once, after the preflight succeeded.
-        before_break();
-
-        // Break: all old leaves become invalid before any replacement exists.
-        // Nothing is reclaimed; this layer never owned the physical frames.
-        for (leaf, _) in scratch.slots() {
-            // SAFETY: `leaf` still designates the descriptor captured above, in a
-            // frame this call owns. Clearing it is the documented writer
-            // operation on that frame.
-            unsafe {
-                let mut cleared = leaf.as_ptr().read();
-                cleared.clear();
-                leaf.as_ptr().write(cleared);
-            }
-        }
-
-        if let Err(error) = T::flush_before_make(start_vaddr, size) {
-            // The old mapping is already broken. Publishing a replacement
-            // without a completed pre-make invalidation could revive a stale
-            // translation, so every leaf stays invalid.
-            scratch.reset();
-            return Err(LeafReplacementError::Unconfirmed(error));
-        }
+            |config| replacement(config).map(LeafDecision::Replace),
+            before_break,
+            "replace_whole_leaf_attributes",
+        )?;
 
         // Make: the pre-make invalidation is complete, so the new descriptors
         // may become visible.
@@ -2940,29 +2981,30 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     /// intermediate directories stay linked, so a later mapping through the same
     /// path reuses them instead of allocating a new hierarchy.
     ///
-    /// # Ordering and failure
+    /// # Ordering
     ///
-    /// 1. The request is validated and every covered leaf is captured for
-    ///    inspection only, so a rejection returns
-    ///    [`LeafReplacementError::NotStarted`] with every descriptor, page-table
-    ///    frame and cached translation still describing the original mapping.
-    /// 2. [`TableMeta::prepare_break_before_make`] runs as the architecture's
-    ///    preflight; its error is reported as `NotStarted`, never swallowed.
-    /// 3. `before_break` runs exactly once, with every old leaf still live, for
-    ///    the work the caller's architecture needs before the break: it may read
-    ///    the call stack, read metadata prepared outside the lock, and perform
-    ///    cache maintenance over the frames being withdrawn. It must not re-enter
-    ///    this page table and must not publish or activate any access to the
-    ///    withdrawn extent.
-    /// 4. Every captured leaf is cleared, then [`TableMeta::flush_before_make`] is
-    ///    called once for the whole request range, not once per leaf. An error
-    ///    here returns [`LeafReplacementError::Unconfirmed`]: the descriptors are
-    ///    already withdrawn but the hardware range could not be invalidated, so
-    ///    the extent must be retired permanently, must not be restored and must
-    ///    not be returned to an allocator.
-    /// 5. Only a completed invalidation returns the [`RevokedLeafExtent`]. The
-    ///    scratch is left empty, no raw descriptor handle outlives the call, and
-    ///    no alias to the extent is activated.
+    /// This is the same transaction
+    /// [`Self::replace_whole_leaf_attributes`] documents, including its
+    /// allocation rule, its capture-before-change rule, the architecture
+    /// preflight, the single `before_break` maintenance call with every old leaf
+    /// still live, and one [`TableMeta::flush_before_make`] over the whole request
+    /// range. It stops after that break phase: there is no make phase, so a
+    /// successful flush returns the [`RevokedLeafExtent`] instead of installing
+    /// descriptors. The scratch is left empty, no raw descriptor handle outlives
+    /// the call, and no alias to the extent is activated.
+    ///
+    /// # Failure handling
+    ///
+    /// A rejection before the break returns [`LeafReplacementError::NotStarted`]
+    /// with every descriptor, page-table frame and cached translation still
+    /// describing the original mapping. A failed break flush returns
+    /// [`LeafReplacementError::Unconfirmed`] with every captured leaf already
+    /// cleared and left cleared: the extent must be retired permanently and must
+    /// not be returned to an allocator. This API offers no retry and no restore
+    /// entry point, and an `Unconfirmed` call yields no [`RevokedLeafExtent`] that
+    /// could be used to put the extent back. Only the caller's own stop/reset of
+    /// every user followed by a fresh mapping decision that re-proves exclusivity
+    /// can establish a new mapping.
     ///
     /// # What the result establishes, and what it does not
     ///
@@ -2981,7 +3023,13 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     /// - anything can be put back: no preimage is retained and there is no
     ///   restore entry point. Reinstalling a mapping is a new mapping decision
     ///   that must revalidate the hierarchy and provide the same
-    ///   break-before-make ordering.
+    ///   break-before-make ordering;
+    /// - the withdrawal still holds later: the value observes one call. It
+    ///   describes the table only while the same owner keeps this root identity,
+    ///   keeps the hierarchy exclusive and does not remap the range through this
+    ///   or any other root. The root address it carries is metadata about where
+    ///   the withdrawal happened, not a long-lived capability, ownership token or
+    ///   reusable handle.
     ///
     /// # Scope
     ///
@@ -3027,75 +3075,20 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         scratch: &mut LeafReplacementScratch<T>,
         before_break: impl FnOnce(),
     ) -> Result<RevokedLeafExtent<T>, LeafReplacementError> {
-        scratch.reset();
         let range = whole_leaf_range::<T>(start_vaddr, start_paddr, size)
             .map_err(LeafReplacementError::NotStarted)?;
-        // Reuse the metadata's own width rule instead of inventing one: strict
-        // metadata rejects an address the hardware could not form.
-        self.validate_address_width(start_vaddr, size, "revoke_whole_leaves")
-            .map_err(LeafReplacementError::NotStarted)?;
-
-        let mut capture = |_: PteConfigOf<T>| -> PagingResult<LeafDecision<PteConfigOf<T>>> {
-            Ok(LeafDecision::Revoke)
-        };
-        let mut cursor = start_vaddr;
-        if let Err(error) = collect_whole_leaves(
-            &mut self.root,
-            Frame::<T, A>::PT_LEVEL,
+        self.begin_whole_leaf_break(
             &range,
-            range.end_vaddr,
-            &mut cursor,
             scratch,
-            &mut capture,
-        ) {
-            scratch.reset();
-            return Err(LeafReplacementError::NotStarted(error));
-        }
-        if cursor != range.end_vaddr {
-            // Every covered entry either advances the cursor or fails, so this
-            // guards the "exactly covers" rule rather than a reachable state.
-            scratch.reset();
-            return Err(LeafReplacementError::NotStarted(
-                PagingError::invalid_range("Revoked range is not covered by live leaves"),
-            ));
-        }
+            |_: PteConfigOf<T>| -> PagingResult<LeafDecision<PteConfigOf<T>>> {
+                Ok(LeafDecision::Revoke)
+            },
+            before_break,
+            "revoke_whole_leaves",
+        )?;
         // Read the captured count before the scratch is reused: it is the only
         // place the per-leaf decomposition exists and it is not retained.
         let leaves = scratch.len();
-
-        // Architecture preflight: metadata that cannot confirm the
-        // break-before-make domain reports it here, before any descriptor is
-        // touched, and the mapping is still complete.
-        if let Err(error) = T::prepare_break_before_make() {
-            scratch.reset();
-            return Err(LeafReplacementError::NotStarted(error));
-        }
-
-        // The caller quiesces externally managed state with every old leaf still
-        // live. It runs exactly once, after the preflight succeeded.
-        before_break();
-
-        // Break: every covered leaf becomes invalid. Nothing is reclaimed; this
-        // layer never owned the physical frames and keeps every directory linked.
-        for (leaf, _) in scratch.slots() {
-            // SAFETY: `leaf` still designates the descriptor captured above, in a
-            // frame this call owns. Clearing it is the documented writer
-            // operation on that frame.
-            unsafe {
-                let mut cleared = leaf.as_ptr().read();
-                cleared.clear();
-                leaf.as_ptr().write(cleared);
-            }
-        }
-
-        if let Err(error) = T::flush_before_make(start_vaddr, size) {
-            // The descriptors are withdrawn but the required invalidation did not
-            // complete. A stale translation may still be live, so this extent can
-            // never be reused and must not be reported as revoked.
-            scratch.reset();
-            return Err(LeafReplacementError::Unconfirmed(error));
-        }
-
         scratch.reset();
         Ok(RevokedLeafExtent {
             root_paddr: self.root_paddr(),
@@ -3108,7 +3101,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     }
 }
 
-/// Proof that one exact, caller-owned leaf extent no longer translates.
+/// Observation of one completed whole-leaf withdrawal.
 ///
 /// [`PageTableRef::revoke_whole_leaves`] returns this only after every covered
 /// descriptor was cleared and the metadata's pre-make invalidation completed. It
@@ -3121,6 +3114,12 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 /// their owners. Reusing or freeing the named extent therefore still requires
 /// the caller's own quiescence and shootdown proof, and there is no restore
 /// path: see [`PageTableRef::revoke_whole_leaves`].
+///
+/// It describes the page table only while the same owner keeps this root
+/// identity, keeps the hierarchy exclusive and does not remap the extent through
+/// this or any other root. The root address is metadata about where the
+/// withdrawal happened; it is not a capability, an ownership token or a handle
+/// that may be reused later, and no state is revalidated when this value is read.
 pub struct RevokedLeafExtent<T: TableMeta> {
     root_paddr: PhysAddr,
     vaddr: VirtAddr,

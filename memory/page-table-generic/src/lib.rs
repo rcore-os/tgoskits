@@ -44,7 +44,9 @@ pub enum LeafReplacementError {
     /// the old leaves must not be restored, and the physical frames must not be
     /// returned to an allocator. A revocation reports this variant when the
     /// descriptors are already withdrawn but the hardware range could not be
-    /// invalidated in the required flush domain.
+    /// invalidated in the required flush domain. Neither transaction offers a
+    /// retry or restore path: only the caller's own stop/reset of the affected
+    /// users and a fresh mapping decision can establish a new mapping.
     #[error("whole-leaf transaction cannot be confirmed: {0}")]
     Unconfirmed(PagingError),
 }
@@ -238,9 +240,12 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
     /// replacement is installed or a withdrawal is reported as complete.
     ///
     /// The implementation must satisfy its architecture's pre-make ordering
-    /// in the required flush domain before this call returns. On failure the
-    /// caller restores the original descriptor and does not install a new one; a
-    /// withdrawal has nothing to restore, so its extent is retired permanently.
+    /// in the required flush domain before this call returns. An error means the
+    /// invalidation is not complete and must never be treated as one; what the
+    /// caller may still do with the cleared descriptor or its physical owner
+    /// belongs to each operation's own contract, not to this hook: a whole-leaf
+    /// replacement leaves the extent invalid and unconfirmed, while a single-leaf
+    /// path may restore its original descriptor and report a recoverable error.
     /// The default preserves the metadata's local flush domain. Reclaiming the
     /// old physical owner still requires separate shootdown confirmation.
     fn flush_before_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {

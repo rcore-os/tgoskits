@@ -804,6 +804,47 @@ fn whole_leaf_revocation_rejects_incomplete_requests_before_any_change() {
         originals
     );
 
+    // The first leaf is legal and the second one is not: the request claims a
+    // contiguous extent that the second leaf does not continue. Capture records
+    // the first leaf and only then rejects the second, so the rejection must
+    // still leave that already captured leaf untouched.
+    let mut gap_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let read = MappingFlags::READ.into();
+    gap_table
+        .map_page(first, physical, REPLACE_PAGE, read)
+        .unwrap();
+    gap_table
+        .map_page(
+            first + REPLACE_PAGE,
+            physical + 2 * REPLACE_PAGE,
+            REPLACE_PAGE,
+            read,
+        )
+        .unwrap();
+    let gap_originals = [
+        gap_table.query(first).unwrap(),
+        gap_table.query(first + REPLACE_PAGE).unwrap(),
+    ];
+    let result = unsafe {
+        gap_table.revoke_whole_leaves(first, physical, 2 * REPLACE_PAGE, &mut scratch, || {
+            REPLACE_HOOKS.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+    assert!(matches!(
+        result,
+        Err(LeafReplacementError::NotStarted(
+            PagingError::InvalidRange { .. }
+        ))
+    ));
+    assert_eq!(
+        [
+            gap_table.query(first).unwrap(),
+            gap_table.query(first + REPLACE_PAGE).unwrap()
+        ],
+        gap_originals
+    );
+    assert!(scratch.is_empty());
+
     // An architecture that cannot confirm the break-before-make domain.
     let mut unavailable = PageTable::<UnavailableBreakBeforeMakeMeta, Fram4k>::new(Fram4k).unwrap();
     unavailable
