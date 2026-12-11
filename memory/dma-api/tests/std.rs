@@ -6,6 +6,7 @@ mod host_sync;
 use alloc::{
     alloc::{alloc_zeroed, dealloc},
     boxed::Box,
+    sync::Arc,
     vec,
 };
 use core::{
@@ -16,8 +17,8 @@ use core::{
 };
 
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    DeviceDma, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
+    DmaDomainId, DmaError, DmaMapHandle, DmaOp, DmaPhysAddr,
 };
 
 #[derive(Default)]
@@ -498,4 +499,91 @@ fn dma_api_rejects_mask_alignment_segment_boundary_and_zero_sized_errors() {
         matches!(zero_result, Err(DmaError::ZeroSizedBuffer)),
         "streaming map should reject zero-sized buffers"
     );
+}
+
+/// Release record that only the creating backend may take back. Its drop makes
+/// a premature release observable.
+struct BackendPages(Arc<AtomicUsize>);
+
+impl Drop for BackendPages {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn alloc_handle_keeps_a_foreign_owner_and_never_releases_it_on_drop() {
+    let released = Arc::new(AtomicUsize::new(0));
+    let mut bytes = [0_u8; 16];
+    let ptr = NonNull::from_mut(&mut bytes[0]);
+    let layout = Layout::from_size_align(bytes.len(), 1).unwrap();
+    let handle = unsafe {
+        DmaAllocHandle::new_contiguous_physical_with_owner(
+            ptr,
+            ptr,
+            DmaPhysAddr::new(0x1000),
+            DmaAddr::from(0x2000),
+            layout,
+            Box::new(BackendPages(Arc::clone(&released))),
+        )
+    };
+
+    let handle = unsafe { handle.into_backend_owner::<u64>() }.unwrap_err();
+    assert_eq!(handle.as_ptr(), ptr);
+    assert_eq!(handle.allocation_ptr(), ptr);
+    assert_eq!(handle.physical_addr(), Some(DmaPhysAddr::new(0x1000)));
+    assert_eq!(handle.dma_addr(), DmaAddr::from(0x2000));
+    assert_eq!(handle.size(), layout.size());
+    assert_eq!(released.load(Ordering::SeqCst), 0);
+
+    let owner = unsafe { handle.into_backend_owner::<BackendPages>() }.unwrap();
+    assert_eq!(released.load(Ordering::SeqCst), 0);
+    drop(owner);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+
+    let unclaimed = unsafe {
+        DmaAllocHandle::new_contiguous_physical_with_owner(
+            ptr,
+            ptr,
+            DmaPhysAddr::new(0x1000),
+            DmaAddr::from(0x2000),
+            layout,
+            Box::new(BackendPages(Arc::clone(&released))),
+        )
+    };
+    drop(unclaimed);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+
+    let without_owner = unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(0x2000), layout) };
+    let without_owner = unsafe { without_owner.into_backend_owner::<BackendPages>() }.unwrap_err();
+    assert_eq!(without_owner.allocation_ptr(), ptr);
+}
+
+#[test]
+fn map_handle_keeps_a_foreign_owner_and_hands_it_back_once() {
+    let released = Arc::new(AtomicUsize::new(0));
+    let mut bytes = [0_u8; 8];
+    let ptr = NonNull::from_mut(&mut bytes[0]);
+    let layout = Layout::from_size_align(bytes.len(), 1).unwrap();
+    let handle = unsafe {
+        DmaMapHandle::new_with_owner(
+            ptr,
+            DmaAddr::from(0x3000),
+            layout,
+            None,
+            Box::new(BackendPages(Arc::clone(&released))),
+        )
+    };
+
+    let handle = unsafe { handle.into_backend_owner::<u64>() }.unwrap_err();
+    assert_eq!(handle.as_ptr(), ptr);
+    assert_eq!(handle.dma_addr(), DmaAddr::from(0x3000));
+    assert_eq!(handle.bounce_ptr(), None);
+    assert_eq!(handle.size(), layout.size());
+    assert_eq!(released.load(Ordering::SeqCst), 0);
+
+    let owner = unsafe { handle.into_backend_owner::<BackendPages>() }.unwrap();
+    assert_eq!(released.load(Ordering::SeqCst), 0);
+    drop(owner);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
 }
