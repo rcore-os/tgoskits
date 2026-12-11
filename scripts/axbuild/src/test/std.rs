@@ -48,6 +48,12 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "rockchip-sdhci"],
     },
+    // Exercises the instance-DMA VirtIO block queue and its protocol tests.
+    PackageFeatureProfile {
+        name: "host-test+virtio-blk",
+        no_default_features: false,
+        features: &["host-test", "virtio-blk"],
+    },
 ];
 
 // Exercise the managed VirtIO GPU implementation under its real feature profile.

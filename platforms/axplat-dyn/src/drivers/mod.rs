@@ -1,3 +1,7 @@
+mod direct_dma;
+
+pub(crate) use direct_dma::install_builtin_direct_dma;
+
 /// Errors owned by dynamic-platform device discovery.
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformProbeError {

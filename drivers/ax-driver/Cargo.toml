@@ -36,7 +36,7 @@ pinctrl = ["dep:rdif-pinctrl", "rdif-pinctrl/fdt"]
 
 virtio-core = ["dep:ax-alloc", "dep:virtio-drivers", "virtio-drivers/alloc"]
 virtio = ["virtio-core"]
-virtio-blk = ["block", "virtio", "dep:bitflags"]
+virtio-blk = ["block", "virtio", "dep:bitflags", "dep:mbarrier"]
 virtio-net = ["net", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
 virtio-gpu = ["gpu", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
 virtio-input = ["input", "virtio", "pci"]
@@ -150,13 +150,7 @@ rockchip-soc = [
     "dep:rockchip-soc",
 ]
 # RK3588 CPU DVFS hardware driver and shared RDIF registration.
-rk3588-cpufreq = [
-    "rockchip-soc",
-    "dep:arm-scmi-rs",
-    "dep:ax-lazyinit",
-    "dep:rdif-cpufreq",
-    "dep:smccc",
-]
+rk3588-cpufreq = ["rockchip-soc", "dep:arm-scmi-rs", "dep:rdif-cpufreq", "dep:smccc"]
 # Test-only additive thermal constraints; real TSADC faults and limits still win.
 rk3588-cpufreq-thermal-test = ["rk3588-cpufreq"]
 rockchip-pm = ["rockchip-soc", "dep:rdif-power", "dep:rockchip-pm"]
@@ -172,7 +166,7 @@ aic8800 = { workspace = true, optional = true }
 ahci-driver = { workspace = true, optional = true }
 arm-scmi-rs = { workspace = true, optional = true }
 smccc = { version = "0.2", optional = true }
-ax-lazyinit = { workspace = true, optional = true }
+ax-lazyinit.workspace = true
 ax-alloc = { workspace = true, optional = true }
 ax-sync = { workspace = true, optional = true }
 axklib.workspace = true
@@ -188,6 +182,7 @@ fxmac_rs = { workspace = true, optional = true }
 heapless.workspace = true
 irq-framework.workspace = true
 log.workspace = true
+mbarrier = { version = "0.1", optional = true }
 mmio-api.workspace = true
 nvme-driver = { workspace = true, optional = true }
 pcie = { workspace = true, optional = true }
@@ -240,6 +235,9 @@ zerocopy = { workspace = true, optional = true }
 [dev-dependencies]
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+# The VirtIO transport trait states its configuration-space bounds in terms of
+# these traits, so a host-side transport double has to name them.
+zerocopy.workspace = true
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 riscv_goldfish = "0.1"
