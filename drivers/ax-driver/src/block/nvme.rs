@@ -82,7 +82,7 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         }
     }
 
-    let dma = crate::pci::device_dma(probe.info(), u64::MAX)?;
+    let dma = crate::pci::device_dma(&probe, u64::MAX)?;
     probe.endpoint_mut().update_command(|mut cmd| {
         cmd.insert(CommandRegister::MEMORY_ENABLE | CommandRegister::BUS_MASTER_ENABLE);
         cmd.remove(CommandRegister::INTERRUPT_DISABLE);
@@ -114,7 +114,7 @@ fn register_msix_block(
     let vectors = irq_lease.vector_indices();
     let vector_count = vectors.len();
 
-    let dma = crate::pci::device_dma(probe.info(), u64::MAX)?;
+    let dma = crate::pci::device_dma(&probe, u64::MAX)?;
     probe.endpoint_mut().update_command(|mut cmd| {
         cmd.insert(
             CommandRegister::MEMORY_ENABLE

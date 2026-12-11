@@ -44,10 +44,16 @@ pub fn enumerate_by_controller_skipping<'a>(
     }
 }
 
+/// One endpoint the walk reached, with the path it took to get there.
 #[derive(Debug)]
 pub struct EnumeratedEndpoint {
     pub endpoint: Endpoint,
     pub intx_route: Option<PciIntxRoute>,
+    /// Number of PCI-to-PCI bridges between the root bus and this endpoint.
+    ///
+    /// Zero reports a function on the root bus itself, which is the only depth
+    /// whose bus address space is the one the root bus defines.
+    pub bridge_depth: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,6 +90,9 @@ impl<F: FnMut(PciAddress) -> bool> Iterator for PciIterator<'_, F> {
                         let item = EnumeratedEndpoint {
                             endpoint: ep,
                             intx_route,
+                            // The stack starts with the root bridge, so every
+                            // further entry is an intermediate bridge.
+                            bridge_depth: (self.stack.len() - 1) as u8,
                         };
                         self.next(None);
                         return Some(item);

@@ -33,6 +33,17 @@ use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
 #[cfg(any(test, virtio_dev))]
 use pcie::CommandRegister;
+#[cfg(any(
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+))]
+use rdrive::probe::pci::ProbePci;
 #[cfg(virtio_dev)]
 use rdrive::probe::pci::{Endpoint, EndpointRc};
 use rdrive::{
@@ -57,6 +68,17 @@ use crate::BindingIrq;
 use crate::virtio::VirtIoHalImpl;
 
 mod acpi;
+#[cfg(any(
+    feature = "arm-smmu-v3",
+    feature = "ahci",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "intel-hda",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+    all(feature = "net", feature = "pci")
+))]
+mod endpoint_dma;
 mod fdt;
 #[cfg(feature = "arm-smmu-v3")]
 mod iommu_dma;
@@ -94,7 +116,8 @@ const PCI_INTX_LINES: usize = 4;
     feature = "xhci-pci",
     all(feature = "net", feature = "pci")
 ))]
-pub(crate) fn device_dma(info: PciInfo, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
+pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
+    let info = probe.info();
     #[cfg(feature = "arm-smmu-v3")]
     if info.iommu.is_some() {
         return Ok(requester_dma(info)?.capability_with_mask(dma_mask));
@@ -104,6 +127,12 @@ pub(crate) fn device_dma(info: PciInfo, dma_mask: u64) -> Result<DeviceDma, OnPr
             "PCI endpoint {} requires an IOMMU, but no DMA backend is available",
             info.address
         )));
+    }
+    // A firmware view that proves this requester's own windows binds them. A view
+    // that proves nothing keeps the existing binding below, and a view that
+    // contradicts itself is an error instead of a silent fallback.
+    if let Some(dma) = endpoint_dma::direct_dma(probe.route(), info, dma_mask)? {
+        return Ok(dma);
     }
     Ok(axklib::dma::device(dma_api::DmaDeviceInfo::new(
         dma_api::DmaDomainId::Direct,
@@ -269,6 +298,66 @@ pub fn bound_pci_endpoints() -> Vec<(PciAddress, dma_api::DmaDomainId)> {
         .iter()
         .map(|(address, binding)| (*address, binding.capability.info().domain()))
         .collect()
+}
+
+/// One proven window: `(device start, host start, length)`.
+pub type DirectWindowFacts = (u64, u64, u64);
+
+/// Immutable facts of one published direct PCI binding.
+///
+/// Only plain data leaves the binding owner here: a caller can tell a
+/// window-scoped direct binding apart from a requester that kept the platform
+/// binding, and can never be handed a capability it did not probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectBindingFacts {
+    /// Requester these facts were published for.
+    pub address: PciAddress,
+    /// Windows in canonical order, `(device start, host start, length)`.
+    pub windows: alloc::vec::Vec<DirectWindowFacts>,
+    /// Address ceiling derived from those windows.
+    pub ceiling: u64,
+}
+
+/// Lists the immutable facts of the PCI requesters bound from their own tagged
+/// root `dma-ranges`.
+#[cfg(any(
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+))]
+pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
+    endpoint_dma::published_bindings()
+}
+
+/// Requires one published direct binding to refuse an address outside its window.
+///
+/// `Ok` reports a refused request; a binding that serves it returns the error that
+/// names the address it handed out. This is the in-kernel test seam for the window
+/// scope: the request runs inside the owner, the capability is never returned, and
+/// the probe-free caller only learns the verdict.
+#[cfg(all(
+    feature = "pci-direct-dma-test",
+    any(
+        all(feature = "net", feature = "pci"),
+        feature = "ahci",
+        feature = "arm-smmu-v3",
+        feature = "intel-hda",
+        feature = "intel-net",
+        feature = "nvme",
+        feature = "realtek-rtl8125",
+        feature = "xhci-pci",
+    )
+))]
+pub fn require_direct_window_refusal(
+    address: PciAddress,
+    dma_mask: u64,
+) -> Result<(), OnProbeError> {
+    endpoint_dma::require_window_refusal(address, dma_mask)
 }
 
 /// Drains the controller event queue and returns its cumulative fault count.

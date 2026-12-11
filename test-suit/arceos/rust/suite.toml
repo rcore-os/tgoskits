@@ -7,6 +7,7 @@ run_order = [
     "task-scheduler-tick-pause",
     "task-cpu-lifecycle",
     "iommu-dma",
+    "nvme-direct-dma",
     "x86-devices",
     "serial-rx",
     "virtio-block-lifecycle",
@@ -223,6 +224,15 @@ id = "iommu-dma"
 name = "SMMUv3 PCI DMA translation and isolation"
 entry = "crate::iommu_dma::run"
 category = "iommu_dma"
+
+[batches.nvme-direct-dma]
+arches = ["aarch64"]
+
+[[batches.nvme-direct-dma.tests]]
+id = "nvme-direct-dma"
+name = "PCI endpoint DMA bound from its own tagged root dma-ranges"
+entry = "crate::nvme_direct_dma::run"
+category = "dma"
 
 [batches.x86-devices]
 arches = ["x86_64"]

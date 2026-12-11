@@ -32,7 +32,7 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         .ok_or_else(|| OnProbeError::other("QEMU IOMMU test device has no BAR0"))?;
     // The requester must resolve its DMA backing from its own firmware route
     // before the function is allowed to master the bus.
-    let _dma = super::device_dma(info, u64::MAX)?;
+    let _dma = super::device_dma(&probe, u64::MAX)?;
     probe.endpoint_mut().update_command(|mut cmd| {
         cmd.insert(CommandRegister::MEMORY_ENABLE | CommandRegister::BUS_MASTER_ENABLE);
         cmd

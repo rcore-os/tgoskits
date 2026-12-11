@@ -153,11 +153,40 @@ impl<'a> PciRoot<'a> {
     }
 }
 
+/// The DMA route one endpoint was enumerated through.
+///
+/// The enumerating controller is the only source of these facts: its own
+/// [`PciRoot`] identity and the bridge distance the enumeration walked. The
+/// fields stay private and every constructor is private to this module, so code
+/// outside PCI discovery can read a route it was handed but cannot assemble one
+/// for a requester it never saw.
+#[derive(Debug, Clone, Copy)]
+pub struct PciProbeRoute<'a> {
+    root: PciRoot<'a>,
+    bridge_depth: u8,
+}
+
+impl<'a> PciProbeRoute<'a> {
+    fn new(root: PciRoot<'a>, bridge_depth: u8) -> Self {
+        Self { root, bridge_depth }
+    }
+
+    /// Returns the controller that enumerated this endpoint.
+    pub fn root(&self) -> PciRoot<'a> {
+        self.root
+    }
+
+    /// Returns the number of PCI-to-PCI bridges the enumeration crossed.
+    pub fn bridge_depth(&self) -> u8 {
+        self.bridge_depth
+    }
+}
+
 pub struct ProbePci<'a> {
     info: PciInfo,
     endpoint: &'a mut EndpointRc,
     platform: PlatformDevice,
-    root: PciRoot<'a>,
+    route: PciProbeRoute<'a>,
 }
 
 impl<'a> ProbePci<'a> {
@@ -165,13 +194,13 @@ impl<'a> ProbePci<'a> {
         info: PciInfo,
         endpoint: &'a mut EndpointRc,
         platform: PlatformDevice,
-        root: PciRoot<'a>,
+        route: PciProbeRoute<'a>,
     ) -> Self {
         Self {
             info,
             endpoint,
             platform,
-            root,
+            route,
         }
     }
 
@@ -182,7 +211,15 @@ impl<'a> ProbePci<'a> {
     /// Returns the identity of the root controller that enumerated this
     /// endpoint.
     pub fn root(&self) -> PciRoot<'a> {
-        self.root
+        self.route.root()
+    }
+
+    /// Returns the route this endpoint was enumerated through.
+    ///
+    /// A caller that needs firmware facts about the requester itself takes this
+    /// route instead of naming a root or a depth of its own.
+    pub fn route(&self) -> PciProbeRoute<'a> {
+        self.route
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -268,6 +305,7 @@ impl PcieEnumterator {
         iommu_map: Option<&PciIommuMap>,
     ) -> Result<(), ProbeError> {
         let intx_route = endpoint.intx_route;
+        let bridge_depth = endpoint.bridge_depth;
         let endpoint = endpoint.endpoint;
         let address = endpoint.address();
         if self.probed.contains(&address) {
@@ -276,7 +314,7 @@ impl PcieEnumterator {
         // The enumerated endpoint and its root are the same controller, so the
         // identity comes from this controller's own descriptor rather than from
         // the endpoint or another registered root.
-        let root = PciRoot::of(&self.ctrl);
+        let route = PciProbeRoute::new(PciRoot::of(&self.ctrl), bridge_depth);
 
         let mut endpoint = EndpointRc::new(endpoint);
         if iommu_map.is_some() {
@@ -359,7 +397,7 @@ impl PcieEnumterator {
 
             let info = PciInfo::from_endpoint(&endpoint, intx_route, dma_coherent, iommu);
             let plat_dev = PlatformDevice::new(desc);
-            match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev, root)) {
+            match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev, route)) {
                 Ok(_) => {
                     self.probed.insert(address);
                     return Ok(());

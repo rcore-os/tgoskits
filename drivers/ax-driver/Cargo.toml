@@ -18,6 +18,7 @@ pci = ["dep:ax-sync", "dep:pcie", "dep:rdif-msi", "dep:rdif-pcie"]
 ivshmem-pci = ["pci"]
 arm-smmu-v3 = ["pci", "dep:arm-smmu-v3", "dep:rdif-iommu", "dep:ax-memory-addr", "dep:ax-alloc"]
 iommu-dma-test = ["arm-smmu-v3"]
+pci-direct-dma-test = []
 
 block = ["dep:ax-sync", "dep:rdif-block"]
 net = ["dep:ax-sync", "dep:rd-net"]
