@@ -5,9 +5,9 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use ax_lazyinit::OnceLock;
 pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
-    CpuId, CpuMask, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError, IrqExecution, IrqHandle,
-    IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus,
-    IrqTrigger, Registry, ShareMode, ThreadedIrq, TrapVector,
+    CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError,
+    IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope,
+    IrqSource, IrqStatus, IrqTrigger, Registry, ShareMode, ThreadedIrq, TrapVector,
 };
 
 #[cfg(target_arch = "loongarch64")]
@@ -183,9 +183,17 @@ pub fn set_threaded_irq_wait(wait: fn()) {
     WAIT_THREADED_IRQ.call_once(|| wait);
 }
 
-/// Pins the IRQ registration generation until its deferred callback ends.
-pub fn reserve_threaded_irq(irq: IrqId) -> Option<ThreadedIrq<'static, PlatIrqOps>> {
-    registry().reserve_threaded(irq, PlatIrqOps.current_cpu(), IrqOrigin::Kernel)
+/// Queues a registered source and returns the CPU to notify.
+pub fn publish_threaded_irq(
+    irq: IrqId,
+    activation: DeferredActivation,
+) -> Result<Option<CpuId>, IrqError> {
+    registry().publish_threaded(irq, PlatIrqOps.current_cpu(), activation)
+}
+
+/// Claims the current CPU's next queued callback.
+pub fn take_threaded_irq() -> Option<(ThreadedIrq<'static, PlatIrqOps>, DeferredActivation)> {
+    registry().take_threaded(PlatIrqOps.current_cpu())
 }
 
 static IRQ_REGISTRY: OnceLock<Registry<PlatIrqOps>> = OnceLock::new();

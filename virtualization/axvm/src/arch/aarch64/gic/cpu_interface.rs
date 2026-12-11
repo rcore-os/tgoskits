@@ -358,10 +358,10 @@ pub(super) fn deactivate_host_irq(token: usize) -> Result<(), GicV3BackendError>
             trap.dir(ack);
         }
         HostCpuInterface::V3 { .. } => {
-            // ICC_IAR1_EL1 and ICC_DIR_EL1 carry a 24-bit INTID. Unlike the
-            // Distributor-backed SPI limit, this path must retain host LPIs
-            // so MSI/MSI-X actions dispatched while a vCPU is running can be
-            // deactivated after their leaf handler completes.
+            // LPIs drop priority without retaining a GIC active state.
+            if raw >= 8192 {
+                return Ok(());
+            }
             let intid = arm_gic_driver::checked_intid(raw, 1 << 24).map_err(|_| {
                 GicV3BackendError::value(
                     "deactivate acknowledged host IRQ",

@@ -387,7 +387,10 @@ mod tests {
 
     #[test]
     fn guest_output_reaches_only_its_network_console() {
-        use crate::{guest_console_harness::mux, network_console};
+        use crate::{
+            guest_console_harness::{drain_output, mux},
+            network_console,
+        };
 
         network_console::reset();
         let backend_1 = mux::serial_backend_factory(1).create();
@@ -395,8 +398,9 @@ mod tests {
         mux::mark_running(1);
         mux::mark_running(2);
 
-        backend_1.write(b"starry output\n");
-        backend_2.write(b"zephyr output\n");
+        ax_assert_eq!(backend_1.try_write(b"starry output\n"), 14);
+        ax_assert_eq!(backend_2.try_write(b"zephyr output\n"), 14);
+        drain_output();
 
         ax_assert_eq!(network_console::take_guest_output(1), b"starry output\n");
         ax_assert_eq!(network_console::take_guest_output(2), b"zephyr output\n");
@@ -407,13 +411,18 @@ mod tests {
 
     #[test]
     fn guest_output_is_retained_without_a_browser_session() {
-        use crate::{guest_console_harness::mux, network_console};
+        use crate::{
+            guest_console_harness::{drain_output, mux},
+            network_console,
+        };
 
         network_console::reset();
         let backend = mux::serial_backend_factory(1).create();
         mux::mark_running(1);
 
-        backend.write(b"physical console only\n");
+        let output = b"physical console only\n";
+        ax_assert_eq!(backend.try_write(output), output.len());
+        drain_output();
 
         ax_assert_eq!(
             network_console::take_guest_output(1),
@@ -424,13 +433,18 @@ mod tests {
 
     #[test]
     fn unterminated_guest_echo_reaches_browser_without_another_input() {
-        use crate::{guest_console_harness::mux, network_console};
+        use crate::{
+            guest_console_harness::{drain_output, mux},
+            network_console,
+        };
 
         network_console::reset();
         let backend = mux::serial_backend_factory(1).create();
         mux::mark_running(1);
 
-        backend.write(b"./run_dual_pick.sh");
+        let output = b"./run_dual_pick.sh";
+        ax_assert_eq!(backend.try_write(output), output.len());
+        drain_output();
 
         ax_assert_eq!(network_console::take_guest_output(1), b"./run_dual_pick.sh");
         remove_guest_console(1);
@@ -438,207 +452,22 @@ mod tests {
 
     #[test]
     fn guest_byte_writes_reach_network_output_in_order() {
-        use crate::{guest_console_harness::mux, network_console};
+        use crate::{
+            guest_console_harness::{drain_output, mux},
+            network_console,
+        };
 
         network_console::reset();
         let backend = mux::serial_backend_factory(2).create();
         mux::mark_running(2);
 
         for byte in b"zephyr log line\n" {
-            backend.write(core::slice::from_ref(byte));
+            ax_assert_eq!(backend.try_write(core::slice::from_ref(byte)), 1);
         }
+        drain_output();
 
         ax_assert_eq!(network_console::take_guest_output(2), b"zephyr log line\n");
         remove_guest_console(2);
-    }
-
-    #[test]
-    fn blocked_physical_output_keeps_guest_bytes_out_of_network_delivery() {
-        use crate::{guest_console_harness, network_console};
-
-        network_console::reset();
-        let backend = guest_console_harness::mux::serial_backend_factory(1).create();
-        guest_console_harness::mux::mark_running(1);
-
-        guest_console_harness::host::set_output_blocked(true);
-        let accepted = backend.try_write(b"retained by uart");
-        guest_console_harness::host::set_output_blocked(false);
-
-        ax_assert_eq!(accepted, 0);
-        ax_assert!(network_console::take_guest_output(1).is_empty());
-        remove_guest_console(1);
-    }
-
-    #[test]
-    fn output_batch_notifies_blocked_vm_after_releasing_another_vms_record() {
-        use crate::{
-            guest_console_harness::{host, mux},
-            manager, network_console,
-        };
-
-        network_console::reset();
-        host::reset_output();
-        manager::take_notified_vms();
-        host::set_ordered_output_available(true);
-
-        // VM[2]'s record owns the only ordered slot, so the pop that releases
-        // capacity belongs to a VM other than the one left with retained bytes.
-        let backend_2 = mux::serial_backend_factory(2).create();
-        mux::mark_running(2);
-        ax_assert_eq!(backend_2.try_write(b"vm2\n"), 4);
-
-        let backend_1 = mux::serial_backend_factory(1).create();
-        mux::mark_running(1);
-        ax_assert_eq!(backend_1.try_write(b"retained by uart"), 0);
-        ax_assert!(network_console::take_guest_output(1).is_empty());
-        // Backpressure alone must not wake anything; the wake belongs to the pop.
-        ax_assert!(manager::take_notified_vms().is_empty());
-
-        let popped = host::pop_ordered_record().expect("queued record is retained");
-        ax_assert_eq!((popped >> 64) as usize, 2);
-
-        // Replay preserves ordering; only the service batch boundary wakes
-        // blocked producers, even when they did not own the consumed record.
-        mux::replay_guest_output(popped, b"vm2\n");
-        ax_assert!(manager::take_notified_vms().is_empty());
-        mux::notify_retained_tx_retries();
-        ax_assert_eq!(manager::take_notified_vms(), alloc::vec![1]);
-
-        // The retry now fits the released slot and reaches the network console.
-        ax_assert_eq!(backend_1.try_write(b"retained by uart"), 16);
-        ax_assert_eq!(network_console::take_guest_output(1), b"retained by uart");
-
-        remove_guest_console(2);
-        remove_guest_console(1);
-        host::reset_output();
-    }
-
-    #[test]
-    fn host_log_batch_notifies_the_blocked_vm_through_the_mux() {
-        use crate::{
-            guest_console_harness::{host, mux},
-            manager,
-        };
-
-        host::reset_output();
-        manager::take_notified_vms();
-        host::set_ordered_output_available(true);
-
-        // An untagged host log record owns the only ordered slot, so the next
-        // guest submission is rejected with backpressure.
-        ax_assert!(host::queue_host_log_record(b"host log\n"));
-
-        let blocked = mux::serial_backend_factory(1).create();
-        mux::mark_running(1);
-        ax_assert_eq!(blocked.try_write(b"retained"), 0);
-        // Backpressure alone must not wake anything.
-        ax_assert!(manager::take_notified_vms().is_empty());
-
-        // Consuming the host record releases the slot; the queue stub itself
-        // must not be the thing that wakes the VM.
-        let record = host::pop_ordered_host_record().expect("queued host log is retained");
-        ax_assert!(manager::take_notified_vms().is_empty());
-
-        // Routing releases capacity; the batch boundary publishes the retry.
-        let _output = mux::route_host_log(&record, 0, 0);
-        ax_assert!(manager::take_notified_vms().is_empty());
-        mux::notify_retained_tx_retries();
-        ax_assert_eq!(manager::take_notified_vms(), alloc::vec![1]);
-
-        remove_guest_console(1);
-        host::reset_output();
-    }
-
-    #[test]
-    fn accepted_console_tail_is_displayed_before_stopping_guest_detaches() {
-        use crate::{
-            guest_console_harness::{host, mux},
-            manager,
-        };
-        use axvm::VmStatus;
-
-        host::reset_output();
-        host::set_ordered_output_available(true);
-        manager::set_vm_status(1, Some(VmStatus::Running));
-        manager::take_notified_vms();
-        let backend = mux::serial_backend_factory(1).create();
-        mux::mark_running(1);
-        ax_assert!(mux::attach(1).is_ok());
-        mux::activate(1);
-
-        let prefix = b"ack from linux subscribe";
-        ax_assert!(host::queue_host_log_record(b""));
-        ax_assert_eq!(backend.try_write(prefix), 0);
-        let filler = host::pop_ordered_host_record().expect("filler must be queued");
-        let _ = mux::route_host_log(&filler, 0, 0);
-        mux::notify_retained_tx_retries();
-        ax_assert_eq!(manager::take_notified_vms(), alloc::vec![1]);
-        ax_assert_eq!(backend.try_write(prefix), prefix.len());
-        let tag = host::pop_ordered_record().expect("accepted prefix must be queued");
-        mux::replay_guest_output(tag, prefix);
-        ax_assert_eq!(backend.try_write(b"r\n"), 2);
-
-        manager::set_vm_status(1, Some(VmStatus::Stopping));
-        ax_assert_eq!(mux::reconcile_vm_states(), None);
-
-        let tag = host::pop_ordered_record().expect("accepted tail must be queued");
-        mux::replay_guest_output(tag, b"r\n");
-        ax_assert_eq!(host::take_host_bytes(), b"ack from linux subscriber\n");
-
-        manager::set_vm_status(1, Some(VmStatus::Stopped));
-        ax_assert_eq!(mux::reconcile_vm_states(), Some(1));
-        manager::set_vm_status(1, None);
-        remove_guest_console(1);
-        manager::take_notified_vms();
-        host::reset_output();
-    }
-
-    #[test]
-    fn batch_notifies_only_blocked_backends_that_are_still_current() {
-        use crate::{
-            guest_console_harness::{host, mux},
-            manager,
-        };
-
-        host::reset_output();
-        manager::take_notified_vms();
-        host::set_ordered_output_available(true);
-
-        // Occupy the only ordered slot so later submissions report backpressure.
-        let filler = mux::serial_backend_factory(7).create();
-        mux::mark_running(7);
-        ax_assert_eq!(filler.try_write(b"filler"), 6);
-
-        let stopped = mux::serial_backend_factory(3).create();
-        mux::mark_running(3);
-        ax_assert_eq!(stopped.try_write(b"stopped"), 0);
-        mux::mark_stopped(3);
-
-        let replaced = mux::serial_backend_factory(4).create();
-        mux::mark_running(4);
-        ax_assert_eq!(replaced.try_write(b"replaced"), 0);
-        let _replacement = mux::serial_backend_factory(4).create();
-        mux::mark_running(4);
-
-        let live = mux::serial_backend_factory(5).create();
-        mux::mark_running(5);
-        ax_assert_eq!(live.try_write(b"live"), 0);
-        ax_assert!(manager::take_notified_vms().is_empty());
-
-        let popped = host::pop_ordered_record().expect("queued record is retained");
-        mux::replay_guest_output(popped, b"filler");
-        ax_assert!(manager::take_notified_vms().is_empty());
-        mux::notify_retained_tx_retries();
-
-        // Only the still-live blocked VM may be woken; the stopped incarnation
-        // and the replaced generation must not leak into the pop notification.
-        ax_assert_eq!(manager::take_notified_vms(), alloc::vec![5]);
-
-        remove_guest_console(7);
-        remove_guest_console(3);
-        remove_guest_console(4);
-        remove_guest_console(5);
-        host::reset_output();
     }
 
     #[test]

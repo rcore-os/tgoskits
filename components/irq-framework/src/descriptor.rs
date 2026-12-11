@@ -5,6 +5,7 @@ use core::{
 
 use crate::{
     CpuId, CpuMask, IrqAffinity, IrqError, IrqId, IrqRequest, IrqScope, ShareMode, action::Action,
+    threaded::PendingDispatch,
 };
 
 pub(crate) struct Descriptor {
@@ -17,6 +18,8 @@ pub(crate) struct Descriptor {
     percpu_line_desired: CpuMask,
     percpu_line_applied: CpuMask,
     pub(crate) head: *mut Action,
+    pub(crate) pending: Option<PendingDispatch>,
+    pub(crate) next_ready: Option<usize>,
 }
 
 impl Descriptor {
@@ -31,6 +34,8 @@ impl Descriptor {
             percpu_line_desired: CpuMask::empty(),
             percpu_line_applied: CpuMask::empty(),
             head: ptr::null_mut(),
+            pending: None,
+            next_ready: None,
         }
     }
 

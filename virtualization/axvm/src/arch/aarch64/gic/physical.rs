@@ -313,33 +313,48 @@ pub(super) fn route_acknowledged_host_irq(token: usize) -> Result<(), GicV3Backe
     if published {
         return Ok(());
     }
-    if (32..1020).contains(&intid) {
-        use ax_std::os::arceos::modules::{ax_hal::irq, ax_runtime};
-        let Ok(irq) = irq::resolve_percpu_irq(irq::HwIrq(intid as u32)) else {
-            super::complete_local_irq(token)?;
-            return Err(GicV3BackendError::value(
-                "dispatch host SPI",
-                "invalid interrupt domain",
+    use ax_std::os::arceos::modules::{ax_hal::irq, ax_runtime};
+    let activation = match intid {
+        32..1020 | 4096..5120 => irq::DeferredActivation::Active(token),
+        8192.. => irq::DeferredActivation::Message,
+        _ => {
+            // CPU-local SGIs and PPIs are bounded services. Retire their
+            // banked activation before releasing this CPU's IRQ exclusion.
+            dispatch_acknowledged_host_irq(token);
+            return Ok(());
+        }
+    };
+    let Ok(irq) = irq::resolve_percpu_irq(irq::HwIrq(intid as u32)) else {
+        finish_unclaimed(activation)?;
+        return Err(GicV3BackendError::value(
+            "dispatch host IRQ",
+            "invalid interrupt domain",
+            intid as u64,
+        ));
+    };
+    match ax_runtime::irq::publish_deferred_irq(irq, activation) {
+        Ok(true) => Ok(()),
+        Ok(false) => finish_unclaimed(activation),
+        Err(_) => {
+            finish_unclaimed(activation)?;
+            Err(GicV3BackendError::value(
+                "dispatch host IRQ",
+                "no housekeeping owner for acknowledgement",
                 intid as u64,
-            ));
-        };
-        return match ax_runtime::irq::publish_threaded_spi(irq, token) {
-            Ok(true) => Ok(()),
-            Ok(false) => super::complete_local_irq(token),
-            Err(_) => {
-                super::complete_local_irq(token)?;
-                Err(GicV3BackendError::value(
-                    "dispatch host SPI",
-                    "no housekeeping owner for acknowledgement",
-                    intid as u64,
-                ))
-            }
-        };
+            ))
+        }
     }
-    // SGIs and PPIs are CPU-local services. Their callbacks and DIR must
-    // finish before releasing this CPU's IRQ exclusion.
-    dispatch_acknowledged_host_irq(token);
-    Ok(())
+}
+
+fn finish_unclaimed(
+    activation: ax_std::os::arceos::modules::ax_hal::irq::DeferredActivation,
+) -> Result<(), GicV3BackendError> {
+    use ax_std::os::arceos::modules::ax_hal::irq::DeferredActivation;
+    match activation {
+        DeferredActivation::Active(token) => super::complete_local_irq(token),
+        // GIC LPIs have no active state after priority drop.
+        DeferredActivation::Message => Ok(()),
+    }
 }
 
 pub(super) fn complete_assigned_spi(

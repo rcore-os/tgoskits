@@ -32,7 +32,7 @@ Distributor 发布全局配置，SPI/LPI 各持有唯一 IRQ 记录，各 vCPU �
 
 vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表寄存器、执行客户机、回收硬件状态，再与双路定时器电平统一提交。物理应答在该 CPU 上完成或显式移交。发生装载或回收错误时，只有确认回滚后才允许重新入客。WFI 等待通过现有可重启定时器发布带世代的完成状态，在 park 前重查。
 
-普通设备 IRQ 通过有界 top-half 发布工作，由 housekeeping 处理。PL011 与 16550 的 MMIO 修改虚拟寄存器和 FIFO，再通知现有 console worker。worker 在前端锁外完成格式化及宿主 I/O。FIFO 满时保留合法提交的数据及对应状态，消费后通知可写空间。
+普通设备 IRQ 通过有界 top-half 发布工作，由 housekeeping 处理。IRQ 登记项持有队列节点，发布时无需分配。SPI 在原 CPU 的线程完成回调后解除 Active，LPI 在控制器完成应答后记录消息次数，由同一所有者处理。PL011 与 16550 的 MMIO 修改虚拟寄存器和 FIFO，再通知现有 console worker。worker 在前端锁外完成格式化及宿主 I/O。FIFO 满时保留合法提交的数据及对应状态，消费后通知可写空间。
 
 ## 3. 验证与对照
 
@@ -40,7 +40,7 @@ vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表�
 
 ### 3.1 正确性
 
-`cargo xtask test --since origin/dev` 验证被影响的软件包。通过有序握手验证租约争用、跨域 PI、中断重路由及后端暂缓。GICv2 和 GICv3 卡在 QEMU 用例中分别验证真实寄存器和 vCPU 生命周期。StarryOS 验证空池下的原有行为和有池下的有效 affinity。
+`cargo xtask test --since origin/dev` 验证被影响的软件包。通过有序握手验证租约争用、跨域 PI、中断重路由及后端暂缓。GICv2 和 GICv3 的 QEMU 用例分别验证对应的寄存器和 vCPU 生命周期。StarryOS 验证空池下的原有行为和有池下的有效 affinity。
 
 ### 3.2 性能
 

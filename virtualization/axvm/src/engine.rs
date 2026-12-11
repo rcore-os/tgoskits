@@ -31,7 +31,7 @@ use std::{
 
 use axvm_types::VmBackendResult;
 
-use crate::{AxVmResult, StopReason, services::RunServices, vcpu::VcpuSignals};
+use crate::{AxVmError, AxVmResult, StopReason, services::RunServices, vcpu::VcpuSignals};
 
 /// Result of one guest-entry attempt.
 pub(crate) enum EngineOutcome<E> {

@@ -406,10 +406,6 @@ impl GuestConsoleMux {
         self.core.lock_state().attached
     }
 
-    fn take_retained_tx_retry_vms(&self) -> Vec<VMId> {
-        self.core.take_retained_tx_retry_vms()
-    }
-
     fn activate(&self, vm_id: VMId) -> Option<Vec<u8>> {
         let _output_guard = self.core.lock_output();
         let mut state = self.core.lock_state();

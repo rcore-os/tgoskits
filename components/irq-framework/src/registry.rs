@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::{
     cell::UnsafeCell,
     ptr,
@@ -11,6 +11,7 @@ use crate::{
     action::Action,
     descriptor::{Descriptor, action_matches_cpu, recompute_scope_line_desired},
     lock::MetadataLock,
+    threaded::{DeferredActivation, DispatchQueue, MAX_DISPATCH_CPUS, PendingDispatch},
 };
 
 /// Dynamic IRQ registry.
@@ -27,6 +28,8 @@ unsafe impl<O: IrqOps + Send> Sync for Registry<O> {}
 
 struct RegistryState {
     descriptors: Vec<Descriptor>,
+    descriptor_ids: BTreeMap<IrqId, usize>,
+    ready: [DispatchQueue; MAX_DISPATCH_CPUS],
     unavailable_global_targets: CpuMask,
 }
 
@@ -34,8 +37,30 @@ impl RegistryState {
     fn new() -> Self {
         Self {
             descriptors: Vec::new(),
+            descriptor_ids: BTreeMap::new(),
+            ready: core::array::from_fn(|_| DispatchQueue::default()),
             unavailable_global_targets: CpuMask::empty(),
         }
+    }
+
+    fn push_ready(&mut self, cpu: CpuId, index: usize) {
+        let ready = &mut self.ready[cpu.0];
+        if let Some(last) = ready.last {
+            self.descriptors[last].next_ready = Some(index);
+        } else {
+            ready.first = Some(index);
+        }
+        ready.last = Some(index);
+    }
+
+    fn pop_ready(&mut self, cpu: CpuId) -> Option<usize> {
+        let ready = self.ready.get_mut(cpu.0)?;
+        let index = ready.first?;
+        ready.first = self.descriptors[index].next_ready.take();
+        if ready.first.is_none() {
+            ready.last = None;
+        }
+        Some(index)
     }
 }
 
@@ -300,24 +325,96 @@ impl<O: IrqOps> Registry<O> {
         Self::dispatch_actions(head, IrqContext { irq, cpu, origin })
     }
 
-    /// Retains the exact action generation for a source whose physical
-    /// activation is held until a task-context worker completes it.
-    pub fn reserve_threaded(
+    /// Publishes one IRQ occurrence without allocating. Each descriptor owns
+    /// one queue node. Repeated messages keep their count on the same worker.
+    ///
+    /// The owner must have a dispatcher before acknowledging the source.
+    /// Success with no CPU means no registered actions consumed the IRQ.
+    pub fn publish_threaded(
         &self,
         irq: IrqId,
         cpu: CpuId,
-        origin: IrqOrigin,
-    ) -> Option<ThreadedIrq<'_, O>> {
-        let head = self.begin_dispatch(irq)?;
-        Some(ThreadedIrq {
-            ran: false,
-            _reservation: DispatchGuard {
-                registry: self,
-                irq,
-            },
-            head: head.expose_provenance(),
-            context: IrqContext { irq, cpu, origin },
-        })
+        activation: DeferredActivation,
+    ) -> Result<Option<CpuId>, IrqError> {
+        if cpu.0 >= MAX_DISPATCH_CPUS {
+            return Err(IrqError::InvalidCpu);
+        }
+        let irq_state = self.lock.lock(&self.ops);
+        let result = (|| {
+            // SAFETY: metadata and queue links are serialized by self.lock.
+            let state = unsafe { &mut *self.state.get() };
+            let Some(&index) = state.descriptor_ids.get(&irq) else {
+                return Ok(None);
+            };
+            let descriptor = &mut state.descriptors[index];
+            if descriptor.head.is_null() {
+                return Ok(None);
+            }
+            if let Some(pending) = &mut descriptor.pending {
+                if pending.activation != DeferredActivation::Message
+                    || activation != DeferredActivation::Message
+                {
+                    return Err(IrqError::Busy);
+                }
+                pending.count = pending.count.checked_add(1).ok_or(IrqError::Busy)?;
+                return Ok(Some(pending.cpu));
+            }
+            // The pending node holds a reference to this action generation.
+            descriptor.in_flight.fetch_add(1, Ordering::AcqRel);
+            descriptor.pending = Some(PendingDispatch {
+                activation,
+                cpu,
+                head: descriptor.head.expose_provenance(),
+                count: 1,
+            });
+            state.push_ready(cpu, index);
+            Ok(Some(cpu))
+        })();
+        self.lock.unlock(&self.ops, irq_state);
+        result
+    }
+
+    /// Claims one callback and its retained activation on the current CPU.
+    pub fn take_threaded(&self, cpu: CpuId) -> Option<(ThreadedIrq<'_, O>, DeferredActivation)> {
+        assert_eq!(cpu, self.ops.current_cpu());
+        let irq_state = self.lock.lock(&self.ops);
+        let result = (|| {
+            // SAFETY: metadata and queue links are serialized by self.lock.
+            let state = unsafe { &mut *self.state.get() };
+            let index = state.pop_ready(cpu)?;
+            let descriptor = &mut state.descriptors[index];
+            let mut pending = descriptor
+                .pending
+                .take()
+                .expect("queued IRQ has an activation");
+            let irq = descriptor.irq;
+            pending.count -= 1;
+            if pending.count != 0 {
+                // One reference stays with the next message. The claim
+                // owns a separate reference until its callbacks finish.
+                descriptor.in_flight.fetch_add(1, Ordering::AcqRel);
+                descriptor.pending = Some(pending);
+                state.push_ready(cpu, index);
+            }
+            Some((
+                ThreadedIrq {
+                    ran: false,
+                    _reservation: DispatchGuard {
+                        registry: self,
+                        irq,
+                    },
+                    head: pending.head,
+                    context: IrqContext {
+                        irq,
+                        cpu,
+                        origin: IrqOrigin::Kernel,
+                    },
+                },
+                pending.activation,
+            ))
+        })();
+        self.lock.unlock(&self.ops, irq_state);
+        result
     }
 
     fn dispatch_actions(head: *mut Action, ctx: IrqContext) -> IrqOutcome {
@@ -404,17 +501,12 @@ impl<O: IrqOps> Registry<O> {
         {
             return Err(IrqError::CpuOffline);
         }
-        let descriptor = match state
-            .descriptors
-            .iter_mut()
-            .find(|descriptor| descriptor.irq == irq)
-        {
-            Some(descriptor) => descriptor,
-            None => {
-                state.descriptors.push(Descriptor::new(irq, request));
-                state.descriptors.last_mut().ok_or(IrqError::NoMemory)?
-            }
-        };
+        let index = *state.descriptor_ids.entry(irq).or_insert_with(|| {
+            let index = state.descriptors.len();
+            state.descriptors.push(Descriptor::new(irq, request));
+            index
+        });
+        let descriptor = &mut state.descriptors[index];
         descriptor.compatible_with(request, self.housekeeping.is_some())?;
         unsafe {
             (*action).next = descriptor.head;
@@ -881,6 +973,11 @@ pub struct ThreadedIrq<'a, O: IrqOps> {
 }
 
 impl<O: IrqOps> ThreadedIrq<'_, O> {
+    /// Returns the callback's registered interrupt.
+    pub const fn irq(&self) -> IrqId {
+        self.context.irq
+    }
+
     /// Runs the selected action generation on its owning CPU, then completes
     /// the physical activation before allowing registration teardown.
     pub fn run<E>(

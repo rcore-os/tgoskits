@@ -226,4 +226,4 @@ pub use worker::FixedIrqWorkerSignal;
 #[cfg(target_arch = "aarch64")]
 mod threaded;
 #[cfg(target_arch = "aarch64")]
-pub use threaded::{publish_threaded_spi, start_threaded_irqs};
+pub use threaded::{publish_deferred_irq, start_threaded_irqs};
