@@ -1,8 +1,9 @@
-use alloc::{string::String, sync::Arc};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ffi::c_char;
 
 use ax_fs_ng::vfs::{CachedFile, FileBackend, FileFlags};
 use ax_lazyinit::OnceLock;
+use ax_memory_addr::PAGE_SIZE_4K;
 use axfs_ng_vfs::Mountpoint;
 use linux_raw_sys::general::{MFD_CLOEXEC, O_RDWR};
 
@@ -22,7 +23,7 @@ use crate::{
         File, FileLike, add_file_like,
         memfd::{Memfd, MemfdRef},
     },
-    mm::vm_load_string,
+    mm::vm_load,
 };
 
 // Anonymous shmem files live on an internal mount outside process namespaces.
@@ -56,11 +57,7 @@ pub fn sys_memfd_create(
     let cloexec = flags & MFD_CLOEXEC != 0;
     let allow_sealing = flags & MFD_ALLOW_SEALING != 0;
 
-    // Load the name argument. Linux rejects overlong names.
-    let name_str: String = vm_load_string(current, name)?;
-    if name_str.len() > MEMFD_NAME_MAX {
-        return Err(StarryError::InvalidInput);
-    }
+    let name_str = load_memfd_name(current, name)?;
 
     let (mountpoint, tmpfs) = SHMEM.call_once(|| {
         let (filesystem, tmpfs) = axfs_backends::memory::tmpfs_with_handle();
@@ -93,6 +90,28 @@ pub fn sys_memfd_create(
     let memfd = Memfd::new(inner, name_str, allow_sealing);
     loc.user_data().insert(MemfdRef(memfd.clone()));
     add_file_like(memfd, cloexec).map(|fd| fd as _)
+}
+
+fn load_memfd_name(
+    current: &crate::task::UserTaskRef,
+    name: *const c_char,
+) -> StarryResult<String> {
+    let mut cursor = name.cast::<u8>();
+    let limit = MEMFD_NAME_MAX + 1;
+    let mut bytes = Vec::new();
+    while bytes.len() < limit {
+        // Stop at the page boundary so a short name never needs the next page.
+        let page_remaining = PAGE_SIZE_4K - cursor.addr() % PAGE_SIZE_4K;
+        let count = page_remaining.min(limit - bytes.len());
+        let chunk = vm_load(current, cursor, count)?;
+        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
+            bytes.extend_from_slice(&chunk[..end]);
+            return String::from_utf8(bytes).map_err(|_| StarryError::IllegalBytes);
+        }
+        bytes.extend_from_slice(&chunk);
+        cursor = cursor.wrapping_add(count);
+    }
+    Err(StarryError::InvalidInput)
 }
 
 pub(super) fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {

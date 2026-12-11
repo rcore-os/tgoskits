@@ -1,0 +1,35 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -44,8 +44,10 @@
+   int result;
+ 
+   bench->stage = "read-request";
+-  result = ivshmem_read_shared(connection, TGOS_IVSHMEM_TIMEOUT_MS,
+-                               copy_request, &receive);
++  do {
++    result = ivshmem_read_shared(connection, TGOS_IVSHMEM_TIMEOUT_MS,
++                                 copy_request, &receive);
++  } while (result == -EAGAIN && bench->echoed_chunks == 0U);
+   if (result != 0) {
+     return result;
+   }
+@@ -77,8 +79,11 @@
+ 
+   bench->stage = "send-ready";
+   tgos_ivshmem_roundtrip_ready(&frame);
+-  result =
+-      ivshmem_send(connection, &frame, sizeof(frame), TGOS_IVSHMEM_TIMEOUT_MS);
++  printk("IVSHMEM Zephyr waiting for Ubuntu\n");
++  do {
++    result =
++        ivshmem_send(connection, &frame, sizeof(frame), TGOS_IVSHMEM_TIMEOUT_MS);
++  } while (result == -EAGAIN);
+   if (result != 0) {
+     return result;
+   }
+@@ -96,2 +101,5 @@
+     }
++    printk("IVSHMEM Zephyr echoed %llu/%llu blocks (data size: %u bytes)\n",
++           (unsigned long long)bench->echoed_chunks,
++           (unsigned long long)tgos_ivshmem_bench_total_chunks(), len);
+   }

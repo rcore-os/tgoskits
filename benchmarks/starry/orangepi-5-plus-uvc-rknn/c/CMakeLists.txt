@@ -14,8 +14,8 @@ cmake_minimum_required(VERSION 3.21)
 # is predeployed in the persistent Linux rootfs at /guest/npu_demo/ci-v2.
 #
 # The archive contents come from `build-image-runner.sh`, which cross compiles
-# the aarch64 runner together with its vendored RKNN/RGA libraries and installs
-# them under `rknn-yolov8-image/install/`. This project only verifies that
+# the AArch64 runner and camera libraries, then installs them with the vendored
+# RKNN/RGA libraries under `rknn-yolov8-image/install/`. This project verifies that
 # install tree and packs it, so no binary is stored in the repository and the
 # deployed runner always matches the current checkout.
 project(rknn_yolov8_image_deploy NONE)
@@ -54,18 +54,24 @@ if(NOT validation_images)
         "${image_install_dir}/validation/*.jpg")
 endif()
 
-# `lib/` holds the vendored RKNN, RGA and UVC runtime the deployed binaries
-# resolve next to themselves; an empty library directory would only fail on the
-# board.
-file(GLOB image_libraries "${image_install_dir}/lib/*.so*")
-if(NOT image_libraries)
-    message(FATAL_ERROR
-        "the UVC + RKNN image runner install tree has no runtime libraries: "
-        "${image_install_dir}/lib/*.so*")
-endif()
+# The session tree must carry the exact names used by dlopen and libuvc's
+# DT_NEEDED. Package the libraries as files so they have no symlink targets
+# outside the archive.
+foreach(runtime_library IN ITEMS libuvc.so libusb-1.0.so.0)
+    set(library_path "${image_install_dir}/lib/${runtime_library}")
+    if(NOT EXISTS "${library_path}" OR IS_DIRECTORY "${library_path}" OR IS_SYMLINK "${library_path}")
+        message(FATAL_ERROR "the UVC + RKNN install tree requires a regular file: ${library_path}")
+    endif()
+    file(SIZE "${library_path}" library_size)
+    if(library_size EQUAL 0)
+        message(FATAL_ERROR "the UVC + RKNN runtime library is empty: ${library_path}")
+    endif()
+endforeach()
 
 find_program(TAR_EXECUTABLE tar REQUIRED)
 find_program(GZIP_EXECUTABLE gzip REQUIRED)
+find_program(READELF_EXECUTABLE readelf REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # The archive is packed from the install tree with fixed ownership, modes and
 # timestamps so the same checkout produces the same bytes, and `gzip -n` keeps
@@ -74,6 +80,8 @@ find_program(GZIP_EXECUTABLE gzip REQUIRED)
 # depending on a cached output.
 set(deploy_archive "${CMAKE_CURRENT_BINARY_DIR}/rknn-yolov8-deploy.tar.gz")
 add_custom_target(rknn_yolov8_image_deploy_archive ALL
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/check-deploy-abi.py"
+            "${READELF_EXECUTABLE}" "${image_install_dir}"
     COMMAND "${TAR_EXECUTABLE}" --sort=name --mtime=@0 --owner=0 --group=0
             --numeric-owner --mode=u+rwX,go+rX,go-w
             -cf "${CMAKE_CURRENT_BINARY_DIR}/rknn-yolov8-deploy.tar" -- .

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The IVSHMEM MSI-X vector uses the first GICv3 ITS LPI, INTID 8192.
+configdefault NUM_IRQS
+	default 8193 if BOARD_ORANGEPI_5_PLUS_RK3588 && TGOS_IVSHMEM
+
+source "$(AKA_ZEPHYR_APP)/Kconfig"

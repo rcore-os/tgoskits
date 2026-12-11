@@ -134,6 +134,7 @@ members = [
     "apps/linux/ivshmem/message-peer",
     "apps/zephyr/ivshmem/rust",
     "apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/guest",
+    "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
     "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
     "apps/starry/qemu/rust-hello/rust",
     "tools/qperf",

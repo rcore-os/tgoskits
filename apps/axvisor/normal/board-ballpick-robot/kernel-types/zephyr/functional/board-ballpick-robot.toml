@@ -1,13 +1,18 @@
 board_type = "BallPick-Robot"
 timeout = 3600
-uboot_cmd = ["setenv bootargs root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=3"]
+uboot_cmd = ["setenv bootargs root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"]
 fail_regex = ["exited with a fault", "panicked at", "Kernel panic - not syncing", "Failed to initialize guest VM", "Failed to start VM", "(?m)^CASE_FAILED\\b", "(?m)^KERNEL_TYPES_SETUP_FAILED\\s*$"]
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = '''
-vm console 3
-'''
+shell_cmd = "vm list"
+success_regex = ['(?m)^1[ \t]+zephyr[ \t]+running\b']
+timeout = 30
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ['Attached VM\[1\] console']
 timeout = 60
 
 [[shell_check_steps]]
