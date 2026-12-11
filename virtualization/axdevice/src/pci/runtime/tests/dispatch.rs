@@ -13,7 +13,52 @@ use axdevice_base::{
 };
 
 use super::*;
-use crate::{PciBarDecodePolicy, PciBarIndex, PciBarRevision, PciMemoryBar};
+use crate::{
+    PciBarDecodePolicy, PciBarIndex, PciBarRevision, PciMemoryBar,
+    pci::root::{PciConfigWriteChange, PciConfigWriteOutcome, PciConfigWriteTransaction},
+};
+
+const DELAYED_BAR_OFFSET: u16 = 0x10;
+
+/// A delayed-commit endpoint whose callbacks only record what they received.
+fn delayed_bar_watch_function() -> Arc<BarWatchFunction> {
+    Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        reset_gate: None,
+        delayed_config_commit: true,
+    })
+}
+
+/// Prepares one delayed BAR relocation the way the current consumer does:
+/// under this function's config writer lock, then with the lock released.
+fn prepare_delayed_bar_write(
+    binding: &PciRootBinding,
+    root: &PciRootState,
+    bdf: PciBdf,
+    candidate: u64,
+) -> PciConfigWriteTransaction {
+    let writer = root.config_write_lock(bdf).unwrap().lock();
+    let prepared = binding
+        .prepare_config_write(
+            bdf,
+            ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap(),
+            AccessWidth::Dword,
+            candidate,
+        )
+        .unwrap();
+    drop(writer);
+    match prepared {
+        PciConfigWriteOutcome::Delayed(intent) => intent,
+        _ => panic!("a delayed-commit endpoint must produce an owned intent"),
+    }
+}
 
 struct ReverseCommandFunction {
     first_entered: Arc<Barrier>,
@@ -549,6 +594,43 @@ struct CallbackGate {
 
 struct TestRoutedContext {
     device: DeviceId,
+}
+
+/// Counts routed-context entries so a delayed transition cannot silently fall
+/// back to the legacy endpoint path.
+struct RecordingRoutedContext {
+    device: DeviceId,
+    routed_entries: usize,
+}
+
+impl RecordingRoutedContext {
+    fn new(device: DeviceId) -> Self {
+        Self {
+            device,
+            routed_entries: 0,
+        }
+    }
+}
+
+impl DeviceContext for RecordingRoutedContext {
+    fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    fn with_routed_device(
+        &mut self,
+        grant: &axdevice_base::RoutedDeviceGrant,
+        callback: &mut dyn FnMut(&mut dyn DeviceContext) -> DeviceResult,
+    ) -> DeviceResult {
+        if !grant.admission_is_open() {
+            return Err(DeviceError::InvalidState {
+                operation: "enter routed PCI endpoint context",
+                detail: "the test route grant is closed".into(),
+            });
+        }
+        self.routed_entries += 1;
+        callback(self)
+    }
 }
 
 struct TestReleaseGate {
@@ -1697,4 +1779,388 @@ fn pending_bar_relocation_protects_committed_and_reserved_windows() {
         beta_bdf
     );
     assert!(root.resolve_bar(target, AccessWidth::Byte).is_none());
+}
+
+#[test]
+fn prepared_delayed_config_write_keeps_committed_images_until_published() {
+    let function_id = DeviceNodeId::new("prepared-delayed-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let function = delayed_bar_watch_function();
+    let mut grants = Vec::new();
+    let _lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(41),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+
+    let command_offset = ConfigOffset::new(4).unwrap();
+    let bar_offset = ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap();
+    // Binding itself reports the power-on Command snapshot once.
+    let bound_commands = function.commands.lock_irqsave().len();
+    let committed_bar = root
+        .read_config(bdf, bar_offset, AccessWidth::Dword)
+        .unwrap();
+
+    // Preparing a delayed Command write describes both snapshots and publishes
+    // neither the Command bytes nor the decode route.
+    let prepared = {
+        let writer = root.config_write_lock(bdf).unwrap().lock();
+        let prepared = binding
+            .prepare_config_write(bdf, command_offset, AccessWidth::Word, 0x2)
+            .unwrap();
+        drop(writer);
+        prepared
+    };
+    let PciConfigWriteOutcome::Delayed(intent) = prepared else {
+        panic!("a delayed-commit endpoint must produce an owned intent");
+    };
+    assert_eq!(intent.route().device_id(), DeviceId::new(41));
+    let PciConfigWriteChange::Command {
+        committed,
+        candidate,
+    } = intent.change()
+    else {
+        panic!("expected a Command transition description");
+    };
+    assert!(!committed.memory_space_enable());
+    assert!(candidate.memory_space_enable());
+    assert!(!candidate.bus_master_enable());
+    assert!(intent.recheck().is_ok());
+    assert_eq!(
+        root.read_config(bdf, command_offset, AccessWidth::Word)
+            .unwrap(),
+        0
+    );
+    assert!(root.resolve_bar(bar_gpa, AccessWidth::Byte).is_none());
+    assert_eq!(function.commands.lock_irqsave().len(), bound_commands);
+    assert!(function.relocations.lock_irqsave().is_empty());
+
+    // Publication stays the owner's decision; the root then publishes the
+    // reserved bytes and decode route without touching the endpoint.
+    intent.commit().unwrap();
+    assert_eq!(
+        root.read_config(bdf, command_offset, AccessWidth::Word)
+            .unwrap(),
+        0x2
+    );
+    assert_eq!(
+        root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
+        bdf
+    );
+    assert_eq!(function.commands.lock_irqsave().len(), bound_commands);
+
+    // A pending BAR relocation keeps the committed readback and decode window.
+    let candidate_gpa = 0xc008_0000;
+    let intent = prepare_delayed_bar_write(&binding, &root, bdf, candidate_gpa);
+    let PciConfigWriteChange::Bar {
+        bar,
+        committed,
+        candidate,
+        revision,
+    } = intent.change()
+    else {
+        panic!("expected a BAR transition description");
+    };
+    assert_eq!(bar, PciBarIndex::new(0).unwrap());
+    assert_eq!(committed, bar_gpa);
+    assert_eq!(candidate, candidate_gpa);
+    assert!(revision > PciBarRevision::initial());
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        committed_bar
+    );
+    assert_eq!(
+        root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
+        bdf
+    );
+    assert!(root.resolve_bar(candidate_gpa, AccessWidth::Byte).is_none());
+    assert!(function.relocations.lock_irqsave().is_empty());
+
+    // Dropping an unpublished intent cancels its reservation, so the committed
+    // readback stays and the next transition starts from the same config.
+    drop(intent);
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        committed_bar
+    );
+    let next = prepare_delayed_bar_write(&binding, &root, bdf, candidate_gpa);
+    let PciConfigWriteChange::Bar {
+        revision: next_revision,
+        ..
+    } = next.change()
+    else {
+        panic!("expected a BAR transition description");
+    };
+    assert_ne!(next_revision, revision);
+}
+
+#[test]
+fn prepared_delayed_config_write_is_movable_and_releases_the_config_writer() {
+    let function_id = DeviceNodeId::new("movable-delayed-endpoint").unwrap();
+    let (binding, root, bdf, _bar_gpa) = bar_watch_binding(&function_id);
+    let function = delayed_bar_watch_function();
+    let mut grants = Vec::new();
+    let _lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(42),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+
+    let bar_offset = ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap();
+    let candidate_gpa = 0xc008_0000;
+    let (prepared_sender, prepared_receiver) = mpsc::channel();
+    let prepare_binding = Arc::clone(&binding);
+    let prepare_root = Arc::clone(&root);
+    let preparer = thread::spawn(move || {
+        let writer = prepare_root.config_write_lock(bdf).unwrap().lock();
+        let prepared = prepare_binding
+            .prepare_config_write(bdf, bar_offset, AccessWidth::Dword, candidate_gpa)
+            .unwrap();
+        prepared_sender.send(prepared).unwrap();
+        drop(writer);
+    });
+    let PciConfigWriteOutcome::Delayed(intent) = prepared_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+    else {
+        panic!("a delayed-commit endpoint must produce an owned intent");
+    };
+    preparer.join().unwrap();
+    assert!(intent.recheck().is_ok());
+
+    // The intent retains no config writer: another writer takes this
+    // function's lock while the reservation is still pending.
+    let (locked_sender, locked_receiver) = mpsc::channel();
+    let writer_root = Arc::clone(&root);
+    let competing_writer = thread::spawn(move || {
+        let writer = writer_root.config_write_lock(bdf).unwrap().lock();
+        locked_sender.send(()).unwrap();
+        drop(writer);
+    });
+    locked_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a pending intent must not retain the config writer");
+    competing_writer.join().unwrap();
+
+    // With the lock free, only the intent's reservation rejects a competing
+    // transition of the same function.
+    {
+        let writer = root.config_write_lock(bdf).unwrap().lock();
+        assert!(matches!(
+            binding.prepare_config_write(bdf, bar_offset, AccessWidth::Dword, candidate_gpa),
+            Err(DeviceError::ResourceBusy { .. })
+        ));
+        drop(writer);
+    }
+
+    // Whichever execution context publishes the intent still owns the root's
+    // reservation.
+    intent.commit().unwrap();
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        candidate_gpa
+    );
+    assert!(function.relocations.lock_irqsave().is_empty());
+}
+
+#[test]
+fn reset_invalidates_prepared_config_writes_without_reusing_identity() {
+    let function_id = DeviceNodeId::new("reset-prepared-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let function = delayed_bar_watch_function();
+    let mut grants = Vec::new();
+    let _lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(43),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+
+    let bar_offset = ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap();
+    let committed_bar = root
+        .read_config(bdf, bar_offset, AccessWidth::Dword)
+        .unwrap();
+    assert_eq!(committed_bar, bar_gpa);
+    let first_candidate = 0xc008_0000;
+    let second_candidate = 0xc010_0000;
+
+    // A reset clears the reservation a prepared intent still owns.
+    let stale = prepare_delayed_bar_write(&binding, &root, bdf, first_candidate);
+    let PciConfigWriteChange::Bar {
+        revision: stale_revision,
+        ..
+    } = stale.change()
+    else {
+        panic!("expected a BAR transition description");
+    };
+    binding.reset().unwrap();
+    assert!(matches!(
+        stale.recheck(),
+        Err(PciError::ConfigTransitionExpired { .. })
+    ));
+
+    // The reset generation gets a fresh revision, and the stale intent cannot
+    // publish into it.
+    let fresh = prepare_delayed_bar_write(&binding, &root, bdf, second_candidate);
+    let PciConfigWriteChange::Bar {
+        revision: fresh_revision,
+        ..
+    } = fresh.change()
+    else {
+        panic!("expected a BAR transition description");
+    };
+    assert_ne!(fresh_revision, stale_revision);
+    assert!(matches!(
+        stale.commit(),
+        Err(PciError::ConfigTransitionExpired { .. })
+    ));
+    assert!(fresh.recheck().is_ok());
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        committed_bar
+    );
+    fresh.commit().unwrap();
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        second_candidate
+    );
+
+    // A stale cancellation must leave a later reservation alone as well.
+    let stale = prepare_delayed_bar_write(&binding, &root, bdf, first_candidate);
+    binding.reset().unwrap();
+    let fresh = prepare_delayed_bar_write(&binding, &root, bdf, second_candidate);
+    drop(stale);
+    assert!(fresh.recheck().is_ok());
+    fresh.commit().unwrap();
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        second_candidate
+    );
+}
+
+#[test]
+fn delayed_command_write_with_context_stays_inside_the_authenticated_route() {
+    let function_id = DeviceNodeId::new("authenticated-delayed-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let function = delayed_bar_watch_function();
+    let mut grants = Vec::new();
+    let _lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(44),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+    let bound_commands = function.commands.lock_irqsave().len();
+    let command_offset = ConfigOffset::new(4).unwrap();
+
+    let mut context = RecordingRoutedContext::new(DeviceId::new(44));
+    binding
+        .write_config_with_context(bdf, command_offset, AccessWidth::Word, 0x2, &mut context)
+        .unwrap();
+
+    // The endpoint ran inside the caller's routed context, and the reserved
+    // Command only became visible after that callback accepted it.
+    assert_eq!(context.routed_entries, 1);
+    assert_eq!(function.commands.lock_irqsave().len(), bound_commands + 1);
+    assert_eq!(
+        root.read_config(bdf, command_offset, AccessWidth::Word)
+            .unwrap(),
+        0x2
+    );
+    assert_eq!(
+        root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
+        bdf
+    );
+}
+
+#[test]
+fn paused_root_keeps_a_prepared_intent_while_reset_and_rebind_expire_it() {
+    let function_id = DeviceNodeId::new("paused-prepared-endpoint").unwrap();
+    let (binding, root, bdf, _bar_gpa) = bar_watch_binding(&function_id);
+    let function = delayed_bar_watch_function();
+    let mut grants = Vec::new();
+    let lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(45),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+    let old_generation = lease.token.binding_generation();
+    let bar_offset = ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap();
+    let candidate = 0xc008_0000;
+
+    // The designed publication order is pause, then publish. Closing admissions
+    // drains endpoint work in place without changing the binding or its epoch,
+    // so the intent still describes the same root state and can be published.
+    let intent = prepare_delayed_bar_write(&binding, &root, bdf, candidate);
+    binding.router.close_admissions_and_drain().unwrap();
+    assert!(intent.recheck().is_ok());
+    intent.commit().unwrap();
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        candidate
+    );
+    binding.router.open_admissions();
+
+    // A reset replaces the route epoch and drops the reservation.
+    let stale = prepare_delayed_bar_write(&binding, &root, bdf, candidate);
+    binding.reset().unwrap();
+    assert!(matches!(
+        stale.recheck(),
+        Err(PciError::ConfigTransitionExpired { .. })
+    ));
+    assert!(matches!(
+        stale.commit(),
+        Err(PciError::ConfigTransitionExpired { .. })
+    ));
+
+    // An unbind removes the route a later intent was prepared against, so that
+    // intent cannot publish into the unbound root. Its rejected publication
+    // cancels the reservation, which is what then lets the function be bound
+    // again.
+    let stale = prepare_delayed_bar_write(&binding, &root, bdf, candidate);
+    drop(lease);
+    assert!(matches!(
+        stale.recheck(),
+        Err(PciError::ConfigTransitionExpired { .. })
+    ));
+    assert!(matches!(
+        stale.commit(),
+        Err(PciError::ConfigTransitionExpired { .. })
+    ));
+
+    let rebound = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(46),
+            delayed_bar_watch_function(),
+            &mut grants,
+        )
+        .unwrap();
+    assert_ne!(rebound.token.binding_generation(), old_generation);
+    // The rebound root still accepts a fresh intent for the same function.
+    assert!(
+        binding
+            .prepare_config_write(bdf, bar_offset, AccessWidth::Dword, candidate)
+            .is_ok()
+    );
 }
