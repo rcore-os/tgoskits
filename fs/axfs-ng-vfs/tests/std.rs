@@ -2114,7 +2114,7 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
 #[test]
 fn declared_tree_agrees_on_lookup_and_directory_entries() {
     use axfs_ng_vfs::{
-        DirectoryCursor, NodeType, VfsDomain,
+        DirectoryCursor, NodeType, VfsDomain, VfsError,
         tree::{DirSchema, SimpleDir, SimpleFile, SimpleFs, SimpleSymlink},
     };
 
@@ -2130,6 +2130,21 @@ fn declared_tree_agrees_on_lookup_and_directory_entries() {
     });
     let entry = filesystem.root_dir();
     let root = entry.as_dir().unwrap();
+    let read = domain.read_namespace();
+    let first = root.lookup_in(read.access(), "value").unwrap();
+    assert!(
+        root.lookup_in(read.access(), "value")
+            .unwrap()
+            .ptr_eq(&first)
+    );
+    assert!(matches!(
+        root.lookup_in(read.access(), "absent"),
+        Err(VfsError::NotFound)
+    ));
+    drop(read);
+    root.clear_cached_entries();
+    assert!(root.lookup("value").unwrap().ptr_eq(&first));
+    drop(first);
     let mut seen = Vec::new();
     root.read_dir(
         DirectoryCursor::START,

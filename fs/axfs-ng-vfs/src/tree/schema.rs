@@ -12,8 +12,8 @@ use inherit_methods_macro::inherit_methods;
 use super::{DirMaker, NodeOpsMux, SchemaEntry, SimpleFs, SimpleFsNode};
 use crate::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FilesystemOps,
-    Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, VfsError, VfsResult,
-    WeakDirEntry,
+    Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeOps, NodePermission, NodeType,
+    Reference, VfsDomain, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT, ValidatedName},
 };
 
@@ -21,8 +21,26 @@ use crate::{
 pub trait SimpleDirOps: Send + Sync + 'static {
     /// Get the names of all children in the directory.
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a>;
-    /// Look up a child directory or file by name.
+    /// Looks up a child without performing pathname lookup or opening the
+    /// object. `SimpleDir` may call the factory while holding the domain gate.
+    /// Factories which require unlocked preparation must exclude that name
+    /// in [`Self::namespace_lookup_supported`].
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux>;
+
+    /// Allows only lookup factories that may run under the namespace gate.
+    fn namespace_lookup_supported(&self, _name: &str) -> bool {
+        true
+    }
+
+    /// Validates an ephemeral result's binding without running its factory.
+    fn revalidate_child_in(
+        &self,
+        _access: NamespaceAccess<'_>,
+        _name: &str,
+        _expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        Err(VfsError::OperationNotSupported)
+    }
 
     /// Check if the directory is cacheable.
     ///
@@ -60,6 +78,17 @@ impl SimpleDirOps for DirSchema {
             .ok_or(VfsError::NotFound)
     }
 
+    fn revalidate_child_in(
+        &self,
+        _access: NamespaceAccess<'_>,
+        name: &str,
+        _expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        // The schema is immutable. Even a per-open factory owns this fixed
+        // binding for the lifetime of the directory; do not run it again.
+        Ok(self.map.contains_key(name))
+    }
+
     fn is_cacheable(&self) -> bool {
         self.cacheable
     }
@@ -83,6 +112,11 @@ impl DirSchema {
     /// Set whether the directory is cacheable.
     pub fn set_cacheable(&mut self, cacheable: bool) {
         self.cacheable = cacheable;
+    }
+
+    /// Returns whether this immutable schema defines the name.
+    pub fn contains(&self, name: &str) -> bool {
+        self.map.contains_key(name)
     }
 
     /// Add a new entry to the directory mapping.
@@ -122,6 +156,10 @@ impl<A: SimpleDirOps, B: SimpleDirOps> SimpleDirOps for ChainedDirOps<A, B> {
             Err(VfsError::NotFound) => self.1.lookup_child(name),
             Err(e) => Err(e),
         }
+    }
+
+    fn namespace_lookup_supported(&self, name: &str) -> bool {
+        self.0.namespace_lookup_supported(name) && self.1.namespace_lookup_supported(name)
     }
 
     fn is_cacheable(&self) -> bool {
@@ -214,6 +252,33 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
         }
 
         Ok(count)
+    }
+
+    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
+        Some(self.filesystem().domain())
+    }
+
+    fn namespace_lookup_supported(&self, name: &str) -> bool {
+        self.ops.namespace_lookup_supported(name)
+    }
+
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn crate::NamespaceDirMutOps> {
+        Err(VfsError::OperationNotPermitted)
+    }
+
+    fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
+        access.check_domain(self.filesystem().domain())?;
+        self.lookup(ValidatedName::parse(key.as_str())?)
+    }
+
+    fn revalidate_child_in(
+        &self,
+        access: NamespaceAccess<'_>,
+        key: &NameKey,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        access.check_domain(self.filesystem().domain())?;
+        self.ops.revalidate_child_in(access, key.as_str(), expected)
     }
 
     fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {

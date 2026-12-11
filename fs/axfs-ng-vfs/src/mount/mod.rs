@@ -129,6 +129,23 @@ impl NodeOps for SyntheticMountDir {
 }
 
 impl DirNodeOps for SyntheticMountDir {
+    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
+        Some(self.filesystem().domain())
+    }
+
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn crate::NamespaceDirMutOps> {
+        Err(VfsError::ReadOnlyFilesystem)
+    }
+
+    fn lookup_in(
+        &self,
+        access: crate::NamespaceAccess<'_>,
+        key: &crate::NameKey,
+    ) -> VfsResult<DirEntry> {
+        access.check_domain(self.filesystem().domain())?;
+        self.lookup(ValidatedName::parse(key.as_str())?)
+    }
+
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let entries = [
             (DOT, self.inode, NodeType::Directory),
@@ -1087,7 +1104,9 @@ impl Location {
     }
 
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
-        if self.uses_namespace_transaction() {
+        if self.uses_namespace_transaction()
+            && self.entry.as_dir()?.namespace_lookup_supported(name)
+        {
             let read = self.mountpoint.domain().read_namespace();
             self.validate_namespace_origin_in(read.access())?;
             return self.lookup_no_follow_in(read.access(), name);

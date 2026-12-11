@@ -35,6 +35,10 @@ impl SimpleDirOps for UvcDevRoot {
         )
     }
 
+    fn namespace_lookup_supported(&self, name: &str) -> bool {
+        self.static_entries.contains(name) || self.cameras.namespace_lookup_supported(name)
+    }
+
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
         match self.static_entries.lookup_child(name) {
             Err(VfsError::NotFound) => self.cameras.lookup_child(name),
@@ -120,6 +124,14 @@ impl SimpleDirOps for UvcVideoDir {
             .filter_map(|(index, slot)| slot.as_ref().map(|_| format!("video{index}")))
             .collect::<Vec<_>>();
         Box::new(names.into_iter().map(Cow::Owned))
+    }
+
+    fn namespace_lookup_supported(&self, name: &str) -> bool {
+        // A camera name can refresh/retire drivers and negotiate a new USB
+        // driver. Leave that preparation on the unlocked device path.
+        !name
+            .strip_prefix("video")
+            .is_some_and(|index| index.parse::<usize>().is_ok())
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
