@@ -129,12 +129,12 @@ impl NativeLoopEndpoint {
 }
 
 #[cfg(not(feature = "native-resident"))]
-fn native_io(_backend: &FileBackend) -> Option<CacheIo> {
+pub(super) fn native_io(_backend: &FileBackend) -> Option<CacheIo> {
     None
 }
 
 #[cfg(feature = "native-resident")]
-fn native_io(backend: &FileBackend) -> Option<CacheIo> {
+pub(super) fn native_io(backend: &FileBackend) -> Option<CacheIo> {
     let cached = match backend {
         FileBackend::Cached(cached) => cached,
         // Native regular opens are ALWAYS_CACHE. Do not silently change the
@@ -142,14 +142,20 @@ fn native_io(backend: &FileBackend) -> Option<CacheIo> {
         FileBackend::Direct(_) | FileBackend::Opened { .. } => return None,
     };
     let file = cached.location().entry().as_file().ok()?;
-    let pin = NativeMemoryFilePin::acquire(file)?;
-    let storage: &dyn Any = pin.storage().ok()?;
-    let resident = storage.downcast_ref::<ResidentFile>()?;
-    let io = resident.0.bind(pin.file());
+    let io = native_file_io(file)?;
     if !cached.ptr_eq(&io) {
         return None;
     }
     Some(io)
+}
+
+/// Verifies the concrete storage owner, not merely an in-memory/cache flag.
+#[cfg(feature = "native-resident")]
+pub(super) fn native_file_io(file: &FileNode) -> Option<CacheIo> {
+    let pin = NativeMemoryFilePin::acquire(file)?;
+    let storage: &dyn Any = pin.storage().ok()?;
+    let resident = storage.downcast_ref::<ResidentFile>()?;
+    Some(resident.0.bind(pin.file()))
 }
 
 #[cfg(feature = "native-resident")]

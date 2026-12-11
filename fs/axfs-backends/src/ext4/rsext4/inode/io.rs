@@ -1,6 +1,6 @@
 //! Inode-number-based data I/O, restartable resize, and extent operations.
 
-use alloc::string::String;
+use alloc::{string::String, sync::Arc};
 
 use axfs_ng_vfs::{
     FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
@@ -34,6 +34,14 @@ impl SymlinkOps for Inode {
 }
 
 impl RegularFileOps for Inode {
+    fn pin_data(self: Arc<Self>) -> VfsResult<axfs_ng_vfs::FileNode> {
+        self.require_regular_data()?;
+        // InodeLifetime owns this filesystem and inode number, including after
+        // rename/unlink. All native data methods below use that held number.
+        // The block stack's preparation remains the image/loop owner's duty.
+        Ok(axfs_ng_vfs::FileNode::new(self))
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let _inode = self.content_access().read()?;
         self.fs().read_inode(self.number(), offset, buf)
