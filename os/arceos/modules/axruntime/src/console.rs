@@ -10,6 +10,7 @@ use core::{
     task::Waker,
 };
 
+use ax_hal::console::SerialAddress;
 use ax_lazyinit::OnceLock;
 use ax_sync::Mutex;
 use axpoll_set::PollSet;
@@ -53,8 +54,10 @@ pub(crate) enum ConsoleUnavailable {
     NoHardwareSelected,
     SelectedDeviceNotFound,
     NoTtyS0Fallback,
+    EarlyUartMismatch,
     HandoffFailed,
     RuntimeAdoptFailed,
+    RuntimeStartupFailed,
     LogRoutingBusy,
 }
 
@@ -73,11 +76,27 @@ pub(crate) fn activate_before_smp() -> ConsoleActivation {
     };
 
     let runtime = &runtimes[runtime_index];
+    let start = match console_start(
+        ax_hal::console::early_serial_address(),
+        runtime.info().address,
+    ) {
+        Ok(start) => start,
+        Err(unavailable) => return use_raw_hal(unavailable),
+    };
+
     if runtime.begin_console_handoff().is_err() {
         return fail_closed(runtime, ConsoleUnavailable::HandoffFailed);
     }
-    if runtime.adopt_prepared_console().is_err() {
-        return fail_closed(runtime, ConsoleUnavailable::RuntimeAdoptFailed);
+    let started = match start {
+        ConsoleStart::Adopt => runtime
+            .adopt_prepared_console()
+            .map_err(|_| ConsoleUnavailable::RuntimeAdoptFailed),
+        ConsoleStart::Configure => runtime
+            .start(cold_console_config(runtime.info().initial_baudrate))
+            .map_err(|_| ConsoleUnavailable::RuntimeStartupFailed),
+    };
+    if let Err(unavailable) = started {
+        return fail_closed(runtime, unavailable);
     }
     if let Err(error) = runtime.commit_console_handoff() {
         let reason = if error == RuntimeError::SerialConsoleBusy {
@@ -94,6 +113,36 @@ pub(crate) fn activate_before_smp() -> ConsoleActivation {
     };
     ACTIVATION.call_once(|| activation);
     activation
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConsoleStart {
+    Adopt,
+    Configure,
+}
+
+fn console_start(
+    early: Option<SerialAddress>,
+    candidate: SerialAddress,
+) -> Result<ConsoleStart, ConsoleUnavailable> {
+    match early {
+        Some(address) if address == candidate => Ok(ConsoleStart::Adopt),
+        Some(_) => Err(ConsoleUnavailable::EarlyUartMismatch),
+        None => Ok(ConsoleStart::Configure),
+    }
+}
+
+fn cold_console_config(baud_hint: u32) -> rdif_serial::Config {
+    use rdif_serial::{DataBits, Parity, StopBits};
+
+    const DEFAULT_CONSOLE_BAUDRATE: u32 = 115_200;
+    let baudrate = core::num::NonZeroU32::new(baud_hint)
+        .map_or(DEFAULT_CONSOLE_BAUDRATE, core::num::NonZeroU32::get);
+    rdif_serial::Config::new()
+        .baudrate(baudrate)
+        .data_bits(DataBits::Eight)
+        .stop_bits(StopBits::One)
+        .parity(Parity::None)
 }
 
 fn use_raw_hal(reason: ConsoleUnavailable) -> ConsoleActivation {
@@ -645,11 +694,12 @@ fn assign_tty_numbers(alias_indices: &[Option<usize>]) -> alloc::vec::Vec<Option
 
 #[cfg(test)]
 mod tests {
-    use ax_hal::console::ConsoleDeviceIdError;
+    use ax_hal::console::{ConsoleDeviceIdError, SerialAddress};
 
     use super::{
-        ACTIVATION, ConsoleActivation, ConsoleUnavailable, assign_tty_numbers,
-        inactive_console_error, output, raw_hal_activation, select_candidate, take_input,
+        ACTIVATION, ConsoleActivation, ConsoleStart, ConsoleUnavailable, assign_tty_numbers,
+        cold_console_config, console_start, inactive_console_error, output, raw_hal_activation,
+        select_candidate, take_input,
     };
     use crate::RuntimeError;
 
@@ -710,12 +760,39 @@ mod tests {
     }
 
     #[test]
+    fn adopts_only_the_mmio_or_port_that_the_early_console_owns() {
+        let uart = SerialAddress::Mmio(0x1008);
+        assert_eq!(console_start(Some(uart), uart), Ok(ConsoleStart::Adopt));
+        assert_eq!(console_start(None, uart), Ok(ConsoleStart::Configure));
+        for other in [SerialAddress::Mmio(0x1000), SerialAddress::Port(0x1008)] {
+            assert_eq!(
+                console_start(Some(uart), other),
+                Err(ConsoleUnavailable::EarlyUartMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn independent_console_start_programs_the_line() {
+        use rdif_serial::{DataBits, Parity, StopBits};
+
+        for (hint, expected_baudrate) in [(0, 115_200), (1_500_000, 1_500_000)] {
+            let config = cold_console_config(hint);
+            assert_eq!(config.baudrate, Some(expected_baudrate));
+            assert_eq!(config.data_bits, Some(DataBits::Eight));
+            assert_eq!(config.stop_bits, Some(StopBits::One));
+            assert_eq!(config.parity, Some(Parity::None));
+        }
+    }
+
+    #[test]
     fn unavailable_runtime_selection_keeps_the_raw_hal_owner() {
         for reason in [
             ConsoleUnavailable::NoSerialDevice,
             ConsoleUnavailable::NoHardwareSelected,
             ConsoleUnavailable::SelectedDeviceNotFound,
             ConsoleUnavailable::NoTtyS0Fallback,
+            ConsoleUnavailable::EarlyUartMismatch,
         ] {
             assert_eq!(
                 raw_hal_activation(reason),

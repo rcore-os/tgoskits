@@ -3,17 +3,19 @@ use crate::{
     irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource},
 };
 
+mod aia;
+mod irq;
 mod plic;
 
 use crate::irq_routing::{
-    RISCV_INTERRUPT_BIT, RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_runtime_irq,
-    riscv_cpu_local_irq_from_raw, riscv_local_irq_raw, riscv_resolve_controller_line,
+    RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_runtime_irq, riscv_local_irq_raw,
+    riscv_resolve_controller_line,
 };
 
 pub struct Plat;
 
 pub(crate) fn take_plic_claim(
-    active: &mut plic::ActiveIrq,
+    active: &mut irq::ActiveIrq,
 ) -> Option<(usize, core::num::NonZeroU32)> {
     active.take_plic_claim().map(plic::PlicClaim::into_parts)
 }
@@ -22,14 +24,53 @@ pub(crate) fn complete_deferred_plic_claim(context: usize, source: core::num::No
     plic::complete_deferred_claim(context, source)
 }
 
-fn plic_irq_id_from_claimed_source(source: usize) -> Result<IrqId, IrqError> {
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::RiscvPlic)
-        .ok_or(IrqError::Unsupported)?;
-    let source = u32::try_from(source).map_err(|_| IrqError::InvalidIrq)?;
-    if source == 0 {
-        return Err(IrqError::InvalidIrq);
+fn external_backend_for(
+    domain: crate::irq::IrqDomainId,
+) -> Result<&'static irq::ExternalIrqBackend, IrqError> {
+    irq::external_backend()
+        .filter(|backend| backend.domain() == domain)
+        .ok_or(IrqError::InvalidIrq)
+}
+
+fn cpu_hart_from_intc(
+    info: &rdrive::register::FdtInfo<'_>,
+    phandle: rdrive::Phandle,
+) -> Result<usize, rdrive::probe::OnProbeError> {
+    use rdrive::probe::OnProbeError;
+
+    let intc = info
+        .get_by_phandle(phandle)
+        .ok_or_else(|| OnProbeError::other("RISC-V CPU interrupt controller is missing"))?;
+    let node = intc.as_node();
+    if !node
+        .compatibles()
+        .any(|compatible| compatible == "riscv,cpu-intc")
+        || node.get_property("interrupt-controller").is_none()
+        || node
+            .get_property("#interrupt-cells")
+            .and_then(|p| p.get_u32())
+            != Some(1)
+    {
+        return Err(OnProbeError::other(
+            "expected a RISC-V CPU interrupt controller with one cell",
+        ));
     }
-    Ok(IrqId::new(domain, HwIrq(source)))
+    let cpu = intc
+        .parent()
+        .ok_or_else(|| OnProbeError::other("RISC-V interrupt controller has no CPU parent"))?;
+    if !cpu
+        .as_node()
+        .get_property("device_type")
+        .is_some_and(|p| p.as_str() == Some("cpu"))
+    {
+        return Err(OnProbeError::other(
+            "RISC-V interrupt controller parent is not a CPU",
+        ));
+    }
+    cpu.regs()
+        .first()
+        .and_then(|reg| usize::try_from(reg.address).ok())
+        .ok_or_else(|| OnProbeError::other("RISC-V interrupt controller CPU has no valid hart ID"))
 }
 
 fn checked_cpu_local_irq(hwirq: HwIrq) -> Result<IrqId, IrqError> {
@@ -41,40 +82,32 @@ fn checked_cpu_local_irq(hwirq: HwIrq) -> Result<IrqId, IrqError> {
 }
 
 impl PlatOp for Plat {
-    type ActiveIrq = plic::ActiveIrq;
+    type ActiveIrq = irq::ActiveIrq;
 
     fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
-            return plic::local_irq_set_enable(riscv_local_irq_raw(irq)?.into(), enable);
+            return irq::local_irq_set_enable(riscv_local_irq_raw(irq)?, enable);
         }
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::RiscvPlic) {
-            return crate::irq::set_controller_irq_enabled(irq, enable);
-        }
-        Err(IrqError::InvalidIrq)
+        external_backend_for(irq.domain)?;
+        crate::irq::set_controller_irq_enabled(irq, enable)
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return Err(IrqError::Unsupported);
         }
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::RiscvPlic) {
-            return plic::irq_set_affinity(irq.hwirq, affinity);
+        match external_backend_for(irq.domain)? {
+            irq::ExternalIrqBackend::Plic(_) => plic::irq_set_affinity(irq, affinity),
+            irq::ExternalIrqBackend::AplicImsic(_) => aia::irq_set_affinity(irq, affinity),
         }
-        Err(IrqError::InvalidIrq)
     }
 
     fn begin_irq(raw: usize) -> Option<Self::ActiveIrq> {
-        plic::begin_irq(raw)
+        irq::begin_irq(raw)
     }
 
     fn active_irq_id(active: &Self::ActiveIrq) -> IrqId {
-        let raw: usize = active.id().into();
-        if raw & RISCV_INTERRUPT_BIT != 0 {
-            riscv_cpu_local_irq_from_raw(raw).expect("active RISC-V local IRQ must be validated")
-        } else {
-            plic_irq_id_from_claimed_source(raw)
-                .expect("active RISC-V PLIC source must come from a validated claim")
-        }
+        active.id()
     }
 
     fn acknowledge_ipi(_active: &mut Self::ActiveIrq) {
@@ -82,8 +115,7 @@ impl PlatOp for Plat {
     }
 
     fn systick_irq() -> IrqId {
-        riscv_cpu_local_irq_from_raw(plic::systick_irq().into())
-            .expect("RISC-V systick IRQ must be a CPU-local timer cause")
+        irq::systick_irq()
     }
 
     fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError> {
@@ -91,7 +123,7 @@ impl PlatOp for Plat {
             matches!(
                 source,
                 IrqSource::ControllerLine { domain, .. }
-                    if crate::irq::domain_is_kind(domain, crate::irq::IrqDomainKind::RiscvPlic)
+                    if external_backend_for(domain).is_ok()
             )
         })?;
         match source {
@@ -99,7 +131,14 @@ impl PlatOp for Plat {
                 checked_cpu_local_irq(hwirq)
             }
             IrqSource::ControllerLine { domain, hwirq } => {
-                plic::source_from_hwirq(hwirq)?;
+                match external_backend_for(domain)? {
+                    irq::ExternalIrqBackend::Plic(controller) => {
+                        controller.validate_hwirq(hwirq)?
+                    }
+                    irq::ExternalIrqBackend::AplicImsic(controller) => {
+                        controller.validate_hwirq(hwirq)?
+                    }
+                }
                 Ok(IrqId::new(domain, hwirq))
             }
             IrqSource::AcpiGsi(_) | IrqSource::AcpiGsiRoute(_) => unreachable!(),
@@ -108,11 +147,8 @@ impl PlatOp for Plat {
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole) {
-        match role {
-            crate::irq::CpuBootRole::Primary => {}
-            crate::irq::CpuBootRole::Secondary => plic::secondary_init_intc(cpu_idx),
-        }
+    fn init_boot_irq_cpu(cpu_idx: usize, _role: crate::irq::CpuBootRole) {
+        irq::init_cpu(cpu_idx);
     }
 
     fn send_ipi(irq: IrqId, target: crate::irq::IpiTarget) -> Result<(), IrqError> {
@@ -122,9 +158,9 @@ impl PlatOp for Plat {
         match target {
             crate::irq::IpiTarget::Current => {
                 let cpu = crate::cpu::current_cpu_idx().ok_or(IrqError::InvalidCpu)?;
-                plic::send_ipi_to_cpu(cpu)
+                irq::send_ipi_to_cpu(cpu)
             }
-            crate::irq::IpiTarget::Cpu(cpu) => plic::send_ipi_to_cpu(cpu.0),
+            crate::irq::IpiTarget::Cpu(cpu) => irq::send_ipi_to_cpu(cpu.0),
         }
     }
 
@@ -133,6 +169,6 @@ impl PlatOp for Plat {
     }
 
     fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
-        plic::send_ipi_to_cpu(cpu_id)
+        irq::send_ipi_to_cpu(cpu_id)
     }
 }

@@ -70,6 +70,7 @@ kernutil = { workspace = true }
 num-align = "0.1"
 page-table-generic = { workspace = true }
 ranges-ext = { workspace = true }
+rdif-serial.workspace = true
 some-serial.workspace = true
 somehal-macros = { workspace = true }
 tock-registers.workspace = true

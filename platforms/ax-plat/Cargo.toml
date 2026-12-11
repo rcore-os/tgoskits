@@ -19,6 +19,7 @@ bitflags = "2.6"
 ax-crate-interface = { workspace = true }
 irq-framework = { workspace = true }
 rdif-intc.workspace = true
+rdif-serial.workspace = true
 const-str = "1.0"
 ax-plat-macros = { workspace = true }
 ax-sync = { workspace = true }

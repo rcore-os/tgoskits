@@ -87,12 +87,21 @@ Early -> Preparing -> Runtime
                    -> FailedClosed
 ```
 
-`Preparing` 首先阻止新的 early RX、TX 和 IRQ 寄存器访问，再等待已经进入的 early 访问
-退出。probe 只建立 dormant runtime、注册保持 disabled 的 controller IRQ，不写任何 UART
-寄存器。精确匹配的 firmware console 已经完成线路、FIFO 和波特率配置，handoff 因而直接
-adopt 该状态：只 mask device-local source、启用已注册的 IRQ action 并发布 runtime 输出路由，
-不调用普通串口的 `startup()`，也不清 `UARTEN` 或等待正在按线速排空的 TX FIFO。只有这些
-步骤全部成功后才提交 `Runtime`；其他非 console UART 仍在显式 open 时执行 startup/config。
+probe 只读取固件资源和波特率提示，创建 dormant runtime，并注册保持 disabled 的
+controller IRQ。`SplitUart::runtime_info()` 和 `split()` 不访问 UART 寄存器。
+
+runtime 从 HAL 取得早期 UART 的实际物理寄存器基址或 I/O 端口，与所选设备核对。
+FDT 的 `reg-offset` 计入寄存器基址。候选与早期 UART 不同时，在进入 `Preparing`
+前保留 HAL 所有权，并拒绝通过普通 tty 打开仍由 HAL 持有的硬件。
+
+`Preparing` 阻止新的 early RX、TX 和 IRQ 寄存器访问，并等待在途访问退出。同一台
+UART 由 owner CPU 上的 worker 在独占寄存器事务内执行 `adopt_firmware_console()`。
+缺少波特率提示且输入时钟已知时，worker 在同一事务采样波特率，启动成功后供 axloader 的串口绑定查询。
+NS16550 在此时采样 FIFO 状态，保留线路、分频和排队数据。worker 屏蔽设备来源，
+启用已注册的 IRQ action 后提交 `Runtime`。SBI、EFI 或启动 UART 不可用时，独立的
+runtime UART 在同一事务中按固件提示或默认 115200、8-N-1 进行 `startup()`。
+启动成功后发布配置采用的波特率，axloader 可据此提供串口绑定参数。其他 UART 由显式
+open 启动和配置。
 保留固件线路状态不等于继承其轮询中断配置。设备来源的 `UartPort::rearm()` 必须完成
 该驱动所需的中断输出使能；NS16550 在请求启用非空 IER 来源时，以读改写设置
 `MCR.OUT2`，保留其他 MCR 位，不改 LCR、除数、FIFO 或 RX 内容。没有设备来源的

@@ -8,6 +8,7 @@ use core::{
 };
 
 use ax_lazyinit::OnceLock;
+pub use rdif_serial::SerialAddress;
 #[doc(hidden)]
 pub use someboot::console::deferred_boot_console_failure;
 use someboot::console::{BootConsole, FirmwareConsole, write_bytes, write_record};
@@ -36,6 +37,7 @@ pub(crate) unsafe fn initialize() {
                     Some(firmware) => Console::Firmware(firmware),
                     None => Console::Registers(Hardware {
                         locked: AtomicBool::new(false),
+                        serial_address: console.serial_address(),
                         console: UnsafeCell::new(console),
                     }),
                 });
@@ -79,6 +81,11 @@ pub fn read_byte() -> Option<u8> {
             Console::Registers(console) => console.with(BootConsole::read_byte),
         })
         .flatten()
+}
+
+/// Returns the physical register address inherited from the boot CPU.
+pub fn early_serial_address() -> Option<SerialAddress> {
+    registers()?.serial_address
 }
 
 /// Returns the early console interrupt number while the platform owns it.
@@ -210,6 +217,7 @@ impl ConsoleAccess {
 
 struct Hardware {
     locked: AtomicBool,
+    serial_address: Option<SerialAddress>,
     console: UnsafeCell<BootConsole>,
 }
 

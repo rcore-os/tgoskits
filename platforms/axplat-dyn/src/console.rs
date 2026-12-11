@@ -1,6 +1,6 @@
 use ax_plat::console::{
     ConsoleDeviceIdError, ConsoleDeviceIdResult, ConsoleHandoffError, ConsoleHandoffResult,
-    ConsoleIf, ConsoleIrqEvent,
+    ConsoleIf, ConsoleIrqEvent, SerialAddress,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -58,6 +58,10 @@ impl ConsoleIf for ConsoleIfImpl {
             }
             somehal::ConsoleDeviceIdError::DeviceNotFound => ConsoleDeviceIdError::DeviceNotFound,
         })
+    }
+
+    fn early_serial_address() -> Option<SerialAddress> {
+        somehal::console::early_serial_address()
     }
 
     fn begin_runtime_handoff() -> ConsoleHandoffResult {

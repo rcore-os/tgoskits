@@ -21,6 +21,11 @@ features = ["uspace"]
 name = "loongarch64-runtime"
 target = "loongarch64-unknown-none-softfloat"
 
+[[package.metadata.clippy.configurations]]
+name = "riscv64-runtime"
+target = "riscv64gc-unknown-none-elf"
+features = ["uspace"]
+
 [features]
 efi = ["someboot/efi", "someboot/boot-resources"]
 efi-handoff = ["efi", "someboot/efi-handoff"]
@@ -43,6 +48,7 @@ cpu-local.workspace = true
 irq-framework = { workspace = true }
 page-table-generic = {workspace = true}
 rdif-intc.workspace = true
+rdif-serial.workspace = true
 rdif-msi.workspace = true
 rdrive = {workspace = true}
 someboot = {workspace = true}
@@ -60,6 +66,7 @@ arm-gic-driver = {workspace = true, features = ["rdif"]}
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 ax-riscv-plic = { workspace = true }
+riscv-aia-driver.workspace = true
 riscv.workspace = true
 sbi-rt = { workspace = true, features = ["legacy"] }
 
@@ -75,5 +82,6 @@ x86.workspace = true
 x86-apic-driver = { workspace = true, features = ["rdif"] }
 
 [dev-dependencies]
+riscv-aia-driver.workspace = true
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
