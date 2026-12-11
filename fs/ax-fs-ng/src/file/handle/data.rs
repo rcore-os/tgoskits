@@ -62,9 +62,6 @@ pub struct FileDataHandle {
     access: FileFlags,
     uses: Option<Arc<DataUse>>,
     permission: Option<Arc<DataPermission>>,
-    // Transitional evidence for the old block API, not an I/O route selector.
-    // Only the existing concrete resident/cache proof can set this bit.
-    legacy_independent: bool,
     // Preserve the original open's mmap projection boundary. An opened-device
     // snapshot must not gain mmap merely because its deepest owner is Cached.
     allow_cached_mapping: bool,
@@ -116,7 +113,6 @@ impl FileDataHandle {
         if backend.location().node_type() != NodeType::RegularFile {
             return Err(VfsError::OperationNotSupported);
         }
-        let legacy_independent = native_resident::native_io(backend).is_some();
         qualify(backend)?;
         Ok(Self {
             backend: backend.clone(),
@@ -128,7 +124,6 @@ impl FileDataHandle {
                 parent: None,
             })),
             permission: None,
-            legacy_independent,
             allow_cached_mapping: matches!(backend, FileBackend::Cached(_)),
         })
     }
@@ -205,13 +200,6 @@ impl FileDataHandle {
             permission = current.parent.as_deref();
         }
         Ok(())
-    }
-
-    /// Carries the old concrete resident qualification until VFS migration.
-    ///
-    /// A pinned ext4 inode alone does not certify its lower device stack.
-    pub fn legacy_namespace_independent_io(&self) -> bool {
-        self.legacy_independent
     }
 
     /// Projects the existing cache for mmap, without allocating another cache.
