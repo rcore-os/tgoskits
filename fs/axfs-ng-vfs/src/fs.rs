@@ -42,6 +42,9 @@ bitflags::bitflags! {
 
 /// Trait for filesystem operations
 pub trait FilesystemOps: Send + Sync {
+    /// Returns the VFS domain that owns this filesystem instance.
+    fn domain(&self) -> &Arc<crate::VfsDomain>;
+
     /// Gets the name of the filesystem
     fn name(&self) -> &str;
 
@@ -258,6 +261,11 @@ impl WeakFilesystem {
 
 #[inherit_methods(from = "self.ops")]
 impl Filesystem {
+    /// Returns the VFS domain that owns this filesystem instance.
+    pub fn domain(&self) -> &Arc<crate::VfsDomain> {
+        self.ops.domain()
+    }
+
     /// Creates a non-owning entry for shutdown and diagnostics registries.
     pub fn downgrade(&self) -> WeakFilesystem {
         WeakFilesystem {
@@ -286,6 +294,10 @@ impl Filesystem {
         ops: Arc<dyn FilesystemOps>,
         lease: Option<Arc<dyn FilesystemMountLease>>,
     ) -> Self {
+        assert!(
+            Arc::ptr_eq(domain, ops.domain()),
+            "filesystem domain mismatch"
+        );
         let id = FilesystemId::allocate(domain);
         let mount_state = Arc::new(FilesystemMountState::new(
             domain,
@@ -303,6 +315,9 @@ impl Filesystem {
     ) -> VfsResult<Self> {
         let id = FilesystemId::allocate(domain);
         let ops = build(id)?;
+        if !Arc::ptr_eq(domain, ops.domain()) {
+            return Err(VfsError::CrossesDevices);
+        }
         let mount_state = Arc::new(FilesystemMountState::new(
             domain,
             id,

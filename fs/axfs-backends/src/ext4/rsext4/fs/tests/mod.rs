@@ -197,6 +197,7 @@ fn mount_test_storage(
 
     (
         Ext4Filesystem {
+            domain: ax_fs_ng::filesystem_domain().clone(),
             id: FilesystemId::allocate(ax_fs_ng::filesystem_domain()),
             ordered_names: ordered_names.then(|| Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
             cache: ax_fs_ng::block_filesystem::page_cache_host(),

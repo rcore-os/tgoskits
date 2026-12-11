@@ -984,6 +984,7 @@ mod tests {
     }
 
     struct ReadonlyFs {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
         root: std::sync::OnceLock<DirEntry>,
         userdata_kind: Option<NodeType>,
         shutdown_name: Option<&'static str>,
@@ -1013,6 +1014,7 @@ mod tests {
             shutdown_log: Option<Arc<std::sync::Mutex<Vec<&'static str>>>>,
         ) -> Arc<Self> {
             let fs = Arc::new(Self {
+                domain: crate::filesystem_domain().clone(),
                 root: std::sync::OnceLock::new(),
                 userdata_kind,
                 shutdown_name,
@@ -1040,6 +1042,10 @@ mod tests {
     }
 
     impl FilesystemOps for ReadonlyFs {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
+
         fn name(&self) -> &str {
             "readonly-test"
         }

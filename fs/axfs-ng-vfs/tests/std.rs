@@ -150,9 +150,14 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     };
 
     #[derive(Debug)]
-    struct TestFilesystem;
+    struct TestFilesystem {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
+    }
 
     impl FilesystemOps for TestFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             "coveragefs"
         }
@@ -178,6 +183,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
 
     #[derive(Debug)]
     struct TestFile {
+        filesystem: Arc<TestFilesystem>,
         inode: u64,
         data: &'static [u8],
     }
@@ -212,7 +218,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &TestFilesystem
+            &*self.filesystem
         }
 
         fn sync(&self, data_only: bool) -> VfsResult<()> {
@@ -260,7 +266,12 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         }
     }
 
+    let domain = axfs_ng_vfs::VfsDomain::new();
+    let fs_ops = Arc::new(TestFilesystem {
+        domain: domain.clone(),
+    });
     let ops = Arc::new(TestFile {
+        filesystem: fs_ops.clone(),
         inode: 99,
         data: b"target-path",
     });
@@ -295,8 +306,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     user_data.insert(vec![1_u8, 2, 3]);
     assert_eq!(user_data.get::<Vec<u8>>().unwrap().as_slice(), [1, 2, 3]);
 
-    let fs_ops = Arc::new(TestFilesystem);
-    let filesystem = Filesystem::new(&axfs_ng_vfs::VfsDomain::new(), fs_ops.clone());
+    let filesystem = Filesystem::new(&domain, fs_ops.clone());
     assert_eq!(filesystem.name(), "coveragefs");
     assert!(!filesystem.is_readonly());
     assert_eq!(filesystem.stat().unwrap().fs_type, 0xCAFE);
@@ -313,9 +323,14 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
     };
 
     #[derive(Debug)]
-    struct DirTestFilesystem;
+    struct DirTestFilesystem {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
+    }
 
     impl FilesystemOps for DirTestFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             "dir-coveragefs"
         }
@@ -331,6 +346,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
 
     #[derive(Debug)]
     struct DirTestFile {
+        filesystem: Arc<DirTestFilesystem>,
         inode: u64,
     }
 
@@ -363,7 +379,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &DirTestFilesystem
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -394,6 +410,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
     }
 
     struct DirTestDir {
+        filesystem: Arc<DirTestFilesystem>,
         inode: u64,
         self_ref: WeakDirEntry,
         children: RawSpinLock<Vec<(String, DirEntry)>>,
@@ -408,7 +425,10 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
 
         fn make_file_entry(&self, name: &str, node_type: NodeType) -> DirEntry {
             let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
-            let file = FileNode::new(Arc::new(DirTestFile { inode }));
+            let file = FileNode::new(Arc::new(DirTestFile {
+                filesystem: self.filesystem.clone(),
+                inode,
+            }));
             leaf_entry(file, node_type, Reference::new(self.parent(), name.into()))
         }
     }
@@ -442,7 +462,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &DirTestFilesystem
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -563,9 +583,13 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         }
     }
 
+    let test_filesystem = Arc::new(DirTestFilesystem {
+        domain: axfs_ng_vfs::VfsDomain::new(),
+    });
     let root = DirEntry::new_dir(
         |weak| {
             DirNode::new(Arc::new(DirTestDir {
+                filesystem: test_filesystem.clone(),
                 inode: 10,
                 self_ref: weak,
                 children: RawSpinLock::new(Vec::new()),
@@ -660,11 +684,14 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
     };
 
     #[derive(Debug)]
-    struct MountNodeFilesystem;
-
-    static MOUNT_NODE_FILESYSTEM: MountNodeFilesystem = MountNodeFilesystem;
+    struct MountNodeFilesystem {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
+    }
 
     impl FilesystemOps for MountNodeFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             "mount-nodefs"
         }
@@ -680,12 +707,16 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 
     #[derive(Debug)]
     struct MountTestFs {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
         name: &'static str,
         root: DirEntry,
         readonly: bool,
     }
 
     impl FilesystemOps for MountTestFs {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             self.name
         }
@@ -715,6 +746,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 
     #[derive(Debug)]
     struct MountTestFile {
+        filesystem: Arc<MountNodeFilesystem>,
         inode: u64,
     }
 
@@ -732,7 +764,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &MOUNT_NODE_FILESYSTEM
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -763,6 +795,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
     }
 
     struct MountTestDir {
+        filesystem: Arc<MountNodeFilesystem>,
         inode: u64,
         self_ref: axfs_ng_vfs::WeakDirEntry,
         children: RawSpinLock<Vec<(String, DirEntry)>>,
@@ -780,6 +813,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                 NodeType::Directory => DirEntry::new_dir(
                     |weak| {
                         DirNode::new(Arc::new(MountTestDir {
+                            filesystem: self.filesystem.clone(),
                             inode,
                             self_ref: weak,
                             children: RawSpinLock::new(Vec::new()),
@@ -789,7 +823,10 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                     Reference::new(self.parent(), name.into()),
                 ),
                 _ => {
-                    let file = FileNode::new(Arc::new(MountTestFile { inode }));
+                    let file = FileNode::new(Arc::new(MountTestFile {
+                        filesystem: self.filesystem.clone(),
+                        inode,
+                    }));
                     leaf_entry(file, node_type, Reference::new(self.parent(), name.into()))
                 }
             }
@@ -810,7 +847,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &MOUNT_NODE_FILESYSTEM
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -933,10 +970,18 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         }
     }
 
-    fn new_root_entry(inode: u64, child_dirs: &[&str]) -> DirEntry {
+    fn new_root_entry(
+        domain: &Arc<axfs_ng_vfs::VfsDomain>,
+        inode: u64,
+        child_dirs: &[&str],
+    ) -> DirEntry {
+        let filesystem = Arc::new(MountNodeFilesystem {
+            domain: domain.clone(),
+        });
         let root = DirEntry::new_dir(
             |weak| {
                 DirNode::new(Arc::new(MountTestDir {
+                    filesystem: filesystem.clone(),
                     inode,
                     self_ref: weak,
                     children: RawSpinLock::new(Vec::new()),
@@ -969,7 +1014,8 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
             domain,
             Arc::new(MountTestFs {
                 name,
-                root: new_root_entry(inode, child_dirs),
+                domain: domain.clone(),
+                root: new_root_entry(domain, inode, child_dirs),
                 readonly,
             }),
         )
@@ -1078,11 +1124,14 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 }
 
 #[derive(Debug)]
-struct MoreNodeFilesystem;
-
-static MORE_NODE_FILESYSTEM: MoreNodeFilesystem = MoreNodeFilesystem;
+struct MoreNodeFilesystem {
+    domain: Arc<axfs_ng_vfs::VfsDomain>,
+}
 
 impl axfs_ng_vfs::FilesystemOps for MoreNodeFilesystem {
+    fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+        &self.domain
+    }
     fn name(&self) -> &str {
         "more-nodefs"
     }
@@ -1098,12 +1147,16 @@ impl axfs_ng_vfs::FilesystemOps for MoreNodeFilesystem {
 
 #[derive(Debug)]
 struct MoreTestFs {
+    domain: Arc<axfs_ng_vfs::VfsDomain>,
     name: &'static str,
     root: axfs_ng_vfs::DirEntry,
     readonly: bool,
 }
 
 impl axfs_ng_vfs::FilesystemOps for MoreTestFs {
+    fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+        &self.domain
+    }
     fn name(&self) -> &str {
         self.name
     }
@@ -1133,6 +1186,7 @@ impl axfs_ng_vfs::FilesystemOps for MoreTestFs {
 
 #[derive(Debug)]
 struct MoreTestFile {
+    filesystem: Arc<MoreNodeFilesystem>,
     inode: u64,
     symlink: Option<String>,
 }
@@ -1163,7 +1217,7 @@ impl axfs_ng_vfs::NodeOps for MoreTestFile {
     }
 
     fn filesystem(&self) -> &dyn axfs_ng_vfs::FilesystemOps {
-        &MORE_NODE_FILESYSTEM
+        &*self.filesystem
     }
 
     fn sync(&self, _data_only: bool) -> axfs_ng_vfs::VfsResult<()> {
@@ -1212,6 +1266,7 @@ impl axfs_ng_vfs::RegularFileOps for MoreTestFile {
 }
 
 struct MoreTestDir {
+    filesystem: Arc<MoreNodeFilesystem>,
     inode: u64,
     self_ref: axfs_ng_vfs::WeakDirEntry,
     children: axfs_ng_vfs::RawSpinLock<Vec<(String, axfs_ng_vfs::DirEntry)>>,
@@ -1229,6 +1284,7 @@ impl MoreTestDir {
             axfs_ng_vfs::NodeType::Directory => axfs_ng_vfs::DirEntry::new_dir(
                 |weak| {
                     axfs_ng_vfs::DirNode::new(Arc::new(MoreTestDir {
+                        filesystem: self.filesystem.clone(),
                         inode,
                         self_ref: weak,
                         children: axfs_ng_vfs::RawSpinLock::new(Vec::new()),
@@ -1239,6 +1295,7 @@ impl MoreTestDir {
             ),
             axfs_ng_vfs::NodeType::Symlink => axfs_ng_vfs::DirEntry::new_symlink(
                 Arc::new(MoreTestFile {
+                    filesystem: self.filesystem.clone(),
                     inode,
                     symlink: Some("/target".into()),
                 }),
@@ -1246,6 +1303,7 @@ impl MoreTestDir {
             ),
             _ => {
                 let file = axfs_ng_vfs::FileNode::new(Arc::new(MoreTestFile {
+                    filesystem: self.filesystem.clone(),
                     inode,
                     symlink: None,
                 }));
@@ -1284,7 +1342,7 @@ impl axfs_ng_vfs::NodeOps for MoreTestDir {
     }
 
     fn filesystem(&self) -> &dyn axfs_ng_vfs::FilesystemOps {
-        &MORE_NODE_FILESYSTEM
+        &*self.filesystem
     }
 
     fn sync(&self, _data_only: bool) -> axfs_ng_vfs::VfsResult<()> {
@@ -1360,6 +1418,7 @@ impl DirMutOps for MoreTestDir {
             let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
             axfs_ng_vfs::DirEntry::new_symlink(
                 Arc::new(MoreTestFile {
+                    filesystem: self.filesystem.clone(),
                     inode,
                     symlink: Some(target.into()),
                 }),
@@ -1436,10 +1495,19 @@ fn more_metadata(inode: u64, node_type: axfs_ng_vfs::NodeType) -> axfs_ng_vfs::M
     }
 }
 
-fn new_more_root(inode: u64, child_dirs: &[&str], child_files: &[&str]) -> axfs_ng_vfs::DirEntry {
+fn new_more_root(
+    domain: &Arc<axfs_ng_vfs::VfsDomain>,
+    inode: u64,
+    child_dirs: &[&str],
+    child_files: &[&str],
+) -> axfs_ng_vfs::DirEntry {
+    let filesystem = Arc::new(MoreNodeFilesystem {
+        domain: domain.clone(),
+    });
     let root = axfs_ng_vfs::DirEntry::new_dir(
         |weak| {
             axfs_ng_vfs::DirNode::new(Arc::new(MoreTestDir {
+                filesystem: filesystem.clone(),
                 inode,
                 self_ref: weak,
                 children: axfs_ng_vfs::RawSpinLock::new(Vec::new()),
@@ -1482,7 +1550,8 @@ fn new_more_fs(
         domain,
         Arc::new(MoreTestFs {
             name,
-            root: new_more_root(inode, child_dirs, child_files),
+            domain: domain.clone(),
+            root: new_more_root(domain, inode, child_dirs, child_files),
             readonly,
         }),
     )

@@ -1495,19 +1495,22 @@ mod tests {
     use super::*;
     use crate::StatFs;
 
-    struct MockFs;
+    struct MockFs(Arc<VfsDomain>);
     struct ContextCheckingFs(Arc<VfsDomain>);
-    struct MockNode;
+    struct MockNode(Arc<MockFs>);
     struct SymlinkDir {
+        filesystem: Arc<MockFs>,
         symlink_create_calls: Arc<AtomicUsize>,
     }
     struct SymlinkFile {
+        filesystem: Arc<MockFs>,
         target: String,
     }
     struct TopologyChangingFs {
         self_ref: Weak<Self>,
         topology_change: Box<dyn Fn() + Send + Sync>,
         flushes: AtomicUsize,
+        domain: Arc<VfsDomain>,
     }
     struct TopologyChangingNode {
         filesystem: Arc<TopologyChangingFs>,
@@ -1523,8 +1526,6 @@ mod tests {
         }
     }
 
-    static MOCK_FS: MockFs = MockFs;
-
     #[cfg(feature = "host-test")]
     std::thread_local! {
         static NEXT_MOUNT_TARGET: core::cell::RefCell<Option<Box<dyn FnOnce() -> DirEntry>>> =
@@ -1532,11 +1533,14 @@ mod tests {
     }
 
     impl FilesystemOps for MockFs {
+        fn domain(&self) -> &Arc<VfsDomain> {
+            &self.0
+        }
         fn name(&self) -> &str {
             "mock"
         }
         fn root_dir(&self) -> DirEntry {
-            let node: Arc<dyn DirNodeOps> = Arc::new(MockNode);
+            let node: Arc<dyn DirNodeOps> = Arc::new(MockNode(Arc::new(MockFs(self.0.clone()))));
             DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
         }
         fn stat(&self) -> VfsResult<StatFs> {
@@ -1545,6 +1549,9 @@ mod tests {
     }
 
     impl FilesystemOps for ContextCheckingFs {
+        fn domain(&self) -> &Arc<VfsDomain> {
+            &self.0
+        }
         fn name(&self) -> &str {
             "context-checking"
         }
@@ -1563,6 +1570,9 @@ mod tests {
     }
 
     impl FilesystemOps for TopologyChangingFs {
+        fn domain(&self) -> &Arc<VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             "topology-changing"
         }
@@ -1599,7 +1609,7 @@ mod tests {
             Err(VfsError::InvalidInput)
         }
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &MOCK_FS
+            &*self.0
         }
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
             Err(VfsError::InvalidInput)
@@ -1688,7 +1698,7 @@ mod tests {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &MOCK_FS
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -1731,6 +1741,7 @@ mod tests {
             self.symlink_create_calls.fetch_add(1, Ordering::Relaxed);
             Ok(DirEntry::new_symlink(
                 Arc::new(SymlinkFile {
+                    filesystem: self.filesystem.clone(),
                     target: target.to_string(),
                 }),
                 Reference::new(None, name.as_str().to_string()),
@@ -1774,7 +1785,7 @@ mod tests {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &MOCK_FS
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -1812,7 +1823,20 @@ mod tests {
     }
 
     fn mock_filesystem() -> Filesystem {
-        Filesystem::new(&VfsDomain::new(), Arc::new(MockFs))
+        let domain = VfsDomain::new();
+        Filesystem::new(&domain, Arc::new(MockFs(domain.clone())))
+    }
+
+    #[test]
+    fn try_new_with_rejects_backend_owned_by_another_domain() {
+        let requested_domain = VfsDomain::new();
+        let backend_domain = VfsDomain::new();
+
+        let result = Filesystem::try_new_with(&requested_domain, |_| {
+            Ok(Arc::new(MockFs(backend_domain.clone())) as Arc<dyn FilesystemOps>)
+        });
+
+        assert_eq!(result.err(), Some(VfsError::CrossesDevices));
     }
 
     #[test]
@@ -1857,7 +1881,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let master_fs = Filesystem::new_with_mount_lease(
             root.mountpoint().domain(),
-            Arc::new(MockFs),
+            Arc::new(MockFs(root.mountpoint().domain().clone())),
             Some(Arc::new(ObserveLeaseDrop {
                 domain: root.mountpoint().domain().clone(),
                 drops: drops.clone(),
@@ -1890,7 +1914,11 @@ mod tests {
     }
 
     fn make_child_dir_entry(parent: Option<DirEntry>, name: &str) -> DirEntry {
-        let node: Arc<dyn DirNodeOps> = Arc::new(MockNode);
+        let domain = parent
+            .as_ref()
+            .map(|parent| parent.filesystem().domain().clone())
+            .unwrap_or_else(VfsDomain::new);
+        let node: Arc<dyn DirNodeOps> = Arc::new(MockNode(Arc::new(MockFs(domain))));
         DirEntry::new_dir(
             |_| DirNode::new(node),
             Reference::new(parent, name.to_string()),
@@ -1958,7 +1986,9 @@ mod tests {
     #[test]
     fn symlink_creation_uses_atomic_typed_operation() {
         let symlink_create_calls = Arc::new(AtomicUsize::new(0));
+        let filesystem = Arc::new(MockFs(VfsDomain::new()));
         let ops: Arc<dyn DirNodeOps> = Arc::new(SymlinkDir {
+            filesystem,
             symlink_create_calls: symlink_create_calls.clone(),
         });
         let root = DirEntry::new_dir(|_| DirNode::new(ops), Reference::root());
@@ -2023,6 +2053,7 @@ mod tests {
             self_ref: self_ref.clone(),
             topology_change: Box::new(move || unrelated_mount.set_shared()),
             flushes: AtomicUsize::new(0),
+            domain: parent.domain().clone(),
         });
         let mounted_fs = Filesystem::new(parent.domain(), filesystem_ops.clone());
         let mounted = target.mount(&mounted_fs).expect("mount succeeds");
@@ -2062,11 +2093,13 @@ mod tests {
                     .unwrap();
             }),
             flushes: AtomicUsize::new(0),
+            domain: source_parent.domain().clone(),
         });
         let peer_ops = Arc::new_cyclic(|self_ref| TopologyChangingFs {
             self_ref: self_ref.clone(),
             topology_change: Box::new(|| {}),
             flushes: AtomicUsize::new(0),
+            domain: peer_parent.domain().clone(),
         });
         let source_mount = source_target
             .mount(&Filesystem::new(source_parent.domain(), source_ops.clone()))
@@ -2143,13 +2176,13 @@ mod tests {
         source_child
             .mount(&Filesystem::new(
                 source_child.mountpoint().domain(),
-                Arc::new(MockFs),
+                Arc::new(MockFs(source_child.mountpoint().domain().clone())),
             ))
             .unwrap();
         sibling
             .mount(&Filesystem::new(
                 sibling.mountpoint().domain(),
-                Arc::new(MockFs),
+                Arc::new(MockFs(sibling.mountpoint().domain().clone())),
             ))
             .unwrap();
         let bound = target.bind_mount(&source, true).unwrap();
@@ -2461,7 +2494,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let mounted = Filesystem::new_with_mount_lease(
             root.domain(),
-            Arc::new(MockFs),
+            Arc::new(MockFs(root.domain().clone())),
             Some(Arc::new(LifetimeGuard(drops.clone()))),
         );
         let target = Location::new(root.clone(), make_dir_entry("guarded"));
