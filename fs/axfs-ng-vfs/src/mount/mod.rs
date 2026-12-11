@@ -1104,9 +1104,8 @@ impl Location {
     }
 
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
-        if self.uses_namespace_transaction()
-            && self.entry.as_dir()?.namespace_lookup_supported(name)
-        {
+        if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(name)?;
             let read = self.mountpoint.domain().read_namespace();
             self.validate_namespace_origin_in(read.access())?;
             return self.lookup_no_follow_in(read.access(), name);
@@ -1123,6 +1122,7 @@ impl Location {
 
     pub fn create(&self, name: &str, spec: CreateSpec<'_>, attr: CreateAttr) -> VfsResult<Self> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .create_in(
                     &mut self.mountpoint.domain().write_namespace(),
@@ -1189,6 +1189,7 @@ impl Location {
 
     pub fn link(&self, name: &str, node: &Self) -> VfsResult<Self> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .link_in(&mut self.mountpoint.domain().write_namespace(), name, node)
                 .into_result()
@@ -1216,6 +1217,8 @@ impl Location {
         options: RenameOptions,
     ) -> VfsResult<()> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(src_name)?;
+            dst_dir.prepare_namespace_lookup(dst_name)?;
             return self
                 .rename_in(
                     &mut self.mountpoint.domain().write_namespace(),
@@ -1277,6 +1280,7 @@ impl Location {
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .unlink_in(
                     &mut self.mountpoint.domain().write_namespace(),

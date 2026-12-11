@@ -21,15 +21,19 @@ use crate::{
 pub trait SimpleDirOps: Send + Sync + 'static {
     /// Get the names of all children in the directory.
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a>;
-    /// Looks up a child without performing pathname lookup or opening the
-    /// object. `SimpleDir` may call the factory while holding the domain gate.
-    /// Factories which require unlocked preparation must exclude that name
-    /// in [`Self::namespace_lookup_supported`].
+    /// Looks up a child without resolving another pathname or opening it.
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux>;
 
-    /// Allows only lookup factories that may run under the namespace gate.
-    fn namespace_lookup_supported(&self, _name: &str) -> bool {
-        true
+    /// Stages a business owner outside the namespace guard. Do not publish
+    /// a pathname change here; a missing owner can be reported by lookup.
+    fn prepare_namespace_lookup(&self, _name: &str) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Reads the selected owner without preparing or acquiring another guard.
+    /// The default factory must be safe to call under the namespace guard.
+    fn lookup_child_in(&self, _access: NamespaceAccess<'_>, name: &str) -> VfsResult<NodeOpsMux> {
+        self.lookup_child(name)
     }
 
     /// Validates an ephemeral result's binding without running its factory.
@@ -158,8 +162,16 @@ impl<A: SimpleDirOps, B: SimpleDirOps> SimpleDirOps for ChainedDirOps<A, B> {
         }
     }
 
-    fn namespace_lookup_supported(&self, name: &str) -> bool {
-        self.0.namespace_lookup_supported(name) && self.1.namespace_lookup_supported(name)
+    fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
+        self.0.prepare_namespace_lookup(name)?;
+        self.1.prepare_namespace_lookup(name)
+    }
+
+    fn lookup_child_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<NodeOpsMux> {
+        match self.0.lookup_child_in(access, name) {
+            Err(VfsError::NotFound) => self.1.lookup_child_in(access, name),
+            result => result,
+        }
     }
 
     fn is_cacheable(&self) -> bool {
@@ -179,6 +191,18 @@ pub struct SimpleDir<O> {
 impl<O: SimpleDirOps> SimpleDir<O> {
     fn new(node: SimpleFsNode, ops: Arc<O>, this: WeakDirEntry) -> Arc<Self> {
         Arc::new(Self { node, this, ops })
+    }
+
+    fn entry_for_child(&self, name: &str, ops: NodeOpsMux) -> DirEntry {
+        let reference = Reference::new(self.this.upgrade(), name.to_owned());
+        match ops {
+            NodeOpsMux::Dir(maker) => {
+                DirEntry::new_dir(|this| DirNode::new(maker(this)), reference)
+            }
+            NodeOpsMux::Symlink(ops) => DirEntry::new_symlink(ops, reference),
+            NodeOpsMux::File(ops) => DirEntry::new_file(FileNode::new(ops), reference),
+            NodeOpsMux::Special(ops, kind) => DirEntry::new_special(ops, kind, reference),
+        }
     }
 
     pub fn operations(&self) -> &O {
@@ -258,8 +282,8 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
         Some(self.filesystem().domain())
     }
 
-    fn namespace_lookup_supported(&self, name: &str) -> bool {
-        self.ops.namespace_lookup_supported(name)
+    fn prepare_namespace_lookup(&self, name: ValidatedName<'_>) -> VfsResult<()> {
+        self.ops.prepare_namespace_lookup(name.as_str())
     }
 
     fn namespace_mut_ops(&self) -> VfsResult<&dyn crate::NamespaceDirMutOps> {
@@ -268,7 +292,9 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
 
     fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         access.check_domain(self.filesystem().domain())?;
-        self.lookup(ValidatedName::parse(key.as_str())?)
+        let name = key.as_str();
+        let ops = self.ops.lookup_child_in(access, name)?;
+        Ok(self.entry_for_child(name, ops))
     }
 
     fn revalidate_child_in(
@@ -284,15 +310,7 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
     fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
         let name = name.as_str();
         let ops = self.ops.lookup_child(name)?;
-        let reference = Reference::new(self.this.upgrade(), name.to_owned());
-        Ok(match ops {
-            NodeOpsMux::Dir(maker) => {
-                DirEntry::new_dir(|this| DirNode::new(maker(this)), reference)
-            }
-            NodeOpsMux::Symlink(ops) => DirEntry::new_symlink(ops, reference),
-            NodeOpsMux::File(ops) => DirEntry::new_file(FileNode::new(ops), reference),
-            NodeOpsMux::Special(ops, kind) => DirEntry::new_special(ops, kind, reference),
-        })
+        Ok(self.entry_for_child(name, ops))
     }
 
     fn is_cacheable(&self) -> bool {

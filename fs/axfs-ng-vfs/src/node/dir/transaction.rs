@@ -180,8 +180,17 @@ impl DirNode {
         self.ops.namespace_domain()
     }
 
-    pub(crate) fn namespace_lookup_supported(&self, name: &str) -> bool {
-        self.ops.namespace_lookup_supported(name)
+    /// Prepares a single child component before acquiring a namespace read
+    /// or write guard. The name must be an ordinary component, not `.` or `..`.
+    ///
+    /// Preparation only stages an owner; it does not certify that the name
+    /// still resolves. The transaction must still select and validate its slot.
+    pub fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
+        let name = ValidatedName::parse(name)?;
+        if self.namespace_domain().is_some() {
+            self.ops.prepare_namespace_lookup(name)?;
+        }
+        Ok(())
     }
 
     fn namespace_parent(&self, access: NamespaceAccess<'_>) -> VfsResult<DirEntry> {
@@ -202,7 +211,8 @@ impl DirNode {
     /// lookup in the same unchanged namespace view. A held directory, jump,
     /// or changed epoch requires a new origin proof. For standalone lookup
     /// from an arbitrary held directory, use [`Self::lookup`]. Dynamic
-    /// results are retained until after the guard is released.
+    /// results are retained until after the guard is released. Call
+    /// [`Self::prepare_namespace_lookup`] before acquiring the guard.
     pub fn lookup_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<DirEntry> {
         let parent = self.namespace_parent(access)?;
         parent.validate_binding()?;
@@ -228,9 +238,6 @@ impl DirNode {
         name: &str,
     ) -> VfsResult<DirEntry> {
         let key = self.ops.name_key(access, ValidatedName::parse(name)?)?;
-        if !self.namespace_lookup_supported(key.as_str()) {
-            return Err(VfsError::OperationNotSupported);
-        }
         let policy = self.ops.namespace_lookup_policy(key.as_str());
         self.lookup_key_in(access, parent, &key, policy)
     }
@@ -286,9 +293,6 @@ impl DirNode {
         match self.ops.namespace_lookup_policy(name) {
             NamespaceLookupPolicy::Permanent => Ok(()),
             NamespaceLookupPolicy::Ephemeral | NamespaceLookupPolicy::Revalidate => {
-                if !self.namespace_lookup_supported(name) {
-                    return Err(VfsError::OperationNotSupported);
-                }
                 self.check_known_transaction_slot(name)?;
                 let key = NameKey::exact(ValidatedName::parse(name)?);
                 if self.ops.revalidate_child_in(access, &key, child)? {
@@ -326,9 +330,6 @@ impl DirNode {
         let spelling = ValidatedName::parse(name)?;
         let key = self.ops.name_key(access, spelling)?;
         self.check_transaction_slot(key.as_str())?;
-        if !self.namespace_lookup_supported(key.as_str()) {
-            return Err(VfsError::OperationNotSupported);
-        }
         let policy = self.ops.namespace_lookup_policy(key.as_str());
         let entry = match self.lookup_key_in(access, &parent, &key, policy) {
             Ok(entry) => Some(entry),

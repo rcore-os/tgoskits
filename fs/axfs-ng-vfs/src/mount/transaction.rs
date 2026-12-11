@@ -41,6 +41,19 @@ impl Location {
         Ok(())
     }
 
+    /// Prepares an owner for one lookup before acquiring a namespace read or
+    /// write guard. `.` and `..` need no preparation.
+    ///
+    /// This does not check reachability, follow mounts, or certify the result.
+    /// After acquiring the guard, validate the held origin when required and
+    /// do the real lookup with [`Self::lookup_no_follow_in`].
+    pub fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
+        match name {
+            DOT | DOTDOT => Ok(()),
+            _ => self.entry.as_dir()?.prepare_namespace_lookup(name),
+        }
+    }
+
     /// Resolves a child without following symlinks or reacquiring the namespace.
     /// As with `lookup_no_follow`, covering mounts are followed.
     ///
@@ -48,7 +61,8 @@ impl Location {
     /// starts and jump targets with [`Self::validate_namespace_origin_in`],
     /// then use the returned locations within the same unchanged view.
     /// This is not final admission. Dynamic results are retained until after
-    /// the guard is released.
+    /// the guard is released. Call [`Self::prepare_namespace_lookup`] before
+    /// acquiring the guard.
     pub fn lookup_no_follow_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<Self> {
         access.check_domain(self.mountpoint.domain())?;
         match name {
