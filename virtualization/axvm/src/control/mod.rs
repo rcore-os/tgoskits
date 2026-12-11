@@ -18,7 +18,7 @@ use crate::{
     manager::{Command, ControlExit, ControlMessage, ControlShared, VmCreatePlan, VmHandle},
     operation::OperationCompletion,
     runtime::{
-        hvc::HyperCallAbi,
+        hvc::{GuestReply, HyperCallAbi},
         vcpus::{CpuOnArgs, VcpuPort},
     },
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
@@ -50,7 +50,7 @@ struct Participant {
 
 struct StartupReply {
     operation: OperationId,
-    completion: OperationCompletion<usize>,
+    completion: OperationCompletion<GuestReply>,
     abi: HyperCallAbi,
     args: CpuOnArgs,
 }
@@ -329,7 +329,7 @@ impl Owner {
                 } else {
                     // A reset guest must leave before stop can join it. Reply
                     // only after this FIFO command validates the original run.
-                    completion.finish(Ok(0));
+                    completion.finish(Ok(GuestReply::Stopped));
                     let result = self.stop(operation).and_then(|()| self.start(operation));
                     if let Err(error) = result {
                         self.last_failure = Some(error);
