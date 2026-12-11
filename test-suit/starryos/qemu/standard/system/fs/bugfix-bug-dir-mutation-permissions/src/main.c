@@ -204,6 +204,31 @@ static int run_unprivileged_checks(void)
         return 1;
     }
 
+#if defined(SYS_newfstatat) || defined(SYS_fstatat)
+#ifdef SYS_newfstatat
+    const long fstatat_number = SYS_newfstatat;
+#else
+    const long fstatat_number = SYS_fstatat;
+#endif
+    struct stat basic_status;
+    errno = 0;
+    check(syscall(fstatat_number, AT_FDCWD, protected_file, &basic_status, 0) < 0
+              && errno == EACCES,
+          "fstatat requires search on the traversed parent");
+    check(syscall(fstatat_number, dirfd, "existing", &basic_status, 0) == 0,
+          "fstatat does not search above its dirfd starting point");
+#endif
+#ifdef SYS_statx
+    /* The fixed Linux statx output ABI is 256 bytes. Only the result is read. */
+    uint64_t extended_status[32];
+    errno = 0;
+    check(syscall(SYS_statx, AT_FDCWD, protected_file, 0, 0x100, extended_status) < 0
+              && errno == EACCES,
+          "statx requires search on the traversed parent");
+    check(syscall(SYS_statx, dirfd, "existing", 0, 0x100, extended_status) == 0,
+          "statx does not search above its dirfd starting point");
+#endif
+
     errno = 0;
     check(mknodat(AT_FDCWD, "", S_IFREG | 0600, 0) < 0 && errno == ENOENT,
           "mknodat rejects an empty pathname");
