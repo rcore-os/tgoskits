@@ -98,7 +98,7 @@ impl TaskSystem {
                 };
                 let source_has_candidate = match balance_class {
                     SchedulingClass::Deadline | SchedulingClass::Realtime => self
-                        .root_domain
+                        .domain_of_cpu(cpu.owner())
                         .cpu_has_overload(cpu.owner(), balance_class),
                     SchedulingClass::Fair => cpu.load_summary().has_pushable_fair(),
                     SchedulingClass::Stop => false,

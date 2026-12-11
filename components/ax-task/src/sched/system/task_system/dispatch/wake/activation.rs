@@ -85,6 +85,7 @@ impl TaskSystem {
         // task lock. A migration handoff retains Running until its tail has
         // cleared on_cpu, so its lock-taking tail cannot be this wait's peer.
 
+        assert!(self.cpu_in_thread_domain(target, core.sched()));
         let (sched, irq_owner) = sched_guard.split_irq_owner();
         sched.placement.wait_until_not_on_cpu();
         if sched.lifecycle.state() != ThreadState::Waking || sched.placement.on_cpu().is_some() {
@@ -268,7 +269,8 @@ impl TaskSystem {
             self.publish_owner_deadline_refresh(core, target);
         }
         if let Some(class) = push_class {
-            self.root_domain.start_rt_deadline_push_from(class, target);
+            self.domain_of_cpu(target)
+                .start_rt_deadline_push_from(class, target);
         }
         WakeResult::Notified
     }

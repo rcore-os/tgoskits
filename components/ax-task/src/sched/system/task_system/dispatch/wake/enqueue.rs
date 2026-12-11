@@ -22,6 +22,7 @@ impl TaskSystem {
             .expect("reserved first activation");
         assert_eq!(sched.lifecycle.state(), ThreadState::New);
         assert!(sched.affinity.affinity.contains(reserved.target()));
+        assert!(self.cpu_in_thread_domain(reserved.target(), core.sched()));
         let mut delivery = record
             .activation
             .take()
@@ -107,7 +108,10 @@ impl TaskSystem {
         if sched.lifecycle.state() != ThreadState::Running {
             return Err(TaskError::NotReady);
         }
-        if !sched.affinity.affinity.contains(owner) && !matches!(reason, EnqueueReason::Migrated) {
+        if !self.cpu_in_thread_domain(owner, core.sched())
+            || (!sched.affinity.affinity.contains(owner)
+                && !matches!(reason, EnqueueReason::Migrated))
+        {
             return Err(TaskError::InvalidCpu(owner.as_u32()));
         }
         cpu.as_ref()

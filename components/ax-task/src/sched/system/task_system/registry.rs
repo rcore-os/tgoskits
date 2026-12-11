@@ -51,7 +51,7 @@ impl TaskSystemState {
         if let Some(slot) = self.free_slots.pop() {
             let reusable = &self.slots[slot as usize];
             assert!(reusable.record.is_none());
-            assert_eq!(reusable.pending_deadline_reservation, 0);
+            assert!(reusable.pending_deadline_reservation.is_none());
             Ok((slot, reusable.generation))
         } else {
             if self.slots.len() == thread_capacity {
@@ -63,7 +63,7 @@ impl TaskSystemState {
             self.slots.push(ThreadSlot {
                 generation: 1,
                 record: None,
-                pending_deadline_reservation: 0,
+                pending_deadline_reservation: None,
             });
             Ok((slot, 1))
         }
@@ -72,6 +72,7 @@ impl TaskSystemState {
     pub(super) fn deadline_bandwidth_rebuild(
         &self,
         online_cpus: usize,
+        mut owns_cpu: impl FnMut(CpuId) -> bool,
     ) -> Result<DeadlineBandwidthRebuild, TaskError> {
         let online_cpus =
             u32::try_from(online_cpus).map_err(|_| TaskError::InvalidConfiguration)?;
@@ -79,11 +80,12 @@ impl TaskSystemState {
         let mut reserved_scaled = 0_u64;
         let mut distributed_scaled = 0_u64;
         for slot in &self.slots {
-            let held = if let Some(record) = &slot.record {
-                let sched = record.sched.lock();
-                sched.held_deadline_reservation()
-            } else {
-                slot.pending_deadline_reservation
+            let held = match (&slot.record, slot.pending_deadline_reservation) {
+                (Some(record), None) if owns_cpu(record.sched.creation_cpu()) => {
+                    record.sched.lock().held_deadline_reservation()
+                }
+                (None, Some((cpu, held))) if owns_cpu(cpu) => held,
+                _ => continue,
             };
             reserved_scaled = reserved_scaled
                 .checked_add(held)
@@ -480,7 +482,7 @@ pub(super) struct CpuRegistration {
 pub(super) struct ThreadSlot {
     pub(super) generation: u32,
     pub(super) record: Option<ThreadRecord>,
-    pub(super) pending_deadline_reservation: u64,
+    pub(super) pending_deadline_reservation: Option<(CpuId, u64)>,
 }
 
 #[derive(Debug)]

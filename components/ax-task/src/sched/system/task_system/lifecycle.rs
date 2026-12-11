@@ -89,7 +89,7 @@ impl TaskSystem {
             let exited_core = Arc::clone(&record.core);
             drop(sched);
             state.queue_exited_thread(thread);
-            let mut root_domain = self.root_domain.lock();
+            let mut root_domain = self.domain_of_thread(core.sched()).lock();
             let released = state
                 .release_deadline_reservation_on_exit(thread)
                 .unwrap_or_else(|_| {
@@ -148,9 +148,10 @@ impl TaskSystem {
         crate::runtime::delivery::work::validate_task_work_context()?;
         let record = {
             let mut state = self.state.lock();
-            let mut root_domain = self.root_domain.lock();
             let (record, released) = state.remove_exited_thread(thread)?;
-            root_domain.release_deadline(released);
+            self.domain_of_thread(&record.sched)
+                .lock()
+                .release_deadline(released);
             record
         };
         self.release_thread_record(record);
@@ -168,10 +169,11 @@ impl TaskSystem {
         }
         let record = {
             let mut state = self.state.lock();
-            let mut root_domain = self.root_domain.lock();
             match state.remove_exited_thread_with_handle(&handle) {
                 Ok((record, released)) => {
-                    root_domain.release_deadline(released);
+                    self.domain_of_thread(&record.sched)
+                        .lock()
+                        .release_deadline(released);
                     record
                 }
                 Err(error) => return Err(OwnedThreadReapError::new(error, handle)),
@@ -201,10 +203,11 @@ impl TaskSystem {
         while reaped < limit {
             let removed = {
                 let mut state = self.state.lock();
-                let mut root_domain = self.root_domain.lock();
                 let removed = state.take_unreferenced_exited()?;
-                if let Some((_, released)) = &removed {
-                    root_domain.release_deadline(*released);
+                if let Some((record, released)) = &removed {
+                    self.domain_of_thread(&record.sched)
+                        .lock()
+                        .release_deadline(*released);
                 }
                 removed
             };

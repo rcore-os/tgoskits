@@ -344,7 +344,10 @@ impl TaskSystem {
             .cloned()
             .map(|remote| CpuRegistration { remote })
             .collect();
-        let root_domain = RootDomain::new(config, cpu_remotes.clone());
+        let shared_domain = Arc::new(RootDomain::new(config, cpu_remotes.clone()));
+        let cpu_domains = (0..config.cpu_count())
+            .map(|_| Arc::clone(&shared_domain))
+            .collect();
         Ok(Self {
             config,
             cpu_remotes,
@@ -359,13 +362,28 @@ impl TaskSystem {
                 address_space_reclaim_first: true,
                 exited_work: ExitedThreadWork::new(config.thread_capacity())?,
             }),
-            root_domain,
+            shared_domain,
+            cpu_domains,
             deferred_coroutine_reclaims: SchedulerInbox::new(InboxKind::Reclaim),
             deferred_thread_cancellations: SchedulerInbox::new(InboxKind::Reclaim),
             deferred_deadline_callbacks: SchedulerInbox::new(InboxKind::TaskWork),
             deferred_scheduler_ticks: SchedulerInbox::new(InboxKind::TaskWork),
             task_work,
         })
+    }
+
+    #[inline]
+    fn domain_of_cpu(&self, cpu: CpuId) -> &RootDomain {
+        &self.cpu_domains[cpu.as_usize()]
+    }
+
+    #[inline]
+    fn domain_of_thread(&self, sched: &ThreadSchedCell) -> &RootDomain {
+        self.domain_of_cpu(sched.creation_cpu())
+    }
+
+    fn cpu_in_thread_domain(&self, cpu: CpuId, sched: &ThreadSchedCell) -> bool {
+        core::ptr::eq(self.domain_of_cpu(cpu), self.domain_of_thread(sched))
     }
 }
 
@@ -436,7 +454,7 @@ const fn next_generation(generation: u32) -> u32 {
 
 fn advance_thread_slot_generation(slot: &mut ThreadSlot) -> bool {
     assert_eq!(
-        slot.pending_deadline_reservation, 0,
+        slot.pending_deadline_reservation, None,
         "a reusable thread slot must not retain Deadline admission"
     );
     let next = next_generation(slot.generation);

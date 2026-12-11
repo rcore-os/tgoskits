@@ -7,6 +7,7 @@ use crate::{
 };
 
 struct FairWakeContext<'a> {
+    domain: &'a RootDomain,
     affinity: &'a CpuSet,
     waker: Option<CpuId>,
     previous: Option<CpuId>,

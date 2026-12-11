@@ -134,8 +134,9 @@ impl TaskSystem {
         }
         validate_affinity(&affinity, self.config.cpu_count())?;
         let mut state = self.state.lock();
-        let root_domain = self.root_domain.lock();
         let record = state.thread_record(thread)?;
+        let domain = self.domain_of_thread(&record.sched);
+        let root_domain = domain.lock();
         let core = Arc::clone(&record.core);
         let mut sched = record.sched.lock();
         if sched.lifecycle.state() == ThreadState::Exited {
@@ -161,10 +162,17 @@ impl TaskSystem {
                 SchedulePolicy::Fair { .. } => state.select_initial_fair_cpu(&affinity, preferred),
                 SchedulePolicy::Fifo { .. }
                 | SchedulePolicy::RoundRobin { .. }
-                | SchedulePolicy::Deadline(_) => {
-                    self.select_priority_cpu(policy, Some(&entity), &affinity, preferred, None)
+                | SchedulePolicy::Deadline(_) => self.select_priority_cpu(
+                    policy,
+                    Some(&entity),
+                    domain,
+                    &affinity,
+                    preferred,
+                    None,
+                ),
+                SchedulePolicy::KernelStop => {
+                    self.select_fallback_active_cpu(domain, &affinity, None)
                 }
-                SchedulePolicy::KernelStop => self.select_fallback_active_cpu(&affinity, None),
             })
             .ok_or(TaskError::InvalidConfiguration)?;
         // An unpublished task can have its affinity changed through a published
@@ -232,8 +240,8 @@ impl TaskSystem {
         self.ensure_owner_cpu_context(&cpu)?;
         validate_affinity(&affinity, self.config.cpu_count())?;
         self.ensure_owner_cpu_online(&cpu)?;
-        let root_domain = self.root_domain.lock();
         let core = cpu.current_core().ok_or(TaskError::NoRunnableThread)?;
+        let root_domain = self.domain_of_thread(core.sched()).lock();
         let current = core.id();
         let mut sched = core.sched().lock();
         if sched.placement.queued_cpu() != Some(cpu.owner())
@@ -274,6 +282,7 @@ impl TaskSystem {
                         self.select_priority_cpu(
                             policy,
                             Some(&entity),
+                            self.domain_of_thread(core.sched()),
                             &affinity,
                             Some(owner),
                             must_migrate.then_some(owner),

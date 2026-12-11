@@ -7,6 +7,8 @@ struct ThreadSlotReservation<'system> {
     system: &'system TaskSystem,
     slot: u32,
     generation: u32,
+    domain: &'system RootDomain,
+    initial_cpu: CpuId,
     bandwidth: u64,
     committed: bool,
 }
@@ -17,12 +19,15 @@ impl Drop for ThreadSlotReservation<'_> {
             return;
         }
         let mut state = self.system.state.lock();
-        let mut root_domain = self.system.root_domain.lock();
+        let mut root_domain = self.domain.lock();
         let slot = &mut state.slots[self.slot as usize];
         assert_eq!(slot.generation, self.generation);
         assert!(slot.record.is_none());
-        assert_eq!(slot.pending_deadline_reservation, self.bandwidth);
-        slot.pending_deadline_reservation = 0;
+        assert_eq!(
+            slot.pending_deadline_reservation,
+            Some((self.initial_cpu, self.bandwidth))
+        );
+        slot.pending_deadline_reservation = None;
         if advance_thread_slot_generation(slot) {
             state.free_slots.push(self.slot);
         }
@@ -72,9 +77,10 @@ impl TaskSystem {
         validate_affinity(&affinity, self.config.cpu_count())?;
         let affinity = try_arc(affinity)?;
         let execution = spec.execution.take();
+        let domain = self.domain_of_cpu(initial_cpu);
         let mut reservation = {
             let mut state = self.state.lock();
-            let mut root_domain = self.root_domain.lock();
+            let mut root_domain = domain.lock();
             let bandwidth = root_domain.reserve_deadline(policy, &affinity)?;
             let (slot, generation) = match state.allocate_thread_slot(self.config.thread_capacity())
             {
@@ -84,11 +90,14 @@ impl TaskSystem {
                     return Err(error);
                 }
             };
-            state.slots[slot as usize].pending_deadline_reservation = bandwidth;
+            state.slots[slot as usize].pending_deadline_reservation =
+                Some((initial_cpu, bandwidth));
             ThreadSlotReservation {
                 system: self,
                 slot,
                 generation,
+                domain,
+                initial_cpu,
                 bandwidth,
                 committed: false,
             }
@@ -168,7 +177,7 @@ impl TaskSystem {
         let mut record = Some(record);
         let commit_error = {
             let mut state = self.state.lock();
-            let root_domain = self.root_domain.lock();
+            let root_domain = reservation.domain.lock();
             let is_deadline = matches!(policy, SchedulePolicy::Deadline(_));
             if is_deadline && !affinity.covers(&root_domain.online) {
                 Some(TaskError::DeadlineAffinity)
@@ -178,8 +187,11 @@ impl TaskSystem {
                 let slot = &mut state.slots[reservation.slot as usize];
                 assert_eq!(slot.generation, reservation.generation);
                 assert!(slot.record.is_none());
-                assert_eq!(slot.pending_deadline_reservation, reservation.bandwidth);
-                slot.pending_deadline_reservation = 0;
+                assert_eq!(
+                    slot.pending_deadline_reservation,
+                    Some((initial_cpu, reservation.bandwidth))
+                );
+                slot.pending_deadline_reservation = None;
                 slot.record = record.take();
                 reservation.committed = true;
                 None
@@ -392,9 +404,10 @@ impl TaskSystem {
     fn discard_unpublished_thread(&self, handle: ThreadHandle) -> Result<(), TaskError> {
         let record = {
             let mut state = self.state.lock();
-            let mut root_domain = self.root_domain.lock();
             let (record, released) = state.remove_unpublished_thread_with_handle(&handle)?;
-            root_domain.release_deadline(released);
+            self.domain_of_thread(&record.sched)
+                .lock()
+                .release_deadline(released);
             record
         };
         drop(handle);
