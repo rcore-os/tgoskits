@@ -1,6 +1,6 @@
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{NodeFlags, SpecialNodeKind, VfsError, VfsResult};
+use axfs_ng_vfs::{DirEntry, NamespaceAccess, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 
 use super::{
     descriptor::{
@@ -22,6 +22,22 @@ pub(super) struct UsbRootDir {
 }
 
 impl SimpleDirOps for UsbRootDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Ok(bus) = expected.downcast::<SimpleDir<UsbBusDir>>() else {
+            return Ok(false);
+        };
+        let bus = bus.operations();
+        // Bus numbers belong to the fixed host set of one manager.
+        Ok(Arc::ptr_eq(&self.manager, &bus.manager)
+            && parse_numeric_component(name) == Some(bus.bus_num)
+            && self.manager.bus_numbers().contains(&bus.bus_num))
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }

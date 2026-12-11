@@ -28,7 +28,8 @@ pub enum NamespaceLookupPolicy {
     Permanent,
     /// Another view can mutate the native slot. Check identity on each hit.
     Revalidate,
-    /// The result has no reusable identity and cannot prove ancestry.
+    /// The result has no reusable cache identity. A held result can prove
+    /// its binding only through a backend owner check.
     Ephemeral,
 }
 
@@ -179,6 +180,19 @@ impl DirNode {
         self.ops.namespace_domain()
     }
 
+    /// Prepares a single child component before acquiring a namespace read
+    /// or write guard. The name must be an ordinary component, not `.` or `..`.
+    ///
+    /// Preparation only stages an owner; it does not certify that the name
+    /// still resolves. The transaction must still select and validate its slot.
+    pub fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
+        let name = ValidatedName::parse(name)?;
+        if self.namespace_domain().is_some() {
+            self.ops.prepare_namespace_lookup(name)?;
+        }
+        Ok(())
+    }
+
     fn namespace_parent(&self, access: NamespaceAccess<'_>) -> VfsResult<DirEntry> {
         access.check_domain(
             self.namespace_domain()
@@ -197,7 +211,8 @@ impl DirNode {
     /// lookup in the same unchanged namespace view. A held directory, jump,
     /// or changed epoch requires a new origin proof. For standalone lookup
     /// from an arbitrary held directory, use [`Self::lookup`]. Dynamic
-    /// results are retained until after the guard is released.
+    /// results are retained until after the guard is released. Call
+    /// [`Self::prepare_namespace_lookup`] before acquiring the guard.
     pub fn lookup_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<DirEntry> {
         let parent = self.namespace_parent(access)?;
         parent.validate_binding()?;
@@ -277,8 +292,7 @@ impl DirNode {
         }
         match self.ops.namespace_lookup_policy(name) {
             NamespaceLookupPolicy::Permanent => Ok(()),
-            NamespaceLookupPolicy::Ephemeral => Err(VfsError::OperationNotSupported),
-            NamespaceLookupPolicy::Revalidate => {
+            NamespaceLookupPolicy::Ephemeral | NamespaceLookupPolicy::Revalidate => {
                 self.check_known_transaction_slot(name)?;
                 let key = NameKey::exact(ValidatedName::parse(name)?);
                 if self.ops.revalidate_child_in(access, &key, child)? {
@@ -346,7 +360,18 @@ impl DirNode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> NamespaceOutcome<InstallEffect> {
-        self.install_in(txn, name, |ops, txn, slot| {
+        self.create_authorized_in(txn, name, spec, attr, || Ok(()))
+    }
+
+    pub(crate) fn create_authorized_in<G>(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+        authorize: impl FnOnce() -> VfsResult<G>,
+    ) -> NamespaceOutcome<InstallEffect> {
+        self.install_in(txn, name, authorize, |ops, txn, slot| {
             ops.create_in(txn, slot, spec, attr)
         })
     }
@@ -358,7 +383,17 @@ impl DirNode {
         name: &str,
         source: &DirEntry,
     ) -> NamespaceOutcome<InstallEffect> {
-        self.install_in(txn, name, |ops, txn, slot| {
+        self.link_authorized_in(txn, name, source, || Ok(()))
+    }
+
+    pub(crate) fn link_authorized_in<G>(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        source: &DirEntry,
+        authorize: impl FnOnce() -> VfsResult<G>,
+    ) -> NamespaceOutcome<InstallEffect> {
+        self.install_in(txn, name, authorize, |ops, txn, slot| {
             if !ptr::addr_eq(source.filesystem(), slot.parent.filesystem()) {
                 return NamespaceOutcome::rejected(
                     InstallEffect::Unchanged,
@@ -385,10 +420,11 @@ impl DirNode {
         })
     }
 
-    fn install_in(
+    fn install_in<G>(
         &self,
         txn: &mut NamespaceWrite<'_>,
         name: &str,
+        authorize: impl FnOnce() -> VfsResult<G>,
         commit: impl FnOnce(
             &dyn NamespaceDirMutOps,
             &mut NamespaceWrite<'_>,
@@ -400,6 +436,7 @@ impl DirNode {
             if slot.entry.is_some() {
                 return Err(VfsError::AlreadyExists);
             }
+            let _admission = authorize()?;
             let mut outcome = commit(self.ops.namespace_mut_ops()?, txn, &slot);
             match &outcome.effect {
                 InstallEffect::Installed(entry) if slot.is_fresh_binding(entry) => {
@@ -428,9 +465,23 @@ impl DirNode {
         name: &str,
         is_dir: bool,
     ) -> NamespaceOutcome<RemoveEffect> {
-        let mut run = || {
+        self.unlink_authorized_in(txn, name, is_dir, false, |_| Ok(()))
+    }
+
+    pub(crate) fn unlink_authorized_in<G>(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        is_dir: bool,
+        trailing_slash: bool,
+        authorize: impl FnOnce(&DirEntry) -> VfsResult<G>,
+    ) -> NamespaceOutcome<RemoveEffect> {
+        let run = || {
             let slot = self.select_slot(txn.access(), name)?;
             let entry = slot.entry.as_ref().ok_or(VfsError::NotFound)?;
+            if trailing_slash && !entry.is_dir() {
+                return Err(VfsError::NotADirectory);
+            }
             if entry.is_dir() != is_dir {
                 return Err(if is_dir {
                     VfsError::NotADirectory
@@ -438,6 +489,7 @@ impl DirNode {
                     VfsError::IsADirectory
                 });
             }
+            let _admission = authorize(entry)?;
             let _change = entry.begin_name_change()?;
             let mut outcome = self.ops.namespace_mut_ops()?.unlink_in(txn, &slot);
             match outcome.effect {
@@ -473,8 +525,20 @@ impl DirNode {
         target: &str,
         options: RenameOptions,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_authorized_in(txn, source, (target_dir, target), options, |_, _, _| Ok(()))
+    }
+
+    /// Keep the admission owner live through native completion and publication.
+    pub(crate) fn rename_authorized_in<G>(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &str,
+        destination: (&Self, &str),
+        options: RenameOptions,
+        authorize: impl FnOnce(&DirEntry, Option<&DirEntry>, bool) -> VfsResult<G>,
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let source = self.select_slot(txn.access(), source)?;
-        let target = target_dir.select_slot(txn.access(), target)?;
+        let target = destination.0.select_slot(txn.access(), destination.1)?;
         if !ptr::addr_eq(source.parent.filesystem(), target.parent.filesystem()) {
             return Err(VfsError::CrossesDevices);
         }
@@ -486,17 +550,22 @@ impl DirNode {
         if options.exchange() && to.is_none() {
             return Err(VfsError::NotFound);
         }
-        if !options.whiteout()
-            && let Some(to) = to
-            && if from.ptr_eq(to) {
-                source.spelling == target.spelling || options.exchange()
-            } else {
-                !options.exchange() && !from.is_dir() && !to.is_dir() && from.inode() == to.inode()
-            }
-        {
+        let no_op = !options.whiteout()
+            && to.is_some_and(|to| {
+                if from.ptr_eq(to) {
+                    source.spelling == target.spelling || options.exchange()
+                } else {
+                    !options.exchange()
+                        && !from.is_dir()
+                        && !to.is_dir()
+                        && from.inode() == to.inode()
+                }
+            });
+        let _admission = authorize(from, to, no_op)?;
+        if no_op {
             return Ok(NamespaceOutcome::committed(RenameEffect {
                 source: SlotAfter::Source,
-                target: if from.ptr_eq(to) {
+                target: if to.is_some_and(|to| from.ptr_eq(to)) {
                     SlotAfter::Source
                 } else {
                     SlotAfter::Target

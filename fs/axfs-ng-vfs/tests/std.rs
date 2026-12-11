@@ -2114,7 +2114,7 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
 #[test]
 fn declared_tree_agrees_on_lookup_and_directory_entries() {
     use axfs_ng_vfs::{
-        DirectoryCursor, NodeType, VfsDomain,
+        DirectoryCursor, NodeType, VfsDomain, VfsError,
         tree::{DirSchema, SimpleDir, SimpleFile, SimpleFs, SimpleSymlink},
     };
 
@@ -2130,6 +2130,21 @@ fn declared_tree_agrees_on_lookup_and_directory_entries() {
     });
     let entry = filesystem.root_dir();
     let root = entry.as_dir().unwrap();
+    let read = domain.read_namespace();
+    let first = root.lookup_in(read.access(), "value").unwrap();
+    assert!(
+        root.lookup_in(read.access(), "value")
+            .unwrap()
+            .ptr_eq(&first)
+    );
+    assert!(matches!(
+        root.lookup_in(read.access(), "absent"),
+        Err(VfsError::NotFound)
+    ));
+    drop(read);
+    root.clear_cached_entries();
+    assert!(root.lookup("value").unwrap().ptr_eq(&first));
+    drop(first);
     let mut seen = Vec::new();
     root.read_dir(
         DirectoryCursor::START,
@@ -2161,4 +2176,151 @@ fn declared_tree_agrees_on_lookup_and_directory_entries() {
     drop(filesystem);
     assert!(weak_root.upgrade().is_none());
     assert!(weak_link.upgrade().is_none());
+}
+
+#[test]
+fn namespace_lookup_prepares_outside_the_guard_and_checks_the_held_owner() {
+    use std::{
+        borrow::Cow,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    use axfs_ng_vfs::{
+        DirEntry, Mountpoint, NamespaceAccess, VfsDomain, VfsError, VfsResult,
+        tree::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs},
+    };
+
+    struct StagedDir {
+        domain: Arc<VfsDomain>,
+        live: Arc<AtomicUsize>,
+        owners: [Arc<SimpleFile>; 2],
+        prepared: Mutex<Option<usize>>,
+    }
+
+    impl SimpleDirOps for StagedDir {
+        fn child_names(&self) -> Box<dyn Iterator<Item = Cow<'_, str>> + '_> {
+            Box::new(core::iter::once(Cow::Borrowed("staged")))
+        }
+
+        fn is_cacheable(&self) -> bool {
+            false
+        }
+
+        fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
+            if name == "staged" {
+                let _write = self.domain.write_namespace();
+                *self.prepared.lock().unwrap() = Some(self.live.load(Ordering::Relaxed));
+            }
+            Ok(())
+        }
+
+        fn lookup_child(&self, _name: &str) -> VfsResult<NodeOpsMux> {
+            Err(VfsError::OperationNotSupported)
+        }
+
+        fn lookup_child_in(
+            &self,
+            _access: NamespaceAccess<'_>,
+            name: &str,
+        ) -> VfsResult<NodeOpsMux> {
+            if name != "staged" {
+                return Err(VfsError::NotFound);
+            }
+            let live = self.live.load(Ordering::Relaxed);
+            if *self.prepared.lock().unwrap() != Some(live) {
+                return Err(VfsError::WouldBlock);
+            }
+            Ok(NodeOpsMux::File(self.owners[live].clone()))
+        }
+
+        fn revalidate_child_in(
+            &self,
+            _access: NamespaceAccess<'_>,
+            _name: &str,
+            expected: &DirEntry,
+        ) -> VfsResult<bool> {
+            let live = self.live.load(Ordering::Relaxed);
+            Ok(*self.prepared.lock().unwrap() == Some(live)
+                && Arc::ptr_eq(&expected.downcast::<SimpleFile>()?, &self.owners[live]))
+        }
+    }
+
+    // The bounded receive diagnoses a guard re-entry without hanging the suite.
+    let (done, result) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let domain = VfsDomain::new();
+        let live = Arc::new(AtomicUsize::new(0));
+        let fs = SimpleFs::new_with(&domain, "staged".into(), 1, |fs| {
+            SimpleDir::new_maker(
+                fs.clone(),
+                Arc::new(StagedDir {
+                    domain: domain.clone(),
+                    live: live.clone(),
+                    owners: [
+                        SimpleFile::new_regular(fs.clone(), || Ok("first")),
+                        SimpleFile::new_regular(fs, || Ok("second")),
+                    ],
+                    prepared: Mutex::new(None),
+                }),
+            )
+        });
+        let root = Mountpoint::new_root(&fs).root_location();
+        let read = domain.read_namespace();
+        assert!(matches!(
+            root.lookup_no_follow_in(read.access(), "staged"),
+            Err(VfsError::WouldBlock)
+        ));
+        drop(read);
+
+        let dir = root.entry().as_dir().unwrap();
+        let first = dir.lookup("staged").unwrap();
+        let first = first.downcast::<SimpleFile>().unwrap();
+        let held = root.lookup_no_follow("staged").unwrap();
+        assert!(Arc::ptr_eq(
+            &held.entry().downcast::<SimpleFile>().unwrap(),
+            &first
+        ));
+
+        live.store(1, Ordering::Relaxed);
+        {
+            let read = domain.read_namespace();
+            assert!(matches!(
+                root.lookup_no_follow_in(read.access(), "staged"),
+                Err(VfsError::WouldBlock)
+            ));
+            assert_eq!(
+                held.validate_namespace_origin_in(read.access()),
+                Err(VfsError::NotFound)
+            );
+        }
+        assert!(matches!(
+            root.unlink("staged", false),
+            Err(VfsError::OperationNotPermitted)
+        ));
+
+        root.prepare_namespace_lookup("staged").unwrap();
+        let read = domain.read_namespace();
+        let second = root.lookup_no_follow_in(read.access(), "staged").unwrap();
+        assert!(!Arc::ptr_eq(
+            &second.entry().downcast::<SimpleFile>().unwrap(),
+            &first
+        ));
+        second.validate_namespace_origin_in(read.access()).unwrap();
+        assert_eq!(
+            held.validate_namespace_origin_in(read.access()),
+            Err(VfsError::NotFound)
+        );
+        done.send(()).unwrap();
+    });
+    assert!(
+        result.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "staged lookup failed or its preparation re-entered the namespace guard"
+    );
+    worker.join().unwrap();
 }

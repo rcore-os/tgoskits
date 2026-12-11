@@ -129,6 +129,23 @@ impl NodeOps for SyntheticMountDir {
 }
 
 impl DirNodeOps for SyntheticMountDir {
+    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
+        Some(self.filesystem().domain())
+    }
+
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn crate::NamespaceDirMutOps> {
+        Err(VfsError::ReadOnlyFilesystem)
+    }
+
+    fn lookup_in(
+        &self,
+        access: crate::NamespaceAccess<'_>,
+        key: &crate::NameKey,
+    ) -> VfsResult<DirEntry> {
+        access.check_domain(self.filesystem().domain())?;
+        self.lookup(ValidatedName::parse(key.as_str())?)
+    }
+
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let entries = [
             (DOT, self.inode, NodeType::Directory),
@@ -224,6 +241,19 @@ impl PinnedLocation {
             location,
             _mount_use: Arc::new(mount_use),
         }
+    }
+
+    /// Shares this existing mount-use lease with another location on the
+    /// exact same mount. This does not perform pathname admission or acquire
+    /// another mount use; the caller must validate the selected object.
+    pub fn with_same_mount(&self, location: Location) -> VfsResult<Self> {
+        if !Arc::ptr_eq(self.location.mountpoint(), location.mountpoint()) {
+            return Err(VfsError::CrossesDevices);
+        }
+        Ok(Self {
+            location,
+            _mount_use: self._mount_use.clone(),
+        })
     }
 
     pub fn location(&self) -> &Location {
@@ -992,6 +1022,31 @@ impl Location {
         self.path_with_root(Some(root))
     }
 
+    /// Returns a path spelling and its binding state without looking up names.
+    ///
+    /// With a root, an unreachable location retains its absolute spelling and
+    /// reports `unreachable`; the caller decides how to present it.
+    pub fn display_path(&self, root: Option<&Self>) -> VfsResult<LocationPath> {
+        let read = self.mountpoint.domain().read_namespace();
+        if let Some(root) = root {
+            read.access().check_domain(root.mountpoint.domain())?;
+        }
+        let deleted = matches!(
+            self.entry.position(),
+            crate::DentryPosition::Disconnected { .. }
+        );
+        let (path, unreachable) = match self.path_with_root(root) {
+            Ok(path) => (path, false),
+            Err(VfsError::InvalidInput) if root.is_some() => (self.path_with_root(None)?, true),
+            Err(error) => return Err(error),
+        };
+        Ok(LocationPath {
+            path,
+            deleted,
+            unreachable,
+        })
+    }
+
     fn path_with_root(&self, root: Option<&Self>) -> VfsResult<PathBuf> {
         let mut components = Vec::new();
         let mut current = self.clone();
@@ -1088,6 +1143,7 @@ impl Location {
 
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(name)?;
             let read = self.mountpoint.domain().read_namespace();
             self.validate_namespace_origin_in(read.access())?;
             return self.lookup_no_follow_in(read.access(), name);
@@ -1104,6 +1160,7 @@ impl Location {
 
     pub fn create(&self, name: &str, spec: CreateSpec<'_>, attr: CreateAttr) -> VfsResult<Self> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .create_in(
                     &mut self.mountpoint.domain().write_namespace(),
@@ -1170,6 +1227,7 @@ impl Location {
 
     pub fn link(&self, name: &str, node: &Self) -> VfsResult<Self> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .link_in(&mut self.mountpoint.domain().write_namespace(), name, node)
                 .into_result()
@@ -1197,6 +1255,8 @@ impl Location {
         options: RenameOptions,
     ) -> VfsResult<()> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(src_name)?;
+            dst_dir.prepare_namespace_lookup(dst_name)?;
             return self
                 .rename_in(
                     &mut self.mountpoint.domain().write_namespace(),
@@ -1258,6 +1318,7 @@ impl Location {
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
         if self.uses_namespace_transaction() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .unlink_in(
                     &mut self.mountpoint.domain().write_namespace(),
@@ -1525,6 +1586,14 @@ impl Location {
         }
         self.unmount()
     }
+}
+
+/// Display information for a held location, independent of current name lookup.
+#[derive(Debug)]
+pub struct LocationPath {
+    pub path: PathBuf,
+    pub deleted: bool,
+    pub unreachable: bool,
 }
 
 #[cfg(test)]
@@ -1871,6 +1940,26 @@ mod tests {
     fn mock_filesystem() -> Filesystem {
         let domain = VfsDomain::new();
         Filesystem::new(&domain, Arc::new(MockFs(domain.clone())))
+    }
+
+    #[test]
+    fn pin_transfer_shares_one_counted_use_and_rejects_other_mounts() {
+        let fs = mock_filesystem();
+        let mount = Mountpoint::new_root(&fs);
+        let other = Mountpoint::new_root(&fs);
+        let pin = PinnedLocation::new(mount.root_location()).unwrap();
+        let child = Location::new(mount.clone(), make_dir_entry("child"));
+        let transferred = pin.with_same_mount(child).unwrap();
+        assert!(Arc::ptr_eq(&pin._mount_use, &transferred._mount_use));
+        assert_eq!(mount.active_uses.lock().users, 1);
+        assert!(matches!(
+            pin.with_same_mount(other.root_location()),
+            Err(VfsError::CrossesDevices)
+        ));
+        drop(pin);
+        assert_eq!(mount.active_uses.lock().users, 1);
+        drop(transferred);
+        assert_eq!(mount.active_uses.lock().users, 0);
     }
 
     #[test]

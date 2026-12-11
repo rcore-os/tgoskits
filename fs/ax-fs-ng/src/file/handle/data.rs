@@ -23,10 +23,11 @@ enum DataMount {
 }
 
 struct DataUse {
-    mount: Option<DataMount>,
     _write_access: Option<Arc<WriteAccess>>,
     _opened: Option<Arc<dyn OpenedFileIo>>,
     parent: Option<Arc<DataUse>>,
+    // Retire actual opened providers and parent owners before the mount use.
+    mount: Option<DataMount>,
 }
 
 /// Data access to an already prepared, opened native backing object.
@@ -92,7 +93,10 @@ impl FileDataHandle {
         {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        let mount = PinnedLocation::new(backend.location().clone())?;
+        let mount = match file.mount_lease() {
+            Some(pin) => pin.clone(),
+            None => PinnedLocation::new(backend.location().clone())?,
+        };
         if let FileBackend::Opened { io, .. } = backend {
             let mount = if mount.node_type().is_device() {
                 DataMount::Device { _mount: mount }
@@ -147,7 +151,10 @@ impl FileDataHandle {
         if access.contains(FileFlags::WRITE) && backend.location().is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        let mount = PinnedLocation::new(backend.location().clone())?;
+        let mount = match file.mount_lease() {
+            Some(pin) => pin.clone(),
+            None => PinnedLocation::new(backend.location().clone())?,
+        };
         self.retain_use(
             Some(DataMount::File(mount)),
             file.write_access().cloned(),
@@ -397,6 +404,9 @@ mod tests {
             .unwrap()
             .into_file()
             .unwrap();
+        // The returned File already owns admission; data preparation must
+        // inherit that lease rather than being the first mount owner.
+        assert_eq!(root.unmount(), Err(VfsError::ResourceBusy));
         // Leave room for a replacement: the unlinked original must continue
         // charging its own pages while the prepared handle retains it.
         opened.set_len(4096).unwrap();

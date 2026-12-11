@@ -69,25 +69,16 @@ pub fn rename_at(
     new_path: &str,
 ) -> VfsResult {
     let base = current_fs_context().lock().clone();
-    let creds = AllowAllPolicy;
-    let src_ctx = context_for_at(&base, old_dir, old_path)?;
-    let (src_dir, src_name, src_searched) = src_ctx
-        .resolve_parent_with_search_checked(Path::new(old_path), |directory| {
-            src_ctx.check_search_path(directory, src_ctx.permission_boundary(), &creds)
-        })?;
-    let dst_ctx = context_for_at(&base, new_dir, new_path)?;
-    let (dst_dir, dst_name, dst_searched) = dst_ctx
-        .resolve_parent_with_search_checked(Path::new(new_path), |directory| {
-            dst_ctx.check_search_path(directory, dst_ctx.permission_boundary(), &creds)
-        })?;
-    base.rename_locations_with_boundaries_and_search(
-        (&src_dir, &src_name),
-        (&dst_dir, &dst_name),
-        RenameOptions::REPLACE,
-        (src_ctx.permission_boundary(), dst_ctx.permission_boundary()),
-        (&src_searched, &dst_searched),
-        &creds,
-    )
+    let source = context_for_at(&base, old_dir, old_path)?;
+    let target = context_for_at(&base, new_dir, new_path)?;
+    source
+        .rename_paths_with_effect(
+            Path::new(old_path),
+            (&target, Path::new(new_path)),
+            RenameOptions::REPLACE,
+            &AllowAllPolicy,
+        )?
+        .status
 }
 
 pub fn rename(old: &str, new: &str) -> VfsResult {

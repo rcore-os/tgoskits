@@ -17,7 +17,6 @@ mod net;
 pub mod netlink;
 mod nsfd;
 mod packet;
-pub(crate) mod path_identity;
 mod pidfd;
 mod pipe;
 pub mod signalfd;
@@ -53,7 +52,7 @@ pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot
 pub use self::{
     fs::{
         Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, resolve_at_checked,
-        resolve_at_with_boundary_checked, resolve_fd, with_fs,
+        resolve_fd, with_fs,
     },
     io_uring::IoUring,
     net::Socket,

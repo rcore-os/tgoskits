@@ -290,7 +290,9 @@ pub trait DirNodeOps: NodeOps {
     /// Revalidates this exact dentry against its native slot in this view.
     ///
     /// `Revalidate` implementations compare the native owner, not inode
-    /// numbers. `Ok(false)` proves absence or replacement; an error does not.
+    /// numbers. `Ephemeral` can opt into held origin checks with the same
+    /// proof, without gaining any cached identity. `Ok(false)` proves absence
+    /// or replacement; an error does not.
     /// Do not reopen the namespace or invoke pathname convenience methods.
     fn revalidate_child_in(
         &self,
@@ -299,6 +301,13 @@ pub trait DirNodeOps: NodeOps {
         _expected: &DirEntry,
     ) -> VfsResult<bool> {
         Err(VfsError::OperationNotSupported)
+    }
+
+    /// Prepares a backend owner for this name before any namespace guard is
+    /// acquired. It must not change pathname bindings or certify the result
+    /// of a later lookup. Backends requiring no preparation leave this a no-op.
+    fn prepare_namespace_lookup(&self, _name: ValidatedName<'_>) -> VfsResult<()> {
+        Ok(())
     }
 
     /// Resolves a validated spelling to the canonical native slot key.
@@ -819,6 +828,7 @@ impl DirNode {
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
         if let Some(domain) = self.namespace_domain() {
+            self.prepare_namespace_lookup(name)?;
             return self.lookup_from_origin_in(domain.read_namespace().access(), name);
         }
         let name = ValidatedName::parse(name)?;
@@ -852,6 +862,7 @@ impl DirNode {
     /// Creates a link to a node.
     pub fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
         if let Some(domain) = self.namespace_domain() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .link_in(&mut domain.write_namespace(), name, node)
                 .into_result();
@@ -878,6 +889,7 @@ impl DirNode {
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
         if let Some(domain) = self.namespace_domain() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .unlink_in(&mut domain.write_namespace(), name, is_dir)
                 .status;
@@ -986,6 +998,7 @@ impl DirNode {
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         if let Some(domain) = self.namespace_domain() {
+            self.prepare_namespace_lookup(name)?;
             return self
                 .create_in(&mut domain.write_namespace(), name, spec, attr)
                 .into_result();
@@ -1123,6 +1136,8 @@ impl DirNode {
         options: RenameOptions,
     ) -> VfsResult<()> {
         if let Some(domain) = self.namespace_domain() {
+            self.prepare_namespace_lookup(src_name)?;
+            dst_dir.prepare_namespace_lookup(dst_name)?;
             return self
                 .rename_in(
                     &mut domain.write_namespace(),
@@ -1421,6 +1436,7 @@ impl DirNode {
         }
         let (uid, gid) = options.user.unwrap_or((0, 0));
         if let Some(domain) = self.namespace_domain() {
+            self.prepare_namespace_lookup(name)?;
             let mut txn = domain.write_namespace();
             let outcome = self.create_in(
                 &mut txn,

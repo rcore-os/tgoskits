@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
-    FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, PreallocationMode,
-    VfsError, VfsResult, path::Path,
+    FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, PinnedLocation,
+    PreallocationMode, VfsError, VfsResult, path::Path,
 };
 use axpoll::{IoEvents, Pollable};
 
@@ -28,6 +28,8 @@ pub struct File {
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
     access_flags: AtomicU8,
+    // Field drop order keeps the lease through backend/owner destruction.
+    mount_lease: Option<PinnedLocation>,
 }
 
 impl File {
@@ -60,11 +62,28 @@ impl File {
         };
         Self {
             write_access: None,
+            mount_lease: None,
             inner,
             flags: AtomicU8::new(flags.bits()),
             position,
             access_flags: AtomicU8::new(0),
         }
+    }
+
+    /// Builds an open description using the lease from pathname admission.
+    pub(super) fn from_admitted(inner: FileBackend, flags: FileFlags, pin: PinnedLocation) -> Self {
+        debug_assert!(inner.location().ptr_eq(pin.location()));
+        let mut file = Self::new(inner, flags);
+        file.mount_lease = Some(pin);
+        file
+    }
+
+    /// Returns the mount-use lease inherited from pathname admission.
+    ///
+    /// Low-level anonymous/device files built with `new` may have no lease;
+    /// their caller remains responsible for the existing object lifetime.
+    pub fn mount_lease(&self) -> Option<&PinnedLocation> {
+        self.mount_lease.as_ref()
     }
 
     /// Returns the writer lease retained by this open file description.

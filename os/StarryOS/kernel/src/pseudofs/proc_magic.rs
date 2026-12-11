@@ -7,8 +7,8 @@ use core::any::Any;
 
 use ax_fs_ng::vfs::{DefaultLinkResolver, FollowTarget, LinkResolver};
 use axfs_ng_vfs::{
-    DirEntry, FilesystemOps, Location, Metadata, MetadataUpdate, NodeOps, NodeType, Reference,
-    SymlinkOps, VfsError, VfsResult,
+    DirEntry, FilesystemOps, Location, Metadata, MetadataUpdate, NamespaceAccess, NodeOps,
+    NodeType, Reference, SymlinkOps, VfsError, VfsResult,
 };
 use inherit_methods_macro::inherit_methods;
 use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_RDONLY, O_RDWR, O_WRONLY};
@@ -16,14 +16,14 @@ use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_RDONLY, O_RDWR, O_WRONLY};
 use super::{
     SimpleFs,
     proc::{
-        ProcInodeKind, ProcInodes, ProcNode, ThreadDirectoryKind, ThreadEntry, require_proc_task,
+        ProcBinding, ProcInodeKind, ProcInodes, ProcNode, ThreadDirectoryKind, ThreadEntry,
+        keep_proc_lookup_owner, require_lookup_task, require_proc_task,
     },
     static_dir::mode,
 };
 use crate::{
     file::{
         Directory, FD_TABLE, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd,
-        path_identity,
     },
     task::{UserTaskRef, WeakUserTaskRef, try_current_user_task},
 };
@@ -75,8 +75,9 @@ pub(super) fn magic_entry(
     weak: WeakUserTaskRef,
     kind: MagicKind,
     reference: Reference,
+    access: Option<NamespaceAccess<'_>>,
 ) -> VfsResult<DirEntry> {
-    let task = require_proc_task(&weak)?;
+    let task = require_lookup_task(&weak, access)?;
     let thread = task.as_thread();
     let cred = thread.cred();
     let identity_kind = match kind {
@@ -106,14 +107,15 @@ pub(super) fn magic_fd_entry(
     kind: ThreadDirectoryKind,
     fd: usize,
     reference: Reference,
+    access: Option<NamespaceAccess<'_>>,
 ) -> VfsResult<DirEntry> {
-    let task = require_proc_task(&weak)?;
+    let task = require_lookup_task(&weak, access)?;
     let thread = task.as_thread();
     let cred = thread.cred();
     let table = thread.clone_scope_item(&FD_TABLE);
     let (file, slot) = table.proc_descriptor(fd).ok_or(VfsError::NotFound)?;
     let flags = file.open_flags();
-    drop(file);
+    keep_proc_lookup_owner(access, (file, table));
     let bits = if flags & O_PATH != 0 {
         0
     } else {
@@ -133,7 +135,7 @@ pub(super) fn magic_fd_entry(
         Some(&slot),
     )?;
     let node = ProcNode::from_identity(identity);
-    make_magic_entry(
+    let entry = make_magic_entry(
         node,
         weak,
         MagicKind::Fd {
@@ -143,7 +145,9 @@ pub(super) fn magic_fd_entry(
         reference,
         (cred.euid, cred.egid),
         bits,
-    )
+    )?;
+    ProcBinding::Fd(weak, fd, Arc::downgrade(&slot)).attach(&entry);
+    Ok(entry)
 }
 
 fn make_magic_entry(
@@ -330,7 +334,14 @@ impl ProcMagicLink {
 impl SymlinkOps for ProcMagicLink {
     fn read_link(&self) -> VfsResult<String> {
         match self.target()? {
-            Target::Location(location) => path_identity::display_path(&location),
+            Target::Location(location) => {
+                let display = location.display_path(None)?;
+                let mut path = String::from(display.path.as_str());
+                if display.deleted {
+                    path.push_str(" (deleted)");
+                }
+                Ok(path)
+            }
             Target::Opaque(ProcTerminal::Descriptor(file)) => Ok(file.path().into_owned()),
             Target::Opaque(ProcTerminal::Namespace(ns)) => Ok(ns.path().into_owned()),
         }
@@ -365,9 +376,7 @@ impl LinkResolver<ProcTerminal> for StarryLinkResolver {
             return DefaultLinkResolver.resolve_link(link);
         };
         match source.target()? {
-            Target::Location(location) => Ok(FollowTarget::Jump(path_identity::current_location(
-                &location,
-            ))),
+            Target::Location(location) => Ok(FollowTarget::Jump(location)),
             Target::Opaque(target) => Ok(FollowTarget::Terminal(target)),
         }
     }

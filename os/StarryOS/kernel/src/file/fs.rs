@@ -8,8 +8,8 @@ use core::{
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, ResolveFlags};
 use axfs_ng_vfs::{
-    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
-    NodeFlags, NodeType, PinnedLocation, VfsResult,
+    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, NodeType,
+    PinnedLocation, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
@@ -50,7 +50,7 @@ pub(crate) fn fs_snapshot(dirfd: c_int) -> StarryResult<FsContext> {
         Ok(fs)
     } else {
         let directory = Directory::from_fd(dirfd)?;
-        Ok(fs.with_dirfd(super::path_identity::current_location(directory.inner()))?)
+        Ok(fs.with_dirfd(directory.inner().clone())?)
     }
 }
 
@@ -212,17 +212,6 @@ pub fn resolve_at_with_boundary(
     resolve_at_with_search(dirfd, path, flags, None, AtTarget::Location)
 }
 
-/// Resolves an `*at` path with a credential-aware search check while retaining
-/// the directory trace needed for dirfd boundary validation.
-pub fn resolve_at_with_boundary_checked(
-    dirfd: c_int,
-    path: Option<&str>,
-    flags: u32,
-    check_search: impl Fn(&FsContext, &Location) -> VfsResult<()>,
-) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
-    resolve_at_with_search(dirfd, path, flags, Some(&check_search), AtTarget::Location)
-}
-
 pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> StarryResult<ResolveAtResult> {
     resolve_at_with_boundary(dirfd, path, flags).map(|(result, ..)| result)
 }
@@ -262,7 +251,7 @@ pub struct File {
     nonblock: AtomicBool,
     owner: Mutex<Option<FileOwner>>,
     detached_mount: Option<DetachedMount>,
-    _mount_use: MountUseGuard,
+    _mount_use: PinnedLocation,
 }
 
 impl File {
@@ -333,7 +322,10 @@ impl File {
         device: Option<Arc<DeviceOpen>>,
         poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     ) -> VfsResult<Self> {
-        let mount_use = inner.location().mountpoint().acquire_use()?;
+        let mount_use = match inner.mount_lease() {
+            Some(pin) => pin.clone(),
+            None => PinnedLocation::new(inner.location().clone())?,
+        };
         Ok(Self {
             inner,
             open_flags,
@@ -361,12 +353,10 @@ impl File {
 
 impl File {
     fn node_flags(&self) -> NodeFlags {
-        self.device
-            .as_ref()
-            .map_or_else(
-                || self.inner.location().flags(),
-                |device| device.driver.flags(),
-            )
+        self.device.as_ref().map_or_else(
+            || self.inner.location().flags(),
+            |device| device.driver.flags(),
+        )
     }
 
     fn is_blocking(&self) -> bool {
@@ -424,7 +414,8 @@ impl FileLike for File {
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
         let inner = self.inner();
-        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET) {
+        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET)
+        {
             inner.access(FileFlags::WRITE)?;
             Some(Self::stage_packet_record(src)?)
         } else {
@@ -619,7 +610,6 @@ impl Pollable for File {
 
 /// Directory wrapper for `ax_fs_ng::fops::Directory`.
 pub struct Directory {
-    inner: PinnedLocation,
     // Serialize the complete getdents/lseek transition for one open file
     // description. This is a sleepable mutex because filesystem reads may
     // block; dup/fork share the Directory and therefore this position.
@@ -630,6 +620,8 @@ pub struct Directory {
     /// Whether this is the original handle returned by fsmount(2).
     /// Reopening it as a normal directory deliberately drops this authority.
     detached_mount: Option<DetachedMount>,
+    // Keep the admitted lease through directory read-state destruction.
+    inner: PinnedLocation,
 }
 
 pub(crate) struct DirectoryPosition {
@@ -639,20 +631,27 @@ pub(crate) struct DirectoryPosition {
 
 impl Directory {
     pub fn new(inner: Location, open_flags: u32) -> VfsResult<Self> {
+        Self::from_admitted(PinnedLocation::new(inner)?, open_flags)
+    }
+
+    /// Consumes an already admitted directory without acquiring another lease.
+    pub(crate) fn from_admitted(inner: PinnedLocation, open_flags: u32) -> VfsResult<Self> {
         Self::with_kind(inner, open_flags, None)
     }
 
     pub(crate) fn new_detached_mount(mount: DetachedMount, open_flags: u32) -> VfsResult<Self> {
-        Self::with_kind(mount.root_location(), open_flags, Some(mount))
+        let pin = PinnedLocation::new(mount.root_location())?;
+        Self::with_kind(pin, open_flags, Some(mount))
     }
 
     fn with_kind(
-        inner: Location,
+        inner: PinnedLocation,
         open_flags: u32,
         detached_mount: Option<DetachedMount>,
     ) -> VfsResult<Self> {
+        inner.check_is_dir()?;
         Ok(Self {
-            inner: PinnedLocation::new(inner)?,
+            inner,
             position: Mutex::new(DirectoryPosition {
                 cursor: DirectoryCursor::START,
                 read_state: None,
