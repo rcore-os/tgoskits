@@ -574,7 +574,10 @@ mod tests {
             .is_err()
         );
         assert_eq!(guest_byte(std::slice::from_ref(&first), start), 0x11);
-        assert_eq!(guest_byte(&[first.clone()], BASE + PAGE - 1), 0x11);
+        assert_eq!(
+            guest_byte(std::slice::from_ref(&first), BASE + PAGE - 1),
+            0x11
+        );
 
         // A read-only second page is rejected the same way, so the writable
         // prefix keeps its bytes as well.
