@@ -9,7 +9,9 @@ use kdrm_core::{
     drm_syncobj_upstream::{create_syncobj_handle, destroy_syncobj_handle},
 };
 use linux_drm_uapi::{
-    uapi_drm_consts::{DRM_IOCTL_SYNCOBJ_CREATE, DRM_SYNCOBJ_CREATE_SIGNALED},
+    uapi_drm_consts::{
+        DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_SYNCOBJ_CREATE_SIGNALED,
+    },
     uapi_drm_types::{DrmSyncobjCreate, DrmSyncobjDestroy},
 };
 
