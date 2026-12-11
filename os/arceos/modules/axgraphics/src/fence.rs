@@ -34,8 +34,22 @@ struct FenceState {
     waiters: WaitQueue,
 }
 
+impl FenceState {
+    fn new() -> Self {
+        Self {
+            terminal: AtomicU8::new(PENDING),
+            waiters: WaitQueue::new(),
+        }
+    }
+}
+
 const PENDING: u8 = 0;
 const SUCCESS: u8 = 1;
+
+/// Allocation failure while creating a fallible fence pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("fence state allocation failed")]
+pub struct FenceAllocError;
 
 /// Wait-side reference to one operation's actual result.
 #[derive(Clone)]
@@ -48,11 +62,16 @@ pub struct FenceSignal(Arc<FenceState>);
 
 impl Fence {
     pub fn pair() -> (Self, FenceSignal) {
-        let state = Arc::new(FenceState {
-            terminal: AtomicU8::new(PENDING),
-            waiters: WaitQueue::new(),
-        });
+        let state = Arc::new(FenceState::new());
         (Self(state.clone()), FenceSignal(state))
+    }
+
+    /// Fallible [`Fence::pair`] for task paths that report allocation failure
+    /// instead of aborting. The resulting fence has the same terminal state and
+    /// wait queue as [`Fence::pair`].
+    pub fn try_pair() -> Result<(Self, FenceSignal), FenceAllocError> {
+        let state = Arc::try_new(FenceState::new()).map_err(|_| FenceAllocError)?;
+        Ok((Self(state.clone()), FenceSignal(state)))
     }
 
     /// Read the same immutable terminal result observed by every waiter.

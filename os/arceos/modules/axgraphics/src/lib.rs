@@ -1,13 +1,16 @@
 //! OS-side graphics ownership and task-context device service.
 #![no_std]
+#![feature(allocator_api)]
 
 extern crate alloc;
 
 mod fence;
 mod registry;
+mod timeline;
 
-pub use fence::{Fence, FenceFailure, FenceSignal, FenceWaitError};
+pub use fence::{Fence, FenceAllocError, FenceFailure, FenceSignal, FenceWaitError};
 pub use registry::{DeviceId, Registry};
+pub use timeline::{Timeline, TimelineError, TimelinePoint, TimelineSignal};
 
 mod backing;
 mod boot_framebuffer;
