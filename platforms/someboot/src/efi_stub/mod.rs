@@ -1,6 +1,5 @@
-#[cfg(any(target_arch = "loongarch64", target_arch = "x86_64"))]
-use core::arch::naked_asm;
 use core::{
+    arch::naked_asm,
     ffi::c_void,
     fmt::Write,
     mem::{MaybeUninit, align_of, size_of},
@@ -26,7 +25,7 @@ use uefi::{
     runtime,
     table::cfg::ConfigTableEntry,
 };
-use uefi_raw::table::system::SystemTable;
+use uefi_raw::table::{boot::BootServices, system::SystemTable};
 
 use crate::{
     ArchTrait,
@@ -221,16 +220,27 @@ unsafe extern "C" fn efi_pe_entry_main(
 }
 
 #[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
 #[unsafe(export_name = "efi_pe_entry")]
 #[unsafe(link_section = ".text")]
+/// # Safety
+/// Firmware must provide the EFI arguments and a live, aligned EFI stack.
 pub unsafe extern "efiapi" fn efi_pe_entry(
-    image_handle: Handle,
-    system_table: *const ::core::ffi::c_void,
+    _image_handle: Handle,
+    _system_table: *const ::core::ffi::c_void,
 ) -> Status {
-    unsafe {
-        relocate();
-        efi_pe_entry_main(image_handle, system_table)
-    }
+    // The Rust entry may read its stack guard through the GOT in its prologue.
+    // Relocate before that prologue, while keeping the firmware stack and ABI.
+    naked_asm!(
+        "stp x0, x1, [sp, #-32]!",
+        "str x30, [sp, #16]",
+        "bl {relocate}",
+        "ldr x30, [sp, #16]",
+        "ldp x0, x1, [sp], #32",
+        "b {entry}",
+        relocate = sym relocate,
+        entry = sym efi_pe_entry_main,
+    );
 }
 
 #[cfg(target_arch = "loongarch64")]
@@ -370,7 +380,7 @@ fn finish_firmware_handoff(runtime: FirmwareRuntimeContext) {
 
     // Reserve the firmware table storage while its pointers are still in
     // the firmware mapping, before installing the kernel's runtime aliases.
-    memmap::setup_memory_map(table, mem_map.entries());
+    memmap::setup_memory_map(table, mem_map.entries);
     // SAFETY: the firmware table is still mapped for this transition, and the
     // compacted map describes its retained Runtime Services ranges.
     unsafe {
@@ -637,12 +647,19 @@ impl ExitBootMemoryMap {
 
 unsafe fn exit_boot_services_no_alloc(
     table: NonNull<SystemTable>,
-    boot_services: &uefi_raw::table::boot::BootServices,
+    boot_services: NonNull<BootServices>,
     image_handle: Handle,
 ) -> ExitBootMemoryMap {
     let mut status = Status::SUCCESS;
 
     for _ in 0..EXIT_BOOT_MEMORY_MAP_RETRIES {
+        // SAFETY: GetMemoryMap and ExitBootServices remain callable on a retry.
+        // Copy their entry points without borrowing the firmware table, which
+        // firmware may invalidate during ExitBootServices.
+        let (get_memory_map, exit_boot_services) = unsafe {
+            let services = boot_services.as_ptr();
+            ((*services).get_memory_map, (*services).exit_boot_services)
+        };
         let mut map_size = EXIT_BOOT_MEMORY_MAP_BUFFER_SIZE;
         let mut map_key = 0;
         let mut desc_size = 0;
@@ -651,7 +668,7 @@ unsafe fn exit_boot_services_no_alloc(
             unsafe { addr_of_mut!(EXIT_BOOT_MEMORY_MAP_BUFFER.0).cast::<MemoryDescriptor>() };
 
         status = unsafe {
-            (boot_services.get_memory_map)(
+            get_memory_map(
                 &mut map_size,
                 map_ptr,
                 &mut map_key,
@@ -670,7 +687,7 @@ unsafe fn exit_boot_services_no_alloc(
         // current EFI address space. Translate only the service-table storage
         // above; rewriting these function pointers to a guessed direct-map
         // alias breaks firmware-owned tables.
-        status = unsafe { (boot_services.exit_boot_services)(image_handle.as_ptr(), map_key) };
+        status = unsafe { exit_boot_services(image_handle.as_ptr(), map_key) };
         if status == Status::SUCCESS {
             let entries =
                 unsafe { copy_exit_boot_memory_map(map_ptr.cast_const(), map_size, desc_size) };

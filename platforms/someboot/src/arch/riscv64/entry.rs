@@ -8,6 +8,8 @@ const RISCV_LINUX_IMAGE_VERSION: usize = 0x0000_0002;
 const RISCV_LINUX_IMAGE_MAGIC: usize = 0x0056_4353_4952;
 const RISCV_LINUX_IMAGE_MAGIC2: usize = 0x0543_5352;
 
+const SSTATUS_FS_DIRTY: usize = 0b11 << 13;
+
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".head.text")]
@@ -44,9 +46,22 @@ pub unsafe extern "C" fn _head() -> ! {
     )
 }
 
+/// Enters the primary kernel using the RISC-V direct boot ABI.
+///
+/// # Safety
+/// The hart must enter in supervisor mode with paging and interrupts disabled
+/// and support the image's target ISA. The kernel image and its startup stack
+/// must be mapped by physical address, as must the FDT addressed by `_fdt_addr`.
 #[unsafe(naked)]
 pub unsafe extern "C" fn kernel_entry(_hart_id: usize, _fdt_addr: usize) -> ! {
     naked_asm!(
+        // A previous kernel can leave FS Off. The hard-float target can emit
+        // FP instructions as soon as we enter Rust, before runtime CPU setup.
+        ".if {has_fp}",
+        "li t0, {sstatus_fs_dirty}",
+        "csrs sstatus, t0",
+        "csrwi fcsr, 0",
+        ".endif",
         ".option push",
         ".option norelax",
         "lla gp, __global_pointer$",
@@ -70,6 +85,8 @@ pub unsafe extern "C" fn kernel_entry(_hart_id: usize, _fdt_addr: usize) -> ! {
         "mv a0, t2",
         "lla t1, {primary_head_entry}",
         "jr t1",
+        has_fp = const cfg!(target_feature = "f") as u8,
+        sstatus_fs_dirty = const SSTATUS_FS_DIRTY,
         primary_head_entry = sym primary_head_entry,
         abi_magic = const super::boot::ABI_MAGIC_VALUE,
         abi_version = const super::boot::ABI_VERSION_VALUE,
@@ -110,7 +127,7 @@ fn primary_entry(fdt_addr: usize) -> ! {
         kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
     });
     super::initialize_timebase();
-    super::paging::enable_mmu()
+    super::paging::enable_mmu(crate::console::early_mmio())
 }
 
 /// Re-establishes the standard global pointer after entering the high virtual

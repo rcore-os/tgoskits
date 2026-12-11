@@ -92,9 +92,11 @@ without this batch protocol fail the new check instead of silently passing.
 The board wrapper writes its final verdict on a new line, so an interactive
 shell prompt cannot prevent the runner from recognizing a failure immediately.
 
-The CI deployment was built on Ubuntu 22.04 AArch64 with GCC 11 and requires
-GLIBC no newer than 2.34. Cross builds must use a compatible sysroot; do not
-replace shared system libraries to accommodate a newer host toolchain.
+The deployment supports the Orange Pi board image's GLIBC 2.34 ABI. On x86_64
+Linux, `build-image-runner.sh` defaults to a checksum-verified Arm GNU
+11.3.Rel1 toolchain. Local builds can select another compatible toolchain with
+`CROSS_COMPILE` or `CC` and `CXX`. The archive builder checks the ABI of the
+programs and shared libraries before uploading them to a board session.
 
 Install it into the board Linux rootfs:
 

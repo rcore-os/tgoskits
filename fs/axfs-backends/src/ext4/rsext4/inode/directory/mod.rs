@@ -14,7 +14,10 @@ use rsext4::{
 };
 
 use super::{
-    super::{fs::NamespaceChange, util::directory_entry_type_to_vfs},
+    super::{
+        fs::{NamespaceChange, ZeroLinkTransition},
+        util::directory_entry_type_to_vfs,
+    },
     Inode, LocatedInode, into_vfs_err,
 };
 
@@ -288,21 +291,22 @@ impl DirMutOps for Inode {
             } else {
                 state.ext4.unlink(self.number(), raw_name)
             }?;
-            if outcome.requires_reap() {
-                Ok(state.publish_zero_link(outcome.inode))
+            Ok(if outcome.requires_reap() {
+                state.publish_zero_link_transition(outcome.inode)
             } else {
-                Ok(None)
-            }
+                ZeroLinkTransition::None
+            })
         });
-        let reap_claim = match committed {
-            Ok(reap_claim) => reap_claim,
+        let transition = match committed {
+            Ok(transition) => transition,
             Err(error) => return UnlinkOutcome::Unchanged(error),
         };
 
-        // The core transaction has already removed the name. A reap or
-        // writeback failure changes the status, not the namespace outcome.
-        let completion = reap_claim
-            .map_or(Ok(()), |claim| self.fs().reap(claim))
+        // Removal is already committed. Cache marking, reap, or persistence
+        // failures change completion, never the observed namespace effect.
+        let completion = self
+            .fs()
+            .finish_zero_link(transition)
             .and_then(|()| self.finish_directory_change());
         UnlinkOutcome::Removed(completion)
     }
@@ -369,7 +373,7 @@ impl Inode {
             (true, false, true) => rsext4::RenameOptions::WHITEOUT_NO_REPLACE,
             _ => return Err(VfsError::InvalidInput),
         };
-        let reap_claim = self
+        let transition = self
             .lifetime
             .mutate_namespace(NamespaceChange::Topology, |state| {
                 state.ensure_linked_parent(dst_dir.number())?;
@@ -380,10 +384,10 @@ impl Inode {
                     dst_name,
                     core_options,
                 )?;
-                let reap_claim = outcome
-                    .replaced
-                    .filter(|outcome| outcome.requires_reap())
-                    .and_then(|outcome| state.publish_zero_link(outcome.inode));
+                let transition = match outcome.replaced.filter(|outcome| outcome.requires_reap()) {
+                    Some(outcome) => state.publish_zero_link_transition(outcome.inode),
+                    None => ZeroLinkTransition::None,
+                };
                 // The successful transaction and the VFS cache edit are
                 // ordered by ext4's existing namespace exclusion.
                 publish(match outcome.effect {
@@ -397,11 +401,9 @@ impl Inode {
                         target: target.as_u64(),
                     },
                 });
-                Ok(reap_claim)
+                Ok(transition)
             })?;
-        if let Some(claim) = reap_claim {
-            self.fs().reap(claim)?;
-        }
+        self.fs().finish_zero_link(transition)?;
         if !self.fs().background_writeback_enabled()
             || self.writeback_policy()?.syncs_directory()
             || dst_dir.writeback_policy()?.syncs_directory()

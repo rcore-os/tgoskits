@@ -206,8 +206,8 @@ fn run() -> io::Result<()> {
     };
     println!(
         "block-rw-bench: io_model=buffered-file write_scope=write-syscalls fsync={} \
-         request_bytes={} max_transfer_bytes={} boundary_coverage={} \
-         drop_caches={} boundary=full-file-stack-not-raw-request-latency",
+         request_bytes={} max_transfer_bytes={} boundary_coverage={} drop_caches={} \
+         boundary=full-file-stack-not-raw-request-latency",
         config.fsync,
         request_bytes,
         config.max_transfer_bytes,

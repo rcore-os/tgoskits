@@ -1,0 +1,13 @@
+args = ["-machine", "virt", "-cpu", "cortex-a72", "-m", "512M", "-smp", "1", "-nographic"]
+cmdline = "earlycon=pl011,io,0x09000000"
+uefi = false
+to_bin = true
+fail_regex = ['(?i)\bpanic(?:ked)?\b', 'Unhandled (?:PLV0 |kernel )?(?:Page Fault|exception)']
+timeout = 30
+
+[[shell_check_steps]]
+# The diagnostic must come from the runtime, after it activates its own UART.
+success_regex = ["ax_runtime::bootstrap:[0-9]+.*EARLY_UART_INIT_FAILED reason=unsupported earlycon UART or I/O mode"]
+
+[[shell_check_steps]]
+success_regex = ["(?m)^Hello, world!\\s*$"]

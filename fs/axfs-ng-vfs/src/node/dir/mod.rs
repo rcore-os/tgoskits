@@ -930,11 +930,11 @@ impl DirNode {
     }
 
     fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
-        let user_data = {
-            let mut source_data = source.user_data();
-            mem::take(source_data.deref_mut())
-        };
-        *destination.user_data().deref_mut() = user_data;
+        // Clone rather than take so any externally retained pre-rename DirEntry
+        // (e.g. an O_PATH descriptor) keeps its shared FileUserData owner lease.
+        let user_data = source.user_data().clone();
+        let replaced = mem::replace(destination.user_data().deref_mut(), user_data);
+        drop(replaced);
         if let (Ok(source_dir), Ok(destination_dir)) = (source.as_dir(), destination.as_dir()) {
             // Child entries retain parent references and must be looked up
             // again, but the mountpoint belongs to the moved directory.
