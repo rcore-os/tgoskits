@@ -23,6 +23,17 @@ kind = "starry-qemu"
 arch = "riscv64"
 
 [[check]]
+id = "test-starry-riscv64-linux-kexec"
+impact_targets = ["starry:riscv64"]
+name = "QEMU riscv64 · Linux kexec"
+cache_key = "test-starry-riscv64-linux-kexec"
+apk_region = "us"
+download_xtask_bin_artifact = true
+command = '''
+bash test-suit/starryos/qemu/linux-kexec/ci.sh
+'''
+
+[[check]]
 id = "test-starry-aarch64-qemu"
 impact_targets = ["starry:aarch64"]
 name = "QEMU aarch64 · Suites"
