@@ -1022,8 +1022,8 @@ mod tests {
             assert!(
                 matches!(
                     prepare(&options, path, flags),
-                    Ok(ControlFlow::Continue(WalkTarget::Missing(terminal)))
-                        if terminal.parent().ptr_eq(expected_parent) && terminal.name == expected_name
+                    Ok(PreparedPath { target: WalkTarget::Missing { parent, name }, .. })
+                        if parent.ptr_eq(expected_parent) && name.as_ref() == expected_name
                 ),
                 "{path} {flags:?}"
             );
@@ -1037,13 +1037,10 @@ mod tests {
             assert!(
                 matches!(
                     prepare(&options, path, flags),
-                    Ok(ControlFlow::Continue(WalkTarget::Existing {
-                        location,
-                        observed_name: Some(terminal),
-                        newly_created: false,
-                    })) if location.ptr_eq(&target)
-                        && terminal.parent().ptr_eq(expected_parent)
-                        && terminal.name == expected_name
+                    Ok(PreparedPath { target: WalkTarget::Existing(location), .. })
+                        if location.ptr_eq(&target)
+                            && location.parent().is_some_and(|parent| parent.ptr_eq(expected_parent))
+                            && location.name().as_ref() == expected_name
                 ),
                 "{path} {flags:?}"
             );

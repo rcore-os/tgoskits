@@ -240,10 +240,7 @@ fn scoped_create_admits_relative_links_and_recorded_parent_steps() {
     ] {
         let policy = TerminalOpenPolicy::default();
         let ControlFlow::Continue((opened, created)) =
-            open(&options, path, flags, &policy).unwrap()
-        else {
-            panic!("expected a filesystem open");
-        };
+            open(&options, path, flags, &policy).unwrap();
         assert!(created);
         assert!(
             opened
@@ -302,10 +299,7 @@ fn scoped_create_follows_the_original_terminal_link() {
     options.no_follow = false;
     let policy = TerminalOpenPolicy::default();
     let ControlFlow::Continue((opened, created)) =
-        open(&options, "present", ResolveFlags::BENEATH, &policy).unwrap()
-    else {
-        panic!("expected the link target");
-    };
+        open(&options, "present", ResolveFlags::BENEATH, &policy).unwrap();
     assert!(!created);
     assert!(opened.into_file().unwrap().location().ptr_eq(&existing));
     assert_eq!(*policy.searches.lock().unwrap(), 3);
@@ -340,10 +334,7 @@ fn scoped_create_follows_the_original_terminal_link() {
     options.create(true);
     let policy = TerminalOpenPolicy::default();
     let ControlFlow::Continue((opened, created)) =
-        open(&options, "dangling", ResolveFlags::IN_ROOT, &policy).unwrap()
-    else {
-        panic!("expected a newly created link target");
-    };
+        open(&options, "dangling", ResolveFlags::IN_ROOT, &policy).unwrap();
     assert!(created);
     assert!(
         opened
@@ -352,7 +343,7 @@ fn scoped_create_follows_the_original_terminal_link() {
             .location()
             .ptr_eq(&dir.lookup_no_follow("new").unwrap())
     );
-    assert_eq!(*policy.searches.lock().unwrap(), 8);
+    assert_eq!(*policy.searches.lock().unwrap(), 4);
 }
 
 #[cfg(feature = "vfs")]
@@ -395,10 +386,7 @@ fn scoped_create_admits_mount_crossing_and_return() {
             ResolveFlags::BENEATH,
             fs.link_resolver().as_mut(),
         )
-        .unwrap()
-    else {
-        panic!("expected a filesystem open on the selected mount");
-    };
+        .unwrap();
     let file = opened.into_file().unwrap();
     assert!(
         created
@@ -443,10 +431,7 @@ fn scoped_create_admits_mount_crossing_and_return() {
                 flags,
                 snapshot.link_resolver().as_mut(),
             )
-            .unwrap()
-        else {
-            panic!("expected a file at the observed destination");
-        };
+            .unwrap();
         assert!(created);
         assert!(
             opened
@@ -483,10 +468,7 @@ fn scoped_create_admits_mount_crossing_and_return() {
             ResolveFlags::NO_MAGICLINKS,
             cwd.link_resolver().as_mut(),
         )
-        .unwrap()
-    else {
-        panic!("expected ordinary creation after the actual parent operation");
-    };
+        .unwrap();
     assert!(created);
     assert!(
         opened
@@ -551,10 +533,7 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
         options.create(false);
         let policy = TerminalOpenPolicy::default();
         let ControlFlow::Continue((opened, created)) =
-            open(&options, &dirfd, "file", ResolveFlags::BENEATH, &policy).unwrap()
-        else {
-            panic!("expected the original backing file");
-        };
+            open(&options, &dirfd, "file", ResolveFlags::BENEATH, &policy).unwrap();
         let file = opened.into_file().unwrap();
         assert!(!created && file.location().ptr_eq(&lower) && !file.location().ptr_eq(&upper));
         assert_eq!(*policy.searches.lock().unwrap(), 1);
@@ -576,15 +555,12 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
                 &inner,
                 "mixed",
                 ResolveFlags::IN_ROOT,
-                7,
+                6,
             ),
         ] {
             let policy = TerminalOpenPolicy::default();
             let ControlFlow::Continue((opened, created)) =
-                open(&options, fs, path, flags, &policy).unwrap()
-            else {
-                panic!("expected creation on the original backing mount");
-            };
+                open(&options, fs, path, flags, &policy).unwrap();
             assert!(created);
             assert!(
                 opened
@@ -638,9 +614,7 @@ fn scoped_create_preserves_link_segment_directory_requirements() {
     };
     for (path, name, searches) in [("slash/a", "a", 5), ("dot/b", "b", 6)] {
         let policy = TerminalOpenPolicy::default();
-        let ControlFlow::Continue((opened, true)) = open(path, &policy).unwrap() else {
-            panic!("expected creation through a link to the selected directory");
-        };
+        let ControlFlow::Continue((opened, true)) = open(path, &policy).unwrap();
         assert!(
             opened
                 .into_file()
@@ -700,9 +674,7 @@ fn in_root_create_replays_the_absolute_link_and_root_clamp() {
         ),
     ] {
         let policy = TerminalOpenPolicy::default();
-        let ControlFlow::Continue((opened, created)) = open(path, flags, &policy).unwrap() else {
-            panic!("expected a new file inside the selected logical root");
-        };
+        let ControlFlow::Continue((opened, created)) = open(path, flags, &policy).unwrap();
         assert!(created);
         assert!(
             opened
@@ -960,7 +932,7 @@ fn committed_and_indeterminate_status_never_retry_creation() {
     for (name, expected) in [
         ("unsupported", VfsError::OperationNotSupported),
         ("slot", VfsError::WouldBlock),
-        ("uncertain", VfsError::OperationNotSupported),
+        ("uncertain", VfsError::Io),
     ] {
         let before = backend.state.lock().unwrap().0;
         assert!(
@@ -1001,4 +973,38 @@ fn unsupported_backend_does_not_fall_back_to_legacy_creation() {
         root.lookup_no_follow("slot"),
         Err(VfsError::NotFound)
     ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn relative_start_searches_actual_directories_not_unvisited_ancestors() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let enclosing = root.create("enclosing", CreateSpec::Directory, attr).unwrap();
+    let start = enclosing.create("start", CreateSpec::Directory, attr).unwrap();
+    let branch = start.create("branch", CreateSpec::Directory, attr).unwrap();
+    let fs = FsContext::new(root).unwrap().with_dirfd(start.clone()).unwrap();
+    enclosing.update_metadata(MetadataUpdate {
+        mode: Some(NodePermission::empty()), ..Default::default()
+    }).unwrap();
+    let policy = TerminalOpenPolicy::tracing();
+    let mut options = regular_create();
+    options.create_new(true);
+    let ControlFlow::Continue((opened, true)) = options.open_with_options_and_status(
+        &fs, "branch/new", &policy, ResolveFlags::BENEATH,
+        &mut DefaultLinkResolver as &mut dyn LinkResolver).unwrap() else {
+            panic!("expected creation below held dirfd")
+        };
+    assert!(opened.into_file().unwrap().location()
+        .ptr_eq(&branch.lookup_no_follow("new").unwrap()));
+    policy.assert_search_trace(&[&start, &branch, &branch]);
+    policy.assert_create_write(&branch);
+    // Real credentials also ignore an ancestor that the path did not traverse.
+    let owner = credentials(1000, 1000, &[]);
+    assert!(options.open_with_credentials(&fs, "branch/owner", &owner).is_ok());
+
+    branch.mountpoint().set_readonly(true).unwrap();
+    assert_eq!(options.open_with_credentials(&fs, "branch/readonly", &owner).err(),
+        Some(VfsError::ReadOnlyFilesystem));
+    assert!(matches!(branch.lookup_no_follow("readonly"), Err(VfsError::NotFound)));
 }
