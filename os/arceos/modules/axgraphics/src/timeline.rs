@@ -1,72 +1,63 @@
 //! Ordered committed points for GPU work.
 //!
-//! A [`Timeline`] tracks the exact points a device owner submitted together
-//! with the fence that reports each point's real terminal outcome. Results
-//! become visible in submission order: a point publishes only after every
-//! earlier submitted point has published, so a later success is never reported
-//! ahead of an unfinished predecessor, and a failure is that point's own
-//! terminal state instead of an invented outcome for the others.
+//! A [`Timeline`] tracks the points one device owner submitted and the fence
+//! that reports each point's real terminal result. Results become visible in
+//! submission order, so a later success never overtakes an earlier unfinished
+//! point and a failure is that point's own terminal state.
 //!
-//! This layer stops at native ordered points. Linux's "at least this point"
-//! and binary `WAIT_ANY` semantics, and the meaning of the value space exposed
-//! to a caller, belong to the DRM syncobj and sync_file adapters built on top:
-//! a zero value, an untracked gap, and a point whose result was already
-//! published and retired are all *not* observable successes here
-//! ([`TimelineError::Untracked`]).
+//! This layer stops at native ordered points: Linux's "at least this point" and
+//! binary `WAIT_ANY` semantics, and the value space a caller exposes, belong to
+//! the DRM syncobj and sync_file adapters above it. A zero value, an untracked
+//! gap and a retired point are not successes here ([`TimelineError::Untracked`]).
 //!
-//! Every operation runs in task context. The timeline state lives behind the
-//! scheduler-owned mutex; a fence result and its wakeup are published after
-//! that lock is released, and no device lock, IRQ callback or sleep is taken
-//! while it is held.
+//! One owner (`Timeline`) issues points and each point has one completion
+//! authority ([`TimelineSignal`]). Every operation runs in task context: state
+//! lives behind the scheduler mutex, and a fence result and its wakeup are
+//! published after that lock is released.
 
-use alloc::{sync::Arc, vec::Vec};
-use core::num::NonZeroU64;
+use alloc::{collections::VecDeque, sync::Arc};
+use core::{cmp::Ordering, num::NonZeroU64};
 
 use ax_task::sync::Mutex;
 
 use crate::fence::{Fence, FenceFailure, FenceSignal};
 
-/// Ordered record of the points a device owner submitted.
+/// Ordered record of the points one device owner submitted.
 ///
-/// The owner keeps this object and calls [`Timeline::issue`] for every point it
-/// really committed; readers obtain a [`TimelinePoint`] through
-/// [`Timeline::observe`]. Only the owner can issue, and each issued point has
-/// exactly one [`TimelineSignal`] carrying its completion authority.
+/// There is no `Drop` hook: dropping the owner neither closes the timeline nor
+/// cancels placeholders, and it must not take the scheduler lock. The resource
+/// owner calls [`Timeline::close`] in task context before releasing it. An
+/// outstanding [`TimelineSignal`] keeps its own reference to the state, so it
+/// still records and publishes after the owner is gone.
 pub struct Timeline {
     inner: Arc<Mutex<Inner>>,
 }
 
 impl Timeline {
-    /// Creates an empty timeline.
-    ///
-    /// The only allocation here is the timeline state itself. Task paths that
-    /// must report allocation failure use [`Timeline::try_new`].
+    /// Creates an empty timeline; [`Timeline::try_new`] reports allocation
+    /// failure instead of aborting.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner::new())),
         }
     }
 
-    /// Fallible [`Timeline::new`] for callers that report allocation failure
-    /// instead of aborting the kernel.
+    /// Fallible [`Timeline::new`].
     pub fn try_new() -> Result<Self, TimelineError> {
         let inner = Arc::try_new(Mutex::new(Inner::new())).map_err(|_| TimelineError::NoMemory)?;
         Ok(Self { inner })
     }
 
-    /// Returns a point's read side, tracking it as a not-yet-submitted
-    /// placeholder when it is ahead of the submitted points.
+    /// Returns a point's read side, tracking a placeholder when the value is
+    /// ahead of the submitted points.
     ///
-    /// Observing ahead of submission is the supported way to wait for a point
-    /// that a later [`Timeline::issue`] commits: the returned [`TimelinePoint`]
-    /// keeps the very fence that submission completes. Such a placeholder
-    /// blocks committing past it, so the owner cancels it through
-    /// [`Timeline::cancel_future`] when the point will not be submitted after
-    /// all.
-    ///
-    /// A value at or below the submitted points with no tracked record is not
-    /// queryable: this returns [`TimelineError::Untracked`] rather than
-    /// reporting some older point's result.
+    /// Observing ahead of submission is how a reader waits for a point that
+    /// [`Timeline::issue`] commits later: the placeholder's fence is the one
+    /// submission completes. A tracked placeholder blocks committing past it
+    /// until [`Timeline::cancel_future`] drops it. A value at or below the
+    /// submitted points with no record returns [`TimelineError::Untracked`];
+    /// a value ahead of them returns [`TimelineError::Closed`] after
+    /// [`Timeline::close`]. Reading a still-tracked point stays available.
     pub fn observe(&self, value: NonZeroU64) -> Result<TimelinePoint, TimelineError> {
         let fence = self.inner.lock().observe(value)?;
         Ok(TimelinePoint { value, fence })
@@ -74,30 +65,30 @@ impl Timeline {
 
     /// Commits `value` and hands out its single completion authority.
     ///
-    /// `value` must be ahead of every submitted point. A placeholder observed
-    /// at exactly `value` is reused, so its existing readers see the result.
-    /// A placeholder observed below `value` would block the ordered publish,
-    /// so this returns [`TimelineError::UncommittedFuture`]: the owner cancels
-    /// that placeholder explicitly instead of this call silently skipping it.
+    /// `value` must be ahead of every submitted point and the high watermark is
+    /// never lowered: a repeat reports [`TimelineError::Duplicate`] and a value
+    /// behind the prefix reports [`TimelineError::Passed`]. A placeholder at
+    /// exactly `value` is reused, so its existing readers see the result; a
+    /// placeholder below `value` would block the ordered publish, so this
+    /// reports [`TimelineError::UncommittedFuture`] and the owner cancels that
+    /// placeholder instead of this call skipping it.
     pub fn issue(&self, value: NonZeroU64) -> Result<TimelineSignal, TimelineError> {
-        {
-            let mut inner = self.inner.lock();
-            inner.submit(value)?;
-            inner.last_submitted = value.get();
-        }
+        self.inner.lock().submit(value)?;
         Ok(TimelineSignal {
             timeline: Arc::clone(&self.inner),
             value,
         })
     }
 
-    /// Discards a point that was observed but never submitted.
+    /// Cancels one placeholder and publishes [`FenceFailure::Canceled`] on its
+    /// read side, outside the timeline lock.
     ///
-    /// Only a placeholder can be canceled. A submitted point's terminal result
-    /// comes from its [`TimelineSignal`] holder, which is the only caller with
-    /// the device evidence for that result; canceling a point that was really
-    /// accepted would invent a state the device never reached. The discarded
-    /// point publishes [`FenceFailure::Canceled`] outside the timeline lock.
+    /// The canceled identity is that placeholder's own fence, not the submitted
+    /// history: canceling moves no submitted point, whose result still comes
+    /// only from its [`TimelineSignal`] holder. The same value may be observed
+    /// or issued again while it is still ahead of the prefix and gets a new
+    /// fence; the canceled fence stays canceled, and no lookup is keyed by the
+    /// raw value across the two.
     pub fn cancel_future(&self, value: NonZeroU64) -> Result<(), TimelineError> {
         let (signal, authority) = {
             let mut inner = self.inner.lock();
@@ -111,11 +102,34 @@ impl Timeline {
         Ok(())
     }
 
+    /// Stops admitting points and cancels every placeholder.
+    ///
+    /// New commits and new placeholders are refused; reading a still-tracked
+    /// point stays available. Placeholders are taken one at a time and canceled
+    /// after the lock is released, so closing needs no allocation and never
+    /// takes the ordered publish authority. Submitted points are untouched:
+    /// closing does not cancel device work, does not pretend the device stopped,
+    /// and an outstanding [`TimelineSignal`] still records and publishes its
+    /// result in order afterwards. Task context only; a repeated call cancels
+    /// whatever placeholders remain.
+    pub fn close(&self) {
+        self.inner.lock().close();
+        loop {
+            let signal = {
+                let mut inner = self.inner.lock();
+                inner.take_future()
+            };
+            let Some(signal) = signal else {
+                return;
+            };
+            signal.complete(Err(FenceFailure::Canceled));
+        }
+    }
+
     /// Highest point whose result has been published.
     ///
-    /// Published points are retired instead of retained, so a value at or
-    /// below this one has no result to look up any more. It is not a claim
-    /// that an untracked gap below it completed.
+    /// Published points are retired, so a value at or below this one has no
+    /// result to look up any more; it does not claim an untracked gap completed.
     pub fn published_through(&self) -> u64 {
         self.inner.lock().published_through
     }
@@ -129,7 +143,7 @@ impl Default for Timeline {
 
 /// Read-side reference to one point's result.
 ///
-/// Cloning keeps the same point. The fence reports the result that the owning
+/// Cloning keeps the same point. The fence reports the result its owning
 /// [`TimelineSignal`] eventually publishes, and it is the only value a reader
 /// should trust.
 #[derive(Clone)]
@@ -152,11 +166,10 @@ impl TimelinePoint {
 
 /// Completion authority for exactly one submitted point.
 ///
-/// Only [`Timeline::issue`] hands this out, it cannot be cloned, and holding it
-/// is not proof that the device stopped. Dropping it neither completes the
-/// point nor publishes a result, so an owner that loses the device reports the
-/// terminal state explicitly through [`TimelineSignal::complete`] once it has
-/// the real evidence.
+/// Only [`Timeline::issue`] hands this out and it cannot be cloned. Holding it
+/// is not proof that the device stopped, and dropping it neither completes the
+/// point nor publishes a result: an owner that loses the device reports the
+/// real terminal state through [`TimelineSignal::complete`].
 #[must_use = "the issued point still needs its terminal result"]
 pub struct TimelineSignal {
     timeline: Arc<Mutex<Inner>>,
@@ -169,16 +182,15 @@ impl TimelineSignal {
         self.value
     }
 
-    /// Records the point's real terminal result and publishes every point that
-    /// is now ready, in order.
+    /// Records the point's real result and publishes every point that is ready,
+    /// in order.
     ///
-    /// This writer holds the timeline lock only to store the result. The writer
-    /// that wins the single publish authority takes each ready point's fence,
-    /// releases the lock, and publishes outside it; every other writer just
-    /// records its result and returns. Because the publisher walks the sequence
-    /// from its front, it never reports a later point before an earlier one and
-    /// never misses the wakeup of a point that became ready while it was
-    /// publishing.
+    /// The lock is held only to store the result. The writer that wins the
+    /// single publish authority takes each ready point's fence, releases the
+    /// lock, publishes outside it, and then retires the point; other writers
+    /// just record theirs. Walking the sequence front to back is what keeps a
+    /// later point from being reported first and keeps a point that became ready
+    /// during publishing from losing its wakeup.
     pub fn complete(self, result: Result<(), FenceFailure>) -> Result<(), TimelineError> {
         let authority = {
             let mut inner = self.timeline.lock();
@@ -197,6 +209,8 @@ impl TimelineSignal {
 pub enum TimelineError {
     #[error("timeline point state allocation failed")]
     NoMemory,
+    #[error("timeline is closed to new points")]
+    Closed,
     #[error("point {0} has no result to observe any more")]
     Untracked(NonZeroU64),
     #[error("point {0} was already submitted")]
@@ -221,11 +235,11 @@ struct Tracked {
 /// Lifecycle of one tracked point.
 ///
 /// Every state except [`PointState::Publishing`] keeps the point's single
-/// completion authority: a placeholder may still be canceled, a submitted
-/// point still needs its result, and a point whose result is recorded still has
-/// to be published in order.
+/// completion authority: a placeholder may still be canceled, a submitted point
+/// still needs its result, and a point whose result is recorded still has to be
+/// published in order.
 enum PointState {
-    /// Observed before submission. It blocks publishing past it.
+    /// Observed before submission. It blocks committing past it.
     Future(FenceSignal),
     /// Issued, with a [`TimelineSignal`] that has not reported a result yet.
     Submitted(FenceSignal),
@@ -245,25 +259,31 @@ struct Publishing {
 /// Ordered state machine behind one [`Timeline`].
 ///
 /// It owns no lock and no wait queue of its own, so the ordering rules can be
-/// exercised without a task runtime.
+/// exercised without a task runtime. Points are ordered by value and every
+/// submitted point sits at or below `last_submitted`, so the deque is a
+/// submitted prefix followed by placeholders: both the commit boundary and the
+/// publish front are found by binary search, and only the front is popped.
 struct Inner {
     /// Tracked points in ascending value order; the front publishes next.
-    points: Vec<Tracked>,
-    /// Highest point ever submitted. Points are non-zero, so 0 means none yet.
+    points: VecDeque<Tracked>,
+    /// Highest submitted point. Points are non-zero, so 0 means none yet.
     last_submitted: u64,
-    /// Highest point whose result is visible. Retired history is not kept.
+    /// Highest published point. Retired history is not kept.
     published_through: u64,
-    /// Whether a writer currently owns the ordered publish sequence.
+    /// Whether a writer owns the ordered publish sequence.
     publishing: bool,
+    /// Whether new points and new placeholders are refused.
+    closed: bool,
 }
 
 impl Inner {
     const fn new() -> Self {
         Self {
-            points: Vec::new(),
+            points: VecDeque::new(),
             last_submitted: 0,
             published_through: 0,
             publishing: false,
+            closed: false,
         }
     }
 
@@ -273,12 +293,23 @@ impl Inner {
             .ok()
     }
 
-    fn insertion_point(&self, value: NonZeroU64) -> usize {
-        self.points.partition_point(|point| point.value < value)
+    /// Index of the earliest point above the submitted prefix, which is also
+    /// where a submitted point at that value would be inserted.
+    fn boundary(&self) -> usize {
+        let last_submitted = self.last_submitted;
+        match self.points.binary_search_by(|point| {
+            if point.value.get() <= last_submitted {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }) {
+            Ok(index) | Err(index) => index,
+        }
     }
 
     /// Removes a point's state, leaving [`PointState::Publishing`] in place so
-    /// the caller either installs the next state or restores the old one.
+    /// the caller installs the next state or restores the old one.
     fn take_point_state(&mut self, index: usize) -> PointState {
         core::mem::replace(&mut self.points[index].state, PointState::Publishing)
     }
@@ -287,14 +318,16 @@ impl Inner {
         self.points[index].state = state;
     }
 
-    /// Returns the point's read side, creating a placeholder when it is ahead
-    /// of the submitted points.
+    /// Returns the point's read side, creating a placeholder ahead of the prefix.
     fn observe(&mut self, value: NonZeroU64) -> Result<Fence, TimelineError> {
         if let Some(index) = self.find(value) {
             return Ok(self.points[index].fence.clone());
         }
         if value.get() <= self.last_submitted {
             return Err(TimelineError::Untracked(value));
+        }
+        if self.closed {
+            return Err(TimelineError::Closed);
         }
         self.track_future(value)
     }
@@ -304,7 +337,7 @@ impl Inner {
             .try_reserve(1)
             .map_err(|_| TimelineError::NoMemory)?;
         let (fence, signal) = Fence::try_pair().map_err(|_| TimelineError::NoMemory)?;
-        let index = self.insertion_point(value);
+        let index = self.boundary();
         self.points.insert(
             index,
             Tracked {
@@ -317,38 +350,54 @@ impl Inner {
     }
 
     /// Binds `value` to the point its owner commits, reusing a placeholder at
-    /// exactly that value.
+    /// exactly that value. The monotonic gate and the partition boundary keep a
+    /// commit off the submitted points.
     fn submit(&mut self, value: NonZeroU64) -> Result<(), TimelineError> {
-        // A placeholder below the new point would block the ordered publish.
-        // Report it so the owner cancels it instead of leaving it behind.
-        if let Some(pending) = self
-            .points
-            .iter()
-            .find(|point| point.value < value && matches!(point.state, PointState::Future(_)))
-        {
-            return Err(TimelineError::UncommittedFuture(pending.value));
-        }
-        if let Some(index) = self.find(value) {
-            let state = self.take_point_state(index);
-            return match state {
-                PointState::Future(signal) => {
-                    self.restore_point_state(index, PointState::Submitted(signal));
-                    Ok(())
-                }
-                other => {
-                    self.restore_point_state(index, other);
-                    Err(TimelineError::Duplicate(value))
-                }
-            };
-        }
         if value.get() <= self.last_submitted {
-            return Err(TimelineError::Passed(value));
+            return Err(match self.find(value) {
+                Some(_) => TimelineError::Duplicate(value),
+                None => TimelineError::Passed(value),
+            });
         }
+        if self.closed {
+            return Err(TimelineError::Closed);
+        }
+        let index = self.boundary();
+        let existing = self.points.get(index).map(|point| point.value);
+        let tracked = match existing {
+            Some(existing) => match existing.cmp(&value) {
+                // Only placeholders sit above the prefix, and one below the new
+                // point would block the ordered publish.
+                Ordering::Less => return Err(TimelineError::UncommittedFuture(existing)),
+                Ordering::Equal => self.bind(index, value),
+                Ordering::Greater => self.track_submitted(index, value),
+            },
+            None => self.track_submitted(index, value),
+        };
+        tracked?;
+        self.last_submitted = value.get();
+        Ok(())
+    }
+
+    fn bind(&mut self, index: usize, value: NonZeroU64) -> Result<(), TimelineError> {
+        let state = self.take_point_state(index);
+        match state {
+            PointState::Future(signal) => {
+                self.restore_point_state(index, PointState::Submitted(signal));
+                Ok(())
+            }
+            other => {
+                self.restore_point_state(index, other);
+                Err(TimelineError::Duplicate(value))
+            }
+        }
+    }
+
+    fn track_submitted(&mut self, index: usize, value: NonZeroU64) -> Result<(), TimelineError> {
         self.points
             .try_reserve(1)
             .map_err(|_| TimelineError::NoMemory)?;
         let (fence, signal) = Fence::try_pair().map_err(|_| TimelineError::NoMemory)?;
-        let index = self.insertion_point(value);
         self.points.insert(
             index,
             Tracked {
@@ -401,6 +450,30 @@ impl Inner {
         }
     }
 
+    /// Removes the earliest placeholder, leaving the submitted prefix alone.
+    fn take_future(&mut self) -> Option<FenceSignal> {
+        let index = self.boundary();
+        if index == self.points.len() {
+            return None;
+        }
+        let state = self.take_point_state(index);
+        match state {
+            PointState::Future(signal) => {
+                self.points.remove(index);
+                Some(signal)
+            }
+            other => {
+                self.restore_point_state(index, other);
+                None
+            }
+        }
+    }
+
+    /// Refuses new points from now on; the caller cancels placeholders.
+    fn close(&mut self) {
+        self.closed = true;
+    }
+
     /// Takes the ordered publish authority when no writer holds it.
     fn claim_publisher(&mut self) -> bool {
         if self.publishing {
@@ -432,16 +505,23 @@ impl Inner {
         }
     }
 
-    /// Retires a point whose result is now visible.
+    /// Retires the point the current authority just published.
+    ///
+    /// That point is the front by construction, so this checks the identity it
+    /// took and pops the front instead of searching. A mismatch means the state
+    /// machine lost a point; continuing would publish out of order, so it is
+    /// reported instead of silently returning to the publish loop.
     fn retire(&mut self, value: NonZeroU64) {
-        let Some(index) = self.find(value) else {
-            return;
-        };
-        if !matches!(self.points[index].state, PointState::Publishing) {
-            return;
-        }
-        self.points.remove(index);
-        self.published_through = value.get();
+        let front = self
+            .points
+            .front_mut()
+            .expect("published point is still tracked");
+        assert!(
+            front.value == value && matches!(front.state, PointState::Publishing),
+            "retired point is not the publishing front"
+        );
+        self.points.pop_front();
+        self.published_through = self.published_through.max(value.get());
     }
 }
 
@@ -455,9 +535,8 @@ fn publish(timeline: &Mutex<Inner>) {
                 Some(step) => step,
                 None => {
                     // Nothing is publishable now: release the authority so the
-                    // writer that records the next result continues the
-                    // sequence, including a point that became ready while this
-                    // publisher held it.
+                    // writer that records the next result continues, including
+                    // a point that became ready while this publisher held it.
                     inner.publishing = false;
                     return;
                 }
@@ -479,113 +558,149 @@ fn publish(timeline: &Mutex<Inner>) {
 mod tests {
     use super::*;
 
-    // Driving the ordered state machine needs no task runtime. Publishing a
-    // result to a fence goes through the wait queue, which a host unit test
-    // cannot wake without the scheduler, so these tests stop at the point
-    // where a result would become visible and assert the ordering rules that
-    // decide it. Terminal publication is left to the project runtime entry.
+    // These drive the ordered state machine without a task runtime: handing a
+    // result to a fence wakes the scheduler-owned wait queue, so the tests stop
+    // right before that publication and assert the rules that decide it.
     fn point(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).expect("test points are non-zero")
     }
 
-    #[test]
-    fn reverse_order_failure_stays_with_its_own_point() {
-        let mut inner = Inner::new();
-        let first = point(1);
-        let second = point(2);
-        let first_fence = inner.observe(first).expect("placeholder");
-        inner.observe(second).expect("placeholder");
-        assert_eq!(first_fence.result(), None);
-        inner.submit(first).expect("commit");
-        inner.submit(second).expect("commit");
+    fn submitted(inner: &mut Inner, value: NonZeroU64) {
+        inner.observe(value).expect("placeholder");
+        inner.submit(value).expect("commit");
+    }
 
-        // The later point reports first. The publisher must not skip the still
-        // pending earlier point.
+    #[test]
+    fn reverse_completion_keeps_failure_with_its_point() {
+        let mut inner = Inner::new();
+        let (first, second) = (point(1), point(2));
+        submitted(&mut inner, first);
+        submitted(&mut inner, second);
+
+        // The later result arrives first; publishing must not skip the pending
+        // earlier point.
         inner
             .record(second, Err(FenceFailure::Device))
             .expect("record");
         assert!(inner.take_ready().is_none());
-
         inner.record(first, Ok(())).expect("record");
-        let published = inner.take_ready().expect("first point is ready");
-        assert_eq!(published.value, first);
-        assert_eq!(published.result, Ok(()));
+
+        let published = inner.take_ready().expect("front is ready");
+        assert_eq!((published.value, published.result), (first, Ok(())));
         inner.retire(published.value);
 
-        let published = inner.take_ready().expect("second point is ready");
-        assert_eq!(published.value, second);
-        assert_eq!(published.result, Err(FenceFailure::Device));
+        let published = inner.take_ready().expect("second is ready");
+        assert_eq!(
+            (published.value, published.result),
+            (second, Err(FenceFailure::Device))
+        );
     }
 
     #[test]
-    fn observed_point_is_bound_by_its_exact_issue() {
+    fn observation_binds_to_its_exact_commit() {
         let mut inner = Inner::new();
         let value = point(4);
-        let observed = inner.observe(value).expect("placeholder");
-        assert_eq!(observed.result(), None);
+        assert_eq!(inner.observe(value).expect("placeholder").result(), None);
 
         inner.submit(value).expect("commit");
-        assert_eq!(inner.points.len(), 1, "the observed point was reused");
+        assert_eq!(inner.points.len(), 1, "the placeholder was reused");
         assert!(matches!(inner.points[0].state, PointState::Submitted(_)));
-        assert_eq!(inner.observe(value).expect("tracked").result(), None);
 
-        // The pre-submission reader keeps the fence that carries the result.
         inner
             .record(value, Err(FenceFailure::Canceled))
             .expect("record");
         let published = inner.take_ready().expect("issued point is ready");
-        assert_eq!(published.value, value);
-        assert_eq!(published.result, Err(FenceFailure::Canceled));
-
+        assert_eq!(
+            (published.value, published.result),
+            (value, Err(FenceFailure::Canceled))
+        );
+        // A submitted point keeps its single authority.
         assert_eq!(inner.submit(value), Err(TimelineError::Duplicate(value)));
     }
 
     #[test]
-    fn unissued_point_blocks_commit_until_canceled() {
+    fn placeholder_is_canceled_as_its_own_identity() {
         let mut inner = Inner::new();
         let observed = point(3);
-        inner.observe(observed).expect("placeholder");
-
+        let first = inner.observe(observed).expect("placeholder");
         assert_eq!(
             inner.submit(point(5)),
             Err(TimelineError::UncommittedFuture(observed))
         );
-        let canceled = inner.cancel_future(observed).expect("placeholder");
+
+        let signal = inner.cancel_future(observed).expect("placeholder");
         assert_eq!(
             inner.cancel_future(observed).err(),
             Some(TimelineError::InvalidCancel(observed))
         );
 
-        inner.submit(point(5)).expect("commit");
+        // The value is still ahead of the prefix, so observing it again is a new
+        // identity; the canceled fence is never handed out again.
+        let again = inner.observe(observed).expect("placeholder");
+        assert!(!first.same_state(&again));
+        inner.submit(observed).expect("commit");
+
         assert_eq!(
-            inner.submit(point(5)),
-            Err(TimelineError::Duplicate(point(5)))
+            inner.submit(observed),
+            Err(TimelineError::Duplicate(observed))
         );
-        assert_eq!(inner.submit(point(4)), Err(TimelineError::Passed(point(4))));
+        assert_eq!(inner.submit(point(2)), Err(TimelineError::Passed(point(2))));
         assert_eq!(
             inner.observe(point(2)).err(),
             Some(TimelineError::Untracked(point(2)))
         );
-        drop(canceled);
+        drop(signal);
     }
 
     #[test]
-    fn published_history_is_not_a_result() {
+    fn retired_history_is_not_a_result() {
         let mut inner = Inner::new();
         let value = point(1);
-        let fence = inner.observe(value).expect("placeholder");
+        let reader = inner.observe(value).expect("placeholder");
         inner.submit(value).expect("commit");
         inner.record(value, Ok(())).expect("record");
-        let published = inner.take_ready().expect("issued point is ready");
-        inner.retire(published.value);
 
+        let published = inner.take_ready().expect("ready");
+        inner.retire(published.value);
         assert!(inner.points.is_empty(), "published points are retired");
         assert_eq!(inner.published_through, value.get());
         assert_eq!(
             inner.observe(value).err(),
             Some(TimelineError::Untracked(value))
         );
-        // Only the point's own completion authority writes its fence.
-        assert_eq!(fence.result(), None);
+        // Only the point's own authority writes its fence.
+        assert_eq!(reader.result(), None);
+    }
+
+    #[test]
+    fn close_cancels_placeholders_and_keeps_committed_points() {
+        let mut inner = Inner::new();
+        let committed = point(1);
+        let placeholder = point(2);
+        submitted(&mut inner, committed);
+        inner.observe(placeholder).expect("placeholder");
+
+        inner.close();
+        // Reading a retained point stays available; nothing new is admitted.
+        assert!(inner.observe(committed).is_ok());
+        assert_eq!(inner.observe(point(5)).err(), Some(TimelineError::Closed));
+        assert_eq!(inner.submit(point(3)).err(), Some(TimelineError::Closed));
+
+        // Placeholders are handed out for cancellation one at a time and never
+        // turned into successes.
+        let canceled = inner.take_future().expect("placeholder");
+        assert!(inner.take_future().is_none());
+        assert_eq!(
+            inner.observe(placeholder).err(),
+            Some(TimelineError::Closed)
+        );
+
+        // A really committed point still records and retires after closing.
+        inner.record(committed, Ok(())).expect("record");
+        let published = inner.take_ready().expect("committed point is ready");
+        assert_eq!((published.value, published.result), (committed, Ok(())));
+        inner.retire(published.value);
+        assert_eq!(inner.published_through, committed.get());
+        drop(canceled);
     }
 }

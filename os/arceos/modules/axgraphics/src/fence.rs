@@ -111,3 +111,12 @@ impl FenceSignal {
         self.0.waiters.notify_all();
     }
 }
+
+#[cfg(test)]
+impl Fence {
+    /// Whether two references observe the same fence state, which is how a
+    /// canceled point is told apart from a new point at the same value.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
