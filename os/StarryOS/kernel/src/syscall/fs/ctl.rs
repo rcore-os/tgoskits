@@ -14,7 +14,7 @@ use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
-    NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError, path::Path,
+    NodePermission, NodeType, PinnedLocation, RemoveEffect, RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -26,7 +26,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{
         Directory, FileLike, current_fd_table, fd_is_path, fs_snapshot, get_file_like, resolve_at,
-        resolve_at_with_boundary_checked, with_fs,
+        with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
     task::UserTaskRef,
@@ -581,68 +581,42 @@ pub fn sys_linkat(
          new_path: {new_path}, flags: {flags}"
     );
 
-    // Unlike most *at syscalls, linkat() does not follow old_path when flags
-    // is 0. It follows the final symlink only with AT_SYMLINK_FOLLOW.
-    let resolve_flags = if flags & AT_SYMLINK_FOLLOW != 0 {
-        flags & AT_EMPTY_PATH
-    } else {
-        (flags & AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW
-    };
-
     let cred = current.as_thread().cred();
-    let mutation_cred = PosixCredPolicy(&cred);
-    // AT_EMPTY_PATH changes `olddirfd` into an object fd only for the
-    // genuinely empty pathname. With a non-empty pathname it is ignored by
-    // linkat(), so ordinary path-based linking remains unprivileged.
-    if flags & AT_EMPTY_PATH != 0 && old_path.as_deref().is_none_or(|path| path.is_empty()) {
-        // Linux requires CAP_DAC_READ_SEARCH for AT_EMPTY_PATH and reports
-        // ENOENT when the caller does not have it.
-        if !cred.has_cap_dac_read_search() {
-            return Err(StarryError::NotFound);
-        }
-    }
-    let (old, old_boundary, old_search) = resolve_at_with_boundary_checked(
-        old_dirfd,
-        old_path.as_deref(),
-        resolve_flags,
-        |fs, directory| fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred),
-    )?;
-    let old = old.into_file().ok_or(StarryError::BadFileDescriptor)?;
-    // Linux rejects hard links to directories before checking the source
-    // parent or the destination. Keep this check at the syscall boundary as
-    // well as in the VFS helper, because dirfd/`.` resolution is allowed to
-    // return an already-open directory without a normal parent walk.
-    if old.is_dir() {
-        return Err(StarryError::OperationNotPermitted);
-    }
-    // An absolute destination path is rooted at the process filesystem and
-    // ignores new_dirfd, including an invalid or non-directory descriptor.
+    let policy = PosixCredPolicy(&cred);
+    let old = old_path.as_deref().filter(|path| !path.is_empty());
     let new_dirfd = if new_path.starts_with('/') {
         AT_FDCWD
     } else {
         new_dirfd
     };
-    let (new_dir, new_name, new_boundary, new_search) = with_fs(new_dirfd, |fs| {
-        let (new_dir, new_name, searched) = fs
-            .resolve_parent_with_search_checked(Path::new(&new_path), |directory| {
-                fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
-            })?;
-        Ok((
-            new_dir,
-            new_name,
-            fs.permission_boundary().cloned(),
-            searched,
-        ))
-    })?;
-    with_fs(AT_FDCWD, |fs| {
-        fs.link_locations_with_boundaries_and_search(
-            (&old, &old_search),
-            (&new_dir, &new_name, &new_search),
-            (old_boundary.as_ref(), new_boundary.as_ref()),
-            &mutation_cred,
+    let destination_path = Path::new(&new_path);
+    if let Some(old) = old {
+        let old_dirfd = if old.starts_with('/') {
+            AT_FDCWD
+        } else {
+            old_dirfd
+        };
+        let source = fs_snapshot(old_dirfd)?;
+        fs_snapshot(new_dirfd)?.link_from_path(
+            &source,
+            Path::new(old),
+            flags & AT_SYMLINK_FOLLOW != 0,
+            destination_path,
+            &policy,
         )?;
-        Ok(())
-    })?;
+    } else {
+        // AT_EMPTY_PATH uses the actual fd only when the pathname is empty.
+        if flags & AT_EMPTY_PATH == 0 || !cred.has_cap_dac_read_search() {
+            return Err(StarryError::NotFound);
+        }
+        let source = resolve_at(old_dirfd, None, AT_EMPTY_PATH)?
+            .into_file()
+            .ok_or(StarryError::BadFileDescriptor)?;
+        if source.is_dir() {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        fs_snapshot(new_dirfd)?.link_from_location(&source, destination_path, &policy)?;
+    }
     Ok(0)
 }
 
@@ -679,27 +653,24 @@ pub fn sys_unlinkat(
         return Err(StarryError::InvalidInput);
     }
 
-    let deleted = path_info_at(dirfd, &path).ok();
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
     } else {
         dirfd
     };
-    let result = with_fs(resolve_dirfd, |fs| {
-        if flags & AT_REMOVEDIR as i32 != 0 {
-            fs.remove_dir(&path, &mutation_cred)?;
-        } else {
-            fs.remove_file(&path, &mutation_cred)?;
-        }
-        Ok(0)
-    });
-    if result.is_ok()
-        && let Some((path, is_dir)) = deleted
+    let is_dir = flags & AT_REMOVEDIR as i32 != 0;
+    let (outcome, spelling) = fs_snapshot(resolve_dirfd)?.remove_path_with_effect(
+        Path::new(&path),
+        is_dir,
+        &mutation_cred,
+    )?;
+    if matches!(outcome.effect, RemoveEffect::Removed)
+        && let Some(path) = spelling
     {
-        // Notify watchers only after the filesystem deletion has succeeded.
-        crate::file::inotify::notify_delete_path(&path, is_dir);
+        crate::file::inotify::notify_delete_path(path.as_str(), is_dir);
     }
-    result
+    outcome.status?;
+    Ok(0)
 }
 
 #[cfg(target_arch = "x86_64")]

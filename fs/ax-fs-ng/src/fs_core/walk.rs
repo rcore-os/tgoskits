@@ -379,6 +379,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         let final_component = components.next().is_none();
                         let terminal_component = final_component && segment.tail.terminal;
                         let domain = location.mountpoint().domain().clone();
+                        location.prepare_namespace_lookup(name)?;
                         let selected = {
                             let read = domain.read_if_epoch(epoch)?;
                             location.lookup_no_follow_in(read.access(), name)

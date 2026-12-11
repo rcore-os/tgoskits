@@ -360,7 +360,18 @@ impl DirNode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> NamespaceOutcome<InstallEffect> {
-        self.install_in(txn, name, |ops, txn, slot| {
+        self.create_authorized_in(txn, name, spec, attr, || Ok(()))
+    }
+
+    pub(crate) fn create_authorized_in<G>(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+        authorize: impl FnOnce() -> VfsResult<G>,
+    ) -> NamespaceOutcome<InstallEffect> {
+        self.install_in(txn, name, authorize, |ops, txn, slot| {
             ops.create_in(txn, slot, spec, attr)
         })
     }
@@ -372,7 +383,17 @@ impl DirNode {
         name: &str,
         source: &DirEntry,
     ) -> NamespaceOutcome<InstallEffect> {
-        self.install_in(txn, name, |ops, txn, slot| {
+        self.link_authorized_in(txn, name, source, || Ok(()))
+    }
+
+    pub(crate) fn link_authorized_in<G>(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        source: &DirEntry,
+        authorize: impl FnOnce() -> VfsResult<G>,
+    ) -> NamespaceOutcome<InstallEffect> {
+        self.install_in(txn, name, authorize, |ops, txn, slot| {
             if !ptr::addr_eq(source.filesystem(), slot.parent.filesystem()) {
                 return NamespaceOutcome::rejected(
                     InstallEffect::Unchanged,
@@ -399,10 +420,11 @@ impl DirNode {
         })
     }
 
-    fn install_in(
+    fn install_in<G>(
         &self,
         txn: &mut NamespaceWrite<'_>,
         name: &str,
+        authorize: impl FnOnce() -> VfsResult<G>,
         commit: impl FnOnce(
             &dyn NamespaceDirMutOps,
             &mut NamespaceWrite<'_>,
@@ -414,6 +436,7 @@ impl DirNode {
             if slot.entry.is_some() {
                 return Err(VfsError::AlreadyExists);
             }
+            let _admission = authorize()?;
             let mut outcome = commit(self.ops.namespace_mut_ops()?, txn, &slot);
             match &outcome.effect {
                 InstallEffect::Installed(entry) if slot.is_fresh_binding(entry) => {
@@ -442,9 +465,23 @@ impl DirNode {
         name: &str,
         is_dir: bool,
     ) -> NamespaceOutcome<RemoveEffect> {
-        let mut run = || {
+        self.unlink_authorized_in(txn, name, is_dir, false, |_| Ok(()))
+    }
+
+    pub(crate) fn unlink_authorized_in<G>(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        is_dir: bool,
+        trailing_slash: bool,
+        authorize: impl FnOnce(&DirEntry) -> VfsResult<G>,
+    ) -> NamespaceOutcome<RemoveEffect> {
+        let run = || {
             let slot = self.select_slot(txn.access(), name)?;
             let entry = slot.entry.as_ref().ok_or(VfsError::NotFound)?;
+            if trailing_slash && !entry.is_dir() {
+                return Err(VfsError::NotADirectory);
+            }
             if entry.is_dir() != is_dir {
                 return Err(if is_dir {
                     VfsError::NotADirectory
@@ -452,6 +489,7 @@ impl DirNode {
                     VfsError::IsADirectory
                 });
             }
+            let _admission = authorize(entry)?;
             let _change = entry.begin_name_change()?;
             let mut outcome = self.ops.namespace_mut_ops()?.unlink_in(txn, &slot);
             match outcome.effect {

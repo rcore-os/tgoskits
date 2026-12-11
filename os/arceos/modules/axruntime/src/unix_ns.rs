@@ -118,18 +118,7 @@ fn bind_user(
         fs.resolve_checked(path, search)?;
         return Err(VfsError::AlreadyExists);
     }
-    let (parent, name, _) = fs.resolve_parent_with_search_checked(Path::new(path), search)?;
-    match parent.lookup_no_follow(&name) {
-        Ok(_) => return Err(VfsError::AlreadyExists),
-        Err(VfsError::NotFound) if !path.ends_with('/') => {}
-        Err(error) => return Err(error),
-    }
-
-    // Every create attempt is authorized against this same parent, including
-    // when another caller races to create or remove the final name. The final
-    // component is never followed, and the backend create is exclusive.
-    FsContext::check_permission(&parent, credentials, NodePermission::OTHER_WRITE)?;
-    parent.create(&name, CreateSpec::Socket, attr)
+    fs.create_node(Path::new(path), CreateSpec::Socket, attr, credentials)
 }
 
 fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net::NetError {

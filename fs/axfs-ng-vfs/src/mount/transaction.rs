@@ -115,6 +115,27 @@ impl Location {
         run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
     }
 
+    /// Installs a name after checking the actual parent and vacant slot.
+    /// The policy must only inspect held objects and must not reenter the gate.
+    pub fn create_checked_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<NamespaceOutcome<InstallEffect>> {
+        self.validate_namespace_origin_in(txn.access())?;
+        policy.check_access(self, NodePermission::OTHER_EXEC)?;
+        Ok(self
+            .entry
+            .as_dir()?
+            .create_authorized_in(txn, name, spec, attr, || {
+                policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                self.mountpoint.reserve_terminal_write()
+            }))
+    }
+
     /// Links a held object without reopening the namespace guard.
     pub fn link_in(
         &self,
@@ -134,6 +155,33 @@ impl Location {
         run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
     }
 
+    /// Links a selected data object at the vacant destination in this writer.
+    /// A held source need not have a name, but cannot be a directory.
+    pub fn link_checked_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        source: &Self,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<NamespaceOutcome<InstallEffect>> {
+        if source.is_dir() {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        self.validate_namespace_origin_in(txn.access())?;
+        if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &source.mountpoint) {
+            return Err(VfsError::CrossesDevices);
+        }
+        policy.check_access(self, NodePermission::OTHER_EXEC)?;
+        Ok(self
+            .entry
+            .as_dir()?
+            .link_authorized_in(txn, name, &source.entry, || {
+                policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                policy.check_hard_link(source)?;
+                self.mountpoint.reserve_terminal_write()
+            }))
+    }
+
     /// Unlinks using the held writer and returns the published native effect.
     pub fn unlink_in(
         &self,
@@ -148,6 +196,32 @@ impl Location {
             Ok(self.entry.as_dir()?.unlink_in(txn, name, is_dir))
         };
         run().unwrap_or_else(|err| NamespaceOutcome::rejected(RemoveEffect::Unchanged, err))
+    }
+
+    /// Removes the slot selected by this writer after checking permission on
+    /// the actual parent and entry. `observe` must not reenter the namespace.
+    pub fn unlink_checked_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        is_dir: bool,
+        trailing_slash: bool,
+        policy: &dyn AccessPolicy,
+        observe: impl FnOnce(&Self),
+    ) -> VfsResult<NamespaceOutcome<RemoveEffect>> {
+        self.validate_namespace_origin_in(txn.access())?;
+        policy.check_access(self, NodePermission::OTHER_EXEC)?;
+        Ok(self
+            .entry
+            .as_dir()?
+            .unlink_authorized_in(txn, name, is_dir, trailing_slash, |entry| {
+                let selected = self.wrap(entry.clone());
+                policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                policy.check_sticky_delete(self, &selected)?;
+                let reservation = self.mountpoint.reserve_terminal_write()?;
+                observe(&selected);
+                Ok(reservation)
+            }))
     }
 
     /// Renames using one held writer. An outer error is a rejection before

@@ -212,17 +212,6 @@ pub fn resolve_at_with_boundary(
     resolve_at_with_search(dirfd, path, flags, None, AtTarget::Location)
 }
 
-/// Resolves an `*at` path with a credential-aware search check while retaining
-/// the directory trace needed for dirfd boundary validation.
-pub fn resolve_at_with_boundary_checked(
-    dirfd: c_int,
-    path: Option<&str>,
-    flags: u32,
-    check_search: impl Fn(&FsContext, &Location) -> VfsResult<()>,
-) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
-    resolve_at_with_search(dirfd, path, flags, Some(&check_search), AtTarget::Location)
-}
-
 pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> StarryResult<ResolveAtResult> {
     resolve_at_with_boundary(dirfd, path, flags).map(|(result, ..)| result)
 }
