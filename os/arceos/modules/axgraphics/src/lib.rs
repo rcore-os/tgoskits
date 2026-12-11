@@ -1,6 +1,6 @@
 //! OS-side graphics ownership and task-context device service.
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 
 extern crate alloc;
 

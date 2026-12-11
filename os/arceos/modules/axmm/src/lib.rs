@@ -1,7 +1,7 @@
 //! [ArceOS](https://github.com/arceos-org/arceos) memory management module.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 
 #[macro_use]
 extern crate log;

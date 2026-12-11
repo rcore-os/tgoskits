@@ -43,7 +43,7 @@
 // allocated must fail the request instead of aborting the kernel, and it must be
 // reserved before a platform mapping starts owning pages that only that record can
 // release.
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 // #![allow(missing_docs)]
 
 extern crate alloc;
