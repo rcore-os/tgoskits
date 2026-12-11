@@ -275,14 +275,26 @@ impl FsContext {
     /// Rebind this context to a freshly cloned mount namespace.
     #[cfg(feature = "vfs")]
     pub fn unshare_mount_namespace(&mut self) -> VfsResult<()> {
+        self.unshare_mount_namespace_for_owner(self.mnt_ns.owner())
+    }
+
+    /// Copies the mount tree for a particular user namespace, locking
+    /// inherited restrictions when the receiving owner differs.
+    #[cfg(feature = "vfs")]
+    pub fn unshare_mount_namespace_for_owner(
+        &mut self,
+        owner: axfs_ng_vfs::MountNamespaceOwner,
+    ) -> VfsResult<()> {
         let mut root = self.root_dir.clone();
         let mut cwd = self.current_dir.clone();
         let mut boundary = self.permission_root.clone();
         let namespace = match &mut boundary {
             Some(boundary) => self
                 .mnt_ns
-                .clone_with_locations(&mut [&mut root, &mut cwd, boundary]),
-            None => self.mnt_ns.clone_with_locations(&mut [&mut root, &mut cwd]),
+                .clone_with_locations_for_owner(&mut [&mut root, &mut cwd, boundary], owner),
+            None => self
+                .mnt_ns
+                .clone_with_locations_for_owner(&mut [&mut root, &mut cwd], owner),
         }?;
         self.mnt_ns = namespace;
         self.root_dir = root;

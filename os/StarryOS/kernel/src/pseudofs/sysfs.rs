@@ -33,7 +33,7 @@ use alloc::{
     vec::Vec,
 };
 
-use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
+use axfs_ng_vfs::{Filesystem, FilesystemMountLease, VfsError, VfsResult};
 use rdif_gpu::{BusIdentity, GpuIdentity};
 
 use crate::pseudofs::{
@@ -72,10 +72,15 @@ fn framebuffer_present() -> bool {
 /// Build the sysfs filesystem.
 pub fn new_sysfs() -> Filesystem {
     // 0x62656572 = sysfs magic.
-    SimpleFs::new_with(
+    new_sysfs_with_lease(None)
+}
+
+pub(super) fn new_sysfs_with_lease(lease: Option<Arc<dyn FilesystemMountLease>>) -> Filesystem {
+    SimpleFs::new_with_mount_lease(
         ax_fs_ng::filesystem_domain(),
         "sysfs".into(),
         0x62656572,
+        lease,
         builder,
     )
 }

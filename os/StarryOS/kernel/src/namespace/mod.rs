@@ -57,6 +57,15 @@ impl NsProxy {
         Arc::ptr_eq(&self.user_ns, &ROOT_USER_NS)
     }
 
+    /// VFS uses None for the initial user namespace.
+    pub(crate) fn mount_namespace_owner(&self) -> axfs_ng_vfs::MountNamespaceOwner {
+        if self.in_initial_user_ns() {
+            None
+        } else {
+            Some(self.user_ns.clone())
+        }
+    }
+
     /// Clone all namespace references (shallow `Arc` clone).
     ///
     /// Used by `fork` / `clone` (without `CLONE_NEW*` flags) so the child
@@ -109,8 +118,7 @@ impl NsProxy {
     }
 
     pub fn unshare_net(&mut self) {
-        let new_inner = self.net_ns.lock_irqsave().clone_ns();
-        self.net_ns = Arc::new(RawSpinLock::new(new_inner));
+        self.net_ns = Arc::new(RawSpinLock::new(NetNamespace::new(self.user_ns.clone())));
     }
 
     pub fn unshare_user(&mut self, owner_uid: u32) -> crate::StarryResult<()> {

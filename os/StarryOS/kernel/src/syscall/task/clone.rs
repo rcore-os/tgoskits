@@ -473,7 +473,8 @@ impl CloneArgs {
         } else {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if flags.contains(CloneFlags::NEWNS) {
-                fs_context.unshare_mount_namespace()?;
+                let owner = new_proc_data.namespace_snapshot().mount_namespace_owner();
+                fs_context.unshare_mount_namespace_for_owner(owner)?;
             }
             *FS_CONTEXT.scope_mut(&mut scope) = Some(FsContextScope::new(fs_context));
         }

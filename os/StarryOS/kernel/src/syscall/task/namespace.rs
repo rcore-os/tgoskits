@@ -96,7 +96,11 @@ impl PreparedUnshare {
         let fs_context = if want_mount_namespace || flags & CLONE_FS != 0 {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if want_mount_namespace {
-                fs_context.unshare_mount_namespace()?;
+                let owner = nsproxy
+                    .as_ref()
+                    .ok_or(crate::StarryError::BadState)?
+                    .mount_namespace_owner();
+                fs_context.unshare_mount_namespace_for_owner(owner)?;
             }
             Some(FsContextScope::new(fs_context))
         } else {

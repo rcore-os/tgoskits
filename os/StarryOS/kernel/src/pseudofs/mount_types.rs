@@ -15,7 +15,7 @@ use super::{
     proc::new_procfs,
 };
 use crate::{
-    namespace::{ROOT_USER_NS, UserNamespace},
+    namespace::{NetNamespace, ROOT_NET_NS, ROOT_USER_NS, UserNamespace},
     sync::RawSpinLock,
     task::{PidNamespaceRef, UserTaskRef, current_user_task},
 };
@@ -155,7 +155,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     PseudoFilesystemType {
         name: "sysfs",
         reconfigure: None,
-        create_context: || SharedMount::open(&SYSFS),
+        create_context: SysfsMount::open,
     },
     PseudoFilesystemType {
         name: "proc",
@@ -332,6 +332,82 @@ impl MountConfigContext for NamespaceMount {
             }
             Self::Cgroup(root, _, options) => new_cgroup2fs(root, request.readonly, options),
         }
+    }
+}
+
+struct SysfsNetTag(Arc<RawSpinLock<NetNamespace>>);
+
+impl core::fmt::Debug for SysfsNetTag {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("SysfsNetTag")
+            .field(&self.0.lock_irqsave().ns_id)
+            .finish()
+    }
+}
+
+impl axfs_ng_vfs::FilesystemMountLease for SysfsNetTag {}
+
+struct SysfsMount {
+    net: Arc<RawSpinLock<NetNamespace>>,
+    owner: Arc<RawSpinLock<UserNamespace>>,
+}
+
+impl SysfsMount {
+    fn open() -> VfsResult<Box<dyn MountConfigContext>> {
+        let current = current_user_task();
+        let net = current
+            .as_thread()
+            .proc_data
+            .namespace_snapshot()
+            .net_ns
+            .clone();
+        let owner = net.lock_irqsave().owner.clone();
+        if !userns_mount_capable(&current, &owner) {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        Ok(Box::new(Self { net, owner }))
+    }
+}
+
+impl MountConfigContext for SysfsMount {
+    fn permits_delegated_create(&self) -> bool {
+        userns_mount_capable(&current_user_task(), &self.owner)
+    }
+
+    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
+        if Arc::ptr_eq(&self.net, &ROOT_NET_NS) {
+            return SYSFS.get().cloned().ok_or(VfsError::BadState);
+        }
+        if let Some(fs) = self
+            .net
+            .lock_irqsave()
+            .sysfs
+            .as_ref()
+            .and_then(axfs_ng_vfs::WeakFilesystem::upgrade)
+        {
+            return Ok(fs);
+        }
+
+        // Existing sysfs entries describe untagged hardware. Build the same tree
+        // for this namespace and keep its superblock distinct from other netns.
+        let filesystem =
+            super::sysfs::new_sysfs_with_lease(Some(Arc::new(SysfsNetTag(self.net.clone()))));
+        filesystem.set_readonly(request.readonly);
+        let published = filesystem.downgrade();
+        let mut net = self.net.lock_irqsave();
+        if let Some(fs) = net
+            .sysfs
+            .as_ref()
+            .and_then(axfs_ng_vfs::WeakFilesystem::upgrade)
+        {
+            return Ok(fs);
+        }
+        net.sysfs = Some(published);
+        Ok(filesystem)
     }
 }
 

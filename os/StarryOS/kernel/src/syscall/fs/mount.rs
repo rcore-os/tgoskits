@@ -100,25 +100,111 @@ fn legacy_mount_options(flags: i32, readonly: bool) -> MountOptions {
     }
 }
 
+fn legacy_remount_options(previous: MountOptions, flags: i32) -> MountOptions {
+    let mut requested = legacy_mount_options(flags, flags & MS_RDONLY != 0);
+    if flags & LEGACY_ATIME_FLAGS == 0 {
+        requested.atime = previous.atime;
+    }
+    requested
+}
+
 fn remount_legacy(mount: &Mountpoint, flags: i32) {
-    let requested = legacy_mount_options(flags, flags & MS_RDONLY != 0);
-    mount.update_mount_options(|options| {
-        if flags & LEGACY_ATIME_FLAGS == 0 {
-            options.flags = requested.flags;
-        } else {
-            *options = requested;
+    mount.update_mount_options(|options| *options = legacy_remount_options(*options, flags));
+}
+
+fn update_mount_restrictions(
+    current: &crate::task::UserTaskRef,
+    target: &Location,
+    update: impl Fn(MountOptions) -> MountOptions,
+) -> StarryResult<()> {
+    let sysfs = target.filesystem().name() == "sysfs";
+    with_sysfs_visibility(current, target.filesystem().name(), |context| {
+        if let Some(context) = context
+            && target.mountpoint().location().is_some()
+            && !context
+                .mount_namespace()
+                .contains_mountpoint(target.mountpoint())
+        {
+            return Err(StarryError::OperationNotPermitted);
         }
-    });
+        target.mountpoint().try_update_mount_options(|previous| {
+            let requested = update(*previous);
+            if sysfs && !target.mountpoint().permits_inherited_options(requested) {
+                return Err(axfs_ng_vfs::VfsError::OperationNotPermitted);
+            }
+            *previous = requested;
+            Ok(())
+        })?;
+        Ok(())
+    })
+}
+
+/// Validate the mount namespace owner and use the same FS context throughout publication.
+fn with_sysfs_visibility<T>(
+    current: &crate::task::UserTaskRef,
+    fstype: &str,
+    run: impl FnOnce(Option<&ax_fs_ng::FsContext>) -> StarryResult<T>,
+) -> StarryResult<T> {
+    if fstype != "sysfs" {
+        return run(None);
+    }
+    let thread = current.as_thread();
+    let caller = thread.proc_data.namespace_snapshot();
+    if caller.in_initial_user_ns() {
+        return run(None);
+    }
+    let context = thread
+        .fs_context()
+        .ok_or(StarryError::OperationNotPermitted)?;
+    let context = context.lock();
+    let owner = context
+        .mount_namespace()
+        .owner()
+        .and_then(|owner| {
+            owner
+                .downcast::<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>()
+                .ok()
+        })
+        .ok_or(StarryError::OperationNotPermitted)?;
+    let cred = thread.cred();
+    if !crate::namespace::UserNamespace::permits_capability(
+        cred.euid,
+        cred.has_cap_sys_admin(),
+        &caller.user_ns,
+        &owner,
+    ) {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    run(Some(&context))
+}
+
+fn inherited_sysfs_cover(target: &Location) -> bool {
+    let mount = target.mountpoint();
+    mount.is_locked_cover()
+        && (target.filesystem().name() == "sysfs"
+            || mount
+                .location()
+                .is_some_and(|covered| covered.filesystem().name() == "sysfs"))
 }
 
 fn mount_legacy(
+    current: &crate::task::UserTaskRef,
     target: &Location,
     fs: &Filesystem,
     source: &str,
     flags: i32,
 ) -> StarryResult<Arc<Mountpoint>> {
     let options = legacy_mount_options(flags, flags & MS_RDONLY != 0);
-    Ok(target.mount_with_options(fs, source, options)?)
+    with_sysfs_visibility(current, fs.name(), |context| match context {
+        Some(context) => Ok(target.mount_from_visible_source(
+            fs,
+            source,
+            options,
+            context.mount_namespace(),
+            context.root_dir(),
+        )?),
+        None => Ok(target.mount_with_options(fs, source, options)?),
+    })
 }
 
 enum MountPhase {
@@ -168,6 +254,18 @@ impl Remount {
         mount_flags: Option<i32>,
     ) -> StarryResult<()> {
         crate::pseudofs::check_superblock_admin(current, &self.root)?;
+        if let Some(flags) = mount_flags
+            && self.root.filesystem().name() == "sysfs"
+            && !self
+                .root
+                .mountpoint()
+                .permits_inherited_options(legacy_remount_options(
+                    self.root.mountpoint().mount_options(),
+                    flags,
+                ))
+        {
+            return Err(StarryError::OperationNotPermitted);
+        }
         self.root
             .mountpoint()
             .reconfigure_filesystem(self.readonly.take(), || {
@@ -428,14 +526,17 @@ pub fn sys_fsmount(
         MountPhase::Reconfiguring(_) => return Err(StarryError::ResourceBusy),
         _ => return Err(StarryError::InvalidInput),
     };
-    let mount = DetachedMount::new(
-        filesystem,
-        source.as_deref().unwrap_or("none"),
-        MountOptions {
-            flags: attribute_restrictions(mount_attributes),
-            atime: AtimePolicy::Relative,
-        },
-    );
+    let options = MountOptions {
+        flags: attribute_restrictions(mount_attributes),
+        atime: AtimePolicy::Relative,
+    };
+    let mount = DetachedMount::new(filesystem, source.as_deref().unwrap_or("none"), options);
+    with_sysfs_visibility(current, filesystem.name(), |context| {
+        if let Some(context) = context {
+            mount.require_visible_source(context.mount_namespace(), context.root_dir())?;
+        }
+        Ok(())
+    })?;
     let root = mount.root_location();
     let fd = Directory::new_detached_mount(mount, O_PATH)?
         .add_to_fd_table(flags & FSMOUNT_CLOEXEC != 0)?;
@@ -566,7 +667,7 @@ pub fn sys_mount_setattr(
     if !location.is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
-    update.apply(location.mountpoint());
+    update_mount_restrictions(current, &location, |previous| update.apply(previous))?;
     Ok(0)
 }
 
@@ -612,14 +713,13 @@ fn parse_mount_attributes(attributes: &MountAttr) -> StarryResult<MountAttribute
 }
 
 impl MountAttributeUpdate {
-    fn apply(&self, mountpoint: &Mountpoint) {
-        mountpoint.update_mount_options(|options| {
-            options.flags.remove(self.clear);
-            options.flags.insert(self.set);
-            if let Some(atime) = self.atime {
-                options.atime = atime;
-            }
-        });
+    fn apply(&self, mut options: MountOptions) -> MountOptions {
+        options.flags.remove(self.clear);
+        options.flags.insert(self.set);
+        if let Some(atime) = self.atime {
+            options.atime = atime;
+        }
+        options
     }
 }
 
@@ -702,7 +802,9 @@ pub fn sys_mount(
             }
             remount.apply(current, Some(flags))?;
         } else {
-            remount_legacy(target.mountpoint(), flags);
+            update_mount_restrictions(current, &target, |previous| {
+                legacy_remount_options(previous, flags)
+            })?;
         }
         return Ok(0);
     }
@@ -711,6 +813,9 @@ pub fn sys_mount(
         let ctx = fs_context.lock();
         let source = ctx.resolve(source)?;
         let target = ctx.resolve(target)?;
+        if inherited_sysfs_cover(&source) {
+            return Err(StarryError::InvalidInput);
+        }
         source.move_mount(&target)?;
         drop(ctx);
         return Ok(0);
@@ -740,7 +845,7 @@ pub fn sys_mount(
         source: (!source.is_empty()).then_some(source.as_str()),
         readonly: flags & MS_RDONLY != 0,
     })?;
-    mount_legacy(&target, &filesystem, mount_source(&source), flags)?;
+    mount_legacy(current, &target, &filesystem, mount_source(&source), flags)?;
     Ok(0)
 }
 
@@ -784,7 +889,7 @@ pub fn sys_umount2(
     }
 
     // Linux umount2 returns EINVAL for paths that are not mount points.
-    if !target.is_root_of_mount() {
+    if !target.is_root_of_mount() || inherited_sysfs_cover(&target) {
         return Err(StarryError::InvalidInput);
     }
 

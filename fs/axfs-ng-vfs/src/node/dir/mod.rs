@@ -214,6 +214,11 @@ impl CreateAttr {
 }
 
 pub trait DirNodeOps: NodeOps {
+    /// Whether this directory is permanently empty, including after future device changes.
+    fn is_permanently_empty(&self) -> bool {
+        false
+    }
+
     /// Queries allocated mappings for a filesystem-backed directory inode.
     fn map_extents(
         &self,
@@ -520,6 +525,11 @@ impl DirNode {
         let removed = self.remove_cache_after_mutation(name);
         Self::forget_removed_entry(removed);
         Ok(())
+    }
+
+    /// Reports a directory that cannot gain children even when the backend changes.
+    pub fn is_permanently_empty(&self) -> bool {
+        self.ops.is_permanently_empty()
     }
 
     /// Returns whether the directory contains children.
