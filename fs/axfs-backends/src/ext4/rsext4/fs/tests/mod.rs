@@ -199,6 +199,7 @@ fn mount_test_storage(
         Ext4Filesystem {
             id: FilesystemId::allocate(ax_fs_ng::filesystem_domain()),
             ordered_names: ordered_names.then(|| Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
+            namespace_domain: None,
             cache: ax_fs_ng::block_filesystem::page_cache_host(),
             self_ref: Weak::new(),
             inode_metadata: ext4.inode_metadata_reader(),
@@ -226,9 +227,16 @@ fn mount_test_storage(
 
 // Host fixtures assemble a backend without workers. Reserve the published
 // identity before moving that backend behind its final Arc.
-fn publish_fixture(mut backend: Ext4Filesystem) -> (Arc<Ext4Filesystem>, Filesystem) {
+fn publish_fixture(backend: Ext4Filesystem) -> (Arc<Ext4Filesystem>, Filesystem) {
+    publish_fixture_in(backend, ax_fs_ng::filesystem_domain())
+}
+
+fn publish_fixture_in(
+    mut backend: Ext4Filesystem,
+    domain: &Arc<VfsDomain>,
+) -> (Arc<Ext4Filesystem>, Filesystem) {
     let mut retained = None;
-    let vfs = Filesystem::try_new_with(ax_fs_ng::filesystem_domain(), |id| {
+    let vfs = Filesystem::try_new_with(domain, |id| {
         backend.id = id;
         let backend = Arc::new_cyclic(|weak| {
             backend.self_ref = weak.clone();

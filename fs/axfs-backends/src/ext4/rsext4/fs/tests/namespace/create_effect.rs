@@ -10,8 +10,10 @@ use crate::ext4::rsext4::RegularCreateOutcome;
 #[derive(Clone, Copy, Default)]
 struct Failure {
     pin: bool,
-    superblock: bool,
-    rejected_writes: usize,
+    rollback_leaf: Option<u64>,
+    leaf_written: bool,
+    rejected_completion: bool,
+    rejected_rollback: bool,
 }
 
 std::thread_local! {
@@ -21,12 +23,12 @@ std::thread_local! {
 struct FailureGuard;
 
 impl FailureGuard {
-    fn arm(pin: bool, superblock: bool) -> Self {
+    fn arm(pin: bool, rollback_leaf: Option<u64>) -> Self {
         FAILURE.with(|state| {
             state.set(Failure {
                 pin,
-                superblock,
-                rejected_writes: 0,
+                rollback_leaf,
+                ..Default::default()
             })
         });
         Self
@@ -50,12 +52,25 @@ pub(super) fn observe_pin() -> Ext4Result<()> {
 pub(super) fn observe_device_write(block_id: u64, bytes: usize) -> BlockResult {
     FAILURE.with(|state| {
         let mut failure = state.get();
+        let Some(leaf) = failure.rollback_leaf else {
+            return Ok(());
+        };
         let start = block_id * TEST_SECTOR_BYTES as u64;
-        if failure.superblock && (start..start + bytes as u64).contains(&SUPERBLOCK_OFFSET) {
-            failure.rejected_writes += 1;
+        let range = start..start + bytes as u64;
+        if range.contains(&leaf) {
+            if failure.rejected_completion {
+                failure.rejected_rollback = true;
+                state.set(failure);
+                return Err(BlockError::Io);
+            }
+            failure.leaf_written = true;
+        }
+        if range.contains(&SUPERBLOCK_OFFSET) && !failure.rejected_completion {
+            failure.rejected_completion = true;
             state.set(failure);
             return Err(BlockError::Io);
         }
+        state.set(failure);
         Ok(())
     })
 }
@@ -188,7 +203,7 @@ fn directory_finish_failure_keeps_installed_identity_and_pin() {
 #[test]
 fn pin_failure_is_not_reported_as_an_uninstalled_name() {
     let (filesystem, root) = fixture();
-    let failure = FailureGuard::arm(true, false);
+    let failure = FailureGuard::arm(true, None);
     let outcome = create(&root, "unpinned");
     drop(failure);
 
@@ -231,16 +246,21 @@ fn failed_direct_restoration_is_unknown_without_lookup_or_replay() {
     let (filesystem, _) = mount_test_storage(storage, flushes, false);
     let (filesystem, vfs) = publish_fixture(filesystem);
     let root: Arc<Inode> = vfs.root_dir().downcast().unwrap();
-    let failure = FailureGuard::arm(false, true);
-
+    let leaf = filesystem
+        .lock()
+        .ext4
+        .inode_extents(inode_number(&root), 0, 1, rsext4::FileExtentTarget::Data, 1)
+        .unwrap()
+        .extents[0]
+        .physical_start;
+    // Reject the final superblock publication, then the restore of the leaf
+    // that actually changed. An unchanged superblock alone is verifiable.
+    let fault = FailureGuard::arm(false, Some(leaf));
     let outcome = create(&root, "uncertain");
-    let rejected = FAILURE.with(|state| state.get().rejected_writes);
-    drop(failure);
-
-    assert!(
-        rejected >= 2,
-        "both publication completion and rollback must fail"
-    );
+    let observed = FAILURE.with(Cell::get);
+    drop(fault);
+    assert!(observed.leaf_written);
+    assert!(observed.rejected_completion && observed.rejected_rollback);
     let CreateEffect::Unknown(identity) = outcome.effect else {
         panic!("an unproven restoration must not become uncommitted or installed");
     };
@@ -287,7 +307,7 @@ fn vfs_create_publishes_exact_entry_on_completion_error_but_never_guesses_after_
             filesystem.sync_to_disk().unwrap();
         }
         let completion = (!pin_failure).then(|| watch_flush(|| Err(BlockError::Io)));
-        let failure = FailureGuard::arm(pin_failure, false);
+        let failure = FailureGuard::arm(pin_failure, None);
         let result = ns
             .terminal_observation(&root, "created", None)
             .unwrap()

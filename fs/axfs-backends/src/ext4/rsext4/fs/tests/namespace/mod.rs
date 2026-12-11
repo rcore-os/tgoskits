@@ -10,6 +10,7 @@ use super::*;
 
 mod create_effect;
 mod revalidation;
+mod transaction;
 
 pub(super) fn observe_create_device_write(block_id: u64, bytes: usize) -> BlockResult {
     create_effect::observe_device_write(block_id, bytes)

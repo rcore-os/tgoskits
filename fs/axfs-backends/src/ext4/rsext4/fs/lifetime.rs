@@ -73,7 +73,7 @@ impl Ext4State {
     }
 
     /// Retain a proven allocation, without turning pin failure into absence.
-    fn try_retain_created_inode(
+    pub(crate) fn try_retain_installed_inode(
         &mut self,
         filesystem: &Arc<Ext4Filesystem>,
         number: InodeNumber,
@@ -163,7 +163,7 @@ impl InodeLifetime {
                             // The authoritative create result and allocation
                             // pin share the namespace/state owner interval.
                             let lifetime = state
-                                .try_retain_created_inode(filesystem, entry.inode)
+                                .try_retain_installed_inode(filesystem, entry.inode)
                                 .map_err(into_vfs_err);
                             Ok(RetainedRegularCreate {
                                 effect,
