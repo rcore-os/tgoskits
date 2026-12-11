@@ -11,7 +11,7 @@ use crate::{
 pub enum DmaAccessError {
     #[error(transparent)]
     Dma(#[from] DmaError),
-    #[error("mapping cache policy does not match the device")]
+    #[error("mapping coherency does not match the device")]
     CoherencyMismatch,
     #[error("total DMA mapping length overflows")]
     LengthOverflow,
@@ -172,7 +172,7 @@ impl DmaAccessPool {
     /// # Safety
     ///
     /// The segments must be accessible by this exact device generation with
-    /// the stated cache policy and permissions; address-domain equality alone
+    /// the stated coherency and permissions; address-domain equality alone
     /// does not prove accessibility. The caller must not import a mapping
     /// already exposed to hardware without tracking that access.
     pub unsafe fn import_mapping(
@@ -186,15 +186,18 @@ impl DmaAccessPool {
     /// Adopts a persistent, shared byte mapping for this device generation.
     ///
     /// Hardware access uses the same leases and quarantine as exclusive
-    /// mappings. The gate tracks device uses but does not fence or exclude
-    /// independently mapped CPU access.
+    /// mappings. Device reads of the same real storage can hold leases at the
+    /// same time, even through another pool; writes and CPU access still need
+    /// the storage alone. The pool runs the cache maintenance the provider
+    /// reports, but the gate neither fences nor excludes independently mapped
+    /// CPU access.
     ///
     /// # Safety
     ///
     /// The segments must be accessible by this exact device generation with
-    /// the stated cache policy and permissions; address-domain equality alone
-    /// does not prove accessibility. The caller must not import a mapping
-    /// already exposed to hardware without tracking that access.
+    /// the reported CPU memory type, coherency and permissions; address-domain
+    /// equality alone does not prove accessibility. The caller must not import
+    /// a mapping already exposed to hardware without tracking that access.
     pub unsafe fn import_shared_mapping(
         &self,
         backing: Box<dyn DmaSharedMappingBacking>,
@@ -226,11 +229,17 @@ impl DmaAccessPool {
     }
 
     /// Takes a lease covering the entire mapping and performs any required
-    /// cache-ownership transition before the first lease. Additional reads
-    /// of this same mapping can coexist without repeating that transition.
-    /// Writes and access through other mappings of the same storage are
-    /// excluded until the last lease retires. The lease does not exclude
-    /// ungated CPU aliases of shared byte mappings.
+    /// cache-ownership transition before the first lease of an epoch.
+    /// Additional reads of this same mapping can coexist. Byte-exclusive
+    /// storage reuses the epoch transition, because its reservation keeps CPU
+    /// writers out, while a write-back shared read behind a non-coherent device
+    /// cleans again for every new request: an ungated userspace alias may write
+    /// while the earlier read lease is still live, so the new request cannot
+    /// rely on the user having synchronized. Writes and every other mapping of
+    /// the same storage are excluded until the epoch's last lease retires,
+    /// except that device reads of shared bytes may run beside reads of the
+    /// same storage in other mappings and pools that share the gate. The lease
+    /// does not exclude ungated CPU aliases of shared byte mappings.
     ///
     /// Once issued, the lease retains the mapping independently of the
     /// caller's handles. If publication is abandoned, retire it with proof
@@ -254,11 +263,23 @@ impl DmaAccessPool {
             if entry.direction != DmaDirection::ToDevice || direction != DmaDirection::ToDevice {
                 return Err(DmaAccessError::Busy);
             }
+            // This request joins the epoch's reservation instead of taking a
+            // new one, so shared bytes keep the same reader count and the
+            // leases already running are untouched.
+            if mapping.shared_read_requires_clean() {
+                // SAFETY: the epoch reservation is still held by the sibling
+                // record, the direction is a device read, no address of this
+                // request has been published, and the provider keeps the bytes
+                // safe while an ungated CPU alias writes.
+                unsafe { mapping.sync_for_device(DmaDirection::ToDevice) };
+            }
             None
         } else {
-            let reservation = mapping.reserve()?;
-            // SAFETY: where cache sync is required, the new reservation
-            // excludes all aliases. No address has been issued for this
+            let reservation = mapping.reserve_access(direction)?;
+            // SAFETY: the new reservation excludes every coordinated device
+            // writer and CPU session and admits only compatible device reads.
+            // Ungated CPU aliases of shared bytes may still write, which the
+            // provider's contract covers. No address has been issued for this
             // epoch, and the direction was checked.
             unsafe { mapping.sync_for_device(direction) };
             Some(reservation)
