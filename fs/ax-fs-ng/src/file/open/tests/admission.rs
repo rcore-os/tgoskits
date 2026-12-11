@@ -1056,15 +1056,33 @@ fn path_only_ignores_creation_and_io_flags_without_mutating() {
     let fs = FsContext::new(root.clone()).unwrap();
     root.mountpoint().set_readonly(true).unwrap();
     let mut options = OpenOptions::new();
-    options.read(true).write(true).truncate(true).create(true).create_new(true);
+    options
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .create_new(true);
     options.path = true;
-    let opened = options.open_with_credentials(&fs, "existing", &AllowAllPolicy)
-        .unwrap().into_file().unwrap();
+    let opened = options
+        .open_with_credentials(&fs, "existing", &AllowAllPolicy)
+        .unwrap()
+        .into_file()
+        .unwrap();
     assert!(opened.location().ptr_eq(&existing));
     assert!(opened.is_path());
     assert_eq!(existing.metadata().unwrap().size, 17);
-    assert!(matches!(options.open_with_credentials(&fs, ".", &AllowAllPolicy), Ok(super::OpenResult::Dir(_))));
-    assert_eq!(options.open_with_credentials(&fs, "missing", &AllowAllPolicy).err(),
-        Some(VfsError::NotFound));
-    assert!(matches!(root.lookup_no_follow("missing"), Err(VfsError::NotFound)));
+    assert!(matches!(
+        options.open_with_credentials(&fs, ".", &AllowAllPolicy),
+        Ok(super::OpenResult::Dir(_))
+    ));
+    assert_eq!(
+        options
+            .open_with_credentials(&fs, "missing", &AllowAllPolicy)
+            .err(),
+        Some(VfsError::NotFound)
+    );
+    assert!(matches!(
+        root.lookup_no_follow("missing"),
+        Err(VfsError::NotFound)
+    ));
 }
