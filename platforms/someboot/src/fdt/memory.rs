@@ -104,7 +104,10 @@ fn reserved_node_range(
         };
     };
     if size == 0 {
-        return Ok(None);
+        return match kind {
+            MemoryType::ReservedNoMap => Err("firmware no-map reservation is empty"),
+            _ => Ok(None),
+        };
     }
     let Some(range) = normalize_region(reg.address, size) else {
         return match kind {
@@ -138,21 +141,133 @@ fn page_aligned_cover(range: Range<usize>) -> Option<Range<usize>> {
 fn reserved_node_regions<'a>(
     fdt: &fdt_raw::Fdt<'a>,
 ) -> impl Iterator<Item = Result<ReservedRegion, (&'a str, &'static str)>> + 'a {
-    fdt.reserved_memory().flat_map(|node| {
-        let name = node.name();
-        let kind = reserved_node_kind(&node);
-        node.reg().into_iter().flatten().filter_map(move |reg| {
-            let kind = match kind {
-                Ok(kind) => kind,
-                Err(error) => return Some(Err((name, error))),
-            };
-            match reserved_node_range(reg, kind) {
-                Ok(Some(range)) => Some(Ok((range, kind))),
-                Ok(None) => None,
-                Err(error) => Some(Err((name, error))),
-            }
-        })
+    let shape = reserved_reg_shape(fdt);
+    fdt.reserved_memory()
+        .flat_map(move |node| NodeRegions::new(&node, shape.as_ref()))
+}
+
+/// Shape of the `reg` property that children of `/reserved-memory` inherit.
+///
+/// `fdt_raw` ends a `reg` iterator without a diagnostic when a tuple cannot be
+/// read, so an enabled `no-map` claim is also checked against this shape before
+/// its ranges are consumed. Only direct children use the bus cell counts;
+/// deeper nodes fall back to the "no usable range" check below.
+struct ReservedRegShape {
+    child_level: usize,
+    tuple_bytes: usize,
+}
+
+fn reserved_reg_shape(fdt: &fdt_raw::Fdt<'_>) -> Option<ReservedRegShape> {
+    let bus = fdt.find_by_path("/reserved-memory")?;
+    // The same cell range `fdt_raw::RegIter` can parse.
+    if !(1..=2).contains(&bus.address_cells) || bus.size_cells > 2 {
+        return None;
+    }
+    Some(ReservedRegShape {
+        child_level: bus.level() + 1,
+        tuple_bytes: 4 * usize::from(bus.address_cells + bus.size_cells),
     })
+}
+
+/// Why an enabled `no-map` child has no static range this stage can honor.
+///
+/// A `no-map` claim that cannot be located must not survive as ordinary RAM, so
+/// every case here refuses the boot instead of skipping the node.
+fn no_map_reg_error(
+    node: &fdt_raw::Node<'_>,
+    shape: Option<&ReservedRegShape>,
+) -> Option<&'static str> {
+    let Some(property) = node.find_property("reg") else {
+        return Some(if node.find_property("size").is_some() {
+            // The `size` binding leaves the address to a runtime allocator that
+            // this boot stage does not implement.
+            "dynamic no-map reservations are unsupported"
+        } else {
+            "firmware no-map reservation has no reg property"
+        });
+    };
+    let Some(shape) = shape.filter(|shape| shape.child_level == node.level()) else {
+        return None;
+    };
+    let bytes = property.as_slice().len();
+    (bytes == 0 || !bytes.is_multiple_of(shape.tuple_bytes))
+        .then_some("firmware no-map reservation has a malformed reg property")
+}
+
+/// Range stream of one `/reserved-memory` child.
+///
+/// An enabled `no-map` claim either yields at least one complete, non-empty
+/// range or one error naming the node; it can never contribute nothing. Plain
+/// reservations and disabled nodes keep the historical skip-unusable behavior.
+struct NodeRegions<'a> {
+    name: &'a str,
+    kind: MemoryType,
+    regs: Option<fdt_raw::RegIter<'a>>,
+    pending_error: Option<&'static str>,
+    produced: usize,
+    finished: bool,
+}
+
+impl<'a> NodeRegions<'a> {
+    fn new(node: &fdt_raw::Node<'a>, shape: Option<&ReservedRegShape>) -> Self {
+        let mut ranges = Self {
+            name: node.name(),
+            kind: MemoryType::Reserved,
+            regs: node.reg(),
+            pending_error: None,
+            produced: 0,
+            finished: false,
+        };
+        // Property conflicts are reported before anything else about the node.
+        match reserved_node_kind(node) {
+            Ok(kind) => ranges.kind = kind,
+            Err(error) => {
+                ranges.pending_error = Some(error);
+                return ranges;
+            }
+        }
+        if ranges.kind == MemoryType::ReservedNoMap
+            && let Some(error) = no_map_reg_error(node, shape)
+        {
+            ranges.pending_error = Some(error);
+            ranges.regs = None;
+        }
+        ranges
+    }
+}
+
+impl<'a> Iterator for NodeRegions<'a> {
+    type Item = Result<ReservedRegion, (&'a str, &'static str)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        if let Some(error) = self.pending_error.take() {
+            self.finished = true;
+            return Some(Err((self.name, error)));
+        }
+        if let Some(regs) = self.regs.as_mut() {
+            for reg in regs {
+                match reserved_node_range(reg, self.kind) {
+                    Ok(Some(range)) => {
+                        self.produced += 1;
+                        return Some(Ok((range, self.kind)));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.finished = true;
+                        return Some(Err((self.name, error)));
+                    }
+                }
+            }
+        }
+        self.finished = true;
+        (self.kind == MemoryType::ReservedNoMap && self.produced == 0).then_some(Err((
+            self.name,
+            "firmware no-map reservation has no usable reg range",
+        )))
+    }
 }
 
 /// Check the live blob and original reservations at byte granularity.
@@ -420,6 +535,80 @@ mod tests {
     }
 
     #[test]
+    fn enabled_no_map_claim_without_usable_reg_is_reported() {
+        use fdt_edit::{Fdt, Node, Property};
+
+        let cells = |values: &[u32]| values.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let mut tree = Fdt::new();
+        let reserved = tree.add_node(tree.root_id(), Node::new("reserved-memory"));
+        let bus = tree.node_mut(reserved).unwrap();
+        bus.set_property(Property::new("#address-cells", cells(&[1])));
+        bus.set_property(Property::new("#size-cells", cells(&[1])));
+
+        // A `no-map` claim without `reg` used to vanish: no item was produced,
+        // so neither the claim nor its node name reached the boot map.
+        let bare = tree.add_node(reserved, Node::new("bare@500000"));
+        tree.node_mut(bare)
+            .unwrap()
+            .set_property(Property::new("no-map", alloc::vec::Vec::new()));
+
+        // The `size` binding defers the address to a runtime allocator.
+        let dynamic = tree.add_node(reserved, Node::new("dynamic@600000"));
+        let node = tree.node_mut(dynamic).unwrap();
+        node.set_property(Property::new("size", cells(&[0x1000])));
+        node.set_property(Property::new("no-map", alloc::vec::Vec::new()));
+
+        // Three bytes cannot even form one address cell.
+        let truncated = tree.add_node(reserved, Node::new("truncated@700000"));
+        let node = tree.node_mut(truncated).unwrap();
+        node.set_property(Property::new(
+            "reg",
+            alloc::vec::Vec::from([0x00u8, 0x70, 0x00]),
+        ));
+        node.set_property(Property::new("no-map", alloc::vec::Vec::new()));
+
+        let empty = tree.add_node(reserved, Node::new("empty@800000"));
+        let node = tree.node_mut(empty).unwrap();
+        node.set_property(Property::new("reg", alloc::vec::Vec::new()));
+        node.set_property(Property::new("no-map", alloc::vec::Vec::new()));
+
+        let zero = tree.add_node(reserved, Node::new("zero@900000"));
+        let node = tree.node_mut(zero).unwrap();
+        node.set_property(Property::new("reg", cells(&[0x90_0000, 0])));
+        node.set_property(Property::new("no-map", alloc::vec::Vec::new()));
+
+        // Historical behavior: a plain reservation without `reg` stays skipped.
+        tree.add_node(reserved, Node::new("plain@a00000"));
+
+        let blob = tree.encode();
+        let fdt = fdt_raw::Fdt::from_bytes(blob.as_ref()).unwrap();
+        let regions: alloc::vec::Vec<_> = reserved_node_regions(&fdt).collect();
+
+        assert_eq!(
+            regions.as_slice(),
+            &[
+                Err((
+                    "bare@500000",
+                    "firmware no-map reservation has no reg property"
+                )),
+                Err((
+                    "dynamic@600000",
+                    "dynamic no-map reservations are unsupported"
+                )),
+                Err((
+                    "truncated@700000",
+                    "firmware no-map reservation has a malformed reg property"
+                )),
+                Err((
+                    "empty@800000",
+                    "firmware no-map reservation has a malformed reg property"
+                )),
+                Err(("zero@900000", "firmware no-map reservation is empty")),
+            ]
+        );
+    }
+
+    #[test]
     fn firmware_no_map_claim_cannot_be_dropped() {
         use fdt_raw::RegInfo;
 
@@ -442,6 +631,16 @@ mod tests {
                 MemoryType::ReservedNoMap
             ),
             Err("firmware no-map reservation is out of range")
+        );
+        // A zero-length claim protects nothing, so an enabled `no-map` node
+        // cannot use it to reserve its range as ordinary RAM either.
+        assert_eq!(
+            reserved_node_range(RegInfo::new(0x1000, Some(0)), MemoryType::Reserved),
+            Ok(None)
+        );
+        assert_eq!(
+            reserved_node_range(RegInfo::new(0x1000, Some(0)), MemoryType::ReservedNoMap),
+            Err("firmware no-map reservation is empty")
         );
         assert_eq!(
             page_aligned_cover(0x10_0800..0x10_0fff),
