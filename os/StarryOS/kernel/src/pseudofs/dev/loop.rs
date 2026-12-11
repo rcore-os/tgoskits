@@ -596,7 +596,7 @@ fn write_loop_info64(
     Ok(user.write_field(current, offset_of!(loop_info64, lo_init), info.lo_init)?)
 }
 
-#[cfg(all(test, not(target_os = "none")))]
+#[cfg(all(test, axtest))]
 mod tests {
     use alloc::sync::Arc;
 
@@ -606,102 +606,100 @@ mod tests {
     use super::*;
     use crate::device::DeviceOpen;
 
-    #[test]
+    #[axtest::axtest]
     fn prepared_loop_stack_retains_real_opens_and_revokes_old_snapshots() {
-        ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
-            let root = Mountpoint::new_root(&axfs_backends::memory::tmpfs()).root_location();
-            let location = root
-                .create(
-                    "image",
-                    CreateSpec::Regular,
-                    CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
-                )
-                .unwrap();
-            let image = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open_loc(location)
-                .unwrap()
-                .into_file()
-                .unwrap();
-            image.set_len(4096).unwrap();
-            image.write_at(b"base".as_slice(), 0).unwrap();
-            let native = FileDataHandle::from_prepared_backing(&image).unwrap();
-            let older = Arc::new(LoopDevice::new(1, DeviceId::new(7, 1)));
-            let older_open = DeviceOpen::new(older.clone(), false).unwrap();
-            assert!(matches!(
-                older_open.clone().prepare_data(),
-                Err(VfsError::NoSuchDeviceOrAddress)
-            ));
-            older
-                .install_binding(
-                    FileDataBinding::new(native.clone(), false).unwrap(),
-                    [0; 64],
-                    0,
-                )
-                .unwrap();
-            let backing = older_open.clone().prepare_data().unwrap();
-            drop(older_open);
+        let root = Mountpoint::new_root(&axfs_backends::memory::tmpfs()).root_location();
+        let location = root
+            .create(
+                "image",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
+            )
+            .unwrap();
+        let image = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location)
+            .unwrap()
+            .into_file()
+            .unwrap();
+        image.set_len(4096).unwrap();
+        image.write_at(b"base".as_slice(), 0).unwrap();
+        let native = FileDataHandle::from_prepared_backing(&image).unwrap();
+        let older = Arc::new(LoopDevice::new(1, DeviceId::new(7, 1)));
+        let older_open = DeviceOpen::new(older.clone(), false).unwrap();
+        assert!(matches!(
+            older_open.clone().prepare_data(),
+            Err(VfsError::NoSuchDeviceOrAddress)
+        ));
+        older
+            .install_binding(
+                FileDataBinding::new(native.clone(), false).unwrap(),
+                [0; 64],
+                0,
+            )
+            .unwrap();
+        let backing = older_open.clone().prepare_data().unwrap();
+        drop(older_open);
 
-            let newer = Arc::new(LoopDevice::new(2, DeviceId::new(7, 2)));
-            newer
-                .install_binding(
-                    FileDataBinding::new(backing, false).unwrap(),
-                    [0; 64],
-                    LO_FLAGS_AUTOCLEAR as u32,
-                )
-                .unwrap();
-            let newer_open = DeviceOpen::new(newer.clone(), false).unwrap();
-            let snapshot = newer_open.clone().prepare_data().unwrap();
-            drop(newer_open);
-            assert_eq!(older.state.lock().openers, 1);
-            assert_eq!(newer.state.lock().openers, 1);
-            let mut bytes = [0; 4];
-            assert_eq!(snapshot.read_at(&mut bytes, 0), Ok(4));
-            assert_eq!(&bytes, b"base");
+        let newer = Arc::new(LoopDevice::new(2, DeviceId::new(7, 2)));
+        newer
+            .install_binding(
+                FileDataBinding::new(backing, false).unwrap(),
+                [0; 64],
+                LO_FLAGS_AUTOCLEAR as u32,
+            )
+            .unwrap();
+        let newer_open = DeviceOpen::new(newer.clone(), false).unwrap();
+        let snapshot = newer_open.clone().prepare_data().unwrap();
+        drop(newer_open);
+        assert_eq!(older.state.lock().openers, 1);
+        assert_eq!(newer.state.lock().openers, 1);
+        let mut bytes = [0; 4];
+        assert_eq!(snapshot.read_at(&mut bytes, 0), Ok(4));
+        assert_eq!(&bytes, b"base");
 
-            older
-                .state
-                .lock()
-                .binding_mut()
-                .unwrap()
-                .set_flags(LO_FLAGS_READ_ONLY as u32);
-            assert_eq!(
-                snapshot.write_at(b"nest", 0),
-                Err(VfsError::ReadOnlyFilesystem)
-            );
-            older.state.lock().binding_mut().unwrap().set_flags(0);
-            assert_eq!(snapshot.write_at(b"nest", 0), Ok(4));
-            assert_eq!(image.read_at(&mut bytes[..], 0), Ok(4));
-            assert_eq!(&bytes, b"nest");
+        older
+            .state
+            .lock()
+            .binding_mut()
+            .unwrap()
+            .set_flags(LO_FLAGS_READ_ONLY as u32);
+        assert_eq!(
+            snapshot.write_at(b"nest", 0),
+            Err(VfsError::ReadOnlyFilesystem)
+        );
+        older.state.lock().binding_mut().unwrap().set_flags(0);
+        assert_eq!(snapshot.write_at(b"nest", 0), Ok(4));
+        assert_eq!(image.read_at(&mut bytes[..], 0), Ok(4));
+        assert_eq!(&bytes, b"nest");
 
-            older.clear_binding().unwrap();
-            assert!(matches!(
-                older.data_snapshot(),
-                Err(VfsError::NoSuchDeviceOrAddress)
-            ));
-            assert_eq!(
-                snapshot.read_at(&mut bytes, 0),
-                Err(VfsError::NoSuchDeviceOrAddress)
-            );
-            assert!(matches!(
-                older.install_binding(
-                    FileDataBinding::new(native.clone(), false).unwrap(),
-                    [0; 64],
-                    0,
-                ),
-                Err(VfsError::ResourceBusy)
-            ));
-            // Only the snapshot retains the real open of newer, whose binding
-            // retains the real open of older. Both closes drain outside locks.
-            drop(snapshot);
-            assert_eq!(newer.state.lock().openers, 0);
-            assert!(newer.state.lock().binding.is_none());
-            assert_eq!(older.state.lock().openers, 0);
-            assert!(older.state.lock().binding.is_none());
-            older
-                .install_binding(FileDataBinding::new(native, false).unwrap(), [0; 64], 0)
-                .unwrap();
-        });
+        older.clear_binding().unwrap();
+        assert!(matches!(
+            older.data_snapshot(),
+            Err(VfsError::NoSuchDeviceOrAddress)
+        ));
+        assert_eq!(
+            snapshot.read_at(&mut bytes, 0),
+            Err(VfsError::NoSuchDeviceOrAddress)
+        );
+        assert!(matches!(
+            older.install_binding(
+                FileDataBinding::new(native.clone(), false).unwrap(),
+                [0; 64],
+                0,
+            ),
+            Err(VfsError::ResourceBusy)
+        ));
+        // Only the snapshot retains the real open of newer, whose binding
+        // retains the real open of older. Both closes drain outside locks.
+        drop(snapshot);
+        assert_eq!(newer.state.lock().openers, 0);
+        assert!(newer.state.lock().binding.is_none());
+        assert_eq!(older.state.lock().openers, 0);
+        assert!(older.state.lock().binding.is_none());
+        older
+            .install_binding(FileDataBinding::new(native, false).unwrap(), [0; 64], 0)
+            .unwrap();
     }
 }
