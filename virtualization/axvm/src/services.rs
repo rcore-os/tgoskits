@@ -146,7 +146,7 @@ impl RunServices {
 
     pub(crate) fn write_device(&self, access: &DeviceAccess, value: u64) -> AxVmResult<bool> {
         self.memory
-            .with_access(|memory| self.devices.try_write(access, value, Some(memory)))
+            .with_device_access(|memory| self.devices.try_write(access, value, Some(memory)))
             .map_err(|error| AxVmError::device("acquire guest device memory", error))?
             .map_err(|error| AxVmError::device("write guest device", error))
     }
@@ -178,7 +178,7 @@ impl RunServices {
         }
         let mut failure = None;
         self.memory
-            .with_access(|memory| {
+            .with_device_access(|memory| {
                 self.devices.poll_dma_devices(now, memory, |result| {
                     if let Err(error) = result {
                         failure.get_or_insert(error);

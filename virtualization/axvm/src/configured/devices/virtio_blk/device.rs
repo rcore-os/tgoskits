@@ -352,6 +352,14 @@ impl DeviceModel for VirtioBlkModel {
         }
         let registers = ResourceSlot::new(MMIO_SLOT).expect("static slot is valid");
         let interrupt = ResourceSlot::new(IRQ_SLOT).expect("static slot is valid");
+        // The node states no DMA window. A virtio-mmio node sits on no bus that
+        // could carry `dma-ranges`, this VM exposes no guest IOMMU, and no
+        // trusted guest stage-1 view of these buffers exists yet, so a guest with
+        // a strict instance-DMA contract cannot derive a window from this
+        // binding. The hypervisor side bounds the request path instead: only the
+        // mappings whose RAM this run owned at boot stay reachable for this
+        // device, matched by backing identity and offset, so a revoked address
+        // that another owner re-uses grants nothing.
         DeviceFirmwareSpec::interfaces(
             Some(std::vec![FdtContributionSpec::Conventional(
                 FdtNodeSpec::new("virtio_mmio")
