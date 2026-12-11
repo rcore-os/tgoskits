@@ -14,7 +14,9 @@ ax-driver = { workspace = true, features = ["display"] }
 ax-hal.workspace = true
 ax-lazyinit.workspace = true
 ax-memory-addr.workspace = true
+ax-mm.workspace = true
 ax-task.workspace = true
+axklib.workspace = true
 dma-api.workspace = true
 irq-framework.workspace = true
 log.workspace = true

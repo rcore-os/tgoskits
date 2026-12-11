@@ -1,27 +1,31 @@
 //! CPU-mappable storage for a hardware-coherent native boot display.
 
-use alloc::{boxed::Box, sync::Arc};
-use core::{num::NonZeroUsize, ptr::NonNull};
+use alloc::sync::Arc;
+use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
 use ax_driver::display::GraphicsOwner;
-use ax_memory_addr::{PhysAddrRange, VirtAddr};
+use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
+use ax_mm::SharedBuffer;
+use axklib::dma::DirectPagePlan;
 use dma_api::{
-    CoherentArray, CpuMemoryType, DeviceDma, DmaCoherency, DmaDirection, DmaDomainId, DmaMapping,
-    DmaMemoryAccess, DmaSegment, DmaSharedMappingBacking,
+    DeviceDma, DmaAccessError, DmaCoherency, DmaDirection, DmaDomainId, DmaError, DmaMapping,
 };
 use rdif_display::transaction::DisplayError;
 
 /// An owner of CPU-mappable framebuffer pages. CPU and GPU use compatible
 /// cacheable mappings. The contents are shared bytes, not a Rust slice.
 pub struct SharedFramebuffer {
-    data: CoherentArray<u8>,
-    physical: PhysAddrRange,
-    gate: Arc<DmaMemoryAccess>,
-}
-
-struct BootUploadMemory {
-    owner: Arc<SharedFramebuffer>,
-    segments: [DmaSegment; 1],
+    /// The write-back pages behind the addresses below.
+    ///
+    /// Kept here as well as in the DMA attachment, because a userspace VMA, its
+    /// TLB entries and the boot console keep using these addresses after every
+    /// DMA mapping of the same bytes is released.
+    storage: Arc<SharedBuffer>,
+    /// First physical address of the whole page-aligned allocation.
+    physical_start: PhysAddr,
+    /// Kernel address of the first page, kept as an address value so the owner
+    /// stays `Send + Sync`. The accessor hands out a raw pointer, never a slice.
+    cpu: VirtAddr,
 }
 
 impl SharedFramebuffer {
@@ -31,97 +35,79 @@ impl SharedFramebuffer {
         bytes: NonZeroUsize,
     ) -> Result<(Arc<Self>, DmaMapping), DisplayError> {
         let info = dma.info();
-        // The alias allocator on non-snooping platforms retains a cached
-        // direct map. Do not expose those pages as shared device memory.
+        // Scanout of write-back pages needs a coherent direct device: no
+        // streaming ownership transition covers it, and a non-cacheable or
+        // translated alias is not something this path has proven.
         if info.domain() != DmaDomainId::Direct || info.coherency() != DmaCoherency::Coherent {
             return Err(DisplayError::Unsupported);
         }
-        let page_size = dma.page_size();
-        let length = bytes
-            .get()
-            .checked_next_multiple_of(page_size)
-            .and_then(NonZeroUsize::new)
-            .ok_or(DisplayError::InvalidImage)?;
-        let data = dma
-            .coherent_array_zero_with_align(length.get(), page_size)
+        // The binding, not the allocator, decides where the pages may live. A
+        // binding that reports no verified window cannot place them, so the
+        // request is refused instead of assuming an identity window or moving
+        // the bytes through a bounce buffer.
+        let (windows, constraints) = dma
+            .direct_placement(bytes)
+            .map_err(|_| DisplayError::Unsupported)?;
+        // One whole-page, physically contiguous run, aligned to both the layout
+        // and the device, planned inside the device's own window.
+        let layout = Layout::from_size_align(bytes.get(), PAGE_SIZE_4K)
+            .map_err(|_| DisplayError::InvalidImage)?;
+        // A plan the binding cannot express is a device limitation for this
+        // mode, not a broken boot: report it as unavailable instead of failing
+        // the whole native display.
+        let plan = DirectPagePlan::new(windows, constraints, layout)
+            .map_err(|_| DisplayError::Unsupported)?;
+        // The planner hands over the owner of the pages; nothing has published
+        // their addresses yet.
+        let (pages, _) = plan.allocate().map_err(|_| DisplayError::OutOfMemory)?;
+        // SAFETY: the pages come straight from this allocation, so no page table,
+        // device mapping or other consumer has seen their addresses, and they are
+        // ordinary write-back allocator frames whose kernel direct map already
+        // carries the canonical attributes this owner reports. They are zeroed
+        // before any address leaves the owner.
+        let storage = unsafe { SharedBuffer::from_fresh_pages(pages, bytes) }
             .map_err(|_| DisplayError::OutOfMemory)?;
-        let phys = ax_hal::mem::virt_to_phys(VirtAddr::from(data.as_ptr().as_ptr() as usize));
-        if data.dma_addr().as_u64() != phys.as_usize() as u64 {
-            return Err(DisplayError::InvalidImage);
-        }
-        let physical = PhysAddrRange::from_start_size(phys, length.get());
-        let segments = [DmaSegment::new(data.dma_addr(), length)];
-        let storage = Arc::new(Self {
-            data,
-            physical,
-            gate: Arc::default(),
-        });
-        let backing = Box::new(BootUploadMemory {
-            owner: storage.clone(),
-            segments,
-        });
-        // SAFETY: `dma` came from this exact graphics registration. Its
-        // coherent direct allocation covers the checked physical range.
-        // This private source is its only DMA import. Its published CPU
-        // mappings are cacheable normal memory and never create Rust slices.
+        let storage = Arc::try_new(storage).map_err(|_| DisplayError::OutOfMemory)?;
+        // The planned request is contiguous, so the whole mapping is one run and
+        // its first address describes every page of it.
+        let segment = storage
+            .contiguous_segment()
+            .ok_or(DisplayError::OutOfMemory)?;
+        let framebuffer = Arc::try_new(Self {
+            physical_start: segment.physical_start,
+            cpu: segment.virtual_start,
+            storage: Arc::clone(&storage),
+        })
+        .map_err(|_| DisplayError::OutOfMemory)?;
+        // The attachment is built by the owner of the same pages, so it reports
+        // this exact capability and the sole storage gate. The display pool
+        // therefore imports one registration scope, not a re-derived one.
+        let backing = storage
+            .direct_attachment(dma, DmaDirection::ToDevice)
+            .map_err(|error| match error {
+                DmaAccessError::Dma(DmaError::NoMemory) => DisplayError::OutOfMemory,
+                _ => DisplayError::Unsupported,
+            })?;
+        // SAFETY: `dma` is the capability of this exact graphics registration,
+        // its own windows place the checked physical run, these pages are
+        // ordinary write-back frames, and no mapping of them exists yet.
         let mapping = unsafe { owner.import_shared_display_mapping(backing) }?;
-        Ok((storage, mapping))
+        Ok((framebuffer, mapping))
     }
 
     /// The range to map with normal cacheable CPU attributes. Keep an owner
     /// reference until the VMA, all its aliases, and their TLB entries retire.
     pub fn physical(&self) -> PhysAddrRange {
-        self.physical
+        // `physical_start` and the owner's mapping length describe the same run:
+        // the constructor checked the contiguous segment of the whole mapping.
+        PhysAddrRange::from_start_size(self.physical_start, self.storage.mapped_len())
     }
 
     /// A raw kernel CPU address of the retained shared bytes. Only use it
     /// with bounded operations that support concurrent external accesses.
     /// Do not form Rust references or slices of this storage.
     pub fn cpu_address(&self) -> NonNull<u8> {
-        self.data.as_ptr()
-    }
-}
-
-// SAFETY: The coherent direct allocation is retained by the storage Arc.
-// The physical range was checked against its device address. This owner
-// uses normal cacheable CPU aliases, exposes no Rust byte borrows, and passes
-// device access through the matching display pool and the sole storage gate.
-unsafe impl DmaSharedMappingBacking for BootUploadMemory {
-    fn domain_id(&self) -> DmaDomainId {
-        DmaDomainId::Direct
-    }
-
-    fn cpu_memory_type(&self) -> CpuMemoryType {
-        // `SharedFramebuffer::allocate` accepts only a coherent direct device,
-        // so these write-back pages and the display already observe each
-        // other and the derived maintenance is `NoneRequired`.
-        CpuMemoryType::WriteBack
-    }
-
-    fn direction(&self) -> DmaDirection {
-        DmaDirection::ToDevice
-    }
-
-    fn segments(&self) -> &[DmaSegment] {
-        &self.segments
-    }
-
-    fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
-        &self.owner.gate
-    }
-
-    unsafe fn sync_for_device(&self, _direction: DmaDirection) {
-        // Deliberately empty. The coherent allocation above is the object's
-        // own cacheable memory, the registered device was proved
-        // hardware-coherent, and the derived maintenance is therefore
-        // `NoneRequired`, so this hook is never reached. A fence here would not
-        // be cache maintenance; publishing a scanout still needs the driver's
-        // own publication barrier and completion evidence.
-    }
-
-    unsafe fn sync_for_cpu(&self, _direction: DmaDirection) {
-        // Deliberately empty for the same reason as `sync_for_device`: these
-        // pages stay coherent with the display, so ending an epoch needs no
-        // invalidate and the driver keeps its own completion barrier.
+        NonNull::new(self.cpu.as_usize() as *mut u8)
+            .expect("a retained page run has a non-null kernel address")
     }
 }

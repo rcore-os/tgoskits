@@ -197,9 +197,12 @@ impl DmaAccessPool {
     /// # Safety
     ///
     /// The segments must be accessible by this exact device generation with
-    /// the reported CPU memory type, coherency and permissions; address-domain
-    /// equality alone does not prove accessibility. The caller must not import
-    /// a mapping already exposed to hardware without tracking that access.
+    /// the reported CPU memory type, coherency and permissions. The backing must
+    /// report this generation's own capability: an equal address domain,
+    /// coherency and constraint set describe another capability as well, so
+    /// metadata alone does not prove accessibility and such an import is
+    /// refused. The caller must not import a mapping already exposed to
+    /// hardware without tracking that access.
     pub unsafe fn import_shared_mapping(
         &self,
         backing: Box<dyn DmaSharedMappingBacking>,

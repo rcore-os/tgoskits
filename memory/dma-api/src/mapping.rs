@@ -256,8 +256,21 @@ impl CacheMaintenance {
 /// whose validity depends on exclusive access. CPU access paths must remain
 /// memory-safe even if userspace does not honor the ABI's data synchronization
 /// protocol. Methods may be called in task context on any CPU.
+///
+/// The provider must report through `DmaSharedMappingBacking::device` the exact
+/// capability whose verified translation produced the segment addresses. Device
+/// identity is not metadata: another capability built from the same backend
+/// with an identical domain, coherency and constraints is a different device,
+/// and an import that reports one is refused instead of sharing bytes nobody
+/// proved accessible to that device.
 pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
-    fn domain_id(&self) -> DmaDomainId;
+    /// The verified device capability this mapping was established for.
+    ///
+    /// A generation pool imports only a backing that reports the same
+    /// capability instance it was built from. A clone of that capability,
+    /// including a view with narrower constraints, names the same device; a
+    /// rebuilt capability with equal metadata does not.
+    fn device(&self) -> &DeviceDma;
     fn cpu_memory_type(&self) -> CpuMemoryType;
     fn direction(&self) -> DmaDirection;
     fn segments(&self) -> &[DmaSegment];
@@ -271,6 +284,13 @@ pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
     /// live reads of the same reservation, because a CPU alias may have written
     /// meanwhile. It must run the real clean for the whole mapped range at the
     /// architecture's point of coherency, never a plain fence.
+    ///
+    /// A device-write epoch needs the same clean for a different reason: a dirty
+    /// CPU line evicted after the device wrote would overwrite device data, so
+    /// those bytes have to reach memory before the device owns them. Cleaning
+    /// serves both cases; invalidating would discard CPU data the epoch has not
+    /// handed over yet, and no transition here promises that a CPU write racing
+    /// the device transfer keeps its bytes.
     ///
     /// # Safety
     ///
@@ -293,6 +313,10 @@ pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
     /// writes is released, when the CPU memory is write-back and the device is
     /// non-coherent. It must run the real invalidate for the whole mapped range
     /// at the architecture's point of coherency, never a plain fence.
+    ///
+    /// The transition invalidates without writing back: a line the device
+    /// updated no longer holds only CPU data, so cleaning it here would publish
+    /// stale bytes over the device's.
     ///
     /// # Safety
     ///
@@ -381,13 +405,24 @@ impl DmaMapping {
         scope: &Arc<DeviceDma>,
         backing: Box<dyn DmaSharedMappingBacking>,
     ) -> Result<Self, DmaAccessError> {
+        // Provenance decides first. Domain, coherency and constraints cannot
+        // recognise a device, so a backing that names another capability with
+        // an identical description is refused before any cache policy or shape
+        // is accepted from it.
+        if !scope.same_scope(backing.device()) {
+            return Err(DmaAccessError::WrongOwner);
+        }
         let info = scope.info();
         // Both CPU memory types are usable on either device coherency: the
         // derived maintenance covers write-back bytes behind a non-coherent
         // device, and the provider's safety contract covers the attributes it
         // reports. A caller flag cannot choose the cache policy.
         let cache = CacheMaintenance::derive(backing.cpu_memory_type(), info.coherency());
-        let len = Self::validate_import(info, backing.domain_id(), backing.segments())?;
+        // The capability above is this exact device, so the reported domain is
+        // the generation's own; the remaining checks keep validating the real
+        // translation domain, segment shape and device limits.
+        let len =
+            Self::validate_import(info, backing.device().info().domain(), backing.segments())?;
         let gate = Arc::clone(backing.access_gate());
         let direction = backing.direction();
         Ok(Self(Arc::new(Mapping {

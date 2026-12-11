@@ -602,15 +602,15 @@ fn shared_device_reads_share_the_storage_while_writes_keep_it_alone() {
     let mut write_pool = shared_pool(&dev);
 
     let first = unsafe {
-        first_pool.import_shared_mapping(shared_backing(&storage, DmaDirection::ToDevice))
+        first_pool.import_shared_mapping(shared_backing(&dev, &storage, DmaDirection::ToDevice))
     }
     .unwrap();
     let second = unsafe {
-        second_pool.import_shared_mapping(shared_backing(&storage, DmaDirection::ToDevice))
+        second_pool.import_shared_mapping(shared_backing(&dev, &storage, DmaDirection::ToDevice))
     }
     .unwrap();
     let write = unsafe {
-        write_pool.import_shared_mapping(shared_backing(&storage, DmaDirection::FromDevice))
+        write_pool.import_shared_mapping(shared_backing(&dev, &storage, DmaDirection::FromDevice))
     }
     .unwrap();
 
@@ -689,9 +689,10 @@ fn shared_maintenance_runs_only_for_write_back_bytes_on_a_non_coherent_device() 
         let tracker = Box::leak(Box::new(TrackingDmaOp::new()));
         let dev = device(u64::MAX, coherency, tracker);
         let storage = RecordingSharedStorage::new(256, cpu_memory_type);
-        let mut pool = DmaAccessPool::new(dev, core::num::NonZeroUsize::new(2).unwrap()).unwrap();
+        let mut pool =
+            DmaAccessPool::new(dev.clone(), core::num::NonZeroUsize::new(2).unwrap()).unwrap();
         let mapping = unsafe {
-            pool.import_shared_mapping(shared_backing(&storage, DmaDirection::Bidirectional))
+            pool.import_shared_mapping(shared_backing(&dev, &storage, DmaDirection::Bidirectional))
         }
         .unwrap();
 
@@ -719,10 +720,14 @@ fn imported_mapping_respects_the_device_segment_limit() {
             .constraints()
             .with_max_segments(core::num::NonZeroUsize::new(1).unwrap()),
     );
-    let narrow_pool =
-        DmaAccessPool::new(one_segment, core::num::NonZeroUsize::new(1).unwrap()).unwrap();
+    let narrow_pool = DmaAccessPool::new(
+        one_segment.clone(),
+        core::num::NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
     let rejected = unsafe {
         narrow_pool.import_shared_mapping(shared_backing_segments(
+            &one_segment,
             &storage,
             DmaDirection::ToDevice,
             segments.clone(),
@@ -738,10 +743,14 @@ fn imported_mapping_respects_the_device_segment_limit() {
             .constraints()
             .with_max_segments(core::num::NonZeroUsize::new(2).unwrap()),
     );
-    let mut pool =
-        DmaAccessPool::new(room_for_two, core::num::NonZeroUsize::new(1).unwrap()).unwrap();
+    let mut pool = DmaAccessPool::new(
+        room_for_two.clone(),
+        core::num::NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
     let mapping = unsafe {
         pool.import_shared_mapping(shared_backing_segments(
+            &room_for_two,
             &storage,
             DmaDirection::ToDevice,
             segments.clone(),
@@ -757,9 +766,11 @@ fn imported_mapping_respects_the_device_segment_limit() {
     unsafe { pool.retire_after_stop(&id) }.unwrap();
 
     // A device without a segment bound keeps accepting multi-segment imports.
-    let unbounded_pool = DmaAccessPool::new(dev, core::num::NonZeroUsize::new(1).unwrap()).unwrap();
+    let unbounded_pool =
+        DmaAccessPool::new(dev.clone(), core::num::NonZeroUsize::new(1).unwrap()).unwrap();
     let unbounded = unsafe {
         unbounded_pool.import_shared_mapping(shared_backing_segments(
+            &dev,
             &storage,
             DmaDirection::ToDevice,
             segments,
@@ -770,13 +781,52 @@ fn imported_mapping_respects_the_device_segment_limit() {
 }
 
 #[test]
+fn shared_import_accepts_only_the_capability_that_owns_the_bytes() {
+    let tracker: &'static TrackingDmaOp = Box::leak(Box::new(TrackingDmaOp::new()));
+    // Two capabilities over one backend with identical metadata are still two
+    // devices.
+    let first = device(u64::MAX, DmaCoherency::NonCoherent, tracker);
+    let second = device(u64::MAX, DmaCoherency::NonCoherent, tracker);
+    assert_eq!(first.info(), second.info());
+    let storage = RecordingSharedStorage::new(256, CpuMemoryType::NonCacheable);
+    let mut pool =
+        DmaAccessPool::new(first.clone(), core::num::NonZeroUsize::new(2).unwrap()).unwrap();
+
+    // The bytes were established for `first`, so a view reporting `second` is
+    // not adopted even though domain, coherency and constraints all agree.
+    let rejected = unsafe {
+        pool.import_shared_mapping(shared_backing(&second, &storage, DmaDirection::ToDevice))
+    };
+    assert!(matches!(rejected, Err(DmaAccessError::WrongOwner)));
+
+    // The owning capability is accepted, including a view with narrower
+    // constraints: both name the same device.
+    let narrowed = first.with_constraints(
+        first
+            .info()
+            .constraints()
+            .with_max_segments(core::num::NonZeroUsize::new(1).unwrap()),
+    );
+    let accepted = unsafe {
+        pool.import_shared_mapping(shared_backing(&narrowed, &storage, DmaDirection::ToDevice))
+    }
+    .unwrap();
+    let id = pool
+        .begin_access(&accepted, DmaDirection::ToDevice)
+        .unwrap();
+    assert_eq!(pool.segments(&id).unwrap(), &[storage.segment()][..]);
+    unsafe { pool.retire_after_stop(&id) }.unwrap();
+}
+
+#[test]
 fn shared_mapping_never_exposes_rust_bytes() {
     let (dev, _) = new_tracking_device();
     let storage = RecordingSharedStorage::new(64, CpuMemoryType::NonCacheable);
     let pool = shared_pool(&dev);
-    let mapping =
-        unsafe { pool.import_shared_mapping(shared_backing(&storage, DmaDirection::ToDevice)) }
-            .unwrap();
+    let mapping = unsafe {
+        pool.import_shared_mapping(shared_backing(&dev, &storage, DmaDirection::ToDevice))
+    }
+    .unwrap();
 
     assert!(matches!(
         mapping.with_cpu_bytes(|bytes| bytes.len()),

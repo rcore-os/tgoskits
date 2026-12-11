@@ -445,27 +445,34 @@ impl RecordingSharedStorage {
 ///
 /// It records the cache-maintenance hooks instead of running hardware cache
 /// operations, so the DMA API can be exercised without a cache controller.
+///
+/// The fixture reports the capability that created the importing pool, which is
+/// what a real provider does: it was handed the device by the same owner.
 pub struct RecordingSharedBacking {
+    device: DeviceDma,
     storage: Arc<RecordingSharedStorage>,
     segments: Vec<DmaSegment>,
     direction: DmaDirection,
 }
 
-/// Creates one device view of `storage` for the given direction.
+/// Creates one device view of `storage` for `device` in the given direction.
 pub fn shared_backing(
+    device: &DeviceDma,
     storage: &Arc<RecordingSharedStorage>,
     direction: DmaDirection,
 ) -> Box<dyn DmaSharedMappingBacking> {
-    shared_backing_segments(storage, direction, vec![storage.segment()])
+    shared_backing_segments(device, storage, direction, vec![storage.segment()])
 }
 
 /// Creates one device view over the given real segments of `storage`.
 pub fn shared_backing_segments(
+    device: &DeviceDma,
     storage: &Arc<RecordingSharedStorage>,
     direction: DmaDirection,
     segments: Vec<DmaSegment>,
 ) -> Box<dyn DmaSharedMappingBacking> {
     Box::new(RecordingSharedBacking {
+        device: device.clone(),
         storage: Arc::clone(storage),
         segments,
         direction,
@@ -476,8 +483,8 @@ pub fn shared_backing_segments(
 // gate, reports the attributes of its single segment at a stable address, and
 // never hands those bytes out as a Rust reference or slice.
 unsafe impl DmaSharedMappingBacking for RecordingSharedBacking {
-    fn domain_id(&self) -> DmaDomainId {
-        DmaDomainId::Direct
+    fn device(&self) -> &DeviceDma {
+        &self.device
     }
 
     fn cpu_memory_type(&self) -> CpuMemoryType {
