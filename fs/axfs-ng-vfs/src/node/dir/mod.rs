@@ -297,13 +297,14 @@ pub trait DirNodeOps: NodeOps {
         None
     }
 
-    /// Optional owner-bound admission for a missing native name. The owner
+    /// Optional owner-bound admission for an exact expected or missing name. The owner
     /// must retain canonical identity and arbitrate all namespace writers,
     /// including callers that do not enter through this VFS directory cache.
-    fn observe_native_missing(
+    fn observe_native_name(
         &self,
         _name: ValidatedName<'_>,
-    ) -> Result<Option<Box<dyn crate::NativeMissingObservationOps>>, crate::TerminalSlotError> {
+        _expected: Option<&DirEntry>,
+    ) -> Result<Option<Box<dyn crate::NativeNameObservationOps>>, crate::TerminalSlotError> {
         Ok(None)
     }
 
@@ -902,8 +903,16 @@ impl DirNode {
         installed.into_result()
     }
 
-    pub(crate) fn publish_native_entry(&self, name: &str, entry: DirEntry) -> Option<DirEntry> {
+    pub(crate) fn publish_native_entry(
+        &self,
+        name: &str,
+        entry: DirEntry,
+        previous: Option<&DirEntry>,
+    ) -> Option<DirEntry> {
         let names = self.lock_names();
+        if let Some(previous) = previous {
+            previous.disconnect();
+        }
         let retired = self.install_committed(name.into(), entry);
         drop(names);
         retired

@@ -38,7 +38,7 @@ struct ReservedName {
 pub(crate) struct SlotReservation<'a> {
     directory: &'a DirNode,
     name: ValidatedName<'a>,
-    native: Option<crate::NativeMissingLease>,
+    native: Option<crate::NativeNameLease>,
 }
 
 impl Drop for SlotReservation<'_> {
@@ -117,7 +117,7 @@ impl DirNode {
     pub(crate) fn reserve_native_slot<'a>(
         &'a self,
         name: ValidatedName<'a>,
-        native: crate::NativeMissingLease,
+        native: crate::NativeNameLease,
     ) -> Result<SlotReservation<'a>, TerminalSlotError> {
         Ok(SlotReservation {
             directory: self,

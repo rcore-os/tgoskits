@@ -1,7 +1,8 @@
-//! Canonical directory claims shared by native writers and borrowed consumers.
+//! Canonical name claims shared by native writers and composite consumers.
 
 use axfs_ng_vfs::{
-    InstalledEntry, NativeMissingLeaseOps, NativeMissingObservationOps, TerminalSlotError,
+    InstalledEntry, NativeDirectoryIdentity, NativeNameLeaseOps, NativeNameLeases,
+    NativeNameObservationOps, TerminalSlotError,
 };
 
 use super::*;
@@ -10,6 +11,8 @@ pub(super) struct NameClaim {
     node: Arc<MemoryNode>,
     name: String,
     identity: Arc<()>,
+    expected: Option<DirEntry>,
+    _directory: Option<DirectoryObservation>,
 }
 
 impl NameClaim {
@@ -31,52 +34,121 @@ impl NameClaim {
             node,
             name: owned_name,
             identity,
+            expected: None,
+            _directory: None,
         })
     }
 }
 
 impl Drop for NameClaim {
     fn drop(&mut self) {
-        let retired = {
-            let mut names = self
-                .node
-                .inode
-                .as_dir()
-                .expect("claimed directory")
-                .entries
-                .lock_irqsave();
-            names.claims.remove_entry(&self.name)
-        };
+        let retired = self
+            .node
+            .inode
+            .as_dir()
+            .expect("claimed directory")
+            .entries
+            .lock_irqsave()
+            .claims
+            .remove_entry(&self.name);
         drop(retired);
     }
 }
 
-struct MissingObservation {
-    node: Arc<MemoryNode>,
-    name: String,
+struct DirectoryObservation(Arc<Inode>);
+
+impl DirectoryObservation {
+    fn acquire(inode: Arc<Inode>) -> VfsResult<Self> {
+        {
+            let mut names = inode.as_dir()?.entries.lock_irqsave();
+            if names.retiring {
+                return Err(VfsError::NotFound);
+            }
+            names.observers += 1;
+        }
+        Ok(Self(inode))
+    }
 }
 
-impl NativeMissingObservationOps for MissingObservation {
-    fn reserve(self: Box<Self>) -> Result<Box<dyn NativeMissingLeaseOps>, TerminalSlotError> {
-        let claim =
-            NameClaim::acquire(self.node, &self.name).map_err(TerminalSlotError::Rejected)?;
-        let missing = !claim
-            .node
-            .inode
+impl Drop for DirectoryObservation {
+    fn drop(&mut self) {
+        self.0
             .as_dir()
-            .map_err(TerminalSlotError::Rejected)?
+            .expect("observed directory")
             .entries
             .lock_irqsave()
-            .contains_key(self.name.as_str());
-        if !missing {
-            return Err(TerminalSlotError::Reobserve);
+            .observers -= 1;
+    }
+}
+
+struct NameObservation {
+    node: Arc<MemoryNode>,
+    name: String,
+    expected: Option<DirEntry>,
+}
+
+fn matches(names: &DirectoryNames, name: &str, expected: Option<&DirEntry>) -> bool {
+    match (names.get(name), expected) {
+        (None, None) => true,
+        (Some(native), Some(expected)) => native
+            .published
+            .as_ref()
+            .is_some_and(|entry| entry.points_to(expected)),
+        _ => false,
+    }
+}
+
+impl NativeNameObservationOps for NameObservation {
+    fn owner(&self) -> Option<NativeDirectoryIdentity> {
+        Some(
+            self.node
+                .inode
+                .as_dir()
+                .expect("observed directory")
+                .identity
+                .clone(),
+        )
+    }
+
+    fn reserve(
+        &self,
+        _: &mut NativeNameLeases,
+    ) -> Result<Box<dyn NativeNameLeaseOps>, TerminalSlotError> {
+        let mut claim = NameClaim::acquire(self.node.clone(), &self.name)
+            .map_err(TerminalSlotError::Rejected)?;
+        {
+            let names = claim
+                .node
+                .inode
+                .as_dir()
+                .map_err(TerminalSlotError::Rejected)?
+                .entries
+                .lock_irqsave();
+            if !matches(&names, &self.name, self.expected.as_ref()) {
+                return Err(TerminalSlotError::Reobserve);
+            }
+        }
+        claim.expected = self.expected.clone();
+        if let Some(expected) = &self.expected
+            && expected.is_dir()
+        {
+            let node = expected
+                .downcast::<MemoryNode>()
+                .map_err(TerminalSlotError::Rejected)?;
+            claim._directory = Some(
+                DirectoryObservation::acquire(node.inode.clone())
+                    .map_err(TerminalSlotError::Rejected)?,
+            );
         }
         Ok(Box::new(claim))
     }
 }
 
-impl NativeMissingLeaseOps for NameClaim {
+impl NativeNameLeaseOps for NameClaim {
     fn create_regular(&self, attr: CreateAttr) -> Result<InstalledEntry, TerminalSlotError> {
+        if self.expected.is_some() {
+            return Err(TerminalSlotError::Rejected(VfsError::InvalidInput));
+        }
         let entry = self
             .node
             .create_claimed(self, CreateSpec::Regular, attr)
@@ -86,10 +158,30 @@ impl NativeMissingLeaseOps for NameClaim {
             status: Ok(()),
         })
     }
+
+    fn replace_whiteout(&self, attr: CreateAttr) -> Result<InstalledEntry, TerminalSlotError> {
+        let expected = self
+            .expected
+            .as_ref()
+            .ok_or(TerminalSlotError::Rejected(VfsError::InvalidInput))?;
+        let metadata = expected.metadata().map_err(TerminalSlotError::Rejected)?;
+        if metadata.node_type != NodeType::CharacterDevice
+            || metadata.rdev != axfs_ng_vfs::DeviceId::new(0, 0)
+        {
+            return Err(TerminalSlotError::Rejected(VfsError::InvalidInput));
+        }
+        let entry = self
+            .node
+            .install_claimed(self, CreateSpec::Regular, attr)
+            .map_err(TerminalSlotError::Rejected)?;
+        Ok(InstalledEntry {
+            entry,
+            status: Ok(()),
+        })
+    }
 }
 
-// Releases only an unlinked prepared inode. Namespace publication adds its
-// InodeRef before this owner retires, so committed objects are never undone.
+// Only the operation's unlinked preparation is reclaimed, never its publication.
 struct PreparedInode {
     fs: Arc<MemoryFs>,
     inode: Arc<Inode>,
@@ -102,10 +194,11 @@ impl Drop for PreparedInode {
 }
 
 impl MemoryNode {
-    pub(super) fn observe_missing(
+    pub(super) fn observe_name(
         &self,
         name: &str,
-    ) -> Result<Option<Box<dyn NativeMissingObservationOps>>, TerminalSlotError> {
+        expected: Option<&DirEntry>,
+    ) -> Result<Option<Box<dyn NativeNameObservationOps>>, TerminalSlotError> {
         if self.fs.ordered_names.is_none() {
             return Ok(None);
         }
@@ -116,19 +209,17 @@ impl MemoryNode {
                 .map_err(TerminalSlotError::Rejected)?
                 .entries
                 .lock_irqsave();
-            if names.retiring {
-                return Err(TerminalSlotError::Reobserve);
-            }
-            if names.contains_key(name) {
+            if names.retiring || !matches(&names, name, expected) {
                 return Err(TerminalSlotError::Reobserve);
             }
         }
-        Ok(Some(Box::new(MissingObservation {
+        Ok(Some(Box::new(NameObservation {
             node: self
                 .self_ref
                 .upgrade()
                 .ok_or(TerminalSlotError::Rejected(VfsError::BadState))?,
             name: name.to_owned(),
+            expected: expected.cloned(),
         })))
     }
 
@@ -136,9 +227,19 @@ impl MemoryNode {
         NameClaim::acquire(self.self_ref.upgrade().ok_or(VfsError::BadState)?, name)
     }
 
-    /// Prepares the exact object before taking the native publication lock.
-    /// The same name claim is used by ordinary native create and strong create.
     pub(super) fn create_claimed(
+        &self,
+        claim: &NameClaim,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<DirEntry> {
+        if claim.expected.is_some() {
+            return Err(VfsError::InvalidInput);
+        }
+        self.install_claimed(claim, spec, attr)
+    }
+
+    fn install_claimed(
         &self,
         claim: &NameClaim,
         spec: CreateSpec<'_>,
@@ -150,7 +251,7 @@ impl MemoryNode {
         let dir = self.inode.as_dir()?;
         {
             let names = dir.entries.lock_irqsave();
-            if names.contains_key(claim.name.as_str()) {
+            if !matches(&names, &claim.name, claim.expected.as_ref()) {
                 return Err(VfsError::AlreadyExists);
             }
         }
@@ -165,18 +266,14 @@ impl MemoryNode {
                 TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
             )?,
         };
-        let inode = &prepared.inode;
-        let entry = self.new_entry(&claim.name, node_type, inode.clone())?;
+        let entry = self.new_entry(&claim.name, node_type, prepared.inode.clone())?;
         let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        let mut native = InodeRef::new(self.fs.clone(), inode.ino, node_type, cookie);
-        // A reader arriving between native installation and VFS publication
-        // must receive this same object, not rebuild a competing dentry.
-        // Unordered callers still use legacy rename wrappers. Only the
-        // ordered publication path preserves this object's binding on move.
+        let mut native = InodeRef::new(self.fs.clone(), prepared.inode.ino, node_type, cookie);
         if self.fs.ordered_names.is_some() {
             native.published = Some(entry.downgrade());
         }
         let key: FileName = claim.name.as_str().into();
+        let retired;
         {
             let mut names = dir.entries.lock_irqsave();
             if names.retiring
@@ -187,23 +284,24 @@ impl MemoryNode {
             {
                 return Err(VfsError::BadState);
             }
-            if names.contains_key(claim.name.as_str()) {
+            if !matches(&names, &claim.name, claim.expected.as_ref()) {
                 return Err(VfsError::AlreadyExists);
             }
-            names.insert(key, native);
+            // Missing insertion and expected-whiteout replacement each have
+            // one native publication. No fallible step follows this point.
+            retired = names.insert(key, native);
         }
-        // No fallible step follows native installation.
+        drop(retired);
         Ok(entry)
     }
 }
 
-/// Deletion checks and retirement share the directory's claim boundary.
 pub(super) fn retire_directory(inode: &Inode) -> VfsResult<()> {
     if let NodeContent::Dir(dir) = &inode.content {
         let mut names = dir
             .entries
             .lock_irqsave_nested(TMPFS_NESTED_DIR_ENTRIES_SUBCLASS);
-        if !names.claims.is_empty() {
+        if !names.claims.is_empty() || names.observers != 0 {
             return Err(VfsError::ResourceBusy);
         }
         if names.len() > 2 {

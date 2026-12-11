@@ -364,12 +364,9 @@ fn scoped_create_follows_the_retained_ordinary_ext4_link() {
             "alias/file",
             &AllowAllPolicy,
             ResolveFlags::BENEATH,
-            context.link_resolver().as_mut(),
+            &mut ax_fs_ng::DefaultLinkResolver as &mut dyn ax_fs_ng::LinkResolver,
         )
-        .unwrap()
-    else {
-        panic!("expected an ordinary ext4 file");
-    };
+        .unwrap();
     let file = opened.into_file().unwrap();
     assert!(
         created

@@ -1480,3 +1480,52 @@ fn native_name_lease_arbitrates_alias_writers_and_releases_its_slot() {
     drop(discarded);
     alias.create("unused", CreateSpec::Regular, ATTR).unwrap();
 }
+
+#[test]
+fn native_expected_entries_and_alias_roles_keep_exact_shared_claims() {
+    use axfs_ng_vfs::{MetadataUpdate, NativeNameLeases};
+
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let directory = root
+        .create("directory", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let at = root.create("alias", CreateSpec::Directory, ATTR).unwrap();
+    let alias = at.bind_mount(&directory, false).unwrap().root_location();
+    let observation = root
+        .observe_native_name("directory", Some(&directory))
+        .unwrap()
+        .unwrap();
+    let mut names = NativeNameLeases::new();
+    let expected = names.reserve(&observation).unwrap();
+    assert_eq!(
+        directory.update_metadata(MetadataUpdate {
+            owner: Some((1, 1)),
+            ..Default::default()
+        }),
+        Err(VfsError::ResourceBusy)
+    );
+    assert_eq!(
+        root.rename("directory", &root, "moved"),
+        Err(VfsError::ResourceBusy)
+    );
+    let first = names
+        .reserve(&directory.observe_native_missing("new").unwrap().unwrap())
+        .unwrap();
+    let second = names
+        .reserve(&alias.observe_native_missing("new").unwrap().unwrap())
+        .unwrap();
+    let (installed, status) = first.create_regular(ATTR).unwrap();
+    status.unwrap();
+    assert!(
+        alias
+            .lookup_no_follow("new")
+            .unwrap()
+            .entry()
+            .ptr_eq(installed.entry())
+    );
+    // Each role retains its own physical mount relation despite deduplication.
+    assert!(matches!(at.unmount(), Err(VfsError::ResourceBusy)));
+    drop((first, second, expected, names));
+    directory.unlink("new", false).unwrap();
+    root.rename("directory", &root, "moved").unwrap();
+}

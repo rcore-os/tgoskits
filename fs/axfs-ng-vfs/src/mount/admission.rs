@@ -308,6 +308,23 @@ pub(super) struct TerminalRelations {
 }
 
 impl TerminalRelations {
+    /// Only an already-validated actual walk may reuse these physical
+    /// reservations; this is not permission to skip a fresh role's topology.
+    pub(super) fn protects_name(
+        &self,
+        parent: &Location,
+        name: &str,
+        expected: Option<&Location>,
+    ) -> bool {
+        let contains = |wanted: &CoverSlot| {
+            self.covers
+                .iter()
+                .any(|(mount, slot)| Arc::ptr_eq(mount, parent.mountpoint()) && slot == wanted)
+        };
+        contains(&CoverSlot::Name(parent.entry().id(), name.into()))
+            && expected.is_none_or(|entry| contains(&CoverSlot::Entry(entry.mount_key())))
+    }
+
     /// Validates the actual parent/anchor/child edges and reserves those
     /// relations and the cover slots of the observed dentry bindings.
     pub(super) fn acquire_locked(
