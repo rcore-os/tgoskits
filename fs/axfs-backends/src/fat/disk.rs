@@ -116,6 +116,10 @@ impl SeekableDiskFlusher {
         self.state.lock().dev.is_read_only()
     }
 
+    pub(super) fn flush_metadata_buffer(&self) -> FsBlockResult<()> {
+        self.state.lock().flush_buffer()
+    }
+
     pub fn flush(&self) -> FsBlockResult<()> {
         self.state.lock().sync()
     }

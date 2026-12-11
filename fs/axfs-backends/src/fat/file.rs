@@ -57,7 +57,7 @@ impl NodeOps for FatFileNode {
     fn metadata(&self) -> VfsResult<Metadata> {
         let fs = self.fs.lock();
         let file = self.inner.borrow(&fs);
-        Ok(file_metadata(&fs, file, NodeType::RegularFile))
+        Ok(file_metadata(&fs, file, NodeType::RegularFile, self.inode))
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {

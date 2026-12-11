@@ -7,8 +7,8 @@ use core::marker::PhantomPinned;
 use ax_block::{BlockDevice, block::BlockRegion};
 use ax_sync::{Mutex, MutexGuard};
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, FilesystemCapabilities, FilesystemOps, Reference, StatFs, VfsDomain,
-    VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
+    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsDomain, VfsError, VfsResult,
+    WeakDirEntry, path::MAX_NAME_LEN,
 };
 use slab::Slab;
 
@@ -22,10 +22,25 @@ use super::{
 pub struct FatFilesystemInner {
     pub inner: ff::FileSystem,
     inode_allocator: Slab<()>,
+    namespace_uncertain: bool,
     _pinned: PhantomPinned,
 }
 
 impl FatFilesystemInner {
+    pub(super) fn check_namespace(&self) -> VfsResult<()> {
+        if self.namespace_uncertain {
+            Err(VfsError::Io)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn quarantine_namespace(&mut self) {
+        // A partial write can expose a different SFN alias. Until remount,
+        // do not authenticate any name by guessing which aliases changed.
+        self.namespace_uncertain = true;
+    }
+
     pub(crate) fn alloc_inode(&mut self) -> u64 {
         self.inode_allocator.insert(()) as u64 + 1
     }
@@ -57,6 +72,7 @@ impl FatFilesystem {
         let inner = FatFilesystemInner {
             inner: ff::FileSystem::new(disk, fatfs::FsOptions::new()).map_err(into_vfs_err)?,
             inode_allocator: Slab::new(),
+            namespace_uncertain: false,
             _pinned: PhantomPinned,
         };
         let result = Arc::new_cyclic(|self_ref| Self {
@@ -79,6 +95,12 @@ impl FatFilesystem {
     pub(crate) fn lock(&self) -> MutexGuard<'_, FatFilesystemInner> {
         self.inner.lock()
     }
+
+    pub(super) fn flush_metadata_buffer(&self, _state: &FatFilesystemInner) -> VfsResult<()> {
+        self.disk_flusher
+            .flush_metadata_buffer()
+            .map_err(ax_fs_ng::block_error_to_vfs_error)
+    }
 }
 
 impl FilesystemOps for FatFilesystem {
@@ -88,10 +110,6 @@ impl FilesystemOps for FatFilesystem {
 
     fn name(&self) -> &str {
         "vfat"
-    }
-
-    fn capabilities(&self) -> FilesystemCapabilities {
-        FilesystemCapabilities::LEGACY_SCOPED_CREATE
     }
 
     fn is_readonly(&self) -> bool {
