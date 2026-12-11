@@ -18,6 +18,8 @@ use super::{
     Inode, LocatedInode, into_vfs_err,
 };
 
+mod create;
+pub use create::RegularCreateOutcome;
 mod cursor;
 use cursor::{
     core_to_vfs_directory_cursor, normalize_directory_cursor, vfs_to_core_directory_cursor,

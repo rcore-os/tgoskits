@@ -98,6 +98,7 @@ impl FsBlockDevice for SharedMemoryDevice {
         if self.read_only {
             return Err(BlockError::Io);
         }
+        namespace::observe_create_device_write(block_id, buf.len())?;
         writeback::observe_device_write()?;
         write::observe_device_write(block_id, buf.len())?;
         let start = usize::try_from(block_id)
@@ -129,6 +130,10 @@ impl FsBlockDevice for SharedMemoryDevice {
 pub(super) fn observe_ext4_lock_attempt() {
     metadata::inspect_ext4_lock();
     inode_io::inspect_ext4_lock();
+}
+
+pub(super) fn observe_create_pin() -> rsext4::Ext4Result<()> {
+    namespace::observe_create_pin()
 }
 
 fn formatted_test_storage() -> (Arc<StdMutex<Vec<u8>>>, Arc<AtomicUsize>) {
