@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -291,6 +292,204 @@ static int assert_cwd_matches(const char *expected, const char *context)
     return 0;
 }
 
+struct clone_fs_args {
+    int ready_write;
+    int go_read;
+    const char *initial_dir;
+    const char *target_dir;
+};
+
+static int clone_fs_child(void *arg)
+{
+    struct clone_fs_args *ctx = arg;
+    int failed = 0;
+
+    if (assert_cwd_matches(ctx->initial_dir, "CLONE_FS child before parent fchdir") < 0) {
+        failed = 1;
+    }
+    char ready = failed ? 'F' : 'R';
+    if (write(ctx->ready_write, &ready, 1) != 1) {
+        failed = 1;
+    }
+    close(ctx->ready_write);
+
+    char go = 0;
+    if (read(ctx->go_read, &go, 1) != 1 || go != 'G') {
+        failed = 1;
+    }
+    close(ctx->go_read);
+
+    if (!failed) {
+        if (assert_cwd_matches(ctx->target_dir, "CLONE_FS child after parent fchdir") < 0) {
+            failed = 1;
+        }
+    }
+    if (!failed) {
+        struct stat st;
+        if (stat("/proc/self/cwd", &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "FAIL: stat(/proc/self/cwd) failed in CLONE_FS child: %s\n",
+                    strerror(errno));
+            failed = 1;
+        } else if (chdir("/proc/self/cwd") != 0) {
+            fprintf(stderr, "FAIL: chdir(/proc/self/cwd) failed in CLONE_FS child: %s\n",
+                    strerror(errno));
+            failed = 1;
+        }
+    }
+    return failed;
+}
+
+static int test_fchdir_clone_fs(const char *initial_dir, const char *target_dir, int target_fd)
+{
+    int ready_pipe[2] = {-1, -1};
+    int go_pipe[2] = {-1, -1};
+    unsigned char *stack = malloc(1 << 20);
+    int failed = 0;
+
+    if (!stack || pipe(ready_pipe) != 0 || pipe(go_pipe) != 0) {
+        perror("FAIL: prepare CLONE_FS fchdir test");
+        failed = 1;
+        goto cleanup;
+    }
+
+    struct clone_fs_args args = {
+        .ready_write = ready_pipe[1],
+        .go_read = go_pipe[0],
+        .initial_dir = initial_dir,
+        .target_dir = target_dir,
+    };
+
+    fflush(NULL);
+    pid_t child = clone(clone_fs_child, stack + (1 << 20), CLONE_FS | SIGCHLD, &args);
+    if (child < 0) {
+        perror("FAIL: clone(CLONE_FS | SIGCHLD)");
+        failed = 1;
+        goto cleanup;
+    }
+    close(ready_pipe[1]);
+    ready_pipe[1] = -1;
+    close(go_pipe[0]);
+    go_pipe[0] = -1;
+
+    char ready = 0;
+    if (read(ready_pipe[0], &ready, 1) != 1 || ready != 'R') {
+        fprintf(stderr, "FAIL: CLONE_FS child did not reach ready state (got '%c')\n", ready);
+        failed = 1;
+    }
+    if (!failed && syscall(SYS_fchdir, target_fd) != 0) {
+        perror("FAIL: parent fchdir during CLONE_FS test");
+        failed = 1;
+    }
+    if (!failed && assert_cwd_matches(target_dir, "parent after CLONE_FS fchdir") < 0) {
+        failed = 1;
+    }
+    if (!failed) {
+        char proc_child_cwd[64];
+        char buf[PATH_MAX];
+        snprintf(proc_child_cwd, sizeof(proc_child_cwd), "/proc/%d/cwd", (int)child);
+        if (readlink_to(proc_child_cwd, buf, sizeof(buf)) < 0) {
+            failed = 1;
+        } else if (strcmp(buf, target_dir) != 0) {
+            fprintf(stderr, "FAIL: %s -> '%s' after parent fchdir (expected '%s')\n",
+                    proc_child_cwd, buf, target_dir);
+            failed = 1;
+        }
+    }
+
+    char go = failed ? 'X' : 'G';
+    if (write(go_pipe[1], &go, 1) != 1) {
+        perror("FAIL: signal CLONE_FS child");
+        failed = 1;
+    }
+    close(go_pipe[1]);
+    go_pipe[1] = -1;
+
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: CLONE_FS child failed after shared fchdir\n");
+        failed = 1;
+    }
+
+cleanup:
+    if (ready_pipe[0] >= 0) close(ready_pipe[0]);
+    if (ready_pipe[1] >= 0) close(ready_pipe[1]);
+    if (go_pipe[0] >= 0) close(go_pipe[0]);
+    if (go_pipe[1] >= 0) close(go_pipe[1]);
+    free(stack);
+    return failed;
+}
+
+static int test_fchdir_deleted_dir(const char *base_dir)
+{
+    char del_dir[PATH_MAX];
+    char expected[PATH_MAX + 16];
+    char buf[PATH_MAX + 16];
+    int del_fd = -1;
+    int failed = 0;
+    int recreated = 0;
+
+    snprintf(del_dir, sizeof(del_dir), "%s/deleted-dir", base_dir);
+    snprintf(expected, sizeof(expected), "%s (deleted)", del_dir);
+
+    if (mkdir(del_dir, 0755) != 0) {
+        perror("FAIL: mkdir deleted-dir");
+        return 1;
+    }
+    del_fd = open(del_dir, O_RDONLY | O_DIRECTORY);
+    if (del_fd < 0) {
+        perror("FAIL: open deleted-dir");
+        rmdir(del_dir);
+        return 1;
+    }
+    if (rmdir(del_dir) != 0) {
+        perror("FAIL: rmdir deleted-dir while fd open");
+        failed = 1;
+        goto cleanup;
+    }
+    if (syscall(SYS_fchdir, del_fd) != 0) {
+        perror("FAIL: fchdir(deleted dir fd)");
+        failed = 1;
+        goto cleanup;
+    }
+    if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (strcmp(buf, expected) != 0) {
+        fprintf(stderr, "FAIL: /proc/self/cwd after rmdir+fchdir -> '%s' (expected '%s')\n",
+                buf, expected);
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (mkdir(del_dir, 0755) != 0) {
+        perror("FAIL: recreate deleted-dir with same name");
+        failed = 1;
+        goto cleanup;
+    }
+    recreated = 1;
+    if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (strcmp(buf, expected) != 0) {
+        fprintf(stderr,
+                "FAIL: /proc/self/cwd after recreating same name -> '%s' (expected '%s')\n",
+                buf, expected);
+        failed = 1;
+        goto cleanup;
+    }
+
+cleanup:
+    if (chdir(base_dir) != 0) {
+        perror("FAIL: restore cwd after deleted-dir fchdir test");
+        failed = 1;
+    }
+    if (del_fd >= 0) close(del_fd);
+    if (recreated) rmdir(del_dir);
+    return failed;
+}
+
 static int test_fchdir_unprivileged_eacces(const char *nox_path, const char *expected_cwd)
 {
     if (geteuid() == 0) {
@@ -451,6 +650,20 @@ static int test_fchdir(void)
         goto cleanup;
     }
     if (assert_cwd_matches(base, "after fchdir(O_PATH|O_DIRECTORY)") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (test_fchdir_clone_fs(base, sub, sub_fd) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (syscall(SYS_fchdir, base_path_fd) != 0) {
+        perror("FAIL: restore base cwd after CLONE_FS test");
+        failed = 1;
+        goto cleanup;
+    }
+    if (test_fchdir_deleted_dir(base) != 0) {
         failed = 1;
         goto cleanup;
     }

@@ -32,12 +32,20 @@ use crate::{
 // FusionIO/directFS atomic-write toggle used by MySQL.
 const DFS_IOCTL_ATOMIC_WRITE_SET: u32 = 0x4004_9502;
 
+/// Returns an owned snapshot of the active task's filesystem context without
+/// holding the context mutex across subsequent VFS lookups.
+pub fn current_fs_context_snapshot() -> FsContext {
+    ax_fs_ng::vfs::current_fs_context().lock().clone()
+}
+
+/// Captures a snapshot of the task's filesystem context before invoking VFS
+/// operations so the context mutex stays a leaf lock and cannot self-deadlock
+/// when resolving procfs symlinks such as `/proc/self/cwd`.
 pub fn with_fs<R>(
     dirfd: c_int,
     f: impl FnOnce(&mut FsContext) -> StarryResult<R>,
 ) -> StarryResult<R> {
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mut fs = fs_context.lock();
+    let mut fs = current_fs_context_snapshot();
     if dirfd == AT_FDCWD {
         f(&mut fs)
     } else {
@@ -51,8 +59,7 @@ pub(crate) fn with_fs_snapshot<R>(
     dirfd: c_int,
     f: impl FnOnce(&FsContext) -> StarryResult<R>,
 ) -> StarryResult<R> {
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let fs = fs_context.lock().clone();
+    let fs = current_fs_context_snapshot();
     if dirfd == AT_FDCWD {
         f(&fs)
     } else {

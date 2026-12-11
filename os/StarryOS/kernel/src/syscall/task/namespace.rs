@@ -42,7 +42,6 @@ fn join_mount_namespace(
     }
     exclusive_fs_context()?.lock().set_mount_namespace(namespace)?;
     thread.proc_data.set_root_path("/".into());
-    thread.proc_data.set_cwd_path("/".into());
     Ok(())
 }
 

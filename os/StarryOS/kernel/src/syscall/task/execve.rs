@@ -9,7 +9,6 @@ use core::{
     mem::size_of,
 };
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_runtime::hal::cpu::user::UserContext;
 use axfs_ng_vfs::Location;
 use kernel_elf_parser::AuxType;
@@ -108,7 +107,7 @@ pub fn sys_execve(
                 .clone(),
         }
     } else {
-        current_fs_context().lock().resolve(&path)?
+        crate::file::current_fs_context_snapshot().resolve(&path)?
     };
     do_execve(current, uctx, loc, path, argv, envp)
 }

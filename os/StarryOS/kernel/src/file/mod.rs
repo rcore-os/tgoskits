@@ -35,7 +35,7 @@ use core::{
     time::Duration,
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, OpenOptions, current_fs_context};
+use ax_fs_ng::vfs::{FileBackend, FileFlags, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FilesystemId, Location};
@@ -55,8 +55,8 @@ pub(crate) use self::{
 };
 pub use self::{
     fs::{
-        Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, resolve_at_checked,
-        resolve_at_with_boundary_checked, resolve_fd, with_fs,
+        Directory, File, ResolveAtResult, current_fs_context_snapshot, metadata_to_kstat,
+        resolve_at, resolve_at_checked, resolve_at_with_boundary_checked, resolve_fd, with_fs,
     },
     io_uring::IoUring,
     net::Socket,
@@ -1031,8 +1031,7 @@ pub fn close_all_fds() {
 
 pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
     assert_eq!(fd_table.count(), 0);
-    let fs_context = current_fs_context();
-    let cx = fs_context.lock();
+    let cx = current_fs_context_snapshot();
     let open = |options: &mut OpenOptions, flags| {
         StarryResult::Ok(Arc::new(File::open_device(
             options.open(&cx, "/dev/console")?.into_file()?,

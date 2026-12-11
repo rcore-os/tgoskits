@@ -1690,7 +1690,6 @@ fn futex_publication_guard_is_transactional_for_test() -> bool {
                 Arc::new(Vec::new()),
                 Vec::new(),
                 String::from("/"),
-                String::from("/"),
             ),
             mm,
             Arc::default(),

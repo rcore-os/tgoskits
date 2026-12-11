@@ -3,7 +3,6 @@ use alloc::{
     sync::Arc,
 };
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
@@ -55,7 +54,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
     let mut selected = None;
     for candidate in paths {
-        let Ok(loc) = current_fs_context().lock().resolve(candidate) else {
+        let Ok(loc) = crate::file::current_fs_context_snapshot().resolve(candidate) else {
             continue;
         };
         let mut builder =
@@ -130,7 +129,6 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
                 Arc::new(args.to_vec()),
                 Arc::new(envs.to_vec()),
                 auxv,
-                "/".to_string(),
                 "/".to_string(),
             ),
             MmHandle::from_arc(Arc::new(Mutex::new(uspace)))

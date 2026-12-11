@@ -49,7 +49,7 @@ pub fn mount_all() -> StarryResult<()> {
     info!("Initialize pseudofs...");
 
     let fs_context = current_fs_context();
-    let fs = fs_context.lock();
+    let fs = fs_context.lock().clone();
     usbfs::init();
     let root_mount_device = fs.root_dir().mountpoint().device();
     let devtmpfs = dev::new_devfs(root_mount_device)?;

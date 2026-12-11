@@ -889,6 +889,8 @@ impl Location {
 
     pub fn is_dir(&self) -> bool;
 
+    pub fn is_unlinked(&self) -> bool;
+
     pub fn node_type(&self) -> NodeType;
 
     pub fn read_link(&self) -> VfsResult<String>;

@@ -641,8 +641,11 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         Err(VfsError::AlreadyExists)
     ));
 
+    assert!(!child.is_unlinked());
     assert_eq!(dir.unlink("child", true), Err(VfsError::NotADirectory));
+    assert!(!child.is_unlinked());
     dir.unlink("child", false).unwrap();
+    assert!(child.is_unlinked());
     assert!(dir.lookup_cache("child").is_none());
     assert!(matches!(dir.lookup("child"), Err(VfsError::NotFound)));
 }

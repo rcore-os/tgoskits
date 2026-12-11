@@ -433,10 +433,11 @@ impl DirNode {
     }
 
     fn forget_removed_entry(entry: Option<DirEntry>) {
-        if let Some(entry) = entry
-            && let Ok(dir) = entry.as_dir()
-        {
-            dir.clear_cached_entries();
+        if let Some(entry) = entry {
+            entry.mark_unlinked();
+            if let Ok(dir) = entry.as_dir() {
+                dir.clear_cached_entries();
+            }
         }
     }
 
@@ -502,6 +503,7 @@ impl DirNode {
             .mut_ops()?
             .unlink(name, is_dir)
             .inspect_err(|_| self.invalidate_missing_entries())?;
+        entry.mark_unlinked();
         let removed = self.remove_cache_after_mutation(name);
         Self::forget_removed_entry(removed);
         Ok(())

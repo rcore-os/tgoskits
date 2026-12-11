@@ -1,6 +1,5 @@
 use alloc::boxed::Box;
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_net::{
     Shutdown, Socket as SocketInner, SocketAddrEx, SocketOps,
     raw::{IpProtocol, IpVersion, RawSocket},
@@ -182,8 +181,7 @@ pub fn sys_bind(
     socket.bind(addr)?;
 
     if let Some(path) = unix_path
-        && let Err(err) = current_fs_context()
-            .lock()
+        && let Err(err) = crate::file::current_fs_context_snapshot()
             .resolve_no_follow(path.as_ref())
             .and_then(|loc| {
                 if loc.metadata()?.node_type == NodeType::Socket {

@@ -414,7 +414,6 @@ impl CloneArgs {
                 old_proc_data.envp(),
                 old_proc_data.auxv().as_ref().clone(),
                 old_proc_data.root_path().as_ref().clone(),
-                old_proc_data.cwd_path().as_ref().clone(),
             );
             let mut process_init = ProcessDataInit::new(
                 process_image,

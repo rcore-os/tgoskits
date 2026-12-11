@@ -415,9 +415,8 @@ pub fn sys_move_mount(
         .or_else(|| source.downcast_ref::<File>().and_then(File::detached_mount))
         .ok_or(StarryError::InvalidInput)?;
     let path = vm_load_string(current, to_path)?;
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
     let target = if path.starts_with('/') {
-        fs_context.lock().resolve(&path)?
+        crate::file::current_fs_context_snapshot().resolve(&path)?
     } else {
         crate::file::with_fs(to_dirfd, |fs| Ok(fs.resolve(&path)?))?
     };
@@ -555,7 +554,7 @@ pub fn sys_mount(
             return Err(StarryError::InvalidInput);
         }
 
-        let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
+        let target = crate::file::current_fs_context_snapshot().resolve(target)?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
@@ -581,7 +580,7 @@ pub fn sys_mount(
     }
 
     if (flags & MS_REMOUNT) != 0 {
-        let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
+        let target = crate::file::current_fs_context_snapshot().resolve(target)?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
@@ -599,20 +598,18 @@ pub fn sys_mount(
     }
 
     if (flags & MS_MOVE) != 0 {
-        let ctx = fs_context.lock();
+        let ctx = fs_context.lock().clone();
         let source = ctx.resolve(source)?;
         let target = ctx.resolve(target)?;
         source.move_mount(&target)?;
-        drop(ctx);
         return Ok(0);
     }
 
     if (flags & MS_BIND) != 0 {
-        let ctx = fs_context.lock();
+        let ctx = fs_context.lock().clone();
         let source = ctx.resolve(source)?;
         let target = ctx.resolve(target)?;
         target.bind_mount(&source, (flags & MS_REC) != 0)?;
-        drop(ctx);
         return Ok(0);
     }
 
@@ -620,7 +617,7 @@ pub fn sys_mount(
         .filesystem_types()
         .find(&fs_type)
         .ok_or(StarryError::NoSuchDevice)?;
-    let target = fs_context.lock().resolve(target)?;
+    let target = crate::file::current_fs_context_snapshot().resolve(target)?;
     let mut backend = filesystem.create_context()?;
     if !data.is_null() {
         let parameters = vm_load_string(current, data.cast())?;
@@ -658,11 +655,10 @@ pub fn sys_umount2(
         return Err(StarryError::NotFound);
     }
 
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
     let target = if (flags & UMOUNT_NOFOLLOW) != 0 {
-        fs_context.lock().resolve_no_follow(target)?
+        crate::file::current_fs_context_snapshot().resolve_no_follow(target)?
     } else {
-        fs_context.lock().resolve(target)?
+        crate::file::current_fs_context_snapshot().resolve(target)?
     };
     // LOOKUP_MOUNTPOINT follows covering mounts even when the last
     // component is ".". After pivot_root(".", "."), this selects the
@@ -720,22 +716,27 @@ pub fn sys_pivot_root(
     }
 
     let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mut ctx = fs_context.lock();
+    let snapshot = fs_context.lock().clone();
 
     // The caller's current root must itself be a mount point (Linux
     // EINVAL if e.g. the process chroot'd into a subdirectory).
-    if !ctx.root_dir().is_root_of_mount() {
+    if !snapshot.root_dir().is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
 
     // Resolve both paths before checking their VFS relationship. Linux permits
     // callers to enter new_root and use pivot_root(".", "old").
-    let new_root_loc = ctx.resolve(&new_root)?;
+    let new_root_loc = snapshot.resolve(&new_root)?;
     new_root_loc.check_is_dir()?;
-    let put_old_loc = ctx.resolve(&put_old)?;
+    let put_old_loc = snapshot.resolve(&put_old)?;
     put_old_loc.check_is_dir()?;
 
     if !put_old_loc.is_descendant_of(&new_root_loc) {
+        return Err(StarryError::InvalidInput);
+    }
+
+    let mut ctx = fs_context.lock();
+    if !ctx.root_dir().is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
 

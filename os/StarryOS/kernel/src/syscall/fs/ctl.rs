@@ -242,12 +242,8 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
     let path = vm_load_path_string(current, path)?;
     debug_fn!("sys_chdir <= path: {path}");
 
-    let fs_context = current_fs_context();
-    let mut fs = fs_context.lock();
-    let entry = fs.resolve(path)?;
-    fs.set_current_dir(entry)?;
-    let cwd = fs.current_dir().absolute_path()?.to_string();
-    current.as_thread().proc_data.set_cwd_path(cwd);
+    let entry = crate::file::current_fs_context_snapshot().resolve(path)?;
+    current_fs_context().lock().set_current_dir(entry)?;
     Ok(0)
 }
 
@@ -261,11 +257,7 @@ pub fn sys_fchdir(current: &UserTaskRef, dirfd: i32) -> StarryResult<isize> {
     let policy = PosixCredPolicy(&credentials);
     FsContext::check_permission(&entry, &policy, NodePermission::OTHER_EXEC)?;
 
-    let cwd = entry.absolute_path()?.to_string();
-    let fs_context = current_fs_context();
-    let mut fs = fs_context.lock();
-    fs.set_current_dir(entry)?;
-    thread.proc_data.set_cwd_path(cwd);
+    current_fs_context().lock().set_current_dir(entry)?;
     Ok(0)
 }
 
@@ -292,18 +284,18 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let credentials = thread.cred();
     let mutation = PosixCredPolicy(&credentials);
     let fs_context = current_fs_context();
-    let mut fs = fs_context.lock();
+    let snapshot = fs_context.lock().clone();
     let check_search = |dir: &axfs_ng_vfs::Location| {
         FsContext::check_permission(dir, &mutation, NodePermission::OTHER_EXEC)
     };
-    let loc = fs.resolve_checked(path, check_search)?;
+    let loc = snapshot.resolve_checked(path, check_search)?;
     loc.check_is_dir()?;
     check_search(&loc)?;
     if !credentials.has_cap_sys_chroot() {
         return Err(StarryError::OperationNotPermitted);
     }
     let root = loc.absolute_path()?.to_string();
-    fs.set_root_dir(loc)?;
+    fs_context.lock().set_root_dir(loc)?;
     thread.proc_data.set_root_path(root);
     Ok(0)
 }
@@ -1265,7 +1257,8 @@ pub fn sys_sync() -> StarryResult<isize> {
             Ok(())
         },
         || {
-            current_fs_context().lock().root_dir().sync(false)?;
+            let root_dir = current_fs_context().lock().root_dir().clone();
+            root_dir.sync(false)?;
             Ok(())
         },
         || {
