@@ -222,7 +222,12 @@ impl TaskSystem {
                 );
                 return Err(TaskError::CpuNotQuiescent(id.as_u32()));
             }
-            if root_domain.online.count() <= 1 {
+            if self.partitions.contains_lease(id) {
+                return Err(TaskError::CpuNotQuiescent(id.as_u32()));
+            }
+            if core::ptr::eq(domain, self.partitions.shared.as_ref())
+                && root_domain.online.count() <= 1
+            {
                 return Err(TaskError::LastOnlineCpu(id.as_u32()));
             }
             if !root_domain.can_deactivate_cpu(id) {
@@ -236,10 +241,7 @@ impl TaskSystem {
             let deadline_rebuild = state.deadline_bandwidth_rebuild(remaining_online, |cpu| {
                 core::ptr::eq(domain, self.domain_of_cpu(cpu))
             })?;
-            let rt_period_replacement = (0..root_domain.online.topology_len())
-                .map(|index| CpuId::new(index as u32))
-                .find(|candidate| *candidate != id && root_domain.online.contains(*candidate))
-                .ok_or(TaskError::LastOnlineCpu(id.as_u32()))?;
+            let rt_period_replacement = root_domain.online.iter().find(|cpu| *cpu != id);
 
             self.migrate_dormant_deadline_bandwidth_for_cpu_offline(&state, &root_domain, id)?;
 
@@ -304,8 +306,9 @@ impl TaskSystem {
                     .domain_of_cpu(id)
                     .rt_bandwidth()
                     .migrate_owner(id, rt_period_replacement)
+                    && let Some(replacement) = rt_period_replacement
                 {
-                    self.cpu_remotes[rt_period_replacement.as_usize()].kick_scheduler_work();
+                    self.cpu_remotes[replacement.as_usize()].kick_scheduler_work();
                 }
                 Ok(())
             }

@@ -244,6 +244,7 @@ impl TaskSystem {
             .store(true, Ordering::Release);
         drop(record.extension.take());
         self.release_address_space_token(address_space);
+        drop(record.exclusive_permit.take());
     }
 
     pub(super) fn release_unpublished_thread(&self, record: DetachedThreadRecord) {

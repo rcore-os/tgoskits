@@ -1,0 +1,225 @@
+//! Static CPU domains and scheduler-owned exclusive placement.
+
+use super::*;
+
+#[derive(Debug)]
+pub(super) struct CpuPartitionTable {
+    pub(super) shared: Arc<RootDomain>,
+    pub(super) shared_affinity: CpuSet,
+    by_cpu: Vec<Arc<RootDomain>>,
+    exclusive: Vec<Option<Arc<ExclusiveCpuSlot>>>,
+}
+
+impl CpuPartitionTable {
+    pub(super) fn new(
+        config: TaskSystemConfig,
+        cpus: &[Arc<CpuRemote>],
+    ) -> Result<Self, TaskError> {
+        let mask = config.exclusive_cpu_pool();
+        let mut shared_affinity = CpuSet::try_all(config.cpu_count())?;
+        for remote in cpus {
+            if cpu_selected(mask, remote.owner()) {
+                shared_affinity.remove(remote.owner());
+            }
+        }
+        if shared_affinity.count() == 0 {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        let shared = Arc::new(RootDomain::new(
+            config,
+            cpus.iter()
+                .filter(|remote| shared_affinity.contains(remote.owner()))
+                .cloned()
+                .collect(),
+        ));
+        let mut by_cpu = crate::thread::allocation::try_vec(cpus.len())?;
+        let mut exclusive = crate::thread::allocation::try_vec(cpus.len())?;
+        for remote in cpus {
+            let cpu = remote.owner();
+            if shared_affinity.contains(cpu) {
+                by_cpu.push(Arc::clone(&shared));
+                exclusive.push(None);
+            } else {
+                by_cpu.push(Arc::new(RootDomain::new(
+                    config,
+                    alloc::vec![Arc::clone(remote)],
+                )));
+                exclusive.push(Some(crate::thread::allocation::try_arc(
+                    ExclusiveCpuSlot {
+                        cpu,
+                        lease: PreemptTicketLock::new(None),
+                    },
+                )?));
+            }
+        }
+        Ok(Self {
+            shared,
+            shared_affinity,
+            by_cpu,
+            exclusive,
+        })
+    }
+
+    pub(super) fn domain(&self, cpu: CpuId) -> &RootDomain {
+        &self.by_cpu[cpu.as_usize()]
+    }
+
+    fn exclusive_slot(&self, cpu: CpuId) -> Option<&Arc<ExclusiveCpuSlot>> {
+        self.exclusive.get(cpu.as_usize())?.as_ref()
+    }
+
+    pub(super) fn contains_lease(&self, cpu: CpuId) -> bool {
+        self.exclusive_slot(cpu)
+            .is_some_and(|slot| slot.lease.lock().is_some())
+    }
+
+    pub(super) fn owns_permit(&self, permit: &ExclusiveThreadPermit) -> bool {
+        self.exclusive_slot(permit.cpu())
+            .is_some_and(|slot| Arc::ptr_eq(slot, &permit.slot))
+    }
+}
+
+fn cpu_selected(mask: u128, cpu: CpuId) -> bool {
+    cpu.as_u32() < u128::BITS && (mask >> cpu.as_u32()) & 1 != 0
+}
+
+#[derive(Debug)]
+struct ExclusiveCpuSlot {
+    cpu: CpuId,
+    lease: PreemptTicketLock<Option<Arc<ExclusiveClaim>>>,
+}
+
+#[derive(Debug)]
+struct ExclusiveClaim {
+    // A permit retains its lease allocation, so its identity cannot be reused
+    // as a later lease generation while any permit is live.
+    stage: PreemptTicketLock<ClaimStage>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClaimStage {
+    Available,
+    Issued,
+    Bound(ThreadId),
+}
+
+/// Exclusive reservation for one logical CPU in a scheduler's configured pool.
+///
+/// Parking and thread retirement preserve the CPU reservation. The owner must
+/// explicitly release the lease after all external work has quiesced.
+#[derive(Debug)]
+#[must_use]
+pub struct ExclusiveCpuLease {
+    slot: Arc<ExclusiveCpuSlot>,
+    claim: Arc<ExclusiveClaim>,
+}
+
+impl ExclusiveCpuLease {
+    /// Returns the scheduler's logical CPU number.
+    pub fn cpu(&self) -> CpuId {
+        self.slot.cpu
+    }
+
+    /// Issues the one permit allowed by this reservation.
+    pub fn permit(&self) -> Result<ExclusiveThreadPermit, TaskError> {
+        let owner = self.slot.lease.lock();
+        if !owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.claim))
+        {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        let mut stage = self.claim.stage.lock();
+        if *stage != ClaimStage::Available {
+            return Err(TaskError::ThreadBusy);
+        }
+        *stage = ClaimStage::Issued;
+        Ok(ExclusiveThreadPermit {
+            slot: Arc::clone(&self.slot),
+            claim: Arc::clone(&self.claim),
+            thread: None,
+        })
+    }
+
+    /// Releases an unused reservation after its external work has quiesced.
+    ///
+    /// A permit awaiting creation or a registered thread keeps the lease busy.
+    pub fn release(&self) -> Result<(), TaskError> {
+        let mut owner = self.slot.lease.lock();
+        if !owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.claim))
+        {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        if *self.claim.stage.lock() != ClaimStage::Available {
+            return Err(TaskError::ThreadBusy);
+        }
+        *owner = None;
+        Ok(())
+    }
+}
+
+/// Move-only permission to create one thread on a leased CPU.
+#[derive(Debug)]
+#[must_use]
+pub struct ExclusiveThreadPermit {
+    slot: Arc<ExclusiveCpuSlot>,
+    claim: Arc<ExclusiveClaim>,
+    thread: Option<ThreadId>,
+}
+
+impl ExclusiveThreadPermit {
+    pub(super) fn cpu(&self) -> CpuId {
+        self.slot.cpu
+    }
+
+    pub(super) fn bind(&mut self, thread: ThreadId) {
+        let mut stage = self.claim.stage.lock();
+        assert_eq!(*stage, ClaimStage::Issued);
+        *stage = ClaimStage::Bound(thread);
+        self.thread = Some(thread);
+    }
+}
+
+impl Drop for ExclusiveThreadPermit {
+    fn drop(&mut self) {
+        let mut stage = self.claim.stage.lock();
+        assert_eq!(
+            *stage,
+            self.thread.map_or(ClaimStage::Issued, ClaimStage::Bound)
+        );
+        *stage = ClaimStage::Available;
+    }
+}
+
+impl TaskSystem {
+    /// Acquires a lease for an online CPU in the statically configured pool.
+    ///
+    /// The caller must retain the returned lease until execution and all
+    /// platform or device ownership associated with it have been retired.
+    pub fn lease_exclusive_cpu(&self, cpu: CpuId) -> Result<ExclusiveCpuLease, TaskError> {
+        crate::runtime::context::validate_task_context()?;
+        let slot = self
+            .partitions
+            .exclusive_slot(cpu)
+            .ok_or(TaskError::InvalidCpu(cpu.as_u32()))?;
+        let claim = crate::thread::allocation::try_arc(ExclusiveClaim {
+            stage: PreemptTicketLock::new(ClaimStage::Available),
+        })?;
+        // Hotplug and lease acquisition share the registry boundary.
+        let _state = self.state.lock();
+        if self.cpu_remote(cpu).is_none() {
+            return Err(TaskError::CpuOffline(cpu.as_u32()));
+        }
+        let mut owner = slot.lease.lock();
+        if owner.is_some() {
+            return Err(TaskError::ThreadBusy);
+        }
+        *owner = Some(Arc::clone(&claim));
+        Ok(ExclusiveCpuLease {
+            slot: Arc::clone(slot),
+            claim,
+        })
+    }
+}

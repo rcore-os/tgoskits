@@ -494,6 +494,7 @@ pub(super) struct ThreadRecord {
     pub(super) extension: Option<ThreadExtension>,
     pub(super) callbacks: ThreadCallbackState,
     pub(super) activation: Option<PreparedMigrationDelivery>,
+    pub(super) exclusive_permit: Option<ExclusiveThreadPermit>,
 }
 
 #[derive(Debug)]

@@ -136,6 +136,12 @@ impl TaskSystem {
         let mut state = self.state.lock();
         let record = state.thread_record(thread)?;
         let domain = self.domain_of_thread(&record.sched);
+        if affinity
+            .iter()
+            .any(|cpu| !core::ptr::eq(domain, self.domain_of_cpu(cpu)))
+        {
+            return Err(TaskError::InvalidConfiguration);
+        }
         let root_domain = domain.lock();
         let core = Arc::clone(&record.core);
         let mut sched = record.sched.lock();
@@ -241,7 +247,14 @@ impl TaskSystem {
         validate_affinity(&affinity, self.config.cpu_count())?;
         self.ensure_owner_cpu_online(&cpu)?;
         let core = cpu.current_core().ok_or(TaskError::NoRunnableThread)?;
-        let root_domain = self.domain_of_thread(core.sched()).lock();
+        let domain = self.domain_of_thread(core.sched());
+        if affinity
+            .iter()
+            .any(|cpu| !core::ptr::eq(domain, self.domain_of_cpu(cpu)))
+        {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        let root_domain = domain.lock();
         let current = core.id();
         let mut sched = core.sched().lock();
         if sched.placement.queued_cpu() != Some(cpu.owner())

@@ -1,6 +1,7 @@
 //! Transactional thread creation and initial CPU binding.
 
 use super::*;
+use crate::thread::spec::ThreadPlacement;
 
 /// Owns an unpublished identity and its admission charge until registry commit.
 struct ThreadSlotReservation<'system> {
@@ -56,7 +57,7 @@ impl TaskSystem {
     fn create_thread_on_cpu(
         &self,
         spec: ThreadSpec,
-        initial_cpu: CpuId,
+        mut initial_cpu: CpuId,
     ) -> Result<ThreadHandle, TaskError> {
         use crate::thread::allocation::try_arc;
         // Install the resource owner before any validation or fallible allocation.
@@ -70,9 +71,37 @@ impl TaskSystem {
             .spec
             .as_mut()
             .expect("unpublished specification");
-        let affinity = match spec.take_affinity() {
-            Some(affinity) => affinity,
-            None => CpuSet::try_all(self.config.cpu_count())?,
+        let requested = spec.take_affinity();
+        let mut permit = None;
+        let affinity = match core::mem::replace(&mut spec.placement, ThreadPlacement::Shared) {
+            ThreadPlacement::Shared => {
+                let allowed = &self.partitions.shared_affinity;
+                let affinity = match requested {
+                    Some(affinity) => affinity,
+                    None => allowed.try_clone()?,
+                };
+                if !allowed.covers(&affinity) {
+                    return Err(TaskError::InvalidConfiguration);
+                }
+                if !allowed.contains(initial_cpu) {
+                    initial_cpu = affinity
+                        .iter()
+                        .find(|cpu| self.cpu_remote(*cpu).is_some())
+                        .ok_or(TaskError::InvalidConfiguration)?;
+                }
+                affinity
+            }
+            ThreadPlacement::Exclusive(owner) => {
+                if !self.partitions.owns_permit(&owner) {
+                    return Err(TaskError::InvalidConfiguration);
+                }
+                initial_cpu = owner.cpu();
+                permit = Some(owner);
+                Self::local_affinity(self.config.cpu_count(), initial_cpu, requested)?
+            }
+            ThreadPlacement::LocalService => {
+                Self::local_affinity(self.config.cpu_count(), initial_cpu, requested)?
+            }
         };
         validate_affinity(&affinity, self.config.cpu_count())?;
         let affinity = try_arc(affinity)?;
@@ -103,6 +132,9 @@ impl TaskSystem {
             }
         };
         let id = ThreadId::from_parts(reservation.slot, reservation.generation);
+        if let Some(permit) = &mut permit {
+            permit.bind(id);
+        }
         // rq indexes and exit candidates are fixed-capacity, initialized before
         // their locks exist. Fork allocates only private task-owned objects here.
         let deadline_server = DeadlineServer::unbound()?;
@@ -160,6 +192,7 @@ impl TaskSystem {
             extension,
             callbacks: ThreadCallbackState::new(),
             activation: None,
+            exclusive_permit: permit,
         };
         let context = record.resources.context();
         if !context.is_none() {
@@ -204,6 +237,28 @@ impl TaskSystem {
             return Err(error);
         }
         Ok(ThreadHandle::from_core(core))
+    }
+
+    fn local_affinity(
+        cpu_count: usize,
+        cpu: CpuId,
+        requested: Option<CpuSet>,
+    ) -> Result<CpuSet, TaskError> {
+        if let Some(affinity) = requested {
+            validate_affinity(&affinity, cpu_count)?;
+            if affinity.sole_cpu() != Some(cpu) {
+                return Err(TaskError::InvalidConfiguration);
+            }
+            return Ok(affinity);
+        }
+        let mut affinity = CpuSet::try_all(cpu_count)?;
+        for index in 0..cpu_count {
+            let candidate = CpuId::new(index as u32);
+            if candidate != cpu {
+                affinity.remove(candidate);
+            }
+        }
+        Ok(affinity)
     }
 
     /// Performs the initial runnable transition before the owner CPU is online.
@@ -257,7 +312,9 @@ impl TaskSystem {
             }
         }
 
-        let thread = self.create_thread_on_cpu(unpublished.into_spec(), cpu.owner())?;
+        let mut spec = unpublished.into_spec();
+        spec.placement = ThreadPlacement::LocalService;
+        let thread = self.create_thread_on_cpu(spec, cpu.owner())?;
         let setup = (|| {
             let core = {
                 let state = self.state.lock();
@@ -328,7 +385,9 @@ impl TaskSystem {
             }
         }
 
-        let thread = self.create_thread_on_cpu(unpublished.into_spec(), cpu.owner())?;
+        let mut spec = unpublished.into_spec();
+        spec.placement = ThreadPlacement::LocalService;
+        let thread = self.create_thread_on_cpu(spec, cpu.owner())?;
         // SAFETY: the target CPU remains offline and boot-owned until idle is
         // installed and the complete runtime endpoint is published.
         let setup = unsafe { self.make_ready_bootstrap(thread.id()) }.and_then(|()| {

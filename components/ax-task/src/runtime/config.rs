@@ -42,6 +42,7 @@ pub struct TaskSystemConfig {
     rt_period_ns: u64,
     rt_runtime_ns: u64,
     nohz_full_mask: u128,
+    exclusive_cpu_pool: u128,
     deadline_cap_percent: u8,
     thread_capacity: usize,
     batch_limit: usize,
@@ -60,6 +61,7 @@ impl TaskSystemConfig {
             rt_period_ns: DEFAULT_RT_PERIOD_NS,
             rt_runtime_ns: DEFAULT_RT_RUNTIME_NS,
             nohz_full_mask: 0,
+            exclusive_cpu_pool: 0,
             deadline_cap_percent: DEFAULT_DEADLINE_CAP_PERCENT,
             thread_capacity: DEFAULT_THREAD_CAPACITY,
             batch_limit: DEFAULT_BATCH_LIMIT,
@@ -113,6 +115,20 @@ impl TaskSystemConfig {
     /// publication at scheduler exit before using this setting.
     pub const fn with_nohz_full_mask(mut self, mask: u128) -> Self {
         self.nohz_full_mask = mask;
+        self
+    }
+
+    /// Returns the mask of logical CPUs reserved for exclusive leases.
+    pub const fn exclusive_cpu_pool(self) -> u128 {
+        self.exclusive_cpu_pool
+    }
+
+    /// Declares a static pool of logical CPUs for exclusive placement.
+    ///
+    /// The runtime must keep unrelated IRQs and work off these CPUs before
+    /// enabling the pool. The scheduler enforces thread placement and budgets.
+    pub const fn with_exclusive_cpu_pool(mut self, pool: u128) -> Self {
+        self.exclusive_cpu_pool = pool;
         self
     }
 

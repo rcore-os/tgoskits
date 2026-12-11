@@ -20,6 +20,7 @@ pub use {
     pi::PiScheduleTestProbeSnapshot, pi::begin_pi_schedule_test_probe,
     pi::end_pi_schedule_test_probe, pi::pi_schedule_test_probe_snapshot,
 };
+mod partition;
 mod placement;
 mod priority_index;
 mod registry;
@@ -49,6 +50,8 @@ pub use outcome::{
     ScheduleDecision, SchedulerOutcome, SwitchInCompletion, YieldOutcome,
 };
 pub(crate) use park_exit::CurrentExitPermit;
+use partition::CpuPartitionTable;
+pub use partition::{ExclusiveCpuLease, ExclusiveThreadPermit};
 use priority_index::RootDomainPriorityIndex;
 use registry::{
     CpuRegistration, DeadlineCallbackClaim, DetachedThreadRecord, TaskSystemState, ThreadRecord,
@@ -344,10 +347,7 @@ impl TaskSystem {
             .cloned()
             .map(|remote| CpuRegistration { remote })
             .collect();
-        let shared_domain = Arc::new(RootDomain::new(config, cpu_remotes.clone()));
-        let cpu_domains = (0..config.cpu_count())
-            .map(|_| Arc::clone(&shared_domain))
-            .collect();
+        let partitions = CpuPartitionTable::new(config, &cpu_remotes)?;
         Ok(Self {
             config,
             cpu_remotes,
@@ -362,8 +362,7 @@ impl TaskSystem {
                 address_space_reclaim_first: true,
                 exited_work: ExitedThreadWork::new(config.thread_capacity())?,
             }),
-            shared_domain,
-            cpu_domains,
+            partitions,
             deferred_coroutine_reclaims: SchedulerInbox::new(InboxKind::Reclaim),
             deferred_thread_cancellations: SchedulerInbox::new(InboxKind::Reclaim),
             deferred_deadline_callbacks: SchedulerInbox::new(InboxKind::TaskWork),
@@ -374,7 +373,7 @@ impl TaskSystem {
 
     #[inline]
     fn domain_of_cpu(&self, cpu: CpuId) -> &RootDomain {
-        &self.cpu_domains[cpu.as_usize()]
+        self.partitions.domain(cpu)
     }
 
     #[inline]
@@ -402,7 +401,7 @@ fn validate_config(config: TaskSystemConfig) -> Result<(), TaskError> {
         || config.batch_limit() > crate::runtime::config::DEFAULT_BATCH_LIMIT
         || config.pi_chain_limit() == 0
         || (config.cpu_count() < u128::BITS as usize
-            && config.nohz_full_mask() >> config.cpu_count() != 0)
+            && (config.nohz_full_mask() | config.exclusive_cpu_pool()) >> config.cpu_count() != 0)
     {
         return Err(TaskError::InvalidConfiguration);
     }

@@ -45,13 +45,18 @@ pub fn cpu_topology_len() -> Result<usize, TaskError> {
     Ok(runtime_task_system()?.cpu_topology_len())
 }
 
-/// Returns the CPUs that currently accept runnable placement.
+/// Returns the CPUs that currently accept ordinary shared placement.
 ///
 /// Unlike [`cpu_topology_len`], this snapshot excludes possible CPUs that have
 /// not completed scheduler online publication or no longer accept new work.
 pub fn active_cpu_set() -> Result<CpuSet, TaskError> {
     validate_task_context()?;
     Ok(runtime_task_system()?.active_cpu_set())
+}
+
+/// Acquires a CPU reservation in the current scheduler's exclusive pool.
+pub fn lease_exclusive_cpu(cpu: CpuId) -> Result<crate::runtime::ExclusiveCpuLease, TaskError> {
+    runtime_task_system()?.lease_exclusive_cpu(cpu)
 }
 
 pub(crate) mod algorithm;
