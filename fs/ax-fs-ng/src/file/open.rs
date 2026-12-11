@@ -35,7 +35,7 @@ pub enum OpenResult {
     /// The opened path is a regular file.
     File(File),
     /// The opened path is a directory.
-    Dir(Location),
+    Dir(PinnedLocation),
 }
 
 impl OpenResult {
@@ -50,9 +50,9 @@ impl OpenResult {
         }
     }
 
-    /// Converts into a [`Location`], returning an error if this is a file.
+    /// Transfers the directory's existing mount-use lease to the caller.
     #[cfg(feature = "vfs")]
-    pub fn into_dir(self) -> VfsResult<Location> {
+    pub fn into_dir(self) -> VfsResult<PinnedLocation> {
         match self {
             Self::Dir(dir) => Ok(dir),
             Self::File(_) => Err(VfsError::NotADirectory),
@@ -64,7 +64,7 @@ impl OpenResult {
     pub fn into_location(self) -> Location {
         match self {
             Self::File(file) => file.location().clone(),
-            Self::Dir(dir) => dir,
+            Self::Dir(dir) => dir.location().clone(),
         }
     }
 }
@@ -198,10 +198,11 @@ impl OpenOptions {
 
     fn _open(
         &self,
-        loc: Location,
+        pin: PinnedLocation,
         credentials: &dyn AccessPolicy,
         access_checked: bool,
     ) -> VfsResult<OpenResult> {
+        let loc = pin.location().clone();
         let flags = self.to_flags()?;
 
         // O_CREAT on an existing directory → EISDIR (Linux behavior;
@@ -264,7 +265,7 @@ impl OpenOptions {
             if !access_checked {
                 self.check_open_access(&loc, &flags, credentials)?;
             }
-            OpenResult::Dir(loc)
+            OpenResult::Dir(pin)
         } else {
             if !access_checked {
                 self.check_open_access(&loc, &flags, credentials)?;
@@ -294,7 +295,7 @@ impl OpenOptions {
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
                 backend.set_len(0)?;
             }
-            let mut file = File::new(backend, flags);
+            let mut file = File::from_admitted(backend, flags, pin);
             if flags.contains(FileFlags::WRITE) {
                 file.write_access = write_access.map(Arc::new);
             }
@@ -316,7 +317,7 @@ impl OpenOptions {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
-        self._open(loc, credentials, false)
+        self._open(PinnedLocation::new(loc)?, credentials, false)
     }
 
     /// Opens a file at the given path relative to the provided [`FsContext`].
@@ -490,7 +491,7 @@ impl OpenOptions {
                 // status, and retain the effect until the writer is released.
                 let admitted = match (&outcome.status, &outcome.effect) {
                     (Err(error), _) => Err(*error),
-                    (Ok(()), InstallEffect::Installed(entry)) => PinnedLocation::new(
+                    (Ok(()), InstallEffect::Installed(entry)) => parent_pin.with_same_mount(
                         Location::new(parent.mountpoint().clone(), entry.clone()),
                     )
                     .map(|pin| AdmittedPath {
@@ -525,7 +526,7 @@ impl OpenOptions {
     fn open_admitted(&self, admitted: AdmittedPath) -> VfsResult<OpenResult> {
         // No pathname operation or second access admission after this point.
         // The pin stays live throughout factory preparation and truncation.
-        self._open(admitted.pin.location().clone(), &AllowAllPolicy, true)
+        self._open(admitted.pin, &AllowAllPolicy, true)
     }
 
     fn check_open_access(
@@ -852,9 +853,9 @@ mod tests {
         let mut options = OpenOptions::new();
         options.read(true).direct = true;
 
-        assert!(options._open(location.clone(), &credentials, true).is_ok());
+        assert!(options._open(PinnedLocation::new(location.clone()).unwrap(), &credentials, true).is_ok());
         assert!(matches!(
-            options._open(location, &credentials, false),
+            options._open(PinnedLocation::new(location).unwrap(), &credentials, false),
             Err(VfsError::PermissionDenied)
         ));
     }

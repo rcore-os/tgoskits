@@ -86,7 +86,10 @@ impl FileDataHandle {
         {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        let mount = PinnedLocation::new(backend.location().clone())?;
+        let mount = match file.mount_lease() {
+            Some(pin) => pin.clone(),
+            None => PinnedLocation::new(backend.location().clone())?,
+        };
         if let FileBackend::Opened { io, .. } = backend {
             let mut prepared = io.clone().prepare_data()?;
             prepared.check_active()?;
@@ -352,6 +355,9 @@ mod tests {
             .unwrap()
             .into_file()
             .unwrap();
+        // The returned File already owns admission; data preparation must
+        // inherit that lease rather than being the first mount owner.
+        assert_eq!(root.unmount(), Err(VfsError::ResourceBusy));
         // Leave room for a replacement: the unlinked original must continue
         // charging its own pages while the prepared handle retains it.
         opened.set_len(4096).unwrap();

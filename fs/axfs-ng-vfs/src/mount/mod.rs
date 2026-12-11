@@ -226,6 +226,19 @@ impl PinnedLocation {
         }
     }
 
+    /// Shares this existing mount-use lease with another location on the
+    /// exact same mount. This does not perform pathname admission or acquire
+    /// another mount use; the caller must validate the selected object.
+    pub fn with_same_mount(&self, location: Location) -> VfsResult<Self> {
+        if !Arc::ptr_eq(self.location.mountpoint(), location.mountpoint()) {
+            return Err(VfsError::CrossesDevices);
+        }
+        Ok(Self {
+            location,
+            _mount_use: self._mount_use.clone(),
+        })
+    }
+
     pub fn location(&self) -> &Location {
         &self.location
     }
@@ -1871,6 +1884,26 @@ mod tests {
     fn mock_filesystem() -> Filesystem {
         let domain = VfsDomain::new();
         Filesystem::new(&domain, Arc::new(MockFs(domain.clone())))
+    }
+
+    #[test]
+    fn pin_transfer_shares_one_counted_use_and_rejects_other_mounts() {
+        let fs = mock_filesystem();
+        let mount = Mountpoint::new_root(&fs);
+        let other = Mountpoint::new_root(&fs);
+        let pin = PinnedLocation::new(mount.root_location()).unwrap();
+        let child = Location::new(mount.clone(), make_dir_entry("child"));
+        let transferred = pin.with_same_mount(child).unwrap();
+        assert!(Arc::ptr_eq(&pin._mount_use, &transferred._mount_use));
+        assert_eq!(mount.active_uses.lock().users, 1);
+        assert!(matches!(
+            pin.with_same_mount(other.root_location()),
+            Err(VfsError::CrossesDevices)
+        ));
+        drop(pin);
+        assert_eq!(mount.active_uses.lock().users, 1);
+        drop(transferred);
+        assert_eq!(mount.active_uses.lock().users, 0);
     }
 
     #[test]

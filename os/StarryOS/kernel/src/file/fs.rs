@@ -262,7 +262,7 @@ pub struct File {
     nonblock: AtomicBool,
     owner: Mutex<Option<FileOwner>>,
     detached_mount: Option<DetachedMount>,
-    _mount_use: MountUseGuard,
+    _mount_use: Option<MountUseGuard>,
 }
 
 impl File {
@@ -333,7 +333,11 @@ impl File {
         device: Option<Arc<DeviceOpen>>,
         poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     ) -> VfsResult<Self> {
-        let mount_use = inner.location().mountpoint().acquire_use()?;
+        let mount_use = if inner.mount_lease().is_some() {
+            None
+        } else {
+            Some(inner.location().mountpoint().acquire_use()?)
+        };
         Ok(Self {
             inner,
             open_flags,
@@ -639,20 +643,27 @@ pub(crate) struct DirectoryPosition {
 
 impl Directory {
     pub fn new(inner: Location, open_flags: u32) -> VfsResult<Self> {
+        Self::from_admitted(PinnedLocation::new(inner)?, open_flags)
+    }
+
+    /// Consumes an already admitted directory without acquiring another lease.
+    pub(crate) fn from_admitted(inner: PinnedLocation, open_flags: u32) -> VfsResult<Self> {
         Self::with_kind(inner, open_flags, None)
     }
 
     pub(crate) fn new_detached_mount(mount: DetachedMount, open_flags: u32) -> VfsResult<Self> {
-        Self::with_kind(mount.root_location(), open_flags, Some(mount))
+        let pin = PinnedLocation::new(mount.root_location())?;
+        Self::with_kind(pin, open_flags, Some(mount))
     }
 
     fn with_kind(
-        inner: Location,
+        inner: PinnedLocation,
         open_flags: u32,
         detached_mount: Option<DetachedMount>,
     ) -> VfsResult<Self> {
+        inner.check_is_dir()?;
         Ok(Self {
-            inner: PinnedLocation::new(inner)?,
+            inner,
             position: Mutex::new(DirectoryPosition {
                 cursor: DirectoryCursor::START,
                 read_state: None,

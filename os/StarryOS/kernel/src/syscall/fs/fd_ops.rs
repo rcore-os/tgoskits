@@ -128,7 +128,7 @@ fn add_to_fd(
                 Arc::new(File::new(file, flags)?)
             }
         }
-        OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags)?),
+        OpenResult::Dir(dir) => Arc::new(Directory::from_admitted(dir, flags)?),
     };
     let fd = install_open_file(f, flags)?;
     // Linux reserves the descriptor before tty_open() makes the terminal the
