@@ -1,0 +1,22 @@
+# Opt-in mock API workflow; tests/run.py owns the host-side server.
+args = [
+    "-machine", "q35",
+    "-nographic",
+    "-m", "2G",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device", "virtio-net-pci,netdev=net0",
+    "-netdev", "user,id=net0",
+]
+uefi = true
+to_bin = true
+shell_check_steps = [{ shell_prefix = "root@starry:", shell_cmd = ". /etc/codex-test-env && sh /usr/bin/codex-noninteractive.sh", success_regex = ["(?m)^CODEX_NONINTERACTIVE_WORKSPACE_PASSED\\s*$"] }]
+fail_regex = [
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)page fault",
+    "(?i)segmentation fault",
+    "(?i)codex.*fatal",
+    "No such process",
+    "sys_prctl: unsupported option 23",
+]
+timeout = 420
