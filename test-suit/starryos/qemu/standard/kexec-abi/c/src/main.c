@@ -243,6 +243,11 @@ int main(int argc, char **argv)
           "load without an initrd when NO_INITRAMFS is set");
     long ready_free = meminfo_kb("MemFree:");
     long ready_tables = page_tables_kb();
+    errno = 0;
+    long magic_ret = syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, 1,
+                             LINUX_REBOOT_CMD_KEXEC);
+    CHECK(magic_ret == -1 && errno == EINVAL,
+          "a bad reboot magic is rejected before the Ready image is consumed");
     CHECK(kexec_file_load(target_fd, -1, 1, (const char *)1,
                           KEXEC_FILE_NO_INITRAMFS) == -1,
           "a failed replacement is rejected");
