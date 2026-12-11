@@ -184,6 +184,16 @@ impl ArchOps for Aarch64Arch {
         // already bound to a different run refuses the new binding, so a stale
         // port can never re-target a fresh runtime.
         runtime.bind_run(&signals)?;
+        // Boot images were copied through a cacheable host alias and their data
+        // side was already cleaned and invalidated to the point of coherency.
+        // Instruction fetches use a separate cache that holds no guest lines
+        // until a PE executes these bytes, so a run reusing the same host pages
+        // can still fetch lines a previous run left valid. Data-side maintenance
+        // and stage-2 attributes do not retire those lines. This is the last
+        // run-level step before any vCPU exists, so one inner-shareable
+        // invalidation covers every CPU that can enter this run, and each vCPU
+        // crosses the context synchronization event of guest entry afterwards.
+        ax_cpu::cache::flush_icache_all();
         Ok(())
     }
 
