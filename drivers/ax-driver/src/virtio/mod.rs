@@ -103,8 +103,9 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
         };
         // The pages published to the device must be zeroed, and the owner is
         // still the sole writer here, so this is the initialization step before
-        // the hand-off. The virtio probes refuse a non-coherent binding, so
-        // nothing has to be cleaned or invalidated for this run.
+        // the hand-off. No cache maintenance follows for this run: it rests on
+        // the existing coherent identity transport precondition, and this
+        // package does not establish that proof by publishing these pages.
         owned.zero();
         // The block moves into its segment: a `Hal` implementation cannot keep
         // the owner, so the release obligation travels with the values below.
@@ -146,10 +147,12 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
             page_count,
         };
         // SAFETY: `segment` reproduces the allocation `dma_alloc` transferred
-        // out of a `UsageKind::Dma` request, because the HAL hands the three
-        // recorded values back unchanged; the drop that reaches this point
-        // belongs to the owner of those pages, so no reference into them is
-        // live and the request's usage is restored with its own count.
+        // out of a `UsageKind::Dma` request: the rebuild copies the three
+        // recorded values, and `Dma::drop` only sends those values back, so the
+        // parameters alone say nothing about device state. The caller has to
+        // confirm the device can no longer access these pages before it hands
+        // them back. Under that guarantee no reference into the pages is live,
+        // and the request's usage is restored with its own count.
         unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::Dma) };
         0
     }
