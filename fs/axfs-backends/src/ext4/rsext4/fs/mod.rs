@@ -203,6 +203,7 @@ impl Ext4State {
 }
 
 pub struct Ext4Filesystem {
+    domain: Arc<VfsDomain>,
     id: FilesystemId,
     pub(in crate::ext4::rsext4) ordered_names: Option<Arc<axfs_ng_vfs::NamespaceMutex<()>>>,
     pub(crate) cache: Arc<dyn CacheHost>,
@@ -319,7 +320,8 @@ impl Ext4Filesystem {
         ordered_names: bool,
     ) -> VfsResult<Filesystem> {
         Filesystem::try_new_with(domain, |id| {
-            Self::start_mounted(ext4, permissions, id, cache, ordered_names).map(|ops| ops as _)
+            Self::start_mounted(ext4, permissions, id, domain.clone(), cache, ordered_names)
+                .map(|ops| ops as _)
         })
     }
 
@@ -327,12 +329,14 @@ impl Ext4Filesystem {
         mut ext4: MountedExt4,
         permissions: Option<ax_block::access::VolumePermissions>,
         id: FilesystemId,
+        domain: Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
         ordered_names: bool,
     ) -> VfsResult<Arc<Self>> {
         let background_writeback = Self::configure_writeback(&mut ext4)?;
         let inode_metadata = ext4.inode_metadata_reader();
         let fs = Arc::new_cyclic(|self_ref| Self {
+            domain,
             id,
             ordered_names: ordered_names.then(|| Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
             cache,
@@ -539,6 +543,10 @@ impl Drop for Ext4Filesystem {
 }
 
 impl FilesystemOps for Ext4Filesystem {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn capabilities(&self) -> axfs_ng_vfs::FilesystemCapabilities {
         use axfs_ng_vfs::FilesystemCapabilities;
 

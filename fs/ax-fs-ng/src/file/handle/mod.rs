@@ -350,23 +350,36 @@ mod tests {
     use super::*;
 
     struct TestFilesystem {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
         name: &'static str,
         readonly: bool,
     }
 
-    static READONLY_TEST_FILESYSTEM: TestFilesystem = TestFilesystem {
-        name: "readonly-file-drop-test",
-        readonly: true,
-    };
+    fn readonly_test_filesystem() -> &'static TestFilesystem {
+        static FILESYSTEM: std::sync::OnceLock<TestFilesystem> = std::sync::OnceLock::new();
+        FILESYSTEM.get_or_init(|| TestFilesystem {
+            domain: crate::filesystem_domain().clone(),
+            name: "readonly-file-drop-test",
+            readonly: true,
+        })
+    }
 
-    static WRITABLE_TEST_FILESYSTEM: TestFilesystem = TestFilesystem {
-        name: "writable-file-drop-test",
-        readonly: false,
-    };
+    fn writable_test_filesystem() -> &'static TestFilesystem {
+        static FILESYSTEM: std::sync::OnceLock<TestFilesystem> = std::sync::OnceLock::new();
+        FILESYSTEM.get_or_init(|| TestFilesystem {
+            domain: crate::filesystem_domain().clone(),
+            name: "writable-file-drop-test",
+            readonly: false,
+        })
+    }
 
     static DROP_METADATA_UPDATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     impl FilesystemOps for TestFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
+
         fn name(&self) -> &str {
             self.name
         }
@@ -377,7 +390,7 @@ mod tests {
 
         fn root_dir(&self) -> DirEntry {
             test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &READONLY_TEST_FILESYSTEM,
+                readonly_test_filesystem(),
                 Arc::new(AtomicUsize::new(0)),
             )))
         }
@@ -528,6 +541,7 @@ mod tests {
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(TestFilesystem {
+                domain: crate::filesystem_domain().clone(),
                 name: "readonly-file-drop-test",
                 readonly: true,
             }),
@@ -536,7 +550,7 @@ mod tests {
         let location = Location::new(
             mountpoint,
             test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &READONLY_TEST_FILESYSTEM,
+                readonly_test_filesystem(),
                 metadata_updates.clone(),
             ))),
         );
@@ -560,6 +574,7 @@ mod tests {
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(TestFilesystem {
+                domain: crate::filesystem_domain().clone(),
                 name: "writable-file-drop-test",
                 readonly: false,
             }),
@@ -568,7 +583,7 @@ mod tests {
         let location = Location::new(
             mountpoint,
             test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &WRITABLE_TEST_FILESYSTEM,
+                writable_test_filesystem(),
                 metadata_updates.clone(),
             ))),
         );
@@ -587,12 +602,15 @@ mod tests {
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(TestFilesystem {
+                domain: crate::filesystem_domain().clone(),
                 name: "direct-read-progress-test",
                 readonly: true,
             }),
         );
-        let mut node =
-            MetadataTrackingTestFile::new(&READONLY_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        let mut node = MetadataTrackingTestFile::new(
+            readonly_test_filesystem(),
+            Arc::new(AtomicUsize::new(0)),
+        );
         node.read_record_size = Some(32);
         let location = Location::new(
             Mountpoint::new_root(&filesystem),
@@ -622,12 +640,15 @@ mod tests {
         let _guard = DROP_METADATA_UPDATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut node =
-            MetadataTrackingTestFile::new(&WRITABLE_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        let mut node = MetadataTrackingTestFile::new(
+            writable_test_filesystem(),
+            Arc::new(AtomicUsize::new(0)),
+        );
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(vec![3])));
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(TestFilesystem {
+                domain: crate::filesystem_domain().clone(),
                 name: "packet-append-test",
                 readonly: false,
             }),
