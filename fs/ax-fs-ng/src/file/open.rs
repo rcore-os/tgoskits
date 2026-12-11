@@ -500,8 +500,14 @@ impl OpenOptions {
                     (Err(error), _) => Err(*error),
                     (Ok(()), InstallEffect::Installed(entry)) => PinnedLocation::new(
                         Location::new(parent.mountpoint().clone(), entry.clone()),
-                    ).map(|pin| AdmittedPath { pin, newly_created: true }),
-                    (Ok(()), InstallEffect::Unchanged | InstallEffect::Indeterminate) => Err(VfsError::Io),
+                    )
+                    .map(|pin| AdmittedPath {
+                        pin,
+                        newly_created: true,
+                    }),
+                    (Ok(()), InstallEffect::Unchanged | InstallEffect::Indeterminate) => {
+                        Err(VfsError::Io)
+                    }
                 };
                 drop(write);
                 drop(outcome);
