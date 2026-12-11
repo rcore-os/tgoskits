@@ -15,7 +15,7 @@ use rdif_iommu::{Iommu, IommuDomain, StreamId};
 pub use rdif_pcie::{DriverGeneric, PciAddress, PciIommuMap, PciMem32, PciMem64, PcieController};
 
 use crate::{
-    Descriptor, Device, PlatformDevice, ProbeError, get_list,
+    Descriptor, Device, DeviceId, FdtNodeIdentity, PlatformDevice, ProbeError, get_list,
     probe::OnProbeError,
     register::{DriverRegister, ProbeKind},
 };
@@ -120,10 +120,44 @@ impl PciInfo {
     }
 }
 
+/// Identity of the root controller that enumerated a PCI endpoint.
+///
+/// [`ProbePci::root`] returns exactly that root device: its stable
+/// [`DeviceId`] plus the firmware node identity already published for it when
+/// the root came from a device tree. Roots discovered through another firmware
+/// description report no node identity instead of a synthesized one.
+///
+/// The identity says nothing about the endpoint's bridge path, address windows
+/// or exclusive ownership; those stay with the code that enumerates deeper.
+#[derive(Debug, Clone, Copy)]
+pub struct PciRoot<'a> {
+    device_id: DeviceId,
+    fdt_node: Option<&'a FdtNodeIdentity>,
+}
+
+impl<'a> PciRoot<'a> {
+    fn of<T: 'static>(device: &'a Device<T>) -> Self {
+        let descriptor = device.descriptor();
+        Self {
+            device_id: descriptor.device_id(),
+            fdt_node: descriptor.fdt_node(),
+        }
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    pub fn fdt_node(&self) -> Option<&'a FdtNodeIdentity> {
+        self.fdt_node
+    }
+}
+
 pub struct ProbePci<'a> {
     info: PciInfo,
     endpoint: &'a mut EndpointRc,
     platform: PlatformDevice,
+    root: PciRoot<'a>,
 }
 
 impl<'a> ProbePci<'a> {
@@ -131,16 +165,24 @@ impl<'a> ProbePci<'a> {
         info: PciInfo,
         endpoint: &'a mut EndpointRc,
         platform: PlatformDevice,
+        root: PciRoot<'a>,
     ) -> Self {
         Self {
             info,
             endpoint,
             platform,
+            root,
         }
     }
 
     pub const fn info(&self) -> PciInfo {
         self.info
+    }
+
+    /// Returns the identity of the root controller that enumerated this
+    /// endpoint.
+    pub fn root(&self) -> PciRoot<'a> {
+        self.root
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -231,6 +273,10 @@ impl PcieEnumterator {
         if self.probed.contains(&address) {
             return Ok(());
         }
+        // The enumerated endpoint and its root are the same controller, so the
+        // identity comes from this controller's own descriptor rather than from
+        // the endpoint or another registered root.
+        let root = PciRoot::of(&self.ctrl);
 
         let mut endpoint = EndpointRc::new(endpoint);
         if iommu_map.is_some() {
@@ -313,7 +359,7 @@ impl PcieEnumterator {
 
             let info = PciInfo::from_endpoint(&endpoint, intx_route, dma_coherent, iommu);
             let plat_dev = PlatformDevice::new(desc);
-            match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev)) {
+            match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev, root)) {
                 Ok(_) => {
                     self.probed.insert(address);
                     return Ok(());
