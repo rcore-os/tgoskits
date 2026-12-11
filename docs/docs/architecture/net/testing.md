@@ -198,7 +198,7 @@ Socket 数据面用例从 StarryOS 用户态调用真实 syscall，覆盖连接�
 
 | 测试 | 位置 | 覆盖点 |
 | --- | --- | --- |
-| `syscall-test-socket-dataplane` | `test-suit/starryos/qemu/standard/system/network` | `sendto`、`recvfrom`、`sendmsg` |
+| `syscall-test-socket-dataplane` | `test-suit/starryos/qemu/standard/system/network` | Unix 抽象地址按 socket 类型连接及投递，`sendto`、`recvfrom`、`sendmsg` |
 | LTP `socket01`、`socketpair02` | `test-suit/starryos/qemu/standard/system/ltp` | 套接字创建、类型错误和 Unix socketpair 参数 |
 | LTP `recvmsg02` | `test-suit/starryos/qemu/standard/system/ltp` | IPv6 UDP 的 `recvmsg(MSG_PEEK)` 返回非负值 |
 | LTP `epoll_wait01` | `test-suit/starryos/qemu/standard/system/ltp` | pipe LT 读写就绪、fd 与事件位；不承接原 TCP send 后对端 EPOLLET 通知 |
