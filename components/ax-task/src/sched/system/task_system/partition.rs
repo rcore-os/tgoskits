@@ -213,6 +213,37 @@ impl TaskSystem {
     /// platform or device ownership associated with it have been retired.
     pub fn lease_exclusive_cpu(&self, cpu: CpuId) -> Result<ExclusiveCpuLease, TaskError> {
         crate::runtime::context::validate_task_context()?;
+        let lease = self.prepare_exclusive_lease(cpu)?;
+        self.publish_exclusive_leases(core::slice::from_ref(&lease))?;
+        Ok(lease)
+    }
+
+    /// Acquires one lease per requested CPU in the supplied order.
+    ///
+    /// Every CPU must be distinct, online and in the exclusive pool. Failure
+    /// leaves all existing reservations in place and publishes no new lease.
+    pub fn lease_exclusive_cpus(
+        &self,
+        cpus: &[CpuId],
+    ) -> Result<Vec<ExclusiveCpuLease>, TaskError> {
+        crate::runtime::context::validate_task_context()?;
+        let mut leases = crate::thread::allocation::try_vec(cpus.len())?;
+        let mut selected = 0_u128;
+        for &cpu in cpus {
+            let lease = self.prepare_exclusive_lease(cpu)?;
+            // Preparing a lease proves the CPU belongs to the 128-bit pool.
+            let bit = 1_u128 << cpu.as_u32();
+            if selected & bit != 0 {
+                return Err(TaskError::InvalidConfiguration);
+            }
+            selected |= bit;
+            leases.push(lease);
+        }
+        self.publish_exclusive_leases(&leases)?;
+        Ok(leases)
+    }
+
+    fn prepare_exclusive_lease(&self, cpu: CpuId) -> Result<ExclusiveCpuLease, TaskError> {
         let slot = self
             .partitions
             .exclusive_slot(cpu)
@@ -220,19 +251,30 @@ impl TaskSystem {
         let claim = crate::thread::allocation::try_arc(ExclusiveClaim {
             stage: AtomicU64::new(ExclusiveClaim::AVAILABLE),
         })?;
-        // Hotplug and lease acquisition share the registry boundary.
-        let _state = self.state.lock();
-        if self.cpu_remote(cpu).is_none() {
-            return Err(TaskError::CpuOffline(cpu.as_u32()));
-        }
-        let mut owner = slot.lease.lock();
-        if owner.is_some() {
-            return Err(TaskError::ThreadBusy);
-        }
-        *owner = Some(Arc::clone(&claim));
         Ok(ExclusiveCpuLease {
             slot: Arc::clone(slot),
             claim,
         })
+    }
+
+    fn publish_exclusive_leases(&self, leases: &[ExclusiveCpuLease]) -> Result<(), TaskError> {
+        // Hotplug and all lease acquisitions share the registry boundary. A
+        // release can clear an occupied slot, while only this transaction
+        // can make an empty slot occupied.
+        let _state = self.state.lock();
+        for lease in leases {
+            if self.cpu_remote(lease.cpu()).is_none() {
+                return Err(TaskError::CpuOffline(lease.cpu().as_u32()));
+            }
+            if lease.slot.lease.lock().is_some() {
+                return Err(TaskError::ThreadBusy);
+            }
+        }
+        for lease in leases {
+            let mut owner = lease.slot.lease.lock();
+            debug_assert!(owner.is_none());
+            *owner = Some(Arc::clone(&lease.claim));
+        }
+        Ok(())
     }
 }

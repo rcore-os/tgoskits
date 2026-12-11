@@ -59,6 +59,13 @@ pub fn lease_exclusive_cpu(cpu: CpuId) -> Result<crate::runtime::ExclusiveCpuLea
     runtime_task_system()?.lease_exclusive_cpu(cpu)
 }
 
+/// Acquires the requested exclusive CPUs in one scheduler transaction.
+pub fn lease_exclusive_cpus(
+    cpus: &[CpuId],
+) -> Result<alloc::vec::Vec<crate::runtime::ExclusiveCpuLease>, TaskError> {
+    runtime_task_system()?.lease_exclusive_cpus(cpus)
+}
+
 pub(crate) mod algorithm;
 
 pub(crate) mod system;
