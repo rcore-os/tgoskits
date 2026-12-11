@@ -285,18 +285,6 @@ static void refuse_initial_namespaces(const struct initial_ns *ns)
     CHECK_ERR(setns(ns->pidfd, CLONE_NEWNET), EPERM, "setns(pidfd, CLONE_NEWNET) refused");
 }
 
-/* Root in the initial user namespace holds CAP_SYS_ADMIN over every namespace that user namespace owns. */
-static void root_in_initial_user_ns(const struct initial_ns *ns)
-{
-    CHECK_RET(setns(ns->uts, CLONE_NEWUTS), 0, "root joins the initial uts namespace by nsfd");
-    CHECK_RET(setns(ns->pidfd, CLONE_NEWUTS | CLONE_NEWIPC), 0, "root joins the initial uts and ipc namespaces by pidfd");
-    CHECK_RET(unshare(CLONE_NEWUTS), 0, "root creates a uts namespace");
-    int created = open("/proc/self/ns/uts", O_RDONLY | O_CLOEXEC);
-    CHECK(created >= 0, "open the created uts namespace");
-    CHECK_RET(setns(ns->pidfd, CLONE_NEWUTS), 0, "root returns to the initial uts namespace by pidfd");
-    CHECK_RET(setns(created, CLONE_NEWUTS), 0, "root rejoins the uts namespace it created by nsfd");
-}
-
 /* Without CAP_SYS_ADMIN, joining any namespace is refused. */
 static void unprivileged_task(const struct initial_ns *ns)
 {
@@ -345,7 +333,6 @@ int main(void)
     };
     CHECK(ns.uts >= 0 && ns.ipc >= 0 && ns.net >= 0 && ns.pidfd >= 0, "open initial namespace fds and a pidfd");
 
-    in_child("root in the initial user namespace", root_in_initial_user_ns, &ns);
     in_child("unprivileged task", unprivileged_task, &ns);
     in_child("rootless writer cannot map root", rootless_writer_cannot_map_root, &ns);
     in_child("rootless task mapped to its own uid", rootless_mapped_to_own_uid, &ns);

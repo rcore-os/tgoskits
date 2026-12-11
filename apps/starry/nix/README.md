@@ -150,7 +150,7 @@ and prints its own `<NAME>_PASSED` marker.
 | `test-mountinfo` | `/proc/<pid>/mountinfo` Linux-compatible format and dynamic mounts | `TEST_MOUNTINFO_PASSED` |
 | `test-nix-builder-init` | Nix builder initialization syscall sequence | `TEST_NIX_BUILDER_INIT_PASSED` |
 | `test-nix-builder-exec` | Nix builder exec path | `TEST_NIX_BUILDER_EXEC_PASSED` |
-| `test-nix-clone-parent` | `CLONE_PARENT` behavior used by Nix builder spawning | `TEST_NIX_CLONE_PARENT_PASSED` |
+| `ltp-syscalls-clone01`, `ltp-syscalls-clone302` | Child creation and `clone3` argument validation | `STARRY_SYSTEM_TEST_PASSED` |
 | `ltp-syscalls-setns02` | Enter a UTS or IPC namespace through `setns` | `STARRY_SYSTEM_TEST_PASSED` |
 | `test-remount-flags` | `mount(MS_REMOUNT|MS_NOSUID)` reflected in mountinfo options | `TEST_REMOUNT_FLAGS_PASSED` |
 | `ltp-syscalls-mount05` | `mount(MS_BIND)` 的文件和目录绑定 | `STARRY_SYSTEM_TEST_PASSED` |

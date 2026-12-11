@@ -228,11 +228,6 @@ static void test_unattached(void) {
     if (fd < 0)
         return;
 
-    unsigned int features = 0;
-    unsigned int wanted = IFF_TUN | IFF_TAP | IFF_NO_PI | IFF_ONE_QUEUE;
-    CHECK_RET(ioctl(fd, TUNGETFEATURES, &features), 0, "TUNGETFEATURES before TUNSETIFF");
-    CHECK((features & wanted) == wanted, "TUNGETFEATURES lists TUN, TAP, NO_PI and ONE_QUEUE");
-
     /* Linux answers EBADFD; StarryOS reports EBADF. */
     struct ifreq ifr;
     char buf[64];

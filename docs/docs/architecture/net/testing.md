@@ -217,7 +217,6 @@ Linux 管理 ABI 用例验证 ioctl、rtnetlink 和 procfs 是否观察到同一
 | `bugfix-bug-netlink-getlink` | `test-suit/starryos/qemu/standard/system/network` | `RTM_GETLINK`、`SIOCGIFTXQLEN`、link 属性 |
 | `bugfix-bug-netlink-getaddr` | `test-suit/starryos/qemu/standard/system/network` | `RTM_GETADDR`、loopback address、link/address dump |
 | `c-regression-test-netlink-rtnetlink` | `test-suit/starryos/qemu/standard/system/network` | route dump、IPv4 `RTM_NEWADDR/DELADDR` 及错误映射 |
-| `c-regression-test-socket-device-ioctl` | `test-suit/starryos/qemu/standard/system/network` | 跨 socket family 的 `SIOCGIFNAME`/device ioctl |
 | `bugfix-bug-proc-net-arp` | `test-suit/starryos/qemu/standard/system/network` | `/proc/net/arp` 格式和真实 device 字段 |
 | `syscall-test-procstats` | `test-suit/starryos/qemu/standard/system/fs` | `/proc/net/dev` 列格式与 loopback 真实计数增长 |
 
