@@ -1,11 +1,11 @@
 //! Native syncobj ioctls sharing the session's owned handle table.
 
-use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use drm_kapi::config::{EFAULT, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP};
+use drm_kapi::config::{EINVAL, ENODEV, EOPNOTSUPP};
 use kdrm_core::{
-    drm_file_types::DrmFile, drm_ioctl_upstream::DRIVER_SYNCOBJ,
+    drm_file_types::DrmFile,
+    drm_ioctl_upstream::DRIVER_SYNCOBJ,
     drm_syncobj_upstream::{create_syncobj_handle, destroy_syncobj_handle},
 };
 use linux_drm_uapi::{
@@ -13,10 +13,9 @@ use linux_drm_uapi::{
     uapi_drm_types::{DrmSyncobjCreate, DrmSyncobjDestroy},
 };
 
-const IOC_WRITE: u32 = 1 << 30;
-const IOC_READ: u32 = 1 << 31;
+use super::envelope::with_ioctl_payload;
 
-/// Execute a DRM_IOWR syncobj create or destroy request, including its variable-size envelope.
+/// Execute a DRM_IOWR syncobj create or destroy request through the shared payload envelope.
 ///
 /// # Safety
 /// A non-null `session` must be a live open DRM session with live minor and
@@ -39,42 +38,34 @@ pub(super) unsafe fn dispatch_handle_request(
     }
 
     let create = cmd & 0xffff == DRM_IOCTL_SYNCOBJ_CREATE & 0xffff;
-    let kernel_size = if create {
+    // Both the payload size and the copy directions come from the command's
+    // own definition; userspace only chooses how many of those bytes are used.
+    let canonical_cmd = if create {
+        DRM_IOCTL_SYNCOBJ_CREATE
+    } else {
+        DRM_IOCTL_SYNCOBJ_DESTROY
+    };
+    let struct_size = if create {
         size_of::<DrmSyncobjCreate>()
     } else {
         size_of::<DrmSyncobjDestroy>()
     };
-    let user_size = ((cmd >> 16) & 0x3fff) as usize;
-    let in_size = if cmd & IOC_WRITE != 0 { user_size } else { 0 };
-    let out_size = if cmd & IOC_READ != 0 { user_size } else { 0 };
-    let size = kernel_size.max(in_size).max(out_size);
-
-    // Short requests are zero-extended. Oversized in/out requests must echo
-    // the tail as copied in, even though only the first two words are used.
-    let mut stack = [0; 128];
-    let mut heap = Vec::new();
-    let payload = if size <= stack.len() {
-        &mut stack[..size]
-    } else {
-        if heap.try_reserve_exact(size).is_err() {
-            return -ENOMEM;
+    with_ioctl_payload(cmd, canonical_cmd, read, write, |payload| {
+        // Linux rechecks the unplugged state after the faultable copy-in and
+        // before any permission check or handler side effect.
+        if unplugged.load(Ordering::Acquire) {
+            return -ENODEV;
         }
-        heap.resize(size, 0);
-        &mut heap[..]
-    };
-    if in_size != 0 && !read(&mut payload[..in_size]) {
-        return -EFAULT;
-    }
+        // SAFETY: The retained device's feature mask is fixed after registration.
+        if unsafe { (*dev).driver_features } & DRIVER_SYNCOBJ == 0 {
+            return -EOPNOTSUPP;
+        }
 
-    // Both requests are DRM_RENDER_ALLOW with no auth or master requirement.
-    let result = if unplugged.load(Ordering::Acquire) {
-        -ENODEV
-    // SAFETY: The retained device's feature mask is fixed after registration.
-    } else if unsafe { (*dev).driver_features } & DRIVER_SYNCOBJ == 0 {
-        -EOPNOTSUPP
-    } else {
+        // Both requests are DRM_RENDER_ALLOW with no auth or master requirement.
+        // The envelope sizes the payload from the canonical command, whose
+        // encoded size is the UAPI struct size asserted in `linux-drm-uapi`.
         let [handle, flags_or_pad]: [u32; 2] =
-            bytemuck::pod_read_unaligned(&payload[..kernel_size]);
+            bytemuck::pod_read_unaligned(&payload[..struct_size]);
         if create {
             if flags_or_pad & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
                 -EINVAL
@@ -96,13 +87,5 @@ pub(super) unsafe fn dispatch_handle_request(
             // SAFETY: The ioctl retains the session through removal and release.
             unsafe { destroy_syncobj_handle(session, handle) }.map_or_else(|error| error, |()| 0)
         }
-    };
-
-    // Linux attempts copyout even when the handler fails; a copyout fault
-    // takes precedence over the handler result and does not undo publication or removal.
-    if out_size != 0 && !write(&payload[..out_size]) {
-        -EFAULT
-    } else {
-        result
-    }
+    })
 }

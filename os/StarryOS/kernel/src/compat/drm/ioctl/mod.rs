@@ -1,5 +1,6 @@
 //! Starry DRM ioctl dispatch for an open file session.
 
+mod envelope;
 mod syncobj;
 
 use kdrm_core::{drm_file_types::DrmFile, drm_ioctl_upstream::dispatch_ioctl};
