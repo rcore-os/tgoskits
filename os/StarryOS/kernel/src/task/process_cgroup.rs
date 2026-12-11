@@ -29,8 +29,16 @@ impl ProcessCgroupState {
         self.membership.lock().current()
     }
 
-    pub(super) fn migrate(&self, target: Arc<CgroupNode>) -> CgroupResult<()> {
-        self.membership.lock().migrate(self.process, target)
+    pub(super) fn migrate(
+        &self,
+        target: Arc<CgroupNode>,
+        delegation_root: Option<&CgroupNode>,
+    ) -> CgroupResult<()> {
+        let mut membership = self.membership.lock();
+        match delegation_root {
+            Some(root) => membership.migrate_within(self.process, target, root),
+            None => membership.migrate(self.process, target),
+        }
     }
 
     pub(super) fn begin_task(
