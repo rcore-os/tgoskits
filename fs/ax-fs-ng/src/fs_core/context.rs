@@ -20,7 +20,7 @@ use axfs_ng_vfs::{MountNamespace, TerminalCoveredStart, TerminalSlotError, Termi
 
 use super::{
     DefaultLinkResolver, LinkResolver, ResolveFlags,
-    walk::{Lookup, PathWalk, WalkEnd, WalkTarget, lookup_result},
+    walk::{PathWalk, PreparedPath, WalkIntent, lookup_result},
 };
 use crate::{
     file::File,
@@ -33,8 +33,6 @@ type SearchCheck<'a> = Option<&'a dyn Fn(&Location) -> VfsResult<()>>;
 pub(super) struct SearchObserver<'a, 'trace> {
     check: SearchCheck<'a>,
     trace: Option<&'trace mut Vec<Location>>,
-    open_access: Option<(&'a FsContext, &'a dyn AccessPolicy)>,
-    pub(super) jumped: bool,
 }
 
 impl SearchObserver<'_, '_> {
@@ -42,14 +40,6 @@ impl SearchObserver<'_, '_> {
         directory.check_is_dir()?;
         if let Some(check) = self.check {
             check(directory)?;
-        }
-        if let Some((context, credentials)) = self.open_access {
-            if self.jumped {
-                // A jump establishes a new walk position without searching its ancestors.
-                FsContext::check_permission(directory, credentials, NodePermission::OTHER_EXEC)?;
-            } else {
-                context.check_search_path(directory, context.permission_boundary(), credentials)?;
-            }
         }
         if let Some(trace) = &mut self.trace {
             trace.push(directory.clone());
@@ -467,7 +457,7 @@ impl FsContext {
         } else {
             path
         };
-        let dir = lookup_result(walk.resolve(prefix, true, &mut Lookup))?;
+        let dir = lookup_result(walk.resolve(prefix, true))?;
         dir.check_is_dir()?;
         Ok((dir, name))
     }
@@ -482,7 +472,7 @@ impl FsContext {
         let mut default = DefaultLinkResolver;
         let resolver = custom.as_deref_mut().unwrap_or(&mut default);
         let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, observer)?;
-        lookup_result(walk.resolve(path, follow_final, &mut Lookup))
+        lookup_result(walk.resolve(path, follow_final))
     }
 
     fn resolve_traced(
@@ -495,7 +485,6 @@ impl FsContext {
         let observer = SearchObserver {
             check,
             trace: Some(&mut trace),
-            ..Default::default()
         };
         let location = self.resolve_entry(path, follow_final, observer)?;
         Ok((location, trace))
@@ -536,7 +525,7 @@ impl FsContext {
             ..Default::default()
         };
         let mut walk = PathWalk::new(self, flags, resolver, observer)?;
-        lookup_result(walk.resolve(path.as_ref(), true, &mut Lookup))
+        lookup_result(walk.resolve(path.as_ref(), true))
     }
 
     /// Resolves a path with restrictions while leaving the final link intact,
@@ -564,7 +553,7 @@ impl FsContext {
             ..Default::default()
         };
         let mut walk = PathWalk::new(self, flags, resolver, observer)?;
-        lookup_result(walk.resolve(path.as_ref(), false, &mut Lookup))
+        lookup_result(walk.resolve(path.as_ref(), false))
     }
 
     /// Resolves and traces directory searches, accepting a caller-owned terminal
@@ -582,37 +571,27 @@ impl FsContext {
         let observer = SearchObserver {
             check: Some(&check_search),
             trace: Some(&mut trace),
-            ..Default::default()
         };
-        let result = PathWalk::new(self, flags, resolver, observer)?.resolve(
-            path.as_ref(),
-            follow_final,
-            &mut Lookup,
-        )?;
-        let result = match result {
-            ControlFlow::Continue(target) => ControlFlow::Continue(target.into_existing()?.0),
-            ControlFlow::Break(target) => ControlFlow::Break(target),
-        };
+        let result =
+            PathWalk::new(self, flags, resolver, observer)?.resolve(path.as_ref(), follow_final)?;
         Ok((result, trace))
     }
 
-    pub(crate) fn walk_open<'walk, T>(
-        &'walk self,
-        path: &'walk Path,
+    /// Prepares a path without creating, pinning, opening or truncating it.
+    /// Search policy and the typed resolver run outside the namespace gate.
+    pub fn prepare_path<T>(
+        &self,
+        path: impl AsRef<Path>,
         flags: ResolveFlags,
+        intent: WalkIntent,
         resolver: &mut dyn LinkResolver<T>,
-        mut end: impl WalkEnd,
-        access: (&dyn AccessPolicy, bool),
-    ) -> VfsResult<ControlFlow<T, WalkTarget<'walk>>> {
-        if path.as_str().is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        let (credentials, follow_final) = access;
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<PreparedPath<T>> {
         let observer = SearchObserver {
-            open_access: Some((self, credentials)),
-            ..Default::default()
+            check: Some(&check_search),
+            trace: None,
         };
-        PathWalk::new(self, flags, resolver, observer)?.resolve(path, follow_final, &mut end)
+        PathWalk::new(self, flags, resolver, observer)?.prepare(path.as_ref(), intent)
     }
 
     /// Resolves a path and records every directory searched during traversal.
@@ -657,7 +636,6 @@ impl FsContext {
         let observer = SearchObserver {
             check: Some(&check_search),
             trace: Some(&mut trace),
-            ..Default::default()
         };
         let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, observer)?;
         let (dir, name) = Self::walk_parent(path, &mut walk)?;
