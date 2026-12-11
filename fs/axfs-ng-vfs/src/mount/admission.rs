@@ -341,11 +341,28 @@ impl TerminalRelations {
             covers.push((uncovered.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
         })?;
 
+        // Upward edges may not belong to the final mount lineage. Reserve
+        // the actual visited edges and slots independently of any descent.
+        let mut ascent_mounts = Vec::new();
+        for ascent in &trace.ascents {
+            Self::check_ascent_locked(ascent, topology)?;
+            for edge in &ascent.edges {
+                ascent_mounts.push(edge.child.clone());
+                ascent_mounts.push(edge.parent.clone());
+                covers.extend(
+                    CoverSlot::at_anchor(&edge.anchor).map(|slot| (edge.parent.clone(), slot)),
+                );
+                covers.push((edge.child.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
+            }
+        }
         let mut covered_mounts = Vec::new();
         let mut parent_is_covered_start = false;
         match start {
             Some(TerminalStartRelation::SelectedMountRoot(start_mount)) => {
-                if !lineage.iter().any(|mount| Arc::ptr_eq(mount, start_mount))
+                if !lineage
+                    .iter()
+                    .chain(&ascent_mounts)
+                    .any(|mount| Arc::ptr_eq(mount, start_mount))
                     || start_mount
                         .children
                         .lock()
@@ -406,6 +423,7 @@ impl TerminalRelations {
         }
         let mut mounts = lineage;
         mounts.extend(covered_mounts);
+        mounts.extend(ascent_mounts);
         for binding in &trace.bindings {
             if let Some(crossing) = binding.crossing {
                 Self::check_crossing_locked(
@@ -415,6 +433,11 @@ impl TerminalRelations {
                     &mut covers,
                     topology,
                 )?;
+                continue;
+            }
+            if binding.ascent.is_some() {
+                // Its occupied native anchor slot was validated above, and
+                // must not be mistaken for an uncovered downward component.
                 continue;
             }
             let (parent, name, child) = binding.slot;
@@ -430,9 +453,6 @@ impl TerminalRelations {
             }
             covers.push((mount.clone(), CoverSlot::Entry(key)));
             covers.push((mount.clone(), CoverSlot::Name(parent.entry().id(), name)));
-        }
-        for ascent in &trace.ascents {
-            Self::check_ascent_locked(ascent, topology)?;
         }
         covers.push((mount.clone(), CoverSlot::Entry(parent_key)));
         if let Some(key) = expected_key {
@@ -640,8 +660,8 @@ impl TerminalRelations {
                 return Err(TerminalSlotError::Reobserve);
             }
         }
-        // Path replay paired every reverse edge with its recorded descent.
-        // Those edges and their attachment slots are reserved by the caller.
+        // The caller reserves every visited edge and attachment slot.
+        // Replay also retains the final native binding for unpaired ascent.
         Ok(())
     }
 }

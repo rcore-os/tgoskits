@@ -445,10 +445,12 @@ impl<'a> RelativeCreateWalk<'a> {
                 matches!(steps.get(index), Some(TerminalPathStep::CrossMount(_)))
             })
         });
-        if mounted_descent {
+        if mounted_descent || current.is_root_of_mount() {
             let (visible, evidence) = TerminalMountAscent::lookup(current);
             if let Some(ascent) = evidence {
-                self.descents.pop();
+                if mounted_descent {
+                    self.descents.pop();
+                }
                 self.push_step(TerminalPathStep::AscendMount(ascent));
                 return (visible, true);
             }
@@ -685,9 +687,12 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         if !cwd.is_root_of_mount() && !cwd.entry().is_linked() {
             return None;
         }
-        // Selected uncovered starts in existing submounts have a VFS
-        // visibility observation. Keep the old boundary for unscoped opens.
-        if !self.scoped() && (!at_namespace_mount || namespace_root.root_location().is_mountpoint())
+        // A visible held mount root can supply its actual upward edges for
+        // an unscoped request. Covered/non-root starts keep their old boundary.
+        let upward_start = cwd.is_root_of_mount() && !covered;
+        if !self.scoped()
+            && !upward_start
+            && (!at_namespace_mount || namespace_root.root_location().is_mountpoint())
         {
             return None;
         }

@@ -112,6 +112,7 @@ pub(super) type TerminalBinding<'a> = (&'a Location, ValidatedName<'a>, &'a Loca
 pub(super) struct TerminalPathBinding<'a> {
     pub(super) slot: TerminalBinding<'a>,
     pub(super) crossing: Option<&'a TerminalMountCrossing>,
+    pub(super) ascent: Option<&'a TerminalMountAscent>,
 }
 
 impl<'a> TerminalPathBinding<'a> {
@@ -119,6 +120,7 @@ impl<'a> TerminalPathBinding<'a> {
         Self {
             slot,
             crossing: None,
+            ascent: None,
         }
     }
 }
@@ -372,7 +374,8 @@ impl<'a> TerminalObservation<'a> {
 
     /// Binds the terminal to one request from its selected start. The VFS
     /// checks links, logical-root steps, and both directions of observed
-    /// descents in order. Ascending a mount must reverse a recorded crossing.
+    /// descents in order. An ascent either reverses a recorded crossing or
+    /// retains its actual native anchor binding from an allowed held start.
     /// Traversed edges stay reserved even when the terminal is on another
     /// mount. This does not replace the walker's boundary, mount, search, or
     /// resolver checks.
@@ -448,7 +451,8 @@ impl<'a> TerminalObservation<'a> {
             None => TerminalPathTrace::default(),
         };
         let bindings = &trace.bindings;
-        let crosses_mount = bindings.iter().any(|binding| binding.crossing.is_some());
+        let crosses_mount =
+            !trace.ascents.is_empty() || bindings.iter().any(|binding| binding.crossing.is_some());
         let is_terminal = |parent: &Location, name: ValidatedName<'_>| {
             parent.entry().ptr_eq(self.parent.entry()) && name.as_str() == self.name.as_str()
         };

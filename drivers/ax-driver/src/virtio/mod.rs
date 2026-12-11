@@ -50,7 +50,7 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     let (device_type, transport) = probe_fdt_mmio_device(&info)?;
     #[cfg(feature = "virtio-blk")]
     if device_type == DeviceType::Block {
-        return block::register_fdt_transport(&info, platform_device, transport);
+        return block::register_fdt_mmio_transport(&info, platform_device, transport);
     }
     #[cfg(feature = "virtio-net")]
     if device_type == DeviceType::Network {

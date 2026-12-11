@@ -1082,6 +1082,34 @@ fn scoped_create_admits_mount_crossing_and_return() {
         dir.lookup_no_follow("no-cross"),
         Err(VfsError::NotFound)
     ));
+
+    // This request starts at the held mount root: there was no downward
+    // component to reverse. Its real parent edges still participate in
+    // admission and in the replay of the original search policy.
+    let cwd = fs.with_current_dir(mounted).unwrap();
+    let policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((opened, created)) = options
+        .open_with_options_and_status(
+            &cwd,
+            "../landing/from-cwd",
+            &policy,
+            ResolveFlags::NO_MAGICLINKS,
+            cwd.link_resolver().as_mut(),
+        )
+        .unwrap()
+    else {
+        panic!("expected ordinary creation after the actual parent operation");
+    };
+    assert!(created);
+    assert!(
+        opened
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&landing.lookup_no_follow("from-cwd").unwrap())
+    );
+    // Initial mount-root/root/landing searches and their admission replay.
+    assert_eq!(*policy.searches.lock().unwrap(), 10);
 }
 
 #[cfg(feature = "vfs")]
@@ -1154,8 +1182,8 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
                 &start,
                 "cwd-new",
                 ResolveFlags::empty(),
-                // An unscoped submount cwd keeps the existing checked-open
-                // route; only the scoped cases below replay admission.
+                // A covered unscoped submount cwd keeps its original
+                // checked-open route; the scoped cases replay admission.
                 if mount_root { 2 } else { 4 },
             ),
             (

@@ -5,6 +5,7 @@ use alloc::format;
 use log::{info, warn};
 use nvme_driver::{Config, Nvme, NvmeBlockDriver, NvmeIntxSource};
 use pcie::{CommandRegister, DeviceType, Endpoint};
+use rdif_block::{BlockController, DriverGeneric};
 use rdrive::probe::{
     OnProbeError,
     pci::{FnOnProbe, ProbePci},
@@ -83,6 +84,7 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     }
 
     let dma = crate::pci::device_dma(probe.info(), u64::MAX)?;
+    let direct_dma = dma.info().domain() == dma_api::DmaDomainId::Direct;
     probe.endpoint_mut().update_command(|mut cmd| {
         cmd.insert(CommandRegister::MEMORY_ENABLE | CommandRegister::BUS_MASTER_ENABLE);
         cmd.remove(CommandRegister::INTERRUPT_DISABLE);
@@ -101,7 +103,13 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         endpoint: probe.take_endpoint(),
     };
     let driver = NvmeBlockDriver::from_nvme(nvme).with_intx_source(intx_source);
-    let irq = probe.register_block(driver, PciIrqRequirement::Required)?;
+    // Only this probe assembles the concrete PCI status source, Klib MMIO
+    // and direct Klib DMA. MSI-X leases and IOMMU providers stay conservative.
+    let irq = if direct_dma {
+        probe.register_block(DirectIntxNvme(driver), PciIrqRequirement::Required)?
+    } else {
+        probe.register_block(driver, PciIrqRequirement::Required)?
+    };
     info!("NVMe block device registered at {address} with irq={irq:?}");
     Ok(())
 }
@@ -148,5 +156,43 @@ struct PciNvmeIntxSource {
 impl NvmeIntxSource for PciNvmeIntxSource {
     fn is_asserted(&self) -> bool {
         self.endpoint.status().interrupt_status()
+    }
+}
+
+// Private to the physical probe: no constructor accepts a caller's controller,
+// IRQ lease, MMIO provider or DMA provider.
+struct DirectIntxNvme(NvmeBlockDriver);
+
+impl rdif_block::DriverGeneric for DirectIntxNvme {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn raw_any(&self) -> Option<&dyn core::any::Any> {
+        self.0.raw_any()
+    }
+
+    // Do not expose the inner controller for replacement through Any:
+    // its MMIO/DMA/IRQ provider proof must hold for the registered lifetime.
+}
+
+impl rdif_block::BlockController for DirectIntxNvme {
+    fn namespace_independent_io(&self) -> bool {
+        true
+    }
+
+    fn device_info(&self) -> rdif_block::DeviceInfo {
+        self.0.device_info()
+    }
+
+    fn max_io_queues(&self) -> usize {
+        self.0.max_io_queues()
+    }
+
+    fn advance(
+        &mut self,
+        event: rdif_block::ControllerEvent,
+    ) -> Result<rdif_block::ControllerUpdate, rdif_block::BlkError> {
+        self.0.advance(event)
     }
 }
