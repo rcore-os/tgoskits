@@ -83,7 +83,13 @@ impl StagedUserTask {
             scheduler::thread::ThreadState::New,
             "file table may only be installed on a New staged task"
         );
-        self.with_task(|task| task.as_thread().install_staged_file_table(owner));
+        // SAFETY: borrowing this StagedUserTask retains its unique staged
+        // start token, so activation cannot consume the token concurrently.
+        // The state check above proves the scheduler has not started the task.
+        // Clone publication invokes this before attaching the PID runtime link.
+        self.with_task(|task| unsafe {
+            task.as_thread().install_staged_file_table(owner)
+        });
     }
 
     /// Commits first runqueue admission after all Linux-visible state is committed.

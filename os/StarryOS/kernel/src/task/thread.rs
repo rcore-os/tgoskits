@@ -54,6 +54,7 @@ struct ThreadPidOwnership {
     // Release the weak role lease while this final identity pin still lives.
     tid_lease: Option<PidRoleLease<Tid>>,
     identity: Arc<PidIdentity>,
+    pid_task_attached: bool,
 }
 
 /// Scope-local resources and their task-context serialization.
@@ -63,9 +64,12 @@ struct ThreadScope {
 }
 
 // SAFETY: immutable active-task and remote reads may overlap because every
-// scope-local payload is `Sync`. `access` serializes every remote read with the
-// only mutable path, while that current-task mutation also disables local IRQs
-// and preemption so no active-scope access can overlap it on the owner CPU.
+// scope-local payload is `Sync`. `access` serializes every remote read with
+// both mutation paths. `with_current_mut` additionally disables local IRQs
+// and preemption, excluding active-scope accesses on the owner CPU.
+// `install_staged_file_table` is only reachable through the staged start token:
+// its safe wrapper verifies New while retaining activation authority. Such a
+// task cannot be active on any CPU while this mutation runs.
 unsafe impl Sync for ThreadScope {}
 
 impl ThreadScope {
@@ -97,10 +101,13 @@ impl ThreadScope {
 
     /// Installs a prepared fd-table owner while its scheduler task is staged.
     ///
-    /// The caller proves the task is still New and has not attached its PID
-    /// task. The access mutex excludes remote scope readers, and New excludes
-    /// activation/local scope access, so the UnsafeCell mutation is exclusive.
-    fn install_staged_file_table(&self, owner: FileTableScope) {
+    /// # Safety
+    ///
+    /// The caller must retain the unique staged start token and ensure the
+    /// scheduler task remains New and cannot be activated until this method
+    /// returns. The caller must also install the owner before attaching the
+    /// PID task, as required by the clone publication sequence.
+    unsafe fn install_staged_file_table(&self, owner: FileTableScope) {
         let _access = self.access.lock();
         // SAFETY: staged tasks are New and cannot access their active scope;
         // `access` excludes every remote scope reader while this slot is
@@ -116,8 +123,8 @@ impl ThreadScope {
         T: Send + Sync + 'static,
     {
         let _access = self.access.lock();
-        // SAFETY: the PI mutex serializes this immutable view with the only
-        // mutable path. An on-CPU task may concurrently read the same `Sync`
+        // SAFETY: the PI mutex serializes this immutable view with both
+        // mutation paths. An on-CPU task may concurrently read the same `Sync`
         // payload through its active scope.
         read(&item.scope(unsafe { &*self.scope.get() }))
     }
@@ -347,7 +354,6 @@ impl NextSignalCheckBlock {
 pub struct Thread {
     identity: ThreadIdentity,
     pid: RawSpinLock<ThreadPidOwnership>,
-    pid_task_attached: AtomicBool,
 
     /// The process data shared by all threads in the process.
     pub proc_data: Arc<ProcessData>,
@@ -456,8 +462,8 @@ impl Thread {
             pid: RawSpinLock::new(ThreadPidOwnership {
                 identity: identity.clone(),
                 tid_lease: Some(tid_lease),
+                pid_task_attached: false,
             }),
-            pid_task_attached: AtomicBool::new(false),
             proc_data,
             scope: ThreadScope::new(scope),
             accounting,
@@ -495,13 +501,24 @@ impl Thread {
             .map_item(&FD_TABLE, |owner| owner.as_ref().map(FileTableScope::table))
     }
 
-    /// Installs a file-table owner before this staged thread is attached.
-    pub(crate) fn install_staged_file_table(&self, owner: FileTableScope) {
+    /// Installs a prepared file-table owner while the staged task cannot run.
+    ///
+    /// # Safety
+    ///
+    /// The caller must retain the unique staged start token and ensure the
+    /// scheduler task is still New and cannot be activated until this call
+    /// returns. The clone publication sequence must call this before PID-task
+    /// attachment.
+    pub(super) unsafe fn install_staged_file_table(&self, owner: FileTableScope) {
+        let pid = self.pid.lock_irqsave();
         assert!(
-            !self.pid_task_attached.load(Ordering::Acquire),
-            "cannot install a file table after PID task attachment"
+            !pid.pid_task_attached,
+            "staged file table installation must precede PID task attachment"
         );
-        self.scope.install_staged_file_table(owner);
+        // SAFETY: the caller holds the staged activation token and guarantees
+        // the task remains New; holding the PID lock excludes concurrent
+        // attachment while the scope owner is installed.
+        unsafe { self.scope.install_staged_file_table(owner) };
     }
 
     pub(crate) fn fs_context(&self) -> Option<Arc<ax_block::os::sync::Mutex<ax_fs_ng::FsContext>>> {
@@ -548,11 +565,10 @@ impl Thread {
 
     /// Publishes the runtime link immediately before scheduler activation.
     pub(crate) fn attach_pid_task(&self, task: &UserTaskRef) {
-        assert!(
-            !self.pid_task_attached.swap(true, Ordering::AcqRel),
-            "PID task attached twice"
-        );
-        self.pid.lock_irqsave().identity.attach_task(task);
+        let mut pid = self.pid.lock_irqsave();
+        assert!(!pid.pid_task_attached, "PID task attached twice");
+        pid.identity.attach_task(task);
+        pid.pid_task_attached = true;
     }
 
     /// Releases the runtime link while transferring the TID role and the
@@ -607,6 +623,7 @@ impl Thread {
                 ThreadPidOwnership {
                     identity: identity.clone(),
                     tid_lease: Some(tid_lease),
+                    pid_task_attached: true,
                 },
             )
         };
@@ -1152,6 +1169,7 @@ mod axtests {
         let ownership = super::ThreadPidOwnership {
             tid_lease: Some(identity.acquire_role::<Tid>().unwrap()),
             identity,
+            pid_task_attached: false,
         };
 
         // Cancellation can retire the reservation before deferred scheduler

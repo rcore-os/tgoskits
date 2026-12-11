@@ -15,7 +15,8 @@ use crate::{
     sync::RawSpinLock,
     task::{
         PidIdentity, PidReservation, PidReservationKind, ProcessData, ProcessDataInit,
-        ProcessImage, Tgid, Thread, Tid, TidNumber, UserThreadInitialSchedulerState,
+        ProcessImage, StagedUserTask, Tgid, Thread, Tid, TidNumber, UserTaskRef,
+        UserThreadInitialSchedulerState,
         UserThreadOptions, new_user_task, prepare_user_thread,
     },
 };
@@ -455,8 +456,7 @@ impl CloneArgs {
 
         // Keep the uninstalled owner in this syscall frame so every failure
         // before PID publication rolls it back independently of task reaping.
-        let mut prepared_files =
-            Some(prepare_child_file_table(flags.contains(CloneFlags::FILES))?);
+        let prepared_files = prepare_child_file_table(flags.contains(CloneFlags::FILES))?;
         let mut scope = Scope::new();
 
         if flags.contains(CloneFlags::FS) {
@@ -541,25 +541,25 @@ impl CloneArgs {
             .map(|prepared| prepared.publish().ok_or(StarryError::WouldBlock))
             .transpose()?;
 
-        staged_task.with_task(|task| {
-            publish_clone(curr_thread, task.as_thread(), || {
+        publish_staged_clone(
+            curr_thread,
+            &staged_task,
+            prepared_files,
+            || {
                 // PID publication is the final fallible visibility edge.
                 let published_identity = reservation.publish()?;
-                staged_task.install_file_table(
-                    prepared_files
-                        .take()
-                        .expect("clone file-table owner installed once"),
-                );
                 debug_assert!(Arc::ptr_eq(&published_identity, &identity));
+                Ok(())
+            },
+            |task| {
                 if let Some(published) = published_fork {
                     let process = published.commit();
                     debug_assert!(Arc::ptr_eq(&process, &new_proc_data.proc));
                 }
                 task.as_thread().attach_pid_task(task);
                 new_proc_data.proc.add_thread(root_tid);
-                Ok(())
-            })
-        })?;
+            },
+        )?;
         if let Some(pidfd) = prepared_pidfd.take() {
             pidfd.install();
         }
@@ -649,6 +649,28 @@ fn publish_clone(
     }
     child.inherit_security(parent)?;
     publish()
+}
+
+/// Publishes a staged task's PID before transferring its prepared file owner.
+///
+/// The fallible PID edge runs under the same thread-group publication guard as
+/// `publish_clone`; only after it succeeds is the owner installed, followed by
+/// non-fallible topology completion and PID-task attachment.
+fn publish_staged_clone(
+    parent: &Thread,
+    staged: &StagedUserTask,
+    owner: crate::file::FileTableScope,
+    publish_pid: impl FnOnce() -> StarryResult<()>,
+    finish: impl FnOnce(&UserTaskRef),
+) -> StarryResult<()> {
+    staged.with_task(|task| {
+        publish_clone(parent, task.as_thread(), || {
+            publish_pid()?;
+            staged.install_file_table(owner);
+            finish(task);
+            Ok(())
+        })
+    })
 }
 
 fn map_task_creation_error(error: ax_std::os::arceos::task::thread::TaskError) -> StarryError {
@@ -829,7 +851,7 @@ mod axtests {
 
     #[axtest::axtest]
     fn failed_clone_publication_releases_prepared_files_with_staged_task_retained() {
-        use super::publish_clone;
+        use axpoll::Pollable;
         use crate::{
             StarryError,
             file::{
@@ -852,7 +874,8 @@ mod axtests {
 
         let parent_files = FileTableScope::try_new().unwrap();
         let parent_table = parent_files.table();
-        let (read_end, _write_end) = Pipe::new();
+        let (read_end, write_end) = Pipe::new();
+        let write_end = Arc::new(write_end);
         let descriptor: Arc<dyn FileLike> = Arc::new(read_end);
         assert!(
             parent_table
@@ -908,20 +931,17 @@ mod axtests {
                 // publication error, just as a retained diagnostic handle may.
                 let prepared_files = prepare_child_file_table(true).unwrap();
                 assert!(Arc::ptr_eq(&parent_table, &prepared_files.table()));
-                let publish_error = staged.with_task(|child| {
-                    assert!(
-                        child.as_thread().fd_table().is_none(),
-                        "the staged child must not own files before publication"
-                    );
-                    publish_clone(parent.as_thread(), child.as_thread(), || {
-                        Err(StarryError::Interrupted)
-                    })
-                });
+                let publish_error = super::publish_staged_clone(
+                    parent.as_thread(),
+                    &staged,
+                    prepared_files,
+                    || Err(StarryError::Interrupted),
+                    |_| panic!("failed PID publication must not finish clone topology"),
+                );
                 assert_eq!(
                     publish_error.unwrap_err().linux_errno(),
                     StarryError::Interrupted.linux_errno()
                 );
-                drop(prepared_files);
 
                 staged.with_task(|child| {
                     assert_eq!(
@@ -945,6 +965,91 @@ mod axtests {
                 drop(table);
                 drop(staged);
                 drop(child_reservation);
+
+                // Reuse the same real task fixture to exercise the exact
+                // close_all_fds hook used by do_exit. A shared sibling may
+                // detach first without closing the parent's descriptor; the
+                // final owner then closes it and the writer observes EPIPE.
+                drop(descriptor);
+                let sibling_reservation =
+                    PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
+                        .unwrap();
+                let sibling_identity = sibling_reservation.identity();
+                let sibling_tid = sibling_identity.acquire_role::<Tid>().unwrap();
+                let sibling_tgid = sibling_identity.acquire_role::<Tgid>().unwrap();
+                let sibling_process =
+                    new_test_process_data(sibling_identity.clone(), sibling_tgid);
+                let sibling = Thread::new(
+                    sibling_identity,
+                    sibling_tid,
+                    sibling_process,
+                    None,
+                    Default::default(),
+                    scope_local::Scope::new(),
+                )
+                .unwrap();
+                let sibling_table = parent_table.clone();
+                let sibling_write_end = write_end.clone();
+                let staged_sibling = prepare_user_thread(
+                    move || {
+                        let current = current_user_task();
+                        let thread = current.as_thread();
+                        let snapshot = thread
+                            .fd_table()
+                            .expect("shared sibling must start with the inherited table");
+                        assert!(Arc::ptr_eq(&snapshot, &sibling_table));
+                        crate::file::close_all_fds();
+                        assert!(
+                            thread.fd_table().is_none(),
+                            "close_all_fds must detach the exiting task's scope"
+                        );
+                        assert_eq!(snapshot.read().count(), 1);
+                        assert!(
+                            !sibling_write_end.poll().contains(axpoll::IoEvents::ERR),
+                            "a shared sibling close must not close the final pipe reader"
+                        );
+                    },
+                    sibling,
+                    UserThreadOptions::new("fd-owner-exit-sibling").unwrap(),
+                )
+                .unwrap()
+                .stage()
+                .unwrap();
+                let sibling_files = prepare_child_file_table(true).unwrap();
+                assert!(Arc::ptr_eq(&parent_table, &sibling_files.table()));
+                sibling_reservation.publish().unwrap();
+                staged_sibling.install_file_table(sibling_files);
+                staged_sibling.with_task(|sibling| sibling.as_thread().attach_pid_task(sibling));
+                let sibling_task = staged_sibling.activate();
+                let retained_sibling = sibling_task.clone();
+                assert_eq!(sibling_task.join(), 0);
+                assert!(
+                    retained_sibling.as_thread().fd_table().is_none(),
+                    "a retained exited task must expose no attached fd table"
+                );
+                assert!(
+                    prepare_private_file_table(None).unwrap().is_none(),
+                    "the parent's table becomes private after its sibling exits"
+                );
+                assert!(
+                    !write_end.poll().contains(axpoll::IoEvents::ERR),
+                    "the parent remains the final open pipe reader"
+                );
+
+                crate::file::close_all_fds();
+                assert!(
+                    parent.as_thread().fd_table().is_none(),
+                    "the final task's exit hook must detach its fd owner"
+                );
+                assert!(
+                    write_end.poll().contains(axpoll::IoEvents::ERR),
+                    "the last owner close must be visible to the pipe writer"
+                );
+                assert_eq!(
+                    parent_table.read().count(),
+                    0,
+                    "final close must empty the retained table snapshot"
+                );
             },
             parent_thread,
             UserThreadOptions::new("parent-files-clone-test").unwrap(),
