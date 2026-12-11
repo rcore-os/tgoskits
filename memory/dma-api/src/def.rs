@@ -1,6 +1,10 @@
+use alloc::boxed::Box;
 use core::{
     alloc::Layout,
+    any::Any,
     cmp::PartialOrd,
+    fmt,
+    mem::ManuallyDrop,
     num::{NonZeroU64, NonZeroUsize},
     ptr::NonNull,
 };
@@ -250,13 +254,68 @@ pub unsafe trait DmaPod: Copy {}
 
 unsafe impl<T: Copy> DmaPod for T {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Storage that only the DMA backend which created it may release.
+///
+/// The payload is erased because the portable API never interprets it: a direct
+/// or non-coherent backend hands over its own page or extent sub-allocation and
+/// takes it back when it releases the handle. The value is held in
+/// `ManuallyDrop` so dropping a handle never frees storage a device may still
+/// reach; only an explicit ownership hand-back does that.
+#[derive(Default)]
+struct BackendOwner(Option<ManuallyDrop<Box<dyn Any + Send>>>);
+
+impl BackendOwner {
+    fn new(owner: Box<dyn Any + Send>) -> Self {
+        Self(Some(ManuallyDrop::new(owner)))
+    }
+
+    /// Returns the payload as `T`, or `None` for a missing or foreign type.
+    fn take_typed<T: Any + Send>(&mut self) -> Option<Box<T>> {
+        let owner = ManuallyDrop::into_inner(self.0.take()?);
+        // One safe `downcast` checks the concrete type and hands the box back
+        // untouched on a mismatch, so a foreign request neither panics nor loses
+        // the record.
+        match owner.downcast::<T>() {
+            Ok(owner) => Some(owner),
+            Err(owner) => {
+                self.0 = Some(ManuallyDrop::new(owner));
+                None
+            }
+        }
+    }
+}
+
+impl fmt::Debug for BackendOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The payload is backend-private storage bookkeeping, not part of the
+        // address metadata this handle may report.
+        match self.0 {
+            Some(_) => f.write_str("<backend-owned>"),
+            None => f.write_str("<none>"),
+        }
+    }
+}
+
+/// Backend-private handle for one published contiguous DMA allocation.
+///
+/// The handle is a single-owner record, not a copyable address token: it is not
+/// `Copy`, not `Clone` and not comparable, so exactly one place can claim the
+/// allocation together with the release bookkeeping it carries. Its address
+/// properties stay readable through [`Self::as_ptr`], [`Self::allocation_ptr`],
+/// [`Self::physical_addr`] and [`Self::dma_addr`].
+///
+/// Dropping a handle neither releases the storage nor proves that the device
+/// stopped using it. The backend that published it releases it through its own
+/// deallocation entry point, which consumes the handle and takes back any
+/// stored release record with [`Self::into_backend_owner`].
+#[derive(Debug)]
 pub struct DmaAllocHandle {
     pub(crate) cpu_addr: NonNull<u8>,
     pub(crate) allocation_addr: NonNull<u8>,
     pub(crate) physical_addr: Option<DmaPhysAddr>,
     pub(crate) dma_addr: DmaAddr,
     pub(crate) layout: Layout,
+    owner: BackendOwner,
 }
 
 impl DmaAllocHandle {
@@ -270,7 +329,10 @@ impl DmaAllocHandle {
     /// `dma_addr` must be the device-visible address for those pages.
     ///
     /// The returned handle carries no physical address: backends that can prove
-    /// the physical backing use [`Self::new_contiguous_physical`] instead.
+    /// the physical backing use [`Self::new_contiguous_physical`] instead. It
+    /// also carries no release record: a backend that has to reclaim storage it
+    /// created itself passes that record to
+    /// [`Self::new_contiguous_physical_with_owner`].
     pub unsafe fn new(
         cpu_addr: NonNull<u8>,
         allocation_addr: NonNull<u8>,
@@ -283,6 +345,7 @@ impl DmaAllocHandle {
             physical_addr: None,
             dma_addr,
             layout,
+            owner: BackendOwner::default(),
         }
     }
 
@@ -298,6 +361,9 @@ impl DmaAllocHandle {
     /// never from `dma_addr` and never from a device or user supplied address: a
     /// device address may be translated, relocated, recycled or aliased while the
     /// physical pages stay the same.
+    ///
+    /// A backend that has to reclaim storage it created itself passes its release
+    /// record to [`Self::new_contiguous_physical_with_owner`] instead.
     pub unsafe fn new_contiguous_physical(
         cpu_addr: NonNull<u8>,
         allocation_addr: NonNull<u8>,
@@ -311,6 +377,39 @@ impl DmaAllocHandle {
             physical_addr: Some(physical_addr),
             dma_addr,
             layout,
+            owner: BackendOwner::default(),
+        }
+    }
+
+    /// Creates a handle for a contiguous physical allocation and transfers the
+    /// backend's own release record for it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must satisfy every requirement of
+    /// [`Self::new_contiguous_physical`]. In addition, `layout` must describe a
+    /// nonzero backing allocation: a zero-sized handle is dropped without
+    /// reaching the backend deallocation entry point, so it must never carry a
+    /// release record. `owner` must be the backend's own bookkeeping for exactly
+    /// this backing: the same live allocation, owned by nobody else, and never
+    /// derived from `dma_addr` or from a device or user supplied address. Only
+    /// the backend that created it may take it back, and only after the device
+    /// has stopped accessing the storage.
+    pub unsafe fn new_contiguous_physical_with_owner(
+        cpu_addr: NonNull<u8>,
+        allocation_addr: NonNull<u8>,
+        physical_addr: DmaPhysAddr,
+        dma_addr: DmaAddr,
+        layout: Layout,
+        owner: Box<dyn Any + Send>,
+    ) -> Self {
+        Self {
+            cpu_addr,
+            allocation_addr,
+            physical_addr: Some(physical_addr),
+            dma_addr,
+            layout,
+            owner: BackendOwner::new(owner),
         }
     }
 
@@ -349,14 +448,48 @@ impl DmaAllocHandle {
     pub fn layout(&self) -> Layout {
         self.layout
     }
+
+    /// Takes back the release record this handle was published with.
+    ///
+    /// # Safety
+    ///
+    /// Only the backend that created the handle may call this, and only once
+    /// releasing the handle is legal: the device has stopped accessing the
+    /// storage. `T` must be the exact private type that was handed over, so a
+    /// caller can never reach another backend's release bookkeeping.
+    ///
+    /// A handle published without a record, or with a record of another type,
+    /// comes back unchanged instead of being dropped or reinterpreted, so a
+    /// mistaken call keeps the allocation and its metadata claimable. The
+    /// returned handle must then be released through the same deallocation
+    /// entry point as usual.
+    pub unsafe fn into_backend_owner<T: Any + Send>(mut self) -> Result<Box<T>, Self> {
+        match self.owner.take_typed::<T>() {
+            Some(owner) => Ok(owner),
+            None => Err(self),
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Backend-private handle for one published streaming DMA mapping.
+///
+/// The handle is a single-owner record, not a copyable address token: it is not
+/// `Copy`, not `Clone` and not comparable, so one place owns both the mapping
+/// and the release bookkeeping it may carry. Its address properties stay
+/// readable through [`Self::as_ptr`], [`Self::dma_addr`] and
+/// [`Self::bounce_ptr`].
+///
+/// Dropping a handle neither unmaps the range nor proves that the device
+/// stopped using it. The backend that published it unmaps through its own
+/// deallocation entry point, which consumes the handle and takes back any
+/// stored release record with [`Self::into_backend_owner`].
+#[derive(Debug)]
 pub struct DmaMapHandle {
     pub(crate) cpu_addr: NonNull<u8>,
     pub(crate) dma_addr: DmaAddr,
     pub(crate) layout: Layout,
     pub(crate) bounce_ptr: Option<NonNull<u8>>,
+    owner: BackendOwner,
 }
 
 impl DmaMapHandle {
@@ -365,6 +498,10 @@ impl DmaMapHandle {
     /// `cpu_addr` must point to the caller-owned mapped buffer for the mapping
     /// lifetime. `bounce_ptr`, when present, must point to a live bounce buffer
     /// described by `layout`.
+    ///
+    /// The handle carries no release record: a backend that has to reclaim
+    /// bounce storage or a translation it created passes that record to
+    /// [`Self::new_with_owner`].
     pub unsafe fn new(
         cpu_addr: NonNull<u8>,
         dma_addr: DmaAddr,
@@ -376,6 +513,34 @@ impl DmaMapHandle {
             dma_addr,
             layout,
             bounce_ptr,
+            owner: BackendOwner::default(),
+        }
+    }
+
+    /// Creates a mapping handle and transfers the backend's own release record
+    /// for the mapping.
+    ///
+    /// # Safety
+    ///
+    /// The caller must satisfy every requirement of [`Self::new`]. In addition,
+    /// `owner` must be the backend's own bookkeeping for exactly this mapping:
+    /// the same live bounce storage or translation, owned by nobody else, and
+    /// never derived from `dma_addr` or from a device or user supplied address.
+    /// Only the backend that created it may take it back, and only after the
+    /// device has stopped accessing the mapping.
+    pub unsafe fn new_with_owner(
+        cpu_addr: NonNull<u8>,
+        dma_addr: DmaAddr,
+        layout: Layout,
+        bounce_ptr: Option<NonNull<u8>>,
+        owner: Box<dyn Any + Send>,
+    ) -> Self {
+        Self {
+            cpu_addr,
+            dma_addr,
+            layout,
+            bounce_ptr,
+            owner: BackendOwner::new(owner),
         }
     }
 
@@ -401,5 +566,69 @@ impl DmaMapHandle {
 
     pub fn bounce_ptr(&self) -> Option<NonNull<u8>> {
         self.bounce_ptr
+    }
+
+    /// Takes back the release record this handle was published with.
+    ///
+    /// # Safety
+    ///
+    /// Only the backend that created the handle may call this, and only once
+    /// unmapping is legal: the device has stopped accessing the mapping. `T`
+    /// must be the exact private type that was handed over, so a caller can
+    /// never reach another backend's release bookkeeping.
+    ///
+    /// A handle published without a record, or with a record of another type,
+    /// comes back unchanged instead of being dropped or reinterpreted, so a
+    /// mistaken call keeps the mapping and its metadata claimable. The returned
+    /// handle must then be unmapped through the same entry point as usual.
+    pub unsafe fn into_backend_owner<T: Any + Send>(mut self) -> Result<Box<T>, Self> {
+        match self.owner.take_typed::<T>() {
+            Some(owner) => Ok(owner),
+            None => Err(self),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::BackendOwner;
+
+    /// Zero-sized release record owned by this test only. Its drop increments
+    /// the test's own counter, so a release running behind the caller's back
+    /// becomes observable without holding any storage of its own.
+    struct Probe;
+
+    /// Counts backend releases of [`Probe`].
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            RELEASED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn backend_owner_is_never_released_by_the_handle_side_record() {
+        RELEASED.store(0, Ordering::SeqCst);
+        // A handle published without a record has nothing to hand back.
+        assert!(BackendOwner::default().take_typed::<u64>().is_none());
+
+        {
+            let mut owner = BackendOwner::new(Box::new(Probe));
+            // A foreign type must leave the record in place instead of taking it
+            // apart.
+            assert!(owner.take_typed::<u64>().is_none());
+            assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
+        }
+
+        // Leaving the scope dropped the handle-side record without running the
+        // backend release.
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
+        // An independent record still reports its own release.
+        drop(Probe);
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 1);
     }
 }

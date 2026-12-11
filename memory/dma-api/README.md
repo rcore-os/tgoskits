@@ -30,6 +30,15 @@ and when it has completed.
 handles are split into `DmaAllocHandle` for owned allocations and
 `DmaMapHandle` for streaming mappings.
 
+Those handles are single-owner records, not copyable address tokens: they are
+not `Copy`, `Clone` or comparable, and `Drop` neither releases storage nor
+proves that the device stopped. A backend that allocates pages or a bounce
+buffer itself passes its own release record to
+`new_contiguous_physical_with_owner` / `new_with_owner` and takes it back with
+`into_backend_owner` in its deallocation path, only after device access ended
+(and, for a translated handle, after invalidation). A missing or foreign record
+returns the handle unchanged instead of releasing it.
+
 ## Constraints
 
 Every allocation and mapping is checked against `DmaConstraints`:
