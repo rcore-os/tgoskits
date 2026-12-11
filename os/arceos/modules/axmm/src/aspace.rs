@@ -37,6 +37,30 @@ fn dma_alias_search_start(address_space_base: VirtAddr) -> VirtAddr {
     VirtAddr::from_usize(address_space_base.as_usize().max(PAGE_SIZE_4K))
 }
 
+/// Leaf attributes the kernel direct map installs for allocatable RAM.
+const DIRECT_MAP_WRITE_BACK_FLAGS: MappingFlags = MappingFlags::READ.union(MappingFlags::WRITE);
+
+/// Constant the kernel direct map adds to a physical address.
+fn direct_map_pa_to_va_delta() -> usize {
+    phys_to_virt(PhysAddr::from_usize(0)).as_usize()
+}
+
+/// Physical interval one linear area maps.
+///
+/// Returns `None` for a backend that materializes its frames on demand, whose
+/// physical ranges are therefore not part of the area metadata.
+fn linear_physical_interval(area: &MemoryArea<Backend>) -> Option<(i128, i128)> {
+    let (Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. }) =
+        area.backend()
+    else {
+        return None;
+    };
+    Some((
+        area.start().as_usize() as i128 - *pa_to_va_delta,
+        area.end().as_usize() as i128 - *pa_to_va_delta,
+    ))
+}
+
 /// The virtual memory address space.
 pub struct AddrSpace {
     va_range: VirtAddrRange,
@@ -141,6 +165,110 @@ impl AddrSpace {
     pub fn contains_range(&self, start: VirtAddr, size: usize) -> bool {
         self.va_range
             .contains_range(VirtAddrRange::from_start_size(start, size))
+    }
+
+    /// Checks that one physical run is a whole kernel direct-map range whose
+    /// leaf attributes can be switched without changing what it translates to.
+    ///
+    /// Every base page must be mapped by the direct map's own linear area at the
+    /// address the platform translates that page to, and carry only the
+    /// write-back Normal attributes the direct map installs for allocatable RAM.
+    /// A run that another linear kernel area also maps is refused: that alias
+    /// would keep answering accesses with the old attributes, and an attribute
+    /// replacement cannot revoke a translation it does not replace.
+    pub(crate) fn verify_direct_map_run(
+        &self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+    ) -> MmResult {
+        if size == 0
+            || !start_vaddr.is_aligned_4k()
+            || !start_paddr.is_aligned_4k()
+            || !is_aligned_4k(size)
+        {
+            return Err(MmError::InvalidInput("direct-map run is not page aligned"));
+        }
+        let end = start_vaddr
+            .as_usize()
+            .checked_add(size)
+            .ok_or(MmError::InvalidInput("direct-map run overflows"))?;
+        if !self.contains_range(start_vaddr, size) {
+            return Err(MmError::InvalidInput(
+                "direct-map run is outside the kernel address space",
+            ));
+        }
+
+        let delta = direct_map_pa_to_va_delta();
+        let Some(expected_start_paddr) = start_vaddr.as_usize().checked_sub(delta) else {
+            return Err(MmError::BadState(
+                "direct-map run is outside the direct-map window",
+            ));
+        };
+        if start_paddr.as_usize() != expected_start_paddr {
+            return Err(MmError::InvalidInput(
+                "direct-map run is not linear in the kernel direct map",
+            ));
+        }
+
+        let direct_area = self
+            .areas
+            .find(start_vaddr)
+            .ok_or(MmError::BadState("direct-map run is not mapped"))?;
+        match direct_area.backend() {
+            Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. }
+                if *pa_to_va_delta == delta as i128 => {}
+            _ => {
+                return Err(MmError::BadState(
+                    "direct-map run is not one kernel linear mapping",
+                ));
+            }
+        }
+        if direct_area.end().as_usize() < end {
+            return Err(MmError::BadState(
+                "direct-map run crosses the end of its linear mapping",
+            ));
+        }
+
+        let mut cursor = start_vaddr.as_usize();
+        while cursor < end {
+            let vaddr = VirtAddr::from_usize(cursor);
+            let (paddr, flags, _) = self
+                .pt
+                .query(vaddr)
+                .map_err(|_| MmError::BadState("direct-map run is not mapped"))?;
+            if Some(paddr.as_usize()) != cursor.checked_sub(delta) {
+                return Err(MmError::BadState(
+                    "direct-map run does not translate like the kernel linear map",
+                ));
+            }
+            if flags != DIRECT_MAP_WRITE_BACK_FLAGS {
+                return Err(MmError::BadState(
+                    "direct-map leaf is not Normal write-back memory",
+                ));
+            }
+            cursor += PAGE_SIZE_4K;
+        }
+
+        let run_start = start_paddr.as_usize() as i128;
+        let run_end = run_start + size as i128;
+        for area in self.areas.iter() {
+            if core::ptr::eq(area, direct_area) {
+                continue;
+            }
+            // A lazily populated area reveals its frames only when a fault
+            // installs them, so the metadata cannot rule out an alias there;
+            // proving that case stays with the caller of the attribute switch.
+            let Some((alias_start, alias_end)) = linear_physical_interval(area) else {
+                continue;
+            };
+            if alias_start < run_end && alias_end > run_start {
+                return Err(MmError::BadState(
+                    "another kernel linear mapping aliases the direct-map run",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Creates a new empty address space.
@@ -910,5 +1038,30 @@ mod tests {
 
         let high_base = VirtAddr::from_usize(0xffff_0000_0000_0000);
         assert_eq!(dma_alias_search_start(high_base), high_base);
+    }
+
+    #[test]
+    fn linear_physical_interval_follows_each_area_delta() {
+        let linear = MemoryArea::new(
+            VirtAddr::from_usize(0xffff_8000_0000_0000),
+            PAGE_SIZE_4K,
+            MappingFlags::READ | MappingFlags::WRITE,
+            Backend::new_linear(
+                VirtAddr::from_usize(0xffff_8000_0000_0000),
+                PhysAddr::from_usize(0x4000_0000),
+            ),
+        );
+        assert_eq!(
+            linear_physical_interval(&linear),
+            Some((0x4000_0000, 0x4000_0000 + PAGE_SIZE_4K as i128)),
+        );
+
+        let populated = MemoryArea::new(
+            VirtAddr::from_usize(0x8000),
+            PAGE_SIZE_4K,
+            MappingFlags::READ | MappingFlags::WRITE,
+            Backend::new_alloc(true),
+        );
+        assert_eq!(linear_physical_interval(&populated), None);
     }
 }
