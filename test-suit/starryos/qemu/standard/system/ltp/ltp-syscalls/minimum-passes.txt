@@ -421,3 +421,9 @@ name_to_handle_at02 9
 pause02 1
 # LTP 20260529 testcases/kernel/syscalls/socket/socket01.c: complete upstream assertions.
 socket01 9
+# LTP 20260529 testcases/kernel/syscalls/mknod/mknod01.c: complete upstream assertions.
+mknod01 7
+# LTP 20260529 testcases/kernel/syscalls/stat/stat02.c: complete upstream assertions.
+stat02 2
+# LTP 20260529 testcases/kernel/syscalls/statfs/statfs02.c: complete upstream assertions.
+statfs02 6

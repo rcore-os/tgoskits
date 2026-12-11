@@ -209,6 +209,7 @@ memfd_create03
 memfd_create04
 mincore02
 mkdir03
+mknod01
 mknodat01
 mlock202
 mmap01
@@ -434,6 +435,8 @@ socket02
 socketpair01
 socketpair02
 splice01
+stat02
+statfs02
 statfs03
 statmount03
 statx12

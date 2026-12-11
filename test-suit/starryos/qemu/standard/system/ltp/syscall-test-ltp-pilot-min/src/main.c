@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
 #include <sys/inotify.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -57,24 +56,9 @@ static char *make_long_path(void)
     return path;
 }
 
-static void expect_path_errno(const char *name, int ret, int expected)
-{
-    if (ret >= 0) {
-        close(ret);
-    }
-    CHECK(ret == -1 && errno == expected, name);
-}
-
-static void expect_ret_errno(const char *name, long ret, int expected)
-{
-    CHECK(ret == -1 && errno == expected, name);
-}
-
 static void test_pathmax_min(void)
 {
     char *path = make_long_path();
-    struct stat st;
-    struct statfs sfs;
     int ifd;
 
     printf("[TEST] PATH_MAX minimal conformance\n");
@@ -82,9 +66,6 @@ static void test_pathmax_min(void)
     if (!path) {
         return;
     }
-
-    errno = 0;
-    expect_path_errno("stat long path -> ENAMETOOLONG", stat(path, &st), ENAMETOOLONG);
 
     ifd = inotify_init1(IN_CLOEXEC);
     CHECK(ifd >= 0, "inotify setup fd");
@@ -94,14 +75,6 @@ static void test_pathmax_min(void)
               "inotify_add_watch long path -> ENAMETOOLONG");
         close(ifd);
     }
-
-    errno = 0;
-    expect_ret_errno("mknod long path -> ENAMETOOLONG",
-                     mknod(path, S_IFIFO | 0600, 0), ENAMETOOLONG);
-
-    errno = 0;
-    expect_ret_errno("statfs long path -> ENAMETOOLONG", statfs(path, &sfs),
-                     ENAMETOOLONG);
 
     free(path);
 }

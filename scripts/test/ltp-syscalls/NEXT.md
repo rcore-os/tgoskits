@@ -1,5 +1,14 @@
 # Starry syscall 测试续迁记录
 
+## 旧版 pilot 文件接口
+
+以 `dev 472d5f4ced` 为基准，新增 `mknod01`（7 TPASS）、`stat02`（2 TPASS）、`statfs02`（6 TPASS）。固定 LTP 20260529 在四架构达到相同的完成数量。
+原生 `syscall-test-ltp-pilot-min` 删除已迁入口的多组件长路径断言，保留对原始 `SYS_creat`、`SYS_eventfd` 的检查。
+`inotify01` 和 `inotify04` 的事件序列未通过，`inotify_add_watch` 长路径检查继续执行。
+
+完整 x86_64 system 通过 460/460，共同清单共 265 项，x86_64 连同专用清单共 268 项且全部通过。
+接管行为与退出的参数组合逐项见 [迁移账本](migration.csv)。
+
 ## 信号、套接字和文件路径
 
 基于 `dev 472d5f4ced` 加入 `chdir04`、`chroot03`、`connect01`、

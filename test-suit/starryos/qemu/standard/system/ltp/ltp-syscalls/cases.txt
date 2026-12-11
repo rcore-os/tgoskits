@@ -115,6 +115,7 @@ membarrier01
 memfd_create02
 mincore02
 mkdir03
+mknod01
 mknodat01
 mlock202
 mmap01
@@ -221,6 +222,8 @@ sigsuspend01
 socket01
 socketpair02
 splice01
+stat02
+statfs02
 statx12
 sync_file_range01
 sysinfo01
