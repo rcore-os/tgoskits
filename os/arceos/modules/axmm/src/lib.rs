@@ -16,6 +16,7 @@ mod error;
 mod kernel_alloc;
 mod nc_extent;
 mod nc_pool;
+mod nc_provider;
 mod shared_buffer;
 mod tlb;
 
@@ -38,6 +39,10 @@ pub use self::{
         KernelVirtualReleaseError, retry_kernel_virtual_quarantines,
     },
     nc_pool::NonCacheableAllocation,
+    nc_provider::{
+        NonCacheableAllocationProvider, allocate_non_cacheable,
+        install_non_cacheable_allocation_provider,
+    },
     shared_buffer::SharedBuffer,
 };
 
