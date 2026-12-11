@@ -24,6 +24,7 @@ manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check
 | `group` | 可选的单项覆盖，覆盖清单级分组；共享 `benchmarks.toml` 用它区分 `AxVisor` 与 `Starry Apps` 的 bench case 和结果矩阵 |
 | `impact_targets`、`impact_packages` | 声明平台或软件包影响；非 Workspace 的 OS 测试必须至少声明一类 |
 | `pull_request_command` | PR 或同仓普通分支 push 的影响分析为非全量时，完整替换普通命令；`dev`、`main`、tag、手动运行及全量回退不使用此覆盖 |
+| `suite_paths` | 可选的非空字符串数组，元素为规范化的仓库相对路径前缀；声明该检查拥有的自定义测试目录，纯目录变更也会路由到该检查。用于无法被常规 suite discovery 识别的目录，不替代 `[[check.suite]]` |
 | `fetch_depth` | 默认 `1`，可用非负深度、`full` 或 `incremental`。`incremental` 使用主 CI 的 `CI_INCREMENTAL_FETCH_DEPTH` |
 | `timeout_minutes` | 整个 job 的正整数超时；默认 `360` |
 | `cache_key` | 默认空；自托管行不允许非空值 |
@@ -58,6 +59,18 @@ arch = "x86_64"
 
 位于 `apps/axvisor/<组>/` 下、仅由人工发起的用例，可以在用例目录放置 `ci.toml`，内容为 `mode = "manual"`。该声明覆盖目录内的配置和用例文件。CI 优先按已有登记选择任务，只有未命中任何登记的路径才使用这项声明。手工运行仍使用原来的 AxVisor app 入口。
 
+无法由 `qemu-<arch>.toml`、`board-<board>.toml` 或 build wrapper 发现的独立目录，在检查上声明 `suite_paths`：
+
+```toml
+[[check]]
+id = "test-starry-aarch64-linux-kexec"
+impact_targets = ["starry:aarch64"]
+suite_paths = ["test-suit/starryos/qemu/linux-kexec-aarch64"]
+command = "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh"
+```
+
+`suite_paths` 只接受规范化的仓库相对路径；命中路径的变更会选中该检查并执行完整 `command`。普通影响分析已经选中同一检查时，planner 不再生成重复的整条检查行；由 `[[check.suite]]` 发现的精确实例行不受影响。它不替代 `[[check.suite]]`：后者把已发现的 QEMU 或板卡 case 映射到运行能力，并允许 planner 生成 case 级命令。
+
 Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。此时 `cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
 
 ### 1.3 增加检查
@@ -66,7 +79,7 @@ Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独�
 
 1. 在对应 OS 或组件测试入口证明目标行为，确认命令能通过 `cargo xtask` 被发现和执行。
 2. 选择已有 profile；只有机器能力确实不同才新增 profile。
-3. 在所属 manifest 添加唯一 `id`、显示名称、命令及影响范围；需要精确 suite 路由时同步注册 `check.suite`。
+3. 在所属 manifest 添加唯一 `id`、显示名称、命令及影响范围；需要精确 suite 路由时同步注册 `check.suite`，自定义目录无法被常规发现时改为声明 `suite_paths`。
 4. 核对 artifact、缓存、超时和凭据。主 CI 必须恰好有一个静态阶段的任务工具 producer，不能让新消费者引用不存在的 artifact。
 5. 修改路由逻辑时补充必要的能力回归，并使用 uv 自动发现运行 `scripts/test` 下的 CI 配置测试；不要为新增 case 添加固定名称或数量断言。
 

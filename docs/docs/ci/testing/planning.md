@@ -7,7 +7,7 @@ sidebar_label: "检查规划"
 
 `scripts/test/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。`PlanContext.uses_change_verification` 让 PR 与同仓普通分支 push 共用影响分析；同一 head 的 PR 事件复用 push 时，由 push 真正执行这份增量矩阵。`dev`、`main` 的 push、tag 和手动运行保留完整矩阵。
 
-规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增 suite case 应只更新运行目录和对应 `[[check.suite]]` 注册；通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
+规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增 suite case 应只更新运行目录和对应 `[[check.suite]]` 注册；自定义目录无法被常规发现时，在检查上声明 `suite_paths`。通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
 
 ## 1. 基线与输入
 
@@ -82,7 +82,7 @@ sidebar_label: "检查规划"
 
 ### 3.1 模板和运行行
 
-`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。
+`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。`suite_paths` 是另一条来源：检查声明自己的路径前缀，命中后生成模板为该检查、命令为其完整 `command` 的整条检查行，适用于没有常规运行配置的自定义目录。
 
 ```mermaid
 flowchart LR
@@ -106,7 +106,7 @@ flowchart LR
 
 ### 3.3 混合变更
 
-suite 与普通软件包同时变化时，不自动进入 exclusive。若软件包影响已经扩大到整个 OS，`_plan_suite_rows()` 不再为这个 OS 重复生成精确行；其他 OS 的独立 suite 仍可精确追加。
+suite 与普通软件包同时变化时，不自动进入 exclusive。若软件包影响已经扩大到整个 OS，`_plan_suite_rows()` 不再为这个 OS 重复生成精确行；其他 OS 的独立 suite 仍可精确追加。`suite_paths` 行在普通影响分析已经选中同一检查时也会去重，避免整条命令执行两次；`[[check.suite]]` 发现的精确实例行仍保留，因为它们运行不同的 case 级命令。
 
 可以用以下典型输入理解选择结果。实际是否在主仓运行，仍先受[事件来源与去重](events.md)控制。
 
@@ -116,6 +116,7 @@ suite 与普通软件包同时变化时，不自动进入 exclusive。若软件�
 | 仅修改已注册的 ArceOS task-ipi 用例 | exclusive 精确行，不运行普通 Preflight |
 | 仅修改 Starry 的一个具名板卡配置 | 对应板卡检查，加公共检查 |
 | suite 与同一 OS 的核心软件包一起改动 | 以 OS 范围检查为主，不再重复精确 suite 行 |
+| `suite_paths` 目录与选中同一检查的 OS 输入同时变化 | 普通检查行 + 精确实例行；整条检查 suite 行去重 |
 | 仅修改 `Cargo.lock` | 完整矩阵 |
 | 修改 `ci_plan.py` 或检查清单 | 完整矩阵并运行 CI 配置回归 |
 
