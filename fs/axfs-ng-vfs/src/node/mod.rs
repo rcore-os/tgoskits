@@ -316,6 +316,14 @@ pub enum DentryPosition {
 }
 
 impl DentryPosition {
+    fn validate_binding(&self) -> VfsResult<()> {
+        match self {
+            Self::Root | Self::Linked { .. } => Ok(()),
+            Self::Indeterminate { .. } => Err(VfsError::Io),
+            Self::Disconnected { .. } | Self::Anonymous { .. } => Err(VfsError::NotFound),
+        }
+    }
+
     pub fn parent(&self) -> Option<&DirEntry> {
         match self {
             Self::Linked { parent, .. }
@@ -610,18 +618,24 @@ impl DirEntry {
         )
     }
 
-    pub(crate) fn validate_binding_chain(&self) -> VfsResult<()> {
-        // An uncertain ancestor must not authenticate names reached through
-        // a retained descendant directory.
+    pub(crate) fn validate_binding(&self) -> VfsResult<()> {
+        self.0.position.lock().validate_binding()
+    }
+
+    // A mount-scoped proof must reach that mount's root, not just any
+    // filesystem root. A bare directory has no mount and uses the latter.
+    pub(crate) fn validate_binding_chain(&self, mount_root: Option<&Self>) -> VfsResult<()> {
         let mut current = self.clone();
         loop {
-            match current.position() {
-                DentryPosition::Indeterminate { .. } => return Err(VfsError::Io),
-                DentryPosition::Disconnected { .. } | DentryPosition::Anonymous { .. } => {
-                    return Err(VfsError::NotFound);
-                }
-                DentryPosition::Linked { parent, .. } => current = parent,
-                DentryPosition::Root => return Ok(()),
+            let position = current.position();
+            position.validate_binding()?;
+            if mount_root.is_some_and(|root| current.ptr_eq(root)) {
+                return Ok(());
+            }
+            match position.parent() {
+                Some(parent) => current = parent.clone(),
+                None if mount_root.is_none() => return Ok(()),
+                None => return Err(VfsError::NotFound),
             }
         }
     }

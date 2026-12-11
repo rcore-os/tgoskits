@@ -166,20 +166,47 @@ impl DirNode {
             self.namespace_domain()
                 .ok_or(VfsError::OperationNotSupported)?,
         )?;
-        let parent = self
-            .this
+        self.this
             .as_ref()
             .and_then(crate::WeakDirEntry::upgrade)
-            .ok_or(VfsError::BadState)?;
-        parent.validate_binding_chain()?;
-        Ok(parent)
+            .ok_or(VfsError::BadState)
     }
 
-    /// Looks up a canonical child without re-entering the domain.
+    /// Looks up one canonical child without re-entering the domain or
+    /// rechecking the whole ancestor chain.
+    ///
+    /// Start from a proven origin or use a directory reached by an earlier
+    /// lookup in the same unchanged namespace view. A held directory, jump,
+    /// or changed epoch requires a new origin proof. For standalone lookup
+    /// from an arbitrary held directory, use [`Self::lookup`]. The guard
+    /// does not defer destruction of transient lookup results; keep them
+    /// alive until it has been released.
     pub fn lookup_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<DirEntry> {
         let parent = self.namespace_parent(access)?;
+        parent.validate_binding()?;
+        self.lookup_name_in(access, &parent, name)
+    }
+
+    // The convenience API starts from an arbitrary held directory, not a
+    // cursor reached by a prior lookup. Check its chain before loading a child.
+    pub(super) fn lookup_from_origin_in(
+        &self,
+        access: NamespaceAccess<'_>,
+        name: &str,
+    ) -> VfsResult<DirEntry> {
+        let parent = self.namespace_parent(access)?;
+        parent.validate_binding_chain(None)?;
+        self.lookup_name_in(access, &parent, name)
+    }
+
+    fn lookup_name_in(
+        &self,
+        access: NamespaceAccess<'_>,
+        parent: &DirEntry,
+        name: &str,
+    ) -> VfsResult<DirEntry> {
         let key = self.ops.name_key(access, ValidatedName::parse(name)?)?;
-        self.lookup_key_in(access, &parent, &key)
+        self.lookup_key_in(access, parent, &key)
     }
 
     fn lookup_key_in(
@@ -209,6 +236,7 @@ impl DirNode {
         name: &'a str,
     ) -> VfsResult<CanonicalSlot<'a>> {
         let parent = self.namespace_parent(access)?;
+        parent.validate_binding_chain(None)?;
         let spelling = ValidatedName::parse(name)?;
         let key = self.ops.name_key(access, spelling)?;
         self.check_transaction_slot(key.as_str())?;

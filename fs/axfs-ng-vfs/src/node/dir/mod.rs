@@ -795,7 +795,7 @@ impl DirNode {
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
         if let Some(domain) = self.namespace_domain() {
-            return self.lookup_in(domain.read_namespace().access(), name);
+            return self.lookup_from_origin_in(domain.read_namespace().access(), name);
         }
         let name = ValidatedName::parse(name)?;
         let _names = self.lock_names();

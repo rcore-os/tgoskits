@@ -13,13 +13,45 @@ impl Location {
             .is_ok_and(|dir| dir.namespace_domain().is_some())
     }
 
+    /// Proves the live ancestry of a held origin in this namespace view.
+    ///
+    /// Validate once at a walk's start, after an out-of-band jump and at
+    /// final admission when using a previously prepared location. The caller
+    /// must keep the view unchanged (same transaction or verified epoch).
+    /// This checks object relations only: containment in a caller-selected
+    /// root, mount crossing restrictions and access policy remain separate.
+    pub fn validate_namespace_origin_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+        access.check_domain(self.mountpoint.domain())?;
+        self.entry
+            .validate_binding_chain(Some(&self.mountpoint.root))?;
+        self.validate_namespace_attachments_in(access)
+    }
+
+    fn validate_namespace_attachments_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+        let mut mount = self.mountpoint.clone();
+        while let Some((parent, anchor)) = mount.binding() {
+            access.check_domain(parent.domain())?;
+            // Location::parent skips the covered object. Validate that
+            // object as well as its containing mount's ancestor segment.
+            anchor.covered.validate_binding_chain(Some(&parent.root))?;
+            mount = parent;
+        }
+        Ok(())
+    }
+
     /// Resolves a child without following symlinks or reacquiring the namespace.
     /// As with `lookup_no_follow`, covering mounts are followed.
+    ///
+    /// This only checks the current binding and domain. First prove held
+    /// starts and jump targets with [`Self::validate_namespace_origin_in`],
+    /// then use the returned locations within the same unchanged view.
+    /// This is not final admission. Keep transient results alive until the
+    /// guard is released; it does not defer their destruction.
     pub fn lookup_no_follow_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<Self> {
         access.check_domain(self.mountpoint.domain())?;
         match name {
             DOT | DOTDOT => {
-                self.entry.validate_binding_chain()?;
+                self.entry.validate_binding()?;
                 if name == DOT {
                     Ok(self.clone())
                 } else {
@@ -43,6 +75,7 @@ impl Location {
     ) -> NamespaceOutcome<InstallEffect> {
         let mut run = || {
             txn.access().check_domain(self.mountpoint.domain())?;
+            self.validate_namespace_attachments_in(txn.access())?;
             let _write = self.mountpoint.reserve_terminal_write()?;
             Ok(self.entry.as_dir()?.create_in(txn, name, spec, attr))
         };
@@ -61,6 +94,7 @@ impl Location {
             if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &source.mountpoint) {
                 return Err(VfsError::CrossesDevices);
             }
+            self.validate_namespace_attachments_in(txn.access())?;
             let _write = self.mountpoint.reserve_terminal_write()?;
             Ok(self.entry.as_dir()?.link_in(txn, name, &source.entry))
         };
@@ -76,6 +110,7 @@ impl Location {
     ) -> NamespaceOutcome<RemoveEffect> {
         let mut run = || {
             txn.access().check_domain(self.mountpoint.domain())?;
+            self.validate_namespace_attachments_in(txn.access())?;
             let _write = self.mountpoint.reserve_terminal_write()?;
             Ok(self.entry.as_dir()?.unlink_in(txn, name, is_dir))
         };
@@ -96,6 +131,7 @@ impl Location {
         if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &target_dir.mountpoint) {
             return Err(VfsError::CrossesDevices);
         }
+        self.validate_namespace_attachments_in(txn.access())?;
         let _write = self.mountpoint.reserve_terminal_write()?;
         self.entry
             .as_dir()?

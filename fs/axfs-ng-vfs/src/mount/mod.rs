@@ -1088,8 +1088,9 @@ impl Location {
 
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
         if self.uses_namespace_transaction() {
-            return self
-                .lookup_no_follow_in(self.mountpoint.domain().read_namespace().access(), name);
+            let read = self.mountpoint.domain().read_namespace();
+            self.validate_namespace_origin_in(read.access())?;
+            return self.lookup_no_follow_in(read.access(), name);
         }
         Ok(match name {
             DOT => self.clone(),

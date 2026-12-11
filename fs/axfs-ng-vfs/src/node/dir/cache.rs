@@ -513,6 +513,7 @@ impl DirNode {
             return Err(VfsError::InvalidInput);
         }
         let lookup = if let Some(txn) = &txn {
+            parent.validate_namespace_origin_in(txn.access())?;
             if self.ops.name_key(txn.access(), name)?.as_str() != name.as_str() {
                 return Err(VfsError::InvalidInput);
             }
