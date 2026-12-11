@@ -73,6 +73,13 @@ impl IommuDomain for AttachedDomain {
     fn unmap_and_sync(&self, iova: u64, len: usize) -> Result<(), IommuError> {
         self.hardware.lock().unmap_and_sync(self.stream, iova, len)
     }
+
+    fn supports_permissions(&self, permissions: MapPermissions) -> bool {
+        // The descriptor this controller programs for every stream carries the
+        // attribute slots the leaf encoder selects, so the answer is a property of
+        // the controller mode rather than of this binding.
+        Smmu::supports_permissions(permissions)
+    }
 }
 
 // SAFETY: the ArceOS page allocator returns directly addressable, physically

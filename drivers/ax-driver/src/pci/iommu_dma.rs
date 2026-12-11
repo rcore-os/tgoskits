@@ -44,6 +44,16 @@ use rdif_iommu::{IommuDomain, MapPermissions};
 
 const PAGE_SIZE: usize = 4096;
 
+/// Permissions of one coherent backing.
+///
+/// The CPU mapping of this run is non-cacheable, so the translation has to publish
+/// the same memory type; installing write-back attributes instead would put the
+/// two agents at different points of coherency. A domain that cannot prove that
+/// encoding refuses the request at this boundary.
+const COHERENT_PERMISSIONS: MapPermissions = MapPermissions::READ
+    .with(MapPermissions::WRITE)
+    .with(MapPermissions::NORMAL_NC);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RecordKind {
     Pending,
@@ -163,6 +173,15 @@ impl Allocated {
             segment,
             extent,
         }
+    }
+
+    /// Whether the run is normal write-back memory the CPU caches.
+    ///
+    /// The backing decides this, not the record kind: a non-cacheable run carries
+    /// its own attributes, so a device never needs the CPU's cache operations for
+    /// it.
+    fn is_cacheable(&self) -> bool {
+        matches!(self.backing.as_ref(), Some(Backing::WriteBack(_)))
     }
 
     /// Moves the backing out so an explicit release can report what happened.
@@ -374,6 +393,19 @@ impl IommuDma {
         // been published to a device yet, so clearing the complete mapped extent
         // races nothing.
         unsafe { cpu_addr.as_ptr().write_bytes(0, extent.mapped_len) };
+        // The device must observe the cleared bytes through the memory type this
+        // mapping installs, so publish them before the first PTE exists. A cacheable
+        // run handed to a non-coherent requester is really cleaned by the platform
+        // operation here -- `require_cache_maintenance` already made that operation
+        // mandatory for this requester, and the clean covers the whole mapped extent
+        // including the tail beyond the caller's length. A non-cacheable run carries
+        // its own attributes and a coherent requester snoops the CPU's caches, so
+        // both only need the store ordering.
+        if allocated.is_cacheable() && self.coherency == DmaCoherency::NonCoherent {
+            self.flush(cpu_addr, extent.mapped_len);
+        } else {
+            barrier();
+        }
         let iova = match self.reserve(
             extent.mapped_len,
             constraints,
@@ -691,16 +723,29 @@ impl IommuDma {
                 write_back_pages(extent)?
             }
             // A non-cacheable allocation is ready once the platform mapping
-            // exists, so the write-back maintenance requirement does not apply.
-            RecordKind::Coherent => non_cacheable_pages(extent)?,
+            // exists, so the write-back maintenance requirement does not apply. It
+            // also only reaches the device when the domain really installs that
+            // memory type: the refusal happens here, before any page is requested,
+            // so an unsupported domain leaves neither a backing nor a translation
+            // behind and the limitation stays visible to the caller instead of
+            // silently falling back to write-back attributes.
+            RecordKind::Coherent => {
+                if !self.domain.supports_permissions(COHERENT_PERMISSIONS) {
+                    log::error!(
+                        "IOMMU domain cannot install Normal non-cacheable attributes; refusing a \
+                         coherent backing instead of mapping it write-back"
+                    );
+                    return Err(DmaError::MappingFailed);
+                }
+                non_cacheable_pages(extent)?
+            }
             _ => unreachable!("only contiguous and coherent allocations allocate pages"),
         };
-        self.map_backing(
-            allocated,
-            constraints,
-            kind,
-            MapPermissions::READ | MapPermissions::WRITE,
-        )
+        let permissions = match kind {
+            RecordKind::Coherent => COHERENT_PERMISSIONS,
+            _ => MapPermissions::READ | MapPermissions::WRITE,
+        };
+        self.map_backing(allocated, constraints, kind, permissions)
     }
 }
 

@@ -23,7 +23,7 @@ use core::{
     alloc::Layout,
     num::NonZeroUsize,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
 use ax_alloc::{AllocError, OwnedPages, PageRequest, Placement, UsageKind, global_allocator};
@@ -31,7 +31,9 @@ use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
 use dma_api::{DmaCoherency, DmaConstraints, DmaDirection, DmaError};
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
-use super::{Allocated, Extent, IommuDma, PAGE_SIZE, RecordKind, write_back_pages};
+use super::{
+    Allocated, COHERENT_PERMISSIONS, Extent, IommuDma, PAGE_SIZE, RecordKind, write_back_pages,
+};
 
 /// Runs the adapter failure paths of a translated PCI requester.
 pub fn verify_failure_paths() -> Result<(), &'static str> {
@@ -42,6 +44,7 @@ pub fn verify_failure_paths() -> Result<(), &'static str> {
     verify_failed_invalidation_quarantines()?;
     verify_retained_pages_survive_backend_destruction()?;
     verify_coherency_requirement()?;
+    verify_mapping_memory_types()?;
     Ok(())
 }
 
@@ -479,6 +482,99 @@ fn verify_retained_pages_survive_backend_destruction() -> Result<(), &'static st
     Ok(())
 }
 
+/// Proves each backing reaches the device with the memory type its CPU mapping
+/// has: a coherent backing never lands on a domain without a proven Normal
+/// non-cacheable slot, ordinary DMA stays write-back, and an MSI doorbell keeps
+/// the device encoding.
+fn verify_mapping_memory_types() -> Result<(), &'static str> {
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+
+    // A domain without a proven non-cacheable slot refuses the request at the
+    // allocation boundary, so no page is taken and no translation is programmed.
+    let domain = unsupporting_domain(
+        9109,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x5000,
+        },
+    );
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    if !matches!(
+        unsafe { dma.try_alloc_coherent(DmaConstraints::new(u64::MAX), one_page) },
+        Err(DmaError::MappingFailed)
+    ) {
+        return Err("a coherent backing was published without a non-cacheable slot");
+    }
+    if domain.map_calls.load(Ordering::SeqCst) != 0 {
+        return Err("a refused coherent allocation programmed a translation");
+    }
+
+    // The controller this tree binds accepts exactly that request, so the refusal
+    // above is a capability decision rather than a blanket refusal.
+    if !arm_smmu_v3::Smmu::supports_permissions(COHERENT_PERMISSIONS) {
+        return Err("the SMMUv3 controller refused a Normal non-cacheable mapping");
+    }
+    if !COHERENT_PERMISSIONS.requests_normal_nc() || COHERENT_PERMISSIONS.is_mmio() {
+        return Err("a coherent mapping does not request Normal non-cacheable memory");
+    }
+
+    // Ordinary DMA keeps the write-back encoding the fixture can read back.
+    let domain = Arc::new(FailingDomain::new(
+        9110,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x3000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    // SAFETY: the test owns the returned handle until it releases it.
+    let mapped = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+        .map_err(|_| "write-back allocation failed")?;
+    if domain.first_permissions.load(Ordering::SeqCst)
+        != MapPermissions::READ.with(MapPermissions::WRITE).bits()
+    {
+        return Err("a write-back mapping requested different memory attributes");
+    }
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_dealloc_contiguous(mapped) }.map_err(|_| "write-back release failed")?;
+
+    // An MSI doorbell is a device target, never Normal memory.
+    let doorbell = 0x4000_0000u64;
+    let domain = Arc::new(FailingDomain::new(
+        9111,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x3000,
+        },
+        false,
+    ));
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    let lease = backend
+        .map_mmio_page(doorbell)
+        .map_err(|_| "MSI doorbell mapping failed")?;
+    if domain.first_permissions.load(Ordering::SeqCst)
+        != MapPermissions::WRITE.with(MapPermissions::MMIO).bits()
+    {
+        return Err("an MSI doorbell mapping requested different memory attributes");
+    }
+    let iova = lease.dma_address(doorbell);
+    if !(0x1000..0x3000).contains(&iova) || iova == doorbell {
+        return Err("an MSI doorbell lease did not publish a translated IOVA");
+    }
+    drop(lease);
+    Ok(())
+}
+
+/// A domain that refuses Normal non-cacheable mappings, like a backend without a
+/// proven attribute slot.
+fn unsupporting_domain(id: u64, window: IovaWindow) -> Arc<FailingDomain> {
+    let mut domain = FailingDomain::new(id, window, false);
+    domain.supports_normal_nc = false;
+    Arc::new(domain)
+}
+
 /// Proves cacheable memory only reaches a non-coherent requester when the
 /// platform really maintains caches, and that a refusal programs nothing.
 fn verify_coherency_requirement() -> Result<(), &'static str> {
@@ -525,9 +621,13 @@ struct FailingDomain {
     map_calls: AtomicUsize,
     mapped_pages: AtomicUsize,
     first_physical: AtomicU64,
+    /// Permission bits the first mapping request carried, or `u8::MAX` before any.
+    first_permissions: AtomicU8,
     unmap_calls: AtomicUsize,
     fail_second_map: bool,
     fail_unmap: AtomicBool,
+    /// Whether this stub claims a proven Normal non-cacheable attribute slot.
+    supports_normal_nc: bool,
 }
 
 impl FailingDomain {
@@ -538,9 +638,11 @@ impl FailingDomain {
             map_calls: AtomicUsize::new(0),
             mapped_pages: AtomicUsize::new(0),
             first_physical: AtomicU64::new(u64::MAX),
+            first_permissions: AtomicU8::new(u8::MAX),
             unmap_calls: AtomicUsize::new(0),
             fail_second_map,
             fail_unmap: AtomicBool::new(false),
+            supports_normal_nc: true,
         }
     }
 }
@@ -559,9 +661,15 @@ impl IommuDomain for FailingDomain {
         _iova: u64,
         physical: u64,
         len: usize,
-        _permissions: MapPermissions,
+        permissions: MapPermissions,
     ) -> Result<(), IommuError> {
         let call = self.map_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.first_permissions.compare_exchange(
+            u8::MAX,
+            permissions.bits(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         if self.fail_second_map && call == 2 {
             return Err(IommuError::OutOfMemory);
         }
@@ -574,6 +682,10 @@ impl IommuDomain for FailingDomain {
         self.mapped_pages
             .fetch_add(len / PAGE_SIZE, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn supports_permissions(&self, permissions: MapPermissions) -> bool {
+        permissions.is_valid() && (!permissions.requests_normal_nc() || self.supports_normal_nc)
     }
 
     fn unmap_and_sync(&self, _iova: u64, len: usize) -> Result<(), IommuError> {
