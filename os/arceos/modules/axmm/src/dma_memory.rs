@@ -149,6 +149,12 @@ impl NonCacheablePages {
     /// Switches one exclusively owned page run to Normal non-cacheable direct-map
     /// leaves.
     ///
+    /// The run keeps the usage of the request that produced `pages`; the attribute
+    /// switch itself is indifferent to it, and the pages return to the allocator
+    /// under that same usage.
+    ///
+    /// # Safety
+    ///
     /// The invariant is runtime exclusivity of the whole converted run: every
     /// direct-map leaf this call covers has no valid reference, alias, guest or
     /// DMA-reachable grant left except the canonical write-back direct-map mapping,
@@ -178,10 +184,6 @@ impl NonCacheablePages {
     /// mapping. Everything outside that domain, and every grant no kernel structure
     /// records, stays the caller's obligation: nothing here pretends to have
     /// checked hardware state it cannot observe.
-    ///
-    /// The run keeps the usage of the request that produced `pages`; the attribute
-    /// switch itself is indifferent to it, and the pages return to the allocator
-    /// under that same usage.
     ///
     /// While the returned owner lives, no second mapping of the run may be
     /// created, and every software path that touches the frames must know they
