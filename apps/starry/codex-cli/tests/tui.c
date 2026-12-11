@@ -57,17 +57,32 @@ static int drain_terminal(void)
 
 static int wait_for(const char *marker)
 {
+    static const char osc9_prefix[] = "\033]9;";
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     do {
-        if (strstr(transcript, marker))
-            return 0;
+        const char *found = transcript;
+        while ((found = strstr(found, marker))) {
+            /* A desktop notification can repeat the text we expect on screen. */
+            size_t prefix_len = sizeof(osc9_prefix) - 1;
+            if ((size_t)(found - transcript) < prefix_len ||
+                memcmp(found - prefix_len, osc9_prefix, prefix_len))
+                return 0;
+            ++found;
+        }
         if (drain_terminal())
             break;
         clock_gettime(CLOCK_MONOTONIC, &now);
     } while (now.tv_sec - start.tv_sec < 45);
     fprintf(stderr, "Missing terminal output: %s\n", marker);
     return -1;
+}
+
+static int wait_for_turn(const char *reply)
+{
+    char notification[64];
+    snprintf(notification, sizeof(notification), "\033]9;%s\007", reply);
+    return wait_for(reply) || wait_for(notification);
 }
 
 static int termios_equal(const struct termios *a, const struct termios *b)
@@ -110,14 +125,18 @@ int main(int argc, char **argv)
 
     int result = 1;
     int status = 0;
-    /* Send prompts as bracketed pastes, then a separate Enter event. */
+    /* Simulate lost focus so Codex reports completed turns via OSC 9. */
     if (!wait_for("OpenAI Codex") && !wait_for("gpt-5.4 default") &&
+        !send_keys("\033[O") &&
         !send_keys("\033[200~Codex fixture first turn\033[201~\r") &&
-        !wait_for("FixtureReplyOne") &&
+        !wait_for_turn("FixtureReplyOne") &&
         !send_keys("\033[200~Codex fixture second turn\033[201~\r") &&
-        !wait_for("FixtureReplyTwo") && !send_keys("/exit") &&
-        !wait_for("/exit") && !send_keys("\r")) {
-        for (int i = 0; i < 100; ++i) {
+        !wait_for_turn("FixtureReplyTwo") && !send_keys("/exit") &&
+        !wait_for("exit Codex") && !send_keys("\r")) {
+        struct timespec start, now;
+        const struct timespec reap_poll = {.tv_nsec = 10 * 1000 * 1000};
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (;;) {
             pid_t done = waitpid(child, &status, WNOHANG);
             if (done == child) {
                 child = 0;
@@ -131,10 +150,19 @@ int main(int argc, char **argv)
                     result = 0;
                 break;
             }
-            if (done < 0 && errno != EINTR)
+            if (done < 0 && errno != EINTR) {
+                perror("wait for Codex exit");
                 break;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            /* The embedded app server has multiple five-second shutdown waits. */
+            if (now.tv_sec - start.tv_sec >= 30) {
+                fputs("Timed out waiting for Codex exit\n", stderr);
+                break;
+            }
+            /* The PTY can stop producing output before the child is reaped. */
             if (drain_terminal())
-                break;
+                nanosleep(&reap_poll, NULL);
         }
     }
     if (child > 0) {

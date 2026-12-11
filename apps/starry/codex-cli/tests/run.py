@@ -31,6 +31,8 @@ def message(text):
 
 
 class Scenario:
+    expected_requests = 6
+
     def __init__(self, token, output):
         self.token = token
         self.output = output
@@ -118,6 +120,8 @@ class Scenario:
 
 
 class InteractiveScenario(Scenario):
+    expected_requests = 3
+
     def next_item(self, request):
         items = request.get('input', [])
         if self.step == 0:
@@ -146,7 +150,10 @@ class InteractiveScenario(Scenario):
         raise ValueError('unexpected extra model request')
 
 
-def handler_for(scenario, prefix):
+def handler_for(scenarios, prefix):
+    responses = {f'{prefix}/{name}/v1/responses': scenario
+                 for name, scenario in scenarios.items()}
+
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 15
 
@@ -154,7 +161,8 @@ def handler_for(scenario, prefix):
             pass
 
         def do_GET(self):
-            if self.path != prefix + '/v1/resource':
+            scenario = scenarios.get('noninteractive')
+            if scenario is None or self.path != prefix + '/noninteractive/v1/resource':
                 self.send_error(404)
                 return
             with scenario.lock:
@@ -164,7 +172,8 @@ def handler_for(scenario, prefix):
             self.wfile.write(f'CODEX_NETWORK_{scenario.token}\n'.encode())
 
         def do_POST(self):
-            if self.path != prefix + '/v1/responses':
+            scenario = responses.get(self.path)
+            if scenario is None:
                 self.send_error(404)
                 return
             try:
@@ -210,47 +219,66 @@ def stop_process(process):
         process.wait()
 
 
+def summarize_scenario(name, scenario, markers):
+    passed = (scenario.error is None and scenario.step == scenario.expected_requests
+              and f'CODEX_{name.upper()}_WORKSPACE_PASSED' in markers)
+    result = {'model_requests': scenario.step, 'error': scenario.error, 'passed': passed}
+    if name == 'noninteractive':
+        result['resource_fetched'] = scenario.resource_read
+        result['passed'] = passed and scenario.resource_read
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--platform', choices=('linux', 'starry'), required=True)
-    parser.add_argument('--tui', action='store_true', help='run the interactive terminal scenario')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--tui', dest='suite', action='store_const', const='tui',
+                           help='run only the interactive terminal scenario')
+    selection.add_argument('--noninteractive', dest='suite', action='store_const',
+                           const='noninteractive', help='run only the command-line scenario')
+    parser.set_defaults(suite='all')
     parser.add_argument('--codex', default='codex')
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args()
     output = args.output_dir.resolve() / uuid.uuid4().hex
     output.mkdir(parents=True)
     token = uuid.uuid4().hex
-    scenario = (InteractiveScenario if args.tui else Scenario)(token, output)
-    prefix = '/' + token
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler_for(scenario, prefix))
-    host = '127.0.0.1' if args.platform == 'linux' else '10.0.2.2'
-    scenario.base_url = f'http://{host}:{server.server_port}{prefix}/v1'
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    scenarios = {}
+    for name, factory in (('noninteractive', Scenario), ('tui', InteractiveScenario)):
+        if args.suite in ('all', name):
+            directory = output / name if args.suite == 'all' else output
+            directory.mkdir(exist_ok=True)
+            scenarios[name] = factory(token, directory)
     app = Path(__file__).resolve().parents[1]
     repo = app.parents[2]
     env = os.environ.copy()
-    env.update({'CODEX_TEST_API_URL': scenario.base_url, 'CODEX_TEST_TOKEN': token,
+    env.update({'CODEX_TEST_TOKEN': token, 'CODEX_TEST_SUITE': args.suite,
                 'CODEX_BIN': str(Path(args.codex).resolve()) if '/' in args.codex else args.codex,
                 'CODEX_TEST_WORK_DIR': str(output / 'fixture')})
-    if args.tui:
-        env['CODEX_TEST_TUI'] = '1'
     if args.platform == 'linux':
         env['CODEX_TEST_BIN_DIR'] = str(Path(env['CODEX_BIN']).parent)
-        command = ['sh', str(app / 'tests/noninteractive.sh')]
-        if args.tui:
+        command = ['sh', str(app / 'tests/suite.sh')]
+        if 'tui' in scenarios:
             driver = output / 'codex-tui-drive'
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(app / 'tests/tui.c'),
                             '-lutil', '-o', str(driver)], check=True)
             env['CODEX_TEST_TUI_DRIVER'] = str(driver)
-            command.append('tui')
     else:
-        qemu_config = 'qemu-x86_64-tui.toml' if args.tui else 'qemu-x86_64-noninteractive.toml'
         command = ['cargo', 'xtask', 'starry', 'app', 'qemu', '-t', 'codex-cli',
                    '--arch', 'x86_64', '--qemu-config',
-                   str(app / qemu_config)]
+                   str(app / 'qemu-x86_64-regression.toml')]
+    prefix = '/' + token
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler_for(scenarios, prefix))
+    host = '127.0.0.1' if args.platform == 'linux' else '10.0.2.2'
+    env['CODEX_TEST_API_BASE'] = f'http://{host}:{server.server_port}{prefix}'
+    for name, scenario in scenarios.items():
+        scenario.base_url = f"{env['CODEX_TEST_API_BASE']}/{name}/v1"
     print(f'OUTPUT_DIR={output}', flush=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
     try:
+        error = None
         with (output / 'run.log').open('w') as log:
             process = subprocess.Popen(command, env=env, cwd=repo, stdout=log,
                                        stderr=subprocess.STDOUT, start_new_session=True)
@@ -258,31 +286,37 @@ def main():
                 exit_status = process.wait(timeout=1200)
             except subprocess.TimeoutExpired:
                 stop_process(process)
-                scenario.error = scenario.error or 'test command timed out after 1200s'
+                error = 'test command timed out after 1200s'
                 exit_status = 124
             except BaseException:
                 stop_process(process)
                 raise
-        completed = scenario.step == 3 if args.tui else scenario.step == 6 and scenario.resource_read
-        error = scenario.error
+        log_text = (output / 'run.log').read_text(errors='replace')
+        markers = set(log_text.splitlines())
+        results = {name: summarize_scenario(name, scenario, markers)
+                   for name, scenario in scenarios.items()}
+        error = error or next((scenario.error for scenario in scenarios.values()
+                               if scenario.error is not None), None)
         if error is None and exit_status:
-            log_text = (output / 'run.log').read_text(errors='replace')
             runner_error = re.search(r'^Error: (QEMU timed out after \d+s)$', log_text, re.M)
             error = runner_error[1] if runner_error else f'test command exited with status {exit_status}'
-        if error is None and not completed:
-            error = 'incomplete mock scenario'
+        incomplete = [name for name, result in results.items() if not result['passed']]
+        if error is None and incomplete:
+            error = f"incomplete scenario(s): {', '.join(incomplete)}"
+        if error is None and 'CODEX_REGRESSION_WORKSPACE_PASSED' not in markers:
+            error = 'missing suite success marker'
         passed = error is None
-        report = {'platform': args.platform, 'suite': 'tui' if args.tui else 'noninteractive',
-                  'exit_status': exit_status, 'model_requests': scenario.step,
-                  'error': error, 'passed': passed}
-        if not args.tui:
-            report['resource_fetched'] = scenario.resource_read
+        report = {'platform': args.platform, 'suite': args.suite, 'exit_status': exit_status,
+                  'model_requests': sum(result['model_requests'] for result in results.values()),
+                  'error': error, 'passed': passed, 'scenarios': results}
+        if 'noninteractive' in results:
+            report['resource_fetched'] = results['noninteractive']['resource_fetched']
         (output / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report), flush=True)
         if not passed:
-            print((output / 'run.log').read_text(errors='replace')[-16000:])
+            print(log_text[-16000:])
             raise SystemExit(1)
-        suite = 'TUI' if args.tui else 'NONINTERACTIVE'
+        suite = 'REGRESSION' if args.suite == 'all' else args.suite.upper()
         print(f'CODEX_{suite}_SUITE_PASSED platform={args.platform}')
     finally:
         server.shutdown()

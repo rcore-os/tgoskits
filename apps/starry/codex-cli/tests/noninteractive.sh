@@ -17,6 +17,9 @@ model = "gpt-5.4"
 model_provider = "starry_mock"
 check_for_update_on_startup = false
 web_search = "disabled"
+disable_paste_burst = true
+[otel]
+metrics_exporter = "none"
 [features]
 unified_exec = true
 [model_providers.starry_mock]
@@ -42,9 +45,18 @@ if [ "${1:-}" = tui ]; then
     cat >> "$CODEX_HOME/config.toml" <<EOF
 [projects."$(pwd -P)"]
 trust_level = "trusted"
+[tui]
+notifications = ["agent-turn-complete"]
+notification_method = "osc9"
 EOF
     export TERM=xterm-256color
-    "${CODEX_TEST_TUI_DRIVER:-/usr/bin/codex-tui-drive}" "$codex_bin"
+    "${CODEX_TEST_TUI_DRIVER:-/usr/libexec/codex-cli/codex-tui-drive}" "$codex_bin" || {
+        status=$?
+        if [ -f "$CODEX_HOME/log/codex-tui.log" ]; then
+            tail -n 30 "$CODEX_HOME/log/codex-tui.log"
+        fi
+        exit "$status"
+    }
     test "$(cat tui-command.txt)" = "TUI_COMMAND_$token"
     echo CODEX_TUI_WORKSPACE_PASSED
     exit 0
