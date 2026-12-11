@@ -17,8 +17,8 @@ use rdif_iommu::{IommuDomain, MapPermissions};
 const PAGE_SIZE: usize = 4096;
 
 /// The direct handle owns physical pages. Only the IOMMU adapter may release
-/// them, after a successful IOTLB invalidation. The copied handle in the
-/// caller-facing DMA object is an address token, not a second owner.
+/// them, after a successful IOTLB invalidation. The separately constructed
+/// caller-facing handle is an address token, not a second owner.
 struct OwnedHandle(DmaAllocHandle);
 
 // SAFETY: the allocation remains live while this token is stored. The only
@@ -246,6 +246,8 @@ impl IommuDma {
             mapped += PAGE_SIZE;
         }
 
+        let cpu_addr = direct.as_ptr();
+        let allocation_addr = direct.allocation_ptr();
         self.finish_reservation(iova, kind, Some(OwnedHandle(direct)));
         // SAFETY: the record keeps the direct handle and releases it only after a
         // successful IOTLB invalidation, so these pages stay live and have a
@@ -254,8 +256,8 @@ impl IommuDma {
         // own allocation pointer, not through this token.
         Ok(unsafe {
             DmaAllocHandle::new_contiguous_physical(
-                direct.as_ptr(),
-                direct.allocation_ptr(),
+                cpu_addr,
+                allocation_addr,
                 physical,
                 DmaAddr::from(iova),
                 requested_layout,
@@ -391,9 +393,9 @@ impl DmaOp for IommuDma {
             permissions,
         )?;
         // SAFETY: `addr` remains caller-owned for the mapping lifetime by the
-        // DmaOp contract. `direct` remains live in the adapter's record until
-        // IOTLB invalidation, and is the separate device-visible bounce page.
-        Ok(unsafe { DmaMapHandle::new(addr, outer.dma_addr(), layout, Some(direct.as_ptr())) })
+        // DmaOp contract. `outer` describes the separately owned bounce pages
+        // the adapter's record retains until IOTLB invalidation.
+        Ok(unsafe { DmaMapHandle::new(addr, outer.dma_addr(), layout, Some(outer.as_ptr())) })
     }
 
     unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
