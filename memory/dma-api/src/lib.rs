@@ -9,6 +9,7 @@ use core::{num::NonZeroUsize, ptr::NonNull};
 mod op;
 
 mod access;
+mod address;
 mod array;
 mod common;
 mod dbox;
@@ -19,6 +20,7 @@ mod pool;
 mod streaming;
 
 pub use access::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState};
+pub use address::*;
 pub use array::*;
 pub use dbox::*;
 pub use def::*;
