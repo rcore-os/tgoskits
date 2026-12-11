@@ -124,17 +124,23 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     if reject_features {
         REJECTION_FIXTURE_PRESENT.store(true, Ordering::Release);
     }
-    let result = ax_driver::virtio::block::register_fdt_transport(
-        &info,
-        platform,
-        ResetFaultTransport {
-            inner: transport,
-            fault,
-            initialized: false,
-            reset_requested: false,
-            queue_memory: None,
-        },
-    );
+    // SAFETY: The test takes the block transport from this same FDT probe and
+    // moves it into the only controller for the fixture. The wrapper observes
+    // or delays status operations on that function; it never redirects queue
+    // programming or delegates access to a second driver.
+    let result = unsafe {
+        ax_driver::virtio::block::register_fdt_transport(
+            &info,
+            platform,
+            ResetFaultTransport {
+                inner: transport,
+                fault,
+                initialized: false,
+                reset_requested: false,
+                queue_memory: None,
+            },
+        )
+    };
     if reject_features {
         assert!(
             result.is_err(),

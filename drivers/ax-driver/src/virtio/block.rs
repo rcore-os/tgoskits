@@ -273,7 +273,18 @@ impl<T: Transport> Drop for RawBlock<T> {
     }
 }
 
-pub fn register_fdt_transport<T: Transport + Send + 'static>(
+/// Registers a VirtIO MMIO block controller using its resolved requester.
+///
+/// # Safety
+///
+/// `transport` must drive the live block function described by `info`, and
+/// `platform` must be the registration destination from the same probe.
+/// The caller must transfer the sole queue-programming access to that function
+/// to this controller; no second driver may reconfigure or reset it. In
+/// particular, a transport for another node cannot use this requester's DMA
+/// windows or cache-coherency declaration, even when both nodes have the same
+/// compatible string.
+pub unsafe fn register_fdt_transport<T: Transport + Send + 'static>(
     info: &rdrive::register::FdtInfo<'_>,
     platform: PlatformDevice,
     transport: T,

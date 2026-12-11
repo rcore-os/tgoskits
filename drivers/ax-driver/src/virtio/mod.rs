@@ -51,7 +51,10 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     let (device_type, transport) = probe_fdt_mmio_device(&info)?;
     #[cfg(feature = "virtio-blk")]
     if device_type == DeviceType::Block {
-        return block::register_fdt_transport(&info, platform_device, transport);
+        // SAFETY: This registration owns the current FDT probe. The live block
+        // transport above came from this exact node and is moved to the sole
+        // driver that can publish queues for the successful registration.
+        return unsafe { block::register_fdt_transport(&info, platform_device, transport) };
     }
     #[cfg(feature = "virtio-net")]
     if device_type == DeviceType::Network {
