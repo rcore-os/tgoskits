@@ -226,7 +226,8 @@ impl OpenOptions {
             return Err(VfsError::PermissionDenied);
         }
 
-        if !device
+        if !self.path
+            && !device
             && loc.is_readonly()
             && (flags.intersects(FileFlags::WRITE | FileFlags::APPEND) || self.truncate)
         {
@@ -254,10 +255,10 @@ impl OpenOptions {
         }
 
         Ok(if loc.is_dir() {
-            if self.truncate {
+            if self.truncate && !self.path {
                 return Err(VfsError::IsADirectory);
             }
-            if flags.contains(FileFlags::WRITE) {
+            if flags.contains(FileFlags::WRITE) && !self.path {
                 return Err(VfsError::IsADirectory);
             }
             if !access_checked {
@@ -413,7 +414,7 @@ impl OpenOptions {
             allow_missing: (self.create || self.create_new) && !self.path,
             require_directory: self.directory,
             exclusive: self.create_new && !self.path,
-            allow_terminal: !self.create_new && !self.directory,
+            allow_terminal: (!self.create_new || self.path) && !self.directory,
         };
         context.prepare_path(path, flags, intent, resolver, |directory| {
             FsContext::check_permission(directory, credentials, NodePermission::OTHER_EXEC)

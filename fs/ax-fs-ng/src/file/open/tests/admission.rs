@@ -1046,3 +1046,25 @@ fn relative_start_searches_actual_directories_not_unvisited_ancestors() {
         Err(VfsError::NotFound)
     ));
 }
+
+#[test]
+fn path_only_ignores_creation_and_io_flags_without_mutating() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0);
+    let existing = root.create("existing", CreateSpec::Regular, attr).unwrap();
+    existing.entry().as_file().unwrap().set_len(17).unwrap();
+    let fs = FsContext::new(root.clone()).unwrap();
+    root.mountpoint().set_readonly(true).unwrap();
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).truncate(true).create(true).create_new(true);
+    options.path = true;
+    let opened = options.open_with_credentials(&fs, "existing", &AllowAllPolicy)
+        .unwrap().into_file().unwrap();
+    assert!(opened.location().ptr_eq(&existing));
+    assert!(opened.is_path());
+    assert_eq!(existing.metadata().unwrap().size, 17);
+    assert!(matches!(options.open_with_credentials(&fs, ".", &AllowAllPolicy), Ok(super::OpenResult::Dir(_))));
+    assert_eq!(options.open_with_credentials(&fs, "missing", &AllowAllPolicy).err(),
+        Some(VfsError::NotFound));
+    assert!(matches!(root.lookup_no_follow("missing"), Err(VfsError::NotFound)));
+}
