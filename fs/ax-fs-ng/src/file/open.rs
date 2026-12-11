@@ -200,16 +200,7 @@ impl OpenOptions {
         &self,
         loc: Location,
         credentials: &dyn AccessPolicy,
-        newly_created: bool,
-    ) -> VfsResult<OpenResult> {
-        self.open_inner(loc, credentials, newly_created)
-    }
-
-    fn open_inner(
-        &self,
-        loc: Location,
-        credentials: &dyn AccessPolicy,
-        newly_created: bool,
+        access_checked: bool,
     ) -> VfsResult<OpenResult> {
         let flags = self.to_flags()?;
 
@@ -269,12 +260,12 @@ impl OpenOptions {
             if flags.contains(FileFlags::WRITE) {
                 return Err(VfsError::IsADirectory);
             }
-            if !newly_created {
+            if !access_checked {
                 self.check_open_access(&loc, &flags, credentials)?;
             }
             OpenResult::Dir(loc)
         } else {
-            if !newly_created {
+            if !access_checked {
                 self.check_open_access(&loc, &flags, credentials)?;
             }
             // Acquire before truncation and retain the lease for writable open
@@ -533,7 +524,7 @@ impl OpenOptions {
     fn open_admitted(&self, admitted: AdmittedPath) -> VfsResult<OpenResult> {
         // No pathname operation or second access admission after this point.
         // The pin stays live throughout factory preparation and truncation.
-        self.open_inner(admitted.pin.location().clone(), &AllowAllPolicy, true)
+        self._open(admitted.pin.location().clone(), &AllowAllPolicy, true)
     }
 
     fn check_open_access(
