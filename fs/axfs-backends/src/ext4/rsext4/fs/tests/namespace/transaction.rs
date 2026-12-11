@@ -6,9 +6,7 @@ use super::*;
 
 fn transactional_fixture() -> (Arc<VfsDomain>, Arc<Ext4Filesystem>, DirEntry) {
     let domain = VfsDomain::new();
-    let (mut filesystem, _) = test_filesystem(false);
-    filesystem.ordered_names = None;
-    filesystem.namespace_domain = Some(domain.clone());
+    let (filesystem, _) = test_filesystem(false);
     let (filesystem, vfs) = publish_fixture_in(filesystem, &domain);
     let root = vfs.root_dir();
     (domain, filesystem, root)

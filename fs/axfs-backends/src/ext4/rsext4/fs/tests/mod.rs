@@ -229,7 +229,7 @@ fn mount_test_storage(
 // Host fixtures assemble a backend without workers. Reserve the published
 // identity before moving that backend behind its final Arc.
 fn publish_fixture(backend: Ext4Filesystem) -> (Arc<Ext4Filesystem>, Filesystem) {
-    publish_fixture_in(backend, ax_fs_ng::filesystem_domain())
+    publish_fixture_in(backend, &VfsDomain::new())
 }
 
 fn publish_fixture_in(
@@ -239,6 +239,7 @@ fn publish_fixture_in(
     let mut retained = None;
     let vfs = Filesystem::try_new_with(domain, |id| {
         backend.domain = domain.clone();
+        backend.namespace_domain = Some(domain.clone());
         backend.id = id;
         let backend = Arc::new_cyclic(|weak| {
             backend.self_ref = weak.clone();
