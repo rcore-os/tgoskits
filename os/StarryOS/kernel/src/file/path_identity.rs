@@ -187,7 +187,6 @@ pub(crate) fn display_path(location: &Location) -> VfsResult<String> {
                     _ => display_spelling(&held_parent, &name, false),
                 };
             }
-            DentryPosition::Indeterminate { .. } => return Err(VfsError::Io),
             DentryPosition::Root | DentryPosition::Anonymous { .. } => {}
         }
     }
