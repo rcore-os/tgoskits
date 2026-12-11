@@ -250,6 +250,39 @@ impl UserAccess<Faultable> {
             Ok(())
         }
     }
+
+    /// Copies `src` into user memory, stopping at the first unresolvable fault.
+    ///
+    /// Returns the number of bytes that reached user memory. Unlike
+    /// [`Self::copy_to_user`], a fault after a non-empty prefix is not an
+    /// error: the prefix is already visible to the user and its count must be
+    /// reported so callers can finish with a short transfer. Only a fault
+    /// before the first byte reports [`VmError::AccessDenied`].
+    fn copy_to_user_partial(self, task: &UserTaskRef, src: &[u8]) -> VmResult<usize> {
+        debug_assert_eq!(self.intent, UserAccessIntent::Write);
+        debug_assert_eq!(self.range.len(), src.len());
+        if self.range.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(feature = "uaccess-lock-regression")]
+        super::synchronize_user_copy_with_address_space_holder(task);
+        // SAFETY: the checked range is user memory, the kernel buffer is valid
+        // for its declared length, and the exception table resolves faults.
+        let remain = access_user_memory(task, || unsafe {
+            user_copy(
+                self.range.start.as_usize() as *mut u8,
+                src.as_ptr(),
+                src.len(),
+            )
+        })?;
+        if unlikely(remain == src.len()) {
+            Err(VmError::AccessDenied)
+        } else {
+            #[cfg(feature = "uaccess-lock-regression")]
+            super::record_user_copy_completed(task);
+            Ok(src.len() - remain)
+        }
+    }
 }
 
 impl UserAccess<NoFault> {
@@ -399,6 +432,27 @@ pub fn vm_read_slice<T>(task: &UserTaskRef, ptr: *const T, buf: &mut [MaybeUnini
 /// Copies initialized kernel bytes into user memory.
 pub fn vm_write_slice<T: NoUninit>(task: &UserTaskRef, ptr: *mut T, buf: &[T]) -> VmResult {
     starry_vm::vm_write_slice(&mut UserMemoryProvider::new(task), ptr, buf)
+}
+
+/// Copies initialized kernel bytes into user memory, stopping at the first
+/// unresolvable fault.
+///
+/// Returns the number of copied bytes. For a non-empty `buf` the result is
+/// `Ok(copied)` with `copied` in `1..=buf.len()`, where a partial `copied`
+/// stops at the fault point; only a fault before the first byte reports
+/// [`VmError::AccessDenied`]. An empty `buf` copies nothing and returns
+/// `Ok(0)`.
+pub fn vm_write_slice_partial<T: NoUninit>(
+    task: &UserTaskRef,
+    ptr: *mut T,
+    buf: &[T],
+) -> VmResult<usize> {
+    let bytes: &[u8] = bytemuck::cast_slice(buf);
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    UserAccess::<Faultable>::new(ptr.addr(), bytes.len(), UserAccessIntent::Write)?
+        .copy_to_user_partial(task, bytes)
 }
 
 /// Loads an initialized vector from user memory.
@@ -1096,12 +1150,18 @@ impl<'task> VmBytesMut<'task> {
 
 impl Write for VmBytesMut<'_> {
     /// Writes bytes from the provided buffer into the VM's memory.
+    ///
+    /// A copy fault stops the transfer at the fault point and the copied
+    /// prefix is returned as a short write, so callers keep the count of the
+    /// bytes already visible in user memory. A fault before the first byte is
+    /// `BadAddress`.
     fn write(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
         let len = self.len.min(buf.len());
-        vm_write_slice(self.task, self.ptr, &buf[..len]).map_err(vm_error_to_io_error)?;
-        self.ptr = self.ptr.wrapping_add(len);
-        self.len -= len;
-        Ok(len)
+        let copied = vm_write_slice_partial(self.task, self.ptr, &buf[..len])
+            .map_err(vm_error_to_io_error)?;
+        self.ptr = self.ptr.wrapping_add(copied);
+        self.len -= copied;
+        Ok(copied)
     }
 
     /// Flushes the buffer. This is a no-op for `VmBytesMut`.

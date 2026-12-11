@@ -5,7 +5,7 @@ use ax_io::{IoError, IoResult, prelude::*};
 use bytemuck::{AnyBitPattern, NoUninit};
 use starry_vm::VmError;
 
-use super::{VmPtr, vm_read_slice, vm_write_slice};
+use super::{VmPtr, vm_read_slice, vm_write_slice_partial};
 use crate::{StarryError, StarryResult, task::UserTaskRef};
 
 #[repr(C)]
@@ -160,6 +160,13 @@ impl Read for IoVectorBufIo<'_> {
 }
 
 impl Write for IoVectorBufIo<'_> {
+    /// Writes bytes into the iovec segments, stopping at the first
+    /// unresolvable user-copy fault.
+    ///
+    /// A partial segment copy stops at the fault point and its copied prefix is
+    /// returned as a short write, advancing the cursor only past the bytes that
+    /// reached user memory. A fault before the first byte of the whole buffer
+    /// is [`IoError::BadAddress`].
     fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
         let mut count = 0;
         loop {
@@ -172,15 +179,24 @@ impl Write for IoVectorBufIo<'_> {
             if len == 0 {
                 break;
             }
-            vm_write_slice(
+            let copied = match vm_write_slice_partial(
                 self.inner.task,
                 iov.iov_base.wrapping_add(self.offset),
                 &buf[count..count + len],
-            )
-            .map_err(vm_error_to_io_error)?;
-            self.offset += len;
-            self.inner.len -= len;
-            count += len;
+            ) {
+                Ok(copied) => copied,
+                // Only a fault before the first byte of the buffer is an
+                // error; a later fault stops the transfer at the fault point
+                // and reports the copied prefix.
+                Err(err) if count == 0 => return Err(vm_error_to_io_error(err)),
+                Err(_) => break,
+            };
+            self.offset += copied;
+            self.inner.len -= copied;
+            count += copied;
+            if copied < len {
+                break;
+            }
         }
         Ok(count)
     }
