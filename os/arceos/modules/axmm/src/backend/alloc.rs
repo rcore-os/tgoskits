@@ -191,7 +191,11 @@ fn dealloc_frame_with_usage(frame: PhysAddr, usage: UsageKind) {
     };
     // SAFETY: `frame` is the physical start of a one-page segment that
     // `alloc_frame` handed to this address space, and `phys_to_virt` restores
-    // that segment's permanent direct-map virtual start. Every caller keeps the
+    // that segment's permanent direct-map virtual start. `usage` is the usage
+    // of that same request: ordinary anonymous frames, including the ones a
+    // `PageTablePopulate` publishes, are requested and released as
+    // `UsageKind::VirtMem`, while `KernelVirtualFrameSet` carries the usage of
+    // its own allocation and hands it back unchanged. Every caller keeps the
     // existing retirement order: a never-published frame goes through
     // `remap_frame_or_dealloc`, published frames are released by `TlbGather`
     // only after confirmed local and remote invalidation, and
@@ -237,7 +241,6 @@ impl Backend {
                 page_table: pt,
                 flags,
                 gather,
-                usage: UsageKind::VirtMem,
             };
             populate_pages(&mut populate, start, size)
         } else {
@@ -458,12 +461,15 @@ struct PageTablePopulate<'a> {
     page_table: &'a mut PageTable,
     flags: MappingFlags,
     gather: &'a mut TlbGather,
-    usage: UsageKind,
 }
 
 impl PopulatePageOps for PageTablePopulate<'_> {
     fn alloc_frame(&mut self) -> Option<PhysAddr> {
-        alloc_frame(true, self.usage)
+        // Frames published here are ordinary address-space memory: both
+        // `release_unmapped_frame` and the deferred `TlbGather` path release
+        // them as `UsageKind::VirtMem`, which the raw release needs to be the
+        // usage of the original request.
+        alloc_frame(true, UsageKind::VirtMem)
     }
 
     fn map_frame(&mut self, addr: VirtAddr, frame: PhysAddr) -> bool {
