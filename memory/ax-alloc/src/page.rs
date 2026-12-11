@@ -5,12 +5,10 @@ use core::{mem::ManuallyDrop, num::NonZeroUsize};
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
 
 #[cfg(buddy_slab)]
-use crate::PhysicalBoundary;
-#[cfg(buddy_slab)]
 use crate::buddy_slab::PagesStorage;
 #[cfg(not(buddy_slab))]
 use crate::stub_impl::PagesStorage;
-use crate::{AllocError, AllocResult, GlobalAllocator, PAGE_SIZE, UsageKind};
+use crate::{AllocError, AllocResult, GlobalAllocator, PAGE_SIZE, PhysicalBoundary, UsageKind};
 
 /// Where the physical memory of a request may be placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,10 +68,6 @@ pub struct PageRequest {
     /// both alignments. Only [`PageLayout::Contiguous`] accepts one: a scatter
     /// request is filled from several independent blocks, and each of them has
     /// to be planned against its own transfer by its caller.
-    ///
-    /// It is compiled in together with the page backend that owns the type; a
-    /// build without that backend has no block starts to constrain.
-    #[cfg(buddy_slab)]
     pub physical_boundary: Option<PhysicalBoundary>,
     /// Whether a single block must cover the request.
     pub layout: PageLayout,
@@ -90,7 +84,6 @@ impl PageRequest {
             physical_alignment: PAGE_SIZE,
             physical_alignment_offset: 0,
             virtual_alignment: PAGE_SIZE,
-            #[cfg(buddy_slab)]
             physical_boundary: None,
             layout: PageLayout::Contiguous,
             usage,
@@ -131,17 +124,17 @@ impl PageRequest {
                 return Err(AllocError::InvalidParam);
             }
         }
-        #[cfg(buddy_slab)]
-        {
-            if let Some(boundary) = self.physical_boundary.as_ref() {
-                // A scatter request spans several blocks, and each block's own
-                // transfer decides its window, so one boundary cannot describe
-                // the request.
-                if matches!(self.layout, PageLayout::Scatter) {
-                    return Err(AllocError::InvalidParam);
-                }
-                // The page count was just checked against this multiplication.
-                validate_physical_boundary(boundary, self.count.get() * PAGE_SIZE)?;
+        if let Some(boundary) = self.physical_boundary.as_ref() {
+            // A scatter request spans several blocks, and each block's own
+            // transfer decides its window, so one boundary cannot describe the
+            // request.
+            if matches!(self.layout, PageLayout::Scatter) {
+                return Err(AllocError::InvalidParam);
+            }
+            // The page count was just checked against this multiplication, and
+            // the transfer may not describe more bytes than the request owns.
+            if !boundary.is_valid_for(self.count.get() * PAGE_SIZE) {
+                return Err(AllocError::InvalidParam);
             }
         }
         Ok(())
@@ -164,27 +157,6 @@ fn validate_alignment(alignment: usize) -> AllocResult {
 /// different grid, so it is a parameter error rather than a constraint.
 fn validate_physical_alignment_offset(offset: usize, alignment: usize) -> AllocResult {
     if offset >= alignment || !offset.is_multiple_of(PAGE_SIZE) {
-        return Err(AllocError::InvalidParam);
-    }
-    Ok(())
-}
-
-/// Rejects a periodic boundary that the page backend cannot honour.
-///
-/// The period must be a power of two so its mask is exact, the offset has to
-/// stay below one period, and the transfer may not describe more bytes than the
-/// request asks for: bytes the request does not own cannot be promised to a
-/// device. The backend additionally refuses a transfer longer than the rounded
-/// block it hands out.
-#[cfg(buddy_slab)]
-fn validate_physical_boundary(boundary: &PhysicalBoundary, requested_bytes: usize) -> AllocResult {
-    let period = boundary.period.get();
-    let length = boundary.length.get();
-    if !period.is_power_of_two()
-        || boundary.offset >= period
-        || length > period
-        || length > requested_bytes
-    {
         return Err(AllocError::InvalidParam);
     }
     Ok(())
@@ -366,5 +338,48 @@ mod tests {
             request_with_offset(OFFSET_ALIGN).validate(),
             Err(AllocError::InvalidParam)
         );
+    }
+
+    #[test]
+    fn periodic_boundary_must_fit_one_contiguous_request() {
+        // A two-page transfer inside a four-page period, translated one page up:
+        // exactly the requested two pages, so the request is representable.
+        let boundary = PhysicalBoundary {
+            period: NonZeroUsize::new(4 * PAGE_SIZE).expect("the period is not zero"),
+            offset: PAGE_SIZE,
+            length: NonZeroUsize::new(2 * PAGE_SIZE).expect("the transfer is not zero"),
+        };
+        let mut request = PageRequest {
+            count: NonZeroUsize::new(2).expect("a two-page request"),
+            physical_boundary: Some(boundary),
+            ..PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Dma)
+        };
+        assert_eq!(request.validate(), Ok(()));
+
+        // A scatter request is filled from several independent blocks, and each
+        // block's own transfer decides its window, so one boundary cannot
+        // describe the request.
+        request.layout = PageLayout::Scatter;
+        assert_eq!(request.validate(), Err(AllocError::InvalidParam));
+
+        // The transfer may not describe more bytes than the request owns, even
+        // though those bytes would still fit the period.
+        request.layout = PageLayout::Contiguous;
+        request.count = NonZeroUsize::MIN;
+        assert_eq!(request.validate(), Err(AllocError::InvalidParam));
+
+        // A period that is not a power of two has no exact mask, and an offset of
+        // one whole period only names the same window again.
+        request.count = NonZeroUsize::new(2).expect("a two-page request");
+        request.physical_boundary = Some(PhysicalBoundary {
+            period: NonZeroUsize::new(3 * PAGE_SIZE).expect("the period is not zero"),
+            ..boundary
+        });
+        assert_eq!(request.validate(), Err(AllocError::InvalidParam));
+        request.physical_boundary = Some(PhysicalBoundary {
+            offset: 4 * PAGE_SIZE,
+            ..boundary
+        });
+        assert_eq!(request.validate(), Err(AllocError::InvalidParam));
     }
 }

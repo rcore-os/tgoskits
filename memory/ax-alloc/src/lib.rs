@@ -115,14 +115,13 @@ pub(crate) const fn layout_reclaim_pages(layout: core::alloc::Layout) -> usize {
 }
 
 mod page;
-/// Periodic start window of a page block, owned by the page backend.
+/// Periodic start window of a page block.
 ///
 /// Re-exported so a caller can name the type of
-/// [`PageRequest::physical_boundary`] without depending on the backend crate
-/// itself. It is only compiled in together with that backend, because a build
-/// without a page backend has no block starts to constrain.
-#[cfg(buddy_slab)]
-pub use buddy_slab_allocator::PhysicalBoundary;
+/// [`PageRequest::physical_boundary`] without depending on `ax-memory-addr`
+/// itself. The type is independent of the page backend, so the request field
+/// exists in every build.
+pub use ax_memory_addr::PhysicalBoundary;
 pub use page::{OwnedPages, PageLayout, PageRequest, PageSegment, Placement};
 
 /// Test-only counting wrapper around the selected backend allocator.

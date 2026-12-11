@@ -10,46 +10,12 @@
 //! at most one candidate start per free block. No step scans individual pages or
 //! allocates memory.
 
-use core::{num::NonZeroUsize, ops::Range};
+use core::ops::Range;
+
+pub use ax_memory_addr::PhysicalBoundary;
 
 use super::MAX_ORDER;
 use crate::error::{AllocError, AllocResult};
-
-/// Periodic start window of a block in the address space a device sees.
-///
-/// A device may require that a transfer of `length` bytes beginning at the
-/// block's physical start never crosses a boundary of its own address space.
-/// Translated addresses are the physical address moved by `offset`, so the
-/// condition is
-///
-/// ```text
-/// (physical_start.wrapping_add(offset) & (period - 1)) <= period - length
-/// ```
-///
-/// Each period therefore accepts a window of legal starts at its beginning and
-/// refuses the `length - 1` bytes in front of the next period. `length` is the
-/// transfer size, which may be smaller than a base page and smaller than the
-/// allocated block: only the start of the block is translated, and the rest of
-/// the block is covered by the ordinary range and alignment constraints.
-///
-/// `offset` is not a physical alignment remainder. It describes the translation
-/// between the physical address and the address the device sees, so it is
-/// independent of [`PageConstraints::physical_alignment_offset`] and may carry a
-/// sub-page value that no block start can express as an alignment remainder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PhysicalBoundary {
-    /// Power-of-two period of the translated address space.
-    pub period: NonZeroUsize,
-    /// Distance from a physical address to the address the device sees.
-    ///
-    /// Must stay below `period`; a larger offset would only name the same window
-    /// shifted by whole periods.
-    pub offset: usize,
-    /// Number of leading block bytes that must stay inside one period.
-    ///
-    /// This is the transfer size, not the block size.
-    pub length: NonZeroUsize,
-}
 
 /// Physical and alignment constraints of a page-block request.
 ///
@@ -185,7 +151,7 @@ impl PagePlan {
             return Err(AllocError::InvalidParam);
         }
         if let Some(boundary) = req.physical_boundary.as_ref()
-            && !is_supported_boundary(boundary, block_bytes)
+            && !boundary.is_valid_for(block_bytes)
         {
             return Err(AllocError::InvalidParam);
         }
@@ -363,9 +329,7 @@ impl PagePlan {
         // A transfer of one whole period only fits at the very start of a period.
         let accepted_end = period - boundary.length.get();
         let address = physical_base.checked_add(candidate.checked_mul(PAGE_SIZE)?)?;
-        // The translation is a modular address change, so a physical address near
-        // the top of the address space is meant to wrap here.
-        let phase = address.wrapping_add(boundary.offset) & (period - 1);
+        let phase = boundary.phase(address);
         if phase <= accepted_end {
             return Some(candidate);
         }
@@ -429,12 +393,9 @@ impl PagePlan {
     /// bytes the device transfers, while the block itself is bounded by the
     /// range and the alignments.
     fn start_fits_boundary(&self, physical_start: usize) -> bool {
-        let Some(boundary) = self.physical_boundary.as_ref() else {
-            return true;
-        };
-        let period = boundary.period.get();
-        let phase = physical_start.wrapping_add(boundary.offset) & (period - 1);
-        phase <= period - boundary.length.get()
+        self.physical_boundary
+            .as_ref()
+            .is_none_or(|boundary| boundary.contains_start(physical_start))
     }
 }
 
@@ -556,19 +517,4 @@ fn is_supported_alignment(align: usize, page_size: usize) -> bool {
 /// taken modulo.
 fn is_supported_alignment_offset(offset: usize, align: usize, page_size: usize) -> bool {
     offset < align && offset.is_multiple_of(page_size)
-}
-
-/// Whether `boundary` names a start window the allocator can honour.
-///
-/// The period has to be a power of two so its mask is exact, the offset has to
-/// stay below one period, and the transfer may not be longer than the period it
-/// must fit in or than the block that carries it: bytes beyond the block are not
-/// this request's to promise.
-fn is_supported_boundary(boundary: &PhysicalBoundary, block_bytes: usize) -> bool {
-    let period = boundary.period.get();
-    let length = boundary.length.get();
-    period.is_power_of_two()
-        && boundary.offset < period
-        && length <= period
-        && length <= block_bytes
 }
