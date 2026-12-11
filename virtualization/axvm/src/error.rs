@@ -578,35 +578,35 @@ mod tests {
 
     #[test]
     fn hypercall_errors_map_to_matching_axvm_domains() {
-        let code = axhvc::HyperCallCode::HIVCPublishChannel;
+        let code = axhvc::HyperCallCode::PSCICpuOn;
         let invalid_code = AxVmError::from(HyperCallError::from(axhvc::InvalidHyperCallCode(0xff)));
         let cases = [
             AxVmError::from(HyperCallError::InvalidParameter {
                 code,
-                parameter: "shm_size_ptr",
+                parameter: "entry_point",
                 detail: "unaligned".to_string(),
             }),
             AxVmError::from(HyperCallError::InvalidState {
                 code,
-                detail: "channel is unpublished".to_string(),
+                detail: "vCPU is running".to_string(),
             }),
             AxVmError::from(HyperCallError::ResourceNotFound {
                 code,
-                resource: "IVC channel 7".to_string(),
+                resource: "vCPU 7".to_string(),
                 detail: "not registered".to_string(),
             }),
             AxVmError::from(HyperCallError::ResourceConflict {
                 code,
-                resource: "IVC channel 7".to_string(),
+                resource: "vCPU 7".to_string(),
                 detail: "already registered".to_string(),
             }),
             AxVmError::from(HyperCallError::OutOfMemory {
                 code,
-                operation: "allocate IVC frame",
+                operation: "allocate vCPU state",
             }),
             AxVmError::from(HyperCallError::GuestMemoryAccess {
                 code,
-                operation: "write IVC result",
+                operation: "read entry point",
                 address: 0x4000,
                 detail: "unmapped".to_string(),
             }),
@@ -616,7 +616,7 @@ mod tests {
             }),
             AxVmError::from(HyperCallError::Internal {
                 code,
-                operation: "map IVC frame",
+                operation: "initialize vCPU",
                 detail: "mapping failed".to_string(),
             }),
         ];

@@ -28,6 +28,37 @@ impl Pl011 {
         }
     }
 
+    /// Number of bytes occupied by the registers used by this driver.
+    pub const REGISTER_LEN: usize = core::mem::size_of::<Pl011Registers>();
+
+    /// Validates the integer bounds and alignment of a PL011 register window.
+    pub fn validate_window(address: usize, mapped_len: usize) -> Result<(), ConfigError> {
+        if address == 0
+            || !address.is_multiple_of(core::mem::align_of::<Pl011Registers>())
+            || mapped_len < Self::REGISTER_LEN
+            || address.checked_add(Self::REGISTER_LEN).is_none()
+        {
+            return Err(ConfigError::RegisterError);
+        }
+        Ok(())
+    }
+
+    /// Changes the register address without accessing hardware or resetting the UART.
+    ///
+    /// # Safety
+    /// The window must map the same physical UART with device attributes and
+    /// remain valid for subsequent accesses. The caller owns the UART
+    /// exclusively and no split or emergency endpoint may use the old window.
+    pub unsafe fn rebind_mmio(
+        &mut self,
+        base: NonNull<u8>,
+        mapped_len: usize,
+    ) -> Result<(), ConfigError> {
+        Self::validate_window(base.as_ptr() as usize, mapped_len)?;
+        self.base = Reg(base.cast());
+        Ok(())
+    }
+
     pub(super) fn registers(&self) -> &Pl011Registers {
         unsafe { &*self.base.0.as_ptr() }
     }
@@ -193,16 +224,6 @@ impl Pl011 {
         // 启用 FIFO
         self.registers().uartlcr_h.modify(UARTLCR_H::FEN::SET);
 
-        // 调试信息：输出 FIFO 配置
-        #[cfg(debug_assertions)]
-        {
-            let ifls = self.registers().uartifls.get();
-            let lcr_h = self.registers().uartlcr_h.get();
-            log::debug!("UART IFLS: 0x{:02x}, LCR_H: 0x{:02x}", ifls, lcr_h);
-            log::debug!("  FIFO enabled: {}", lcr_h & (1 << 4) != 0);
-            log::debug!("  RX trigger level: 1/8");
-            log::debug!("  TX trigger level: 1/2");
-        }
         self.registers().uartimsc.set(0); // 禁用所有中断
         // 启用 UART
         self.registers()

@@ -130,6 +130,14 @@ impl GroupMembers {
         self.entries.len()
     }
 
+    pub(super) fn has_attached_process(&self) -> bool {
+        // A fork can link its group entry before publishing its PID identity.
+        self.entries
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|process| process.identity().has_public_process())
+    }
+
     fn has_capacity_for(&self, additional: usize) -> bool {
         self.entries.has_capacity_for(additional)
     }

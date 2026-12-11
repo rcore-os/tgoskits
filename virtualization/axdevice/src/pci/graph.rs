@@ -4,7 +4,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::fmt;
+use core::{fmt, ops::Range};
 
 use axdevice_base::{ControllerInputId, InterruptControllerId, InterruptSharing, InterruptTrigger};
 
@@ -12,7 +12,10 @@ use super::{
     PciBdf, PciCapabilitySpec, PciEndpointIdentity, PciError, PciFunctionSpec, PciMemoryBar,
     PciResult, config_layout,
 };
-use crate::{DeviceManagerError, DeviceNodeId, DeviceNodeSpec, ResourceRequest, ResourceSlot};
+use crate::{
+    DeviceManagerError, DeviceManagerResult, DeviceNodeId, DeviceNodeSpec, ResourceRequest,
+    ResourceSlot,
+};
 
 /// Conventional PCI legacy interrupt pin.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -293,6 +296,11 @@ impl PciFunctionRequirement {
         self.intx.as_ref()
     }
 
+    /// Returns the memory BARs declared by this function in insertion order.
+    pub fn bars(&self) -> &[PciMemoryBar] {
+        &self.bars
+    }
+
     pub(crate) fn function_spec(&self, id: DeviceNodeId) -> PciResult<PciFunctionSpec> {
         let mut spec = PciFunctionSpec::new(id, self.identity).with_bdf(self.bdf);
         for bar in &self.bars {
@@ -316,6 +324,7 @@ pub struct PciHostProvider {
     pub(crate) platform_functions: Vec<PciFunctionSpec>,
     pub(crate) reserved_bdfs: Vec<PciBdf>,
     pub(crate) intx_router: Option<PciIntxRouter>,
+    pub(crate) auto_mmio_exclusions: Vec<Range<u64>>,
 }
 
 impl PciHostProvider {
@@ -328,6 +337,7 @@ impl PciHostProvider {
             platform_functions: Vec::new(),
             reserved_bdfs: Vec::new(),
             intx_router: None,
+            auto_mmio_exclusions: Vec::new(),
         }
     }
 
@@ -366,6 +376,26 @@ impl PciHostProvider {
     pub fn with_intx_router(mut self, router: PciIntxRouter) -> Self {
         self.intx_router = Some(router);
         self
+    }
+
+    /// Excludes MMIO ranges from this host's automatic resource allocation.
+    ///
+    /// The exclusions are scoped to the host node and do not reserve those
+    /// ranges against unrelated requesters.
+    pub fn with_auto_mmio_exclusions(
+        mut self,
+        ranges: impl IntoIterator<Item = Range<u64>>,
+    ) -> DeviceManagerResult<Self> {
+        for range in ranges {
+            if range.start >= range.end {
+                return Err(DeviceManagerError::InvalidConfig {
+                    operation: "configure PCI host MMIO exclusions",
+                    detail: alloc::format!("range {:#x}..{:#x} is empty", range.start, range.end),
+                });
+            }
+            self.auto_mmio_exclusions.push(range);
+        }
+        Ok(self)
     }
 }
 

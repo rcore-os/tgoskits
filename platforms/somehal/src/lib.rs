@@ -13,29 +13,73 @@ extern crate log;
 extern crate std;
 
 mod boot_console;
+pub mod boot_resources;
 #[cfg(not(target_arch = "x86_64"))]
 pub mod boot_timer;
 pub mod cache;
 pub(crate) mod common;
+pub mod console;
 pub mod cpu;
 mod driver;
+mod host_initramfs;
 pub mod irq;
 mod irq_routing;
 pub mod platform;
-pub mod rtc;
+pub mod power;
 pub mod setup;
 
+cfg_select! {
+    any(
+        target_arch = "loongarch64",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+    ) => {
+        pub mod rtc;
+    }
+    _ => {
+        pub mod rtc {
+            /// Returns the current firmware wall-clock time as Unix epoch nanoseconds.
+            pub fn epoch_time_nanos() -> Option<u64> {
+                None
+            }
+        }
+    }
+}
+
 pub use boot_console::{ConsoleDeviceIdError, device_id as console_device_id};
+pub use host_initramfs::{
+    Initramfs, InitramfsReclaim, initramfs_range, reclaimed_initramfs, take_initramfs_range,
+};
 pub use page_table_generic::{PagingError, PagingResult};
 pub use platform::platform_name;
 pub use setup::KernelOp;
 pub use someboot::{
-    Initramfs, InitramfsRange, InitramfsReclaim, boot_entropy,
+    InitramfsRange, boot_entropy,
     boot_resources::PhysicalRange,
-    bootargs, console, entry, fdt_addr, fdt_addr_phys,
+    bootargs, entry, fdt_addr, fdt_addr_phys,
     handoff::{ExecutionSnapshot, HandoffError},
-    initramfs_range, mem, power, rsdp_addr_phys, smp, take_initramfs_range,
+    mem, rsdp_addr_phys, smp,
 };
+/// Declares the callback that continues secondary CPU startup in the kernel.
+///
+/// ```no_run
+/// #[somehal::secondary_entry]
+/// fn secondary() -> ! {
+///     loop {
+///         core::hint::spin_loop();
+///     }
+/// }
+/// const _: unsafe extern "C" fn(&somehal::smp::PerCpuMeta) = __somehal_secondary;
+/// ```
+///
+/// A callback declared as diverging must not return.
+///
+/// ```compile_fail,E0069
+/// #[somehal::secondary_entry]
+/// fn secondary() -> ! {
+///     return;
+/// }
+/// ```
 pub use somehal_macros::somehal_secondary_entry as secondary_entry;
 
 #[cfg(target_arch = "x86_64")]
@@ -68,21 +112,94 @@ pub fn init(kernel: &'static dyn KernelOp) {
     setup::set_kernel_op(kernel);
 }
 
+/// Installs primary platform state on the final stack supplied by someboot.
+///
+/// # Safety
+/// Call exactly once on the primary CPU with IRQs masked and before other
+/// contexts can use the reserved boot resources.
+#[doc(hidden)]
+pub unsafe fn initialize_primary_runtime() {
+    use core::{num::NonZeroU32, ptr::NonNull};
+
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "loongarch64",
+        target_arch = "x86_64"
+    ))]
+    if let Some(table) = someboot::firmware_system_table() {
+        // SAFETY: someboot retained the firmware table and entered on the
+        // final kernel mapping. No Runtime Services caller has started yet.
+        unsafe { uefi::table::set_system_table(table.cast().as_ptr()) };
+    }
+
+    let reserved = smp::reserved_percpu_layout().expect("someboot must reserve CPU areas");
+    let region = ax_percpu::PerCpuRegion::new(
+        NonNull::new(reserved.runtime_base as *mut u8).expect("CPU area base must be nonzero"),
+        reserved.area_stride,
+        NonZeroU32::new(reserved.area_count).expect("the primary CPU requires an area"),
+    );
+    // SAFETY: someboot reserved the mapped, exclusive areas on the boot CPU.
+    // Publish metadata only once their typed contents have been constructed.
+    unsafe {
+        ax_percpu::initialize_layout(region).expect("failed to initialize CPU areas");
+        console::initialize();
+        someboot::initialize_primary_runtime();
+    }
+    #[cfg(target_arch = "x86_64")]
+    timer::initialize_counter();
+}
+
+/// Receives boot resources after the platform binds the primary CPU.
+///
+/// # Safety
+/// Call once on the bound primary CPU with IRQs masked, before boot memory
+/// takeover or any concurrent consumer of the resources.
+pub unsafe fn initialize_boot_resources() {
+    // SAFETY: CPU-local state is installed for lockdep, and no other context
+    // can access the arena or the archive during this transfer.
+    unsafe {
+        boot_resources::initialize();
+        host_initramfs::initialize();
+    }
+}
+
+static POST_PAGING: ax_lazyinit::OnceLock<()> = ax_lazyinit::OnceLock::new();
+
+/// Publishes secondary startup metadata after the bound primary installs its page table.
+///
+/// # Panics
+/// Panics if `KernelOp::current_cpu_idx()` does not report logical CPU zero
+/// or if local IRQs are enabled.
 pub fn post_paging() {
-    someboot::post_allocator();
-    // note: irq controller should be initialized when probe.
-    driver::rdrive_setup();
+    assert_eq!(
+        setup::kernel().current_cpu_idx(),
+        Some(0),
+        "primary CPU must finalize platform paging"
+    );
+    assert!(
+        !ax_cpu::interrupt::irqs_enabled(),
+        "finalizing platform paging requires masked IRQs"
+    );
+    POST_PAGING.call_once(|| {
+        // SAFETY: only the primary may enter, with IRQs masked. The wake path
+        // requires this OnceLock to have published the completed metadata.
+        unsafe { someboot::post_allocator() };
+        driver::rdrive_setup();
+    });
 }
 
 #[unsafe(no_mangle)]
-pub fn __somehal_secondary_default() -> ! {
+pub extern "C" fn __somehal_secondary_default(_meta: &smp::PerCpuMeta) {
     loop {
         core::hint::spin_loop();
     }
 }
 
 #[someboot::secondary_entry]
-fn secondary_entry() -> ! {
+fn secondary_entry() {
+    #[cfg(target_arch = "x86_64")]
+    timer::validate_counter();
+    power::synchronize_secondary_boot(meta.cpu_idx);
     let cpu_index =
         setup::cpu_index(meta.cpu_idx).expect("someboot must publish the secondary CPU-local area");
     setup::kernel()
@@ -98,11 +215,16 @@ fn secondary_entry() -> ! {
     arch::Plat::secondary_init();
     irq::init_secondary_boot_irqs(meta.cpu_idx);
 
-    unsafe extern "Rust" {
+    unsafe extern "C" {
         fn __somehal_secondary(meta: &crate::smp::PerCpuMeta);
     }
+    // SAFETY: this CPU was released, bound its CPU-local area and installed
+    // its runtime page table and boot IRQs while local IRQs remained masked.
     unsafe { __somehal_secondary(meta) };
 }
+
+#[cfg(test)]
+mod host_sync;
 
 #[cfg(test)]
 mod host_link_symbols {

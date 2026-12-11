@@ -39,6 +39,11 @@ pub trait Kind: Clone + Send + Sync + 'static {
     fn write_reg(&self, reg: u8, val: u8);
     fn get_base(&self) -> usize;
 
+    /// Restores the exact interrupt-enable register image on startup failure.
+    fn restore_ier(&self, value: u8) {
+        self.write_reg(UART_IER, value);
+    }
+
     fn ack_busy_detect(&self) {}
 
     /// Programs the divisor after validating all fallible parameters.
@@ -83,6 +88,7 @@ pub trait Kind: Clone + Send + Sync + 'static {
     }
 
     fn init(&self) {
+        select_data_registers(self);
         self.write_flags(UART_IER, InterruptEnableFlags::empty());
         self.write_flags(
             UART_FCR,
@@ -109,6 +115,15 @@ pub trait Kind: Clone + Send + Sync + 'static {
     fn write_flags<F: Flags<Bits = u8>>(&self, reg: u8, val: F) {
         self.write_reg(reg, val.bits());
     }
+}
+
+// Firmware may leave offset 1 selecting the high divisor byte instead of IER.
+fn select_data_registers(port: &impl Kind) -> LineControlFlags {
+    let lcr: LineControlFlags = port.read_flags(UART_LCR);
+    if lcr.contains(LineControlFlags::DIVISOR_LATCH_ACCESS) {
+        port.write_flags(UART_LCR, lcr - LineControlFlags::DIVISOR_LATCH_ACCESS);
+    }
+    lcr
 }
 
 pub struct Ns16550<T: Kind> {
@@ -266,13 +281,17 @@ impl<T: Kind> UartIrq for Ns16550Irq<T> {
 
 impl<T: Kind> UartPort for Ns16550<T> {
     fn startup(&mut self, config: &Config) -> Result<(), ConfigError> {
+        let original_lcr = select_data_registers(&self.base);
         let original_ier: InterruptEnableFlags = self.read_flags(UART_IER);
         self.write_flags(UART_IER, InterruptEnableFlags::empty());
         if let Err(error) = self.set_config(config) {
             // Every current `Kind::set_baudrate` validates before its first
             // register write, while the remaining typed settings are
-            // infallible. Restore the only register changed before config.
-            self.write_flags(UART_IER, original_ier);
+            // infallible. Restore the interrupt mask before the original bank.
+            self.base.restore_ier(original_ier.bits());
+            if original_lcr.contains(LineControlFlags::DIVISOR_LATCH_ACCESS) {
+                self.write_flags(UART_LCR, original_lcr);
+            }
             return Err(error);
         }
         self.enable_fifo(true);

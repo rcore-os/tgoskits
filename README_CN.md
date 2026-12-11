@@ -39,7 +39,6 @@ tgoskits/
 │   ├── StarryOS/              # StarryOS Linux 兼容 OS
 │   └── axvisor/               # Axvisor Type-I Hypervisor
 ├── platforms/                 # 平台与板卡适配 crate
-├── nixos-tests/               # NixOS 集成测试
 ├── test-suit/                 # 系统级测试用例
 ├── tools/                     # 仓库与开发工具
 ├── virtualization/            # 虚拟化支持 crate

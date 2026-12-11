@@ -316,3 +316,55 @@ x86_64 另定向补跑四个已在正式清单中的用例。共同集生成器�
 
 最终 x86_64 `qemu/system` 通过 490/490。日志确认 23 个接管用例实际执行，
 以及撤下的 24 个程序已退出运行清单。
+
+## 8. 进程组与系统查询
+
+上一批 PR #3137 已合入。本轮继续使用 LTP `20260529`，撤下 `qemu/system`
+中的七个原生程序。共同清单新增七项，复用现有 QEMU 启动。
+
+| 系统调用 | LTP 用例 | 接管的行为 |
+| --- | --- | --- |
+| `setpgid` | `setpgid01`、`setpgid02`、`setpgid03` | 自身设组及读回，拒绝非法组号或非子进程目标，拒绝跨会话及修改已 exec 的子进程 |
+| `sysinfo` | `sysinfo01`、`sysinfo02` | 将运行时间、负载、内存和交换区数据与 procfs 对照，检查非法输出地址 |
+| `uname` | `uname01`、`uname02` | 成功返回 Linux 系统名，拒绝非法输出地址 |
+| `times` | 已有 `times03` | 检查自身 CPU 时间以及回收子进程前后的时间累计 |
+| `rmdir` | 已有 `rmdir01`、`rmdir02` | 删除空目录，以 `ENOTEMPTY` 拒绝删除非空目录 |
+| `getsockopt` | 已有 `getsockopt02` | 通过 `SO_PEERCRED` 核对 Unix socket 对端 PID |
+
+撤下的边界断言包括 `setpgid` 的跨会话与 exec 错误优先级、`times(NULL)`、
+`rmdir` 失败后子文件仍存在，以及 TCP/UDP 的部分 socket 选项。完整映射见
+[`migration.csv`](migration.csv)。
+
+本轮试跑中，`getsockopt01` 的错误码不匹配。它只留在候选清单，
+实际接管用例为已通过的 `getsockopt02`。`shutdown01`、`shutdown02`、
+`inotify01` 和 `inotify02` 也未通过，相关原生程序继续执行。
+
+## 路径、文件描述符与调度参数
+
+在 `dev` 的 `be0e2a5cce` 上合并前一节的改动后，撤下 10 个原生程序。
+新增 5 个 LTP 用例，共同清单从 230 项增至 235 项，
+沿用现有 `qemu/system` 启动批次。
+
+新增用例为 `getpriority01`、`getpriority02`、`readlinkat01`、`sched_setaffinity01`、`setpriority02`。
+其他接管关系与随本轮退出的原生断言列在 [迁移账本](migration.csv)。
+
+x86_64、AArch64、RISC-V 和 LoongArch 的试跑均为 30/32，新增项达到固定上游源码的
+完成门槛。`readlinkat02` 和 `statfs03` 分别在零长度和路径权限断言上失败，
+留在候选清单。
+
+`readlinkat01` 检查绝对、相对和空路径的链接目标，
+原生用例中的零长度、短缓冲区及 procfs 专用场景随本轮退出。
+
+## 文件打开、属主与子进程等待
+
+本轮在 `dev` 的 `874a771aba` 上继续迁移，撤下 6 个原生程序。
+文件打开、属主和等待用例复用共同清单中的 LTP 测试，已核对上一提交的四架构 CI 日志。
+新增 `inotify_init1_01`、`inotify_init1_02`，共同清单从 235 项增至 237 项。
+新增项在 x86_64、AArch64、RISC-V 和 LoongArch 均达到固定上游用例的完成门槛。
+继续使用现有 `qemu/system` 批次。旧用例中随迁移退出的断言逐项记入
+[迁移账本](migration.csv)。
+
+候选试跑结果如下。
+
+- `inotify04` 文件删除后读到的事件与预期不符。
+- `renameat202` `RENAME_EXCHANGE` 返回 `EOPNOTSUPP`，相关原生测试继续执行。

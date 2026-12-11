@@ -241,13 +241,14 @@ pub(super) struct EndpointBindingGeneration(pub(super) u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RoutedAdmissionEpoch(pub(super) u64);
 
-/// Non-capability token identifying one active endpoint binding generation and
-/// routed admission epoch.
+/// Non-capability token identifying one active endpoint binding generation,
+/// routed admission epoch, and immutable config-publication policy.
 #[derive(Clone)]
 pub struct EndpointRouteToken {
     pub(super) device: DeviceId,
     pub(super) binding_generation: EndpointBindingGeneration,
     pub(super) admission_epoch: RoutedAdmissionEpoch,
+    pub(super) delayed_config_commit: bool,
     pub(super) admission: Arc<EndpointAdmission>,
     pub(super) grant: RoutedDeviceGrant,
 }
@@ -268,6 +269,10 @@ impl EndpointRouteToken {
         self.admission_epoch.0
     }
 
+    pub(crate) const fn requires_delayed_config_commit(&self) -> bool {
+        self.delayed_config_commit
+    }
+
     pub(super) fn grant(&self, dma_enabled: bool) -> RoutedDeviceGrant {
         self.grant.with_dma_enabled(dma_enabled)
     }
@@ -283,6 +288,7 @@ impl PartialEq for EndpointRouteToken {
         self.device == other.device
             && self.binding_generation == other.binding_generation
             && self.admission_epoch == other.admission_epoch
+            && self.delayed_config_commit == other.delayed_config_commit
             && Arc::ptr_eq(&self.admission, &other.admission)
     }
 }
@@ -296,6 +302,7 @@ impl fmt::Debug for EndpointRouteToken {
             .field("device", &self.device)
             .field("binding_generation", &self.binding_generation())
             .field("admission_epoch", &self.admission_epoch())
+            .field("delayed_config_commit", &self.delayed_config_commit)
             .finish_non_exhaustive()
     }
 }
@@ -353,6 +360,7 @@ impl EndpointRouter {
         device: DeviceId,
         function: Arc<dyn PciFunction>,
     ) -> DeviceManagerResult<EndpointRouteToken> {
+        let delayed_config_commit = function.requires_delayed_config_commit();
         let mut state = self.state.lock();
         if state.endpoints.contains_key(&device) {
             return Err(DeviceManagerError::ResourceConflict {
@@ -382,6 +390,7 @@ impl EndpointRouter {
             device,
             binding_generation: generation,
             admission_epoch: epoch,
+            delayed_config_commit,
             admission: admission.clone(),
             grant,
         };
@@ -645,6 +654,7 @@ impl EndpointRouter {
                     device: old.device,
                     binding_generation: old.binding_generation,
                     admission_epoch: RoutedAdmissionEpoch(epoch),
+                    delayed_config_commit: old.delayed_config_commit,
                     admission,
                     grant,
                 };

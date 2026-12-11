@@ -79,7 +79,12 @@ const AARCH64_REPLACEMENTS: &[(&str, &str)] = &[
     ("${tdata_align}", ""),
     ("${tdata_output}", ":text :tls"),
     ("${post_tdata_sections}", ""),
-    ("${edata_align}", ". = ALIGN(8);"),
+    (
+        "${edata_align}",
+        r#"    .pe_data_file_align (TYPE = SHT_PROGBITS) : {
+        . = ALIGN(DEFINED(__aarch64_pe_header) ? PECOFF_FILE_ALIGN : 8);
+    } :text"#,
+    ),
     ("${bss_start_before_tbss}", "__bss_start = .;"),
     ("${bss_start_after_tbss}", ""),
     ("${tbss_align}", ""),

@@ -1,0 +1,12 @@
+[package]
+name = "tgos-ivshmem-zephyr"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+axivshmem.workspace = true

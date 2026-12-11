@@ -3,7 +3,7 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -16,6 +16,9 @@ const RK3568_PROFILE: &str = include_str!("../../board-roc-rk3568-pc.toml");
 const ROCK4D_PROFILE: &str = include_str!("../../board-rock-4d.toml");
 const JL_LSGD2K10_PROFILE: &str = include_str!("../../board-jl-lsgd2k10.toml");
 const INIT_SCRIPT: &str = include_str!("../../init.sh");
+const SUCCESS_MARKER: &str = "TEST_BLOCK_RW_BENCH_PASSED";
+const FAILURE_MARKER: &str = "TEST_BLOCK_RW_BENCH_SESSION_FAILED";
+const SYNC_EVENT: &str = "TEST_BLOCK_RW_BENCH_SYNC_RETURNING";
 
 static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -41,7 +44,7 @@ impl Drop for TestDir {
     }
 }
 
-fn run_init_script(prelude: &str, env: &[(&str, &Path)]) -> std::process::Output {
+fn run_init_script(prelude: &str, env: &[(&str, &Path)]) -> Output {
     let mut child = Command::new("dash")
         .arg("-s")
         .envs(env.iter().map(|(key, value)| (*key, value)))
@@ -60,14 +63,8 @@ fn run_init_script(prelude: &str, env: &[(&str, &Path)]) -> std::process::Output
     child.wait_with_output().unwrap()
 }
 
-#[test]
-fn linux_staged_helper_runs_without_probing_starry_network() {
-    let dir = TestDir::new();
-    let staged = dir.path().join("staged-helper");
-    let program = dir.path().join("program");
-    let workdir = dir.path().join("work");
-    let ip_probe = dir.path().join("ip-probe");
-    let copy_probe = dir.path().join("copy-probe");
+fn run_staged_helper(dir: &Path, sync_status: &str) -> Output {
+    let staged = dir.join("staged-helper");
     fs::write(
         &staged,
         "#!/bin/sh\nprintf '%s\\n' \"$BLOCK_RW_BENCH_SUCCESS_MARKER\"\n",
@@ -75,7 +72,7 @@ fn linux_staged_helper_runs_without_probing_starry_network() {
     .unwrap();
     fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let output = run_init_script(
+    run_init_script(
         r#"
 ip() {
   printf invoked > "$BLOCK_RW_BENCH_IP_PROBE"
@@ -85,20 +82,29 @@ cp() {
   printf invoked > "$BLOCK_RW_BENCH_COPY_PROBE"
   return 1
 }
+sync() {
+  printf '%s\n' "$BLOCK_RW_BENCH_SYNC_EVENT"
+  return "$BLOCK_RW_BENCH_SYNC_STATUS"
+}
 "#,
         &[
             ("BLOCK_RW_BENCH_STAGED_PROGRAM", &staged),
-            ("BLOCK_RW_BENCH_PROGRAM", &program),
-            ("BLOCK_RW_BENCH_WORKDIR", &workdir),
-            ("BLOCK_RW_BENCH_IP_PROBE", &ip_probe),
-            ("BLOCK_RW_BENCH_COPY_PROBE", &copy_probe),
+            ("BLOCK_RW_BENCH_PROGRAM", &dir.join("program")),
+            ("BLOCK_RW_BENCH_WORKDIR", &dir.join("work")),
+            ("BLOCK_RW_BENCH_IP_PROBE", &dir.join("ip-probe")),
+            ("BLOCK_RW_BENCH_COPY_PROBE", &dir.join("copy-probe")),
             ("BLOCK_RW_BENCH_DOWNLOAD_ATTEMPTS", Path::new("0")),
-            (
-                "BLOCK_RW_BENCH_SUCCESS_MARKER",
-                Path::new("TEST_BLOCK_RW_BENCH_PASSED"),
-            ),
+            ("BLOCK_RW_BENCH_SUCCESS_MARKER", Path::new(SUCCESS_MARKER)),
+            ("BLOCK_RW_BENCH_SYNC_EVENT", Path::new(SYNC_EVENT)),
+            ("BLOCK_RW_BENCH_SYNC_STATUS", Path::new(sync_status)),
         ],
-    );
+    )
+}
+
+#[test]
+fn linux_staged_helper_reports_success_once_after_sync_without_probing_network() {
+    let dir = TestDir::new();
+    let output = run_staged_helper(dir.path(), "0");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(
@@ -106,18 +112,53 @@ cp() {
         "stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let lines: Vec<_> = stdout.lines().collect();
+    let sync_line = lines
+        .iter()
+        .rposition(|&line| line == SYNC_EVENT)
+        .unwrap_or_else(|| panic!("the staged run must reach sync: {stdout}"));
+    let success_count = lines.iter().filter(|&&line| line == SUCCESS_MARKER).count();
+    assert_eq!(success_count, 1, "expected one success verdict: {stdout}");
     assert!(
-        stdout
-            .lines()
-            .any(|line| line == "TEST_BLOCK_RW_BENCH_PASSED")
+        lines[sync_line + 1..].contains(&SUCCESS_MARKER),
+        "expected success after sync: {stdout}"
     );
     assert!(
-        !ip_probe.exists(),
+        !lines.contains(&FAILURE_MARKER),
+        "unexpected failure verdict: {stdout}"
+    );
+    assert!(
+        !dir.path().join("ip-probe").exists(),
         "the Starry path must not preflight with `ip`"
     );
     assert!(
-        !copy_probe.exists(),
+        !dir.path().join("copy-probe").exists(),
         "a staged helper must execute in place instead of being copied"
+    );
+}
+
+#[test]
+fn linux_staged_helper_reports_failure_when_sync_fails() {
+    let dir = TestDir::new();
+    let output = run_staged_helper(dir.path(), "1");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        output.status.success(),
+        "the board runner takes its verdict from stdout: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.lines().any(|line| line == SYNC_EVENT),
+        "the staged run must reach sync: {stdout}"
+    );
+    assert!(
+        !stdout.lines().any(|line| line == SUCCESS_MARKER),
+        "failed sync produced a success verdict: {stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == FAILURE_MARKER),
+        "missing failure verdict: {stdout}"
     );
 }
 
