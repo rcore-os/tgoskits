@@ -8,6 +8,12 @@ use super::{
 };
 use crate::{CreateAttr, DirEntry, InstalledEntry, VfsError, VfsResult, path::ValidatedName};
 
+mod tree;
+pub use tree::{
+    NativeDirectoryCopy, NativePreparedTree, NativePreparedTreeOps, NativeTreeEntries,
+    NativeTreeInstallation, NativeTreePublication, NativeTreeSpec,
+};
+
 /// An opaque canonical directory identity used only for lease deduplication.
 /// It is not namespace evidence and grants no reservation or mutation access.
 #[derive(Clone, Default)]
@@ -26,6 +32,11 @@ impl NativeDirectoryIdentity {
 /// A pure observation of an exact expected entry, or of a missing name.
 /// Reserve must revalidate through the actual owner, including native writers.
 pub trait NativeNameObservationOps: Send + Sync {
+    /// Pure eligibility only; reserve and publication still revalidate.
+    fn supports_tree(&self) -> bool {
+        false
+    }
+
     /// Return the same identity only for the same canonical native directory
     /// and exact spelling rules. Composite projections normally return None.
     fn owner(&self) -> Option<NativeDirectoryIdentity> {
@@ -41,6 +52,14 @@ pub trait NativeNameObservationOps: Send + Sync {
 /// A logical claim, never a lock guard. Rejected promises no installation;
 /// Committed is terminal. Expected-entry claims cannot be used as Missing.
 pub trait NativeNameLeaseOps: Send + Sync {
+    /// Prepares only unreachable objects; errors cannot publish a root.
+    fn prepare_tree(
+        &self,
+        _spec: NativeTreeSpec,
+    ) -> Result<Box<dyn NativePreparedTreeOps>, TerminalSlotError> {
+        Err(TerminalSlotError::Rejected(VfsError::OperationNotSupported))
+    }
+
     fn create_regular(&self, _attr: CreateAttr) -> Result<InstalledEntry, TerminalSlotError> {
         Err(TerminalSlotError::Rejected(VfsError::InvalidInput))
     }
@@ -286,6 +305,10 @@ impl Location {
 }
 
 impl NativeNameObservation {
+    pub fn supports_tree(&self) -> bool {
+        self.backend.supports_tree()
+    }
+
     pub fn reserve(&self) -> Result<NativeNameLease, TerminalSlotError> {
         NativeNameLeases::new().reserve(self)
     }

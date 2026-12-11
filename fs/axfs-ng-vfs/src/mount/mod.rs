@@ -32,8 +32,10 @@ mod anchor;
 mod namespace;
 mod native_names;
 pub use native_names::{
-    NativeDirectoryIdentity, NativeNameLease, NativeNameLeaseOps, NativeNameLeases,
-    NativeNameObservation, NativeNameObservationOps,
+    NativeDirectoryCopy, NativeDirectoryIdentity, NativeNameLease, NativeNameLeaseOps,
+    NativeNameLeases, NativeNameObservation, NativeNameObservationOps, NativePreparedTree,
+    NativePreparedTreeOps, NativeTreeEntries, NativeTreeInstallation, NativeTreePublication,
+    NativeTreeSpec,
 };
 mod terminal;
 pub use terminal::{

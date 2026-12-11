@@ -296,7 +296,7 @@ pub struct TerminalAscent {
 
 impl TerminalAscent {
     /// Performs the parent operation once, returning the same object as
-    /// [`Location::parent`]. For a matching ordered descent, the selected
+    /// [`Location::parent`]. For a matching recorded descent, the selected
     /// parent and evidence come from the same position snapshot. Other
     /// results carry no same-mount evidence. Use [`TerminalMountAscent`]
     /// when reversing a recorded mount crossing instead.
@@ -307,11 +307,12 @@ impl TerminalAscent {
         current: &Location,
         descent: Option<&TerminalAncestor<'_>>,
     ) -> (Option<Location>, Option<Self>) {
-        let Some(edge) = descent.filter(|edge| {
-            current.ptr_eq(edge.child())
-                && !current.is_root_of_mount()
-                && current.entry().has_ordered_backing_binding()
-        }) else {
+        // A native projection can reverse its actual recorded descent too.
+        // Admission still reserves/revalidates that descent's owner proofs;
+        // an enclosing spelling or a held start alone supplies no edge.
+        let Some(edge) =
+            descent.filter(|edge| current.ptr_eq(edge.child()) && !current.is_root_of_mount())
+        else {
             return (current.parent(), None);
         };
 

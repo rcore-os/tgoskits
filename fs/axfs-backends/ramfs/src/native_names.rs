@@ -6,6 +6,7 @@ use axfs_ng_vfs::{
 };
 
 use super::*;
+mod tree;
 
 pub(super) struct NameClaim {
     node: Arc<MemoryNode>,
@@ -25,7 +26,7 @@ impl NameClaim {
             if names.retiring {
                 return Err(VfsError::NotFound);
             }
-            if names.claims.contains_key(name) {
+            if names.attribute_writer || names.claims.contains_key(name) {
                 return Err(VfsError::ResourceBusy);
             }
             names.claims.insert(registered_name, identity.clone());
@@ -64,6 +65,9 @@ impl DirectoryObservation {
             if names.retiring {
                 return Err(VfsError::NotFound);
             }
+            if names.attribute_writer {
+                return Err(VfsError::ResourceBusy);
+            }
             names.observers += 1;
         }
         Ok(Self(inode))
@@ -99,6 +103,10 @@ fn matches(names: &DirectoryNames, name: &str, expected: Option<&DirEntry>) -> b
 }
 
 impl NativeNameObservationOps for NameObservation {
+    fn supports_tree(&self) -> bool {
+        self.expected.is_none()
+    }
+
     fn owner(&self) -> Option<NativeDirectoryIdentity> {
         Some(
             self.node
@@ -145,6 +153,13 @@ impl NativeNameObservationOps for NameObservation {
 }
 
 impl NativeNameLeaseOps for NameClaim {
+    fn prepare_tree(
+        &self,
+        spec: axfs_ng_vfs::NativeTreeSpec,
+    ) -> Result<Box<dyn axfs_ng_vfs::NativePreparedTreeOps>, TerminalSlotError> {
+        tree::prepare(self, spec).map_err(TerminalSlotError::Rejected)
+    }
+
     fn create_regular(&self, attr: CreateAttr) -> Result<InstalledEntry, TerminalSlotError> {
         if self.expected.is_some() {
             return Err(TerminalSlotError::Rejected(VfsError::InvalidInput));
@@ -301,7 +316,7 @@ pub(super) fn retire_directory(inode: &Inode) -> VfsResult<()> {
         let mut names = dir
             .entries
             .lock_irqsave_nested(TMPFS_NESTED_DIR_ENTRIES_SUBCLASS);
-        if !names.claims.is_empty() || names.observers != 0 {
+        if !names.claims.is_empty() || names.observers != 0 || names.attribute_writer {
             return Err(VfsError::ResourceBusy);
         }
         if names.len() > 2 {
@@ -310,4 +325,32 @@ pub(super) fn retire_directory(inode: &Inode) -> VfsResult<()> {
         names.retiring = true;
     }
     Ok(())
+}
+
+/// A logical directory-attribute edit, with no raw lock across xattr work.
+pub(super) struct AttributeMutation<'a>(&'a Inode);
+
+impl<'a> AttributeMutation<'a> {
+    pub(super) fn acquire(inode: &'a Inode) -> VfsResult<Option<Self>> {
+        let NodeContent::Dir(dir) = &inode.content else {
+            return Ok(None);
+        };
+        let mut names = dir.entries.lock_irqsave();
+        if !names.claims.is_empty() || names.observers != 0 || names.attribute_writer {
+            return Err(VfsError::ResourceBusy);
+        }
+        names.attribute_writer = true;
+        Ok(Some(Self(inode)))
+    }
+}
+
+impl Drop for AttributeMutation<'_> {
+    fn drop(&mut self) {
+        self.0
+            .as_dir()
+            .expect("directory attribute writer")
+            .entries
+            .lock_irqsave()
+            .attribute_writer = false;
+    }
 }

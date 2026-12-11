@@ -861,8 +861,33 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
     mark_opaque(&upper_opaque).unwrap();
     lower.create("shadow", CreateSpec::Regular, ATTR).unwrap();
     let upper_shadow = upper.create("shadow", CreateSpec::Directory, ATTR).unwrap();
-    lower
+    let unstaged = lower
         .create("unstaged", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let deep = unstaged
+        .create("deep", CreateSpec::Directory, ATTR)
+        .unwrap();
+    lower
+        .create("ascent", CreateSpec::Directory, ATTR)
+        .unwrap()
+        .create("deep", CreateSpec::Directory, ATTR)
+        .unwrap();
+    unstaged
+        .update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o750)),
+            owner: Some((11, 12)),
+            atime: Some(core::time::Duration::from_secs(13)),
+            mtime: Some(core::time::Duration::from_secs(14)),
+        })
+        .unwrap();
+    deep.update_metadata(MetadataUpdate {
+        mode: Some(NodePermission::from_bits_truncate(0o711)),
+        owner: Some((21, 22)),
+        atime: Some(core::time::Duration::from_secs(23)),
+        mtime: Some(core::time::Duration::from_secs(24)),
+    })
+    .unwrap();
+    deep.set_xattr(b"user.directory", b"copied", XattrSetMode::Upsert)
         .unwrap();
     upper
         .create("to-dir", CreateSpec::Symlink { target: "dir" }, ATTR)
@@ -882,6 +907,13 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         .unwrap();
     let merged = at.mount(&filesystem).unwrap().root_location();
     let context = context.with_dirfd(merged.clone()).unwrap();
+    // This independently looked-up lower-only wrapper must observe the same
+    // native tree publication, not wait for the creating wrapper to change.
+    let held_parent = merged
+        .lookup_no_follow("unstaged")
+        .unwrap()
+        .lookup_no_follow("deep")
+        .unwrap();
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).direct(true);
     let open = |path: &str, flags| {
@@ -950,13 +982,93 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         upper_dir.lookup_no_follow("denied"),
         Err(VfsError::NotFound)
     ));
+    root.mountpoint().set_readonly(true).unwrap();
     assert!(matches!(
-        open("unstaged/new", ResolveFlags::BENEATH),
-        Err(VfsError::OperationNotSupported)
+        open("unstaged/deep/new", ResolveFlags::BENEATH),
+        Err(VfsError::ReadOnlyFilesystem)
     ));
     assert!(matches!(
         upper.lookup_no_follow("unstaged"),
         Err(VfsError::NotFound)
     ));
+    root.mountpoint().set_readonly(false).unwrap();
+    let ControlFlow::Continue((peer, created)) =
+        open("ascent/deep/../peer", ResolveFlags::BENEATH).unwrap();
+    assert!(created);
+    let peer = peer.into_file().unwrap();
+    let first_root = upper.lookup_no_follow("ascent").unwrap();
+    assert!(
+        backing_entry(peer.location().entry())
+            .unwrap()
+            .ptr_eq(first_root.lookup_no_follow("peer").unwrap().entry())
+    );
+    // The actual descent through deep was searched and reserved, but is not
+    // an upper parent needed by this terminal. Do not materialize it.
+    assert!(matches!(
+        first_root.lookup_no_follow("deep"),
+        Err(VfsError::NotFound)
+    ));
+    // Keep the separate two-directory chain wholly absent until this create.
+    assert!(matches!(
+        upper.lookup_no_follow("unstaged"),
+        Err(VfsError::NotFound)
+    ));
+    let ControlFlow::Continue((opened, created)) =
+        open("unstaged/deep/new", ResolveFlags::BENEATH).unwrap();
+    assert!(created);
+    let file = opened.into_file().unwrap();
+    let published = upper.lookup_no_follow("unstaged").unwrap();
+    let published_deep = published.lookup_no_follow("deep").unwrap();
+    let published_leaf = published_deep.lookup_no_follow("new").unwrap();
+    assert!(
+        backing_entry(file.location().entry())
+            .unwrap()
+            .ptr_eq(published_leaf.entry())
+    );
+    for (source, copy) in [(&unstaged, &published), (&deep, &published_deep)] {
+        let expected = source.metadata().unwrap();
+        let actual = copy.metadata().unwrap();
+        assert_eq!(
+            (
+                actual.mode.bits(),
+                actual.uid,
+                actual.gid,
+                actual.atime,
+                actual.mtime
+            ),
+            (
+                expected.mode.bits(),
+                expected.uid,
+                expected.gid,
+                expected.atime,
+                expected.mtime
+            )
+        );
+    }
+    assert_eq!(
+        published_deep.get_xattr(b"user.directory"),
+        Ok(b"copied".to_vec())
+    );
+    assert_eq!(file.write_at(b"staged".as_slice(), 0), Ok(6));
+    let visible = held_parent.lookup_no_follow("new").unwrap();
+    assert!(
+        backing_entry(visible.entry())
+            .unwrap()
+            .ptr_eq(published_leaf.entry())
+    );
+    let mut names = Vec::new();
+    held_parent
+        .read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
+            names.push(name.to_vec());
+            true
+        })
+        .unwrap();
+    assert_eq!(names, [b"new".to_vec()]);
+    let mut content = [0; 6];
+    assert_eq!(
+        open_read(visible).unwrap().read_at(&mut content[..], 0),
+        Ok(6)
+    );
+    assert_eq!(&content, b"staged");
     CONTEXT.with(|slot| slot.borrow_mut().take());
 }

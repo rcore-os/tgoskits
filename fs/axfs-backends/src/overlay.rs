@@ -840,7 +840,7 @@ impl OverlayDir {
     /// operations that must write into upper or need an upper parent for a
     /// copied-up child.
     fn materialize_upper_dir(&self) -> VfsResult<Location> {
-        if let Some(upper_dir) = self.existing_upper_dir() {
+        if let Some(upper_dir) = self.observed_upper_dir()? {
             return Ok(upper_dir);
         }
 
@@ -867,27 +867,27 @@ impl OverlayDir {
     }
 
     fn current_dir(&self) -> VfsResult<Location> {
-        self.existing_upper_dir()
+        self.observed_upper_dir()?
             .or_else(|| self.lower_dirs.first().cloned())
             .ok_or(VfsError::NotFound)
     }
 
     fn lookup_visible_upper_child(&self, name: &str) -> VfsResult<Option<Location>> {
-        match self.existing_upper_dir() {
+        match self.observed_upper_dir()? {
             Some(upper_dir) => lookup_visible_upper(&upper_dir, name),
             None => Ok(None),
         }
     }
 
     fn lookup_upper_child(&self, name: &str) -> VfsResult<UpperLookup> {
-        match self.existing_upper_dir() {
+        match self.observed_upper_dir()? {
             Some(upper_dir) => lookup_upper(&upper_dir, name),
             None => Ok(UpperLookup::Missing),
         }
     }
 
     fn lookup_any_upper_child(&self, name: &str) -> VfsResult<Option<Location>> {
-        match self.existing_upper_dir() {
+        match self.observed_upper_dir()? {
             Some(upper_dir) => lookup_any_upper(&upper_dir, name),
             None => Ok(None),
         }
@@ -950,7 +950,10 @@ impl OverlayDir {
                 reference,
             ))
         } else {
-            let upper_dir = self.existing_upper_dir();
+            let upper_dir = match &upper {
+                Some((parent, _)) => Some((*parent).clone()),
+                None => self.observed_upper_dir()?,
+            };
             let shared = self
                 .root_name(name)
                 .and_then(|name| match (&upper, &lower) {
@@ -1009,7 +1012,7 @@ impl OverlayDir {
     fn remove_existing_whiteout(&self, name: &str) -> VfsResult<()> {
         if let Some(upper) = self.lookup_any_upper_child(name)?
             && is_whiteout(&upper)?
-            && let Some(upper_dir) = self.existing_upper_dir()
+            && let Some(upper_dir) = self.observed_upper_dir()?
         {
             upper_dir.unlink(name, upper.is_dir())?;
         }
@@ -1022,7 +1025,7 @@ impl OverlayDir {
         if self.fs.private.is_none() && self.fs.lower_dirs.len() == 1 {
             return self.lookup_selected(name);
         }
-        let upper_dir = self.existing_upper_dir();
+        let upper_dir = self.observed_upper_dir()?;
         if let Some(upper_dir) = &upper_dir {
             match lookup_upper(upper_dir, name)? {
                 UpperLookup::Present(upper) => {
@@ -1114,7 +1117,7 @@ impl NodeOps for OverlayDir {
     }
 
     fn sync(&self, data_only: bool) -> VfsResult<()> {
-        if let Some(upper_dir) = self.existing_upper_dir() {
+        if let Some(upper_dir) = self.observed_upper_dir()? {
             upper_dir.sync(data_only)?;
         }
         Ok(())
@@ -1191,7 +1194,7 @@ impl DirNodeOps for OverlayDir {
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let ordered = self.fs.private.as_ref().map(|layers| layers.order.lock());
         let mut entries = BTreeMap::new();
-        let upper_dir = self.existing_upper_dir();
+        let upper_dir = self.observed_upper_dir()?;
         let is_opaque = match &upper_dir {
             Some(upper_dir) => is_opaque(upper_dir)?,
             None => false,
@@ -1308,7 +1311,7 @@ impl DirMutOps for OverlayDir {
         }
         let _claim = self.fs.claim_root([self.root_name(name), None])?;
         if let Some(upper) = self.lookup_visible_upper_child(name)?
-            && let Some(upper_dir) = self.existing_upper_dir()
+            && let Some(upper_dir) = self.observed_upper_dir()?
         {
             if self.root_name(name).is_some() && ordered_regular_binding(&upper_dir, name, &upper) {
                 match upper_dir.unlink_observed(name, upper.entry(), false) {

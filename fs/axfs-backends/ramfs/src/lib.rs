@@ -425,6 +425,7 @@ struct DirectoryNames {
     claims: HashMap<String, Arc<()>>,
     retiring: bool,
     observers: usize,
+    attribute_writer: bool,
 }
 
 impl core::ops::Deref for DirectoryNames {
@@ -467,6 +468,28 @@ impl Inode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
         dir_entries_subclass: u32,
+    ) -> VfsResult<Arc<Inode>> {
+        Self::new_inner(fs, parent, spec, attr, dir_entries_subclass, true)
+    }
+
+    fn new_unlinked_directory(fs: &Arc<MemoryFs>, attr: CreateAttr) -> VfsResult<Arc<Inode>> {
+        Self::new_inner(
+            fs,
+            None,
+            CreateSpec::Directory,
+            attr,
+            TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
+            false,
+        )
+    }
+
+    fn new_inner(
+        fs: &Arc<MemoryFs>,
+        parent: Option<u64>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+        dir_entries_subclass: u32,
+        include_parent: bool,
     ) -> VfsResult<Arc<Inode>> {
         fs.reserve_inode()?;
         let mut user_data = TypeMap::new();
@@ -523,10 +546,12 @@ impl Inode {
                 ".".into(),
                 InodeRef::new(fs.clone(), ino, NodeType::Directory, 1),
             );
-            entries.insert(
-                "..".into(),
-                InodeRef::new(fs.clone(), parent.unwrap_or(ino), NodeType::Directory, 2),
-            );
+            if include_parent {
+                entries.insert(
+                    "..".into(),
+                    InodeRef::new(fs.clone(), parent.unwrap_or(ino), NodeType::Directory, 2),
+                );
+            }
         }
         Ok(result)
     }
@@ -583,6 +608,7 @@ impl XattrOps for Inode {
     }
 
     fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
+        let _change = native_names::AttributeMutation::acquire(self)?;
         if name.is_empty() {
             return Err(VfsError::InvalidInput);
         }
@@ -599,6 +625,7 @@ impl XattrOps for Inode {
     }
 
     fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
+        let _change = native_names::AttributeMutation::acquire(self)?;
         self.xattrs
             .lock()
             .remove(name)

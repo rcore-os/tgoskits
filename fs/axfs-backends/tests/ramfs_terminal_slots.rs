@@ -1483,7 +1483,7 @@ fn native_name_lease_arbitrates_alias_writers_and_releases_its_slot() {
 
 #[test]
 fn native_expected_entries_and_alias_roles_keep_exact_shared_claims() {
-    use axfs_ng_vfs::{MetadataUpdate, NativeNameLeases};
+    use axfs_ng_vfs::{MetadataUpdate, NativeNameLeases, XattrSetMode};
 
     let root = Mountpoint::new_root(&tmpfs()).root_location();
     let directory = root
@@ -1508,6 +1508,10 @@ fn native_expected_entries_and_alias_roles_keep_exact_shared_claims() {
         root.rename("directory", &root, "moved"),
         Err(VfsError::ResourceBusy)
     );
+    assert_eq!(
+        directory.set_xattr(b"user.source", b"frozen", XattrSetMode::Upsert),
+        Err(VfsError::ResourceBusy)
+    );
     let first = names
         .reserve(&directory.observe_native_missing("new").unwrap().unwrap())
         .unwrap();
@@ -1528,4 +1532,107 @@ fn native_expected_entries_and_alias_roles_keep_exact_shared_claims() {
     drop((first, second, expected, names));
     directory.unlink("new", false).unwrap();
     root.rename("directory", &root, "moved").unwrap();
+    directory
+        .set_xattr(b"user.source", b"released", XattrSetMode::Upsert)
+        .unwrap();
+}
+
+// This observes the preparation/publication boundary through normal namespace
+// operations, including quota failure and cancellation, without race timing.
+#[test]
+fn native_staged_tree_is_private_until_exact_root_publication() {
+    use core::{num::NonZeroU64, time::Duration};
+
+    use axfs_ng_vfs::{NativeDirectoryCopy, NativeTreeSpec};
+
+    let root = Mountpoint::new_root(&axfs_backends::memory::tmpfs_with_limits(
+        None,
+        NonZeroU64::new(4),
+    ))
+    .root_location();
+    let before = root.entry().filesystem().stat().unwrap().free_file_count;
+    let nlink = root.metadata().unwrap().nlink;
+    let lease = root
+        .observe_native_missing("tree")
+        .unwrap()
+        .unwrap()
+        .reserve()
+        .unwrap();
+    let spec = |names: &[&str]| NativeTreeSpec {
+        directories: names
+            .iter()
+            .map(|name| NativeDirectoryCopy {
+                name: (*name).into(),
+                attr: ATTR,
+                atime: Duration::from_secs(1),
+                mtime: Duration::from_secs(2),
+                xattrs: Vec::new(),
+            })
+            .collect(),
+        leaf_name: "file".into(),
+        leaf_attr: ATTR,
+    };
+    // The failure occurs after several private directory inodes exist.
+    assert!(matches!(
+        lease.prepare_tree(spec(&["tree", "a", "b"])),
+        Err(TerminalSlotError::Rejected(VfsError::StorageFull))
+    ));
+    assert_eq!(
+        root.entry().filesystem().stat().unwrap().free_file_count,
+        before
+    );
+    assert!(matches!(
+        root.lookup_no_follow("tree"),
+        Err(VfsError::NotFound)
+    ));
+    {
+        let prepared = lease.prepare_tree(spec(&["tree", "a"])).unwrap();
+        assert!(matches!(
+            root.lookup_no_follow("tree"),
+            Err(VfsError::NotFound)
+        ));
+        assert_eq!(root.metadata().unwrap().nlink, nlink);
+        assert_eq!(
+            root.mountpoint().set_readonly(true),
+            Err(VfsError::ResourceBusy)
+        );
+        drop(prepared);
+    }
+    assert_eq!(
+        root.entry().filesystem().stat().unwrap().free_file_count,
+        before
+    );
+    root.create("other", CreateSpec::Regular, ATTR).unwrap();
+    root.unlink("other", false).unwrap();
+    let installed = lease
+        .prepare_tree(spec(&["tree", "a"]))
+        .unwrap()
+        .publish()
+        .unwrap();
+    installed.status.unwrap();
+    assert!(
+        root.lookup_no_follow("tree")
+            .unwrap()
+            .ptr_eq(&installed.root)
+    );
+    assert!(
+        installed
+            .root
+            .lookup_no_follow("a")
+            .unwrap()
+            .ptr_eq(&installed.directories[1])
+    );
+    assert!(
+        installed.directories[1]
+            .lookup_no_follow("file")
+            .unwrap()
+            .ptr_eq(&installed.leaf)
+    );
+    assert_eq!(root.metadata().unwrap().nlink, nlink + 1);
+    assert_eq!(
+        installed.root.rename("a", &installed.root, "moved"),
+        Err(VfsError::ResourceBusy)
+    );
+    drop((installed, lease));
+    root.rename("tree", &root, "published").unwrap();
 }

@@ -8,6 +8,7 @@ use axfs_ng_vfs::{
 };
 
 use super::*;
+mod staged;
 
 struct RootClaim {
     fs: Arc<OverlayFs>,
@@ -41,6 +42,7 @@ pub(super) struct Selection {
     parent: DirEntry,
     name: String,
     decisions: Vec<NativeNameObservation>,
+    gap: Option<Arc<staged::UpperGap>>,
 }
 
 impl Selection {
@@ -77,6 +79,7 @@ struct BorrowedObservation {
     directory: Arc<OverlayDir>,
     name: String,
     upper: NativeNameObservation,
+    upper_parent: Location,
     replace: bool,
     decisions: Vec<NativeNameObservation>,
 }
@@ -86,6 +89,7 @@ struct BorrowedLease {
     name: String,
     _claim: Option<RootClaim>,
     upper: NativeNameLease,
+    upper_parent: Location,
     replace: bool,
     _decisions: Vec<NativeNameLease>,
 }
@@ -116,6 +120,7 @@ impl NativeNameObservationOps for BorrowedObservation {
             name: self.name.clone(),
             _claim: claim,
             upper,
+            upper_parent: self.upper_parent.clone(),
             replace: self.replace,
             _decisions: decisions,
         }))
@@ -130,13 +135,10 @@ impl NativeNameLeaseOps for BorrowedLease {
             self.upper.create_regular(attr)?
         };
         self.directory.retire_root(&self.name);
-        let upper = self
-            .directory
-            .existing_upper_dir()
-            .ok_or(TerminalSlotError::Committed(VfsError::BadState))?;
+        let upper = &self.upper_parent;
         let entry = self
             .directory
-            .build_entry(&self.name, Some((&upper, installed)), None)
+            .build_entry(&self.name, Some((upper, installed)), None)
             .map_err(TerminalSlotError::Committed)?;
         Ok(InstalledEntry { entry, status })
     }
@@ -179,6 +181,20 @@ fn decision(
 }
 
 impl OverlayDir {
+    pub(super) fn observed_upper_dir(&self) -> VfsResult<Option<Location>> {
+        if let Some(upper) = self.existing_upper_dir() {
+            return Ok(Some(upper));
+        }
+        match self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.gap.as_ref())
+        {
+            Some(gap) => gap.current_upper(),
+            None => Ok(None),
+        }
+    }
+
     /// The normal lookup result is built once from the objects selected here.
     /// Lack of proof keeps that same dynamic result; it never repeats lookup.
     pub(super) fn lookup_selected(&self, name: &str) -> VfsResult<DirEntry> {
@@ -189,7 +205,7 @@ impl OverlayDir {
         if !self.path.is_empty() && self.selection.is_none() {
             decisions = None;
         }
-        let upper_parent = self.existing_upper_dir();
+        let upper_parent = self.observed_upper_dir()?;
         let upper = match &upper_parent {
             Some(parent) => {
                 let upper = lookup_optional(parent, name)?;
@@ -205,7 +221,7 @@ impl OverlayDir {
         }
         // An upper non-directory wins independently of every lower decision.
         if upper.as_ref().is_some_and(|entry| !entry.is_dir()) {
-            let proof = self.selection_from(name, decisions);
+            let proof = self.selection_from(name, decisions, None);
             return self.build_entry_selected(
                 name,
                 upper_parent.as_ref().zip(upper),
@@ -262,7 +278,23 @@ impl OverlayDir {
             .cloned()
             .into_iter()
             .collect();
-        let proof = self.selection_from(name, decisions);
+        let gap = if upper.is_none() {
+            lower
+                .as_ref()
+                .filter(|entry| entry.is_dir())
+                .and_then(|lower| {
+                    staged::UpperGap::selected(
+                        self,
+                        name,
+                        upper_parent.as_ref(),
+                        lower,
+                        decisions.as_deref()?,
+                    )
+                })
+        } else {
+            None
+        };
+        let proof = self.selection_from(name, decisions, gap);
         self.build_entry_selected(
             name,
             upper_parent.as_ref().zip(upper),
@@ -276,11 +308,13 @@ impl OverlayDir {
         &self,
         name: &str,
         decisions: Option<Vec<NativeNameObservation>>,
+        gap: Option<Arc<staged::UpperGap>>,
     ) -> Option<Arc<Selection>> {
         Some(Arc::new(Selection {
             parent: self.this.as_ref()?.upgrade()?,
             name: name.to_owned(),
             decisions: decisions?,
+            gap,
         }))
     }
 
@@ -329,10 +363,11 @@ impl OverlayDir {
         if !self.path.is_empty() && self.selection.is_none() {
             return Ok(None);
         }
-        let Some(upper) = self.existing_upper_dir() else {
-            // No detached-tree publication capability exists yet. Do not
-            // materialize a visible parent as preparation for scoped create.
-            return Ok(None);
+        let Some(upper) = self
+            .observed_upper_dir()
+            .map_err(TerminalSlotError::Rejected)?
+        else {
+            return staged::observe(self, name);
         };
         let target = lookup_optional(&upper, name).map_err(TerminalSlotError::Rejected)?;
         let replace = match &target {
@@ -376,6 +411,7 @@ impl OverlayDir {
             directory,
             name: name.to_owned(),
             upper: upper_observation,
+            upper_parent: upper,
             replace,
             decisions,
         })))
