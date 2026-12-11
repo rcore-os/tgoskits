@@ -504,6 +504,8 @@ fn device_scope_distinguishes_capabilities_with_identical_metadata() {
     assert_eq!(first.info(), second.info());
 
     assert!(first.same_scope(&first.clone()));
+    // The fixture hands out 0x1000-based addresses, far below this mask, so the
+    // narrowed capability still allocates from the same backend.
     let narrowed = first.with_constraints(DmaConstraints::new(u32::MAX as u64));
     assert!(first.same_scope(&narrowed));
     assert!(!first.same_scope(&second));
