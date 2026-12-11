@@ -711,14 +711,8 @@ kexec 自动用例在受控的单核 QEMU `virt`、NVMe 根、无额外设备拓
   目标 ELF 由 `c/run.sh <arch>` 显式构建/注入，不复用上次运行或 `target/` 中的镜像。
 - `qemu/kexec-its`、`qemu/kexec-unsupported`：客体设备门禁（额外 PCIe 端点、ITS 启用等返回 `EOPNOTSUPP`）。
 
-guest 自编译闭环（`apps/starry/selfhost/selfhost-kexec`，长编译不在默认快测内）：guest 用自己的工具链
-构建带热切换声明的 StarryOS ELF，`kexec-switch` 将其交给 `kexec_file_load(2)` 并 `reboot(CMD_KEXEC)`，
-切换后由 `kexec-selfbuild-verify` 作为 init 校验 NVMe 根与磁盘写读并输出 `SELFBUILD_KEXEC_OK`。
-RISC-V（`qemu-riscv64.toml`）走 Linux 宿主准入；AArch64（`qemu-aarch64.toml`）为 Apple Silicon macOS HVF
-手动证据，准入仅支持 Linux，HVF 结果不得写成已准入结果。
-
 镜像必须是带 `StarryOS` `PT_NOTE` 的私有 ELF64，不能用 Linux bzImage/Image、PE、普通 ELF 或
-`kexec-tools` 替代。切换成功必须由新内核的执行结果证明（如 `KEXEC_SECOND_HOP_OK`/`SELFBUILD_KEXEC_OK`）；
+`kexec-tools` 替代。切换成功必须由新内核的执行结果证明（如 `KEXEC_SECOND_HOP_OK`）；
 旧内核的 `TWO_HOP_SWITCH_1`、`reboot` 返回或冷启动 shell 都不能单独作为成功判据。
 
 ## 维护注意事项

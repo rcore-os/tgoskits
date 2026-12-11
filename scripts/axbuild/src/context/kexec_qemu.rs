@@ -158,12 +158,10 @@ mod linux {
                 ),
                 "requires one vCPU and maxcpus=1"
             );
-            // Device topology is frozen; guest RAM is workload-defined and
-            // must still be one of the reviewed profile sizes.
-            let ram = match opts.get("-m").copied() {
-                Some(ram @ ("512M" | "8192M" | "12G")) => ram,
-                _ => bail!("requires an approved guest RAM size (512M, 8192M, 12G)"),
-            };
+            ensure!(
+                opts.get("-m") == Some(&"512M"),
+                "requires 512M of guest RAM"
+            );
             ensure!(opts.get("-nic") == Some(&"none"), "requires -nic none");
             ensure!(
                 opts.contains_key("-nographic"),
@@ -212,7 +210,7 @@ mod linux {
                 "-smp",
                 "cpus=1,maxcpus=1",
                 "-m",
-                ram,
+                "512M",
                 "-display",
                 "none",
                 "-monitor",

@@ -332,7 +332,6 @@ impl Starry {
         request: &ResolvedStarryRequest,
         cargo: Cargo,
         mut qemu: ostool::run::qemu::QemuConfig,
-        kexec_qemu: bool,
     ) -> anyhow::Result<()> {
         let output = self.build_artifact(request, cargo.clone()).await?;
         crate::execution::qemu::append_backtrace_map(
@@ -340,9 +339,7 @@ impl Starry {
             &output.elf_path().with_extension("axbt"),
             &request.target,
         )?;
-        self.app
-            .run_qemu_with_profile(&cargo, qemu, kexec_qemu)
-            .await
+        self.app.run_qemu(&cargo, qemu).await
     }
 
     pub(super) async fn run_uboot_artifact(
