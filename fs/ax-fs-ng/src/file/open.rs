@@ -618,16 +618,27 @@ mod tests {
 
     mod admission;
 
-    #[derive(Clone, Copy)]
-    struct TestFilesystem;
+    #[derive(Clone)]
+    struct TestFilesystem {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
+    }
 
     struct TestFile {
         metadata: Metadata,
     }
 
-    static TEST_FILESYSTEM: TestFilesystem = TestFilesystem;
+    fn test_filesystem() -> &'static TestFilesystem {
+        static FILESYSTEM: std::sync::OnceLock<TestFilesystem> = std::sync::OnceLock::new();
+        FILESYSTEM.get_or_init(|| TestFilesystem {
+            domain: crate::filesystem_domain().clone(),
+        })
+    }
 
     impl FilesystemOps for TestFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
+
         fn name(&self) -> &str {
             "open-permission-test"
         }
@@ -655,7 +666,7 @@ mod tests {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &TEST_FILESYSTEM
+            test_filesystem()
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -712,7 +723,12 @@ mod tests {
     }
 
     fn test_location(metadata: Metadata) -> Location {
-        let filesystem = Filesystem::new(crate::filesystem_domain(), Arc::new(TestFilesystem));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                domain: crate::filesystem_domain().clone(),
+            }),
+        );
         Location::new(Mountpoint::new_root(&filesystem), test_entry(metadata))
     }
 

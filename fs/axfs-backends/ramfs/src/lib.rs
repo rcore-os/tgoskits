@@ -125,6 +125,7 @@ pub enum MemoryKind {
 
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
+    domain: Arc<VfsDomain>,
     storage: StorageFactory,
     ordered_names: Option<Arc<Mutex<()>>>,
     namespace_domain: Option<Arc<VfsDomain>>,
@@ -235,6 +236,7 @@ impl MemoryFs {
             MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
         };
         let handle = Arc::new_cyclic(|this| Self {
+            domain: domain.clone(),
             self_ref: this.clone(),
             storage,
             ordered_names,
@@ -331,6 +333,10 @@ impl MemoryFs {
 }
 
 impl FilesystemOps for MemoryFs {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn capabilities(&self) -> axfs_ng_vfs::FilesystemCapabilities {
         use axfs_ng_vfs::FilesystemCapabilities;
 

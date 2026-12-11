@@ -169,6 +169,30 @@ impl Ext4State {
         self.lifetimes.finish_reap(claim, succeeded);
     }
 
+    /// Publishes a terminal reap result before another operation can reuse
+    /// the inode number. An attempt that needs journal progress keeps its claim.
+    fn try_reap_unlinked(
+        &mut self,
+        cache: &dyn CacheHost,
+        id: FilesystemId,
+        claim: ReapClaim,
+    ) -> Option<rsext4::Ext4Result<()>> {
+        self.dirty = true;
+        if self.staging {
+            return None;
+        }
+        // The claim proves that no FileNode (including cached backing owners)
+        // still references this inode. Remove the weak key before number reuse.
+        cache.forget_inode(id, InodeId::new(claim.0.as_u64()));
+        let result = self.ext4.reap_unlinked_inode(claim.0);
+        match &result {
+            Ok(()) => self.finish_reap(claim, true),
+            Err(error) if error.requires_journal_progress() => {}
+            Err(_) => self.finish_reap(claim, false),
+        }
+        Some(result)
+    }
+
     pub(crate) fn has_pending_reaps(&self) -> bool {
         self.lifetimes.has_pending_reaps()
     }
@@ -179,8 +203,11 @@ impl Ext4State {
 }
 
 pub struct Ext4Filesystem {
+    domain: Arc<VfsDomain>,
     id: FilesystemId,
     pub(in crate::ext4::rsext4) ordered_names: Option<Arc<axfs_ng_vfs::NamespaceMutex<()>>>,
+    // Transitional opt-in; production activation is owned by the factory migration.
+    pub(in crate::ext4::rsext4) namespace_domain: Option<Arc<VfsDomain>>,
     pub(crate) cache: Arc<dyn CacheHost>,
     self_ref: Weak<Self>,
     /// Serializes remount and shutdown; never acquired by ordinary file I/O.
@@ -295,7 +322,8 @@ impl Ext4Filesystem {
         ordered_names: bool,
     ) -> VfsResult<Filesystem> {
         Filesystem::try_new_with(domain, |id| {
-            Self::start_mounted(ext4, permissions, id, cache, ordered_names).map(|ops| ops as _)
+            Self::start_mounted(ext4, permissions, id, domain.clone(), cache, ordered_names)
+                .map(|ops| ops as _)
         })
     }
 
@@ -303,14 +331,17 @@ impl Ext4Filesystem {
         mut ext4: MountedExt4,
         permissions: Option<ax_block::access::VolumePermissions>,
         id: FilesystemId,
+        domain: Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
         ordered_names: bool,
     ) -> VfsResult<Arc<Self>> {
         let background_writeback = Self::configure_writeback(&mut ext4)?;
         let inode_metadata = ext4.inode_metadata_reader();
         let fs = Arc::new_cyclic(|self_ref| Self {
+            domain,
             id,
             ordered_names: ordered_names.then(|| Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
+            namespace_domain: None,
             cache,
             self_ref: self_ref.clone(),
             inode_metadata,
@@ -432,37 +463,20 @@ impl Ext4Filesystem {
     fn reap_admitted(&self, claim: ReapClaim) -> VfsResult<()> {
         // Reap continues across pressure after unlink has already published
         // the orphan. The lifetime claim excludes a second reaper.
-        let result = loop {
-            let result = {
-                let mut state = self.lock();
-                state.dirty = true;
-                if state.staging {
-                    None
-                } else {
-                    // The lifetime claim proves that no FileNode (including
-                    // cached backing owners) still references this inode.
-                    // Remove its weak key before allocation may reuse it.
-                    self.cache
-                        .forget_inode(self.id, InodeId::new(claim.0.as_u64()));
-                    Some(state.ext4.reap_unlinked_inode(claim.0))
-                }
-            };
+        loop {
+            let result = self
+                .lock()
+                .try_reap_unlinked(self.cache.as_ref(), self.id, claim);
             match result {
-                None => {
-                    if let Err(error) = self.sync_core_for_reap() {
-                        break Err(error);
-                    }
-                }
-                Some(Err(error)) if error.requires_journal_progress() => {
-                    if let Err(error) = self.sync_core_for_reap() {
-                        break Err(error);
-                    }
-                }
-                Some(result) => break result,
+                None => {}
+                Some(Err(error)) if error.requires_journal_progress() => {}
+                Some(result) => return result.map_err(into_vfs_err),
             }
-        };
-        self.lock().finish_reap(claim, result.is_ok());
-        result.map_err(into_vfs_err)
+            if let Err(error) = self.sync_core_for_reap() {
+                self.lock().finish_reap(claim, false);
+                return Err(into_vfs_err(error));
+            }
+        }
     }
 
     fn shutdown_filesystem(&self) -> VfsResult<()> {
@@ -532,6 +546,10 @@ impl Drop for Ext4Filesystem {
 }
 
 impl FilesystemOps for Ext4Filesystem {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn capabilities(&self) -> axfs_ng_vfs::FilesystemCapabilities {
         use axfs_ng_vfs::FilesystemCapabilities;
 
