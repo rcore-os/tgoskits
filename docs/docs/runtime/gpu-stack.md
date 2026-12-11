@@ -2,68 +2,24 @@
 
 ## 1. 分层与唯一所有者
 
-`rdif-gpu` 描述资源、上下文、命令与完成能力，`rdif-display` 描述显示输出；
-同一块 VirtIO GPU 只注册一次设备。`ax-graphics` 独占设备和传输，ArceOS 启动 framebuffer
-通过原生显示事务导入并刷新，不依赖 DRM。Starry 的 `compat/drm` 将设备接入
-`kdrm-core`；`card0` 绑定 Linux 文件操作、用户内存、poll 与 VMA，不维护另一套
-GEM、syncobj、master 或 atomic 状态。旧共享 DRM 组织的背景见
-[共享 DRM 核心接入](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/shared-drm.md)。
-
-`kdrm-core` 拥有 DRM 对象与 UAPI 状态，`drm-kapi` 通过显式 provider 接入任务、
-时间、等待和内存；进程凭据、用户地址空间和描述符表仍由 Starry 拥有。服务表只发布
-不可变且满足 `Sync` 的对象。复制 fd 共享同一打开文件描述及其原子的 client-capability
-偏好；master 检查和更新由设备锁保护。
+\`rdif-display\`、\`rdif-blit\` 与 VirtIO 专用协议分别提供输出、2D 操作和渲染。
+\`ax-graphics\` 管理原生会话、资源、同步和完成；同一设备只注册一次。
+ArceOS framebuffer 走原生显示路径，不依赖 DRM。Starry 的 \`compat/drm\`
+在实际文件、权限、用户内存和 VMA 上提供 Linux 兼容行为。
 
 ## 2. 资源与完成
 
-GEM handle、framebuffer、PRIME、VMA、在途命令和 scanout 分别持有必要引用。VMA
-查找经过公共 VMA offset manager 与文件权限检查，并保留 GEM 租约；关闭最后一个
-handle 不使仍存活的 VMA 失效。VirtGPU 对每个文件、对象独立计数 handle；最后一个
-本地 handle 关闭后解除上下文附着，不将附着引用积累到整个 DRM 文件关闭。
-
-普通 guest-backed 分配使用实际 DMA backing，host-visible blob 使用实际 BAR
-映射。后者按设备对齐分配可回收区间，保留缓存属性，并在 UNMAP 与资源释放确认后才
-归还区间。同设备 PRIME 别名共享对象；其他设备不能将 host-only BAR 当成 guest 页
-导入。不支持的 DMA 域和映射路径明确拒绝，不制造物理地址或成功返回桩。
-
-### 2.1 显示提交
-
-`TEST_ONLY` 只验证，不发布 scanout 或事件。阻塞 atomic 提交在软件状态交换前执行
-可失败的 RDIF 提交；失败保留原状态。非阻塞提交由工作任务等待输入 fence，再提交
-设备；异步失败通过错误 fence、取消事件和设备不可用状态结束依赖。
-
-RDIF 完成只证明旧缓冲区的设备访问结束，不能代替显示边沿。活动 CRTC 的翻页事件与
-out-fence 在下一次 vblank 上共享序号和时间戳；停用或无 vblank 时才立即完成。
-当前 vblank 使用运行时定时器，不是物理显示器扫描中断的精度承诺。输入 fence 的
-可中断等待使用 Starry 的真实待处理信号规则，不可中断等待不会被普通信号完成。
-
-### 2.2 并发与失败清理
-
-硬中断只确认来源并发布状态，运行时任务推进控制队列，释放 GPU 锁后再运行 DRM
-回调。文件状态短锁不得跨越可能睡眠的 RDIF 调用。关闭、析构与失败回滚使用清理入口；
-超时本身不构成设备停止证明，仍保留设备可能访问的引用。VirtIO 复位须读回状态 0，
-之后才能解除队列并释放 backing。
-
-ERR/HUP 是终端事件，即使观察者没有请求普通可读事件，也必须唤醒已经睡眠的 epoll。
-Starry 两个文件适配器都保留 Linux waitqueue 实际传入的事件 key，不将其统一改成 IN。
+同一共享系统页由真实 backing 持有，GEM、PRIME、fd、VMA 及设备租约
+分别持有引用；关闭 fd 不结束在途 DMA 或已有 mmap。设备私有资源和 BAR
+单独管理，不冒充系统页。显示检查、状态应用、呈现和图像退役分别跟踪；
+硬件光标通过 cursorq，移动不需要重新上传主画面。提交前可撤销预约；
+发布后只有真实完成或停机才允许退休，超时不作为证明。
 
 ## 3. 用户态能力与迁移
 
-VirtGPU 私有 ioctl 在 Starry 的 `compat/drm/backend/virtgpu.rs` 转译到 RDIF；公共对象仍使用共享
-DRM 文件、GEM、PRIME、syncobj 和 sync_file。2D、经典 VirGL 和 Venus 按实际协商能力
-开放；context-init 支持最多 64 个 ring 及 poll-ring mask，提交保留 ring 选择。Venus
-capset 使用版本 0 查询，`HOST_VISIBLE` 还要求实际 hostmem BAR，不根据 render 节点
-存在与否猜测能力。
-
-旧 `card0/virtgpu` 和私有同步实现已删除；迁移不改变持久格式，不增加运行时新旧实现
-选择。回滚是代码级回滚，不是在错误时静默改走旧路径。
-
-普通 DRM 系统用例验证实际 ioctl、fd、atomic、mmap 与同步对象。
-`apps/starry/venus-regression` 在具备 `virgl` 主机能力时运行有界的重复 GEM/VMA 生命周期
-及 Vulkan 命令、fence 和内存回读；它强制选择 virtio ICD，不允许软件渲染回退。
-`virgl-test` 仍用于人工桌面与画面验收。QEMU、宿主渲染栈和真实显示器/板卡证据必须区分。
-
-以下保留迁移前各日期的历史验证记录，不代表当前提交已经重跑对应目标。
+Linux 兼容语义、资源共享和所需实机验收见
+[Starry DRM 设计](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/shared-drm.md)。
+下方以历史版本编号记录原有验证，不表示最终迁移已有同样结果。
 
 ## 4. 本轮验证记录
 

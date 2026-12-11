@@ -20,7 +20,7 @@ sidebar_label: "运行时分配器"
 | 源码 | 关键实现 | 主要不变量 |
 | --- | --- | --- |
 | `memory/ax-alloc/src/lib.rs` | `AllocatorOps`、`UsageKind`、`Usages`、`AllocError`、page reclaim callback | 一个公共入口、一个统计事实源 |
-| `memory/ax-alloc/src/page.rs` | `GlobalPage`、连续页 slice、Drop | owner 保存页数和用途，恰好释放一次 |
+| `memory/ax-alloc/src/page.rs` | `OwnedPages`、实际块描述符、Drop | owner 保存页数和用途，恰好释放一次 |
 | `memory/ax-alloc/src/buddy_slab.rs` | `GlobalAlloc`、page adapter、每 CPU Slab | byte 路径固定 CPU；page NoMemory 可在锁外触发注册的 reclaim 回调 |
 | `memory/ax-alloc/src/tracking.rs` | 可选 allocation tracking | 仅 tracking feature；不改变生产所有权 |
 | `memory/buddy-slab-allocator/src/global.rs` | 小对象/大对象路由、Buddy 锁、section 添加 | Buddy 是唯一页源 |
@@ -104,77 +104,16 @@ pub const fn slab_pages(self, page_size: usize) -> usize {
 
 ## 3. 显式页接口
 
-页表、用户虚拟内存、页缓存、DMA 和其他需要页粒度所有权的代码直接调用 `global_allocator().alloc_pages(num_pages, align, UsageKind)` 或 `alloc_dma32_pages(num_pages, align, UsageKind)`。`UsageKind` 只表达统计用途；低地址约束由单独的 DMA32 入口表达。
+页表、用户虚拟内存、页缓存、DMA 和 Guest RAM 通过 \`PageRequest\` 取得
+\`OwnedPages\`。请求区分半开 PA 范围、PA/VA 对齐、连续/离散布局及统计用途。
+Buddy 以 PA 区段与非空 order 位图筛选，检查整个实际 block 是否落在范围内；
+分配与释放记录实际 order，暴露给消费者的长度独立于 Buddy 的实际占用。
 
-### 3.1 页请求模型
-
-请求包含连续页数和字节对齐。当前 base page 固定为 4 KiB，具体参数合法性由 `buddy-slab-allocator` 检查。Buddy 通过平台 `virt_to_phys` 转换计算普通页和 DMA32 页的候选位置，不能用内核虚拟地址对齐代替物理对齐；这允许直接映射偏移不满足大页对齐时仍返回正确的物理页帧。
-
-```rust
-fn alloc_pages(&self, num_pages: usize, align: usize, kind: UsageKind) -> AllocResult<usize>;
-fn alloc_dma32_pages(&self, num_pages: usize, align: usize, kind: UsageKind) -> AllocResult<usize>;
-```
-
-DMA32 入口只表达物理可达性，`UsageKind` 只表达用途统计。两者不得组合成大量 page class。当前 page 分配失败时会在 allocator 锁外调用已注册的 page reclaim callback，最多 4 轮；没有注册 callback 或回收 0 页时返回 `NoMemory`。
-
-### 3.2 地址区域
-
-普通页调用 Buddy 的 `alloc_pages()`；DMA32 页调用 `alloc_pages_lowmem()`，只接受物理地址完全位于 4 GiB 以下的结果。当前两者扫描同一组 Buddy section。
-
-| 入口 | 地址约束 | 是否独立保留池 | 典型消费者 |
-| --- | --- | --- | --- |
-| `alloc_pages()` | allocator 可管理的任意物理地址 | 否 | 页表、用户页、Guest RAM、内核大对象 |
-| `alloc_dma32_pages()` | allocation 末地址不超过 32-bit DMA window | 否 | `dma_mask <= u32::MAX` 的设备 |
-
-因为 `Normal` 也能消费低于 4 GiB 的页，Dma32 不是 Linux 式永久 DMA zone reserve。低地址紧张的平台应在启动期规划容量或预分配关键 DMA ring，而不是假设后期请求必然成功。
-
-### 3.3 页所有权
-
-`GlobalPage` 保存 `start_vaddr` 和页数。它不实现复制，Drop 根据地址找到对应 Buddy section，并固定使用 `UsageKind::Global` 更新统计。其他用途的页 owner 不应借用 `GlobalPage` 表示所有用途，而应保存地址、页数和对应 `UsageKind` 并调用对称释放。
-
-| 方法 | 行为 | 所有权影响 |
-| --- | --- | --- |
-| `GlobalPage::alloc()` | 分配一个 Normal 4 KiB 页 | 返回 live 资源获取即初始化 owner |
-| `GlobalPage::alloc_zero()` | 分配并清零一个页 | 返回 live 资源获取即初始化 owner |
-| `GlobalPage::alloc_contiguous()` | 分配 Normal 连续页 | 返回同一 owner |
-| `as_slice()` / `as_slice_mut()` | 借用完整 allocation | 不转移所有权 |
-| `Drop::drop()` | 按地址、页数和 usage 归还 | owner 生命周期结束 |
-
-需要把页交给页表项或外部对象长期持有的代码必须明确转移或封装生命周期。不能丢弃 `GlobalPage` 后继续使用其地址，否则 Drop 已经把页返回 allocator。
-
-`Drop` 实现是 `GlobalPage` owner 协议的执行点。它把构造时记录的页数传回 deallocator；分配时的对齐只影响地址选择，释放 Buddy block 时不参与计算。`dealloc_pages()` 本身是安全函数，但调用方仍必须保证地址确实来自对称的页分配，并保持原页数和用途。
-
-```rust
-impl Drop for GlobalPage {
-    fn drop(&mut self) {
-        global_allocator().dealloc_pages(
-            self.start_vaddr.into(),
-            self.num_pages,
-            UsageKind::Global,
-        );
-    }
-}
-```
-
-字节分配 `GlobalAllocator::alloc()` 与 `dealloc()` 通过 `buddy-slab-allocator` 的 slab pool hook 获取当前 CPU Slab。`current_percpu_slab()` 使用 `ax_percpu::with_cpu_pin`，安全前提是外层 allocator 操作在访问 CPU-local Slab 时保持当前 CPU pin 有效；remote free 与本 CPU free 的路由由 Slab page header 的 owner CPU 记录决定。
-
-```rust
-pub fn alloc(&self, layout: Layout) -> AllocResult<NonNull<u8>> {
-    let result = self
-        .inner
-        .lock_irqsave()
-        .alloc(layout)
-        .map_err(crate::AllocError::from);
-    if result.is_ok() {
-        self.usages
-            .lock_irqsave()
-            .alloc(UsageKind::RustHeap, layout.size());
-    }
-    result
-}
-```
-
-当前代码中的 `RawSpinLock::lock_irqsave()` 负责禁止本地中断并保护 allocator 内部状态；`ax_percpu::with_cpu_pin` 负责在取得 CPU-local 指针时建立 pinning 前提。该约束是 `current_percpu_slab()` 拿到本 CPU pointer 的安全前提。
+普通请求优先在 4 GiB 以上寻找，再回退到任意可用 RAM；受限请求不扩大范围。
+离散请求预留描述符，再按较大 order 批量取得多个块，失败时完整归还。
+Per-CPU Slab 不查询内存属性，扩容和大对象复用普通 Buddy 入口；页回收重试
+仍在 allocator 锁外。裸页表等入口必须显式转移所有权，不能复制或从任意
+地址伪造 owner。只有恢复规范 WB 的可分配页才归还 Buddy。
 
 ## 4. 统计与失败语义
 
@@ -284,7 +223,7 @@ usable:  caller按请求语义使用前三页
 cost:    Buddy占用四页，产生一页内部碎片
 ```
 
-`alloc_pages()` 按 section 注册顺序扫描，在每个 section 内从目标 order 向高 order 搜索。找到更大 block 后逐级 split；free 使用同一 order 计算并与空闲 buddy 合并。一次 allocation 不会把两个 section 的相邻虚拟地址误当成物理连续页。
+分配按物理区段与非空 order 位图搜索，在每个候选块内检查实际 block 范围及独立对齐。找到更大 block 后逐级 split；free 使用同一 order 计算并与空闲 buddy 合并。一次 allocation 不会把两个 section 的相邻虚拟地址误当成物理连续页。
 
 | 请求 | 实际 Buddy block | 说明 |
 | --- | ---: | --- |
@@ -332,22 +271,6 @@ match pool.alloc(layout)? {
 
 ### 6.4 地址约束与所有权
 
-一个 32-bit DMA 设备申请 16 KiB、16 KiB 对齐 buffer 时，runtime adapter 调用 `alloc_dma32_pages(4, 0x4000, UsageKind::Dma)`。Buddy 只接受最后一个 byte 仍低于 `0x1_0000_0000` 的 block。
-
-```rust
-let pages = ax_alloc::global_allocator()
-    .alloc_dma32_pages(4, 0x4000, UsageKind::Dma)?;
-```
-
-假设返回物理地址 `0xffff_c000`，16 KiB 范围正好结束于 `0x1_0000_0000`，仍满足 32-bit mask；若起点为 `0xffff_d000`，末端越界，lowmem path 必须继续扫描或返回 `NoMemory`。释放根据地址定位 Buddy section，不需要调用方重新传递 `_dma32` 一类布尔值。
-
-```mermaid
-stateDiagram-v2
-    [*] --> Free: page位于Buddy free list
-    Free --> Owned: alloc_pages / alloc_dma32_pages
-    Owned --> Borrowed: as_slice / address query
-    Borrowed --> Owned: borrow结束
-    Owned --> Free: GlobalPage Drop
-```
-
-如果调用方需要把页面交给另一个长期 owner，必须由那个 owner 保存地址、页数和用途，或直接接管 `GlobalPage`；只拷贝地址后让 `GlobalPage` 提前 Drop 会形成悬空页表项或 DMA 地址。
+例如 3 页连续请求由一个 4 页 Buddy 块支持。即使请求使用的前 3 页都低于
+4 GiB，若第 4 页跨越请求窗口也必须拒绝。分配器按 4 页记录实际占用，消费者
+只使用初始化后的 3 页。释放按原 owner 记录的区段、order 和用途精确对称。

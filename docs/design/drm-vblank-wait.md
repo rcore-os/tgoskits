@@ -3,9 +3,8 @@
 ## 1. 等待语义
 
 `DRM_IOCTL_WAIT_VBLANK` 等待的是显示序列，不是调用者可观察的固定睡眠时长。
-Starry 的 `sys_ioctl()` 经 `Card0File::ioctl()`、`drm_ioctl()` 进入
-`drm_wait_vblank_ioctl()`；共享核心拥有每个 CRTC 的 vblank 计数和对应边沿时间戳。
-分层及定时器精度限制沿用[共享 DRM 核心接入](shared-drm.md)。
+Starry 的 DRM 兼容层负责等待 ABI；原生运行时提供真实显示事件，兼容 vblank 的
+序列和边沿时间戳不能冒充物理扫描测量。分层见 [Starry DRM 兼容层](shared-drm.md)。
 
 ### 1.1 目标与回包
 
@@ -17,7 +16,7 @@ Starry 的 `sys_ioctl()` 经 `Card0File::ioctl()`、`drm_ioctl()` 进入
 本约定对照本地 Linux v7.1 提交
 [`8cd9520d35a6c38db6567e97dd93b1f11f185dc6`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/drivers/gpu/drm/drm_vblank.c#L1712-L1868)
 的 `drm_wait_vblank_ioctl()` 和 `drm_wait_vblank_reply()`。这是本次等待语义的固定参考，
-不改变共享 DRM 文档声明的整体移植基线。
+与共享 DRM 的 ABI 对照基线一致。
 
 ### 1.2 迟到与调度
 
