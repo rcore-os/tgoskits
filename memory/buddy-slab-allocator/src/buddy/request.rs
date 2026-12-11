@@ -1,11 +1,12 @@
 //! Placement constraints of a page-block request.
 //!
 //! A request describes byte-level placement: an optional half-open physical
-//! address range plus independent physical and virtual start alignment. The
-//! buddy search works on section-relative page frame numbers (PFNs), so this
-//! module turns those byte constraints into one power-of-two congruence per
-//! section and returns at most one candidate start per free block. No step
-//! scans individual pages or allocates memory.
+//! address range, a physical start alignment with an optional whole-page
+//! remainder, and an independent virtual start alignment whose remainder is
+//! always zero. The buddy search works on section-relative page frame numbers
+//! (PFNs), so this module turns those byte constraints into one power-of-two
+//! congruence per section and returns at most one candidate start per free
+//! block. No step scans individual pages or allocates memory.
 
 use core::ops::Range;
 
@@ -16,7 +17,9 @@ use crate::error::{AllocError, AllocResult};
 ///
 /// Both alignments are byte values that must be powers of two no smaller than
 /// the allocator page size; the page size itself is the weakest request and
-/// accepts every base-page placement.
+/// accepts every base-page placement. Only the physical alignment may carry a
+/// remainder, so a caller can ask for a start inside the aligned grid; the
+/// virtual alignment always requires an aligned start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageConstraints {
     /// Half-open physical address range that must contain the entire block.
@@ -25,6 +28,15 @@ pub struct PageConstraints {
     pub physical_range: Option<Range<usize>>,
     /// Required alignment of the block's physical start address.
     pub physical_alignment: usize,
+    /// Required remainder `physical_start % physical_alignment`.
+    ///
+    /// Zero asks for an aligned start. A non-zero value shifts the whole grid,
+    /// which is how a hardware window that begins inside an aligned span is
+    /// described. It must be a whole number of pages and smaller than
+    /// `physical_alignment`: free blocks start on page boundaries, so a
+    /// remainder inside a page cannot be represented and is rejected instead of
+    /// being rounded.
+    pub physical_alignment_offset: usize,
     /// Required alignment of the block's virtual start address.
     pub virtual_alignment: usize,
 }
@@ -83,6 +95,7 @@ pub(crate) struct PagePlan {
     block_pages: usize,
     block_bytes: usize,
     physical_alignment: usize,
+    physical_alignment_offset: usize,
     virtual_alignment: usize,
     physical_range: Option<Range<usize>>,
 }
@@ -93,7 +106,9 @@ impl PagePlan {
     /// # Errors
     /// Returns [`AllocError::InvalidParam`] for an order above [`MAX_ORDER`], a
     /// page size or alignment that is not a power of two, an alignment below
-    /// the page size, or an empty and therefore unsatisfiable physical range.
+    /// the page size, a physical alignment remainder that is not a whole number
+    /// of pages smaller than its alignment, or an empty and therefore
+    /// unsatisfiable physical range.
     pub(crate) fn new<const PAGE_SIZE: usize>(
         order: usize,
         req: PageConstraints,
@@ -110,6 +125,13 @@ impl PagePlan {
         {
             return Err(AllocError::InvalidParam);
         }
+        if !is_supported_alignment_offset(
+            req.physical_alignment_offset,
+            req.physical_alignment,
+            PAGE_SIZE,
+        ) {
+            return Err(AllocError::InvalidParam);
+        }
         if let Some(range) = req.physical_range.as_ref()
             && range.start >= range.end
         {
@@ -121,6 +143,7 @@ impl PagePlan {
             block_pages,
             block_bytes,
             physical_alignment: req.physical_alignment,
+            physical_alignment_offset: req.physical_alignment_offset,
             virtual_alignment: req.virtual_alignment,
             physical_range: req.physical_range,
         })
@@ -269,7 +292,7 @@ impl PagePlan {
         let Some(virtual_start) = virtual_base.checked_add(offset) else {
             return false;
         };
-        physical_start.is_multiple_of(self.physical_alignment)
+        physical_start % self.physical_alignment == self.physical_alignment_offset
             && virtual_start.is_multiple_of(self.virtual_alignment)
     }
 }
@@ -305,13 +328,20 @@ impl SectionPlan {
         let mut residue = 0usize;
         // A free block of the requested order always starts on its own size.
         fold_congruence(&mut modulus, &mut residue, plan.block_pages, 0)?;
+        // The physical start has to land on the requested grid at the requested
+        // whole-page remainder, so the section contributes the page frame whose
+        // own physical start is that remainder past a multiple of the alignment.
         let physical_pages = plan.physical_alignment / PAGE_SIZE;
-        let physical_residue =
-            (physical_pages - (physical_base / PAGE_SIZE) % physical_pages) % physical_pages;
+        let physical_residue = residue_frame(
+            plan.physical_alignment_offset / PAGE_SIZE,
+            physical_base / PAGE_SIZE,
+            physical_pages,
+        );
         fold_congruence(&mut modulus, &mut residue, physical_pages, physical_residue)?;
+        // Virtual placement keeps a zero remainder: only the physical start
+        // carries a window offset.
         let virtual_pages = plan.virtual_alignment / PAGE_SIZE;
-        let virtual_residue =
-            (virtual_pages - (virtual_base / PAGE_SIZE) % virtual_pages) % virtual_pages;
+        let virtual_residue = residue_frame(0, virtual_base / PAGE_SIZE, virtual_pages);
         fold_congruence(&mut modulus, &mut residue, virtual_pages, virtual_residue)?;
 
         // The head fast path needs two conditions: every free block of the
@@ -335,6 +365,18 @@ impl SectionPlan {
     pub(crate) const fn is_plain(&self) -> bool {
         self.plain
     }
+}
+
+/// Page frame, relative to a section, whose absolute start sits `offset_pages`
+/// past a multiple of `alignment_pages`.
+///
+/// `base_pages` is the section's own base in pages. Modulo reduction of the
+/// difference is a wrapping subtraction followed by a mask: every alignment is a
+/// power of two, so the mask is exact and a base above the offset wraps into the
+/// right residue instead of underflowing.
+fn residue_frame(offset_pages: usize, base_pages: usize, alignment_pages: usize) -> usize {
+    debug_assert!(alignment_pages.is_power_of_two());
+    offset_pages.wrapping_sub(base_pages) & (alignment_pages - 1)
 }
 
 /// Merge `add_residue (mod add_modulus)` into `(modulus, residue)`.
@@ -362,4 +404,13 @@ fn fold_congruence(
 /// Whether `align` is a usable start alignment for `page_size`.
 fn is_supported_alignment(align: usize, page_size: usize) -> bool {
     align >= page_size && align.is_power_of_two()
+}
+
+/// Whether `offset` is a representable remainder for `align`.
+///
+/// Free blocks start on page boundaries, so the remainder has to be a whole
+/// number of pages, and it only names a distinct grid below the alignment it is
+/// taken modulo.
+fn is_supported_alignment_offset(offset: usize, align: usize, page_size: usize) -> bool {
+    offset < align && offset.is_multiple_of(page_size)
 }

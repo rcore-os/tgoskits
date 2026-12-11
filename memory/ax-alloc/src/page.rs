@@ -38,7 +38,9 @@ pub enum PageLayout {
 /// One page allocation request.
 ///
 /// Both alignments are byte alignments and must be powers of two of at least
-/// one base page. Allocated pages start uninitialized.
+/// one base page. The physical alignment may carry a remainder, which lets a
+/// caller ask for a start inside the aligned grid; the virtual alignment always
+/// has a zero remainder. Allocated pages start uninitialized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageRequest {
     /// Number of base pages requested.
@@ -47,6 +49,15 @@ pub struct PageRequest {
     pub placement: Placement,
     /// Required byte alignment of every block's physical start address.
     pub physical_alignment: usize,
+    /// Required remainder `physical_start % physical_alignment`.
+    ///
+    /// Zero asks for an aligned start. A non-zero value asks for a start on the
+    /// same grid shifted by that many bytes, which is how a hardware window that
+    /// begins inside an aligned span is described. It must be a multiple of the
+    /// base page and smaller than `physical_alignment`: buddy blocks start on
+    /// whole pages, so an in-page remainder is not representable and is
+    /// rejected instead of being rounded.
+    pub physical_alignment_offset: usize,
     /// Required byte alignment of every block's virtual start address.
     pub virtual_alignment: usize,
     /// Whether a single block must cover the request.
@@ -62,6 +73,7 @@ impl PageRequest {
             count,
             placement: Placement::Anywhere,
             physical_alignment: PAGE_SIZE,
+            physical_alignment_offset: 0,
             virtual_alignment: PAGE_SIZE,
             layout: PageLayout::Contiguous,
             usage,
@@ -75,6 +87,9 @@ impl PageRequest {
     /// must be non-empty. Its byte bounds are passed on unchanged, aligning no
     /// page and rounding no bound on behalf of the caller: the backend decides
     /// which candidates fit and verifies the whole block inside the range.
+    ///
+    /// A physical alignment remainder must be a base-page multiple smaller than
+    /// its alignment; every other remainder is unrepresentable and rejected.
     pub(crate) fn validate(&self) -> AllocResult {
         self.count
             .get()
@@ -82,6 +97,10 @@ impl PageRequest {
             .ok_or(AllocError::InvalidParam)?;
         validate_alignment(self.physical_alignment)?;
         validate_alignment(self.virtual_alignment)?;
+        validate_physical_alignment_offset(
+            self.physical_alignment_offset,
+            self.physical_alignment,
+        )?;
         if let Placement::Within(range) = self.placement {
             // Only emptiness is checkable here. A hardware window may begin or
             // end inside a page, so the byte bounds stay as requested and the
@@ -96,6 +115,20 @@ impl PageRequest {
 
 fn validate_alignment(alignment: usize) -> AllocResult {
     if alignment < PAGE_SIZE || !alignment.is_power_of_two() {
+        return Err(AllocError::InvalidParam);
+    }
+    Ok(())
+}
+
+/// Rejects a physical alignment remainder that the page-level backend cannot
+/// represent.
+///
+/// Blocks are handed out on whole pages, so the remainder has to be a multiple
+/// of the base page, and it is only meaningful below the alignment it is taken
+/// modulo. A value at or above the alignment would silently describe a
+/// different grid, so it is a parameter error rather than a constraint.
+fn validate_physical_alignment_offset(offset: usize, alignment: usize) -> AllocResult {
+    if offset >= alignment || !offset.is_multiple_of(PAGE_SIZE) {
         return Err(AllocError::InvalidParam);
     }
     Ok(())
@@ -245,5 +278,37 @@ impl Drop for OwnedPages {
             let storage = unsafe { ManuallyDrop::take(&mut self.storage) };
             storage.release(self.allocator, self.usage);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OFFSET_ALIGN: usize = 4 * PAGE_SIZE;
+
+    fn request_with_offset(offset: usize) -> PageRequest {
+        PageRequest {
+            physical_alignment: OFFSET_ALIGN,
+            physical_alignment_offset: offset,
+            ..PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global)
+        }
+    }
+
+    #[test]
+    fn unrepresentable_physical_remainder_is_rejected() {
+        // A whole number of pages below the alignment names a reachable shifted
+        // grid; an in-page or at-the-alignment remainder cannot be a whole-page
+        // block start and must be refused instead of rounded.
+        assert_eq!(request_with_offset(0).validate(), Ok(()));
+        assert_eq!(request_with_offset(PAGE_SIZE).validate(), Ok(()));
+        assert_eq!(
+            request_with_offset(PAGE_SIZE / 2).validate(),
+            Err(AllocError::InvalidParam)
+        );
+        assert_eq!(
+            request_with_offset(OFFSET_ALIGN).validate(),
+            Err(AllocError::InvalidParam)
+        );
     }
 }
