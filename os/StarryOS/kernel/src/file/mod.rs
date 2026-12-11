@@ -50,7 +50,7 @@ use linux_raw_sys::general::{
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
 pub(crate) use self::{
-    fs::{TtyWait, read_tty_with_vtime, with_fs_snapshot},
+    fs::{TtyWait, read_tty_with_policy, with_fs_snapshot},
     mount_table::{MountTableFile, MountTableFormat, MountTableSource},
 };
 pub use self::{

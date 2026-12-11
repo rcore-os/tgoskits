@@ -20,6 +20,7 @@ use starry_signal::SignalInfo;
 use super::{Terminal, termios::Termios2};
 use crate::{
     StarryError, StarryResult,
+    device::TtyReadPolicy,
     sync::{Mutex, RawSpinLock},
     task::{future::block_on, send_signal_to_process_group},
 };
@@ -601,21 +602,18 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
 
     fn sync_termios_update_locked(&mut self, reader: &mut InputReader<R, W>) {
         Self::drive_input_locked(reader, self.input_ready.as_ref());
-        let term = self.terminal.load_termios();
-        let noncanon_zero_vmin =
-            !term.canonical() && term.special_char(VMIN) == 0 && term.special_char(VTIME) == 0;
-        if self.poll_read() || noncanon_zero_vmin {
-            unsafe { self.input_ready.wake(IoEvents::IN) };
-        }
+        // Linux's `n_tty_set_termios` wakes `read_wait` unconditionally after
+        // every termios update, so a blocked read re-acquires `termios_rwsem`
+        // and re-checks input availability under the new configuration.
+        unsafe { self.input_ready.wake(IoEvents::IN) };
     }
 
     /// Synchronizes line-discipline input state after a termios update
     /// (`TCSETS*` and `TCSETS*2`).
     ///
     /// Leaving `ICANON` must release any partial line buffered in `line_buf`
-    /// before returning to userspace, and lowering `VMIN` (including down to
-    /// `VMIN=0, VTIME=0` with an empty buffer) or releasing buffered bytes
-    /// must wake waiting readers immediately.
+    /// before returning to userspace, and every update wakes blocked readers so
+    /// they can re-check availability, as Linux does.
     pub fn on_termios_updated(&mut self) {
         let Processor::InterruptDriven(reader) = &self.processor else {
             return;
@@ -658,7 +656,55 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         }
     }
 
+    /// Samples the current terminal read policy.
+    ///
+    /// Callers must hold the line-discipline lock, which serializes this
+    /// snapshot with the input copy it governs and with termios updates. That
+    /// is the reader side of Linux's `termios_rwsem`, but the guard is never
+    /// held across a blocking wait.
+    pub fn read_policy(&self) -> TtyReadPolicy {
+        // The pty master path has no termios; its policy is unused.
+        if matches!(self.processor, Processor::Passive(..)) {
+            TtyReadPolicy {
+                canonical: false,
+                vmin: 0,
+                vtime: 0,
+            }
+        } else {
+            let term = self.terminal.termios.lock_irqsave().clone();
+            if term.canonical() {
+                TtyReadPolicy {
+                    canonical: true,
+                    vmin: 1,
+                    vtime: 0,
+                }
+            } else {
+                TtyReadPolicy {
+                    canonical: false,
+                    vmin: term.special_char(VMIN) as usize,
+                    vtime: term.special_char(VTIME) as u64,
+                }
+            }
+        }
+    }
+
     pub fn read(&mut self, buf: &mut [u8]) -> StarryResult<usize> {
+        let policy = self.read_policy();
+        self.read_with_policy(buf, policy)
+    }
+
+    /// Reads with the VMIN/VTIME values captured when this read started.
+    ///
+    /// Linux's `n_tty_read` snapshots `minimum` and `time` once before its wait
+    /// loop and releases `termios_rwsem` while sleeping, so a concurrent
+    /// `TCSETS` completes without changing this read's decisions. The caller
+    /// supplies that snapshot; the canonical flag may track the current mode as
+    /// long as the snapshot's VMIN/VTIME values are preserved.
+    pub fn read_with_policy(
+        &mut self,
+        buf: &mut [u8],
+        policy: TtyReadPolicy,
+    ) -> StarryResult<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -678,19 +724,15 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             };
         }
 
-        let term = self.terminal.termios.lock_irqsave().clone();
-        let (vmin, vtime) = if term.canonical() {
+        let (vmin, vtime) = if policy.canonical {
             (1, 0)
         } else {
-            (
-                term.special_char(VMIN) as usize,
-                term.special_char(VTIME) as u64,
-            )
+            (policy.vmin, policy.vtime)
         };
         // Linux completes a non-canonical read once the user buffer is full,
         // even when VMIN is larger. The file layer owns the VTIME timer; this
         // layer only reports whether bytes are available.
-        let target = if term.canonical() {
+        let target = if policy.canonical {
             1
         } else {
             vmin.min(buf.len())
@@ -698,7 +740,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
 
         let available = self.buf_rx.occupied_len();
         if available == 0 {
-            if term.canonical() && self.eof_ready.swap(false, Ordering::AcqRel) {
+            if policy.canonical && self.eof_ready.swap(false, Ordering::AcqRel) {
                 return Ok(0);
             }
             if vmin == 0 && vtime == 0 {
@@ -706,7 +748,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             }
             return Err(StarryError::WouldBlock);
         }
-        if !term.canonical() && vtime > 0 {
+        if !policy.canonical && vtime > 0 {
             // The file layer races this read against the VTIME deadline; return
             // whatever has arrived so it can accumulate or time out.
             let read = self.buf_rx.pop_slice(buf);

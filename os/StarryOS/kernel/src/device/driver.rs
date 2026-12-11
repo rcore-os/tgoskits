@@ -82,11 +82,19 @@ pub trait DeviceDriver: Send + Sync {
         None
     }
 
-    /// Acquires the reader side of the terminal's termios gate.
+    /// Reads from a tty and reports the policy sampled under the terminal's
+    /// serialization.
     ///
-    /// Blocking reads hold this guard across their wait so a concurrent
-    /// termios update cannot change the configuration mid-read.
-    fn tty_read_guard(&self) -> Option<crate::device::TtyReadGuard> {
+    /// `snapshot` is the VMIN/VTIME snapshot of an in-progress read; `None`
+    /// asks for the first attempt, whose returned policy becomes that
+    /// snapshot. Linux keeps these locals across sleeps and releases
+    /// `termios_rwsem` while waiting, so a concurrent `TCSETS` completes but
+    /// cannot change this read's decisions. Non-tty devices return `None`.
+    fn read_tty_policy_at(
+        &self,
+        _buf: &mut [u8],
+        _snapshot: Option<TtyReadPolicy>,
+    ) -> Option<(TtyReadPolicy, VfsResult<usize>)> {
         None
     }
 

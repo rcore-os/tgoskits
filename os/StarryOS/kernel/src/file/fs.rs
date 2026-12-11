@@ -21,7 +21,7 @@ use linux_raw_sys::{
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
-    device::{DeviceOpen, TtyReadGuard, TtyReadPolicy, driver_at},
+    device::{DeviceOpen, TtyReadPolicy, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmPtr},
     sync::Mutex,
@@ -347,11 +347,35 @@ impl File {
             .and_then(|device| device.driver.tty_read_policy())
     }
 
-    /// Acquires the terminal's termios read gate for a blocking tty read.
-    pub(crate) fn tty_read_guard(&self) -> Option<TtyReadGuard> {
-        self.device
-            .as_ref()
-            .and_then(|device| device.driver.tty_read_guard())
+    /// Reads one non-blocking chunk from a tty and reports the policy sampled
+    /// under the terminal's serialization lock.
+    ///
+    /// `snapshot` carries the VMIN/VTIME values of an in-progress read; `None`
+    /// starts a new read. The driver samples the current policy and copies
+    /// input in one critical section, releasing its lock before the caller can
+    /// sleep. The chunk is copied through a bounded kernel buffer because the
+    /// driver interface takes a slice; a copy fault loses at most this chunk
+    /// and the caller's accumulated prefix stays intact.
+    fn read_tty_chunk(
+        &self,
+        dst: &mut IoDst,
+        snapshot: Option<TtyReadPolicy>,
+    ) -> StarryResult<(TtyReadPolicy, StarryResult<usize>)> {
+        let device = self.device.as_ref().ok_or(StarryError::NotATty)?;
+        let len = dst.remaining_mut().min(4096);
+        if len == 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let mut buf = [0u8; 4096];
+        let (policy, read) = device
+            .driver
+            .read_tty_policy_at(&mut buf[..len], snapshot)
+            .ok_or(StarryError::NotATty)?;
+        let read = read.map_err(StarryError::from);
+        if let Ok(read) = read.as_ref() {
+            dst.write_all(&buf[..*read])?;
+        }
+        Ok((policy, read))
     }
 
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
@@ -384,22 +408,28 @@ pub(crate) enum TtyWait<T> {
     Interrupted,
 }
 
-/// Reads a blocking tty with a non-canonical `VTIME` timeout.
+/// Reads a blocking tty that started in non-canonical mode.
 ///
-/// `VMIN=0` starts the timer at the call; `VMIN>0` starts it only after the
-/// first byte arrives and restarts it after every chunk of new bytes, matching
-/// Linux's inter-byte timer. The tty layer returns available bytes without
-/// waiting for `VMIN`, so this function accumulates them until the byte target
-/// or the timeout is reached.
+/// The first attempt samples the terminal policy under the tty's serialization
+/// lock and returns it as this read's VMIN/VTIME snapshot. Linux's
+/// `n_tty_read` takes that snapshot once before its wait loop and releases
+/// `termios_rwsem` while sleeping, so a concurrent `TCSETS` completes but does
+/// not change these decisions.
+///
+/// `VMIN=0` starts the `VTIME` timer at the call; `VMIN>0, VTIME>0` starts it
+/// only after the first byte arrives and restarts it after every chunk of new
+/// bytes, matching Linux's inter-byte timer. `VTIME=0` waits without a deadline
+/// until `min(VMIN, count)` bytes arrive. The tty layer returns available bytes
+/// without waiting for `VMIN`, so this function accumulates them until the byte
+/// target or the timeout is reached.
 ///
 /// `wait` blocks until the operation passed to it returns a result other than
 /// `WouldBlock` or an optional relative deadline expires. User reads resolve
 /// signals in that wait; kernel-worker reads (legacy AIO) resolve worker
 /// teardown instead.
-pub(crate) fn read_tty_with_vtime<W>(
-    inner: &ax_fs_ng::File,
+pub(crate) fn read_tty_with_policy<W>(
+    file: &File,
     dst: &mut IoDst,
-    policy: TtyReadPolicy,
     mut wait: W,
 ) -> StarryResult<usize>
 where
@@ -409,17 +439,40 @@ where
     ) -> TtyWait<StarryResult<usize>>,
 {
     // Linux's vfs_read returns 0 for a zero-length request before reaching the
-    // driver. Without this check the first poll below would wait for input
+    // driver. Without this check the first attempt below would wait for input
     // even though the caller provided no buffer space.
-    if dst.remaining_mut() == 0 {
+    let count = dst.remaining_mut();
+    if count == 0 {
         return Ok(0);
     }
 
-    let timeout = Duration::from_millis(policy.vtime.saturating_mul(100));
+    // Sample the policy while the tty lock is held and try to satisfy the read
+    // in the same critical section. This first policy is the VMIN/VTIME
+    // snapshot for the whole read, as in Linux's `n_tty_read`.
+    let (policy, first) = file.read_tty_chunk(dst, None)?;
+    let mut total = match first {
+        Ok(0) => return Ok(0),
+        Ok(read) => read,
+        Err(err) if err.is_would_block() => 0,
+        Err(err) => return Err(err),
+    };
 
-    if policy.vmin == 0 {
-        let mut operation = || Ok(inner.read(&mut *dst)?);
-        return match wait(Some(timeout), &mut operation) {
+    let timeout = (policy.vtime > 0)
+        .then(|| Duration::from_millis(policy.vtime.saturating_mul(100)));
+
+    // The canonical flag can change while the read sleeps; the VMIN/VTIME
+    // snapshot cannot. The caller routes non-canonical reads here, so a
+    // canonical policy observed now means the mode changed before the first
+    // attempt and the read waits for a line.
+    if policy.canonical || policy.vmin == 0 {
+        if total > 0 {
+            return Ok(total);
+        }
+        let mut operation = || {
+            file.read_tty_chunk(dst, Some(policy))
+                .and_then(|(_, read)| read)
+        };
+        return match wait(timeout, &mut operation) {
             TtyWait::Ready(Ok(n)) => Ok(n),
             TtyWait::Ready(Err(err)) => Err(err),
             TtyWait::TimedOut => Ok(0),
@@ -427,14 +480,22 @@ where
         };
     }
 
-    let target = policy.vmin.min(dst.remaining_mut());
-    let mut total = 0;
-    while total < target {
-        // No timer runs before the first byte. Afterwards every returned chunk
-        // restarts the inter-byte timer, as Linux does with `timeout = time`
-        // while the minimum is still unmet.
-        let deadline = (total > 0).then_some(timeout);
-        let mut operation = || Ok(inner.read(&mut *dst)?);
+    let target = policy.vmin.min(count);
+    if total >= target {
+        return Ok(total);
+    }
+    loop {
+        // No timer runs before the first byte, and `VTIME=0` never runs one.
+        // Afterwards every returned chunk restarts the inter-byte timer, as
+        // Linux does with `timeout = time` while the minimum is still unmet.
+        let deadline = match timeout {
+            Some(timeout) if total > 0 => Some(timeout),
+            _ => None,
+        };
+        let mut operation = || {
+            file.read_tty_chunk(dst, Some(policy))
+                .and_then(|(_, read)| read)
+        };
         match wait(deadline, &mut operation) {
             // EOF or hangup: return what was already transferred.
             TtyWait::Ready(Ok(0)) => return Ok(total),
@@ -463,19 +524,13 @@ where
             }
         }
     }
-    Ok(total)
 }
 
-/// User-context wait for [`read_tty_with_vtime`]: signal delivery and the
+/// User-context wait for [`read_tty_with_policy`]: signal delivery and the
 /// inter-byte deadline both terminate one wait.
-fn read_tty_with_vtime_user(
-    file: &File,
-    inner: &ax_fs_ng::File,
-    dst: &mut IoDst,
-    policy: TtyReadPolicy,
-) -> StarryResult<usize> {
+fn read_tty_with_policy_user(file: &File, dst: &mut IoDst) -> StarryResult<usize> {
     let task = current_user_task();
-    read_tty_with_vtime(inner, dst, policy, |deadline, operation| {
+    read_tty_with_policy(file, dst, |deadline, operation| {
         match block_on_user_timeout(
             &task,
             deadline,
@@ -503,17 +558,15 @@ impl FileLike for File {
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         let inner = self.inner();
-        // Serialize the whole read against termios updates, matching Linux's
-        // termios_rwsem: every chunk and the file-layer VMIN/VTIME deadline
-        // observe one terminal configuration.
-        let _tty_guard = self.tty_read_guard();
-        if let Some(device) = &self.device
-            && let Some(policy) = device.driver.tty_read_policy()
+        // Non-canonical tty reads snapshot VMIN/VTIME during the first attempt
+        // and release the terminal lock before sleeping. Linux releases
+        // `termios_rwsem` while sleeping, so a concurrent `TCSETS` completes
+        // but does not change this read's decisions.
+        if let Some(policy) = self.tty_read_policy()
             && !policy.canonical
-            && policy.vtime > 0
             && !self.nonblocking()
         {
-            return read_tty_with_vtime_user(self, inner, dst, policy);
+            return read_tty_with_policy_user(self, dst);
         }
         if likely(self.is_blocking()) {
             Ok(inner.read(dst)?)
