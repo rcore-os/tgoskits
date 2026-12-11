@@ -5,6 +5,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use core::{
+    alloc::Layout,
     num::NonZeroUsize,
     ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
@@ -162,7 +163,7 @@ impl DeviceDma {
         layout: core::alloc::Layout,
     ) -> Result<DmaAllocHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(layout.align());
+        constraints.align = dma_alignment(constraints.align, layout.align())?;
         let res = unsafe { self.op().try_alloc_contiguous(constraints, layout) }?;
         match self.check_alloc_handle(&res, constraints) {
             Ok(()) => Ok(res),
@@ -187,7 +188,7 @@ impl DeviceDma {
         layout: core::alloc::Layout,
     ) -> Result<DmaAllocHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(layout.align());
+        constraints.align = dma_alignment(constraints.align, layout.align())?;
         let res = match self.info.coherency() {
             DmaCoherency::Coherent => unsafe {
                 self.op().try_alloc_contiguous(constraints, layout)
@@ -237,7 +238,7 @@ impl DeviceDma {
         direction: DmaDirection,
     ) -> Result<DmaMapHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(align);
+        constraints.align = dma_alignment(constraints.align, align)?;
         let res = unsafe { self.op().map_streaming(constraints, addr, size, direction) }?;
         match self.check_map_handle(&res, constraints) {
             Ok(()) => Ok(res),
@@ -435,6 +436,16 @@ impl DeviceDma {
         check_dma_align(handle.dma_addr(), handle.align().max(constraints.align))?;
         Ok(())
     }
+}
+
+/// Validates both alignments before taking the stricter one.
+///
+/// Taking the numerical maximum alone could turn an invalid alignment into a
+/// legal one that is not a multiple of the original. Zero adds no constraint.
+fn dma_alignment(base: usize, requested: usize) -> Result<usize, DmaError> {
+    let base = Layout::from_size_align(0, base.max(1))?.align();
+    let requested = Layout::from_size_align(0, requested.max(1))?.align();
+    Ok(base.max(requested))
 }
 
 fn check_dma_range(

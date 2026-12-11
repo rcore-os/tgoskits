@@ -321,7 +321,7 @@ fn array_layout<T>(len: usize, align: usize) -> Result<Layout, DmaError> {
         ))?;
     Ok(Layout::from_size_align(
         size,
-        align.max(core::mem::align_of::<T>()),
+        crate::dma_alignment(core::mem::align_of::<T>(), align)?,
     )?)
 }
 

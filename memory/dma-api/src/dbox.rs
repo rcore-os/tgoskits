@@ -136,6 +136,6 @@ impl<T: DmaPod> ContiguousBox<T> {
 fn box_layout<T>(align: usize) -> Result<Layout, DmaError> {
     Ok(Layout::from_size_align(
         core::mem::size_of::<T>(),
-        align.max(core::mem::align_of::<T>()),
+        crate::dma_alignment(core::mem::align_of::<T>(), align)?,
     )?)
 }

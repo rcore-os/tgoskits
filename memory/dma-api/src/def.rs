@@ -66,7 +66,9 @@ impl PartialOrd<u64> for DmaAddr {
 /// for a different device/IOMMU domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DmaDomainId {
-    /// Device addresses are physical addresses shared by direct-mapped devices.
+    /// Device addresses come from direct bus windows, without an IOMMU.
+    /// They need not be identical to physical addresses or to the addresses
+    /// visible to another direct device.
     Direct,
     /// Device addresses are translated in the identified IOMMU domain.
     Translated(NonZeroU64),

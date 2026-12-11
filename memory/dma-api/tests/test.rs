@@ -459,6 +459,23 @@ fn allocation_preserves_stricter_device_alignment() {
         .unwrap();
 
     assert_eq!(buffer.dma_addr().as_u64(), 0x2000);
+
+    tracker.clear();
+    let invalid = dev.with_constraints(DmaConstraints::new(u64::MAX).with_align(3));
+    assert!(matches!(
+        invalid.contiguous_array_zero_with_align::<u8>(1, 64, DmaDirection::ToDevice),
+        Err(DmaError::LayoutError(_))
+    ));
+    assert!(matches!(
+        invalid.coherent_array_zero_with_align::<u8>(1, 64),
+        Err(DmaError::LayoutError(_))
+    ));
+    let mut source = [0u8; 4];
+    assert!(matches!(
+        dev.map_streaming_slice(&mut source, 3, DmaDirection::ToDevice),
+        Err(DmaError::LayoutError(_))
+    ));
+    assert!(tracker.operations().is_empty());
 }
 
 #[test]
