@@ -24,7 +24,7 @@ TGOSKits 的内存管理采用“启动期事实发现、运行期统一分配�
 | 层级 | 维护的不变量 | 代表性边界 |
 | --- | --- | --- |
 | 启动事实 | RAM、保留区和启动占用不重叠 | `MemoryDescriptor`、early bump used-range 发布 |
-| 公共机制 | 页恰好属于一个 owner；虚拟区域不重叠 | `GlobalPage`、`FrameAllocator`、`MemorySet` |
+| 公共机制 | 页恰好属于一个 owner；虚拟区域不重叠 | `OwnedPages`、`FrameAllocator`、`MemorySet` |
 | 系统策略 | ArceOS、Linux 进程和客户机分别解释映射与回收 | `ax-mm`、Starry memory management、`axaddrspace` |
 | 设备能力 | 驱动只消费已验证的 DMA 或寄存器映射能力 | `DeviceDma`、`Mmio` |
 
@@ -71,12 +71,12 @@ flowchart TB
 | --- | --- | --- | --- |
 | 小对象 | Rust allocator / `GlobalAlloc` | `ax-alloc` → per-CPU Slab | byte allocation 被释放 |
 | 大对象 | Rust allocator / `GlobalAlloc` | `ax-alloc` → Buddy pages | byte allocation 被释放 |
-| 显式物理页 | `global_allocator().alloc_pages(num, align, UsageKind)` 或 `GlobalPage` | `ax-alloc` → Buddy section | `GlobalPage::drop` 或对称 `dealloc_pages` |
+| 显式物理页 | `global_allocator().allocate_pages(PageRequest)` | `ax-alloc` → Buddy section | `OwnedPages` Drop，或显式移交给裸页边界 |
 | Stage-1 页表页 | `FrameAllocator` adapter | `ax-mm`/Starry adapter → `ax-alloc` | 页表层级销毁 |
 | Guest RAM | `NestedPageTableOps::alloc_frame` | `axaddrspace`/AxVM → `ax-alloc` | 客户机解除映射或虚拟机销毁 |
 | DMA buffer | `DeviceDma` 资源获取即初始化 API | `dma-api` → `axklib::dma` → `ax-alloc` | 高层 owner Drop 或显式 release |
 
-`FrameAllocator` 只隔离“页从哪里来”，不会在 `page-table-generic`、`axcpu::paging`、`axvm` 或 `someboot` 内注册回收策略。当前 StarryOS 在启动时把 `ax_fs_ng::vfs::page_cache_reclaim` 注册给 `ax-alloc`；`alloc_pages()` 和 `alloc_dma32_pages()` 失败时会在释放 allocator 锁后最多尝试 4 轮回收/重试。
+`FrameAllocator` 只隔离“页从哪里来”，不会在 `page-table-generic`、`axcpu::paging`、`axvm` 或 `someboot` 内注册回收策略。当前 StarryOS 在启动时把 `ax_fs_ng::vfs::page_cache_reclaim` 注册给 `ax-alloc`；`allocate_pages()` 遇到 `NoMemory` 时会在释放 allocator 锁后最多尝试 4 轮回收/重试。
 
 ## 3. 一致性保证
 
@@ -88,13 +88,13 @@ flowchart TB
 
 | 资源 | 所有者或状态来源 | 关键类型 |
 | --- | --- | --- |
-| 普通页 / DMA32 页 | `ax-alloc` 内部 Buddy section | `alloc_pages()`、`alloc_dma32_pages()`、`GlobalPage` |
+| 普通页 / 受限物理页 | `ax-alloc` 内部 Buddy section | `PageRequest`、`OwnedPages`、裸连续页移交 |
 | Slab backing 页 | owner CPU 的 Slab | `SlabPageHeader`、remote-free stack |
 | 虚拟内存区域 | `MemorySet` | `BTreeMap` 中互不重叠的 `MemoryArea`；backend 直接修改页表 |
 | Starry resident 页 | `PageObject` 与其 `FrameLease` | 每个 PTE 的 `MappingSlot`/`RmapSet`、`MutationReceipt` |
 | DMA allocation/map | `dma-api` 资源获取即初始化 owner | `DmaAllocation`、`StreamingMap`、`DmaAllocHandle`、`DmaMapHandle` |
 
-当前 `DmaAllocHandle` 和 `DmaMapHandle` 在源码中派生了 `Clone + Copy`，高层 `DmaAllocation` / `StreamingMap` 才通过内部 `Option` 和 Drop 控制日常释放。`GlobalPage` 记录起始虚拟地址和页数，Drop 固定按 `UsageKind::Global` 归还；其他用途的长期 owner 必须保存原页数和 `UsageKind` 并调用对称释放。
+`OwnedPages` 保留原用途和实际分配的块。页表等必须交出裸页的调用方用 `into_raw_contiguous()` 移交，最后由对应的 `release_raw_contiguous()` 按原用途归还；不能拿任意 PA 或 VA 重造 owner。DMA 还必须遵守设备停止与映射释放协议；地址描述本身并不是停止证据。
 
 ### 3.2 上下文与并发约束
 
@@ -165,9 +165,10 @@ sequenceDiagram
 
     Fault->>Fault: snapshot VMA and release metadata lock
     Fault->>Op: prepare population
-    Op->>Alloc: alloc_pages(1, 4096, VirtMem)
-    Alloc->>Buddy: alloc_pages(1, 4096)
-    Buddy-->>Op: FrameLease inside PageObject
+    Op->>Alloc: allocate_pages(PageRequest with VirtMem)
+    Alloc->>Buddy: allocate one page
+    Buddy-->>Alloc: allocated block
+    Alloc-->>Op: OwnedPages transferred to FrameLease
     Op->>Op: zero page or copy source bytes
     Fault->>PT: lock stripe, recheck, install PTE
     Fault->>Graph: publish MappingSlot and rmap

@@ -225,7 +225,7 @@ LeveledPageTable
 axaddrspace::AddrSpace
 ```
 
-`HostPagingHandler` 最终调用 AxVM 私有 ArceOS host adapter 的 `HostMemory` 能力。`axaddrspace` 因此只知道“可申请一个宿主页”，不知道 Buddy section、内存 zone 或 `GlobalPage` 的具体表示。
+`HostPagingHandler` 最终调用 AxVM 私有 ArceOS host adapter 的 `HostMemory` 能力。`axaddrspace` 因此只知道“可申请一个宿主页”，不知道 Buddy section、半开 PA 放置范围或 `OwnedPages` 的具体表示。
 
 ### 5.3 架构差异
 

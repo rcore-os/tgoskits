@@ -5,7 +5,7 @@ sidebar_label: "运行时分配器"
 
 # 运行时页与堆分配器
 
-`memory/ax-alloc` 是运行期物理页、内核字节分配和 Rust `GlobalAlloc` 的公共入口。它在当前配置下使用 `buddy-slab-allocator`：Buddy 管理多个物理内存区段，每 CPU Slab 服务小对象，显式页 API 通过页数、对齐、用途和 Normal/DMA32 两条分配函数表达约束。
+`memory/ax-alloc` 是运行期物理页、内核字节分配和 Rust `GlobalAlloc` 的公共入口。它在当前配置下使用 `buddy-slab-allocator`：Buddy 管理多个物理内存区段，每 CPU Slab 服务小对象，显式页统一由 `allocate_pages(PageRequest)` 分配并由 `OwnedPages` 持有。低地址是请求限制，不是静态保留池，也不是另一套释放路径。
 
 ## 1. 初始化与内存布局
 
@@ -19,12 +19,12 @@ sidebar_label: "运行时分配器"
 
 | 源码 | 关键实现 | 主要不变量 |
 | --- | --- | --- |
-| `memory/ax-alloc/src/lib.rs` | `AllocatorOps`、`UsageKind`、`Usages`、`AllocError`、page reclaim callback | 一个公共入口、一个统计事实源 |
-| `memory/ax-alloc/src/page.rs` | `OwnedPages`、实际块描述符、Drop | owner 保存页数和用途，恰好释放一次 |
+| `memory/ax-alloc/src/lib.rs` | `GlobalAllocator`、`UsageKind`、`Usages`、`AllocError`、page reclaim callback | 一个公共入口、一个统计事实源 |
+| `memory/ax-alloc/src/page.rs` | `PageRequest`、`OwnedPages`、实际块描述符 | owner 保存页数和用途，恰好释放一次 |
 | `memory/ax-alloc/src/buddy_slab.rs` | `GlobalAlloc`、page adapter、每 CPU Slab | byte 路径固定 CPU；page NoMemory 可在锁外触发注册的 reclaim 回调 |
 | `memory/ax-alloc/src/tracking.rs` | 可选 allocation tracking | 仅 tracking feature；不改变生产所有权 |
 | `memory/buddy-slab-allocator/src/global.rs` | 小对象/大对象路由、Buddy 锁、section 添加 | Buddy 是唯一页源 |
-| `memory/buddy-slab-allocator/src/buddy/mod.rs` | order、split/merge、lowmem 筛选 | 一个 allocation 完全位于一个 section |
+| `memory/buddy-slab-allocator/src/buddy/mod.rs` | PA 区段索引、order 位图、split/merge | 一个 allocation 完全位于一个 section |
 | `memory/buddy-slab-allocator/src/buddy/page_meta.rs` | 12 字节 `PageMeta` 和 flags | Free/Allocated/Slab 状态互斥 |
 | `memory/buddy-slab-allocator/src/slab/` | 固定 size class、partial/full/empty list、remote free | backing 页归 owner CPU 管理 |
 
@@ -32,19 +32,19 @@ sidebar_label: "运行时分配器"
 
 ### 1.1 多区段初始化
 
-`os/arceos/modules/axruntime/src/lib.rs::init_allocator()` 找到最大的 free region 调用 `ax_alloc::global_init()`，其余 free region 逐个调用 `global_add_memory()`。两个入口最终分别调用 `buddy_slab_allocator::GlobalAllocator::init()` 和 `add_region()`。
+`os/arceos/modules/axruntime/src/boot_memory.rs::init_allocator()` 以最大的 `Free` 区间调用 `ax_alloc::global_init()`，其余区间逐个调用 `global_add_memory_compact()`。接线层在注册区段时传入真实 PA；Buddy 的区段排序与 PA 筛选不会把 VA 当物理地址。
 
 | 入口 | 使用场景 | 失败条件 |
 | --- | --- | --- |
 | `global_init(start_vaddr, size)` | 建立第一个 Buddy section | 已初始化、范围溢出、metadata/layout 无效 |
-| `global_add_memory(start_vaddr, size)` | 增加后续不连续 section | 未初始化、重叠、范围溢出 |
+| `global_add_memory_compact(start_vaddr, size)` | 增加后续不连续 section，保留可管理的基础页片段 | 未初始化、重叠、范围溢出 |
 | `init_percpu_slab(cpu_id)` | CPU bring-up 时初始化本地 Slab | CPU id 超过 `u16` 或重复初始化（两者直接 panic） |
 
-`add_region()` 对不足以容纳 metadata 和 2 MiB heap 对齐的短 region 会记录日志并跳过。输入 free bytes 与实际 `managed_bytes()` 的差值来自对齐、metadata 和被跳过的短 region。
+标准区段使用 2 MiB heap 对齐；compact 区段只要求基础页对齐。过短、无法同时容纳元数据和页的片段不是可分配容量。输入 `Free` 字节与 `managed_bytes()` 的差值来自对齐、元数据和无法管理的片段。
 
 ### 1.2 区段元数据
 
-每个 region 的前缀存放 `BuddySection` 和与页数相关的 `PageMeta[]`，随后将可管理 heap 起点按 `REGION_GRANULE = 2 MiB` 对齐。metadata 和对齐 padding 不再作为可分配页返回。
+每个 region 的前缀存放 `BuddySection` 和与页数相关的 `PageMeta[]`，随后将可管理 heap 起点按该区段的粒度对齐（下图为 2 MiB 的标准区段）。metadata 和对齐 padding 不作为可分配页返回。
 
 ![Buddy section 区段前缀布局](./images/allocator-region-layout.svg)
 
@@ -104,8 +104,9 @@ pub const fn slab_pages(self, page_size: usize) -> usize {
 
 ## 3. 显式页接口
 
-页表、用户虚拟内存、页缓存、DMA 和 Guest RAM 通过 \`PageRequest\` 取得
-\`OwnedPages\`。请求区分半开 PA 范围、PA/VA 对齐、连续/离散布局及统计用途；PA 对齐可带整页余数，表达设备窗口偏移。
+页表、用户虚拟内存、页缓存、DMA 和 Guest RAM 的页请求通过 `PageRequest` 取得
+`OwnedPages`。请求区分半开 PA 范围、PA/VA 对齐、连续/离散布局和统计用途。
+PA 对齐可带整页余数，表达设备窗口偏移；连续请求还可声明有效字节不得跨越周期边界。
 Buddy 以 PA 区段与非空 order 位图筛选，检查整个实际 block 是否落在范围内；
 分配与释放记录实际 order，暴露给消费者的长度独立于 Buddy 的实际占用。
 
@@ -128,15 +129,15 @@ Per-CPU Slab 不查询内存属性，扩容和大对象复用普通 Buddy 入口
 | `UsageKind` | `RustHeap`、`VirtMem`、`PageCache`、`PageTable`、`Dma`、`Global` | allocation 的逻辑用途 |
 | backend occupancy | `used_bytes()` / `available_bytes()` | Buddy 页级占用，不等于请求 layout 精确和 |
 
-一次分配只写对应 bucket。地址区域不是 allocation 来源统计维度，因为普通页与 DMA32 当前共享 Buddy section，后者只是地址筛选条件。
+一次分配只写对应 bucket。普通页和受限页共用 Buddy section；地址范围只是筛选条件，不决定计账或释放的用途。
 
 ### 4.2 立即失败
 
-`AllocError` 区分参数、初始化状态、重叠、无内存、错误释放和未知句柄（`InvalidParam`、`NotInitialized`、`AlreadyInitialized`、`MemoryOverlap`、`NoMemory`、`NotAllocated`、`NotFound`）。allocator 内部有一个可选 page reclaim callback：`register_page_reclaim_fn()` 保存函数指针，页分配失败后 `buddy_slab.rs` 会释放 allocator 锁、调用 `try_page_reclaim(num_pages.max(16))`，然后重试。
+`AllocError` 区分参数、初始化状态、重叠、无内存、错误释放和未知句柄（`InvalidParam`、`NotInitialized`、`AlreadyInitialized`、`MemoryOverlap`、`NoMemory`、`NotAllocated`、`NotFound`）。allocator 内部有一个可选 page reclaim callback：`register_page_reclaim_fn()` 保存函数指针，页分配遇到 `NoMemory` 后会在 allocator 锁外用至少 16 页的目标调用回收函数，再尝试原约束，最多 4 轮。
 
 | 错误 | 触发示例 | 上层处理 |
 | --- | --- | --- |
-| `InvalidParam` | `count == 0`、乘法溢出、region range 无效 | 修正调用或返回 `EINVAL` 类错误 |
+| `InvalidParam` | 页数或字节数溢出、对齐约束不可表达、region range 无效 | 修正调用或返回 `EINVAL` 类错误 |
 | `NotInitialized` / `AlreadyInitialized` | 启动顺序错误 | 作为系统状态错误处理 |
 | `MemoryOverlap` | 重复交接同一物理区 | 启动失败并检查内存图 |
 | `NoMemory` | reclaim/retry 后仍没有满足 size/align/地址约束的 section | 由调用方决定返回或终止操作 |
@@ -171,15 +172,15 @@ Buddy、Slab、统计和所有权代码在 x86_64、AArch64、RISC-V 64 与 Loon
 | 差异 | x86_64 | AArch64 | RISC-V 64 | LoongArch64 |
 | --- | --- | --- | --- | --- |
 | section 虚拟地址来源 | 内核重定位后的物理线性映射 | `PAGE_OFFSET` 线性映射 | `PAGE_OFFSET` 线性映射 | RAM 直接映射窗口 |
-| Dma32 物理判断 | 去除 `PHYS_VIRT_OFFSET` | 识别镜像、每 CPU 区和普通线性地址 | 识别重定位与线性地址 | `addrspace::to_phys()` 去除 DMW 编码 |
+| PA 区段注册所用的地址转换 | 去除 `PHYS_VIRT_OFFSET` | 识别镜像、每 CPU 区和普通线性地址 | 识别重定位与线性地址 | `addrspace::to_phys()` 去除 DMW 编码 |
 | 当前 CPU Slab | local APIC id 对应 per-CPU area | MPIDR 对应 per-CPU area | hart id 对应 per-CPU area | core id 对应 per-CPU area |
 | 非一致 DMA 后续处理 | 通常硬件一致 | 平台执行 cache clean/invalidate | 由平台 cache capability 决定 | 当前平台执行数据屏障 |
 
-这些差异不会产生四套 allocator。若物理地址转换错误，Dma32 筛选和 section metadata 地址都会错误，应修复平台转换，而不是在 Buddy 中增加架构条件分支。
+这些差异不会产生四套 allocator。若物理地址转换错误，PA 区段索引和受限请求都会得到错误结果，应修复平台转换，而不是在 Buddy 中增加架构条件分支。
 
 ## 6. 分配计算实例
 
-运行时分配器的可用容量、内部碎片和地址约束都可以从输入 region、页数、对齐和是否走 DMA32 入口直接计算。下面的实例对应 `buddy-slab-allocator` 当前 4 KiB page、2 MiB managed-heap 对齐和固定 size class 实现。
+运行时分配器的可用容量、内部碎片和地址约束都可以从输入 region、页数、PA/VA 对齐和 PA 窗口直接计算。下面的实例对应 `buddy-slab-allocator` 当前 4 KiB page、2 MiB managed-heap 对齐和固定 size class 实现。
 
 ### 6.1 区段前缀计算
 

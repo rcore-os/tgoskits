@@ -20,7 +20,7 @@ sidebar_label: "源码结构"
 | `memory/memory_addr/` | `ax-memory-addr` | 主机物理地址、虚拟地址、区间和页对齐 | `PhysAddr`、`VirtAddr`、`AddrRange` |
 | `components/kernutil/src/memory.rs` | `kernutil::memory` | 启动内存描述符类型与区间覆盖判定 | `MemoryDescriptor`、`MemoryType`、`RangeOp`（`overwritable()`/`mergeable()`） |
 | `memory/ranges-ext/src/lib.rs` | `ranges-ext` | 固定容量区间容器的合并与冲突处理 | `VecOp::merge_add()`、`RangeError` |
-| `memory/ax-alloc/` | `ax-alloc` | 运行时页、内核堆、全局分配器和统计 | `global_init()`、`global_add_memory()`、`alloc_pages()` |
+| `memory/ax-alloc/` | `ax-alloc` | 运行时页、内核堆、全局分配器和统计 | `global_init()`、`allocate_pages(PageRequest)`、`OwnedPages` |
 | `memory/buddy-slab-allocator/` | `buddy-slab-allocator` | 多段 Buddy 与每 CPU Slab 算法 | `GlobalAllocator`，仅供 `ax-alloc` 集成 |
 | `memory/page-table-generic/` | `page-table-generic` | 无架构选择的递归页表遍历和页帧契约 | `FrameAllocator`、`TableMeta`、`PageTable` |
 | `components/axcpu/src/paging.rs`、`src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | `axcpu` | 主机页表项、几何常量和本 CPU 失效 | `MappingFlags`、`ArchPagingMeta`、`A64Pte`/`Rv64Pte`/`X64Pte`/`La64Pte` |
@@ -99,7 +99,7 @@ firmware entry
   -> axplat-dyn::mem
   -> axhal::mem::memory_regions()
   -> axruntime::init_allocator()
-  -> ax_alloc::global_init() + global_add_memory()
+  -> ax_alloc::global_init() + global_add_memory_compact()
   -> ax_alloc::init_percpu_slab(cpu_id)
 ```
 
@@ -113,7 +113,7 @@ firmware entry
 | --- | --- | --- |
 | Rust 小对象 | `GlobalAlloc::alloc()` → `ax-alloc` → 当前 CPU Slab | 同一布局进入 Slab；跨 CPU 释放排入 owner 的 remote-free 链 |
 | Rust 大对象 | `GlobalAlloc::alloc()` → `ax-alloc` → Buddy | 根据原 `Layout` 归还 Buddy |
-| 显式页 | `global_allocator().alloc_pages(num, align, UsageKind)` → Buddy section | `GlobalPage::drop()` 固定归还 `UsageKind::Global`；其他 owner 调用对称 `dealloc_pages()` |
+| 显式页 | `global_allocator().allocate_pages(PageRequest)` → Buddy section | `OwnedPages` 以原用途及实际块归还；裸页由接收方显式释放 |
 | 页表页 | 策略层 provider → `ax-alloc` | 页表销毁时由同一 provider 释放 |
 | Starry 匿名页 | 缺页 backend → `ax-alloc` → 页表映射 → RSS 记账 | 解除页表映射、撤销记账、最后归还物理页 |
 | 客户机 RAM | `axaddrspace` backend → `ax-alloc` → 第二阶段页表 | 客户机解除映射或虚拟机销毁 |
