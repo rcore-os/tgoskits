@@ -252,9 +252,9 @@ fn for_each_boot_ram_segment(
 /// every page that touches the descriptor: rounded down, rounded up with
 /// checked arithmetic, then clipped to `range` so the outer RAM boundaries and
 /// the coverage of the previous whole-range mapping stay exactly as they were. This
-/// normalizes only the ownership boundary used by this classification; the
-/// recorded descriptor and the no-map removal that already ran on `range` are
-/// untouched.
+/// normalizes only the ownership boundary used by this classification. The
+/// recorded descriptor is untouched, and excluding no-map or device windows is
+/// the caller's responsibility: this helper only sees the reduced `range`.
 fn owned_pages(
     descriptor: &MemoryDescriptor,
     range: &Range<usize>,
@@ -264,6 +264,11 @@ fn owned_pages(
         return None;
     }
     let owned = descriptor.range();
+    // An empty or inverted descriptor owns no page, even when either rounding
+    // direction would otherwise expand it into one.
+    if owned.is_empty() {
+        return None;
+    }
     // Rounding down cannot overflow; clipping keeps the outer start.
     let start = (owned.start / page_size * page_size).max(range.start);
     // Rounding up is checked, and the outer range wins at the tail: an end that
