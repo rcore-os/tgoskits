@@ -4,7 +4,7 @@ use core::ops::ControlFlow;
 
 use ax_fs_ng::{
     BlockFilesystemType, DefaultLinkResolver, FsContext, LinkResolver, ResolveFlags,
-    file::OpenOptions,
+    file::{FileDataHandle, OpenOptions},
 };
 use axfs_ng_vfs::{AllowAllPolicy, DirectoryCursor, Mountpoint, NodePermission};
 
@@ -36,12 +36,10 @@ fn resident_loop_ext4_scoped_create_publishes_the_opened_object() {
             opened.set_len(bytes.len() as u64).unwrap();
             assert_eq!(opened.write_at(&bytes[..], 0).unwrap(), bytes.len());
         }
-        let binding = opened
-            .resident_loop_binding(false)
-            .expect("actual native resident storage");
-        let filesystem = ax_fs_ng::vfs::new_filesystem_from_resident_loop(
-            opened,
-            binding.endpoint(),
+        let data = FileDataHandle::from_prepared_backing(&image_handle).unwrap();
+        let filesystem = ax_fs_ng::vfs::new_filesystem_from_file(
+            data,
+            "resident-image".into(),
             BlockFilesystemType::new("ext4"),
             false,
         )

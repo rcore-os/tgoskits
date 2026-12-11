@@ -15,6 +15,16 @@ pub const MAX_PACKET_RECORD: usize = 1 << 17;
 
 /// I/O selected when an operating system opens a special inode.
 pub trait OpenedFileIo: Send + Sync {
+    /// Captures an already established immutable data binding.
+    ///
+    /// Never return an endpoint that may acquire or switch its backing later.
+    /// Retain this open's actual lifetime lease in the returned handle; default
+    /// providers cannot certify this contract. Preparation may take a binding
+    /// lock, but subsequent handle I/O must not enter it or resolve paths.
+    fn prepare_data(self: Arc<Self>) -> VfsResult<super::FileDataHandle> {
+        Err(VfsError::OperationNotSupported)
+    }
+
     fn len(&self) -> VfsResult<u64>;
     fn is_empty(&self) -> VfsResult<bool> {
         self.len().map(|len| len == 0)
@@ -62,17 +72,6 @@ pub enum FileBackend {
 }
 
 impl FileBackend {
-    /// Pins this exact native resident backing for a loop binding.
-    ///
-    /// Unknown storage, overlay and arbitrary opened providers return None.
-    /// The bool supplies initial loop permissions, not an independence claim.
-    pub fn resident_loop_binding(
-        &self,
-        read_only: bool,
-    ) -> Option<super::super::ResidentLoopBinding> {
-        super::super::ResidentLoopBinding::acquire(self, read_only)
-    }
-
     pub(crate) fn new_direct(location: Location) -> Self {
         Self::Direct(location)
     }
