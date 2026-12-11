@@ -99,6 +99,23 @@ static long page_tables_kb(void)
     return value;
 }
 
+static long meminfo_kb(const char *key)
+{
+    FILE *file = fopen("/proc/meminfo", "r");
+    if (file == NULL)
+        return -1;
+    char line[256];
+    long value = -1;
+    size_t key_len = strlen(key);
+    while (fgets(line, sizeof(line), file) != NULL) {
+        if (strncmp(line, key, key_len) == 0 &&
+            sscanf(line + key_len, " %ld kB", &value) == 1)
+            break;
+    }
+    fclose(file);
+    return value;
+}
+
 static long kexec_file_load(int kernel, int initrd, unsigned long cmdline_len,
                             const char *cmdline, long flags)
 {
@@ -224,12 +241,25 @@ int main(int argc, char **argv)
 
     CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
           "load without an initrd when NO_INITRAMFS is set");
+    long ready_free = meminfo_kb("MemFree:");
+    long ready_tables = page_tables_kb();
     CHECK(kexec_file_load(target_fd, -1, 1, (const char *)1,
                           KEXEC_FILE_NO_INITRAMFS) == -1,
           "a failed replacement is rejected");
     expect_errno("failed replacement returns EFAULT", EFAULT);
+    long failed_free = meminfo_kb("MemFree:");
+    long failed_tables = page_tables_kb();
     CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
           "failed replacement keeps the previous Ready image");
+    long unloaded_free = meminfo_kb("MemFree:");
+    long unloaded_tables = page_tables_kb();
+    printf("Ready memory: free %ld -> %ld -> %ld, tables %ld -> %ld -> %ld\n",
+           ready_free, failed_free, unloaded_free, ready_tables, failed_tables,
+           unloaded_tables);
+    CHECK(failed_free == ready_free && failed_tables == ready_tables,
+          "failed replacement drops only its candidate");
+    CHECK(unloaded_free > failed_free || unloaded_tables < failed_tables,
+          "unload releases the retained Ready image");
 
     int bad_kernel = open("/etc/passwd", O_RDONLY | O_CLOEXEC);
     CHECK(bad_kernel >= 0, "open a non-ELF kernel candidate");
