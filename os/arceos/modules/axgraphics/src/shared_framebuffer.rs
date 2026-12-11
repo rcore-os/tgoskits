@@ -103,6 +103,17 @@ impl SharedFramebuffer {
         PhysAddrRange::from_start_size(self.physical_start, self.storage.mapped_len())
     }
 
+    /// The page owner behind [`Self::physical`] and [`Self::cpu_address`].
+    ///
+    /// A consumer that publishes those addresses in another address space keeps
+    /// this owner for as long as the last alias can still reach the bytes,
+    /// including a page-table entry and its TLB retirement. The owner supplies
+    /// the extent and the cache attributes; this accessor adds no second owner
+    /// and no other view of the same pages.
+    pub fn shared_buffer(&self) -> Arc<SharedBuffer> {
+        Arc::clone(&self.storage)
+    }
+
     /// A raw kernel CPU address of the retained shared bytes. Only use it
     /// with bounded operations that support concurrent external accesses.
     /// Do not form Rust references or slices of this storage.

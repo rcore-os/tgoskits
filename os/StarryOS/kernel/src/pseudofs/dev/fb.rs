@@ -1,10 +1,10 @@
 use alloc::sync::Arc;
-use core::any::Any;
 
 use ax_display::PixelFormat;
 use ax_graphics::{MappableBacking, SharedFramebuffer};
 use ax_runtime::hal::cpu::user::user_copy;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
+use dma_api::CpuMemoryType;
 
 use crate::{
     device::DeviceDriver,
@@ -108,16 +108,16 @@ impl FrameBufferMapping {
             Self::Compatibility(mapping) => mapping.physical(),
         }
     }
+}
 
-    fn uncached(&self) -> bool {
-        matches!(self, Self::Compatibility(_))
-    }
-
-    fn retainer(&self) -> Arc<dyn Any + Send + Sync> {
-        match self {
-            Self::Shared(mapping) => mapping.clone(),
-            Self::Compatibility(mapping) => mapping.clone(),
-        }
+/// Node cacheability of storage that a page owner published.
+///
+/// The owner is the only party that knows which attributes every alias of its
+/// bytes carries, so the node reports that attribute instead of deciding one.
+fn node_flags(memory_type: CpuMemoryType) -> NodeFlags {
+    match memory_type {
+        CpuMemoryType::WriteBack => NodeFlags::empty(),
+        CpuMemoryType::NonCacheable => NodeFlags::NON_CACHEABLE,
     }
 }
 
@@ -296,24 +296,40 @@ impl DeviceDriver for FrameBuffer {
     }
 
     fn shared_mapping(&self, offset: u64, length: u64) -> Option<SharedMapping> {
+        // The advertised window is checked before a path is chosen, so a request
+        // outside the node's memory keeps failing the way it always did. The
+        // native path below therefore only changes where a legal non-zero offset
+        // lands, not whether an illegal one is accepted.
         let end = offset.checked_add(length)?;
         if end > self.mapping.physical().size() as u64 {
             return None;
         }
-        let retainer = self.mapping.retainer();
-        Some(SharedMapping::linear(
-            self.mapping.physical(),
-            Some(retainer),
-            crate::mm::OffsetMode::Resolved,
-            self.mapping.uncached(),
-        ))
+        match &self.mapping {
+            // The native scanout is a page owner, so the plan takes its extent,
+            // its window and its cache attributes from that owner and keeps it
+            // anchored until the VMA and its TLB entries retire. The requested
+            // offset and length reach the plan through the `sys_mmap` placement
+            // this call was made from.
+            FrameBufferMapping::Shared(mapping) => {
+                Some(SharedMapping::write_back_buffer(mapping.shared_buffer()))
+            }
+            // The compatibility path names a device window that no page owner
+            // describes, so it keeps its resolved offsets and uncached attribute.
+            FrameBufferMapping::Compatibility(mapping) => Some(SharedMapping::linear(
+                mapping.physical(),
+                Some(mapping.clone()),
+                crate::mm::OffsetMode::Resolved,
+                true,
+            )),
+        }
     }
 
     fn flags(&self) -> NodeFlags {
-        if self.mapping.uncached() {
-            NodeFlags::NON_CACHEABLE
-        } else {
-            NodeFlags::empty()
+        match &self.mapping {
+            FrameBufferMapping::Shared(mapping) => {
+                node_flags(mapping.shared_buffer().cpu_memory_type())
+            }
+            FrameBufferMapping::Compatibility(_) => NodeFlags::NON_CACHEABLE,
         }
     }
 }
