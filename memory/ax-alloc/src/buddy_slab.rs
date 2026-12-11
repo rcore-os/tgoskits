@@ -761,6 +761,7 @@ fn block_constraints(
     PageConstraints {
         physical_range,
         physical_alignment: request.physical_alignment,
+        physical_alignment_offset: request.physical_alignment_offset,
         virtual_alignment: request.virtual_alignment,
     }
 }

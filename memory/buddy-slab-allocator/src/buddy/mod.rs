@@ -657,6 +657,7 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
             PageConstraints {
                 physical_range: None,
                 physical_alignment: PAGE_SIZE,
+                physical_alignment_offset: 0,
                 virtual_alignment: align,
             },
             PlacementPreference::LowestPhysical,
@@ -677,8 +678,9 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
     ///
     /// # Errors
     /// - [`AllocError::InvalidParam`] for an order above [`MAX_ORDER`], an
-    ///   alignment that is not a power of two of at least one page, or an empty
-    ///   physical range.
+    ///   alignment that is not a power of two of at least one page, a physical
+    ///   alignment remainder that is not a whole number of pages below its
+    ///   alignment, or an empty physical range.
     /// - [`AllocError::NoMemory`] when no free block satisfies the request,
     ///   including requests whose range and alignments cannot overlap.
     pub fn alloc_block(

@@ -13,6 +13,10 @@ use common::{HostRegion, buddy_section_in, init_global, virt_to_phys};
 
 const PAGE_SIZE: usize = 0x1000;
 const ALIGN_2M: usize = 2 * 1024 * 1024;
+/// Physical remainder grid of the offset tests: one page out of four.
+const OFFSET_ALIGN: usize = 4 * PAGE_SIZE;
+/// Requested remainder inside `OFFSET_ALIGN`.
+const OFFSET: usize = PAGE_SIZE;
 
 fn region_size(heap_size: usize) -> usize {
     heap_size + BuddyAllocator::<PAGE_SIZE>::required_meta_size(heap_size) + PAGE_SIZE * 4
@@ -32,6 +36,7 @@ fn constraints(range: Option<core::ops::Range<usize>>) -> PageConstraints {
     PageConstraints {
         physical_range: range,
         physical_alignment: PAGE_SIZE,
+        physical_alignment_offset: 0,
         virtual_alignment: PAGE_SIZE,
     }
 }
@@ -133,6 +138,7 @@ fn physical_and_virtual_alignment_are_independent() {
             PageConstraints {
                 physical_range: None,
                 physical_alignment: ALIGN_2M,
+                physical_alignment_offset: 0,
                 virtual_alignment: PAGE_SIZE,
             },
             PlacementPreference::LowestPhysical,
@@ -149,6 +155,7 @@ fn physical_and_virtual_alignment_are_independent() {
             PageConstraints {
                 physical_range: None,
                 physical_alignment: PAGE_SIZE,
+                physical_alignment_offset: 0,
                 virtual_alignment: ALIGN_2M,
             },
             PlacementPreference::LowestPhysical,
@@ -184,6 +191,7 @@ fn contradictory_range_and_alignment_report_no_memory() {
         PageConstraints {
             physical_range: Some(window),
             physical_alignment: 4 * PAGE_SIZE,
+            physical_alignment_offset: 0,
             virtual_alignment: PAGE_SIZE,
         },
         PlacementPreference::LowestPhysical,
@@ -201,6 +209,7 @@ fn invalid_requests_leave_the_allocator_untouched() {
     let mut invalid = PageConstraints {
         physical_range: None,
         physical_alignment: 3 * PAGE_SIZE,
+        physical_alignment_offset: 0,
         virtual_alignment: PAGE_SIZE,
     };
     assert_eq!(
@@ -218,6 +227,26 @@ fn invalid_requests_leave_the_allocator_untouched() {
         Some(AllocError::InvalidParam)
     );
     invalid.virtual_alignment = PAGE_SIZE;
+
+    // A physical remainder is only representable as whole pages below its own
+    // alignment; anything else would be silently rounded onto another grid.
+    invalid.physical_alignment = OFFSET_ALIGN;
+    invalid.physical_alignment_offset = OFFSET_ALIGN;
+    assert_eq!(
+        buddy
+            .alloc_block(0, invalid.clone(), PlacementPreference::LowestPhysical)
+            .err(),
+        Some(AllocError::InvalidParam)
+    );
+    invalid.physical_alignment_offset = PAGE_SIZE / 2;
+    assert_eq!(
+        buddy
+            .alloc_block(0, invalid.clone(), PlacementPreference::LowestPhysical)
+            .err(),
+        Some(AllocError::InvalidParam)
+    );
+    invalid.physical_alignment = PAGE_SIZE;
+    invalid.physical_alignment_offset = 0;
 
     let mut empty_range = invalid.clone();
     empty_range.physical_range = Some(physical_base..physical_base);
@@ -239,6 +268,7 @@ fn invalid_requests_leave_the_allocator_untouched() {
     let oversized = PageConstraints {
         physical_range: None,
         physical_alignment: PAGE_SIZE,
+        physical_alignment_offset: 0,
         virtual_alignment: PAGE_SIZE,
     };
     assert_eq!(
@@ -396,6 +426,7 @@ fn unreachable_residue_inside_a_one_page_window_reports_no_memory() {
         PageConstraints {
             physical_range: Some(window.clone()),
             physical_alignment: alignment_pages * PAGE_SIZE,
+            physical_alignment_offset: 0,
             virtual_alignment: PAGE_SIZE,
         },
         PlacementPreference::HighestPhysical,
@@ -408,6 +439,7 @@ fn unreachable_residue_inside_a_one_page_window_reports_no_memory() {
         PageConstraints {
             physical_range: Some(window),
             physical_alignment: alignment_pages * PAGE_SIZE,
+            physical_alignment_offset: 0,
             virtual_alignment: PAGE_SIZE,
         },
         PlacementPreference::LowestPhysical,
@@ -484,6 +516,7 @@ fn global_allocator_serves_and_releases_constrained_blocks() {
             PageConstraints {
                 physical_range: Some(window.clone()),
                 physical_alignment: PAGE_SIZE,
+                physical_alignment_offset: 0,
                 virtual_alignment: 2 * PAGE_SIZE,
             },
             PlacementPreference::HighestPhysical,
@@ -500,4 +533,117 @@ fn global_allocator_serves_and_releases_constrained_blocks() {
         allocator.managed_section(0).unwrap().free_pages,
         section.free_pages
     );
+}
+
+#[test]
+fn physical_offset_selects_a_shifted_grid_start() {
+    let mut region = HostRegion::new(region_size(64 * PAGE_SIZE), PAGE_SIZE);
+    let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
+    let (section, physical_base) = init_buddy(&mut buddy, &mut region);
+    let free_pages = buddy.free_pages();
+
+    // A page offset inside a four-page alignment leaves only one page in four as
+    // a legal start, and the same request still demands a two-page virtual
+    // start. The fixture relates the two spaces by an odd number of pages, so
+    // the shifted physical grid and the virtual grid stay satisfiable while
+    // remaining two different checks.
+    let block = buddy
+        .alloc_block(
+            0,
+            PageConstraints {
+                physical_range: None,
+                physical_alignment: OFFSET_ALIGN,
+                physical_alignment_offset: OFFSET,
+                virtual_alignment: 2 * PAGE_SIZE,
+            },
+            PlacementPreference::LowestPhysical,
+        )
+        .unwrap();
+    assert_eq!(block.physical_start() % OFFSET_ALIGN, OFFSET);
+    assert!(block.virtual_start().is_multiple_of(2 * PAGE_SIZE));
+    // SAFETY: the block was just allocated by this allocator and is released once.
+    unsafe { buddy.dealloc_block(block) };
+
+    // Only one page of a three-page window carries the requested remainder, so
+    // the shifted grid has to be reached by the candidate arithmetic instead of
+    // by taking the first page that fits the range.
+    let align_pages = OFFSET_ALIGN / PAGE_SIZE;
+    let first_congruent = (OFFSET / PAGE_SIZE + align_pages
+        - (physical_base / PAGE_SIZE) % align_pages)
+        % align_pages;
+    let window_start = physical_base + first_congruent.saturating_sub(1) * PAGE_SIZE;
+    let window = window_start..window_start + 3 * PAGE_SIZE;
+    let windowed = buddy
+        .alloc_block(
+            0,
+            PageConstraints {
+                physical_range: Some(window),
+                physical_alignment: OFFSET_ALIGN,
+                physical_alignment_offset: OFFSET,
+                virtual_alignment: PAGE_SIZE,
+            },
+            PlacementPreference::LowestPhysical,
+        )
+        .unwrap();
+    assert_eq!(
+        windowed.physical_start(),
+        physical_base + first_congruent * PAGE_SIZE
+    );
+    // The linear map relates both addresses through the section's own offset.
+    assert_eq!(
+        windowed.virtual_start(),
+        section.start + first_congruent * PAGE_SIZE
+    );
+    // SAFETY: the block was just allocated by this allocator and is released once.
+    unsafe { buddy.dealloc_block(windowed) };
+    assert_eq!(buddy.free_pages(), free_pages);
+}
+
+#[test]
+fn window_whose_offset_page_fails_virtual_alignment_reports_no_memory() {
+    let mut region = HostRegion::new(region_size(64 * PAGE_SIZE), PAGE_SIZE);
+    let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
+    let (section, physical_base) = init_buddy(&mut buddy, &mut region);
+    let free_pages = buddy.free_pages();
+
+    // The only page of this one-page window carries the requested physical
+    // remainder, so the virtual requirement decides the request. Deriving the
+    // virtual alignment from that page's own address makes the pair
+    // unsatisfiable without depending on the fixture's numeric map offset: the
+    // next power of two above the page's largest aligned divisor cannot divide
+    // it and is still a legal alignment of at least one base page.
+    let align_pages = OFFSET_ALIGN / PAGE_SIZE;
+    let first_congruent = (OFFSET / PAGE_SIZE + align_pages
+        - (physical_base / PAGE_SIZE) % align_pages)
+        % align_pages;
+    let physical_start = physical_base + first_congruent * PAGE_SIZE;
+    let virtual_start = section.start + first_congruent * PAGE_SIZE;
+    let virtual_alignment = 1usize
+        .checked_shl(virtual_start.trailing_zeros() + 1)
+        .expect("a window page must not be aligned to every power of two");
+    assert!(
+        !virtual_start.is_multiple_of(virtual_alignment),
+        "the window page must fail the virtual requirement",
+    );
+
+    let window = physical_start..physical_start + PAGE_SIZE;
+    // Both search directions have to agree, and neither may touch the heap.
+    for preference in [
+        PlacementPreference::LowestPhysical,
+        PlacementPreference::HighestPhysical,
+    ] {
+        let result = buddy.alloc_block(
+            0,
+            PageConstraints {
+                physical_range: Some(window.clone()),
+                physical_alignment: OFFSET_ALIGN,
+                physical_alignment_offset: OFFSET,
+                virtual_alignment,
+            },
+            preference,
+        );
+        assert_eq!(result.err(), Some(AllocError::NoMemory));
+    }
+    assert_eq!(buddy.free_pages(), free_pages);
+    assert_eq!(buddy.allocated_bytes(), 0);
 }
