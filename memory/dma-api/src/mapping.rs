@@ -285,6 +285,13 @@ pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
     /// meanwhile. It must run the real clean for the whole mapped range at the
     /// architecture's point of coherency, never a plain fence.
     ///
+    /// A device-write epoch needs the same clean for a different reason: a dirty
+    /// CPU line evicted after the device wrote would overwrite device data, so
+    /// those bytes have to reach memory before the device owns them. Cleaning
+    /// serves both cases; invalidating would discard CPU data the epoch has not
+    /// handed over yet, and no transition here promises that a CPU write racing
+    /// the device transfer keeps its bytes.
+    ///
     /// # Safety
     ///
     /// The caller holds the storage reservation of this epoch, passes an
@@ -306,6 +313,10 @@ pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
     /// writes is released, when the CPU memory is write-back and the device is
     /// non-coherent. It must run the real invalidate for the whole mapped range
     /// at the architecture's point of coherency, never a plain fence.
+    ///
+    /// The transition invalidates without writing back: a line the device
+    /// updated no longer holds only CPU data, so cleaning it here would publish
+    /// stale bytes over the device's.
     ///
     /// # Safety
     ///

@@ -380,9 +380,10 @@ impl DirectAttachment {
 // windows, in logical order, with no hole, alias or bounce copy, and the list is
 // immutable. The reported cache attributes are the owner's own write-back frames
 // whose every CPU alias the constructor had to prove canonical. The cache hooks
-// run the platform's real data-cache operations at the point of coherency, never
-// a barrier, and the gate is the single one the owner publishes. No Rust
-// reference or slice over the bytes is created here.
+// run the platform's real data-cache maintenance over full lines of pages this
+// owner holds and leave publication and completion ordering to the caller; a
+// barrier never stands in for maintenance. The gate is the single one the owner
+// publishes, and no Rust reference or slice over the bytes is created here.
 unsafe impl DmaSharedMappingBacking for DirectAttachment {
     fn device(&self) -> &DeviceDma {
         &self.device
@@ -407,19 +408,38 @@ unsafe impl DmaSharedMappingBacking for DirectAttachment {
     }
 
     unsafe fn sync_for_device(&self, _direction: DmaDirection) {
-        // Publish CPU-written bytes before the device reads them. A clean keeps
-        // the dirty data instead of dropping it, which is the only transition
-        // that stays correct while an ungated CPU alias may still write. The
-        // pool derives when this runs, so a coherent device never reaches it.
+        // Bring CPU-written bytes to memory before the device reaches them, and
+        // do it the same way for every direction:
+        // - a device read must observe what the CPU wrote;
+        // - a device write would be overwritten by a dirty line evicted
+        //   afterwards, so those lines have to reach memory first.
+        // Cleaning never discards CPU data, which is why it is the only correct
+        // transition here. The backend issues the real operation at the point of
+        // coherency and, on AArch64, its own completion barrier; publishing the
+        // device address stays with the caller.
+        //
+        // Beside a CPU alias that does not take the gate this hook is memory
+        // safe, and nothing more: it maintains only whole cache lines of pages
+        // this owner holds, touches no unrelated line and forms no Rust
+        // reference or `&mut` over the bytes. It does not widen the ABI's data
+        // protocol, so a CPU write racing the transfer is owned by neither side
+        // and may be lost; the request this hook prepares is the only handover
+        // boundary.
         self.maintain(DCacheOp::Clean);
     }
 
-    unsafe fn sync_for_cpu(&self, _direction: DmaDirection) {
-        // Device updates just ended and their bytes are in memory: drop the CPU
-        // copies so the next access cannot read a stale line. The device wrote
-        // only what the caller published, and any CPU-written byte of this range
-        // was cleaned before the epoch, so nothing unwritten is lost. The pool
-        // never runs this for a device read.
+    unsafe fn sync_for_cpu(&self, direction: DmaDirection) {
+        // Only an epoch that may contain device writes has bytes to read back. A
+        // read-only epoch ended without any device update, so inventing an
+        // invalidate here would drop CPU dirty lines nobody handed over.
+        if direction == DmaDirection::ToDevice {
+            return;
+        }
+        // Bytes the device did not update survive because the epoch's start
+        // cleaned them to memory, and this transition discards only CPU copies.
+        // It must not clean: writing a stale line back would overwrite what the
+        // device put there. The caller's completion evidence, not this hook,
+        // proves the device stopped.
         self.maintain(DCacheOp::Invalidate);
     }
 }
