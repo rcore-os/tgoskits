@@ -66,6 +66,25 @@ yarn build
 yarn serve
 ```
 
+### 复现 PR 文档检查
+
+从仓库根目录执行（与 CI 一致使用 Node.js 24、Yarn Classic 和 uv 管理的 Python 3.13）：
+
+```bash
+corepack enable
+yarn --cwd docs install --frozen-lockfile
+yarn --cwd docs test
+uv run --python 3.13 --no-project --with-requirements docs/tests/publisher-requirements.txt \
+  python3 -m pytest scripts/test/test_ci_perf_dashboard.py scripts/test/test_ci_perf_pages.py -q
+yarn --cwd docs build
+yarn --cwd docs playwright-core install --with-deps chromium
+yarn --cwd docs test:browser
+```
+
+普通 `yarn test` 不启动浏览器。浏览器入口需要 Bash、GNU `timeout` 和 `curl`；它检查两个路由产物一致，启动并清理本机生产预览，用固定的测试历史数据验证图例、比较结果和 CSV。端口冲突时设置 `BENCHMARK_PORT`，预览另一个已构建目录时设置 `BENCHMARK_BUILD_DIR`（例如先运行 `yarn --cwd docs build --out-dir /path/to/build`）。已有 Chromium 时可设 `BENCHMARK_CHROMIUM`，已有 Playwright 时可设 `BENCHMARK_PLAYWRIGHT`，两者均使用绝对路径。也可为既有预览显式设置 `BENCHMARK_URL`，按 `tests/benchmark-legend.browser.test.cjs` 文件头的命令直接运行用例。
+
+GitHub Actions 中打开 PR 的 **Docs PR / Verify Docs and benchmark dashboard**，核对 **Verify tested revision** 输出与 PR 当前 head SHA 一致，并检查单测、Python、构建和浏览器步骤的日志及测试计数。该工作流只验证，不部署 Pages；本地运行不能替代该 SHA 的 Actions 记录。
+
 ## 目录结构
 
 常用目录和文件如下：
