@@ -15,11 +15,11 @@ use core::sync::atomic::AtomicUsize;
 use core::{
     any::Any,
     fmt::Debug,
+    num::NonZeroUsize,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use ax_alloc::GlobalPage;
-use ax_hal::mem::virt_to_phys;
+use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -57,7 +57,7 @@ struct BpfPerfEventState {
     /// Weak handle to the contiguous pages backing the ringbuf. The strong
     /// ref(s) live in the user VMA(s); `strong_count() > 0` means a live
     /// mapping still exists.
-    pages: Option<Weak<GlobalPage>>,
+    pages: Option<Weak<OwnedPages>>,
 }
 
 impl BpfPerfEventState {
@@ -170,7 +170,7 @@ impl BpfPerfOutput {
 /// non-sleeping output state plus a poll set so readers can wait for records.
 ///
 /// Ownership model: the user VMA owns the ringbuf pages via the strong
-/// `Arc<GlobalPage>` threaded into the shared mapping's backing owner;
+/// `Arc<OwnedPages>` threaded into the shared mapping's backing owner;
 /// the shared output state keeps only a `Weak`. Consequences:
 ///
 /// * UAF safety — the pages outlive `close(perf_fd)` (which drops this
@@ -397,11 +397,20 @@ impl PerfEventOps for BpfPerfEventWrapper {
         if num_pages < 2 || !(num_pages - 1).is_power_of_two() {
             return Err(StarryError::InvalidInput);
         }
-        let mut pages = GlobalPage::alloc_contiguous(num_pages, PAGE_SIZE_4K)
+        // A ring smaller than one page has no pages to request; the allocator
+        // refuses an empty request exactly as it did before.
+        let page_count = NonZeroUsize::new(num_pages).ok_or(StarryError::NoMemory)?;
+        let mut pages = global_allocator()
+            .allocate_pages(PageRequest::contiguous(page_count, UsageKind::Global))
             .map_err(|_| StarryError::NoMemory)?;
+        // Zero before the ring is handed to the VMA anchor below; the owner is
+        // still the only writer while the ABI header is initialized.
         pages.zero();
-        let kvirt = pages.start_vaddr();
-        let paddr = virt_to_phys(kvirt);
+        // A contiguous request is served by one block, so a single segment
+        // carries both the kernel address and the physical address.
+        let segment = pages.contiguous_segment().ok_or(StarryError::BadState)?;
+        let kvirt = segment.virtual_start;
+        let paddr = segment.physical_start;
         let pages = Arc::new(pages);
 
         let mut state = self.state.lock_irqsave();
