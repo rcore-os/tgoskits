@@ -132,6 +132,17 @@ fn setup_page_table() -> anyhow::Result<()> {
             crate::mem::MemoryType::PerCpuData => "PerCpu",
             crate::mem::MemoryType::BootData => "BootData",
             crate::mem::MemoryType::BootReclaimable => "BootReclaimable",
+            crate::mem::MemoryType::ReservedNoMap => {
+                // Firmware requires this range to stay unmapped. The boot map
+                // enumerates descriptors only, so skipping these leaves is the
+                // complete exclusion for both the identity and direct windows.
+                println!(
+                    "x86_64 keeps firmware no-map range {:#x}..{:#x} unmapped",
+                    region.physical_start,
+                    region.physical_start + region.size_in_bytes
+                );
+                continue;
+            }
         };
 
         let pte = PteConfig {
@@ -170,6 +181,16 @@ fn setup_page_table() -> anyhow::Result<()> {
     }
 
     let lapic_base = (unsafe { rdmsr(x86::msr::IA32_APIC_BASE) } as usize) & !(page_size() - 1);
+    if let Some(range) = crate::mem::memory_map()
+        .iter()
+        .filter(|region| region.memory_type == crate::mem::MemoryType::ReservedNoMap)
+        .map(|region| region.physical_start..region.physical_start + region.size_in_bytes)
+        .find(|range| range.contains(&lapic_base))
+    {
+        // The local APIC must be reachable to start secondary CPUs, so the
+        // firmware claim and the boot requirement cannot both hold.
+        anyhow::bail!("LAPIC page {lapic_base:#x} lies in the firmware no-map range {range:#x?}");
+    }
     let lapic_mapped = crate::mem::memory_map().iter().any(|region| {
         let start = region.physical_start;
         let end = start.saturating_add(region.size_in_bytes);
