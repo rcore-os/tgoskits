@@ -965,6 +965,11 @@ mod tests {
 
     #[test]
     fn the_periodic_boundary_moves_the_start_inside_the_owner() {
+        // Every owner below starts at one leaf-aligned address and carries the phase
+        // through the translation instead, which is the only way a real owner is
+        // placed; each boundary is one a real request could carry, which is the
+        // precondition `validate_request` applies to it.
+        //
         // A transfer of 0x1800 bytes that starts one page into an 8 KiB period would
         // cross the period end, so the run starts at the next boundary instead.
         let mut crossing = request(2, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
@@ -973,6 +978,11 @@ mod tests {
             offset: PAGE_SIZE_4K,
             length: nz(0x1800),
         });
+        assert!(
+            crossing
+                .physical_boundary
+                .is_some_and(|boundary| boundary.is_valid_for(0x2000))
+        );
         assert_eq!(
             place(LEAF_PAGES.get(), PHYS, VIRT, &crossing),
             SubRun::Fits(PAGE_SIZE_4K)
@@ -984,23 +994,34 @@ mod tests {
         let mut accepted = request(LEAF_PAGES.get(), PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
         accepted.physical_boundary = Some(PhysicalBoundary {
             period: nz(0x4000),
-            offset: 0,
+            offset: 0x3000,
             length: nz(PAGE_SIZE_4K),
         });
+        assert!(
+            accepted
+                .physical_boundary
+                .is_some_and(|boundary| boundary.is_valid_for(0x20_0000))
+        );
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS + 0x3000, VIRT, &accepted),
+            place(LEAF_PAGES.get(), PHYS, VIRT, &accepted),
             SubRun::Fits(0)
         );
 
-        // A refused phase still moves forward inside the same owner.
-        let mut refused = request(1, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
+        // A refused phase still moves forward inside the same owner. Three pages carry
+        // the 0x3000-byte transfer this boundary describes.
+        let mut refused = request(3, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
         refused.physical_boundary = Some(PhysicalBoundary {
             period: nz(0x4000),
-            offset: 0,
+            offset: 0x2000,
             length: nz(0x3000),
         });
+        assert!(
+            refused
+                .physical_boundary
+                .is_some_and(|boundary| boundary.is_valid_for(0x3000))
+        );
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS + 0x2000, VIRT, &refused),
+            place(LEAF_PAGES.get(), PHYS, VIRT, &refused),
             SubRun::Fits(0x2000)
         );
     }
