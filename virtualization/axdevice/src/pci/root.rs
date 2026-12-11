@@ -205,48 +205,32 @@ impl PciConfigWriteTransaction {
     /// A control owner calls this before it closes endpoint access for this
     /// transition: it reports whether the root still holds this exact
     /// reservation, whether the endpoint route recorded here is still the
-    /// function's admitted binding, and whether the committed config this
-    /// intent was prepared from is still the root's committed state. Commit and
-    /// cancel remain authoritative; this check only lets a publisher refuse a
-    /// stale intent before it touches an endpoint.
+    /// function's current binding, and whether the committed config this intent
+    /// was prepared from is still the root's committed state.
+    ///
+    /// This is advisory. [`Self::commit`] repeats every check under the root
+    /// state lock that publishes, so a stale intent cannot be committed by
+    /// passing this early check first. Closing endpoint admissions is not a
+    /// state change either: a pause keeps the same binding and admission epoch,
+    /// so a paused intent still validates, while a reset, stop, or rebind does
+    /// not. Endpoint quiescence is the control owner's separate proof; nothing
+    /// here claims it.
     ///
     /// # Errors
     ///
     /// Returns [`PciError::ConfigTransitionExpired`] when a reset, unbind,
     /// later transition, or another root invalidated this intent.
     pub(crate) fn recheck(&self) -> PciResult {
-        let state = self.state.lock_irqsave();
-        if !state.transition_matches(self.bdf, self.id) {
-            return Err(self.expired());
+        if self
+            .state
+            .lock_irqsave()
+            .prepared_transition_matches(self)
+            .is_some()
+        {
+            Ok(())
+        } else {
+            Err(self.expired())
         }
-        let Some(function_index) = state.function_index(self.bdf) else {
-            return Err(self.expired());
-        };
-        let route_is_current = state.bindings.get(&self.bdf).is_some_and(|binding| {
-            *binding == self.route && binding.snapshot_if_admitted().is_some()
-        });
-        if !route_is_current {
-            return Err(self.expired());
-        }
-        // While the root holds the reservation no other writer can publish this
-        // function's config, so a changed committed state proves this intent no
-        // longer describes the root it would publish into.
-        let baseline_intact = match self.change {
-            PciConfigWriteChange::Command { committed, .. } => {
-                let published = state.functions[function_index].command_state();
-                published.memory_space_enable() == committed.memory_space_enable()
-                    && published.bus_master_enable() == committed.bus_master_enable()
-                    && published.interrupt_disable() == committed.interrupt_disable()
-            }
-            PciConfigWriteChange::Bar { bar, committed, .. } => state.functions[function_index]
-                .bars()
-                .get(usize::from(bar.value()))
-                .is_some_and(|bar| bar.committed_address() == committed),
-        };
-        if !baseline_intact {
-            return Err(self.expired());
-        }
-        Ok(())
     }
 
     fn expired(&self) -> PciError {
@@ -256,13 +240,8 @@ impl PciConfigWriteTransaction {
     }
 
     pub(crate) fn commit(mut self) -> PciResult {
-        let commit = self
-            .commit
-            .take()
-            .ok_or_else(|| PciError::ConfigTransitionExpired {
-                function: self.bdf.to_string(),
-            })?;
-        let result = commit_config_transition(&self.state, self.bdf, self.id, commit);
+        let commit = self.commit.take().ok_or_else(|| self.expired())?;
+        let result = commit_config_transition(&self, commit);
         self.resolved = result.is_ok();
         result
     }
@@ -921,8 +900,10 @@ impl PciRootState {
     ///
     /// Pending config transitions are owned by their transaction guard while
     /// the corresponding routed callback lease is alive. Removing the root
-    /// route blocks new accesses, but must not expire that in-flight
-    /// transition; commit or cancellation removes the reservation later.
+    /// route blocks new accesses and makes a later publication of that
+    /// in-flight transition expire, because its recorded route identity no
+    /// longer matches the function; the reservation itself stays owned by its
+    /// guard until it commits or cancels.
     pub(crate) fn unbind_route_for_binding(&self, route: &EndpointRouteToken) {
         let device = route.device_id();
         let binding_generation = route.binding_generation();
@@ -1075,23 +1056,16 @@ fn begin_config_transition(
 /// Publishing itself cannot fail: both commit steps only write the prepared
 /// bytes or BAR route into the function they were prepared from.
 fn commit_config_transition(
-    state: &RawSpinLock<RootState>,
-    bdf: PciBdf,
-    id: ConfigTransitionId,
+    intent: &PciConfigWriteTransaction,
     commit: ConfigWriteCommit,
 ) -> PciResult {
-    let mut state = state.lock_irqsave();
-    if !state.transition_matches(bdf, id) {
-        return Err(PciError::ConfigTransitionExpired {
-            function: bdf.to_string(),
-        });
-    }
-    let function_index = state
-        .function_index(bdf)
-        .ok_or_else(|| PciError::UnknownFunction {
-            function: bdf.to_string(),
-        })?;
-    state.pending_config_transitions.remove(&bdf);
+    let mut state = intent.state.lock_irqsave();
+    // Validation and publication share one lock acquisition, so no reset,
+    // unbind, superseding revision, or baseline change can slip between them.
+    let Some(function_index) = state.prepared_transition_matches(intent) else {
+        return Err(intent.expired());
+    };
+    state.pending_config_transitions.remove(&intent.bdf);
     match commit {
         ConfigWriteCommit::Command(transaction) => {
             state.functions[function_index].commit_command_write(transaction)
@@ -1164,6 +1138,43 @@ impl RootState {
         self.pending_config_transitions
             .get(&bdf)
             .is_some_and(|pending| pending.id == id)
+    }
+
+    /// Authoritative check of one prepared transition against this state.
+    ///
+    /// Returns the owning function index only when all three hold: the id still
+    /// names that function's reservation, the function's current binding is
+    /// still the endpoint route the intent recorded, and the committed baseline
+    /// the intent was prepared from is unchanged.
+    ///
+    /// A closed admission is not a difference: pausing a root closes admissions
+    /// in place and keeps the same binding and admission epoch, which is the
+    /// state a delayed publication is meant to run in. Reset replaces the
+    /// token, and stop or unbind removes the binding, so those never match.
+    fn prepared_transition_matches(&self, intent: &PciConfigWriteTransaction) -> Option<usize> {
+        if !self.transition_matches(intent.bdf, intent.id) {
+            return None;
+        }
+        if self.bindings.get(&intent.bdf) != Some(&intent.route) {
+            return None;
+        }
+        let function_index = self.function_index(intent.bdf)?;
+        // While the root holds the reservation no other writer can publish this
+        // function's config, so a changed committed state proves the intent no
+        // longer describes the root it would publish into.
+        let baseline_intact = match intent.change {
+            PciConfigWriteChange::Command { committed, .. } => {
+                let published = self.functions[function_index].command_state();
+                published.memory_space_enable() == committed.memory_space_enable()
+                    && published.bus_master_enable() == committed.bus_master_enable()
+                    && published.interrupt_disable() == committed.interrupt_disable()
+            }
+            PciConfigWriteChange::Bar { bar, committed, .. } => self.functions[function_index]
+                .bars()
+                .get(usize::from(bar.value()))
+                .is_some_and(|bar| bar.committed_address() == committed),
+        };
+        baseline_intact.then_some(function_index)
     }
 
     fn bar_address_available(

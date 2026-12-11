@@ -579,7 +579,10 @@ impl PciRootBinding {
             } => self.dispatch_legacy(&token, false, |endpoint, _context| {
                 endpoint.notify_bar_relocated(bar, gpa, revision)
             }),
-            PciConfigWriteOutcome::Delayed(intent) => self.publish_delayed_config_write(intent),
+            PciConfigWriteOutcome::Delayed(intent) => self
+                .publish_delayed_config_write(intent, |route, dma_enabled, notify| {
+                    self.dispatch_legacy(route, dma_enabled, notify)
+                }),
         }
     }
 
@@ -678,18 +681,23 @@ impl PciRootBinding {
             } => self.dispatch_with_context(&token, false, context, |endpoint, _context| {
                 endpoint.notify_bar_relocated(bar, gpa, revision)
             }),
-            PciConfigWriteOutcome::Delayed(intent) => self.publish_delayed_config_write(intent),
+            PciConfigWriteOutcome::Delayed(intent) => {
+                self.publish_delayed_config_write(intent, |route, dma_enabled, notify| {
+                    self.dispatch_with_context(route, dma_enabled, context, notify)
+                })
+            }
         }
     }
 
     /// Prepares one config-space write for the caller's control owner.
     ///
-    /// Preparation runs entirely inside the root: it never calls an endpoint
-    /// callback, never publishes the committed config or decode route, and
-    /// returns no per-BDF writer guard, route admission, or `DeviceContext`. A
-    /// transition that needs delayed publication comes back as
-    /// [`PciConfigWriteOutcome::Delayed`], an owned intent that can be moved to
-    /// another execution context and that cancels its reservation when dropped.
+    /// Preparation runs entirely inside the root and returns no per-BDF writer
+    /// guard, route admission, or `DeviceContext`. A write that needs no
+    /// endpoint approval is already complete here, exactly as before. A
+    /// transition that needs delayed publication is the only case that comes
+    /// back unpublished, as [`PciConfigWriteOutcome::Delayed`]: the intent
+    /// keeps the committed config and decode route in place, can be moved to
+    /// another execution context, and cancels its reservation when dropped.
     ///
     /// The caller must already hold this function's config writer lock
     /// ([`Self::acquire_config_write_lock`]); the returned intent never retains
@@ -711,35 +719,51 @@ impl PciRootBinding {
     /// Delivers one delayed config transition to its endpoint and publishes it.
     ///
     /// This is the synchronous consumer kept until the VM control plane takes
-    /// over publication. It first re-validates the intent, then notifies the
-    /// endpoint through the recorded route identity, and only publishes the
-    /// root-owned config or decode route after the endpoint accepts the
-    /// transition. Publication stays inside the routed callback boundary so it
-    /// happens before the endpoint's route claim is released. A dropped intent
-    /// cancels the reservation instead.
-    fn publish_delayed_config_write(&self, intent: PciConfigWriteTransaction) -> DeviceResult {
+    /// over publication. `dispatch` selects the dispatcher its caller already
+    /// uses, so the plain config path keeps [`Self::dispatch_legacy`] and the
+    /// authenticated guest path keeps [`Self::dispatch_with_context`] and its
+    /// routed `DeviceContext`. The endpoint is notified through the recorded
+    /// route identity, and the root-owned config or decode route is published
+    /// only after the endpoint accepts the transition, still inside the routed
+    /// callback boundary so publication happens before the endpoint's route
+    /// claim is released. A dropped intent cancels the reservation instead.
+    fn publish_delayed_config_write(
+        &self,
+        intent: PciConfigWriteTransaction,
+        dispatch: impl FnOnce(
+            &EndpointRouteToken,
+            bool,
+            &mut dyn FnMut(&Arc<dyn PciFunction>, &mut dyn PciEndpointContext) -> DeviceResult,
+        ) -> DeviceResult,
+    ) -> DeviceResult {
+        // Advisory refusal before an endpoint sees the transition. Commit
+        // repeats every check under the root state lock that publishes it.
         intent.recheck().map_err(pci_config_error)?;
         let route = intent.route().clone();
         let change = intent.change();
         let mut intent = Some(intent);
         match change {
-            PciConfigWriteChange::Command { candidate, .. } => self.dispatch_legacy(
-                &route,
-                candidate.bus_master_enable(),
-                |endpoint, context| {
-                    let result = endpoint.command_changed(candidate, context);
-                    self.finish_config_write(intent.take(), result)
-                },
-            ),
+            PciConfigWriteChange::Command { candidate, .. } => {
+                let mut notify =
+                    |endpoint: &Arc<dyn PciFunction>, context: &mut dyn PciEndpointContext| {
+                        let result = endpoint.command_changed(candidate, context);
+                        self.finish_config_write(intent.take(), result)
+                    };
+                dispatch(&route, candidate.bus_master_enable(), &mut notify)
+            }
             PciConfigWriteChange::Bar {
                 bar,
                 candidate,
                 revision,
                 ..
-            } => self.dispatch_legacy(&route, false, |endpoint, _context| {
-                let result = endpoint.notify_bar_relocated(bar, candidate, revision);
-                self.finish_config_write(intent.take(), result)
-            }),
+            } => {
+                let mut notify =
+                    |endpoint: &Arc<dyn PciFunction>, _context: &mut dyn PciEndpointContext| {
+                        let result = endpoint.notify_bar_relocated(bar, candidate, revision);
+                        self.finish_config_write(intent.take(), result)
+                    };
+                dispatch(&route, false, &mut notify)
+            }
         }
     }
 
