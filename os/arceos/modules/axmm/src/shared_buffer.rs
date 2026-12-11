@@ -7,12 +7,16 @@
 //! agents may write the same bytes and a safe Rust slice would no longer
 //! describe the storage.
 
-use alloc::sync::Arc;
-use core::num::NonZeroUsize;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::num::{NonZeroU64, NonZeroUsize};
 
 use ax_alloc::{OwnedPages, PageSegment};
-use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K};
-use dma_api::{CpuMemoryType, DmaMemoryAccess};
+use ax_hal::mem::{DCacheOp, dcache_range};
+use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
+use dma_api::{
+    CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency, DmaDirection, DmaError,
+    DmaMemoryAccess, DmaPhysAddr, DmaSegment, DmaSharedMappingBacking,
+};
 
 use crate::{MmError, MmResult};
 
@@ -211,5 +215,211 @@ impl SharedBuffer {
     /// bytes.
     pub const fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
         &self.access
+    }
+
+    /// Creates one device view of the published bytes for `dma`.
+    ///
+    /// The attachment keeps this buffer alive, so every address it reports stays
+    /// valid while the device can still reach it. It exposes the logical length
+    /// only: the in-page tail beyond `len()` is owned storage but carries no
+    /// defined data, and the rounded padding of the last allocator block is
+    /// never described at all.
+    ///
+    /// Each device segment is translated from a real physical run through the
+    /// windows of `dma` itself. Addresses are neither assumed identical to the
+    /// physical ones nor diverted through a bounce buffer, so a device whose
+    /// binding cannot place these pages is refused instead of given a wrong
+    /// address. The direction fixes the permissions the consumer may request.
+    ///
+    /// # Errors
+    ///
+    /// [`DmaAccessError::Dma`] reports a binding that cannot place the range, a
+    /// missing platform cache-maintenance backend for write-back bytes behind a
+    /// non-coherent device, or a failed descriptor allocation.
+    /// [`DmaAccessError::TooManySegments`] reports a scattered allocation that
+    /// exceeds the device limit, and [`DmaAccessError::LengthOverflow`] an
+    /// unrepresentable logical range.
+    pub fn direct_attachment(
+        self: &Arc<Self>,
+        dma: &DeviceDma,
+        direction: DmaDirection,
+    ) -> Result<Box<dyn DmaSharedMappingBacking>, DmaAccessError> {
+        // Asking the binding to plan this exact range makes it state its own
+        // effective limits. Nothing is allocated, translated or published here.
+        let (_, constraints) = dma.direct_placement(self.len)?;
+        // Write-back pages behind a non-coherent device change cache ownership
+        // at every device request. A platform that cannot run the real
+        // maintenance would let a stale line overwrite what the device wrote.
+        if dma.info().coherency() == DmaCoherency::NonCoherent
+            && !ax_hal::mem::has_dma_cache_maintenance()
+        {
+            // `DmaAccessError` has no variant for a missing platform capability,
+            // so the refusal is reported as a failed attachment: none could be
+            // established for this device.
+            return Err(DmaError::MappingFailed.into());
+        }
+        let segments = self.direct_segments(dma)?;
+        if let Some(max) = constraints.max_segments
+            && segments.len() > max.get()
+        {
+            return Err(DmaAccessError::TooManySegments {
+                actual: segments.len(),
+                max: max.get(),
+            });
+        }
+        let attachment: Box<dyn DmaSharedMappingBacking> = Box::try_new(DirectAttachment {
+            owner: Arc::clone(self),
+            device: dma.clone(),
+            segments,
+            direction,
+        })
+        .map_err(|_| DmaAccessError::from(DmaError::NoMemory))?;
+        Ok(attachment)
+    }
+
+    /// Translates the logical bytes into the device segments of `dma`.
+    ///
+    /// The walk stops once `len()` is covered, so the last run is trimmed to the
+    /// remaining bytes instead of exposing the whole allocator block.
+    fn direct_segments(&self, dma: &DeviceDma) -> Result<Box<[DmaSegment]>, DmaAccessError> {
+        // The descriptor table is exact: the vector keeps one entry per covered
+        // run, so it never grows behind the caller's back and the conversion to a
+        // box cannot ask for more memory.
+        let mut segments = Vec::new();
+        segments
+            .try_reserve_exact(self.covered_pages().count())
+            .map_err(|_| DmaAccessError::from(DmaError::NoMemory))?;
+        let mut covered = 0usize;
+        for (page, bytes) in self.covered_pages() {
+            let len = NonZeroUsize::new(bytes).ok_or(DmaAccessError::LengthOverflow)?;
+            let transfer = NonZeroU64::new(bytes as u64).ok_or(DmaAccessError::LengthOverflow)?;
+            // Only this capability's own verified windows may produce the device
+            // address of a physical run, and they also recheck the device mask,
+            // alignment, segment size and periodic boundary for it.
+            let addr = dma.translate_direct_range(
+                DmaPhysAddr::new(page.physical_start.as_usize() as u64),
+                transfer,
+            )?;
+            segments.push(DmaSegment::new(addr, len));
+            covered = covered
+                .checked_add(bytes)
+                .ok_or(DmaAccessError::LengthOverflow)?;
+        }
+        // A short walk would describe fewer bytes than `len()`, which the
+        // constructor already refused; keeping the check makes the descriptor
+        // table prove its own coverage.
+        if covered != self.len.get() {
+            return Err(DmaAccessError::LengthOverflow);
+        }
+        Ok(segments.into_boxed_slice())
+    }
+
+    /// Iterates the page runs carrying the published bytes with the number of
+    /// logical bytes each one contributes.
+    ///
+    /// `from_fresh_pages` proved the logical length fits the requested pages and
+    /// that every run is page aligned, so the walk reaches `len()` exactly and
+    /// the last entry is cut at it. The rounded padding of the last allocator
+    /// block stays outside every run, which is why no cache maintenance can ever
+    /// touch it.
+    fn covered_pages(&self) -> impl Iterator<Item = (PageSegment, usize)> + '_ {
+        self.pages
+            .segments()
+            .scan(self.len.get(), |remaining, segment| {
+                if *remaining == 0 {
+                    return None;
+                }
+                // The constructor checked this product for every run it kept.
+                let bytes = segment.page_count.get() * PAGE_SIZE_4K;
+                let take = bytes.min(*remaining);
+                *remaining -= take;
+                Some((segment, take))
+            })
+    }
+}
+
+/// One device view of a [`SharedBuffer`]'s logical bytes.
+///
+/// It owns nothing of its own: the pages stay with the owner it retains, the
+/// capability keeps the translation valid, and the immutable descriptor list
+/// records what the device may reach.
+struct DirectAttachment {
+    owner: Arc<SharedBuffer>,
+    device: DeviceDma,
+    segments: Box<[DmaSegment]>,
+    direction: DmaDirection,
+}
+
+impl DirectAttachment {
+    /// Runs one real cache-ownership transition over the logical bytes.
+    ///
+    /// Every run is maintained through the owner's own kernel address. The run
+    /// carrying the last published byte is extended to the end of its page:
+    /// those bytes belong to this buffer as well, so a cache line shared with
+    /// the in-page tail is handled without reaching another object's memory, and
+    /// the allocator padding is never described by `covered_pages`.
+    fn maintain(&self, op: DCacheOp) {
+        for (page, bytes) in self.owner.covered_pages() {
+            let owned = page.page_count.get() * PAGE_SIZE_4K;
+            let maintained = bytes
+                .div_ceil(PAGE_SIZE_4K)
+                .saturating_mul(PAGE_SIZE_4K)
+                .min(owned);
+            dcache_range(
+                op,
+                VirtAddr::from_usize(page.virtual_start.as_usize()),
+                maintained,
+            );
+        }
+    }
+}
+
+// SAFETY: The attachment retains the sole storage owner, so all reported
+// segments keep describing the same real pages for its lifetime. Each one was
+// translated from a real physical run through this exact capability's verified
+// windows, in logical order, with no hole, alias or bounce copy, and the list is
+// immutable. The reported cache attributes are the owner's own write-back frames
+// whose every CPU alias the constructor had to prove canonical. The cache hooks
+// run the platform's real data-cache operations at the point of coherency, never
+// a barrier, and the gate is the single one the owner publishes. No Rust
+// reference or slice over the bytes is created here.
+unsafe impl DmaSharedMappingBacking for DirectAttachment {
+    fn device(&self) -> &DeviceDma {
+        &self.device
+    }
+
+    fn cpu_memory_type(&self) -> CpuMemoryType {
+        // Allocator frames: the kernel direct map and every later cacheable
+        // mapping reach them with the canonical write-back attributes.
+        CpuMemoryType::WriteBack
+    }
+
+    fn direction(&self) -> DmaDirection {
+        self.direction
+    }
+
+    fn segments(&self) -> &[DmaSegment] {
+        &self.segments
+    }
+
+    fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
+        self.owner.access_gate()
+    }
+
+    unsafe fn sync_for_device(&self, _direction: DmaDirection) {
+        // Publish CPU-written bytes before the device reads them. A clean keeps
+        // the dirty data instead of dropping it, which is the only transition
+        // that stays correct while an ungated CPU alias may still write. The
+        // pool derives when this runs, so a coherent device never reaches it.
+        self.maintain(DCacheOp::Clean);
+    }
+
+    unsafe fn sync_for_cpu(&self, _direction: DmaDirection) {
+        // Device updates just ended and their bytes are in memory: drop the CPU
+        // copies so the next access cannot read a stale line. The device wrote
+        // only what the caller published, and any CPU-written byte of this range
+        // was cleaned before the epoch, so nothing unwritten is lost. The pool
+        // never runs this for a device read.
+        self.maintain(DCacheOp::Invalidate);
     }
 }
