@@ -522,20 +522,14 @@ fn streaming_handle_keeps_a_foreign_owner_and_returns_it_once() {
     // its published bounce pointer names.
     let mut source = [0_u8; 8];
     let src = NonNull::from_mut(&mut source[0]);
-    let bounce = Box::new(Bounce {
+    let mut bounce = Box::new(Bounce {
         released: Arc::clone(&released),
         bytes: Box::new([0_u8; 8]),
     });
-    let bounce_ptr = NonNull::from(&*bounce.bytes).cast::<u8>();
+    let bounce_ptr = NonNull::from_mut(&mut bounce.bytes[0]);
     let layout = Layout::from_size_align(source.len(), 1).unwrap();
     let handle = unsafe {
-        DmaMapHandle::new_with_owner(
-            src,
-            DmaAddr::from(0x3000),
-            layout,
-            Some(bounce_ptr),
-            Box::new(bounce),
-        )
+        DmaMapHandle::new_with_owner(src, DmaAddr::from(0x3000), layout, Some(bounce_ptr), bounce)
     };
 
     // A foreign type keeps the mapping and its metadata claimable.

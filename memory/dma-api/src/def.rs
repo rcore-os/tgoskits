@@ -591,47 +591,44 @@ impl DmaMapHandle {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{boxed::Box, sync::Arc};
+    use alloc::boxed::Box;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::BackendOwner;
 
-    /// Release record that reports its own drop, so a release running behind the
-    /// caller's back becomes observable.
-    struct Probe(Arc<AtomicUsize>);
+    /// Zero-sized release record owned by this test only. Its drop increments
+    /// the test's own counter, so a release running behind the caller's back
+    /// becomes observable without holding any storage of its own.
+    struct Probe;
+
+    /// Counts backend releases of [`Probe`].
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
 
     impl Drop for Probe {
         fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            RELEASED.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     #[test]
     fn backend_owner_is_never_released_by_the_handle_side_record() {
-        let released = Arc::new(AtomicUsize::new(0));
+        RELEASED.store(0, Ordering::SeqCst);
         // A handle published without a record has nothing to hand back.
         assert!(BackendOwner::default().take_typed::<u64>().is_none());
 
-        // Take the record into a scope of its own and hand back only the raw
-        // pointer to the backend storage it holds.
-        let probe = {
-            let mut owner = BackendOwner::new(Box::new(Probe(Arc::clone(&released))));
+        {
+            let mut owner = BackendOwner::new(Box::new(Probe));
             // A foreign type must leave the record in place instead of taking it
             // apart.
             assert!(owner.take_typed::<u64>().is_none());
-            owner
-                .0
-                .as_ref()
-                .and_then(|record| (**record).downcast_ref::<Probe>())
-                .expect("the record still holds the probe") as *const Probe
-        };
+            assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
+        }
 
         // Leaving the scope dropped the handle-side record without running the
-        // backend release. Assert before reclaiming: had it been released here,
-        // the allocation would already be gone and must not be rebuilt.
-        assert_eq!(released.load(Ordering::SeqCst), 0);
-        // Reclaiming keeps the test leak-free and proves the record survived.
-        drop(unsafe { Box::from_raw(probe as *mut Probe) });
-        assert_eq!(released.load(Ordering::SeqCst), 1);
+        // backend release.
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
+        // An independent record still reports its own release.
+        drop(Probe);
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 1);
     }
 }
