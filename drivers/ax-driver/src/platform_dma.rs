@@ -15,9 +15,12 @@
 //!   "already installed" to every later one, so a second installation is refused
 //!   instead of replacing the first and the published provider is never cleared.
 //! - The provider is asked per requester, with the [`FdtInfo`] of the node that
-//!   asked for DMA. Every answer owns its own device scope: there is no global
-//!   "current device", so two requesters never share a scope and one requester
-//!   asking twice gets two scopes.
+//!   asked for DMA. There is no global "current device", and two different
+//!   requesters never share a device scope. Asking again for the same requester is
+//!   a retry of that one device, so the platform may answer it with the scope it
+//!   already established for it instead of creating a second one; the built-in
+//!   transport provider keeps exactly one scope per transport, because rdrive can
+//!   probe one node again after a failed probe.
 //! - [`fdt_direct_dma`] reports `Ok(None)` while no provider is installed, and a
 //!   provider may itself answer `Ok(None)` when it proves nothing for that
 //!   requester. The entry never falls back to declared `dma-ranges` windows, a

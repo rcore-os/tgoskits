@@ -30,8 +30,10 @@
 //!    root itself, or the machine's `simple-bus` node that declares CPU identity
 //!    explicitly), a single register window covering one whole built-in slot, no
 //!    translation or indirection anywhere between it and the root, and no other
-//!    enabled transport node claiming the same slot. The node itself must also be
-//!    enabled by the device tree's `status` rule.
+//!    enabled transport node claiming the same slot. The node itself, the
+//!    machine's bus node above it and the root must also be enabled by the device
+//!    tree's `status` rule, so a disabled or unreadable subtree never authorizes
+//!    anything.
 //! 4. **Runtime corroboration.** The machine's fw_cfg device answers its
 //!    signature selector with `"QEMU"` through the real MMIO protocol, and the
 //!    registers at the validated slot report the VirtIO MMIO magic, QEMU's vendor
@@ -71,10 +73,15 @@
 //! because no memory was left, is not recorded, so a retried probe can still
 //! establish it.
 //!
-//! This is deliberately not a hot-plug or device-reuse model: the stored identity
-//! is whatever the first proof observed, and a device replaced behind the same
-//! slot has to be refused, because nothing here can prove that the previous device
-//! and every buffer it received are gone.
+//! This is deliberately not a hot-plug or device-reuse model. The capability
+//! rests on the boot-time premise that a machine's built-in transport is neither
+//! hot-plugged nor replaced while the kernel runs, and the stored identity is only
+//! what the first proof could observe about that transport: its canonical node and
+//! location, the layout version it reports and its plugged device id. A later
+//! query that differs in any of them is refused. A replacement that reports the
+//! very same node, version and device id is indistinguishable here and would
+//! receive the established scope, so this module claims to reject observable
+//! identity changes only.
 //!
 //! # Machine model
 //!
@@ -696,6 +703,12 @@ fn verify_ancestry<'a>(
     path: &str,
 ) -> Result<NodeType<'a>, OnProbeError> {
     let root = root_of(node);
+    if !is_enabled(root) {
+        return Err(OnProbeError::other(format!(
+            "[{path}] the machine's root node is not enabled (`status` is neither absent nor \
+             \"okay\"), so nothing below it may be used"
+        )));
+    }
     let parent = node
         .parent()
         .ok_or_else(|| OnProbeError::other(format!("[{path}] the transport node has no parent")))?;
@@ -713,6 +726,12 @@ fn verify_ancestry<'a>(
                 return Err(OnProbeError::other(format!(
                     "[{path}] the transport is not a child of the machine's `{bus}` node, so it \
                      is not one of the transports the machine creates"
+                )));
+            }
+            if !is_enabled(parent) {
+                return Err(OnProbeError::other(format!(
+                    "[{path}] the machine's `{bus}` node is not enabled (`status` is neither \
+                     absent nor \"okay\"), so nothing below it may be used"
                 )));
             }
             let above = parent.parent().ok_or_else(|| {
