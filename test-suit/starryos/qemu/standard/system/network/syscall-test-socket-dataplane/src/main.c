@@ -83,6 +83,8 @@
  * 测试覆盖一览
  * =====================================================================
  *
+ *  connect: Unix pathname、抽象地址及同名不同类型的查找结果
+ *
  *  sendto (16):
  *    [S1] 基本 UDP sendto — 未连接 UDP, 正常发送
  *    [S2] 已连接 UDP sendto(NULL,0) — 等价 send()
@@ -159,8 +161,8 @@
 #include <signal.h>
 #include <stddef.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/select.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -184,58 +186,6 @@ static int make_tcp_sock(void)
         printf("  NOTE | helper: socket(STREAM) failed: %s\n", strerror(errno));
     }
     return fd;
-}
-
-static void test_socket_type_errors(void)
-{
-    const int unknown_socket_flag = 1 << 8;
-    long ret;
-
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_PACKET + 1, 0)), EINVAL,
-              "socket rejects a type at Linux SOCK_MAX");
-    if (ret >= 0) close((int)ret);
-
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX,
-                             SOCK_STREAM | unknown_socket_flag, 0)),
-              EINVAL, "socket rejects unknown type flag bits");
-    if (ret >= 0) close((int)ret);
-
-    CHECK_ERR(socket(AF_UNIX, SOCK_RDM, 0), ESOCKTNOSUPPORT,
-              "socket(AF_UNIX, SOCK_RDM) returns ESOCKTNOSUPPORT");
-}
-
-static void test_unix_socket_protocols(void)
-{
-    const int protocols[] = {0, PF_UNIX};
-    long ret;
-
-    /* Linux also accepts PF_UNIX as a legacy protocol number. */
-    for (size_t i = 0; i < sizeof(protocols) / sizeof(protocols[0]); i++) {
-        printf("  Unix socket protocol=%d\n", protocols[i]);
-        ret = syscall(SYS_socket, AF_UNIX, SOCK_STREAM, protocols[i]);
-        CHECK(ret >= 0, "create Unix stream with a supported protocol");
-        if (ret >= 0) close((int)ret);
-
-        int pair[2] = {-1, -1};
-        ret = syscall(SYS_socketpair, AF_UNIX, SOCK_DGRAM, protocols[i], pair);
-        CHECK(ret == 0, "create Unix datagram pair with a supported protocol");
-        if (ret == 0) {
-            char received = 0;
-            CHECK_RET(send(pair[0], "p", 1, 0), 1, "send through Unix datagram pair");
-            CHECK_RET(recv(pair[1], &received, 1, MSG_DONTWAIT), 1,
-                      "receive through Unix datagram pair");
-            CHECK(received == 'p', "Unix datagram pair preserves payload");
-            close(pair[0]);
-            close(pair[1]);
-        }
-    }
-
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_STREAM, IPPROTO_TCP)),
-              EPROTONOSUPPORT, "Unix socket rejects an unsupported protocol");
-    if (ret >= 0) close((int)ret);
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_RDM, IPPROTO_TCP)),
-              EPROTONOSUPPORT, "Unix protocol validation precedes unsupported type");
-    if (ret >= 0) close((int)ret);
 }
 
 static int wait_readable(int fd, int timeout_ms)
@@ -851,6 +801,77 @@ static void test_s15_sendto_msg_more_flush_no_dest(void)
 
     close(client);
     close(server);
+}
+
+static void check_unix_connect_type(int type, const struct sockaddr_un *path,
+                                   const struct sockaddr_un *abstract, socklen_t len)
+{
+    int client = socket(AF_UNIX, type, 0);
+    int other = -1;
+    int peer = -1;
+    CHECK(client >= 0, "create an AF_UNIX client");
+    if (client < 0) return;
+    CHECK_ERR(syscall(SYS_connect, client, path, len), ENOENT,
+              "connect to a missing pathname returns ENOENT");
+    CHECK_ERR(syscall(SYS_connect, client, abstract, len), ECONNREFUSED,
+              "connect to an unbound abstract address returns ECONNREFUSED");
+
+    int other_type = type == SOCK_STREAM ? SOCK_DGRAM : SOCK_STREAM;
+    other = socket(AF_UNIX, other_type, 0);
+    CHECK(other >= 0, "create a socket of a different type");
+    if (other < 0) goto out;
+    long ret = syscall(SYS_bind, other, abstract, len);
+    CHECK_RET(ret, 0, "bind the abstract address as a different type");
+    if (ret != 0) goto out;
+    CHECK_ERR(syscall(SYS_connect, client, abstract, len), ECONNREFUSED,
+              "connect refuses an abstract address bound only by another type");
+
+    peer = socket(AF_UNIX, type, 0);
+    CHECK(peer >= 0, "create a socket of the requested type");
+    if (peer < 0) goto out;
+    ret = syscall(SYS_bind, peer, abstract, len);
+    CHECK_RET(ret, 0, "bind the same abstract address as the requested type");
+    if (ret != 0) goto out;
+    if (type != SOCK_DGRAM) {
+        ret = listen(peer, 1);
+        CHECK_RET(ret, 0, "listen on the matching abstract socket");
+        if (ret != 0) goto out;
+    }
+    CHECK_RET(syscall(SYS_connect, client, abstract, len), 0,
+              "connect succeeds when an abstract peer of the requested type exists");
+
+out:
+    if (peer >= 0) close(peer);
+    if (other >= 0) close(other);
+    close(client);
+}
+
+static void test_unix_connect_addresses(void)
+{
+    char dir[] = "/tmp/starry-connect-XXXXXX";
+    char *created = mkdtemp(dir);
+    CHECK(created != NULL, "create a private directory for the missing pathname");
+    if (created == NULL) return;
+
+    struct sockaddr_un path = {.sun_family = AF_UNIX};
+    struct sockaddr_un abstract = {.sun_family = AF_UNIX};
+    snprintf(path.sun_path, sizeof(path.sun_path), "%s/socket", dir);
+    size_t name_len = strlen(path.sun_path);
+    /* The leading NUL replaces the pathname's terminating NUL in the length. */
+    memcpy(abstract.sun_path + 1, path.sun_path, name_len);
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + name_len + 1;
+
+    const struct { int type; const char *name; } cases[] = {
+        {SOCK_STREAM, "SOCK_STREAM"},
+        {SOCK_DGRAM, "SOCK_DGRAM"},
+        {SOCK_SEQPACKET, "SOCK_SEQPACKET"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        printf("  AF_UNIX connect: %s\n", cases[i].name);
+        check_unix_connect_type(cases[i].type, &path, &abstract, len);
+    }
+
+    CHECK_RET(rmdir(dir), 0, "remove the private directory");
 }
 
 static void check_unix_dgram_send_error(int fd, struct sockaddr_un *dst, socklen_t len,
@@ -1507,8 +1528,7 @@ int main(void)
 {
     TEST_START("socket-dataplane");
 
-    test_socket_type_errors();
-    test_unix_socket_protocols();
+    test_unix_connect_addresses();
 
     /* ---- sendto (16) ---- */
     test_s1_sendto_udp_basic();

@@ -459,18 +459,19 @@ pub fn sys_sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: u32) -> S
     if (flags & !SYNC_FILE_RANGE_ALL) != 0 {
         return Err(StarryError::from(Errno::EINVAL));
     }
-    // sync_file_range(2) is an advisory hint to initiate writeback for a
-    // byte range. Until range-based writeback is implemented, keep this as
-    // a no-op after basic fd validation rather than turning it into a
-    // stronger whole-file fdatasync-style flush (matches the advisory
-    // nature documented in the man page). Invalid fds still surface the
-    // underlying error (EBADF). Directory fds are accepted to match fsync.
-    if any.downcast_ref::<File>().is_none()
-        && any.downcast_ref::<Directory>().is_none()
-        && any.downcast_ref::<Memfd>().is_none()
-    {
+    // A VFS File can also wrap a character device such as /dev/null.
+    let supports_range = match any.downcast_ref::<File>() {
+        Some(file) => matches!(
+            file.inner().location().node_type(),
+            NodeType::RegularFile | NodeType::BlockDevice
+        ),
+        None => any.downcast_ref::<Directory>().is_some() || any.downcast_ref::<Memfd>().is_some(),
+    };
+    if !supports_range {
         return Err(StarryError::from(Errno::ESPIPE));
     }
+
+    // Range writeback is not implemented yet.
     Ok(0)
 }
 

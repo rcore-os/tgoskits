@@ -22,6 +22,8 @@ use crate::{
     mm::{UserPtr, VmMutPtr, VmPtr, vm_load_path_string},
 };
 
+// Linux MAX_HANDLE_SZ bounds the caller-supplied capacity.
+const MAX_FILE_HANDLE_BYTES: usize = 128;
 const FILE_HANDLE_BYTES: usize = size_of::<u64>() * 2;
 
 const FILE_HANDLE_TYPE_DEV_INO: i32 = 1;
@@ -609,6 +611,13 @@ pub fn sys_name_to_handle_at(
     let loc = resolve_at(dirfd, path.as_deref(), resolve_flags)?
         .into_file()
         .ok_or(StarryError::InvalidInput)?;
+    let header_ptr = UserPtr::from(handle);
+    let mut header = header_ptr.read(current)?;
+    let capacity = header.handle_bytes as usize;
+    if capacity > MAX_FILE_HANDLE_BYTES {
+        return Err(StarryError::InvalidInput);
+    }
+
     let mut bytes = [0u8; FILE_HANDLE_BYTES];
     let (handle_type, bytes) =
         if let Some(group) = crate::pseudofs::cgroup::node_from_location(&loc) {
@@ -621,9 +630,11 @@ pub fn sys_name_to_handle_at(
             (FILE_HANDLE_TYPE_DEV_INO, &bytes[..])
         };
 
-    let header_ptr = UserPtr::<FileHandleHeader>::from(handle);
-    let mut header = header_ptr.read(current)?;
-    let capacity = header.handle_bytes as usize;
+    // Linux copies the mount ID before the handle, even on EOVERFLOW.
+    let resolved_mount_id = c_int::try_from(loc.mountpoint().mount_id())
+        .map_err(|_| StarryError::from(Errno::EOVERFLOW))?;
+    mount_id.vm_write(current, resolved_mount_id)?;
+
     header.handle_bytes = bytes.len() as u32;
     if capacity < bytes.len() {
         header_ptr.write(current, header)?;
@@ -636,10 +647,6 @@ pub fn sys_name_to_handle_at(
         .checked_add(size_of::<FileHandleHeader>())
         .ok_or(crate::StarryError::InvalidInput)? as *mut u8;
     UserPtr::<u8>::from(data_ptr).write_slice(current, bytes)?;
-
-    let resolved_mount_id = c_int::try_from(loc.mountpoint().mount_id())
-        .map_err(|_| StarryError::from(Errno::EOVERFLOW))?;
-    (mount_id as *mut c_int).vm_write(current, resolved_mount_id)?;
     Ok(0)
 }
 

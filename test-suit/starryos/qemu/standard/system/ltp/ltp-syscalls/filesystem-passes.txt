@@ -18,3 +18,14 @@ statx12 tmpfs 4
 fsync01 ext4 10
 fsync01 tmpfs 10
 fsync01 vfat 10
+fstatfs01 ext4 2
+fstatfs01 vfat 2
+fstatfs01 tmpfs 2
+# fsopen01: each filesystem must complete both flag settings.
+fsopen01 ext4 2
+fsopen01 vfat 2
+fsopen01 tmpfs 2
+# open_tree01: both flag combinations must run on each supported filesystem.
+open_tree01 ext4 2
+open_tree01 vfat 2
+open_tree01 tmpfs 2
