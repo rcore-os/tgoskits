@@ -621,7 +621,7 @@ mod tests {
 
     use super::*;
 
-    mod terminal_slot;
+    mod admission;
 
     #[derive(Clone, Copy)]
     struct TestFilesystem;
@@ -902,8 +902,8 @@ mod tests {
 
             assert!(matches!(
                 prepare(&options, "/file"),
-                Ok(ControlFlow::Continue(WalkTarget::Missing(terminal)))
-                    if terminal.parent().ptr_eq(&root) && terminal.name == "file"
+                Ok(PreparedPath { target: WalkTarget::Missing { parent, name }, .. })
+                    if parent.ptr_eq(&root) && name.as_ref() == "file"
             ));
             assert!(matches!(fs.resolve("/file"), Err(VfsError::NotFound)));
             assert!(matches!(
@@ -936,7 +936,7 @@ mod tests {
             options.create_new(false).truncate(true);
             assert!(matches!(
                 prepare(&options, "/file"),
-                Ok(ControlFlow::Continue(WalkTarget::Existing { location, .. }))
+                Ok(PreparedPath { target: WalkTarget::Existing(location), .. })
                     if location.ptr_eq(file.location())
             ));
             let mut bytes = [0; 7];
@@ -1090,7 +1090,7 @@ mod tests {
         assert_eq!(resolver.0, 0);
         assert!(matches!(
             prepare("link", ResolveFlags::empty(), &mut resolver),
-            Ok(ControlFlow::Break(17))
+            Ok(PreparedPath { target: WalkTarget::Terminal(17), .. })
         ));
         assert!(matches!(
             prepare("link/", ResolveFlags::empty(), &mut resolver),

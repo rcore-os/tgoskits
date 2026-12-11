@@ -10,13 +10,13 @@ use core::ops::ControlFlow;
 
 use ax_io::{Read, Write};
 use ax_lazyinit::OnceLock;
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
     NodePermission, NodeType, PinnedLocation, RenameOptions, RenameReport, VfsError, VfsResult,
     path::{Path, PathBuf},
 };
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::MountNamespace;
 
 use super::{
     DefaultLinkResolver, LinkResolver, ResolveFlags,

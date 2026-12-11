@@ -239,7 +239,11 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         }
         let prepared = self.prepare(path, WalkIntent::lookup(follow_final))?;
         {
-            let read = prepared.start.mountpoint().domain().read_if_epoch(prepared.epoch)?;
+            let read = prepared
+                .start
+                .mountpoint()
+                .domain()
+                .read_if_epoch(prepared.epoch)?;
             prepared.validate_in(read.access())?;
         }
         match prepared.target {

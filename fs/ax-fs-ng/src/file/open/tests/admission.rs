@@ -1,12 +1,14 @@
 //! Production prepare/admit tests. Legacy reservation-specific assertions
 //! have been replaced by epoch, held-object, and actual-search assertions.
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc};
+#[cfg(feature = "vfs")]
+use alloc::vec::Vec;
 use core::{any::Any, ops::ControlFlow};
 use std::sync::Mutex;
 
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CanonicalSlot, CreateAttr, CreateSpec, DirEntry, DirEntrySink,
-    DirNode, DirNodeOps, DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstallEffect,
+    DirNodeOps, DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstallEffect,
     Location, Metadata, MetadataUpdate, Mountpoint, NameKey, NamespaceAccess, NamespaceDirMutOps,
     NamespaceOutcome, NamespaceWrite, NodeOps, NodePermission, NodeType, Reference, RemoveEffect,
     RenameEffect, RenameOptions, VfsDomain, VfsError, VfsResult, WeakDirEntry,
@@ -164,6 +166,8 @@ fn policy_and_resolver_can_reenter_namespace_outside_the_gate() {
         .unwrap();
     struct Policy;
     impl AccessPolicy for Policy {
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> { Ok(()) }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> { Ok(()) }
         fn check_access(&self, loc: &Location, _: NodePermission) -> VfsResult<()> {
             let _read = loc.mountpoint().domain().read_namespace();
             Ok(())
