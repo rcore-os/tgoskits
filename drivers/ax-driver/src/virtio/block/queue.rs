@@ -1,0 +1,675 @@
+//! Split virtqueue whose rings live in instance DMA allocations.
+//!
+//! The queue implements the split-virtqueue format of VirtIO 1.2 section 2.6.
+//! Modern transports get the two-region layout (descriptor table and driver area
+//! in one allocation, device area in another); legacy transports get the single
+//! contiguous region of section 2.6.2 whose page frame number the MMIO interface
+//! carries.
+//!
+//! Every ring byte the device reaches is part of an allocation made through the
+//! [`DeviceDma`] a probe bound for this controller. Device addresses therefore
+//! come from the allocation that owns the buffer, and no global HAL translation
+//! of a CPU pointer takes part.
+//!
+//! The queue carries one request at a time. A chain is published in the
+//! available ring, and [`SplitQueue::pop_used`] reclaims it only when the device
+//! returns the exact token that was published, so a completion is never inferred
+//! from a reset, a timeout or an unrelated used entry.
+
+use core::{
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicU16, Ordering, fence},
+};
+
+use dma_api::{ContiguousArray, DeviceDma, DmaAddr, DmaDirection};
+use virtio_drivers::{Error as VirtIoError, transport::Transport};
+
+/// Descriptors, available-ring slots and used-ring slots of this queue.
+pub(super) const QUEUE_SIZE: usize = 16;
+
+/// Slot mask shared by the available and used rings.
+const QUEUE_MASK: u16 = QUEUE_SIZE as u16 - 1;
+
+/// Fixed size of one split-virtqueue descriptor.
+const DESCRIPTOR_SIZE: usize = 16;
+
+/// Alignment the split format requires for the descriptor table.
+const DESCRIPTOR_ALIGN: usize = 16;
+
+/// Byte offsets and widths inside one descriptor entry, all little-endian.
+const DESC_ADDR: usize = 0;
+const DESC_LEN: usize = 8;
+const DESC_FLAGS: usize = 12;
+const DESC_NEXT: usize = 14;
+
+/// The chain continues in the entry named by the `next` field.
+const DESC_F_NEXT: u16 = 1;
+
+/// The device writes the buffer this descriptor names.
+const DESC_F_WRITE: u16 = 2;
+
+/// Device flag asking the driver to stop sending used-buffer notifications.
+const USED_F_NO_NOTIFY: u16 = 1;
+
+/// Guest page size the legacy MMIO interface expresses queue placement in.
+const LEGACY_PAGE_SIZE: usize = 4096;
+
+/// Bytes of the complete descriptor table.
+const DESCRIPTOR_TABLE_LEN: usize = DESCRIPTOR_SIZE * QUEUE_SIZE;
+
+/// Bytes of the driver area: flags, index, one slot per descriptor, unused event.
+const AVAIL_RING_LEN: usize = 2 + 2 + 2 * QUEUE_SIZE + 2;
+
+/// Bytes of one used-ring entry.
+const USED_ELEMENT_LEN: usize = 8;
+
+/// Bytes of the device area: flags, index, one slot per descriptor, unused event.
+const USED_RING_LEN: usize = 2 + 2 + USED_ELEMENT_LEN * QUEUE_SIZE + 2;
+
+/// Byte offsets inside the driver area.
+const AVAIL_IDX: usize = 2;
+const AVAIL_RING: usize = 4;
+
+/// Byte offsets inside the device area.
+const USED_FLAGS: usize = 0;
+const USED_IDX: usize = 2;
+const USED_RING: usize = 4;
+
+const _: () = assert!(QUEUE_SIZE.is_power_of_two() && QUEUE_SIZE <= u16::MAX as usize);
+const _: () = assert!(DESCRIPTOR_TABLE_LEN == 256);
+const _: () = assert!(AVAIL_RING_LEN == 38);
+const _: () = assert!(USED_RING_LEN == 134);
+
+/// One device-visible buffer of a descriptor chain.
+#[derive(Clone, Copy)]
+pub(super) struct Buffer {
+    /// First byte of the buffer in device address space.
+    addr: u64,
+    /// Length of the buffer in bytes.
+    len: u32,
+    /// Whether the device writes this buffer.
+    write: bool,
+}
+
+impl Buffer {
+    /// Describes one buffer of a chain.
+    ///
+    /// A zero-length or oversized buffer cannot be expressed by a descriptor,
+    /// so it is refused here instead of being truncated.
+    pub(super) fn new(addr: DmaAddr, len: usize, write: bool) -> Result<Self, VirtIoError> {
+        let len = u32::try_from(len).map_err(|_| VirtIoError::InvalidParam)?;
+        if len == 0 {
+            return Err(VirtIoError::InvalidParam);
+        }
+        Ok(Self {
+            addr: addr.as_u64(),
+            len,
+            write,
+        })
+    }
+}
+
+/// One descriptor as this queue tracks it.
+///
+/// The shadow copy stays in CPU memory: values read back from the descriptor
+/// table belong to the device and are never trusted.
+#[derive(Clone, Copy, Default)]
+struct Descriptor {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+/// Region sizes and offsets of one split virtqueue.
+#[derive(Clone, Copy)]
+struct RingLayout {
+    /// Whether the legacy contiguous layout is required.
+    legacy: bool,
+    /// Bytes of the descriptor table and driver area allocation.
+    driver_len: usize,
+    /// Offset of the available ring inside the driver area allocation.
+    avail_offset: usize,
+    /// Offset of the used ring, from the device area for the modern layout and
+    /// from the driver area for the legacy one.
+    used_offset: usize,
+    /// Bytes of the used ring allocation.
+    used_len: usize,
+}
+
+impl RingLayout {
+    fn new(legacy: bool) -> Self {
+        let driver_len = page_align(DESCRIPTOR_TABLE_LEN + AVAIL_RING_LEN);
+        let used_len = page_align(USED_RING_LEN);
+        Self {
+            legacy,
+            driver_len,
+            avail_offset: DESCRIPTOR_TABLE_LEN,
+            // The legacy interface carries one page frame number for the whole
+            // queue, so the device area follows the driver area in the same
+            // contiguous region on the next page boundary.
+            used_offset: if legacy { driver_len } else { 0 },
+            used_len,
+        }
+    }
+
+    /// Bytes of the single region a legacy queue owns.
+    fn legacy_len(self) -> usize {
+        self.driver_len + self.used_len
+    }
+}
+
+/// Rounds `size` up to a whole guest page.
+const fn page_align(size: usize) -> usize {
+    size.div_ceil(LEGACY_PAGE_SIZE) * LEGACY_PAGE_SIZE
+}
+
+/// The single request queue of one virtio-blk controller.
+pub(super) struct SplitQueue {
+    /// Owner of the descriptor table and driver area allocation.
+    driver: ContiguousArray<u8>,
+    /// Owner of the device area allocation of a modern queue.
+    device: Option<ContiguousArray<u8>>,
+    layout: RingLayout,
+    /// Base of the descriptor table inside `driver`.
+    desc: *mut u8,
+    /// Base of the available ring inside `driver`.
+    avail: *mut u8,
+    /// Base of the used ring inside `device` or, for a legacy queue, `driver`.
+    used: *mut u8,
+    /// CPU copy of the descriptor table.
+    shadow: [Descriptor; QUEUE_SIZE],
+    /// Head of the free descriptor list.
+    free_head: u16,
+    /// Descriptors currently published to the device.
+    num_used: u16,
+    /// Available-ring slot the next chain is published in.
+    avail_idx: u16,
+    /// Used-ring entry this queue has not consumed yet.
+    last_used_idx: u16,
+}
+
+// SAFETY: every pointer in this queue points into the DMA allocations the queue
+// owns, and the allocations move with the queue: their CPU addresses stay stable
+// because they are separate heap extents, not storage inside the moved value.
+// The device reaches the same bytes through the device addresses recorded in the
+// rings, which this structure never rewrites on move.
+unsafe impl Send for SplitQueue {}
+
+impl SplitQueue {
+    /// Allocates the rings and programs the device with their addresses.
+    ///
+    /// The queue is created once per controller: the transport has finished
+    /// feature negotiation, so the layout choice it reports is final.
+    pub(super) fn new(
+        transport: &mut impl Transport,
+        index: u16,
+        dma: &DeviceDma,
+    ) -> Result<Self, VirtIoError> {
+        if transport.queue_used(index) {
+            return Err(VirtIoError::AlreadyUsed);
+        }
+        if transport.max_queue_size(index) < QUEUE_SIZE as u32 {
+            return Err(VirtIoError::InvalidParam);
+        }
+        let layout = RingLayout::new(transport.requires_legacy_layout());
+        let (driver, device) = allocate_rings(&layout, dma)?;
+
+        let desc_addr = driver.dma_addr().as_u64();
+        let driver_area = desc_addr
+            .checked_add(layout.avail_offset as u64)
+            .ok_or(VirtIoError::InvalidParam)?;
+        let (used_base, used_area) = match device.as_ref() {
+            Some(device) => (device.as_ptr().as_ptr(), device.dma_addr().as_u64()),
+            None => (
+                region_offset(
+                    driver.as_ptr().as_ptr(),
+                    driver.bytes_len(),
+                    layout.used_offset,
+                )?,
+                desc_addr
+                    .checked_add(layout.used_offset as u64)
+                    .ok_or(VirtIoError::InvalidParam)?,
+            ),
+        };
+        if layout.legacy {
+            // `queue_set` encodes this base as a page frame number in a 32-bit
+            // register, so it must be page aligned and representable. Checking it
+            // here keeps an unrepresentable ring from reaching that write.
+            let page = LEGACY_PAGE_SIZE as u64;
+            if !desc_addr.is_multiple_of(page) || desc_addr / page > u32::MAX as u64 {
+                return Err(VirtIoError::InvalidParam);
+            }
+        }
+
+        let desc = driver.as_ptr().as_ptr();
+        let avail = region_offset(desc, driver.bytes_len(), layout.avail_offset)?;
+        check_alignment(desc, DESCRIPTOR_ALIGN)?;
+        check_alignment(avail, size_of::<u16>())?;
+        check_alignment(used_base, size_of::<u32>())?;
+
+        transport.queue_set(index, QUEUE_SIZE as u32, desc_addr, driver_area, used_area);
+
+        // The free list starts as one chain over the complete table; publishing a
+        // chain only links the descriptors it uses.
+        let mut shadow = [Descriptor::default(); QUEUE_SIZE];
+        for (slot, descriptor) in shadow.iter_mut().enumerate() {
+            descriptor.next = ((slot + 1) % QUEUE_SIZE) as u16;
+        }
+        Ok(Self {
+            driver,
+            device,
+            layout,
+            desc,
+            avail,
+            used: used_base,
+            shadow,
+            free_head: 0,
+            num_used: 0,
+            avail_idx: 0,
+            last_used_idx: 0,
+        })
+    }
+
+    /// Number of descriptors that can still be published.
+    pub(super) fn available_desc(&self) -> usize {
+        QUEUE_SIZE - usize::from(self.num_used)
+    }
+
+    /// Byte address of the descriptor table, for a test that plays the device.
+    #[cfg(test)]
+    pub(super) fn descriptor_table(&self) -> *mut u8 {
+        self.desc
+    }
+
+    /// Byte address of the driver area, for a test that plays the device.
+    #[cfg(test)]
+    pub(super) fn driver_area(&self) -> *mut u8 {
+        self.avail
+    }
+
+    /// Byte address of the device area, for a test that plays the device.
+    #[cfg(test)]
+    pub(super) fn device_area(&self) -> *mut u8 {
+        self.used
+    }
+
+    /// Publishes one descriptor chain and returns its token.
+    ///
+    /// # Safety
+    ///
+    /// The caller keeps every buffer named by `buffers` owned and untouched
+    /// until [`Self::pop_used`] returns the token this call reports. Each buffer
+    /// is a device-visible range of an allocation made through the capability
+    /// that created this queue.
+    pub(super) unsafe fn add(&mut self, buffers: &[Buffer]) -> Result<u16, VirtIoError> {
+        if buffers.is_empty() || buffers.len() > QUEUE_SIZE {
+            return Err(VirtIoError::InvalidParam);
+        }
+        let needed = buffers.len() as u16;
+        if self.num_used + needed > QUEUE_SIZE as u16 {
+            return Err(VirtIoError::QueueFull);
+        }
+
+        let head = self.free_head;
+        let mut cursor = head;
+        for (position, buffer) in buffers.iter().enumerate() {
+            let slot = usize::from(cursor);
+            let next = self.shadow[slot].next;
+            let last = position + 1 == buffers.len();
+            let descriptor = Descriptor {
+                addr: buffer.addr,
+                len: buffer.len,
+                flags: if buffer.write { DESC_F_WRITE } else { 0 }
+                    | if last { 0 } else { DESC_F_NEXT },
+                next: if last { 0 } else { next },
+            };
+            self.shadow[slot] = descriptor;
+            // A descriptor is stored before the available index that publishes the
+            // chain, so the device never observes a half-written entry.
+            self.write_descriptor(slot, descriptor);
+            cursor = next;
+            self.num_used += 1;
+        }
+        self.free_head = cursor;
+
+        let slot = usize::from(self.avail_idx & QUEUE_MASK);
+        // SAFETY: the slot address lies inside the driver area this queue owns,
+        // and it is aligned for a `u16` ring entry.
+        unsafe {
+            ptr::write_volatile(
+                self.avail.add(AVAIL_RING + slot * 2).cast::<u16>(),
+                head.to_le(),
+            )
+        };
+        // Cache ownership of every byte the device reads from the driver area
+        // moves before the index that announces it.
+        self.driver
+            .prepare_for_device(0..self.layout.avail_offset + AVAIL_RING_LEN);
+        fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        unsafe {
+            AtomicU16::from_ptr(self.avail.add(AVAIL_IDX).cast::<u16>())
+                .store(self.avail_idx.to_le(), Ordering::Release);
+        }
+        Ok(head)
+    }
+
+    /// Whether the device asked to be notified about the published chain.
+    pub(super) fn should_notify(&self) -> bool {
+        // No event-index suppression is negotiated, so only the device's own
+        // "do not notify" flag can suppress a notification.
+        self.observe_device_area();
+        let flags = unsafe {
+            AtomicU16::from_ptr(self.used.add(USED_FLAGS).cast::<u16>()).load(Ordering::Acquire)
+        };
+        u16::from_le(flags) & USED_F_NO_NOTIFY == 0
+    }
+
+    /// Whether the device published a used-ring entry this queue has not read.
+    pub(super) fn has_used_entry(&self) -> bool {
+        self.last_used_idx != self.used_index()
+    }
+
+    /// Reclaims the chain the device returned under `token`.
+    ///
+    /// Returns the number of bytes the device wrote, or
+    /// [`VirtIoError::NotReady`] when the used ring holds no entry yet.
+    pub(super) fn pop_used(&mut self, token: u16) -> Result<u32, VirtIoError> {
+        if self.last_used_idx == self.used_index() {
+            return Err(VirtIoError::NotReady);
+        }
+        self.observe_device_area();
+        let slot = usize::from(self.last_used_idx & QUEUE_MASK);
+        // SAFETY: the used-ring entry is inside the device area this queue owns,
+        // and `slot` is a valid ring slot.
+        let element = unsafe { self.used.add(USED_RING + slot * USED_ELEMENT_LEN) };
+        let id = unsafe { u32::from_le(ptr::read_volatile(element.cast::<u32>())) };
+        let len = unsafe { u32::from_le(ptr::read_volatile(element.add(4).cast::<u32>())) };
+        // The device may only return a chain this queue published. A different
+        // identifier means the used entry cannot be attributed to the pending
+        // request, so nothing here is retired and the ring state is kept.
+        if u16::try_from(id).ok() != Some(token) {
+            return Err(VirtIoError::WrongToken);
+        }
+
+        let mut remaining = Some(token);
+        while let Some(index) = remaining {
+            let slot = usize::from(index);
+            let published = self.shadow[slot];
+            remaining = if published.flags & DESC_F_NEXT != 0 {
+                Some(published.next)
+            } else {
+                None
+            };
+            // The descriptor returns to the free list and its device-visible copy
+            // stops naming a buffer the caller may want back.
+            let recycled = Descriptor {
+                next: self.free_head,
+                ..Descriptor::default()
+            };
+            self.shadow[slot] = recycled;
+            self.write_descriptor(slot, recycled);
+            self.free_head = index;
+            self.num_used -= 1;
+        }
+        self.last_used_idx = self.last_used_idx.wrapping_add(1);
+        Ok(len)
+    }
+
+    /// Index of the next used-ring entry the device published.
+    fn used_index(&self) -> u16 {
+        let index = unsafe {
+            AtomicU16::from_ptr(self.used.add(USED_IDX).cast::<u16>()).load(Ordering::Acquire)
+        };
+        u16::from_le(index)
+    }
+
+    /// Moves cache ownership of the device area back to the CPU.
+    fn observe_device_area(&self) {
+        match self.device.as_ref() {
+            Some(device) => device.complete_for_cpu(0..device.bytes_len()),
+            None => self.driver.complete_for_cpu(
+                self.layout.used_offset..self.layout.used_offset + self.layout.used_len,
+            ),
+        }
+    }
+
+    /// Stores one descriptor in the device-visible table.
+    fn write_descriptor(&self, slot: usize, descriptor: Descriptor) {
+        // SAFETY: every slot of the descriptor table lies inside the driver
+        // region this queue owns, and one entry never crosses its end.
+        let base = unsafe { self.desc.add(slot * DESCRIPTOR_SIZE) };
+        // SAFETY: `slot` is inside the descriptor table this queue owns, and the
+        // four fields cover exactly one 16-byte entry at their documented
+        // offsets. Volatile writes keep the compiler from merging or dropping
+        // stores the device has to observe, and every field is stored in
+        // little-endian order as the split format requires.
+        unsafe {
+            ptr::write_volatile(base.add(DESC_ADDR).cast::<u64>(), descriptor.addr.to_le());
+            ptr::write_volatile(base.add(DESC_LEN).cast::<u32>(), descriptor.len.to_le());
+            ptr::write_volatile(base.add(DESC_FLAGS).cast::<u16>(), descriptor.flags.to_le());
+            ptr::write_volatile(base.add(DESC_NEXT).cast::<u16>(), descriptor.next.to_le());
+        }
+    }
+}
+
+/// Allocates the ring regions the layout needs from one DMA capability.
+fn allocate_rings(
+    layout: &RingLayout,
+    dma: &DeviceDma,
+) -> Result<(ContiguousArray<u8>, Option<ContiguousArray<u8>>), VirtIoError> {
+    if layout.legacy {
+        // One contiguous region, page aligned because the legacy interface
+        // publishes it as a page frame number.
+        let region = dma
+            .contiguous_array_zero_with_align(
+                layout.legacy_len(),
+                LEGACY_PAGE_SIZE,
+                DmaDirection::Bidirectional,
+            )
+            .map_err(|_| VirtIoError::DmaError)?;
+        return Ok((region, None));
+    }
+    let driver = dma
+        .contiguous_array_zero_with_align(
+            layout.driver_len,
+            DESCRIPTOR_ALIGN,
+            DmaDirection::ToDevice,
+        )
+        .map_err(|_| VirtIoError::DmaError)?;
+    let device = dma
+        .contiguous_array_zero_with_align(
+            layout.used_len,
+            size_of::<u32>(),
+            DmaDirection::FromDevice,
+        )
+        .map_err(|_| VirtIoError::DmaError)?;
+    Ok((driver, Some(device)))
+}
+
+/// Returns the byte at `offset` of the `len`-byte region starting at `base`.
+fn region_offset(base: *mut u8, len: usize, offset: usize) -> Result<*mut u8, VirtIoError> {
+    if offset >= len {
+        return Err(VirtIoError::InvalidParam);
+    }
+    // SAFETY: the caller passes the base and length of one region it owns, and
+    // `offset` stays inside that region, so the result still points at a byte of
+    // the same allocation.
+    Ok(unsafe { base.add(offset) })
+}
+
+/// Rejects a base address the split format cannot express for `align`.
+fn check_alignment(base: *mut u8, align: usize) -> Result<(), VirtIoError> {
+    if (base as usize).is_multiple_of(align) {
+        Ok(())
+    } else {
+        Err(VirtIoError::InvalidParam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr;
+
+    use super::{
+        super::test_support::{FakeTransport, identity_dma},
+        *,
+    };
+
+    fn read_u16(base: u64, offset: usize) -> u16 {
+        // SAFETY: the caller passes a byte inside a live ring allocation this
+        // test owns, at an offset that keeps the access aligned.
+        u16::from_le(unsafe { ptr::read_volatile((base as *mut u8).add(offset).cast::<u16>()) })
+    }
+
+    fn read_u32(base: u64, offset: usize) -> u32 {
+        // SAFETY: as above.
+        u32::from_le(unsafe { ptr::read_volatile((base as *mut u8).add(offset).cast::<u32>()) })
+    }
+
+    fn read_u64(base: u64, offset: usize) -> u64 {
+        // SAFETY: as above.
+        u64::from_le(unsafe { ptr::read_volatile((base as *mut u8).add(offset).cast::<u64>()) })
+    }
+
+    fn write_u16(base: u64, offset: usize, value: u16) {
+        // SAFETY: the caller passes a byte inside a live ring allocation this
+        // test owns, at an offset that keeps the access aligned.
+        unsafe { ptr::write_volatile((base as *mut u8).add(offset).cast::<u16>(), value.to_le()) };
+    }
+
+    fn write_u32(base: u64, offset: usize, value: u32) {
+        // SAFETY: as above.
+        unsafe { ptr::write_volatile((base as *mut u8).add(offset).cast::<u32>(), value.to_le()) };
+    }
+
+    #[test]
+    fn split_ring_sizes_match_the_standard() {
+        assert_eq!(DESCRIPTOR_TABLE_LEN, 16 * QUEUE_SIZE);
+        assert_eq!(AVAIL_RING_LEN, 2 * (3 + QUEUE_SIZE));
+        assert_eq!(USED_RING_LEN, 2 * 3 + USED_ELEMENT_LEN * QUEUE_SIZE);
+    }
+
+    #[test]
+    fn legacy_layout_places_both_areas_on_page_boundaries() {
+        let layout = RingLayout::new(true);
+
+        assert_eq!(layout.avail_offset, DESCRIPTOR_TABLE_LEN);
+        assert_eq!(layout.driver_len, 4096);
+        assert_eq!(layout.used_offset, 4096);
+        assert_eq!(layout.used_len, 4096);
+        assert_eq!(layout.legacy_len(), 8192);
+        // The legacy MMIO transport asserts these two distances from the
+        // descriptor base before it programs the page frame number.
+        assert_eq!(layout.avail_offset, DESCRIPTOR_SIZE * QUEUE_SIZE);
+        assert_eq!(
+            layout.used_offset,
+            page_align(DESCRIPTOR_SIZE * QUEUE_SIZE + 2 * (QUEUE_SIZE + 3))
+        );
+    }
+
+    #[test]
+    fn modern_layout_separates_the_driver_and_device_areas() {
+        let layout = RingLayout::new(false);
+
+        assert_eq!(layout.avail_offset, DESCRIPTOR_TABLE_LEN);
+        assert_eq!(layout.driver_len, 4096);
+        assert_eq!(layout.used_offset, 0);
+        assert_eq!(layout.used_len, 4096);
+        assert!(layout.avail_offset + AVAIL_RING_LEN <= layout.driver_len);
+        assert!(USED_RING_LEN <= layout.used_len);
+    }
+
+    /// Publishes one chain, then plays the device twice: an unrelated identifier
+    /// must not retire the request, the published one must.
+    fn publish_and_reclaim(legacy: bool) {
+        let dma = identity_dma();
+        let mut transport = FakeTransport::new(legacy);
+        let mut queue = SplitQueue::new(&mut transport, 0, &dma).expect("rings are allocated");
+
+        // Both interfaces place the driver area directly after the descriptor
+        // table. The legacy one publishes a single page frame number, so the
+        // device area keeps the next page boundary of that same region, while the
+        // modern one owns a separate device area allocation.
+        assert_eq!(
+            transport.driver_area - transport.descriptors,
+            DESCRIPTOR_TABLE_LEN as u64
+        );
+        if legacy {
+            assert!(
+                transport
+                    .descriptors
+                    .is_multiple_of(LEGACY_PAGE_SIZE as u64)
+            );
+            assert_eq!(
+                transport.device_area - transport.descriptors,
+                LEGACY_PAGE_SIZE as u64
+            );
+        } else {
+            assert!(transport.device_area.is_multiple_of(4));
+            // SAFETY: the driver region spans one page, so this address stays
+            // inside the allocation this queue owns.
+            let driver_end = unsafe { queue.descriptor_table().add(LEGACY_PAGE_SIZE) };
+            assert_ne!(queue.device_area(), driver_end);
+        }
+
+        let header = dma
+            .contiguous_box_zero::<[u8; 16]>(DmaDirection::ToDevice)
+            .expect("header backing");
+        let response = dma
+            .contiguous_box_zero::<u8>(DmaDirection::FromDevice)
+            .expect("response backing");
+        let chain = [
+            Buffer::new(header.dma_addr(), 16, false).expect("header buffer"),
+            Buffer::new(response.dma_addr(), 1, true).expect("response buffer"),
+        ];
+        // SAFETY: this test owns both buffers until the chain is reclaimed below.
+        let token = unsafe { queue.add(&chain) }.expect("chain publishes");
+        assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
+
+        // Descriptors and the available ring carry what the split format requires
+        // before the index announces the chain.
+        let desc = queue.descriptor_table() as u64;
+        let avail = queue.driver_area() as u64;
+        assert_eq!(read_u64(desc, DESC_ADDR), header.dma_addr().as_u64());
+        assert_eq!(read_u32(desc, DESC_LEN), 16);
+        assert_eq!(read_u16(desc, DESC_FLAGS), DESC_F_NEXT);
+        let second = desc + DESCRIPTOR_SIZE as u64;
+        assert_eq!(read_u64(second, DESC_ADDR), response.dma_addr().as_u64());
+        assert_eq!(read_u32(second, DESC_LEN), 1);
+        assert_eq!(read_u16(second, DESC_FLAGS), DESC_F_WRITE);
+        assert_eq!(read_u16(avail, AVAIL_IDX), 1);
+        assert_eq!(read_u16(avail, AVAIL_RING), token);
+
+        // Nothing is retired before the device returns the chain.
+        assert!(!queue.has_used_entry());
+        assert_eq!(queue.pop_used(token), Err(VirtIoError::NotReady));
+
+        // A used entry naming another chain cannot retire this request, and the
+        // descriptors stay published.
+        let used = queue.device_area() as u64;
+        write_u32(used, USED_RING, u32::from(token) + 1);
+        write_u16(used, USED_IDX, 1);
+        assert!(queue.has_used_entry());
+        assert_eq!(queue.pop_used(token), Err(VirtIoError::WrongToken));
+        assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
+
+        // The published identifier reclaims the whole chain.
+        write_u32(used, USED_RING, u32::from(token));
+        assert_eq!(queue.pop_used(token), Ok(0));
+        assert_eq!(queue.available_desc(), QUEUE_SIZE);
+        assert!(!queue.has_used_entry());
+    }
+
+    #[test]
+    fn modern_queue_reclaims_only_the_matching_token() {
+        publish_and_reclaim(false);
+    }
+
+    #[test]
+    fn legacy_queue_reclaims_only_the_matching_token() {
+        publish_and_reclaim(true);
+    }
+}

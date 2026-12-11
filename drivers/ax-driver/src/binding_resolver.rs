@@ -112,12 +112,12 @@ fn next_dma_parent<'a>(
 /// Direct DMA windows declared by `dma-ranges`, resolved per device.
 ///
 /// The module shares the DMA parent-chain walk above. It is compiled for the
-/// crate tests only until a platform constructor consumes
-/// [`dma_windows_from_fdt`]: an unwired entry point in a private module is
-/// reported by `dead_code` and `unused_imports`, which the project checks as
-/// errors. Widen this attribute to the DMA coherency feature list below in the
-/// same change that adds the real caller.
-#[cfg(test)]
+/// crate tests and for the VirtIO MMIO block probe, which consumes
+/// [`dma_windows_from_fdt`] through [`bind_virtio_mmio_dma`]: an unwired entry
+/// point in a private module is reported by `dead_code` and `unused_imports`,
+/// which the project checks as errors. Widen this attribute to the DMA coherency
+/// feature list below only together with another real caller.
+#[cfg(any(test, feature = "virtio-blk"))]
 #[path = "dma_windows.rs"]
 mod dma_windows;
 
@@ -127,7 +127,7 @@ mod dma_windows;
 /// non-empty `dma-ranges`, which means no translation layer is declared on the
 /// path. The platform constructor still has to prove that such a bus is
 /// directly addressable: this resolver never fabricates an identity window.
-#[cfg(test)]
+#[cfg(any(test, feature = "virtio-blk"))]
 pub use dma_windows::dma_windows_from_fdt;
 
 #[cfg(any(
@@ -195,6 +195,105 @@ pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
     } else {
         DmaCoherency::Coherent
     }
+}
+
+/// Binds the direct DMA capability of one VirtIO MMIO block device.
+///
+/// Only positively proven facts of the probed node are used. Every node on the
+/// DMA path must leave DMA addresses unrouted, the flattened device tree must
+/// report the requester as coherent, and `dma-ranges` must resolve to an explicit
+/// non-empty window set. A node without declared windows is refused: a missing
+/// `dma-ranges` property is not evidence of an identity-mapped bus, and neither
+/// the device type nor a compatible string can supply that proof.
+#[cfg(feature = "virtio-blk")]
+pub(crate) fn bind_virtio_mmio_dma(info: &FdtInfo<'_>) -> Result<dma_api::DeviceDma, OnProbeError> {
+    reject_routed_dma(info)?;
+    let coherency = dma_coherency_from_fdt(info);
+    if coherency != DmaCoherency::Coherent {
+        return Err(OnProbeError::other(format!(
+            "[{}] virtio-blk requires a coherent requester until its rings and request backing \
+             carry real cache maintenance",
+            info.node.path()
+        )));
+    }
+    let Some(windows) = dma_windows_from_fdt(info)? else {
+        return Err(OnProbeError::other(format!(
+            "[{}] declares no dma-ranges on its DMA path, so no direct window set proves which \
+             device addresses this requester can emit",
+            info.node.path()
+        )));
+    };
+    let constraints = window_constraint_ceiling(&windows);
+    // SAFETY: This runs in the probe of the requester itself. `windows` carries
+    // only the fragments the device-tree `dma-ranges` chain proves reachable,
+    // `coherency` is the value the firmware declares for this same path, and the
+    // constraints are an upper bound derived from those windows.
+    unsafe { axklib::dma::bind_direct(windows, coherency, constraints) }.map_err(|error| {
+        OnProbeError::other(format!(
+            "[{}] virtio-blk direct DMA binding failed: {error}",
+            info.node.path()
+        ))
+    })
+}
+
+/// Rejects a requester whose DMA addresses are routed by an IOMMU.
+///
+/// The block path programs device addresses itself, so a route it cannot
+/// interpret would make every published address wrong. Both the per-device
+/// `iommus` list and a bus-level `iommu-map` are refused on the whole DMA path
+/// instead of being ignored.
+#[cfg(feature = "virtio-blk")]
+fn reject_routed_dma(info: &FdtInfo<'_>) -> Result<(), OnProbeError> {
+    let mut visited = Vec::new();
+    let mut node = info.node;
+    loop {
+        if visited.contains(&node.id()) {
+            return Err(OnProbeError::other(format!(
+                "[{}] DMA path revisits {}, so its DMA routing cannot be ordered",
+                info.node.path(),
+                node.path()
+            )));
+        }
+        visited.push(node.id());
+        for property in ["iommus", "iommu-map", "iommu-map-mask"] {
+            if node.as_node().get_property(property).is_some() {
+                return Err(OnProbeError::other(format!(
+                    "[{}] declares {property} on {}, so its DMA addresses are routed through an \
+                     IOMMU",
+                    info.node.path(),
+                    node.path()
+                )));
+            }
+        }
+        let Some(parent) = next_dma_parent(info, node) else {
+            return Ok(());
+        };
+        node = parent;
+    }
+}
+
+/// Derives the constraint ceiling of one proven window set.
+///
+/// The inclusive highest device address any window can produce is rounded up to
+/// an all-ones mask, which is a true upper bound on every address the requester
+/// may emit: request-shape checks read the mask bitwise, and the window
+/// translation still decides which physical pages an allocation receives.
+/// Alignment, boundary, segment size and segment count stay unconstrained
+/// because the device tree declares no such limit for this requester.
+#[cfg(feature = "virtio-blk")]
+fn window_constraint_ceiling(windows: &dma_api::DirectWindows) -> dma_api::DmaConstraints {
+    let highest = windows
+        .windows()
+        .iter()
+        .map(|window| window.dma_last().as_u64())
+        .max()
+        .unwrap_or(0);
+    let mask = if highest == u64::MAX {
+        u64::MAX
+    } else {
+        (1_u64 << (u64::BITS - highest.leading_zeros())) - 1
+    };
+    dma_api::DmaConstraints::new(mask)
 }
 
 #[cfg(feature = "net")]
