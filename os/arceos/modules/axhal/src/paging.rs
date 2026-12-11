@@ -25,14 +25,36 @@ pub use page_table_generic::{
 
 use crate::mem::phys_to_virt;
 
-/// Runtime stage-one metadata with a platform-owned AArch64 pre-make domain.
+/// Runtime stage-one metadata with a platform-owned AArch64 whole-leaf domain.
 ///
-/// Ordinary invalidation remains local. The pre-make hardware transaction
-/// covers only CPUs in the platform's Inner Shareable domain and does not
-/// acknowledge owner retirement; that still requires runtime shootdown.
+/// Ordinary invalidation remains local. Both the pre-make and the publication
+/// transaction of a whole-leaf page-table change cover only CPUs in the platform's
+/// Inner Shareable domain, and neither acknowledges owner retirement; that still
+/// requires runtime shootdown.
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 pub struct ArchPagingMeta;
+
+/// Completes an inner-shareable stage-one invalidation for one whole-leaf phase.
+///
+/// The break and the publication phase share this domain: the platform either
+/// guarantees it, or the transaction is refused before any descriptor changes.
+#[cfg(target_arch = "aarch64")]
+fn flush_stage_one_domain(vaddr: VirtAddr, page_size: usize) -> PagingResult {
+    match ax_plat::mem::stage_one_tlb_domain() {
+        ax_plat::mem::StageOneTlbDomain::InnerShareable => {
+            let address = (page_size == ArchPagingMeta::PAGE_SIZE).then_some(vaddr);
+            #[cfg(feature = "hv")]
+            ax_cpu::mmu::El2::flush_tlb_inner_shareable(address);
+            #[cfg(not(feature = "hv"))]
+            ax_cpu::mmu::El1::flush_tlb_inner_shareable(address);
+            Ok(())
+        }
+        ax_plat::mem::StageOneTlbDomain::Unavailable => {
+            Err(PagingError::BreakBeforeMakeDomainUnavailable)
+        }
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 impl TableMeta for ArchPagingMeta {
@@ -69,19 +91,11 @@ impl TableMeta for ArchPagingMeta {
     }
 
     fn flush_before_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {
-        match ax_plat::mem::stage_one_tlb_domain() {
-            ax_plat::mem::StageOneTlbDomain::InnerShareable => {
-                let address = (page_size == Self::PAGE_SIZE).then_some(vaddr);
-                #[cfg(feature = "hv")]
-                ax_cpu::mmu::El2::flush_tlb_inner_shareable(address);
-                #[cfg(not(feature = "hv"))]
-                ax_cpu::mmu::El1::flush_tlb_inner_shareable(address);
-                Ok(())
-            }
-            ax_plat::mem::StageOneTlbDomain::Unavailable => {
-                Err(PagingError::BreakBeforeMakeDomainUnavailable)
-            }
-        }
+        flush_stage_one_domain(vaddr, page_size)
+    }
+
+    fn flush_after_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {
+        flush_stage_one_domain(vaddr, page_size)
     }
 
     fn complete_replaced_leaf(vaddr: VirtAddr) {
