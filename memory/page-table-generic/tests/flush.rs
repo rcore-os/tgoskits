@@ -513,31 +513,56 @@ fn leaf_replacement_rejects_incomplete_requests_before_any_change() {
     );
     assert_eq!(unavailable.query(first).unwrap(), unavailable_original);
 
-    // A reservation for one leaf cannot cover two leaves. The decision for the
-    // first leaf may already have run, but nothing is recorded or published.
+    // A reservation smaller than the live leaf count cannot cover the request.
+    // `try_reserve` follows `Vec`'s amortized growth, so the capacity it actually
+    // obtained is read back instead of being assumed: the request then covers one
+    // leaf more than the reservation holds.
     let mut short = LeafReplacementScratch::<ReplaceMeta>::new();
     short.try_reserve(1).unwrap();
+    let reserved = short.capacity();
+    assert!(reserved >= 1, "the reservation must hold at least one leaf");
+    let leaves = reserved + 1;
+    let mut short_table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let read_write: PteConfig = (MappingFlags::READ | MappingFlags::WRITE).into();
+    for page in 0..leaves {
+        short_table
+            .map_page(
+                first + page * REPLACE_PAGE,
+                physical + page * REPLACE_PAGE,
+                REPLACE_PAGE,
+                read_write,
+            )
+            .unwrap();
+    }
+    let short_originals: Vec<_> = (0..leaves)
+        .map(|page| short_table.query(first + page * REPLACE_PAGE).unwrap())
+        .collect();
+    reset_replace_state();
     let result = unsafe {
-        page_table.replace_whole_leaf_attributes(
+        short_table.replace_whole_leaf_attributes(
             first,
             physical,
-            2 * REPLACE_PAGE,
+            leaves * REPLACE_PAGE,
             &mut short,
             assume_replacement,
             hook,
         )
     };
-    assert!(matches!(
+    assert_eq!(
         result,
         Err(LeafReplacementError::NotStarted(PagingError::NoMemory))
-    ));
-    assert_eq!(
-        [
-            page_table.query(first).unwrap(),
-            page_table.query(first + REPLACE_PAGE).unwrap()
-        ],
-        originals
     );
+    // Every leaf was already decided, including the one that no longer fits the
+    // reservation: the decision runs before the push that refuses it. The
+    // exhausted slot still leaves all of them unrecorded and unpublished.
+    assert_eq!(REPLACE_REPLACEMENTS.load(Ordering::Relaxed), leaves);
+    for (page, original) in short_originals.iter().enumerate() {
+        assert_eq!(
+            short_table.query(first + page * REPLACE_PAGE).unwrap(),
+            *original
+        );
+    }
+    assert!(short.is_empty());
 
     // Nothing was invalidated or published by any rejection.
     assert_eq!(REPLACE_HOOKS.load(Ordering::Relaxed), 0);
