@@ -85,6 +85,7 @@ pub mod vsock;
 pub mod jpeg;
 #[cfg(feature = "pci")]
 pub mod pci;
+pub mod platform_dma;
 #[cfg(feature = "pwm")]
 pub mod pwm;
 #[cfg(feature = "rga")]

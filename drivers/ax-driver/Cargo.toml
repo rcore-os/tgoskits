@@ -150,13 +150,7 @@ rockchip-soc = [
     "dep:rockchip-soc",
 ]
 # RK3588 CPU DVFS hardware driver and shared RDIF registration.
-rk3588-cpufreq = [
-    "rockchip-soc",
-    "dep:arm-scmi-rs",
-    "dep:ax-lazyinit",
-    "dep:rdif-cpufreq",
-    "dep:smccc",
-]
+rk3588-cpufreq = ["rockchip-soc", "dep:arm-scmi-rs", "dep:rdif-cpufreq", "dep:smccc"]
 # Test-only additive thermal constraints; real TSADC faults and limits still win.
 rk3588-cpufreq-thermal-test = ["rk3588-cpufreq"]
 rockchip-pm = ["rockchip-soc", "dep:rdif-power", "dep:rockchip-pm"]
@@ -172,7 +166,7 @@ aic8800 = { workspace = true, optional = true }
 ahci-driver = { workspace = true, optional = true }
 arm-scmi-rs = { workspace = true, optional = true }
 smccc = { version = "0.2", optional = true }
-ax-lazyinit = { workspace = true, optional = true }
+ax-lazyinit.workspace = true
 ax-alloc = { workspace = true, optional = true }
 ax-sync = { workspace = true, optional = true }
 axklib.workspace = true
