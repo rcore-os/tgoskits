@@ -33,6 +33,12 @@ Buddy 只回收已确认退休的页；通过持有真实 owner 排除 Guest 对
 
 BAR/MemorySpace trap 的发起 vCPU 已退出硬件后交出意图并挂起该 exit；不持锁同步请求暂停自己。其他参与者完成切根后，结果经现有 command/event 边界返回，再提交 guest 可见 PCI 状态或保留旧状态。复位、关闭解码、离组和 teardown 使用同一协议。`Stage2AddressSpace` 隶属 VM control/resources；低层 `axaddrspace` 和 NPT 算法不另承接设备业务或维护平行状态。先复用完整根方案，增量优化不得绕开证明。
 
+### BAR 写入的完成顺序
+
+复用现有 `VcpuTask` 的退出请求与等待循环。MMIO/PIO 解码遇到需要真实映射变更的 PCI config write 时，用已验证的设备身份和旧、新配置准备可转交的意图；不能把有锁 guard 或活跃设备访问借用转交给 control owner。普通配置读及无需映射的写保留现有快路径。退出侧挂起该次指令的完成而不是阻塞任务：等待结果期间仍处理 `Park`、`InstallRoot` 和 `Stop`，禁止再次进入硬件。映射结果走控制回复，不能当成 hypercall 返回值写入 Guest 寄存器。
+
+control owner 在处理请求前核验发起者仍是当前 run 的有效参与者，并校验 BAR revision、设备代次和 aperture。准备期间同一 BAR 的其他写不得越过未完成事务；并发、reset、错误或取消不能让旧意图提交到新代次。新 root 安装、旧翻译确认失效后，在准入仍关闭的同一发布边界提交 PCI 配置和映射 revision，再恢复 producer/vCPU 准入并完成该次退出。配置失败但映射可能已生效属于不确定发布：保留新旧状态，关闭准入并转退休，不向 Guest 发送成功，也不在已提交错误后用旧回调直接写回页表。停机取消尚未执行的意图；已触及硬件的意图与根一起保存到可确认退休为止。
+
 ## 验收证据
 
 验证 selector 兼容、资源排他、布局与固件一致、启动区与身份分配约束、故障后根和租约保留、最终 Buddy 可复用；测 BAR/toggle、复位、多 vCPU 和发起 vCPU 不自等。验证 HostShared 的真实 Host 访问和启动属性变化、GuestExclusive 的无 Host 别名/实际 NC/同步回收。以四架构 QEMU 验证支持组合，记录 Stage-2 更新耗时和页表资源；Orange Pi 5 Plus 原 Starry 直通另需启动 RAM/保留图、授权 graph、DTB、Stage-2 摘要、实际 DMA 范围与缓存属性。未验证组合保持 Draft，不使用旧宽窗或假 owner 回退。
