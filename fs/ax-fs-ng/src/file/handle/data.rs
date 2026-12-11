@@ -40,6 +40,13 @@ pub struct FileDataHandle {
     _mount: PinnedLocation,
     // Preserve executable/write exclusion after the source File closes.
     _write_access: Option<Arc<WriteAccess>>,
+    layer: Option<LayerOrigin>,
+}
+
+#[derive(Clone)]
+struct LayerOrigin {
+    mount: PinnedLocation,
+    _write_access: Option<Arc<WriteAccess>>,
 }
 
 impl FileDataHandle {
@@ -72,7 +79,31 @@ impl FileDataHandle {
             access,
             _mount: mount,
             _write_access: file.write_access().cloned(),
+            layer: None,
         })
+    }
+
+    /// Attaches a layered open to a handle prepared from its real backing.
+    ///
+    /// The layer provider must have selected the exact backing of `file`.
+    /// Retains the outer mount and writer lease without using its I/O methods.
+    /// The two opens must have the same data permissions.
+    pub fn with_layer_origin(mut self, file: &File) -> VfsResult<Self> {
+        file.backend()?;
+        if self.layer.is_some() || file.location().node_type() != NodeType::RegularFile {
+            return Err(VfsError::OperationNotSupported);
+        }
+        if self.access.bits() != (file.flags() & (FileFlags::READ | FileFlags::WRITE)).bits() {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        if self.access.contains(FileFlags::WRITE) && file.location().is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        self.layer = Some(LayerOrigin {
+            mount: PinnedLocation::new(file.location().clone())?,
+            _write_access: file.write_access().cloned(),
+        });
+        Ok(self)
     }
 
     /// Returns the length of the fixed object, without pathname lookup.
@@ -96,7 +127,12 @@ impl FileDataHandle {
     /// Current mount/superblock write protection is checked on every write.
     pub fn write_at(&self, src: &[u8], offset: u64) -> VfsResult<usize> {
         self.require_access(FileFlags::WRITE)?;
-        if self.backend.location().is_readonly() {
+        if self.backend.location().is_readonly()
+            || self
+                .layer
+                .as_ref()
+                .is_some_and(|layer| layer.mount.is_readonly())
+        {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         self.backend.write_at(src, offset)

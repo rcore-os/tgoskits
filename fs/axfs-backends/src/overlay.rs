@@ -23,16 +23,16 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_fs_ng::file::{File, OpenOptions};
+use ax_fs_ng::file::{File, FileDataHandle, FileFlags, OpenOptions};
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
-    Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
-    NamespaceMutex, NodeFlags, NodeOps, NodePermission, NodeType, ObservedUnlinkError, Reference,
-    RegularFileOps, RenameCommit, RenameOptions, RenameReport, RenameSlotEffect, StatFs,
-    UnlinkOutcome, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
-    tree::dummy_stat_fs,
+    CreateAttr, CreateSpec, DentryPosition, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode,
+    DirNodeOps, DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease,
+    FilesystemOps, Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter,
+    MountRequest, NamespaceMutex, NodeFlags, NodeOps, NodePermission, NodeType,
+    ObservedUnlinkError, Reference, RegularFileOps, RenameCommit, RenameOptions, RenameReport,
+    RenameSlotEffect, StatFs, UnlinkOutcome, VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    XattrOps, XattrSetMode, tree::dummy_stat_fs,
 };
 
 mod backing;
@@ -287,8 +287,42 @@ pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
     if overlay.fs.private.is_some() {
         return None;
     }
-    let backing = overlay.observed_backing()?;
+    let backing = overlay.current();
     Some(backing.entry().clone())
+}
+
+/// Prepares the real backing of an admitted overlay regular file for block I/O.
+///
+/// Read-only preparation retains the current selected object. Writable
+/// preparation completes copy-up before opening the actual upper object.
+/// The returned handle never calls overlay I/O and remains fixed even if the
+/// merged name or the backing name is later moved, removed, or replaced.
+pub fn prepare_file_data(file: &File) -> VfsResult<FileDataHandle> {
+    file.backend()?;
+    let location = file.location();
+    if location.node_type() != NodeType::RegularFile {
+        return Err(VfsError::OperationNotSupported);
+    }
+    let overlay = location.entry().downcast::<OverlayFile>()?;
+    let read = file.flags().contains(FileFlags::READ);
+    let write = file.flags().contains(FileFlags::WRITE);
+    if !(read || write) {
+        return Err(VfsError::BadFileDescriptor);
+    }
+    let backing = if write {
+        if location.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        overlay.ensure_upper()?
+    } else {
+        overlay.current()
+    };
+    let opened = OpenOptions::new()
+        .read(read)
+        .write(write)
+        .open_loc(backing)?
+        .into_file()?;
+    FileDataHandle::from_prepared_backing(&opened)?.with_layer_origin(file)
 }
 
 struct OverlayFs {
@@ -594,7 +628,7 @@ fn copy_entry_with_publish(
     src: &Location,
     dst_dir: &Location,
     name: &str,
-    copied_upper: Option<&Mutex<Option<Location>>>,
+    copied_upper: Option<&Mutex<OverlayBacking>>,
     publish: impl FnOnce(
         &Location,
         &str,
@@ -604,7 +638,7 @@ fn copy_entry_with_publish(
     ) -> VfsResult<RenameReport<Location>>,
 ) -> VfsResult<Location> {
     let _copy_up = fs.copy_up.lock();
-    if let Some(upper) = copied_upper.and_then(|slot| slot.lock().clone()) {
+    if let Some(upper) = copied_upper.and_then(|slot| slot.lock().upper()) {
         return Ok(upper);
     }
     copy_entry_inner(
@@ -612,7 +646,7 @@ fn copy_entry_with_publish(
         src,
         dst_dir,
         name,
-        CopyHandoff::Legacy(copied_upper),
+        CopyHandoff::Local(copied_upper),
         publish,
     )
 }
@@ -623,7 +657,7 @@ type PublishCopy<'a> = Box<
 >;
 
 enum CopyHandoff<'a> {
-    Legacy(Option<&'a Mutex<Option<Location>>>),
+    Local(Option<&'a Mutex<OverlayBacking>>),
     Shared(&'a CopyTicket<'a>),
 }
 
@@ -642,7 +676,10 @@ fn copy_entry_inner(
     ) -> VfsResult<RenameReport<Location>>,
 ) -> VfsResult<Location> {
     if let Some(upper) = lookup_visible_upper(dst_dir, name)? {
-        if matches!(handoff, CopyHandoff::Shared(_)) {
+        if matches!(
+            handoff,
+            CopyHandoff::Shared(_) | CopyHandoff::Local(Some(_))
+        ) {
             // This is not a copy published by this object. It could be a
             // replacement installed by a direct upper user.
             return Err(VfsError::AlreadyExists);
@@ -692,13 +729,23 @@ fn copy_entry_inner(
             ] if previous.ptr_eq(&temporary) && current.ptr_eq(&temporary) => {
                 (report.status, true, Some(current))
             }
-            // An unordered upper can still report a native move. Only use
-            // that summary to avoid cleanup, not to select an exact object.
-            [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown] => (
-                report.status,
-                matches!(report.commit, Some(RenameCommit::Moved { .. })),
-                None,
-            ),
+            // A backend with a native commit report may still lack stable
+            // dentry publication. A confirmed move of the retained work
+            // inode selects its data owner, not a target dentry. In
+            // particular, never replace it with a new lookup of `name`.
+            [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown] => match report.commit {
+                Some(RenameCommit::Moved {
+                    source,
+                    replaced: None,
+                }) if source == temporary.inode() && !temporary.is_dir() => {
+                    (report.status, true, Some(temporary.clone()))
+                }
+                commit => (
+                    report.status,
+                    matches!(commit, Some(RenameCommit::Moved { .. })),
+                    None,
+                ),
+            },
             // A known result for a different object cannot install our copy.
             // Keep any actual completion error and never clean a changed slot.
             [source, _] => (
@@ -712,15 +759,17 @@ fn copy_entry_inner(
         },
         Err(error) => (Err(error), false, None),
     };
-    if meta.node_type == NodeType::RegularFile
-        && let Some(installed) = &installed
-    {
+    if let Some(installed) = &installed {
         // The exact object is visible to its readers before the original
         // completion error can leave the operation.
         match &handoff {
-            CopyHandoff::Legacy(Some(slot)) => *slot.lock() = Some(installed.clone()),
+            CopyHandoff::Local(Some(slot)) => {
+                *slot.lock() = OverlayBacking::Upper {
+                    selected: installed.clone(),
+                }
+            }
             CopyHandoff::Shared(ticket) => ticket.install(installed.clone()),
-            CopyHandoff::Legacy(None) => {}
+            CopyHandoff::Local(None) => {}
         }
     }
     if let Err(error) = status {
@@ -736,7 +785,10 @@ fn copy_entry_inner(
     if let Some(installed) = installed {
         return Ok(installed);
     }
-    if matches!(handoff, CopyHandoff::Shared(_)) {
+    if matches!(
+        handoff,
+        CopyHandoff::Shared(_) | CopyHandoff::Local(Some(_))
+    ) {
         return Err(VfsError::BadState);
     }
     // Select the current upper object for compatibility. This lookup does
@@ -887,6 +939,15 @@ impl OverlayDir {
             .ok_or(VfsError::NotFound)
     }
 
+    fn selects_lower(&self, name: &str, selected: &Location) -> VfsResult<bool> {
+        if let Some(upper) = self.observed_upper_dir()?
+            && (is_opaque(&upper)? || !matches!(lookup_upper(&upper, name)?, UpperLookup::Missing))
+        {
+            return Ok(false);
+        }
+        Ok(lookup_lower(&self.lower_dirs, name)?.is_some_and(|current| current.ptr_eq(selected)))
+    }
+
     fn lookup_visible_upper_child(&self, name: &str) -> VfsResult<Option<Location>> {
         match self.observed_upper_dir()? {
             Some(upper_dir) => lookup_visible_upper(&upper_dir, name),
@@ -936,6 +997,7 @@ impl OverlayDir {
             .or(lower.as_ref())
             .ok_or(VfsError::NotFound)?;
         let node_type = source.node_type();
+        let inode = source.inode();
         let reference = self.child_reference(name);
         let selected_link = (selection.is_some()
             && source
@@ -965,10 +1027,6 @@ impl OverlayDir {
                 reference,
             ))
         } else {
-            let upper_dir = match &upper {
-                Some((parent, _)) => Some((*parent).clone()),
-                None => self.observed_upper_dir()?,
-            };
             let shared = self
                 .root_name(name)
                 .and_then(|name| match (&upper, &lower) {
@@ -984,22 +1042,35 @@ impl OverlayDir {
                     }),
                     _ => None,
                 });
-            let node = Arc::new(OverlayFile {
-                fs: self.fs.clone(),
-                selection,
-                selected_link,
-                upper: upper.map(|(parent, child)| ObservedUpper::new(parent, name, child)),
-                copied_upper: Mutex::new(None),
-                shared,
-                upper_dir: Mutex::new(upper_dir),
-                parent_path: self.path.clone(),
-                name: name.to_string(),
-                lower,
-            });
+            let ordered_upper = upper
+                .as_ref()
+                .is_some_and(|(parent, child)| ordered_regular_binding(parent, name, child));
+            let backing = match upper {
+                Some((_, selected)) => OverlayBacking::Upper { selected },
+                None => OverlayBacking::Lower {
+                    selected: lower.ok_or(VfsError::NotFound)?,
+                },
+            };
+            let node = |this| {
+                Arc::new(OverlayFile {
+                    fs: self.fs.clone(),
+                    this,
+                    inode,
+                    selection,
+                    immutable_target: selected_link.is_some(),
+                    ordered_upper,
+                    backing: Mutex::new(backing),
+                    shared,
+                })
+            };
             Ok(match node_type {
-                NodeType::Symlink => DirEntry::new_symlink(node, reference),
-                NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
-                special => DirEntry::new_special(node, special.try_into()?, reference),
+                NodeType::Symlink => DirEntry::new_symlink_cyclic(|this| node(this), reference),
+                NodeType::RegularFile => {
+                    DirEntry::new_file_cyclic(|this| FileNode::new(node(this)), reference)
+                }
+                special => {
+                    DirEntry::new_special_cyclic(|this| node(this), special.try_into()?, reference)
+                }
             })
         }
     }
@@ -1474,123 +1545,45 @@ impl DirMutOps for OverlayDir {
     }
 }
 
-enum ObservedUpper {
-    /// An ordinary file selected directly from an ordered upper directory.
-    Stable(Location),
-    /// Initial identity only; keep this backend's name-based behavior.
-    Legacy(Location),
+/// The exact native object selected for a merged leaf.
+enum OverlayBacking {
+    Lower { selected: Location },
+    Upper { selected: Location },
 }
 
-impl ObservedUpper {
-    fn new(parent: &Location, name: &str, location: Location) -> Self {
-        let stable = location.node_type() == NodeType::RegularFile
-            && Arc::ptr_eq(parent.mountpoint(), location.mountpoint())
-            && core::ptr::addr_eq(parent.entry().filesystem(), location.entry().filesystem())
-            && parent.entry().as_dir().is_ok_and(|directory| {
-                let ops = directory.inner();
-                ops.ordered_namespace().is_some() && ops.is_cacheable_child(name)
-            });
-        if stable {
-            Self::Stable(location)
-        } else {
-            Self::Legacy(location)
+impl OverlayBacking {
+    fn current(&self) -> Location {
+        match self {
+            Self::Lower { selected } | Self::Upper { selected } => selected.clone(),
         }
     }
 
-    fn location(&self) -> &Location {
+    fn upper(&self) -> Option<Location> {
         match self {
-            Self::Stable(location) | Self::Legacy(location) => location,
+            Self::Lower { .. } => None,
+            Self::Upper { selected } => Some(selected.clone()),
         }
     }
 }
 
 struct OverlayFile {
     fs: Arc<OverlayFs>,
+    this: WeakDirEntry,
+    inode: u64,
     selection: Option<Arc<native_names::Selection>>,
-    selected_link: Option<Location>,
-    /// Materialized upper parent directory, if one exists.
-    upper_dir: Mutex<Option<Location>>,
-    /// Parent path from overlay root, used to materialize the upper parent.
-    parent_path: Vec<String>,
-    name: String,
-    /// Upper file captured when the entry was built.
-    upper: Option<ObservedUpper>,
-    /// Exact regular upper backing published by this wrapper's own copy-up.
-    /// This does not track the merged pathname or another wrapper's copy-up.
-    copied_upper: Mutex<Option<Location>>,
+    immutable_target: bool,
+    // Used only by the existing native-name admission protocol.
+    ordered_upper: bool,
+    backing: Mutex<OverlayBacking>,
     shared: Option<Arc<BackingState>>,
-    /// Lower file captured when the entry was built.
-    lower: Option<Location>,
 }
 
 impl OverlayFile {
-    fn observed_backing(&self) -> Option<&Location> {
-        self.upper
-            .as_ref()
-            .map(ObservedUpper::location)
-            .or(self.lower.as_ref())
-    }
-
-    fn existing_upper_dir(&self) -> Option<Location> {
-        self.upper_dir.lock().clone()
-    }
-
-    /// Ensure the parent directory for this file exists in upper.
-    fn materialize_upper_dir(&self) -> VfsResult<Location> {
-        if let Some(upper_dir) = self.existing_upper_dir() {
-            return Ok(upper_dir);
+    fn current(&self) -> Location {
+        match &self.shared {
+            Some(state) => state.current(),
+            None => self.backing.lock().current(),
         }
-
-        let mut upper_dir = self
-            .fs
-            .upper_dir
-            .clone()
-            .ok_or(VfsError::ReadOnlyFilesystem)?;
-        let mut lower_dirs = self.fs.lower_dirs.clone();
-        for name in &self.parent_path {
-            if let Some(existing) = lookup_visible_upper(&upper_dir, name)? {
-                existing.check_is_dir()?;
-                upper_dir = existing;
-            } else {
-                let lower = lookup_lower(&lower_dirs, name)?.ok_or(VfsError::NotFound)?;
-                lower.check_is_dir()?;
-                upper_dir = copy_entry(&self.fs, &lower, &upper_dir, name)?;
-            }
-            lower_dirs = OverlayDir::lower_dirs_for_child_in(&lower_dirs, name);
-        }
-
-        *self.upper_dir.lock() = Some(upper_dir.clone());
-        Ok(upper_dir)
-    }
-
-    fn retained_upper(&self) -> Option<Location> {
-        if let Some(ObservedUpper::Stable(upper)) = &self.upper {
-            return Some(upper.clone());
-        }
-        self.copied_upper.lock().clone()
-    }
-
-    fn upper_for_io(&self) -> VfsResult<Option<Location>> {
-        if let Some(upper) = self.retained_upper() {
-            return Ok(Some(upper));
-        }
-        let selected = match self.existing_upper_dir() {
-            Some(upper_dir) => lookup_visible_upper(&upper_dir, &self.name),
-            None => Ok(None),
-        };
-        // A concurrent copy-up by this wrapper can have published while the
-        // compatibility lookup was in flight. Prefer the exact handoff.
-        self.retained_upper()
-            .map_or(selected, |upper| Ok(Some(upper)))
-    }
-
-    fn current(&self) -> VfsResult<Location> {
-        if let Some(state) = &self.shared {
-            return Ok(state.current());
-        }
-        self.upper_for_io()?
-            .or_else(|| self.lower.clone())
-            .ok_or(VfsError::NotFound)
     }
 
     /// Ensure this file has a writable upper backing file.
@@ -1611,20 +1604,32 @@ impl OverlayFile {
         if let Some(state) = &self.shared {
             return state.promote(&self.fs, Box::new(publish));
         }
-        if let Some(upper) = self.upper_for_io()? {
-            return Ok(upper);
+        let lower = {
+            let backing = self.backing.lock();
+            if let Some(upper) = backing.upper() {
+                return Ok(upper);
+            }
+            backing.current()
+        };
+        let entry = self.this.upgrade().ok_or(VfsError::BadState)?;
+        let DentryPosition::Linked { parent, name } = entry.position() else {
+            return Err(VfsError::OperationNotSupported);
+        };
+        let parent = parent.downcast::<OverlayDir>()?;
+
+        // A held lower object is not permission to modify a replacement at
+        // its former name. Until the namespace writer can make these checks
+        // atomic, never adopt an existing upper at that slot.
+        if !parent.selects_lower(&name, &lower)? {
+            return Err(VfsError::OperationNotSupported);
         }
-        let lower = self.lower.as_ref().ok_or(VfsError::NotFound)?;
-        let parent = self.materialize_upper_dir();
-        if let Some(upper) = self.retained_upper() {
-            return Ok(upper);
-        }
+        let upper_dir = parent.materialize_upper_dir()?;
         copy_entry_with_publish(
             &self.fs,
-            lower,
-            &parent?,
-            &self.name,
-            Some(&self.copied_upper),
+            &lower,
+            &upper_dir,
+            &name,
+            Some(&self.backing),
             publish,
         )
     }
@@ -1637,11 +1642,13 @@ impl NodeOps for OverlayFile {
         {
             return state.inode();
         }
-        self.observed_backing().map_or(0, Location::inode)
+        self.inode
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
-        self.current()?.metadata()
+        let mut metadata = self.current().metadata()?;
+        metadata.inode = self.inode();
+        Ok(metadata)
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
@@ -1653,7 +1660,7 @@ impl NodeOps for OverlayFile {
     }
 
     fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.current()?.sync(data_only)
+        self.current().sync(data_only)
     }
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
@@ -1661,9 +1668,7 @@ impl NodeOps for OverlayFile {
     }
 
     fn flags(&self) -> NodeFlags {
-        self.current().map_or(NodeFlags::NON_CACHEABLE, |loc| {
-            (loc.flags() & !NodeFlags::ALWAYS_CACHE) | NodeFlags::NON_CACHEABLE
-        })
+        (self.current().flags() & !NodeFlags::ALWAYS_CACHE) | NodeFlags::NON_CACHEABLE
     }
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self)
@@ -1672,11 +1677,11 @@ impl NodeOps for OverlayFile {
 
 impl XattrOps for OverlayFile {
     fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>> {
-        self.current()?.get_xattr(name)
+        self.current().get_xattr(name)
     }
 
     fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>> {
-        self.current()?.list_xattrs()
+        self.current().list_xattrs()
     }
 
     fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
@@ -1684,26 +1689,24 @@ impl XattrOps for OverlayFile {
     }
 
     fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
-        self.current()?.get_xattr(name)?;
+        self.current().get_xattr(name)?;
         self.ensure_upper()?.remove_xattr(name)
     }
 }
 
 impl axfs_ng_vfs::SymlinkOps for OverlayFile {
     fn read_link(&self) -> VfsResult<String> {
-        self.selected_link
-            .as_ref()
-            .map_or_else(|| self.current()?.read_link(), Location::read_link)
+        self.current().read_link()
     }
 
     fn has_immutable_target(&self) -> bool {
-        self.selected_link.is_some()
+        self.immutable_target
     }
 }
 
 impl RegularFileOps for OverlayFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        open_read(self.current()?)?.read_at(buf, offset)
+        open_read(self.current())?.read_at(buf, offset)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
@@ -1735,7 +1738,7 @@ impl RegularFileOps for OverlayFile {
         target: axfs_ng_vfs::FileExtentTarget,
         extent_limit: usize,
     ) -> VfsResult<axfs_ng_vfs::FileExtentMap> {
-        self.current()?
+        self.current()
             .entry()
             .as_file()?
             .map_extents(offset, len, target, extent_limit)

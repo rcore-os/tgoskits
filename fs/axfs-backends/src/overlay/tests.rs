@@ -147,6 +147,175 @@ fn open_regular_file_keeps_its_ordered_upper_after_rename_and_unlink() {
 }
 
 #[test]
+fn borrowed_unordered_upper_replacement_does_not_retarget_open_file() {
+    let (filesystem, _) = crate::memory::MemoryFs::create(
+        ax_fs_ng::filesystem_domain(),
+        axfs_ramfs::MemoryKind::Ramfs,
+        ax_fs_ng::file::resident_file,
+    );
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let directory = upper.create("sub", CreateSpec::Directory, ATTR).unwrap();
+    let original = directory
+        .create("payload", CreateSpec::Regular, ATTR)
+        .unwrap();
+    assert_eq!(
+        open_write(original).unwrap().write_at(b"old".as_slice(), 0),
+        Ok(3)
+    );
+
+    let overlay = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let merged = Mountpoint::new_root(&overlay).root_location();
+    let select = || {
+        merged
+            .lookup_no_follow("sub")
+            .unwrap()
+            .lookup_no_follow("payload")
+            .unwrap()
+    };
+    let selected = select();
+    let reader = open_read(selected.clone()).unwrap();
+    let writer = open_write(selected).unwrap();
+
+    directory.rename("payload", &directory, "moved").unwrap();
+    let replacement = directory
+        .create("payload", CreateSpec::Regular, ATTR)
+        .unwrap();
+    assert_eq!(
+        open_write(replacement)
+            .unwrap()
+            .write_at(b"new".as_slice(), 0),
+        Ok(3)
+    );
+
+    let mut bytes = [0; 3];
+    assert_eq!(reader.read_at(&mut bytes[..], 0), Ok(3));
+    assert_eq!(&bytes, b"old");
+    assert_eq!(writer.write_at(b"own".as_slice(), 0), Ok(3));
+    for (file, expected) in [
+        (
+            open_read(directory.lookup_no_follow("moved").unwrap()).unwrap(),
+            b"own",
+        ),
+        (open_read(select()).unwrap(), b"new"),
+    ] {
+        assert_eq!(file.read_at(&mut bytes[..], 0), Ok(3));
+        assert_eq!(&bytes, expected);
+    }
+}
+
+#[test]
+fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
+    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let lower_dir = lower.create("sub", CreateSpec::Directory, ATTR).unwrap();
+    let upper_dir = upper.create("sub", CreateSpec::Directory, ATTR).unwrap();
+    let lower_file = lower_dir
+        .create("payload", CreateSpec::Regular, ATTR)
+        .unwrap();
+    assert_eq!(
+        open_write(lower_file)
+            .unwrap()
+            .write_at(b"old".as_slice(), 0),
+        Ok(3)
+    );
+
+    let overlay = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let mount = Mountpoint::new_root(&overlay);
+    let select = || {
+        mount
+            .root_location()
+            .lookup_no_follow("sub")
+            .unwrap()
+            .lookup_no_follow("payload")
+            .unwrap()
+    };
+    let selected = select();
+    let ino = selected.metadata().unwrap().inode;
+    let lower_data = prepare_file_data(&open_read(selected.clone()).unwrap()).unwrap();
+    assert_eq!(
+        lower_data.write_at(b"!", 0),
+        Err(VfsError::BadFileDescriptor)
+    );
+    assert!(matches!(
+        upper_dir.lookup_no_follow("payload"),
+        Err(VfsError::NotFound)
+    ));
+
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open_loc(selected.clone())
+        .unwrap()
+        .into_file()
+        .unwrap();
+    assert!(matches!(
+        FileDataHandle::from_prepared_backing(&opened),
+        Err(VfsError::OperationNotSupported)
+    ));
+    let upper_data = prepare_file_data(&opened).unwrap();
+    assert_eq!(selected.metadata().unwrap().inode, ino);
+    drop(opened);
+    let installed = upper_dir.lookup_no_follow("payload").unwrap();
+    assert!(
+        backing_entry(selected.entry())
+            .unwrap()
+            .ptr_eq(installed.entry())
+    );
+
+    upper_dir.rename("payload", &upper_dir, "moved").unwrap();
+    let replacement = upper_dir
+        .create("payload", CreateSpec::Regular, ATTR)
+        .unwrap();
+    assert_eq!(
+        open_write(replacement)
+            .unwrap()
+            .write_at(b"new".as_slice(), 0),
+        Ok(3)
+    );
+    assert_eq!(upper_data.write_at(b"own", 0), Ok(3));
+    upper_data.sync(false).unwrap();
+    mount.set_readonly(true).unwrap();
+    assert_eq!(
+        upper_data.write_at(b"!", 0),
+        Err(VfsError::ReadOnlyFilesystem)
+    );
+
+    let mut bytes = [0; 3];
+    for (handle, expected) in [(lower_data, b"old"), (upper_data, b"own")] {
+        assert_eq!(handle.read_at(&mut bytes, 0), Ok(3));
+        assert_eq!(&bytes, expected);
+    }
+    for (location, expected) in [(installed, b"own"), (select(), b"new")] {
+        assert_eq!(
+            open_read(location).unwrap().read_at(&mut bytes[..], 0),
+            Ok(3)
+        );
+        assert_eq!(&bytes, expected);
+    }
+}
+
+#[test]
 fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
     for completion in [Ok(()), Err(VfsError::Io)] {
         let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
