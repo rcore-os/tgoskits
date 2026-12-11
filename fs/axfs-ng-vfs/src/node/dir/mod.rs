@@ -18,9 +18,14 @@ use crate::{
 
 mod cache;
 mod create;
+mod transaction;
 use cache::DirectoryCache;
 pub(crate) use cache::SlotReservation;
 pub use create::CreateOutcome;
+pub use transaction::{
+    CanonicalSlot, InstallEffect, NameKey, NamespaceDirMutOps, NamespaceOutcome, RemoveEffect,
+    RenameEffect, SlotAfter,
+};
 
 /// A trait for a sink that can receive directory entries.
 pub trait DirEntrySink {
@@ -264,6 +269,40 @@ pub trait DirNodeOps: NodeOps {
 
     /// Lookups a directory entry by name.
     fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry>;
+
+    /// Domain of a directory using the domain transaction entry points.
+    ///
+    /// This migration hook will be replaced by `FilesystemOps::domain`.
+    fn namespace_domain(&self) -> Option<&Arc<crate::VfsDomain>> {
+        None
+    }
+
+    /// Resolves a validated spelling to the canonical native slot key.
+    ///
+    /// For a missing name, return the key which would be installed. Folded
+    /// names and aliases must be resolved by the native naming rules.
+    fn name_key(
+        &self,
+        _access: crate::NamespaceAccess<'_>,
+        name: ValidatedName<'_>,
+    ) -> VfsResult<NameKey> {
+        Ok(NameKey::exact(name))
+    }
+
+    /// Loads the object in a canonical slot, without taking a namespace guard.
+    /// Layered directories must propagate `access` to their backing layers.
+    fn lookup_in(
+        &self,
+        _access: crate::NamespaceAccess<'_>,
+        _key: &NameKey,
+    ) -> VfsResult<DirEntry> {
+        Err(VfsError::OperationNotSupported)
+    }
+
+    /// Supplies effect-reporting native operations for a transactional directory.
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
+        Err(VfsError::OperationNotSupported)
+    }
 
     /// Returns whether directory entries can be cached.
     ///
@@ -755,6 +794,9 @@ impl DirNode {
 
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+        if let Some(domain) = self.namespace_domain() {
+            return self.lookup_in(domain.read_namespace().access(), name);
+        }
         let name = ValidatedName::parse(name)?;
         let _names = self.lock_names();
         self.lookup_and_cache(name)
@@ -785,6 +827,11 @@ impl DirNode {
 
     /// Creates a link to a node.
     pub fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
+        if let Some(domain) = self.namespace_domain() {
+            return self
+                .link_in(&mut domain.write_namespace(), name, node)
+                .into_result();
+        }
         ValidatedName::parse(name)?;
 
         let names = self.lock_names();
@@ -806,6 +853,11 @@ impl DirNode {
 
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
+        if let Some(domain) = self.namespace_domain() {
+            return self
+                .unlink_in(&mut domain.write_namespace(), name, is_dir)
+                .status;
+        }
         self.unlink_inner(name, is_dir, None)
             .map_err(ObservedUnlinkError::into_vfs_error)?
             .into_result()
@@ -909,6 +961,11 @@ impl DirNode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        if let Some(domain) = self.namespace_domain() {
+            return self
+                .create_in(&mut domain.write_namespace(), name, spec, attr)
+                .into_result();
+        }
         self.create_classified(ValidatedName::parse(name)?, spec, attr)
             .map_err(Self::create_error)?
             .into_result()
@@ -1041,6 +1098,17 @@ impl DirNode {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        if let Some(domain) = self.namespace_domain() {
+            return self
+                .rename_in(
+                    &mut domain.write_namespace(),
+                    src_name,
+                    dst_dir,
+                    dst_name,
+                    options,
+                )?
+                .status;
+        }
         self.rename_report(src_name, dst_dir, dst_name, options)?
             .status
     }
@@ -1328,6 +1396,25 @@ impl DirNode {
             Err(err) => return Err(err),
         }
         let (uid, gid) = options.user.unwrap_or((0, 0));
+        if let Some(domain) = self.namespace_domain() {
+            let mut txn = domain.write_namespace();
+            let outcome = self.create_in(
+                &mut txn,
+                name,
+                options.create_kind.into(),
+                CreateAttr::new(options.permission, uid, gid),
+            );
+            if !options.create_new
+                && matches!(outcome.effect, InstallEffect::Unchanged)
+                && outcome.status == Err(VfsError::AlreadyExists)
+            {
+                return self
+                    .lookup_in(txn.access(), name)
+                    .map(|entry| (entry, false));
+            }
+            return outcome.into_result().map(|entry| (entry, true));
+        }
+
         if matches!(options.create_kind, OpenCreateKind::Regular) {
             return match self.create_classified(
                 validated,

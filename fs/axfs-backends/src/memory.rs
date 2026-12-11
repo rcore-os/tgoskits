@@ -45,9 +45,13 @@ mod tests {
 
     #[test]
     fn renamed_directories_and_bound_files_survive_cache_eviction() {
-        use axfs_ng_vfs::Mountpoint;
+        use axfs_ng_vfs::{
+            InstallEffect, Location, Mountpoint, RemoveEffect, RenameOptions, SlotAfter, VfsDomain,
+        };
 
-        let root = Mountpoint::new_root(&tmpfs()).root_location();
+        let domain = VfsDomain::new();
+        let (fs, _) = MemoryFs::create_transactional(&domain, MemoryKind::Ramfs, resident_file);
+        let root = Mountpoint::new_root(&fs).root_location();
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
         let ancestor = root.create("old", CreateSpec::Directory, attr).unwrap();
         let destination = root
@@ -55,9 +59,40 @@ mod tests {
             .unwrap();
         let file = ancestor.create("file", CreateSpec::Regular, attr).unwrap();
         let bind_source = root.create("backing", CreateSpec::Regular, attr).unwrap();
-        ancestor.rename("file", &destination, "moved").unwrap();
+        let data = file.entry().as_file().unwrap().clone();
+        data.write_at(b"original", 0).unwrap();
+
+        // Nested lookup and mutation share this writer, as overlay layers do.
+        let mut txn = domain.write_namespace();
+        let replaced = destination
+            .create_in(&mut txn, "moved", CreateSpec::Regular, attr)
+            .into_result()
+            .unwrap();
+        let moved = ancestor
+            .rename_in(
+                &mut txn,
+                "file",
+                &destination,
+                "moved",
+                RenameOptions::REPLACE,
+            )
+            .unwrap();
+        moved.status.unwrap();
+        assert!(matches!(moved.effect.target, SlotAfter::Source));
+        assert!(!replaced.is_linked());
+        assert!(
+            destination
+                .lookup_no_follow_in(txn.access(), "moved")
+                .unwrap()
+                .ptr_eq(&file)
+        );
+        drop(txn);
         let covered = destination.lookup_no_follow("moved").unwrap();
         let bound = covered.bind_mount(&bind_source, false).unwrap();
+        assert_eq!(
+            destination.unlink("moved", false),
+            Err(VfsError::ResourceBusy)
+        );
         root.entry().as_dir().unwrap().clear_cached_entries();
         let resolved = destination.lookup_no_follow("moved").unwrap();
         assert!(
@@ -77,6 +112,52 @@ mod tests {
         assert!(renamed.lookup_no_follow("present").unwrap().ptr_eq(&child));
         assert!(renamed.ptr_eq(&ancestor));
         assert!(covered.ptr_eq(&file));
+
+        let mut txn = domain.write_namespace();
+        let alias = destination
+            .link_in(&mut txn, "alias", &covered)
+            .into_result()
+            .unwrap();
+        let no_op = destination
+            .rename_in(
+                &mut txn,
+                "moved",
+                &destination,
+                "alias",
+                RenameOptions::REPLACE,
+            )
+            .unwrap();
+        no_op.status.unwrap();
+        assert!(matches!(no_op.effect.source, SlotAfter::Source));
+        assert!(matches!(no_op.effect.target, SlotAfter::Target));
+        let removed = destination.unlink_in(&mut txn, "moved", false);
+        removed.status.unwrap();
+        assert!(matches!(removed.effect, RemoveEffect::Removed));
+        let replacement = destination.create_in(&mut txn, "moved", CreateSpec::Regular, attr);
+        assert!(matches!(replacement.effect, InstallEffect::Installed(_)));
+        let replacement = Location::new(
+            destination.mountpoint().clone(),
+            replacement.into_result().unwrap(),
+        );
+        assert!(!replacement.ptr_eq(&file));
+        assert!(!covered.entry().is_linked());
+        assert!(
+            destination
+                .lookup_no_follow_in(txn.access(), "alias")
+                .unwrap()
+                .entry()
+                .ptr_eq(&alias)
+        );
+        drop(txn);
+        let mut bytes = [0; 8];
+        assert_eq!(data.read_at(&mut bytes, 0).unwrap(), bytes.len());
+        assert_eq!(&bytes, b"original");
+        assert_eq!(replacement.entry().len().unwrap(), 0);
+        let foreign = VfsDomain::new();
+        assert!(matches!(
+            root.lookup_no_follow_in(foreign.read_namespace().access(), "destination"),
+            Err(VfsError::CrossesDevices)
+        ));
     }
 
     #[test]

@@ -1,0 +1,104 @@
+//! Mount-aware entry points for callers that already own the domain gate.
+
+use super::{DOT, DOTDOT, Location};
+use crate::{
+    CreateAttr, CreateSpec, InstallEffect, NamespaceAccess, NamespaceOutcome, NamespaceWrite,
+    RemoveEffect, RenameEffect, RenameOptions, VfsError, VfsResult,
+};
+
+impl Location {
+    pub(super) fn uses_namespace_transaction(&self) -> bool {
+        self.entry
+            .as_dir()
+            .is_ok_and(|dir| dir.namespace_domain().is_some())
+    }
+
+    /// Resolves a child without following symlinks or reacquiring the namespace.
+    /// As with `lookup_no_follow`, covering mounts are followed.
+    pub fn lookup_no_follow_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<Self> {
+        access.check_domain(self.mountpoint.domain())?;
+        match name {
+            DOT | DOTDOT => {
+                self.entry.validate_binding_chain()?;
+                if name == DOT {
+                    Ok(self.clone())
+                } else {
+                    Ok(self.parent().unwrap_or_else(|| self.clone()))
+                }
+            }
+            _ => Ok(self
+                .wrap(self.entry.as_dir()?.lookup_in(access, name)?)
+                .resolve_mountpoint()),
+        }
+    }
+
+    /// Creates using the held writer. The installed dentry belongs to this
+    /// mount even if completion failed; it does not follow covering mounts.
+    pub fn create_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> NamespaceOutcome<InstallEffect> {
+        let mut run = || {
+            txn.access().check_domain(self.mountpoint.domain())?;
+            let _write = self.mountpoint.reserve_terminal_write()?;
+            Ok(self.entry.as_dir()?.create_in(txn, name, spec, attr))
+        };
+        run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
+    }
+
+    /// Links a held object without reopening the namespace guard.
+    pub fn link_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        source: &Self,
+    ) -> NamespaceOutcome<InstallEffect> {
+        let mut run = || {
+            txn.access().check_domain(self.mountpoint.domain())?;
+            if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &source.mountpoint) {
+                return Err(VfsError::CrossesDevices);
+            }
+            let _write = self.mountpoint.reserve_terminal_write()?;
+            Ok(self.entry.as_dir()?.link_in(txn, name, &source.entry))
+        };
+        run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
+    }
+
+    /// Unlinks using the held writer and returns the published native effect.
+    pub fn unlink_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        is_dir: bool,
+    ) -> NamespaceOutcome<RemoveEffect> {
+        let mut run = || {
+            txn.access().check_domain(self.mountpoint.domain())?;
+            let _write = self.mountpoint.reserve_terminal_write()?;
+            Ok(self.entry.as_dir()?.unlink_in(txn, name, is_dir))
+        };
+        run().unwrap_or_else(|err| NamespaceOutcome::rejected(RemoveEffect::Unchanged, err))
+    }
+
+    /// Renames using one held writer. An outer error is a rejection before
+    /// mutation; a returned outcome describes the effects even on failure.
+    pub fn rename_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &str,
+        target_dir: &Self,
+        target: &str,
+        options: RenameOptions,
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        txn.access().check_domain(self.mountpoint.domain())?;
+        if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &target_dir.mountpoint) {
+            return Err(VfsError::CrossesDevices);
+        }
+        let _write = self.mountpoint.reserve_terminal_write()?;
+        self.entry
+            .as_dir()?
+            .rename_in(txn, source, target_dir.entry.as_dir()?, target, options)
+    }
+}

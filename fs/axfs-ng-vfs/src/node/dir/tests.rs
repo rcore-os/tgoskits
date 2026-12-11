@@ -11,8 +11,8 @@ use hashbrown::HashMap;
 use super::*;
 use crate::{
     AccessPolicy, AllowAllPolicy, FileNode, Filesystem, FilesystemOps, Location, Metadata,
-    MetadataUpdate, MountFlags, MountNamespace, Mountpoint, Reference, StatFs, TerminalSlotError,
-    VfsDomain,
+    MetadataUpdate, MountFlags, MountNamespace, Mountpoint, NamespaceAccess, NamespaceWrite,
+    Reference, StatFs, TerminalSlotError, VfsDomain,
     tree::{DirSchema, SimpleDir, SimpleFile, SimpleFs},
 };
 
@@ -433,6 +433,80 @@ fn fresh_attachment_and_terminal_admission_exclude_each_other_before_backend_pre
     assert_eq!(backend.preparations.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() {
+    let domain = VfsDomain::new();
+    let backend_domain = domain.clone();
+    let fs = SimpleFs::new_with(&domain, "effects".into(), 0, move |fs| {
+        Arc::new(move |parent| {
+            Arc::new(ScriptedDirectory {
+                transaction_domain: Some(backend_domain.clone()),
+                ordered_create: Some(OrderedCreate {
+                    fs: fs.clone(),
+                    parent,
+                    names: Arc::new(Mutex::new(())),
+                    before_completion: Arc::new(RawSpinLock::new(None)),
+                }),
+                ..Default::default()
+            })
+        })
+    });
+    let root = Mountpoint::new_root(&fs).root_location();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let source = root.create("before", CreateSpec::Regular, attr).unwrap();
+    let replaced = root.create("after", CreateSpec::Regular, attr).unwrap();
+    source.user_data().insert(42_u32);
+    let dir = root.entry().as_dir().unwrap();
+    let backend = dir.downcast::<ScriptedDirectory>().unwrap();
+    let before = backend.lookups.load(Ordering::Relaxed);
+
+    let mut txn = domain.write_namespace();
+    let moved = root
+        .rename_in(&mut txn, "before", &root, "after", RenameOptions::REPLACE)
+        .unwrap();
+    assert_eq!(moved.status, Err(VfsError::StorageFull));
+    assert!(matches!(moved.effect.source, SlotAfter::Absent));
+    assert!(matches!(moved.effect.target, SlotAfter::Source));
+    assert_eq!(
+        backend.lookups.load(Ordering::Relaxed),
+        before,
+        "do not rediscover identity"
+    );
+    assert!(
+        matches!(source.entry().position(), crate::DentryPosition::Linked { name, .. } if name.as_ref() == "after")
+    );
+    assert!(!replaced.entry().is_linked());
+    assert!(matches!(
+        root.lookup_no_follow_in(txn.access(), "before"),
+        Err(VfsError::NotFound)
+    ));
+    dir.clear_cached_entries();
+    assert!(
+        root.lookup_no_follow_in(txn.access(), "after")
+            .unwrap()
+            .ptr_eq(&source)
+    );
+    let removed = root.unlink_in(&mut txn, "after", false);
+    assert!(matches!(removed.effect, RemoveEffect::Indeterminate));
+    assert_eq!(removed.status, Err(VfsError::Io));
+    drop(txn);
+
+    dir.clear_cached_entries();
+    assert!(matches!(
+        source.entry().position(),
+        crate::DentryPosition::Indeterminate { .. }
+    ));
+    assert_eq!(source.absolute_path(), Err(VfsError::Io));
+    assert!(matches!(root.lookup_no_follow("after"), Err(VfsError::Io)));
+    assert!(matches!(
+        root.create("after", CreateSpec::Regular, attr),
+        Err(VfsError::Io)
+    ));
+    assert_eq!(*source.user_data().get::<u32>().unwrap(), 42);
+    let retired = mem::take(&mut *backend.entries.lock());
+    drop(retired);
+}
+
 struct CheckParent<F>(F);
 
 impl<F: Fn()> AccessPolicy for CheckParent<F> {
@@ -539,6 +613,7 @@ struct ScriptedDirectory {
     policy: CachePolicy,
     generation: RawSpinLock<VfsResult<Option<u64>>>,
     ordered_create: Option<OrderedCreate>,
+    transaction_domain: Option<Arc<VfsDomain>>,
 }
 
 impl Default for ScriptedDirectory {
@@ -554,6 +629,7 @@ impl Default for ScriptedDirectory {
             policy: CachePolicy::default(),
             generation: RawSpinLock::new(Ok(Some(0))),
             ordered_create: None,
+            transaction_domain: None,
         }
     }
 }
@@ -583,6 +659,18 @@ impl NodeOps for ScriptedDirectory {
 }
 
 impl DirNodeOps for ScriptedDirectory {
+    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
+        self.transaction_domain.as_ref()
+    }
+
+    fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
+        self.lookup(ValidatedName::parse(key.as_str())?)
+    }
+
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
+        Ok(self)
+    }
+
     fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
         self.ordered_create.as_ref().map(|ordered| &ordered.names)
     }
@@ -713,6 +801,64 @@ impl DirMutOps for ScriptedDirectory {
 
     fn rename(&self, _: &str, _: &DirNode, _: &str, _: RenameOptions) -> VfsResult<()> {
         Err(VfsError::Unsupported)
+    }
+}
+
+impl NamespaceDirMutOps for ScriptedDirectory {
+    fn create_in(
+        &self,
+        _: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> NamespaceOutcome<InstallEffect> {
+        let installed = self
+            .create_with_outcome(slot.spelling(), spec, attr)
+            .unwrap();
+        NamespaceOutcome {
+            effect: InstallEffect::Installed(installed.entry),
+            status: installed.status,
+        }
+    }
+
+    fn link_in(
+        &self,
+        _: &mut NamespaceWrite<'_>,
+        _: &CanonicalSlot<'_>,
+        _: &DirEntry,
+    ) -> NamespaceOutcome<InstallEffect> {
+        unreachable!("the fault scenario does not link")
+    }
+
+    fn unlink_in(
+        &self,
+        _: &mut NamespaceWrite<'_>,
+        _: &CanonicalSlot<'_>,
+    ) -> NamespaceOutcome<RemoveEffect> {
+        NamespaceOutcome::rejected(RemoveEffect::Indeterminate, VfsError::Io)
+    }
+
+    fn rename_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &CanonicalSlot<'_>,
+        target: &CanonicalSlot<'_>,
+        _: RenameOptions,
+    ) -> NamespaceOutcome<RenameEffect> {
+        let key = target.key().as_str().to_owned();
+        let retired = {
+            let mut entries = self.entries.lock();
+            let previous = entries.remove(source.key().as_str()).unwrap();
+            entries.insert(key, previous)
+        };
+        txn.defer(move || drop(retired));
+        NamespaceOutcome {
+            effect: RenameEffect {
+                source: SlotAfter::Absent,
+                target: SlotAfter::Source,
+            },
+            status: Err(VfsError::StorageFull),
+        }
     }
 }
 

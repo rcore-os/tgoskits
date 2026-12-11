@@ -38,6 +38,7 @@ pub use native_names::{
     NativeTreeSpec,
 };
 mod terminal;
+mod transaction;
 pub use terminal::{
     TerminalAncestor, TerminalAscent, TerminalComponent, TerminalCoveredStart,
     TerminalDirectoryCheck, TerminalInRootSymlink, TerminalMountAscent, TerminalMountCrossing,
@@ -1000,6 +1001,9 @@ impl Location {
             }
             if !current.is_root_of_mount() {
                 let position = current.entry.position();
+                if matches!(position, crate::DentryPosition::Indeterminate { .. }) {
+                    return Err(VfsError::Io);
+                }
                 components.push(position.name().to_owned());
                 let parent = position.parent().cloned().ok_or(VfsError::InvalidInput)?;
                 current = current.wrap(parent);
@@ -1083,6 +1087,10 @@ impl Location {
     }
 
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
+        if self.uses_namespace_transaction() {
+            return self
+                .lookup_no_follow_in(self.mountpoint.domain().read_namespace().access(), name);
+        }
         Ok(match name {
             DOT => self.clone(),
             DOTDOT => self.parent().unwrap_or_else(|| self.clone()),
@@ -1094,6 +1102,17 @@ impl Location {
     }
 
     pub fn create(&self, name: &str, spec: CreateSpec<'_>, attr: CreateAttr) -> VfsResult<Self> {
+        if self.uses_namespace_transaction() {
+            return self
+                .create_in(
+                    &mut self.mountpoint.domain().write_namespace(),
+                    name,
+                    spec,
+                    attr,
+                )
+                .into_result()
+                .map(|entry| self.wrap(entry));
+        }
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
@@ -1149,6 +1168,12 @@ impl Location {
     }
 
     pub fn link(&self, name: &str, node: &Self) -> VfsResult<Self> {
+        if self.uses_namespace_transaction() {
+            return self
+                .link_in(&mut self.mountpoint.domain().write_namespace(), name, node)
+                .into_result()
+                .map(|entry| self.wrap(entry));
+        }
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
@@ -1170,6 +1195,17 @@ impl Location {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        if self.uses_namespace_transaction() {
+            return self
+                .rename_in(
+                    &mut self.mountpoint.domain().write_namespace(),
+                    src_name,
+                    dst_dir,
+                    dst_name,
+                    options,
+                )
+                .map(|outcome| outcome.status)?;
+        }
         self.rename_with_report(src_name, dst_dir, dst_name, options)?
             .status
     }
@@ -1220,6 +1256,15 @@ impl Location {
     }
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
+        if self.uses_namespace_transaction() {
+            return self
+                .unlink_in(
+                    &mut self.mountpoint.domain().write_namespace(),
+                    name,
+                    is_dir,
+                )
+                .status;
+        }
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
@@ -1826,14 +1871,20 @@ mod tests {
         impl Drop for ObserveLeaseDrop {
             fn drop(&mut self) {
                 assert!(!self.domain.topology.is_owned_by_current());
+                assert!(!self.domain.namespace.is_owned_by_current());
                 self.drops.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        struct CloseMaster(RawSpinLock<Option<Arc<Mountpoint>>>);
+        struct CloseMaster {
+            master: RawSpinLock<Option<Arc<Mountpoint>>>,
+            domain: Arc<VfsDomain>,
+        }
         impl MountEventObserver for CloseMaster {
             fn mount_changed(&self) {
-                let master = self.0.lock().take().unwrap();
+                assert!(!self.domain.topology.is_owned_by_current());
+                assert!(!self.domain.namespace.is_owned_by_current());
+                let master = self.master.lock().take().unwrap();
                 let weak = Arc::downgrade(&master);
                 drop(master);
                 assert_ne!(
@@ -1862,11 +1913,19 @@ mod tests {
         master.set_shared();
         slave.join_shared_group(&master).unwrap();
         slave.set_slave();
-        let observer: Arc<dyn MountEventObserver> =
-            Arc::new(CloseMaster(RawSpinLock::new(Some(master))));
+        let domain = root.mountpoint().domain();
+        let observer: Arc<dyn MountEventObserver> = Arc::new(CloseMaster {
+            master: RawSpinLock::new(Some(master)),
+            domain: domain.clone(),
+        });
         namespace.observe(&observer);
 
+        let before = domain.namespace_epoch();
         slave.detach().unwrap();
+        assert!(matches!(
+            domain.read_if_epoch(before),
+            Err(VfsError::WouldBlock)
+        ));
         assert!(!root.is_mountpoint());
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
