@@ -195,22 +195,19 @@ pub trait Klib {
     /// enforce.
     fn dma_has_cache_maintenance() -> bool;
 
-    /// Allocates one non-cacheable allocation inside a direct DMA window set.
+    /// Allocates one contiguous run with canonical non-cacheable CPU attributes.
     ///
-    /// The implementation must place the pages with the same rules the direct DMA
-    /// planner uses — inside one window of `windows`, satisfying `constraints`, and
-    /// covering at least the pages of `layout` — and return their canonical
-    /// non-cacheable CPU mapping. The returned owner must own both the page extent
-    /// and the memory attributes of that mapping, and must release them only through
-    /// [`crate::dma::NonCacheableDmaOwner::release`].
+    /// `request` describes physical placement, independent of any device address.
+    /// A direct backend derives it from its verified bus window; an IOMMU backend
+    /// allocates physical backing before installing its own translations. The run
+    /// must satisfy the request without exposing allocator padding.
     ///
-    /// A successful call returns an owner whose segment describes the complete
-    /// `layout`; the caller revalidates it and reports the imbalance through
-    /// `release` instead of publishing a device address.
+    /// The returned owner keeps the actual pages and attributes together. Only
+    /// [`crate::dma::NonCacheableDmaOwner::release`] may return them to the page
+    /// allocator after use; implementations must not add an uncached alias of
+    /// memory that keeps an incompatible cacheable mapping.
     fn dma_alloc_non_cacheable(
-        windows: &dma_api::DirectWindows,
-        constraints: dma_api::DmaConstraints,
-        layout: core::alloc::Layout,
+        request: ax_alloc::PageRequest,
     ) -> KlibResult<alloc::boxed::Box<dyn crate::dma::NonCacheableDmaOwner>>;
 
     /// Busy-wait the current execution context for the provided duration.

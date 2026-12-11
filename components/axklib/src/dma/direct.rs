@@ -42,7 +42,7 @@ use mbarrier::mb;
 use super::DirectPagePlan;
 use crate::{KlibError, KlibResult};
 
-/// Owner of one non-cacheable CPU mapping of direct DMA pages.
+/// Owner of one non-cacheable CPU mapping of DMA backing pages.
 ///
 /// A platform provides this owner through [`crate::Klib::dma_alloc_non_cacheable`].
 ///
@@ -224,7 +224,15 @@ impl DirectDma {
         // an extent that no release path can find.
         let mut record: Box<MaybeUninit<CoherentMapping>> =
             Box::try_new_uninit().map_err(|_| DmaError::NoMemory)?;
-        let owner = crate::klib::dma_alloc_non_cacheable(&self.windows, constraints, layout)
+        let owner = plan
+            .page_requests()
+            .find_map(
+                |request| match crate::klib::dma_alloc_non_cacheable(request) {
+                    Err(KlibError::NoMemory) => None,
+                    result => Some(result),
+                },
+            )
+            .ok_or(DmaError::NoMemory)?
             .map_err(non_cacheable_error)?;
         let segment = owner.segment();
         // The extent comes from the platform, so its shape is revalidated instead of
