@@ -9,11 +9,11 @@
 use alloc::sync::{Arc, Weak};
 use core::{
     any::Any,
+    num::NonZeroUsize,
     sync::atomic::{AtomicU32, Ordering, fence},
 };
 
-use ax_alloc::GlobalPage;
-use ax_hal::mem::virt_to_phys;
+use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr};
 use kbpf_basic::linux_bpf::perf_event_mmap_page;
 
@@ -29,7 +29,10 @@ pub(super) struct RdpmcSnapshot {
 
 /// One VMA-owned perf metadata page.
 pub(super) struct PerfRdpmcPage {
-    _pages: GlobalPage,
+    /// The VMA-owned page. Its owner releases the frame when the last VMA (and
+    /// therefore this object) goes away, just as it releases any other
+    /// allocation, so there is no separate free path to keep in sync.
+    _pages: OwnedPages,
     kernel_address: usize,
     physical_address: PhysAddr,
     /// Serializes the bounded ABI publication transaction across scheduler and
@@ -48,10 +51,20 @@ impl core::fmt::Debug for PerfRdpmcPage {
 
 impl PerfRdpmcPage {
     fn allocate(initial: RdpmcSnapshot) -> crate::StarryResult<Arc<Self>> {
-        let mut pages = GlobalPage::alloc_contiguous(1, PAGE_SIZE_4K)?;
+        let mut pages = global_allocator().allocate_pages(PageRequest::contiguous(
+            NonZeroUsize::MIN,
+            UsageKind::Global,
+        ))?;
+        // Zero before the page is published to any VMA or to `publish`; this
+        // owner is still the only writer here.
         pages.zero();
-        let kernel_address = pages.start_vaddr().as_usize();
-        let physical_address = virt_to_phys(pages.start_vaddr());
+        // A contiguous request is served by one block, so a single segment
+        // carries both the kernel address and the physical address.
+        let segment = pages
+            .contiguous_segment()
+            .ok_or(crate::StarryError::BadState)?;
+        let kernel_address = segment.virtual_start.as_usize();
+        let physical_address = segment.physical_start;
         let page = Arc::new(Self {
             _pages: pages,
             kernel_address,
