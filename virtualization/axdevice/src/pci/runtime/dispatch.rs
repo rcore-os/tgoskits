@@ -20,7 +20,10 @@ use super::{
 };
 use crate::{
     AccessWidth, DeviceManagerError, DeviceNodeId,
-    pci::root::{PciConfigReadOutcome, PciConfigWriteOutcome, PciConfigWriteTransaction},
+    pci::root::{
+        PciConfigReadOutcome, PciConfigWriteChange, PciConfigWriteOutcome,
+        PciConfigWriteTransaction,
+    },
 };
 
 impl PciRootBinding {
@@ -550,11 +553,8 @@ impl PciRootBinding {
         value: u64,
     ) -> DeviceResult {
         let mut config_write = self.acquire_config_write_lock(bdf)?;
-        let prepared = self
-            .root
-            .prepare_write_config(bdf, offset, width, value)
-            .map_err(pci_config_error)?;
-        if !config_write_outcome_keeps_lock(&prepared) {
+        let prepared = self.prepare_config_write(bdf, offset, width, value)?;
+        if !config_write_delays_publication(&prepared) {
             drop(config_write.take());
         }
         match prepared {
@@ -566,24 +566,20 @@ impl PciRootBinding {
             } => self.dispatch_legacy(&token, command.bus_master_enable(), |endpoint, context| {
                 endpoint.write_config_effect(*effect, context)
             }),
-            PciConfigWriteOutcome::CommandChanged {
-                mut transaction,
-                token,
-                command,
-            } => self.dispatch_legacy(&token, command.bus_master_enable(), |endpoint, context| {
-                let result = endpoint.command_changed(command, context);
-                self.finish_config_write(transaction.take(), result)
-            }),
+            PciConfigWriteOutcome::CommandChanged { token, command } => {
+                self.dispatch_legacy(&token, command.bus_master_enable(), |endpoint, context| {
+                    endpoint.command_changed(command, context)
+                })
+            }
             PciConfigWriteOutcome::BarRelocated {
-                mut transaction,
                 token,
                 bar,
                 gpa,
                 revision,
             } => self.dispatch_legacy(&token, false, |endpoint, _context| {
-                let result = endpoint.notify_bar_relocated(bar, gpa, revision);
-                self.finish_config_write(transaction.take(), result)
+                endpoint.notify_bar_relocated(bar, gpa, revision)
             }),
+            PciConfigWriteOutcome::Delayed(intent) => self.publish_delayed_config_write(intent),
         }
     }
 
@@ -652,11 +648,8 @@ impl PciRootBinding {
         context: &mut dyn DeviceContext,
     ) -> DeviceResult {
         let mut config_write = self.acquire_config_write_lock(bdf)?;
-        let prepared = self
-            .root
-            .prepare_write_config(bdf, offset, width, value)
-            .map_err(pci_config_error)?;
-        if !config_write_outcome_keeps_lock(&prepared) {
+        let prepared = self.prepare_config_write(bdf, offset, width, value)?;
+        if !config_write_delays_publication(&prepared) {
             drop(config_write.take());
         }
         match prepared {
@@ -671,28 +664,81 @@ impl PciRootBinding {
                 context,
                 |endpoint, context| endpoint.write_config_effect(*effect, context),
             ),
-            PciConfigWriteOutcome::CommandChanged {
-                mut transaction,
-                token,
-                command,
-            } => self.dispatch_with_context(
+            PciConfigWriteOutcome::CommandChanged { token, command } => self.dispatch_with_context(
                 &token,
                 command.bus_master_enable(),
                 context,
-                |endpoint, context| {
-                    let result = endpoint.command_changed(command, context);
-                    self.finish_config_write(transaction.take(), result)
-                },
+                |endpoint, context| endpoint.command_changed(command, context),
             ),
             PciConfigWriteOutcome::BarRelocated {
-                mut transaction,
                 token,
                 bar,
                 gpa,
                 revision,
             } => self.dispatch_with_context(&token, false, context, |endpoint, _context| {
-                let result = endpoint.notify_bar_relocated(bar, gpa, revision);
-                self.finish_config_write(transaction.take(), result)
+                endpoint.notify_bar_relocated(bar, gpa, revision)
+            }),
+            PciConfigWriteOutcome::Delayed(intent) => self.publish_delayed_config_write(intent),
+        }
+    }
+
+    /// Prepares one config-space write for the caller's control owner.
+    ///
+    /// Preparation runs entirely inside the root: it never calls an endpoint
+    /// callback, never publishes the committed config or decode route, and
+    /// returns no per-BDF writer guard, route admission, or `DeviceContext`. A
+    /// transition that needs delayed publication comes back as
+    /// [`PciConfigWriteOutcome::Delayed`], an owned intent that can be moved to
+    /// another execution context and that cancels its reservation when dropped.
+    ///
+    /// The caller must already hold this function's config writer lock
+    /// ([`Self::acquire_config_write_lock`]); the returned intent never retains
+    /// it. Publishing that intent on behalf of the VM control owner still needs
+    /// a controller identity and an endpoint quiescence handshake this layer
+    /// cannot express yet, so only the current synchronous consumer publishes.
+    pub(crate) fn prepare_config_write(
+        &self,
+        bdf: PciBdf,
+        offset: crate::ConfigOffset,
+        width: AccessWidth,
+        value: u64,
+    ) -> DeviceResult<PciConfigWriteOutcome> {
+        self.root
+            .prepare_write_config(bdf, offset, width, value)
+            .map_err(pci_config_error)
+    }
+
+    /// Delivers one delayed config transition to its endpoint and publishes it.
+    ///
+    /// This is the synchronous consumer kept until the VM control plane takes
+    /// over publication. It first re-validates the intent, then notifies the
+    /// endpoint through the recorded route identity, and only publishes the
+    /// root-owned config or decode route after the endpoint accepts the
+    /// transition. Publication stays inside the routed callback boundary so it
+    /// happens before the endpoint's route claim is released. A dropped intent
+    /// cancels the reservation instead.
+    fn publish_delayed_config_write(&self, intent: PciConfigWriteTransaction) -> DeviceResult {
+        intent.recheck().map_err(pci_config_error)?;
+        let route = intent.route().clone();
+        let change = intent.change();
+        let mut intent = Some(intent);
+        match change {
+            PciConfigWriteChange::Command { candidate, .. } => self.dispatch_legacy(
+                &route,
+                candidate.bus_master_enable(),
+                |endpoint, context| {
+                    let result = endpoint.command_changed(candidate, context);
+                    self.finish_config_write(intent.take(), result)
+                },
+            ),
+            PciConfigWriteChange::Bar {
+                bar,
+                candidate,
+                revision,
+                ..
+            } => self.dispatch_legacy(&route, false, |endpoint, _context| {
+                let result = endpoint.notify_bar_relocated(bar, candidate, revision);
+                self.finish_config_write(intent.take(), result)
             }),
         }
     }
@@ -738,17 +784,8 @@ impl PciRootBinding {
     }
 }
 
-fn config_write_outcome_keeps_lock(outcome: &PciConfigWriteOutcome) -> bool {
-    matches!(
-        outcome,
-        PciConfigWriteOutcome::CommandChanged {
-            transaction: Some(_),
-            ..
-        } | PciConfigWriteOutcome::BarRelocated {
-            transaction: Some(_),
-            ..
-        }
-    )
+fn config_write_delays_publication(outcome: &PciConfigWriteOutcome) -> bool {
+    matches!(outcome, PciConfigWriteOutcome::Delayed(_))
 }
 
 fn split_config_effect_read(error: &PciError, width: AccessWidth) -> bool {

@@ -109,12 +109,12 @@ fn absent_functions_read_all_ones_and_ignore_writes() {
 
 #[test]
 fn delayed_config_transaction_is_owned_and_send() {
-    fn assert_send<T: Send>() {}
+    fn assert_send_static<T: Send + 'static>() {}
 
     // The delayed-config token is resolved by whichever executor commits or
     // cancels it, so it must neither borrow the root nor retain the root state
     // lock, an admission lease, or a BDF writer guard.
-    assert_send::<PciConfigWriteTransaction>();
+    assert_send_static::<PciConfigWriteTransaction>();
 }
 
 #[test]
