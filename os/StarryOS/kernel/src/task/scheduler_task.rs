@@ -13,6 +13,7 @@ use core::{
 use ax_std::os::arceos::task as scheduler;
 
 use super::{PidIdentity, PidSnapshot, Thread};
+use crate::file::FileTableScope;
 #[cfg(target_arch = "aarch64")]
 use super::{PidNamespaceId, TgidNumber, TidNumber};
 use crate::sync::{Mutex, PreemptIrqSaveGuard};
@@ -73,6 +74,16 @@ impl StagedUserTask {
     pub fn with_task<R>(&self, operation: impl FnOnce(&UserTaskRef) -> R) -> R {
         let task = finish_published_user_thread(self.scheduler.thread_handle());
         operation(&task)
+    }
+
+    /// Installs a prepared fd-table owner before PID attachment or activation.
+    pub(crate) fn install_file_table(&self, owner: FileTableScope) {
+        assert_eq!(
+            self.scheduler.thread_handle().state(),
+            scheduler::thread::ThreadState::New,
+            "file table may only be installed on a New staged task"
+        );
+        self.with_task(|task| task.as_thread().install_staged_file_table(owner));
     }
 
     /// Commits first runqueue admission after all Linux-visible state is committed.

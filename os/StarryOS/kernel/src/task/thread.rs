@@ -95,6 +95,22 @@ impl ThreadScope {
         }
     }
 
+    /// Installs a prepared fd-table owner while its scheduler task is staged.
+    ///
+    /// The caller proves the task is still New and has not attached its PID
+    /// task. The access mutex excludes remote scope readers, and New excludes
+    /// activation/local scope access, so the UnsafeCell mutation is exclusive.
+    fn install_staged_file_table(&self, owner: FileTableScope) {
+        let _access = self.access.lock();
+        // SAFETY: staged tasks are New and cannot access their active scope;
+        // `access` excludes every remote scope reader while this slot is
+        // checked and written.
+        let scope = unsafe { &mut *self.scope.get() };
+        let mut fd_table = FD_TABLE.scope_mut(scope);
+        assert!(fd_table.is_none(), "staged fd table installed twice");
+        *fd_table = Some(owner);
+    }
+
     fn map_item<T, R>(&self, item: &LocalItem<T>, read: impl FnOnce(&T) -> R) -> R
     where
         T: Send + Sync + 'static,
@@ -331,6 +347,7 @@ impl NextSignalCheckBlock {
 pub struct Thread {
     identity: ThreadIdentity,
     pid: RawSpinLock<ThreadPidOwnership>,
+    pid_task_attached: AtomicBool,
 
     /// The process data shared by all threads in the process.
     pub proc_data: Arc<ProcessData>,
@@ -440,6 +457,7 @@ impl Thread {
                 identity: identity.clone(),
                 tid_lease: Some(tid_lease),
             }),
+            pid_task_attached: AtomicBool::new(false),
             proc_data,
             scope: ThreadScope::new(scope),
             accounting,
@@ -475,6 +493,15 @@ impl Thread {
     pub(crate) fn fd_table(&self) -> Option<Arc<RawSpinRwLock<FileTable>>> {
         self.scope
             .map_item(&FD_TABLE, |owner| owner.as_ref().map(FileTableScope::table))
+    }
+
+    /// Installs a file-table owner before this staged thread is attached.
+    pub(crate) fn install_staged_file_table(&self, owner: FileTableScope) {
+        assert!(
+            !self.pid_task_attached.load(Ordering::Acquire),
+            "cannot install a file table after PID task attachment"
+        );
+        self.scope.install_staged_file_table(owner);
     }
 
     pub(crate) fn fs_context(&self) -> Option<Arc<ax_block::os::sync::Mutex<ax_fs_ng::FsContext>>> {
@@ -521,6 +548,10 @@ impl Thread {
 
     /// Publishes the runtime link immediately before scheduler activation.
     pub(crate) fn attach_pid_task(&self, task: &UserTaskRef) {
+        assert!(
+            !self.pid_task_attached.swap(true, Ordering::AcqRel),
+            "PID task attached twice"
+        );
         self.pid.lock_irqsave().identity.attach_task(task);
     }
 

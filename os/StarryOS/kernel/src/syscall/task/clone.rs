@@ -10,7 +10,7 @@ use starry_signal::Signo;
 use super::schedule_abi::fork_schedule_policy;
 use crate::{
     StarryError, StarryResult,
-    file::{FD_TABLE, PidFd, PreparedFileDescriptor, prepare_file_like},
+    file::{PidFd, PreparedFileDescriptor, prepare_child_file_table, prepare_file_like},
     mm::{MmHandle, VmMutPtr, copy_from_kernel},
     sync::RawSpinLock,
     task::{
@@ -453,14 +453,11 @@ impl CloneArgs {
             proc_data
         };
 
+        // Keep the uninstalled owner in this syscall frame so every failure
+        // before PID publication rolls it back independently of task reaping.
+        let mut prepared_files =
+            Some(prepare_child_file_table(flags.contains(CloneFlags::FILES))?);
         let mut scope = Scope::new();
-        if flags.contains(CloneFlags::FILES) {
-            *FD_TABLE.scope_mut(&mut scope) = Some(crate::file::share_current_file_table_scope());
-        } else {
-            let current_fd_table = crate::file::current_fd_table();
-            *FD_TABLE.scope_mut(&mut scope) =
-                Some(crate::file::clone_file_table_scope(&current_fd_table)?);
-        }
 
         if flags.contains(CloneFlags::FS) {
             *FS_CONTEXT.scope_mut(&mut scope) = FS_CONTEXT.clone_current();
@@ -548,6 +545,11 @@ impl CloneArgs {
             publish_clone(curr_thread, task.as_thread(), || {
                 // PID publication is the final fallible visibility edge.
                 let published_identity = reservation.publish()?;
+                staged_task.install_file_table(
+                    prepared_files
+                        .take()
+                        .expect("clone file-table owner installed once"),
+                );
                 debug_assert!(Arc::ptr_eq(&published_identity, &identity));
                 if let Some(published) = published_fork {
                     let process = published.commit();
@@ -823,6 +825,136 @@ mod axtests {
             interrupted.unwrap_err().linux_errno(),
             syscalls::Errno::EINTR
         );
+    }
+
+    #[axtest::axtest]
+    fn failed_clone_publication_releases_prepared_files_with_staged_task_retained() {
+        use super::publish_clone;
+        use crate::{
+            StarryError,
+            file::{
+                FD_TABLE, FileDescriptor, FileLike, FileTableScope, Pipe,
+                prepare_child_file_table, prepare_private_file_table,
+            },
+            task::{
+                PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid, Thread,
+                UserThreadOptions, current_user_task, new_test_process_data,
+                prepare_user_thread,
+            },
+        };
+
+        let parent_reservation =
+            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
+        let parent_identity = parent_reservation.identity();
+        let parent_tid = parent_identity.acquire_role::<Tid>().unwrap();
+        let parent_tgid = parent_identity.acquire_role::<Tgid>().unwrap();
+        let parent_process = new_test_process_data(parent_identity.clone(), parent_tgid);
+
+        let parent_files = FileTableScope::try_new().unwrap();
+        let parent_table = parent_files.table();
+        let (read_end, _write_end) = Pipe::new();
+        let descriptor: Arc<dyn FileLike> = Arc::new(read_end);
+        assert!(
+            parent_table
+                .write()
+                .add(FileDescriptor {
+                    inner: descriptor.clone(),
+                    cloexec: true,
+                })
+                .is_ok()
+        );
+        let mut parent_scope = scope_local::Scope::new();
+        *FD_TABLE.scope_mut(&mut parent_scope) = Some(parent_files);
+        let parent_thread = Thread::new(
+            parent_identity,
+            parent_tid,
+            parent_process,
+            None,
+            Default::default(),
+            parent_scope,
+        )
+        .unwrap();
+
+        let parent_task = prepare_user_thread(
+            move || {
+                let parent = current_user_task();
+                let child_reservation =
+                    PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
+                        .unwrap();
+                let child_identity = child_reservation.identity();
+                let child_tid = child_identity.acquire_role::<Tid>().unwrap();
+                let child_tgid = child_identity.acquire_role::<Tgid>().unwrap();
+                let child_process = new_test_process_data(child_identity.clone(), child_tgid);
+                let child = Thread::new(
+                    child_identity,
+                    child_tid,
+                    child_process,
+                    None,
+                    Default::default(),
+                    scope_local::Scope::new(),
+                )
+                .unwrap();
+                let staged = prepare_user_thread(
+                    || panic!("a failed clone must never activate its staged child"),
+                    child,
+                    UserThreadOptions::new("failed-files-clone").unwrap(),
+                )
+                .unwrap()
+                .stage()
+                .unwrap();
+
+                // This is the CLONE_FILES lease held by the clone syscall
+                // frame. The staged task remains alive after the injected
+                // publication error, just as a retained diagnostic handle may.
+                let prepared_files = prepare_child_file_table(true).unwrap();
+                assert!(Arc::ptr_eq(&parent_table, &prepared_files.table()));
+                let publish_error = staged.with_task(|child| {
+                    assert!(
+                        child.as_thread().fd_table().is_none(),
+                        "the staged child must not own files before publication"
+                    );
+                    publish_clone(parent.as_thread(), child.as_thread(), || {
+                        Err(StarryError::Interrupted)
+                    })
+                });
+                assert_eq!(
+                    publish_error.unwrap_err().linux_errno(),
+                    StarryError::Interrupted.linux_errno()
+                );
+                drop(prepared_files);
+
+                staged.with_task(|child| {
+                    assert_eq!(
+                        child.state(),
+                        ax_std::os::arceos::task::thread::ThreadState::New
+                    );
+                    assert!(
+                        child.as_thread().fd_table().is_none(),
+                        "failed staged task retained an installed file owner"
+                    );
+                });
+                assert!(
+                    prepare_private_file_table(None).unwrap().is_none(),
+                    "the parent's table must be private after failed clone rollback"
+                );
+                assert!(Arc::ptr_eq(&parent_table, &crate::file::current_fd_table()));
+                let table = parent_table.read();
+                let retained = table.get(0).expect("parent descriptor must remain installed");
+                assert!(Arc::ptr_eq(&retained.inner, &descriptor));
+                assert!(retained.cloexec);
+                drop(table);
+                drop(staged);
+                drop(child_reservation);
+            },
+            parent_thread,
+            UserThreadOptions::new("parent-files-clone-test").unwrap(),
+        )
+        .unwrap()
+        .stage()
+        .unwrap()
+        .activate();
+        assert_eq!(parent_task.join(), 0);
+        drop(parent_reservation);
     }
 
     #[axtest::axtest]
