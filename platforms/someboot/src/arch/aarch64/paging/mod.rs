@@ -81,7 +81,9 @@ pub fn init_mmu_secondary(cpu_meta_paddr: usize) -> usize {
 fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<PagingResult> {
     println!("Mapping early memory regions...");
 
-    let kimage = crate::mem::kimage_mapping_range();
+    // Map only image-owned pages: the 2 MiB mapping cover can run past the
+    // page-aligned KImage reservation into firmware `no-map` padding.
+    let kimage = crate::mem::kimage_range();
     let k_start = kimage.start;
 
     let mut table = crate::mem::mmu::new_boot_table();

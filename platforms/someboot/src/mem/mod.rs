@@ -216,6 +216,11 @@ pub(crate) fn establish_boot_memory_map() {
         panic!("failed to add KImage memory descriptor {kernel_range:#x?}: {error:?}");
     }
     reserve_arch_early_ranges();
+
+    // Early page-table carving and the platform RAM lists read this map as an
+    // ordered, disjoint source, so publish it in physical order.
+    // SAFETY: boot CPU only, before any concurrent reader observes the map.
+    unsafe { MEMORY_MAP.update(|map| map.sort_unstable_by_key(|desc| desc.physical_start)) };
 }
 
 /// Gives the boot CPU exclusive access to amend the physical resource map.
@@ -255,6 +260,13 @@ fn reserve_arch_early_ranges() {
             MemoryDescriptor::new_aligned(tramp, page_size(), MemoryType::Reserved, page_size());
         match add_memory_descriptor(desc) {
             Ok(()) => {}
+            Err(RangeError::Conflict { existing, .. })
+                if existing.memory_type == MemoryType::ReservedNoMap =>
+            {
+                // The trampoline has to be mapped for secondary CPU startup, so
+                // a firmware `no-map` claim over it cannot be honored.
+                panic!("x86 AP trampoline {tramp:#x} lies in a firmware no-map region");
+            }
             Err(RangeError::Conflict { existing, .. })
                 if existing.memory_type != MemoryType::Free =>
             {
@@ -375,19 +387,94 @@ pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+/// Fragments of one range outside a cut stream that is already ordered and
+/// disjoint, so a single cursor pass can emit the front and back pieces.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+struct Carved<C> {
+    cuts: C,
+    cursor: usize,
+    end: usize,
+    done: bool,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+impl<C: Iterator<Item = Range<usize>>> Iterator for Carved<C> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Range<usize>> {
+        while !self.done {
+            let Some(cut) = self.cuts.next() else {
+                self.done = true;
+                let tail = self.cursor..self.end;
+                return (!tail.is_empty()).then_some(tail);
+            };
+            if cut.end <= self.cursor || cut.start >= self.end {
+                continue;
+            }
+            let fragment = self.cursor..cut.start.min(self.end);
+            self.cursor = cut.end.min(self.end);
+            if !fragment.is_empty() {
+                return Some(fragment);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+fn carved<C: Iterator<Item = Range<usize>>>(range: Range<usize>, cuts: C) -> Carved<C> {
+    Carved {
+        cuts,
+        cursor: range.start,
+        end: range.end,
+        done: range.is_empty(),
+    }
+}
+
+/// Firmware `no-map` ranges from the normalized boot map, in physical order.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+fn firmware_no_map_ranges() -> impl Iterator<Item = Range<usize>> + Clone {
+    memory_map()
+        .iter()
+        .filter(|desc| desc.memory_type == MemoryType::ReservedNoMap)
+        .map(RangeOp::range)
+}
+
+/// Early RAM ranges without the device window and firmware `no-map` memory.
+///
+/// A `no-map` region can sit inside a device-tree memory node, so mapping the
+/// node alone would reach memory firmware excluded from every mapping. Both cut
+/// streams come from the normalized boot map: nothing is re-parsed from the
+/// device tree, the cuts stay ordered and disjoint, and no temporary descriptor
+/// array is built on the boot stack.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) fn ram_without_mmio(
     ram: impl Iterator<Item = Range<usize>>,
     mmio: Option<&MemoryDescriptor>,
 ) -> impl Iterator<Item = Range<usize>> {
-    let device = mmio.map_or(0..0, RangeOp::range);
+    ram_without_unmapped(
+        ram,
+        mmio.map_or(0..0, RangeOp::range),
+        firmware_no_map_ranges(),
+    )
+}
+
+/// Carves the device window and firmware `no-map` ranges out of every RAM range.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+fn ram_without_unmapped<I, J>(
+    ram: I,
+    device: Range<usize>,
+    no_map: J,
+) -> impl Iterator<Item = Range<usize>>
+where
+    I: Iterator<Item = Range<usize>>,
+    J: Iterator<Item = Range<usize>> + Clone,
+{
     ram.flat_map(move |range| {
-        [
-            range.start..range.end.min(device.start),
-            range.start.max(device.end)..range.end,
-        ]
+        let cuts = no_map.clone();
+        carved(range, core::iter::once(device.clone()))
+            .flat_map(move |range| carved(range, cuts.clone()))
     })
-    .filter(|range| !range.is_empty())
 }
 
 /// Boot-time authorization after checking the original firmware resources.
@@ -708,5 +795,120 @@ mod tests {
             insert_memory_descriptor(&mut expanded_map, expanded),
             Err(RangeError::Conflict { .. })
         ));
+    }
+
+    #[test]
+    fn firmware_no_map_narrows_free_and_reserved_ranges() {
+        let no_map = MemoryDescriptor::new_with_range(0x3000..0x4000, MemoryType::ReservedNoMap);
+        let mut map = MemoryMap::new();
+        insert_memory_descriptor(
+            &mut map,
+            MemoryDescriptor::new_with_range(0x1000..0x9000, MemoryType::Free),
+        )
+        .unwrap();
+        insert_memory_descriptor(&mut map, no_map.clone()).unwrap();
+        map.sort_unstable_by_key(|entry| entry.physical_start);
+
+        assert_eq!(
+            map.as_slice(),
+            &[
+                MemoryDescriptor::new_with_range(0x1000..0x3000, MemoryType::Free),
+                no_map.clone(),
+                MemoryDescriptor::new_with_range(0x4000..0x9000, MemoryType::Free),
+            ]
+        );
+        // The boot arena only consumes `Free` descriptors, so no allocatable
+        // range may still cover the firmware claim.
+        assert!(
+            map.iter()
+                .filter(|entry| entry.memory_type == MemoryType::Free)
+                .all(|entry| !overlaps(&entry.range(), &no_map.range()))
+        );
+
+        // An ordinary firmware reservation of the same range is narrowed too.
+        let mut reserved = MemoryMap::new();
+        insert_memory_descriptor(
+            &mut reserved,
+            MemoryDescriptor::new_with_range(0x3000..0x4000, MemoryType::Reserved),
+        )
+        .unwrap();
+        insert_memory_descriptor(&mut reserved, no_map.clone()).unwrap();
+        assert_eq!(reserved.as_slice(), &[no_map.clone()]);
+
+        // Adjacent declarations of the same kind stay one descriptor.
+        insert_memory_descriptor(
+            &mut map,
+            MemoryDescriptor::new_with_range(0x4000..0x5000, MemoryType::ReservedNoMap),
+        )
+        .unwrap();
+        assert!(map.iter().any(|entry| entry
+            == &MemoryDescriptor::new_with_range(0x3000..0x5000, MemoryType::ReservedNoMap)));
+    }
+
+    #[test]
+    fn firmware_no_map_is_never_widened_or_overwritten() {
+        let no_map = MemoryDescriptor::new_with_range(0x3000..0x4000, MemoryType::ReservedNoMap);
+
+        for kind in [
+            MemoryType::Reserved,
+            MemoryType::KImage,
+            MemoryType::BootData,
+            MemoryType::PerCpuData,
+            MemoryType::Mmio,
+        ] {
+            let mut map = MemoryMap::new();
+            insert_memory_descriptor(&mut map, no_map.clone()).unwrap();
+            let before = map.clone();
+            assert!(matches!(
+                insert_memory_descriptor(
+                    &mut map,
+                    MemoryDescriptor::new_with_range(0x2000..0x5000, kind)
+                ),
+                Err(RangeError::Conflict { .. })
+            ));
+            assert_eq!(map.as_slice(), before.as_slice());
+        }
+
+        // Boot-stage ownership keeps its own conflicts: a firmware claim cannot
+        // overwrite memory the boot stage already owns.
+        for kind in [
+            MemoryType::KImage,
+            MemoryType::BootData,
+            MemoryType::PerCpuData,
+            MemoryType::Mmio,
+        ] {
+            let mut claim = MemoryMap::new();
+            let protected = MemoryDescriptor::new_with_range(0x3000..0x4000, kind);
+            insert_memory_descriptor(&mut claim, protected.clone()).unwrap();
+            assert!(matches!(
+                insert_memory_descriptor(&mut claim, no_map.clone()),
+                Err(RangeError::Conflict { .. })
+            ));
+            assert_eq!(claim.as_slice(), &[protected]);
+        }
+    }
+
+    #[test]
+    fn early_mapping_stops_at_the_device_window_and_firmware_no_map() {
+        let device = MemoryDescriptor::new_with_range(0x2000..0x2100, MemoryType::Mmio);
+        let no_map = [0x3000..0x4000, 0x6000..0x7000];
+        let mut fragments = heapless::Vec::<Range<usize>, 8>::new();
+        for range in ram_without_unmapped(
+            core::iter::once(0x1000..0x9000),
+            device.range(),
+            no_map.clone().into_iter(),
+        ) {
+            fragments.push(range).unwrap();
+        }
+
+        assert_eq!(
+            fragments.as_slice(),
+            &[
+                0x1000..0x2000,
+                0x2100..0x3000,
+                0x4000..0x6000,
+                0x7000..0x9000
+            ]
+        );
     }
 }

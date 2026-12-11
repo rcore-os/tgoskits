@@ -83,6 +83,8 @@ pub enum HandoffError {
     InvalidMetadata,
     #[error("invalid EFI handoff record")]
     InvalidProtocol,
+    #[error("firmware no-map memory has no EFI handoff wire kind")]
+    UnrepresentableNoMap,
     #[error("unsupported EFI handoff version")]
     UnsupportedVersion,
     #[error("EFI handoff capability is unavailable")]

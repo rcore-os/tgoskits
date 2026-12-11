@@ -77,16 +77,23 @@ pub(crate) fn restore_inherited_memory_map() {
     }
 }
 
-pub(crate) fn encode_kind(kind: MemoryType) -> u32 {
+/// Encodes one boot-map kind for the published record.
+///
+/// The version 4 wire format has no kind that tells a receiver to keep firmware
+/// RAM unmapped. `ReservedNoMap` therefore reports a missing representation
+/// instead of reusing `RESERVED`, which the receiver maps back into its kernel
+/// address space.
+pub(crate) fn encode_kind(kind: MemoryType) -> Option<u32> {
     match kind {
-        MemoryType::Free => memory_kind::FREE,
-        MemoryType::Ram => memory_kind::RAM,
-        MemoryType::KImage => memory_kind::KIMAGE,
-        MemoryType::Reserved => memory_kind::RESERVED,
-        MemoryType::Mmio => memory_kind::MMIO,
-        MemoryType::PerCpuData => memory_kind::PER_CPU,
-        MemoryType::BootData => memory_kind::BOOT_DATA,
-        MemoryType::BootReclaimable => memory_kind::RECLAIMABLE,
+        MemoryType::Free => Some(memory_kind::FREE),
+        MemoryType::Ram => Some(memory_kind::RAM),
+        MemoryType::KImage => Some(memory_kind::KIMAGE),
+        MemoryType::Reserved => Some(memory_kind::RESERVED),
+        MemoryType::Mmio => Some(memory_kind::MMIO),
+        MemoryType::PerCpuData => Some(memory_kind::PER_CPU),
+        MemoryType::BootData => Some(memory_kind::BOOT_DATA),
+        MemoryType::BootReclaimable => Some(memory_kind::RECLAIMABLE),
+        MemoryType::ReservedNoMap => None,
     }
 }
 fn decode_kind(kind: u32) -> MemoryType {
@@ -232,7 +239,8 @@ fn current_map<const N: usize>()
                 r.physical_start as u64,
                 r.size_in_bytes as u64,
             ),
-            kind: encode_kind(r.memory_type),
+            kind: encode_kind(r.memory_type)
+                .ok_or(crate::handoff::HandoffError::UnrepresentableNoMap)?,
             reserved: 0,
         };
     }
