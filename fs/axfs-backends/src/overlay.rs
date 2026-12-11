@@ -229,6 +229,15 @@ fn build_overlayfs(
     if options.lower_dirs.is_empty() {
         return Err(VfsError::InvalidInput);
     }
+    if options
+        .lower_dirs
+        .iter()
+        .chain(options.upper_dir.iter())
+        .chain(options.work_dir.iter())
+        .any(|location| !Arc::ptr_eq(domain, location.mountpoint().domain()))
+    {
+        return Err(VfsError::CrossesDevices);
+    }
     match (&options.upper_dir, &options.work_dir) {
         (None, None) => {}
         (Some(upper), Some(work))
@@ -243,6 +252,7 @@ fn build_overlayfs(
         && options.upper_dir.as_ref().is_some_and(ordered_dir)
         && options.work_dir.as_ref().is_some_and(ordered_dir);
     let fs = Arc::new(OverlayFs {
+        domain: domain.clone(),
         lower_dirs: options.lower_dirs,
         upper_dir: options.upper_dir,
         work_dir: options.work_dir,
@@ -282,6 +292,7 @@ pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
 }
 
 struct OverlayFs {
+    domain: Arc<VfsDomain>,
     lower_dirs: Vec<Location>,
     upper_dir: Option<Location>,
     work_dir: Option<Location>,
@@ -294,6 +305,10 @@ struct OverlayFs {
 }
 
 impl FilesystemOps for OverlayFs {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn name(&self) -> &str {
         "overlay"
     }

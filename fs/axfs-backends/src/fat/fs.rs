@@ -36,6 +36,7 @@ impl FatFilesystemInner {
 }
 
 pub struct FatFilesystem {
+    domain: Arc<VfsDomain>,
     inner: Mutex<FatFilesystemInner>,
     disk_flusher: SeekableDiskFlusher,
     self_ref: Weak<Self>,
@@ -59,6 +60,7 @@ impl FatFilesystem {
             _pinned: PhantomPinned,
         };
         let result = Arc::new_cyclic(|self_ref| Self {
+            domain: domain.clone(),
             inner: Mutex::new(inner),
             disk_flusher,
             self_ref: self_ref.clone(),
@@ -80,6 +82,10 @@ impl FatFilesystem {
 }
 
 impl FilesystemOps for FatFilesystem {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn name(&self) -> &str {
         "vfat"
     }

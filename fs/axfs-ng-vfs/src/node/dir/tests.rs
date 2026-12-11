@@ -597,6 +597,10 @@ struct AttachmentBackend {
 }
 
 impl FilesystemOps for AttachmentBackend {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        self.filesystem.domain()
+    }
+
     fn name(&self) -> &str {
         self.filesystem.name()
     }
@@ -669,6 +673,7 @@ struct OrderedCreate {
 }
 
 struct ScriptedDirectory {
+    filesystem: ScriptedFilesystem,
     entries: RawSpinLock<HashMap<String, DirEntry>>,
     lookups: AtomicUsize,
     lookup_error: RawSpinLock<VfsError>,
@@ -685,6 +690,7 @@ struct ScriptedDirectory {
 impl Default for ScriptedDirectory {
     fn default() -> Self {
         Self {
+            filesystem: ScriptedFilesystem(VfsDomain::new()),
             entries: RawSpinLock::new(HashMap::new()),
             lookups: AtomicUsize::new(0),
             lookup_error: RawSpinLock::new(VfsError::NotFound),
@@ -713,7 +719,7 @@ impl NodeOps for ScriptedDirectory {
     fn filesystem(&self) -> &dyn FilesystemOps {
         match &self.ordered_create {
             Some(ordered) => ordered.fs.as_ref(),
-            None => &ScriptedFilesystem,
+            None => &self.filesystem,
         }
     }
     fn sync(&self, _: bool) -> VfsResult<()> {
@@ -941,9 +947,13 @@ impl NamespaceDirMutOps for ScriptedDirectory {
 }
 
 #[derive(Debug)]
-struct ScriptedFilesystem;
+struct ScriptedFilesystem(Arc<VfsDomain>);
 
 impl FilesystemOps for ScriptedFilesystem {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.0
+    }
+
     fn name(&self) -> &str {
         "scripted-directory"
     }
