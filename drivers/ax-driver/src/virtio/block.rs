@@ -168,14 +168,8 @@ impl<T: Transport> RawBlock<T> {
         })
     }
 
-    fn has_completion(&self) -> bool {
-        self.backing.rings.used_state() == UsedState::Ready
-    }
-
-    /// Reports whether the used ring advanced by something this queue never
-    /// submitted.
-    fn used_violated(&self) -> bool {
-        self.backing.rings.used_state() == UsedState::Violated
+    fn used_state(&self) -> UsedState {
+        self.backing.rings.used_state()
     }
 
     fn submit(&mut self, pending: &mut PendingRequest) -> Result<u16, VirtIoError> {
@@ -241,7 +235,14 @@ impl<T: Transport> RawBlock<T> {
             .backing
             .rings
             .pop_used(pending.token, pending.writable)?;
-        request_outcome(self.backing.response.read_cpu(), used, pending.writable)
+        let evidence = match pending.writable {
+            Some(writable) => WrittenEvidence::Reported {
+                len: used,
+                writable,
+            },
+            None => WrittenEvidence::Ignored,
+        };
+        request_outcome(self.backing.response.read_cpu(), evidence)
     }
 }
 
@@ -426,9 +427,22 @@ struct PendingRequest {
     /// First sector the request addresses; flush carries zero.
     lba: u64,
     /// Bytes the device may write into this chain: the response byte and, for a
-    /// read, the payload it fills.
-    writable: u32,
+    /// read, the payload it fills. `None` on a legacy transport, whose reported
+    /// used length carries no contract.
+    writable: Option<u32>,
     data: Option<InFlightDma>,
+}
+
+/// What the used entry's reported length proves about the bytes the device wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WrittenEvidence {
+    /// A legacy (transitional) transport. VirtIO 1.2's legacy block interface
+    /// tells drivers to ignore the reported used length, so the status byte is the
+    /// only completion evidence this path reads.
+    Ignored,
+    /// A modern transport. The device's own report covers the first `len` bytes
+    /// of the writable part, and nothing beyond them can be assumed written.
+    Reported { len: u32, writable: u32 },
 }
 
 /// Whether this operation transfers a DMA payload.
@@ -441,23 +455,30 @@ fn writable_bytes(op: RequestOp, data_len: usize) -> Result<u32, VirtIoError> {
     // Only a read lets the device fill the payload; a write returns the status
     // byte alone, and flush carries no payload at all.
     let payload = if op == RequestOp::Read { data_len } else { 0 };
-    u32::try_from(RESPONSE_LEN + payload).map_err(|_| VirtIoError::InvalidParam)
+    RESPONSE_LEN
+        .checked_add(payload)
+        .and_then(|total| u32::try_from(total).ok())
+        .ok_or(VirtIoError::InvalidParam)
 }
 
-/// Maps the device status and the reported used length to the request outcome.
+/// Maps the device status and the written evidence to the request outcome.
 ///
-/// A completed status still has to report every writable byte of the chain: a
-/// read whose payload the device left partially written is reported as a failure
-/// instead of a successful transfer, and a chain whose status byte was never
-/// written cannot be a success either.
-fn request_outcome(status: u8, used_len: u32, writable: u32) -> Result<(), VirtIoError> {
+/// A modern completion is only trusted as far as the device's own report reaches:
+/// a read whose payload that report does not cover is a failure instead of a
+/// successful transfer. A legacy transport ignores the reported length by
+/// contract, so its status byte alone decides, and the unwritten sentinel can
+/// never be read as success.
+fn request_outcome(status: u8, evidence: WrittenEvidence) -> Result<(), VirtIoError> {
     match status {
         // VIRTIO_BLK_S_OK
-        0 if used_len == writable => Ok(()),
-        0 => Err(VirtIoError::IoError),
+        0 => match evidence {
+            WrittenEvidence::Ignored => Ok(()),
+            WrittenEvidence::Reported { len, writable } if len >= writable => Ok(()),
+            WrittenEvidence::Reported { .. } => Err(VirtIoError::IoError),
+        },
         // VIRTIO_BLK_S_UNSUPP
         2 => Err(VirtIoError::Unsupported),
-        // VIRTIO_BLK_S_IOERR and any unknown status.
+        // VIRTIO_BLK_S_IOERR, the unwritten sentinel and any unknown status.
         _ => Err(VirtIoError::IoError),
     }
 }
@@ -545,11 +566,21 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
                 BatchSubmitDisposition::Fatal(BlkError::NotSupported),
             );
         }
-        let Ok(writable) = writable_bytes(request.op, request.data_len()) else {
-            return BatchSubmitResult::new(
-                0,
-                BatchSubmitDisposition::Fatal(BlkError::InvalidRequest),
-            );
+        // The legacy block interface tells drivers to ignore the used length, so
+        // only a modern transport keeps the writable accounting this queue checks
+        // against the device's own report.
+        let writable = if raw.backing.rings.legacy() {
+            None
+        } else {
+            match writable_bytes(request.op, request.data_len()) {
+                Ok(writable) => Some(writable),
+                Err(_) => {
+                    return BatchSubmitResult::new(
+                        0,
+                        BatchSubmitDisposition::Fatal(BlkError::InvalidRequest),
+                    );
+                }
+            }
         };
         let descriptors_needed = if request.is_data_op() { 3 } else { 2 };
 
@@ -630,13 +661,12 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
         // One outstanding request can only produce one used entry. No entry is
         // not a completion, and a larger advance means the used ring moved for
         // something this queue never submitted: the runtime is told instead of
-        // retiring the pending request on a guessed token.
-        if !raw.has_completion() {
-            return if raw.used_violated() {
-                Err(BlkError::Io)
-            } else {
-                Ok(())
-            };
+        // retiring the pending request on a guessed token. The state is read once
+        // here; `pop_used` re-reads it as its own protection.
+        match raw.used_state() {
+            UsedState::Empty => return Ok(()),
+            UsedState::Violated => return Err(BlkError::Io),
+            UsedState::Ready => {}
         }
         let control = Arc::clone(&raw.control);
         let control = control.lock();
@@ -1007,19 +1037,64 @@ mod tests {
 
     #[test]
     fn completed_status_requires_the_whole_writable_chain() {
-        // A read that reports fewer bytes than its writable payload is not a
+        let reported = |len, writable| WrittenEvidence::Reported { len, writable };
+
+        // A modern read whose report does not cover the payload is not a
         // successful transfer, even when the device reports completion.
-        assert_eq!(request_outcome(0, 512, 513), Err(VirtIoError::IoError));
-        assert_eq!(request_outcome(0, 513, 513), Ok(()));
+        assert_eq!(
+            request_outcome(0, reported(512, 513)),
+            Err(VirtIoError::IoError)
+        );
+        assert_eq!(request_outcome(0, reported(513, 513)), Ok(()));
         // A write, flush or zero-range request only ever writes the status byte.
-        assert_eq!(request_outcome(0, 1, 1), Ok(()));
-        assert_eq!(request_outcome(0, 0, 1), Err(VirtIoError::IoError));
+        assert_eq!(request_outcome(0, reported(1, 1)), Ok(()));
+        assert_eq!(
+            request_outcome(0, reported(0, 1)),
+            Err(VirtIoError::IoError)
+        );
         // Device-reported failures stay failures whatever the length is.
-        assert_eq!(request_outcome(1, 1, 1), Err(VirtIoError::IoError));
-        assert_eq!(request_outcome(2, 1, 1), Err(VirtIoError::Unsupported));
-        assert_eq!(request_outcome(2, 1, 513), Err(VirtIoError::Unsupported));
-        // An unknown status is never read as a success.
-        assert_eq!(request_outcome(9, 513, 513), Err(VirtIoError::IoError));
+        assert_eq!(
+            request_outcome(1, reported(1, 1)),
+            Err(VirtIoError::IoError)
+        );
+        assert_eq!(
+            request_outcome(1, reported(513, 513)),
+            Err(VirtIoError::IoError)
+        );
+        assert_eq!(
+            request_outcome(2, reported(1, 1)),
+            Err(VirtIoError::Unsupported)
+        );
+        assert_eq!(
+            request_outcome(2, reported(1, 513)),
+            Err(VirtIoError::Unsupported)
+        );
+        // An unknown status, including the unwritten sentinel, is never a success.
+        assert_eq!(
+            request_outcome(9, reported(513, 513)),
+            Err(VirtIoError::IoError)
+        );
+        assert_eq!(
+            request_outcome(3, reported(513, 513)),
+            Err(VirtIoError::IoError)
+        );
+
+        // The legacy block interface tells drivers to ignore the used length, so
+        // the status byte decides and a transitional device that reports zero or
+        // an arbitrary length is still a legal completion.
+        assert_eq!(request_outcome(0, WrittenEvidence::Ignored), Ok(()));
+        assert_eq!(
+            request_outcome(1, WrittenEvidence::Ignored),
+            Err(VirtIoError::IoError)
+        );
+        assert_eq!(
+            request_outcome(2, WrittenEvidence::Ignored),
+            Err(VirtIoError::Unsupported)
+        );
+        assert_eq!(
+            request_outcome(3, WrittenEvidence::Ignored),
+            Err(VirtIoError::IoError)
+        );
     }
 
     #[test]
@@ -1031,6 +1106,10 @@ mod tests {
         // A payload that the used-length field cannot express is refused.
         assert_eq!(
             writable_bytes(RequestOp::Read, u32::MAX as usize),
+            Err(VirtIoError::InvalidParam)
+        );
+        assert_eq!(
+            writable_bytes(RequestOp::Read, usize::MAX),
             Err(VirtIoError::InvalidParam)
         );
     }

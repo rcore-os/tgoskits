@@ -188,6 +188,9 @@ pub(super) struct SplitQueue {
     _driver: ContiguousArray<u8>,
     /// Owner of the device area allocation of a modern queue.
     _device: Option<ContiguousArray<u8>>,
+    /// Whether this queue follows the legacy transport contract, whose block
+    /// interface tells drivers to ignore the reported used length.
+    legacy: bool,
     /// Base of the descriptor table inside `driver`.
     desc: *mut u8,
     /// Base of the available ring inside `driver`.
@@ -285,6 +288,7 @@ impl SplitQueue {
         Ok(Self {
             _driver: driver,
             _device: device,
+            legacy: layout.legacy,
             desc,
             avail,
             used: used_base,
@@ -299,6 +303,11 @@ impl SplitQueue {
     /// Number of descriptors that can still be published.
     pub(super) fn available_desc(&self) -> usize {
         QUEUE_SIZE - usize::from(self.num_used)
+    }
+
+    /// Whether this queue follows the legacy transport contract.
+    pub(super) fn legacy(&self) -> bool {
+        self.legacy
     }
 
     /// Byte address of the descriptor table, for a test that plays the device.
@@ -420,12 +429,19 @@ impl SplitQueue {
     /// Reclaims the chain the device returned under `token`.
     ///
     /// `writable` is the number of bytes the device may write into this chain's
-    /// writable buffers. Returns the number of bytes it reported, or
+    /// writable buffers, or `None` for a legacy transport whose reported length
+    /// carries no contract and is therefore ignored.
+    ///
+    /// Returns the number of bytes the device reported, or
     /// [`VirtIoError::NotReady`] when the used ring holds no entry yet. A jump
-    /// larger than one entry, an unrelated identifier or an impossible length is
-    /// a protocol fault: the request is not retired and the used entry stays
-    /// unread.
-    pub(super) fn pop_used(&mut self, token: u16, writable: u32) -> Result<u32, VirtIoError> {
+    /// larger than one entry, an unrelated identifier or — where a length is
+    /// binding — a zero or oversized length is a protocol fault: the request is
+    /// not retired and the used entry stays unread.
+    pub(super) fn pop_used(
+        &mut self,
+        token: u16,
+        writable: Option<u32>,
+    ) -> Result<u32, VirtIoError> {
         if self.used_state() != UsedState::Ready {
             return Err(VirtIoError::NotReady);
         }
@@ -441,10 +457,13 @@ impl SplitQueue {
         if u16::try_from(id).ok() != Some(token) {
             return Err(VirtIoError::WrongToken);
         }
-        // At least the status byte of this chain must have been written, and no
-        // length may exceed the writable part. Either violation means the entry
-        // cannot describe this request, so it is reported instead of consumed.
-        if len == 0 || len > writable {
+        // A modern device reports how much of the writable part it wrote, so the
+        // status byte has to be inside that report and the report cannot exceed
+        // the chain. A legacy device reports a value drivers must ignore, so this
+        // check applies only when the caller passes a binding bound.
+        if let Some(writable) = writable
+            && (len == 0 || len > writable)
+        {
             return Err(VirtIoError::InvalidParam);
         }
 
@@ -557,6 +576,8 @@ fn check_alignment(base: *mut u8, align: usize) -> Result<(), VirtIoError> {
 mod tests {
     use core::ptr;
 
+    use dma_api::ContiguousBox;
+
     use super::{
         super::test_support::{FakeTransport, non_coherent_dma, test_dma, zero_window_dma},
         *,
@@ -658,11 +679,52 @@ mod tests {
         assert_eq!(transport.device_area, 0);
     }
 
-    /// Publishes one chain over the identity-free test backend.
-    fn publish(legacy: bool) -> (SplitQueue, u16, u64) {
+    /// Backing kept alive for as long as the device may hold the chain.
+    struct HeldChain {
+        _header: ContiguousBox<[u8; 16]>,
+        _response: ContiguousBox<u8>,
+    }
+
+    /// Publishes one two-descriptor chain and returns its token.
+    fn add_chain(queue: &mut SplitQueue, dma: &DeviceDma) -> (HeldChain, u16, u64) {
+        let header = dma
+            .contiguous_box_zero::<[u8; 16]>(DmaDirection::ToDevice)
+            .expect("header backing");
+        let response = dma
+            .contiguous_box_zero::<u8>(DmaDirection::FromDevice)
+            .expect("response backing");
+        // The test backend reports device addresses of its own reserved window,
+        // never the CPU pointer of the allocation, so a descriptor that carried a
+        // CPU address would be visible below.
+        assert_ne!(header.dma_addr().as_u64(), header.as_ptr().as_ptr() as u64);
+        assert_ne!(
+            response.dma_addr().as_u64(),
+            response.as_ptr().as_ptr() as u64
+        );
+        let header_addr = header.dma_addr().as_u64();
+        let buffers = [
+            Buffer::new(header.dma_addr(), 16, false).expect("header buffer"),
+            Buffer::new(response.dma_addr(), 1, true).expect("response buffer"),
+        ];
+        // SAFETY: the returned backing keeps both buffers owned until the chain is
+        // reclaimed, which every caller below does through `pop_used`.
+        let token = unsafe { queue.add(&buffers) }.expect("chain publishes");
+        (
+            HeldChain {
+                _header: header,
+                _response: response,
+            },
+            token,
+            header_addr,
+        )
+    }
+
+    /// Creates one queue and checks the placement its transport was programmed with.
+    fn test_queue(legacy: bool) -> SplitQueue {
         let dma = test_dma();
         let mut transport = FakeTransport::new(legacy);
-        let mut queue = SplitQueue::new(&mut transport, 0, &dma).expect("rings are allocated");
+        let queue = SplitQueue::new(&mut transport, 0, &dma).expect("rings are allocated");
+        assert_eq!(queue.legacy(), legacy);
 
         // Both interfaces place the driver area directly after the descriptor
         // table. The legacy one publishes a single page frame number, so the
@@ -689,41 +751,11 @@ mod tests {
             let driver_end = unsafe { queue.descriptor_table().add(LEGACY_PAGE_SIZE) };
             assert_ne!(queue.device_area(), driver_end);
         }
-
-        let header = dma
-            .contiguous_box_zero::<[u8; 16]>(DmaDirection::ToDevice)
-            .expect("header backing");
-        let response = dma
-            .contiguous_box_zero::<u8>(DmaDirection::FromDevice)
-            .expect("response backing");
-        // The test backend reports device addresses of its own reserved window,
-        // never the CPU pointer of the allocation, so a descriptor that carried a
-        // CPU address would be visible below.
-        assert_ne!(header.dma_addr().as_u64(), header.as_ptr().as_ptr() as u64);
-        assert_ne!(
-            response.dma_addr().as_u64(),
-            response.as_ptr().as_ptr() as u64
-        );
-
-        let chain = [
-            Buffer::new(header.dma_addr(), 16, false).expect("header buffer"),
-            Buffer::new(response.dma_addr(), 1, true).expect("response buffer"),
-        ];
-        // SAFETY: this test owns both buffers until the chain is reclaimed below.
-        let token = unsafe { queue.add(&chain) }.expect("chain publishes");
-        (queue, token, header.dma_addr().as_u64())
+        queue
     }
 
-    /// Publishes one chain, then plays the device: an unrelated identifier, a
-    /// larger index jump and an impossible length must all leave the request
-    /// pending, and only the published identifier retires it.
-    fn publish_then_reclaim(legacy: bool) {
-        let (mut queue, token, header_addr) = publish(legacy);
-        assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
-
-        // Descriptors and the available ring carry what the split format requires
-        // before the index announces the chain, and every address is the device
-        // address of the allocation the probe bound.
+    /// Checks the descriptors and the available ring of the first published chain.
+    fn check_publication(queue: &SplitQueue, token: u16, header_addr: u64) {
         let desc = queue.descriptor_table() as u64;
         let avail = queue.driver_area() as u64;
         assert_eq!(read_u64(desc, DESC_ADDR), header_addr);
@@ -733,39 +765,46 @@ mod tests {
         assert_eq!(read_u16(second, DESC_FLAGS), DESC_F_WRITE);
         assert_eq!(read_u16(avail, AVAIL_IDX), 1);
         assert_eq!(read_u16(avail, AVAIL_RING), token);
+    }
+
+    #[test]
+    fn modern_queue_reclaims_only_a_complete_matching_entry() {
+        let dma = test_dma();
+        let mut queue = test_queue(false);
+        let (_chain, token, header_addr) = add_chain(&mut queue, &dma);
+        check_publication(&queue, token, header_addr);
+        assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
 
         // No entry yet: the request stays pending and nothing is reported.
         assert_eq!(queue.used_state(), UsedState::Empty);
         assert_eq!(
-            queue.pop_used(token, TEST_WRITABLE),
+            queue.pop_used(token, Some(TEST_WRITABLE)),
             Err(VirtIoError::NotReady)
         );
 
         // A used entry naming another chain cannot retire this request.
         let used = queue.device_area() as u64;
         write_u32(used, USED_RING, u32::from(token) + 1);
+        write_u32(used, USED_RING + 4, TEST_WRITABLE);
         write_u16(used, USED_IDX, 1);
         assert_eq!(queue.used_state(), UsedState::Ready);
         assert_eq!(
-            queue.pop_used(token, TEST_WRITABLE),
+            queue.pop_used(token, Some(TEST_WRITABLE)),
             Err(VirtIoError::WrongToken)
         );
         assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
 
-        // A length the chain cannot produce is refused as well.
+        // A modern report that leaves the status byte uncovered, or one larger
+        // than the chain, cannot describe this request.
         write_u32(used, USED_RING, u32::from(token));
-        write_u32(used, USED_RING + 4, 0);
-        assert_eq!(
-            queue.pop_used(token, TEST_WRITABLE),
-            Err(VirtIoError::InvalidParam)
-        );
-        assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
-        write_u32(used, USED_RING + 4, TEST_WRITABLE + 1);
-        assert_eq!(
-            queue.pop_used(token, TEST_WRITABLE),
-            Err(VirtIoError::InvalidParam)
-        );
-        assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
+        for length in [0, TEST_WRITABLE + 1] {
+            write_u32(used, USED_RING + 4, length);
+            assert_eq!(
+                queue.pop_used(token, Some(TEST_WRITABLE)),
+                Err(VirtIoError::InvalidParam)
+            );
+            assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
+        }
 
         // Two published entries cannot come from one outstanding request, so the
         // queue reports a violation instead of consuming either of them.
@@ -773,25 +812,51 @@ mod tests {
         write_u16(used, USED_IDX, 2);
         assert_eq!(queue.used_state(), UsedState::Violated);
         assert_eq!(
-            queue.pop_used(token, TEST_WRITABLE),
+            queue.pop_used(token, Some(TEST_WRITABLE)),
             Err(VirtIoError::NotReady)
         );
         assert_eq!(queue.available_desc(), QUEUE_SIZE - 2);
 
-        // The published identifier and a reachable length retire the whole chain.
+        // The published identifier with a length that covers the chain retires it.
         write_u16(used, USED_IDX, 1);
-        assert_eq!(queue.pop_used(token, TEST_WRITABLE), Ok(TEST_WRITABLE));
+        assert_eq!(
+            queue.pop_used(token, Some(TEST_WRITABLE)),
+            Ok(TEST_WRITABLE)
+        );
         assert_eq!(queue.available_desc(), QUEUE_SIZE);
         assert_eq!(queue.used_state(), UsedState::Empty);
     }
 
     #[test]
-    fn modern_queue_reclaims_only_the_matching_token() {
-        publish_then_reclaim(false);
-    }
+    fn legacy_queue_ignores_the_reported_used_length() {
+        let dma = test_dma();
+        let mut queue = test_queue(true);
+        let used = queue.device_area() as u64;
 
-    #[test]
-    fn legacy_queue_reclaims_only_the_matching_token() {
-        publish_then_reclaim(true);
+        // The legacy block interface tells drivers to ignore the reported length,
+        // so a zero length still retires the chain the device returned.
+        let (chain, token, header_addr) = add_chain(&mut queue, &dma);
+        check_publication(&queue, token, header_addr);
+        let first = USED_RING;
+        write_u32(used, first, u32::from(token));
+        write_u32(used, first + 4, 0);
+        write_u16(used, USED_IDX, 1);
+        assert_eq!(queue.used_state(), UsedState::Ready);
+        assert_eq!(queue.pop_used(token, None), Ok(0));
+        assert_eq!(queue.available_desc(), QUEUE_SIZE);
+        // The chain is reclaimed, so its backing may go away again.
+        drop(chain);
+
+        // An unrelated identifier is refused whatever the length says, and an
+        // oversized length is ignored once the identifier matches.
+        let (_chain, token, _header_addr) = add_chain(&mut queue, &dma);
+        let second = USED_RING + USED_ELEMENT_LEN;
+        write_u32(used, second, u32::from(token) + 1);
+        write_u32(used, second + 4, u32::MAX);
+        write_u16(used, USED_IDX, 2);
+        assert_eq!(queue.pop_used(token, None), Err(VirtIoError::WrongToken));
+        write_u32(used, second, u32::from(token));
+        assert_eq!(queue.pop_used(token, None), Ok(u32::MAX));
+        assert_eq!(queue.available_desc(), QUEUE_SIZE);
     }
 }
