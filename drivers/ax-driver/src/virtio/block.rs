@@ -43,6 +43,8 @@ const HEADER_LEN: usize = 16;
 const RESPONSE_LEN: usize = 1;
 /// An unwritten response must not be mistaken for a successful completion.
 const RESPONSE_UNWRITTEN: u8 = 3;
+/// Status reads spent waiting for the device to acknowledge the initial reset.
+const RESET_CONFIRM_READS: usize = 1024;
 const RESET_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +122,13 @@ struct RawBlock<T: Transport> {
 
 impl<T: Transport> RawBlock<T> {
     fn new(mut transport: T, dma: &DeviceDma) -> Result<Self, VirtIoError> {
+        // `Transport::begin_init` writes status zero and continues immediately, so
+        // it never observes whether the device finished resetting. A device that is
+        // still resetting may drop the status sequence that follows, so the probe
+        // resets explicitly and reads the status back a bounded number of times:
+        // queue publication starts only after the device reports that it is idle,
+        // and an unresponsive device fails the probe instead of spinning forever.
+        confirm_reset(&mut transport)?;
         let features = transport
             .begin_init(BlockFeatures::READ_ONLY | BlockFeatures::FLUSH | BlockFeatures::VERSION_1);
         // Legacy MMIO has no FEATURES_OK handshake. Modern devices may reject
@@ -235,6 +244,12 @@ impl<T: Transport> RawBlock<T> {
             .backing
             .rings
             .pop_used(pending.token, pending.writable)?;
+        // A modern report that does not reach the end of the chain leaves the
+        // status byte unproven, so it is neither read nor interpreted: the trusted
+        // token is retired as a failure instead.
+        if !status_is_proven(pending.writable, used) {
+            return Err(VirtIoError::IoError);
+        }
         let evidence = match pending.writable {
             Some(writable) => WrittenEvidence::Reported {
                 len: used,
@@ -459,6 +474,37 @@ fn writable_bytes(op: RequestOp, data_len: usize) -> Result<u32, VirtIoError> {
         .checked_add(payload)
         .and_then(|total| u32::try_from(total).ok())
         .ok_or(VirtIoError::InvalidParam)
+}
+
+/// Confirms the device reports the reset status before initialization starts.
+///
+/// `Transport::begin_init` writes status zero and continues immediately, so it
+/// never reads back whether the device finished resetting. The probe performs one
+/// explicit reset and a bounded read-back first: the read count is fixed, so a
+/// device that never reports zero fails the probe instead of keeping the boot in
+/// an unbounded spin.
+fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> {
+    transport.set_status(DeviceStatus::empty());
+    for _ in 0..RESET_CONFIRM_READS {
+        if transport.get_status().is_empty() {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(VirtIoError::NotReady)
+}
+
+/// Whether the used report proves the status byte of this chain.
+///
+/// A legacy transport ignores the reported length by contract, so its status byte
+/// is always read. A modern report covers only its first `len` bytes, and this
+/// driver puts the status byte last in the writable part, so it is proven exactly
+/// when the report reaches the whole chain.
+fn status_is_proven(writable: Option<u32>, used: u32) -> bool {
+    match writable {
+        None => true,
+        Some(writable) => used >= writable,
+    }
 }
 
 /// Maps the device status and the written evidence to the request outcome.
@@ -1111,6 +1157,30 @@ mod tests {
         assert_eq!(
             writable_bytes(RequestOp::Read, usize::MAX),
             Err(VirtIoError::InvalidParam)
+        );
+    }
+
+    #[test]
+    fn a_short_modern_report_leaves_the_status_byte_unproven() {
+        // The status byte is the last writable byte of the chain, so a report that
+        // stops before the end cannot prove what the device wrote there.
+        assert!(!status_is_proven(Some(513), 512));
+        assert!(!status_is_proven(Some(1), 0));
+        assert!(status_is_proven(Some(513), 513));
+        assert!(status_is_proven(Some(1), 1));
+        // The legacy interface ignores the reported length entirely.
+        assert!(status_is_proven(None, 0));
+        assert!(status_is_proven(None, u32::MAX));
+    }
+
+    #[test]
+    fn initial_reset_waits_for_the_device_to_report_zero() {
+        // A device that already reports the reset status needs no waiting.
+        assert_eq!(confirm_reset(&mut FakeTransport::new(false)), Ok(()));
+        // A device that never reports zero fails the probe instead of spinning.
+        assert_eq!(
+            confirm_reset(&mut FakeTransport::refusing_reset()),
+            Err(VirtIoError::NotReady)
         );
     }
 }

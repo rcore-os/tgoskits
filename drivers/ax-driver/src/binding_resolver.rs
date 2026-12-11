@@ -197,63 +197,100 @@ pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
 
 /// Binds the direct DMA capability of one VirtIO MMIO block device.
 ///
-/// Only positively proven facts of the probed node are used. Every hop of the DMA
-/// path must resolve and must leave DMA addresses unrouted, the flattened device
-/// tree must explicitly report the requester as coherent, and `dma-ranges` must
-/// resolve to an explicit non-empty window set. A path without a declaration or
-/// without declared windows is refused: a missing `dma-ranges` property is not
-/// evidence of an identity-mapped bus, and neither the device type, a compatible
-/// string nor the architecture's usual bus coherency can supply that proof.
-/// Supplying either for a path this resolver cannot prove belongs to a platform
-/// provider registered for that path.
+/// The decision follows the order the device tree can actually support:
+///
+/// 1. A conflicting fact refuses the requester first, with or without declared
+///    windows: an IOMMU route, a declared cache-incoherent requester, a
+///    contradictory pair of coherency declarations, or a DMA indirection this
+///    resolver cannot follow.
+/// 2. An explicit coherent declaration together with a non-empty, resolvable
+///    `dma-ranges` chain binds exactly those windows.
+/// 3. A path with no proven window and no conflict asks the platform for its own
+///    proof, because a machine may create the transport itself and know both its
+///    coherency and the range it can reach, as RISC-V QEMU does. A platform
+///    refusal is propagated and an absent answer is refused; neither is ever
+///    replaced by an identity window covering the whole address space.
 #[cfg(feature = "virtio-blk")]
 pub(crate) fn bind_virtio_mmio_dma(info: &FdtInfo<'_>) -> Result<dma_api::DeviceDma, OnProbeError> {
-    let Some(coherency) = walk_dma_path(info)? else {
+    let coherency = walk_dma_path(info)?;
+    if let Some(windows) = dma_windows_from_fdt(info)? {
+        return match coherency {
+            PathCoherency::DeclaredCoherent => bind_windows(info, windows),
+            // A declared window set with no coherency declaration cannot be bound
+            // from the device tree alone, and the platform answer covers the paths
+            // that carry no window at all.
+            PathCoherency::Undeclared => Err(OnProbeError::other(format!(
+                "[{}] declares dma-ranges but no dma-coherent, so its coherency is unproven and a \
+                 platform provider is the only source for it",
+                info.node.path()
+            ))),
+        };
+    }
+    // No proven window and no conflict: ask the machine that built this
+    // transport. The platform owns the whole decision, so its refusal is
+    // propagated and its silence is a refusal, never an identity fallback.
+    let Some(dma) = crate::platform_dma::fdt_direct_dma(info)? else {
         return Err(OnProbeError::other(format!(
-            "[{}] declares no dma-coherent on its DMA path, so its coherency is unproven; only a \
-             platform provider registered for this path can supply it",
+            "[{}] has no proven dma-ranges and the platform proves nothing for it, so its device \
+             addresses have no source",
             info.node.path()
         )));
     };
-    if coherency != DmaCoherency::Coherent {
+    if dma.info().coherency() != DmaCoherency::Coherent {
         return Err(OnProbeError::other(format!(
-            "[{}] is cache-incoherent, and this block path carries no cache maintenance for its \
-             rings or request backing",
+            "[{}] was bound by the platform as cache-incoherent, and this block path carries no \
+             cache maintenance for its rings or request backing",
             info.node.path()
         )));
     }
-    let Some(windows) = dma_windows_from_fdt(info)? else {
-        return Err(OnProbeError::other(format!(
-            "[{}] declares no dma-ranges on its DMA path, so no direct window set proves which \
-             device addresses this requester can emit",
-            info.node.path()
-        )));
-    };
+    Ok(dma)
+}
+
+/// Binds the proven window set of one explicitly coherent requester.
+#[cfg(feature = "virtio-blk")]
+fn bind_windows(
+    info: &FdtInfo<'_>,
+    windows: dma_api::DirectWindows,
+) -> Result<dma_api::DeviceDma, OnProbeError> {
     let constraints = window_constraint_ceiling(&windows);
     // SAFETY: This runs in the probe of the requester itself. `windows` carries
     // only the fragments the device-tree `dma-ranges` chain proves reachable,
-    // `coherency` is the declaration this same path carries, and the constraints
-    // are an upper bound derived from those windows.
-    unsafe { axklib::dma::bind_direct(windows, coherency, constraints) }.map_err(|error| {
-        OnProbeError::other(format!(
-            "[{}] virtio-blk direct DMA binding failed: {error}",
-            info.node.path()
-        ))
-    })
+    // `DmaCoherency::Coherent` is what this same path declares, and the
+    // constraints are an upper bound derived from those windows.
+    unsafe { axklib::dma::bind_direct(windows, DmaCoherency::Coherent, constraints) }.map_err(
+        |error| {
+            OnProbeError::other(format!(
+                "[{}] virtio-blk direct DMA binding failed: {error}",
+                info.node.path()
+            ))
+        },
+    )
 }
 
-/// Walks the DMA path of one device and reports the coherency it declares.
-///
-/// Every hop is resolved strictly and any IOMMU route is refused, because a path
-/// this probe does not understand would make every device address it programs
-/// wrong. `Ok(None)` reports a path without any coherency declaration, which is
-/// not the same as a coherent one: the architecture default describes the
-/// kernel's usual bus, not this requester.
+/// What the device tree proves about coherency along one DMA path.
 #[cfg(feature = "virtio-blk")]
-fn walk_dma_path(info: &FdtInfo<'_>) -> Result<Option<DmaCoherency>, OnProbeError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathCoherency {
+    /// An explicit `dma-coherent` declaration sits on the path.
+    DeclaredCoherent,
+    /// Nothing on the path declares coherency, so nothing is proven either way.
+    Undeclared,
+}
+
+/// Walks the DMA path of one device and reports what it proves about coherency.
+///
+/// A conflicting fact is refused here, before any window is considered: an IOMMU
+/// route, a declared cache-incoherent requester or a hop this resolver cannot
+/// follow. Those are conflicts rather than absences, so no weaker source may ever
+/// stand in for them.
+///
+/// `Undeclared` reports a path without any declaration, which is not the same as
+/// a coherent one: the architecture default describes the kernel's usual bus, not
+/// this requester, so it can never stand in for a declaration.
+#[cfg(feature = "virtio-blk")]
+fn walk_dma_path(info: &FdtInfo<'_>) -> Result<PathCoherency, OnProbeError> {
     let mut visited = Vec::new();
     let mut coherent = false;
-    let mut non_coherent = false;
     let mut node = info.node;
     loop {
         if visited.contains(&node.id()) {
@@ -274,23 +311,25 @@ fn walk_dma_path(info: &FdtInfo<'_>) -> Result<Option<DmaCoherency>, OnProbeErro
                 )));
             }
         }
+        if node.as_node().get_property("dma-noncoherent").is_some() {
+            return Err(OnProbeError::other(format!(
+                "[{}] declares dma-noncoherent on {}, and this block path carries no cache \
+                 maintenance for its rings or request backing",
+                info.node.path(),
+                node.path()
+            )));
+        }
         coherent |= node.as_node().get_property("dma-coherent").is_some();
-        non_coherent |= node.as_node().get_property("dma-noncoherent").is_some();
         let Some(parent) = strict_dma_parent(info, node)? else {
             break;
         };
         node = parent;
     }
-    match (coherent, non_coherent) {
-        (true, true) => Err(OnProbeError::other(format!(
-            "[{}] declares both dma-coherent and dma-noncoherent on its DMA path, so its \
-             coherency is contradictory",
-            info.node.path()
-        ))),
-        (true, false) => Ok(Some(DmaCoherency::Coherent)),
-        (false, true) => Ok(Some(DmaCoherency::NonCoherent)),
-        (false, false) => Ok(None),
-    }
+    Ok(if coherent {
+        PathCoherency::DeclaredCoherent
+    } else {
+        PathCoherency::Undeclared
+    })
 }
 
 /// Returns the next hop of the DMA path of one device tree node.
@@ -728,8 +767,25 @@ mod dma_coherency_fdt_tests {
             // window can produce.
             assert_binding_mask(&bindings, "bind-coherent-window", 0xfff);
             // Everything else is refused instead of being repaired by a guess.
-            assert_binding_rejected(&bindings, "bind-no-declaration", &["unproven"]);
-            assert_binding_rejected(&bindings, "bind-noncoherent", &["cache-incoherent"]);
+            assert_binding_rejected(
+                &bindings,
+                "bind-no-declaration",
+                &["declares dma-ranges but no dma-coherent"],
+            );
+            // A path with no window is not refused for the missing declaration: it
+            // reaches the platform provider, which proves nothing in this binary.
+            assert_binding_rejected(
+                &bindings,
+                "bind-no-window",
+                &["platform proves nothing for it"],
+            );
+            // A declared incoherent requester is a conflict: it is refused before
+            // its window is considered.
+            assert_binding_rejected(
+                &bindings,
+                "bind-noncoherent",
+                &["declares dma-noncoherent", "no cache maintenance"],
+            );
             assert_binding_rejected(&bindings, "bind-routed-iommu", &["routed through an IOMMU"]);
             assert_binding_rejected(
                 &bindings,
@@ -871,6 +927,11 @@ mod dma_coherency_fdt_tests {
 
         // Same window, but no declaration: coherency stays unproven.
         fdt.add_node(bus, bind_device("bind-no-declaration"));
+
+        // No window anywhere on its path and no declaration either: only the
+        // platform can prove this transport, and no provider is installed in this
+        // test binary.
+        fdt.add_node(root, bind_device("bind-no-window"));
 
         let noncoherent = fdt.add_node(bus, bind_device("bind-noncoherent"));
         fdt.node_mut(noncoherent)
