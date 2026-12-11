@@ -418,6 +418,23 @@ impl RecordingSharedStorage {
         )
     }
 
+    /// Device segments splitting the retained bytes into two adjacent ranges.
+    pub fn split_segments(&self) -> Vec<DmaSegment> {
+        let mid = self.bytes.len() / 2;
+        let base = self.bytes.as_ptr() as u64;
+        vec![
+            DmaSegment::new(
+                DmaAddr::from(base),
+                NonZeroUsize::new(mid).expect("shared test storage must hold two segments"),
+            ),
+            DmaSegment::new(
+                DmaAddr::from(base + mid as u64),
+                NonZeroUsize::new(self.bytes.len() - mid)
+                    .expect("shared test storage must hold two segments"),
+            ),
+        ]
+    }
+
     /// Cache-maintenance hooks recorded so far, in call order.
     pub fn cache_ops(&self) -> Vec<SharedCacheOp> {
         self.cache_ops.lock().unwrap().clone()
@@ -430,7 +447,7 @@ impl RecordingSharedStorage {
 /// operations, so the DMA API can be exercised without a cache controller.
 pub struct RecordingSharedBacking {
     storage: Arc<RecordingSharedStorage>,
-    segment: DmaSegment,
+    segments: Vec<DmaSegment>,
     direction: DmaDirection,
 }
 
@@ -439,9 +456,18 @@ pub fn shared_backing(
     storage: &Arc<RecordingSharedStorage>,
     direction: DmaDirection,
 ) -> Box<dyn DmaSharedMappingBacking> {
+    shared_backing_segments(storage, direction, vec![storage.segment()])
+}
+
+/// Creates one device view over the given real segments of `storage`.
+pub fn shared_backing_segments(
+    storage: &Arc<RecordingSharedStorage>,
+    direction: DmaDirection,
+    segments: Vec<DmaSegment>,
+) -> Box<dyn DmaSharedMappingBacking> {
     Box::new(RecordingSharedBacking {
         storage: Arc::clone(storage),
-        segment: storage.segment(),
+        segments,
         direction,
     })
 }
@@ -463,7 +489,7 @@ unsafe impl DmaSharedMappingBacking for RecordingSharedBacking {
     }
 
     fn segments(&self) -> &[DmaSegment] {
-        core::slice::from_ref(&self.segment)
+        &self.segments
     }
 
     fn access_gate(&self) -> &Arc<DmaMemoryAccess> {

@@ -413,6 +413,15 @@ impl DmaMapping {
         }
 
         let constraints = info.constraints();
+        if let Some(max) = constraints.max_segments
+            && segments.len() > max.get()
+        {
+            return Err(DmaAccessError::TooManySegments {
+                actual: segments.len(),
+                max: max.get(),
+            });
+        }
+
         let mut len = 0usize;
         for segment in segments {
             check_dma_range(segment.addr, segment.len.get(), constraints)?;

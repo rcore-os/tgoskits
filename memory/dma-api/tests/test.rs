@@ -5,6 +5,7 @@ mod test_helpers;
 use dma_api::*;
 use test_helpers::{
     DmaOperation, RecordingSharedStorage, SharedCacheOp, TrackingDmaOp, shared_backing,
+    shared_backing_segments,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -646,10 +647,72 @@ fn shared_maintenance_runs_only_for_write_back_bytes_on_a_non_coherent_device() 
 }
 
 #[test]
+fn imported_mapping_respects_the_device_segment_limit() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(256, CpuMemoryType::NonCacheable);
+    // One mapping of the same real bytes, split into two device segments.
+    let segments = storage.split_segments();
+
+    let one_segment = dev.with_constraints(
+        dev.info()
+            .constraints()
+            .with_max_segments(core::num::NonZeroUsize::new(1).unwrap()),
+    );
+    let narrow_pool =
+        DmaAccessPool::new(one_segment, core::num::NonZeroUsize::new(1).unwrap()).unwrap();
+    let rejected = unsafe {
+        narrow_pool.import_shared_mapping(shared_backing_segments(
+            &storage,
+            DmaDirection::ToDevice,
+            segments.clone(),
+        ))
+    };
+    assert!(matches!(
+        rejected,
+        Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
+    ));
+
+    let room_for_two = dev.with_constraints(
+        dev.info()
+            .constraints()
+            .with_max_segments(core::num::NonZeroUsize::new(2).unwrap()),
+    );
+    let mut pool =
+        DmaAccessPool::new(room_for_two, core::num::NonZeroUsize::new(1).unwrap()).unwrap();
+    let mapping = unsafe {
+        pool.import_shared_mapping(shared_backing_segments(
+            &storage,
+            DmaDirection::ToDevice,
+            segments.clone(),
+        ))
+    }
+    .unwrap();
+    let id = pool.begin_access(&mapping, DmaDirection::ToDevice).unwrap();
+    assert_eq!(
+        pool.segments(&id).unwrap(),
+        &segments[..],
+        "a mapping within the limit keeps both real device segments"
+    );
+    unsafe { pool.retire_after_stop(&id) }.unwrap();
+
+    // A device without a segment bound keeps accepting multi-segment imports.
+    let unbounded_pool = DmaAccessPool::new(dev, core::num::NonZeroUsize::new(1).unwrap()).unwrap();
+    let unbounded = unsafe {
+        unbounded_pool.import_shared_mapping(shared_backing_segments(
+            &storage,
+            DmaDirection::ToDevice,
+            segments,
+        ))
+    }
+    .unwrap();
+    assert_eq!(unbounded.len().get(), 256);
+}
+
+#[test]
 fn shared_mapping_never_exposes_rust_bytes() {
     let (dev, _) = new_tracking_device();
     let storage = RecordingSharedStorage::new(64, CpuMemoryType::NonCacheable);
-    let mut pool = shared_pool(&dev);
+    let pool = shared_pool(&dev);
     let mapping =
         unsafe { pool.import_shared_mapping(shared_backing(&storage, DmaDirection::ToDevice)) }
             .unwrap();

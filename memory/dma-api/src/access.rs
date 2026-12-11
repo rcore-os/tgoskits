@@ -15,6 +15,8 @@ pub enum DmaAccessError {
     CoherencyMismatch,
     #[error("total DMA mapping length overflows")]
     LengthOverflow,
+    #[error("DMA mapping has {actual} segments, but the device supports at most {max}")]
+    TooManySegments { actual: usize, max: usize },
     #[error("lease or mapping belongs to a different owner or generation")]
     WrongOwner,
     #[error("mapping does not allow {requested:?} access (permits {allowed:?})")]
