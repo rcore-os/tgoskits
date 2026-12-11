@@ -26,6 +26,13 @@ pub struct MapRecursiveConfig<C> {
     pub end_vaddr: VirtAddr,
     pub level: usize,
     pub allow_huge: bool,
+    /// Largest block descriptor this walk may install, in bytes.
+    ///
+    /// `None` keeps the architecture's block level as the only bound. Callers
+    /// that need finer leaves pass a power-of-two page size of at least the
+    /// metadata page size, so a later replacement or removal does not have to
+    /// split an architected block descriptor first.
+    pub max_leaf_size: Option<usize>,
     pub flush: bool,
     pub pte_template: C,
 }
@@ -87,6 +94,9 @@ where
             if config.allow_huge
                 && config.level > 1
                 && config.level <= T::MAX_BLOCK_LEVEL
+                && config
+                    .max_leaf_size
+                    .is_none_or(|max_leaf_size| level_size <= max_leaf_size)
                 && level_size <= remaining_size
                 && vaddr.as_usize().is_multiple_of(level_size)
                 && paddr.as_usize().is_multiple_of(level_size)
@@ -219,6 +229,7 @@ where
                 end_vaddr: next_level_vaddr,
                 level: config.level - 1,
                 allow_huge: config.allow_huge,
+                max_leaf_size: config.max_leaf_size,
                 flush: config.flush,
                 pte_template: config.pte_template,
             };

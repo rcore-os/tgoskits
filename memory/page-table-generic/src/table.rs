@@ -111,7 +111,13 @@ impl<A: FrameAllocator> Drop for DeferredPageTableFrames<A> {
 #[derive(Clone, Copy)]
 enum RegionPageSelection {
     BasePages,
-    Linear { allow_huge: bool },
+    /// Contiguous mapping that may install block descriptors up to a limit.
+    ///
+    /// `None` keeps the architecture's block level as the only bound and
+    /// `Some(T::PAGE_SIZE)` restricts the range to base-page leaves.
+    Linear {
+        max_leaf_size: Option<usize>,
+    },
 }
 
 /// A move-only, pre-zeroed child-table reservation.
@@ -840,6 +846,44 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         config: PteConfigOf<T>,
         allow_huge: bool,
     ) -> PagingResult {
+        let max_leaf_size = if allow_huge { None } else { Some(T::PAGE_SIZE) };
+        self.map_linear_contiguous(start_vaddr, start_paddr, size, config, max_leaf_size)
+    }
+
+    /// Maps a contiguous VA→PA range with block descriptors bounded by size.
+    ///
+    /// This is [`Self::map_linear_pages`] with an explicit leaf bound: every
+    /// installed block descriptor is at most `max_leaf_size` bytes, so a single
+    /// translation can later be replaced or removed without first splitting a
+    /// larger architected block. The bound must be a power of two and at least
+    /// `T::PAGE_SIZE`; alignments the bound cannot honour still fall back to
+    /// base pages, exactly as the unbounded path does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagingError::InvalidSize`] for a non-power-of-two bound below
+    /// one base page, and otherwise the same errors as
+    /// [`Self::map_linear_pages`].
+    pub fn map_linear_pages_with_leaf_limit(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        config: PteConfigOf<T>,
+        max_leaf_size: usize,
+    ) -> PagingResult {
+        validate_leaf_limit::<T>(max_leaf_size)?;
+        self.map_linear_contiguous(start_vaddr, start_paddr, size, config, Some(max_leaf_size))
+    }
+
+    fn map_linear_contiguous(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        config: PteConfigOf<T>,
+        max_leaf_size: Option<usize>,
+    ) -> PagingResult {
         if size == 0 || !size.is_multiple_of(T::PAGE_SIZE) {
             return Err(PagingError::invalid_size(
                 "Linear mapping size must be base-page aligned",
@@ -869,7 +913,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
             },
             size,
             config,
-            RegionPageSelection::Linear { allow_huge },
+            RegionPageSelection::Linear { max_leaf_size },
         )
     }
 
@@ -1220,8 +1264,8 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             }
             let page_size = match page_selection {
                 RegionPageSelection::BasePages => T::PAGE_SIZE,
-                RegionPageSelection::Linear { allow_huge } => {
-                    largest_page_size::<T, A>(vaddr, paddr, size - offset, allow_huge)
+                RegionPageSelection::Linear { max_leaf_size } => {
+                    largest_page_size::<T, A>(vaddr, paddr, size - offset, max_leaf_size)
                 }
             };
             if let Err(err) = self.map(&MapConfig {
@@ -2092,6 +2136,37 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 
     /// 映射虚拟地址范围到物理地址范围
     pub fn map(&mut self, config: &MapConfig<PteConfigOf<T>>) -> PagingResult {
+        self.map_with_leaf_limit_opt(config, None)
+    }
+
+    /// Maps a virtual range without installing a block descriptor above a bound.
+    ///
+    /// This is [`Self::map`] with an explicit leaf bound: a block descriptor is
+    /// installed only when its size is at most `max_leaf_size`. Smaller leaves
+    /// cover the edges of the request, so a later replacement or removal of one
+    /// translation does not have to split a larger architected block first.
+    /// Permission, cacheability, conflict and flush semantics are unchanged;
+    /// `config.allow_huge == false` still restricts the range to base pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagingError::InvalidSize`] when the bound is not a power of two
+    /// or is smaller than one base page, and otherwise the same errors as
+    /// [`Self::map`].
+    pub fn map_with_leaf_limit(
+        &mut self,
+        config: &MapConfig<PteConfigOf<T>>,
+        max_leaf_size: usize,
+    ) -> PagingResult {
+        validate_leaf_limit::<T>(max_leaf_size)?;
+        self.map_with_leaf_limit_opt(config, Some(max_leaf_size))
+    }
+
+    fn map_with_leaf_limit_opt(
+        &mut self,
+        config: &MapConfig<PteConfigOf<T>>,
+        max_leaf_size: Option<usize>,
+    ) -> PagingResult {
         self.validate_mapping(config.vaddr, config.paddr, config.size)?;
 
         let end_vaddr = config
@@ -2106,6 +2181,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             end_vaddr,
             level: Frame::<T, A>::PT_LEVEL,
             allow_huge: config.allow_huge,
+            max_leaf_size,
             flush: config.flush,
             pte_template: config.pte,
         })?;
@@ -2443,21 +2519,35 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     }
 }
 
+/// Returns the largest leaf size this step may install.
+///
+/// `max_leaf_size` bounds the block descriptor size; `None` leaves the
+/// architecture's block level as the only bound.
 fn largest_page_size<T: TableMeta, A: FrameAllocator>(
     vaddr: VirtAddr,
     paddr: PhysAddr,
     remaining: usize,
-    allow_huge: bool,
+    max_leaf_size: Option<usize>,
 ) -> usize {
-    if allow_huge {
-        let max_level = Frame::<T, A>::PT_LEVEL.min(T::MAX_BLOCK_LEVEL);
-        for level in (2..=max_level).rev() {
-            let page_size = Frame::<T, A>::level_size(level);
-            if vaddr.is_aligned(page_size) && paddr.is_aligned(page_size) && remaining >= page_size
-            {
-                return page_size;
-            }
+    let max_level = Frame::<T, A>::PT_LEVEL.min(T::MAX_BLOCK_LEVEL);
+    for level in (2..=max_level).rev() {
+        let page_size = Frame::<T, A>::level_size(level);
+        if max_leaf_size.is_some_and(|max_leaf_size| page_size > max_leaf_size) {
+            continue;
+        }
+        if vaddr.is_aligned(page_size) && paddr.is_aligned(page_size) && remaining >= page_size {
+            return page_size;
         }
     }
     T::PAGE_SIZE
+}
+
+/// Rejects a leaf bound that no page-table level can represent.
+fn validate_leaf_limit<T: TableMeta>(max_leaf_size: usize) -> PagingResult {
+    if max_leaf_size < T::PAGE_SIZE || !max_leaf_size.is_power_of_two() {
+        return Err(PagingError::invalid_size(
+            "Leaf size limit must be a power of two and at least one base page",
+        ));
+    }
+    Ok(())
 }

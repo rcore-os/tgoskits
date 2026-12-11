@@ -55,6 +55,27 @@ fn reg_flag_to_map_flag(f: MemRegionFlags) -> MappingFlags {
     ret
 }
 
+/// Largest block descriptor allowed for one boot direct-map region.
+///
+/// Allocatable RAM on the AArch64 4 KiB granule must stay mappable at 2 MiB
+/// granularity: the kernel later replaces or removes single direct-map
+/// translations, and an architected 1 GiB block would have to be split before
+/// that is possible. Device windows, firmware reservations and the ranges the
+/// boot stage already owns keep the mapping they had. Other architectures and
+/// other AArch64 granules also keep it, because a 2 MiB block exists only for
+/// this granule.
+fn boot_direct_map_max_leaf_size(flags: MemRegionFlags) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    if flags.contains(MemRegionFlags::FREE)
+        && <ax_hal::paging::ArchPagingMeta as ax_hal::paging::TableMeta>::PAGE_SIZE == PAGE_SIZE_4K
+    {
+        return Some(ax_memory_addr::PAGE_SIZE_2M);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = flags;
+    None
+}
+
 #[cfg(feature = "copy")]
 /// Creates a new address space for user processes.
 pub fn new_user_aspace(base: VirtAddr, size: usize) -> MmResult<AddrSpace> {
@@ -93,7 +114,13 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
         // inserted into this address space because their low VA bits can alias
         // real page-table mappings such as vmap.
         if aspace.contains_range(vaddr, size) {
-            aspace.map_boot_linear(vaddr, start, size, reg_flag_to_map_flag(r.flags))?;
+            aspace.map_boot_linear(
+                vaddr,
+                start,
+                size,
+                reg_flag_to_map_flag(r.flags),
+                boot_direct_map_max_leaf_size(r.flags),
+            )?;
         }
     }
     aspace
