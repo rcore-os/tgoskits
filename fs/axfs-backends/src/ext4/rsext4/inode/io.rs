@@ -24,8 +24,7 @@ impl SymlinkOps for Inode {
 
 impl RegularFileOps for Inode {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let _inode = self.content_access().read()?;
-        self.fs().read_inode(self.number(), offset, buf)
+        self.read_without_atime(buf, offset)
     }
 
     fn read_without_atime(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {

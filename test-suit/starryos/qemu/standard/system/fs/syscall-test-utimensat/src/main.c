@@ -1,15 +1,17 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include <errno.h>
 
 #include "test_framework.h"
 
@@ -75,6 +77,10 @@ struct open_how_abi {
 
 #ifndef SYS_openat2
 #define SYS_openat2 437
+#endif
+
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
 #endif
 
 static int create_tmpfile(const char *path)
@@ -654,8 +660,194 @@ void test_relatime_semantics(void)
 	CHECK(st_r3.st_atim.tv_sec > st_r2.st_atim.tv_sec,
 	      "relatime did not update atime after mtime/ctime advanced");
 
+	/* O_DIRECT read on ext4 must honor mount relatime policy as well. */
+	void *direct_buf = NULL;
+	CHECK(posix_memalign(&direct_buf, 4096, 4096) == 0, "alloc O_DIRECT buffer");
+	int dfd = open(EXT4FILE, O_RDONLY | O_DIRECT);
+	CHECK(dfd >= 0, "open O_DIRECT on ext4");
+	struct timespec dts[2];
+	dts[0].tv_sec  = (time_t)st_r3.st_ctim.tv_sec + 120;
+	dts[0].tv_nsec = 0;
+	dts[1].tv_sec  = (time_t)st_r3.st_mtim.tv_sec;
+	dts[1].tv_nsec = 0;
+	CHECK_RET(futimens(dfd, dts), 0, "set fresh atime for O_DIRECT");
+	CHECK(pread(dfd, direct_buf, 4096, 0) >= 0, "O_DIRECT read with fresh atime");
+	struct stat st_d1;
+	CHECK_RET(fstat(dfd, &st_d1), 0, "fstat after O_DIRECT fresh read");
+	CHECK(st_d1.st_atim.tv_sec == dts[0].tv_sec,
+	      "O_DIRECT read bypassed relatime with fresh atime");
+
+	dts[0].tv_sec  = 5000;
+	dts[0].tv_nsec = 0;
+	dts[1].tv_sec  = UTIME_OMIT;
+	dts[1].tv_nsec = UTIME_OMIT;
+	CHECK_RET(futimens(dfd, dts), 0, "set stale atime for O_DIRECT");
+	struct stat st_d_before;
+	CHECK_RET(fstat(dfd, &st_d_before), 0, "fstat before O_DIRECT stale read");
+	CHECK(pread(dfd, direct_buf, 4096, 0) >= 0, "O_DIRECT read with stale atime");
+	struct stat st_d2;
+	CHECK_RET(fstat(dfd, &st_d2), 0, "fstat after O_DIRECT stale read");
+	CHECK(st_d2.st_atim.tv_sec > 5000,
+	      "O_DIRECT read failed to update stale atime");
+	CHECK(st_d2.st_ctim.tv_sec == st_d_before.st_ctim.tv_sec &&
+	      st_d2.st_ctim.tv_nsec == st_d_before.st_ctim.tv_nsec,
+	      "O_DIRECT atime update must not alter ctime");
+	CHECK_RET(close(dfd), 0, "close O_DIRECT fd");
+	free(direct_buf);
+
 	CHECK_RET(close(fd), 0, "close ext4 relatime sequence");
 	unlink(EXT4FILE);
+	TEST_DONE();
+}
+
+static int is_ext4_path(const char *path)
+{
+	struct statfs fs;
+	return statfs(path, &fs) == 0 && (uint64_t)fs.f_type == EXT4_SUPER_MAGIC;
+}
+
+static void check_write_clears_setid(const char *path, int use_pwrite)
+{
+	unlink(path);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "create setid test file");
+	CHECK(write(fd, "seed", 4) == 4, "seed setid test file");
+	CHECK_RET(fchmod(fd, 06757), 0, "chmod 06757");
+	CHECK_RET(close(fd), 0, "close seeded setid test file");
+
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork unprivileged writer");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+		int wfd = open(path, O_RDWR);
+		if (wfd < 0)
+			_exit(11);
+		ssize_t n = use_pwrite ? pwrite(wfd, "X", 1, 1) : write(wfd, "X", 1);
+		close(wfd);
+		_exit(n == 1 ? 0 : 12);
+	}
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid setid writer");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged cached write succeeded");
+
+	struct stat st;
+	CHECK_RET(stat(path, &st), 0, "stat after setid write");
+	CHECK((st.st_mode & (S_ISUID | S_ISGID)) == 0,
+	      "cached write did not clear S_ISUID/S_ISGID");
+
+	/* S_ISGID without group-execute (02644, 02744) must remain intact. */
+	fd = open(path, O_RDWR);
+	CHECK(fd >= 0, "reopen setid test file");
+	CHECK_RET(fchmod(fd, 02644), 0, "chmod 02644");
+	CHECK(write(fd, "Y", 1) == 1, "write non-exec sgid file");
+	CHECK_RET(fstat(fd, &st), 0, "fstat 02644 after write");
+	CHECK((st.st_mode & S_ISGID) != 0,
+	      "write cleared S_ISGID without S_IXGRP (02644)");
+	CHECK_RET(fchmod(fd, 02744), 0, "chmod 02744");
+	CHECK(write(fd, "Z", 1) == 1, "write user-exec-only sgid file");
+	CHECK_RET(fstat(fd, &st), 0, "fstat 02744 after write");
+	CHECK((st.st_mode & S_ISGID) != 0,
+	      "write cleared S_ISGID without S_IXGRP (02744)");
+	CHECK_RET(close(fd), 0, "close setid test file");
+	unlink(path);
+}
+
+void test_setid_clearing_on_write(void)
+{
+	TEST_START("setid_clearing_on_write");
+	check_write_clears_setid(TMPFILE, 0);
+	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
+	      "ext4 test dir not available for setid test");
+	check_write_clears_setid(EXT4FILE, 0);
+	check_write_clears_setid(EXT4FILE, 1);
+	TEST_DONE();
+}
+
+static void check_mmap_shared_timestamps(const char *path, int check_ctime)
+{
+	unlink(path);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "create mmap shared test file");
+	CHECK_RET(ftruncate(fd, 8192), 0, "ftruncate mmap test file");
+
+	struct timespec ts[2];
+	time_t old_sec = time(NULL) - 60;
+	ts[0].tv_sec  = old_sec;
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec  = old_sec;
+	ts[1].tv_nsec = 0;
+	CHECK_RET(futimens(fd, ts), 0, "set old mtime before mmap");
+
+	struct stat st0;
+	CHECK_RET(fstat(fd, &st0), 0, "fstat before mmap");
+
+	char *map = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(map != MAP_FAILED, "mmap MAP_SHARED");
+
+	/* Read fault alone must not advance mtime. */
+	volatile char dummy = *(volatile char *)map;
+	(void)dummy;
+	struct stat st_after_read;
+	CHECK_RET(fstat(fd, &st_after_read), 0, "fstat after mmap read");
+	CHECK(st_after_read.st_mtim.tv_sec == st0.st_mtim.tv_sec &&
+	      st_after_read.st_mtim.tv_nsec == st0.st_mtim.tv_nsec,
+	      "mmap read must not advance mtime");
+
+	sleep(1);
+	*(volatile char *)map = 'M';
+	struct stat st_after_write;
+	CHECK_RET(fstat(fd, &st_after_write), 0, "fstat immediately after mmap write");
+	CHECK(st_after_write.st_mtim.tv_sec > st0.st_mtim.tv_sec,
+	      "MAP_SHARED write did not update mtime before msync");
+	if (check_ctime) {
+		CHECK(st_after_write.st_ctim.tv_sec > st0.st_ctim.tv_sec,
+		      "MAP_SHARED write did not update ext4 ctime");
+	}
+
+	/* Explicit futimens while page 0 is still dirty survives msync and close. */
+	ts[0].tv_sec  = 1111111;
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec  = 2222222;
+	ts[1].tv_nsec = 0;
+	CHECK_RET(futimens(fd, ts), 0, "futimens while MAP_SHARED page is dirty");
+	sleep(1);
+	CHECK_RET(msync((void *)map, 4096, MS_SYNC), 0, "msync after futimens");
+	struct stat st_after_msync;
+	CHECK_RET(fstat(fd, &st_after_msync), 0, "fstat after msync following futimens");
+	CHECK(st_after_msync.st_mtim.tv_sec == 2222222,
+	      "msync overwrote explicit futimens mtime after MAP_SHARED write");
+
+	/* Writing again after futimens/msync must re-trigger mtime update. */
+	*(volatile char *)map = 'N';
+	struct stat st_rewrite;
+	CHECK_RET(fstat(fd, &st_rewrite), 0, "fstat after rewrite post-futimens");
+	CHECK(st_rewrite.st_mtim.tv_sec > 2222222,
+	      "MAP_SHARED store after futimens did not update mtime");
+
+	/* MADV_POPULATE_WRITE on unmapped page 1 updates mtime immediately. */
+	CHECK_RET(futimens(fd, ts), 0, "reset explicit mtime before MADV_POPULATE_WRITE");
+	CHECK_RET(madvise((void *)(map + 4096), 4096, MADV_POPULATE_WRITE), 0,
+		  "madvise MADV_POPULATE_WRITE on MAP_SHARED page");
+	struct stat st_pop;
+	CHECK_RET(fstat(fd, &st_pop), 0, "fstat after MADV_POPULATE_WRITE");
+	CHECK(st_pop.st_mtim.tv_sec > 2222222,
+	      "MADV_POPULATE_WRITE did not update mtime");
+
+	CHECK_RET(munmap((void *)map, 8192), 0, "munmap shared mapping");
+	CHECK_RET(close(fd), 0, "close mmap file");
+
+	unlink(path);
+}
+
+void test_mmap_shared_timestamps(void)
+{
+	TEST_START("mmap_shared_timestamps");
+	check_mmap_shared_timestamps(TMPFILE, 0);
+	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
+	      "ext4 test dir not available for mmap test");
+	check_mmap_shared_timestamps(EXT4FILE, 1);
 	TEST_DONE();
 }
 
@@ -740,6 +932,8 @@ int main(void)
 	test_preserve_after_io_fsync_close();
 	test_io_timestamp_semantics();
 	test_relatime_semantics();
+	test_setid_clearing_on_write();
+	test_mmap_shared_timestamps();
 	test_invalid_flags();
 	test_invalid_nsec();
 	test_enoent();

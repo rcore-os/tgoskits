@@ -781,6 +781,22 @@ impl FileBackend {
         self.0.ensure_page_identity(va, page)
     }
 
+    pub(super) fn with_current_page_backing<T, E>(
+        &self,
+        va: VirtAddr,
+        desired_flags: MappingFlags,
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        if desired_flags.contains(MappingFlags::WRITE) {
+            let Some(pn) = self.0.page_number_at(va) else {
+                return Ok(None);
+            };
+            self.0.cache.with_current_writable_backing(pn, publish)
+        } else {
+            publish().map(Some)
+        }
+    }
+
     /// Retains the cache-owned frame behind one materialized file PTE.
     ///
     /// This lookup never performs I/O.  A present file PTE without the exact
@@ -1095,7 +1111,13 @@ impl MappingExecution for FileBackend {
                 }
             }
             FaultPteSnapshot::NotMapped => {
-                let map_flags = if self.0.cache.in_memory() {
+                // Keep read-fault PTEs read-only even for in-memory shared files
+                // so a later store enters `mark_mmap_dirty_page`; when the
+                // fault itself is a write (including MADV_POPULATE_WRITE), dirty
+                // the page and publish writable flags in one pass.
+                let mark_dirty = access_flags.contains(MappingFlags::WRITE)
+                    && flags.contains(MappingFlags::WRITE);
+                let map_flags = if mark_dirty {
                     flags
                 } else {
                     flags - MappingFlags::WRITE
@@ -1103,6 +1125,10 @@ impl MappingExecution for FileBackend {
                 let page_pin = self.0.cache.pin_page_or_insert(page_number)?;
                 let paddr = PhysAddr::from(page_pin.paddr());
                 let page = self.0.get_or_create_page_object(page_number, page_pin)?;
+                if mark_dirty && let Err(error) = self.0.cache.mark_mmap_dirty_page(page_number) {
+                    self.0.cancel_page_publication(range.start, &page)?;
+                    return Err(error.into());
+                }
                 let owner = PreparedPteOwner::installed(
                     range.start,
                     paddr,
@@ -1162,6 +1188,7 @@ impl MappingExecution for FileBackend {
                         return Err(StarryError::BadState);
                     }
                     if access_flags.contains(MappingFlags::WRITE)
+                        && flags.contains(MappingFlags::WRITE)
                         && !page_flags.contains(MappingFlags::WRITE)
                     {
                         let page = self
@@ -1187,10 +1214,13 @@ impl MappingExecution for FileBackend {
                 }
                 // If the page is not mapped, try map it.
                 Err(PagingError::NotMapped) => {
-                    let map_flags = if self.0.cache.in_memory() {
-                        // For in memory files, we don't need to (and also
-                        // musn't) mark them dirty, so we can use the original
-                        // flags.
+                    // Explicit write-intent population (MADV_POPULATE_WRITE,
+                    // AIO/proc/ptrace writes) must dirty the page and update
+                    // timestamps before installing a writable PTE; speculative
+                    // read/MAP_POPULATE leaves initial PTEs read-only.
+                    let mark_dirty = access_flags.contains(MappingFlags::WRITE)
+                        && flags.contains(MappingFlags::WRITE);
+                    let map_flags = if mark_dirty {
                         flags
                     } else {
                         flags - MappingFlags::WRITE
@@ -1198,6 +1228,10 @@ impl MappingExecution for FileBackend {
                     let page_pin = self.0.cache.pin_page_or_insert(pn)?;
                     let paddr = PhysAddr::from(page_pin.paddr());
                     let page_object = self.0.get_or_create_page_object(pn, page_pin)?;
+                    if mark_dirty && let Err(error) = self.0.cache.mark_mmap_dirty_page(pn) {
+                        self.0.cancel_page_publication(addr, &page_object)?;
+                        return Err(error.into());
+                    }
                     page_object.prepare_executable_mapping(paddr, PAGE_SIZE_4K, map_flags);
                     if let Err(error) = pt.map_page(addr, paddr, PAGE_SIZE_4K, map_flags) {
                         self.0.cancel_page_publication(addr, &page_object)?;

@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
     AtimePolicy, FileExtentMap, FileExtentTarget, FileRangeOperation, Location, MetadataUpdate,
-    NodeFlags, NodeType, PreallocationMode, VfsError, VfsResult, path::Path,
+    NodeFlags, NodePermission, NodeType, PreallocationMode, VfsError, VfsResult, path::Path,
 };
 use axpoll::{IoEvents, Pollable};
 
@@ -26,6 +26,31 @@ pub struct File {
 }
 
 const RELATIME_UPDATE_SECONDS: u64 = 24 * 60 * 60;
+
+pub(crate) fn touch_file_modified(location: &Location, clear_setid: bool) {
+    if location.is_readonly() {
+        return;
+    }
+    let mode = if clear_setid && location.node_type() == NodeType::RegularFile {
+        location.metadata().ok().and_then(|meta| {
+            let mut updated = meta.mode;
+            updated.remove(NodePermission::SET_UID);
+            if updated.contains(NodePermission::GROUP_EXEC) {
+                updated.remove(NodePermission::SET_GID);
+            }
+            (updated.bits() != meta.mode.bits()).then_some(updated)
+        })
+    } else {
+        None
+    };
+    if let Err(err) = location.update_metadata(MetadataUpdate {
+        mode,
+        mtime: Some(crate::os::wall_time()),
+        ..Default::default()
+    }) {
+        warn!("Failed to update file modification metadata: {err:?}");
+    }
+}
 
 impl File {
     /// Binds an opened driver's I/O while retaining the inode used for lookup,
@@ -176,17 +201,8 @@ impl File {
         self.touch_atime_at(crate::os::wall_time());
     }
 
-    fn touch_mtime(&self) {
-        let location = self.inner.location();
-        if location.is_readonly() {
-            return;
-        }
-        if let Err(err) = location.update_metadata(MetadataUpdate {
-            mtime: Some(crate::os::wall_time()),
-            ..Default::default()
-        }) {
-            warn!("Failed to update file mtime: {err:?}");
-        }
+    fn touch_modified(&self) {
+        touch_file_modified(self.inner.location(), true);
     }
 
     /// Reads a number of bytes starting from a given offset.
@@ -203,7 +219,7 @@ impl File {
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         let written = self.access(FileFlags::WRITE)?.write_at(src, offset)?;
         if written > 0 {
-            self.touch_mtime();
+            self.touch_modified();
         }
         Ok(written)
     }
@@ -211,7 +227,7 @@ impl File {
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         self.access(FileFlags::WRITE)?.set_len(len)?;
-        self.touch_mtime();
+        self.touch_modified();
         Ok(())
     }
 
@@ -228,7 +244,9 @@ impl File {
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
         self.access(FileFlags::WRITE)?
-            .operate_range(offset, len, operation)
+            .operate_range(offset, len, operation)?;
+        self.touch_modified();
+        Ok(())
     }
 
     /// Queries allocated file-to-device mappings without changing file state.
@@ -282,7 +300,7 @@ impl File {
                 let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
                 if written != 0 {
                     *pos = new_size;
-                    self.touch_mtime();
+                    self.touch_modified();
                 }
                 Ok(written)
             } else {

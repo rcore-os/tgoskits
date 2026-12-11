@@ -402,7 +402,7 @@ pub fn sys_fallocate(
                     return Err(StarryError::OperationNotSupported);
                 }
                 if new_len != old_len {
-                    file.set_len(new_len)?;
+                    inner.set_len(new_len)?;
                 }
             } else {
                 let mode = if keep_size {
@@ -410,7 +410,7 @@ pub fn sys_fallocate(
                 } else {
                     PreallocationMode::ExtendSize
                 };
-                file.preallocate(offset as u64, len as u64, mode)?;
+                inner.preallocate(offset as u64, len as u64, mode)?;
             }
         }
         FALLOC_FL_ZERO_RANGE => {
@@ -419,20 +419,20 @@ pub fn sys_fallocate(
             } else {
                 PreallocationMode::ExtendSize
             };
-            file.operate_range(
+            inner.operate_range(
                 offset as u64,
                 len as u64,
                 FileRangeOperation::ZeroRange(mode),
             )?;
         }
         FALLOC_FL_PUNCH_HOLE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::PunchHole)?;
+            inner.operate_range(offset as u64, len as u64, FileRangeOperation::PunchHole)?;
         }
         FALLOC_FL_COLLAPSE_RANGE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::CollapseRange)?;
+            inner.operate_range(offset as u64, len as u64, FileRangeOperation::CollapseRange)?;
         }
         FALLOC_FL_INSERT_RANGE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::InsertRange)?;
+            inner.operate_range(offset as u64, len as u64, FileRangeOperation::InsertRange)?;
         }
         _ => unreachable!(),
     }

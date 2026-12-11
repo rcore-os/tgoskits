@@ -1027,6 +1027,14 @@ impl NodeOps for OverlayFile {
         self.ensure_upper()?.update_metadata(update)
     }
 
+    fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
+        if let Some(upper) = &self.upper {
+            upper.touch_atime(atime)
+        } else {
+            Ok(())
+        }
+    }
+
     fn filesystem(&self) -> &dyn FilesystemOps {
         self.fs.as_ref()
     }
@@ -1076,7 +1084,14 @@ impl axfs_ng_vfs::SymlinkOps for OverlayFile {
 
 impl RegularFileOps for OverlayFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        open_read(self.current()?)?.read_at(buf, offset)
+        self.read_without_atime(buf, offset)
+    }
+
+    fn read_without_atime(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.current()?
+            .entry()
+            .as_file()?
+            .read_without_atime(buf, offset)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {

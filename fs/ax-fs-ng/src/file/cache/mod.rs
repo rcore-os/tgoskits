@@ -687,10 +687,27 @@ impl CachedFile {
     /// deferred page-cache writeback does not later overwrite the requested
     /// `mtime`.
     pub fn writeback_location(location: &Location) -> VfsResult<()> {
-        if location.is_readonly()
-            || location.node_type() != axfs_ng_vfs::NodeType::RegularFile
-            || location.user_data().get::<ResidentPages>().is_some()
-        {
+        if location.is_readonly() || location.node_type() != axfs_ng_vfs::NodeType::RegularFile {
+            return Ok(());
+        }
+        let resident = { location.user_data().get::<ResidentPages>() };
+        if let Some(pages) = resident {
+            if !pages.shared.has_mapping_endpoint() {
+                return Ok(());
+            }
+            let pns = {
+                let cache = pages.shared.page_cache.lock();
+                let mut pns = Vec::new();
+                pns.try_reserve_exact(cache.len())
+                    .map_err(|_| VfsError::NoMemory)?;
+                for (&pn, _) in cache.iter() {
+                    pns.push(pn);
+                }
+                pns
+            };
+            if !pns.is_empty() {
+                pages.shared.protect_dirty_pages_before_writeback(&pns)?;
+            }
             return Ok(());
         }
         let existing = {
@@ -807,6 +824,68 @@ impl CachedFile {
     /// Returns the mounted location of this inode.
     pub fn location(&self) -> &Location {
         &self.location
+    }
+
+    /// Records logical file modification metadata on this cached location.
+    pub fn touch_modified(&self) {
+        super::handle::touch_file_modified(&self.location, true);
+    }
+
+    /// Marks one cached mmap page dirty through the shared cached-I/O protocol.
+    pub fn mark_mmap_dirty_page(&self, pn: u32) -> VfsResult<()> {
+        {
+            let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.io.file.filesystem())?;
+            if !self.io.in_memory() {
+                if self
+                    .io
+                    .shared
+                    .mapping_update_in_progress
+                    .load(Ordering::Acquire)
+                {
+                    return Err(VfsError::ResourceBusy);
+                }
+                let _io = self.io.shared.io_lock.lock();
+                self.io.shared.ensure_writeback_owner_active()?;
+                if self
+                    .io
+                    .shared
+                    .mapping_update_in_progress
+                    .load(Ordering::Acquire)
+                {
+                    return Err(VfsError::ResourceBusy);
+                }
+                if !self.io.shared.page_cache.lock().contains(&pn) {
+                    return Err(VfsError::BadState);
+                }
+            }
+        }
+        // Commit mtime/ctime before setting `page.dirty` so concurrent writeback
+        // cannot clean the page during metadata I/O before PTE publication.
+        super::handle::touch_file_modified(&self.location, false);
+        if !self.io.in_memory() {
+            let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.io.file.filesystem())?;
+            if self
+                .io
+                .shared
+                .mapping_update_in_progress
+                .load(Ordering::Acquire)
+            {
+                return Err(VfsError::ResourceBusy);
+            }
+            let _io = self.io.shared.io_lock.lock();
+            self.io.shared.ensure_writeback_owner_active()?;
+            if self
+                .io
+                .shared
+                .mapping_update_in_progress
+                .load(Ordering::Acquire)
+            {
+                return Err(VfsError::ResourceBusy);
+            }
+            let mut guard = self.io.shared.page_cache.lock();
+            guard.get_mut(&pn).ok_or(VfsError::BadState)?.mark_dirty();
+        }
+        Ok(())
     }
 }
 
@@ -1162,33 +1241,6 @@ impl CacheIo {
             }
         };
         drop(retired);
-        Ok(())
-    }
-
-    /// Marks one cached mmap page dirty through the shared cached-I/O protocol.
-    pub fn mark_mmap_dirty_page(&self, pn: u32) -> VfsResult<()> {
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
-        if self.in_memory() {
-            return Ok(());
-        }
-        if self
-            .shared
-            .mapping_update_in_progress
-            .load(Ordering::Acquire)
-        {
-            return Err(VfsError::ResourceBusy);
-        }
-        let _io = self.shared.io_lock.lock();
-        self.shared.ensure_writeback_owner_active()?;
-        if self
-            .shared
-            .mapping_update_in_progress
-            .load(Ordering::Acquire)
-        {
-            return Err(VfsError::ResourceBusy);
-        }
-        let mut guard = self.shared.page_cache.lock();
-        guard.get_mut(&pn).ok_or(VfsError::BadState)?.mark_dirty();
         Ok(())
     }
 

@@ -1,13 +1,16 @@
 //! Exercise the worker's real page-to-journal boundary without starting tasks.
 
-use core::{cell::Cell, sync::atomic::AtomicBool};
+use core::{cell::Cell, sync::atomic::AtomicBool, time::Duration};
 
 use ax_fs_ng::{
-    file::{CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachedFile},
+    file::{
+        CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachedFile, File, OpenOptions,
+    },
     os::memory::test_support::with_test_page_provider,
 };
 use axfs_ng_vfs::{
-    CachedWriteGuard, FileRangeOperation, Location, Mountpoint, NodePermission, PreallocationMode,
+    AtimePolicy, CachedWriteGuard, FileRangeOperation, Location, MetadataUpdate, MountOptions,
+    Mountpoint, NodePermission, PreallocationMode,
 };
 
 use super::*;
@@ -359,6 +362,139 @@ fn writeback_location_and_page_io_preserve_timestamps_without_mount_sync() {
         assert_eq!(meta.atime, new_atime);
         assert_eq!(meta.mtime, preserved_mtime);
         assert_eq!(meta.ctime, ctime_before_read);
+    });
+}
+
+#[test]
+fn direct_ext4_read_honors_mount_atime_policies() {
+    let (storage, flushes) = formatted_test_storage();
+    let (filesystem, _) = mount_test_storage(storage, flushes, false);
+    let (filesystem, vfs) = publish_fixture(filesystem);
+    let mount = Mountpoint::new_root(&vfs);
+    let entry = filesystem
+        .root_dir()
+        .as_dir()
+        .unwrap()
+        .create(
+            "direct-atime",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    entry.as_file().unwrap().write_at(b"hello", 0).unwrap();
+    let location = Location::new(mount.clone(), entry);
+
+    let fresh_atime = Duration::from_secs(1_111_000_000);
+    let older_mtime = Duration::from_secs(100);
+    location
+        .update_metadata(MetadataUpdate {
+            atime: Some(fresh_atime),
+            mtime: Some(older_mtime),
+            ..Default::default()
+        })
+        .unwrap();
+    let ctime_after_utimens = location.metadata().unwrap().ctime;
+
+    let open_direct = || -> File {
+        OpenOptions::new()
+            .read(true)
+            .direct(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap()
+    };
+
+    // Never: direct read must leave atime untouched even when mtime >= atime.
+    mount.set_mount_options(MountOptions {
+        atime: AtimePolicy::Never,
+        ..Default::default()
+    });
+    let mut buf = [0u8; 5];
+    assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
+    assert_eq!(&buf, b"hello");
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Relative with fresh atime (> mtime, > ctime, < 24h old): direct read must skip atime.
+    mount.set_mount_options(MountOptions {
+        atime: AtimePolicy::Relative,
+        ..Default::default()
+    });
+    assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Strict: direct read updates atime without altering ctime.
+    mount.set_mount_options(MountOptions {
+        atime: AtimePolicy::Strict,
+        ..Default::default()
+    });
+    assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
+    let after_strict = location.metadata().unwrap();
+    assert_ne!(after_strict.atime, fresh_atime);
+    assert_eq!(after_strict.mtime, older_mtime);
+    assert_eq!(after_strict.ctime, ctime_after_utimens);
+}
+
+#[test]
+fn cached_ext4_write_clears_setid_and_mmap_dirty_updates_timestamps() {
+    with_test_page_provider(true, |_| {
+        let (filesystem, _) = test_filesystem(false);
+        let (filesystem, _vfs, cached) = cache_on_filesystem(filesystem);
+        let location = cached.location().clone();
+
+        location
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o6755)),
+                ..Default::default()
+            })
+            .unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(file.write_at(b"abc".as_slice(), 0).unwrap(), 3);
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o0755);
+
+        // Non-group-executable SGID (0o2644 and 0o2744) stays intact on both cached and direct writes.
+        for mode in [0o2644, 0o2744] {
+            location
+                .update_metadata(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(mode)),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(file.write_at(b"d".as_slice(), 0).unwrap(), 1);
+            assert_eq!(location.metadata().unwrap().mode.bits(), mode);
+            let direct = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .direct(true)
+                .open_loc(location.clone())
+                .unwrap()
+                .into_file()
+                .unwrap();
+            assert_eq!(direct.write_at(b"e".as_slice(), 0).unwrap(), 1);
+            assert_eq!(location.metadata().unwrap().mode.bits(), mode);
+        }
+        filesystem.periodic_writeback().unwrap();
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o2744);
+
+        // MAP_SHARED dirty fault updates mtime immediately without waiting for writeback.
+        let sentinel_mtime = Duration::from_secs(1_222_000_000);
+        location
+            .update_metadata(MetadataUpdate {
+                mtime: Some(sentinel_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let _pin = cached.pin_page_or_insert(0).unwrap();
+        drop(_pin);
+        cached.mark_mmap_dirty_page(0).unwrap();
+        assert_ne!(location.metadata().unwrap().mtime, sentinel_mtime);
+        assert_eq!(cached.dirty_pages_in_range(0, 1).unwrap(), [0]);
     });
 }
 
