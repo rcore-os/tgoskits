@@ -25,8 +25,8 @@ use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, FileLike, current_fd_table, fd_is_path, fs_snapshot, get_file_like,
-        path_identity, resolve_at, resolve_at_with_boundary_checked, with_fs,
+        Directory, FileLike, current_fd_table, fd_is_path, fs_snapshot, get_file_like, resolve_at,
+        resolve_at_with_boundary_checked, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
     task::UserTaskRef,
@@ -715,14 +715,14 @@ pub fn sys_unlink(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
 pub fn sys_getcwd(current: &UserTaskRef, buf: *mut u8, size: usize) -> StarryResult<isize> {
     let cwd = {
         let fs = fs_snapshot(AT_FDCWD)?;
-        let current_dir = path_identity::current_location(fs.current_dir());
-        match current_dir.path_from(fs.root_dir()) {
-            Ok(path) => path,
-            Err(VfsError::InvalidInput) => {
-                let absolute_path = current_dir.absolute_path()?;
-                alloc::format!("(unreachable){absolute_path}").into()
-            }
-            Err(error) => return Err(error.into()),
+        let display = fs.current_dir().display_path(Some(fs.root_dir()))?;
+        if display.deleted {
+            return Err(VfsError::NotFound.into());
+        }
+        if display.unreachable {
+            alloc::format!("(unreachable){}", display.path).into()
+        } else {
+            display.path
         }
     };
     debug!("sys_getcwd => cwd: {cwd}");
@@ -1217,87 +1217,17 @@ pub fn sys_renameat2(
     } else {
         new_dirfd
     };
-    // Keep rename completion and move records ordered with other Starry
-    // renames, including a commit whose persistence reports an error.
-    static RENAME: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
-    let _rename = RENAME.lock();
-    // Check search permissions while resolving each parent, before a missing
-    // entry or dangling symlink target can mask EACCES.
     let cred = current.as_thread().cred();
-    let mutation_cred = PosixCredPolicy(&cred);
-    let (old_dir, old_name, old_boundary, old_search) = with_fs(old_dirfd, |fs| {
-        let (old_dir, old_name, searched) = fs
-            .resolve_parent_with_search_checked(Path::new(&old_path), |directory| {
-                fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
-            })?;
-        Ok((
-            old_dir,
-            old_name,
-            fs.permission_boundary().cloned(),
-            searched,
-        ))
-    })?;
-    let (new_dir, new_name, new_boundary, new_search) = with_fs(new_dirfd, |fs| {
-        let (new_dir, new_name, searched) = fs
-            .resolve_parent_with_search_checked(Path::new(&new_path), |directory| {
-                fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
-            })?;
-        Ok((
-            new_dir,
-            new_name,
-            fs.permission_boundary().cloned(),
-            searched,
-        ))
-    })?;
-
-    let old_entry = old_dir.lookup_no_follow(&old_name).ok();
-    let new_entry = if options.exchange() {
-        new_dir.lookup_no_follow(&new_name).ok()
-    } else {
-        None
-    };
-    let old_spellings = old_entry
-        .as_ref()
-        .map_or_else(Vec::new, path_identity::prior_spellings);
-    let new_spellings = new_entry
-        .as_ref()
-        .map_or_else(Vec::new, path_identity::prior_spellings);
-    let report = with_fs(AT_FDCWD, |fs| {
-        Ok(fs.rename_locations_with_report(
-            (&old_dir, &old_name),
-            (&new_dir, &new_name),
+    let source = fs_snapshot(old_dirfd)?;
+    let destination = fs_snapshot(new_dirfd)?;
+    source
+        .rename_paths_with_effect(
+            Path::new(&old_path),
+            (&destination, Path::new(&new_path)),
             options,
-            (old_boundary.as_ref(), new_boundary.as_ref()),
-            (&old_search, &new_search),
-            &mutation_cred,
-        )?)
-    })?;
-    let mut moves = Vec::new();
-    for (index, (from, to)) in report
-        .moves
-        .iter()
-        .enumerate()
-        .filter_map(|(i, pair)| pair.as_ref().map(|pair| (i, pair)))
-    {
-        let (observed, spellings) = if index == 0 {
-            (&old_entry, &old_spellings)
-        } else {
-            (&new_entry, &new_spellings)
-        };
-        // The VFS pair is authoritative. A racing lookup cannot make our
-        // captured aliases apply to a different entry with the same name.
-        moves.push((from, to));
-        if observed.as_ref().is_some_and(|entry| entry.ptr_eq(from)) {
-            moves.extend(
-                spellings
-                    .iter()
-                    .filter(|entry| !entry.ptr_eq(from))
-                    .map(|entry| (entry, to)),
-            );
-        }
-    }
-    path_identity::record_moves(&moves);
-    report.status?;
+            &PosixCredPolicy(&cred),
+        )?
+        .status?;
     Ok(0)
 }
 

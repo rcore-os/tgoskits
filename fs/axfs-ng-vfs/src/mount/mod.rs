@@ -1022,6 +1022,31 @@ impl Location {
         self.path_with_root(Some(root))
     }
 
+    /// Returns a path spelling and its binding state without looking up names.
+    ///
+    /// With a root, an unreachable location retains its absolute spelling and
+    /// reports `unreachable`; the caller decides how to present it.
+    pub fn display_path(&self, root: Option<&Self>) -> VfsResult<LocationPath> {
+        let read = self.mountpoint.domain().read_namespace();
+        if let Some(root) = root {
+            read.access().check_domain(root.mountpoint.domain())?;
+        }
+        let deleted = matches!(
+            self.entry.position(),
+            crate::DentryPosition::Disconnected { .. }
+        );
+        let (path, unreachable) = match self.path_with_root(root) {
+            Ok(path) => (path, false),
+            Err(VfsError::InvalidInput) if root.is_some() => (self.path_with_root(None)?, true),
+            Err(error) => return Err(error),
+        };
+        Ok(LocationPath {
+            path,
+            deleted,
+            unreachable,
+        })
+    }
+
     fn path_with_root(&self, root: Option<&Self>) -> VfsResult<PathBuf> {
         let mut components = Vec::new();
         let mut current = self.clone();
@@ -1557,6 +1582,14 @@ impl Location {
         }
         self.unmount()
     }
+}
+
+/// Display information for a held location, independent of current name lookup.
+#[derive(Debug)]
+pub struct LocationPath {
+    pub path: PathBuf,
+    pub deleted: bool,
+    pub unreachable: bool,
 }
 
 #[cfg(test)]

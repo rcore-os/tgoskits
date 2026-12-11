@@ -50,7 +50,7 @@ pub(crate) fn fs_snapshot(dirfd: c_int) -> StarryResult<FsContext> {
         Ok(fs)
     } else {
         let directory = Directory::from_fd(dirfd)?;
-        Ok(fs.with_dirfd(super::path_identity::current_location(directory.inner()))?)
+        Ok(fs.with_dirfd(directory.inner().clone())?)
     }
 }
 

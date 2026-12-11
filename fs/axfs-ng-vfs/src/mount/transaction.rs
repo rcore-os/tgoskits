@@ -8,6 +8,22 @@ use crate::{
 };
 
 impl Location {
+    /// Checks a selected final object. A typed jump may select an open file
+    /// whose name has been removed; its data owner remains valid, but it
+    /// cannot be used as the origin of a pathname lookup.
+    pub fn validate_namespace_object_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+        if !self.entry.is_dir()
+            && matches!(
+                self.entry.position(),
+                crate::DentryPosition::Disconnected { .. }
+            )
+        {
+            access.check_domain(self.mountpoint.domain())?;
+            return self.validate_namespace_attachments_in(access);
+        }
+        self.validate_namespace_origin_in(access)
+    }
+
     pub(super) fn uses_namespace_transaction(&self) -> bool {
         self.entry
             .as_dir()
@@ -151,7 +167,8 @@ impl Location {
         if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &target_dir.mountpoint) {
             return Err(VfsError::CrossesDevices);
         }
-        self.validate_namespace_attachments_in(txn.access())?;
+        self.validate_namespace_origin_in(txn.access())?;
+        target_dir.validate_namespace_origin_in(txn.access())?;
         policy.check_access(self, NodePermission::OTHER_EXEC)?;
         policy.check_access(target_dir, NodePermission::OTHER_EXEC)?;
         self.entry.as_dir()?.rename_authorized_in(

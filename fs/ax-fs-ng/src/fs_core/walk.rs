@@ -124,17 +124,25 @@ impl<T> PreparedPath<T> {
     pub(crate) fn validate_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
         self.start.validate_namespace_origin_in(access)?;
         self.effective_root.validate_namespace_origin_in(access)?;
+        let scoped = self
+            .flags
+            .intersects(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT);
         let target = match &self.target {
-            WalkTarget::Existing(location) => location,
-            WalkTarget::Missing { parent, .. } => parent,
+            WalkTarget::Existing(location) => {
+                if scoped {
+                    location.validate_namespace_origin_in(access)?;
+                } else {
+                    location.validate_namespace_object_in(access)?;
+                }
+                location
+            }
+            WalkTarget::Missing { parent, .. } => {
+                parent.validate_namespace_origin_in(access)?;
+                parent
+            }
             WalkTarget::Terminal(_) => return Ok(()),
         };
-        target.validate_namespace_origin_in(access)?;
-        if self
-            .flags
-            .intersects(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT)
-            && !contained(target, &self.effective_root)
-        {
+        if scoped && !contained(target, &self.effective_root) {
             return Err(VfsError::CrossesDevices);
         }
         Ok(())
@@ -415,7 +423,13 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 FollowTarget::Jump(target) => {
                                     {
                                         let read = domain.read_if_epoch(epoch)?;
-                                        target.validate_namespace_origin_in(read.access())?;
+                                        if final_component
+                                            && segment.tail.required == DirectoryRequirement::None
+                                        {
+                                            target.validate_namespace_object_in(read.access())?;
+                                        } else {
+                                            target.validate_namespace_origin_in(read.access())?;
+                                        }
                                     }
                                     location = target;
                                     if final_component {

@@ -17,7 +17,6 @@ mod net;
 pub mod netlink;
 mod nsfd;
 mod packet;
-pub(crate) mod path_identity;
 mod pidfd;
 mod pipe;
 pub mod signalfd;

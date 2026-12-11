@@ -15,7 +15,7 @@ use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
     NamespaceOutcome, NodePermission, NodeType, PinnedLocation, RenameEffect, RenameOptions,
-    RenameReport, RenameSlotEffect, VfsError, VfsResult,
+    VfsError, VfsResult,
     path::{Path, PathBuf},
 };
 
@@ -1000,28 +1000,79 @@ impl FsContext {
         options: RenameOptions,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
-        let (src_dir, src_name, src_searched) = self
-            .resolve_parent_with_search_checked(from.as_ref(), |directory| {
-                Self::check_permission(directory, policy, NodePermission::OTHER_EXEC)
-            })?;
-        let (dst_dir, dst_name, dst_searched) = self
-            .resolve_parent_with_search_checked(to.as_ref(), |directory| {
-                Self::check_permission(directory, policy, NodePermission::OTHER_EXEC)
-            })?;
-        self.rename_locations_with_boundaries_and_search(
-            (&src_dir, &src_name),
-            (&dst_dir, &dst_name),
-            options,
-            (
-                self.permission_root.as_deref(),
-                self.permission_root.as_deref(),
-            ),
-            (&src_searched, &dst_searched),
-            policy,
-        )
+        self.rename_paths_with_effect(from.as_ref(), (self, to.as_ref()), options, policy)?
+            .status
     }
 
-    /// Rename already resolved entries after applying directory authorization.
+    /// Prepares both parent paths in one unchanged namespace view, then
+    /// authorizes and renames the actual slots under the domain writer.
+    pub fn rename_paths_with_effect(
+        &self,
+        from: &Path,
+        destination: (&Self, &Path),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        let (target_context, to) = destination;
+        let start = |context: &Self, path: &Path| {
+            if path.is_absolute() {
+                context.root_dir().clone()
+            } else {
+                context.current_dir().clone()
+            }
+        };
+        let source_start = start(self, from);
+        let target_start = start(target_context, to);
+        let domain = source_start.mountpoint().domain();
+        let check =
+            |directory: &Location| policy.check_access(directory, NodePermission::OTHER_EXEC);
+        for _ in 0..4 {
+            let epoch = domain.namespace_epoch();
+            let parents = (|| {
+                let source = self.resolve_parent_with_options(
+                    from,
+                    ResolveFlags::empty(),
+                    self.link_resolver().as_mut(),
+                    check,
+                )?;
+                let target = target_context.resolve_parent_with_options(
+                    to,
+                    ResolveFlags::empty(),
+                    target_context.link_resolver().as_mut(),
+                    check,
+                )?;
+                Ok((source, target))
+            })();
+            let ((source, name), (target, new_name)) = match parents {
+                Err(VfsError::WouldBlock) if domain.namespace_epoch() != epoch => continue,
+                result => result?,
+            };
+            let mut write = match domain.write_if_epoch(epoch) {
+                Err(VfsError::WouldBlock) => continue,
+                result => result?,
+            };
+            for origin in [
+                &source_start,
+                &target_start,
+                self.root_dir(),
+                target_context.root_dir(),
+            ] {
+                origin.validate_namespace_origin_in(write.access())?;
+            }
+            // Never retry a native outcome, even if completion reports EAGAIN.
+            return source.rename_checked_in(
+                &mut write,
+                &name,
+                (&target, &new_name),
+                options,
+                policy,
+            );
+        }
+        Err(VfsError::WouldBlock)
+    }
+
+    /// Renames held slots (not paths) after authorizing the actual parents and
+    /// entries selected under the writer.
     pub fn rename_locations(
         &self,
         src_dir: &Location,
@@ -1031,168 +1082,10 @@ impl FsContext {
         options: RenameOptions,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
-        self.rename_locations_with_boundaries(
-            (src_dir, src_name),
-            (dst_dir, dst_name),
-            options,
-            (
-                self.permission_root.as_deref(),
-                self.permission_root.as_deref(),
-            ),
-            policy,
-        )
-    }
-
-    /// Compatibility entry retaining the caller's path-boundary parameters.
-    /// Admission checks actual searches and selected parents, not ancestors
-    /// which the request never traversed.
-    pub fn rename_locations_with_boundaries(
-        &self,
-        source: (&Location, &str),
-        destination: (&Location, &str),
-        options: RenameOptions,
-        boundaries: (Option<&Location>, Option<&Location>),
-        policy: &dyn AccessPolicy,
-    ) -> VfsResult<()> {
-        let (src_dir, src_name) = source;
-        let (dst_dir, dst_name) = destination;
-        self.rename_locations_with_boundaries_and_search(
-            (src_dir, src_name),
-            (dst_dir, dst_name),
-            options,
-            boundaries,
-            (&[], &[]),
-            policy,
-        )
-    }
-
-    pub fn rename_locations_with_boundaries_and_search(
-        &self,
-        source: (&Location, &str),
-        destination: (&Location, &str),
-        options: RenameOptions,
-        boundaries: (Option<&Location>, Option<&Location>),
-        searches: (&[Location], &[Location]),
-        policy: &dyn AccessPolicy,
-    ) -> VfsResult<()> {
-        self.rename_locations_with_effect(
-            source,
-            destination,
-            options,
-            boundaries,
-            searches,
-            policy,
-        )?
-        .status
-    }
-
-    /// Returns the authoritative namespace effect after one checked rename.
-    /// Policy runs outside the gate; the writer verifies the observed epoch
-    /// before reselecting canonical slots and publishing the native effect.
-    pub fn rename_locations_with_effect(
-        &self,
-        source: (&Location, &str),
-        destination: (&Location, &str),
-        options: RenameOptions,
-        _boundaries: (Option<&Location>, Option<&Location>),
-        searches: (&[Location], &[Location]),
-        policy: &dyn AccessPolicy,
-    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
-        let (src_dir, src_name) = source;
-        let (dst_dir, dst_name) = destination;
-        for (directory, searched) in [(src_dir, searches.0), (dst_dir, searches.1)] {
-            for actual in searched {
-                Self::check_permission(actual, policy, NodePermission::OTHER_EXEC)?;
-            }
-            Self::check_permission(directory, policy, NodePermission::OTHER_EXEC)?;
-        }
-
-        let src_node = src_dir.entry().as_dir()?;
-        let dst_node = dst_dir.entry().as_dir()?;
-        let domain = src_dir.mountpoint().domain().clone();
-        let (epoch, source, destination) = {
-            let read = domain.read_namespace();
-            src_dir.validate_namespace_origin_in(read.access())?;
-            dst_dir.validate_namespace_origin_in(read.access())?;
-            // Namespace mutation addresses the backing slots, not a covering
-            // mount root selected by a pathname lookup.
-            let source = src_node.lookup_in(read.access(), src_name);
-            let destination = dst_node.lookup_in(read.access(), dst_name);
-            (read.epoch(), source, destination)
-        };
-        // All selected owners outlive the read guard, including lookup errors.
-        let source = source?;
-        let destination = match destination {
-            Ok(entry) => Some(entry),
-            Err(VfsError::NotFound) => None,
-            Err(error) => return Err(error),
-        };
-        if options.no_replace() && destination.is_some() {
-            return Err(VfsError::AlreadyExists);
-        }
-        Self::check_permission(src_dir, policy, NodePermission::OTHER_WRITE)?;
-        Self::check_permission(dst_dir, policy, NodePermission::OTHER_WRITE)?;
-
-        // Native same-filesystem inode equality is used only for the ordinary
-        // hardlink no-op's sticky-rule ordering, never to infer dentry moves.
-        // The VFS still determines and returns the actual effect under writer.
-        let same_inode_noop = options == RenameOptions::REPLACE
-            && Arc::ptr_eq(src_dir.mountpoint(), dst_dir.mountpoint())
-            && destination
-                .as_ref()
-                .is_some_and(|target| target.inode() == source.inode());
-        if !same_inode_noop {
-            let selected = Location::new(src_dir.mountpoint().clone(), source);
-            policy.check_sticky_delete(src_dir, &selected)?;
-            if !options.no_replace()
-                && let Some(target) = destination
-            {
-                let selected = Location::new(dst_dir.mountpoint().clone(), target);
-                policy.check_sticky_delete(dst_dir, &selected)?;
-            }
-        }
-
-        let mut write = domain.write_if_epoch(epoch)?;
-        src_dir.validate_namespace_origin_in(write.access())?;
-        dst_dir.validate_namespace_origin_in(write.access())?;
-        // Admit normal unmount exactly once while the writer excludes mount
-        // publication; both parents must use the very same mount lease.
-        let source_pin = PinnedLocation::new(src_dir.clone())?;
-        let target_pin = source_pin.with_same_mount(dst_dir.clone())?;
-        let outcome = source_pin.rename_in(&mut write, src_name, &target_pin, dst_name, options);
-        drop(write);
-        drop(target_pin);
-        drop(source_pin);
-        outcome
-    }
-
-    /// Migration bridge for the remaining legacy report consumer.
-    ///
-    /// Stable dentry positions have already been published by the real writer.
-    /// No legacy slot or move evidence is reconstructed from that effect.
-    pub fn rename_locations_with_report(
-        &self,
-        source: (&Location, &str),
-        destination: (&Location, &str),
-        options: RenameOptions,
-        boundaries: (Option<&Location>, Option<&Location>),
-        searches: (&[Location], &[Location]),
-        policy: &dyn AccessPolicy,
-    ) -> VfsResult<RenameReport<Location>> {
-        let outcome = self.rename_locations_with_effect(
-            source,
-            destination,
-            options,
-            boundaries,
-            searches,
-            policy,
-        )?;
-        Ok(RenameReport {
-            status: outcome.status,
-            commit: None,
-            slots: [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown],
-            moves: [None, None],
-        })
+        let mut write = src_dir.mountpoint().domain().write_namespace();
+        src_dir
+            .rename_checked_in(&mut write, src_name, (dst_dir, dst_name), options, policy)?
+            .status
     }
 
     /// Creates a new, empty directory at the provided path.

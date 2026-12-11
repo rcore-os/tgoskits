@@ -24,7 +24,6 @@ use super::{
 use crate::{
     file::{
         Directory, FD_TABLE, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd,
-        path_identity,
     },
     task::{UserTaskRef, WeakUserTaskRef, try_current_user_task},
 };
@@ -335,7 +334,14 @@ impl ProcMagicLink {
 impl SymlinkOps for ProcMagicLink {
     fn read_link(&self) -> VfsResult<String> {
         match self.target()? {
-            Target::Location(location) => path_identity::display_path(&location),
+            Target::Location(location) => {
+                let display = location.display_path(None)?;
+                let mut path = String::from(display.path.as_str());
+                if display.deleted {
+                    path.push_str(" (deleted)");
+                }
+                Ok(path)
+            }
             Target::Opaque(ProcTerminal::Descriptor(file)) => Ok(file.path().into_owned()),
             Target::Opaque(ProcTerminal::Namespace(ns)) => Ok(ns.path().into_owned()),
         }
@@ -370,9 +376,7 @@ impl LinkResolver<ProcTerminal> for StarryLinkResolver {
             return DefaultLinkResolver.resolve_link(link);
         };
         match source.target()? {
-            Target::Location(location) => Ok(FollowTarget::Jump(path_identity::current_location(
-                &location,
-            ))),
+            Target::Location(location) => Ok(FollowTarget::Jump(location)),
             Target::Opaque(target) => Ok(FollowTarget::Terminal(target)),
         }
     }
