@@ -69,7 +69,7 @@ suite_paths = ["test-suit/starryos/qemu/linux-kexec-aarch64"]
 command = "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh"
 ```
 
-`suite_paths` 只接受规范化的仓库相对路径；命中路径的变更会选中该检查并执行完整 `command`。普通影响分析已经选中同一检查时，planner 不再生成重复的整条检查行；由 `[[check.suite]]` 发现的精确实例行不受影响。它不替代 `[[check.suite]]`：后者把已发现的 QEMU 或板卡 case 映射到运行能力，并允许 planner 生成 case 级命令。
+`suite_paths` 只接受规范化的仓库相对路径（拒绝绝对路径、非 POSIX 形式和 `..`）。命中路径的变更直接选中该检查，不再进入 `[[check.suite]]` 的 case discovery，因此自定义目录不需要额外注册 runtime case；生成的整条检查行使用检查的完整 `command`，但在 PR 或同仓普通分支的增量分析中，`pull_request_command` 覆盖仍会替换它。同一前缀下的多个变更文件按 `(template_id, leaf_name, command)` 去重为一行；普通影响分析已经选中同一检查时，该整行跳过。属于已受影响 OS 的 `suite_paths` 路径由 OS 级选择覆盖，不再单独展开。它不替代 `[[check.suite]]`：后者把已发现的 QEMU 或板卡 case 映射到运行能力，并允许 planner 生成 case 级命令。
 
 Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。此时 `cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
 

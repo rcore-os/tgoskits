@@ -82,7 +82,7 @@ sidebar_label: "检查规划"
 
 ### 3.1 模板和运行行
 
-`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。`suite_paths` 是另一条来源：检查声明自己的路径前缀，命中后生成模板为该检查、命令为其完整 `command` 的整条检查行，适用于没有常规运行配置的自定义目录。
+`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。`suite_paths` 是另一条来源：检查声明自己的路径前缀，命中后跳过 `[[check.suite]]` discovery，生成模板为该检查、命令为其完整 `command` 的整条检查行；同一前缀的多个文件按 `(template_id, leaf_name, command)` 去重，增量 `pull_request_command` 覆盖优先。
 
 ```mermaid
 flowchart LR
@@ -116,7 +116,7 @@ suite 与普通软件包同时变化时，不自动进入 exclusive。若软件�
 | 仅修改已注册的 ArceOS task-ipi 用例 | exclusive 精确行，不运行普通 Preflight |
 | 仅修改 Starry 的一个具名板卡配置 | 对应板卡检查，加公共检查 |
 | suite 与同一 OS 的核心软件包一起改动 | 以 OS 范围检查为主，不再重复精确 suite 行 |
-| `suite_paths` 目录与选中同一检查的 OS 输入同时变化 | 普通检查行 + 精确实例行；整条检查 suite 行去重 |
+| `suite_paths` 目录与选中同一检查的 OS 输入同时变化 | 只保留普通完整检查行；整条 suite 行去重，不生成精确实例行 |
 | 仅修改 `Cargo.lock` | 完整矩阵 |
 | 修改 `ci_plan.py` 或检查清单 | 完整矩阵并运行 CI 配置回归 |
 
