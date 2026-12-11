@@ -3,10 +3,11 @@
 extern crate alloc;
 
 use alloc::{format, sync::Arc};
-use core::{alloc::Layout, ptr::NonNull};
+use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
 use arm_smmu_v3::{PhysicalMemory, PhysicalRegion, Smmu};
-use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
+use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
+use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use ax_sync::RawSpinLock;
 use log::info;
 use rdif_iommu::{
@@ -74,22 +75,76 @@ impl IommuDomain for AttachedDomain {
     }
 }
 
-// SAFETY: axklib's page allocator returns directly addressable, physically
-// contiguous pages; QEMU virt advertises a coherent SMMU page-table walker.
+// SAFETY: the ArceOS page allocator returns directly addressable, physically
+// contiguous pages, and the probe below refuses a walker the firmware does not
+// describe as coherent, so every region this provider hands out is coherent for
+// SMMU table walks and queue accesses. Each region is one raw contiguous
+// allocation whose physical start comes from the allocator, and `deallocate`
+// rebuilds that same segment from the pointer and layout it retires.
 unsafe impl PhysicalMemory for SmmuMemory {
     fn allocate(&'static self, layout: Layout) -> Result<PhysicalRegion, IommuError> {
-        let pages = layout.size().div_ceil(PAGE_SIZE_4K);
-        let ptr = axklib::klib::dma_alloc_pages(u64::MAX, pages, layout.align().max(PAGE_SIZE_4K))
+        // Whole pages back every SMMU structure, so both alignments start at the
+        // base page size the allocator can serve.
+        let align = layout.align().max(PAGE_SIZE_4K);
+        let count = NonZeroUsize::new(layout.size().div_ceil(PAGE_SIZE_4K))
+            .ok_or(IommuError::InvalidLength)?;
+        // Translation storage is accounted separately from DMA transfers, so a
+        // usage reader can still tell the controller's own tables from buffers.
+        let request = PageRequest {
+            physical_alignment: align,
+            virtual_alignment: align,
+            ..PageRequest::contiguous(count, UsageKind::PageTable)
+        };
+        let pages = global_allocator()
+            .allocate_pages(request)
             .map_err(|_| IommuError::OutOfMemory)?;
-        let physical = axklib::klib::mem_virt_to_phys(VirtAddr::from_usize(ptr.as_ptr() as usize))
-            .as_usize() as u64;
-        // SAFETY: the allocation remains owned by this region and deallocate
-        // uses the same number of pages and allocator entry point.
+        // The raw hand-off keeps the release obligation explicit for an owner
+        // that may only report a pointer, a physical start and a layout.
+        let segment = pages
+            .into_raw_contiguous()
+            .map_err(|_| IommuError::OutOfMemory)?;
+        let Some(ptr) = NonNull::new(segment.virtual_start.as_usize() as *mut u8) else {
+            // SAFETY: `segment` is the live allocation that was just handed over.
+            unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::PageTable) };
+            return Err(IommuError::InvalidAddress);
+        };
+        if !segment.physical_start.as_usize().is_multiple_of(align)
+            || !segment.virtual_start.as_usize().is_multiple_of(align)
+        {
+            // The hardware contract needs both alignments; a run that does not
+            // carry them is returned instead of being published.
+            // SAFETY: `segment` is the live allocation that was just handed over.
+            unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::PageTable) };
+            return Err(IommuError::InvalidAddress);
+        }
+        // The walker and the queues read whole pages, so the complete run is
+        // cleared even when the caller's layout is shorter than its last page.
+        // SAFETY: `segment` is the only live owner of this writable run.
+        unsafe { ptr.as_ptr().write_bytes(0, count.get() * PAGE_SIZE_4K) };
+        let physical = segment.physical_start.as_usize() as u64;
+        // SAFETY: the pointer and the physical range are the ones the allocator
+        // proved for this complete run, this region is their only owner, and the
+        // run is cleared above before the controller can reach it.
         Ok(unsafe { PhysicalRegion::new(ptr, physical, layout, self) })
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, _physical: u64, layout: Layout) {
-        axklib::klib::dma_dealloc_pages(ptr, layout.size().div_ceil(PAGE_SIZE_4K));
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, physical: u64, layout: Layout) {
+        let Some(count) = NonZeroUsize::new(layout.size().div_ceil(PAGE_SIZE_4K)) else {
+            // A zero-sized layout never produced an allocation to release.
+            return;
+        };
+        // The region reports the proven start it was published with, and the raw
+        // path only returns the original CPU start and page count, so the segment
+        // is rebuilt from the retired region instead of a second owner map.
+        let segment = PageSegment {
+            physical_start: PhysAddr::from_usize(physical as usize),
+            virtual_start: VirtAddr::from_usize(ptr.as_ptr() as usize),
+            page_count: count,
+        };
+        // SAFETY: the caller passes the exact values of one live allocation of
+        // this provider after SMMU access stopped, so `segment` is the one
+        // `into_raw_contiguous` produced from a `UsageKind::PageTable` request.
+        unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::PageTable) };
     }
 }
 

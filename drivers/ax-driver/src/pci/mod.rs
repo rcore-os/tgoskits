@@ -219,7 +219,10 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
         binding.verify(info, &domain)?;
         return Ok(binding.clone());
     }
-    let backend = Arc::new(iommu_dma::IommuDma::new(domain.clone()));
+    let backend = Arc::new(iommu_dma::IommuDma::new(
+        domain.clone(),
+        dma_coherency(info),
+    ));
     let capability = backend
         .device(dma_api::DmaDeviceInfo::new(
             backend.domain_id(),
