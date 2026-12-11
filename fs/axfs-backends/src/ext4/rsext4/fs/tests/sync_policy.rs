@@ -3,7 +3,7 @@
 use ax_fs_ng::file::{FileBackend, OpenOptions};
 use axfs_ng_vfs::{
     FileRangeOperation, Location, MetadataUpdate, Mountpoint, NodePermission, PreallocationMode,
-    UnlinkOutcome, WritebackPolicy,
+    RemoveEffect, RenameOptions, SlotAfter, WritebackPolicy,
 };
 use rsext4::{InodeFlags, InodeMetadataUpdate};
 
@@ -170,109 +170,43 @@ fn no_background_runtime_keeps_synchronous_namespace_completion() {
 
 #[test]
 fn unlink_publishes_removed_name_even_when_directory_sync_fails() {
-    for conditional in [false, true] {
-        let (filesystem, root, _) = background_mount();
-        let file = create_file(&root, "victim");
-        let other_link = root.link("retained", &file).unwrap();
-        let dir = root.entry().as_dir().unwrap();
-        let observed = dir.lookup("victim").unwrap();
-        set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
-        filesystem.sync_to_disk().unwrap();
-
-        let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-        if conditional {
-            assert!(matches!(
-                root.unlink_observed("victim", &observed, false),
-                Ok(UnlinkOutcome::Removed(Err(VfsError::Io)))
-            ));
-        } else {
-            assert_eq!(root.unlink("victim", false), Err(VfsError::Io));
-        }
-        probe.finish();
-
-        assert!(matches!(dir.lookup("victim"), Err(VfsError::NotFound)));
-        assert!(!observed.is_linked());
-        let retained = root.lookup_no_follow("retained").unwrap();
-        assert!(retained.ptr_eq(&other_link));
-        assert_eq!(retained.inode(), file.inode());
-        assert_eq!(file.metadata().unwrap().nlink, 1);
-    }
-}
-
-#[test]
-fn rename_reports_committed_move_separately_from_directory_sync_error() {
-    use axfs_ng_vfs::{DirNodeOps, RenameCommit, RenameOptions, path::ValidatedName};
-
     let (filesystem, root, _) = background_mount();
-    let file = create_file(&root, "original");
-    let directory = root.entry().as_dir().unwrap();
-    let inode: Arc<Inode> = root.entry().downcast().unwrap();
-
-    let mut effect = None;
-    inode
-        .rename_with_effect(
-            "original",
-            directory,
-            "original",
-            RenameOptions::REPLACE,
-            |commit| {
-                assert!(effect.replace(commit).is_none());
-            },
-        )
-        .unwrap();
-    assert_eq!(effect, Some(RenameCommit::Unchanged));
-    assert!(matches!(
-        inode.rename_with_effect(
-            "original",
-            directory,
-            "moved",
-            RenameOptions::WHITEOUT,
-            |_| {
-                panic!("uncommitted rename published an effect");
-            }
-        ),
-        Err(VfsError::OperationNotSupported)
-    ));
-
+    let file = create_file(&root, "victim");
+    let other_link = root.link("retained", &file).unwrap();
+    let dir = root.entry().as_dir().unwrap();
+    let observed = dir.lookup("victim").unwrap();
     set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
     filesystem.sync_to_disk().unwrap();
+
     let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-    let mut effect = None;
-    let status = inode.rename_with_effect(
-        "original",
-        directory,
-        "moved",
-        RenameOptions::REPLACE,
-        |commit| {
-            assert!(effect.replace(commit).is_none());
-        },
+    let mut writer = filesystem.domain().write_namespace();
+    assert!(
+        dir.lookup_in(writer.access(), "victim")
+            .unwrap()
+            .ptr_eq(&observed)
     );
+    let outcome = root.unlink_in(&mut writer, "victim", false);
+    assert!(matches!(outcome.effect, RemoveEffect::Removed));
+    assert_eq!(outcome.status, Err(VfsError::Io));
+    drop(writer);
     probe.finish();
-    assert_eq!(
-        effect,
-        Some(RenameCommit::Moved {
-            source: file.inode(),
-            replaced: None
-        })
-    );
-    assert_eq!(status, Err(VfsError::Io));
-    // Exercise the backend contract separately from VFS cache publication.
-    assert!(matches!(
-        inode.lookup(ValidatedName::parse("original").unwrap()),
-        Err(VfsError::NotFound)
-    ));
-    let moved = inode
-        .lookup(ValidatedName::parse("moved").unwrap())
-        .unwrap();
-    assert_eq!(moved.inode(), file.inode());
+
+    assert!(matches!(dir.lookup("victim"), Err(VfsError::NotFound)));
+    assert!(!observed.is_linked());
+    let retained = root.lookup_no_follow("retained").unwrap();
+    assert!(retained.ptr_eq(&other_link));
+    assert_eq!(retained.inode(), file.inode());
+    assert_eq!(file.metadata().unwrap().nlink, 1);
 }
 
 #[cfg(feature = "host-test")]
 #[test]
 fn copy_up_leaves_the_published_upper_when_directory_sync_fails() {
+    // The overlay's report consumer must migrate with the production switch;
+    // keep exercising the real copy-up path instead of synthesizing a report.
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         for reuse_work_slot in [false, true] {
-            let (filesystem, root, _) = background_mount_with_ordering(false);
+            let (filesystem, root, _) = background_mount();
             crate::overlay::assert_copy_up_after_publish_failure(
                 &root,
                 reuse_work_slot,
@@ -288,9 +222,11 @@ fn copy_up_leaves_the_published_upper_when_directory_sync_fails() {
                         Ok(report)
                     } else {
                         let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-                        let report = work.rename_with_report(from, upper, to, options);
+                        let report = work.rename_with_report(from, upper, to, options).expect(
+                            "overlay publication did not reach the ext4 completion boundary",
+                        );
                         probe.finish();
-                        report
+                        Ok(report)
                     }
                 },
             );
@@ -300,9 +236,7 @@ fn copy_up_leaves_the_published_upper_when_directory_sync_fails() {
 
 #[test]
 fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails() {
-    use RenameSlotEffect::{Rebound, Unchanged, Vacated};
     use ax_fs_ng::file::CachedFile;
-    use axfs_ng_vfs::{RenameCommit, RenameOptions, RenameSlotEffect};
 
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         for (options, existing_target) in [
@@ -315,31 +249,45 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
             let source_inode = source.inode();
             let alias = root.link("alias", &source).unwrap();
             assert!(!source.ptr_eq(&alias));
-            let unchanged = root
-                .rename_with_report("source", &root, "alias", RenameOptions::REPLACE)
-                .unwrap();
-            assert_eq!(unchanged.status, Ok(()));
-            assert_eq!(unchanged.commit, Some(RenameCommit::Unchanged));
-            assert!(matches!(unchanged.slots, [Unchanged, Unchanged]));
-            assert!(unchanged.moves.iter().all(Option::is_none));
+            let mut writer = filesystem.domain().write_namespace();
+            for name in ["source", "alias"] {
+                let unchanged = root
+                    .rename_in(&mut writer, "source", &root, name, RenameOptions::REPLACE)
+                    .unwrap();
+                assert_eq!(unchanged.status, Ok(()));
+                assert!(matches!(unchanged.effect.source, SlotAfter::Source));
+                assert!(matches!(
+                    unchanged.effect.target,
+                    SlotAfter::Source | SlotAfter::Target
+                ));
+            }
+            drop(writer);
             assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
             assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
+            let mut writer = filesystem.domain().write_namespace();
             let refused = root
-                .rename_with_report("source", &root, "whiteout", RenameOptions::WHITEOUT)
+                .rename_in(
+                    &mut writer,
+                    "source",
+                    &root,
+                    "whiteout",
+                    RenameOptions::WHITEOUT,
+                )
                 .unwrap();
             assert_eq!(refused.status, Err(VfsError::OperationNotSupported));
-            assert_eq!(refused.commit, None);
-            assert!(
-                refused
-                    .slots
-                    .iter()
-                    .all(|slot| matches!(slot, RenameSlotEffect::Unknown))
-            );
-            assert!(refused.moves.iter().all(Option::is_none));
+            assert!(matches!(refused.effect.source, SlotAfter::Source));
+            assert!(matches!(refused.effect.target, SlotAfter::Absent));
             assert!(matches!(
-                root.rename_with_report("missing", &root, "target", RenameOptions::REPLACE),
+                root.rename_in(
+                    &mut writer,
+                    "missing",
+                    &root,
+                    "target",
+                    RenameOptions::REPLACE
+                ),
                 Err(VfsError::NotFound)
             ));
+            drop(writer);
             assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
             assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
 
@@ -361,24 +309,18 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
 
             root.entry().as_dir().unwrap().clear_cached_entries();
             let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-            let report = root
-                .rename_with_report("source", &root, "target", options)
+            let mut writer = filesystem.domain().write_namespace();
+            let outcome = root
+                .rename_in(&mut writer, "source", &root, "target", options)
                 .unwrap();
-            assert_eq!(report.status, Err(VfsError::Io));
-            assert_eq!(
-                report.commit,
-                Some(if options.exchange() {
-                    RenameCommit::Exchanged {
-                        source: source_inode,
-                        target: target.as_ref().unwrap().inode(),
-                    }
-                } else {
-                    RenameCommit::Moved {
-                        source: source_inode,
-                        replaced: target.as_ref().map(|entry| entry.inode()),
-                    }
-                }),
-            );
+            assert_eq!(outcome.status, Err(VfsError::Io));
+            assert!(matches!(outcome.effect.target, SlotAfter::Source));
+            if options.exchange() {
+                assert!(matches!(outcome.effect.source, SlotAfter::Target));
+            } else {
+                assert!(matches!(outcome.effect.source, SlotAfter::Absent));
+            }
+            drop(writer);
             probe.finish();
 
             root.entry().as_dir().unwrap().clear_cached_entries();
@@ -390,27 +332,6 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
                 "{options:?}, {existing_target}"
             );
             assert_eq!(source.entry().name().as_ref(), "target");
-            assert!(report.moves.iter().all(Option::is_none));
-            let [source_effect, target_effect] = &report.slots;
-            assert!(matches!(
-                target_effect,
-                Rebound { previous, current }
-                    if current.ptr_eq(&source)
-                        && match (previous, &target) {
-                            (Some(previous), Some(target)) => previous.ptr_eq(target),
-                            (None, None) => true,
-                            _ => false,
-                        }
-            ));
-            if options.exchange() {
-                assert!(matches!(
-                    source_effect,
-                    Rebound { previous: Some(previous), current }
-                        if previous.ptr_eq(&source) && current.ptr_eq(target.as_ref().unwrap())
-                ));
-            } else {
-                assert!(matches!(source_effect, Vacated { previous } if previous.ptr_eq(&source)));
-            }
             let reopened = CachedFile::get_or_create(moved).unwrap();
             assert_eq!(reopened.dirty_pages_in_range(0, 1).unwrap(), [0]);
             let mut bytes = [0; 6];
@@ -447,39 +368,35 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
 
 #[test]
 fn committed_directory_rename_retires_old_slot_even_after_sync_error() {
-    // This assembly models ext4 over an endpoint whose callbacks cannot
-    // satisfy the ordered namespace gate's non-reentrancy contract.
-    let (filesystem, root, _) = background_mount_with_ordering(false);
+    let (filesystem, root, _) = background_mount();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
     let source = root.create("source", CreateSpec::Directory, attr).unwrap();
     let target = root.create("target", CreateSpec::Directory, attr).unwrap();
     set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
     filesystem.sync_to_disk().unwrap();
     let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-    let report = root
-        .rename_with_report(
+    let mut writer = filesystem.domain().write_namespace();
+    let outcome = root
+        .rename_in(
+            &mut writer,
             "source",
             &root,
             "target",
-            axfs_ng_vfs::RenameOptions::REPLACE,
+            RenameOptions::REPLACE,
         )
         .unwrap();
-    assert_eq!(report.status, Err(VfsError::Io));
+    assert_eq!(outcome.status, Err(VfsError::Io));
+    assert!(matches!(outcome.effect.source, SlotAfter::Absent));
+    assert!(matches!(outcome.effect.target, SlotAfter::Source));
+    drop(writer);
     probe.finish();
     assert!(matches!(
         root.lookup_no_follow("source"),
         Err(VfsError::NotFound)
     ));
-    let current = root.lookup_no_follow("target").unwrap();
-    assert!(!current.ptr_eq(&target));
-    assert_eq!(current.inode(), source.inode());
-    let (previous, replacement) = report.moves[0].as_ref().expect("verified move");
-    assert!(previous.ptr_eq(&source));
-    assert!(replacement.ptr_eq(&current));
-    // Compatibility wrappers retain historical relations; removing a
-    // lookup binding does not publish ordered dentry state for them.
+    assert!(root.lookup_no_follow("target").unwrap().ptr_eq(&source));
     assert!(source.entry().is_linked());
-    assert!(target.entry().is_linked());
+    assert!(!target.entry().is_linked());
     root.entry().as_dir().unwrap().clear_cached_entries();
     assert!(matches!(
         root.lookup_no_follow("source"),
@@ -510,16 +427,7 @@ fn open_unlinked_hardlink_reuses_dirty_cache_until_final_inode_retirement() {
 }
 
 pub(super) fn background_mount() -> (Arc<Ext4Filesystem>, Location, Arc<AtomicUsize>) {
-    background_mount_with_ordering(true)
-}
-
-pub(super) fn background_mount_with_ordering(
-    ordered_names: bool,
-) -> (Arc<Ext4Filesystem>, Location, Arc<AtomicUsize>) {
     let (mut filesystem, flushes) = test_filesystem(false);
-    if !ordered_names {
-        filesystem.ordered_names = None;
-    }
     filesystem
         .lock()
         .ext4

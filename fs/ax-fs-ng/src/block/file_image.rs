@@ -49,10 +49,6 @@ impl FileImageDevice {
 }
 
 impl FsBlockDevice for FileImageDevice {
-    fn namespace_independent_io(&self) -> bool {
-        self.data.legacy_namespace_independent_io()
-    }
-
     fn name(&self) -> &str {
         &self.name
     }
@@ -130,7 +126,6 @@ mod tests {
         let binding = FileDataBinding::new(data, false).unwrap();
         let mut device =
             FileImageDevice::new(binding.data_handle(), "image".into(), false).unwrap();
-        assert!(device.namespace_independent_io());
         assert!(matches!(device.fork_io(), Err(BlockError::Unsupported)));
         let bytes = [0x5a; 512];
         device.write_block(0, &bytes).unwrap();

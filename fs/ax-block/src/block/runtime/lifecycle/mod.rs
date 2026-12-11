@@ -233,7 +233,6 @@ struct BlockGroupHandle {
 }
 
 struct GroupOwnerLink {
-    namespace_independent_io: bool,
     state: RawSpinLock<GroupOwnerState>,
 }
 
@@ -243,9 +242,8 @@ enum GroupOwnerState {
 }
 
 impl GroupOwnerLink {
-    const fn new(namespace_independent_io: bool) -> Self {
+    const fn new() -> Self {
         Self {
-            namespace_independent_io,
             state: RawSpinLock::new(GroupOwnerState::Provisional {
                 terminal_seen: false,
             }),
@@ -326,7 +324,7 @@ impl BlockGroupHandle {
             irqs,
             mut controller,
         } = group;
-        let group_owner = Arc::new(GroupOwnerLink::new(controller.namespace_independent_io()));
+        let group_owner = Arc::new(GroupOwnerLink::new());
         let StartedGroup { members, endpoints } =
             match start_group_controller(&mut *controller, CONTROLLER_TRANSITION_TIMEOUT) {
                 Ok(started) => started,
@@ -870,7 +868,6 @@ struct DeviceInner {
     name: String,
     io_metrics: Arc<super::io_stats::DeviceIoMetrics>,
     device_info: RawSpinLock<DeviceInfoEpoch>,
-    namespace_independent_io: bool,
     max_io_queues: usize,
     irq_sources: Vec<BlockIrqSource>,
     hctxs: RawSpinLock<Vec<Arc<Hctx>>>,
@@ -992,10 +989,6 @@ impl SubmissionAdmission {
 }
 
 impl DeviceRef {
-    pub(crate) fn namespace_independent_io(&self) -> bool {
-        self.inner.namespace_independent_io
-    }
-
     /// Returns the authoritative ownership domain of this physical device.
     pub(crate) fn access_domain(&self) -> &Arc<crate::access::AccessDomain> {
         &self.inner.access
@@ -1035,10 +1028,6 @@ impl DeviceRef {
         group_owner: Option<Arc<GroupOwnerLink>>,
     ) -> Result<Arc<Self>, BlkError> {
         let info = controller.device_info();
-        let namespace_independent_io = controller.namespace_independent_io()
-            && group_owner
-                .as_ref()
-                .is_none_or(|group| group.namespace_independent_io);
         let max_io_queues = controller.max_io_queues().min(MAX_RUNTIME_HCTX);
         if max_io_queues == 0 {
             return Err(BlkError::NotSupported);
@@ -1061,7 +1050,6 @@ impl DeviceRef {
             name,
             io_metrics: Arc::new(super::io_stats::DeviceIoMetrics::default()),
             device_info: RawSpinLock::new(DeviceInfoEpoch::new(info)),
-            namespace_independent_io,
             max_io_queues,
             irq_sources: irqs,
             hctxs: RawSpinLock::new(Vec::new()),
