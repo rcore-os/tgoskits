@@ -302,6 +302,14 @@ impl DmaOp for DirectDma {
         DmaDomainId::Direct
     }
 
+    fn direct_placement(
+        &self,
+        size: NonZeroUsize,
+        constraints: DmaConstraints,
+    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
+        Ok((&self.windows, self.constrain(constraints, size.get())?))
+    }
+
     unsafe fn alloc_contiguous(
         &self,
         constraints: DmaConstraints,

@@ -3,7 +3,8 @@ use core::{num::NonZeroUsize, ptr::NonNull};
 use mbarrier::mb;
 
 use crate::{
-    DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+    DirectWindows, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDirection, DmaDomainId,
+    DmaError, DmaMapHandle,
 };
 
 cfg_if::cfg_if! {
@@ -26,6 +27,19 @@ pub trait DmaOp: Sync + Send + 'static {
     /// IOMMU domain while its backend still returns physical addresses.
     fn domain_id(&self) -> DmaDomainId {
         DmaDomainId::Direct
+    }
+
+    /// Returns the bound direct windows and constraints for physical placement.
+    ///
+    /// The effective constraints may only be narrower than the supplied
+    /// constraints. Absence of verified windows is an error, not identity.
+    /// This method does not retain backing memory or grant DMA access.
+    fn direct_placement(
+        &self,
+        _size: NonZeroUsize,
+        _constraints: DmaConstraints,
+    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
+        Err(DmaError::MappingFailed)
     }
 
     /// Allocates a device-visible contiguous DMA address range.

@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::{
     alloc::Layout,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -156,6 +156,46 @@ impl DeviceDma {
 
     pub fn page_size(&self) -> usize {
         self.op().page_size()
+    }
+
+    /// Reports the effective placement limits of this verified direct binding.
+    ///
+    /// The returned windows are suitable for planning a physical allocation or
+    /// translating already owned pages. They do not grant access to any memory.
+    pub fn direct_placement(
+        &self,
+        size: NonZeroUsize,
+    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
+        let info = self.info();
+        if info.domain() != DmaDomainId::Direct {
+            return Err(DmaError::DomainMismatch {
+                requested: DmaDomainId::Direct,
+                backend: info.domain(),
+            });
+        }
+        self.op().direct_placement(size, info.constraints())
+    }
+
+    /// Computes the device address of an already owned contiguous physical range.
+    ///
+    /// Only a verified direct binding can provide this address. The caller
+    /// must retain the backing memory and track access with a mapping and
+    /// lease before giving the address to hardware.
+    pub fn translate_direct_range(
+        &self,
+        start: DmaPhysAddr,
+        len: NonZeroU64,
+    ) -> Result<DmaAddr, DmaError> {
+        let size = usize::try_from(len.get())
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or(DmaError::DirectLengthTooLarge { len: len.get() })?;
+        let (windows, effective) = self.direct_placement(size)?;
+        let addr = windows.map_range(start, len, effective)?;
+        let constraints = self.info().constraints();
+        check_dma_range(addr, size.get(), constraints)?;
+        check_dma_align(addr, constraints.align)?;
+        Ok(addr)
     }
 
     pub(crate) unsafe fn alloc_contiguous(
