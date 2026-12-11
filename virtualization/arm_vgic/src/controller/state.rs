@@ -279,7 +279,6 @@ pub(super) enum LoadPathFailure {
         operation: &'static str,
     },
     /// The vCPU has no loaded CPU interface for the operation.
-    #[cfg(not(target_os = "none"))]
     #[cfg(any(test, feature = "host-test"))]
     CpuInterfaceNotLoaded {
         /// vCPU whose CPU interface is idle.
@@ -374,7 +373,6 @@ impl LoadPathFailure {
                 kind: crate::StateErrorKind::NotFound,
                 detail: crate::NativeStateDetail::None,
             },
-            #[cfg(not(target_os = "none"))]
             #[cfg(any(test, feature = "host-test"))]
             Self::CpuInterfaceNotLoaded {
                 vcpu,
@@ -1146,9 +1144,11 @@ impl VcpuDelivery<'_> {
             record.mark_inflight();
             Ok(())
         } else {
-            self.local_irq(intid, "mark local interrupt in flight")?
-                .mark_inflight();
-            Ok(())
+            self.with_irq(
+                intid,
+                "mark interrupt in flight",
+                crate::InterruptRecord::mark_inflight,
+            )
         }
     }
 
