@@ -408,6 +408,38 @@ impl DirNode {
         Ok((hit, cache.generation))
     }
 
+    pub(super) fn check_known_transaction_slot(&self, key: &str) -> VfsResult<()> {
+        if self.cache.lock().indeterminate.contains(key) {
+            Err(VfsError::Io)
+        } else {
+            Ok(())
+        }
+    }
+
+    // An old held dentry must not evict a newer winner for the same name.
+    pub(super) fn remove_transaction_identity(
+        &self,
+        key: &str,
+        expected: &DirEntry,
+    ) -> Option<DirEntry> {
+        let mut cache = self.cache.lock();
+        if cache
+            .identities
+            .get(key)
+            .is_some_and(|weak| weak.points_to(expected))
+        {
+            cache.identities.remove(key);
+        }
+        if cache
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.ptr_eq(expected))
+        {
+            return cache.entries.remove(key);
+        }
+        None
+    }
+
     pub(super) fn check_transaction_slot(&self, key: &str) -> VfsResult<()> {
         let cache = self.cache.lock();
         if cache.indeterminate.contains(key) {
@@ -456,7 +488,11 @@ impl DirNode {
 
     /// Looks up a positive directory entry in the cache.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
-        if self.ops.is_cacheable_child(name) {
+        if self.ops.is_cacheable_child(name)
+            && (self.namespace_domain().is_none()
+                || self.ops.namespace_lookup_policy(name)
+                    == super::NamespaceLookupPolicy::Permanent)
+        {
             self.cache.lock().visible_entry(name).cloned()
         } else {
             None
@@ -514,6 +550,11 @@ impl DirNode {
         }
         let lookup = if let Some(txn) = &txn {
             parent.validate_namespace_origin_in(txn.access())?;
+            if self.ops.namespace_lookup_policy(name.as_str())
+                != super::NamespaceLookupPolicy::Permanent
+            {
+                return Err(VfsError::OperationNotSupported);
+            }
             if self.ops.name_key(txn.access(), name)?.as_str() != name.as_str() {
                 return Err(VfsError::InvalidInput);
             }

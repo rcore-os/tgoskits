@@ -307,6 +307,48 @@ static void check_cgroup_handle(const char *path)
 }
 
 
+static void check_shared_cgroup_slot(void)
+{
+    const char *other = "/tmp/cg-alias";
+    const char *left = CGROUP2_PATH "/view-slot";
+    const char *right = "/tmp/cg-alias/view-slot";
+    check_mkdir(other, "create second cgroup mountpoint");
+    int ret = mount("none", other, "cgroup2", 0, NULL);
+    CHECK(ret == 0, "mount another view of the same cgroup hierarchy");
+    if (ret != 0) {
+        return;
+    }
+
+    CHECK(syscall(SYS_mkdirat, AT_FDCWD, left, 0755) == 0,
+          "create child from the first view");
+    int old_fd = syscall(SYS_openat, AT_FDCWD, left, O_RDONLY | O_DIRECTORY, 0);
+    CHECK(old_fd >= 0, "keep the old first-view directory open");
+    CHECK(syscall(SYS_unlinkat, AT_FDCWD, right, AT_REMOVEDIR) == 0,
+          "remove that child from the other view");
+    expect_path_missing(left, "the first view does not return a removed cached child");
+
+    CHECK(syscall(SYS_mkdirat, AT_FDCWD, right, 0755) == 0,
+          "recreate the same name from the other view");
+    CHECK(syscall(SYS_mkdirat, AT_FDCWD, "/tmp/cg-alias/view-slot/new-child", 0755) == 0,
+          "create a child only in the replacement");
+    expect_path_exists(CGROUP2_PATH "/view-slot/new-child",
+                       "the first view resolves the replacement and its child");
+    if (old_fd >= 0) {
+        errno = 0;
+        ret = syscall(SYS_mkdirat, old_fd, "must-not-publish", 0755);
+        CHECK(ret == -1 && errno == ENOENT,
+              "a retired dirfd cannot mutate the old or replacement group");
+        close(old_fd);
+    }
+    expect_path_missing(CGROUP2_PATH "/view-slot/must-not-publish",
+                        "the failed stale-dirfd mutation leaves the replacement unchanged");
+
+    expect_rmdir_ok("/tmp/cg-alias/view-slot/new-child", "remove the replacement's child");
+    expect_rmdir_ok(right, "remove the replacement");
+    CHECK(umount(other) == 0, "unmount the second cgroup view");
+    CHECK(rmdir(other) == 0, "remove the second mountpoint");
+}
+
 static void check_control_inode(const char *path)
 {
     DIR *dir = opendir(path);
@@ -404,6 +446,7 @@ int main(void)
     expect_rmdir_errno(CGROUP2_PATH "/a/cgroup.procs", ENOTDIR,
                        "rmdir cannot remove a cgroup control file");
     check_cgroup_handle(CGROUP2_PATH "/a");
+    check_shared_cgroup_slot();
     check_control_inode(CGROUP2_PATH "/a");
     check_overlay_handle(CGROUP2_PATH "/a");
     expect_empty_file(CGROUP2_PATH "/a/cgroup.procs",

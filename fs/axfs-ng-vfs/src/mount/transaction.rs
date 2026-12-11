@@ -23,7 +23,7 @@ impl Location {
     pub fn validate_namespace_origin_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
         access.check_domain(self.mountpoint.domain())?;
         self.entry
-            .validate_binding_chain(Some(&self.mountpoint.root))?;
+            .validate_binding_chain(access, Some(&self.mountpoint.root))?;
         self.validate_namespace_attachments_in(access)
     }
 
@@ -33,7 +33,9 @@ impl Location {
             access.check_domain(parent.domain())?;
             // Location::parent skips the covered object. Validate that
             // object as well as its containing mount's ancestor segment.
-            anchor.covered.validate_binding_chain(Some(&parent.root))?;
+            anchor
+                .covered
+                .validate_binding_chain(access, Some(&parent.root))?;
             mount = parent;
         }
         Ok(())
@@ -45,8 +47,8 @@ impl Location {
     /// This only checks the current binding and domain. First prove held
     /// starts and jump targets with [`Self::validate_namespace_origin_in`],
     /// then use the returned locations within the same unchanged view.
-    /// This is not final admission. Keep transient results alive until the
-    /// guard is released; it does not defer their destruction.
+    /// This is not final admission. Dynamic results are retained until after
+    /// the guard is released.
     pub fn lookup_no_follow_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<Self> {
         access.check_domain(self.mountpoint.domain())?;
         match name {

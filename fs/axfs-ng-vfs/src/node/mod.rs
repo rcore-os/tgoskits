@@ -22,8 +22,8 @@ use inherit_methods_macro::inherit_methods;
 use smallvec::SmallVec;
 
 use crate::{
-    FilesystemOps, Metadata, MetadataUpdate, NodeType, RawSpinLock, RawSpinLockGuard, VfsError,
-    VfsResult, WritebackPolicy, path::PathBuf,
+    FilesystemOps, Metadata, MetadataUpdate, NamespaceAccess, NodeType, RawSpinLock,
+    RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, path::PathBuf,
 };
 
 bitflags! {
@@ -251,6 +251,7 @@ enum SlotBinding {
     Legacy,
     OrderedBacking,
     OrderedMountShadow,
+    DynamicBacking,
 }
 
 impl Reference {
@@ -273,11 +274,20 @@ impl Reference {
     }
 
     fn slot_binding(&self) -> SlotBinding {
-        let ordered = self
+        let Some(dir) = self
             .position
             .parent()
             .and_then(|parent| parent.as_dir().ok())
-            .is_some_and(|dir| dir.has_ordered_names() || dir.namespace_domain().is_some());
+        else {
+            return SlotBinding::Legacy;
+        };
+        if dir.namespace_domain().is_some()
+            && dir.inner().namespace_lookup_policy(self.position.name())
+                != NamespaceLookupPolicy::Permanent
+        {
+            return SlotBinding::DynamicBacking;
+        }
+        let ordered = dir.has_ordered_names() || dir.namespace_domain().is_some();
         match (ordered, self.transient_mount_slot) {
             (false, _) => SlotBinding::Legacy,
             (true, false) => SlotBinding::OrderedBacking,
@@ -586,6 +596,11 @@ impl DirEntry {
     }
 
     pub(crate) fn pin_mount_name(&self) -> VfsResult<Option<MountNamePin>> {
+        if self.0.slot_binding == SlotBinding::DynamicBacking {
+            // A local pin cannot protect a slot published through another
+            // view. Such a backend needs a native attachment pin first.
+            return Err(VfsError::OperationNotSupported);
+        }
         if self.0.slot_binding == SlotBinding::Legacy {
             return Ok(None);
         }
@@ -595,6 +610,10 @@ impl DirEntry {
         }
         use_state.attachments += 1;
         Ok(Some(MountNamePin(self.clone())))
+    }
+
+    fn is_mount_shadow(&self) -> bool {
+        self.0.slot_binding == SlotBinding::OrderedMountShadow
     }
 
     // Called while the parent cache owns this shadow. Serialize retirement
@@ -611,7 +630,10 @@ impl DirEntry {
     }
 
     pub(crate) fn begin_name_change(&self) -> VfsResult<Option<NameChange<'_>>> {
-        if self.0.slot_binding != SlotBinding::OrderedBacking {
+        if !matches!(
+            self.0.slot_binding,
+            SlotBinding::OrderedBacking | SlotBinding::DynamicBacking
+        ) {
             return Ok(None);
         }
         // The ordered gate also covers slot reservations. A parent must
@@ -650,20 +672,38 @@ impl DirEntry {
 
     // A mount-scoped proof must reach that mount's root, not just any
     // filesystem root. A bare directory has no mount and uses the latter.
-    pub(crate) fn validate_binding_chain(&self, mount_root: Option<&Self>) -> VfsResult<()> {
+    pub(crate) fn validate_binding_chain(
+        &self,
+        access: NamespaceAccess<'_>,
+        mount_root: Option<&Self>,
+    ) -> VfsResult<()> {
         let mut current = self.clone();
+        let mut dynamic = Vec::new();
         loop {
             let position = current.position();
             position.validate_binding()?;
             if mount_root.is_some_and(|root| current.ptr_eq(root)) {
-                return Ok(());
+                break;
             }
-            match position.parent() {
-                Some(parent) => current = parent.clone(),
-                None if mount_root.is_none() => return Ok(()),
-                None => return Err(VfsError::NotFound),
+            match position {
+                DentryPosition::Linked { parent, name } => {
+                    if current.0.slot_binding == SlotBinding::DynamicBacking {
+                        dynamic.push((parent.clone(), name, current));
+                    }
+                    current = parent;
+                }
+                DentryPosition::Root if mount_root.is_none() => break,
+                _ => return Err(VfsError::NotFound),
             }
         }
+        // Check a dynamic edge only after its parent has proven reachability
+        // from the mount root. Never search above a bind mount's root.
+        for (parent, name, child) in dynamic.into_iter().rev() {
+            parent
+                .as_dir()?
+                .validate_held_child_in(access, &name, &child)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn is_linked_at(&self, parent: &Self, name: &str) -> bool {

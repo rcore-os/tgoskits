@@ -238,6 +238,7 @@ fn publish_fixture_in(
 ) -> (Arc<Ext4Filesystem>, Filesystem) {
     let mut retained = None;
     let vfs = Filesystem::try_new_with(domain, |id| {
+        backend.domain = domain.clone();
         backend.id = id;
         let backend = Arc::new_cyclic(|weak| {
             backend.self_ref = weak.clone();

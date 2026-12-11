@@ -44,6 +44,8 @@ fn resident_loop_ext4_scoped_create_publishes_the_opened_object() {
             false,
         )
         .unwrap();
+        // Only the prepared device is allowed to keep the image open now.
+        drop((opened, image_handle));
         let root = Mountpoint::new_root(&filesystem).root_location();
         assert!(
             root.entry()
@@ -92,8 +94,6 @@ fn resident_loop_ext4_scoped_create_publishes_the_opened_object() {
         let mut content = [0; 8];
         assert_eq!(reader.read_at(&mut content[..], 0), Ok(8));
         assert_eq!(&content, b"resident");
-        // Keep the real binding controller alive through all filesystem I/O.
         drop((reader, file, context, root, filesystem));
-        drop(binding);
     });
 }
