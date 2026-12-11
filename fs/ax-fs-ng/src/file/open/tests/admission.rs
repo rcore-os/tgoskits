@@ -1,15 +1,15 @@
 //! Production prepare/admit tests. Legacy reservation-specific assertions
 //! have been replaced by epoch, held-object, and actual-search assertions.
-use alloc::{string::String, sync::Arc};
 #[cfg(feature = "vfs")]
 use alloc::vec::Vec;
+use alloc::{string::String, sync::Arc};
 use core::{any::Any, ops::ControlFlow};
 use std::sync::Mutex;
 
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CanonicalSlot, CreateAttr, CreateSpec, DirEntry, DirEntrySink,
-    DirNodeOps, DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstallEffect,
-    Location, Metadata, MetadataUpdate, Mountpoint, NameKey, NamespaceAccess, NamespaceDirMutOps,
+    DirNodeOps, DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstallEffect, Location,
+    Metadata, MetadataUpdate, Mountpoint, NameKey, NamespaceAccess, NamespaceDirMutOps,
     NamespaceOutcome, NamespaceWrite, NodeOps, NodePermission, NodeType, Reference, RemoveEffect,
     RenameEffect, RenameOptions, VfsDomain, VfsError, VfsResult, WeakDirEntry,
     path::{Path, ValidatedName},
@@ -166,8 +166,12 @@ fn policy_and_resolver_can_reenter_namespace_outside_the_gate() {
         .unwrap();
     struct Policy;
     impl AccessPolicy for Policy {
-        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> { Ok(()) }
-        fn check_hard_link(&self, _: &Location) -> VfsResult<()> { Ok(()) }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
         fn check_access(&self, loc: &Location, _: NodePermission) -> VfsResult<()> {
             let _read = loc.mountpoint().domain().read_namespace();
             Ok(())
@@ -614,7 +618,8 @@ fn scoped_create_preserves_link_segment_directory_requirements() {
     };
     for (path, name, searches) in [("slash/a", "a", 5), ("dot/b", "b", 6)] {
         let policy = TerminalOpenPolicy::default();
-        let ControlFlow::Continue((opened, true)) = open(path, &policy).unwrap();
+        let ControlFlow::Continue((opened, created)) = open(path, &policy).unwrap();
+        assert!(created);
         assert!(
             opened
                 .into_file()
@@ -980,31 +985,64 @@ fn unsupported_backend_does_not_fall_back_to_legacy_creation() {
 fn relative_start_searches_actual_directories_not_unvisited_ancestors() {
     let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
-    let enclosing = root.create("enclosing", CreateSpec::Directory, attr).unwrap();
-    let start = enclosing.create("start", CreateSpec::Directory, attr).unwrap();
+    let enclosing = root
+        .create("enclosing", CreateSpec::Directory, attr)
+        .unwrap();
+    let start = enclosing
+        .create("start", CreateSpec::Directory, attr)
+        .unwrap();
     let branch = start.create("branch", CreateSpec::Directory, attr).unwrap();
-    let fs = FsContext::new(root).unwrap().with_dirfd(start.clone()).unwrap();
-    enclosing.update_metadata(MetadataUpdate {
-        mode: Some(NodePermission::empty()), ..Default::default()
-    }).unwrap();
+    let fs = FsContext::new(root)
+        .unwrap()
+        .with_dirfd(start.clone())
+        .unwrap();
+    enclosing
+        .update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::empty()),
+            ..Default::default()
+        })
+        .unwrap();
     let policy = TerminalOpenPolicy::tracing();
     let mut options = regular_create();
     options.create_new(true);
-    let ControlFlow::Continue((opened, true)) = options.open_with_options_and_status(
-        &fs, "branch/new", &policy, ResolveFlags::BENEATH,
-        &mut DefaultLinkResolver as &mut dyn LinkResolver).unwrap() else {
-            panic!("expected creation below held dirfd")
-        };
-    assert!(opened.into_file().unwrap().location()
-        .ptr_eq(&branch.lookup_no_follow("new").unwrap()));
+    let ControlFlow::Continue((opened, true)) = options
+        .open_with_options_and_status(
+            &fs,
+            "branch/new",
+            &policy,
+            ResolveFlags::BENEATH,
+            &mut DefaultLinkResolver as &mut dyn LinkResolver,
+        )
+        .unwrap()
+    else {
+        panic!("expected creation below held dirfd")
+    };
+    assert!(
+        opened
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&branch.lookup_no_follow("new").unwrap())
+    );
     policy.assert_search_trace(&[&start, &branch, &branch]);
     policy.assert_create_write(&branch);
     // Real credentials also ignore an ancestor that the path did not traverse.
     let owner = credentials(1000, 1000, &[]);
-    assert!(options.open_with_credentials(&fs, "branch/owner", &owner).is_ok());
+    assert!(
+        options
+            .open_with_credentials(&fs, "branch/owner", &owner)
+            .is_ok()
+    );
 
     branch.mountpoint().set_readonly(true).unwrap();
-    assert_eq!(options.open_with_credentials(&fs, "branch/readonly", &owner).err(),
-        Some(VfsError::ReadOnlyFilesystem));
-    assert!(matches!(branch.lookup_no_follow("readonly"), Err(VfsError::NotFound)));
+    assert_eq!(
+        options
+            .open_with_credentials(&fs, "branch/readonly", &owner)
+            .err(),
+        Some(VfsError::ReadOnlyFilesystem)
+    );
+    assert!(matches!(
+        branch.lookup_no_follow("readonly"),
+        Err(VfsError::NotFound)
+    ));
 }

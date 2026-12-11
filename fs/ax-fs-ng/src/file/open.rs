@@ -494,22 +494,19 @@ impl OpenOptions {
                     OpenCreateKind::Socket => CreateSpec::Socket,
                 };
                 let outcome = parent.create_in(&mut write, name, spec, self.create_attributes());
-                // Publication has already happened. Preserve the original status,
-                // and do not turn any post-commit error into Admission::Retry.
-                outcome.status?;
-                let entry = match outcome.effect {
-                    InstallEffect::Installed(entry) => entry,
-                    InstallEffect::Unchanged | InstallEffect::Indeterminate => {
-                        return Err(VfsError::Io);
-                    }
+                // Publication has already happened. Preserve the original
+                // status, and retain the effect until the writer is released.
+                let admitted = match (&outcome.status, &outcome.effect) {
+                    (Err(error), _) => Err(*error),
+                    (Ok(()), InstallEffect::Installed(entry)) => PinnedLocation::new(
+                        Location::new(parent.mountpoint().clone(), entry.clone()),
+                    ).map(|pin| AdmittedPath { pin, newly_created: true }),
+                    (Ok(()), InstallEffect::Unchanged | InstallEffect::Indeterminate) => Err(VfsError::Io),
                 };
-                let pin = PinnedLocation::new(Location::new(parent.mountpoint().clone(), entry))?;
                 drop(write);
+                drop(outcome);
                 drop(parent_pin);
-                Ok(Admission::Ready(ControlFlow::Continue(AdmittedPath {
-                    pin,
-                    newly_created: true,
-                })))
+                admitted.map(|target| Admission::Ready(ControlFlow::Continue(target)))
             }
             WalkTarget::Terminal(_) => {
                 let read = match domain.read_if_epoch(prepared.epoch) {
@@ -1087,7 +1084,10 @@ mod tests {
         assert_eq!(resolver.0, 0);
         assert!(matches!(
             prepare("link", ResolveFlags::empty(), &mut resolver),
-            Ok(PreparedPath { target: WalkTarget::Terminal(17), .. })
+            Ok(PreparedPath {
+                target: WalkTarget::Terminal(17),
+                ..
+            })
         ));
         assert!(matches!(
             prepare("link/", ResolveFlags::empty(), &mut resolver),
