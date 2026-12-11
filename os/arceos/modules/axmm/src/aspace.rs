@@ -150,6 +150,21 @@ impl NonCacheableTable {
             .find(|record| record.intersects(vaddr, size, paddr))
     }
 
+    /// Marks the exact live record of this range as switching.
+    ///
+    /// Returns `None` when no live record can be claimed. A record that exists in
+    /// another state is quarantined here rather than reused: only a live record
+    /// may start a restore.
+    fn claim_restore(&mut self, vaddr: VirtAddr, paddr: PhysAddr, size: usize) -> Option<usize> {
+        let index = self.exact(vaddr, paddr, size)?;
+        if self.state(index) != Some(NonCacheableState::NonCacheable) {
+            self.set_state(index, NonCacheableState::Quarantined);
+            return None;
+        }
+        self.set_state(index, NonCacheableState::Switching);
+        Some(index)
+    }
+
     /// Returns the index of the record describing exactly this range.
     fn exact(&self, vaddr: VirtAddr, paddr: PhysAddr, size: usize) -> Option<usize> {
         self.records.iter().position(|record| {
@@ -525,25 +540,20 @@ impl AddrSpace {
         self.non_cacheable.register(record, spare)
     }
 
-    /// Marks the exact live non-cacheable record of this range as switching, so
-    /// a restore can only start from a range this address space still owns.
-    pub(crate) fn begin_non_cacheable_restore(
+    /// Claims the live non-cacheable record of this range for a restore.
+    ///
+    /// A restore has to claim its record before it checks anything else, so that
+    /// every later failure inside the same critical section can quarantine
+    /// exactly this range. `None` therefore means either that the record is not
+    /// live (it was quarantined here) or, which is an invariant violation, that a
+    /// published owner's record disappeared.
+    pub(crate) fn claim_non_cacheable_restore(
         &mut self,
         vaddr: VirtAddr,
         paddr: PhysAddr,
         size: usize,
     ) -> Option<usize> {
-        let index = self.non_cacheable.exact(vaddr, paddr, size)?;
-        if self.non_cacheable.state(index) != Some(NonCacheableState::NonCacheable) {
-            // Only the live state may start a restore; anything else keeps the
-            // range out of use for good.
-            self.non_cacheable
-                .set_state(index, NonCacheableState::Quarantined);
-            return None;
-        }
-        self.non_cacheable
-            .set_state(index, NonCacheableState::Switching);
-        Some(index)
+        self.non_cacheable.claim_restore(vaddr, paddr, size)
     }
 
     /// Moves one record to its new state under the address-space lock.
@@ -761,12 +771,15 @@ impl AddrSpace {
                 "physical page list contains an unaligned frame",
             ));
         }
-        // The list carries the frames themselves, so the guard sees the real
-        // physical pages of every entry instead of an interval.
-        let mut checked = start;
-        for page in pages {
-            self.reject_non_cacheable_mutation(checked, PAGE_SIZE_4K, Some(*page))?;
-            checked += PAGE_SIZE_4K;
+        // Only a kernel address space with a recorded run pays for the scan, and
+        // the list carries the frames themselves, so the guard sees the real
+        // physical pages of every entry instead of one interval.
+        if !self.non_cacheable.is_empty() {
+            let mut checked = start;
+            for page in pages {
+                self.reject_non_cacheable_mutation(checked, PAGE_SIZE_4K, Some(*page))?;
+                checked += PAGE_SIZE_4K;
+            }
         }
 
         let mut gather = TlbGather::new();
@@ -1510,6 +1523,52 @@ mod tests {
             ),
             RecordInsertion::Rejected(_)
         ));
+    }
+
+    #[test]
+    fn restore_claim_only_accepts_a_live_record() {
+        let mut table = NonCacheableTable::default();
+        let run = record(RUN, PHYS, PAGE_SIZE_4K, NonCacheableState::Switching);
+        let index = record_run(&mut table, run);
+        let untouched = record(
+            RUN + 0x10_0000,
+            PHYS + 0x10_0000,
+            PAGE_SIZE_4K,
+            NonCacheableState::NonCacheable,
+        );
+        let untouched_index = record_run(&mut table, untouched);
+
+        // A live record is claimed and marked as switching.
+        table.set_state(index, NonCacheableState::NonCacheable);
+        assert_eq!(
+            table.claim_restore(run.vaddr, run.paddr, run.size),
+            Some(index)
+        );
+        assert_eq!(table.state(index), Some(NonCacheableState::Switching));
+
+        // A record that is not live cannot start a restore: it is quarantined
+        // rather than reused, and no other range is touched.
+        assert_eq!(table.claim_restore(run.vaddr, run.paddr, run.size), None);
+        assert_eq!(table.state(index), Some(NonCacheableState::Quarantined));
+        assert_eq!(
+            table.state(untouched_index),
+            Some(NonCacheableState::NonCacheable)
+        );
+
+        // A range without a record reports the invariant violation and leaves the
+        // surviving records alone.
+        assert_eq!(
+            table.claim_restore(
+                VirtAddr::from_usize(0x1000),
+                PhysAddr::from_usize(0x2000),
+                PAGE_SIZE_4K,
+            ),
+            None
+        );
+        assert_eq!(
+            table.state(untouched_index),
+            Some(NonCacheableState::NonCacheable)
+        );
     }
 
     #[test]
