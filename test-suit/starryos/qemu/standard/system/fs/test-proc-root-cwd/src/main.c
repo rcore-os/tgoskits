@@ -269,6 +269,223 @@ static int assert_symlink(const char *path)
     return 0;
 }
 
+static int assert_cwd_matches(const char *expected, const char *context)
+{
+    char buf[PATH_MAX];
+    char cwd[PATH_MAX];
+
+    if (getcwd(cwd, sizeof(cwd)) == NULL) {
+        fprintf(stderr, "FAIL: %s: getcwd: %s\n", context, strerror(errno));
+        return -1;
+    }
+    if (strcmp(cwd, expected) != 0) {
+        fprintf(stderr, "FAIL: %s: getcwd='%s' (expected '%s')\n", context, cwd, expected);
+        return -1;
+    }
+    if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) return -1;
+    if (strcmp(buf, expected) != 0) {
+        fprintf(stderr, "FAIL: %s: /proc/self/cwd -> '%s' (expected '%s')\n",
+                context, buf, expected);
+        return -1;
+    }
+    return 0;
+}
+
+static int test_fchdir_unprivileged_eacces(const char *nox_path, const char *expected_cwd)
+{
+    if (geteuid() == 0) {
+        if (setgid(65534) != 0 || setuid(65534) != 0) {
+            perror("FAIL: drop privileges for fchdir EACCES check");
+            return 1;
+        }
+    }
+
+    int fd = open(nox_path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) {
+        perror("FAIL: open non-executable dir O_RDONLY|O_DIRECTORY");
+        return 1;
+    }
+    errno = 0;
+    long ret = syscall(SYS_fchdir, fd);
+    int saved_errno = errno;
+    close(fd);
+    if (ret != -1 || saved_errno != EACCES) {
+        fprintf(stderr, "FAIL: fchdir(0444 dir) returned %ld errno=%d (expected -1 EACCES)\n",
+                ret, saved_errno);
+        return 1;
+    }
+
+    int path_fd = open(nox_path, O_PATH | O_DIRECTORY);
+    if (path_fd < 0) {
+        perror("FAIL: open non-executable dir O_PATH|O_DIRECTORY");
+        return 1;
+    }
+    errno = 0;
+    ret = syscall(SYS_fchdir, path_fd);
+    saved_errno = errno;
+    close(path_fd);
+    if (ret != -1 || saved_errno != EACCES) {
+        fprintf(stderr,
+                "FAIL: fchdir(O_PATH 0444 dir) returned %ld errno=%d (expected -1 EACCES)\n",
+                ret, saved_errno);
+        return 1;
+    }
+
+    if (assert_cwd_matches(expected_cwd, "after failed fchdir EACCES") < 0) return 1;
+    return 0;
+}
+
+static int test_fchdir(void)
+{
+    char base[] = "/tmp/starry-fchdir-XXXXXX";
+    if (mkdtemp(base) == NULL) {
+        perror("FAIL: mkdtemp for fchdir");
+        return 1;
+    }
+
+    int failed = 0;
+    int reg_fd = -1;
+    int reg_path_fd = -1;
+    int sub_fd = -1;
+    int base_path_fd = -1;
+    char sub[PATH_MAX];
+    char nox[PATH_MAX];
+    char reg[PATH_MAX];
+
+    snprintf(sub, sizeof(sub), "%s/sub", base);
+    snprintf(nox, sizeof(nox), "%s/nox", base);
+    snprintf(reg, sizeof(reg), "%s/reg", base);
+
+    if (chmod(base, 0755) != 0 || mkdir(sub, 0755) != 0 || mkdir(nox, 0444) != 0
+        || chmod(nox, 0444) != 0) {
+        perror("FAIL: prepare fchdir test directories");
+        failed = 1;
+        goto cleanup;
+    }
+    reg_fd = open(reg, O_CREAT | O_RDWR, 0644);
+    if (reg_fd < 0) {
+        perror("FAIL: create fchdir test file");
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (assert_cwd_matches("/", "before fchdir tests") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    errno = 0;
+    if (syscall(SYS_fchdir, AT_FDCWD) != -1 || errno != EBADF) {
+        fprintf(stderr, "FAIL: fchdir(AT_FDCWD) expected EBADF, got errno=%d\n", errno);
+        failed = 1;
+        goto cleanup;
+    }
+    errno = 0;
+    if (syscall(SYS_fchdir, -1) != -1 || errno != EBADF) {
+        fprintf(stderr, "FAIL: fchdir(-1) expected EBADF, got errno=%d\n", errno);
+        failed = 1;
+        goto cleanup;
+    }
+    errno = 0;
+    if (syscall(SYS_fchdir, reg_fd) != -1 || errno != ENOTDIR) {
+        fprintf(stderr, "FAIL: fchdir(regular file) expected ENOTDIR, got errno=%d\n", errno);
+        failed = 1;
+        goto cleanup;
+    }
+    reg_path_fd = open(reg, O_PATH);
+    if (reg_path_fd < 0) {
+        perror("FAIL: open regular file O_PATH");
+        failed = 1;
+        goto cleanup;
+    }
+    errno = 0;
+    if (syscall(SYS_fchdir, reg_path_fd) != -1 || errno != ENOTDIR) {
+        fprintf(stderr, "FAIL: fchdir(O_PATH regular file) expected ENOTDIR, got errno=%d\n",
+                errno);
+        failed = 1;
+        goto cleanup;
+    }
+    if (assert_cwd_matches("/", "after rejected fchdir calls") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    sub_fd = open(sub, O_RDONLY | O_DIRECTORY);
+    if (sub_fd < 0) {
+        perror("FAIL: open sub directory");
+        failed = 1;
+        goto cleanup;
+    }
+    if (syscall(SYS_fchdir, sub_fd) != 0) {
+        perror("FAIL: fchdir(sub_fd)");
+        failed = 1;
+        goto cleanup;
+    }
+    if (assert_cwd_matches(sub, "after fchdir(O_RDONLY|O_DIRECTORY)") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        _exit(assert_cwd_matches(sub, "forked child after fchdir") < 0 ? 1 : 0);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child
+        || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: forked child did not observe updated /proc/self/cwd\n");
+        failed = 1;
+        goto cleanup;
+    }
+
+    base_path_fd = open(base, O_PATH | O_DIRECTORY);
+    if (base_path_fd < 0) {
+        perror("FAIL: open base O_PATH|O_DIRECTORY");
+        failed = 1;
+        goto cleanup;
+    }
+    if (syscall(SYS_fchdir, base_path_fd) != 0) {
+        perror("FAIL: fchdir(O_PATH|O_DIRECTORY)");
+        failed = 1;
+        goto cleanup;
+    }
+    if (assert_cwd_matches(base, "after fchdir(O_PATH|O_DIRECTORY)") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    fflush(NULL);
+    child = fork();
+    if (child == 0) {
+        _exit(test_fchdir_unprivileged_eacces(nox, base));
+    }
+    status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child
+        || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: fchdir EACCES permission check failed\n");
+        failed = 1;
+        goto cleanup;
+    }
+    printf("INFO: fchdir validates fd/type/permission and updates /proc/self/cwd\n");
+
+cleanup:
+    if (reg_fd >= 0) close(reg_fd);
+    if (reg_path_fd >= 0) close(reg_path_fd);
+    if (sub_fd >= 0) close(sub_fd);
+    if (base_path_fd >= 0) close(base_path_fd);
+    if (chdir("/") != 0) {
+        perror("FAIL: restore cwd to / after fchdir tests");
+        failed = 1;
+    }
+    unlink(reg);
+    chmod(nox, 0755);
+    rmdir(nox);
+    rmdir(sub);
+    rmdir(base);
+    return failed;
+}
+
 int main(void)
 {
     char buf[PATH_MAX];
@@ -330,6 +547,7 @@ int main(void)
     }
     printf("INFO: after chdir(/), /proc/self/cwd -> /\n");
 
+    if (test_fchdir() != 0) return 1;
     if (test_chroot_cwd() != 0) return 1;
     printf("TEST_PROC_ROOT_CWD_PASSED\n");
     return 0;

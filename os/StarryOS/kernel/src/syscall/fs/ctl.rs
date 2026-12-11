@@ -251,11 +251,21 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
     Ok(0)
 }
 
-pub fn sys_fchdir(dirfd: i32) -> StarryResult<isize> {
+pub fn sys_fchdir(current: &UserTaskRef, dirfd: i32) -> StarryResult<isize> {
     debug!("sys_fchdir <= dirfd: {dirfd}");
 
-    let entry = with_fs(dirfd, |fs| Ok(fs.current_dir().clone()))?;
-    current_fs_context().lock().set_current_dir(entry)?;
+    let dir = Directory::from_fd(dirfd)?;
+    let entry = dir.inner().clone();
+    let thread = current.as_thread();
+    let credentials = thread.cred();
+    let policy = PosixCredPolicy(&credentials);
+    FsContext::check_permission(&entry, &policy, NodePermission::OTHER_EXEC)?;
+
+    let cwd = entry.absolute_path()?.to_string();
+    let fs_context = current_fs_context();
+    let mut fs = fs_context.lock();
+    fs.set_current_dir(entry)?;
+    thread.proc_data.set_cwd_path(cwd);
     Ok(0)
 }
 
