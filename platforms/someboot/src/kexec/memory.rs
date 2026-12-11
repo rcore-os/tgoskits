@@ -1,0 +1,311 @@
+//! Physical ownership carried by the kexec record, separate from its wire format.
+
+use super::{
+    KexecBootInfo, KexecError, MAX_MAP_ENTRIES, MAX_RECLAIM_RANGES, MapEntry, WINDOW_SIZE,
+    map_kind::{BOOT_DATA, FREE, KIMAGE, PER_CPU, RECLAIMABLE, RESERVED},
+};
+use crate::{
+    boot_cell::BootCell,
+    boot_resources::PhysicalRange,
+    consts::PAGE_SIZE,
+    handoff::{memory::BootMap, protocol::MemoryRegion},
+    mem::{MemoryDescriptor, MemoryType},
+};
+
+// The original boot map stays immutable once published. Only an acknowledged
+// allocator transfer authorizes reclassifying a retired range on a later hop.
+static TRANSFERRED: BootCell<Option<u32>> = BootCell::new(None);
+const _: () = assert!(MAX_RECLAIM_RANGES <= u32::BITS as usize);
+
+type Map = BootMap<MAX_MAP_ENTRIES>;
+
+impl KexecBootInfo {
+    /// Reserves the target allocations in the current boot map. The caller
+    /// must hold the image, window, trampoline and optional initrd allocations
+    /// and supply only a completed allocator receipt for the previous initrd.
+    pub fn prepare_memory_map(
+        &mut self,
+        window: PhysicalRange,
+        trampoline: PhysicalRange,
+        reclaimed_initrd: Option<PhysicalRange>,
+    ) -> Result<(), KexecError> {
+        let mut map = boot_map(crate::mem::memory_map())?;
+        if let (Some(record), Some(transferred)) = (super::record(), *TRANSFERRED) {
+            for (index, range) in record.reclaim_ranges().enumerate() {
+                if transferred & (1 << index) != 0 {
+                    assign(&mut map, range, FREE, |kind| kind == RECLAIMABLE)?;
+                }
+            }
+        }
+        if let Some(range) = reclaimed_initrd {
+            // The cold firmware path uses Reserved for an archive cut from Free;
+            // the receipt, not the descriptor kind, proves that it was returned.
+            assign(&mut map, range, FREE, |kind| {
+                matches!(kind, BOOT_DATA | RESERVED)
+            })?;
+        }
+        self.reserve_allocations(map, window, trampoline)
+    }
+
+    fn reserve_allocations(
+        &mut self,
+        mut map: Map,
+        window: PhysicalRange,
+        trampoline: PhysicalRange,
+    ) -> Result<(), KexecError> {
+        if window.len != WINDOW_SIZE as u64 {
+            return Err(KexecError::InvalidField);
+        }
+        assign(&mut map, self.image, KIMAGE, |kind| kind == FREE)?;
+        assign(&mut map, window, RECLAIMABLE, |kind| kind == FREE)?;
+        assign(&mut map, trampoline, RECLAIMABLE, |kind| kind == FREE)?;
+        if self.initrd.len != 0 {
+            let pages = page_cover(self.initrd).ok_or(KexecError::InvalidField)?;
+            assign(&mut map, pages, BOOT_DATA, |kind| kind == FREE)?;
+        }
+        // Someboot's saved FDT occupies part of the early boot allocation;
+        // the containing pages stay protected even if the blob is unaligned.
+        let fdt = page_cover(self.fdt).ok_or(KexecError::InvalidField)?;
+        assign(&mut map, fdt, RESERVED, |kind| {
+            matches!(kind, BOOT_DATA | RESERVED)
+        })?;
+        // Each contiguous retirement overlay introduces at most two boundaries.
+        if map.len + 2 * MAX_RECLAIM_RANGES > MAX_MAP_ENTRIES {
+            return Err(KexecError::Capacity);
+        }
+        self.store_map(&map);
+        Ok(())
+    }
+
+    /// Seals the final disjoint snapshot of pages the old executor still uses.
+    /// The snapshot includes the reserved window and trampoline. No heap
+    /// allocation is performed; on failure the caller must not enter the target.
+    pub fn seal_memory_map(&mut self, ranges: &[PhysicalRange]) -> Result<(), KexecError> {
+        if ranges.len() > MAX_RECLAIM_RANGES {
+            return Err(KexecError::Capacity);
+        }
+        let mut map = Map::from_iter(self.entries().iter().map(|entry| MemoryRegion {
+            range: entry.range(),
+            kind: entry.kind,
+            reserved: 0,
+        }))
+        .map_err(|_| KexecError::Capacity)?;
+        let initrd = page_cover(self.initrd);
+        for (index, &range) in ranges.iter().enumerate() {
+            if self.image.overlaps(range)
+                || initrd.is_some_and(|initrd| initrd.overlaps(range))
+                || ranges[..index]
+                    .iter()
+                    .any(|previous| previous.overlaps(range))
+            {
+                return Err(KexecError::InvalidField);
+            }
+            assign(&mut map, range, RECLAIMABLE, |kind| {
+                matches!(kind, FREE | KIMAGE | BOOT_DATA | PER_CPU | RECLAIMABLE)
+            })?;
+        }
+        self.reclaim_len = 0;
+        for &range in ranges {
+            self.push_reclaim(range)?;
+        }
+        self.store_map(&map);
+        Ok(())
+    }
+
+    fn store_map(&mut self, map: &Map) {
+        self.map_len = map.len as u32;
+        for (entry, region) in self.map.iter_mut().zip(&map.regions[..map.len]) {
+            *entry = MapEntry {
+                start: region.range.start,
+                len: region.range.len,
+                kind: region.kind,
+                reserved: 0,
+            };
+        }
+    }
+
+    pub(super) fn entries(&self) -> &[MapEntry] {
+        &self.map[..self.map_len as usize]
+    }
+
+    fn reclaim_ranges(&self) -> impl Iterator<Item = PhysicalRange> + '_ {
+        self.reclaim[..self.reclaim_len as usize]
+            .iter()
+            .map(|range| PhysicalRange::new(range.start, range.len))
+    }
+
+    pub(super) fn validate_memory_map(&self) -> Result<(), KexecError> {
+        let entries = self.entries();
+        if entries
+            .iter()
+            .any(|entry| !entry.range().valid() || entry.kind > RECLAIMABLE || entry.reserved != 0)
+            || entries
+                .windows(2)
+                .any(|pair| pair[0].range().end().unwrap() > pair[1].start)
+            || !self.covers(self.image, KIMAGE)
+            || !page_aligned(self.image)
+            || !page_cover(self.fdt).is_some_and(|range| self.covers(range, RESERVED))
+            || (self.initrd.len != 0
+                && (!self.initrd.start.is_multiple_of(PAGE_SIZE as u64)
+                    || !page_cover(self.initrd).is_some_and(|range| self.covers(range, BOOT_DATA))))
+        {
+            return Err(KexecError::InvalidField);
+        }
+        for (index, range) in self.reclaim_ranges().enumerate() {
+            if !page_aligned(range)
+                || !self.covers(range, RECLAIMABLE)
+                || self
+                    .reclaim_ranges()
+                    .take(index)
+                    .any(|previous| previous.overlaps(range))
+            {
+                return Err(KexecError::InvalidField);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_window(&self, window: PhysicalRange) -> Result<(), KexecError> {
+        if self.covers(window, RECLAIMABLE)
+            && self.reclaim_ranges().any(|range| range.contains(window))
+        {
+            Ok(())
+        } else {
+            Err(KexecError::InvalidField)
+        }
+    }
+
+    fn covers(&self, range: PhysicalRange, kind: u32) -> bool {
+        let Some(end) = range.end() else { return false };
+        let mut cursor = range.start;
+        for entry in self.entries() {
+            let entry_end = entry.start + entry.len;
+            if entry_end <= cursor {
+                continue;
+            }
+            if entry.start > cursor || entry.kind != kind {
+                return false;
+            }
+            if entry_end >= end {
+                return true;
+            }
+            cursor = entry_end;
+        }
+        false
+    }
+}
+
+/// Offers only verified, retired hot-boot ranges to the normal allocator, once.
+/// Return `true` from `transfer` only if the complete range has been transferred
+/// (including any bytes used by allocator metadata). A rejection stays reserved.
+/// A cold boot owns no such ranges.
+///
+/// # Safety
+/// The primary CPU must have installed this image's stack, page tables, exception
+/// vectors and CPU-local state. Call before starting any other CPU or publishing
+/// runtime state, after initializing the allocator with only Free regions. The
+/// callback must not reenter this operation or start runtime consumers.
+pub unsafe fn complete_boot_takeover(mut transfer: impl FnMut(PhysicalRange) -> bool) {
+    let Some(record) = super::record() else {
+        return;
+    };
+    if TRANSFERRED.is_some() {
+        return;
+    }
+    let mut transferred = 0u32;
+    for (index, range) in record.reclaim_ranges().enumerate() {
+        let pages = range.start as usize..range.end().unwrap() as usize;
+        if !crate::mem::covers_range(
+            crate::mem::memory_map(),
+            &pages,
+            MemoryType::BootReclaimable,
+        ) {
+            log::error!(
+                "kexec retained {:#x}+{:#x}: no exclusive boot ownership",
+                range.start,
+                range.len
+            );
+        } else if transfer(range) {
+            transferred |= 1 << index;
+        }
+    }
+    // SAFETY: the same BSP still owns initialization; never mutate after boot.
+    unsafe { TRANSFERRED.update(|slot| *slot = Some(transferred)) };
+}
+
+fn boot_map(descriptors: &[MemoryDescriptor]) -> Result<Map, KexecError> {
+    Map::from_iter(descriptors.iter().map(|entry| MemoryRegion {
+        range: PhysicalRange::new(entry.physical_start as u64, entry.size_in_bytes as u64),
+        kind: super::memory_kind(entry.memory_type),
+        reserved: 0,
+    }))
+    .map_err(|_| KexecError::Capacity)
+}
+
+fn assign(
+    map: &mut Map,
+    range: PhysicalRange,
+    kind: u32,
+    owned: impl Fn(u32) -> bool,
+) -> Result<(), KexecError> {
+    if !range.valid() || range.start == 0 || !page_aligned(range) {
+        return Err(KexecError::InvalidField);
+    }
+    map.assign_if(range, kind, owned)
+        .map_err(|_| KexecError::InvalidField)
+}
+
+fn page_aligned(range: PhysicalRange) -> bool {
+    range.start.is_multiple_of(PAGE_SIZE as u64) && range.len.is_multiple_of(PAGE_SIZE as u64)
+}
+
+pub(super) fn page_cover(range: PhysicalRange) -> Option<PhysicalRange> {
+    if !range.valid() || range.start == 0 {
+        return None;
+    }
+    let page = PAGE_SIZE as u64;
+    let start = range.start & !(page - 1);
+    let end = range.end()?.checked_next_multiple_of(page)?;
+    Some(PhysicalRange::new(start, end - start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unowned_or_overlapping_window_before_publishing_map() {
+        let mut record = KexecBootInfo::empty();
+        record.image = PhysicalRange::new(0x2000, 0x1000);
+        record.fdt = PhysicalRange::new(0x8000, 0x80);
+        let descriptors = [
+            MemoryDescriptor::new_with_range(0x1000..0x5000, MemoryType::Free),
+            MemoryDescriptor::new_with_range(0x5000..0x6000, MemoryType::Reserved),
+            MemoryDescriptor::new_with_range(0x6000..0x8000, MemoryType::Free),
+            MemoryDescriptor::new_with_range(0x8000..0x9000, MemoryType::BootData),
+        ];
+        let trampoline = PhysicalRange::new(0x6000, 0x1000);
+        for start in [0x1000, 0x4000, 0x4800, 0x7000] {
+            assert_eq!(
+                record.reserve_allocations(
+                    boot_map(&descriptors).unwrap(),
+                    PhysicalRange::new(start, 0x2000),
+                    trampoline
+                ),
+                Err(KexecError::InvalidField)
+            );
+            assert!(record.entries().is_empty());
+        }
+        let window = PhysicalRange::new(0x3000, 0x2000);
+        record
+            .reserve_allocations(boot_map(&descriptors).unwrap(), window, trampoline)
+            .unwrap();
+        assert_eq!(
+            record.seal_memory_map(&[PhysicalRange::new(0x4000, 0x2000)]),
+            Err(KexecError::InvalidField)
+        );
+        record.seal_memory_map(&[window, trampoline]).unwrap();
+        assert!(record.validate_window(window).is_ok());
+        assert!(record.covers(PhysicalRange::new(0x5000, 0x1000), RESERVED));
+    }
+}

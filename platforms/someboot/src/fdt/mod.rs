@@ -32,6 +32,7 @@ pub fn fdt_addr_phys() -> Option<usize> {
     Some(fdt_addr)
 }
 
+#[cfg(any(efi, target_arch = "loongarch64", test))]
 pub(crate) fn set_fdt_addr_phys_if_valid(fdt_addr: usize) -> bool {
     if fdt_addr == 0 {
         return false;
@@ -47,6 +48,30 @@ pub(crate) fn set_fdt_addr_phys_if_valid(fdt_addr: usize) -> bool {
     unsafe {
         FDT_ADDR = fdt_addr;
     }
+    true
+}
+
+/// Installs the FDT without letting its header extend the supplied bounds.
+///
+/// # Safety
+/// `range` must cover immutable, readable bytes under the current boot mapping
+/// and remain reserved until the primary CPU makes its private copy.
+pub(crate) unsafe fn install_hot_fdt(range: crate::boot_resources::PhysicalRange) -> bool {
+    let size = range.len as usize;
+    if !(core::mem::size_of::<fdt_raw::Header>()..=MAX_FDT_SIZE).contains(&size) {
+        return false;
+    }
+    let ptr = phys_to_virt(range.start as usize);
+    // SAFETY: the caller proved this entire range readable, not just its header.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr.cast_const(), size) };
+    let Ok(fdt) = fdt_raw::Fdt::from_bytes(bytes) else {
+        return false;
+    };
+    if fdt.header().totalsize as usize != size {
+        return false;
+    }
+    // SAFETY: the hot entry is the only writer before platform publication.
+    unsafe { FDT_ADDR = range.start as usize };
     true
 }
 
@@ -148,6 +173,15 @@ fn cpu_id_list_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> impl Iterator<Item = usize
 
 pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
     Some(cpu_id_list_from_fdt(fdt_base()?))
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn has_single_boot_cpu() -> bool {
+    let Some(fdt) = fdt_base() else { return false };
+    let mut cpus = cpu_nodes_from_fdt(fdt);
+    cpus.next()
+        .is_some_and(|cpu| cpu.reg().and_then(|mut regs| regs.next()).is_some())
+        && cpus.next().is_none()
 }
 
 pub fn platform_name() -> Option<&'static str> {

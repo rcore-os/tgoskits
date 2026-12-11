@@ -108,7 +108,9 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
 /// not sleep, allocate or use runtime services. A returning entry resets the
 /// machine; the stopped runtime is never resumed.
 #[cfg(feature = "uspace")]
-pub unsafe fn enter_uspace(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
+pub unsafe fn enter_uspace<E: core::fmt::Display>(
+    enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot) -> Result<(), E>,
+) -> ! {
     if crate::hal::cpu_num() != 1 {
         reset_with_error("unsupported kexec runtime configuration");
     }
@@ -153,11 +155,21 @@ pub unsafe fn enter_uspace(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) 
     if let Err(error) = crate::thread::snapshot_current_execution(&mut context) {
         reset_with_error(error);
     }
-    // The user page tables are dead once this CPU switches to the kernel root
-    // for the terminal trampoline, so they need no reclaim reservation. The
-    // stack/TLS owners above remain reachable until that switch and are listed
-    // for the receiver's allocator.
-    enter(context);
+    // The syscall's user root is no longer reachable after switching to the
+    // kernel root. Keep every table frame that the trampoline can still walk.
+    ax_mm::install_kernel_page_table();
+    match ax_mm::visit_active_table_frames(|frame, bytes| {
+        context.protect(ax_hal::boot::PhysicalRange::new(
+            frame.as_usize() as u64,
+            bytes as u64,
+        ))
+    }) {
+        Ok(Ok(())) => {}
+        _ => reset_with_error("cannot snapshot kexec kernel table frames"),
+    }
+    if let Err(error) = enter(context) {
+        reset_with_error(error);
+    }
     crate::hal::power::system_reset()
 }
 

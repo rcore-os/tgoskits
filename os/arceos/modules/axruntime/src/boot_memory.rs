@@ -42,32 +42,41 @@ pub(crate) fn init_allocator() {
     }
 }
 
-/// Transfers ranges inherited from a previous kexec execution context.
-///
-/// The hot receiver marks the outgoing image, stack and page tables as
-/// `BootReclaimable`, so the boot allocator never used them. They become normal
-/// RAM only after this kernel installed its own stack, page tables and CPU-local
-/// state.
+/// Transfers inherited pages only after the receiver replaces its CPU state.
 #[cfg(all(feature = "paging", not(any(test, feature = "host-test"))))]
 pub(crate) fn reclaim_kexec_memory() {
-    for range in ax_hal::boot::kexec_reclaim_ranges() {
-        if range.len == 0 {
-            continue;
-        }
-        let paddr = ax_hal::mem::PhysAddr::from(range.start as usize);
-        let vaddr = ax_hal::mem::phys_to_virt(paddr);
-        // SAFETY: `enter_uspace` snapshotted exactly the ranges still reachable
-        // by the stopped caller, and the receiver replaced every active one
-        // before reaching this point.
-        match unsafe { ax_alloc::global_add_memory_compact(vaddr.as_usize(), range.len as usize) } {
-            Ok(managed) => info!(
+    // SAFETY: this primary CPU has bound its own stack, vectors, page tables
+    // and CPU-local state. The scheduler and secondary CPUs have not started.
+    unsafe { ax_hal::boot::complete_kexec_boot_takeover(reclaim_range) };
+}
+
+#[cfg(all(feature = "paging", not(any(test, feature = "host-test"))))]
+fn reclaim_range(range: ax_hal::boot::PhysicalRange) -> bool {
+    let paddr = ax_hal::mem::PhysAddr::from(range.start as usize);
+    let vaddr = ax_hal::mem::phys_to_virt(paddr);
+    // SAFETY: the takeover offers each disjoint mapped range once, after
+    // verifying that it was excluded from the receiver's initial allocator.
+    match unsafe { ax_alloc::global_add_memory_compact(vaddr.as_usize(), range.len as usize) } {
+        Ok(managed) if managed != 0 => {
+            info!(
                 "kexec reclaimed {managed} of {} bytes at {:#x}",
                 range.len, range.start
-            ),
-            Err(error) => error!(
+            );
+            true
+        }
+        Ok(_) => {
+            warn!(
+                "kexec retained {:#x}+{:#x}: allocator metadata does not fit",
+                range.start, range.len
+            );
+            false
+        }
+        Err(error) => {
+            warn!(
                 "kexec retained {:#x}+{:#x}: {error:?}",
                 range.start, range.len
-            ),
+            );
+            false
         }
     }
 }

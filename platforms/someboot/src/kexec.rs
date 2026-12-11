@@ -30,12 +30,15 @@
 //!     cmdline_len bytes of printable ASCII
 //! ```
 
+mod memory;
+
 use core::mem::size_of;
+
+pub use memory::complete_boot_takeover;
 
 use crate::{
     boot_cell::BootCell,
     boot_resources::PhysicalRange,
-    consts::PAGE_SIZE,
     mem::{MemoryDescriptor, MemoryType},
 };
 
@@ -114,6 +117,10 @@ pub struct MapEntry {
 }
 
 impl MapEntry {
+    fn range(&self) -> PhysicalRange {
+        PhysicalRange::new(self.start, self.len)
+    }
+
     const EMPTY: Self = Self {
         start: 0,
         len: 0,
@@ -213,12 +220,18 @@ impl KexecBootInfo {
     }
 
     pub fn encoded_len(&self) -> Result<usize, KexecError> {
+        if self.map_len as usize > MAX_MAP_ENTRIES
+            || self.reclaim_len as usize > MAX_RECLAIM_RANGES
+            || self.cmdline_len as usize > MAX_CMDLINE
+        {
+            return Err(KexecError::InvalidSize);
+        }
         let size = HEADER_SIZE
             .checked_add(self.map_len as usize * MAP_ENTRY_SIZE)
             .and_then(|size| size.checked_add(self.reclaim_len as usize * RECLAIM_ENTRY_SIZE))
             .and_then(|size| size.checked_add(self.cmdline_len as usize))
             .ok_or(KexecError::InvalidSize)?;
-        if size > WINDOW_SIZE || self.map_len as usize > MAX_MAP_ENTRIES {
+        if size > WINDOW_SIZE {
             return Err(KexecError::InvalidSize);
         }
         Ok(size)
@@ -230,6 +243,7 @@ impl KexecBootInfo {
             return Err(KexecError::InvalidSize);
         }
         let size = self.encoded_len()?;
+        self.validate()?;
         window[..WINDOW_SIZE].fill(0);
         put_u64(window, 0, RECORD_MAGIC);
         put_u32(window, 8, RECORD_VERSION);
@@ -346,7 +360,7 @@ impl KexecBootInfo {
         {
             return Err(KexecError::InvalidField);
         }
-        if self.rela.len != 0 && self.rela.len % 24 != 0 {
+        if self.rela.len != 0 && (self.rela.len % 24 != 0 || !self.rela.start.is_multiple_of(8)) {
             return Err(KexecError::InvalidField);
         }
         if self.rela.len != 0
@@ -358,19 +372,7 @@ impl KexecBootInfo {
         if self.initrd.len != 0 && !range_valid(self.initrd.start, self.initrd.len) {
             return Err(KexecError::InvalidField);
         }
-        for entry in &self.map[..self.map_len as usize] {
-            if entry.len == 0
-                || entry.start.checked_add(entry.len).is_none()
-                || entry.kind > map_kind::RECLAIMABLE
-            {
-                return Err(KexecError::InvalidField);
-            }
-        }
-        for range in &self.reclaim[..self.reclaim_len as usize] {
-            if !range_valid(range.start, range.len) {
-                return Err(KexecError::InvalidField);
-            }
-        }
+        self.validate_memory_map()?;
         if !self.cmdline[..self.cmdline_len as usize]
             .iter()
             .all(|byte| valid_cmdline_byte(*byte))
@@ -422,7 +424,6 @@ const _: () = assert!(size_of::<MapEntry>() == MAP_ENTRY_SIZE);
 const _: () = assert!(size_of::<ReclaimRange>() == RECLAIM_ENTRY_SIZE);
 
 static HOT_RECORD: BootCell<Option<KexecBootInfo>> = BootCell::new(None);
-static HOT_WINDOW: BootCell<usize> = BootCell::new(0);
 
 /// Prechecks the handoff header and returns the validated RELA physical start
 /// without reading any global or GOT-backed value. Zero means rejection; a
@@ -463,6 +464,17 @@ pub unsafe extern "C" fn precheck_hot_relocations(window_paddr: usize) -> u64 {
     if !(HEADER_SIZE..=WINDOW_SIZE).contains(&size) {
         return INVALID;
     }
+    let cmdline_len = read_u32!(20) as usize;
+    let map_len = read_u32!(96) as usize;
+    let reclaim_len = read_u32!(100) as usize;
+    if cmdline_len > MAX_CMDLINE || map_len > MAX_MAP_ENTRIES || reclaim_len > MAX_RECLAIM_RANGES {
+        return INVALID;
+    }
+    if size
+        != HEADER_SIZE + map_len * MAP_ENTRY_SIZE + reclaim_len * RECLAIM_ENTRY_SIZE + cmdline_len
+    {
+        return INVALID;
+    }
 
     let image_start = read_u64!(24);
     let image_len = read_u64!(32);
@@ -479,7 +491,11 @@ pub unsafe extern "C" fn precheck_hot_relocations(window_paddr: usize) -> u64 {
         let Some(rela_end) = rela_start.checked_add(rela_len) else {
             return INVALID;
         };
-        if rela_len % 24 != 0 || rela_start < image_start || rela_end > image_end {
+        if rela_len % 24 != 0
+            || rela_start % 8 != 0
+            || rela_start < image_start
+            || rela_end > image_end
+        {
             return INVALID;
         }
     }
@@ -507,12 +523,14 @@ pub unsafe fn receive(window_paddr: usize) -> Result<(), KexecError> {
     // identity in the current address space and owned by the outgoing kernel.
     let window = unsafe { core::slice::from_raw_parts(window_paddr as *const u8, WINDOW_SIZE) };
     let record = KexecBootInfo::decode(window)?;
-    if record.fdt.len == 0 || !crate::fdt::set_fdt_addr_phys_if_valid(record.fdt.start as usize) {
+    record.validate_window(PhysicalRange::new(window_paddr as u64, WINDOW_SIZE as u64))?;
+    // SAFETY: the decoded map proved FDT ownership, and the handoff contract
+    // guarantees immutable access to every byte of that reserved blob.
+    if !unsafe { crate::fdt::install_hot_fdt(record.fdt) } {
         return Err(KexecError::InvalidField);
     }
     // SAFETY: the boot CPU publishes the decoded record before any consumer.
     unsafe {
-        HOT_WINDOW.update(|slot| *slot = window_paddr);
         HOT_RECORD.update(|slot| *slot = Some(record));
     }
     Ok(())
@@ -542,17 +560,62 @@ pub fn fdt() -> PhysicalRange {
     record().map_or(PhysicalRange::new(0, 0), |record| record.fdt)
 }
 
-/// Releases the list of old execution ranges for the runtime allocator.
-///
-/// The returned ranges are owned by the receiver and must be added only after
-/// the new stack, page tables and CPU-local state are installed.
 /// Physical range of the currently running image (including BSS).
 pub fn current_image_range() -> core::ops::Range<usize> {
-    crate::mem::kimage_range()
+    record().map_or_else(crate::mem::kimage_range, |record| {
+        record.image.start as usize..record.image.end().expect("validated image range") as usize
+    })
 }
 
-pub fn take_reclaimable() -> &'static [ReclaimRange] {
-    record().map_or(&[], |record| &record.reclaim[..record.reclaim_len as usize])
+/// Range of the saved FDT used by this kernel, including all blob bytes.
+pub fn current_fdt_range() -> Option<PhysicalRange> {
+    let start = crate::fdt_addr_phys()? as u64;
+    let len = crate::fdt::fdt_base()?.header().totalsize as u64;
+    Some(PhysicalRange::new(start, len))
+}
+
+/// Checks the direct-boot facts visible to a guest, not the emulator's identity.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub fn direct_virt_profile() -> bool {
+    let efi = crate::firmware_system_table().is_some();
+    let single_cpu = crate::fdt::has_single_boot_cpu();
+    let Some(tree) = crate::fdt::fdt_base() else {
+        return false;
+    };
+    let Some(root) = tree.find_by_path("/") else {
+        return false;
+    };
+    // QEMU virt advertises root `compatible = "riscv-virtio"` and keeps the
+    // `riscv-virtio,qemu` spelling in `model` (the banner/platform name).
+    // Accept both so the check follows the compatible property, not the model.
+    let machines: &[&str] = cfg_select! {
+        target_arch = "aarch64" => &["linux,dummy-virt"],
+        target_arch = "riscv64" => &["riscv-virtio,qemu", "riscv-virtio"],
+    };
+    let gic_supported = !cfg!(target_arch = "aarch64")
+        || (crate::fdt::has_compatible("arm,cortex-a15-gic")
+            && !crate::fdt::has_compatible("arm,gic-v3"));
+    !efi && single_cpu && gic_supported && root.compatibles().any(|kind| machines.contains(&kind))
+}
+
+/// Returns each virtio-mmio resource, including invalid declarations as `None`.
+pub fn virtio_mmio_registers() -> Option<impl Iterator<Item = Option<(usize, usize)>>> {
+    let tree = crate::fdt::fdt_base()?;
+    Some(tree.all_nodes().filter_map(|node| {
+        node.compatibles()
+            .any(|name| name == "virtio,mmio")
+            .then(|| {
+                let mut regs = node.reg()?;
+                let reg = regs.next()?;
+                if regs.next().is_some() {
+                    return None;
+                }
+                Some((
+                    usize::try_from(reg.address).ok()?,
+                    usize::try_from(reg.size?).ok()?,
+                ))
+            })
+    }))
 }
 
 /// Physical RAM ranges reported by the hot record.
@@ -597,6 +660,19 @@ fn memory_type(kind: u32) -> MemoryType {
     }
 }
 
+fn memory_kind(memory_type: MemoryType) -> u32 {
+    match memory_type {
+        MemoryType::Free => map_kind::FREE,
+        MemoryType::Ram => map_kind::RAM,
+        MemoryType::KImage => map_kind::KIMAGE,
+        MemoryType::Reserved => map_kind::RESERVED,
+        MemoryType::Mmio => map_kind::MMIO,
+        MemoryType::PerCpuData => map_kind::PER_CPU,
+        MemoryType::BootData => map_kind::BOOT_DATA,
+        MemoryType::BootReclaimable => map_kind::RECLAIMABLE,
+    }
+}
+
 /// Seeds the receiver's boot memory map from the validated hot record.
 ///
 /// Runs once on the boot CPU before the boot allocator starts. A malformed map
@@ -617,51 +693,14 @@ pub fn init_memory_map() -> Option<()> {
         });
     }
 
-    // The record window and platform blob must stay reserved even if the
-    // outgoing map did not describe them.
-    reserve_range(*HOT_WINDOW, WINDOW_SIZE, "kexec handoff window");
-    reserve_range(
-        record.fdt.start as usize,
-        record.fdt.len as usize,
-        "kexec FDT",
-    );
-
-    if record.initrd.len != 0 {
-        let start = record.initrd.start as usize;
-        let len = record.initrd.len as usize;
-        reserve_range(start, len, "kexec initrd");
-        crate::boot_payload::publish(start, start + len, true);
+    if let Some(pages) = memory::page_cover(record.initrd) {
+        crate::boot_payload::publish_inherited(
+            record.initrd.start as usize,
+            record.initrd.end().expect("validated initrd range") as usize,
+            pages,
+        );
     }
     Some(())
-}
-
-fn reserve_range(start: usize, len: usize, what: &str) {
-    if start == 0 || len == 0 {
-        return;
-    }
-    let end = start
-        .checked_add(len)
-        .unwrap_or_else(|| crate::entry::abort_boot(format_args!("{what} range overflows")));
-    let covered = crate::mem::memory_map().iter().any(|entry| {
-        entry.memory_type != MemoryType::Free
-            && entry.physical_start <= start
-            && entry
-                .physical_start
-                .checked_add(entry.size_in_bytes)
-                .is_some_and(|entry_end| end <= entry_end)
-    });
-    if covered {
-        return;
-    }
-    crate::mem::add_memory_descriptor(MemoryDescriptor::new_aligned(
-        start,
-        len,
-        MemoryType::Reserved,
-        PAGE_SIZE,
-    ))
-    .unwrap_or_else(|error| {
-        crate::entry::abort_boot(format_args!("cannot reserve {what}: {error:?}"))
-    });
 }
 
 #[cfg(test)]
@@ -681,14 +720,24 @@ mod tests {
         record
             .set_cmdline(b"console=ttyS0 root=/dev/nvme0n1")
             .unwrap();
-        record
-            .push_map(MapEntry {
-                start: 0x4000_0000,
-                len: 0x1_0000_0000,
-                kind: map_kind::FREE,
-                reserved: 0,
-            })
-            .unwrap();
+        for (range, kind) in [
+            (record.image, map_kind::KIMAGE),
+            (record.initrd, map_kind::BOOT_DATA),
+            (record.fdt, map_kind::RESERVED),
+            (
+                PhysicalRange::new(0x8020_0000, 0x40_0000),
+                map_kind::RECLAIMABLE,
+            ),
+        ] {
+            record
+                .push_map(MapEntry {
+                    start: range.start,
+                    len: range.len,
+                    kind,
+                    reserved: 0,
+                })
+                .unwrap();
+        }
         record
             .push_reclaim(PhysicalRange::new(0x8020_0000, 0x40_0000))
             .unwrap();
@@ -717,6 +766,18 @@ mod tests {
 
         record.encode(&mut window.0).unwrap();
         put_u64(&mut window.0, 48, record.image.start - 1);
+        assert_eq!(call(&mut window.0), 0);
+
+        record.encode(&mut window.0).unwrap();
+        put_u64(&mut window.0, 48, record.rela.start + 1);
+        assert_eq!(call(&mut window.0), 0);
+        assert_eq!(
+            KexecBootInfo::decode(&window.0).unwrap_err(),
+            KexecError::InvalidField
+        );
+
+        record.encode(&mut window.0).unwrap();
+        put_u32(&mut window.0, 96, MAX_MAP_ENTRIES as u32 + 1);
         assert_eq!(call(&mut window.0), 0);
     }
 
@@ -788,18 +849,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_when_full_capacities_exceed_window() {
+    fn accepts_full_capacity_within_the_fixed_window() {
         let mut record = KexecBootInfo::empty();
         record.image = PhysicalRange::new(0x4000_0000, 0x1000);
         record.entry = 0x4000_0000;
-        record.fdt = PhysicalRange::new(0x4f00_0000, 0x1000);
-        record.cmdline_len = MAX_CMDLINE as u32;
+        record.fdt = PhysicalRange::new(0x4000_1000, 0x1000);
+        record.set_cmdline(&[b'x'; MAX_CMDLINE]).unwrap();
         for index in 0..MAX_MAP_ENTRIES {
+            let kind = match index {
+                0 => map_kind::KIMAGE,
+                1 => map_kind::RESERVED,
+                i if i < 2 + MAX_RECLAIM_RANGES => map_kind::RECLAIMABLE,
+                _ => map_kind::FREE,
+            };
             record
                 .push_map(MapEntry {
                     start: 0x4000_0000 + index as u64 * 0x1000,
                     len: 0x1000,
-                    kind: map_kind::FREE,
+                    kind,
                     reserved: 0,
                 })
                 .unwrap();
@@ -807,13 +874,14 @@ mod tests {
         for index in 0..MAX_RECLAIM_RANGES {
             record
                 .push_reclaim(PhysicalRange::new(
-                    0x8000_0000 + index as u64 * 0x1000,
+                    0x4000_2000 + index as u64 * 0x1000,
                     0x1000,
                 ))
                 .unwrap();
         }
         let mut window = [0u8; WINDOW_SIZE];
         assert!(record.encode(&mut window).is_ok());
+        assert!(KexecBootInfo::decode(&window).is_ok());
     }
 
     #[test]

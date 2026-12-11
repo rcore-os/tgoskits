@@ -225,6 +225,16 @@ fn iomap_generic(addr: PhysAddr, size: usize, mem_flags: MappingFlags) -> MmResu
     let mut tb = kernel_aspace().lock_irqsave();
 
     let mapped = if tb.contains_range(virt_aligned, size_aligned) {
+        // Boot and platform code can install an identical linear mapping
+        // before this intent-level request. Replacing it would temporarily
+        // remove a live MMIO route while the address-space lock is held.
+        if tb.translate(virt_aligned).ok() == Some(addr_aligned)
+            && tb
+                .mapping_flags(virt_aligned)
+                .is_ok_and(|mapped| mapped.contains(flags))
+        {
+            return Ok(virt);
+        }
         match tb.map_linear(virt_aligned, addr_aligned, size_aligned, flags) {
             Err(MmError::AlreadyExists) => {
                 tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;

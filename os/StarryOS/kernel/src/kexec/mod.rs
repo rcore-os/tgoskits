@@ -52,6 +52,26 @@ static TRANSACTION: AtomicBool = AtomicBool::new(false);
 static LOAD_STAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static IMAGE: RawSpinLock<Option<Arc<KexecImage>>> = RawSpinLock::new(None);
 
+// An admitted image has no built-in fw_cfg writer or user raw-memory mapping.
+// Once arbitrary module code starts, its MMIO and deferred callbacks cannot be
+// enumerated, even after unload. Only one side may initiate execution first.
+const FIRMWARE_UNTOUCHED: u8 = 0;
+#[cfg(all(feature = "kexec", target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64")))]
+const EXTERNAL_KERNEL_CODE: u8 = 1;
+const FIRMWARE_CLOSED: u8 = 2;
+static FIRMWARE_ACCESS: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(FIRMWARE_UNTOUCHED);
+
+#[cfg(all(feature = "kexec", target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64")))]
+pub(crate) fn admit_module_activation() -> StarryResult<()> {
+    match FIRMWARE_ACCESS.compare_exchange(
+        FIRMWARE_UNTOUCHED, EXTERNAL_KERNEL_CODE, Ordering::AcqRel, Ordering::Acquire,
+    ) {
+        Ok(_) | Err(EXTERNAL_KERNEL_CODE) => Ok(()),
+        Err(_) => Err(ebusy()),
+    }
+}
+
 /// Exclusive load/unload/commit transaction. This is a Linux-style trylock:
 /// callers never wait and report `EBUSY` while another transaction runs.
 struct Transaction;
@@ -81,7 +101,6 @@ struct KexecImage {
     trampoline_paddr: u64,
     #[cfg(target_arch = "aarch64")]
     identity: Option<ax_mm::KexecIdentityPage>,
-    map: Vec<someboot::kexec::MapEntry>,
     boot_info: someboot::kexec::KexecBootInfo,
 }
 
@@ -90,43 +109,24 @@ impl KexecImage {
         physical_address(&self.boot_window)
     }
 
-    fn encode_boot_info(&mut self, reclaim: &[someboot::boot_resources::PhysicalRange]) -> u64 {
-        let window = self.boot_window.as_slice_mut();
-        self.boot_info.reclaim_len = 0;
-        for range in reclaim {
-            overlay_map(
-                &mut self.map,
-                range.start,
-                range.len,
-                someboot::kexec::map_kind::RECLAIMABLE,
-            )
-            .expect("kexec memory map capacity reserved at load");
-            if self.boot_info.push_reclaim(*range).is_err() {
-                // More snapshot ranges than the record budget: release the
-                // range immediately instead of losing it. The receiver's
-                // allocator may reuse it as soon as its own context is live.
-                overlay_map(
-                    &mut self.map,
-                    range.start,
-                    range.len,
-                    someboot::kexec::map_kind::FREE,
-                )
-                .expect("kexec memory map capacity reserved at load");
-            }
-        }
-        self.boot_info.map_len = 0;
-        for entry in &self.map {
-            self.boot_info
-                .push_map(*entry)
-                .expect("validated memory map fits the handoff record");
-        }
-        let size = self
-            .boot_info
-            .encode(window)
-            .unwrap_or_else(|error| panic!("kexec handoff record: {error}"));
-        debug_assert!(size <= someboot::kexec::WINDOW_SIZE);
-        self.boot_window_paddr()
+    fn encode_boot_info(
+        &mut self,
+        reclaim: &[someboot::boot_resources::PhysicalRange],
+    ) -> Result<u64, someboot::kexec::KexecError> {
+        self.boot_info.seal_memory_map(reclaim)?;
+        self.boot_info.encode(self.boot_window.as_slice_mut())?;
+        Ok(self.boot_window_paddr())
     }
+}
+
+#[cfg(not(test))]
+fn reclaimed_initrd() -> Option<someboot::boot_resources::PhysicalRange> {
+    ax_runtime::hal::boot::reclaimed_initramfs()
+}
+
+#[cfg(test)]
+fn reclaimed_initrd() -> Option<someboot::boot_resources::PhysicalRange> {
+    None
 }
 
 fn physical_address(page: &GlobalPage) -> u64 {
@@ -159,7 +159,10 @@ fn ebusy() -> StarryError {
 fn runtime_supported() -> bool {
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
-        if ax_runtime::hal::cpu_num() != 1 || someboot::fdt_addr_phys().is_none() {
+        if ax_runtime::hal::cpu_num() != 1
+            || !someboot::kexec::direct_virt_profile()
+            || FIRMWARE_ACCESS.load(Ordering::Acquire) != FIRMWARE_UNTOUCHED
+        {
             return false;
         }
         // A cold boot only opens the ABI when the host configuration asks for
@@ -171,17 +174,13 @@ fn runtime_supported() -> bool {
         if !cold_admitted && !someboot::kexec::active() {
             return false;
         }
-        if !matches!(
-            ax_fs_ng::root::root_kind(),
-            Some(ax_fs_ng::root::RootKind::Block)
-        ) {
+        if !ax_fs_ng::root::root_block_identity().is_some_and(|disk| disk.name.starts_with("nvme")) {
             return false;
         }
         let Some(devices) = ax_block::block::runtime::BlockRuntime::installed_devices() else {
             return false;
         };
-        !devices.is_empty()
-            && devices.iter().all(|device| device.name().starts_with("nvme"))
+        matches!(devices, [device] if device.name().starts_with("nvme"))
             && observable_devices_supported()
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
@@ -198,57 +197,65 @@ fn runtime_supported() -> bool {
 /// unbound endpoint is still visible.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn observable_devices_supported() -> bool {
-    if someboot::has_compatible("arm,gic-v3-its") {
+    if !someboot::kexec::virtio_mmio_registers().is_some_and(|mut registers| {
+        registers.all(|range| range.is_some_and(|(address, size)| empty_virtio_slot(address, size)))
+    }) {
         return false;
     }
     let Some((ecam, size)) = someboot::pci_ecam() else {
         return false;
     };
-    let scan_size = size.min(0x20_0000);
-    if scan_size < 0x20_0000 {
+    // The approved machine exposes a fixed host bridge/root port and one
+    // endpoint. The root port may place that endpoint on the first secondary
+    // bus, so inspect both buses and still require exactly one endpoint.
+    const SCAN_BYTES: usize = 2 << 20;
+    if size < SCAN_BYTES {
         return false;
     }
     let Some(mmio) = axklib::mmio::ioremap(
         mmio_api::MmioAddr::from(ecam as u64),
-        scan_size,
+        SCAN_BYTES,
     )
     .ok() else {
         return false;
     };
     let base = mmio.as_ptr() as *const u8;
-    let mut nvme = 0;
     let mut endpoints = 0;
-    // The first bus holds the fixed host bridge; a root port may place the
-    // only NVMe endpoint on secondary bus 1. No hotplug or deeper bridges are
-    // permitted by the host configuration.
-    for bus in 0..2u8 {
-        for dev in 0..32u8 {
-            for function in 0..8u8 {
-                let offset = ((bus as usize) << 20)
-                    | ((dev as usize) << 15)
-                    | ((function as usize) << 12);
-                // SAFETY: the ECAM mapping covers two buses and each access is
-                // a naturally aligned 32-bit read.
-                let vendor = unsafe { core::ptr::read_volatile(base.add(offset) as *const u32) };
-                if vendor == u32::MAX {
-                    continue;
-                }
-                // SAFETY: same mapped configuration space and aligned access.
-                let class = unsafe {
-                    core::ptr::read_volatile(base.add(offset + 0x08) as *const u32)
-                } >> 8;
-                // Host bridges and root ports are fixed machine facilities.
-                if class == 0x06_00_00 || class == 0x06_04_00 {
-                    continue;
-                }
-                endpoints += 1;
-                if class == 0x01_08_02 {
-                    nvme += 1;
-                }
+    let mut nvme = 0;
+    for bus in 0..2usize {
+        for function in 0..256usize {
+            let offset = (bus << 20) | (function << 12);
+            // SAFETY: every read is aligned and inside the mapped ECAM range.
+            let vendor = unsafe { core::ptr::read_volatile(base.add(offset).cast::<u32>()) };
+            if vendor as u16 == u16::MAX {
+                continue;
+            }
+            // SAFETY: the class dword is in the same function's ECAM page.
+            let class = unsafe { core::ptr::read_volatile(base.add(offset + 8).cast::<u32>()) } >> 8;
+            if class == 0x06_00_00 || class == 0x06_04_00 {
+                continue;
+            }
+            endpoints += 1;
+            if class == 0x01_08_02 {
+                nvme += 1;
             }
         }
     }
     endpoints == 1 && nvme == 1
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+fn empty_virtio_slot(address: usize, size: usize) -> bool {
+    if address == 0 || !address.is_multiple_of(4) || size < 12 {
+        return false;
+    }
+    let Ok(mmio) = axklib::mmio::ioremap(mmio_api::MmioAddr::from(address as u64), size) else {
+        return false;
+    };
+    let base = mmio.as_ptr().cast::<u32>();
+    // SAFETY: the FDT gives the register resource. Both dwords are aligned,
+    // read-only identification registers. DeviceID is zero for an empty slot.
+    unsafe { base.read_volatile() == 0x7472_6976 && base.add(2).read_volatile() == 0 }
 }
 
 /// Returns `(file, size, lease)` for a kernel or initrd argument.
@@ -416,13 +423,7 @@ fn build_image(
         trampoline_paddr,
         PAGE_SIZE_4K as u64,
     );
-    let map = build_record_map(
-        image_range,
-        window_paddr,
-        initrd_range,
-        fdt,
-        trampoline_range,
-    )?;
+    let window_range = someboot::boot_resources::PhysicalRange::new(window_paddr, boot_window.size() as u64);
     let mut boot_info = someboot::kexec::KexecBootInfo::empty();
     boot_info.image = image_range;
     boot_info.entry = entry;
@@ -432,6 +433,9 @@ fn build_image(
     boot_info
         .set_cmdline(&cmdline)
         .expect("validated command line fits the handoff record");
+    boot_info
+        .prepare_memory_map(window_range, trampoline_range, reclaimed_initrd())
+        .map_err(|_| StarryError::NoMemory)?;
 
     Ok(KexecImage {
         _image: page,
@@ -442,182 +446,8 @@ fn build_image(
         trampoline_paddr,
         #[cfg(target_arch = "aarch64")]
         identity,
-        map,
         boot_info,
     })
-}
-
-fn memory_kind(memory_type: kernutil::memory::MemoryType) -> u32 {
-    use kernutil::memory::MemoryType;
-    match memory_type {
-        MemoryType::Free => someboot::kexec::map_kind::FREE,
-        MemoryType::Ram => someboot::kexec::map_kind::RAM,
-        MemoryType::KImage => someboot::kexec::map_kind::KIMAGE,
-        MemoryType::Reserved => someboot::kexec::map_kind::RESERVED,
-        MemoryType::Mmio => someboot::kexec::map_kind::MMIO,
-        MemoryType::PerCpuData => someboot::kexec::map_kind::PER_CPU,
-        MemoryType::BootData => someboot::kexec::map_kind::BOOT_DATA,
-        MemoryType::BootReclaimable => someboot::kexec::map_kind::RECLAIMABLE,
-    }
-}
-
-fn build_record_map(
-    image: someboot::boot_resources::PhysicalRange,
-    window: u64,
-    initrd: someboot::boot_resources::PhysicalRange,
-    fdt: someboot::boot_resources::PhysicalRange,
-    trampoline: someboot::boot_resources::PhysicalRange,
-) -> StarryResult<Vec<someboot::kexec::MapEntry>> {
-    let mut map: Vec<someboot::kexec::MapEntry> = someboot::mem::memory_map()
-        .iter()
-        .map(|descriptor| someboot::kexec::MapEntry {
-            start: descriptor.physical_start as u64,
-            len: descriptor.size_in_bytes as u64,
-            kind: memory_kind(descriptor.memory_type),
-            reserved: 0,
-        })
-        .collect();
-    overlay_map(&mut map, image.start, image.len, someboot::kexec::map_kind::KIMAGE)
-        .map_err(|_| StarryError::NoMemory)?;
-    overlay_map(
-        &mut map,
-        window,
-        someboot::kexec::WINDOW_SIZE as u64,
-        someboot::kexec::map_kind::BOOT_DATA,
-    )
-    .map_err(|_| StarryError::NoMemory)?;
-    if initrd.len != 0 {
-        overlay_map(
-            &mut map,
-            initrd.start,
-            initrd.len,
-            someboot::kexec::map_kind::BOOT_DATA,
-        )
-        .map_err(|_| StarryError::NoMemory)?;
-    }
-    overlay_map(
-        &mut map,
-        fdt.start,
-        fdt.len,
-        someboot::kexec::map_kind::RESERVED,
-    )
-    .map_err(|_| StarryError::NoMemory)?;
-    overlay_map(
-        &mut map,
-        trampoline.start,
-        trampoline.len,
-        someboot::kexec::map_kind::RECLAIMABLE,
-    )
-    .map_err(|_| StarryError::NoMemory)?;
-    // Each commit-time reclaim overlay can split one descriptor into three.
-    // Keep enough headroom that overlaying the complete snapshot budget still
-    // fits the record and never reallocates after the point of no return.
-    if map.len() + 2 * someboot::kexec::MAX_RECLAIM_RANGES > someboot::kexec::MAX_MAP_ENTRIES {
-        return Err(StarryError::NoMemory);
-    }
-    map.reserve(someboot::kexec::MAX_MAP_ENTRIES - map.len());
-    Ok(map)
-}
-
-/// Reclassifies one range inside a sorted, non-overlapping map.
-///
-/// The vector is pre-reserved to the record capacity, so this in-place split
-/// never allocates and can run after the commit point.
-fn overlay_map(map: &mut Vec<someboot::kexec::MapEntry>, start: u64, len: u64, kind: u32) -> Result<(), ()> {
-    let end = start.checked_add(len).ok_or(())?;
-    if len == 0 {
-        return Ok(());
-    }
-    let mut index = 0;
-    let mut inserted = false;
-    while index < map.len() {
-        let entry = map[index];
-        let entry_end = entry.start.checked_add(entry.len).ok_or(())?;
-        if entry_end <= start || entry.start >= end {
-            index += 1;
-            continue;
-        }
-        if entry.start < start {
-            map[index].len = start - entry.start;
-            index += 1;
-        } else {
-            map.remove(index);
-        }
-        if !inserted {
-            map.insert(
-                index,
-                someboot::kexec::MapEntry {
-                    start,
-                    len,
-                    kind,
-                    reserved: 0,
-                },
-            );
-            index += 1;
-            inserted = true;
-        }
-        if entry_end > end {
-            map.insert(
-                index,
-                someboot::kexec::MapEntry {
-                    start: end,
-                    len: entry_end - end,
-                    ..entry
-                },
-            );
-            index += 1;
-        }
-    }
-    if !inserted {
-        map.push(someboot::kexec::MapEntry {
-            start,
-            len,
-            kind,
-            reserved: 0,
-        });
-    }
-    map.sort_unstable_by_key(|entry| entry.start);
-    // Coalesce adjacent entries of the same kind in place.
-    let mut out = 0;
-    for index in 0..map.len() {
-        let entry = map[index];
-        if out != 0
-            && map[out - 1].kind == entry.kind
-            && map[out - 1].start + map[out - 1].len == entry.start
-        {
-            map[out - 1].len += entry.len;
-        } else {
-            map[out] = entry;
-            out += 1;
-        }
-    }
-    map.truncate(out);
-    if map.len() > someboot::kexec::MAX_MAP_ENTRIES {
-        return Err(());
-    }
-    Ok(())
-}
-
-fn fdt_range() -> StarryResult<someboot::boot_resources::PhysicalRange> {
-    let paddr = someboot::fdt_addr_phys().ok_or_else(unsupported)?;
-    let virt = ax_runtime::hal::mem::phys_to_virt(ax_memory_addr::PhysAddr::from(paddr));
-    // SAFETY: the boot FDT address remains reserved for this kernel's lifetime.
-    let total = unsafe {
-        let magic = u32::from_be_bytes(core::ptr::read_unaligned(virt.as_ptr().cast::<[u8; 4]>()));
-        if magic != 0xd00d_feed {
-            return Err(unsupported());
-        }
-        u32::from_be_bytes(core::ptr::read_unaligned(
-            virt.as_ptr().add(4).cast::<[u8; 4]>(),
-        ))
-    };
-    if total == 0 || total > 16 * 1024 * 1024 {
-        return Err(unsupported());
-    }
-    Ok(someboot::boot_resources::PhysicalRange::new(
-        paddr as u64,
-        total as u64,
-    ))
 }
 
 fn read_cmdline(
@@ -693,7 +523,7 @@ fn load_image(
     LOAD_STAGE.store(3, Ordering::Relaxed);
     let cmdline = read_cmdline(current, cmdline_len, cmdline_ptr)?;
     LOAD_STAGE.store(4, Ordering::Relaxed);
-    let fdt = fdt_range()?;
+    let fdt = someboot::kexec::current_fdt_range().ok_or_else(unsupported)?;
     LOAD_STAGE.store(5, Ordering::Relaxed);
     let candidate = build_image(&layout, spec, &reader, initrd, initrd_range, cmdline, fdt)?;
     drop(kernel_lease);
@@ -823,6 +653,9 @@ pub fn sys_reboot_kexec(current: &crate::task::UserTaskRef) -> StarryResult<isiz
     if !runtime_supported() {
         return Err(unsupported());
     }
+    FIRMWARE_ACCESS.compare_exchange(
+        FIRMWARE_UNTOUCHED, FIRMWARE_CLOSED, Ordering::AcqRel, Ordering::Acquire,
+    ).map_err(|_| unsupported())?;
     let image = IMAGE
         .lock_irqsave()
         .take()

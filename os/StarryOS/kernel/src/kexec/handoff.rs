@@ -25,54 +25,29 @@ pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
     // magic, and the runtime admission gate is single-CPU. `enter_uspace`
     // masks IRQs and preemption and never returns.
     unsafe {
-        ax_runtime::handoff::enter_uspace(move |snapshot| {
-            // No allocation after the commit guard. Overflow stays reserved
-            // rather than being incorrectly reclaimed.
-            let mut reclaim =
-                [PhysicalRange::new(0, 0); someboot::kexec::MAX_RECLAIM_RANGES];
-            let mut count = 0;
-            let mut push = |range: PhysicalRange| {
-                if count < reclaim.len() {
-                    reclaim[count] = range;
-                    count += 1;
-                }
-            };
-            push(old_image);
-            push(PhysicalRange::new(
-                image.trampoline_paddr,
-                image.trampoline.size() as u64,
-            ));
-            for range in snapshot.ranges() {
-                push(*range);
-            }
+        use someboot::kexec::KexecError;
+        ax_runtime::handoff::enter_uspace(move |mut snapshot| -> Result<(), KexecError> {
+
+            // The runtime supplied the current stack and the terminal kernel
+            // page table; the image owns the trampoline and record allocations.
+            let mut protect = |range| snapshot.protect(range).map_err(|_| KexecError::Capacity);
+            protect(old_image)?;
+            protect(PhysicalRange::new(image.trampoline_paddr, image.trampoline.size() as u64))?;
+            protect(PhysicalRange::new(image.boot_window_paddr(), image.boot_window.size() as u64))?;
             #[cfg(target_arch = "aarch64")]
-            {
-                image
-                    .identity
-                    .as_ref()
-                    .expect("AArch64 kexec identity table")
-                    .visit_table_frames(|paddr, len| {
-                        push(PhysicalRange::new(
-                            paddr.as_usize() as u64,
-                            len as u64,
-                        ));
-                        Ok::<(), ()>(())
-                    })
-                    .expect("identity table frame visit");
-            }
-            let reclaim = &reclaim[..count];
+            image.identity.as_ref().expect("AArch64 kexec identity table")
+                .visit_table_frames(|paddr, len| protect(PhysicalRange::new(paddr.as_usize() as u64, len as u64)))?;
 
             let boot_info = Arc::get_mut(&mut image)
                 .expect("kexec slot must be the only image owner at commit")
-                .encode_boot_info(reclaim);
+                .encode_boot_info(snapshot.ranges())?;
             let entry = image.entry;
             let trampoline = image.trampoline_paddr;
 
             clean_handoff_state(&image);
             crate::kexec::announce_commit(entry, boot_info);
-            // The trampoline runs at its physical address through the kernel
-            // page table's identity mapping, then disables MMU in place.
-            ax_mm::install_kernel_page_table();
+            // The terminal kernel root is already installed. AArch64 also
+            // needs the dedicated low-half mapping for the identity PC.
             #[cfg(target_arch = "aarch64")]
             {
                 // TTBR0 gets only the dedicated identity page; the kernel
@@ -99,8 +74,6 @@ pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
             {
                 trampoline_entry(trampoline)(entry as usize, boot_info as usize);
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
-            unreachable!("kexec is not built for this architecture");
         })
     }
 }

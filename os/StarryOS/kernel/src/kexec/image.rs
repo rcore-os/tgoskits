@@ -474,10 +474,14 @@ fn first_instruction_len(
                 .ok_or_else(enoexec)?;
             let mut unit = [0u8; 2];
             reader.read_exact_at(file_offset, &mut unit)?;
-            let len: u8 = if u16::from_le_bytes(unit) & 0b11 == 0b11 {
+            let first = u16::from_le_bytes(unit);
+            let len: u8 = if first & 0b11 != 0b11 {
+                2
+            } else if first & 0b1_1111 != 0b1_1111 {
                 4
             } else {
-                2
+                // Encodings longer than 32 bits are not supported by RV64GC.
+                return Err(enoexec());
             };
             if !segment.contains_file(entry_vaddr, len as u64) {
                 return Err(enoexec());
