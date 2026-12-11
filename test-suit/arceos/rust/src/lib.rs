@@ -1,5 +1,11 @@
 #![cfg_attr(
-    all(feature = "virtio-block-lifecycle", target_arch = "aarch64"),
+    all(
+        any(
+            feature = "virtio-block-lifecycle",
+            feature = "virtio-block-lifecycle-legacy"
+        ),
+        target_arch = "aarch64"
+    ),
     feature(used_with_arg)
 )]
 
@@ -12,7 +18,13 @@ use ax_std as _;
 #[cfg(all(feature = "serial-rx", target_arch = "aarch64"))]
 pub mod serial_rx;
 
-#[cfg(all(feature = "virtio-block-lifecycle", target_arch = "aarch64"))]
+#[cfg(all(
+    any(
+        feature = "virtio-block-lifecycle",
+        feature = "virtio-block-lifecycle-legacy"
+    ),
+    target_arch = "aarch64"
+))]
 mod virtio_block_lifecycle;
 
 // Board bindings are generated only for an explicitly selected board batch.

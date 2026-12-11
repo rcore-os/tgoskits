@@ -42,4 +42,5 @@ cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case virtio
 
 现有 AArch64 Rust 套件持续集成会通过 `ARCEOS_RUST_STANDALONE_FEATURES` 单独启动此用例，使设备所有权与其他文件系统测试隔离。测试路径沿用已有的 `rust/cases` 路由。
 
-本用例仅配置 AArch64 QEMU `virt`，覆盖现代 VirtIO MMIO 设备的请求、真实 IRQ、协商拒绝和复位故障。该测试范围不代表驱动只能用于 AArch64；其他架构、PCI transport、实体板卡和自动恢复不由此用例证明。
+本用例仅配置 AArch64 QEMU `virt`，覆盖现代 VirtIO MMIO 设备的请求、真实 IRQ、协商拒绝和复位故障。同一实现的 legacy transport 覆盖由独立启动
+[`virtio-block-lifecycle-legacy`](../virtio-block-lifecycle-legacy/README.md) 承担，该启动没有 `FEATURES_OK` 握手，因此协商拒绝仍只在此处的 modern 配置中判定。该测试范围不代表驱动只能用于 AArch64；其他架构、PCI transport、实体板卡和自动恢复不由此用例证明。
