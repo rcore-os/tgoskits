@@ -169,6 +169,23 @@ impl Ext4State {
         self.lifetimes.finish_reap(claim, succeeded);
     }
 
+    /// Attempts the native reap without releasing mount state.
+    fn try_reap_unlinked(
+        &mut self,
+        cache: &dyn CacheHost,
+        id: FilesystemId,
+        claim: ReapClaim,
+    ) -> Option<rsext4::Ext4Result<()>> {
+        self.dirty = true;
+        if self.staging {
+            return None;
+        }
+        // The claim proves that no FileNode (including cached backing owners)
+        // still references this inode. Remove the weak key before number reuse.
+        cache.forget_inode(id, InodeId::new(claim.0.as_u64()));
+        Some(self.ext4.reap_unlinked_inode(claim.0))
+    }
+
     pub(crate) fn has_pending_reaps(&self) -> bool {
         self.lifetimes.has_pending_reaps()
     }
@@ -433,20 +450,9 @@ impl Ext4Filesystem {
         // Reap continues across pressure after unlink has already published
         // the orphan. The lifetime claim excludes a second reaper.
         let result = loop {
-            let result = {
-                let mut state = self.lock();
-                state.dirty = true;
-                if state.staging {
-                    None
-                } else {
-                    // The lifetime claim proves that no FileNode (including
-                    // cached backing owners) still references this inode.
-                    // Remove its weak key before allocation may reuse it.
-                    self.cache
-                        .forget_inode(self.id, InodeId::new(claim.0.as_u64()));
-                    Some(state.ext4.reap_unlinked_inode(claim.0))
-                }
-            };
+            let result = self
+                .lock()
+                .try_reap_unlinked(self.cache.as_ref(), self.id, claim);
             match result {
                 None => {
                     if let Err(error) = self.sync_core_for_reap() {
