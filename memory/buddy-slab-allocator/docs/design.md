@@ -261,6 +261,7 @@ flowchart TD
 | --- | --- |
 | `physical_range` | 半开物理区间，整个块必须完全落在其中；`None` 表示不限 |
 | `physical_alignment` | 物理起点对齐，必须是 `>= PAGE_SIZE` 的 2 的幂 |
+| `physical_alignment_offset` | 物理起点除以上述对齐值的余数；默认 0，其他值必须小于对齐且为整页倍数 |
 | `virtual_alignment` | 虚拟起点对齐，必须是 `>= PAGE_SIZE` 的 2 的幂 |
 
 候选计算不按页扫描：

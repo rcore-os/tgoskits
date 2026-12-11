@@ -105,7 +105,7 @@ pub const fn slab_pages(self, page_size: usize) -> usize {
 ## 3. 显式页接口
 
 页表、用户虚拟内存、页缓存、DMA 和 Guest RAM 通过 \`PageRequest\` 取得
-\`OwnedPages\`。请求区分半开 PA 范围、PA/VA 对齐、连续/离散布局及统计用途。
+\`OwnedPages\`。请求区分半开 PA 范围、PA/VA 对齐、连续/离散布局及统计用途；PA 对齐可带整页余数，表达设备窗口偏移。
 Buddy 以 PA 区段与非空 order 位图筛选，检查整个实际 block 是否落在范围内；
 分配与释放记录实际 order，暴露给消费者的长度独立于 Buddy 的实际占用。
 
