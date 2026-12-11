@@ -32,6 +32,9 @@ impl X86_64Arch {
         config: &mut AxVMConfig,
         fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
     ) -> AxVmResult<AxVMResources> {
+        // Reject a placement this target cannot describe before the device plan
+        // or any firmware artifact embeds a different memory picture.
+        crate::vm::memory::validate_named_ram_support(config.memory_regions(), false, "x86_64")?;
         #[cfg(feature = "host-fs")]
         apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;

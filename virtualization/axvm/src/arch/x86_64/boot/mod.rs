@@ -4,7 +4,7 @@ use std::{format, sync::Arc, vec::Vec};
 
 use axdevice::{FwCfgKernelPayload, FwCfgPlatformConfig, FwCfgRamRegion};
 use axvm_types::GuestPhysAddr;
-use axvmconfig::{VMBootProtocol, VmMemMappingType};
+use axvmconfig::VMBootProtocol;
 
 use super::X86_64Arch;
 use crate::{
@@ -299,14 +299,20 @@ fn x86_passthrough_intx_routes() -> AxVmResult<std::vec::Vec<acpi::X86PciIntxRou
 }
 
 fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> Arc<[FwCfgRamRegion]> {
+    // A fixed placement commits exactly the configured GPA during RAM
+    // preparation, so this range is also the final guest physical coordinate of
+    // the region, whatever form described it. Reserved regions are not RAM, and
+    // an identity placement is rejected on this target before the plan runs.
     let mut regions = loader
         .config
         .kernel
-        .legacy_memory_regions()
-        .filter(|region| region.map_type == VmMemMappingType::MapAlloc && region.size != 0)
-        .map(|region| FwCfgRamRegion {
-            base: region.gpa as u64,
-            size: region.size as u64,
+        .memory_regions
+        .iter()
+        .filter_map(|region| region.allocated_fixed_range())
+        .filter(|(base, end)| end > base)
+        .map(|(base, end)| FwCfgRamRegion {
+            base,
+            size: end - base,
         })
         .collect::<Vec<_>>();
     if !regions
@@ -402,10 +408,18 @@ fn build_boot_params(
         firmware.direct_acpi.load_gpa() as usize,
         firmware.direct_acpi.bytes().len(),
     ));
-    for memory in loader.config.kernel.legacy_memory_regions() {
-        if memory.map_type == VmMemMappingType::MapAlloc {
-            builder.add_ram_range(linux::X86LinuxRange::new(memory.gpa, memory.size));
-        }
+    for (base, end) in loader
+        .config
+        .kernel
+        .memory_regions
+        .iter()
+        .filter_map(|region| region.allocated_fixed_range())
+    {
+        builder.add_ram_range(linux::X86LinuxRange::new(
+            base as usize,
+            usize::try_from(end - base)
+                .map_err(|_| AxVmError::invalid_config("x86 guest RAM region exceeds usize"))?,
+        ));
     }
     builder.add_reserved_range(linux::X86LinuxRange::new(
         firmware.plan.io_apic_base() as usize,

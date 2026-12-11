@@ -75,10 +75,20 @@ fn passthrough_range_is_occupied(
     range: &AcpiPassthroughRange,
     vm_create_config: &GuestConfig,
 ) -> bool {
-    vm_create_config
-        .kernel
-        .legacy_memory_regions()
-        .any(|memory| ranges_overlap(range.base, range.size, memory.gpa, memory.size))
+    vm_create_config.kernel.memory_regions.iter().any(|region| {
+        let (base, size) = match region.legacy() {
+            // Positional records keep their declared base, including the
+            // informational one of an identity allocation.
+            Some(legacy) => (legacy.gpa, legacy.size),
+            None => match region.allocated_fixed_range() {
+                Some((base, end)) => (base as usize, (end - base) as usize),
+                // An identity placement has no statically known GPA; the target
+                // rejects that shape before this plan runs.
+                None => return false,
+            },
+        };
+        ranges_overlap(range.base, range.size, base, size)
+    })
 }
 
 fn ranges_overlap(base: usize, size: usize, other_base: usize, other_size: usize) -> bool {

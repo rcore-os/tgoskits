@@ -122,6 +122,8 @@ memory_regions = [
 
 `identity` 使用实际获得的 HPA 作为 GPA，`physical_range` 为半开区间。`source = "assigned"` 必须通过 `region` 指向平台实际授予的命名 RAM owner，不能以 `gpa` 猜宿主位置；在没有真实 provider 签发 lease 之前，这类配置在解析阶段就被显式拒绝，不会退回成普通 reserved 映射。
 
+`identity` 只在能把它落实为最终客户机地址的目标上生效：x86_64 与 LoongArch 的固件 RAM 清单、CMOS 低内存、固件 flash 尺寸和 ACPI 直通占用都要求已配置的 GPA，因此这两类目标在准备阶段（生成设备计划和固件之前）拒绝具名 `identity`，不会出现“接受配置但固件与映射各自描述不同内存”的状态。
+
 旧的数字记录 `[gpa, size, flags, map_type]` 暂时仍被接受，只用于尚未取得具名证据的历史区域（典型是依赖宿主保留区的 `map_type = 2` 条目），它们在运行时保持原有映射语义，不被解释成 `assigned`。新写或已核对过宿主席位的配置应改用具名记录；数字形式待对应硬件证据逐条迁移完成后再删除。整段物理授权、对齐及镜像和 DTB 的最终落点在 prepare 中校验；上例不证明任何板卡能提供该 HPA 范围。
 
 ### 3.3 启动协议矩阵

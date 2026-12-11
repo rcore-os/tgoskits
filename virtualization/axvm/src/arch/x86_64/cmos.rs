@@ -1,22 +1,20 @@
 //! Device-graph factory for the x86 CMOS platform device.
 
 use axdevice::*;
-use axvm_types::VmMemMappingType;
 
 use crate::{AxVmResult, config::AxVMConfig};
 
 pub(super) fn guest_low_memory_size(config: &AxVMConfig) -> AxVmResult<u64> {
+    // Fixed placements commit exactly the configured GPA during RAM preparation,
+    // so a region fixed at GPA 0 is the firmware low-memory size. Reserved and
+    // identity regions are not low RAM, and identity is rejected for this target
+    // before the plan runs.
     config
         .memory_regions()
         .iter()
-        .filter_map(|region| region.legacy())
-        .filter(|region| region.map_type == VmMemMappingType::MapAlloc && region.gpa == 0)
-        .map(|region| {
-            u64::try_from(region.size)
-                .map_err(|_| crate::AxVmError::invalid_config("x86 guest RAM size exceeds 64 bits"))
-        })
-        .next()
-        .transpose()?
+        .filter_map(|region| region.allocated_fixed_range())
+        .find(|(base, _)| *base == 0)
+        .map(|(_, end)| end)
         .ok_or_else(|| crate::AxVmError::invalid_config("x86 firmware requires guest RAM at GPA 0"))
 }
 

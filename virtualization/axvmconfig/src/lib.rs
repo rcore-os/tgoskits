@@ -84,6 +84,17 @@ impl From<&VmMemMappingType> for VmMemMappingTypeSerde {
 /// Default allocation alignment of one guest RAM region.
 const DEFAULT_GUEST_RAM_ALIGNMENT: usize = 2 * 1024 * 1024;
 
+/// Exact kind of one configured guest RAM region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestRamKind {
+    /// Allocated RAM mapped at a configured GPA.
+    AllocatedFixed,
+    /// Allocated RAM mapped at the served host physical address.
+    AllocatedIdentity,
+    /// Legacy reserved mapping that allocates nothing.
+    Reserved,
+}
+
 /// One `[kernel] memory_regions` entry.
 ///
 /// The positional numeric form carries the historical `map_type` value and is
@@ -113,6 +124,47 @@ impl MemoryRegionConfig {
             Self::Legacy(_) => None,
             Self::Named(request) => Some(request),
         }
+    }
+
+    /// Exact kind of this entry.
+    ///
+    /// An `assigned` region has no provider in this integration, so it has no
+    /// committed kind.
+    pub fn ram_kind(&self) -> Option<GuestRamKind> {
+        match self {
+            Self::Legacy(region) => Some(match region.map_type {
+                VmMemMappingType::MapAlloc => GuestRamKind::AllocatedFixed,
+                VmMemMappingType::MapIdentical => GuestRamKind::AllocatedIdentity,
+                VmMemMappingType::MapReserved => GuestRamKind::Reserved,
+            }),
+            Self::Named(request) => match request.source() {
+                RamSource::Allocate { .. } => Some(match request.placement() {
+                    GuestPlacement::Fixed(_) => GuestRamKind::AllocatedFixed,
+                    GuestPlacement::Identity => GuestRamKind::AllocatedIdentity,
+                }),
+                RamSource::Assigned { .. } => None,
+            },
+        }
+    }
+
+    /// Configured GPA of an allocated region that fixes one.
+    pub fn configured_gpa(&self) -> Option<usize> {
+        match self {
+            Self::Legacy(region) if region.map_type == VmMemMappingType::MapAlloc => {
+                Some(region.gpa)
+            }
+            Self::Named(request) => request.fixed_gpa().map(|gpa| gpa.as_usize()),
+            _ => None,
+        }
+    }
+
+    /// Half-open range of one allocated region whose GPA is configured.
+    pub fn allocated_fixed_range(&self) -> Option<(u64, u64)> {
+        if self.ram_kind()? != GuestRamKind::AllocatedFixed {
+            return None;
+        }
+        let base = self.configured_gpa()? as u64;
+        Some((base, base + self.size() as u64))
     }
 
     /// Bytes this entry configures.

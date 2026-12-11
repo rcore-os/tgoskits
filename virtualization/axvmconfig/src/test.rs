@@ -541,3 +541,57 @@ fn named_record_round_trips_through_serialization() {
     let again = GuestConfig::from_toml(&encoded).unwrap();
     assert_eq!(config.kernel.memory_regions, again.kernel.memory_regions);
 }
+
+#[test]
+fn classic_and_named_records_describe_the_same_allocated_region() {
+    let classic = config_with_memory_regions("    [0x8000_0000, 0x4000_0000, 0x7, 0],");
+    let named = config_with_memory_regions("    { gpa = 0x8000_0000, size = 0x4000_0000 },");
+
+    let classic = GuestConfig::from_toml(&classic).unwrap();
+    let named = GuestConfig::from_toml(&named).unwrap();
+
+    let classic_region = &classic.kernel.memory_regions[0];
+    let named_region = &named.kernel.memory_regions[0];
+    assert_eq!(
+        classic_region.ram_kind(),
+        Some(GuestRamKind::AllocatedFixed)
+    );
+    assert_eq!(named_region.ram_kind(), classic_region.ram_kind());
+    assert_eq!(
+        named_region.allocated_fixed_range(),
+        classic_region.allocated_fixed_range()
+    );
+    assert_eq!(
+        named_region.allocated_fixed_range(),
+        Some((0x8000_0000, 0xc000_0000))
+    );
+}
+
+#[test]
+fn ram_kind_distinguishes_reserved_and_identity_records() {
+    let text = config_with_memory_regions(
+        r#"    [0xb000_0000, 0x1000_0000, 0x7, 2],
+    [0x0, 0x2000_0000, 0x7, 1],
+    { size = 0x2000_0000, placement = "identity" },"#,
+    );
+    let config = GuestConfig::from_toml(&text).unwrap();
+    let kinds = config
+        .kernel
+        .memory_regions
+        .iter()
+        .map(MemoryRegionConfig::ram_kind)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        vec![
+            Some(GuestRamKind::Reserved),
+            Some(GuestRamKind::AllocatedIdentity),
+            Some(GuestRamKind::AllocatedIdentity),
+        ]
+    );
+    assert!(
+        config.kernel.memory_regions[0]
+            .allocated_fixed_range()
+            .is_none()
+    );
+}

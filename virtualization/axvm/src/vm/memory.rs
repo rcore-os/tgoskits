@@ -131,6 +131,40 @@ impl<'a, M: MemoryRegionMapper + ?Sized> MemoryLayoutBuilder<'a, M> {
     }
 }
 
+/// Rejects named RAM placements a target cannot complete before any mapping or
+/// firmware publication.
+///
+/// A target without an identity-capable guest layout cannot turn an identity
+/// placement into a configured guest address, so accepting one would leave the
+/// firmware, the device plan and the committed stage-two mappings describing
+/// different memory. The configuration is rejected instead.
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+pub(crate) fn validate_named_ram_support(
+    regions: &[MemoryRegionConfig],
+    allow_identity: bool,
+    target: &'static str,
+) -> AxVmResult<()> {
+    use axvm_types::GuestPlacement;
+
+    if allow_identity {
+        return Ok(());
+    }
+    for region in regions {
+        if let Some(request) = region.named()
+            && request.placement() == GuestPlacement::Identity
+        {
+            return Err(ax_err_type!(
+                Unsupported,
+                std::format!(
+                    "{target} cannot place named guest RAM at its served host physical address; \
+                     the firmware and device layout need a configured GPA"
+                )
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One planned guest memory mapping operation.
 #[derive(Debug, Clone)]
 pub(crate) struct MemoryRegionPlan {
@@ -343,5 +377,40 @@ mod tests {
         assert_eq!(layout.main_memory().gpa, GuestPhysAddr::from(0x4000_0000));
         assert_eq!(layout.main_memory().host_paddr(), 0x1_0000_0000usize.into());
         assert!(!layout.main_memory().is_identical());
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+    fn request_with(placement: axvm_types::GuestPlacement) -> GuestRamRequest {
+        GuestRamRequest::try_new(
+            core::num::NonZeroUsize::new(0x20_0000).unwrap(),
+            RamSource::Allocate {
+                constraints: axvm_types::PageConstraints::new(0x20_0000, None),
+            },
+            placement,
+            axvm_types::GuestPermissions::read_write_execute(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+    #[test]
+    fn named_identity_needs_a_target_that_can_serve_it() {
+        use axvm_types::GuestPlacement;
+
+        let fixed = MemoryRegionConfig::Named(request_with(GuestPlacement::Fixed(
+            GuestPhysAddr::from(0x4000_0000),
+        )));
+        assert!(validate_named_ram_support(&[fixed], false, "test-target").is_ok());
+
+        let identity = MemoryRegionConfig::Named(request_with(GuestPlacement::Identity));
+        assert!(
+            validate_named_ram_support(std::slice::from_ref(&identity), false, "test-target")
+                .is_err(),
+            "a target without identity support must reject the named identity placement"
+        );
+        assert!(
+            validate_named_ram_support(&[identity], true, "test-target").is_ok(),
+            "a target with identity support accepts it"
+        );
     }
 }
