@@ -595,10 +595,11 @@ int main(void)
         }
     }
 
-    // 14. An active blocking read keeps its termios snapshot: a concurrent
-    //     tcsetattr waits for the read to finish (Linux termios_rwsem), so a
-    //     VMIN=0/VTIME=8 read still returns after ~800ms instead of ending as
-    //     soon as the new VMIN=0/VTIME=0 configuration takes effect.
+    // 14. A blocking read keeps the termios snapshot it started with while a
+    //     concurrent tcsetattr completes immediately (Linux releases
+    //     termios_rwsem while the read sleeps). The VMIN=0/VTIME=8 read still
+    //     returns after its original ~800ms deadline, not when the new
+    //     VMIN=0/VTIME=0 takes effect.
     drain();
     {
         int pipefd[2];
@@ -607,10 +608,10 @@ int main(void)
             long ms;
         };
         if (set_cc(0, 8) != 0) {
-            check("vmin0_vtime8_tcset_waits_for_active_read", 0,
+            check("vmin0_vtime8_tcset_during_read_keeps_deadline", 0,
                   "tcsetattr failed");
         } else if (pipe(pipefd) != 0) {
-            check("vmin0_vtime8_tcset_waits_for_active_read", 0,
+            check("vmin0_vtime8_tcset_during_read_keeps_deadline", 0,
                   "pipe failed");
         } else {
             pid_t pid = fork();
@@ -643,10 +644,85 @@ int main(void)
             snprintf(detail, sizeof detail,
                      "ret=%zd read_ms=%ld child_rc=%d child_ms=%ld vt=%d got=%zd",
                      ret, read_ms, report.rc, report.ms, vt, got);
-            check("vmin0_vtime8_tcset_waits_for_active_read",
+            check("vmin0_vtime8_tcset_during_read_keeps_deadline",
                   ret == 0 && read_ms >= 650 &&
                       got == (ssize_t)sizeof report && report.rc == 0 &&
-                      report.ms >= 400 && vt == 0,
+                      report.ms < 300 && vt == 0,
+                  detail);
+        }
+    }
+
+    // 15. The same rule for a VMIN>0/VTIME=0 read: the setter must not block
+    //     behind the reader, and the reader must stay blocked because its
+    //     snapshot still requires three bytes.
+    drain();
+    {
+        int set_pipe[2];
+        int read_pipe[2];
+        struct set_report {
+            int rc;
+            long ms;
+        };
+        if (set_cc(3, 0) != 0) {
+            check("vmin3_vtime0_tcset_while_blocked", 0, "tcsetattr failed");
+        } else if (pipe(set_pipe) != 0 || pipe(read_pipe) != 0) {
+            check("vmin3_vtime0_tcset_while_blocked", 0, "pipe failed");
+        } else {
+            pid_t setter = fork();
+            if (setter == 0) {
+                close(set_pipe[0]);
+                close(read_pipe[0]);
+                close(read_pipe[1]);
+                usleep(200 * 1000);
+                struct timespec c0, c1;
+                clock_gettime(CLOCK_MONOTONIC, &c0);
+                int rc = set_cc(0, 0);
+                clock_gettime(CLOCK_MONOTONIC, &c1);
+                struct set_report report = {rc, elapsed_ms(&c0, &c1)};
+                ssize_t w = write(set_pipe[1], &report, sizeof report);
+                (void)w;
+                _exit(0);
+            }
+            pid_t reader = fork();
+            if (reader == 0) {
+                char b[16];
+                close(set_pipe[0]);
+                close(set_pipe[1]);
+                close(read_pipe[0]);
+                ssize_t r = read(slave_fd, b, sizeof b);
+                ssize_t w = write(read_pipe[1], &r, sizeof r);
+                (void)w;
+                _exit(0);
+            }
+            close(set_pipe[1]);
+            close(read_pipe[1]);
+            struct set_report report = {-1, -1};
+            ssize_t got = read(set_pipe[0], &report, sizeof report);
+            waitpid(setter, NULL, 0);
+            close(set_pipe[0]);
+            // Give a wrongly-woken reader time to return before probing it.
+            usleep(200 * 1000);
+            int status = 0;
+            pid_t done = waitpid(reader, &status, WNOHANG);
+            long read_result = -99;
+            if (done == 0) {
+                read_result = -1; // still blocked, as expected
+                kill(reader, SIGKILL);
+                waitpid(reader, NULL, 0);
+            } else {
+                ssize_t r = -99;
+                ssize_t rg = read(read_pipe[0], &r, sizeof r);
+                if (rg == (ssize_t)sizeof r)
+                    read_result = (long)r;
+            }
+            close(read_pipe[0]);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "setter_rc=%d setter_ms=%ld got=%zd reader=%ld",
+                     report.rc, report.ms, got, read_result);
+            check("vmin3_vtime0_tcset_while_blocked",
+                  got == (ssize_t)sizeof report && report.rc == 0 &&
+                      report.ms < 300 && read_result == -1,
                   detail);
         }
     }

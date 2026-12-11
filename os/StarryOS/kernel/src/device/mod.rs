@@ -8,10 +8,8 @@ use inherit_methods_macro::inherit_methods;
 mod driver;
 mod node;
 mod registry;
-mod tty_gate;
 
 pub use self::driver::{DeviceDriver, DeviceOpenAction, TtyReadPolicy};
-pub use self::tty_gate::{TtyReadGuard, TtyTermiosGate, TtyUpdateGuard};
 #[cfg(any(feature = "ext4", feature = "fat"))]
 pub(crate) use self::registry::lookup_block;
 pub(crate) use self::{

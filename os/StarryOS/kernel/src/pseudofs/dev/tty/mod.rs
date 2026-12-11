@@ -35,7 +35,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    device::{DeviceDriver, TtyReadGuard, TtyReadPolicy, TtyUpdateGuard},
+    device::{DeviceDriver, TtyReadPolicy},
     mm::{VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinLock},
     task::{
@@ -251,6 +251,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
 
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         if self.is_ptm || self.terminal.job_control.current_in_foreground() {
+            // Serialize the sample-and-copy critical section with termios
+            // updates, then release it before the caller can sleep.
+            let _serial = self.terminal.termios_serial.lock();
             self.ldisc.lock().read(buf).map_err(VfsError::from)
         } else {
             Err(VfsError::WouldBlock)
@@ -272,11 +275,17 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             use linux_raw_sys::ioctl::*;
             match cmd {
                 TCGETS => {
-                    let termios = *self.terminal.termios.lock_irqsave().as_ref().deref();
+                    let termios = {
+                        let _serial = self.terminal.termios_serial.lock();
+                        *self.terminal.termios.lock_irqsave().as_ref().deref()
+                    };
                     (arg as *mut Termios).vm_write(current, termios)?;
                 }
                 TCGETS2 => {
-                    let termios = *self.terminal.termios.lock_irqsave().as_ref();
+                    let termios = {
+                        let _serial = self.terminal.termios_serial.lock();
+                        *self.terminal.termios.lock_irqsave().as_ref()
+                    };
                     (arg as *mut Termios2).vm_write(current, termios)?;
                 }
                 TCSETS | TCSETSF | TCSETSW => {
@@ -284,9 +293,13 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     // Faultable user memory access inside an atomic context (preemption
                     // disabled) will call might_sleep() in handle_page_fault and panic.
                     let legacy = (arg as *const Termios).vm_read(current)?;
-                    // Wait for active reads to finish before applying the
-                    // update, mirroring Linux's termios_rwsem writer ordering.
-                    let _gate: TtyUpdateGuard = self.terminal.termios_gate.begin_update();
+                    // Linux's `tty_set_termios` holds `termios_rwsem` for
+                    // writing while it applies the update and wakes readers.
+                    // `termios_serial` is that writer lock; readers hold it
+                    // only for one non-blocking sample and copy, never across
+                    // a blocking wait, so a sleeping read cannot pin it.
+                    let _serial = self.terminal.termios_serial.lock();
+                    let mut ldisc = self.ldisc.lock();
                     let _update = self.terminal.termios_update.lock();
                     let termios = Arc::new(self.terminal.load_termios().with_legacy(legacy));
                     apply_termios_update(
@@ -295,7 +308,6 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         termios,
                         matches!(cmd, TCSETSF | TCSETSW),
                     )?;
-                    let mut ldisc = self.ldisc.lock();
                     if cmd == TCSETSF {
                         ldisc.drain_input()?;
                     }
@@ -304,7 +316,8 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
                     // Same writer ordering as the legacy TCSETS arm.
-                    let _gate: TtyUpdateGuard = self.terminal.termios_gate.begin_update();
+                    let _serial = self.terminal.termios_serial.lock();
+                    let mut ldisc = self.ldisc.lock();
                     let _update = self.terminal.termios_update.lock();
                     apply_termios_update(
                         &self.writer,
@@ -312,7 +325,6 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         termios,
                         matches!(cmd, TCSETSF2 | TCSETSW2),
                     )?;
-                    let mut ldisc = self.ldisc.lock();
                     if cmd == TCSETSF2 {
                         ldisc.drain_input()?;
                     }
@@ -467,13 +479,36 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         })
     }
 
-    fn tty_read_guard(&self) -> Option<TtyReadGuard> {
-        // The pty master side is a raw stream and does not use the slave's
-        // line discipline, so it takes no termios gate.
-        if self.is_ptm {
-            return None;
-        }
-        Some(self.terminal.termios_gate.begin_read())
+    fn read_tty_policy_at(
+        &self,
+        buf: &mut [u8],
+        snapshot: Option<TtyReadPolicy>,
+    ) -> Option<(TtyReadPolicy, VfsResult<usize>)> {
+        // Sample the policy and copy input under the shared termios
+        // serialization so a concurrent TCSETS cannot split the two, then
+        // release before the caller sleeps. The snapshot keeps this read's
+        // VMIN/VTIME values, matching Linux's `n_tty_read`; only the canonical
+        // mode tracks the current ldisc.
+        let _serial = self.terminal.termios_serial.lock();
+        let mut ldisc = self.ldisc.lock();
+        let current = ldisc.read_policy();
+        let effective = match snapshot {
+            Some(snapshot) => TtyReadPolicy {
+                canonical: current.canonical,
+                vmin: snapshot.vmin,
+                vtime: snapshot.vtime,
+            },
+            None => current,
+        };
+        // The policy path only exists for the slave's line discipline; the pty
+        // master is a raw byte stream with no termios.
+        let result = if self.is_ptm || !self.terminal.job_control.current_in_foreground() {
+            Err(VfsError::WouldBlock)
+        } else {
+            ldisc.read_with_policy(buf, effective)
+                .map_err(VfsError::from)
+        };
+        Some((current, result))
     }
 }
 
