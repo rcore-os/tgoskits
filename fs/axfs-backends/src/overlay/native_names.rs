@@ -322,9 +322,7 @@ impl OverlayDir {
                     .map_err(TerminalSlotError::Rejected)?;
                 // A lower-only regular wrapper can still promote/reselect an
                 // upper after a pin. Do not grant strong truncate through it.
-                if !matches!(&file.upper, Some(ObservedUpper::Stable(_)))
-                    && file.selected_link.is_none()
-                {
+                if !file.ordered_upper && !file.immutable_target {
                     return Ok(None);
                 }
                 file.selection.clone()

@@ -493,7 +493,15 @@ impl DirEntry {
 
 impl DirEntry {
     pub fn new_file(node: FileNode, reference: Reference) -> Self {
-        Self::new_leaf(NodeBody::Regular(node), reference)
+        Self::new_file_cyclic(|_| node, reference)
+    }
+
+    /// Creates a regular entry whose backend can retain that entry weakly.
+    pub fn new_file_cyclic(
+        node: impl FnOnce(WeakDirEntry) -> FileNode,
+        reference: Reference,
+    ) -> Self {
+        Self::new_leaf_cyclic(|this| NodeBody::Regular(node(this)), reference)
     }
 
     /// Creates an inode with FIFO, socket, or device open semantics.
@@ -502,12 +510,22 @@ impl DirEntry {
         kind: SpecialNodeKind,
         reference: Reference,
     ) -> Self {
-        Self::new_leaf(NodeBody::Special(node, kind), reference)
+        Self::new_special_cyclic(|_| node, kind, reference)
     }
 
-    fn new_leaf(node: NodeBody, reference: Reference) -> Self {
-        Self(Arc::new(Inner {
-            node,
+    /// Creates a special entry whose backend can retain that entry weakly.
+    pub fn new_special_cyclic(
+        node: impl FnOnce(WeakDirEntry) -> Arc<dyn NodeOps>,
+        kind: SpecialNodeKind,
+        reference: Reference,
+    ) -> Self {
+        Self::new_leaf_cyclic(|this| NodeBody::Special(node(this), kind), reference)
+    }
+
+    // The weak entry cannot be upgraded until construction has returned.
+    fn new_leaf_cyclic(node: impl FnOnce(WeakDirEntry) -> NodeBody, reference: Reference) -> Self {
+        Self(Arc::new_cyclic(|this| Inner {
+            node: node(WeakDirEntry(this.clone())),
             slot_binding: reference.slot_binding(),
             position: RawSpinLock::new(reference.position),
             name_use: RawSpinLock::default(),
@@ -517,7 +535,15 @@ impl DirEntry {
 
     /// Creates a symbolic-link entry with its dedicated target capability.
     pub fn new_symlink(node: Arc<dyn SymlinkOps>, reference: Reference) -> Self {
-        Self::new_leaf(NodeBody::Symlink(node), reference)
+        Self::new_symlink_cyclic(|_| node, reference)
+    }
+
+    /// Creates a symlink entry whose backend can retain that entry weakly.
+    pub fn new_symlink_cyclic(
+        node: impl FnOnce(WeakDirEntry) -> Arc<dyn SymlinkOps>,
+        reference: Reference,
+    ) -> Self {
+        Self::new_leaf_cyclic(|this| NodeBody::Symlink(node(this)), reference)
     }
 
     pub fn new_dir(node_fn: impl FnOnce(WeakDirEntry) -> DirNode, reference: Reference) -> Self {

@@ -16,11 +16,17 @@ struct DataPermission {
     parent: Option<Arc<DataPermission>>,
 }
 
+enum DataMount {
+    File(PinnedLocation),
+    // A device node's mount protects its name, not the data behind DeviceOpen.
+    Device { _mount: PinnedLocation },
+}
+
 struct DataUse {
-    _mount: Option<PinnedLocation>,
+    mount: Option<DataMount>,
     _write_access: Option<Arc<WriteAccess>>,
     _opened: Option<Arc<dyn OpenedFileIo>>,
-    _parent: Option<Arc<DataUse>>,
+    parent: Option<Arc<DataUse>>,
 }
 
 /// Data access to an already prepared, opened native backing object.
@@ -88,6 +94,11 @@ impl FileDataHandle {
         }
         let mount = PinnedLocation::new(backend.location().clone())?;
         if let FileBackend::Opened { io, .. } = backend {
+            let mount = if mount.node_type().is_device() {
+                DataMount::Device { _mount: mount }
+            } else {
+                DataMount::File(mount)
+            };
             let mut prepared = io.clone().prepare_data()?;
             prepared.check_active()?;
             prepared.access &= access;
@@ -107,15 +118,43 @@ impl FileDataHandle {
             backend: backend.clone(),
             access,
             uses: Some(Arc::new(DataUse {
-                _mount: Some(mount),
+                mount: Some(DataMount::File(mount)),
                 _write_access: file.write_access().cloned(),
                 _opened: None,
-                _parent: None,
+                parent: None,
             })),
             permission: None,
             legacy_independent,
             allow_cached_mapping: matches!(backend, FileBackend::Cached(_)),
         })
+    }
+
+    /// Retains another admitted, layered regular-file open around its backing.
+    ///
+    /// The layer provider must have selected this exact backing. This does not
+    /// call the outer file's I/O or project the backing's cache as its mmap.
+    /// Data access must match the outer open; each attached file layer retains
+    /// its mount and writer lease, and participates in write protection.
+    pub fn with_layer_origin(mut self, file: &File) -> VfsResult<Self> {
+        let backend = file.backend()?;
+        if backend.location().node_type() != NodeType::RegularFile {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let access = file.flags() & (FileFlags::READ | FileFlags::WRITE);
+        if self.access.bits() != access.bits() {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        if access.contains(FileFlags::WRITE) && backend.location().is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        let mount = PinnedLocation::new(backend.location().clone())?;
+        self.retain_use(
+            Some(DataMount::File(mount)),
+            file.write_access().cloned(),
+            None,
+        );
+        self.allow_cached_mapping = false;
+        Ok(self)
     }
 
     /// Retains an actual opened-device lease without calling the provider.
@@ -129,15 +168,15 @@ impl FileDataHandle {
 
     fn retain_use(
         &mut self,
-        mount: Option<PinnedLocation>,
+        mount: Option<DataMount>,
         write_access: Option<Arc<WriteAccess>>,
         opened: Option<Arc<dyn OpenedFileIo>>,
     ) {
         self.uses = Some(Arc::new(DataUse {
-            _mount: mount,
+            mount,
             _write_access: write_access,
             _opened: opened,
-            _parent: self.uses.take(),
+            parent: self.uses.take(),
         }));
     }
 
@@ -207,8 +246,14 @@ impl FileDataHandle {
     pub fn write_at(&self, src: &[u8], offset: u64) -> VfsResult<usize> {
         self.require_access(FileFlags::WRITE)?;
         self.check_permission(true)?;
-        if self.backend.location().is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
+        let mut uses = self.uses.as_deref();
+        while let Some(current) = uses {
+            if let Some(DataMount::File(mount)) = &current.mount
+                && mount.is_readonly()
+            {
+                return Err(VfsError::ReadOnlyFilesystem);
+            }
+            uses = current.parent.as_deref();
         }
         self.backend.write_at(src, offset)
     }
