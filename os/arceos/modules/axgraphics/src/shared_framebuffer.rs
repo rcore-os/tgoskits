@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
 use ax_driver::display::GraphicsOwner;
-use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
+use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
 use ax_mm::SharedBuffer;
 use axklib::dma::DirectPagePlan;
 use dma_api::{
