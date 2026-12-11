@@ -12,6 +12,7 @@ use crate::{
     architecture::ArchOps,
     guest_memory::{DecodeMemory, GuestRange, MappingLease, MemoryRevision, MemoryUpdate},
     runtime::vcpus::VcpuCommand,
+    vm::Stage2WriterProvenance,
 };
 
 /// Installation may have reached only some owners when it fails. This value
@@ -44,6 +45,7 @@ impl Owner {
             .linear_mappings()
             .map_err(|error| AxVmError::from_addrspace("snapshot guest translations", error))?;
         let mut leases = self.vm.resources.memory_leases.clone();
+        require_owned_translations(self.vm.resources.stage2_writer, &mappings, &leases)?;
         match update {
             MemoryUpdate::Map(lease) => {
                 require_page_range(lease.range)?;
@@ -376,6 +378,35 @@ fn require_page_range(range: GuestRange) -> AxVmResult {
         return Err(AxVmError::invalid_config(
             "translation changes must use whole guest pages",
         ));
+    }
+    Ok(())
+}
+
+/// Rejects a live translation that the run's owned RAM ledger does not back.
+///
+/// A [`Stage2WriterProvenance::Withheld`] run has no device able to install a
+/// stage-2 mapping, so every live translation must still be RAM this run owns;
+/// an issued run keeps the historical device-owned translations untouched.
+fn require_owned_translations(
+    provenance: Stage2WriterProvenance,
+    mappings: &[LinearMapping],
+    leases: &[MappingLease],
+) -> AxVmResult<()> {
+    if matches!(provenance, Stage2WriterProvenance::Issued) {
+        return Ok(());
+    }
+    for mapping in mappings {
+        let owned = leases.iter().any(|lease| {
+            lease.range.start == mapping.guest
+                && lease.range.length == mapping.size
+                && lease.host == mapping.host
+        });
+        if !owned {
+            return Err(AxVmError::invalid_state(
+                "update guest memory",
+                "a live translation is not backed by an owned RAM lease",
+            ));
+        }
     }
     Ok(())
 }

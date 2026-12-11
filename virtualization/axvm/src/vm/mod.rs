@@ -63,11 +63,27 @@ pub(crate) fn sign_extend_value(value: usize, width: AccessWidth) -> usize {
     }
 }
 
+/// Stage-2 write provenance of the device assembly a run was prepared with.
+///
+/// The lifecycle owner reads this at the only translation-root decision: a
+/// [`Self::Withheld`] run has no device able to install a stage-2 mapping, so its
+/// live translations must still be exactly the RAM its own lease ledger owns.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage2WriterProvenance {
+    /// The assembly granted the VM-wide update port to direct-mapping devices.
+    Issued,
+    /// The assembly built the devices without the port and observed that no
+    /// build asked for it, so this run has no device able to install a mapping.
+    Withheld,
+}
+
 pub(crate) struct AxVMResources {
     /// Stage-2 mappings are shared with the direct-mapping device service.
     pub(crate) address_space: Arc<RawSpinLock<AddrSpace<ArchNestedPageTable>>>,
     /// Device-facing stage-2 update port for directly mapped BAR ranges.
     pub(crate) stage2_remap: Arc<stage2::AxStage2Remap>,
+    /// Provenance of the port for the device assembly prepared for the next run.
+    pub(crate) stage2_writer: Stage2WriterProvenance,
     pub(crate) nested_paging: NestedPagingConfig,
     pub(crate) memory_regions: Vec<VMMemoryRegion>,
     pub(crate) phys_cpu_ls: PhysCpuList,
@@ -98,6 +114,7 @@ impl AxVMResources {
         Ok(Self {
             address_space,
             stage2_remap,
+            stage2_writer: Stage2WriterProvenance::Issued,
             nested_paging,
             memory_regions: Vec::new(),
             phys_cpu_ls: PhysCpuList::default(),
@@ -132,6 +149,9 @@ impl AxVMResources {
         self.vcpu_list = None;
         self.interrupt_controller = None;
         self.address_layout = None;
+        // A retired run's nonissuance does not carry over: the next assembly
+        // re-derives it, and until then this VM is treated as device-written.
+        self.stage2_writer = Stage2WriterProvenance::Issued;
         let mut address_space = self.address_space.lock_irqsave();
         address_space.clear();
         self.stage2_remap.reset_registry();
