@@ -21,12 +21,30 @@ impl NameKey {
     }
 }
 
+/// Identity and cache contract for a canonical name in a transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NamespaceLookupPolicy {
+    /// All writers publish directly to this directory's index.
+    Permanent,
+    /// Another view can mutate the native slot. Check identity on each hit.
+    Revalidate,
+    /// The result has no reusable identity and cannot prove ancestry.
+    Ephemeral,
+}
+
+impl NamespaceLookupPolicy {
+    fn retains_identity(self) -> bool {
+        self != Self::Ephemeral
+    }
+}
+
 /// A native slot selected by the VFS in the current transaction.
 pub struct CanonicalSlot<'a> {
     directory: &'a DirNode,
     parent: DirEntry,
     spelling: ValidatedName<'a>,
     key: NameKey,
+    policy: NamespaceLookupPolicy,
     entry: Option<DirEntry>,
 }
 
@@ -178,9 +196,8 @@ impl DirNode {
     /// Start from a proven origin or use a directory reached by an earlier
     /// lookup in the same unchanged namespace view. A held directory, jump,
     /// or changed epoch requires a new origin proof. For standalone lookup
-    /// from an arbitrary held directory, use [`Self::lookup`]. The guard
-    /// does not defer destruction of transient lookup results; keep them
-    /// alive until it has been released.
+    /// from an arbitrary held directory, use [`Self::lookup`]. Dynamic
+    /// results are retained until after the guard is released.
     pub fn lookup_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<DirEntry> {
         let parent = self.namespace_parent(access)?;
         parent.validate_binding()?;
@@ -195,7 +212,7 @@ impl DirNode {
         name: &str,
     ) -> VfsResult<DirEntry> {
         let parent = self.namespace_parent(access)?;
-        parent.validate_binding_chain(None)?;
+        parent.validate_binding_chain(access, None)?;
         self.lookup_name_in(access, &parent, name)
     }
 
@@ -206,7 +223,8 @@ impl DirNode {
         name: &str,
     ) -> VfsResult<DirEntry> {
         let key = self.ops.name_key(access, ValidatedName::parse(name)?)?;
-        self.lookup_key_in(access, parent, &key)
+        let policy = self.ops.namespace_lookup_policy(key.as_str());
+        self.lookup_key_in(access, parent, &key, policy)
     }
 
     fn lookup_key_in(
@@ -214,20 +232,78 @@ impl DirNode {
         access: NamespaceAccess<'_>,
         parent: &DirEntry,
         key: &NameKey,
+        policy: NamespaceLookupPolicy,
     ) -> VfsResult<DirEntry> {
-        let cacheable = self.ops.is_cacheable_child(key.as_str());
-        let (hit, generation) = self.lookup_transaction_cache(key.as_str(), cacheable)?;
+        let (hit, generation) =
+            self.lookup_transaction_cache(key.as_str(), policy.retains_identity())?;
         if let Some(entry) = hit {
-            return Ok(entry);
+            if entry.is_mount_shadow() || policy == NamespaceLookupPolicy::Permanent {
+                return Ok(entry);
+            }
+            // A concurrent residency purge can leave this lookup with the
+            // last reference, including when the backend comparison errors.
+            access.defer_drop(entry.clone());
+            if self.ops.revalidate_child_in(access, key, &entry)? {
+                return Ok(entry);
+            }
+            self.disconnect_dynamic_binding(access, key, &entry);
         }
         let entry = self.ops.lookup_in(access, key)?;
-        if cacheable {
+        if policy != NamespaceLookupPolicy::Permanent {
+            access.defer_drop(entry.clone());
+        }
+        if policy.retains_identity() {
             if !entry.is_linked_at(parent, key.as_str()) {
+                access.defer_drop(entry);
                 return Err(VfsError::Io);
             }
             self.publish_transaction_lookup(key.as_str(), &entry, generation);
         }
         Ok(entry)
+    }
+
+    pub(crate) fn validate_held_child_in(
+        &self,
+        access: NamespaceAccess<'_>,
+        name: &str,
+        child: &DirEntry,
+    ) -> VfsResult<()> {
+        let Some(domain) = self.namespace_domain() else {
+            return Ok(());
+        };
+        access.check_domain(domain)?;
+        if child.is_mount_shadow() {
+            return Ok(());
+        }
+        match self.ops.namespace_lookup_policy(name) {
+            NamespaceLookupPolicy::Permanent => Ok(()),
+            NamespaceLookupPolicy::Ephemeral => Err(VfsError::OperationNotSupported),
+            NamespaceLookupPolicy::Revalidate => {
+                self.check_known_transaction_slot(name)?;
+                let key = NameKey::exact(ValidatedName::parse(name)?);
+                if self.ops.revalidate_child_in(access, &key, child)? {
+                    Ok(())
+                } else {
+                    self.disconnect_dynamic_binding(access, &key, child);
+                    Err(VfsError::NotFound)
+                }
+            }
+        }
+    }
+
+    fn disconnect_dynamic_binding(
+        &self,
+        access: NamespaceAccess<'_>,
+        key: &NameKey,
+        child: &DirEntry,
+    ) {
+        let retired = self.remove_transaction_identity(key.as_str(), child);
+        child.disconnect();
+        let child = child.clone();
+        access.defer_owned(move || {
+            Self::forget_removed_entry(Some(child));
+            drop(retired);
+        });
     }
 
     fn select_slot<'a>(
@@ -236,23 +312,28 @@ impl DirNode {
         name: &'a str,
     ) -> VfsResult<CanonicalSlot<'a>> {
         let parent = self.namespace_parent(access)?;
-        parent.validate_binding_chain(None)?;
+        parent.validate_binding_chain(access, None)?;
         let spelling = ValidatedName::parse(name)?;
         let key = self.ops.name_key(access, spelling)?;
         self.check_transaction_slot(key.as_str())?;
-        if !self.ops.is_cacheable_child(key.as_str()) {
-            return Err(VfsError::OperationNotSupported);
-        }
-        let entry = match self.lookup_key_in(access, &parent, &key) {
+        let policy = self.ops.namespace_lookup_policy(key.as_str());
+        let entry = match self.lookup_key_in(access, &parent, &key, policy) {
             Ok(entry) => Some(entry),
             Err(VfsError::NotFound) => None,
             Err(err) => return Err(err),
         };
+        if entry
+            .as_ref()
+            .is_some_and(|entry| !entry.is_linked_at(&parent, key.as_str()))
+        {
+            return Err(VfsError::OperationNotSupported);
+        }
         Ok(CanonicalSlot {
             directory: self,
             parent,
             spelling,
             key,
+            policy,
             entry,
         })
     }
@@ -467,6 +548,12 @@ impl CanonicalSlot<'_> {
     }
 
     fn publish(&self, txn: &mut NamespaceWrite<'_>, entry: Option<DirEntry>, unknown: bool) {
+        let entry = if self.policy.retains_identity() {
+            entry
+        } else {
+            txn.access().defer_drop(entry);
+            None
+        };
         let retired = self
             .directory
             .publish_transaction_slot(self.key.as_str(), entry, unknown);
