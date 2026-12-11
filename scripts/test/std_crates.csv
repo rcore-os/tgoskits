@@ -57,6 +57,7 @@ virtio-snd
 ax-arm-pl031
 someboot
 ranges-ext
+somehal
 arm-gic-driver
 loongarch-intc-driver
 x86-apic-driver
@@ -74,7 +75,7 @@ axdevice
 riscv_vplic
 x86_vlapic
 axhvc
-axivc
+axivshmem
 axvirtio-blk
 axvirtio-common
 axvirtio-net

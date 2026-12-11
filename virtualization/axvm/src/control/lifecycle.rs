@@ -248,17 +248,7 @@ impl Owner {
         Ok(())
     }
 
-    pub(super) fn require_stop_supported(&self) -> AxVmResult {
-        if !self.vm.config().pass_through_devices().is_empty()
-            && let Some(run) = &self.run
-        {
-            self.shared.ivc.require_no_endpoints(run.id)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn stop(&mut self, operation: OperationId) -> AxVmResult {
-        self.require_stop_supported()?;
         let result = self.stop_run(operation);
         if let Err(error) = &result {
             self.record_failure(error.clone());
@@ -356,7 +346,6 @@ impl Owner {
             return Err(error);
         }
         self.retire_failed_memory_update()?;
-        self.teardown_ivc(operation)?;
         self.invalidate_root(self.vm.resources.nested_paging)?;
         self.run
             .as_ref()

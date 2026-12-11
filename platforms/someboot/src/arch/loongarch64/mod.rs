@@ -63,8 +63,6 @@ impl ArchTrait for Arch {
         Some(Self::_io(paddr))
     }
 
-    fn post_allocator() {}
-
     fn init_boot_tls() {
         #[cfg(kernel_tls)]
         {
@@ -99,18 +97,8 @@ impl ArchTrait for Arch {
         trap::per_cpu_trap_init(is_primary);
     }
 
-    fn systimer_freq() -> usize {
-        ax_cpu::timer::counter_frequency() as usize
-    }
-
     fn systimer_tick() -> usize {
         ax_cpu::timer::read_counter() as usize
-    }
-
-    fn systimer_stability() -> crate::timer::CounterStability {
-        // The constant timer reads the architecture's stable counter shared
-        // across logical CPUs rather than a CPU-local cycle counter.
-        crate::timer::CounterStability::Stable
     }
 
     fn shutdown() -> ! {
@@ -242,7 +230,12 @@ impl ArchTrait for Arch {
         crmd::read().pg()
     }
 
-    fn kick_secondary_cpu(hartid: usize, entry: usize, arg: usize) -> Result<(), CpuOnError> {
+    unsafe fn kick_secondary_cpu(
+        hartid: usize,
+        entry: usize,
+        arg: usize,
+        _clock: (),
+    ) -> Result<(), CpuOnError> {
         power::cpu_on(hartid, entry, arg)
     }
 
@@ -264,6 +257,16 @@ impl ArchTrait for Arch {
 }
 
 impl SystimerArch for Arch {
+    fn systimer_freq() -> usize {
+        ax_cpu::timer::counter_frequency() as usize
+    }
+
+    fn systimer_stability() -> crate::timer::CounterStability {
+        // The constant timer reads the architecture's stable counter shared
+        // across logical CPUs rather than a CPU-local cycle counter.
+        crate::timer::CounterStability::Stable
+    }
+
     fn systimer_irq_id() -> IrqId {
         irq::systimer_irq()
     }

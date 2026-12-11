@@ -15,7 +15,7 @@ use super::{
 use crate::{fs_core::FsContext, os::sync::Mutex, vfs_error_to_io_error};
 
 mod backend;
-pub use backend::{FileBackend, OpenedFileIo};
+pub use backend::{FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
 
 /// Provides `std::fs::File`-like interface.
 pub struct File {

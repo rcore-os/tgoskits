@@ -1,6 +1,6 @@
 # RK3588 板卡上的 AxVisor 应用
 
-本目录集中维护客户机功能、IVC、网络、机器人业务和任务切换测量。先选择下表中的场景，再按对应 README 准备资源和运行；不同场景不能同时占用同一块实体板卡或共享同一份可写客户机磁盘。
+本目录集中维护客户机功能、原生 ivshmem、网络、机器人业务和任务切换测量。先选择下表中的场景，再按对应 README 准备资源和运行；不同场景不能同时占用同一块实体板卡或共享同一份可写客户机磁盘。
 
 ## 场景选择
 
@@ -12,8 +12,8 @@
 
 | 场景 | 验证内容 | 操作说明 |
 | --- | --- | --- |
-| `kernel-types` | ArceOS、Linux、StarryOS、Zephyr 功能及 cyclictest、LMBench、IOZone | [客户机检查](kernel-types/README.md) |
-| `ivc` | 三种客户机之间的消息通信、超时、取消、恢复及传输基准 | [IVC 通信](ivc/README.md) |
+| `kernel-types` | ArceOS、Linux、StarryOS、Zephyr、openEuler Embedded 功能及 cyclictest、LMBench、IOZone | [客户机检查](kernel-types/README.md) |
+| `ivshmem` | Linux、StarryOS 与 Zephyr 之间的原生 ivshmem 通信、超时、取消和恢复 | [ivshmem 功能检查](ivshmem/README.md) |
 | `pci-network` | Linux 直通 PCIe 网卡、驱动、DHCP 和 ping | [物理网络](pci-network/README.md) |
 | `virtio-net-peer` | 64 台 ArceOS 的虚拟网络及同次启动下的移除验证 | [虚拟网络](virtio-net-peer/README.md) |
 | `aka-starry-shell` | StarryOS 感知与 Zephyr 控制端协作 | [AKA 联调](aka-starry-shell/README.md) |
@@ -29,7 +29,7 @@
 
 | 场景 | 工作量 | 正式入口 |
 | --- | --- | --- |
-| [ivc/benchmark](ivc/benchmark/README.md) | 四组各 100 次传输，核对字节数、块数和两端结果 | `cargo xtask axvisor app board` |
+| [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark` |
 | [task-switch](task-switch/README.md) | 30 轮，每轮 1,000 万次任务切换 | `cargo xtask ktest board -p axvm --test task_switch` |
 
 `task-switch` 依赖 ktest 安装宿主 vCPU 的 FIFO 策略；运行时使用该应用 README 的完整命令。

@@ -411,23 +411,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "arceos-ivc-publisher"
+name = "arceos-ivshmem-pci"
 version = "0.1.0"
 dependencies = [
  "ax-mm",
  "ax-std",
- "axhvc",
- "axivc",
+ "axivshmem",
+ "fdt-parser",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "arceos-ivc-subscriber"
+name = "arceos-ivshmem-publisher"
 version = "0.1.0"
 dependencies = [
- "ax-mm",
+ "arceos-ivshmem-pci",
  "ax-std",
- "axhvc",
- "axivc",
+]
+
+[[package]]
+name = "arceos-ivshmem-subscriber"
+version = "0.1.0"
+dependencies = [
+ "arceos-ivshmem-pci",
+ "ax-std",
+ "ivshmem-demo-protocol",
 ]
 
 [[package]]
@@ -1579,7 +1587,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "axivc"
+name = "axivshmem"
 version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
@@ -4643,6 +4651,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "ivshmem-demo-protocol"
+version = "0.1.0"
+dependencies = [
+ "axivshmem",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5101,6 +5116,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e752191d037c44ad111a8caa762921926658402f01cc1253f7bef2020ece4f5e"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "linux-ivshmem-subscriber"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axivshmem",
+ "cc",
+ "ivshmem-demo-protocol",
+ "libc",
 ]
 
 [[package]]
@@ -7986,7 +8012,6 @@ version = "0.7.8"
 dependencies = [
  "bitflags 2.13.2",
  "heapless",
- "log",
  "rdif-serial",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
@@ -8038,6 +8063,7 @@ dependencies = [
  "anyhow",
  "arm-gic-driver",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-lazyinit",
  "ax-percpu",
  "ax-riscv-plic",
@@ -8059,6 +8085,8 @@ dependencies = [
  "somehal-macros",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
+ "uefi",
+ "x86",
  "x86-apic-driver",
 ]
 
@@ -8160,7 +8188,7 @@ dependencies = [
  "axbacktrace",
  "axfs-backends",
  "axfs-ng-vfs",
- "axhvc",
+ "axivshmem",
  "axklib",
  "axplat-dyn",
  "axpoll",
@@ -8640,6 +8668,13 @@ dependencies = [
  "anyhow",
  "axbuild",
  "tokio",
+]
+
+[[package]]
+name = "tgos-ivshmem-zephyr"
+version = "0.1.0"
+dependencies = [
+ "axivshmem",
 ]
 
 [[package]]

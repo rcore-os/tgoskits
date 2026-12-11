@@ -3,7 +3,6 @@
 //! 根据 ACPI 规范实现基于 FADT 的系统关机功能
 
 use acpi::sdt::fadt::Fadt;
-use log::{error, info, warn};
 
 /// ACPI 关机错误
 #[derive(Debug)]
@@ -36,11 +35,11 @@ impl core::fmt::Display for ShutdownError {
 /// 5. 写入 PM1 控制寄存器触发关机
 #[allow(dead_code)]
 pub fn shutdown() -> ! {
-    info!("Attempting ACPI shutdown...");
+    println!("Attempting ACPI shutdown...");
 
     match shutdown_internal() {
         Ok(_) => {
-            info!("ACPI shutdown initiated, waiting for power off...");
+            println!("ACPI shutdown initiated, waiting for power off...");
             // 关机成功,系统应该已经关闭
             // 如果执行到这里,说明关机失败或需要等待
             loop {
@@ -48,8 +47,8 @@ pub fn shutdown() -> ! {
             }
         }
         Err(e) => {
-            error!("ACPI shutdown failed: {}", e);
-            warn!("Falling back to idle loop");
+            println!("ACPI shutdown failed: {}", e);
+            println!("Falling back to idle loop");
             // Fallback: 进入无限循环
             loop {
                 unsafe { core::arch::asm!("idle 0") };
@@ -76,7 +75,7 @@ fn shutdown_internal() -> Result<(), ShutdownError> {
 
     let pm1a_legacy = fadt.pm1a_control_block;
     let pm1b_legacy = fadt.pm1b_control_block;
-    info!(
+    println!(
         "FADT: pm1a_cnt_blk={:#x}, pm1b_cnt_blk={:#x}",
         pm1a_legacy, pm1b_legacy
     );
@@ -90,7 +89,7 @@ fn shutdown_internal() -> Result<(), ShutdownError> {
     let pm1a_addr = pm1a_generic.address;
     let pm1a_space = format!("{:?}", pm1a_generic.address_space);
     let pm1a_width = pm1a_generic.bit_width;
-    info!(
+    println!(
         "PM1a control block: address={:#x}, space={}, bit_width={}",
         pm1a_addr, pm1a_space, pm1a_width
     );
@@ -100,17 +99,17 @@ fn shutdown_internal() -> Result<(), ShutdownError> {
         Ok(Some(generic)) => {
             let addr = generic.address;
             let space = format!("{:?}", generic.address_space);
-            info!("PM1b control block: address={:#x}, space={}", addr, space);
+            println!("PM1b control block: address={:#x}, space={}", addr, space);
             Some(addr as usize)
         }
         _ => None,
     };
 
-    info!("Final: PM1a_CNT={:#x}, PM1b_CNT={:#x?}", pm1a_cnt, pm1b_cnt);
+    println!("Final: PM1a_CNT={:#x}, PM1b_CNT={:#x?}", pm1a_cnt, pm1b_cnt);
 
     // 如果 PM1 控制寄存器地址为 0,尝试使用 QEMU 特定的关机方法
     if pm1a_cnt == 0 {
-        warn!("PM1 control block address is 0, trying QEMU-specific shutdown");
+        println!("PM1 control block address is 0, trying QEMU-specific shutdown");
         return qemu_shutdown();
     }
 
@@ -119,7 +118,7 @@ fn shutdown_internal() -> Result<(), ShutdownError> {
     // 根据 ACPI 规范,S5 类型值编码在 FADT 的特定位置
     let (s5_typa, s5_typb) = get_s5_sleep_type(fadt)?;
 
-    info!("S5 sleep type: a={:#x}, b={:#x}", s5_typa, s5_typb);
+    println!("S5 sleep type: a={:#x}, b={:#x}", s5_typa, s5_typb);
 
     // 5. 写入 PM1 控制寄存器
     // SLP_EN 位在 bit 13, 值为 0x2000
@@ -127,7 +126,7 @@ fn shutdown_internal() -> Result<(), ShutdownError> {
     const SLP_EN: u16 = 0x2000;
 
     let pm1a_value = s5_typa | SLP_EN;
-    info!("Writing PM1a_CNT: {:#x}", pm1a_value);
+    println!("Writing PM1a_CNT: {:#x}", pm1a_value);
 
     unsafe {
         // 将物理地址转换为虚拟地址
@@ -139,7 +138,7 @@ fn shutdown_internal() -> Result<(), ShutdownError> {
     // 如果有 PM1b_CNT,也写入
     if let Some(pm1b_addr) = pm1b_cnt {
         let pm1b_value = s5_typb | SLP_EN;
-        info!("Writing PM1b_CNT: {:#x}", pm1b_value);
+        println!("Writing PM1b_CNT: {:#x}", pm1b_value);
 
         unsafe {
             let virt_addr = crate::mem::phys_to_virt(pm1b_addr) as *mut u16;
@@ -168,7 +167,7 @@ fn qemu_shutdown() -> Result<(), ShutdownError> {
 
     // 暂时返回错误,让系统进入 idle 循环
     // TODO: 找到正确的 QEMU LoongArch64 关机寄存器地址
-    error!("QEMU shutdown not implemented for LoongArch64 yet");
+    println!("QEMU shutdown not implemented for LoongArch64 yet");
     Err(ShutdownError::InvalidPm1Address)
 }
 

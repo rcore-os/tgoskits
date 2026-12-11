@@ -1,0 +1,38 @@
+[base]
+id = 2
+name = "zephyr-ivshmem-mix-peer-1"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0]
+
+[kernel]
+entry_point = 0x4000c51c
+kernel_path = "${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/zephyr/zephyr.bin"
+kernel_load_addr = 0x4000_0000
+dtb_load_addr = 0x4700_0000
+dtb_path = "${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/zephyr/zephyr-runtime.dtb"
+memory_regions = [
+  [0x4000_0000, 0x0800_0000, 0x7, 0],
+]
+
+[devices]
+passthrough = []
+disabled = [
+  { path = "/virtio_mmio@a003000" },
+  { path = "/virtio_mmio@a003200" },
+  { path = "/virtio_mmio@a003400" },
+  { path = "/virtio_mmio@a003600" },
+  { path = "/virtio_mmio@a003800" },
+  { path = "/virtio_mmio@a003a00" },
+  { path = "/virtio_mmio@a003c00" },
+  { path = "/virtio_mmio@a003e00" },
+  { path = "/pcie@10000000" },
+]
+
+[[devices.virtual]]
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 1
+max_peers = 4
+output_size = 0x18000

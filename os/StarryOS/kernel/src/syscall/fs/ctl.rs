@@ -25,7 +25,7 @@ use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, FileLike, current_fd_table, fd_is_path, get_file_like, resolve_at,
+        Directory, File, FileLike, current_fd_table, fd_is_path, get_file_like, resolve_at,
         resolve_at_with_boundary_checked, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
@@ -779,10 +779,32 @@ pub fn sys_readlinkat(
 
     debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
 
-    let link = with_fs(dirfd, |fs| {
-        let entry = fs.resolve_no_follow(path)?;
-        Ok(entry.read_link()?)
-    })?;
+    let link = if path.is_empty() {
+        if dirfd == AT_FDCWD {
+            return Err(StarryError::NotFound);
+        }
+
+        // An empty path names the open object, including an O_PATH symlink.
+        let file_like = get_file_like(dirfd)?;
+        let file = file_like
+            .downcast_ref::<File>()
+            .ok_or(StarryError::NotFound)?;
+        let entry = file.inner().location();
+        if entry.node_type() != NodeType::Symlink {
+            return Err(StarryError::NotFound);
+        }
+        entry.read_link()?
+    } else {
+        let resolve_dirfd = if path.starts_with('/') {
+            AT_FDCWD
+        } else {
+            dirfd
+        };
+        with_fs(resolve_dirfd, |fs| {
+            let entry = fs.resolve_no_follow(path)?;
+            Ok(entry.read_link()?)
+        })?
+    };
     let read = size.min(link.len());
     vm_write_slice(current, buf, &link.as_bytes()[..read])?;
     Ok(read as isize)

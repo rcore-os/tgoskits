@@ -12,8 +12,9 @@ use super::{
     discovery::resolve_case_relative_path,
     rootfs::prepare_qemu_app_rootfs,
     types::{
-        AppOwnedRootfsPreparation, RootfsPreparation, RootfsPreparationConfig,
-        RootfsPreparationMode, StarryAppCase, StarryAppKind,
+        AppOwnedRootfsPreparation, DEFAULT_ROOTFS_MIN_FREE_MIB, DefaultRootfsPreparation,
+        RootfsPreparation, RootfsPreparationConfig, RootfsPreparationMode, StarryAppCase,
+        StarryAppKind,
     },
 };
 use crate::{
@@ -66,6 +67,11 @@ pub(crate) async fn prepare_qemu_app_case(
         .as_deref()
         .map(|path| load_qemu_app_case_fields(workspace_root, target_dir, app, path))
         .transpose()?;
+    let default_preparation = RootfsPreparation::default();
+    let preparation = fields
+        .as_ref()
+        .map(|fields| &fields.rootfs_preparation)
+        .unwrap_or(&default_preparation);
     let rootfs = prepare_qemu_app_rootfs(
         workspace_root,
         target_dir,
@@ -75,10 +81,7 @@ pub(crate) async fn prepare_qemu_app_case(
         fields
             .as_ref()
             .and_then(|fields| fields.rootfs_path.as_deref()),
-        fields
-            .as_ref()
-            .map(|fields| &fields.rootfs_preparation)
-            .unwrap_or(&RootfsPreparation::Default),
+        preparation,
     )
     .await?;
 
@@ -172,9 +175,17 @@ fn qemu_app_rootfs_preparation(
                 "default rootfs preparation in {} must not declare a builder or target_arch",
                 qemu_config_path.display()
             );
-            Ok(RootfsPreparation::Default)
+            Ok(RootfsPreparation::Default(DefaultRootfsPreparation {
+                min_free_mib: config.min_free_mib.unwrap_or(DEFAULT_ROOTFS_MIN_FREE_MIB),
+            }))
         }
         RootfsPreparationMode::AppOwned => {
+            ensure!(
+                config.min_free_mib.is_none(),
+                "app-owned rootfs preparation in {} must not declare min_free_mib; its builder \
+                 owns the image size",
+                qemu_config_path.display()
+            );
             let builder = config.builder.with_context(|| {
                 format!(
                     "app-owned rootfs preparation in {} requires `builder`",

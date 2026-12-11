@@ -13,7 +13,6 @@ version = "0.7.8"
 [dependencies]
 bitflags.workspace = true
 heapless.workspace = true
-log.workspace = true
 rdif-serial.workspace = true
 thiserror.workspace = true
 tock-registers.workspace = true

@@ -4,7 +4,11 @@ use aarch64_cpu::asm::barrier;
 use arm_gic_driver::{checked_intid, v2::*};
 use irq_framework::IrqId;
 use kernutil::StaticCell;
-use rdrive::{module_driver, probe::OnProbeError, register::ProbeFdt};
+use rdrive::{
+    PlatformDevice, module_driver,
+    probe::OnProbeError,
+    register::{ProbeAcpi, ProbeFdt},
+};
 
 use crate::common::ioremap;
 
@@ -19,28 +23,29 @@ module_driver!(
     probe_kinds: &[
         ProbeKind::Fdt {
             compatibles: &["arm,cortex-a15-gic", "arm,gic-400"],
-            on_probe: probe_gic
-        }
+            on_probe: probe_gic_fdt
+        },
+        ProbeKind::Acpi { ids: &[], on_probe: probe_gic_acpi },
     ],
 );
 
-fn probe_gic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
+fn probe_gic_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let (info, dev) = probe.into_parts();
     let mut reg = info.node.regs().into_iter();
     let gicd_reg = reg.next().ok_or(OnProbeError::other(format!(
         "[{}] has no reg",
         info.node.name()
     )))?;
-    let gicr_reg = reg.next().unwrap();
+    let gicc_reg = reg.next().unwrap();
 
     let gicd = ioremap(
         gicd_reg.address,
         gicd_reg.size.unwrap_or(0x1000).try_into().unwrap(),
     )
     .unwrap();
-    let gicr = ioremap(
-        gicr_reg.address,
-        gicr_reg.size.unwrap_or(0x1000).try_into().unwrap(),
+    let gicc = ioremap(
+        gicc_reg.address,
+        gicc_reg.size.unwrap_or(0x1000).try_into().unwrap(),
     )
     .unwrap();
 
@@ -66,13 +71,61 @@ fn probe_gic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         ))
     }
 
-    let mut gic = unsafe { Gic::new(gicd.as_ptr().into(), gicr.as_ptr().into(), hyper) };
+    register_gic(dev, gicd, gicc, hyper)
+}
+
+fn probe_gic_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
+    let (info, dev) = probe.into_parts();
+    let resources = info
+        .root
+        .gic_v2_resources()
+        .map_err(|error| OnProbeError::other(format!("invalid GICv2 MADT resources: {error}")))?
+        .ok_or(OnProbeError::NotMatch)?;
+    let map = |name, address: u64, size: usize| {
+        if !address.is_multiple_of(0x1000) {
+            return Err(OnProbeError::other(format!(
+                "unaligned ACPI {name} address"
+            )));
+        }
+        ioremap(address, size)
+            .map_err(|error| OnProbeError::other(format!("cannot map ACPI {name}: {error}")))
+    };
+    let gicd = map("GICD", resources.distributor, 0x1000)?;
+    let gicc = map("GICC", resources.cpu_interface, 0x2000)?;
+    let hyper = if let Some((gich_base, gicv_base)) = resources.virtualization {
+        let gich = map("GICH", gich_base, 0x1000)?;
+        let gicv = map("GICV", gicv_base, 0x2000)?;
+        Some(HyperAddress::new(
+            gich.as_ptr().into(),
+            gicv.as_ptr().into(),
+        ))
+    } else {
+        None
+    };
+    info!("GICv2: using ACPI MADT resources");
+    register_gic(dev, gicd, gicc, hyper)
+}
+
+fn register_gic(
+    dev: PlatformDevice,
+    gicd: mmio_api::MmioRaw,
+    gicc: mmio_api::MmioRaw,
+    hyper: Option<HyperAddress>,
+) -> Result<(), OnProbeError> {
+    // SAFETY: FDT or MADT supplies these GICv2 banks and ioremap maps them
+    // for the kernel lifetime. One firmware probe owns the controller.
+    let mut gic = unsafe { Gic::new(gicd.as_ptr().into(), gicc.as_ptr().into(), hyper) };
     gic.set_cpu_target_map(&CPU_TARGETS);
     gic.try_init().map_err(|error| {
         OnProbeError::other(format!(
             "failed to discover boot GICv2 CPU target: {error:?}"
         ))
     })?;
+    let domain = crate::irq::alloc_irq_domain(
+        dev.descriptor.device_id(),
+        crate::irq::IrqDomainKind::AArch64Gic,
+    )
+    .map_err(|err| OnProbeError::other(format!("failed to register GICv2 domain: {err:?}")))?;
     let cpu = gic.cpu_interface();
     let trap = cpu.trap_operations();
     CPU_IF.init(cpu);
@@ -83,11 +136,6 @@ fn probe_gic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .unwrap_or_else(|| panic!("current logical CPU index is not available for GICv2 init"));
     init_cpu(cpu_idx);
 
-    let domain = crate::irq::alloc_irq_domain(
-        dev.descriptor.device_id(),
-        crate::irq::IrqDomainKind::AArch64Gic,
-    )
-    .map_err(|err| OnProbeError::other(format!("failed to register GICv2 domain: {err:?}")))?;
     dev.register(rdif_intc::Intc::new(domain, gic));
 
     Ok(())

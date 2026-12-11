@@ -2,11 +2,13 @@
 use std::{
     cell::{Cell, RefCell},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     rc::Rc,
-    time::Duration,
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
 };
 
 use rsext4::{
@@ -373,6 +375,44 @@ fn run_command(mut command: Command, context: &str) -> Output {
     output
 }
 
+/// Longest a scripted debugfs run may take before the test fails instead of hanging.
+const DEBUGFS_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Longest to wait for a killed debugfs to exit, or for its pipes to close after it exits.
+const DEBUGFS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Polls `child` until it exits and is reaped; `None` means it is still running after `limit`.
+fn wait_for_exit(child: &mut Child, limit: Duration) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let status = child.try_wait()?;
+        if status.is_some() || Instant::now() >= deadline {
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn run_on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(work()));
+    receiver
+}
+
+fn read_all(pipe: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn thread_result<T>(receiver: Receiver<T>, pipe: &str, context: &str) -> T {
+    receiver
+        .recv_timeout(DEBUGFS_CLEANUP_TIMEOUT)
+        .unwrap_or_else(|err| {
+            panic!("debugfs {context} exited but its {pipe} thread did not: {err}")
+        })
+}
+
 fn run_debugfs_script(image: &Path, script: &str, context: &str) {
     let mut child = Command::new("debugfs")
         .arg("-w")
@@ -383,21 +423,53 @@ fn run_debugfs_script(image: &Path, script: &str, context: &str) {
         .spawn()
         .unwrap_or_else(|err| panic!("failed to spawn debugfs for {context}: {err}"));
 
-    {
-        let mut stdin = child.stdin.take().expect("debugfs stdin");
-        stdin
-            .write_all(script.as_bytes())
-            .unwrap_or_else(|err| panic!("failed to write debugfs script for {context}: {err}"));
-    }
+    // Feed stdin and drain stdout and stderr on separate threads. Writing the whole script first
+    // would block once debugfs filled its stdout pipe, and neither process would ever move again.
+    // This thread keeps the child, so a timeout can only kill the debugfs started above, and it
+    // waits for each thread's result with a limit instead of joining the thread.
+    let mut stdin = child.stdin.take().expect("debugfs stdin");
+    let script_bytes = script.as_bytes().to_vec();
+    let written = run_on_thread(move || stdin.write_all(&script_bytes));
+    let mut stdout_pipe = child.stdout.take().expect("debugfs stdout");
+    let stdout = run_on_thread(move || read_all(&mut stdout_pipe));
+    let mut stderr_pipe = child.stderr.take().expect("debugfs stderr");
+    let stderr = run_on_thread(move || read_all(&mut stderr_pipe));
 
-    let output = child
-        .wait_with_output()
+    let exited = wait_for_exit(&mut child, DEBUGFS_TIMEOUT)
         .unwrap_or_else(|err| panic!("failed to wait for debugfs {context}: {err}"));
+    let Some(status) = exited else {
+        let cleanup = match child.kill() {
+            Ok(()) => match wait_for_exit(&mut child, DEBUGFS_CLEANUP_TIMEOUT) {
+                Ok(Some(_)) => String::new(),
+                Ok(None) => "; it was killed but has not exited".to_string(),
+                Err(err) => format!("; failed to wait for it after the kill: {err}"),
+            },
+            Err(err) => format!("; failed to kill it: {err}"),
+        };
+        panic!(
+            "debugfs {context} did not finish within {} seconds{cleanup}",
+            DEBUGFS_TIMEOUT.as_secs()
+        );
+    };
+    let output = Output {
+        status,
+        stdout: thread_result(stdout, "stdout", context)
+            .unwrap_or_else(|err| panic!("failed to wait for debugfs {context}: {err}")),
+        stderr: thread_result(stderr, "stderr", context)
+            .unwrap_or_else(|err| panic!("failed to wait for debugfs {context}: {err}")),
+    };
+    // The write result is checked after the exit status: a debugfs that fails closes the pipe,
+    // so its status and output are reported first, and a write error with a successful exit
+    // still fails the test.
+    let written = thread_result(written, "stdin", context);
     assert!(
         output.status.success(),
         "debugfs {context} failed\n{}",
         command_text(&output)
     );
+    if let Err(err) = written {
+        panic!("failed to write debugfs script for {context}: {err}");
+    }
 }
 
 fn debugfs_query(image: &Path, request: &str) -> String {
@@ -499,6 +571,49 @@ fn create_ext4_geometry_image(
     );
 
     (temp_dir, image)
+}
+
+/// Size of the script in `debugfs_script_larger_than_both_pipes_finishes`: twice what a new Linux
+/// pipe holds with the largest pages (16 pages of 64 KiB), so it is at least as large as the stdin
+/// and stdout pipes together on any page size.
+const PIPE_FILLING_SCRIPT_BYTES: usize = 2 << 20;
+
+/// How long `run_debugfs_script` may take on that script before the test reports a hang.
+const PIPE_FILLING_SCRIPT_LIMIT: Duration = Duration::from_secs(120);
+
+#[test]
+fn debugfs_script_larger_than_both_pipes_finishes() {
+    for tool in ["mkfs.ext4", "debugfs", "truncate"] {
+        require_tool(tool);
+    }
+
+    let (temp_dir, image) = create_ext4_test_image("rsext4-debugfs-pipe-filling-script", "64M");
+    // debugfs echoes every line it reads to stdout, so its output is larger than the script.
+    // When the script is larger than the stdin and stdout pipes together, a helper that writes
+    // the whole script before reading any output blocks on stdin while debugfs blocks on stdout.
+    // Each line changes to the root directory through a path of 1020 slashes: it changes nothing
+    // on the image and prints nothing but the echo, and long lines keep the command count low.
+    let line = format!("cd {}\n", "/".repeat(1020));
+    let script = line.repeat(PIPE_FILLING_SCRIPT_BYTES.div_ceil(line.len()));
+    // The helper has no limit short enough for a test, so it runs on a thread of its own. If it
+    // hangs, that thread and its debugfs stay blocked until the test process exits.
+    let helper_image = image.clone();
+    let finished = run_on_thread(move || {
+        run_debugfs_script(&helper_image, &script, "pipe-filling script");
+    });
+    match finished.recv_timeout(PIPE_FILLING_SCRIPT_LIMIT) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+            "run_debugfs_script did not finish a {PIPE_FILLING_SCRIPT_BYTES}-byte script within \
+             {} seconds; it may be blocked writing stdin while debugfs is blocked writing stdout",
+            PIPE_FILLING_SCRIPT_LIMIT.as_secs()
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("run_debugfs_script failed on a {PIPE_FILLING_SCRIPT_BYTES}-byte script")
+        }
+    }
+
+    fs::remove_dir_all(temp_dir).expect("remove pipe-filling script temp dir");
 }
 
 #[test]
