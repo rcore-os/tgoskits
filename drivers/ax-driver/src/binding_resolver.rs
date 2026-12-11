@@ -109,6 +109,27 @@ fn next_dma_parent<'a>(
     dma_parent.or_else(|| node.parent())
 }
 
+/// Direct DMA windows declared by `dma-ranges`, resolved per device.
+///
+/// The module shares the DMA parent-chain walk above. It is compiled for the
+/// crate tests only until a platform constructor consumes
+/// [`dma_windows_from_fdt`]: an unwired entry point in a private module is
+/// reported by `dead_code` and `unused_imports`, which the project checks as
+/// errors. Widen this attribute to the DMA coherency feature list below in the
+/// same change that adds the real caller.
+#[cfg(test)]
+#[path = "dma_windows.rs"]
+mod dma_windows;
+
+/// Resolves the direct DMA windows one FDT device may use.
+///
+/// Returns `None` when neither the device nor a DMA ancestor declares a
+/// non-empty `dma-ranges`, which means no translation layer is declared on the
+/// path. The platform constructor still has to prove that such a bus is
+/// directly addressable: this resolver never fabricates an identity window.
+#[cfg(test)]
+pub use dma_windows::dma_windows_from_fdt;
+
 #[cfg(any(
     test,
     feature = "ahci-fdt",
@@ -364,7 +385,7 @@ pub fn binding_info_from_pci(
 mod dma_coherency_fdt_tests {
     extern crate std;
 
-    use alloc::vec::Vec;
+    use alloc::{format, vec::Vec};
     use core::ptr::NonNull;
     use std::{string::String, sync::Mutex};
 
@@ -392,21 +413,32 @@ mod dma_coherency_fdt_tests {
     }
 
     #[test]
-    fn fdt_dma_coherency_follows_device_dma_mem_and_parent_precedence() {
-        let encoded = dma_coherency_fdt().encode();
+    fn fdt_dma_metadata_resolves_coherency_and_direct_windows() {
+        // `rdrive` keeps its flattened device tree in a process-wide `Once`, so
+        // the coherency and `dma-ranges` cases must share one fixture and one
+        // initialization in this test binary.
+        let mut fdt = dma_coherency_fdt();
+        add_dma_window_nodes(&mut fdt);
+        let encoded = fdt.encode();
         let dtb = std::boxed::Box::leak(encoded.as_ref().to_vec().into_boxed_slice());
         rdrive::init(Platform::Fdt {
             addr: NonNull::new(dtb.as_mut_ptr()).unwrap(),
         })
-        .expect("DMA coherency test FDT should initialize");
+        .expect("DMA metadata test FDT should initialize");
         rdrive::register_add(DriverRegister {
             name: "ax-driver DMA coherency FDT test",
             level: ProbeLevel::PostKernel,
             priority: ProbePriority::DEFAULT,
             probe_kinds: DMA_PROBE_KINDS,
         });
+        rdrive::register_add(DriverRegister {
+            name: "ax-driver DMA windows FDT test",
+            level: ProbeLevel::PostKernel,
+            priority: ProbePriority::DEFAULT,
+            probe_kinds: DMA_WINDOW_PROBE_KINDS,
+        });
 
-        rdrive::probe_all(true).expect("DMA coherency test devices should probe");
+        rdrive::probe_all(true).expect("DMA metadata test devices should probe");
 
         let captured = CAPTURED_COHERENCY.lock().unwrap();
         assert_captured(&captured, "explicit-coherent", DmaCoherency::Coherent);
@@ -420,6 +452,71 @@ mod dma_coherency_fdt_tests {
             &captured,
             "platform-default",
             super::platform_default_dma_coherency(),
+        );
+
+        let windows = CAPTURED_WINDOWS.lock().unwrap();
+        assert_windows(
+            &windows,
+            "windows-single-window",
+            &[(0x3000_0000, 0x4_0000, 0x1000)],
+        );
+        assert_windows(
+            &windows,
+            "windows-layered",
+            &[
+                (0x1000_0000, 0x0, 0x1000),
+                (0x1000_8000, 0x8000, 0x1000),
+                (0x1000_f000, 0x2_0000, 0x1000),
+            ],
+        );
+        assert_no_windows(&windows, "windows-empty-ranges");
+        assert_no_windows(&windows, "windows-undeclared");
+        assert_rejected(
+            &windows,
+            "windows-truncated",
+            &["not a whole number", "truncated-ranges-bus"],
+        );
+        assert_rejected(
+            &windows,
+            "windows-tagged-address",
+            &["declares 3 cells", "tagged-ranges-bus"],
+        );
+        assert_rejected(
+            &windows,
+            "windows-zero-length",
+            &["zero length", "zero-length-ranges-bus"],
+        );
+        assert_rejected(
+            &windows,
+            "windows-overlap",
+            &["overlapping child ranges", "overlapping-ranges-bus"],
+        );
+        assert_rejected(
+            &windows,
+            "windows-dma-mem-parent",
+            &["dma-mem interconnect path", "dma-mem-peer"],
+        );
+        assert_rejected(&windows, "windows-cycle", &["revisits", "cycle-bus"]);
+        assert_rejected(
+            &windows,
+            "windows-pci-hop",
+            &[
+                "cannot be described across the tagged PCI bus",
+                "pci-window-bus",
+            ],
+        );
+        assert_rejected(
+            &windows,
+            "windows-pci-tagged-layer",
+            &[
+                "tagged PCI bus, so its dma-ranges child addresses",
+                "pci-ranged-bus",
+            ],
+        );
+        assert_rejected(
+            &windows,
+            "windows-narrow-overflow",
+            &["does not fit", "narrow-overflow-bus"],
         );
     }
 
@@ -538,5 +635,288 @@ mod dma_coherency_fdt_tests {
             data.push(0);
         }
         Property::new(name, data)
+    }
+
+    type CapturedWindows = Result<Option<Vec<(u64, u64, u64)>>, String>;
+
+    /// Resolved windows per device as `(physical start, device start, length)`.
+    static CAPTURED_WINDOWS: Mutex<Vec<(String, CapturedWindows)>> = Mutex::new(Vec::new());
+
+    static DMA_WINDOW_PROBE_KINDS: &[ProbeKind] = &[ProbeKind::Fdt {
+        compatibles: &["test,dma-windows"],
+        on_probe: capture_dma_windows,
+    }];
+
+    fn capture_dma_windows(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
+        let info = probe.info();
+        let captured = super::dma_windows_from_fdt(info)
+            .map_err(|error| format!("{error}"))
+            .map(|windows| {
+                windows.map(|windows| {
+                    windows
+                        .windows()
+                        .iter()
+                        .map(|window| {
+                            (
+                                window.phys_start().as_u64(),
+                                window.dma_start().as_u64(),
+                                window.len().get(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
+        CAPTURED_WINDOWS
+            .lock()
+            .unwrap()
+            .push((String::from(info.node.name()), captured));
+        Ok(())
+    }
+
+    fn assert_windows(
+        captured: &[(String, CapturedWindows)],
+        name: &str,
+        expected: &[(u64, u64, u64)],
+    ) {
+        match captured_windows(captured, name) {
+            Some(Ok(Some(windows))) => {
+                assert_eq!(
+                    windows.as_slice(),
+                    expected,
+                    "unexpected windows for {name}"
+                )
+            }
+            Some(other) => panic!("{name} did not resolve direct windows: {other:?}"),
+            None => panic!("{name} was not probed"),
+        }
+    }
+
+    fn assert_no_windows(captured: &[(String, CapturedWindows)], name: &str) {
+        match captured_windows(captured, name) {
+            Some(Ok(None)) => {}
+            Some(other) => panic!("{name} unexpectedly resolved direct windows: {other:?}"),
+            None => panic!("{name} was not probed"),
+        }
+    }
+
+    fn assert_rejected(
+        captured: &[(String, CapturedWindows)],
+        name: &str,
+        expected_fragments: &[&str],
+    ) {
+        match captured_windows(captured, name) {
+            Some(Err(message)) => {
+                for fragment in expected_fragments {
+                    assert!(
+                        message.contains(fragment),
+                        "{name} rejection {message:?} does not mention {fragment:?}"
+                    );
+                }
+            }
+            Some(other) => panic!("{name} was not rejected: {other:?}"),
+            None => panic!("{name} was not probed"),
+        }
+    }
+
+    fn captured_windows<'a>(
+        captured: &'a [(String, CapturedWindows)],
+        name: &str,
+    ) -> Option<&'a CapturedWindows> {
+        captured
+            .iter()
+            .find_map(|(node, windows)| (node == name).then_some(windows))
+    }
+
+    /// Adds the `dma-ranges` cases to the coherency tree.
+    fn add_dma_window_nodes(fdt: &mut Fdt) {
+        let root = fdt.root_id();
+        set_cells(fdt, root, "#address-cells", &[2]);
+        set_cells(fdt, root, "#size-cells", &[2]);
+
+        // One layer with mixed widths: this bus declares a single child address
+        // cell and a single size cell, so only the parent address keeps the two
+        // cells its own parent declares.
+        let narrow = fdt.add_node(root, Node::new("narrow-cell-bus"));
+        set_cells(fdt, narrow, "#address-cells", &[1]);
+        set_cells(fdt, narrow, "#size-cells", &[1]);
+        set_cells(
+            fdt,
+            narrow,
+            "dma-ranges",
+            &[0x4_0000, 0x0000, 0x3000_0000, 0x1000],
+        );
+        fdt.add_node(narrow, window_device("windows-single-window"));
+
+        // Two layers. The lower layer maps two fragments the middle bus covers
+        // completely, one it covers only partially, and one it cannot reach.
+        let middle = fdt.add_node(root, Node::new("dma-bus-mid"));
+        set_cells(fdt, middle, "#address-cells", &[2]);
+        set_cells(fdt, middle, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            middle,
+            "dma-ranges",
+            &[0, 0x10_0000, 0, 0x1000_0000, 0, 0x1_0000],
+        );
+
+        let low = fdt.add_node(middle, Node::new("dma-bus-low"));
+        set_cells(fdt, low, "#address-cells", &[2]);
+        set_cells(fdt, low, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            low,
+            "dma-ranges",
+            &[
+                0, 0x0_0000, 0, 0x10_0000, 0, 0x1000, // inside the middle bus
+                0, 0x0_8000, 0, 0x10_8000, 0, 0x1000, // inside the middle bus
+                0, 0x2_0000, 0, 0x10_f000, 0, 0x4000, // partially covered
+                0, 0x3_0000, 0, 0x20_0000, 0, 0x1000, // unreachable
+            ],
+        );
+        fdt.add_node(low, window_device("windows-layered"));
+
+        // An explicit empty property says this link needs no translation step.
+        let empty = fdt.add_node(root, Node::new("empty-ranges-bus"));
+        set_cells(fdt, empty, "#address-cells", &[2]);
+        set_cells(fdt, empty, "#size-cells", &[2]);
+        fdt.node_mut(empty)
+            .unwrap()
+            .set_property(empty_property("dma-ranges"));
+        fdt.add_node(empty, window_device("windows-empty-ranges"));
+
+        // Nothing on this path declares a translation.
+        fdt.add_node(root, window_device("windows-undeclared"));
+
+        let truncated = fdt.add_node(root, Node::new("truncated-ranges-bus"));
+        set_cells(fdt, truncated, "#address-cells", &[2]);
+        set_cells(fdt, truncated, "#size-cells", &[2]);
+        set_cells(fdt, truncated, "dma-ranges", &[0, 0x1_0000, 0, 0x2_0000, 0]);
+        fdt.add_node(truncated, window_device("windows-truncated"));
+
+        let tagged = fdt.add_node(root, Node::new("tagged-ranges-bus"));
+        set_cells(fdt, tagged, "#address-cells", &[3]);
+        set_cells(fdt, tagged, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            tagged,
+            "dma-ranges",
+            &[0x0200_0000, 0, 0x40_0000, 0, 0x40_0000, 0, 0x1_0000],
+        );
+        fdt.add_node(tagged, window_device("windows-tagged-address"));
+
+        let zero = fdt.add_node(root, Node::new("zero-length-ranges-bus"));
+        set_cells(fdt, zero, "#address-cells", &[2]);
+        set_cells(fdt, zero, "#size-cells", &[2]);
+        set_cells(fdt, zero, "dma-ranges", &[0, 0x1_0000, 0, 0x2_0000, 0, 0]);
+        fdt.add_node(zero, window_device("windows-zero-length"));
+
+        let overlapping = fdt.add_node(root, Node::new("overlapping-ranges-bus"));
+        set_cells(fdt, overlapping, "#address-cells", &[2]);
+        set_cells(fdt, overlapping, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            overlapping,
+            "dma-ranges",
+            &[
+                0, 0x1_0000, 0, 0x2_0000, 0, 0x1000, //
+                0, 0x1_0800, 0, 0x3_0000, 0, 0x1000,
+            ],
+        );
+        fdt.add_node(overlapping, window_device("windows-overlap"));
+
+        // A dma-mem interconnect path leaves the parent address width
+        // unspecified, so the resolver refuses instead of using the tree parent.
+        let peer = fdt.add_node(root, Node::new("dma-mem-peer"));
+        set_cells(fdt, peer, "phandle", &[0x21]);
+        set_cells(fdt, peer, "#interconnect-cells", &[1]);
+        let ranged = fdt.add_node(root, window_device("windows-dma-mem-parent"));
+        set_cells(fdt, ranged, "#address-cells", &[2]);
+        set_cells(fdt, ranged, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            ranged,
+            "dma-ranges",
+            &[0, 0x1_0000, 0, 0x2_0000, 0, 0x1000],
+        );
+        set_strings(fdt, ranged, "interconnect-names", &["dma-mem"]);
+        set_cells(fdt, ranged, "interconnects", &[0x21, 0]);
+
+        // Two buses pointing at each other through dma-mem close a cycle.
+        let cycle_first = fdt.add_node(root, Node::new("cycle-bus"));
+        set_cells(fdt, cycle_first, "phandle", &[0x22]);
+        set_cells(fdt, cycle_first, "#interconnect-cells", &[1]);
+        set_strings(fdt, cycle_first, "interconnect-names", &["dma-mem"]);
+        set_cells(fdt, cycle_first, "interconnects", &[0x23, 0]);
+
+        let cycle_second = fdt.add_node(root, Node::new("cycle-peer"));
+        set_cells(fdt, cycle_second, "phandle", &[0x23]);
+        set_cells(fdt, cycle_second, "#interconnect-cells", &[1]);
+        set_strings(fdt, cycle_second, "interconnect-names", &["dma-mem"]);
+        set_cells(fdt, cycle_second, "interconnects", &[0x22, 0]);
+
+        let cycle_device = fdt.add_node(root, window_device("windows-cycle"));
+        set_strings(fdt, cycle_device, "interconnect-names", &["dma-mem"]);
+        set_cells(fdt, cycle_device, "interconnects", &[0x22, 0]);
+
+        // A numeric window above a tagged PCI hop cannot describe the PCI
+        // clients below it, even though the hop declares no dma-ranges.
+        let numeric_above = fdt.add_node(root, Node::new("numeric-window-bus"));
+        set_cells(fdt, numeric_above, "#address-cells", &[2]);
+        set_cells(fdt, numeric_above, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            numeric_above,
+            "dma-ranges",
+            &[0, 0x40_0000, 0, 0x8000_0000, 0, 0x1000],
+        );
+        let pci_hop = fdt.add_node(numeric_above, Node::new("pci-window-bus"));
+        set_strings(fdt, pci_hop, "device_type", &["pci"]);
+        set_cells(fdt, pci_hop, "#address-cells", &[3]);
+        set_cells(fdt, pci_hop, "#size-cells", &[2]);
+        fdt.add_node(pci_hop, window_device("windows-pci-hop"));
+
+        // The PCI classification wins over a numeric-looking `#address-cells`.
+        let pci_ranged = fdt.add_node(root, Node::new("pci-ranged-bus"));
+        set_strings(fdt, pci_ranged, "device_type", &["pci"]);
+        set_cells(fdt, pci_ranged, "#address-cells", &[2]);
+        set_cells(fdt, pci_ranged, "#size-cells", &[2]);
+        set_cells(
+            fdt,
+            pci_ranged,
+            "dma-ranges",
+            &[0, 0x40_0000, 0, 0x8000_0000, 0, 0x1000],
+        );
+        fdt.add_node(pci_ranged, window_device("windows-pci-tagged-layer"));
+
+        // One child address cell cannot describe a range that ends above
+        // `u32::MAX`.
+        let narrow_overflow = fdt.add_node(root, Node::new("narrow-overflow-bus"));
+        set_cells(fdt, narrow_overflow, "#address-cells", &[1]);
+        set_cells(fdt, narrow_overflow, "#size-cells", &[1]);
+        set_cells(
+            fdt,
+            narrow_overflow,
+            "dma-ranges",
+            &[0xffff_f000, 0x0000, 0x0000, 0x2000],
+        );
+        fdt.add_node(narrow_overflow, window_device("windows-narrow-overflow"));
+    }
+
+    fn window_device(name: &str) -> Node {
+        let mut node = Node::new(name);
+        node.set_property(string_list_property("compatible", &["test,dma-windows"]));
+        node
+    }
+
+    fn set_cells(fdt: &mut Fdt, node: usize, name: &str, values: &[u32]) {
+        fdt.node_mut(node)
+            .unwrap()
+            .set_property(u32_property(name, values));
+    }
+
+    fn set_strings(fdt: &mut Fdt, node: usize, name: &str, values: &[&str]) {
+        fdt.node_mut(node)
+            .unwrap()
+            .set_property(string_list_property(name, values));
     }
 }
