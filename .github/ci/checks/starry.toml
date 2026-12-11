@@ -9,11 +9,12 @@ group = "Starry"
 [[check]]
 id = "test-starry-riscv64-qemu"
 impact_targets = ["starry:riscv64"]
-name = "QEMU riscv64 · Suites"
+name = "QEMU riscv64 · Suites + UART IRQ (AIA and PLIC)"
 cache_key = "test-starry-riscv64"
 apk_region = "us"
 download_xtask_bin_artifact = true
 command = '''
+# Discovers both qemu/riscv64-serial-irq profiles along with the standard suite.
 target/debug/tg-xtask starry test qemu --arch riscv64
 target/debug/tg-xtask ktest qemu -p starry-kernel --arch riscv64
 '''

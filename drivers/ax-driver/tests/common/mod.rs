@@ -121,7 +121,7 @@ static MMIO_PADDR: AtomicUsize = AtomicUsize::new(0);
 static MMIO_SIZE: AtomicUsize = AtomicUsize::new(0);
 static MMIO_VADDR: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(feature = "starfive-soc")]
+#[cfg(any(feature = "serial", feature = "starfive-soc"))]
 pub fn register_mmio_mapping(paddr: usize, size: usize, vaddr: usize) {
     MMIO_PADDR.store(paddr, Ordering::SeqCst);
     MMIO_SIZE.store(size, Ordering::SeqCst);
