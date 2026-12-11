@@ -24,6 +24,8 @@ pub(super) struct DirectoryCache {
     reservations: Option<Box<ReservedName>>,
     sweep_after: Option<Arc<str>>,
     missing: HashSet<String>,
+    // A cache purge is not authority to revalidate an uncertain native slot.
+    indeterminate: HashSet<String>,
     missing_version: Option<u64>,
     generation: u64,
 }
@@ -381,6 +383,77 @@ impl DirNode {
         }
     }
 
+    // These operations require the domain gate; only residency purges can
+    // interleave. Purges preserve both weak identity and uncertain slots.
+    pub(super) fn lookup_transaction_cache(
+        &self,
+        key: &str,
+        cacheable: bool,
+    ) -> VfsResult<(Option<DirEntry>, u64)> {
+        let cache = self.cache.lock();
+        if cache.indeterminate.contains(key) {
+            return Err(VfsError::Io);
+        }
+        let hit = cache.transient_mounts.get(key).cloned().or_else(|| {
+            if cacheable {
+                cache
+                    .entries
+                    .get(key)
+                    .cloned()
+                    .or_else(|| cache.identity(key))
+            } else {
+                None
+            }
+        });
+        Ok((hit, cache.generation))
+    }
+
+    pub(super) fn check_transaction_slot(&self, key: &str) -> VfsResult<()> {
+        let cache = self.cache.lock();
+        if cache.indeterminate.contains(key) {
+            return Err(VfsError::Io);
+        }
+        if cache.transient_mounts.contains_key(key) {
+            return Err(VfsError::ResourceBusy);
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_transaction_lookup(&self, key: &str, entry: &DirEntry, generation: u64) {
+        let identity = key.into();
+        let name = key.to_owned();
+        let mut cache = self.cache.lock();
+        cache.remember_identity(identity, entry);
+        // A concurrent purge cannot invalidate the selected identity, but it
+        // can revoke strong residency for this lookup.
+        if cache.generation == generation {
+            let retired = cache.entries.insert(name, entry.clone());
+            drop(cache);
+            debug_assert!(retired.is_none());
+        }
+    }
+
+    pub(super) fn publish_transaction_slot(
+        &self,
+        key: &str,
+        entry: Option<DirEntry>,
+        indeterminate: bool,
+    ) -> Option<DirEntry> {
+        let identity = key.into();
+        let name = key.to_owned();
+        let mut cache = self.cache.lock();
+        cache.invalidate_missing();
+        cache.identities.remove(key);
+        let retired = cache.entries.remove(key);
+        if let Some(entry) = entry {
+            cache.remember_identity(identity, &entry);
+            cache.entries.insert(name, entry);
+        } else if indeterminate {
+            cache.indeterminate.insert(name);
+        }
+        retired
+    }
+
     /// Looks up a positive directory entry in the cache.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
         if self.ops.is_cacheable_child(name) {
@@ -396,7 +469,7 @@ impl DirNode {
     /// alternate wrapper or an arbitrary cache-only name. Returns the
     /// previous strong cache owner if it was replaced.
     pub fn insert_cache(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
-        if !self.ops.is_cacheable_child(&name) {
+        if self.namespace_domain().is_some() || !self.ops.is_cacheable_child(&name) {
             return None;
         }
         let current;
@@ -428,11 +501,27 @@ impl DirNode {
         placeholder: &DirEntry,
     ) -> VfsResult<Option<DirEntry>> {
         let (current, retired);
-        let names = self.lock_names();
+        let txn = self
+            .namespace_domain()
+            .map(|domain| domain.write_namespace());
+        let names = if txn.is_some() {
+            None
+        } else {
+            self.lock_names()
+        };
         if !parent.is_readonly() {
             return Err(VfsError::InvalidInput);
         }
-        current = match self.lookup_and_cache(name) {
+        let lookup = if let Some(txn) = &txn {
+            parent.validate_namespace_origin_in(txn.access())?;
+            if self.ops.name_key(txn.access(), name)?.as_str() != name.as_str() {
+                return Err(VfsError::InvalidInput);
+            }
+            self.lookup_in(txn.access(), name.as_str())
+        } else {
+            self.lookup_and_cache(name)
+        };
+        current = match lookup {
             Ok(entry) if entry.is_dir() => return Ok(Some(entry)),
             Ok(entry) => Some(entry),
             Err(VfsError::NotFound) => None,
@@ -441,7 +530,7 @@ impl DirNode {
         let name = name.as_str();
         self.check_unreserved(name)?;
         if !self.ops.is_cacheable_child(name) {
-            return if names.is_some() {
+            return if names.is_some() || txn.is_some() {
                 Err(VfsError::OperationNotSupported)
             } else {
                 Ok(None)
@@ -458,7 +547,7 @@ impl DirNode {
         }
         {
             let mut cache = self.cache.lock();
-            retired = if names.is_some() {
+            retired = if names.is_some() || txn.is_some() {
                 // A directory winner would already have returned above.
                 // Leave the canonical cache, weak index and backing misses intact.
                 cache
@@ -471,6 +560,7 @@ impl DirNode {
         }
         drop(shadow);
         drop(names);
+        drop(txn);
         drop(retired);
         Ok(None)
     }
