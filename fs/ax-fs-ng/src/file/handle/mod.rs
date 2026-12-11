@@ -24,11 +24,12 @@ pub use data::{FileDataBinding, FileDataHandle};
 /// Provides `std::fs::File`-like interface.
 pub struct File {
     pub(super) write_access: Option<Arc<WriteAccess>>,
-    mount_lease: Option<PinnedLocation>,
     inner: FileBackend,
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
     access_flags: AtomicU8,
+    // Field drop order keeps the lease through backend/owner destruction.
+    mount_lease: Option<PinnedLocation>,
 }
 
 impl File {

@@ -8,7 +8,7 @@ use core::{
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, ResolveFlags};
 use axfs_ng_vfs::{
-    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
+    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata,
     NodeFlags, NodeType, PinnedLocation, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
@@ -262,7 +262,7 @@ pub struct File {
     nonblock: AtomicBool,
     owner: Mutex<Option<FileOwner>>,
     detached_mount: Option<DetachedMount>,
-    _mount_use: Option<MountUseGuard>,
+    _mount_use: PinnedLocation,
 }
 
 impl File {
@@ -333,10 +333,9 @@ impl File {
         device: Option<Arc<DeviceOpen>>,
         poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     ) -> VfsResult<Self> {
-        let mount_use = if inner.mount_lease().is_some() {
-            None
-        } else {
-            Some(inner.location().mountpoint().acquire_use()?)
+        let mount_use = match inner.mount_lease() {
+            Some(pin) => pin.clone(),
+            None => PinnedLocation::new(inner.location().clone())?,
         };
         Ok(Self {
             inner,
@@ -623,7 +622,6 @@ impl Pollable for File {
 
 /// Directory wrapper for `ax_fs_ng::fops::Directory`.
 pub struct Directory {
-    inner: PinnedLocation,
     // Serialize the complete getdents/lseek transition for one open file
     // description. This is a sleepable mutex because filesystem reads may
     // block; dup/fork share the Directory and therefore this position.
@@ -634,6 +632,8 @@ pub struct Directory {
     /// Whether this is the original handle returned by fsmount(2).
     /// Reopening it as a normal directory deliberately drops this authority.
     detached_mount: Option<DetachedMount>,
+    // Keep the admitted lease through directory read-state destruction.
+    inner: PinnedLocation,
 }
 
 pub(crate) struct DirectoryPosition {

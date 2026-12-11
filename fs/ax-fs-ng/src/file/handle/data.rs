@@ -17,10 +17,11 @@ struct DataPermission {
 }
 
 struct DataUse {
-    _mount: Option<PinnedLocation>,
     _write_access: Option<Arc<WriteAccess>>,
     _opened: Option<Arc<dyn OpenedFileIo>>,
     _parent: Option<Arc<DataUse>>,
+    // Retire actual opened providers and parent owners before the mount use.
+    _mount: Option<PinnedLocation>,
 }
 
 /// Data access to an already prepared, opened native backing object.
