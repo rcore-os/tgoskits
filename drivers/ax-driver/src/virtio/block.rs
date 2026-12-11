@@ -45,6 +45,12 @@ const RESPONSE_LEN: usize = 1;
 const RESPONSE_UNWRITTEN: u8 = 3;
 /// Status reads spent waiting for the device to acknowledge the initial reset.
 const RESET_CONFIRM_READS: usize = 1024;
+/// Guest page size a legacy MMIO transport needs before status `DRIVER_OK`.
+///
+/// The split queue places both areas on 4 KiB boundaries and programs the legacy
+/// page frame number from the resulting device addresses, so the device has to
+/// interpret that number with the same page size.
+const GUEST_PAGE_SIZE: usize = 0x1000;
 const RESET_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,25 +128,16 @@ struct RawBlock<T: Transport> {
 
 impl<T: Transport> RawBlock<T> {
     fn new(mut transport: T, dma: &DeviceDma) -> Result<Self, VirtIoError> {
-        // `Transport::begin_init` writes status zero and continues immediately, so
-        // it never observes whether the device finished resetting. A device that is
-        // still resetting may drop the status sequence that follows, so the probe
-        // resets explicitly and reads the status back a bounded number of times:
-        // queue publication starts only after the device reports that it is idle,
-        // and an unresponsive device fails the probe instead of spinning forever.
+        // This probe performs the only reset it can confirm. `Transport::begin_init`
+        // would start with a second status-zero write and never read it back, so a
+        // device that is still resetting could drop the acknowledgement and the
+        // queue registers that follow it: nothing below resets again, and the
+        // sequence starts from the state this reset was confirmed in.
         confirm_reset(&mut transport)?;
-        let features = transport
-            .begin_init(BlockFeatures::READ_ONLY | BlockFeatures::FLUSH | BlockFeatures::VERSION_1);
-        // Legacy MMIO has no FEATURES_OK handshake. Modern devices may reject
-        // the proposed subset; do not configure queues or publish a controller
-        // until the device has accepted it (VirtIO 1.2 section 3.1).
-        if !transport.requires_legacy_layout() {
-            let status = transport.get_status();
-            if !status.contains(DeviceStatus::FEATURES_OK) {
-                transport.set_status(status | DeviceStatus::FAILED);
-                return Err(VirtIoError::Unsupported);
-            }
-        }
+        let features = begin_init_after_confirmed_reset(
+            &mut transport,
+            BlockFeatures::READ_ONLY | BlockFeatures::FLUSH | BlockFeatures::VERSION_1,
+        )?;
         let capacity = transport.read_consistent(|| {
             let low: u32 = transport.read_config_space(0)?;
             let high: u32 = transport.read_config_space(4)?;
@@ -494,6 +491,44 @@ fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> {
     Err(VirtIoError::NotReady)
 }
 
+/// Advances initialization on a device whose reset the probe already confirmed.
+///
+/// `Transport::begin_init` begins with `set_status(0)`, so it would reset the
+/// device a second time and never observe that reset; the acknowledgement and the
+/// queue registers written right after it can then be dropped by a device that is
+/// still resetting. This sequence never writes status zero: it continues from the
+/// reset the probe confirmed, so the acknowledgement it writes is the one the
+/// device actually has to accept before any queue register is programmed.
+///
+/// Legacy MMIO has no `FEATURES_OK` handshake, and its page frame numbers only
+/// mean what this driver assumes once the guest page size is set, so the legacy
+/// path keeps both without depending on the modern handshake.
+fn begin_init_after_confirmed_reset(
+    transport: &mut impl Transport,
+    supported: BlockFeatures,
+) -> Result<BlockFeatures, VirtIoError> {
+    transport.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER);
+    let device_features = BlockFeatures::from_bits_truncate(transport.read_device_features());
+    let negotiated = device_features & supported;
+    transport.write_driver_features(negotiated.bits());
+    transport
+        .set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK);
+    if !transport.requires_legacy_layout() {
+        // VirtIO 1.2 section 3.1: a modern driver only proceeds with a feature set
+        // the device accepted, and VIRTIO_F_VERSION_1 is part of this one. A device
+        // that does not offer it cannot be driven through this modern path.
+        let status = transport.get_status();
+        if !negotiated.contains(BlockFeatures::VERSION_1)
+            || !status.contains(DeviceStatus::FEATURES_OK)
+        {
+            transport.set_status(status | DeviceStatus::FAILED);
+            return Err(VirtIoError::Unsupported);
+        }
+    }
+    transport.set_guest_page_size(GUEST_PAGE_SIZE as u32);
+    Ok(negotiated)
+}
+
 /// Whether the used report proves the status byte of this chain.
 ///
 /// A legacy transport ignores the reported length by contract, so its status byte
@@ -799,12 +834,17 @@ pub(super) mod test_support {
     //! it built, and any descriptor that leaked a CPU pointer stays visible. The
     //! transport records the placement a real MMIO transport would program.
 
-    use alloc::alloc::{alloc_zeroed, dealloc};
+    use alloc::{
+        alloc::{alloc_zeroed, dealloc},
+        rc::Rc,
+        vec::Vec,
+    };
     use core::{
         alloc::Layout,
+        cell::RefCell,
         num::NonZeroUsize,
         ptr::NonNull,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     };
 
     use dma_api::{
@@ -821,12 +861,15 @@ pub(super) mod test_support {
     struct ReservedWindowDma {
         /// Next device address this backend hands out.
         next_address: AtomicU64,
+        /// Device ranges this backend has handed out so far.
+        allocations: AtomicUsize,
     }
 
     impl ReservedWindowDma {
         const fn new(first_address: u64) -> Self {
             Self {
                 next_address: AtomicU64::new(first_address),
+                allocations: AtomicUsize::new(0),
             }
         }
 
@@ -856,6 +899,7 @@ pub(super) mod test_support {
             // translation rather than the CPU pointer, so the fake publishes its
             // own device range while the bytes stay where the allocator put them.
             let device = self.reserve(layout.size());
+            self.allocations.fetch_add(1, Ordering::Relaxed);
             Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(device), layout) })
         }
 
@@ -928,12 +972,88 @@ pub(super) mod test_support {
         )
     }
 
+    /// Backend the initialization tests share; none of them asserts its count, so
+    /// tests running in parallel cannot make those counts flaky.
+    static INIT_DMA: ReservedWindowDma = ReservedWindowDma::new(0x2000_0000);
+
+    /// Backend used only by the probe that must never allocate.
+    static UNCONFIRMED_INIT_DMA: ReservedWindowDma = ReservedWindowDma::new(0x3000_0000);
+
+    /// The coherent capability an initialization test hands to the controller.
+    pub(super) fn init_dma() -> dma_api::DeviceDma {
+        device(coherent_info(), &INIT_DMA)
+    }
+
+    /// The capability of a device whose reset is never confirmed.
+    pub(super) fn unconfirmed_init_dma() -> dma_api::DeviceDma {
+        device(coherent_info(), &UNCONFIRMED_INIT_DMA)
+    }
+
+    /// Device ranges the never-confirming probe was handed; this must stay zero.
+    pub(super) fn unconfirmed_init_allocations() -> usize {
+        UNCONFIRMED_INIT_DMA.allocations.load(Ordering::Relaxed)
+    }
+
+    /// What one fake device observed, shared with the test that drove it.
+    ///
+    /// A probe consumes its transport, so the counters live behind an [`Rc`]: the
+    /// test keeps a handle and inspects the device the controller initialized.
+    pub(super) struct TransportLog {
+        /// Status values the driver wrote, in order.
+        pub(super) status_writes: Vec<DeviceStatus>,
+        /// Status reads the driver performed.
+        pub(super) status_reads: usize,
+        /// Writes the device dropped because it was still resetting.
+        pub(super) dropped_writes: usize,
+        /// Reads spent when the device accepted the first status write.
+        pub(super) accepted_after_reads: Option<usize>,
+        /// Queue registers the driver programmed.
+        pub(super) queue_sets: usize,
+        /// Reads spent when the driver programmed the first queue register.
+        pub(super) queue_set_after_reads: Option<usize>,
+        /// Guest page size the driver programmed, if it got that far.
+        pub(super) guest_page_size: Option<u32>,
+        /// Driver features the driver accepted.
+        pub(super) driver_features: Option<u64>,
+        /// Status the device reports once it finished resetting.
+        pub(super) status: DeviceStatus,
+        /// Status reads this device stays busy for after a reset request.
+        pending_reset_reads: u32,
+    }
+
+    impl TransportLog {
+        fn new() -> Self {
+            Self {
+                status_writes: Vec::new(),
+                status_reads: 0,
+                dropped_writes: 0,
+                accepted_after_reads: None,
+                queue_sets: 0,
+                queue_set_after_reads: None,
+                guest_page_size: None,
+                driver_features: None,
+                status: DeviceStatus::empty(),
+                pending_reset_reads: 0,
+            }
+        }
+    }
+
     /// Transport that records the queue placement a real MMIO transport programs.
+    ///
+    /// The status register behaves like a real one: a reset request does not take
+    /// effect at once, the device keeps reporting its previous state for a while,
+    /// and a status write issued in that window is dropped.
     pub(super) struct FakeTransport {
         legacy: bool,
-        /// Whether the device reports an empty status once a reset is requested.
+        /// Whether the device ever reports the reset status.
         confirms_reset: bool,
-        status: DeviceStatus,
+        /// Status reads the device stays busy for after a reset request.
+        reset_reads: u32,
+        /// Whether the device keeps the FEATURES_OK bit it was given.
+        accepts_features: bool,
+        /// Capacity the config space reports, in sectors.
+        capacity_sectors: u64,
+        log: Rc<RefCell<TransportLog>>,
         /// Largest queue the device advertises.
         pub(super) max_queue_size: u32,
         /// Descriptor table base the transport was programmed with.
@@ -951,7 +1071,10 @@ pub(super) mod test_support {
             Self {
                 legacy,
                 confirms_reset: true,
-                status: DeviceStatus::empty(),
+                reset_reads: 0,
+                accepts_features: true,
+                capacity_sectors: 2048,
+                log: Rc::new(RefCell::new(TransportLog::new())),
                 max_queue_size: 16,
                 descriptors: 0,
                 driver_area: 0,
@@ -960,12 +1083,34 @@ pub(super) mod test_support {
             }
         }
 
+        /// A device whose reset only completes after `reads` status reads.
+        pub(super) fn asynchronous_reset(reads: u32) -> Self {
+            Self {
+                reset_reads: reads,
+                ..Self::new(false)
+            }
+        }
+
         /// A device that never acknowledges a reset.
         pub(super) fn refusing_reset() -> Self {
             Self {
                 confirms_reset: false,
+                reset_reads: u32::MAX,
                 ..Self::new(false)
             }
+        }
+
+        /// A device that refuses the proposed feature set.
+        pub(super) fn rejecting_features(self) -> Self {
+            Self {
+                accepts_features: false,
+                ..self
+            }
+        }
+
+        /// Handle the test keeps to inspect what the device observed.
+        pub(super) fn log(&self) -> Rc<RefCell<TransportLog>> {
+            Rc::clone(&self.log)
         }
     }
 
@@ -978,7 +1123,9 @@ pub(super) mod test_support {
             1 << 32
         }
 
-        fn write_driver_features(&mut self, _features: u64) {}
+        fn write_driver_features(&mut self, features: u64) {
+            self.log.borrow_mut().driver_features = Some(features);
+        }
 
         fn max_queue_size(&mut self, _queue: u16) -> u32 {
             self.max_queue_size
@@ -989,18 +1136,46 @@ pub(super) mod test_support {
         }
 
         fn get_status(&self) -> DeviceStatus {
-            if self.confirms_reset {
-                self.status
-            } else {
-                DeviceStatus::ACKNOWLEDGE
+            let mut log = self.log.borrow_mut();
+            log.status_reads += 1;
+            if !self.confirms_reset {
+                return DeviceStatus::ACKNOWLEDGE;
             }
+            if log.pending_reset_reads > 0 {
+                log.pending_reset_reads -= 1;
+                // A device that is still resetting keeps its previous state visible.
+                return DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
+            }
+            log.status
         }
 
         fn set_status(&mut self, status: DeviceStatus) {
-            self.status = status;
+            let mut log = self.log.borrow_mut();
+            log.status_writes.push(status);
+            if status.is_empty() {
+                // Writing zero requests a reset. It does not take effect at once,
+                // so the device stays busy for a while and drops writes meanwhile.
+                log.status = DeviceStatus::empty();
+                log.pending_reset_reads = self.reset_reads;
+                return;
+            }
+            if log.pending_reset_reads > 0 {
+                log.dropped_writes += 1;
+                return;
+            }
+            if log.accepted_after_reads.is_none() {
+                log.accepted_after_reads = Some(log.status_reads);
+            }
+            log.status = if self.accepts_features {
+                status
+            } else {
+                status.difference(DeviceStatus::FEATURES_OK)
+            };
         }
 
-        fn set_guest_page_size(&mut self, _page_size: u32) {}
+        fn set_guest_page_size(&mut self, page_size: u32) {
+            self.log.borrow_mut().guest_page_size = Some(page_size);
+        }
 
         fn requires_legacy_layout(&self) -> bool {
             self.legacy
@@ -1017,6 +1192,11 @@ pub(super) mod test_support {
             self.descriptors = descriptors;
             self.driver_area = driver_area;
             self.device_area = device_area;
+            let mut log = self.log.borrow_mut();
+            log.queue_sets += 1;
+            if log.queue_set_after_reads.is_none() {
+                log.queue_set_after_reads = Some(log.status_reads);
+            }
         }
 
         fn queue_unset(&mut self, _queue: u16) {}
@@ -1035,9 +1215,14 @@ pub(super) mod test_support {
 
         fn read_config_space<T: FromBytes + IntoBytes>(
             &self,
-            _offset: usize,
+            offset: usize,
         ) -> Result<T, VirtIoError> {
-            Err(VirtIoError::ConfigSpaceTooSmall)
+            let word = match offset {
+                0 => self.capacity_sectors as u32,
+                4 => (self.capacity_sectors >> 32) as u32,
+                _ => return Err(VirtIoError::ConfigSpaceTooSmall),
+            };
+            T::read_from_bytes(&word.to_le_bytes()).map_err(|_| VirtIoError::ConfigSpaceTooSmall)
         }
 
         fn write_config_space<T: IntoBytes + Immutable>(
@@ -1052,7 +1237,12 @@ pub(super) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::{test_support::FakeTransport, *};
+    use super::{
+        test_support::{
+            FakeTransport, init_dma, unconfirmed_init_allocations, unconfirmed_init_dma,
+        },
+        *,
+    };
 
     #[test]
     fn reset_releases_rings_only_after_the_device_confirms() {
@@ -1182,5 +1372,145 @@ mod tests {
             confirm_reset(&mut FakeTransport::refusing_reset()),
             Err(VirtIoError::NotReady)
         );
+    }
+
+    #[test]
+    fn initialization_resets_once_and_acknowledges_only_after_confirmation() {
+        // A device that stays busy for three status reads after the reset request.
+        let transport = FakeTransport::asynchronous_reset(3);
+        let log = transport.log();
+        let raw = RawBlock::<FakeTransport>::new(transport, &init_dma())
+            .expect("a device that confirms its reset initializes");
+        let log = log.borrow();
+        // Exactly one reset request, then the sequence a modern device expects. The
+        // acknowledgement is the first write the device accepted, and the queue
+        // registers only appear after that acceptance.
+        assert_eq!(
+            log.status_writes.as_slice(),
+            [
+                DeviceStatus::empty(),
+                DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER,
+                DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK,
+                DeviceStatus::ACKNOWLEDGE
+                    | DeviceStatus::DRIVER
+                    | DeviceStatus::FEATURES_OK
+                    | DeviceStatus::DRIVER_OK,
+            ]
+        );
+        // The four status reads that confirmed the reset are what the accepted
+        // acknowledgement follows, and the queue register follows that acceptance.
+        let acknowledged_after = log
+            .accepted_after_reads
+            .expect("the device accepted the acknowledgement");
+        assert_eq!(acknowledged_after, 4);
+        assert_eq!(log.queue_sets, 1);
+        assert!(
+            log.queue_set_after_reads
+                .is_some_and(|reads| reads >= acknowledged_after),
+            "the queue register must follow the accepted acknowledgement"
+        );
+        assert_eq!(log.dropped_writes, 0);
+        assert_eq!(log.guest_page_size, Some(GUEST_PAGE_SIZE as u32));
+        assert_eq!(log.driver_features, Some(BlockFeatures::VERSION_1.bits()));
+        drop(log);
+        drop(raw);
+    }
+
+    #[test]
+    fn the_upstream_initialization_order_loses_the_acknowledgement() {
+        // `Transport::begin_init` resets and acknowledges immediately. A device that
+        // is still resetting drops that acknowledgement, so a driver using that
+        // order would program queues on a state the device never reached.
+        let mut transport = FakeTransport::asynchronous_reset(3);
+        let log = transport.log();
+        assert_eq!(confirm_reset(&mut transport), Ok(()));
+        transport.set_status(DeviceStatus::empty());
+        transport.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER);
+        let dropped = log.borrow();
+        assert_eq!(dropped.dropped_writes, 1);
+        assert_eq!(
+            dropped
+                .status_writes
+                .iter()
+                .filter(|s| s.is_empty())
+                .count(),
+            2
+        );
+        assert!(!dropped.status.contains(DeviceStatus::ACKNOWLEDGE));
+        drop(dropped);
+
+        // The block sequence keeps the one confirmed reset, and the device accepts
+        // the acknowledgement that follows it.
+        let mut transport = FakeTransport::asynchronous_reset(3);
+        let log = transport.log();
+        assert_eq!(confirm_reset(&mut transport), Ok(()));
+        assert_eq!(
+            begin_init_after_confirmed_reset(
+                &mut transport,
+                BlockFeatures::READ_ONLY | BlockFeatures::VERSION_1,
+            )
+            .map(|features| features.bits()),
+            Ok(BlockFeatures::VERSION_1.bits())
+        );
+        let kept = log.borrow();
+        assert_eq!(kept.dropped_writes, 0);
+        assert_eq!(
+            kept.status_writes.iter().filter(|s| s.is_empty()).count(),
+            1
+        );
+        assert!(
+            kept.status
+                .contains(DeviceStatus::ACKNOWLEDGE | DeviceStatus::FEATURES_OK)
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_reset_neither_allocates_nor_publishes() {
+        let transport = FakeTransport::refusing_reset();
+        let log = transport.log();
+        assert_eq!(unconfirmed_init_allocations(), 0);
+        assert_eq!(
+            RawBlock::<FakeTransport>::new(transport, &unconfirmed_init_dma()).err(),
+            Some(VirtIoError::NotReady)
+        );
+        let log = log.borrow();
+        // The probe stopped at the unconfirmed reset: it wrote nothing else and no
+        // queue register exists for a device the driver never reached.
+        assert_eq!(log.status_writes.as_slice(), [DeviceStatus::empty()]);
+        assert_eq!(log.dropped_writes, 0);
+        assert_eq!(log.queue_sets, 0);
+        assert_eq!(log.guest_page_size, None);
+        drop(log);
+        assert_eq!(unconfirmed_init_allocations(), 0);
+    }
+
+    #[test]
+    fn a_modern_device_that_rejects_the_feature_set_gets_no_queue() {
+        let transport = FakeTransport::asynchronous_reset(1).rejecting_features();
+        let log = transport.log();
+        assert_eq!(
+            RawBlock::<FakeTransport>::new(transport, &init_dma()).err(),
+            Some(VirtIoError::Unsupported)
+        );
+        let log = log.borrow();
+        assert_eq!(log.queue_sets, 0);
+        assert_eq!(log.guest_page_size, None);
+        assert!(log.status.contains(DeviceStatus::FAILED));
+    }
+
+    #[test]
+    fn a_legacy_device_initializes_without_the_features_ok_handshake() {
+        let transport = FakeTransport::new(true).rejecting_features();
+        let log = transport.log();
+        let raw = RawBlock::<FakeTransport>::new(transport, &init_dma())
+            .expect("a legacy device does not have to keep FEATURES_OK");
+        let log = log.borrow();
+        assert_eq!(log.status_writes.iter().filter(|s| s.is_empty()).count(), 1);
+        assert_eq!(log.dropped_writes, 0);
+        assert_eq!(log.guest_page_size, Some(GUEST_PAGE_SIZE as u32));
+        assert_eq!(log.queue_sets, 1);
+        assert!(log.status.contains(DeviceStatus::DRIVER_OK));
+        drop(log);
+        drop(raw);
     }
 }
