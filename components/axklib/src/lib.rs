@@ -39,6 +39,11 @@
 //! ```
 
 #![no_std]
+// The DMA backend boxes its release records fallibly: a record that cannot be
+// allocated must fail the request instead of aborting the kernel, and it must be
+// reserved before a platform mapping starts owning pages that only that record can
+// release.
+#![feature(allocator_api)]
 // #![allow(missing_docs)]
 
 extern crate alloc;
@@ -179,6 +184,34 @@ pub trait Klib {
 
     /// Releases pages previously allocated by [`Klib::dma_alloc_pages`].
     fn dma_dealloc_pages(addr: NonNull<u8>, num_pages: usize);
+
+    /// Reports whether the cache maintenance operations of this platform are real.
+    ///
+    /// [`Klib::dma_cache_clean`], [`Klib::dma_cache_invalidate`] and
+    /// [`Klib::dma_cache_clean_invalidate`] have empty default bodies, so a
+    /// platform that does not implement them answers `false` here. A DMA backend
+    /// then refuses to hand cacheable memory to a non-coherent device instead of
+    /// publishing a buffer whose ownership transition no cache operation can
+    /// enforce.
+    fn dma_has_cache_maintenance() -> bool;
+
+    /// Allocates one non-cacheable allocation inside a direct DMA window set.
+    ///
+    /// The implementation must place the pages with the same rules the direct DMA
+    /// planner uses — inside one window of `windows`, satisfying `constraints`, and
+    /// covering at least the pages of `layout` — and return their canonical
+    /// non-cacheable CPU mapping. The returned owner must own both the page extent
+    /// and the memory attributes of that mapping, and must release them only through
+    /// [`crate::dma::NonCacheableDmaOwner::release`].
+    ///
+    /// A successful call returns an owner whose segment describes the complete
+    /// `layout`; the caller revalidates it and reports the imbalance through
+    /// `release` instead of publishing a device address.
+    fn dma_alloc_non_cacheable(
+        windows: &dma_api::DirectWindows,
+        constraints: dma_api::DmaConstraints,
+        layout: core::alloc::Layout,
+    ) -> KlibResult<alloc::boxed::Box<dyn crate::dma::NonCacheableDmaOwner>>;
 
     /// Busy-wait the current execution context for the provided duration.
     ///

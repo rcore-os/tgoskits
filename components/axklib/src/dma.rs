@@ -9,9 +9,13 @@ use mbarrier::mb;
 
 use crate::DmaCoherentMappingOutcome;
 
+#[path = "dma/direct.rs"]
+mod direct;
+
 #[path = "dma/placement.rs"]
 mod placement;
 
+pub use direct::{NonCacheableDmaOwner, bind_direct};
 pub use placement::DirectPagePlan;
 
 pub struct KlibDma;
