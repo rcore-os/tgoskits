@@ -1,5 +1,7 @@
 //! Static CPU domains and scheduler-owned exclusive placement.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 
 #[derive(Debug)]
@@ -93,14 +95,19 @@ struct ExclusiveCpuSlot {
 struct ExclusiveClaim {
     // A permit retains its lease allocation, so its identity cannot be reused
     // as a later lease generation while any permit is live.
-    stage: PreemptTicketLock<ClaimStage>,
+    stage: AtomicU64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClaimStage {
-    Available,
-    Issued,
-    Bound(ThreadId),
+impl ExclusiveClaim {
+    const AVAILABLE: u64 = 0;
+    const ISSUED: u64 = u64::MAX;
+
+    fn transition(&self, before: u64, after: u64) -> Result<(), TaskError> {
+        self.stage
+            .compare_exchange(before, after, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| TaskError::ThreadBusy)
+    }
 }
 
 /// Exclusive reservation for one logical CPU in a scheduler's configured pool.
@@ -122,6 +129,7 @@ impl ExclusiveCpuLease {
 
     /// Issues the one permit allowed by this reservation.
     pub fn permit(&self) -> Result<ExclusiveThreadPermit, TaskError> {
+        crate::runtime::context::validate_task_context()?;
         let owner = self.slot.lease.lock();
         if !owner
             .as_ref()
@@ -129,11 +137,8 @@ impl ExclusiveCpuLease {
         {
             return Err(TaskError::InvalidConfiguration);
         }
-        let mut stage = self.claim.stage.lock();
-        if *stage != ClaimStage::Available {
-            return Err(TaskError::ThreadBusy);
-        }
-        *stage = ClaimStage::Issued;
+        self.claim
+            .transition(ExclusiveClaim::AVAILABLE, ExclusiveClaim::ISSUED)?;
         Ok(ExclusiveThreadPermit {
             slot: Arc::clone(&self.slot),
             claim: Arc::clone(&self.claim),
@@ -145,6 +150,7 @@ impl ExclusiveCpuLease {
     ///
     /// A permit awaiting creation or a registered thread keeps the lease busy.
     pub fn release(&self) -> Result<(), TaskError> {
+        crate::runtime::context::validate_task_context()?;
         let mut owner = self.slot.lease.lock();
         if !owner
             .as_ref()
@@ -152,7 +158,11 @@ impl ExclusiveCpuLease {
         {
             return Err(TaskError::InvalidConfiguration);
         }
-        if *self.claim.stage.lock() != ClaimStage::Available {
+        // A permit can announce its return before its Arc fields are dropped.
+        // Retain the lease until that destructor no longer holds a reference.
+        if self.claim.stage.load(Ordering::Acquire) != ExclusiveClaim::AVAILABLE
+            || Arc::strong_count(&self.claim) != 2
+        {
             return Err(TaskError::ThreadBusy);
         }
         *owner = None;
@@ -175,21 +185,24 @@ impl ExclusiveThreadPermit {
     }
 
     pub(super) fn bind(&mut self, thread: ThreadId) {
-        let mut stage = self.claim.stage.lock();
-        assert_eq!(*stage, ClaimStage::Issued);
-        *stage = ClaimStage::Bound(thread);
+        let identity = thread.as_u64();
+        assert_ne!(identity, ExclusiveClaim::AVAILABLE);
+        assert_ne!(identity, ExclusiveClaim::ISSUED);
+        self.claim
+            .transition(ExclusiveClaim::ISSUED, identity)
+            .expect("issued permit is uniquely owned by thread creation");
         self.thread = Some(thread);
     }
 }
 
 impl Drop for ExclusiveThreadPermit {
     fn drop(&mut self) {
-        let mut stage = self.claim.stage.lock();
-        assert_eq!(
-            *stage,
-            self.thread.map_or(ClaimStage::Issued, ClaimStage::Bound)
-        );
-        *stage = ClaimStage::Available;
+        self.claim
+            .transition(
+                self.thread.map_or(ExclusiveClaim::ISSUED, ThreadId::as_u64),
+                ExclusiveClaim::AVAILABLE,
+            )
+            .expect("only the owned permit can return a lease claim");
     }
 }
 
@@ -205,7 +218,7 @@ impl TaskSystem {
             .exclusive_slot(cpu)
             .ok_or(TaskError::InvalidCpu(cpu.as_u32()))?;
         let claim = crate::thread::allocation::try_arc(ExclusiveClaim {
-            stage: PreemptTicketLock::new(ClaimStage::Available),
+            stage: AtomicU64::new(ExclusiveClaim::AVAILABLE),
         })?;
         // Hotplug and lease acquisition share the registry boundary.
         let _state = self.state.lock();
