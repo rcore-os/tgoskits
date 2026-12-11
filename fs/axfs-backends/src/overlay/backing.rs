@@ -8,7 +8,7 @@ use alloc::{
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ax_sync::Mutex;
-use axfs_ng_vfs::{DentryPosition, Location, NodeType, RenameOptions, VfsError, VfsResult};
+use axfs_ng_vfs::{DentryPosition, Location, NodeType, VfsError, VfsResult};
 
 use super::{CopyHandoff, OverlayFs, copy_detached, copy_entry_inner, is_opaque};
 
