@@ -1826,14 +1826,20 @@ mod tests {
         impl Drop for ObserveLeaseDrop {
             fn drop(&mut self) {
                 assert!(!self.domain.topology.is_owned_by_current());
+                assert!(!self.domain.namespace.is_owned_by_current());
                 self.drops.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        struct CloseMaster(RawSpinLock<Option<Arc<Mountpoint>>>);
+        struct CloseMaster {
+            master: RawSpinLock<Option<Arc<Mountpoint>>>,
+            domain: Arc<VfsDomain>,
+        }
         impl MountEventObserver for CloseMaster {
             fn mount_changed(&self) {
-                let master = self.0.lock().take().unwrap();
+                assert!(!self.domain.topology.is_owned_by_current());
+                assert!(!self.domain.namespace.is_owned_by_current());
+                let master = self.master.lock().take().unwrap();
                 let weak = Arc::downgrade(&master);
                 drop(master);
                 assert_ne!(
@@ -1862,11 +1868,19 @@ mod tests {
         master.set_shared();
         slave.join_shared_group(&master).unwrap();
         slave.set_slave();
-        let observer: Arc<dyn MountEventObserver> =
-            Arc::new(CloseMaster(RawSpinLock::new(Some(master))));
+        let domain = root.mountpoint().domain();
+        let observer: Arc<dyn MountEventObserver> = Arc::new(CloseMaster {
+            master: RawSpinLock::new(Some(master)),
+            domain: domain.clone(),
+        });
         namespace.observe(&observer);
 
+        let before = domain.namespace_epoch();
         slave.detach().unwrap();
+        assert!(matches!(
+            domain.read_if_epoch(before),
+            Err(VfsError::WouldBlock)
+        ));
         assert!(!root.is_mountpoint());
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }

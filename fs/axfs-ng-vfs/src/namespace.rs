@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, vec::Vec};
-use core::{ptr, sync::atomic::Ordering};
+use core::{marker::PhantomData, ptr, sync::atomic::Ordering};
 
 use ax_sync::MutexGuard;
 
@@ -12,6 +12,7 @@ use crate::{VfsDomain, VfsError, VfsResult};
 #[derive(Clone, Copy)]
 pub struct NamespaceAccess<'a> {
     domain: &'a VfsDomain,
+    _guard: PhantomData<&'a MutexGuard<'a, ()>>,
 }
 
 impl NamespaceAccess<'_> {
@@ -37,6 +38,7 @@ impl NamespaceRead<'_> {
     pub fn access(&self) -> NamespaceAccess<'_> {
         NamespaceAccess {
             domain: self.domain,
+            _guard: PhantomData,
         }
     }
 
@@ -64,6 +66,7 @@ impl<'d> NamespaceWrite<'d> {
     pub fn access(&self) -> NamespaceAccess<'_> {
         NamespaceAccess {
             domain: self.domain,
+            _guard: PhantomData,
         }
     }
 
