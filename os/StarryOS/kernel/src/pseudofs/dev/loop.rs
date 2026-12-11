@@ -14,7 +14,7 @@ use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 #[cfg(any(feature = "ext4", feature = "fat"))]
 use axfs_ng_vfs::{Filesystem, Location, WeakFilesystem};
 use linux_raw_sys::{
-    general::{O_ACCMODE, O_RDONLY},
+    general::{O_ACCMODE, O_DIRECT, O_RDONLY},
     ioctl::{
         BLKFLSBUF, BLKGETSIZE, BLKGETSIZE64, BLKIOMIN, BLKIOOPT, BLKPG, BLKRAGET, BLKRASET,
         BLKROGET, BLKROSET, BLKRRPART, BLKSSZGET,
@@ -119,7 +119,12 @@ impl LoopDevice {
         // Preparation can enter a source provider and mount admission. Never
         // perform it under this target's binding lock. An opened loop source
         // captures only an existing ACTIVE binding and its actual DeviceOpen.
-        let data = FileDataHandle::from_prepared_backing(file.inner())?;
+        let opened = file.inner();
+        let data = if axfs_backends::overlay::is_overlay_file(opened.location().entry()) {
+            axfs_backends::overlay::prepare_file_data(opened, file.open_flags() & O_DIRECT != 0)?
+        } else {
+            FileDataHandle::from_prepared_backing(opened)?
+        };
         let data = FileDataBinding::new(data, flags & LO_FLAGS_READ_ONLY as u32 != 0)?;
         self.install_binding(data, name, flags)
     }

@@ -222,6 +222,9 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
     let lower_dir = lower.create("sub", CreateSpec::Directory, ATTR).unwrap();
     let upper_dir = upper.create("sub", CreateSpec::Directory, ATTR).unwrap();
+    upper
+        .create("outer-work", CreateSpec::Directory, ATTR)
+        .unwrap();
     let lower_file = lower_dir
         .create("payload", CreateSpec::Regular, ATTR)
         .unwrap();
@@ -235,7 +238,7 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
     let overlay = new_overlayfs(
         root.mountpoint().domain(),
         OverlayOptions {
-            lower_dirs: alloc::vec![lower],
+            lower_dirs: alloc::vec![lower.clone()],
             upper_dir: Some(upper),
             work_dir: Some(work),
         },
@@ -252,7 +255,7 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
     };
     let selected = select();
     let ino = selected.metadata().unwrap().inode;
-    let lower_data = prepare_file_data(&open_read(selected.clone()).unwrap()).unwrap();
+    let lower_data = prepare_file_data(&open_read(selected.clone()).unwrap(), false).unwrap();
     assert_eq!(
         lower_data.write_at(b"!", 0),
         Err(VfsError::BadFileDescriptor)
@@ -273,7 +276,7 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
         FileDataHandle::from_prepared_backing(&opened),
         Err(VfsError::OperationNotSupported)
     ));
-    let upper_data = prepare_file_data(&opened).unwrap();
+    let upper_data = prepare_file_data(&opened, true).unwrap();
     assert_eq!(selected.metadata().unwrap().inode, ino);
     drop(opened);
     let installed = upper_dir.lookup_no_follow("payload").unwrap();
@@ -282,6 +285,27 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
             .unwrap()
             .ptr_eq(installed.entry())
     );
+
+    let middle = mount.root_location();
+    let outer = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(middle.lookup_no_follow("sub").unwrap()),
+            work_dir: Some(middle.lookup_no_follow("outer-work").unwrap()),
+        },
+    )
+    .unwrap();
+    let outer_mount = Mountpoint::new_root(&outer);
+    let layered = open_write(
+        outer_mount
+            .root_location()
+            .lookup_no_follow("payload")
+            .unwrap(),
+    )
+    .unwrap();
+    let layered_data = prepare_file_data(&layered, true).unwrap();
+    drop(layered);
 
     upper_dir.rename("payload", &upper_dir, "moved").unwrap();
     let replacement = upper_dir
@@ -293,9 +317,21 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
             .write_at(b"new".as_slice(), 0),
         Ok(3)
     );
-    assert_eq!(upper_data.write_at(b"own", 0), Ok(3));
+    assert_eq!(layered_data.write_at(b"own", 0), Ok(3));
     upper_data.sync(false).unwrap();
+    outer_mount.set_readonly(true).unwrap();
+    assert_eq!(
+        layered_data.write_at(b"!", 0),
+        Err(VfsError::ReadOnlyFilesystem)
+    );
+    // A readonly outer layer is not part of a separately opened inner handle.
+    assert_eq!(upper_data.write_at(b"own", 0), Ok(3));
+    outer_mount.set_readonly(false).unwrap();
     mount.set_readonly(true).unwrap();
+    assert_eq!(
+        layered_data.write_at(b"!", 0),
+        Err(VfsError::ReadOnlyFilesystem)
+    );
     assert_eq!(
         upper_data.write_at(b"!", 0),
         Err(VfsError::ReadOnlyFilesystem)

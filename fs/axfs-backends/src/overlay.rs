@@ -23,7 +23,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_fs_ng::file::{File, FileDataHandle, FileFlags, OpenOptions};
+use ax_fs_ng::file::{File, FileBackend, FileDataHandle, FileFlags, OpenOptions};
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DentryPosition, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode,
@@ -291,38 +291,75 @@ pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
     Some(backing.entry().clone())
 }
 
+fn overlay_regular(entry: &DirEntry) -> Option<Arc<OverlayFile>> {
+    if entry.node_type() != NodeType::RegularFile {
+        return None;
+    }
+    entry.downcast::<OverlayFile>().ok()
+}
+
+/// Checks the actual node type without doing I/O or preparing writable backing.
+pub fn is_overlay_file(entry: &DirEntry) -> bool {
+    overlay_regular(entry).is_some()
+}
+
 /// Prepares the real backing of an admitted overlay regular file for block I/O.
 ///
-/// Read-only preparation retains the current selected object. Writable
-/// preparation completes copy-up before opening the actual upper object.
-/// The returned handle never calls overlay I/O and remains fixed even if the
-/// merged name or the backing name is later moved, removed, or replaced.
-pub fn prepare_file_data(file: &File) -> VfsResult<FileDataHandle> {
-    file.backend()?;
-    let location = file.location();
-    if location.node_type() != NodeType::RegularFile {
+/// Read-only preparation retains the selected object; writable preparation
+/// completes copy-up at each layer before opening its actual upper object.
+/// `direct` carries the original open's request; the native open can still
+/// require resident I/O. No overlay I/O remains in the returned handle.
+/// This can perform namespace work and must run outside a device binding lock.
+pub fn prepare_file_data(file: &File, direct: bool) -> VfsResult<FileDataHandle> {
+    let first = overlay_regular(file.location().entry()).ok_or(VfsError::OperationNotSupported)?;
+    let mut backing = open_data_backing(file, &first, direct)?;
+    let mut layers: Vec<(File, Arc<OverlayFile>)> = Vec::new();
+    while let Some(next) = overlay_regular(backing.location().entry()) {
+        // A repeated overlay filesystem would depend on its own data.
+        if Arc::ptr_eq(&first.fs, &next.fs)
+            || layers
+                .iter()
+                .any(|(_, layer)| Arc::ptr_eq(&layer.fs, &next.fs))
+        {
+            return Err(VfsError::TooManyLinks);
+        }
+        let selected = open_data_backing(&backing, &next, direct)?;
+        layers.push((backing, next));
+        backing = selected;
+    }
+
+    let mut data = FileDataHandle::from_prepared_backing(&backing)?;
+    for (layer, _) in layers.iter().rev() {
+        data = data.with_layer_origin(layer)?;
+    }
+    data.with_layer_origin(file)
+}
+
+fn open_data_backing(file: &File, overlay: &OverlayFile, direct: bool) -> VfsResult<File> {
+    if matches!(file.backend()?, FileBackend::Opened { .. }) {
+        // An overlay node does not prove that an arbitrary open provider uses
+        // its regular-file I/O. Do not substitute a different provider.
         return Err(VfsError::OperationNotSupported);
     }
-    let overlay = location.entry().downcast::<OverlayFile>()?;
     let read = file.flags().contains(FileFlags::READ);
     let write = file.flags().contains(FileFlags::WRITE);
     if !(read || write) {
         return Err(VfsError::BadFileDescriptor);
     }
     let backing = if write {
-        if location.is_readonly() {
+        if file.location().is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         overlay.ensure_upper()?
     } else {
         overlay.current()
     };
-    let opened = OpenOptions::new()
+    OpenOptions::new()
         .read(read)
         .write(write)
+        .direct(direct)
         .open_loc(backing)?
-        .into_file()?;
-    FileDataHandle::from_prepared_backing(&opened)?.with_layer_origin(file)
+        .into_file()
 }
 
 struct OverlayFs {
