@@ -1,7 +1,7 @@
 //! Revision-bound guest copies and explicit backing ownership.
 
 use std::{
-    alloc::Layout,
+    num::NonZeroUsize,
     sync::{Arc, Mutex},
     vec::Vec,
 };
@@ -9,7 +9,14 @@ use std::{
 use axdevice_base::{DeviceError, DeviceResult, GuestMemoryAccess};
 use axvm_types::{GuestPhysAddr, HostPhysAddr, HostVirtAddr, MappingFlags};
 
-use crate::{AxVmError, AxVmResult, RunId, sync::MutexExt};
+use crate::{
+    AxVmError, AxVmResult, RunId,
+    host::{
+        HostMemory, default_host,
+        traits::{HostRam, HostRamRequest},
+    },
+    sync::MutexExt,
+};
 
 /// The translation revision installed for one run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,71 +63,121 @@ impl MemoryRevision {
     }
 }
 
-/// Retains either an allocation or a host resource's existing lifetime owner.
-pub(crate) struct MemoryBacking {
-    virtual_start: usize,
-    length: usize,
-    allocation: Option<Layout>,
-    _reservation: Option<Arc<dyn Send + Sync>>,
+/// Published guest RAM and the host owner that keeps those bytes valid.
+///
+/// The allocated variant keeps the provider's [`HostRam`] as the only record of
+/// the placement and the owner, so no value is copied into a second one.
+pub(crate) enum RamBacking {
+    /// RAM the host provider allocated for this lease chain.
+    Allocated(HostRam),
+    /// Legacy reserved-mapping claim pinned by the caller of the unsafe
+    /// constructor. It is not authorization evidence for guest RAM and proves
+    /// nothing about the configured range; the named RAM schema and platform
+    /// grant removes this variant.
+    LegacyReserved {
+        physical_start: HostPhysAddr,
+        virtual_start: HostVirtAddr,
+        length: usize,
+        /// Lifetime pin supplied by that caller; retained only for its release.
+        _owner: Box<dyn Send + Sync>,
+    },
 }
 
-impl MemoryBacking {
-    pub(crate) fn allocate(layout: Layout) -> AxVmResult<Arc<Self>> {
-        if layout.size() == 0 {
-            return Err(AxVmError::invalid_config("empty guest backing allocation"));
-        }
-        // SAFETY: the nonzero layout is retained unchanged until the final
-        // backing lease is dropped. A null allocation is never published.
-        let address = unsafe { std::alloc::alloc_zeroed(layout) };
-        if address.is_null() {
-            return Err(AxVmError::OutOfMemory {
-                operation: "allocate guest backing",
-            });
-        }
-        // Zeroing also leaves host cache lines outside the loaded image.
-        // A guest can write its early heap with translation and caches off,
-        // so release every byte before any guest can access this backing.
-        crate::arch::current::make_guest_memory_visible((address as usize).into(), layout.size());
-        Ok(Arc::new(Self {
-            virtual_start: address as usize,
-            length: layout.size(),
-            allocation: Some(layout),
-            _reservation: None,
-        }))
+impl RamBacking {
+    /// Allocates guest RAM through the host provider.
+    ///
+    /// The provider publishes the pages zeroed. The host lines of the published
+    /// extent are released as well, because a guest can write this RAM with
+    /// translation and caches off before any other cache maintenance runs.
+    pub(crate) fn allocate(request: HostRamRequest) -> AxVmResult<Arc<Self>> {
+        let ram = default_host()
+            .allocate_ram(request)
+            .ok_or(AxVmError::OutOfMemory {
+                operation: "allocate guest RAM",
+            })?;
+        crate::arch::current::make_guest_memory_visible(ram.virtual_start(), ram.length());
+        Ok(Arc::new(Self::Allocated(ram)))
     }
 
-    /// Retains a mapping authorized by an existing host-resource owner.
+    /// Retains the legacy reserved-mapping claim of one configured range.
+    ///
+    /// This branch is kept only until the named RAM schema and platform grant
+    /// replaces it. It records what the configuration claimed; it does not make
+    /// that claim trustworthy and never widens the claimed range.
     ///
     /// # Safety
     ///
-    /// `owner` must preserve a RAM mapping of `length` bytes at `address`,
-    /// including CPU access permission, until its final strong reference ends.
-    /// This constructor must not be used for MMIO or an unreserved host page.
-    pub(crate) unsafe fn reserved(
-        address: HostVirtAddr,
+    /// `owner` must keep both host starts reachable with CPU access permission
+    /// for `length` bytes until its final strong reference ends, and `length`
+    /// must be exactly the claimed range. This constructor must not be used for
+    /// MMIO or an unreserved host page.
+    pub(crate) unsafe fn legacy_reserved(
+        physical_start: HostPhysAddr,
+        virtual_start: HostVirtAddr,
         length: usize,
         owner: Arc<dyn Send + Sync>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            virtual_start: address.as_usize(),
+        Arc::new(Self::LegacyReserved {
+            physical_start,
+            virtual_start,
             length,
-            allocation: None,
-            _reservation: Some(owner),
+            _owner: Box::new(owner),
         })
     }
 
-    pub(crate) fn address(&self) -> HostVirtAddr {
-        self.virtual_start.into()
-    }
-}
-
-impl Drop for MemoryBacking {
-    fn drop(&mut self) {
-        if let Some(layout) = self.allocation {
-            // SAFETY: this is the final backing owner. Mapping retirement and
-            // access leases retain strong references through their last use.
-            unsafe { std::alloc::dealloc(self.virtual_start as *mut u8, layout) };
+    /// Host physical start of the published bytes.
+    pub(crate) fn physical_start(&self) -> HostPhysAddr {
+        match self {
+            Self::Allocated(ram) => ram.physical_start(),
+            Self::LegacyReserved { physical_start, .. } => *physical_start,
         }
+    }
+
+    /// Host virtual start of the published bytes.
+    pub(crate) fn address(&self) -> HostVirtAddr {
+        match self {
+            Self::Allocated(ram) => ram.virtual_start(),
+            Self::LegacyReserved { virtual_start, .. } => *virtual_start,
+        }
+    }
+
+    /// Published byte length; allocator rounding is not included.
+    pub(crate) fn length(&self) -> usize {
+        match self {
+            Self::Allocated(ram) => ram.length(),
+            Self::LegacyReserved { length, .. } => *length,
+        }
+    }
+
+    /// Physical start of `length` bytes at `offset` inside the published extent.
+    ///
+    /// The result is the served base plus a checked offset, never a translation
+    /// of the virtual view, so it cannot authorize pages this lease does not own.
+    pub(crate) fn physical_extent(&self, offset: usize, length: usize) -> Option<HostPhysAddr> {
+        self.extent_start(self.physical_start().as_usize(), offset, length)
+            .map(HostPhysAddr::from_usize)
+    }
+
+    /// Host virtual start of `length` bytes at `offset` inside the published extent.
+    pub(crate) fn virtual_extent(&self, offset: usize, length: usize) -> Option<HostVirtAddr> {
+        self.extent_start(self.address().as_usize(), offset, length)
+            .map(HostVirtAddr::from_usize)
+    }
+
+    /// Start address of one extent inside the published bytes.
+    ///
+    /// The extent must stay inside the published length and may not wrap the
+    /// address space, so a caller cannot derive a start outside this backing.
+    fn extent_start(&self, base: usize, offset: usize, length: usize) -> Option<usize> {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > self.length())
+        {
+            return None;
+        }
+        let start = base.checked_add(offset)?;
+        let _end = start.checked_add(length)?;
+        Some(start)
     }
 }
 
@@ -128,9 +185,10 @@ impl Drop for MemoryBacking {
 #[derive(Clone)]
 pub struct MappingLease {
     pub(crate) range: GuestRange,
+    /// Host physical start of this lease, derived from its backing base.
     pub(crate) host: HostPhysAddr,
     pub(crate) flags: MappingFlags,
-    backing: Arc<MemoryBacking>,
+    backing: Arc<RamBacking>,
     backing_offset: usize,
 }
 
@@ -149,32 +207,31 @@ impl MappingLease {
                 "RAM range must be page-aligned",
             ));
         }
-        let layout = Layout::from_size_align(range.length, page_size).map_err(|_| {
-            AxVmError::invalid_input("allocate guest mapping", "invalid RAM allocation layout")
+        let pages = NonZeroUsize::new(range.length / page_size).ok_or_else(|| {
+            AxVmError::invalid_input("allocate guest mapping", "RAM range must not be empty")
         })?;
-        let backing = MemoryBacking::allocate(layout)?;
-        let host = crate::host::paging::virt_to_phys(backing.address());
-        Self::new(range, host, flags, backing, 0)
+        let request = HostRamRequest::new(pages, page_size, page_size, None)?;
+        let backing = RamBacking::allocate(request)?;
+        Self::new(range, flags, backing, 0)
     }
 
     pub(crate) fn new(
         range: GuestRange,
-        host: HostPhysAddr,
         flags: MappingFlags,
-        backing: Arc<MemoryBacking>,
+        backing: Arc<RamBacking>,
         backing_offset: usize,
     ) -> AxVmResult<Self> {
-        if backing_offset
-            .checked_add(range.length)
-            .is_none_or(|end| end > backing.length)
-            || host.as_usize().checked_add(range.length).is_none()
-            || flags.contains(MappingFlags::DEVICE)
-            || crate::host::paging::virt_to_phys(backing.address() + backing_offset) != host
-        {
+        if flags.contains(MappingFlags::DEVICE) {
             return Err(AxVmError::invalid_config(
-                "mapping exceeds its RAM backing lease",
+                "device memory is not retained RAM",
             ));
         }
+        // The host physical start comes from the backing base the allocator
+        // served plus this lease's checked offset; it is never translated from
+        // the virtual view or accepted from the caller.
+        let host = backing
+            .physical_extent(backing_offset, range.length)
+            .ok_or_else(|| AxVmError::invalid_config("mapping exceeds its RAM backing lease"))?;
         Ok(Self {
             range,
             host,
@@ -198,13 +255,28 @@ impl MappingLease {
                 "mapping subrange exceeds backing",
             ));
         }
-        Self::new(
-            range,
-            self.host + offset,
-            self.flags,
-            self.backing.clone(),
-            self.backing_offset + offset,
-        )
+        let backing_offset = self
+            .backing_offset
+            .checked_add(offset)
+            .ok_or_else(|| AxVmError::invalid_config("mapping subrange exceeds backing"))?;
+        // Permissions and backing are inherited unchanged: a derived subrange
+        // never widens access or moves to another owner.
+        Self::new(range, self.flags, self.backing.clone(), backing_offset)
+    }
+
+    /// Host virtual start of `length` bytes at `offset` inside this lease.
+    ///
+    /// A boot copy writes the bytes this lease owns instead of translating the
+    /// guest address again, so `None` means the extent leaves the lease.
+    pub(crate) fn host_virtual_extent(&self, offset: usize, length: usize) -> Option<HostVirtAddr> {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > self.range.length)
+        {
+            return None;
+        }
+        self.backing
+            .virtual_extent(self.backing_offset.checked_add(offset)?, length)
     }
 }
 
@@ -253,8 +325,10 @@ impl DecodeMemory {
             return Err(DeviceError::WriteOnly);
         }
         let offset = current - mapping.range.start.as_usize();
-        let pointer =
-            (mapping.backing.virtual_start + mapping.backing_offset + offset) as *const u8;
+        let pointer = mapping
+            .host_virtual_extent(offset, 1)
+            .ok_or(DeviceError::NotFound)?
+            .as_ptr();
         // SAFETY: MappingLease validated this RAM range against its backing;
         // this immutable view retains that backing through the byte load. No
         // guest Rust reference is constructed, including under concurrent guest
@@ -484,7 +558,10 @@ impl AccessLease {
             }
             let offset = current - mapping.range.start.as_usize();
             let count = (mapping.range.length - offset).min(length - copied);
-            let address = mapping.backing.virtual_start + mapping.backing_offset + offset;
+            let address = mapping
+                .host_virtual_extent(offset, count)
+                .ok_or(DeviceError::NotFound)?
+                .as_usize();
             for index in 0..count {
                 byte(copied + index, (address + index) as *mut u8);
             }
