@@ -861,8 +861,8 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
     ///
     /// # Errors
     ///
-    /// Returns [`PagingError::InvalidSize`] for a non-power-of-two bound below
-    /// one base page, and otherwise the same errors as
+    /// Returns [`PagingError::InvalidSize`] when the bound is not a power of two
+    /// or is below one base page, and otherwise the same errors as
     /// [`Self::map_linear_pages`].
     pub fn map_linear_pages_with_leaf_limit(
         &mut self,
