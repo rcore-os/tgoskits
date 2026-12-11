@@ -1,0 +1,32 @@
+# RISC-V guest-side kexec self-build loop: the guest compiles a StarryOS
+# kernel with its own toolchain and switches to it in the same VM. The long
+# in-guest compile is intentionally outside the default quick suites.
+args = [
+    "-nic",
+    "none",
+    "-nographic",
+    "-no-reboot",
+    "-machine",
+    "virt",
+    "-m",
+    "12G",
+    "-cpu",
+    "rv64",
+    "-smp",
+    "1",
+    "-device",
+    "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-debian-selfhost-v2.img",
+]
+uefi = false
+to_bin = true
+kexec_qemu = true
+cmdline = "root=/dev/nvme0n1 rw kexec console=ttyS0"
+fail_regex = ['(?i)\bpanicked\b', 'SELFBUILD_KEXEC_FAILED']
+timeout = 7200
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "SELFBUILD_TARGET=riscv64gc-unknown-none-elf SELFBUILD_CMDLINE='root=/dev/nvme0n1 rw kexec console=ttyS0 init=/usr/bin/kexec-selfbuild-verify' /usr/bin/selfbuild-kexec.sh"
+success_regex = ["(?m)^SELFBUILD_KEXEC_OK\\s*$"]

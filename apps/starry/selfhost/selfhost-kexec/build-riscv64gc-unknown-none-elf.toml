@@ -1,0 +1,10 @@
+features = [
+  "ax-runtime/rtc",
+  "ax-driver/serial",
+  "ax-driver/nvme",
+  "ax-runtime/tls",
+  "kexec",
+]
+max_cpu_num = 4
+log = "Info"
+target = "riscv64gc-unknown-none-elf"
