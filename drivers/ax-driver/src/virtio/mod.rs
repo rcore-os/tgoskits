@@ -1,6 +1,7 @@
-use core::{marker::PhantomData, ptr::NonNull};
+use core::{marker::PhantomData, num::NonZeroUsize, ptr::NonNull};
 
-use ax_alloc::{UsageKind, global_allocator};
+use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
+use axklib::{PhysAddr, VirtAddr};
 #[cfg(feature = "virtio-net")]
 use virtio_drivers::Error as VirtIoError;
 use virtio_drivers::{
@@ -87,19 +88,72 @@ pub const fn has_static_mmio_drivers() -> bool {
 
 unsafe impl VirtIoHal for VirtIoHalImpl {
     fn dma_alloc(pages: usize, _direction: BufferDirection) -> (VirtIoPhysAddr, NonNull<u8>) {
-        let Ok(vaddr) = global_allocator().alloc_pages(pages, 0x1000, UsageKind::Dma) else {
+        // The HAL carries a bare page count in and bare addresses out, so a
+        // zero-page request has no owner to describe and is refused the same
+        // way a failed allocation is: a zero physical start.
+        let Some(count) = NonZeroUsize::new(pages) else {
             return (0, NonNull::dangling());
         };
-        unsafe {
-            core::ptr::write_bytes(vaddr as *mut u8, 0, pages * 0x1000);
+        // The transport reads one physically contiguous run, and the request
+        // keeps both alignments at one base page, which is the `PAGE_SIZE`
+        // alignment the returned pointer has to carry.
+        let request = PageRequest::contiguous(count, UsageKind::Dma);
+        let Ok(mut owned) = global_allocator().allocate_pages(request) else {
+            return (0, NonNull::dangling());
+        };
+        // The pages published to the device must be zeroed, and the owner is
+        // still the sole writer here, so this is the initialization step before
+        // the hand-off. No cache maintenance follows for this run: it rests on
+        // the existing coherent identity transport precondition, and this
+        // package does not establish that proof by publishing these pages.
+        owned.zero();
+        // The block moves into its segment: a `Hal` implementation cannot keep
+        // the owner, so the release obligation travels with the values below.
+        let Ok(segment) = owned.into_raw_contiguous() else {
+            return (0, NonNull::dangling());
+        };
+        let paddr = segment.physical_start.as_usize() as VirtIoPhysAddr;
+        let ptr = NonNull::new(segment.virtual_start.as_usize() as *mut u8);
+        // `Dma::new` reads a zero physical start as a failed allocation and
+        // never frees it, so a segment without a publishable device address or
+        // CPU pointer goes back to the allocator instead of being handed out.
+        match ptr {
+            Some(ptr) if paddr != 0 => (paddr, ptr),
+            _ => {
+                // SAFETY: `segment` is the live allocation `into_raw_contiguous`
+                // just transferred out of a `UsageKind::Dma` request, and no
+                // other agent references its pages yet.
+                unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::Dma) };
+                (0, NonNull::dangling())
+            }
         }
-        let paddr = axklib::mem::virt_to_phys(vaddr.into()).as_usize() as VirtIoPhysAddr;
-        let ptr = NonNull::new(vaddr as _).expect("DMA allocator returned null");
-        (paddr, ptr)
     }
 
-    unsafe fn dma_dealloc(_paddr: VirtIoPhysAddr, vaddr: NonNull<u8>, pages: usize) -> i32 {
-        global_allocator().dealloc_pages(vaddr.as_ptr() as usize, pages, UsageKind::Dma);
+    unsafe fn dma_dealloc(paddr: VirtIoPhysAddr, vaddr: NonNull<u8>, pages: usize) -> i32 {
+        // `Dma::drop` passes back exactly the values `dma_alloc` returned for
+        // this region, and asserts this status. A zero-page request never
+        // produced a region, so there is nothing to release and nothing to
+        // report.
+        let Some(page_count) = NonZeroUsize::new(pages) else {
+            return 0;
+        };
+        // The allocator only releases the segment it produced, so the block is
+        // rebuilt from the values the HAL carried instead of from an address
+        // guess: the physical start and the CPU pointer are the ones handed
+        // out, and the page count is the one the segment kept.
+        let segment = PageSegment {
+            physical_start: PhysAddr::from_usize(paddr as usize),
+            virtual_start: VirtAddr::from_usize(vaddr.as_ptr() as usize),
+            page_count,
+        };
+        // SAFETY: `segment` reproduces the allocation `dma_alloc` transferred
+        // out of a `UsageKind::Dma` request: the rebuild copies the three
+        // recorded values, and `Dma::drop` only sends those values back, so the
+        // parameters alone say nothing about device state. The caller has to
+        // confirm the device can no longer access these pages before it hands
+        // them back. Under that guarantee no reference into the pages is live,
+        // and the request's usage is restored with its own count.
+        unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::Dma) };
         0
     }
 
