@@ -2,8 +2,9 @@
 
 use super::{DOT, DOTDOT, Location};
 use crate::{
-    CreateAttr, CreateSpec, InstallEffect, NamespaceAccess, NamespaceOutcome, NamespaceWrite,
-    RemoveEffect, RenameEffect, RenameOptions, VfsError, VfsResult,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, InstallEffect, NamespaceAccess,
+    NamespaceOutcome, NamespaceWrite, NodePermission, RemoveEffect, RenameEffect, RenameOptions,
+    VfsError, VfsResult,
 };
 
 impl Location {
@@ -129,14 +130,46 @@ impl Location {
         target: &str,
         options: RenameOptions,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_checked_in(txn, source, (target_dir, target), options, &AllowAllPolicy)
+    }
+
+    /// Authorizes rename on the exact slots selected by the current writer.
+    ///
+    /// Path traversal to the two parents must already have been authorized.
+    /// The policy rechecks only held objects here and must not resolve a name,
+    /// run a factory, or reenter the namespace. On rejection no name is changed.
+    pub fn rename_checked_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &str,
+        destination: (&Self, &str),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        let (target_dir, target) = destination;
         txn.access().check_domain(self.mountpoint.domain())?;
         if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &target_dir.mountpoint) {
             return Err(VfsError::CrossesDevices);
         }
         self.validate_namespace_attachments_in(txn.access())?;
-        let _write = self.mountpoint.reserve_terminal_write()?;
-        self.entry
-            .as_dir()?
-            .rename_in(txn, source, target_dir.entry.as_dir()?, target, options)
+        policy.check_access(self, NodePermission::OTHER_EXEC)?;
+        policy.check_access(target_dir, NodePermission::OTHER_EXEC)?;
+        self.entry.as_dir()?.rename_authorized_in(
+            txn,
+            source,
+            (target_dir.entry.as_dir()?, target),
+            options,
+            |from, to, no_op| {
+                policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                policy.check_access(target_dir, NodePermission::OTHER_WRITE)?;
+                if !no_op {
+                    policy.check_sticky_delete(self, &self.wrap(from.clone()))?;
+                    if let Some(to) = to {
+                        policy.check_sticky_delete(target_dir, &target_dir.wrap(to.clone()))?;
+                    }
+                }
+                self.mountpoint.reserve_terminal_write()
+            },
+        )
     }
 }

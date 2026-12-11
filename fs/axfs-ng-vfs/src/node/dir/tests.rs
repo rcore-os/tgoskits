@@ -435,6 +435,25 @@ fn fresh_attachment_and_terminal_admission_exclude_each_other_before_backend_pre
 
 #[test]
 fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() {
+    struct ProtectEntry<'a>(&'a DirEntry);
+    impl AccessPolicy for ProtectEntry<'_> {
+        fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult {
+            Ok(())
+        }
+
+        fn check_sticky_delete(&self, _: &Location, entry: &Location) -> VfsResult {
+            if entry.entry().ptr_eq(self.0) {
+                Err(VfsError::OperationNotPermitted)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn check_hard_link(&self, _: &Location) -> VfsResult {
+            Ok(())
+        }
+    }
+
     let domain = VfsDomain::new();
     let fs = scripted_transaction_fs(&domain);
     let root = Mountpoint::new_root(&fs).root_location();
@@ -456,6 +475,23 @@ fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() 
     let before = backend.lookups.load(Ordering::Relaxed);
 
     let mut txn = domain.write_namespace();
+    assert!(matches!(
+        root.rename_checked_in(
+            &mut txn,
+            "before",
+            (&root, "after"),
+            RenameOptions::REPLACE,
+            &ProtectEntry(replaced.entry()),
+        ),
+        Err(VfsError::OperationNotPermitted)
+    ));
+    for (name, original) in [("before", &source), ("after", &replaced)] {
+        assert!(
+            root.lookup_no_follow_in(txn.access(), name)
+                .unwrap()
+                .ptr_eq(original)
+        );
+    }
     let moved = root
         .rename_in(&mut txn, "before", &root, "after", RenameOptions::REPLACE)
         .unwrap();

@@ -486,8 +486,20 @@ impl DirNode {
         target: &str,
         options: RenameOptions,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_authorized_in(txn, source, (target_dir, target), options, |_, _, _| Ok(()))
+    }
+
+    /// Keep the admission owner live through native completion and publication.
+    pub(crate) fn rename_authorized_in<G>(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &str,
+        destination: (&Self, &str),
+        options: RenameOptions,
+        authorize: impl FnOnce(&DirEntry, Option<&DirEntry>, bool) -> VfsResult<G>,
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let source = self.select_slot(txn.access(), source)?;
-        let target = target_dir.select_slot(txn.access(), target)?;
+        let target = destination.0.select_slot(txn.access(), destination.1)?;
         if !ptr::addr_eq(source.parent.filesystem(), target.parent.filesystem()) {
             return Err(VfsError::CrossesDevices);
         }
@@ -499,17 +511,22 @@ impl DirNode {
         if options.exchange() && to.is_none() {
             return Err(VfsError::NotFound);
         }
-        if !options.whiteout()
-            && let Some(to) = to
-            && if from.ptr_eq(to) {
-                source.spelling == target.spelling || options.exchange()
-            } else {
-                !options.exchange() && !from.is_dir() && !to.is_dir() && from.inode() == to.inode()
-            }
-        {
+        let no_op = !options.whiteout()
+            && to.is_some_and(|to| {
+                if from.ptr_eq(to) {
+                    source.spelling == target.spelling || options.exchange()
+                } else {
+                    !options.exchange()
+                        && !from.is_dir()
+                        && !to.is_dir()
+                        && from.inode() == to.inode()
+                }
+            });
+        let _admission = authorize(from, to, no_op)?;
+        if no_op {
             return Ok(NamespaceOutcome::committed(RenameEffect {
                 source: SlotAfter::Source,
-                target: if from.ptr_eq(to) {
+                target: if to.is_some_and(|to| from.ptr_eq(to)) {
                     SlotAfter::Source
                 } else {
                     SlotAfter::Target
