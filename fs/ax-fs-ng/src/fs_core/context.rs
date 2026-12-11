@@ -10,17 +10,18 @@ use core::ops::ControlFlow;
 
 use ax_io::{Read, Write};
 use ax_lazyinit::OnceLock;
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
-    NodePermission, NodeType, PinnedLocation, RenameOptions, RenameReport, VfsError, VfsResult,
+    NamespaceOutcome, NodePermission, NodeType, PinnedLocation, RenameEffect, RenameOptions,
+    RenameReport, RenameSlotEffect, VfsError, VfsResult,
     path::{Path, PathBuf},
 };
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::{MountNamespace, TerminalCoveredStart, TerminalSlotError, TerminalStart};
 
 use super::{
     DefaultLinkResolver, LinkResolver, ResolveFlags,
-    walk::{Lookup, PathWalk, WalkEnd, WalkTarget, lookup_result},
+    walk::{PathWalk, PreparedPath, WalkIntent, lookup_result},
 };
 use crate::{
     file::File,
@@ -33,8 +34,6 @@ type SearchCheck<'a> = Option<&'a dyn Fn(&Location) -> VfsResult<()>>;
 pub(super) struct SearchObserver<'a, 'trace> {
     check: SearchCheck<'a>,
     trace: Option<&'trace mut Vec<Location>>,
-    open_access: Option<(&'a FsContext, &'a dyn AccessPolicy)>,
-    pub(super) jumped: bool,
 }
 
 impl SearchObserver<'_, '_> {
@@ -42,14 +41,6 @@ impl SearchObserver<'_, '_> {
         directory.check_is_dir()?;
         if let Some(check) = self.check {
             check(directory)?;
-        }
-        if let Some((context, credentials)) = self.open_access {
-            if self.jumped {
-                // A jump establishes a new walk position without searching its ancestors.
-                FsContext::check_permission(directory, credentials, NodePermission::OTHER_EXEC)?;
-            } else {
-                context.check_search_path(directory, context.permission_boundary(), credentials)?;
-            }
         }
         if let Some(trace) = &mut self.trace {
             trace.push(directory.clone());
@@ -243,21 +234,6 @@ impl FsContext {
     /// Returns a reference to the current working directory.
     pub fn current_dir(&self) -> &Location {
         &self.current_dir
-    }
-
-    #[cfg(feature = "vfs")]
-    pub(super) fn observe_current_terminal_start(
-        &self,
-    ) -> Result<TerminalStart<'_>, TerminalSlotError> {
-        self.mnt_ns.observe_terminal_start(&self.current_dir)
-    }
-
-    #[cfg(feature = "vfs")]
-    pub(super) fn observe_current_covered_terminal_start(
-        &self,
-    ) -> Result<TerminalCoveredStart<'_>, TerminalSlotError> {
-        self.mnt_ns
-            .observe_terminal_covered_start(&self.current_dir)
     }
 
     /// Checks a snapshot taken from this context before publishing an update.
@@ -467,7 +443,7 @@ impl FsContext {
         } else {
             path
         };
-        let dir = lookup_result(walk.resolve(prefix, true, &mut Lookup))?;
+        let dir = lookup_result(walk.resolve(prefix, true))?;
         dir.check_is_dir()?;
         Ok((dir, name))
     }
@@ -482,7 +458,7 @@ impl FsContext {
         let mut default = DefaultLinkResolver;
         let resolver = custom.as_deref_mut().unwrap_or(&mut default);
         let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, observer)?;
-        lookup_result(walk.resolve(path, follow_final, &mut Lookup))
+        lookup_result(walk.resolve(path, follow_final))
     }
 
     fn resolve_traced(
@@ -495,7 +471,6 @@ impl FsContext {
         let observer = SearchObserver {
             check,
             trace: Some(&mut trace),
-            ..Default::default()
         };
         let location = self.resolve_entry(path, follow_final, observer)?;
         Ok((location, trace))
@@ -536,7 +511,7 @@ impl FsContext {
             ..Default::default()
         };
         let mut walk = PathWalk::new(self, flags, resolver, observer)?;
-        lookup_result(walk.resolve(path.as_ref(), true, &mut Lookup))
+        lookup_result(walk.resolve(path.as_ref(), true))
     }
 
     /// Resolves a path with restrictions while leaving the final link intact,
@@ -564,7 +539,7 @@ impl FsContext {
             ..Default::default()
         };
         let mut walk = PathWalk::new(self, flags, resolver, observer)?;
-        lookup_result(walk.resolve(path.as_ref(), false, &mut Lookup))
+        lookup_result(walk.resolve(path.as_ref(), false))
     }
 
     /// Resolves and traces directory searches, accepting a caller-owned terminal
@@ -582,37 +557,27 @@ impl FsContext {
         let observer = SearchObserver {
             check: Some(&check_search),
             trace: Some(&mut trace),
-            ..Default::default()
         };
-        let result = PathWalk::new(self, flags, resolver, observer)?.resolve(
-            path.as_ref(),
-            follow_final,
-            &mut Lookup,
-        )?;
-        let result = match result {
-            ControlFlow::Continue(target) => ControlFlow::Continue(target.into_existing()?.0),
-            ControlFlow::Break(target) => ControlFlow::Break(target),
-        };
+        let result =
+            PathWalk::new(self, flags, resolver, observer)?.resolve(path.as_ref(), follow_final)?;
         Ok((result, trace))
     }
 
-    pub(crate) fn walk_open<'walk, T>(
-        &'walk self,
-        path: &'walk Path,
+    /// Prepares a path without creating, pinning, opening or truncating it.
+    /// Search policy and the typed resolver run outside the namespace gate.
+    pub fn prepare_path<T>(
+        &self,
+        path: impl AsRef<Path>,
         flags: ResolveFlags,
+        intent: WalkIntent,
         resolver: &mut dyn LinkResolver<T>,
-        mut end: impl WalkEnd,
-        access: (&dyn AccessPolicy, bool),
-    ) -> VfsResult<ControlFlow<T, WalkTarget<'walk>>> {
-        if path.as_str().is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        let (credentials, follow_final) = access;
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<PreparedPath<T>> {
         let observer = SearchObserver {
-            open_access: Some((self, credentials)),
-            ..Default::default()
+            check: Some(&check_search),
+            trace: None,
         };
-        PathWalk::new(self, flags, resolver, observer)?.resolve(path, follow_final, &mut end)
+        PathWalk::new(self, flags, resolver, observer)?.prepare(path.as_ref(), intent)
     }
 
     /// Resolves a path and records every directory searched during traversal.
@@ -657,7 +622,6 @@ impl FsContext {
         let observer = SearchObserver {
             check: Some(&check_search),
             trace: Some(&mut trace),
-            ..Default::default()
         };
         let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, observer)?;
         let (dir, name) = Self::walk_parent(path, &mut walk)?;
@@ -1038,11 +1002,11 @@ impl FsContext {
     ) -> VfsResult<()> {
         let (src_dir, src_name, src_searched) = self
             .resolve_parent_with_search_checked(from.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), policy)
+                Self::check_permission(directory, policy, NodePermission::OTHER_EXEC)
             })?;
         let (dst_dir, dst_name, dst_searched) = self
             .resolve_parent_with_search_checked(to.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), policy)
+                Self::check_permission(directory, policy, NodePermission::OTHER_EXEC)
             })?;
         self.rename_locations_with_boundaries_and_search(
             (&src_dir, &src_name),
@@ -1079,8 +1043,9 @@ impl FsContext {
         )
     }
 
-    /// Rename resolved entries with independent source and destination path
-    /// permission boundaries.
+    /// Compatibility entry retaining the caller's path-boundary parameters.
+    /// Admission checks actual searches and selected parents, not ancestors
+    /// which the request never traversed.
     pub fn rename_locations_with_boundaries(
         &self,
         source: (&Location, &str),
@@ -1110,7 +1075,7 @@ impl FsContext {
         searches: (&[Location], &[Location]),
         policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
-        self.rename_locations_with_report(
+        self.rename_locations_with_effect(
             source,
             destination,
             options,
@@ -1121,8 +1086,90 @@ impl FsContext {
         .status
     }
 
-    /// Runs the normal checked rename and retains its verified namespace effect
-    /// independently of the backend's completion status.
+    /// Returns the authoritative namespace effect after one checked rename.
+    /// Policy runs outside the gate; the writer verifies the observed epoch
+    /// before reselecting canonical slots and publishing the native effect.
+    pub fn rename_locations_with_effect(
+        &self,
+        source: (&Location, &str),
+        destination: (&Location, &str),
+        options: RenameOptions,
+        _boundaries: (Option<&Location>, Option<&Location>),
+        searches: (&[Location], &[Location]),
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        let (src_dir, src_name) = source;
+        let (dst_dir, dst_name) = destination;
+        for (directory, searched) in [(src_dir, searches.0), (dst_dir, searches.1)] {
+            for actual in searched {
+                Self::check_permission(actual, policy, NodePermission::OTHER_EXEC)?;
+            }
+            Self::check_permission(directory, policy, NodePermission::OTHER_EXEC)?;
+        }
+
+        let src_node = src_dir.entry().as_dir()?;
+        let dst_node = dst_dir.entry().as_dir()?;
+        let domain = src_dir.mountpoint().domain().clone();
+        let (epoch, source, destination) = {
+            let read = domain.read_namespace();
+            src_dir.validate_namespace_origin_in(read.access())?;
+            dst_dir.validate_namespace_origin_in(read.access())?;
+            // Namespace mutation addresses the backing slots, not a covering
+            // mount root selected by a pathname lookup.
+            let source = src_node.lookup_in(read.access(), src_name);
+            let destination = dst_node.lookup_in(read.access(), dst_name);
+            (read.epoch(), source, destination)
+        };
+        // All selected owners outlive the read guard, including lookup errors.
+        let source = source?;
+        let destination = match destination {
+            Ok(entry) => Some(entry),
+            Err(VfsError::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        if options.no_replace() && destination.is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        Self::check_permission(src_dir, policy, NodePermission::OTHER_WRITE)?;
+        Self::check_permission(dst_dir, policy, NodePermission::OTHER_WRITE)?;
+
+        // Native same-filesystem inode equality is used only for the ordinary
+        // hardlink no-op's sticky-rule ordering, never to infer dentry moves.
+        // The VFS still determines and returns the actual effect under writer.
+        let same_inode_noop = options == RenameOptions::REPLACE
+            && Arc::ptr_eq(src_dir.mountpoint(), dst_dir.mountpoint())
+            && destination
+                .as_ref()
+                .is_some_and(|target| target.inode() == source.inode());
+        if !same_inode_noop {
+            let selected = Location::new(src_dir.mountpoint().clone(), source);
+            policy.check_sticky_delete(src_dir, &selected)?;
+            if !options.no_replace()
+                && let Some(target) = destination
+            {
+                let selected = Location::new(dst_dir.mountpoint().clone(), target);
+                policy.check_sticky_delete(dst_dir, &selected)?;
+            }
+        }
+
+        let mut write = domain.write_if_epoch(epoch)?;
+        src_dir.validate_namespace_origin_in(write.access())?;
+        dst_dir.validate_namespace_origin_in(write.access())?;
+        // Admit normal unmount exactly once while the writer excludes mount
+        // publication; both parents must use the very same mount lease.
+        let source_pin = PinnedLocation::new(src_dir.clone())?;
+        let target_pin = source_pin.with_same_mount(dst_dir.clone())?;
+        let outcome = source_pin.rename_in(&mut write, src_name, &target_pin, dst_name, options);
+        drop(write);
+        drop(target_pin);
+        drop(source_pin);
+        outcome
+    }
+
+    /// Migration bridge for the remaining legacy report consumer.
+    ///
+    /// Stable dentry positions have already been published by the real writer.
+    /// No legacy slot or move evidence is reconstructed from that effect.
     pub fn rename_locations_with_report(
         &self,
         source: (&Location, &str),
@@ -1132,62 +1179,20 @@ impl FsContext {
         searches: (&[Location], &[Location]),
         policy: &dyn AccessPolicy,
     ) -> VfsResult<RenameReport<Location>> {
-        let (src_dir, src_name) = source;
-        let (dst_dir, dst_name) = destination;
-        let (src_boundary, dst_boundary) = boundaries;
-        let (src_search, dst_search) = searches;
-        // Search permission is a prerequisite for looking up either final
-        // entry. Keep this inside the VFS operation so callers cannot observe
-        // ENOENT/EEXIST from an inaccessible parent before DAC search checks.
-        self.check_search_trace(src_search, src_boundary, policy)?;
-        self.check_search_trace(dst_search, dst_boundary, policy)?;
-        let source = src_dir.lookup_no_follow(src_name)?;
-        let destination = match dst_dir.lookup_no_follow(dst_name) {
-            Ok(destination) => Some(destination),
-            Err(VfsError::NotFound) => None,
-            Err(error) => return Err(error),
-        };
-
-        // Once both final entries have been searched, an existing destination
-        // has priority over destination write permission for NOREPLACE.
-        if options.no_replace() && destination.is_some() {
-            return Err(VfsError::AlreadyExists);
-        }
-
-        // Resolve both final entries before checking parent write access. A
-        // missing source must remain ENOENT even when either mutation parent
-        // is searchable but not writable.
-        self.check_mutation_parent_with_boundary_and_search(
-            src_dir,
-            src_search,
-            src_boundary,
+        let outcome = self.rename_locations_with_effect(
+            source,
+            destination,
+            options,
+            boundaries,
+            searches,
             policy,
         )?;
-        self.check_mutation_parent_with_boundary_and_search(
-            dst_dir,
-            dst_search,
-            dst_boundary,
-            policy,
-        )?;
-
-        // Match the VFS no-op result before applying sticky-directory removal
-        // rules to an unchanged ordinary rename.
-        if options == RenameOptions::REPLACE
-            && Arc::ptr_eq(src_dir.mountpoint(), dst_dir.mountpoint())
-            && destination
-                .as_ref()
-                .is_some_and(|destination| destination.inode() == source.inode())
-        {
-            return Ok(RenameReport::unchanged());
-        }
-
-        policy.check_sticky_delete(src_dir, &source)?;
-        if !options.no_replace()
-            && let Some(destination) = &destination
-        {
-            policy.check_sticky_delete(dst_dir, destination)?;
-        }
-        src_dir.rename_with_report(src_name, dst_dir, dst_name, options)
+        Ok(RenameReport {
+            status: outcome.status,
+            commit: None,
+            slots: [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown],
+            moves: [None, None],
+        })
     }
 
     /// Creates a new, empty directory at the provided path.
