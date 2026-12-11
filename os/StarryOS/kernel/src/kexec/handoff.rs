@@ -41,6 +41,21 @@ pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
             for range in snapshot.ranges() {
                 push(*range);
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                image
+                    .identity
+                    .as_ref()
+                    .expect("AArch64 kexec identity table")
+                    .visit_table_frames(|paddr, len| {
+                        push(PhysicalRange::new(
+                            paddr.as_usize() as u64,
+                            len as u64,
+                        ));
+                        Ok::<(), ()>(())
+                    })
+                    .expect("identity table frame visit");
+            }
             let reclaim = &reclaim[..count];
 
             let boot_info = Arc::get_mut(&mut image)
@@ -58,9 +73,13 @@ pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
             {
                 // TTBR0 gets only the dedicated identity page; the kernel
                 // address space stays in TTBR1.
-                ax_cpu::mmu::write_user_page_table(ax_memory_addr::PhysAddr::from(
-                    image.trampoline_root,
-                ));
+                ax_cpu::mmu::write_user_page_table(
+                    image
+                        .identity
+                        .as_ref()
+                        .expect("AArch64 kexec identity table")
+                        .root(),
+                );
             }
             ax_cpu::mmu::flush_tlb(None);
             #[cfg(target_arch = "riscv64")]

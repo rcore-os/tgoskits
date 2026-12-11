@@ -80,7 +80,7 @@ struct KexecImage {
     trampoline: GlobalPage,
     trampoline_paddr: u64,
     #[cfg(target_arch = "aarch64")]
-    trampoline_root: usize,
+    identity: Option<ax_mm::KexecIdentityPage>,
     map: Vec<someboot::kexec::MapEntry>,
     boot_info: someboot::kexec::KexecBootInfo,
 }
@@ -398,17 +398,15 @@ fn build_image(
     }
     let trampoline_paddr = physical_address(&trampoline);
     #[cfg(all(not(test), target_arch = "aarch64"))]
-    let trampoline_root =
-        ax_mm::prepare_kexec_identity_page(ax_memory_addr::PhysAddr::from(
-            trampoline_paddr as usize,
-        ))?
-        .as_usize();
+    let identity = Some(ax_mm::prepare_kexec_identity_page(
+        ax_memory_addr::PhysAddr::from(trampoline_paddr as usize),
+    )?);
     #[cfg(all(not(test), not(target_arch = "aarch64")))]
     ax_mm::map_kernel_identity_page(ax_memory_addr::PhysAddr::from(
         trampoline_paddr as usize,
     ))?;
     #[cfg(all(test, target_arch = "aarch64"))]
-    let trampoline_root = 0;
+    let identity = None;
 
     // Reserve every allocated page: the loader zeroed the page-rounded tail
     // and the receiver must not hand it to another owner.
@@ -433,7 +431,7 @@ fn build_image(
         trampoline,
         trampoline_paddr,
         #[cfg(target_arch = "aarch64")]
-        trampoline_root,
+        identity,
         map,
         boot_info,
     })

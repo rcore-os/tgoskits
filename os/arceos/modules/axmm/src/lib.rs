@@ -324,7 +324,29 @@ pub fn install_kernel_page_table() {
 /// returned root is installed into TTBR0 only at the terminal handoff. Its
 /// page-table frames stay allocated until the old image stops executing.
 #[cfg(target_arch = "aarch64")]
-pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<PhysAddr> {
+pub struct KexecIdentityPage {
+    aspace: AddrSpace,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl KexecIdentityPage {
+    /// Returns the root installed into TTBR0 only at the terminal handoff.
+    pub fn root(&self) -> PhysAddr {
+        self.aspace.page_table_root()
+    }
+
+    /// Visits the page-table frames owned by this table so the receiver can
+    /// reclaim them after the old image stops executing.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.aspace.visit_table_frames(visit)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<KexecIdentityPage> {
     let page = paddr.align_down_4k();
     let vaddr = VirtAddr::from_usize(page.as_usize());
     let mut aspace = AddrSpace::new_empty(vaddr, PAGE_SIZE_4K)?;
@@ -334,9 +356,7 @@ pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<PhysAddr> {
         PAGE_SIZE_4K,
         MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE,
     )?;
-    let root = aspace.page_table_root();
-    core::mem::forget(aspace);
-    Ok(root)
+    Ok(KexecIdentityPage { aspace })
 }
 
 pub fn visit_current_table_frames<E>(

@@ -185,6 +185,13 @@ int main(int argc, char **argv)
     CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
           "unload after a valid load");
 
+    for (int i = 0; i < 8; i++) {
+        CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
+              "replace a loaded image");
+    }
+    CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
+          "unload after repeated replacements");
+
     CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
           "load without an initrd when NO_INITRAMFS is set");
     CHECK(kexec_file_load(target_fd, -1, 1, (const char *)1,
