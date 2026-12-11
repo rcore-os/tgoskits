@@ -1,6 +1,9 @@
 //! Host-only lock and kernel helper providers for deterministic driver tests.
 //! These do not model IRQ, preemption, scheduling, or hardware behavior.
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 use core::{
     panic::Location,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
