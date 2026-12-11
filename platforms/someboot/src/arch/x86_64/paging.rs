@@ -258,7 +258,9 @@ fn setup_page_table() -> anyhow::Result<()> {
         })?;
     }
 
-    let kimage = crate::mem::kimage_mapping_range();
+    // Map only image-owned pages: the 2 MiB mapping cover can run past the
+    // page-aligned KImage reservation into firmware `no-map` padding.
+    let kimage = crate::mem::kimage_range();
     let kimage_size = kimage.len();
     let kimage_vaddr = __kimage_va(kimage.start);
     print_mapping("KImage", kimage_vaddr as _, kimage.start, kimage_size);
