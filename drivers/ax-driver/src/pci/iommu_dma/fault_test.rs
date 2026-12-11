@@ -28,7 +28,7 @@ use core::{
 
 use ax_alloc::{AllocError, OwnedPages, PageRequest, Placement, UsageKind, global_allocator};
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
-use dma_api::{DmaCoherency, DmaConstraints, DmaDirection, DmaError};
+use dma_api::{DmaCoherency, DmaConstraints, DmaDirection, DmaError, DmaOp};
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
 use super::{
@@ -439,13 +439,15 @@ fn verify_retained_pages_survive_backend_destruction() -> Result<(), &'static st
     let dma = IommuDma::new(domain, DmaCoherency::Coherent);
     // SAFETY: this backend is the only owner of the returned handle and it is
     // destroyed below without releasing it.
-    let published = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
-        .map_err(|_| "could not publish a retained translation")?;
-    let proven = published
-        .physical_addr()
-        .ok_or("retained handle lost its physical backing")?
-        .as_u64();
-    drop(published);
+    let proven = {
+        let published =
+            unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+                .map_err(|_| "could not publish a retained translation")?;
+        published
+            .physical_addr()
+            .ok_or("retained handle lost its physical backing")?
+            .as_u64()
+    };
     drop(dma);
     if page_free_at(proven)? {
         return Err("destroying the backend returned pages of a live translation");
