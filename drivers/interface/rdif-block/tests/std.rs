@@ -23,6 +23,70 @@ fn queue_info_with(limits: QueueLimits) -> QueueInfo {
     }
 }
 
+/// Backend that never hands out DMA memory.
+///
+/// The admission tests below exercise metadata-only checks, so a capability
+/// identity is all they need from the device.
+struct NoAllocDmaOp;
+
+impl dma_api::DmaOp for NoAllocDmaOp {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
+    unsafe fn alloc_contiguous(
+        &self,
+        _constraints: dma_api::DmaConstraints,
+        _layout: core::alloc::Layout,
+    ) -> Option<dma_api::DmaAllocHandle> {
+        None
+    }
+
+    unsafe fn dealloc_contiguous(&self, _handle: dma_api::DmaAllocHandle) {}
+
+    unsafe fn alloc_coherent(
+        &self,
+        _constraints: dma_api::DmaConstraints,
+        _layout: core::alloc::Layout,
+    ) -> Option<dma_api::DmaAllocHandle> {
+        None
+    }
+
+    unsafe fn dealloc_coherent(
+        &self,
+        _handle: dma_api::DmaAllocHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
+    }
+
+    unsafe fn map_streaming(
+        &self,
+        _constraints: dma_api::DmaConstraints,
+        _addr: core::ptr::NonNull<u8>,
+        _size: core::num::NonZeroUsize,
+        _direction: dma_api::DmaDirection,
+    ) -> Result<dma_api::DmaMapHandle, dma_api::DmaError> {
+        Err(dma_api::DmaError::NoMemory)
+    }
+
+    unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
+}
+
+/// Creates one queue-side DMA capability for the metadata-only tests.
+fn capability() -> dma_api::DeviceDma {
+    static OP: NoAllocDmaOp = NoAllocDmaOp;
+    dma_api::DeviceDma::new(dma_info(u64::MAX, dma_api::DmaCoherency::NonCoherent), &OP)
+}
+
+/// Runs the queue admission check used by the flag, capacity and shape tests.
+///
+/// Those requests carry no payload, so a shared test capability is enough to
+/// reach the checks under test. Payload ownership is covered separately in
+/// `src/request.rs`.
+fn validate_metadata(queue_info: QueueInfo, request: &OwnedRequest) -> Result<(), BlkError> {
+    validate_owned_request(queue_info, &capability(), request)
+}
+
 fn flush_request() -> OwnedRequest {
     OwnedRequest {
         op: RequestOp::Flush,
@@ -83,10 +147,7 @@ fn rdif_block_owned_request_validation_rejects_invalid_shapes_and_flags() {
 
     let flush = flush_request();
     assert_eq!(validate_owned_request_shape(info, limits, &flush), Ok(()));
-    assert_eq!(
-        validate_owned_request(queue_info_with(limits), &flush),
-        Ok(())
-    );
+    assert_eq!(validate_metadata(queue_info_with(limits), &flush), Ok(()));
 
     let missing_dma = OwnedRequest {
         op: RequestOp::Read,
@@ -114,7 +175,7 @@ fn rdif_block_owned_request_validation_rejects_invalid_shapes_and_flags() {
         ..flush_request()
     };
     assert_eq!(
-        validate_owned_request(
+        validate_metadata(
             queue_info_with(QueueLimits::simple(
                 512,
                 dma_info(u64::MAX, dma_api::DmaCoherency::NonCoherent),
@@ -143,38 +204,38 @@ fn rdif_block_owned_request_validation_rejects_invalid_shapes_and_flags() {
         "zeroing does not transfer a DMA payload"
     );
     assert_eq!(
-        validate_owned_request(queue_info_with(zero_limits), &zero),
+        validate_metadata(queue_info_with(zero_limits), &zero),
         Ok(())
     );
     zero.flags = RequestFlags::NOWAIT;
     assert_eq!(
-        validate_owned_request(queue_info_with(zero_limits), &zero),
+        validate_metadata(queue_info_with(zero_limits), &zero),
         Ok(())
     );
     for flags in [RequestFlags::FUA, RequestFlags::PREFLUSH] {
         zero.flags = flags;
         assert_eq!(
-            validate_owned_request(queue_info_with(zero_limits), &zero),
+            validate_metadata(queue_info_with(zero_limits), &zero),
             Err(BlkError::NotSupported),
             "global DMA-write flags must not grant zeroing durability semantics"
         );
     }
     zero.flags = RequestFlags::NONE;
     assert_eq!(
-        validate_owned_request(queue_info_with(limits), &zero),
+        validate_metadata(queue_info_with(limits), &zero),
         Err(BlkError::NotSupported)
     );
     let mut read_only = queue_info_with(zero_limits);
     read_only.device.read_only = true;
     assert_eq!(
-        validate_owned_request(read_only, &zero),
+        validate_metadata(read_only, &zero),
         Err(BlkError::NotSupported)
     );
     for (lba, blocks) in [(0, 0), (0, 17), (49, 16), (u64::MAX, 1)] {
         zero.lba = lba;
         zero.block_count = blocks;
         assert_eq!(
-            validate_owned_request(queue_info_with(zero_limits), &zero),
+            validate_metadata(queue_info_with(zero_limits), &zero),
             Err(BlkError::InvalidBlockIndex(lba))
         );
     }
@@ -183,7 +244,7 @@ fn rdif_block_owned_request_validation_rejects_invalid_shapes_and_flags() {
     zero.lba = u64::MAX - 7;
     zero.block_count = 16;
     assert_eq!(
-        validate_owned_request(huge_device, &zero),
+        validate_metadata(huge_device, &zero),
         Err(BlkError::InvalidBlockIndex(zero.lba)),
         "range-end arithmetic must not wrap into the device"
     );
