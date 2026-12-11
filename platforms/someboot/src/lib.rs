@@ -165,29 +165,15 @@ cfg_select! {
 
             /// Selects the page-table root recorded for secondary CPU startup.
             ///
-            /// The default returns the boot root, which is the root every
-            /// architecture currently hands to a secondary CPU. An architecture
-            /// that keeps a smaller permanent root for the transition window
-            /// returns that root instead; a build without an independent final
-            /// page table keeps the boot root and publishes no transition
-            /// eligibility.
-            fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> usize {
-                let _ = final_table;
-                boot_table
-            }
-
-            /// Publishes the architecture facts implied by the finalized records.
-            ///
-            /// The default publishes nothing: a build without a minimal
-            /// transition root keeps starting secondaries on the boot root.
-            fn publish_secondary_boot_metadata(boot_table: usize, final_table: usize) {
+            /// `None` keeps the boot root, which is what every architecture
+            /// hands to a secondary CPU today and what a build without an
+            /// independent final page table must keep. An architecture that
+            /// keeps a smaller permanent root for the transition window returns
+            /// that root; the caller reports that same decision as the boot
+            /// root's retirement instead of republishing it elsewhere.
+            fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> Option<usize> {
                 let _ = (boot_table, final_table);
-            }
-
-            /// Reports whether this architecture retired its initial wide boot
-            /// root as the root for later CPU startup.
-            fn initial_wb_root_retired() -> bool {
-                false
+                None
             }
 
             /// Delivers the architecture-specific wake request to one secondary CPU.
@@ -318,31 +304,20 @@ cfg_select! {
 
         /// Finalizes secondary page-table metadata on the primary CPU.
         ///
+        /// Returns whether the recorded secondary root replaced the boot root:
+        /// `true` states that every kickable record now names the minimal
+        /// transition root and no later CPU startup loads the wide boot root.
+        ///
         /// # Safety
         /// Call once with local IRQs masked, after installing the primary page
         /// table and before any secondary can access its boot metadata.
-        pub unsafe fn post_allocator() {
-            smp::finalize_secondary_boot_metadata();
+        pub unsafe fn post_allocator() -> bool {
+            smp::finalize_secondary_boot_metadata()
         }
 
         /// Returns boot arguments captured from FDT, UEFI load options, or built into the image.
         pub fn bootargs() -> Option<&'static str> {
             cmdline::cmdline()
-        }
-
-        /// Reports whether the boot CPU retired the initial wide boot page table
-        /// as the root for later CPU startup.
-        ///
-        /// Only the AArch64 boot path carries this fact. It becomes `true` once
-        /// the primary installed a final root that differs from the boot root and
-        /// every reachable secondary boot record names the minimal transition
-        /// root. A build without an independent final page table keeps starting
-        /// secondaries on the boot root and stays `false`.
-        ///
-        /// The value proves that no later CPU startup loads the wide boot root.
-        /// It says nothing about TLB invalidation on CPUs that already run.
-        pub fn initial_wb_root_retired() -> bool {
-            arch::Arch::initial_wb_root_retired()
         }
 
         /// Get the current kernel page table physical address and ASID

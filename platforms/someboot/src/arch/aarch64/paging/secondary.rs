@@ -7,13 +7,15 @@
 //! statement about what the boot CPU had to touch; it is not a licence for a
 //! later CPU to inherit the same view.
 //!
-//! This module keeps two further roots, both allocated from the boot RAM
-//! allocator while the boot CPU is the only CPU and before
-//! `crate::mem::memory_map_setup` books the boot data:
+//! This module keeps two further roots. `reserve_transition_roots` builds them
+//! once on the boot CPU while the boot RAM allocator is the only allocator and
+//! before `crate::mem::memory_map_setup` books the boot data, so the frames it
+//! allocates become reserved boot data and survive the whole boot:
 //!
 //! * an empty EL1 lower-half root. Every EL1 CPU installs it in `TTBR0_EL1`
 //!   once it runs at its final virtual address, so a stale low address can no
-//!   longer be resolved through firmware memory at physical address zero;
+//!   longer be resolved through firmware memory at physical address zero. It
+//!   stays installed until the runtime installs a user address space;
 //! * a minimal secondary transition root. A secondary CPU loads it from its
 //!   immutable boot record, enables translation and reaches its final entry
 //!   with it.
@@ -21,15 +23,16 @@
 //! The minimal root maps only permanently reserved pages: the exact kernel
 //! image range and the exact CPU-area range, each in identity form for the
 //! low program counter, low boot stack and low metadata reads, and in its own
-//! high alias for the terminal jump to the final entry and stack. It
-//! deliberately omits allocatable RAM, firmware tables, the reclaimable
-//! initramfs and every device, so a path that needs one of them below this
-//! root must stop instead of widening it.
+//! high alias for the terminal jump to the final entry and stack.
 //!
-//! Nothing here logs, touches a device, takes a lock or allocates: the code
-//! that runs under the minimal root may only use the pages above.
+//! Allocation belongs to that early construction, not to the transition. A CPU
+//! that enabled translation with the minimal root has no retained page for the
+//! console, a lock, the heap, allocatable RAM, firmware tables, the initramfs
+//! or any device, so the window between enabling translation and the final
+//! kernel root stays silent and touches only the two windows above. A caller
+//! that needs anything else must stop instead of widening this mapping.
 
-use core::{arch::asm, cell::UnsafeCell, ops::Range};
+use core::ops::Range;
 
 use page_table_generic::{MapConfig, PagingError, PagingResult, VirtAddr};
 
@@ -81,66 +84,11 @@ static EMPTY_LOWER_ROOT: BootCell<Option<ArchPageTable<Ram>>> = BootCell::new(No
 /// Owns the minimal root a secondary CPU starts on.
 static TRANSITION_ROOT: BootCell<Option<ArchPageTable<Ram>>> = BootCell::new(None);
 
-/// One machine word published by the boot CPU and read by later observers.
-///
-/// The boot CPU writes the word exactly once, so the asm blocks only have to
-/// add release/acquire ordering on top of the compiler barrier every `asm!`
-/// establishes.
-struct BootFlag(UnsafeCell<usize>);
-
-// SAFETY: the boot CPU is the only writer and writes once. The release and
-// acquire sequences below order every store published before the flag.
-unsafe impl Sync for BootFlag {}
-
-impl BootFlag {
-    const fn new() -> Self {
-        Self(UnsafeCell::new(0))
-    }
-
-    /// Publishes the flag. Only the boot CPU calls this, once.
-    fn publish(&self) {
-        let slot = self.0.get();
-        // SAFETY: `slot` is an aligned machine word owned by the boot CPU. The
-        // leading barrier completes the earlier stores and the trailing one
-        // makes this store itself visible to every observer.
-        unsafe {
-            asm!(
-                "dsb ish",
-                "str {value}, [{slot}]",
-                "dsb ish",
-                value = in(reg) 1usize,
-                slot = in(reg) slot,
-                options(nostack, preserves_flags),
-            );
-        }
-    }
-
-    /// Observes the flag after every store published before it.
-    fn observe(&self) -> bool {
-        let slot = self.0.get();
-        let value: usize;
-        // SAFETY: `slot` is an aligned machine word written at most once. The
-        // trailing barrier keeps later accesses after this load.
-        unsafe {
-            asm!(
-                "ldr {value}, [{slot}]",
-                "dsb ish",
-                value = out(reg) value,
-                slot = in(reg) slot,
-                options(nostack, preserves_flags),
-            );
-        }
-        value != 0
-    }
-}
-
-/// Whether the boot CPU retired the initial wide boot root for CPU startup.
-static INITIAL_WB_ROOT_RETIRED: BootFlag = BootFlag::new();
-
 /// Allocates the retained transition roots.
 ///
 /// Called once on the boot CPU from `super::setup_page_table`, while the
-/// boot RAM allocator is still the only allocator.
+/// boot RAM allocator is still the only allocator, so the frames it takes
+/// become reserved boot data.
 pub(super) fn reserve_transition_roots() -> PagingResult {
     #[cfg(not(feature = "hv"))]
     publish_root(&EMPTY_LOWER_ROOT, new_boot_table());
@@ -157,25 +105,14 @@ pub(crate) fn empty_lower_root_paddr() -> usize {
     root_paddr(&EMPTY_LOWER_ROOT)
 }
 
-/// Returns the root a secondary boot record must load, with its final root.
+/// Selects the minimal transition root, when it replaces the boot root.
 ///
-/// The minimal root replaces the boot root only when the primary installed a
-/// distinct final root, which is the only case where the boot root is no
-/// longer the address space later CPUs run in.
-pub(crate) fn secondary_boot_root(boot_table: usize, final_table: usize) -> usize {
-    transition_root_for(boot_table, final_table).unwrap_or(boot_table)
-}
-
-/// Publishes the retired state after every kickable record names its root.
-pub(crate) fn publish_secondary_boot_root(boot_table: usize, final_table: usize) {
-    if transition_root_for(boot_table, final_table).is_some() {
-        INITIAL_WB_ROOT_RETIRED.publish();
-    }
-}
-
-/// Reports whether the initial wide boot root was retired for CPU startup.
-pub(crate) fn initial_wb_root_retired() -> bool {
-    INITIAL_WB_ROOT_RETIRED.observe()
+/// `None` keeps the boot root, which is still the address space later CPUs run
+/// in when the primary installed no distinct final root.
+pub(crate) fn secondary_boot_root(boot_table: usize, final_table: usize) -> Option<usize> {
+    let minimal = root_paddr(&TRANSITION_ROOT);
+    (minimal != 0 && final_table != 0 && final_table != boot_table && final_table != minimal)
+        .then_some(minimal)
 }
 
 /// Installs the final address-space roots on a secondary CPU.
@@ -216,13 +153,6 @@ pub(crate) unsafe fn enter_final_root(cpu_meta_paddr: usize) {
     flush_tlb(None);
 }
 
-/// Selects the minimal root when it replaces the boot root.
-fn transition_root_for(boot_table: usize, final_table: usize) -> Option<usize> {
-    let minimal = root_paddr(&TRANSITION_ROOT);
-    (minimal != 0 && final_table != 0 && final_table != boot_table && final_table != minimal)
-        .then_some(minimal)
-}
-
 fn publish_root(slot: &BootCell<Option<ArchPageTable<Ram>>>, table: ArchPageTable<Ram>) {
     // SAFETY: the boot CPU installs each retained root once, while it is the
     // only CPU and before any reader can observe the slot.
@@ -254,7 +184,19 @@ fn map_transition_windows(table: &mut ArchPageTable<Ram>) -> PagingResult {
         cpu_area_phys_to_virt(cpu_area.start) as usize,
         cpu_area.len(),
     )?;
-    validate_windows(&image, &cpu_area, &image_alias, &cpu_alias)?;
+    // EL1 selects `TTBR1` with a sign-extended address. EL2 keeps one
+    // zero-extended 48-bit root, so both aliases stay in the low selector.
+    let identity_selector = 0;
+    #[cfg(not(feature = "hv"))]
+    let alias_selector = VA_SIGN_EXTENDED_SELECTOR;
+    #[cfg(feature = "hv")]
+    let alias_selector = identity_selector;
+    validate_windows([
+        (&image, identity_selector),
+        (&cpu_area, identity_selector),
+        (&image_alias, alias_selector),
+        (&cpu_alias, alias_selector),
+    ])?;
 
     // Identity leaves keep the low program counter, the low boot stack and the
     // low metadata reads valid until the terminal jump to the high entry.
@@ -291,40 +233,52 @@ fn map_permanent(
     })
 }
 
-/// Returns the translation-table half selected by one virtual address.
+/// Stage-one table selector carried by the top sixteen virtual-address bits.
 ///
-/// The boot path programs a 48-bit stage-one geometry, so bit 47 selects the
-/// `TTBR0` (0) or `TTBR1` (1) table.
-fn ttbr_half(vaddr: usize) -> usize {
-    (vaddr >> 47) & 1
+/// The boot path programs `T0SZ = T1SZ = 16`, so EL1 resolves a 48-bit index
+/// inside the table this selector names: zero-extended addresses in `TTBR0`
+/// and sign-extended addresses in `TTBR1`. EL2 has one zero-extended 48-bit
+/// root, so its selector always stays zero and a high alias is only logically
+/// high. Bit 47 is an index bit inside a table, never the table selector.
+const VA_SELECTOR_SHIFT: usize = 48;
+/// Mask of the 48-bit index space inside one stage-one table.
+const VA_INDEX_MASK: usize = (1 << VA_SELECTOR_SHIFT) - 1;
+/// Selector of a sign-extended 48-bit address.
+#[cfg(not(feature = "hv"))]
+const VA_SIGN_EXTENDED_SELECTOR: usize = 0xffff;
+
+fn selector(vaddr: usize) -> usize {
+    vaddr >> VA_SELECTOR_SHIFT
 }
 
-/// Rejects a window that crosses the half boundary or overlaps another one.
-fn validate_windows(
-    image: &Range<usize>,
-    cpu_area: &Range<usize>,
-    image_alias: &Range<usize>,
-    cpu_alias: &Range<usize>,
-) -> PagingResult {
-    let windows = [image, cpu_area, image_alias, cpu_alias];
-    for (index, window) in windows.iter().enumerate() {
+/// Rejects a window that leaves its stage-one table or reuses its indexes.
+///
+/// Two windows may only share index bits when they are indexed by different
+/// tables. The mapper would also reject a conflicting leaf, but stating the
+/// windows here keeps a boot with an unexpected virtual-address layout from
+/// reaching the transition at all.
+fn validate_windows(windows: [(&Range<usize>, usize); 4]) -> PagingResult {
+    for (window, expected) in windows {
         if window.is_empty() {
             return Err(PagingError::invalid_range(
                 "empty secondary transition window",
             ));
         }
-        let expected = usize::from(index >= 2);
-        if ttbr_half(window.start) != expected || ttbr_half(window.end - 1) != expected {
+        let last = window.end - 1;
+        if selector(window.start) != expected || selector(last) != expected {
             return Err(PagingError::invalid_range(
-                "secondary transition window crosses the TTBR0/TTBR1 boundary",
+                "secondary transition window leaves its stage-one table",
             ));
         }
     }
-    for (index, window) in windows.iter().enumerate() {
-        for other in windows.iter().skip(index + 1) {
-            if window.start < other.end && other.start < window.end {
+    for (index, (window, _)) in windows.iter().enumerate() {
+        for (other, _) in windows.iter().skip(index + 1) {
+            if selector(window.start) == selector(other.start)
+                && (window.start & VA_INDEX_MASK) <= ((other.end - 1) & VA_INDEX_MASK)
+                && (other.start & VA_INDEX_MASK) <= ((window.end - 1) & VA_INDEX_MASK)
+            {
                 return Err(PagingError::invalid_range(
-                    "secondary transition windows overlap",
+                    "secondary transition windows share page-table indexes",
                 ));
             }
         }

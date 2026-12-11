@@ -124,18 +124,22 @@ pub(crate) unsafe fn publish_percpu_layout() {
     unsafe { CPU_AREA_RUNTIME_COUNT.update(|count| *count = cpu_count) };
 }
 
-/// Publishes the page-table facts consumed by secondary boot trampolines.
+/// Publishes the page-table facts consumed by secondary boot trampolines and
+/// reports the boot root's retirement.
 ///
 /// Final-high initialization has already constructed and exposed every
 /// CPU-local Rust value. This late phase may update only the separate boot
 /// metadata records; touching the complete allocation would also invalidate
 /// live CPU data and primary/secondary stacks.
-pub(crate) fn finalize_secondary_boot_metadata() {
+///
+/// The recorded root and the reported fact come from one architecture
+/// decision. A build whose final root is the boot root keeps the boot root and
+/// reports `false`, so its ordinary startup is unchanged.
+pub(crate) fn finalize_secondary_boot_metadata() -> bool {
     let boot_table = crate::mem::mmu::boot_table_addr();
     let primary_table = kernel_page_table_paddr();
-    // AArch64 records its minimal transition root here; an architecture
-    // without one keeps starting secondaries on the boot root.
-    let secondary_table = Arch::secondary_boot_table_paddr(boot_table, primary_table);
+    let transition = Arch::secondary_boot_table_paddr(boot_table, primary_table);
+    let secondary_table = transition.unwrap_or(boot_table);
     for meta in cpu_meta_list_mut() {
         meta.boot_table_paddr = secondary_table;
         meta.primary_table_paddr = primary_table;
@@ -145,9 +149,7 @@ pub(crate) fn finalize_secondary_boot_metadata() {
             size_of::<PerCpuMeta>(),
         );
     }
-    // Publish the derived architecture facts only once every kickable record
-    // names the root it must load.
-    Arch::publish_secondary_boot_metadata(boot_table, primary_table);
+    transition.is_some()
 }
 
 #[derive(Debug, Clone, Copy)]

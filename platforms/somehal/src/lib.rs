@@ -58,7 +58,7 @@ pub use someboot::{
     boot_resources::PhysicalRange,
     bootargs, entry, fdt_addr, fdt_addr_phys,
     handoff::{ExecutionSnapshot, HandoffError},
-    initial_wb_root_retired, mem, rsdp_addr_phys, smp,
+    mem, rsdp_addr_phys, smp,
 };
 /// Declares the callback that continues secondary CPU startup in the kernel.
 ///
@@ -163,9 +163,12 @@ pub unsafe fn initialize_boot_resources() {
     }
 }
 
-static POST_PAGING: ax_lazyinit::OnceLock<()> = ax_lazyinit::OnceLock::new();
+static POST_PAGING: ax_lazyinit::OnceLock<bool> = ax_lazyinit::OnceLock::new();
 
 /// Publishes secondary startup metadata after the bound primary installs its page table.
+///
+/// The stored value is the boot root's retirement, so the wake gate and that
+/// fact are published by the same one-time step.
 ///
 /// # Panics
 /// Panics if `KernelOp::current_cpu_idx()` does not report logical CPU zero
@@ -183,9 +186,21 @@ pub fn post_paging() {
     POST_PAGING.call_once(|| {
         // SAFETY: only the primary may enter, with IRQs masked. The wake path
         // requires this OnceLock to have published the completed metadata.
-        unsafe { someboot::post_allocator() };
+        let boot_root_retired = unsafe { someboot::post_allocator() };
         driver::rdrive_setup();
+        boot_root_retired
     });
+}
+
+/// Reports whether the boot CPU retired the initial wide boot page table as the
+/// root for later CPU startup.
+///
+/// `false` before [`post_paging`] completes and on every boot without the fact,
+/// including a build whose final root is the boot root. The value proves that no
+/// later CPU startup loads the wide boot root; it does not claim any TLB
+/// invalidation for CPUs that already run.
+pub fn initial_wb_root_retired() -> bool {
+    POST_PAGING.get().copied().unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]
