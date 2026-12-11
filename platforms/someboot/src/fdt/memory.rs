@@ -149,9 +149,10 @@ fn reserved_node_regions<'a>(
 /// Shape of the `reg` property that children of `/reserved-memory` inherit.
 ///
 /// `fdt_raw` ends a `reg` iterator without a diagnostic when a tuple cannot be
-/// read, so an enabled `no-map` claim is also checked against this shape before
-/// its ranges are consumed. Only direct children use the bus cell counts;
-/// deeper nodes fall back to the "no usable range" check below.
+/// read, so an enabled `no-map` claim can only be honored where the `reg` tuple
+/// width is known: a direct, static child of the root `/reserved-memory` bus
+/// with 1..=2 address cells and 1..=2 size cells. Any other layout is refused
+/// instead of being parsed best-effort.
 struct ReservedRegShape {
     child_level: usize,
     tuple_bytes: usize,
@@ -160,7 +161,7 @@ struct ReservedRegShape {
 fn reserved_reg_shape(fdt: &fdt_raw::Fdt<'_>) -> Option<ReservedRegShape> {
     let bus = fdt.find_by_path("/reserved-memory")?;
     // The same cell range `fdt_raw::RegIter` can parse.
-    if !(1..=2).contains(&bus.address_cells) || bus.size_cells > 2 {
+    if !(1..=2).contains(&bus.address_cells) || !(1..=2).contains(&bus.size_cells) {
         return None;
     }
     Some(ReservedRegShape {
@@ -177,6 +178,12 @@ fn no_map_reg_error(
     node: &fdt_raw::Node<'_>,
     shape: Option<&ReservedRegShape>,
 ) -> Option<&'static str> {
+    let Some(shape) = shape.filter(|shape| shape.child_level == node.level()) else {
+        return Some(
+            "unsupported no-map layout: only static children of the root /reserved-memory bus are \
+             honored",
+        );
+    };
     let Some(property) = node.find_property("reg") else {
         return Some(if node.find_property("size").is_some() {
             // The `size` binding leaves the address to a runtime allocator that
@@ -185,9 +192,6 @@ fn no_map_reg_error(
         } else {
             "firmware no-map reservation has no reg property"
         });
-    };
-    let Some(shape) = shape.filter(|shape| shape.child_level == node.level()) else {
-        return None;
     };
     let bytes = property.as_slice().len();
     (bytes == 0 || !bytes.is_multiple_of(shape.tuple_bytes))
@@ -604,6 +608,65 @@ mod tests {
                     "firmware no-map reservation has a malformed reg property"
                 )),
                 Err(("zero@900000", "firmware no-map reservation is empty")),
+            ]
+        );
+    }
+
+    #[test]
+    fn enabled_no_map_outside_the_static_bus_layout_is_rejected() {
+        use fdt_edit::{Fdt, Node, Property};
+
+        let cells = |values: &[u32]| values.iter().flat_map(|v| v.to_be_bytes()).collect();
+        const LAYOUT: &str = "unsupported no-map layout: only static children of the root \
+                              /reserved-memory bus are honored";
+
+        // A `reg` tuple width that cannot be derived from a 1..=2 cell layout is
+        // refused for `no-map`, while the plain reservation stays skipped.
+        let mut wide = Fdt::new();
+        let reserved = wide.add_node(wide.root_id(), Node::new("reserved-memory"));
+        let bus = wide.node_mut(reserved).unwrap();
+        bus.set_property(Property::new("#address-cells", cells(&[3])));
+        bus.set_property(Property::new("#size-cells", cells(&[1])));
+        let claim = wide.add_node(reserved, Node::new("wide@100000"));
+        let node = wide.node_mut(claim).unwrap();
+        node.set_property(Property::new("reg", cells(&[0, 0x10_0000, 0x1000])));
+        node.set_property(Property::new("no-map", alloc::vec::Vec::new()));
+        let plain = wide.add_node(reserved, Node::new("plain@200000"));
+        wide.node_mut(plain)
+            .unwrap()
+            .set_property(Property::new("reg", cells(&[0, 0x20_0000, 0x1000])));
+
+        let blob = wide.encode();
+        let fdt = fdt_raw::Fdt::from_bytes(blob.as_ref()).unwrap();
+        let regions: alloc::vec::Vec<_> = reserved_node_regions(&fdt).collect();
+        assert_eq!(regions.as_slice(), &[Err(("wide@100000", LAYOUT))]);
+
+        // A nested descendant is not a static child of the bus either, but a
+        // plain descendant keeps the historical reservation.
+        let mut nested = Fdt::new();
+        let reserved = nested.add_node(nested.root_id(), Node::new("reserved-memory"));
+        let bus = nested.node_mut(reserved).unwrap();
+        bus.set_property(Property::new("#address-cells", cells(&[1])));
+        bus.set_property(Property::new("#size-cells", cells(&[1])));
+        let wrapper = nested.add_node(reserved, Node::new("wrapper"));
+        let claim = nested.add_node(wrapper, Node::new("nested@300000"));
+        let node = nested.node_mut(claim).unwrap();
+        node.set_property(Property::new("reg", cells(&[0x30_0000, 0x1000])));
+        node.set_property(Property::new("no-map", alloc::vec::Vec::new()));
+        let plain = nested.add_node(wrapper, Node::new("plain@400000"));
+        nested
+            .node_mut(plain)
+            .unwrap()
+            .set_property(Property::new("reg", cells(&[0x40_0000, 0x1000])));
+
+        let blob = nested.encode();
+        let fdt = fdt_raw::Fdt::from_bytes(blob.as_ref()).unwrap();
+        let regions: alloc::vec::Vec<_> = reserved_node_regions(&fdt).collect();
+        assert_eq!(
+            regions.as_slice(),
+            &[
+                Err(("nested@300000", LAYOUT)),
+                Ok((0x40_0000..0x40_1000, MemoryType::Reserved)),
             ]
         );
     }
