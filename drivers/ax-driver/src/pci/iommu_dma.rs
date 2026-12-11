@@ -1,30 +1,58 @@
 //! Device-scoped DMA address allocation for a bound PCI IOMMU domain.
+//!
+//! One [`IommuDma`] owns the IOVA reservations of a PCI function together with
+//! the physical storage behind every translation it publishes. Storage never
+//! comes from a device-address allocator: a [`PageRequest`] states the page
+//! count, the layout alignment and the DMA usage, and the page allocator returns
+//! the run whose physical start this backend programs and whose CPU mapping it
+//! publishes. A cacheable run is owned by [`OwnedPages`], a coherent run by the
+//! platform's [`NonCacheableDmaOwner`], so the release protocol of a backing is
+//! decided by its type and never by an address.
+//!
+//! Exactly one [`Backing`] lives in the [`Record`] of a translation, and it is
+//! released only after the domain confirmed the IOTLB invalidation. A failed
+//! invalidation keeps both the IOVA and the pages quarantined, because the device
+//! may still reach them, and a backing never releases its pages from a
+//! destructor: dropping this backend with retained records quarantines them
+//! instead of returning memory that a live translation may still describe. The
+//! caller-facing handle therefore carries an IOVA and the proven physical start
+//! only; it is not a second owner and does not hide a second pointer into the
+//! same run.
+//!
+//! Cacheable memory only reaches a non-coherent requester when the platform
+//! reports real cache maintenance operations. A coherent requester needs none,
+//! and no barrier is ever used in place of one.
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 use core::{
     alloc::Layout,
+    mem::ManuallyDrop,
     num::{NonZeroU64, NonZeroUsize},
     ptr::NonNull,
+    sync::atomic::{Ordering, fence},
 };
 
+use ax_alloc::{OwnedPages, PageRequest, PageSegment, UsageKind, global_allocator};
+use ax_memory_addr::VirtAddr;
 use ax_sync::RawSpinLock;
+use axklib::{KlibError, dma::NonCacheableDmaOwner};
 use dma_api::{
-    DeviceDma, DmaAddr, DmaAllocHandle, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId,
-    DmaError, DmaMapHandle, DmaOp, DmaPhysAddr,
+    DeviceDma, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
+    DmaDomainId, DmaError, DmaMapHandle, DmaOp, DmaPhysAddr,
 };
 use rdif_iommu::{IommuDomain, MapPermissions};
 
 const PAGE_SIZE: usize = 4096;
 
-/// The direct handle owns physical pages. Only the IOMMU adapter may release
-/// them, after a successful IOTLB invalidation. The separately constructed
-/// caller-facing handle is an address token, not a second owner.
-struct OwnedHandle(DmaAllocHandle);
-
-// SAFETY: the allocation remains live while this token is stored. The only
-// operation on its pointers is release, after the device has stopped and an
-// IOMMU invalidation has completed. The state lock serializes that release.
-unsafe impl Send for OwnedHandle {}
+/// Permissions of one coherent backing.
+///
+/// The CPU mapping of this run is non-cacheable, so the translation has to publish
+/// the same memory type; installing write-back attributes instead would put the
+/// two agents at different points of coherency. A domain that cannot prove that
+/// encoding refuses the request at this boundary.
+const COHERENT_PERMISSIONS: MapPermissions = MapPermissions::READ
+    .with(MapPermissions::WRITE)
+    .with(MapPermissions::NORMAL_NC);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RecordKind {
@@ -37,36 +65,199 @@ enum RecordKind {
     Quarantined,
 }
 
+/// Physical storage behind one published translation.
+///
+/// The variant decides the release protocol, so a run can never be freed through
+/// the protocol of another path. Both owners are held in a [`ManuallyDrop`], so
+/// dropping a backing never returns its pages: a destructor cannot prove that the
+/// device stopped reaching the run, and returning the pages to the allocator while
+/// a translation of them may still be live would let another owner receive memory
+/// the device reaches. The pages only come back through [`Backing::release`],
+/// after exactly one of two proofs exists: the translation was retired and its
+/// IOTLB invalidation completed, or the run was never published to a device. A
+/// backend destroyed with a retained record therefore quarantines its pages
+/// instead of recycling them under a live translation.
+enum Backing {
+    /// Cacheable pages owned by the page allocator.
+    WriteBack(ManuallyDrop<OwnedPages>),
+    /// Non-cacheable pages owned by the platform mapping.
+    NonCacheable(ManuallyDrop<Box<dyn NonCacheableDmaOwner>>),
+}
+
+impl Backing {
+    fn write_back(pages: OwnedPages) -> Self {
+        Self::WriteBack(ManuallyDrop::new(pages))
+    }
+
+    fn non_cacheable(owner: Box<dyn NonCacheableDmaOwner>) -> Self {
+        Self::NonCacheable(ManuallyDrop::new(owner))
+    }
+
+    /// Returns the run to the owner that created it.
+    ///
+    /// # Safety
+    ///
+    /// Every device must have stopped reaching this run, and this must be its only
+    /// remaining handle: either the translation it backs is unmapped and its IOTLB
+    /// invalidation completed, or the run was never published. This is the only
+    /// release path; dropping a backing keeps the pages quarantined.
+    unsafe fn release(self) -> Result<(), DmaError> {
+        match self {
+            Self::WriteBack(mut pages) => {
+                // SAFETY: the caller proved the run is unreachable and this is its
+                // single owner, so the pages are returned exactly once.
+                unsafe { ManuallyDrop::drop(&mut pages) };
+                Ok(())
+            }
+            Self::NonCacheable(mut owner) => {
+                // SAFETY: as above; the platform mapping owner is the only path that
+                // may return a non-cacheable extent.
+                let owner = unsafe { ManuallyDrop::take(&mut owner) };
+                unsafe { owner.release() }.map_err(|error| {
+                    log::error!(
+                        "non-cacheable IOMMU backing release failed; pages retained: {error}"
+                    );
+                    DmaError::CoherentReleaseFailed
+                })
+            }
+        }
+    }
+}
+
+/// The whole-page extent one requested translation maps.
+///
+/// Both values are derived once from the caller's layout, before any page is
+/// allocated, so no fallible layout step runs while this backend already owns a
+/// backing. [`Extent::new`] leaves `mapped_len` a nonzero multiple of
+/// [`PAGE_SIZE`] and `align` a power of two of at least one page.
+#[derive(Clone, Copy)]
+struct Extent {
+    /// Layout the caller receives: the buffer the device-visible handle describes.
+    layout: Layout,
+    /// Whole pages the translation maps, which the backing has to cover.
+    mapped_len: usize,
+    /// Alignment both the physical run and the CPU mapping carry.
+    align: usize,
+}
+
+impl Extent {
+    fn new(layout: Layout) -> Result<Self, DmaError> {
+        let mapped = page_layout(layout)?;
+        Ok(Self {
+            layout,
+            mapped_len: mapped.size(),
+            align: mapped.align(),
+        })
+    }
+}
+
+/// One allocated backing together with the addresses its owner reported.
+///
+/// The segment is the physical evidence of the whole run: it comes from the
+/// allocator that handed the pages out and is revalidated before any translation
+/// is programmed, so a device address is never substituted for it.
+///
+/// A backing in this state has reached no device, so returning it is always legal
+/// and dropping the value does exactly that. Publication moves the backing into a
+/// [`Record`], which is the only owner allowed to release it afterwards.
+struct Allocated {
+    backing: Option<Backing>,
+    segment: PageSegment,
+    extent: Extent,
+}
+
+impl Allocated {
+    fn new(backing: Backing, segment: PageSegment, extent: Extent) -> Self {
+        Self {
+            backing: Some(backing),
+            segment,
+            extent,
+        }
+    }
+
+    /// Whether the run is normal write-back memory the CPU caches.
+    ///
+    /// The backing decides this, not the record kind: a non-cacheable run carries
+    /// its own attributes, so a device never needs the CPU's cache operations for
+    /// it.
+    fn is_cacheable(&self) -> bool {
+        matches!(self.backing.as_ref(), Some(Backing::WriteBack(_)))
+    }
+
+    /// Moves the backing out so an explicit release can report what happened.
+    fn take_backing(&mut self) -> Backing {
+        self.backing
+            .take()
+            .expect("an unpublished backing is moved exactly once")
+    }
+}
+
+impl Drop for Allocated {
+    fn drop(&mut self) {
+        let Some(backing) = self.backing.take() else {
+            return;
+        };
+        // No device ever received an address of this run, so returning it cannot
+        // expose memory. Every failure of `map_backing` releases explicitly and
+        // reports the reason, so reaching this point means a backing was abandoned,
+        // which the log records instead of the pages being leaked silently.
+        log::error!("IOMMU DMA backing abandoned before publication; returning it to its owner");
+        // SAFETY: nothing outside this owner ever received an address of this run.
+        if let Err(error) = unsafe { backing.release() } {
+            log::error!("abandoned IOMMU DMA backing could not be released: {error}");
+        }
+    }
+}
+
 struct Record {
     len: usize,
     kind: RecordKind,
-    backing: Option<OwnedHandle>,
+    backing: Option<Backing>,
 }
 
 /// One allocator is shared by every DMA capability and MSI lease of a PCI
-/// function. `records` reserves both active and quarantined IOVA ranges.
+/// function. `records` reserves both active and quarantined IOVA ranges, and it
+/// holds the only release path of the backing of each of them.
 pub(crate) struct IommuDma {
     domain: Arc<dyn IommuDomain>,
-    physical: &'static dyn DmaOp,
+    /// Coherency reported for the requester this backend was bound to.
+    ///
+    /// It decides whether cacheable memory may be handed to the device at all,
+    /// so it is captured once instead of being re-derived from an allocation.
+    coherency: DmaCoherency,
     records: RawSpinLock<BTreeMap<u64, Record>>,
 }
 
 impl IommuDma {
-    pub(crate) fn new(domain: Arc<dyn IommuDomain>) -> Self {
-        Self::with_physical(domain, axklib::dma::op())
-    }
-
-    fn with_physical(domain: Arc<dyn IommuDomain>, physical: &'static dyn DmaOp) -> Self {
+    pub(crate) fn new(domain: Arc<dyn IommuDomain>, coherency: DmaCoherency) -> Self {
         assert_ne!(domain.id().0, 0, "IOMMU domain ID must be nonzero");
         Self {
             domain,
-            physical,
+            coherency,
             records: RawSpinLock::new(BTreeMap::new()),
         }
     }
 
     pub(crate) fn device(self: &Arc<Self>, info: DmaDeviceInfo) -> Result<DeviceDma, DmaError> {
         DeviceDma::new_shared(info, self.clone())
+    }
+
+    /// Refuses cacheable memory for a requester whose platform cannot maintain it.
+    ///
+    /// Only the paths that hand cacheable memory to a non-coherent device call
+    /// this: a non-cacheable allocation carries its own attributes, and a coherent
+    /// device observes the CPU's caches through hardware, so neither needs a
+    /// transition. A barrier never stands in for a missing maintenance operation.
+    fn require_cache_maintenance(&self) -> Result<(), DmaError> {
+        if self.coherency == DmaCoherency::NonCoherent && !axklib::klib::dma_has_cache_maintenance()
+        {
+            log::error!(
+                "non-coherent IOMMU requester has no cache maintenance; refusing cacheable DMA \
+                 memory"
+            );
+            return Err(DmaError::MappingFailed);
+        }
+        Ok(())
     }
 
     /// Maps one MSI target page. The returned lease keeps the translation and
@@ -159,7 +350,7 @@ impl IommuDma {
         Ok(iova)
     }
 
-    fn finish_reservation(&self, iova: u64, kind: RecordKind, backing: Option<OwnedHandle>) {
+    fn finish_reservation(&self, iova: u64, kind: RecordKind, backing: Option<Backing>) {
         let mut records = self.records.lock_irqsave();
         let record = records
             .get_mut(&iova)
@@ -169,50 +360,64 @@ impl IommuDma {
         record.backing = backing;
     }
 
+    /// Publishes one translation for an already allocated backing.
+    ///
+    /// The complete run is cleared before any PTE is published, so a device can
+    /// never read a previous owner's data through the tail of a partially used
+    /// page or through a Stage 1 write mapping. Only the caller's layout is
+    /// exposed: the page rounding stays inside the translation.
+    ///
+    /// Every step runs on values the caller prepared before a backing existed, so
+    /// no fallible layout work happens while pages are owned. A failure that keeps
+    /// the device from receiving an address of this run releases the backing and
+    /// reports it; a failure that leaves a translation in place moves the backing
+    /// into the quarantined record, which never releases it on drop.
     fn map_backing(
         &self,
-        direct: DmaAllocHandle,
-        requested_layout: Layout,
+        mut allocated: Allocated,
         constraints: DmaConstraints,
         kind: RecordKind,
         permissions: MapPermissions,
     ) -> Result<DmaAllocHandle, DmaError> {
-        let mapped_len = direct.size();
-        // The IOMMU translates physical pages, so the adapter needs the proven
-        // physical address of the complete backing allocation. A device address
-        // is never a substitute: it may be translated, relocated or reused.
-        let physical = match backing_physical_addr(&direct) {
-            Ok(physical) => physical,
-            Err(error) => {
-                self.release_direct(direct, kind)?;
-                return Err(error);
-            }
+        let extent = allocated.extent;
+        let segment = match proven_segment(allocated.segment, extent.mapped_len, extent.align) {
+            Ok(segment) => segment,
+            Err(error) => return Err(release_unpublished(allocated.take_backing(), error)),
         };
-        // The IOMMU exposes complete pages, including bytes beyond the
-        // caller's requested length. Clear the full backing allocation before
-        // any PTE is published so a device cannot read a previous owner's
-        // data through the tail or a Stage 1 write mapping.
-        // SAFETY: `direct` owns writable memory for its complete allocation
-        // layout, and it has not been published to a device yet.
-        unsafe { direct.as_ptr().write_bytes(0, mapped_len) };
-        if kind != RecordKind::Coherent {
-            self.physical.flush(direct.as_ptr(), mapped_len);
+        let physical = DmaPhysAddr::new(segment.physical_start.as_usize() as u64);
+        let cpu_addr = match cpu_pointer(segment) {
+            Ok(cpu_addr) => cpu_addr,
+            Err(error) => return Err(release_unpublished(allocated.take_backing(), error)),
+        };
+        // SAFETY: `allocated` is the only owner of this writable run and it has not
+        // been published to a device yet, so clearing the complete mapped extent
+        // races nothing.
+        unsafe { cpu_addr.as_ptr().write_bytes(0, extent.mapped_len) };
+        // The device must observe the cleared bytes through the memory type this
+        // mapping installs, so publish them before the first PTE exists. A cacheable
+        // run handed to a non-coherent requester is really cleaned by the platform
+        // operation here -- `require_cache_maintenance` already made that operation
+        // mandatory for this requester, and the clean covers the whole mapped extent
+        // including the tail beyond the caller's length. A non-cacheable run carries
+        // its own attributes and a coherent requester snoops the CPU's caches, so
+        // both only need the store ordering.
+        if allocated.is_cacheable() && self.coherency == DmaCoherency::NonCoherent {
+            self.flush(cpu_addr, extent.mapped_len);
+        } else {
+            barrier();
         }
         let iova = match self.reserve(
-            mapped_len,
+            extent.mapped_len,
             constraints,
-            requested_layout.align(),
+            extent.layout.align(),
             Some(physical.as_u64()),
         ) {
             Ok(iova) => iova,
-            Err(error) => {
-                self.release_direct(direct, kind)?;
-                return Err(error);
-            }
+            Err(error) => return Err(release_unpublished(allocated.take_backing(), error)),
         };
 
         let mut mapped = 0usize;
-        while mapped < mapped_len {
+        while mapped < extent.mapped_len {
             let offset = mapped as u64;
             if self
                 .domain
@@ -230,37 +435,41 @@ impl IommuDma {
                     self.domain.unmap_and_sync(iova, mapped)
                 };
                 if rollback.is_err() {
-                    // The device may retain a stale translation. Keep the
-                    // physical allocation and IOVA, including on this error.
+                    // The device may retain a stale translation, so the IOVA stays
+                    // reserved and the pages move into the quarantined record. That
+                    // record never releases them, not even when this backend is
+                    // dropped.
                     self.finish_reservation(
                         iova,
                         RecordKind::Quarantined,
-                        Some(OwnedHandle(direct)),
+                        Some(allocated.take_backing()),
                     );
                     return Err(DmaError::UnmapFailed);
                 }
                 self.records.lock_irqsave().remove(&iova);
-                self.release_direct(direct, kind)?;
-                return Err(DmaError::MappingFailed);
+                // The rollback invalidated every published PTE, so no device reaches
+                // this run any more and returning it is legal.
+                return Err(release_unpublished(
+                    allocated.take_backing(),
+                    DmaError::MappingFailed,
+                ));
             }
             mapped += PAGE_SIZE;
         }
 
-        let cpu_addr = direct.as_ptr();
-        let allocation_addr = direct.allocation_ptr();
-        self.finish_reservation(iova, kind, Some(OwnedHandle(direct)));
-        // SAFETY: the record keeps the direct handle and releases it only after a
-        // successful IOTLB invalidation, so these pages stay live and have a
-        // single owner. The returned handle publishes the IOVA to the device and
-        // keeps the same proven physical backing; that owner frees through its
-        // own allocation pointer, not through this token.
+        self.finish_reservation(iova, kind, Some(allocated.take_backing()));
+        // SAFETY: the record keeps the single owner of these pages and releases it
+        // only after a successful IOTLB invalidation, so the run stays live for the
+        // lifetime of the translation. The published handle carries the proven
+        // physical start and the CPU mapping of that same run; it holds no release
+        // record, because the backend record above is the only release path.
         Ok(unsafe {
             DmaAllocHandle::new_contiguous_physical(
                 cpu_addr,
-                allocation_addr,
+                cpu_addr,
                 physical,
                 DmaAddr::from(iova),
-                requested_layout,
+                extent.layout,
             )
         })
     }
@@ -292,19 +501,11 @@ impl IommuDma {
             .lock_irqsave()
             .remove(&iova)
             .expect("mapped IOVA must remain reserved until release");
-        if let Some(direct) = record.backing {
-            self.release_direct(direct.0, expected)?;
-        }
-        Ok(())
-    }
-
-    fn release_direct(&self, handle: DmaAllocHandle, kind: RecordKind) -> Result<(), DmaError> {
-        match kind {
-            RecordKind::Coherent => unsafe { self.physical.dealloc_coherent(handle) },
-            RecordKind::Contiguous | RecordKind::Streaming => unsafe {
-                self.physical.try_dealloc_contiguous(handle)
-            },
-            _ => Ok(()),
+        match record.backing {
+            // SAFETY: the IOTLB invalidation above succeeded, so no device reaches
+            // this run and its owner may take the pages back.
+            Some(backing) => unsafe { backing.release() },
+            None => Ok(()),
         }
     }
 }
@@ -373,28 +574,24 @@ impl DmaOp for IommuDma {
     ) -> Result<DmaMapHandle, DmaError> {
         check_segment_size(size.get(), constraints)?;
         let layout = Layout::from_size_align(size.get(), constraints.align.max(1))?;
-        let physical_layout = page_layout(layout)?;
-        // Always map adapter-owned bounce pages. The borrowed source may be
-        // released even when an IOTLB invalidation fails on unmap.
-        let direct = unsafe {
-            self.physical
-                .try_alloc_contiguous(physical_constraints(physical_layout), physical_layout)
-        }?;
+        // The extent is derived before any page is allocated, so no fallible layout
+        // step runs while this backend already owns a backing.
+        let extent = Extent::new(layout)?;
+        // A streaming mapping always runs on adapter-owned bounce pages. The
+        // borrowed source may be released even when an IOTLB invalidation fails on
+        // unmap, so it never becomes the physical backing of a translation.
+        self.require_cache_maintenance()?;
+        let allocated = write_back_pages(extent)?;
         let permissions = match direction {
             DmaDirection::ToDevice => MapPermissions::READ,
             DmaDirection::FromDevice => MapPermissions::WRITE,
             DmaDirection::Bidirectional => MapPermissions::READ | MapPermissions::WRITE,
         };
-        let outer = self.map_backing(
-            direct,
-            layout,
-            constraints,
-            RecordKind::Streaming,
-            permissions,
-        )?;
+        let outer = self.map_backing(allocated, constraints, RecordKind::Streaming, permissions)?;
         // SAFETY: `addr` remains caller-owned for the mapping lifetime by the
-        // DmaOp contract. `outer` describes the separately owned bounce pages
-        // the adapter's record retains until IOTLB invalidation.
+        // DmaOp contract. `outer` describes the separately owned bounce pages the
+        // record retains until IOTLB invalidation; the handle carries the bounce
+        // CPU mapping and no owner of its own.
         Ok(unsafe { DmaMapHandle::new(addr, outer.dma_addr(), layout, Some(outer.as_ptr())) })
     }
 
@@ -409,15 +606,103 @@ impl DmaOp for IommuDma {
     }
 
     fn flush(&self, addr: NonNull<u8>, size: usize) {
-        self.physical.flush(addr, size);
+        if size == 0 {
+            return;
+        }
+        // The barrier orders this CPU's earlier stores before the maintenance
+        // operation; the write-back itself is the platform's real cache operation.
+        barrier();
+        axklib::klib::dma_cache_clean(VirtAddr::from_usize(addr.as_ptr() as usize), size);
     }
 
     fn invalidate(&self, addr: NonNull<u8>, size: usize) {
-        self.physical.invalidate(addr, size);
+        if size == 0 {
+            return;
+        }
+        axklib::klib::dma_cache_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
+        barrier();
     }
 
     fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
-        self.physical.flush_invalidate(addr, size);
+        if size == 0 {
+            return;
+        }
+        barrier();
+        axklib::klib::dma_cache_clean_invalidate(
+            VirtAddr::from_usize(addr.as_ptr() as usize),
+            size,
+        );
+        barrier();
+    }
+
+    fn sync_alloc_for_device(
+        &self,
+        handle: &DmaAllocHandle,
+        offset: usize,
+        size: usize,
+        direction: DmaDirection,
+    ) {
+        if size == 0 {
+            return;
+        }
+        // The range starts inside a page-owned allocation aligned to a whole page,
+        // so every cache line it touches belongs to this allocation.
+        let addr = unsafe { handle.as_ptr().add(offset) };
+        match direction {
+            // A device that only reads cannot replace memory, so writing the CPU's
+            // dirty lines back is enough and discarding them would only cost the
+            // CPU its copy.
+            DmaDirection::ToDevice => self.flush(addr, size),
+            // A write-capable device may replace any byte of the range, and the
+            // range can start or end inside a line whose remaining bytes are still
+            // CPU-owned, so the line reaches memory before it is dropped for the
+            // device's writes.
+            DmaDirection::FromDevice | DmaDirection::Bidirectional => {
+                self.flush_invalidate(addr, size)
+            }
+        }
+    }
+
+    fn sync_map_for_device(
+        &self,
+        handle: &DmaMapHandle,
+        offset: usize,
+        size: usize,
+        direction: DmaDirection,
+        coherency: DmaCoherency,
+    ) {
+        if size == 0 {
+            return;
+        }
+        // Every streaming mapping of this backend is served by its own bounce
+        // pages. A handle without them breaks that invariant, and maintaining the
+        // caller's buffer instead would move data no device ever reads.
+        let bounce = handle
+            .bounce_ptr()
+            .expect("IOMMU DMA streaming handles always own bounce pages");
+        let device_view = unsafe { bounce.add(offset) };
+        if matches!(
+            direction,
+            DmaDirection::ToDevice | DmaDirection::Bidirectional
+        ) {
+            let source = unsafe { handle.as_ptr().add(offset) };
+            // SAFETY: both pointers cover `size` valid bytes of this mapping, and
+            // the bounce run is separate from the caller's buffer.
+            unsafe {
+                device_view
+                    .as_ptr()
+                    .copy_from_nonoverlapping(source.as_ptr(), size);
+            }
+        }
+        if coherency != DmaCoherency::NonCoherent {
+            return;
+        }
+        match direction {
+            DmaDirection::ToDevice => self.flush(device_view, size),
+            DmaDirection::FromDevice | DmaDirection::Bidirectional => {
+                self.flush_invalidate(device_view, size)
+            }
+        }
     }
 }
 
@@ -429,25 +714,56 @@ impl IommuDma {
         kind: RecordKind,
     ) -> Result<DmaAllocHandle, DmaError> {
         check_segment_size(layout.size(), constraints)?;
-        let physical_layout = page_layout(layout)?;
-        let direct = match kind {
-            RecordKind::Contiguous => unsafe {
-                self.physical
-                    .try_alloc_contiguous(physical_constraints(physical_layout), physical_layout)
-            }?,
-            RecordKind::Coherent => unsafe {
-                self.physical
-                    .try_alloc_coherent(physical_constraints(physical_layout), physical_layout)
-            }?,
-            _ => unreachable!(),
+        // The whole-page extent exists before a backing does, so nothing fallible
+        // runs while this backend already owns pages.
+        let extent = Extent::new(layout)?;
+        let allocated = match kind {
+            RecordKind::Contiguous => {
+                self.require_cache_maintenance()?;
+                write_back_pages(extent)?
+            }
+            // A non-cacheable allocation is ready once the platform mapping
+            // exists, so the write-back maintenance requirement does not apply. It
+            // also only reaches the device when the domain really installs that
+            // memory type: the refusal happens here, before any page is requested,
+            // so an unsupported domain leaves neither a backing nor a translation
+            // behind and the limitation stays visible to the caller instead of
+            // silently falling back to write-back attributes.
+            RecordKind::Coherent => {
+                if !self.domain.supports_permissions(COHERENT_PERMISSIONS) {
+                    log::error!(
+                        "IOMMU domain cannot install Normal non-cacheable attributes; refusing a \
+                         coherent backing instead of mapping it write-back"
+                    );
+                    return Err(DmaError::MappingFailed);
+                }
+                non_cacheable_pages(extent)?
+            }
+            _ => unreachable!("only contiguous and coherent allocations allocate pages"),
         };
-        self.map_backing(
-            direct,
-            layout,
-            constraints,
-            kind,
-            MapPermissions::READ | MapPermissions::WRITE,
-        )
+        let permissions = match kind {
+            RecordKind::Coherent => COHERENT_PERMISSIONS,
+            _ => MapPermissions::READ | MapPermissions::WRITE,
+        };
+        self.map_backing(allocated, constraints, kind, permissions)
+    }
+}
+
+impl Drop for IommuDma {
+    fn drop(&mut self) {
+        // A record that was never retired keeps its pages. This destructor cannot
+        // prove that the device stopped reaching them, so it neither releases nor
+        // synchronizes anything and never touches the domain: the retained
+        // reservations are only reported, because their pages stay quarantined. The
+        // last reference to the domain is dropped with this backend, and the PCI
+        // binding record that owns both keeps them alive for the process lifetime.
+        let retained = self.records.get_mut().len();
+        if retained != 0 {
+            log::error!(
+                "IOMMU DMA backend released with {retained} retained translation record(s); their \
+                 pages stay quarantined"
+            );
+        }
     }
 }
 
@@ -477,6 +793,140 @@ impl Drop for MsiMapping {
     }
 }
 
+/// Builds the physical placement request of one published translation.
+///
+/// The page count comes from the mapped extent and both alignments from its
+/// layout; [`Extent::new`] already proved that the count is a nonzero whole page
+/// count, so this cannot ask for an unrepresentable run. Placement stays
+/// `Placement::Anywhere`: an IOVA mask describes the device address space, so
+/// restricting physical placement by it would put the pages where the requester
+/// cannot reach them.
+fn page_request(extent: Extent) -> PageRequest {
+    let count = NonZeroUsize::new(extent.mapped_len / PAGE_SIZE)
+        .expect("a mapped extent covers at least one whole page");
+    PageRequest {
+        physical_alignment: extent.align,
+        virtual_alignment: extent.align,
+        ..PageRequest::contiguous(count, UsageKind::Dma)
+    }
+}
+
+/// Requests one contiguous cacheable run owned by the page allocator.
+///
+/// Nothing is zeroed here: initialization belongs to [`IommuDma::map_backing`],
+/// which knows the exact extent it is about to publish and clears it while this
+/// owner is still the only writer.
+fn write_back_pages(extent: Extent) -> Result<Allocated, DmaError> {
+    let pages = global_allocator()
+        .allocate_pages(page_request(extent))
+        .map_err(|error| {
+            log::error!(
+                "IOMMU DMA backing request for {:#X} bytes failed: {error}",
+                extent.mapped_len
+            );
+            DmaError::NoMemory
+        })?;
+    let Some(segment) = pages.contiguous_segment() else {
+        // A contiguous request is served by one block, so an owner that cannot
+        // describe it is dropped and the request reported as unserviceable.
+        return Err(DmaError::NoMemory);
+    };
+    Ok(Allocated::new(Backing::write_back(pages), segment, extent))
+}
+
+/// Requests one contiguous non-cacheable run from the platform.
+///
+/// The platform returns the pages together with their CPU attributes, so this
+/// backend never installs an uncached alias of memory whose cacheable mapping it
+/// keeps, and it never derives the physical start from the CPU mapping.
+fn non_cacheable_pages(extent: Extent) -> Result<Allocated, DmaError> {
+    let owner =
+        axklib::klib::dma_alloc_non_cacheable(page_request(extent)).map_err(non_cacheable_error)?;
+    let segment = owner.segment();
+    // The pages exist before the translation does, so every later failure releases
+    // this owner explicitly: `map_backing` moves it out of `Allocated` and calls the
+    // one release path, and never drops it as a plain value.
+    Ok(Allocated::new(
+        Backing::non_cacheable(owner),
+        segment,
+        extent,
+    ))
+}
+
+/// Validates the physical evidence of one backing run.
+///
+/// A published translation may only describe real, whole physical pages, and the
+/// CPU mapping of the same run must carry the alignment the allocation asked for,
+/// because the caller receives it as the buffer of the handle. A run that is
+/// shorter than the mapped extent, misaligned or overflowing is refused instead
+/// of being rounded into a plausible address.
+fn proven_segment(
+    segment: PageSegment,
+    mapped_len: usize,
+    align: usize,
+) -> Result<PageSegment, DmaError> {
+    let covered = segment
+        .page_count
+        .get()
+        .checked_mul(PAGE_SIZE)
+        .ok_or(DmaError::MappingFailed)?;
+    let physical = segment.physical_start.as_usize();
+    if covered < mapped_len
+        || physical.checked_add(covered).is_none()
+        || !physical.is_multiple_of(align)
+        || !segment.virtual_start.as_usize().is_multiple_of(align)
+    {
+        log::error!(
+            "IOMMU DMA backing {physical:#X} covering {covered:#X} bytes with alignment \
+             {align:#X} cannot describe {mapped_len:#X} mapped bytes; refusing to map it"
+        );
+        return Err(DmaError::MappingFailed);
+    }
+    Ok(segment)
+}
+
+/// Gives a rejected backing back and reports what happened.
+///
+/// A failed release stays quarantined: the platform keeps the extent and the
+/// caller learns that the pages cannot be reused, instead of the pages being
+/// retried or recycled through another protocol.
+fn release_unpublished(backing: Backing, error: DmaError) -> DmaError {
+    // SAFETY: the caller proved no device can reach this run: the run was never
+    // published, or every PTE of it was invalidated before this point.
+    match unsafe { backing.release() } {
+        Ok(()) => error,
+        Err(release) => release,
+    }
+}
+
+/// Converts the CPU address of one backing run into a non-null pointer.
+///
+/// An owner that reports no usable CPU mapping has not provided a buffer this
+/// backend can publish, so the request fails before anything is programmed.
+fn cpu_pointer(segment: PageSegment) -> Result<NonNull<u8>, DmaError> {
+    NonNull::new(segment.virtual_start.as_usize() as *mut u8).ok_or(DmaError::NoMemory)
+}
+
+/// Maps a platform refusal onto the error the caller can act on.
+///
+/// Out of memory stays out of memory; every other refusal means the non-cacheable
+/// mapping could not be established, which is a mapping failure rather than a
+/// memory shortage. The platform keeps its own quarantine record for the extent.
+fn non_cacheable_error(error: KlibError) -> DmaError {
+    match error {
+        KlibError::NoMemory => DmaError::NoMemory,
+        _ => DmaError::MappingFailed,
+    }
+}
+
+/// Orders this CPU's accesses around one cache maintenance operation.
+fn barrier() {
+    // A fence orders the surrounding memory accesses, but it never replaces the
+    // maintenance operation itself.
+    fence(Ordering::SeqCst);
+}
+
+/// Rounds one request up to the whole pages a translation can cover.
 fn page_layout(layout: Layout) -> Result<Layout, DmaError> {
     let rounded = layout
         .size()
@@ -490,38 +940,6 @@ fn page_layout(layout: Layout) -> Result<Layout, DmaError> {
         rounded,
         layout.align().max(PAGE_SIZE),
     )?)
-}
-
-fn physical_constraints(layout: Layout) -> DmaConstraints {
-    DmaConstraints::new(u64::MAX).with_align(layout.align())
-}
-
-/// Returns the physical address the IOMMU may translate for `handle`.
-///
-/// Translations are programmed per complete page, so the backing allocation must
-/// be a page-aligned run of whole physical pages. A handle without physical
-/// evidence is rejected instead of falling back to its device address, which may
-/// be an IOVA, a relocated window address or a recycled value.
-fn backing_physical_addr(handle: &DmaAllocHandle) -> Result<DmaPhysAddr, DmaError> {
-    let Some(physical) = handle.physical_addr() else {
-        log::error!("IOMMU DMA backing has no proven physical address; refusing to map it");
-        return Err(DmaError::MappingFailed);
-    };
-    let len = handle.size();
-    if len == 0
-        || !len.is_multiple_of(PAGE_SIZE)
-        || !physical.as_u64().is_multiple_of(PAGE_SIZE as u64)
-    {
-        log::error!("IOMMU DMA backing {physical} with length {len:#X} is not page aligned");
-        return Err(DmaError::MappingFailed);
-    }
-    if physical.checked_add(len as u64 - 1).is_none() {
-        log::error!(
-            "IOMMU DMA backing {physical} with length {len:#X} overflows the address space"
-        );
-        return Err(DmaError::MappingFailed);
-    }
-    Ok(physical)
 }
 
 fn check_segment_size(size: usize, constraints: DmaConstraints) -> Result<(), DmaError> {

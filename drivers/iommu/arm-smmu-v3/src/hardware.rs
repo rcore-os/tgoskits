@@ -42,6 +42,90 @@ const CR0_CMDQEN: u32 = 1 << 3;
 const Q_BASE_RWA: u64 = 1 << 62;
 const PHYS_MASK: u64 = (1 << 48) - 1;
 
+/// Memory attribute bytes of the stage 1 configuration descriptor.
+///
+/// The descriptor word this driver publishes for every bound stream carries one
+/// byte per `AttrIndx` value, exactly like the eight attribute bytes of an Arm
+/// `MAIR_EL1`. The leaf encoder below selects a slot by index, so the meaning of a
+/// slot is a property of this constant:
+///
+/// - index 1 (`0xff`): Normal inner/outer write-back, used by ordinary DMA pages.
+/// - index 2 (`0x04`): Device-nGnRE, used by MMIO targets such as a doorbell.
+/// - index 0 (`0x44`): Normal inner/outer non-cacheable, unused until a mapping
+///   asks for [`MapPermissions::NORMAL_NC`].
+/// - index 3 (`0xf4`): unused; no request selects it.
+const CD_MAIR: u64 = 0xf404_ff44;
+/// `AttrIndx` of Normal inner/outer non-cacheable memory.
+const ATTR_NORMAL_NC: u64 = 0;
+/// `AttrIndx` of Normal inner/outer write-back memory.
+const ATTR_NORMAL_WB: u64 = 1;
+/// `AttrIndx` of Device-nGnRE memory.
+const ATTR_DEVICE: u64 = 2;
+/// Attribute byte a Normal non-cacheable slot has to hold.
+const ATTR_NORMAL_NC_VALUE: u64 = 0x44;
+
+// The encoder below claims these slot meanings, so the descriptor this driver
+// programs has to carry them. An edit that reuses a slot for another memory type
+// then fails to build instead of silently changing the attributes of a mapping.
+const _: () = {
+    assert!((CD_MAIR >> (8 * ATTR_NORMAL_NC)) & 0xff == ATTR_NORMAL_NC_VALUE);
+    assert!((CD_MAIR >> (8 * ATTR_NORMAL_WB)) & 0xff == 0xff);
+    assert!((CD_MAIR >> (8 * ATTR_DEVICE)) & 0xff == 0x04);
+};
+
+/// Page-table attributes one mapping installs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PteAttributes {
+    /// `AttrIndx` selecting the memory type of [`CD_MAIR`].
+    index: u64,
+    /// Shareability field of the leaf descriptor.
+    shareability: u64,
+}
+
+/// Selects the memory type a mapping installs.
+///
+/// Device and Normal memory reach the requester differently, and a non-cacheable
+/// request names the memory type the CPU mapping of that storage already has, so
+/// each request selects exactly one slot. A request that carries both a device
+/// target and a Normal type is a caller error. A non-cacheable request is only
+/// accepted while the descriptor really programs that attribute; otherwise the
+/// controller reports [`IommuError::UnsupportedHardware`] instead of installing
+/// write-back memory that a non-coherent agent would need maintenance for.
+fn pte_attributes(permissions: MapPermissions) -> Result<PteAttributes, IommuError> {
+    if !permissions.is_valid() {
+        return Err(IommuError::InvalidPermissions);
+    }
+    if permissions.is_mmio() {
+        // A device target reaches its endpoint without snooping, so it keeps the
+        // outer-shareable device encoding this driver already publishes.
+        Ok(PteAttributes {
+            index: ATTR_DEVICE,
+            shareability: 2 << 8,
+        })
+    } else if permissions.requests_normal_nc() {
+        if !supports_normal_nc() {
+            return Err(IommuError::UnsupportedHardware);
+        }
+        // Normal memory keeps the inner-shareable encoding every other RAM page
+        // uses; non-cacheable and coherent accesses still meet at the system's
+        // point of coherency.
+        Ok(PteAttributes {
+            index: ATTR_NORMAL_NC,
+            shareability: 3 << 8,
+        })
+    } else {
+        Ok(PteAttributes {
+            index: ATTR_NORMAL_WB,
+            shareability: 3 << 8,
+        })
+    }
+}
+
+/// Whether the descriptor programs a Normal non-cacheable attribute slot.
+const fn supports_normal_nc() -> bool {
+    (CD_MAIR >> (8 * ATTR_NORMAL_NC)) & 0xff == ATTR_NORMAL_NC_VALUE
+}
+
 static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
 
 // The SMMU reads page tables and queues as a DMA master. A Rust atomic fence
@@ -350,6 +434,17 @@ impl Smmu {
         Ok(self.hardware.domains[&stream.0].id)
     }
 
+    /// Reports whether this controller can install `permissions` with proven
+    /// effective memory attributes.
+    ///
+    /// The answer is a property of the descriptor this driver programs rather than
+    /// of a bound stream: every domain uses the same attribute slots, so a request
+    /// this rejects is also rejected by [`Self::map_pages`] with
+    /// [`IommuError::InvalidPermissions`] or [`IommuError::UnsupportedHardware`].
+    pub fn supports_permissions(permissions: MapPermissions) -> bool {
+        pte_attributes(permissions).is_ok()
+    }
+
     /// Stage 1 IOVA aperture available to each bound stream.
     pub const fn window() -> IovaWindow {
         IovaWindow {
@@ -553,7 +648,9 @@ impl Hardware {
                     | (u64::from(asid) << 48),
             );
             cd.write_u64(1, root_physical);
-            cd.write_u64(3, 0xf404_ff44);
+            // Word 3 of the descriptor holds the attribute bytes the leaf encoder
+            // selects with `AttrIndx`.
+            cd.write_u64(3, CD_MAIR);
             let (ste_region, ste_word_index) =
                 self.streams
                     .ensure_ste(stream.0, self.memory, physical_limit)?;
@@ -633,6 +730,9 @@ impl Hardware {
         if !permissions.can_read() && !permissions.can_write() {
             return Err(IommuError::InvalidPermissions);
         }
+        // Resolve the memory type before any table entry exists, so a request this
+        // controller cannot encode leaves nothing published.
+        let attributes = pte_attributes(permissions)?;
         let domain = self
             .domains
             .get_mut(&stream.0)
@@ -666,13 +766,8 @@ impl Hardware {
                     }
                     // Stage 1 AP cannot express write-only access. A WRITE
                     // request also permits reads, as in Linux's S1 page table.
-                    if permissions.is_mmio() {
-                        pte |= 2 << 2; // MAIR[2]: Device-nGnRE.
-                        pte |= 2 << 8; // Outer shareable.
-                    } else {
-                        pte |= 1 << 2; // MAIR[1]: Normal write-back.
-                        pte |= 3 << 8; // Inner shareable.
-                    }
+                    pte |= attributes.index << 2;
+                    pte |= attributes.shareability;
                     domain.table(table)?.write_u64(slot, pte);
                     mapped += 1;
                 }
@@ -918,5 +1013,125 @@ mod tests {
             hardware.bind_with_commands(stream, |_, _| Ok(())),
             Err(IommuError::AlreadyBound)
         );
+    }
+
+    /// Descriptor the leaf of `iova` holds, or zero when nothing is published.
+    fn leaf(hardware: &mut Hardware, stream: StreamId, iova: u64) -> u64 {
+        let memory = hardware.memory;
+        let domain = hardware
+            .domains
+            .get_mut(&stream.0)
+            .expect("stream must be bound");
+        let Some((table, slot)) = domain
+            .leaf_location(iova, memory, false)
+            .expect("leaf lookup must succeed")
+        else {
+            return 0;
+        };
+        domain
+            .table(table)
+            .expect("table must stay pinned")
+            .read_u64(slot)
+    }
+
+    #[test]
+    fn non_cacheable_requests_need_a_proven_attribute_slot() {
+        // Ordinary DMA keeps the write-back slot it always used.
+        let write_back = pte_attributes(MapPermissions::READ.with(MapPermissions::WRITE))
+            .expect("write-back must be encodable");
+        assert_eq!(write_back.index, ATTR_NORMAL_WB);
+        assert_eq!(write_back.shareability, 3 << 8);
+
+        // A non-cacheable request selects the slot whose byte really is Normal non
+        // cacheable, and the capability answer follows the same encoding.
+        let non_cacheable = pte_attributes(
+            MapPermissions::READ
+                .with(MapPermissions::WRITE)
+                .with(MapPermissions::NORMAL_NC),
+        )
+        .expect("the descriptor programs a Normal non-cacheable slot");
+        assert_eq!(non_cacheable.index, ATTR_NORMAL_NC);
+        assert_eq!(
+            (CD_MAIR >> (8 * non_cacheable.index)) & 0xff,
+            ATTR_NORMAL_NC_VALUE
+        );
+        assert!(Smmu::supports_permissions(
+            MapPermissions::READ.with(MapPermissions::NORMAL_NC)
+        ));
+
+        // A device target and Normal memory describe different things, so mixing
+        // them is a caller error instead of one of them winning silently.
+        let mixed = MapPermissions::WRITE
+            .with(MapPermissions::MMIO)
+            .with(MapPermissions::NORMAL_NC);
+        assert_eq!(pte_attributes(mixed), Err(IommuError::InvalidPermissions));
+        assert!(!Smmu::supports_permissions(mixed));
+    }
+
+    #[test]
+    fn mapped_leaf_carries_the_requested_memory_type() {
+        let (mut hardware, _memory, _registers) = test_hardware();
+        let stream = StreamId(0x208);
+        assert_eq!(hardware.bind_with_commands(stream, |_, _| Ok(())), Ok(()));
+        let physical = 0x100000;
+
+        assert_eq!(
+            hardware.map_pages(stream, 0x1000, physical, PAGE_SIZE, MapPermissions::READ),
+            Ok(())
+        );
+        let page = leaf(&mut hardware, stream, 0x1000);
+        assert_eq!((page >> 2) & 7, ATTR_NORMAL_WB);
+        assert_eq!((page >> 8) & 3, 3);
+
+        assert_eq!(
+            hardware.map_pages(
+                stream,
+                0x2000,
+                physical,
+                PAGE_SIZE,
+                MapPermissions::READ
+                    .with(MapPermissions::WRITE)
+                    .with(MapPermissions::NORMAL_NC),
+            ),
+            Ok(())
+        );
+        let non_cacheable = leaf(&mut hardware, stream, 0x2000);
+        assert_eq!((non_cacheable >> 2) & 7, ATTR_NORMAL_NC);
+        assert_eq!((non_cacheable >> 8) & 3, 3);
+        // The slot the descriptor carries for that index is the Normal non
+        // cacheable byte, so the device gets the memory type the request named.
+        assert_eq!(
+            (CD_MAIR >> (8 * ((non_cacheable >> 2) & 7))) & 0xff,
+            ATTR_NORMAL_NC_VALUE
+        );
+
+        assert_eq!(
+            hardware.map_pages(
+                stream,
+                0x3000,
+                physical,
+                PAGE_SIZE,
+                MapPermissions::WRITE.with(MapPermissions::MMIO),
+            ),
+            Ok(())
+        );
+        let device = leaf(&mut hardware, stream, 0x3000);
+        assert_eq!((device >> 2) & 7, ATTR_DEVICE);
+        assert_eq!((device >> 8) & 3, 2);
+
+        // A request no encoding can honor is rejected before anything is written.
+        assert_eq!(
+            hardware.map_pages(
+                stream,
+                0x4000,
+                physical,
+                PAGE_SIZE,
+                MapPermissions::WRITE
+                    .with(MapPermissions::MMIO)
+                    .with(MapPermissions::NORMAL_NC),
+            ),
+            Err(IommuError::InvalidPermissions)
+        );
+        assert_eq!(leaf(&mut hardware, stream, 0x4000), 0);
     }
 }

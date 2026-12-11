@@ -1,240 +1,633 @@
 //! Deterministic failure injection run inside the ArceOS IOMMU QEMU case.
+//!
+//! Every backing in these cases comes from the real ArceOS page allocator and is
+//! owned by the code under test exactly once: a fixture never re-declares an
+//! allocation it does not own, and never builds a device address to test a
+//! physical one. The physical start a case compares against is the value the page
+//! allocator proved for the run it handed over, which is independent from the
+//! address the adapter publishes.
+//!
+//! Lifecycle questions are answered per backing instead of by a global counter:
+//! [`page_free_at`] asks the page allocator whether one exact physical page can be
+//! handed out again, so a concurrent allocation somewhere else cannot move the
+//! answer. The probe consumes nothing when it succeeds and restores the page it
+//! took, which keeps the observation repeatable.
+//!
+//! A backing without physical evidence is no longer constructible: every backing
+//! carries the `PageSegment` of its owner. The reachable failure is the evidence
+//! check itself, so that check is exercised with real pages whose reported
+//! addresses are wrong instead of with a fabricated owner.
 
 use alloc::sync::Arc;
 use core::{
     alloc::Layout,
     num::NonZeroUsize,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
-use dma_api::{
-    DmaAddr, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
-};
+use ax_alloc::{AllocError, OwnedPages, PageRequest, Placement, UsageKind, global_allocator};
+use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
+use dma_api::{DmaCoherency, DmaConstraints, DmaDirection, DmaError};
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
-use super::{IommuDma, PAGE_SIZE, RecordKind};
-
-static PHYSICAL: CountingPhysical = CountingPhysical {
-    released: AtomicUsize::new(0),
+use super::{
+    Allocated, COHERENT_PERMISSIONS, Extent, IommuDma, PAGE_SIZE, RecordKind, write_back_pages,
 };
-static DIRTY_PHYSICAL: DirtyPhysical = DirtyPhysical;
-static REMAPPED_PHYSICAL: RemappedPhysical = RemappedPhysical;
-/// Physical page the delegated allocator returned before any relocation.
-static REMAPPED_ALLOCATED_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
-static REMAPPED_RELEASED: AtomicUsize = AtomicUsize::new(0);
 
-/// Device-address offset of the relocated window used by [`RemappedPhysical`].
-const RELOCATED_DEVICE_OFFSET: u64 = 0x4000_0000;
-
-/// Returns live DMA pages filled with a recognizable previous-owner value.
-struct DirtyPhysical;
-
-impl DmaOp for DirtyPhysical {
-    fn page_size(&self) -> usize {
-        PAGE_SIZE
-    }
-
-    unsafe fn alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        // SAFETY: this wrapper preserves the allocation contract of axklib.
-        let handle = unsafe { axklib::dma::op().alloc_contiguous(constraints, layout) }?;
-        // SAFETY: the returned handle owns all bytes in `layout`.
-        unsafe { handle.as_ptr().write_bytes(0xa5, layout.size()) };
-        Some(handle)
-    }
-
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-        // SAFETY: the handle was allocated by the delegated axklib backend.
-        unsafe { axklib::dma::op().dealloc_contiguous(handle) };
-    }
-
-    unsafe fn alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        // SAFETY: this wrapper preserves the allocation contract of axklib.
-        let handle = unsafe { axklib::dma::op().alloc_coherent(constraints, layout) }?;
-        // SAFETY: the returned coherent alias covers all bytes in `layout`.
-        unsafe { handle.as_ptr().write_bytes(0xa5, layout.size()) };
-        Some(handle)
-    }
-
-    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        // SAFETY: the handle was allocated by the delegated axklib backend.
-        unsafe { axklib::dma::op().dealloc_coherent(handle) }
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        _constraints: DmaConstraints,
-        _addr: NonNull<u8>,
-        _size: NonZeroUsize,
-        _direction: DmaDirection,
-    ) -> Result<DmaMapHandle, DmaError> {
-        Err(DmaError::MappingFailed)
-    }
-
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+/// Runs the adapter failure paths of a translated PCI requester.
+pub fn verify_failure_paths() -> Result<(), &'static str> {
+    verify_zeroed_backing()?;
+    verify_proven_physical_evidence()?;
+    verify_unproven_backing_is_rejected()?;
+    verify_partial_mapping_rollback()?;
+    verify_failed_invalidation_quarantines()?;
+    verify_retained_pages_survive_backend_destruction()?;
+    verify_coherency_requirement()?;
+    verify_mapping_memory_types()?;
+    Ok(())
 }
 
-struct CountingPhysical {
-    released: AtomicUsize,
-}
-
-impl DmaOp for CountingPhysical {
-    fn page_size(&self) -> usize {
-        PAGE_SIZE
-    }
-
-    unsafe fn alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        unsafe { axklib::dma::op().alloc_contiguous(constraints, layout) }
-    }
-
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-        unsafe { axklib::dma::op().dealloc_contiguous(handle) };
-        self.released.fetch_add(1, Ordering::SeqCst);
-    }
-
-    unsafe fn alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        unsafe { axklib::dma::op().alloc_coherent(constraints, layout) }
-    }
-
-    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        unsafe { axklib::dma::op().dealloc_coherent(handle) }?;
-        self.released.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        _constraints: DmaConstraints,
-        _addr: NonNull<u8>,
-        _size: NonZeroUsize,
-        _direction: DmaDirection,
-    ) -> Result<DmaMapHandle, DmaError> {
-        Err(DmaError::MappingFailed)
-    }
-
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
-}
-
-/// Presents delegated allocations under a relocated device address, like a
-/// platform DMA window, while keeping the physical evidence of the pages.
-struct RemappedPhysical;
-
-impl DmaOp for RemappedPhysical {
-    fn page_size(&self) -> usize {
-        PAGE_SIZE
-    }
-
-    unsafe fn alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        // SAFETY: this wrapper preserves the allocation contract of axklib.
-        let handle = unsafe { axklib::dma::op().alloc_contiguous(constraints, layout) }?;
-        record_allocated_physical(&handle);
-        // SAFETY: `handle` owns the live allocation described by `layout`.
-        Some(unsafe { relocated(handle, layout) })
-    }
-
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-        // SAFETY: the handle still describes the delegated axklib allocation.
-        unsafe { axklib::dma::op().dealloc_contiguous(handle) };
-        REMAPPED_RELEASED.fetch_add(1, Ordering::SeqCst);
-    }
-
-    unsafe fn alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        // SAFETY: this wrapper preserves the allocation contract of axklib.
-        let handle = unsafe { axklib::dma::op().alloc_coherent(constraints, layout) }?;
-        record_allocated_physical(&handle);
-        // SAFETY: `handle` owns the live allocation described by `layout`.
-        Some(unsafe { relocated(handle, layout) })
-    }
-
-    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        // SAFETY: the handle still describes the delegated axklib allocation.
-        unsafe { axklib::dma::op().dealloc_coherent(handle) }?;
-        REMAPPED_RELEASED.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        _constraints: DmaConstraints,
-        _addr: NonNull<u8>,
-        _size: NonZeroUsize,
-        _direction: DmaDirection,
-    ) -> Result<DmaMapHandle, DmaError> {
-        Err(DmaError::MappingFailed)
-    }
-
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
-}
-
-/// Records the physical page of the first delegated allocation, before the
-/// device address is relocated, so a test can compare against a value that does
-/// not come from the handle under test.
-fn record_allocated_physical(handle: &DmaAllocHandle) {
-    if let Some(physical) = handle.physical_addr() {
-        let _ = REMAPPED_ALLOCATED_PHYSICAL.compare_exchange(
-            u64::MAX,
-            physical.as_u64(),
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
-    }
-}
-
-/// Re-declares one delegated allocation under a relocated device address.
+/// Reports whether the page allocator can hand out exactly `physical` again.
 ///
-/// # Safety
-///
-/// `handle` must own a live axklib allocation for exactly `layout`.
-unsafe fn relocated(handle: DmaAllocHandle, layout: Layout) -> DmaAllocHandle {
-    let Some(physical) = handle.physical_addr() else {
-        return handle;
-    };
-    // SAFETY: the same pages are described by a new handle whose device address
-    // differs from the physical one; the CPU and allocator pointers are kept.
-    unsafe {
-        DmaAllocHandle::new_contiguous_physical(
-            handle.as_ptr(),
-            handle.allocation_ptr(),
-            physical,
-            DmaAddr::from(physical.as_u64() + RELOCATED_DEVICE_OFFSET),
-            layout,
+/// The probe is one page inside a one-page placement window, so the backend can
+/// only answer with that page: it succeeds while the page is free and fails while
+/// any owner holds it. The answer is therefore a property of this single backing
+/// and not of the allocator's global state, and a successful probe is released
+/// again so the question leaves the allocator as it found it.
+fn page_free_at(physical: u64) -> Result<bool, &'static str> {
+    let end = physical
+        .checked_add(PAGE_SIZE as u64)
+        .ok_or("physical page address overflows")?;
+    let window = PhysAddrRange::new(
+        PhysAddr::from_usize(physical as usize),
+        PhysAddr::from_usize(end as usize),
+    );
+    match place_one_page(Placement::Within(window)) {
+        Ok(pages) => {
+            // Returning the probe restores the free page the question consumed.
+            drop(pages);
+            Ok(true)
+        }
+        Err(_) => {
+            // A backend that cannot serve even an unconstrained page proves nothing
+            // about this address, so the failure is reported instead of being read
+            // as "still owned".
+            drop(
+                place_one_page(Placement::Anywhere)
+                    .map_err(|_| "the page allocator serves no pages")?,
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// Places one fresh page under `placement`.
+fn place_one_page(placement: Placement) -> Result<OwnedPages, AllocError> {
+    global_allocator().allocate_pages(PageRequest {
+        placement,
+        ..PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global)
+    })
+}
+
+/// Proves the adapter clears the complete mapped run before publishing it, and
+/// programs the proven physical start of that run rather than a device address.
+fn verify_zeroed_backing() -> Result<(), &'static str> {
+    let domain = Arc::new(FailingDomain::new(
+        9101,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x5000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    let layout = Layout::from_size_align(17, 1).map_err(|_| "invalid dirty-page layout")?;
+    let extent = Extent::new(layout).map_err(|_| "invalid dirty-page extent")?;
+    // The fixture allocates through the request the adapter itself uses and then
+    // dirties the whole page, like a previous owner would have left it. Ownership
+    // is only moved, never duplicated.
+    let allocated = write_back_pages(extent).map_err(|_| "dirty fixture allocation failed")?;
+    let proven = allocated.segment.physical_start.as_usize() as u64;
+    let dirty = NonNull::new(allocated.segment.virtual_start.as_usize() as *mut u8)
+        .ok_or("dirty fixture has no CPU mapping")?;
+    // SAFETY: the fixture is still the only writer of the complete run.
+    unsafe { dirty.as_ptr().write_bytes(0xa5, PAGE_SIZE) };
+    let mapped = dma
+        .map_backing(
+            allocated,
+            DmaConstraints::new(u64::MAX),
+            RecordKind::Contiguous,
+            MapPermissions::READ | MapPermissions::WRITE,
+        )
+        .map_err(|_| "dirty-page contiguous allocation failed")?;
+    // SAFETY: the handle owns one complete mapped page until it is released.
+    if unsafe { core::slice::from_raw_parts(mapped.as_ptr().as_ptr(), PAGE_SIZE) }
+        .iter()
+        .any(|byte| *byte != 0)
+    {
+        return Err("translated contiguous DMA exposed dirty tail bytes");
+    }
+    if mapped
+        .physical_addr()
+        .ok_or("published IOMMU handle lost its physical backing")?
+        .as_u64()
+        != proven
+    {
+        return Err("published handle does not carry the proven physical start");
+    }
+    if domain.first_physical.load(Ordering::SeqCst) != proven {
+        return Err("IOMMU programmed an address other than the proven physical start");
+    }
+    if mapped.dma_addr().as_u64() == proven {
+        return Err("fixture did not separate the device address from the physical one");
+    }
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_dealloc_contiguous(mapped) }
+        .map_err(|_| "dirty-page contiguous release failed")?;
+    if !page_free_at(proven)? {
+        return Err("a retired contiguous translation did not return its backing pages");
+    }
+
+    let mut source = [0x5a; 17];
+    // SAFETY: the source remains live and exclusively borrowed until unmap; the
+    // fake domain does not issue device accesses.
+    let streaming = unsafe {
+        dma.map_streaming(
+            DmaConstraints::new(u64::MAX),
+            NonNull::from(&mut source[0]),
+            NonZeroUsize::new(source.len()).ok_or("empty dirty-page source")?,
+            DmaDirection::ToDevice,
         )
     }
+    .map_err(|_| "dirty-page streaming mapping failed")?;
+    let bounce = streaming
+        .bounce_ptr()
+        .ok_or("streaming DMA has no bounce page")?;
+    if bounce == streaming.as_ptr() {
+        return Err("streaming DMA mapped the caller's buffer as its own pages");
+    }
+    // SAFETY: the mapping owns one complete bounce page until it is unmapped.
+    if unsafe { core::slice::from_raw_parts(bounce.as_ptr(), PAGE_SIZE) }
+        .iter()
+        .any(|byte| *byte != 0)
+    {
+        return Err("translated streaming DMA exposed dirty bounce bytes");
+    }
+    let first_iova = streaming.dma_addr().as_u64();
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_unmap_streaming(streaming) }
+        .map_err(|_| "dirty-page streaming release failed")?;
+
+    let mut second_source = [0x5a; 17];
+    // A retired streaming mapping releases its IOVA reservation, so the lowest free
+    // address of the window becomes available again.
+    // SAFETY: the source remains live until the second unmap; the fake domain does
+    // not issue device accesses.
+    let remapped = unsafe {
+        dma.map_streaming(
+            DmaConstraints::new(u64::MAX),
+            NonNull::from(&mut second_source[0]),
+            NonZeroUsize::new(second_source.len()).ok_or("empty dirty-page source")?,
+            DmaDirection::ToDevice,
+        )
+    }
+    .map_err(|_| "streaming unmap did not release its IOVA reservation")?;
+    if remapped.dma_addr().as_u64() != first_iova {
+        return Err("streaming unmap did not retire its IOVA reservation");
+    }
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_unmap_streaming(remapped) }.map_err(|_| "streaming release failed")?;
+    Ok(())
 }
 
+/// Proves a published translation is programmed from the physical run the page
+/// allocator handed out, which no device address can be reconstructed from.
+fn verify_proven_physical_evidence() -> Result<(), &'static str> {
+    let domain = Arc::new(FailingDomain::new(
+        9102,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x3000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    let layout =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid single-page layout")?;
+    // SAFETY: the test owns the returned handle until it releases it.
+    let mapped = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
+        .map_err(|_| "single-page contiguous allocation failed")?;
+    let proven = mapped
+        .physical_addr()
+        .ok_or("published IOMMU handle lost its physical backing")?
+        .as_u64();
+    if !proven.is_multiple_of(PAGE_SIZE as u64) {
+        return Err("published physical start is not page aligned");
+    }
+    if page_free_at(proven)? {
+        return Err("a published translation does not own its backing page");
+    }
+    if domain.first_physical.load(Ordering::SeqCst) != proven {
+        return Err("IOMMU did not program the physical start the handle reports");
+    }
+    let iova = mapped.dma_addr().as_u64();
+    if !(0x1000..0x3000).contains(&iova) || !iova.is_multiple_of(PAGE_SIZE as u64) {
+        return Err("translated handle did not publish a page-aligned IOVA in its window");
+    }
+    if iova == proven {
+        return Err("a translated handle published its physical address as its IOVA");
+    }
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1 {
+        return Err("a single-page backing did not map exactly one physical page");
+    }
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_dealloc_contiguous(mapped) }.map_err(|_| "single-page release failed")?;
+    if !page_free_at(proven)? {
+        return Err("a retired single-page translation did not return its backing page");
+    }
+    Ok(())
+}
+
+/// Proves a run whose reported addresses cannot describe the mapped extent is
+/// refused before any translation is programmed, and still released.
+fn verify_unproven_backing_is_rejected() -> Result<(), &'static str> {
+    let domain = Arc::new(FailingDomain::new(
+        9103,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x5000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    let layout =
+        Layout::from_size_align(2 * PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid run layout")?;
+    let extent = Extent::new(layout).map_err(|_| "invalid run extent")?;
+
+    // Each case keeps the real owner of the pages and only misstates the evidence
+    // the owner reported, so the rejection is the check and nothing else.
+    for mutate in [
+        unaligned_physical,
+        short_run,
+        overflowing_physical,
+        unaligned_cpu,
+    ] {
+        let mut allocated =
+            write_back_pages(extent).map_err(|_| "evidence fixture allocation failed")?;
+        let proven = allocated.segment.physical_start.as_usize() as u64;
+        mutate(&mut allocated);
+        let mapped = dma.map_backing(
+            allocated,
+            DmaConstraints::new(u64::MAX),
+            RecordKind::Contiguous,
+            MapPermissions::READ | MapPermissions::WRITE,
+        );
+        if !matches!(mapped, Err(DmaError::MappingFailed)) {
+            return Err("a backing without usable physical evidence was published");
+        }
+        if !page_free_at(proven)? {
+            return Err("a backing without usable physical evidence was not released");
+        }
+    }
+    if domain.map_calls.load(Ordering::SeqCst) != 0
+        || domain.mapped_pages.load(Ordering::SeqCst) != 0
+    {
+        return Err("a backing without usable physical evidence programmed a translation");
+    }
+    Ok(())
+}
+
+/// Moves the reported physical start inside a page it cannot describe.
+fn unaligned_physical(allocated: &mut Allocated) {
+    let physical = allocated.segment.physical_start.as_usize();
+    allocated.segment.physical_start = PhysAddr::from_usize(physical + 1);
+}
+
+/// Reports a shorter run than the extent this translation maps.
+fn short_run(allocated: &mut Allocated) {
+    allocated.segment.page_count = NonZeroUsize::MIN;
+}
+
+/// Reports a physical start whose run ends outside the address space.
+fn overflowing_physical(allocated: &mut Allocated) {
+    allocated.segment.physical_start = PhysAddr::from_usize(usize::MAX & !(PAGE_SIZE - 1));
+}
+
+/// Reports a CPU mapping that is not aligned for the published buffer.
+fn unaligned_cpu(allocated: &mut Allocated) {
+    let cpu = allocated.segment.virtual_start.as_usize();
+    allocated.segment.virtual_start = VirtAddr::from_usize(cpu + 1);
+}
+
+/// Proves a partially programmed translation is unwound and synchronized before
+/// its pages are returned.
+fn verify_partial_mapping_rollback() -> Result<(), &'static str> {
+    let domain = Arc::new(FailingDomain::new(
+        9104,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x3000,
+        },
+        true,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    let layout =
+        Layout::from_size_align(2 * PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid two-page layout")?;
+    let extent = Extent::new(layout).map_err(|_| "invalid two-page extent")?;
+    // The fixture owns the run, so its physical start is a value the adapter cannot
+    // have derived from the device address it published.
+    let allocated = write_back_pages(extent).map_err(|_| "rollback fixture allocation failed")?;
+    let proven = allocated.segment.physical_start.as_usize() as u64;
+    if !matches!(
+        dma.map_backing(
+            allocated,
+            DmaConstraints::new(u64::MAX),
+            RecordKind::Contiguous,
+            MapPermissions::READ | MapPermissions::WRITE,
+        ),
+        Err(DmaError::MappingFailed)
+    ) {
+        return Err("partial mapping failure did not return MappingFailed");
+    }
+    if domain.mapped_pages.load(Ordering::SeqCst) != 0
+        || domain.unmap_calls.load(Ordering::SeqCst) != 1
+    {
+        return Err("partial mapping failure did not synchronize its rollback");
+    }
+    if !page_free_at(proven)? {
+        return Err("partial mapping failure did not return its backing pages");
+    }
+
+    // A later request receives the IOVA the rolled-back attempt reserved, which only
+    // a removed reservation allows.
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+    // SAFETY: the test owns the returned handle until it releases it.
+    let reused = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+        .map_err(|_| "rolled-back IOVA could not be reused")?;
+    if reused.dma_addr().as_u64() != 0x1000 {
+        return Err("partial rollback did not release the IOVA");
+    }
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_dealloc_contiguous(reused) }
+        .map_err(|_| "reused fault test IOVA release failed")?;
+    Ok(())
+}
+
+/// Proves a failed IOTLB invalidation keeps both the IOVA and the pages of a
+/// translation the device may still reach.
+fn verify_failed_invalidation_quarantines() -> Result<(), &'static str> {
+    let domain = Arc::new(FailingDomain::new(
+        9105,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x2000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+    // SAFETY: the test owns the returned handle until it releases it.
+    let held = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+        .map_err(|_| "failed to create a mapping for the invalidation fault test")?;
+    let proven = held
+        .physical_addr()
+        .ok_or("quarantined handle lost its physical backing")?
+        .as_u64();
+    domain.fail_unmap.store(true, Ordering::SeqCst);
+    if !matches!(
+        unsafe { dma.try_dealloc_contiguous(held) },
+        Err(DmaError::UnmapFailed)
+    ) {
+        return Err("failed IOTLB invalidation was not reported");
+    }
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1 {
+        return Err("failed IOTLB invalidation released a reachable translation");
+    }
+    if page_free_at(proven)? {
+        return Err("failed IOTLB invalidation released reachable physical pages");
+    }
+    if !matches!(
+        unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) },
+        Err(DmaError::NoIova)
+    ) {
+        return Err("failed IOTLB invalidation released a quarantined IOVA");
+    }
+    Ok(())
+}
+
+/// Proves a backend destroyed without retiring a translation keeps its pages
+/// quarantined instead of returning them from a destructor.
+///
+/// Both cases leave one page permanently unavailable for the rest of the run,
+/// which is exactly the quarantine this backend promises.
+fn verify_retained_pages_survive_backend_destruction() -> Result<(), &'static str> {
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+
+    // A published translation whose handle was dropped without a deallocation.
+    let domain = Arc::new(FailingDomain::new(
+        9106,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x2000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain, DmaCoherency::Coherent);
+    // SAFETY: this backend is the only owner of the returned handle and it is
+    // destroyed below without releasing it.
+    let published = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+        .map_err(|_| "could not publish a retained translation")?;
+    let proven = published
+        .physical_addr()
+        .ok_or("retained handle lost its physical backing")?
+        .as_u64();
+    drop(published);
+    drop(dma);
+    if page_free_at(proven)? {
+        return Err("destroying the backend returned pages of a live translation");
+    }
+
+    // A translation whose IOTLB invalidation failed, so it is quarantined.
+    let domain = Arc::new(FailingDomain::new(
+        9107,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x2000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    // SAFETY: the test owns the returned handle until it releases it.
+    let quarantined = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+        .map_err(|_| "could not create a quarantined translation")?;
+    let proven = quarantined
+        .physical_addr()
+        .ok_or("quarantined handle lost its physical backing")?
+        .as_u64();
+    domain.fail_unmap.store(true, Ordering::SeqCst);
+    if !matches!(
+        unsafe { dma.try_dealloc_contiguous(quarantined) },
+        Err(DmaError::UnmapFailed)
+    ) {
+        return Err("failed IOTLB invalidation was not reported");
+    }
+    drop(dma);
+    if page_free_at(proven)? {
+        return Err("destroying the backend returned quarantined pages");
+    }
+    Ok(())
+}
+
+/// Proves each backing reaches the device with the memory type its CPU mapping
+/// has: a coherent backing never lands on a domain without a proven Normal
+/// non-cacheable slot, ordinary DMA stays write-back, and an MSI doorbell keeps
+/// the device encoding.
+fn verify_mapping_memory_types() -> Result<(), &'static str> {
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+
+    // A domain without a proven non-cacheable slot refuses the request at the
+    // allocation boundary, so no page is taken and no translation is programmed.
+    let domain = unsupporting_domain(
+        9109,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x5000,
+        },
+    );
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    if !matches!(
+        unsafe { dma.try_alloc_coherent(DmaConstraints::new(u64::MAX), one_page) },
+        Err(DmaError::MappingFailed)
+    ) {
+        return Err("a coherent backing was published without a non-cacheable slot");
+    }
+    if domain.map_calls.load(Ordering::SeqCst) != 0 {
+        return Err("a refused coherent allocation programmed a translation");
+    }
+
+    // The controller this tree binds accepts exactly that request, so the refusal
+    // above is a capability decision rather than a blanket refusal.
+    if !arm_smmu_v3::Smmu::supports_permissions(COHERENT_PERMISSIONS) {
+        return Err("the SMMUv3 controller refused a Normal non-cacheable mapping");
+    }
+    if !COHERENT_PERMISSIONS.requests_normal_nc() || COHERENT_PERMISSIONS.is_mmio() {
+        return Err("a coherent mapping does not request Normal non-cacheable memory");
+    }
+
+    // Ordinary DMA keeps the write-back encoding the fixture can read back.
+    let domain = Arc::new(FailingDomain::new(
+        9110,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x3000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
+    // SAFETY: the test owns the returned handle until it releases it.
+    let mapped = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+        .map_err(|_| "write-back allocation failed")?;
+    if domain.first_permissions.load(Ordering::SeqCst)
+        != MapPermissions::READ.with(MapPermissions::WRITE).bits()
+    {
+        return Err("a write-back mapping requested different memory attributes");
+    }
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_dealloc_contiguous(mapped) }.map_err(|_| "write-back release failed")?;
+
+    // An MSI doorbell is a device target, never Normal memory.
+    let doorbell = 0x4000_0000u64;
+    let domain = Arc::new(FailingDomain::new(
+        9111,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x3000,
+        },
+        false,
+    ));
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    let lease = backend
+        .map_mmio_page(doorbell)
+        .map_err(|_| "MSI doorbell mapping failed")?;
+    if domain.first_permissions.load(Ordering::SeqCst)
+        != MapPermissions::WRITE.with(MapPermissions::MMIO).bits()
+    {
+        return Err("an MSI doorbell mapping requested different memory attributes");
+    }
+    let iova = lease.dma_address(doorbell);
+    if !(0x1000..0x3000).contains(&iova) || iova == doorbell {
+        return Err("an MSI doorbell lease did not publish a translated IOVA");
+    }
+    drop(lease);
+    Ok(())
+}
+
+/// A domain that refuses Normal non-cacheable mappings, like a backend without a
+/// proven attribute slot.
+fn unsupporting_domain(id: u64, window: IovaWindow) -> Arc<FailingDomain> {
+    let mut domain = FailingDomain::new(id, window, false);
+    domain.supports_normal_nc = false;
+    Arc::new(domain)
+}
+
+/// Proves cacheable memory only reaches a non-coherent requester when the
+/// platform really maintains caches, and that a refusal programs nothing.
+fn verify_coherency_requirement() -> Result<(), &'static str> {
+    let domain = Arc::new(FailingDomain::new(
+        9108,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x5000,
+        },
+        false,
+    ));
+    let dma = IommuDma::new(domain.clone(), DmaCoherency::NonCoherent);
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+    // SAFETY: the test owns the returned handle until it releases it.
+    let allocated = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) };
+    if !axklib::klib::dma_has_cache_maintenance() {
+        if !matches!(allocated, Err(DmaError::MappingFailed)) {
+            return Err("cacheable DMA memory was published without cache maintenance");
+        }
+        if domain.map_calls.load(Ordering::SeqCst) != 0 {
+            return Err("a refused cacheable allocation still programmed a translation");
+        }
+        return Ok(());
+    }
+    let mapped = allocated.map_err(|_| "cacheable allocation failed on a maintained platform")?;
+    let proven = mapped
+        .physical_addr()
+        .ok_or("cacheable handle lost its physical backing")?
+        .as_u64();
+    // SAFETY: the fake domain has no in-flight device access.
+    unsafe { dma.try_dealloc_contiguous(mapped) }
+        .map_err(|_| "cacheable allocation release failed")?;
+    if !page_free_at(proven)? {
+        return Err("cacheable allocation release did not return its page");
+    }
+    Ok(())
+}
+
+/// Domain stub that records what a real controller would receive.
 struct FailingDomain {
     id: u64,
     window: IovaWindow,
     map_calls: AtomicUsize,
     mapped_pages: AtomicUsize,
     first_physical: AtomicU64,
+    /// Permission bits the first mapping request carried, or `u8::MAX` before any.
+    first_permissions: AtomicU8,
     unmap_calls: AtomicUsize,
     fail_second_map: bool,
     fail_unmap: AtomicBool,
+    /// Whether this stub claims a proven Normal non-cacheable attribute slot.
+    supports_normal_nc: bool,
 }
 
 impl FailingDomain {
@@ -245,9 +638,11 @@ impl FailingDomain {
             map_calls: AtomicUsize::new(0),
             mapped_pages: AtomicUsize::new(0),
             first_physical: AtomicU64::new(u64::MAX),
+            first_permissions: AtomicU8::new(u8::MAX),
             unmap_calls: AtomicUsize::new(0),
             fail_second_map,
             fail_unmap: AtomicBool::new(false),
+            supports_normal_nc: true,
         }
     }
 }
@@ -266,9 +661,15 @@ impl IommuDomain for FailingDomain {
         _iova: u64,
         physical: u64,
         len: usize,
-        _permissions: MapPermissions,
+        permissions: MapPermissions,
     ) -> Result<(), IommuError> {
         let call = self.map_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.first_permissions.compare_exchange(
+            u8::MAX,
+            permissions.bits(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         if self.fail_second_map && call == 2 {
             return Err(IommuError::OutOfMemory);
         }
@@ -283,6 +684,10 @@ impl IommuDomain for FailingDomain {
         Ok(())
     }
 
+    fn supports_permissions(&self, permissions: MapPermissions) -> bool {
+        permissions.is_valid() && (!permissions.requests_normal_nc() || self.supports_normal_nc)
+    }
+
     fn unmap_and_sync(&self, _iova: u64, len: usize) -> Result<(), IommuError> {
         self.unmap_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_unmap.load(Ordering::SeqCst) {
@@ -292,243 +697,4 @@ impl IommuDomain for FailingDomain {
             .fetch_sub(len / PAGE_SIZE, Ordering::SeqCst);
         Ok(())
     }
-}
-
-/// Runs adapter failure paths with real ArceOS physical page allocation.
-pub fn verify_failure_paths() -> Result<(), &'static str> {
-    verify_zeroed_backing()?;
-    verify_relocated_backing_maps_physical_pages()?;
-    verify_missing_physical_evidence_releases_backing()?;
-    let before = PHYSICAL.released.load(Ordering::SeqCst);
-    let domain = Arc::new(FailingDomain::new(
-        9001,
-        IovaWindow {
-            start: 0x1000,
-            end: 0x3000,
-        },
-        true,
-    ));
-    let dma = IommuDma::with_physical(domain.clone(), &PHYSICAL);
-    let two_pages = Layout::from_size_align(2 * PAGE_SIZE, PAGE_SIZE)
-        .map_err(|_| "invalid two-page fault test layout")?;
-    if !matches!(
-        unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), two_pages) },
-        Err(DmaError::MappingFailed)
-    ) {
-        return Err("partial mapping failure did not return MappingFailed");
-    }
-    if domain.mapped_pages.load(Ordering::SeqCst) != 0
-        || domain.unmap_calls.load(Ordering::SeqCst) != 1
-        || PHYSICAL.released.load(Ordering::SeqCst) != before + 1
-    {
-        return Err("partial mapping failure did not synchronize rollback and free pages");
-    }
-    let one_page = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE)
-        .map_err(|_| "invalid one-page fault test layout")?;
-    let reused = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
-        .map_err(|_| "rolled-back IOVA could not be reused")?;
-    if reused.dma_addr().as_u64() != 0x1000 {
-        return Err("partial rollback did not release the IOVA");
-    }
-    unsafe { dma.try_dealloc_contiguous(reused) }
-        .map_err(|_| "reused fault test IOVA release failed")?;
-    if PHYSICAL.released.load(Ordering::SeqCst) != before + 2 {
-        return Err("reused fault test allocation did not free its pages");
-    }
-
-    let domain = Arc::new(FailingDomain::new(
-        9002,
-        IovaWindow {
-            start: 0x1000,
-            end: 0x2000,
-        },
-        false,
-    ));
-    let dma = IommuDma::with_physical(domain.clone(), &PHYSICAL);
-    let held = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
-        .map_err(|_| "failed to create mapping for invalidation fault test")?;
-    domain.fail_unmap.store(true, Ordering::SeqCst);
-    if !matches!(
-        unsafe { dma.try_dealloc_contiguous(held) },
-        Err(DmaError::UnmapFailed)
-    ) {
-        return Err("failed IOTLB invalidation was not reported");
-    }
-    if PHYSICAL.released.load(Ordering::SeqCst) != before + 2
-        || domain.mapped_pages.load(Ordering::SeqCst) != 1
-    {
-        return Err("failed IOTLB invalidation released reachable physical pages");
-    }
-    if !matches!(
-        unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) },
-        Err(DmaError::NoIova)
-    ) {
-        return Err("failed IOTLB invalidation released a quarantined IOVA");
-    }
-    if PHYSICAL.released.load(Ordering::SeqCst) != before + 3 {
-        return Err("failed IOVA allocation did not free its new physical pages");
-    }
-    Ok(())
-}
-
-/// Proves the IOMMU programs the proven physical pages of a backing whose device
-/// address is relocated by a window, and never that relocated address.
-fn verify_relocated_backing_maps_physical_pages() -> Result<(), &'static str> {
-    let released_before = REMAPPED_RELEASED.load(Ordering::SeqCst);
-    let domain = Arc::new(FailingDomain::new(
-        9004,
-        IovaWindow {
-            start: 0x1000,
-            end: 0x3000,
-        },
-        false,
-    ));
-    let dma = IommuDma::with_physical(domain.clone(), &REMAPPED_PHYSICAL);
-    let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE)
-        .map_err(|_| "invalid relocated-page layout")?;
-    // SAFETY: the test owns the returned handle until synchronized release.
-    let mapped = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
-        .map_err(|_| "relocated-window contiguous allocation failed")?;
-    // The fixture recorded the page the delegated allocator returned before the
-    // device address was relocated, so this comparison source is independent from
-    // the handle the adapter publishes.
-    let allocated = REMAPPED_ALLOCATED_PHYSICAL.load(Ordering::SeqCst);
-    if allocated == u64::MAX {
-        return Err("relocated fixture did not record the allocated physical page");
-    }
-    let published = mapped
-        .physical_addr()
-        .ok_or("published IOMMU handle lost its physical backing")?;
-    if published.as_u64() != allocated {
-        return Err("published handle does not carry the allocated physical page");
-    }
-    let iova = mapped.dma_addr().as_u64();
-    if !(0x1000..0x3000).contains(&iova) || !iova.is_multiple_of(PAGE_SIZE as u64) {
-        return Err("translated handle did not publish a page-aligned IOVA in its window");
-    }
-    if iova == allocated {
-        return Err("relocated fixture did not separate physical and device addresses");
-    }
-    if domain.first_physical.load(Ordering::SeqCst) != allocated {
-        return Err("IOMMU programmed a device address instead of the allocated physical page");
-    }
-    if domain.mapped_pages.load(Ordering::SeqCst) != 1 {
-        return Err("relocated backing did not map exactly one physical page");
-    }
-    // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_dealloc_contiguous(mapped) }.map_err(|_| "relocated-window release failed")?;
-    if REMAPPED_RELEASED.load(Ordering::SeqCst) != released_before + 1 {
-        return Err("relocated backing was not released by its owning record");
-    }
-    Ok(())
-}
-
-/// Proves a backing without physical evidence is released through the backend
-/// before any translation is programmed, instead of being mapped through its
-/// device address.
-fn verify_missing_physical_evidence_releases_backing() -> Result<(), &'static str> {
-    let before = PHYSICAL.released.load(Ordering::SeqCst);
-    let domain = Arc::new(FailingDomain::new(
-        9005,
-        IovaWindow {
-            start: 0x1000,
-            end: 0x2000,
-        },
-        false,
-    ));
-    let dma = IommuDma::with_physical(domain.clone(), &PHYSICAL);
-    let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE)
-        .map_err(|_| "invalid evidence-free layout")?;
-    // SAFETY: the test owns the delegated pages until synchronized release.
-    let owned =
-        unsafe { axklib::dma::op().try_alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
-            .map_err(|_| "missing-evidence fixture allocation failed")?;
-    let physical = owned
-        .physical_addr()
-        .ok_or("delegated axklib allocation lost its physical backing")?;
-    // SAFETY: the same live pages are described by a handle that only knows a
-    // device address, like an externally translated or bounce allocation.
-    let direct = unsafe {
-        DmaAllocHandle::new(
-            owned.as_ptr(),
-            owned.allocation_ptr(),
-            DmaAddr::from(physical.as_u64() + RELOCATED_DEVICE_OFFSET),
-            layout,
-        )
-    };
-    // `direct` owns the live pages and no record refers to them yet.
-    let mapped = dma.map_backing(
-        direct,
-        layout,
-        DmaConstraints::new(u64::MAX),
-        RecordKind::Contiguous,
-        MapPermissions::READ | MapPermissions::WRITE,
-    );
-    if !matches!(mapped, Err(DmaError::MappingFailed)) {
-        return Err("backing without physical evidence was not rejected");
-    }
-    if domain.map_calls.load(Ordering::SeqCst) != 0
-        || domain.mapped_pages.load(Ordering::SeqCst) != 0
-    {
-        return Err("backing without physical evidence still programmed a translation");
-    }
-    if PHYSICAL.released.load(Ordering::SeqCst) != before + 1 {
-        return Err("backing without physical evidence was not released");
-    }
-    Ok(())
-}
-
-fn verify_zeroed_backing() -> Result<(), &'static str> {
-    let domain = Arc::new(FailingDomain::new(
-        9003,
-        IovaWindow {
-            start: 0x1000,
-            end: 0x5000,
-        },
-        false,
-    ));
-    let dma = IommuDma::with_physical(domain, &DIRTY_PHYSICAL);
-    let layout = Layout::from_size_align(17, 1).map_err(|_| "invalid dirty-page layout")?;
-    let constraints = DmaConstraints::new(u64::MAX);
-
-    // SAFETY: the test owns the returned handle until synchronized release.
-    let contiguous = unsafe { dma.try_alloc_contiguous(constraints, layout) }
-        .map_err(|_| "dirty-page contiguous allocation failed")?;
-    // SAFETY: the backend requests one complete physical page for this handle.
-    if unsafe { core::slice::from_raw_parts(contiguous.as_ptr().as_ptr(), PAGE_SIZE) }
-        .iter()
-        .any(|byte| *byte != 0)
-    {
-        return Err("translated contiguous DMA exposed dirty tail bytes");
-    }
-    // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_dealloc_contiguous(contiguous) }
-        .map_err(|_| "dirty-page contiguous release failed")?;
-
-    let mut source = [0x5a; 17];
-    // SAFETY: the source remains live and exclusively borrowed until unmap;
-    // the fake domain does not issue device accesses.
-    let streaming = unsafe {
-        dma.map_streaming(
-            constraints,
-            NonNull::from(&mut source[0]),
-            NonZeroUsize::new(source.len()).ok_or("empty dirty-page source")?,
-            DmaDirection::ToDevice,
-        )
-    }
-    .map_err(|_| "dirty-page streaming mapping failed")?;
-    let bounce = streaming
-        .bounce_ptr()
-        .ok_or("streaming DMA has no bounce page")?;
-    // SAFETY: the mapping owns one complete bounce page until unmap.
-    if unsafe { core::slice::from_raw_parts(bounce.as_ptr(), PAGE_SIZE) }
-        .iter()
-        .any(|byte| *byte != 0)
-    {
-        return Err("translated streaming DMA exposed dirty tail bytes");
-    }
-    // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_unmap_streaming(streaming) }
-        .map_err(|_| "dirty-page streaming release failed")?;
-    Ok(())
 }
