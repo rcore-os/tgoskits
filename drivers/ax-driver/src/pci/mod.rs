@@ -143,7 +143,14 @@ impl PciRequesterDma {
     }
 
     /// Rejects a request that describes a different device than this binding.
-    fn verify(&self, info: PciInfo) -> Result<(), OnProbeError> {
+    ///
+    /// `domain` is the domain the registry binds to the requester right now.
+    /// The record's own reference is never accepted as that evidence.
+    fn verify(
+        &self,
+        info: PciInfo,
+        domain: &Arc<dyn rdif_iommu::IommuDomain>,
+    ) -> Result<(), OnProbeError> {
         if info.iommu != self.info.iommu {
             return Err(OnProbeError::other(format!(
                 "PCI endpoint {} requested DMA for a different firmware IOMMU route",
@@ -156,16 +163,35 @@ impl PciRequesterDma {
                 info.address
             )));
         }
-        if let Some(bound) = rdrive::probe::pci::bound_iommu_domain(info.address)
-            && !Arc::ptr_eq(&bound, &self.domain)
-        {
+        self.owns_domain(info.address, domain)
+    }
+
+    /// Rejects a record that no longer owns the requester's live domain.
+    fn owns_domain(
+        &self,
+        address: PciAddress,
+        domain: &Arc<dyn rdif_iommu::IommuDomain>,
+    ) -> Result<(), OnProbeError> {
+        if !Arc::ptr_eq(domain, &self.domain) {
             return Err(OnProbeError::other(format!(
-                "PCI endpoint {} was rebound to a different IOMMU domain",
-                info.address
+                "PCI endpoint {address} is bound to a different IOMMU domain than its DMA record"
             )));
         }
         Ok(())
     }
+}
+
+/// Returns the domain the registry binds to `address` right now.
+///
+/// Records are published and revalidated against this answer, never against a
+/// historical reference. The registry only appends bindings, and PCI discovery
+/// serializes probes, so a missing entry means the requester has no live
+/// binding to publish a capability for.
+#[cfg(feature = "arm-smmu-v3")]
+fn bound_domain(address: PciAddress) -> Result<Arc<dyn rdif_iommu::IommuDomain>, OnProbeError> {
+    rdrive::probe::pci::bound_iommu_domain(address).ok_or_else(|| {
+        OnProbeError::other(format!("PCI endpoint {address} has no bound IOMMU domain"))
+    })
 }
 
 #[cfg(feature = "arm-smmu-v3")]
@@ -180,14 +206,19 @@ static IOMMU_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<PciRequesterDma>>> =
 #[cfg(feature = "arm-smmu-v3")]
 fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
     let address = info.address;
+    if info.iommu.is_none() {
+        return Err(OnProbeError::other(format!(
+            "PCI endpoint {address} has no firmware IOMMU route for a translated DMA binding"
+        )));
+    }
+    // Resolve the live binding before taking the record lock, so revalidating a
+    // published record never nests another registry lookup inside it.
+    let domain = bound_domain(address)?;
     let mut bindings = raw_lock(&IOMMU_DMA);
     if let Some(binding) = bindings.get(&address) {
-        binding.verify(info)?;
+        binding.verify(info, &domain)?;
         return Ok(binding.clone());
     }
-    let domain = rdrive::probe::pci::bound_iommu_domain(address).ok_or_else(|| {
-        OnProbeError::other(format!("PCI endpoint {address} has no bound IOMMU domain"))
-    })?;
     let backend = Arc::new(iommu_dma::IommuDma::new(domain.clone()));
     let capability = backend
         .device(dma_api::DmaDeviceInfo::new(
@@ -215,13 +246,16 @@ pub(crate) fn iommu_backend(info: PciInfo) -> Result<Arc<iommu_dma::IommuDma>, O
 /// Returns the DMA capability already published for a PCI requester.
 ///
 /// This entry serves diagnostics and tests: it reads the published binding and
-/// never creates one, so an unbound requester fails instead of receiving a
-/// capability with an invented coherency.
+/// never creates one. The record must still own the domain the registry binds
+/// to `address`, so a requester that lost or changed its binding cannot keep
+/// using a historical capability.
 #[cfg(feature = "arm-smmu-v3")]
 pub fn bound_dma(address: PciAddress, mask: u64) -> Result<DeviceDma, OnProbeError> {
+    let domain = bound_domain(address)?;
     let binding = raw_lock(&IOMMU_DMA).get(&address).cloned().ok_or_else(|| {
         OnProbeError::other(format!("PCI endpoint {address} has no bound DMA backend"))
     })?;
+    binding.owns_domain(address, &domain)?;
     Ok(binding.capability_with_mask(mask))
 }
 
