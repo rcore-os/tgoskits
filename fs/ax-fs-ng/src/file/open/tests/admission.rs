@@ -1154,6 +1154,7 @@ fn failed_open_releases_the_admitted_mount_lease() {
 #[test]
 fn mount_lease_outlives_backend_close_callbacks() {
     use axfs_ng_vfs::NodeFlags;
+
     use crate::file::OpenedFileIo;
     struct ClosingIo {
         root: Location,
@@ -1165,23 +1166,42 @@ fn mount_lease_outlives_backend_close_callbacks() {
         }
     }
     impl OpenedFileIo for ClosingIo {
-        fn len(&self) -> VfsResult<u64> { Ok(0) }
-        fn flags(&self) -> NodeFlags { NodeFlags::empty() }
-        fn read_at(&self, _: &mut [u8], _: u64) -> VfsResult<usize> { Ok(0) }
-        fn write_at(&self, _: &[u8], _: u64) -> VfsResult<usize> { Ok(0) }
-        fn sync(&self, _: bool) -> VfsResult<()> { Ok(()) }
+        fn len(&self) -> VfsResult<u64> {
+            Ok(0)
+        }
+        fn flags(&self) -> NodeFlags {
+            NodeFlags::empty()
+        }
+        fn read_at(&self, _: &mut [u8], _: u64) -> VfsResult<usize> {
+            Ok(0)
+        }
+        fn write_at(&self, _: &[u8], _: u64) -> VfsResult<usize> {
+            Ok(0)
+        }
+        fn sync(&self, _: bool) -> VfsResult<()> {
+            Ok(())
+        }
     }
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
     let anchor = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
     let at = anchor.create("mnt", CreateSpec::Directory, attr).unwrap();
-    let root = at.mount(&crate::test_memory::tmpfs()).unwrap().root_location();
+    let root = at
+        .mount(&crate::test_memory::tmpfs())
+        .unwrap()
+        .root_location();
     root.create("file", CreateSpec::Regular, attr).unwrap();
     let context = FsContext::new(anchor).unwrap();
-    let file = OpenOptions::new().read(true).direct(true)
-        .open(&context, "mnt/file").unwrap().into_file().unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .direct(true)
+        .open(&context, "mnt/file")
+        .unwrap()
+        .into_file()
+        .unwrap();
     let observed = Arc::new(Mutex::new(None));
     let file = file.bind_opened_io(Arc::new(ClosingIo {
-        root: root.clone(), observed: observed.clone(),
+        root: root.clone(),
+        observed: observed.clone(),
     }));
     drop(file);
     assert_eq!(*observed.lock().unwrap(), Some(Err(VfsError::ResourceBusy)));

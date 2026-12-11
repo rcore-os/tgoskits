@@ -8,8 +8,8 @@ use core::{
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, ResolveFlags};
 use axfs_ng_vfs::{
-    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata,
-    NodeFlags, NodeType, PinnedLocation, VfsResult,
+    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, NodeType,
+    PinnedLocation, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
@@ -364,12 +364,10 @@ impl File {
 
 impl File {
     fn node_flags(&self) -> NodeFlags {
-        self.device
-            .as_ref()
-            .map_or_else(
-                || self.inner.location().flags(),
-                |device| device.driver.flags(),
-            )
+        self.device.as_ref().map_or_else(
+            || self.inner.location().flags(),
+            |device| device.driver.flags(),
+        )
     }
 
     fn is_blocking(&self) -> bool {
@@ -427,7 +425,8 @@ impl FileLike for File {
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
         let inner = self.inner();
-        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET) {
+        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET)
+        {
             inner.access(FileFlags::WRITE)?;
             Some(Self::stage_packet_record(src)?)
         } else {
