@@ -11,6 +11,8 @@ use std::{
 };
 
 use ax_memory_addr::PAGE_SIZE_4K;
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+use ax_memory_addr::PhysAddrRange;
 use ax_std::os::arceos::{api, modules, task as runtime_task};
 use axvm_types::{HostPhysAddr, HostVirtAddr};
 
@@ -22,7 +24,10 @@ use crate::{
     AxVmError, AxVmResult,
     arch::current::CurrentArch,
     architecture::ArchOps,
-    host::{HostCpu, HostMemory, HostPlatform, HostTime, HostTimer},
+    host::{
+        HostCpu, HostMemory, HostPlatform, HostTime, HostTimer,
+        traits::{HostRam, HostRamRequest},
+    },
 };
 
 /// Private default host adapter used by [`crate::AxvmRuntime`].
@@ -38,6 +43,20 @@ pub(crate) fn arceos_host() -> &'static ArceOsHost {
 }
 
 impl HostMemory for ArceOsHost {
+    fn allocate_ram(&self, request: HostRamRequest) -> Option<HostRam> {
+        // Desktop component tests own real std allocations in an identity
+        // address domain; every other build serves guest RAM from the kernel
+        // page allocator. There is no production fallback.
+        #[cfg(all(feature = "host-test", not(target_os = "none")))]
+        {
+            allocate_host_test_ram(request)
+        }
+        #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
+        {
+            allocate_arceos_ram(request)
+        }
+    }
+
     fn alloc_frame(&self) -> Option<HostPhysAddr> {
         let request = modules::ax_alloc::PageRequest::contiguous(
             NonZeroUsize::MIN,
@@ -138,6 +157,112 @@ impl HostMemory for ArceOsHost {
         }
         #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
         modules::ax_hal::mem::virt_to_phys(vaddr)
+    }
+}
+
+/// Serves ordinary guest RAM from the kernel page allocator.
+///
+/// The request stays contiguous, so guest RAM keeps one real block: a layout
+/// spread over several blocks cannot describe one guest RAM range and is
+/// returned to the allocator instead of being published. Both starts come from
+/// the block the allocator served, and the rounded tail of the last buddy block
+/// stays inside `OwnedPages`.
+#[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
+fn allocate_arceos_ram(request: HostRamRequest) -> Option<HostRam> {
+    let mut page_request = modules::ax_alloc::PageRequest::contiguous(
+        request.pages(),
+        // Guest RAM is ordinary memory owned by a guest, not a DMA buffer.
+        modules::ax_alloc::UsageKind::VirtMem,
+    );
+    page_request.physical_alignment = request.physical_alignment();
+    page_request.virtual_alignment = request.virtual_alignment();
+    if let Some(range) = request.physical_range() {
+        page_request.placement = modules::ax_alloc::Placement::Within(range);
+    }
+    let mut pages = modules::ax_alloc::global_allocator()
+        .allocate_pages(page_request)
+        .ok()?;
+    pages.zero();
+    let segment = pages.contiguous_segment()?;
+    let length = segment.page_count.get().checked_mul(PAGE_SIZE_4K)?;
+    // SAFETY: `segment` is the single block the allocator served for this
+    // contiguous request, so both starts are the block's own and cover exactly
+    // `page_count` pages. `length` counts those requested pages only; the rounded
+    // tail of the buddy block is inside `pages`, which moves in as the sole owner
+    // and releases nothing else. Bytes were zeroed above.
+    Some(unsafe {
+        HostRam::new(
+            segment.physical_start,
+            segment.virtual_start,
+            length,
+            Box::new(pages),
+        )
+    })
+}
+
+/// Serves guest RAM from a real desktop allocation for host component tests.
+///
+/// This exists only for the `host-test` desktop boundary, where no kernel page
+/// allocator is present and `phys_to_virt` is the identity used by the tests. A
+/// bare-metal build never reaches it.
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+fn allocate_host_test_ram(request: HostRamRequest) -> Option<HostRam> {
+    use std::alloc::{Layout, alloc_zeroed};
+
+    let length = request.pages().get().checked_mul(PAGE_SIZE_4K)?;
+    let alignment = request
+        .physical_alignment()
+        .max(request.virtual_alignment());
+    let layout = Layout::from_size_align(length, alignment).ok()?;
+    // SAFETY: the layout is non-zero and valid; the returned pointer is the only
+    // owner of this allocation and is either handed to `StdRamOwner` below or
+    // released immediately, never published.
+    let address = unsafe { alloc_zeroed(layout) };
+    if address.is_null() {
+        return None;
+    }
+    let start = HostPhysAddr::from_usize(address as usize);
+    if request.physical_range().is_some_and(|range| {
+        // A desktop allocation cannot move to a requested physical window; the
+        // test domain publishes the address it really owns.
+        !range.contains_range(PhysAddrRange::from_start_size(start, length))
+    }) {
+        // SAFETY: this allocation was never published and is released with the
+        // layout that served it.
+        unsafe { std::alloc::dealloc(address, layout) };
+        return None;
+    }
+    // SAFETY: `start` is the address of the allocation `alloc_zeroed` just
+    // served, and the test domain maps virtual to physical identically, so both
+    // starts cover the same `length` bytes that allocation really holds.
+    // `length` is the requested pages only, and `StdRamOwner` is the sole owner
+    // of the allocation and releases nothing else.
+    Some(unsafe {
+        HostRam::new(
+            start,
+            HostVirtAddr::from_usize(address as usize),
+            length,
+            Box::new(StdRamOwner {
+                address: address as usize,
+                layout,
+            }),
+        )
+    })
+}
+
+/// Releases one desktop test allocation with the layout that served it.
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+struct StdRamOwner {
+    address: usize,
+    layout: std::alloc::Layout,
+}
+
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+impl Drop for StdRamOwner {
+    fn drop(&mut self) {
+        // SAFETY: this owner is the only owner of the allocation
+        // `allocate_host_test_ram` made with exactly this address and layout.
+        unsafe { std::alloc::dealloc(self.address as *mut u8, self.layout) };
     }
 }
 

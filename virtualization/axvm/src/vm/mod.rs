@@ -1,7 +1,8 @@
 //! Resource construction owned exclusively by the VM control task.
 
-use std::{alloc::Layout, boxed::Box, string::String, sync::Arc, vec::Vec};
+use std::{alloc::Layout, boxed::Box, num::NonZeroUsize, string::String, sync::Arc, vec::Vec};
 
+use ax_memory_addr::PAGE_SIZE_4K;
 use ax_std::os::arceos::sync::RawSpinLock;
 use axaddrspace::AddrSpace;
 use axdevice::{
@@ -15,8 +16,8 @@ use crate::{
     ax_err_type,
     boot::GuestBootDescription,
     config::{AxVMConfig, PhysCpuList},
-    guest_memory::{GuestRange, MappingLease, MemoryBacking},
-    host::{HostMemory, default_host, paging::virt_to_phys},
+    guest_memory::{GuestRange, MappingLease, RamBacking},
+    host::{HostMemory, default_host, paging::virt_to_phys, traits::HostRamRequest},
     layout::VmAddressLayout,
     vcpu::AxVCpu,
 };
@@ -343,14 +344,20 @@ impl AxVM {
         layout: Layout,
         guest: Option<GuestPhysAddr>,
     ) -> AxVmResult {
-        let backing = MemoryBacking::allocate(layout)?;
-        let host = virt_to_phys(backing.address());
+        let pages = NonZeroUsize::new(layout.size() / PAGE_SIZE_4K)
+            .filter(|_| layout.size().is_multiple_of(PAGE_SIZE_4K))
+            .ok_or_else(|| ax_err_type!(InvalidInput, "guest RAM size must be a page multiple"))?;
+        // The provider places and owns the block; this request only states the
+        // size and the alignment the configured region needs.
+        let alignment = layout.align().max(PAGE_SIZE_4K);
+        let request = HostRamRequest::new(pages, alignment, alignment, None)?;
+        let backing = RamBacking::allocate(request)?;
+        let host = backing.physical_start();
         let guest = guest.unwrap_or_else(|| host.as_usize().into());
         let flags =
             MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE | MappingFlags::USER;
         let lease = MappingLease::new(
             GuestRange::new(guest, layout.size())?,
-            host,
             flags,
             backing.clone(),
             0,
@@ -358,7 +365,7 @@ impl AxVM {
         self.resources
             .address_space
             .lock_irqsave()
-            .map_linear(guest, host, layout.size(), flags)
+            .map_linear(guest, lease.host, layout.size(), flags)
             .map_err(|error| AxVmError::from_addrspace("map allocated guest RAM", error))?;
         self.resources.memory_regions.push(VMMemoryRegion {
             gpa: guest,
@@ -380,20 +387,20 @@ impl AxVM {
             guest.ok_or_else(|| ax_err_type!(InvalidInput, "reserved memory GPA is required"))?;
         let host = HostPhysAddr::from(guest.as_usize());
         let virtual_address = default_host().phys_to_virt(host);
-        // SAFETY: MapReserved is the platform/configuration contract for RAM
-        // excluded from the host allocator for the lifetime of the monitor.
-        // Updates of passthrough resources require a separate DMA quiet proof.
+        // SAFETY: both starts describe the same configured range, which this
+        // legacy branch still takes from the MapReserved configuration contract
+        // for RAM excluded from the host allocator: `host` is the configured
+        // guest address and `virtual_address` its host direct view, `size` is the
+        // configured region length, and `ReservedRam` pins that claim as the
+        // caller's lifetime owner. This proves neither ownership nor
+        // authorization for guest RAM, does not widen the claimed range, and
+        // updates of passthrough resources still require a separate DMA quiet
+        // proof; the named RAM schema and platform grant removes this branch.
         let backing = unsafe {
-            MemoryBacking::reserved(virtual_address, layout.size(), Arc::new(ReservedRam))
+            RamBacking::legacy_reserved(host, virtual_address, layout.size(), Arc::new(ReservedRam))
         };
         let flags = flags | MappingFlags::USER;
-        let lease = MappingLease::new(
-            GuestRange::new(guest, layout.size())?,
-            host,
-            flags,
-            backing,
-            0,
-        )?;
+        let lease = MappingLease::new(GuestRange::new(guest, layout.size())?, flags, backing, 0)?;
         self.resources
             .address_space
             .lock_irqsave()
@@ -417,53 +424,157 @@ impl AxVM {
         Ok(layout)
     }
 
+    /// Copies boot-time bytes into RAM that a published lease already owns.
+    ///
+    /// The whole range is resolved before anything is written, so a hole, an
+    /// MMIO mapping or an overflowing length cannot leave a partially loaded
+    /// image behind. Each piece is copied through its own lease, which also
+    /// covers a run whose guest addresses are contiguous but whose backing is
+    /// not.
     pub(crate) fn write_to_guest(&mut self, guest: GuestPhysAddr, input: &[u8]) -> AxVmResult {
-        let address_space = self.resources.address_space.lock_irqsave();
-        copy_owner_memory(&address_space, guest, input.len(), |offset, address| {
-            // SAFETY: the owner is loading unpublished RAM and retains its
-            // allocation. No Rust reference to guest memory escapes this call.
-            unsafe { address.write_volatile(input[offset]) };
-        })?;
-        // Images may span non-contiguous RAM; each translated page is cleaned.
-        let mut offset = 0;
-        while offset < input.len() {
-            let address = address_space
-                .translate(guest + offset)
-                .ok_or_else(|| ax_err_type!(InvalidInput, "unmapped guest image"))?;
-            let count = (0x1000 - address.as_usize() % 0x1000).min(input.len() - offset);
-            crate::arch::current::make_guest_memory_visible(
-                default_host().phys_to_virt(address),
-                count,
-            );
-            offset += count;
-        }
-        Ok(())
+        copy_ram_leases(&self.resources.memory_leases, guest, input)
     }
 }
 
-struct ReservedRam;
-
-fn copy_owner_memory(
-    space: &AddrSpace<ArchNestedPageTable>,
-    start: GuestPhysAddr,
-    length: usize,
-    mut copy: impl FnMut(usize, *mut u8),
-) -> AxVmResult {
-    start
-        .as_usize()
-        .checked_add(length)
-        .ok_or_else(|| ax_err_type!(InvalidInput, "guest copy range overflows"))?;
-    let mut offset = 0;
-    while offset < length {
-        let address = space
-            .translate(start + offset)
-            .ok_or_else(|| ax_err_type!(InvalidInput, "unmapped guest copy"))?;
-        let count = (0x1000 - address.as_usize() % 0x1000).min(length - offset);
-        let pointer = default_host().phys_to_virt(address).as_mut_ptr();
-        for index in 0..count {
-            copy(offset + index, pointer.wrapping_add(index));
+/// Copies one boot image into the RAM owned by `leases`.
+///
+/// The preflight in [`resolve_ram_copy`] runs to completion first, so a rejected
+/// range leaves every lease byte as it was.
+fn copy_ram_leases(leases: &[MappingLease], guest: GuestPhysAddr, input: &[u8]) -> AxVmResult {
+    let extents = resolve_ram_copy(leases, guest, input.len())?;
+    for extent in extents {
+        let address = extent.host.as_mut_ptr();
+        for index in 0..extent.count {
+            // SAFETY: `resolve_ram_copy` proved that this piece is writable guest
+            // RAM inside one retained lease, so the host bytes exist, are byte
+            // aligned and stay valid while the lease is held. No Rust reference to
+            // guest memory is created; the only slice is the caller-owned input.
+            unsafe {
+                address
+                    .add(index)
+                    .write_volatile(input[extent.source + index])
+            };
         }
-        offset += count;
+        // A guest may read this image with caches off, so release the lines of
+        // exactly the bytes this lease received.
+        crate::arch::current::make_guest_memory_visible(extent.host, extent.count);
     }
     Ok(())
+}
+
+/// Resolves one guest copy into ordered pieces of writable RAM leases.
+fn resolve_ram_copy(
+    leases: &[MappingLease],
+    guest: GuestPhysAddr,
+    length: usize,
+) -> AxVmResult<Vec<RamExtent>> {
+    let start = guest.as_usize();
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| ax_err_type!(InvalidInput, "guest copy range overflows"))?;
+    let mut extents = Vec::new();
+    let mut cursor = start;
+    while cursor < end {
+        let lease = leases
+            .iter()
+            .find(|lease| {
+                let lease_start = lease.range.start.as_usize();
+                cursor >= lease_start && cursor - lease_start < lease.range.length
+            })
+            .ok_or_else(|| ax_err_type!(InvalidInput, "guest copy is not backed by RAM"))?;
+        if !lease.flags.contains(MappingFlags::WRITE) {
+            return Err(ax_err_type!(
+                BadState,
+                "guest copy target RAM is not writable"
+            ));
+        }
+        let offset = cursor - lease.range.start.as_usize();
+        let count = (lease.range.length - offset).min(end - cursor);
+        let host = lease
+            .host_virtual_extent(offset, count)
+            .ok_or_else(|| ax_err_type!(InvalidData, "guest copy exceeds its RAM backing"))?;
+        extents.push(RamExtent {
+            host,
+            source: cursor - start,
+            count,
+        });
+        cursor += count;
+    }
+    Ok(extents)
+}
+
+/// One piece of a boot copy: host destination, input offset and byte count.
+struct RamExtent {
+    host: HostVirtAddr,
+    source: usize,
+    count: usize,
+}
+
+/// Placeholder lifetime owner of the legacy reserved-memory branch.
+///
+/// It carries no allocation and proves nothing about the configured range. The
+/// named RAM schema and platform grant replaces this branch.
+struct ReservedRam;
+
+// The copy preflight needs real host-provided RAM leases, which only the same
+// boundary that serves `HostRam` can allocate.
+#[cfg(all(test, feature = "host-test", not(target_os = "none")))]
+mod tests {
+    use std::vec;
+
+    use super::*;
+    use crate::guest_memory::DecodeMemory;
+
+    const PAGE: usize = PAGE_SIZE_4K;
+    const BASE: usize = 0x1000_0000;
+
+    fn writable() -> MappingFlags {
+        MappingFlags::READ | MappingFlags::WRITE
+    }
+
+    fn ram_lease(gpa: usize, flags: MappingFlags) -> MappingLease {
+        MappingLease::allocate(
+            GuestRange::new(GuestPhysAddr::from(gpa), PAGE).expect("page-aligned RAM range"),
+            flags,
+        )
+        .expect("host-provided guest RAM")
+    }
+
+    /// Reads one guest byte through the leases instead of a translation.
+    fn guest_byte(leases: &[MappingLease], gpa: usize) -> u8 {
+        DecodeMemory::new(leases.to_vec())
+            .read_byte(GuestPhysAddr::from(gpa))
+            .expect("lease-backed guest byte")
+    }
+
+    #[test]
+    fn boot_copy_splits_across_backings_and_keeps_earlier_bytes_when_the_rest_is_rejected() {
+        let first = ram_lease(BASE, writable());
+        let second = ram_lease(BASE + PAGE, writable());
+        let both = [first.clone(), second.clone()];
+
+        // Two adjacent guest pages served by two different backings: each half
+        // must reach its own lease from the matching input offset.
+        let mut image = vec![0x11u8; PAGE];
+        image.extend(vec![0x22u8; PAGE]);
+        copy_ram_leases(&both, GuestPhysAddr::from(BASE), &image)
+            .expect("copy across two backings");
+        assert_eq!(guest_byte(&both, BASE), 0x11);
+        assert_eq!(guest_byte(&both, BASE + PAGE), 0x22);
+
+        // A hole after the first page is rejected before the first byte moves.
+        let image = vec![0x33u8; PAGE];
+        let start = BASE + PAGE / 2;
+        assert!(copy_ram_leases(&[first.clone()], GuestPhysAddr::from(start), &image).is_err());
+        assert_eq!(guest_byte(&[first.clone()], start), 0x11);
+        assert_eq!(guest_byte(&[first.clone()], BASE + PAGE - 1), 0x11);
+
+        // A read-only second page is rejected the same way, so the writable
+        // prefix keeps its bytes as well.
+        let read_only = ram_lease(BASE + PAGE, MappingFlags::READ);
+        let blocked = [first.clone(), read_only];
+        let image = vec![0x44u8; PAGE];
+        assert!(copy_ram_leases(&blocked, GuestPhysAddr::from(start), &image).is_err());
+        assert_eq!(guest_byte(&blocked, start), 0x11);
+    }
 }
