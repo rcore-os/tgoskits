@@ -374,6 +374,7 @@ fn switch_direct_map_run(
     let mut spare: Option<Vec<NonCacheableRecord>> = None;
     for _ in 0..NON_CACHEABLE_RESERVE_ATTEMPTS {
         let (outcome, replaced) = {
+            let mut replaced = None;
             let mut aspace = kernel_aspace().lock_irqsave();
             let expected_flags = match direction {
                 SwitchDirection::ToNonCacheable => DIRECT_MAP_WRITE_BACK_FLAGS,

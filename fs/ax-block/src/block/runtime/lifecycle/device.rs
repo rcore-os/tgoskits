@@ -935,7 +935,7 @@ impl InstallUpdateTransaction {
                         .candidates
                         .iter()
                         .chain(self.prepared_hctxs.iter().map(|prepared| prepared.hctx()))
-                        .any(|published| !published.dma().same_scope(hctx.dma()));
+                        .any(|published| !published.dma().same_scope(hctx.hctx().dma()));
                     self.prepared_hctxs.push(hctx);
                     if foreign_scope {
                         // The rejected queue is never published, so the device
