@@ -1,12 +1,13 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     fmt,
+    num::NonZeroUsize,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_alloc::{UsageKind, global_allocator};
+use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
 use ax_hal::{
-    mem::{phys_to_virt, virt_to_phys},
+    mem::phys_to_virt,
     paging::{MappingFlags, PageTable, PageTableEntry, PagingError},
 };
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr};
@@ -160,16 +161,19 @@ impl KernelVirtualAllocationBackend {
 }
 
 fn alloc_frame(zeroed: bool, usage: UsageKind) -> Option<PhysAddr> {
-    let vaddr = VirtAddr::from(
-        global_allocator()
-            .alloc_pages(1, PAGE_SIZE_4K, usage)
-            .ok()?,
-    );
+    let request = PageRequest::contiguous(NonZeroUsize::MIN, usage);
+    let mut pages = global_allocator().allocate_pages(request).ok()?;
     if zeroed {
-        unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, PAGE_SIZE_4K) };
+        pages.zero();
     }
-    let paddr = virt_to_phys(vaddr);
-    Some(paddr)
+    // A one-page contiguous request is always served by one real block. The
+    // PTE and `KernelVirtualFrameSet` owners below record only the physical
+    // frame and release it at their existing retirement points, so the block
+    // moves into a raw segment instead of staying an owner here.
+    let Ok(segment) = pages.into_raw_contiguous() else {
+        return None;
+    };
+    Some(segment.physical_start)
 }
 
 pub(crate) fn dealloc_frame(frame: PhysAddr) {
@@ -177,8 +181,27 @@ pub(crate) fn dealloc_frame(frame: PhysAddr) {
 }
 
 fn dealloc_frame_with_usage(frame: PhysAddr, usage: UsageKind) {
-    let vaddr = phys_to_virt(frame);
-    global_allocator().dealloc_pages(vaddr.as_usize(), 1, usage);
+    // `alloc_frame` transfers every frame as a raw single-page segment, so the
+    // original block, its direct-map alias and its requested page count are
+    // restored here rather than guessed from a different allocation.
+    let segment = PageSegment {
+        physical_start: frame,
+        virtual_start: phys_to_virt(frame),
+        page_count: NonZeroUsize::MIN,
+    };
+    // SAFETY: `frame` is the physical start of a one-page segment that
+    // `alloc_frame` handed to this address space, and `phys_to_virt` restores
+    // that segment's permanent direct-map virtual start. Every caller keeps the
+    // existing retirement order: a never-published frame goes through
+    // `remap_frame_or_dealloc`, published frames are released by `TlbGather`
+    // only after confirmed local and remote invalidation, and
+    // `KernelVirtualFrameSet` releases its frames once the last metadata
+    // reference is gone after the allocation's PTEs were detached. No reference
+    // into the page is live at those points, and the page count stays one,
+    // matching the request in `alloc_frame`.
+    unsafe {
+        global_allocator().release_raw_contiguous(segment, usage);
+    }
 }
 
 impl Backend {
