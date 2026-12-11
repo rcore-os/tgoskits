@@ -491,7 +491,8 @@ impl DirNode {
                 // would create a new empty page cache for the link, losing the
                 // file content.
                 let user_data = node.user_data().clone();
-                *entry.user_data() = user_data;
+                let replaced = mem::replace(&mut *entry.user_data(), user_data);
+                drop(replaced);
                 drop(self.insert_cache(name.to_owned(), entry.clone()));
             })
     }
@@ -546,18 +547,13 @@ impl DirNode {
     }
 
     fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
-        let user_data = {
-            let mut source_data = source.user_data();
-            let transferred = mem::take(source_data.deref_mut());
-            if let Some(links) = transferred.get::<crate::DentryLinks>() {
-                source_data.insert_shared(links);
-            }
-            transferred
-        };
+        // An open pre-rename dentry must keep its cache owner and link state.
+        let user_data = source.user_data().clone();
         if let Some(links) = user_data.get::<crate::DentryLinks>() {
             links.adopt_origin(destination);
         }
-        *destination.user_data().deref_mut() = user_data;
+        let replaced = mem::replace(destination.user_data().deref_mut(), user_data);
+        drop(replaced);
         if let (Ok(source_dir), Ok(destination_dir)) = (source.as_dir(), destination.as_dir()) {
             // Child entries retain parent references and must be looked up
             // again, but the mountpoint belongs to the moved directory.

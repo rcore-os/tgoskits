@@ -2,7 +2,7 @@ use core::{
     cmp::min,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
-use std::{println, sync::Arc, thread, time::Duration, vec::Vec};
+use std::{boxed::Box, println, sync::Arc, thread, time::Duration, vec::Vec};
 
 use ax_std::os::arceos::{
     api::{
@@ -17,10 +17,14 @@ use ax_std::os::arceos::{
         ax_ipi,
         ax_ipi::IpiNotification,
     },
-    task::{sync::WaitQueue, time::MonotonicDeadline},
+    task::{
+        sync::WaitQueue,
+        time::{MonotonicDeadline, timer::register_kernel_timer},
+    },
 };
 
 const MAX_SENDER_CPUS: usize = 3;
+const LOCAL_TIMER_DELAY: Duration = Duration::from_millis(20);
 const POST_IPI_WAITER_COUNT: usize = 16;
 const POST_IPI_SHARED_DEADLINE: Duration = Duration::from_millis(500);
 const POST_IPI_PROGRESS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -54,6 +58,25 @@ fn pin_current_to_cpu(cpu_id: usize) {
         this_cpu_id(),
         cpu_id,
         "task did not migrate to CPU {cpu_id}"
+    );
+}
+
+fn verify_local_timer(cpu_id: usize) {
+    pin_current_to_cpu(cpu_id);
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::clone(&callbacks);
+    let deadline = MonotonicDeadline::from_duration(ax_monotonic_time() + LOCAL_TIMER_DELAY);
+    register_kernel_timer(
+        deadline,
+        Box::new(move |_| {
+            assert_eq!(this_cpu_id(), cpu_id, "timer ran on the wrong CPU");
+            completed.store(1, Ordering::Release);
+        }),
+    )
+    .expect("failed to register local timer");
+    assert!(
+        wait_for_counter_or_stall(&callbacks, 1),
+        "local timer callback did not run on CPU {cpu_id}"
     );
 }
 
@@ -403,15 +426,15 @@ pub fn run() -> crate::TestResult {
     let cpu_num = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
     assert!(cpu_num >= 2, "IPI contract requires SMP >= 2");
 
-    // Hard-IRQ delivery alone does not prove that each online CPU can run a
-    // normal scheduled task. Keep both halves of the former online-CPU check.
+    // The pinned workers exercise each CPU's clockevent and timer service
+    // before testing remote hard-IRQ callbacks independently.
     let workers = (0..cpu_num)
-        .map(|cpu| thread::spawn(move || pin_current_to_cpu(cpu)))
+        .map(|cpu| thread::spawn(move || verify_local_timer(cpu)))
         .collect::<Vec<_>>();
     for worker in workers {
         worker
             .join()
-            .expect("every online CPU must run a normal task");
+            .expect("every online CPU must service a local timer");
     }
     pin_current_to_cpu(0);
     for destination in 1..cpu_num {
@@ -431,7 +454,9 @@ pub fn run() -> crate::TestResult {
             "every online remote CPU must acknowledge its call"
         );
     }
-    println!("task_ipi: verified normal tasks and hard calls across {cpu_num} online CPUs");
+    println!(
+        "task_ipi: verified local timer callbacks and hard calls across {cpu_num} online CPUs"
+    );
     let target_cpu = cpu_num - 1;
     let sender_cpus = (0..target_cpu)
         .take(min(MAX_SENDER_CPUS, cpu_num - 1))
