@@ -85,6 +85,7 @@ fn raw_lock<T>(lock: &RawSpinLock<T>) -> RawSpinLockUnpinnedGuard<'_, T> {
 const PCI_INTX_LINES: usize = 4;
 
 #[cfg(any(
+    feature = "arm-smmu-v3",
     feature = "ahci",
     feature = "intel-net",
     feature = "nvme",
@@ -96,7 +97,7 @@ const PCI_INTX_LINES: usize = 4;
 pub(crate) fn device_dma(info: PciInfo, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
     #[cfg(feature = "arm-smmu-v3")]
     if info.iommu.is_some() {
-        return bound_dma_with_coherency(info.address, dma_mask, dma_coherency(info));
+        return Ok(requester_dma(info)?.capability_with_mask(dma_mask));
     }
     if info.iommu.is_some() {
         return Err(OnProbeError::other(format!(
@@ -111,58 +112,151 @@ pub(crate) fn device_dma(info: PciInfo, dma_mask: u64) -> Result<DeviceDma, OnPr
     )))
 }
 
+/// One published DMA binding of a translated PCI requester.
+///
+/// The record keeps the domain instance the requester was bound to, the IOVA
+/// allocator shared by every capability and MSI lease of the function, and the
+/// capability published first. Later requests derive their capability from
+/// that one, so a requester never claims two DMA devices.
 #[cfg(feature = "arm-smmu-v3")]
-static IOMMU_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<iommu_dma::IommuDma>>> =
+struct PciRequesterDma {
+    /// Firmware route and coherency this binding was published for.
+    info: PciInfo,
+    /// Domain instance that owns this requester's translations.
+    domain: Arc<dyn rdif_iommu::IommuDomain>,
+    /// IOVA allocator and mapping backend shared inside the requester.
+    backend: Arc<iommu_dma::IommuDma>,
+    /// First published capability; every later request derives from it.
+    capability: DeviceDma,
+}
+
+#[cfg(feature = "arm-smmu-v3")]
+impl PciRequesterDma {
+    /// Restricts the published capability to `dma_mask`.
+    ///
+    /// The published capability carries no address mask because the IOVA
+    /// aperture of the bound domain already bounds every allocation, so a mask
+    /// tightens one capability instead of naming a second device.
+    fn capability_with_mask(&self, dma_mask: u64) -> DeviceDma {
+        self.capability
+            .with_constraints(dma_api::DmaConstraints::new(dma_mask))
+    }
+
+    /// Rejects a request that describes a different device than this binding.
+    ///
+    /// `domain` is the domain the registry binds to the requester right now.
+    /// The record's own reference is never accepted as that evidence.
+    fn verify(
+        &self,
+        info: PciInfo,
+        domain: &Arc<dyn rdif_iommu::IommuDomain>,
+    ) -> Result<(), OnProbeError> {
+        if info.iommu != self.info.iommu {
+            return Err(OnProbeError::other(format!(
+                "PCI endpoint {} requested DMA for a different firmware IOMMU route",
+                info.address
+            )));
+        }
+        if dma_coherency(info) != self.capability.info().coherency() {
+            return Err(OnProbeError::other(format!(
+                "PCI endpoint {} requested DMA with a different coherency",
+                info.address
+            )));
+        }
+        self.owns_domain(info.address, domain)
+    }
+
+    /// Rejects a record that no longer owns the requester's live domain.
+    fn owns_domain(
+        &self,
+        address: PciAddress,
+        domain: &Arc<dyn rdif_iommu::IommuDomain>,
+    ) -> Result<(), OnProbeError> {
+        if !Arc::ptr_eq(domain, &self.domain) {
+            return Err(OnProbeError::other(format!(
+                "PCI endpoint {address} is bound to a different IOMMU domain than its DMA record"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Returns the domain the registry binds to `address` right now.
+///
+/// Records are published and revalidated against this answer, never against a
+/// historical reference. The registry only appends bindings, and PCI discovery
+/// serializes probes, so a missing entry means the requester has no live
+/// binding to publish a capability for.
+#[cfg(feature = "arm-smmu-v3")]
+fn bound_domain(address: PciAddress) -> Result<Arc<dyn rdif_iommu::IommuDomain>, OnProbeError> {
+    rdrive::probe::pci::bound_iommu_domain(address).ok_or_else(|| {
+        OnProbeError::other(format!("PCI endpoint {address} has no bound IOMMU domain"))
+    })
+}
+
+#[cfg(feature = "arm-smmu-v3")]
+static IOMMU_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<PciRequesterDma>>> =
     RawSpinLock::new(BTreeMap::new());
 
+/// Returns the published binding of `info`, publishing it on first use.
+///
+/// The record is built under the map lock and becomes reachable only through
+/// the map, so a failed construction leaves neither a half-built candidate nor
+/// a second domain instance behind for another requester to observe.
 #[cfg(feature = "arm-smmu-v3")]
-fn iommu_backend(address: PciAddress) -> Result<Arc<iommu_dma::IommuDma>, OnProbeError> {
-    let mut backends = raw_lock(&IOMMU_DMA);
-    if let Some(backend) = backends.get(&address) {
-        return Ok(backend.clone());
+fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
+    let address = info.address;
+    if info.iommu.is_none() {
+        return Err(OnProbeError::other(format!(
+            "PCI endpoint {address} has no firmware IOMMU route for a translated DMA binding"
+        )));
     }
-    let domain = rdrive::probe::pci::bound_iommu_domain(address).ok_or_else(|| {
-        OnProbeError::other(format!("PCI endpoint {address} has no bound IOMMU domain"))
-    })?;
-    let backend = Arc::new(iommu_dma::IommuDma::new(domain));
-    backends.insert(address, backend.clone());
-    Ok(backend)
+    // Resolve the live binding before taking the record lock, so revalidating a
+    // published record never nests another registry lookup inside it.
+    let domain = bound_domain(address)?;
+    let mut bindings = raw_lock(&IOMMU_DMA);
+    if let Some(binding) = bindings.get(&address) {
+        binding.verify(info, &domain)?;
+        return Ok(binding.clone());
+    }
+    let backend = Arc::new(iommu_dma::IommuDma::new(domain.clone()));
+    let capability = backend
+        .device(dma_api::DmaDeviceInfo::new(
+            backend.domain_id(),
+            dma_coherency(info),
+            dma_api::DmaConstraints::new(u64::MAX),
+        ))
+        .map_err(|err| OnProbeError::other(format!("PCI DMA backend failed: {err}")))?;
+    let binding = Arc::new(PciRequesterDma {
+        info,
+        domain,
+        backend,
+        capability,
+    });
+    bindings.insert(address, binding.clone());
+    Ok(binding)
 }
 
+/// Shares the IOVA backend of `info` with its MSI-X doorbell mappings.
 #[cfg(feature = "arm-smmu-v3")]
-fn bound_dma_with_coherency(
-    address: PciAddress,
-    mask: u64,
-    coherency: DmaCoherency,
-) -> Result<DeviceDma, OnProbeError> {
-    let backend = iommu_backend(address)?;
-    let info = dma_api::DmaDeviceInfo::new(
-        backend.domain_id(),
-        coherency,
-        dma_api::DmaConstraints::new(mask),
-    );
-    backend
-        .device(info)
-        .map_err(|err| OnProbeError::other(format!("PCI DMA backend failed: {err}")))
+pub(crate) fn iommu_backend(info: PciInfo) -> Result<Arc<iommu_dma::IommuDma>, OnProbeError> {
+    Ok(requester_dma(info)?.backend.clone())
 }
 
-/// Returns the DMA capability already bound to a PCI requester.
+/// Returns the DMA capability already published for a PCI requester.
+///
+/// This entry serves diagnostics and tests: it reads the published binding and
+/// never creates one. The record must still own the domain the registry binds
+/// to `address`, so a requester that lost or changed its binding cannot keep
+/// using a historical capability.
 #[cfg(feature = "arm-smmu-v3")]
 pub fn bound_dma(address: PciAddress, mask: u64) -> Result<DeviceDma, OnProbeError> {
-    bound_dma_with_coherency(address, mask, DmaCoherency::Coherent)
-}
-
-#[cfg(feature = "arm-smmu-v3")]
-pub(crate) fn dma_for_info(info: dma_api::DmaDeviceInfo) -> Result<DeviceDma, dma_api::DmaError> {
-    let backend = raw_lock(&IOMMU_DMA)
-        .values()
-        .find(|backend| backend.domain_id() == info.domain())
-        .cloned()
-        .ok_or(dma_api::DmaError::DomainMismatch {
-            requested: info.domain(),
-            backend: dma_api::DmaDomainId::Direct,
-        })?;
-    backend.device(info)
+    let domain = bound_domain(address)?;
+    let binding = raw_lock(&IOMMU_DMA).get(&address).cloned().ok_or_else(|| {
+        OnProbeError::other(format!("PCI endpoint {address} has no bound DMA backend"))
+    })?;
+    binding.owns_domain(address, &domain)?;
+    Ok(binding.capability_with_mask(mask))
 }
 
 /// Diagnostics for translated PCI requesters that have acquired a DMA backend.
@@ -170,7 +264,7 @@ pub(crate) fn dma_for_info(info: dma_api::DmaDeviceInfo) -> Result<DeviceDma, dm
 pub fn bound_pci_endpoints() -> Vec<(PciAddress, dma_api::DmaDomainId)> {
     raw_lock(&IOMMU_DMA)
         .iter()
-        .map(|(address, backend)| (*address, backend.domain_id()))
+        .map(|(address, binding)| (*address, binding.capability.info().domain()))
         .collect()
 }
 
@@ -216,6 +310,7 @@ pub fn iommu_drain_faults(address: PciAddress) -> Result<Vec<PciIommuFault>, OnP
 pub use testdev::iommu_testdev_endpoint;
 
 #[cfg(any(
+    feature = "arm-smmu-v3",
     feature = "ahci",
     feature = "intel-net",
     feature = "nvme",

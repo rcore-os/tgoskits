@@ -90,7 +90,7 @@ impl PciIrqLease {
                     })?;
                     #[cfg(feature = "arm-smmu-v3")]
                     let message = if info.iommu.is_some() {
-                        let mapping = super::iommu_backend(info.address)?
+                        let mapping = super::iommu_backend(info)?
                             .map_mmio_page(message.address)
                             .map_err(|err| {
                                 OnProbeError::other(format!(
