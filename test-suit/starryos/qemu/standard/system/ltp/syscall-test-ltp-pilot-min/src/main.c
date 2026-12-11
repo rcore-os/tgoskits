@@ -16,13 +16,8 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/inotify.h>
-#include <sys/xattr.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-
-#ifndef STATX_BASIC_STATS
-#define STATX_BASIC_STATS 0x000007ffU
-#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -75,21 +70,12 @@ static void expect_ret_errno(const char *name, long ret, int expected)
     CHECK(ret == -1 && errno == expected, name);
 }
 
-struct test_file_handle {
-    unsigned int handle_bytes;
-    int handle_type;
-    unsigned char f_handle[8];
-};
-
 static void test_pathmax_min(void)
 {
     char *path = make_long_path();
     struct stat st;
     struct statfs sfs;
     int ifd;
-#ifdef SYS_statx
-    long statx_buf[64];
-#endif
 
     printf("[TEST] PATH_MAX minimal conformance\n");
     CHECK(path != NULL, "allocate PATH_MAX test path");
@@ -99,21 +85,6 @@ static void test_pathmax_min(void)
 
     errno = 0;
     expect_path_errno("stat long path -> ENAMETOOLONG", stat(path, &st), ENAMETOOLONG);
-#ifdef SYS_statx
-    errno = 0;
-    expect_path_errno("statx long path -> ENAMETOOLONG",
-                      syscall(SYS_statx, AT_FDCWD, path, 0, STATX_BASIC_STATS, statx_buf),
-                      ENAMETOOLONG);
-#endif
-    errno = 0;
-    expect_path_errno("access long path -> ENAMETOOLONG", access(path, F_OK), ENAMETOOLONG);
-    errno = 0;
-    expect_path_errno("chdir long path -> ENAMETOOLONG", chdir(path), ENAMETOOLONG);
-    errno = 0;
-    expect_path_errno("openat long path -> ENAMETOOLONG", openat(AT_FDCWD, path, O_RDONLY),
-                      ENAMETOOLONG);
-    errno = 0;
-    expect_path_errno("chroot long path -> ENAMETOOLONG", chroot(path), ENAMETOOLONG);
 
     ifd = inotify_init1(IN_CLOEXEC);
     CHECK(ifd >= 0, "inotify setup fd");
@@ -130,29 +101,6 @@ static void test_pathmax_min(void)
 
     errno = 0;
     expect_ret_errno("statfs long path -> ENAMETOOLONG", statfs(path, &sfs),
-                     ENAMETOOLONG);
-
-#ifdef SYS_name_to_handle_at
-    {
-        struct test_file_handle handle = {
-            .handle_bytes = sizeof(handle.f_handle),
-        };
-        int mount_id = -1;
-
-        errno = 0;
-        expect_ret_errno("name_to_handle_at long path -> ENAMETOOLONG",
-                         syscall(SYS_name_to_handle_at, AT_FDCWD, path, &handle,
-                                 &mount_id, 0),
-                         ENAMETOOLONG);
-    }
-#endif
-
-    errno = 0;
-    expect_ret_errno("getxattr long path -> ENAMETOOLONG",
-                     getxattr(path, "user.test", NULL, 0), ENAMETOOLONG);
-
-    errno = 0;
-    expect_ret_errno("truncate long path -> ENAMETOOLONG", truncate(path, 0),
                      ENAMETOOLONG);
 
     free(path);

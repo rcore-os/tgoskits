@@ -157,7 +157,6 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/select.h>
 #include <unistd.h>
 
@@ -181,58 +180,6 @@ static int make_tcp_sock(void)
         printf("  NOTE | helper: socket(STREAM) failed: %s\n", strerror(errno));
     }
     return fd;
-}
-
-static void test_socket_type_errors(void)
-{
-    const int unknown_socket_flag = 1 << 8;
-    long ret;
-
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_PACKET + 1, 0)), EINVAL,
-              "socket rejects a type at Linux SOCK_MAX");
-    if (ret >= 0) close((int)ret);
-
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX,
-                             SOCK_STREAM | unknown_socket_flag, 0)),
-              EINVAL, "socket rejects unknown type flag bits");
-    if (ret >= 0) close((int)ret);
-
-    CHECK_ERR(socket(AF_UNIX, SOCK_RDM, 0), ESOCKTNOSUPPORT,
-              "socket(AF_UNIX, SOCK_RDM) returns ESOCKTNOSUPPORT");
-}
-
-static void test_unix_socket_protocols(void)
-{
-    const int protocols[] = {0, PF_UNIX};
-    long ret;
-
-    /* Linux also accepts PF_UNIX as a legacy protocol number. */
-    for (size_t i = 0; i < sizeof(protocols) / sizeof(protocols[0]); i++) {
-        printf("  Unix socket protocol=%d\n", protocols[i]);
-        ret = syscall(SYS_socket, AF_UNIX, SOCK_STREAM, protocols[i]);
-        CHECK(ret >= 0, "create Unix stream with a supported protocol");
-        if (ret >= 0) close((int)ret);
-
-        int pair[2] = {-1, -1};
-        ret = syscall(SYS_socketpair, AF_UNIX, SOCK_DGRAM, protocols[i], pair);
-        CHECK(ret == 0, "create Unix datagram pair with a supported protocol");
-        if (ret == 0) {
-            char received = 0;
-            CHECK_RET(send(pair[0], "p", 1, 0), 1, "send through Unix datagram pair");
-            CHECK_RET(recv(pair[1], &received, 1, MSG_DONTWAIT), 1,
-                      "receive through Unix datagram pair");
-            CHECK(received == 'p', "Unix datagram pair preserves payload");
-            close(pair[0]);
-            close(pair[1]);
-        }
-    }
-
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_STREAM, IPPROTO_TCP)),
-              EPROTONOSUPPORT, "Unix socket rejects an unsupported protocol");
-    if (ret >= 0) close((int)ret);
-    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_RDM, IPPROTO_TCP)),
-              EPROTONOSUPPORT, "Unix protocol validation precedes unsupported type");
-    if (ret >= 0) close((int)ret);
 }
 
 static int wait_readable(int fd, int timeout_ms)
@@ -1345,8 +1292,6 @@ int main(void)
 {
     TEST_START("socket-dataplane");
 
-    test_socket_type_errors();
-    test_unix_socket_protocols();
 
     /* ---- sendto (15) ---- */
     test_s1_sendto_udp_basic();

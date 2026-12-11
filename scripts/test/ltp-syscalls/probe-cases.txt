@@ -21,9 +21,11 @@ cap_bounds
 capget01
 capget02
 capset02
+chdir04
 check_keepcaps01
 chmod01
 chown05
+chroot03
 clock_getres01
 clock_gettime01
 clock_nanosleep01
@@ -246,6 +248,7 @@ msgsnd02
 msync01
 msync02
 msync03
+name_to_handle_at02
 nanosleep01
 nanosleep02
 nanosleep04
@@ -261,6 +264,7 @@ openat201
 openat202
 openat203
 pause01
+pause02
 perf_event_open01
 perf_event_open02
 perf_event_open03

@@ -1,5 +1,20 @@
 # Starry syscall 测试续迁记录
 
+## 信号、套接字和文件路径
+
+基于 `dev 472d5f4ced` 加入 `chdir04`、`chroot03`、`connect01`、
+`name_to_handle_at02`、`pause02`、`socket01`。固定 LTP 20260529 在 x86_64、
+AArch64、RISC-V 和 LoongArch 分别达到同一组断言门槛，依次为 3、5、7、9、1、9 TPASS。
+
+`name_to_handle_at02` 修复前 7 项通过、2 项失败，修复后 9 项通过。
+`connect01` 修复前在连接 `0.0.0.0` 的准备步骤中断，修复后 7 项通过。
+连接准备完成后，`recvfrom01`、`sendmsg01` 和 `sendto01` 仍有其他断言失败。
+`getrlimit03` 在 LoongArch 所选旧入口仍返回 `ENOSYS`，原生测试继续验证旧入口。
+
+本轮撤下 3 个原生程序，并迁出 3 个混合程序的同入口断言。
+完整 x86_64 system 通过 457/457，其中 265 个正式 LTP 均已执行并通过。
+共同清单 262 项。原测试退出的参数和组合见 [迁移账本](migration.csv)。
+
 ## 剩余 C 程序续迁
 
 以 `dev 246a04a8f6` 为基准，从 200 个原生 C 程序中继续迁移。撤下 4 个程序，

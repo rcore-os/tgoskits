@@ -8,8 +8,10 @@ bind03
 bpf_map01
 capget02
 capset02
+chdir04
 chmod01
 chown05
+chroot03
 clock_gettime01
 clock_nanosleep04
 clock_settime01
@@ -23,6 +25,7 @@ clone07
 clone302
 close01
 close_range02
+connect01
 copy_file_range01
 delete_module02
 dup201
@@ -133,6 +136,7 @@ msgrcv07
 msgsnd02
 msync01
 msync02
+name_to_handle_at02
 nanosleep02
 open06
 open07
@@ -140,6 +144,7 @@ open11
 open_tree01
 openat01
 openat203
+pause02
 personality01
 pidfd_getfd02
 pidfd_open01
@@ -213,6 +218,7 @@ sigaction02
 sigaltstack01
 signalfd01
 sigsuspend01
+socket01
 socketpair02
 splice01
 statx12
