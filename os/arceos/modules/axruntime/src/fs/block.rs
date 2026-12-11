@@ -337,12 +337,10 @@ pub(super) fn init(bootargs: Option<&str>) {
     axfs_backends::register_vfat().expect("register the VFAT backend before disk discovery");
 
     ONLINE_BLOCK_CPUS.store(1, Ordering::Release);
-    ax_block::os::install_dma_device_resolver(ax_driver::dma_device_for_info);
     ax_fs_ng::os::install(
         &TIME_PROVIDER,
         &PAGE_PROVIDER,
         &TASK_OPS,
-        axklib::dma::op(),
         irq_registrar(),
         None,
     );
