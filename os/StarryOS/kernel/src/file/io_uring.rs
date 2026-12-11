@@ -70,8 +70,9 @@ struct RingMemory {
 impl RingMemory {
     fn new(size: usize) -> StarryResult<Self> {
         let size = align_up_4k(size);
-        // A ring smaller than one page has no pages to request, and the
-        // allocator refuses an empty request exactly as it did before.
+        // Only a zero-length ring has no pages to request: any positive size was
+        // just rounded up to at least one page, so this is the empty request the
+        // allocator has always refused.
         let page_count = NonZeroUsize::new(size / PAGE_SIZE_4K).ok_or(StarryError::NoMemory)?;
         let mut pages = global_allocator()
             .allocate_pages(PageRequest::contiguous(page_count, UsageKind::VirtMem))

@@ -397,8 +397,6 @@ impl PerfEventOps for BpfPerfEventWrapper {
         if num_pages < 2 || !(num_pages - 1).is_power_of_two() {
             return Err(StarryError::InvalidInput);
         }
-        // A ring smaller than one page has no pages to request; the allocator
-        // refuses an empty request exactly as it did before.
         let page_count = NonZeroUsize::new(num_pages).ok_or(StarryError::NoMemory)?;
         let mut pages = global_allocator()
             .allocate_pages(PageRequest::contiguous(page_count, UsageKind::Global))

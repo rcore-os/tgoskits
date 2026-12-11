@@ -272,19 +272,23 @@ pub(crate) fn alloc_frame(zeroed: bool, size: usize) -> StarryResult<PhysAddr> {
             ..PageRequest::contiguous(page_count, UsageKind::VirtMem)
         })
         .map_err(|_| StarryError::NoMemory)?;
-    // This is the narrow hand-off for the raw frame interface: the page-table
-    // and lease owners below keep only bare addresses, so the release duty
-    // moves into the returned segment and `dealloc_frame` carries it back.
+    // A contiguous request is served by one block, so this segment describes the
+    // whole frame while `pages` still owns it.
+    let segment = pages.contiguous_segment().ok_or(StarryError::BadState)?;
+    if zeroed {
+        // SAFETY: `pages` is still the owner and the only writer of this
+        // allocation, and nothing has been published for it yet — no PTE, lease
+        // or provider index names the range. The pages are Normal RAM from the
+        // frame allocator, never MMIO or DMA memory.
+        unsafe { frame_zero::clear_owned(segment.virtual_start.as_mut_ptr(), size) };
+    }
+    // This is the narrow hand-off for the raw frame interface, done only after
+    // initialization: the page-table and lease owners below keep only bare
+    // addresses, so the release duty moves into the returned segment and
+    // `dealloc_frame` carries it back.
     let segment = pages
         .into_raw_contiguous()
         .map_err(|_| StarryError::BadState)?;
-    if zeroed {
-        // SAFETY: the segment is the only owner of this allocation and nothing
-        // has been published for it yet — no PTE, lease or provider index names
-        // the range — so the kernel is still its single writer. The pages are
-        // Normal RAM from the frame allocator, never MMIO or DMA memory.
-        unsafe { frame_zero::clear_owned(segment.virtual_start.as_mut_ptr(), size) };
-    }
 
     Ok(segment.physical_start)
 }
