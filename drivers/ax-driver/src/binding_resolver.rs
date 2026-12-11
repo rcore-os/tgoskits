@@ -49,21 +49,14 @@ use crate::{BindingInfo, BindingIrq};
     feature = "xhci-mmio"
 ))]
 pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
-    let mut node = info.node;
-    loop {
-        if node.as_node().get_property("dma-coherent").is_some() {
-            return DmaCoherency::Coherent;
-        }
-        if node.as_node().get_property("dma-noncoherent").is_some() {
-            return DmaCoherency::NonCoherent;
-        }
-        let Some(parent) = next_dma_parent(info, node) else {
-            return platform_default_dma_coherency();
-        };
-        node = parent;
-    }
+    chain_coherency(info.node, &|phandle| info.get_by_phandle(phandle))
 }
 
+/// Returns the next hop of the DMA path of one device tree node.
+///
+/// A node that declares a `dma-mem` interconnect resolves it; the structural parent
+/// is the next hop otherwise, which is the Linux fallback for an optional path that
+/// does not parse.
 #[cfg(any(
     test,
     feature = "ahci-fdt",
@@ -82,10 +75,10 @@ pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
 ))]
-fn next_dma_parent<'a>(
-    info: &FdtInfo<'a>,
+pub(crate) fn next_dma_parent<'a>(
+    by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
     node: rdrive::probe::fdt::NodeType<'a>,
 ) -> Option<rdrive::probe::fdt::NodeType<'a>> {
     let dma_parent = (|| {
@@ -95,49 +88,21 @@ fn next_dma_parent<'a>(
             .as_str_iter();
         let cells = node.as_node().get_property("interconnects")?.get_u32_iter();
         let phandle = dma_mem_interconnect_phandle(names, cells, |phandle| {
-            info.get_by_phandle(rdrive::probe::fdt::Phandle::from(phandle))?
+            by_phandle(rdrive::probe::fdt::Phandle::from(phandle))?
                 .as_node()
                 .get_property("#interconnect-cells")?
                 .get_u32()
         })?;
-        info.get_by_phandle(rdrive::probe::fdt::Phandle::from(phandle))
+        by_phandle(rdrive::probe::fdt::Phandle::from(phandle))
     })();
 
-    // Linux falls back to the ordinary device-tree parent when parsing the
-    // optional dma-mem interconnect path fails.
     dma_parent.or_else(|| node.parent())
 }
 
-/// Direct DMA windows declared by `dma-ranges`, resolved per device.
+/// Returns the `dma-mem` provider of one `interconnects` property.
 ///
-/// The module shares the DMA parent-chain walk above. It is compiled for the
-/// crate tests and for the VirtIO MMIO block probe, which consumes
-/// [`dma_windows_from_fdt`] through [`bind_virtio_mmio_dma`]: an unwired entry
-/// point in a private module is reported by `dead_code` and `unused_imports`,
-/// which the project checks as errors. Widen this attribute to the DMA coherency
-/// feature list below only together with another real caller.
-#[cfg(any(test, feature = "virtio-blk"))]
-#[path = "dma_windows.rs"]
-mod dma_windows;
-
-/// Resolves the direct DMA windows one FDT device may use.
-///
-/// Returns `None` when neither the device nor a DMA ancestor declares a
-/// non-empty `dma-ranges`, which means no translation layer is declared on the
-/// path. The platform constructor still has to prove that such a bus is
-/// directly addressable: this resolver never fabricates an identity window. A
-/// tagged PCI bus is refused here, because the caller that consumes these windows
-/// does not own a PCI requester's device-tree identity.
-#[cfg(any(test, feature = "virtio-blk"))]
-pub use dma_windows::dma_windows_from_fdt;
-/// Reads the tagged PCI root window set of one requester.
-///
-/// This candidate entry point is reachable from the crate tests only: no caller
-/// owns a PCI requester's identity yet, and the VirtIO MMIO binder above must keep
-/// refusing a tagged hop instead of binding another bus's translation.
-#[cfg(test)]
-pub(crate) use dma_windows::tagged_root_dma_windows_from_fdt;
-
+/// The provider declares how many argument cells its entries carry, so the walk
+/// skips every earlier entry exactly.
 #[cfg(any(
     test,
     feature = "ahci-fdt",
@@ -156,9 +121,9 @@ pub(crate) use dma_windows::tagged_root_dma_windows_from_fdt;
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
 ))]
-fn dma_mem_interconnect_phandle<'a>(
+pub(crate) fn dma_mem_interconnect_phandle<'a>(
     mut names: impl Iterator<Item = &'a str>,
     mut cells: impl Iterator<Item = u32>,
     mut provider_cells: impl FnMut(u32) -> Option<u32>,
@@ -177,6 +142,7 @@ fn dma_mem_interconnect_phandle<'a>(
     None
 }
 
+/// Reports the cache coherency the architecture assumes for an undeclared path.
 #[cfg(any(
     test,
     feature = "ahci-fdt",
@@ -194,7 +160,7 @@ fn dma_mem_interconnect_phandle<'a>(
     feature = "rockchip-sdhci",
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
 ))]
 pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
     if cfg!(target_arch = "aarch64") {
@@ -203,6 +169,98 @@ pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
         DmaCoherency::Coherent
     }
 }
+
+/// Reports what the DMA path of one node declares about coherency.
+///
+/// An explicit `dma-coherent` wins over a `dma-noncoherent` on the same node, and a
+/// path without any declaration falls back to the architecture default. A caller
+/// that needs a proven coherency compares this with the flag the firmware
+/// description published instead of assuming either of them.
+#[cfg(any(
+    test,
+    feature = "ahci-fdt",
+    feature = "cv181x-sdhci",
+    feature = "jpeg",
+    feature = "k230-sdhci",
+    feature = "net",
+    feature = "pci",
+    feature = "phytium-mci",
+    feature = "rga",
+    feature = "rknpu",
+    feature = "rockchip-dwc-xhci",
+    feature = "rockchip-ehci",
+    feature = "rockchip-dwmmc",
+    feature = "rockchip-sdhci",
+    feature = "sg2002-dwc2",
+    feature = "starfive-jh7110-dwmmc",
+    feature = "xhci-mmio",
+))]
+pub(crate) fn chain_coherency<'a>(
+    start: rdrive::probe::fdt::NodeType<'a>,
+    by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
+) -> DmaCoherency {
+    let mut node = start;
+    loop {
+        if node.as_node().get_property("dma-coherent").is_some() {
+            return DmaCoherency::Coherent;
+        }
+        if node.as_node().get_property("dma-noncoherent").is_some() {
+            return DmaCoherency::NonCoherent;
+        }
+        let Some(parent) = next_dma_parent(by_phandle, node) else {
+            return platform_default_dma_coherency();
+        };
+        node = parent;
+    }
+}
+
+/// Derives the constraint ceiling of one proven window set.
+///
+/// The inclusive highest device address any window can produce is rounded up to an
+/// all-ones mask, which is a true upper bound on every address the requester may
+/// emit: request-shape checks read the mask bitwise, and the window translation
+/// still decides which physical pages an allocation receives. Alignment, boundary,
+/// segment size and segment count stay unconstrained because the device tree
+/// declares no such limit for this requester.
+#[cfg(any(
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "virtio-blk",
+    feature = "xhci-pci",
+))]
+pub(crate) fn window_constraint_ceiling(
+    windows: &dma_api::DirectWindows,
+) -> dma_api::DmaConstraints {
+    let highest = windows
+        .windows()
+        .iter()
+        .map(|window| window.dma_last().as_u64())
+        .max()
+        .unwrap_or(0);
+    let mask = if highest == u64::MAX {
+        u64::MAX
+    } else {
+        (1_u64 << (u64::BITS - highest.leading_zeros())) - 1
+    };
+    dma_api::DmaConstraints::new(mask)
+}
+
+/// Resolves the direct DMA windows one FDT device may use.
+///
+/// Returns `None` when neither the device nor a DMA ancestor declares a
+/// non-empty `dma-ranges`, which means no translation layer is declared on the
+/// path. The platform constructor still has to prove that such a bus is
+/// directly addressable: this resolver never fabricates an identity window. A
+/// tagged PCI bus is refused here, because this entry reads the chain of a
+/// transport that carries no PCI requester identity; the PCI requester path reads
+/// that shape through its own entry instead.
+#[cfg(any(test, feature = "virtio-blk"))]
+pub(crate) use crate::dma_windows::dma_windows_from_fdt;
 
 /// Binds the direct DMA capability of one VirtIO MMIO block device.
 ///
@@ -397,30 +455,6 @@ fn strict_dma_parent<'a>(
             ))
         })?;
     Ok(Some(parent))
-}
-
-/// Derives the constraint ceiling of one proven window set.
-///
-/// The inclusive highest device address any window can produce is rounded up to
-/// an all-ones mask, which is a true upper bound on every address the requester
-/// may emit: request-shape checks read the mask bitwise, and the window
-/// translation still decides which physical pages an allocation receives.
-/// Alignment, boundary, segment size and segment count stay unconstrained
-/// because the device tree declares no such limit for this requester.
-#[cfg(feature = "virtio-blk")]
-fn window_constraint_ceiling(windows: &dma_api::DirectWindows) -> dma_api::DmaConstraints {
-    let highest = windows
-        .windows()
-        .iter()
-        .map(|window| window.dma_last().as_u64())
-        .max()
-        .unwrap_or(0);
-    let mask = if highest == u64::MAX {
-        u64::MAX
-    } else {
-        (1_u64 << (u64::BITS - highest.leading_zeros())) - 1
-    };
-    dma_api::DmaConstraints::new(mask)
 }
 
 #[cfg(feature = "net")]
@@ -638,34 +672,27 @@ mod dma_coherency_fdt_tests {
         Ok(())
     }
 
-    /// Resolved windows of the candidate tagged PCI root reader, per device.
-    static CAPTURED_PCI_WINDOWS: Mutex<Vec<(String, CapturedWindows)>> = Mutex::new(Vec::new());
-
     /// What the production entry answers for the same tagged fixtures.
     static CAPTURED_PCI_GENERIC: Mutex<Vec<(String, CapturedWindows)>> = Mutex::new(Vec::new());
 
-    static PCI_ROOT_PROBE_KINDS: &[ProbeKind] = &[ProbeKind::Fdt {
+    /// Probes the one tagged fixture the negative evidence needs.
+    static PCI_GENERIC_PROBE_KINDS: &[ProbeKind] = &[ProbeKind::Fdt {
         compatibles: &["test,pci-root"],
-        on_probe: capture_pci_root_windows,
+        on_probe: capture_pci_generic_windows,
     }];
 
-    /// Captures both entries on one tagged fixture.
+    /// Captures what the production entry answers for one tagged fixture.
     ///
-    /// Rdrive claims a node for one probe, so the two answers are recorded here
-    /// instead of from two drivers: the production entry still refuses the hop,
-    /// while the candidate reader proves the window set for the same node.
-    fn capture_pci_root_windows(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
+    /// The fixture is the shape a virtio-mmio transport would need to be bound
+    /// from a PCI root's translation: a coherent tagged root with a declared
+    /// window and a transport under it. This record is the negative evidence that
+    /// the generic entry refuses that hop instead of binding it.
+    fn capture_pci_generic_windows(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         let info = probe.info();
         let name = String::from(info.node.name());
         CAPTURED_PCI_GENERIC.lock().unwrap().push((
-            name.clone(),
-            super::dma_windows_from_fdt(info)
-                .map_err(|error| format!("{error}"))
-                .map(|windows| windows.map(|windows| window_tuples(&windows))),
-        ));
-        CAPTURED_PCI_WINDOWS.lock().unwrap().push((
             name,
-            super::tagged_root_dma_windows_from_fdt(info)
+            super::dma_windows_from_fdt(info)
                 .map_err(|error| format!("{error}"))
                 .map(|windows| windows.map(|windows| window_tuples(&windows))),
         ));
@@ -722,10 +749,10 @@ mod dma_coherency_fdt_tests {
             probe_kinds: DMA_WINDOW_PROBE_KINDS,
         });
         rdrive::register_add(DriverRegister {
-            name: "ax-driver tagged PCI root FDT test",
+            name: "ax-driver tagged PCI negative FDT test",
             level: ProbeLevel::PostKernel,
             priority: ProbePriority::DEFAULT,
-            probe_kinds: PCI_ROOT_PROBE_KINDS,
+            probe_kinds: PCI_GENERIC_PROBE_KINDS,
         });
         #[cfg(feature = "virtio-blk")]
         rdrive::register_add(DriverRegister {
@@ -804,8 +831,8 @@ mod dma_coherency_fdt_tests {
         );
         // The production entry keeps refusing every tagged hop that declares a
         // window, so a virtio-mmio transport can never be bound from a PCI root's
-        // translation. The candidate reader below is the only path that reads it,
-        // and it runs on the very same nodes.
+        // translation. The PCI requester path reads that shape through its own
+        // entry instead, which `pci` tests exercise on their own fixtures.
         let pci_generic = CAPTURED_PCI_GENERIC.lock().unwrap();
         assert_rejected(
             &pci_generic,
@@ -815,94 +842,8 @@ mod dma_coherency_fdt_tests {
                 "pci-ranged-bus",
             ],
         );
-        assert_rejected(
-            &pci_generic,
-            "windows-pci-bridge",
-            &[
-                "is a tagged PCI bus, so its dma-ranges child addresses",
-                "pci-bridge-root",
-            ],
-        );
-        assert_rejected(
-            &pci_generic,
-            "windows-pci-own-layer",
-            &[
-                "is a tagged PCI bus, so its dma-ranges child addresses",
-                "pci-own-root",
-            ],
-        );
         drop(pci_generic);
 
-        let pci = CAPTURED_PCI_WINDOWS.lock().unwrap();
-        assert_windows(
-            &pci,
-            "windows-pci-root32",
-            &[(0x8000_0000, 0x8000_0000, 0x1_0000)],
-        );
-        assert_windows(
-            &pci,
-            "windows-pci-root64",
-            &[(0x2_0000_0000, 0x2_0000_0000, 0x1000)],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-io",
-            &["declares PCI I/O space", "pci-io-bus"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-config",
-            &["declares PCI configuration space", "pci-config-bus"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-reserved",
-            &["sets reserved PCI address bits", "pci-reserved-bus"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-tag-bits",
-            &["that state a relocation or aliasing", "pci-tag-bits-bus"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-selector",
-            &["selects one PCI device or register", "pci-selector-bus"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-high-mid",
-            &["may not need the high 32 bits", "pci-high-mid-bus"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-width",
-            &["#size-cells declares 1 cells", "pci-width-bus"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-widthless",
-            &["does not declare #address-cells", "pci-widthless-parent"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-bridge",
-            &["crosses two tagged PCI buses", "pci-bridge-bus"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-remote",
-            &["only a PCI root that directly parents", "pci-remote-root"],
-        );
-        assert_rejected(
-            &pci,
-            "windows-pci-own-layer",
-            &[
-                "declares its own dma-ranges below the tagged PCI root",
-                "pci-own-root",
-            ],
-        );
-        drop(pci);
         assert_rejected(
             &windows,
             "windows-narrow-overflow",
@@ -1490,177 +1431,6 @@ mod dma_coherency_fdt_tests {
         #[cfg(feature = "virtio-blk")]
         fdt.add_node(pci_ranged, bind_device("windows-pci-root32-bind"));
 
-        // A 64-bit memory tag carries the bus address in both numeric cells.
-        let pci_wide = fdt.add_node(root, Node::new("pci-wide-bus"));
-        set_strings(fdt, pci_wide, "device_type", &["pci"]);
-        set_cells(fdt, pci_wide, "#address-cells", &[3]);
-        set_cells(fdt, pci_wide, "#size-cells", &[2]);
-        set_cells(
-            fdt,
-            pci_wide,
-            "dma-ranges",
-            &[
-                0x0300_0000,
-                0x0000_0002,
-                0x0000_0000, // 64-bit memory tag, bus address
-                0x0000_0002,
-                0x0000_0000, // CPU address
-                0x0,
-                0x1000, // length
-            ],
-        );
-        fdt.add_node(pci_wide, candidate_device("windows-pci-root64"));
-
-        // Only a memory space class can carry a DMA address.
-        add_pci_tag_case(
-            fdt,
-            "pci-io-bus",
-            &[0x0100_0000, 0x0, 0x8000_0000, 0x0, 0x8000_0000, 0x0, 0x1000],
-            "windows-pci-io",
-        );
-        add_pci_tag_case(
-            fdt,
-            "pci-config-bus",
-            &[0x0000_0000, 0x0, 0x8000_0000, 0x0, 0x8000_0000, 0x0, 0x1000],
-            "windows-pci-config",
-        );
-
-        // A tag that sets reserved bits or selects one device does not describe
-        // the whole root bus.
-        add_pci_tag_case(
-            fdt,
-            "pci-reserved-bus",
-            &[0x0600_0000, 0x0, 0x8000_0000, 0x0, 0x8000_0000, 0x0, 0x1000],
-            "windows-pci-reserved",
-        );
-        add_pci_tag_case(
-            fdt,
-            "pci-selector-bus",
-            &[0x0201_0000, 0x0, 0x8000_0000, 0x0, 0x8000_0000, 0x0, 0x1000],
-            "windows-pci-selector",
-        );
-        // Bits 31 and 29 state a relocation or aliasing this reader cannot honour.
-        add_pci_tag_case(
-            fdt,
-            "pci-tag-bits-bus",
-            &[0x8200_0000, 0x0, 0x8000_0000, 0x0, 0x8000_0000, 0x0, 0x1000],
-            "windows-pci-tag-bits",
-        );
-
-        // A 32-bit memory class may not carry an address above `u32::MAX`.
-        add_pci_tag_case(
-            fdt,
-            "pci-high-mid-bus",
-            &[0x0200_0000, 0x1, 0x0, 0x0, 0x8000_0000, 0x0, 0x1000],
-            "windows-pci-high-mid",
-        );
-
-        // A PCI bus always uses three address cells and two size cells, so a
-        // disagreeing declaration would misread every entry.
-        let pci_width = fdt.add_node(root, Node::new("pci-width-bus"));
-        set_strings(fdt, pci_width, "device_type", &["pci"]);
-        set_cells(fdt, pci_width, "#address-cells", &[3]);
-        set_cells(fdt, pci_width, "#size-cells", &[1]);
-        set_cells(
-            fdt,
-            pci_width,
-            "dma-ranges",
-            &[0x0200_0000, 0x0, 0x8000_0000, 0x0, 0x8000_0000, 0x1000],
-        );
-        fdt.add_node(pci_width, candidate_device("windows-pci-width"));
-
-        // A tagged chain may not leave a width implicit: Linux would inherit the
-        // ancestor declaration where this reader falls back to the DTSpec default.
-        let widthless_parent = fdt.add_node(root, Node::new("pci-widthless-parent"));
-        let widthless_root = fdt.add_node(widthless_parent, Node::new("pci-widthless-root"));
-        set_strings(fdt, widthless_root, "device_type", &["pci"]);
-        set_cells(
-            fdt,
-            widthless_root,
-            "dma-ranges",
-            &[0x0200_0000, 0x0, 0x8000_0000, 0x0, 0x8000_0000, 0x0, 0x1000],
-        );
-        fdt.add_node(widthless_root, candidate_device("windows-pci-widthless"));
-
-        // A requester behind a PCI bridge: the bridge is tagged and declares
-        // nothing, and the root above it is not the requester's own root.
-        let bridge_root = fdt.add_node(root, Node::new("pci-bridge-root"));
-        set_strings(fdt, bridge_root, "device_type", &["pci"]);
-        set_cells(fdt, bridge_root, "#address-cells", &[3]);
-        set_cells(fdt, bridge_root, "#size-cells", &[2]);
-        set_cells(
-            fdt,
-            bridge_root,
-            "dma-ranges",
-            &[
-                0x0200_0000,
-                0x0,
-                0x8000_0000,
-                0x0,
-                0x8000_0000,
-                0x0,
-                0x1_0000,
-            ],
-        );
-        let bridge = fdt.add_node(bridge_root, Node::new("pci-bridge-bus"));
-        set_strings(fdt, bridge, "device_type", &["pci"]);
-        set_cells(fdt, bridge, "#address-cells", &[3]);
-        set_cells(fdt, bridge, "#size-cells", &[2]);
-        fdt.add_node(bridge, candidate_device("windows-pci-bridge"));
-
-        // A tagged root that does not parent the requester directly cannot
-        // describe it: the bus in between is not translated by its declaration.
-        let remote_root = fdt.add_node(root, Node::new("pci-remote-root"));
-        set_strings(fdt, remote_root, "device_type", &["pci"]);
-        set_cells(fdt, remote_root, "#address-cells", &[3]);
-        set_cells(fdt, remote_root, "#size-cells", &[2]);
-        set_cells(
-            fdt,
-            remote_root,
-            "dma-ranges",
-            &[
-                0x0200_0000,
-                0x0,
-                0x8000_0000,
-                0x0,
-                0x8000_0000,
-                0x0,
-                0x1_0000,
-            ],
-        );
-        let below_pci = fdt.add_node(remote_root, Node::new("numeric-below-pci"));
-        set_cells(fdt, below_pci, "#address-cells", &[2]);
-        set_cells(fdt, below_pci, "#size-cells", &[2]);
-        fdt.add_node(below_pci, candidate_device("windows-pci-remote"));
-
-        // A requester-side layer cannot sit inside the PCI address space: its
-        // parent side would then have to be a tagged PCI address.
-        let own_root = fdt.add_node(root, Node::new("pci-own-root"));
-        set_strings(fdt, own_root, "device_type", &["pci"]);
-        set_cells(
-            fdt,
-            own_root,
-            "dma-ranges",
-            &[
-                0x0200_0000,
-                0x0,
-                0x8000_0000,
-                0x0,
-                0x8000_0000,
-                0x0,
-                0x1_0000,
-            ],
-        );
-        let own_layer = fdt.add_node(own_root, candidate_device("windows-pci-own-layer"));
-        set_cells(fdt, own_layer, "#address-cells", &[2]);
-        set_cells(fdt, own_layer, "#size-cells", &[2]);
-        set_cells(
-            fdt,
-            own_layer,
-            "dma-ranges",
-            &[0, 0x1_0000, 0, 0x2_0000, 0, 0x1000],
-        );
-
         // One child address cell cannot describe a range that ends above
         // `u32::MAX`.
         let narrow_overflow = fdt.add_node(root, Node::new("narrow-overflow-bus"));
@@ -1737,17 +1507,6 @@ mod dma_coherency_fdt_tests {
         let mut node = Node::new(name);
         node.set_property(string_list_property("compatible", &["test,dma-windows"]));
         node
-    }
-
-    /// Adds one tagged PCI root with one `dma-ranges` entry and one requester.
-    fn add_pci_tag_case(fdt: &mut Fdt, name: &str, dma_ranges: &[u32], device: &str) {
-        let root = fdt.root_id();
-        let bus = fdt.add_node(root, Node::new(name));
-        set_strings(fdt, bus, "device_type", &["pci"]);
-        set_cells(fdt, bus, "#address-cells", &[3]);
-        set_cells(fdt, bus, "#size-cells", &[2]);
-        set_cells(fdt, bus, "dma-ranges", dma_ranges);
-        fdt.add_node(bus, candidate_device(device));
     }
 
     fn set_cells(fdt: &mut Fdt, node: usize, name: &str, values: &[u32]) {

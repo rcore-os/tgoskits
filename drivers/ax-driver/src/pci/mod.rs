@@ -33,6 +33,17 @@ use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
 #[cfg(any(test, virtio_dev))]
 use pcie::CommandRegister;
+#[cfg(any(
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+))]
+use rdrive::probe::pci::ProbePci;
 #[cfg(virtio_dev)]
 use rdrive::probe::pci::{Endpoint, EndpointRc};
 use rdrive::{
@@ -57,6 +68,17 @@ use crate::BindingIrq;
 use crate::virtio::VirtIoHalImpl;
 
 mod acpi;
+#[cfg(any(
+    feature = "arm-smmu-v3",
+    feature = "ahci",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "intel-hda",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+    all(feature = "net", feature = "pci")
+))]
+mod endpoint_dma;
 mod fdt;
 #[cfg(feature = "arm-smmu-v3")]
 mod iommu_dma;
@@ -94,7 +116,8 @@ const PCI_INTX_LINES: usize = 4;
     feature = "xhci-pci",
     all(feature = "net", feature = "pci")
 ))]
-pub(crate) fn device_dma(info: PciInfo, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
+pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
+    let info = probe.info();
     #[cfg(feature = "arm-smmu-v3")]
     if info.iommu.is_some() {
         return Ok(requester_dma(info)?.capability_with_mask(dma_mask));
@@ -104,6 +127,12 @@ pub(crate) fn device_dma(info: PciInfo, dma_mask: u64) -> Result<DeviceDma, OnPr
             "PCI endpoint {} requires an IOMMU, but no DMA backend is available",
             info.address
         )));
+    }
+    // A firmware view that proves this requester's own windows binds them. A view
+    // that proves nothing keeps the existing binding below, and a view that
+    // contradicts itself is an error instead of a silent fallback.
+    if let Some(dma) = endpoint_dma::direct_dma(probe.route(), info, dma_mask)? {
+        return Ok(dma);
     }
     Ok(axklib::dma::device(dma_api::DmaDeviceInfo::new(
         dma_api::DmaDomainId::Direct,

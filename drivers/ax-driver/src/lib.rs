@@ -45,8 +45,28 @@ model_register!(
 
 mod binding_info;
 mod binding_resolver;
+
 #[cfg(any(feature = "cv181x-sdhci", feature = "aic8800-wifi"))]
 mod cv181x;
+/// `dma-ranges` window composition for the two requesters that own it.
+///
+/// The VirtIO MMIO binder and the PCI requester path are the only callers of the
+/// composition, and the crate tests drive both, so the module exists exactly where
+/// one of them does. The DMA parent-chain walk it shares with the coherency reader
+/// lives in [`binding_resolver`], which the coherency consumers already compile.
+#[cfg(any(
+    test,
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "virtio-blk",
+    feature = "xhci-pci",
+))]
+mod dma_windows;
 pub mod error;
 mod irq_binding;
 pub mod mmio;

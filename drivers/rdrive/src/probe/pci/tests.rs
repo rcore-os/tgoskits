@@ -140,6 +140,18 @@ fn probe_fdt_root(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         .expect("an FDT root must report the node identity it was registered with");
     assert_eq!(node.node_id(), FDT_ROOT_NODE_ID);
     assert_eq!(node.path(), FDT_ROOT_PATH);
+    // The route is the only shape that carries the enumerating controller and the
+    // distance the enumeration walked, and it repeats that same root identity.
+    let route = probe.route();
+    assert_eq!(
+        route.root().fdt_node().map(|node| node.node_id()),
+        Some(FDT_ROOT_NODE_ID)
+    );
+    assert_eq!(
+        route.bridge_depth(),
+        1,
+        "the fixture keeps each endpoint behind one root port"
+    );
     FDT_ROOT_PROBES.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -192,6 +204,12 @@ fn probe_non_fdt_root(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         root.fdt_node().is_none(),
         "a root without an FDT node must not report a synthesized identity"
     );
+    let route = probe.route();
+    assert!(
+        route.root().fdt_node().is_none(),
+        "an ACPI root must not synthesize a node identity in the route either"
+    );
+    assert_eq!(route.bridge_depth(), 1);
     NON_FDT_ROOT_PROBES.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
