@@ -99,7 +99,7 @@ static void check_registry(void)
 
 /*
  * Reuse this mount batch for the real native-tmpfs -> Starry loop -> ext4
- * route. The guest rootfs already supplies mkfs.ext4 for the filesystem suite.
+ * route. The shared system prebuild stages mkfs.ext4 when this case is selected.
  * No journal/fork endpoint is needed for this synchronous backing contract.
  */
 static void test_native_resident_ext4(void)
