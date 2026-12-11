@@ -271,15 +271,10 @@ impl BackendOwner {
 
     /// Returns the payload as `T`, or `None` for a missing or foreign type.
     fn take_typed<T: Any + Send>(&mut self) -> Option<Box<T>> {
-        // Check the concrete type while the record is still in place, so a
-        // foreign request leaves the stored box untouched.
-        if !self.0.as_ref().is_some_and(|owner| owner.is::<T>()) {
-            return None;
-        }
         let owner = ManuallyDrop::into_inner(self.0.take()?);
-        // The check above already matched, so this arm only guards the record
-        // against a future type change: it returns the unchanged box instead of
-        // panicking or reinterpreting the storage.
+        // One safe `downcast` checks the concrete type and hands the box back
+        // untouched on a mismatch, so a foreign request neither panics nor loses
+        // the record.
         match owner.downcast::<T>() {
             Ok(owner) => Some(owner),
             Err(owner) => {
@@ -392,12 +387,14 @@ impl DmaAllocHandle {
     /// # Safety
     ///
     /// The caller must satisfy every requirement of
-    /// [`Self::new_contiguous_physical`]. In addition, `owner` must be the
-    /// backend's own bookkeeping for exactly this backing: the same live
-    /// allocation, owned by nobody else, and never derived from `dma_addr` or
-    /// from a device or user supplied address. Only the backend that created it
-    /// may take it back, and only after the device has stopped accessing the
-    /// storage.
+    /// [`Self::new_contiguous_physical`]. In addition, `layout` must describe a
+    /// nonzero backing allocation: a zero-sized handle is dropped without
+    /// reaching the backend deallocation entry point, so it must never carry a
+    /// release record. `owner` must be the backend's own bookkeeping for exactly
+    /// this backing: the same live allocation, owned by nobody else, and never
+    /// derived from `dma_addr` or from a device or user supplied address. Only
+    /// the backend that created it may take it back, and only after the device
+    /// has stopped accessing the storage.
     pub unsafe fn new_contiguous_physical_with_owner(
         cpu_addr: NonNull<u8>,
         allocation_addr: NonNull<u8>,
@@ -589,5 +586,52 @@ impl DmaMapHandle {
             Some(owner) => Ok(owner),
             None => Err(self),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{boxed::Box, sync::Arc};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::BackendOwner;
+
+    /// Release record that reports its own drop, so a release running behind the
+    /// caller's back becomes observable.
+    struct Probe(Arc<AtomicUsize>);
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn backend_owner_is_never_released_by_the_handle_side_record() {
+        let released = Arc::new(AtomicUsize::new(0));
+        // A handle published without a record has nothing to hand back.
+        assert!(BackendOwner::default().take_typed::<u64>().is_none());
+
+        // Take the record into a scope of its own and hand back only the raw
+        // pointer to the backend storage it holds.
+        let probe = {
+            let mut owner = BackendOwner::new(Box::new(Probe(Arc::clone(&released))));
+            // A foreign type must leave the record in place instead of taking it
+            // apart.
+            assert!(owner.take_typed::<u64>().is_none());
+            owner
+                .0
+                .as_ref()
+                .and_then(|record| (**record).downcast_ref::<Probe>())
+                .expect("the record still holds the probe") as *const Probe
+        };
+
+        // Leaving the scope dropped the handle-side record without running the
+        // backend release. Assert before reclaiming: had it been released here,
+        // the allocation would already be gone and must not be rebuilt.
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        // Reclaiming keeps the test leak-free and proves the record survived.
+        drop(unsafe { Box::from_raw(probe as *mut Probe) });
+        assert_eq!(released.load(Ordering::SeqCst), 1);
     }
 }

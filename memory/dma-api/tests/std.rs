@@ -18,7 +18,7 @@ use core::{
 
 use dma_api::{
     DeviceDma, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaOp, DmaPhysAddr,
+    DmaDomainId, DmaError, DmaMapHandle, DmaOp,
 };
 
 #[derive(Default)]
@@ -501,88 +501,52 @@ fn dma_api_rejects_mask_alignment_segment_boundary_and_zero_sized_errors() {
     );
 }
 
-/// Release record that only the creating backend may take back. Its drop makes
-/// a premature release observable.
-struct BackendPages(Arc<AtomicUsize>);
+/// Backend-owned bounce bytes behind one streaming mapping. Its drop releases
+/// those bytes, so a premature or duplicated release is observable.
+struct Bounce {
+    released: Arc<AtomicUsize>,
+    bytes: Box<[u8; 8]>,
+}
 
-impl Drop for BackendPages {
+impl Drop for Bounce {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.released.fetch_add(1, Ordering::SeqCst);
     }
 }
 
 #[test]
-fn alloc_handle_keeps_a_foreign_owner_and_never_releases_it_on_drop() {
+fn streaming_handle_keeps_a_foreign_owner_and_returns_it_once() {
     let released = Arc::new(AtomicUsize::new(0));
-    let mut bytes = [0_u8; 16];
-    let ptr = NonNull::from_mut(&mut bytes[0]);
-    let layout = Layout::from_size_align(bytes.len(), 1).unwrap();
-    let handle = unsafe {
-        DmaAllocHandle::new_contiguous_physical_with_owner(
-            ptr,
-            ptr,
-            DmaPhysAddr::new(0x1000),
-            DmaAddr::from(0x2000),
-            layout,
-            Box::new(BackendPages(Arc::clone(&released))),
-        )
-    };
-
-    let handle = unsafe { handle.into_backend_owner::<u64>() }.unwrap_err();
-    assert_eq!(handle.as_ptr(), ptr);
-    assert_eq!(handle.allocation_ptr(), ptr);
-    assert_eq!(handle.physical_addr(), Some(DmaPhysAddr::new(0x1000)));
-    assert_eq!(handle.dma_addr(), DmaAddr::from(0x2000));
-    assert_eq!(handle.size(), layout.size());
-    assert_eq!(released.load(Ordering::SeqCst), 0);
-
-    let owner = unsafe { handle.into_backend_owner::<BackendPages>() }.unwrap();
-    assert_eq!(released.load(Ordering::SeqCst), 0);
-    drop(owner);
-    assert_eq!(released.load(Ordering::SeqCst), 1);
-
-    let unclaimed = unsafe {
-        DmaAllocHandle::new_contiguous_physical_with_owner(
-            ptr,
-            ptr,
-            DmaPhysAddr::new(0x1000),
-            DmaAddr::from(0x2000),
-            layout,
-            Box::new(BackendPages(Arc::clone(&released))),
-        )
-    };
-    drop(unclaimed);
-    assert_eq!(released.load(Ordering::SeqCst), 1);
-
-    let without_owner = unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(0x2000), layout) };
-    let without_owner = unsafe { without_owner.into_backend_owner::<BackendPages>() }.unwrap_err();
-    assert_eq!(without_owner.allocation_ptr(), ptr);
-}
-
-#[test]
-fn map_handle_keeps_a_foreign_owner_and_hands_it_back_once() {
-    let released = Arc::new(AtomicUsize::new(0));
-    let mut bytes = [0_u8; 8];
-    let ptr = NonNull::from_mut(&mut bytes[0]);
-    let layout = Layout::from_size_align(bytes.len(), 1).unwrap();
+    // The mapping holds a real caller-owned source buffer and real
+    // backend-owned bounce bytes: the record owns exactly the live allocation
+    // its published bounce pointer names.
+    let mut source = [0_u8; 8];
+    let src = NonNull::from_mut(&mut source[0]);
+    let bounce = Box::new(Bounce {
+        released: Arc::clone(&released),
+        bytes: Box::new([0_u8; 8]),
+    });
+    let bounce_ptr = NonNull::from(&*bounce.bytes).cast::<u8>();
+    let layout = Layout::from_size_align(source.len(), 1).unwrap();
     let handle = unsafe {
         DmaMapHandle::new_with_owner(
-            ptr,
+            src,
             DmaAddr::from(0x3000),
             layout,
-            None,
-            Box::new(BackendPages(Arc::clone(&released))),
+            Some(bounce_ptr),
+            Box::new(bounce),
         )
     };
 
+    // A foreign type keeps the mapping and its metadata claimable.
     let handle = unsafe { handle.into_backend_owner::<u64>() }.unwrap_err();
-    assert_eq!(handle.as_ptr(), ptr);
+    assert_eq!(handle.as_ptr(), src);
     assert_eq!(handle.dma_addr(), DmaAddr::from(0x3000));
-    assert_eq!(handle.bounce_ptr(), None);
+    assert_eq!(handle.bounce_ptr(), Some(bounce_ptr));
     assert_eq!(handle.size(), layout.size());
     assert_eq!(released.load(Ordering::SeqCst), 0);
 
-    let owner = unsafe { handle.into_backend_owner::<BackendPages>() }.unwrap();
+    let owner = unsafe { handle.into_backend_owner::<Bounce>() }.unwrap();
     assert_eq!(released.load(Ordering::SeqCst), 0);
     drop(owner);
     assert_eq!(released.load(Ordering::SeqCst), 1);
