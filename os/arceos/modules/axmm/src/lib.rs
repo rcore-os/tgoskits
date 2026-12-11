@@ -11,6 +11,7 @@ extern crate std;
 
 mod aspace;
 mod backend;
+mod dma_memory;
 mod error;
 mod kernel_alloc;
 mod shared_buffer;
@@ -28,6 +29,7 @@ use ax_sync::RawSpinLock;
 pub use self::aspace::RootEntryShare;
 pub use self::{
     aspace::AddrSpace,
+    dma_memory::NonCacheablePages,
     error::{MmError, MmResult},
     kernel_alloc::{
         KernelVirtualAllocation, KernelVirtualAllocationLayout, KernelVirtualQuarantineRetry,
@@ -152,6 +154,14 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
 /// Returns the globally unique kernel address space.
 pub fn kernel_aspace() -> &'static RawSpinLock<AddrSpace> {
     &KERNEL_ASPACE
+}
+
+/// Returns whether the global kernel address space has been initialized.
+///
+/// The direct-map attribute switch has to know this before it takes the lock,
+/// because locking an uninitialized [`LazyInit`] panics.
+pub(crate) fn kernel_aspace_initialized() -> bool {
+    KERNEL_ASPACE.is_inited()
 }
 
 fn kernel_page_table_root() -> PhysAddr {

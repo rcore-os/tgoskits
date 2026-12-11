@@ -19,7 +19,8 @@ core::cfg_select! {
 }
 use ax_memory_addr::PAGE_SIZE_4K;
 pub use page_table_generic::{
-    FrameAllocator, MapConfig, PageTableEntry, PageTableOp, PagingError, PagingResult, TableMeta,
+    FrameAllocator, LeafReplacementError, LeafReplacementScratch, MapConfig, PageTableEntry,
+    PageTableOp, PagingError, PagingResult, TableMeta,
 };
 
 use crate::mem::phys_to_virt;
