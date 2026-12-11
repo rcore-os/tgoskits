@@ -565,8 +565,15 @@ mod tests {
         // A hole after the first page is rejected before the first byte moves.
         let image = vec![0x33u8; PAGE];
         let start = BASE + PAGE / 2;
-        assert!(copy_ram_leases(&[first.clone()], GuestPhysAddr::from(start), &image).is_err());
-        assert_eq!(guest_byte(&[first.clone()], start), 0x11);
+        assert!(
+            copy_ram_leases(
+                std::slice::from_ref(&first),
+                GuestPhysAddr::from(start),
+                &image
+            )
+            .is_err()
+        );
+        assert_eq!(guest_byte(std::slice::from_ref(&first), start), 0x11);
         assert_eq!(guest_byte(&[first.clone()], BASE + PAGE - 1), 0x11);
 
         // A read-only second page is rejected the same way, so the writable

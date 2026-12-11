@@ -190,9 +190,10 @@ impl ArchOps for Aarch64Arch {
         // until a PE executes these bytes, so a run reusing the same host pages
         // can still fetch lines a previous run left valid. Data-side maintenance
         // and stage-2 attributes do not retire those lines. This is the last
-        // run-level step before any vCPU exists, so one inner-shareable
-        // invalidation covers every CPU that can enter this run, and each vCPU
-        // crosses the context synchronization event of guest entry afterwards.
+        // run-level step before any vCPU enters. Invalidation reaches the
+        // host's inner-shareable domain; this relies on the run's eligible
+        // CPUs being in that domain. Each vCPU crosses the context
+        // synchronization event of guest entry afterwards.
         ax_cpu::cache::flush_icache_all();
         Ok(())
     }
