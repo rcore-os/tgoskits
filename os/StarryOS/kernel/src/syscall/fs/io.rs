@@ -884,10 +884,22 @@ fn sendfile(
     let input = get_file_like(in_fd)?;
     let file = File::from_file_like(&input)?;
     file.inner().access(FileFlags::READ)?;
-    let src = match position {
-        Some(position) if *position > u32::MAX as u64 => return Err(StarryError::InvalidInput),
+    if position
+        .as_deref()
+        .is_some_and(|position| *position > u32::MAX as u64)
+    {
+        return Err(StarryError::InvalidInput);
+    }
+    let initial_position =
+        if position.is_none() && file.inner().location().node_type() == NodeType::RegularFile {
+            file.inner().position()
+        } else {
+            None
+        };
+    let mut implicit_position = initial_position;
+    let src = match position.or(implicit_position.as_mut()) {
         Some(position) => SendFileSource::Offset {
-            file,
+            file: file.clone(),
             position,
             writeback: None,
         },
@@ -903,7 +915,17 @@ fn sendfile(
 
     let dst = SendFileDestination::Direct(output);
 
-    do_send(current, src, dst, len, false).map(|n: usize| n as _)
+    let result = do_send(current, src, dst, len, false);
+    // The private cursor advances only after destination writes. Do not consume
+    // input bytes merely staged before EAGAIN or a short write. Keep the cursor
+    // lock out of destination I/O, which may refer to the same open file.
+    if implicit_position != initial_position
+        && let Some(position) = implicit_position
+    {
+        file.inner().record_read_access();
+        file.inner().seek(SeekFrom::Start(position))?;
+    }
+    result.map(|n| n as _)
 }
 
 pub fn sys_copy_file_range(

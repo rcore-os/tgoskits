@@ -132,6 +132,14 @@ impl File {
         self.position.as_ref().map(|m| *m.lock())
     }
 
+    /// Records read access when a caller manages its own I/O cursor.
+    ///
+    /// In-kernel transfers use this after consuming data through positioned I/O
+    /// so that they retain the same metadata bookkeeping as [`Self::read`].
+    pub fn record_read_access(&self) {
+        self.access_flags.fetch_or(1, Ordering::AcqRel);
+    }
+
     /// Returns a reference to the underlying [`FileBackend`].
     pub fn backend(&self) -> VfsResult<&FileBackend> {
         self.access(FileFlags::empty())?;
@@ -197,7 +205,7 @@ impl File {
 
     /// Reads data from the current position, advancing the cursor.
     pub fn read(&self, dst: impl Write + IoBufMut) -> ax_io::Result<usize> {
-        self.access_flags.fetch_or(1, Ordering::AcqRel);
+        self.record_read_access();
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
             self.read_at(dst, *pos)
