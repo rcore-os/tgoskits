@@ -13,6 +13,10 @@
 //!   power-of-two page count that covers them, and the caller receives the
 //!   sub-run it asked for.
 //!
+//! Neither shape filters by usage: the usage is accounted, so pages keep the usage they
+//! were allocated under and return under it, and one extent never serves two usages,
+//! because that would report the pooled pages as spent on something they were not.
+//!
 //! Neither shape exposes padding, a neighbouring frame or a bare address. An owner
 //! is restored only through [`NonCacheableAllocation::release`], which is also the
 //! only path that returns the pages to the allocator; a dropped allocation
@@ -27,7 +31,9 @@
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
-use ax_alloc::{AllocError, PageLayout, PageRequest, PageSegment, UsageKind, global_allocator};
+use ax_alloc::{
+    AllocError, OwnedPages, PageLayout, PageRequest, PageSegment, Placement, global_allocator,
+};
 use ax_memory_addr::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use ax_sync::RawSpinLock;
 
@@ -103,11 +109,12 @@ pub struct NonCacheableAllocation {
 impl NonCacheableAllocation {
     /// Allocates one non-cacheable run for `request`.
     ///
-    /// Only a [`PageLayout::Contiguous`] request of [`UsageKind::Dma`] is
-    /// answered. A run narrower than one leaf is leased from an already converted
-    /// extent when one can carry it; otherwise one more leaf is converted, and a
-    /// window that cannot hold a leaf falls back to the exact request. A run of at
-    /// least one leaf always gets an owner of its own.
+    /// Only a [`PageLayout::Contiguous`] request is answered, whatever its usage:
+    /// the usage is accounted, never matched as an eligibility rule. A run narrower
+    /// than one leaf is leased from an already converted extent of the *same* usage
+    /// when one can carry it; otherwise one more leaf is converted, and a window
+    /// that cannot hold a leaf falls back to the exact request. A run of at least
+    /// one leaf always gets an owner of its own.
     ///
     /// Every physical constraint the planner put into `request` is honoured as
     /// given: the half-open window is never widened, both alignments keep their
@@ -117,19 +124,31 @@ impl NonCacheableAllocation {
     ///
     /// # Safety
     ///
-    /// The caller proves that no other agent uses the frames of the returned run
-    /// while this call converts them and for as long as the allocation lives: no
-    /// CPU executes an access that expects other attributes, no device transaction
-    /// is in flight, no user or guest mapping and no stage-2 alias exists, no other
-    /// kernel mapping such as an `iomap_*` result covers the frames, and no
-    /// page-table root that still maps them with other attributes can be loaded. A
-    /// canonical direct-map translation already in the inner-shareable domain is
-    /// not part of that list: the attribute switch in [`NonCacheablePages`]
-    /// invalidates the whole converted run break-before-make itself.
+    /// The invariant is runtime exclusivity of the whole converted run — every
+    /// direct-map leaf this call switches, not only the returned pages — with no
+    /// valid reference, alias, guest or DMA-reachable grant left except the canonical
+    /// write-back direct-map mapping that the switch replaces. Because that run is a
+    /// whole leaf or a whole rounded owner, it is larger than the reported segment by
+    /// the leaf padding around it, and the proof has to cover all of it.
     ///
-    /// The frames this call obtains come straight from the page allocator, so they
-    /// were never mapped anywhere and the proof above is about the request's
-    /// window, not about memory the caller already owned.
+    /// For that whole range, and while the conversion runs, the caller proves that no
+    /// CPU executes an access expecting other attributes, that no device transaction
+    /// is in flight, that no user or guest mapping and no stage-2 alias exists, that
+    /// no other kernel mapping such as an `iomap_*` result covers it, and that no
+    /// page-table root still mapping it with other attributes can be loaded.
+    ///
+    /// These frames are not new memory: they come from the page allocator and may
+    /// have been mapped and dropped earlier, so the obligation is about what can
+    /// reach them now, not about their history. A canonical direct-map translation
+    /// already in the inner-shareable domain is covered by the switch's own
+    /// break-before-make invalidation in [`NonCacheablePages`]; every other domain,
+    /// and every grant no kernel structure records, stays the caller's to prove, and
+    /// nothing here claims to have observed them.
+    ///
+    /// A request with an explicit window bounds that proof to the window, because the
+    /// whole converted run is placed inside it. A request placed `Anywhere` is served
+    /// from memory the allocator picks, so the caller has to prove it over every range
+    /// the allocator may hand out for it.
     pub unsafe fn allocate(request: PageRequest) -> MmResult<Self> {
         let pages = validate_request(&request)?;
         if pages < MAX_EXTENT_PAGES {
@@ -158,6 +177,11 @@ impl NonCacheableAllocation {
     /// inner-shareable domain are covered by the switch's own invalidation rather
     /// than by this contract.
     ///
+    /// For a run leased from an extent that proof is about the leased run, because the
+    /// rest of the extent stays non-cacheable and is not restored. For a dedicated
+    /// allocation it is about the whole converted owner, whose attributes this call
+    /// switches back, so it is wider than the returned segment.
+    ///
     /// A refused or unconfirmed restore leaves the pages non-cacheable or in an
     /// unknown attribute state. The range is then quarantined: its record stays,
     /// the pages stay allocated, and neither is ever handed out again.
@@ -183,7 +207,7 @@ impl Drop for NonCacheableAllocation {
         // pages occupied, and a dedicated owner quarantines its own on drop. Both
         // are announced, because neither range may be handed out again.
         error!(
-            "non-cacheable DMA allocation dropped without release: physical {:#x}..{:#x} (virtual \
+            "non-cacheable allocation dropped without release: physical {:#x}..{:#x} (virtual \
              {:#x}..{:#x}, {} pages, {})",
             self.segment.physical_start.as_usize(),
             self.segment.physical_start.as_usize() + self.segment.page_count.get() * PAGE_SIZE_4K,
@@ -213,6 +237,10 @@ fn allocate_small(request: PageRequest) -> MmResult<NonCacheableAllocation> {
 }
 
 /// Wraps one lease as an allocation of exactly the leased pages.
+///
+/// The extent judged these addresses against the request before it issued the token, so
+/// the lease needs no second pass: unlike a dedicated owner, the pages around it stay
+/// non-cacheable and are not restored here.
 fn from_claim(claim: ExtentClaim) -> NonCacheableAllocation {
     NonCacheableAllocation {
         segment: claim.segment(),
@@ -255,7 +283,12 @@ fn lease_published_in(
 /// only when the exact candidate that came back admits the run, so a window and a
 /// boundary that leave no legal start never cost an attribute switch.
 fn convert_leaf(request: &PageRequest) -> MmResult<Option<NonCacheableExtent>> {
-    let pages = match global_allocator().allocate_pages(leaf_request(request)) {
+    let leaf = whole_request(
+        request,
+        LEAF_PAGES,
+        LEAF_BYTES.max(request.physical_alignment),
+    );
+    let pages = match global_allocator().allocate_pages(leaf) {
         Ok(pages) => pages,
         // A window that cannot hold one aligned leaf is not a failure of the
         // request: the caller still has the exact request as a fallback.
@@ -264,19 +297,15 @@ fn convert_leaf(request: &PageRequest) -> MmResult<Option<NonCacheableExtent>> {
         }
         Err(error) => return Err(map_alloc_error(error)),
     };
-    let Some(segment) = pages.contiguous_segment() else {
-        return Err(MmError::BadState(
-            "a contiguous leaf request is not one block",
-        ));
-    };
+    let segment = contiguous(&pages)?;
     if !shape_admits(segment, request) {
         // Dropping the owner returns the pages before anything was converted.
         return Ok(None);
     }
-    // SAFETY: the allocator handed this leaf out inside this call, so no CPU,
-    // device, guest, mapping or page-table root reaches it: the run was never
-    // published, and the proof that no other agent exists is the caller's, stated
-    // once in `allocate`.
+    // SAFETY: the allocator handed this leaf out inside this call, so this call is
+    // its only owner and nothing was published from it. The proof that no other agent
+    // can reach the leaf's frames — the whole leaf, not only the run that will be
+    // leased from it — is the caller's, stated once in `allocate`.
     match unsafe { NonCacheablePages::convert(pages) } {
         Ok(owner) => match NonCacheableExtent::new(owner) {
             Ok(extent) => Ok(Some(extent)),
@@ -381,11 +410,29 @@ fn allocate_exact(request: PageRequest) -> MmResult<NonCacheableAllocation> {
     let pages = global_allocator()
         .allocate_pages(request)
         .map_err(map_alloc_error)?;
-    // SAFETY: as in `allocate`: the pages were obtained by this call and never
-    // published, so no other agent reaches them.
+    let segment = contiguous(&pages)?;
+    dedicated(pages, segment)
+}
+
+/// The one contiguous segment of `pages`, or the state error that names the request.
+fn contiguous(pages: &OwnedPages) -> MmResult<PageSegment> {
+    pages
+        .contiguous_segment()
+        .ok_or(MmError::BadState("a contiguous request is not one block"))
+}
+
+/// Converts one owner and publishes `segment` as the run it carries.
+///
+/// The switch covers everything the allocator handed out, so the caller's proof for
+/// [`NonCacheableAllocation::allocate`] has to cover that whole run and not only
+/// `segment`.
+fn dedicated(pages: OwnedPages, segment: PageSegment) -> MmResult<NonCacheableAllocation> {
+    // SAFETY: this call is the only owner of the pages and has published nothing from
+    // them. The proof that no other agent can reach their frames is the caller's,
+    // stated once in `allocate`, and it covers the whole converted run.
     let owner = unsafe { NonCacheablePages::convert(pages) }?;
     Ok(NonCacheableAllocation {
-        segment: owner.segment(),
+        segment,
         backing: Backing::Dedicated(owner),
     })
 }
@@ -401,19 +448,13 @@ fn allocate_exact(request: PageRequest) -> MmResult<NonCacheableAllocation> {
 fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
     let mut owner_pages = next_owner_pages(request.count.get())?;
     for _ in 0..OWNER_ATTEMPTS {
+        let alignment = owner_alignment(owner_pages, &request);
+        let owner = whole_request(&request, owner_pages, alignment);
         let pages = global_allocator()
-            .allocate_pages(owner_request(&request, owner_pages))
+            .allocate_pages(owner)
             .map_err(map_alloc_error)?;
-        let Some(segment) = pages.contiguous_segment() else {
-            return Err(MmError::BadState(
-                "a contiguous owner request is not one block",
-            ));
-        };
-        if !segment
-            .physical_start
-            .as_usize()
-            .is_multiple_of(owner_alignment(owner_pages, &request))
-        {
+        let segment = contiguous(&pages)?;
+        if !segment.physical_start.as_usize().is_multiple_of(alignment) {
             // The owner request asks for this alignment and the page backend
             // verifies what it was asked for, so this is a broken invariant.
             return Err(MmError::BadState(
@@ -430,13 +471,11 @@ fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
                     virtual_start: VirtAddr::from_usize(segment.virtual_start.as_usize() + offset),
                     page_count: request.count,
                 };
-                // SAFETY: the pages were obtained by this call and are converted
-                // before anything is published; the caller's proof covers them.
-                let owner = unsafe { NonCacheablePages::convert(pages) }?;
-                return Ok(NonCacheableAllocation {
-                    segment: run,
-                    backing: Backing::Dedicated(owner),
-                });
+                // The offset search decided with the same predicates, so this pass only
+                // keeps the last word: a run that does not carry the request is never
+                // converted, and its pages go back to the allocator on this path.
+                verify_run(&request, run)?;
+                return dedicated(pages, run);
             }
             // The legal start lies past this owner, so a bigger one is needed; the
             // pages go back before it is retried.
@@ -454,42 +493,27 @@ fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
     Err(MmError::NoMemory)
 }
 
-/// The request that obtains one leaf for the pool.
-fn leaf_request(request: &PageRequest) -> PageRequest {
+/// The request that obtains one whole leaf or one whole owner block.
+///
+/// `count` is a power of two and `alignment` carries both the block's own byte length
+/// and the request's physical alignment, so the block is a whole number of leaves on a
+/// grid the request asked for. The usage stays the request's own: these pages are
+/// accounted and returned under it, and an extent of them serves only that usage.
+fn whole_request(request: &PageRequest, count: NonZeroUsize, alignment: usize) -> PageRequest {
     PageRequest {
-        count: LEAF_PAGES,
-        // The whole leaf has to lie inside the request's window: only the leased
-        // run is published, but the extent's own frames stay non-cacheable.
+        count,
+        // The padding the leaf rounding adds is never published, so it has to stay
+        // inside the request's window as well: the window is not widened for it.
         placement: request.placement,
-        // Leaf alignment is what makes the area between two addresses a whole
-        // leaf; the request's own alignment is kept on top of it.
-        physical_alignment: LEAF_BYTES.max(request.physical_alignment),
+        physical_alignment: alignment,
         physical_alignment_offset: 0,
-        // The lease inside the extent carries the request's virtual grid, which
-        // `ExtentState` judges on the real addresses.
+        // The block only has to be page aligned: the run inside it carries the
+        // request's virtual grid through the claim or the offset search.
         virtual_alignment: PAGE_SIZE_4K,
         // The boundary covers the transfer, not the leaf that carries it.
         physical_boundary: None,
         layout: PageLayout::Contiguous,
-        usage: UsageKind::Dma,
-    }
-}
-
-/// The request that obtains the whole-leaf owner of one large run.
-fn owner_request(request: &PageRequest, owner_pages: NonZeroUsize) -> PageRequest {
-    PageRequest {
-        count: owner_pages,
-        // The padding the leaf rounding adds is never published, so it has to stay
-        // inside the request's window as well: the window is not widened for it.
-        placement: request.placement,
-        physical_alignment: owner_alignment(owner_pages, request),
-        physical_alignment_offset: 0,
-        // The owner only has to be page aligned: the run inside it carries the
-        // request's virtual grid through the offset search.
-        virtual_alignment: PAGE_SIZE_4K,
-        physical_boundary: None,
-        layout: PageLayout::Contiguous,
-        usage: UsageKind::Dma,
+        usage: request.usage,
     }
 }
 
@@ -625,6 +649,55 @@ fn legal_start(
     first_offset.checked_add(distance)
 }
 
+/// Re-checks the run this module is about to publish against its request.
+///
+/// The allocator and the offset search decide with the same predicates, so this pass
+/// only keeps the last word, and it is what an integration has to be able to compare a
+/// published segment against: the reported size is the requested one, both grids keep
+/// their remainder, the half-open window still holds the whole run, and the transfer
+/// still starts inside its period.
+fn verify_run(request: &PageRequest, run: PageSegment) -> MmResult<()> {
+    if run.page_count != request.count {
+        return Err(MmError::BadState(
+            "a published run is not the requested size",
+        ));
+    }
+    let start = run.physical_start.as_usize();
+    let bytes = run
+        .page_count
+        .get()
+        .checked_mul(PAGE_SIZE_4K)
+        .ok_or(MmError::InvalidInput("published run overflows"))?;
+    let end = start
+        .checked_add(bytes)
+        .ok_or(MmError::InvalidInput("published run overflows"))?;
+    if !start.is_multiple_of(PAGE_SIZE_4K)
+        || !run.virtual_start.as_usize().is_multiple_of(PAGE_SIZE_4K)
+        || start % request.physical_alignment != request.physical_alignment_offset
+        || !run
+            .virtual_start
+            .as_usize()
+            .is_multiple_of(request.virtual_alignment)
+    {
+        return Err(MmError::BadState(
+            "a published run does not carry its grids",
+        ));
+    }
+    if let Placement::Within(range) = request.placement
+        && (start < range.start.as_usize() || end > range.end.as_usize())
+    {
+        return Err(MmError::BadState("a published run is outside its window"));
+    }
+    if let Some(boundary) = request.physical_boundary.as_ref()
+        && !boundary.contains_start(start)
+    {
+        return Err(MmError::BadState(
+            "a published run starts outside its transfer",
+        ));
+    }
+    Ok(())
+}
+
 /// Outcome of appending one extent to the pool.
 enum Insertion {
     /// The extent is in the pool at `index`; the replaced table is dropped after
@@ -733,16 +806,19 @@ unsafe fn return_claim(claim: ExtentClaim) -> MmResult {
         // The token is consumed here, so one lease is never released twice.
         // SAFETY: the caller's proof covers the leased run.
         unsafe { pool[index].release_claim(claim) }?;
-        // The last lease makes the extent idle: it leaves the pool under this same
-        // lock, so its run cannot be selected again before it is write-back.
+        // This is the linearization point of the release: the record leaves the pool
+        // and its owner is taken in one critical section, so no new lease can be taken
+        // from a run whose attributes are about to change. A run that is still leased
+        // keeps both its record and its pages.
         if let Some(pages) = pool[index].take_idle_pages() {
             retired = Some(pool.swap_remove(index));
             idle = Some(pages);
         }
     }
-    // Both the retired entry and the owner are handled after the lock: dropping an
-    // entry frees its table, and restoring the run must not happen while the pool
-    // is held.
+    // The retired entry and the owner are handled after the lock: dropping an entry
+    // frees its table and the write-back restore must not run under the pool lock. A
+    // restore that cannot be confirmed keeps its resources, because `release` leaves
+    // the record and the pages quarantined instead of handing them back.
     drop(retired);
     match idle {
         // SAFETY: the extent no longer publishes the run, and the caller's proof
@@ -767,7 +843,8 @@ fn map_alloc_error(error: AllocError) -> MmError {
 
 #[cfg(test)]
 mod tests {
-    use ax_alloc::{PhysicalBoundary, Placement};
+    use ax_alloc::{PhysicalBoundary, UsageKind};
+    use ax_memory_addr::PhysAddrRange;
 
     use super::*;
 
@@ -891,5 +968,34 @@ mod tests {
             place(2 * LEAF_PAGES.get(), PHYS, VIRT, &request),
             SubRun::Fits(0x1F_F000)
         );
+    }
+
+    fn run_segment(physical_start: usize, pages: usize, virtual_start: usize) -> PageSegment {
+        PageSegment {
+            physical_start: PhysAddr::from_usize(physical_start),
+            virtual_start: VirtAddr::from_usize(virtual_start),
+            page_count: nz(pages),
+        }
+    }
+
+    #[test]
+    fn a_published_run_has_to_carry_its_request() {
+        // A two-page request in a window that holds exactly two pages.
+        let mut windowed = request(2, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
+        windowed.placement = Placement::Within(PhysAddrRange::new(
+            PhysAddr::from_usize(PHYS),
+            PhysAddr::from_usize(PHYS + 0x2000),
+        ));
+        assert!(verify_run(&windowed, run_segment(PHYS, 2, VIRT)).is_ok());
+        // The second page starts inside the window but its transfer ends outside it.
+        assert!(verify_run(&windowed, run_segment(PHYS + 0x1000, 2, VIRT + 0x1000)).is_err());
+        // The reported size is the requested one, never the leaf padding.
+        assert!(verify_run(&windowed, run_segment(PHYS, 3, VIRT)).is_err());
+
+        // The virtual grid is judged on its own.
+        let mut grid = request(1, PAGE_SIZE_4K, 0, 0x2000);
+        grid.placement = Placement::Anywhere;
+        assert!(verify_run(&grid, run_segment(PHYS, 1, VIRT)).is_ok());
+        assert!(verify_run(&grid, run_segment(PHYS, 1, VIRT + 0x1000)).is_err());
     }
 }
