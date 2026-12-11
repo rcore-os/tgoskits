@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod native_names;
 use alloc::{
     borrow::ToOwned,
     boxed::Box,
@@ -31,6 +32,7 @@ use axfs_ng_vfs::{
     VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
+use native_names::{NameClaim, retire_directory};
 use slab::Slab;
 
 const TMPFS_MAGIC: u32 = 0x0102_1994;
@@ -402,16 +404,36 @@ struct DirContent {
     // VFS dentry-cache operations call tmpfs directory ops while holding
     // RawSpinLock guards, so this per-directory map must not use a blocking
     // mutex.
-    entries: RawSpinLock<HashMap<FileName, InodeRef>>,
+    entries: RawSpinLock<DirectoryNames>,
     next_cookie: AtomicU64,
 }
 
 impl Default for DirContent {
     fn default() -> Self {
         Self {
-            entries: RawSpinLock::new(HashMap::new()),
+            entries: RawSpinLock::new(DirectoryNames::default()),
             next_cookie: AtomicU64::new(3),
         }
+    }
+}
+
+#[derive(Default)]
+struct DirectoryNames {
+    entries: HashMap<FileName, InodeRef>,
+    claims: HashMap<String, Arc<()>>,
+    retiring: bool,
+}
+
+impl core::ops::Deref for DirectoryNames {
+    type Target = HashMap<FileName, InodeRef>;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl core::ops::DerefMut for DirectoryNames {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
     }
 }
 
@@ -587,6 +609,7 @@ struct InodeRef {
     ino: u64,
     node_type: NodeType,
     cookie: u64,
+    published: Option<WeakDirEntry>,
 }
 
 impl InodeRef {
@@ -597,6 +620,7 @@ impl InodeRef {
             ino,
             node_type,
             cookie,
+            published: None,
         }
     }
 
@@ -615,6 +639,7 @@ impl InodeRef {
             ino: inode.ino,
             node_type: metadata.node_type,
             cookie,
+            published: None,
         })
     }
 
@@ -676,49 +701,16 @@ impl MemoryNode {
         })
     }
 
-    fn create_symlink(&self, name: &str, target: &str, attr: CreateAttr) -> VfsResult<DirEntry> {
-        let dir = self.inode.as_dir()?;
-        {
-            let entries = dir.entries.lock_irqsave();
-            if entries.contains_key(name) {
-                return Err(VfsError::AlreadyExists);
-            }
-        }
-        let inode = Inode::new(
-            &self.fs,
-            Some(self.inode.ino),
-            CreateSpec::Symlink { target },
-            attr,
-            TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
-        )?;
-        let entry = DirEntry::new_symlink(
-            MemoryNode::new(self.fs.clone(), inode.clone(), None),
-            Reference::new(
-                self.this.as_ref().and_then(WeakDirEntry::upgrade),
-                name.to_owned(),
-            ),
-        );
-        let mut entries = dir.entries.lock_irqsave();
-        if entries.contains_key(name) {
-            drop(entries);
-            drop(entry);
-            release_inode(&self.fs, &inode, 0);
-            return Err(VfsError::AlreadyExists);
-        }
-        let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        entries.insert(
-            name.into(),
-            InodeRef::new(self.fs.clone(), inode.ino, NodeType::Symlink, cookie),
-        );
-        Ok(entry)
-    }
-
     fn clear_dir_entries(inode: &Inode) {
         // Do this from unlink/rename paths while still in normal syscall
         // context. MemoryNode::drop may run during task cleanup, where a
         // blocking directory-entry mutex would panic in might_sleep().
         if let NodeContent::Dir(dir) = &inode.content {
-            dir.entries.lock_irqsave().clear();
+            let retired = {
+                let mut names = dir.entries.lock_irqsave();
+                core::mem::take(&mut names.entries)
+            };
+            drop(retired);
         }
     }
 }
@@ -742,6 +734,15 @@ impl NodeOps for MemoryNode {
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        // Mode/ownership affect admission for every claimed name. Pair their
+        // edit with the same canonical directory boundary, without callbacks.
+        let names = match &self.inode.content {
+            NodeContent::Dir(dir) => Some(dir.entries.lock_irqsave()),
+            _ => None,
+        };
+        if names.as_ref().is_some_and(|names| !names.claims.is_empty()) {
+            return Err(VfsError::ResourceBusy);
+        }
         let mut metadata = self.inode.metadata.lock_irqsave();
         if let Some(mode) = update.mode {
             metadata.mode = mode;
@@ -817,6 +818,16 @@ impl RegularFileOps for MemoryNode {
     }
 }
 impl DirNodeOps for MemoryNode {
+    fn observe_native_missing(
+        &self,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+    ) -> Result<
+        Option<Box<dyn axfs_ng_vfs::NativeMissingObservationOps>>,
+        axfs_ng_vfs::TerminalSlotError,
+    > {
+        self.observe_missing(name.as_str())
+    }
+
     fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
         self.fs.ordered_names.as_ref()
     }
@@ -877,8 +888,12 @@ impl DirNodeOps for MemoryNode {
         let entries = dir.entries.lock_irqsave();
 
         let entry = entries.get(name).ok_or(VfsError::NotFound)?;
+        if let Some(entry) = entry.published.as_ref().and_then(WeakDirEntry::upgrade) {
+            return Ok(entry);
+        }
         let inode = entry.get();
         let node_type = inode.metadata.lock_irqsave().node_type;
+        drop(entries);
         self.new_entry(name, node_type, inode)
     }
 
@@ -896,53 +911,39 @@ impl DirMutOps for MemoryNode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
-        let name = name.as_str();
-        if let CreateSpec::Symlink { target } = spec {
-            return self.create_symlink(name, target, attr);
-        }
-        let node_type = spec.node_type();
-        let dir = self.inode.as_dir()?;
-        let mut entries = dir.entries.lock_irqsave();
-
-        if entries.contains_key(name) {
-            return Err(VfsError::AlreadyExists);
-        }
-        let inode = Inode::new(
-            &self.fs,
-            Some(self.inode.ino),
-            spec,
-            attr,
-            TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
-        )?;
-        let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        entries.insert(
-            name.into(),
-            InodeRef::new(self.fs.clone(), inode.ino, node_type, cookie),
-        );
-        self.new_entry(name, node_type, inode)
+        let claim = self.claim(name.as_str())?;
+        self.create_claimed(&claim, spec, attr)
     }
 
     fn link(&self, name: &str, target: &DirEntry) -> VfsResult<DirEntry> {
+        let _claim = self.claim(name)?;
         let dir = self.inode.as_dir()?;
-        let mut entries = dir.entries.lock_irqsave();
-
         let target = target.downcast::<Self>()?;
         if !Arc::ptr_eq(&self.fs, &target.fs) {
             return Err(VfsError::CrossesDevices);
         }
-
-        if entries.contains_key(name) {
-            return Err(VfsError::AlreadyExists);
+        {
+            let entries = dir.entries.lock_irqsave();
+            if entries.contains_key(name) {
+                return Err(VfsError::AlreadyExists);
+            }
         }
         let inode = target.inode.clone();
         let node_type = inode.metadata.lock_irqsave().node_type;
         let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        let link = InodeRef::new_hard_link(self.fs.clone(), &inode, cookie)?;
-        entries.insert(name.into(), link);
-        self.new_entry(name, node_type, inode)
+        let mut link = InodeRef::new_hard_link(self.fs.clone(), &inode, cookie)?;
+        let entry = self.new_entry(name, node_type, inode)?;
+        if self.fs.ordered_names.is_some() {
+            link.published = Some(entry.downgrade());
+        }
+        let key = name.into();
+        let retired = dir.entries.lock_irqsave().insert(key, link);
+        drop(retired);
+        Ok(entry)
     }
 
     fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
+        let _claim = self.claim(name)?;
         let dir = self.inode.as_dir()?;
 
         let (entry, inode) = {
@@ -953,13 +954,8 @@ impl DirMutOps for MemoryNode {
             let inode = entry.get();
             match (&inode.content, is_dir) {
                 (NodeContent::Dir(_), false) => return Err(VfsError::IsADirectory),
-                (NodeContent::Dir(contents), true) => {
-                    let children = contents
-                        .entries
-                        .lock_irqsave_nested(TMPFS_NESTED_DIR_ENTRIES_SUBCLASS);
-                    if children.len() > 2 {
-                        return Err(VfsError::DirectoryNotEmpty);
-                    }
+                (NodeContent::Dir(_), true) => {
+                    retire_directory(&inode)?;
                 }
                 (_, true) => return Err(VfsError::NotADirectory),
                 _ => {}
@@ -1009,6 +1005,17 @@ impl DirMutOps for MemoryNode {
             return Err(VfsError::OperationNotSupported);
         }
         let dst_node = dst_dir.downcast::<Self>()?;
+        let _source_claim = self.claim(src_name)?;
+        if Arc::ptr_eq(&self.inode, &dst_node.inode) && src_name == dst_name {
+            self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
+            return if options.no_replace() {
+                Err(VfsError::AlreadyExists)
+            } else {
+                Ok(Some(RenameCommit::Unchanged))
+            };
+        }
+        let _target_claim = dst_node.claim(dst_name)?;
+
         if let Ok(entry) = dst_node.lookup(axfs_ng_vfs::path::ValidatedName::parse(dst_name)?) {
             let src_entry = self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
             if options.no_replace() {
@@ -1019,6 +1026,13 @@ impl DirMutOps for MemoryNode {
             }
         }
 
+        self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
+        if let Some(target) = {
+            let names = dst_node.inode.as_dir()?.entries.lock_irqsave();
+            names.get(dst_name).map(InodeRef::get)
+        } {
+            retire_directory(&target)?;
+        }
         let dst_dir = dst_node.inode.as_dir()?;
         let mut src_entry = {
             let mut entries = self.inode.as_dir()?.entries.lock_irqsave();

@@ -30,6 +30,11 @@ use crate::{
 mod admission;
 mod anchor;
 mod namespace;
+mod native_names;
+pub use native_names::{
+    NativeMissingLease, NativeMissingLeaseOps, NativeMissingObservation,
+    NativeMissingObservationOps,
+};
 mod terminal;
 pub use terminal::{
     TerminalAncestor, TerminalAscent, TerminalComponent, TerminalCoveredStart,

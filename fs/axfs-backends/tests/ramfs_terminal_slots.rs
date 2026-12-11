@@ -1384,3 +1384,99 @@ fn terminal_admission_does_not_certify_an_anonymous_ancestor_after_pivot() {
     drop(handle);
     assert!(attached_root.lookup_no_follow("created").is_ok());
 }
+
+#[test]
+fn native_name_lease_arbitrates_alias_writers_and_releases_its_slot() {
+    use axfs_ng_vfs::MetadataUpdate;
+
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let directory = root
+        .create("directory", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let at = root.create("alias", CreateSpec::Directory, ATTR).unwrap();
+    let alias = at.bind_mount(&directory, false).unwrap().root_location();
+    let source = directory
+        .create("source", CreateSpec::Regular, ATTR)
+        .unwrap();
+    let lease = directory
+        .observe_native_missing("new")
+        .unwrap()
+        .unwrap()
+        .reserve()
+        .unwrap();
+    // The native owner also arbitrates callers outside the VFS name gate.
+    assert!(matches!(
+        alias
+            .entry()
+            .as_dir()
+            .unwrap()
+            .inner()
+            .mut_ops()
+            .unwrap()
+            .create(
+                axfs_ng_vfs::path::ValidatedName::parse("new").unwrap(),
+                CreateSpec::Regular,
+                ATTR,
+            ),
+        Err(VfsError::ResourceBusy)
+    ));
+    alias.mountpoint().set_readonly(true).unwrap();
+    assert!(matches!(
+        alias.create_transient_mount_dir("new", ATTR.permission, 0, 0),
+        Err(VfsError::ResourceBusy)
+    ));
+    alias.mountpoint().set_readonly(false).unwrap();
+    assert!(matches!(
+        alias.create("new", CreateSpec::Regular, ATTR),
+        Err(VfsError::ResourceBusy)
+    ));
+    assert!(matches!(
+        alias.link("new", &source),
+        Err(VfsError::ResourceBusy)
+    ));
+    assert_eq!(
+        alias.rename("source", &alias, "new"),
+        Err(VfsError::ResourceBusy)
+    );
+    assert!(
+        directory
+            .lookup_no_follow("source")
+            .unwrap()
+            .ptr_eq(&source)
+    );
+    assert_eq!(
+        directory.update_metadata(MetadataUpdate {
+            owner: Some((1, 1)),
+            ..Default::default()
+        }),
+        Err(VfsError::ResourceBusy)
+    );
+    // A logical name claim does not freeze other names in the directory.
+    alias.create("other", CreateSpec::Regular, ATTR).unwrap();
+    let (installed, status) = lease.create_regular(ATTR).unwrap();
+    status.unwrap();
+    assert!(
+        directory
+            .lookup_no_follow("new")
+            .unwrap()
+            .ptr_eq(&installed)
+    );
+    assert_eq!(alias.unlink("new", false), Err(VfsError::ResourceBusy));
+    assert!(matches!(
+        alias.create("new", CreateSpec::Regular, ATTR),
+        Err(VfsError::ResourceBusy)
+    ));
+    drop(lease);
+    alias.unlink("new", false).unwrap();
+    alias.rename("source", &alias, "new").unwrap();
+    assert!(directory.lookup_no_follow("new").unwrap().ptr_eq(&source));
+
+    let discarded = directory
+        .observe_native_missing("unused")
+        .unwrap()
+        .unwrap()
+        .reserve()
+        .unwrap();
+    drop(discarded);
+    alias.create("unused", CreateSpec::Regular, ATTR).unwrap();
+}

@@ -15,7 +15,7 @@ use super::{CopyHandoff, OverlayFs, copy_detached, copy_entry_inner, is_opaque};
 #[derive(Default)]
 pub(super) struct RootBindings {
     active: BTreeMap<String, Weak<BackingState>>,
-    claimed: BTreeSet<String>,
+    pub(super) claimed: BTreeSet<String>,
 }
 
 pub(super) struct RootClaims<'a> {
@@ -25,9 +25,9 @@ pub(super) struct RootClaims<'a> {
 
 impl Drop for RootClaims<'_> {
     fn drop(&mut self) {
-        let mut bindings = self.fs.root_bindings.lock();
         for name in self.names.into_iter().flatten() {
-            bindings.claimed.remove(name);
+            let retired = self.fs.root_bindings.lock().claimed.take(name);
+            drop(retired);
         }
     }
 }

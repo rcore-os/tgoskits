@@ -709,3 +709,117 @@ fn scoped_open_publishes_a_missing_merged_name_and_reads_it_back() {
     assert_eq!(reopened.read_at(&mut bytes[..], 0), Ok(6));
     assert_eq!(&bytes, b"merged");
 }
+
+#[cfg(feature = "vfs")]
+#[test]
+fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
+    use core::{num::NonZeroU64, ops::ControlFlow};
+    use std::cell::RefCell;
+
+    use ax_fs_ng::{FsContext, ResolveFlags};
+    use axfs_ng_vfs::{AllowAllPolicy, path::Path};
+
+    std::thread_local! {
+        static MOUNT_CONTEXT: RefCell<Option<FsContext>> = const { RefCell::new(None) };
+    }
+    fn resolve(path: &str) -> VfsResult<Location> {
+        MOUNT_CONTEXT.with(|context| {
+            context
+                .borrow()
+                .as_ref()
+                .ok_or(VfsError::BadState)?
+                .resolve(Path::new(path))
+        })
+    }
+
+    // Native root + four directories + lower seed + spare fill the quota.
+    let native = crate::memory::tmpfs_with_limits(None, NonZeroU64::new(7));
+    let root = Mountpoint::new_root(&native).root_location();
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let mount_at = root.create("merged", CreateSpec::Directory, ATTR).unwrap();
+    let seed = lower.create("seed", CreateSpec::Regular, ATTR).unwrap();
+    open_write(seed)
+        .unwrap()
+        .write_at(b"lower".as_slice(), 0)
+        .unwrap();
+    upper.create("spare", CreateSpec::Regular, ATTR).unwrap();
+    let context = FsContext::new(root.clone()).unwrap();
+    MOUNT_CONTEXT.with(|slot| *slot.borrow_mut() = Some(context.clone()));
+    let mut mount = OverlayMount::new(root.mountpoint().domain().clone(), resolve);
+    mount
+        .configure_legacy("lowerdir=/lower,upperdir=/upper,workdir=/work")
+        .unwrap();
+    let filesystem = Box::new(mount)
+        .create(MountRequest {
+            source: None,
+            readonly: false,
+        })
+        .unwrap();
+    let merged = mount_at.mount(&filesystem).unwrap().root_location();
+    let context = context.with_dirfd(merged.clone()).unwrap();
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).direct(true);
+    let open = |name: &str| {
+        options.open_with_options_and_status(
+            &context,
+            name,
+            &AllowAllPolicy,
+            ResolveFlags::BENEATH,
+            context.link_resolver().as_mut(),
+        )
+    };
+
+    // Both failures are uncommitted. Claims must release so a later ordinary
+    // native writer and a subsequent scoped create can still make progress.
+    root.mountpoint().set_readonly(true).unwrap();
+    assert!(matches!(open("fresh"), Err(VfsError::ReadOnlyFilesystem)));
+    root.mountpoint().set_readonly(false).unwrap();
+    assert!(matches!(open("fresh"), Err(VfsError::StorageFull)));
+    assert!(matches!(
+        upper.lookup_no_follow("fresh"),
+        Err(VfsError::NotFound)
+    ));
+    upper.unlink("spare", false).unwrap();
+    let ControlFlow::Continue((opened, created)) = open("fresh").unwrap() else {
+        panic!("expected an ordinary borrowed overlay file");
+    };
+    let file = opened.into_file().unwrap();
+    assert!(created);
+    let installed = upper.lookup_no_follow("fresh").unwrap();
+    assert!(
+        backing_entry(file.location().entry())
+            .unwrap()
+            .ptr_eq(installed.entry())
+    );
+    assert_eq!(file.write_at(b"borrowed".as_slice(), 0), Ok(8));
+
+    // This is still a dynamic borrowed projection. Native rename changes
+    // later merged lookup/readdir, while the opened file retains its upper.
+    upper.rename("fresh", &upper, "renamed").unwrap();
+    assert!(matches!(
+        merged.lookup_no_follow("fresh"),
+        Err(VfsError::NotFound)
+    ));
+    let mut names = Vec::new();
+    merged
+        .read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
+            names.push(name.to_vec());
+            true
+        })
+        .unwrap();
+    assert_eq!(names, [b"renamed".to_vec(), b"seed".to_vec()]);
+    let ControlFlow::Continue((reopened, created)) = open("renamed").unwrap() else {
+        panic!("expected the renamed upper");
+    };
+    assert!(!created);
+    let mut bytes = [0; 8];
+    assert_eq!(
+        reopened.into_file().unwrap().read_at(&mut bytes[..], 0),
+        Ok(8)
+    );
+    assert_eq!(&bytes, b"borrowed");
+    assert_eq!(file.read_at(&mut bytes[..], 0), Ok(8));
+    MOUNT_CONTEXT.with(|slot| slot.borrow_mut().take());
+}

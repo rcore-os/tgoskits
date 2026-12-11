@@ -38,6 +38,7 @@ use axfs_ng_vfs::{
 mod backing;
 use backing::{BackingState, CopyTicket, RootBindings, ordered_dir, ordered_regular_binding};
 mod layers;
+mod native_names;
 use layers::LayerSet;
 
 const COPY_BUF_SIZE: usize = 4096;
@@ -1126,6 +1127,16 @@ impl XattrOps for OverlayDir {
 }
 
 impl DirNodeOps for OverlayDir {
+    fn observe_native_missing(
+        &self,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+    ) -> Result<
+        Option<Box<dyn axfs_ng_vfs::NativeMissingObservationOps>>,
+        axfs_ng_vfs::TerminalSlotError,
+    > {
+        self.observe_borrowed_missing(name.as_str())
+    }
+
     fn ordered_namespace(&self) -> Option<&Arc<NamespaceMutex<()>>> {
         // The private flat overlay calls only its owned, non-reentrant tmpfs
         // while this filesystem-local gate is held.

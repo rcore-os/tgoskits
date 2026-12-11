@@ -430,10 +430,7 @@ impl<'a> TerminalObservation<'a> {
         policy
             .check_access(self.parent, NodePermission::from_bits_truncate(0o3))
             .map_err(TerminalSlotError::Rejected)?;
-        let installed = reserved
-            .slot
-            .create_regular(self.parent, attr)
-            .map_err(TerminalSlotError::Rejected)?;
+        let installed = reserved.slot.create_regular(self.parent, attr)?;
         installed.status.map_err(TerminalSlotError::Committed)?;
         Ok(PinnedLocation {
             location: self.parent.wrap(installed.entry),
@@ -610,6 +607,16 @@ impl<'a> TerminalObservation<'a> {
             .is_some_and(|entry| !Arc::ptr_eq(entry.mountpoint(), self.parent.mountpoint()))
         {
             return Err(TerminalSlotError::Unsupported);
+        }
+        if self.expected.is_none()
+            && let Some(observed) = self.parent.observe_native_missing(self.name.as_str())?
+        {
+            return self
+                .parent
+                .entry()
+                .as_dir()
+                .map_err(TerminalSlotError::Rejected)?
+                .reserve_native_slot(self.name, observed.reserve()?);
         }
         let slot = self
             .parent

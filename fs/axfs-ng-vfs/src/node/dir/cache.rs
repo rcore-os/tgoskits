@@ -38,16 +38,16 @@ struct ReservedName {
 pub(crate) struct SlotReservation<'a> {
     directory: &'a DirNode,
     name: ValidatedName<'a>,
+    native: Option<crate::NativeMissingLease>,
 }
 
 impl Drop for SlotReservation<'_> {
     fn drop(&mut self) {
-        let retired = self
-            .directory
-            .cache
-            .lock()
-            .release_reservation(self.name.as_str());
-        drop(retired);
+        if self.native.is_some() {
+            return;
+        }
+        self.directory
+            .release_native_missing_cache(self.name.as_str());
     }
 }
 
@@ -56,14 +56,25 @@ impl SlotReservation<'_> {
         &self,
         parent: &Location,
         attr: CreateAttr,
-    ) -> VfsResult<InstalledEntry> {
+    ) -> Result<InstalledEntry, TerminalSlotError> {
+        if let Some(native) = &self.native {
+            let (location, status) = native.create_regular(attr)?;
+            return Ok(InstalledEntry {
+                entry: location.entry().clone(),
+                status,
+            });
+        }
         let names = self.directory.lock_names();
         // The native gate orders name publication. The reservation excludes
         // policy changes without holding a policy lock across backend I/O.
-        let write = parent.mountpoint().reserve_terminal_write()?;
-        let (installed, retired) =
-            self.directory
-                .create_committed(self.name, CreateSpec::Regular, attr)?;
+        let write = parent
+            .mountpoint()
+            .reserve_terminal_write()
+            .map_err(TerminalSlotError::Rejected)?;
+        let (installed, retired) = self
+            .directory
+            .create_committed(self.name, CreateSpec::Regular, attr)
+            .map_err(TerminalSlotError::Rejected)?;
         drop(write);
         drop(names);
         drop(retired);
@@ -72,6 +83,49 @@ impl SlotReservation<'_> {
 }
 
 impl DirNode {
+    /// Mirrors an already-held native claim into the existing cache protocol.
+    /// It does not look up a name or confer native ownership. Borrowed merged
+    /// directories remain non-cacheable and get no synthetic cache evidence.
+    pub(crate) fn reserve_native_missing_cache(
+        &self,
+        name: &str,
+    ) -> Result<bool, TerminalSlotError> {
+        if !self.has_ordered_names() || !self.ops.is_cacheable_child(name) {
+            return Ok(false);
+        }
+        let mut reservation = Box::new(ReservedName {
+            name: name.to_owned(),
+            next: None,
+        });
+        let _names = self.lock_names();
+        self.check_unreserved(name)
+            .map_err(TerminalSlotError::Rejected)?;
+        let mut cache = self.cache.lock();
+        if cache.transient_mounts.contains_key(name) {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        reservation.next = cache.reservations.take();
+        cache.reservations = Some(reservation);
+        Ok(true)
+    }
+
+    pub(crate) fn release_native_missing_cache(&self, name: &str) {
+        let retired = self.cache.lock().release_reservation(name);
+        drop(retired);
+    }
+
+    pub(crate) fn reserve_native_slot<'a>(
+        &'a self,
+        name: ValidatedName<'a>,
+        native: crate::NativeMissingLease,
+    ) -> Result<SlotReservation<'a>, TerminalSlotError> {
+        Ok(SlotReservation {
+            directory: self,
+            name,
+            native: Some(native),
+        })
+    }
+
     /// Reserves the existing slots of a cross-mount walk. Keep logical
     /// reservations, not gate guards, while visiting gates in first-visited
     /// order. A competing reservation fails immediately instead of waiting.
@@ -165,7 +219,11 @@ impl DirNode {
                 let mut cache = directory.cache.lock();
                 reservation.next = cache.reservations.take();
                 cache.reservations = Some(reservation);
-                reservations.push(SlotReservation { directory, name });
+                reservations.push(SlotReservation {
+                    directory,
+                    name,
+                    native: None,
+                });
             }
         }
         drop(names);
@@ -224,6 +282,7 @@ impl DirNode {
         Ok(SlotReservation {
             directory: self,
             name,
+            native: None,
         })
     }
 
