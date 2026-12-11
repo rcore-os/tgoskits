@@ -1137,7 +1137,9 @@ impl FsContext {
         // The VFS still determines and returns the actual effect under writer.
         let same_inode_noop = options == RenameOptions::REPLACE
             && Arc::ptr_eq(src_dir.mountpoint(), dst_dir.mountpoint())
-            && destination.as_ref().is_some_and(|target| target.inode() == source.inode());
+            && destination
+                .as_ref()
+                .is_some_and(|target| target.inode() == source.inode());
         if !same_inode_noop {
             let selected = Location::new(src_dir.mountpoint().clone(), source);
             policy.check_sticky_delete(src_dir, &selected)?;
@@ -1171,7 +1173,12 @@ impl FsContext {
         policy: &dyn AccessPolicy,
     ) -> VfsResult<RenameReport<Location>> {
         let outcome = self.rename_locations_with_effect(
-            source, destination, options, boundaries, searches, policy,
+            source,
+            destination,
+            options,
+            boundaries,
+            searches,
+            policy,
         )?;
         Ok(RenameReport {
             status: outcome.status,

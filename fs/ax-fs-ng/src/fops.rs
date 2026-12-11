@@ -4,7 +4,7 @@ use core::time::Duration;
 use ax_io::{Seek, SeekFrom};
 use axfs_ng_vfs::{
     FileRangeOperation, Location, Metadata, MetadataUpdate, NodePermission, NodeType,
-    PreallocationMode, PinnedLocation, VfsError, VfsResult,
+    PinnedLocation, PreallocationMode, VfsError, VfsResult,
 };
 
 use crate::{
@@ -449,7 +449,8 @@ mod directory_tests {
     fn test_location() -> PinnedLocation {
         PinnedLocation::new(
             axfs_ng_vfs::Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location(),
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     #[test]

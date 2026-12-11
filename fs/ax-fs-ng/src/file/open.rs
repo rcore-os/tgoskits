@@ -491,13 +491,12 @@ impl OpenOptions {
                 // status, and retain the effect until the writer is released.
                 let admitted = match (&outcome.status, &outcome.effect) {
                     (Err(error), _) => Err(*error),
-                    (Ok(()), InstallEffect::Installed(entry)) => parent_pin.with_same_mount(
-                        Location::new(parent.mountpoint().clone(), entry.clone()),
-                    )
-                    .map(|pin| AdmittedPath {
-                        pin,
-                        newly_created: true,
-                    }),
+                    (Ok(()), InstallEffect::Installed(entry)) => parent_pin
+                        .with_same_mount(Location::new(parent.mountpoint().clone(), entry.clone()))
+                        .map(|pin| AdmittedPath {
+                            pin,
+                            newly_created: true,
+                        }),
                     (Ok(()), InstallEffect::Unchanged | InstallEffect::Indeterminate) => {
                         Err(VfsError::Io)
                     }
@@ -853,7 +852,15 @@ mod tests {
         let mut options = OpenOptions::new();
         options.read(true).direct = true;
 
-        assert!(options._open(PinnedLocation::new(location.clone()).unwrap(), &credentials, true).is_ok());
+        assert!(
+            options
+                ._open(
+                    PinnedLocation::new(location.clone()).unwrap(),
+                    &credentials,
+                    true
+                )
+                .is_ok()
+        );
         assert!(matches!(
             options._open(PinnedLocation::new(location).unwrap(), &credentials, false),
             Err(VfsError::PermissionDenied)

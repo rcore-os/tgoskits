@@ -1093,15 +1093,22 @@ fn returned_descriptions_retain_admission_until_the_last_consumer() {
     for directory in [false, true] {
         let anchor = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
         let at = anchor.create("mnt", CreateSpec::Directory, attr).unwrap();
-        let root = at.mount(&crate::test_memory::tmpfs()).unwrap().root_location();
+        let root = at
+            .mount(&crate::test_memory::tmpfs())
+            .unwrap()
+            .root_location();
         root.create("file", CreateSpec::Regular, attr).unwrap();
         let context = FsContext::new(anchor).unwrap();
         let mut options = OpenOptions::new();
         options.read(true).direct(true).directory(directory);
-        let opened = options.open(&context, if directory { "mnt" } else { "mnt/file" }).unwrap();
+        let opened = options
+            .open(&context, if directory { "mnt" } else { "mnt/file" })
+            .unwrap();
         assert_eq!(root.unmount(), Err(VfsError::ResourceBusy));
         if directory {
-            let super::OpenResult::Dir(pin) = opened else { panic!("expected directory") };
+            let super::OpenResult::Dir(pin) = opened else {
+                panic!("expected directory")
+            };
             let description = crate::fops::Directory::from_pinned(pin).unwrap();
             let dirfd = description.dir_handle();
             drop(description);
@@ -1127,13 +1134,19 @@ fn failed_open_releases_the_admitted_mount_lease() {
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
     let anchor = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
     let at = anchor.create("mnt", CreateSpec::Directory, attr).unwrap();
-    let root = at.mount(&crate::test_memory::tmpfs()).unwrap().root_location();
+    let root = at
+        .mount(&crate::test_memory::tmpfs())
+        .unwrap()
+        .root_location();
     let file = root.create("file", CreateSpec::Regular, attr).unwrap();
     let context = FsContext::new(anchor).unwrap();
     let executable = crate::file::ExecutableFile::acquire(file).unwrap();
     let mut options = OpenOptions::new();
     options.read(true).write(true).truncate(true);
-    assert_eq!(options.open(&context, "mnt/file").err(), Some(VfsError::TextFileBusy));
+    assert_eq!(
+        options.open(&context, "mnt/file").err(),
+        Some(VfsError::TextFileBusy)
+    );
     drop(executable);
     assert_eq!(root.unmount(), Ok(()));
 }

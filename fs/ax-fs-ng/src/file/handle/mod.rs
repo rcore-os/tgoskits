@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
-    FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, PreallocationMode, PinnedLocation,
-    VfsError, VfsResult, path::Path,
+    FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, PinnedLocation,
+    PreallocationMode, VfsError, VfsResult, path::Path,
 };
 use axpoll::{IoEvents, Pollable};
 
@@ -70,11 +70,7 @@ impl File {
     }
 
     /// Builds an open description using the lease from pathname admission.
-    pub(super) fn from_admitted(
-        inner: FileBackend,
-        flags: FileFlags,
-        pin: PinnedLocation,
-    ) -> Self {
+    pub(super) fn from_admitted(inner: FileBackend, flags: FileFlags, pin: PinnedLocation) -> Self {
         debug_assert!(inner.location().ptr_eq(pin.location()));
         let mut file = Self::new(inner, flags);
         file.mount_lease = Some(pin);
