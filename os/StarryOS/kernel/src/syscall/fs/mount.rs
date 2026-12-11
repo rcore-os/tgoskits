@@ -19,6 +19,7 @@ use crate::{
         Directory, File, FileLike, StatfsIdentity, add_file_like, get_file_like, resolve_at_checked,
     },
     mm::{VmPtr, vm_load_string},
+    pseudofs::{cgroup, mount_types::CgroupMountOptions},
     sync::Mutex,
 };
 
@@ -166,7 +167,7 @@ impl MountPhase {
         Ok(())
     }
 
-    fn create(&mut self) -> StarryResult<()> {
+    fn create(&mut self, current: &crate::task::UserTaskRef) -> StarryResult<()> {
         if !matches!(self, Self::Configuring { .. }) {
             return Err(StarryError::ResourceBusy);
         }
@@ -178,13 +179,13 @@ impl MountPhase {
         else {
             unreachable!("configuration phase checked before consuming its backend");
         };
-        *self = Self::AwaitingMount {
-            filesystem: backend.create(MountRequest {
-                source: source.as_deref(),
-                readonly,
-            })?,
-            source,
-        };
+        let filesystem = backend.create(MountRequest {
+            source: source.as_deref(),
+            readonly,
+        })?;
+        // CMD_CREATE makes the filesystem effective; SET_FLAG only parses.
+        cgroup::activate_mount_policy(current, &filesystem);
+        *self = Self::AwaitingMount { filesystem, source };
         Ok(())
     }
 
@@ -302,7 +303,7 @@ pub fn sys_fsconfig(
             }
             let mut phase = context.0.lock();
             if command == fsconfig_command::FSCONFIG_CMD_CREATE as u32 {
-                phase.create()
+                phase.create(current)
             } else {
                 phase.reconfigure()
             }
@@ -593,6 +594,17 @@ pub fn sys_mount(
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
+        let cgroup_options =
+            if flags & MS_BIND == 0 && cgroup::node_from_location(&target).is_some() {
+                let parameters = if data.is_null() {
+                    String::new()
+                } else {
+                    vm_load_string(current, data.cast())?
+                };
+                Some(CgroupMountOptions::parse_legacy_remount(&parameters)?)
+            } else {
+                None
+            };
         // Reconfigure the same backend before publishing VFS write access.
         // Physical read-only devices and conflicting owners leave flags intact.
         if flags & MS_BIND == 0 && flags & MS_RDONLY == 0 {
@@ -603,6 +615,9 @@ pub fn sys_mount(
             mp.set_filesystem_readonly(flags & MS_RDONLY != 0);
         }
         remount_legacy(mp, flags);
+        if let Some(options) = cgroup_options {
+            cgroup::reconfigure_mount_policy(current, &target, options.nsdelegate);
+        }
         return Ok(0);
     }
 
@@ -639,6 +654,7 @@ pub fn sys_mount(
         readonly: flags & MS_RDONLY != 0,
     })?;
     mount_legacy(&target, &filesystem, mount_source(&source), flags)?;
+    cgroup::activate_mount_policy(current, &filesystem);
     Ok(0)
 }
 

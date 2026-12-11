@@ -556,8 +556,13 @@ impl ThreadSignalManager {
         #[cfg(target_arch = "aarch64")]
         let restored_fpstate = frame.ucontext.fpstate()?;
 
-        *uctx = frame.uctx;
-        frame.ucontext.mcontext.restore(uctx);
+        // Validate the candidate before publishing any frame state.
+        let mut restored = frame.uctx;
+        #[cfg(target_arch = "aarch64")]
+        frame.ucontext.mcontext.restore(&mut restored)?;
+        #[cfg(not(target_arch = "aarch64"))]
+        frame.ucontext.mcontext.restore(&mut restored);
+        *uctx = restored;
 
         *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
         if frame.used_sigaltstack != 0 {
