@@ -1,5 +1,7 @@
 //! End-to-end proof through the ordinary page allocator, not memory-map logs.
-use ax_alloc::UsageKind;
+use core::num::NonZeroUsize;
+
+use ax_alloc::{PageRequest, UsageKind};
 use someboot::{boot_resources::PhysicalRange, handoff};
 
 pub fn exercise() {
@@ -41,19 +43,29 @@ pub fn exercise() {
     let mut held = Vec::with_capacity(page_budget);
     let allocator = ax_alloc::global_allocator();
     for count in [512, 1] {
+        let request = PageRequest::contiguous(
+            NonZeroUsize::new(count).expect("this probe only requests non-empty blocks"),
+            UsageKind::Global,
+        );
         while !hit.iter().all(|v| *v) {
-            let Ok(address) = allocator.alloc_pages(count, 4096, UsageKind::Global) else {
+            let Ok(pages) = allocator.allocate_pages(request) else {
                 break;
             };
+            // The probe keeps the owner alive and reads the real block it was
+            // served from instead of deriving addresses on its own.
+            let segment = pages
+                .contiguous_segment()
+                .expect("a contiguous request is served by one real block");
             assert!(held.len() < held.capacity());
-            held.push((address, count));
-            let physical = ax_hal::mem::virt_to_phys(address.into()).as_usize() as u64;
+            held.push(pages);
+            let physical = segment.physical_start.as_usize() as u64;
             let allocation = PhysicalRange::new(physical, (count * 4096) as u64);
             for (i, required) in required.iter().enumerate() {
                 let start = physical.max(required.start).next_multiple_of(4096);
                 let end = allocation.end().unwrap().min(required.end().unwrap());
                 if !hit[i] && start.checked_add(4096).is_some_and(|v| v <= end) {
-                    let pointer = (address + (start - physical) as usize) as *mut u64;
+                    let pointer = (segment.virtual_start.as_usize() + (start - physical) as usize)
+                        as *mut u64;
                     // SAFETY: this ordinary allocation exclusively owns the
                     // selected complete page. It lies in a reclaimed range.
                     unsafe {
@@ -74,9 +86,10 @@ pub fn exercise() {
             }
         }
     }
-    for (address, count) in held.drain(..) {
-        allocator.dealloc_pages(address, count, UsageKind::Global);
-    }
+    // Release every surviving owner before reporting, exactly like the raw
+    // deallocation this probe used to run by hand, so the result is printed
+    // without holding the drained RAM.
+    held.clear();
     for (range, hit) in required.iter().zip(&hit) {
         assert!(
             *hit,
