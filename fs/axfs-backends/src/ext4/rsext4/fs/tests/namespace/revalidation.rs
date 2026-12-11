@@ -1,155 +1,51 @@
-//! Changes admitted during pressure must be rechecked by the next attempt.
+//! Detached origins may not publish new names in a later transaction.
 
 use super::*;
 
 #[test]
-fn create_retry_preserves_a_name_created_during_commit() {
-    let (filesystem, root) = fixture();
-    filesystem.lock().staging = true;
-    let competing = root.clone();
-    let probe = watch_flush(move || {
-        create_file(&competing, "contested");
-        Ok(())
-    });
-
-    assert_eq!(
-        create_result(&root, "contested").unwrap_err(),
-        VfsError::AlreadyExists
-    );
-
-    probe.finish();
-    assert_eq!(
-        root.lookup(ValidatedName::parse("contested").unwrap())
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .nlink,
-        1
-    );
-    assert_admission_released(&filesystem);
-}
-
-#[test]
-fn removed_retained_parent_cannot_publish_a_child_after_pressure() {
+fn removed_retained_parent_rejects_create_and_rename_without_changing_source() {
     let (filesystem, root) = fixture();
     let parent = root
         .create(
-            ValidatedName::parse("parent").unwrap(),
+            "parent",
             CreateSpec::Directory,
             CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
-    let parent: Arc<Inode> = parent.downcast().unwrap();
-    filesystem.lock().staging = true;
-    let competing = root.clone();
-    let probe = watch_flush(move || {
-        competing.unlink("parent", true).unwrap();
-        Ok(())
-    });
-
-    assert_eq!(
-        create_result(&parent, "unreachable").unwrap_err(),
-        VfsError::NotFound
-    );
-
-    probe.finish();
-    assert_eq!(parent.metadata().unwrap().nlink, 0);
-    assert_eq!(
-        parent
-            .lookup(ValidatedName::parse("unreachable").unwrap())
-            .unwrap_err(),
-        VfsError::NotFound
-    );
-    assert_eq!(
-        root.lookup(ValidatedName::parse("parent").unwrap())
-            .unwrap_err(),
-        VfsError::NotFound
-    );
-    assert_admission_released(&filesystem);
-}
-
-#[test]
-fn rename_retry_re_resolves_a_replaced_source_name() {
-    let (filesystem, root) = fixture();
-    let original = create_file(&root, "source");
-    let replacement = create_file(&root, "replacement");
-    let directory = filesystem.root_dir();
-    filesystem.lock().staging = true;
-    let competing = root.clone();
-    let parent = directory.clone();
-    let probe = watch_flush(move || {
-        let directory = parent.as_dir().unwrap();
-        competing
-            .rename("source", directory, "saved", RenameOptions::REPLACE)
-            .unwrap();
-        competing
-            .rename("replacement", directory, "source", RenameOptions::REPLACE)
-            .unwrap();
-        Ok(())
-    });
-
-    root.rename(
-        "source",
-        directory.as_dir().unwrap(),
-        "target",
-        RenameOptions::REPLACE,
-    )
-    .unwrap();
-
-    probe.finish();
-    assert_eq!(
-        root.lookup(ValidatedName::parse("target").unwrap())
-            .unwrap()
-            .inode(),
-        replacement.inode()
-    );
-    assert_eq!(
-        root.lookup(ValidatedName::parse("saved").unwrap())
-            .unwrap()
-            .inode(),
-        original.inode()
-    );
-    assert_eq!(
-        root.lookup(ValidatedName::parse("source").unwrap())
-            .unwrap_err(),
-        VfsError::NotFound
-    );
-}
-
-#[test]
-fn rename_retry_rejects_a_removed_retained_destination_directory() {
-    let (filesystem, root) = fixture();
     let source = create_file(&root, "source");
-    let destination = root
-        .create(
-            ValidatedName::parse("destination").unwrap(),
-            CreateSpec::Directory,
-            CreateAttr::new(NodePermission::default(), 0, 0),
-        )
-        .unwrap();
-    filesystem.lock().staging = true;
-    let competing = root.clone();
-    let probe = watch_flush(move || {
-        competing.unlink("destination", true).unwrap();
-        Ok(())
-    });
+    root.unlink("parent", true).unwrap();
 
-    assert_eq!(
-        root.rename(
+    // An old directory owner still grants inode access, not authority to
+    // publish under its former path in a new writer.
+    let mut writer = filesystem.domain().write_namespace();
+    let rejected = parent.create_in(
+        &mut writer,
+        "unreachable",
+        CreateSpec::Regular,
+        CreateAttr::new(NodePermission::default(), 0, 0),
+    );
+    assert!(matches!(
+        rejected.effect,
+        axfs_ng_vfs::InstallEffect::Unchanged
+    ));
+    assert_eq!(rejected.status, Err(VfsError::NotFound));
+    assert!(matches!(
+        root.rename_in(
+            &mut writer,
             "source",
-            destination.as_dir().unwrap(),
+            &parent,
             "target",
             RenameOptions::REPLACE
         ),
         Err(VfsError::NotFound)
-    );
+    ));
+    drop(writer);
 
-    probe.finish();
-    assert_eq!(
-        root.lookup(ValidatedName::parse("source").unwrap())
-            .unwrap()
-            .inode(),
-        source.inode()
-    );
-    assert_eq!(destination.metadata().unwrap().nlink, 0);
+    assert_eq!(parent.metadata().unwrap().nlink, 0);
+    assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
+    assert!(matches!(
+        root.lookup_no_follow("parent"),
+        Err(VfsError::NotFound)
+    ));
+    assert_admission_released(&filesystem);
 }

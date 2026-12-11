@@ -16,11 +16,8 @@ impl SymlinkOps for Inode {
         // The mounted owner retains the inode across rename/unlink. Metadata
         // updates cannot edit its target; all adapter data mutations require
         // a regular inode, even when callers downcast this shared node.
-        // File-backed mounts do not supply the ordered backing contract.
-        self.fs().ordered_names.is_some()
-            && self
-                .metadata()
-                .is_ok_and(|metadata| metadata.node_type == axfs_ng_vfs::NodeType::Symlink)
+        self.metadata()
+            .is_ok_and(|metadata| metadata.node_type == axfs_ng_vfs::NodeType::Symlink)
     }
 
     fn read_link(&self) -> VfsResult<String> {

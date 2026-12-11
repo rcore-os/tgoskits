@@ -3,7 +3,7 @@
 use alloc::{borrow::ToOwned, sync::Arc};
 
 use axfs_ng_vfs::{
-    CanonicalSlot, CreateAttr, CreateSpec, DirEntry, DirNodeOps, InstallEffect, NamespaceAccess,
+    CanonicalSlot, CreateAttr, CreateSpec, DirEntry, FilesystemOps, InstallEffect, NamespaceAccess,
     NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NodeType, Reference, RemoveEffect,
     RenameEffect, RenameOptions, SlotAfter, VfsError, VfsResult,
 };
@@ -12,8 +12,11 @@ use rsext4::{
     RenameMutationEffect, SpecialInodeKind,
 };
 
-use super::{Inode, NamespaceChange, ZeroLinkTransition, into_vfs_err};
-use crate::ext4::rsext4::MountedExt4;
+use super::{Inode, into_vfs_err};
+use crate::ext4::rsext4::{
+    MountedExt4,
+    fs::{NamespaceChange, ZeroLinkTransition},
+};
 
 impl NamespaceDirMutOps for Inode {
     fn create_in(
@@ -227,10 +230,7 @@ impl NamespaceDirMutOps for Inode {
 
 impl Inode {
     pub(super) fn check_namespace_access(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
-        access.check_domain(
-            self.namespace_domain()
-                .ok_or(VfsError::OperationNotSupported)?,
-        )
+        access.check_domain(self.fs().domain())
     }
 
     fn install_in<'a>(
