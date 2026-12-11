@@ -1043,8 +1043,9 @@ impl FsContext {
         )
     }
 
-    /// Rename resolved entries with independent source and destination path
-    /// permission boundaries.
+    /// Compatibility entry retaining the caller's path-boundary parameters.
+    /// Admission checks actual searches and selected parents, not ancestors
+    /// which the request never traversed.
     pub fn rename_locations_with_boundaries(
         &self,
         source: (&Location, &str),
@@ -1154,8 +1155,14 @@ impl FsContext {
         let mut write = domain.write_if_epoch(epoch)?;
         src_dir.validate_namespace_origin_in(write.access())?;
         dst_dir.validate_namespace_origin_in(write.access())?;
-        let outcome = src_dir.rename_in(&mut write, src_name, dst_dir, dst_name, options);
+        // Admit normal unmount exactly once while the writer excludes mount
+        // publication; both parents must use the very same mount lease.
+        let source_pin = PinnedLocation::new(src_dir.clone())?;
+        let target_pin = source_pin.with_same_mount(dst_dir.clone())?;
+        let outcome = source_pin.rename_in(&mut write, src_name, &target_pin, dst_name, options);
         drop(write);
+        drop(target_pin);
+        drop(source_pin);
         outcome
     }
 
