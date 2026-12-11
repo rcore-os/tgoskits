@@ -247,12 +247,12 @@ flowchart LR
 
 当某端 VM 关闭或释放最后一个持有槽位的所有权句柄时，`IvshmemLink` 按严格顺序执行回收：
 
-1. 撤销该端 Stage-2 BAR2 映射并分离 `PeerAttachment`（使在途或延迟的访问无法再触碰共享内存）。
+1. 由 VM control owner 确认该端旧 Stage-2 BAR2 映射退休，关闭并排空该端访问后再分离 `PeerAttachment`。尚未确认时保留槽位和 backing，不进入清零。
 2. [`IvshmemLink::release_slot()`](../../virtualization/axdevice/src/ivshmem/link.rs) 在链路锁内将槽位标记为正在回收，清除 `State` 表项并保留共享内存引用。槽位在此阶段不可预约，也会阻止链路提前回收。
 3. 释放链路锁，再清零该槽位的整段 `Output(p)`。共享内存的访问锁每次只保护一页清零，不会为整段输出区关闭本地中断。
 4. 清零成功后重新取得链路锁，递增并发布 `peer_epoch`，再将槽位置为 `Vacant`。下一任 peer 不会读到前任遗留数据；清理失败不开放复用。
 5. 向组内其余仍在线的客户机发送 `peer_epoch_changed` 事件（置位其 `EVENT_STATUS.PEER_EPOCH` 并触发 MSI-X）。
-6. 若组内已没有任何预留或挂载，销毁链接并归还 `SharedMemory` 物理页，防止长期运行的 Hypervisor 累积空壳对象。
+6. 最后一个预留、挂载、映射 lease 和有效访问均已退休时，销毁链接并由 `SharedMemory` owner 归还物理页。无法确认退休则保留，不以 registry 移除为释放依据。
 
 ---
 
