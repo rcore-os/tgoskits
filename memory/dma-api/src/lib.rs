@@ -25,7 +25,7 @@ pub use array::*;
 pub use dbox::*;
 pub use def::*;
 pub use mapping::{
-    DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess, DmaSharedCachePolicy,
+    CpuMemoryType, DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess,
     DmaSharedMappingBacking,
 };
 pub use op::DmaOp;

@@ -3,7 +3,9 @@
 mod test_helpers;
 
 use dma_api::*;
-use test_helpers::{DmaOperation, TrackingDmaOp};
+use test_helpers::{
+    DmaOperation, RecordingSharedStorage, SharedCacheOp, TrackingDmaOp, shared_backing,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -523,4 +525,187 @@ fn pool_reuses_contiguous_buffers_without_implicit_zeroing() {
     assert_eq!(buff.as_slice_cpu()[0], 0x7e);
     assert_eq!(tracker.count_sync_alloc_for_device(), 0);
     assert_eq!(tracker.count_sync_alloc_for_cpu(), 0);
+}
+
+fn shared_pool(dev: &DeviceDma) -> DmaAccessPool {
+    DmaAccessPool::new(dev.clone(), core::num::NonZeroUsize::new(4).unwrap()).unwrap()
+}
+
+#[test]
+fn shared_device_reads_share_the_storage_while_writes_keep_it_alone() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(4096, CpuMemoryType::WriteBack);
+    let mut first_pool = shared_pool(&dev);
+    let mut second_pool = shared_pool(&dev);
+    let mut write_pool = shared_pool(&dev);
+
+    let first = unsafe {
+        first_pool.import_shared_mapping(shared_backing(&storage, DmaDirection::ToDevice))
+    }
+    .unwrap();
+    let second = unsafe {
+        second_pool.import_shared_mapping(shared_backing(&storage, DmaDirection::ToDevice))
+    }
+    .unwrap();
+    let write = unsafe {
+        write_pool.import_shared_mapping(shared_backing(&storage, DmaDirection::FromDevice))
+    }
+    .unwrap();
+
+    let first_id = first_pool
+        .begin_access(&first, DmaDirection::ToDevice)
+        .unwrap();
+    let first_repeat = first_pool
+        .begin_access(&first, DmaDirection::ToDevice)
+        .unwrap();
+    assert_eq!(
+        storage.cache_ops(),
+        vec![SharedCacheOp::ForDevice(DmaDirection::ToDevice)],
+        "a repeated read of one mapping reuses the reservation instead of cleaning twice"
+    );
+    let second_id = second_pool
+        .begin_access(&second, DmaDirection::ToDevice)
+        .unwrap();
+    assert_eq!(
+        storage.cache_ops(),
+        vec![
+            SharedCacheOp::ForDevice(DmaDirection::ToDevice),
+            SharedCacheOp::ForDevice(DmaDirection::ToDevice),
+        ],
+        "each new read epoch cleans CPU-written bytes before publication"
+    );
+
+    // A write of the same real storage conflicts with both readers, even
+    // through another pool and another mapping.
+    assert!(matches!(
+        write_pool.begin_access(&write, DmaDirection::FromDevice),
+        Err(DmaAccessError::Busy)
+    ));
+
+    // Readers stop independently: one stop must not release the other, and a
+    // device read runs no read-back maintenance.
+    unsafe { first_pool.retire_after_stop(&first_id) }.unwrap();
+    assert!(matches!(
+        write_pool.begin_access(&write, DmaDirection::FromDevice),
+        Err(DmaAccessError::Busy)
+    ));
+    unsafe { first_pool.retire_after_stop(&first_repeat) }.unwrap();
+    assert!(matches!(
+        write_pool.begin_access(&write, DmaDirection::FromDevice),
+        Err(DmaAccessError::Busy)
+    ));
+    assert_eq!(storage.cache_ops().len(), 2);
+    unsafe { second_pool.retire_after_stop(&second_id) }.unwrap();
+
+    // The write epoch runs only after the last reader stopped, and ending it
+    // hands the bytes back to the CPU.
+    let write_id = write_pool
+        .begin_access(&write, DmaDirection::FromDevice)
+        .unwrap();
+    assert_eq!(
+        storage.cache_ops().last(),
+        Some(&SharedCacheOp::ForDevice(DmaDirection::FromDevice))
+    );
+    unsafe { write_pool.retire_after_stop(&write_id) }.unwrap();
+    assert_eq!(
+        storage.cache_ops().last(),
+        Some(&SharedCacheOp::ForCpu(DmaDirection::FromDevice))
+    );
+
+    // The storage accepts a later access again instead of staying busy.
+    let next_id = first_pool
+        .begin_access(&first, DmaDirection::ToDevice)
+        .unwrap();
+    unsafe { first_pool.retire_after_stop(&next_id) }.unwrap();
+}
+
+#[test]
+fn shared_maintenance_runs_only_for_write_back_bytes_on_a_non_coherent_device() {
+    for (coherency, cpu_memory_type) in [
+        (DmaCoherency::Coherent, CpuMemoryType::WriteBack),
+        (DmaCoherency::Coherent, CpuMemoryType::NonCacheable),
+        (DmaCoherency::NonCoherent, CpuMemoryType::NonCacheable),
+    ] {
+        let tracker = Box::leak(Box::new(TrackingDmaOp::new()));
+        let dev = device(u64::MAX, coherency, tracker);
+        let storage = RecordingSharedStorage::new(256, cpu_memory_type);
+        let mut pool = DmaAccessPool::new(dev, core::num::NonZeroUsize::new(2).unwrap()).unwrap();
+        let mapping = unsafe {
+            pool.import_shared_mapping(shared_backing(&storage, DmaDirection::Bidirectional))
+        }
+        .unwrap();
+
+        let id = pool
+            .begin_access(&mapping, DmaDirection::FromDevice)
+            .unwrap();
+        unsafe { pool.retire_after_stop(&id) }.unwrap();
+
+        assert!(
+            storage.cache_ops().is_empty(),
+            "{coherency:?} memory of type {cpu_memory_type:?} needs no streaming maintenance"
+        );
+    }
+}
+
+#[test]
+fn shared_mapping_never_exposes_rust_bytes() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::NonCacheable);
+    let mut pool = shared_pool(&dev);
+    let mapping =
+        unsafe { pool.import_shared_mapping(shared_backing(&storage, DmaDirection::ToDevice)) }
+            .unwrap();
+
+    assert!(matches!(
+        mapping.with_cpu_bytes(|bytes| bytes.len()),
+        Err(DmaAccessError::CpuAccessUnsupported)
+    ));
+}
+
+#[test]
+fn owned_leases_stay_exclusive_and_quarantine_keeps_retirement() {
+    let (dev, tracker) = new_tracking_device();
+    let mut pool = DmaAccessPool::new(dev, core::num::NonZeroUsize::new(4).unwrap()).unwrap();
+    let mapping = pool
+        .allocate_mapping(
+            core::num::NonZeroUsize::new(64).unwrap(),
+            64,
+            DmaDirection::ToDevice,
+        )
+        .unwrap();
+
+    tracker.clear();
+    let first = pool.begin_access(&mapping, DmaDirection::ToDevice).unwrap();
+    let second = pool.begin_access(&mapping, DmaDirection::ToDevice).unwrap();
+    assert_eq!(
+        tracker.count_sync_alloc_for_device(),
+        1,
+        "one read epoch prepares the owned mapping once"
+    );
+    assert!(matches!(
+        mapping.with_cpu_bytes(|bytes| bytes.len()),
+        Err(DmaAccessError::Busy)
+    ));
+
+    unsafe { pool.retire_after_stop(&first) }.unwrap();
+    assert!(matches!(
+        mapping.with_cpu_bytes(|bytes| bytes.len()),
+        Err(DmaAccessError::Busy)
+    ));
+
+    unsafe { pool.retire_after_stop(&second) }.unwrap();
+    assert_eq!(mapping.with_cpu_bytes(|bytes| bytes.len()).unwrap(), 64);
+
+    let quarantined = pool.begin_access(&mapping, DmaDirection::ToDevice).unwrap();
+    pool.quarantine();
+    assert!(matches!(
+        pool.segments(&quarantined),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
+        pool.begin_access(&mapping, DmaDirection::ToDevice),
+        Err(DmaAccessError::Closed)
+    ));
+    unsafe { pool.retire_after_stop(&quarantined) }.unwrap();
+    assert_eq!(mapping.with_cpu_bytes(|bytes| bytes.len()).unwrap(), 64);
 }

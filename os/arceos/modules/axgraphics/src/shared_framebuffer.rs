@@ -6,8 +6,8 @@ use core::{num::NonZeroUsize, ptr::NonNull};
 use ax_driver::display::GraphicsOwner;
 use ax_memory_addr::{PhysAddrRange, VirtAddr};
 use dma_api::{
-    CoherentArray, DeviceDma, DmaCoherency, DmaDirection, DmaDomainId, DmaMapping, DmaMemoryAccess,
-    DmaSegment, DmaSharedCachePolicy, DmaSharedMappingBacking,
+    CoherentArray, CpuMemoryType, DeviceDma, DmaCoherency, DmaDirection, DmaDomainId, DmaMapping,
+    DmaMemoryAccess, DmaSegment, DmaSharedMappingBacking,
 };
 use rdif_display::transaction::DisplayError;
 
@@ -90,16 +90,38 @@ unsafe impl DmaSharedMappingBacking for BootUploadMemory {
     fn domain_id(&self) -> DmaDomainId {
         DmaDomainId::Direct
     }
-    fn cache_policy(&self) -> DmaSharedCachePolicy {
-        DmaSharedCachePolicy::HardwareSnooping
+
+    fn cpu_memory_type(&self) -> CpuMemoryType {
+        // `SharedFramebuffer::allocate` accepts only a coherent direct device,
+        // so these write-back pages and the display already observe each
+        // other and the derived maintenance is `NoneRequired`.
+        CpuMemoryType::WriteBack
     }
+
     fn direction(&self) -> DmaDirection {
         DmaDirection::ToDevice
     }
+
     fn segments(&self) -> &[DmaSegment] {
         &self.segments
     }
+
     fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
         &self.owner.gate
+    }
+
+    unsafe fn sync_for_device(&self, _direction: DmaDirection) {
+        // Deliberately empty. The coherent allocation above is the object's
+        // own cacheable memory, the registered device was proved
+        // hardware-coherent, and the derived maintenance is therefore
+        // `NoneRequired`, so this hook is never reached. A fence here would not
+        // be cache maintenance; publishing a scanout still needs the driver's
+        // own publication barrier and completion evidence.
+    }
+
+    unsafe fn sync_for_cpu(&self, _direction: DmaDirection) {
+        // Deliberately empty for the same reason as `sync_for_device`: these
+        // pages stay coherent with the display, so ending an epoch needs no
+        // invalidate and the driver keeps its own completion barrier.
     }
 }

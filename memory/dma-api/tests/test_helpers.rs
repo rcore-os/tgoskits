@@ -384,3 +384,105 @@ impl DmaOp for TrackingDmaOp {
         }
     }
 }
+
+/// Cache-maintenance hook a shared provider observed for its real storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedCacheOp {
+    ForDevice(DmaDirection),
+    ForCpu(DmaDirection),
+}
+
+/// Real byte storage that independently mapped device views share.
+pub struct RecordingSharedStorage {
+    bytes: Vec<u8>,
+    gate: Arc<DmaMemoryAccess>,
+    cpu_memory_type: CpuMemoryType,
+    cache_ops: Mutex<Vec<SharedCacheOp>>,
+}
+
+impl RecordingSharedStorage {
+    pub fn new(len: usize, cpu_memory_type: CpuMemoryType) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: vec![0; len],
+            gate: Arc::new(DmaMemoryAccess::default()),
+            cpu_memory_type,
+            cache_ops: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Device segment covering exactly the retained bytes.
+    pub fn segment(&self) -> DmaSegment {
+        DmaSegment::new(
+            DmaAddr::from(self.bytes.as_ptr() as u64),
+            NonZeroUsize::new(self.bytes.len()).expect("shared test storage must not be empty"),
+        )
+    }
+
+    /// Cache-maintenance hooks recorded so far, in call order.
+    pub fn cache_ops(&self) -> Vec<SharedCacheOp> {
+        self.cache_ops.lock().unwrap().clone()
+    }
+}
+
+/// Zero-copy shared mapping over [`RecordingSharedStorage`].
+///
+/// It records the cache-maintenance hooks instead of running hardware cache
+/// operations, so the DMA API can be exercised without a cache controller.
+pub struct RecordingSharedBacking {
+    storage: Arc<RecordingSharedStorage>,
+    segment: DmaSegment,
+    direction: DmaDirection,
+}
+
+/// Creates one device view of `storage` for the given direction.
+pub fn shared_backing(
+    storage: &Arc<RecordingSharedStorage>,
+    direction: DmaDirection,
+) -> Box<dyn DmaSharedMappingBacking> {
+    Box::new(RecordingSharedBacking {
+        storage: Arc::clone(storage),
+        segment: storage.segment(),
+        direction,
+    })
+}
+
+// SAFETY: the backing retains the real byte storage together with the shared
+// gate, reports the attributes of its single segment at a stable address, and
+// never hands those bytes out as a Rust reference or slice.
+unsafe impl DmaSharedMappingBacking for RecordingSharedBacking {
+    fn domain_id(&self) -> DmaDomainId {
+        DmaDomainId::Direct
+    }
+
+    fn cpu_memory_type(&self) -> CpuMemoryType {
+        self.storage.cpu_memory_type
+    }
+
+    fn direction(&self) -> DmaDirection {
+        self.direction
+    }
+
+    fn segments(&self) -> &[DmaSegment] {
+        core::slice::from_ref(&self.segment)
+    }
+
+    fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
+        &self.storage.gate
+    }
+
+    unsafe fn sync_for_device(&self, direction: DmaDirection) {
+        self.storage
+            .cache_ops
+            .lock()
+            .unwrap()
+            .push(SharedCacheOp::ForDevice(direction));
+    }
+
+    unsafe fn sync_for_cpu(&self, direction: DmaDirection) {
+        self.storage
+            .cache_ops
+            .lock()
+            .unwrap()
+            .push(SharedCacheOp::ForCpu(direction));
+    }
+}

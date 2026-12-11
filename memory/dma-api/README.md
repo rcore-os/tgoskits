@@ -234,7 +234,7 @@ offset-specific limits.
    attachment provider with a real, stable zero-copy mapping may instead
    implement `DmaMappingBacking` and adopt it with `pool.import_mapping(...)`.
    The provider owns the mapping, pins the true storage, and reports its
-   segments, permissions and cache policy. For exclusive imports, all DMA
+   segments, coherency and permissions. For exclusive imports, all DMA
    mappings and CPU aliases of the same storage must share the gate.
 2. Before exposing any address to hardware, call
    `pool.begin_access(&mapping, direction)` for each independent access. Store
@@ -256,15 +256,17 @@ offset-specific limits.
    stop/isolation, including draining already issued DMA. Do not re-create
    the pool to bypass quarantine or treat a timeout or reset request as proof.
 
-Each lease covers the whole mapping. Reads of the same mapping can coexist;
-writers and other mappings of the same storage are excluded until the last
-lease retires. For owned and exclusively imported mappings, leases also
-exclude CPU access: owned mappings use `mapping.with_cpu_bytes(...)` when
-idle, and exclusive providers use their own CPU access API under a
-`DmaMemoryAccess::try_cpu_access` guard. For these mappings, cache sync gives
-ownership to the device before the first lease and returns it to the CPU
-after the last lease. This does not guarantee contents after device failure
-or replace device barriers.
+Each lease covers the whole mapping. Reads of the same mapping can coexist and
+share one reservation; a writer and every other mapping of the same storage are
+excluded until the last lease of that epoch retires. The exception is a device
+read of shared bytes, which may hold a lease beside reads of the same storage
+in other mappings and pools that use the same gate. For owned and exclusively
+imported mappings, leases also exclude CPU access: owned mappings use
+`mapping.with_cpu_bytes(...)` when idle, and exclusive providers use their own
+CPU access API under a `DmaMemoryAccess::try_cpu_access` guard. For these
+mappings, cache sync gives ownership to the device before the first lease and
+returns it to the CPU after the last lease. This does not guarantee contents
+after device failure or replace device barriers.
 
 The pool preallocates its slot budget for both live and quarantined accesses.
 Dropping a mapping handle or losing a lease ID does not end a hardware access:
@@ -282,18 +284,26 @@ unmap after the backend consumed the handle.
 `DmaMappingBacking` 导入它。平台或操作系统可为这些字节实现
 `DmaSharedMappingBacking`，再由目标设备的代际池通过
 `import_shared_mapping(...)` 导入。后端必须持有真实存储和长期有效的
-设备地址映射，报告实际权限，并证明整个映射期的缓存属性兼容：目标设备
-对这段存储实际进行硬件 snooping，或平台批准包括线性映射在内的所有
-CPU 别名使用兼容的非缓存属性。普通 streaming 映射和 bounce 缓冲区
-不符合此条件。
+设备地址映射，报告实际权限，并用 `cpu_memory_type()` 报告这段字节在
+所有 CPU 别名（含线性映射、用户态映射和可执行别名）上的真实属性：
+`CpuMemoryType::WriteBack` 表示普通写回内存，
+`CpuMemoryType::NonCacheable` 表示平台已批准包括线性映射在内的所有
+CPU 别名都使用非缓存属性。普通 streaming 映射和 bounce 缓冲区不符合
+此条件。
 
 共享导入仍返回 `DmaMapping`。同一存储的设备映射共用一个
-`DmaMemoryAccess`，使用同样的租约容量、隔离和回收流程。在最后一个
-租约被证实结束前，其他设备映射不能取得该存储的租约；停机无法证实
-时保留租约、gate 和底层 owner。`with_cpu_bytes` 不为共享导入提供引用
-或切片；gate 也不控制用户态 `mmap`。CPU 与设备访问重叠时的数据一致性
-由上层 ABI 负责，Rust 内存安全不能依赖用户调用同步接口。
+`DmaMemoryAccess`：设备读可以在相同存储上并行，即使来自不同映射或
+不同代际池；写、CPU 独占访问和排他映射都必须独占 gate。在最后一个
+读租约被证实结束前，写不能取得该存储的租约；停机无法证实时保留租约、
+gate 和底层 owner。`with_cpu_bytes` 不为共享导入提供引用或切片；gate
+也不控制用户态 `mmap`。CPU 与设备访问重叠时的数据一致性由上层 ABI
+负责，Rust 内存安全不能依赖用户调用同步接口。
 
-共享导入不做 streaming cache sync，但驱动仍负责发布和完成屏障，并
-按硬件协议证明访问已结束。操作系统的隐式/显式 fence 和等待策略不属于
-该 API。
+是否需要 streaming 缓存维护由后端报告的 `CpuMemoryType` 与设备一致性
+共同推导，调用方不能用布尔值声明缓存策略。写回内存配非一致性设备时，
+新读租约在发布前只 clean CPU 已写字节（此时可能有相容的设备读，不得
+invalidate），写租约的首次准备同样调用真实 provider，写租约退休时再
+交回 CPU 所有权；设备读退休没有读回同步。写回内存配一致性设备，或用
+非缓存属性覆盖所有 CPU 别名时不做 streaming 维护。这些钩子只做真实
+缓存操作，绝不以 fence 冒充；发布和完成屏障仍由驱动负责，并按硬件
+协议证明访问已结束。操作系统的隐式/显式等待策略不属于该 API。
