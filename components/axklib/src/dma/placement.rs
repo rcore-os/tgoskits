@@ -40,6 +40,10 @@ fn dma_value(address: usize) -> u64 {
 pub struct DirectPagePlan<'a> {
     windows: &'a DirectWindows,
     /// Device constraints with the alignment tightened to the layout's.
+    ///
+    /// `new` validated the requested device alignment as a power of two before
+    /// tightening, so the tightened value is a multiple of it and checking an
+    /// address against the tightened alignment also proves the requested one.
     constraints: DmaConstraints,
     layout: Layout,
     /// Layout size as the device-side range check expresses it.
@@ -57,10 +61,10 @@ impl<'a> DirectPagePlan<'a> {
     ///
     /// - a zero-sized layout owns no page and has no device range, so it is
     ///   refused instead of becoming an empty allocation;
-    /// - the DMA alignment is tightened to
-    ///   `max(layout.align(), constraints.align)`, because one block start has to
-    ///   satisfy both, and an alignment that is not a power of two cannot be
-    ///   expressed as an allocation constraint;
+    /// - the device alignment is validated on its own with the rule the window set
+    ///   already uses — a power of two, with a zero default normalized to one —
+    ///   and only then tightened to `max(layout.align(), constraints.align)`,
+    ///   because one block start has to satisfy both;
     /// - the transfer has to fit the device's maximum segment size;
     /// - a periodic boundary is only usable with a power-of-two period and a
     ///   transfer no longer than that period.
@@ -71,20 +75,31 @@ impl<'a> DirectPagePlan<'a> {
     ) -> Result<Self, DmaError> {
         let transfer =
             NonZeroU64::new(dma_value(layout.size())).ok_or(DmaError::ZeroSizedBuffer)?;
-        let align = constraints.align.max(1).max(layout.align());
-        if !align.is_power_of_two() {
-            return Err(DmaError::DirectAlignUnsupported { align });
+        // The caller's device alignment is judged before the layout alignment can
+        // strengthen it: taking the stronger one first would turn an
+        // unexpressible device alignment into an expressible one and then check
+        // every later address against that rewritten constraint instead of the
+        // requested one.
+        let device_align = constraints.align.max(1);
+        if !device_align.is_power_of_two() {
+            return Err(DmaError::DirectAlignUnsupported {
+                align: device_align,
+            });
         }
+        // Both alignments hold for one block start, so the request asks for the
+        // stronger of the two instead of relaxing either.
+        let align = device_align.max(layout.align());
         let constraints = DmaConstraints {
             align,
             ..constraints
         };
-        // A contiguous request is served by one block of a power-of-two page
-        // count, and the page backend multiplies that count by the base page
-        // size. Proving the product here keeps an unrepresentable transfer out
-        // of the allocator instead of surfacing it as a parameter error there.
+        // A contiguous request is served by one block of the next power-of-two
+        // page count, and the page backend multiplies that block by the base page
+        // size. Proving that product here keeps an unrepresentable block out of
+        // the allocator instead of surfacing it as a parameter error there.
         NonZeroUsize::new(layout.size().div_ceil(PAGE_SIZE_4K))
-            .and_then(|pages| pages.get().checked_mul(PAGE_SIZE_4K))
+            .and_then(|pages| pages.get().checked_next_power_of_two())
+            .and_then(|block_pages| block_pages.checked_mul(PAGE_SIZE_4K))
             .ok_or(DmaError::DirectLengthTooLarge {
                 len: transfer.get(),
             })?;
@@ -185,8 +200,13 @@ impl<'a> DirectPagePlan<'a> {
     /// accepts its device address; otherwise the owner of that attempt is
     /// dropped, which returns its pages to the allocator, before the next window
     /// is tried. There is no unbounded retry, the owner is never turned into bare
-    /// addresses, and a window that the plan itself rejects is not reported as
-    /// out-of-memory.
+    /// addresses, and a rejection found while translating a block is kept as the
+    /// result.
+    ///
+    /// When no window yields a legal request at all, the result is
+    /// [`DmaError::NoMemory`]: an empty candidate list is not diagnosed further,
+    /// so "no window could carry the transfer" and "the pages are exhausted"
+    /// both end there.
     ///
     /// The returned pages are uninitialized: this planner allocates and
     /// translates, but the device ownership and the initialization belong to the
@@ -213,17 +233,19 @@ impl<'a> DirectPagePlan<'a> {
                 // still have memory for this transfer.
                 Err(AllocError::NoMemory | AllocError::NotInitialized) => {}
                 Err(_) => {
-                    // `new` proves every request this planner builds, so a
-                    // parameter rejection means a request escaped the plan.
-                    // Reporting that as out-of-memory would hide it.
+                    // Every request this planner builds satisfies the checks in
+                    // `new` and in the page request itself, but the page backend
+                    // also refuses a block order above its own maximum. That is a
+                    // length limit rather than a shortage, so it is not reported
+                    // as out-of-memory.
                     return Err(DmaError::DirectLengthTooLarge {
                         len: self.transfer.get(),
                     });
                 }
             }
         }
-        // A specific window rejection is the useful diagnostic; without one the
-        // planner did not obtain DMA memory for this transfer.
+        // A rejection found while translating a block is the useful diagnostic.
+        // Without one the planner only knows that it obtained no DMA memory.
         Err(rejected.unwrap_or(DmaError::NoMemory))
     }
 
@@ -240,11 +262,12 @@ impl<'a> DirectPagePlan<'a> {
         if physical_start >= physical_end {
             return None;
         }
-        // A device alignment may be weaker than one base page, but a block start
-        // is a whole page: the translation between its physical and its device
-        // address has to be a whole page too, so a window with an in-page residue
-        // cannot serve any block start. Rounding the residue away would silently
-        // break the device alignment instead.
+        // The window translation itself need not be page aligned. What a block
+        // start can express is the residue of the alignment it has to satisfy: the
+        // translation taken modulo the requested alignment. A block start is a
+        // whole page, so only a whole-page residue is reachable; a window whose
+        // residue lands inside a page is skipped rather than rounded to a page
+        // start, which would break the alignment it was derived from.
         let align_offset = candidate.align_offset();
         if !align_offset.is_multiple_of(PAGE_SIZE_4K) {
             return None;
@@ -260,17 +283,17 @@ impl<'a> DirectPagePlan<'a> {
             Some(period) => Some(PhysicalBoundary {
                 period,
                 offset: translation_phase(candidate, period)?,
-                // The transfer is the layout, not the rounded page block: the
-                // device only ever sees these bytes, while the allocator still
-                // validates the boundary against the whole block it hands out.
+                // The boundary acts on the effective transfer, not on the rounded
+                // page block: the device only ever sees these bytes.
                 length: NonZeroUsize::new(self.layout.size())?,
             }),
             None => None,
         };
         Some(PageRequest {
             count: NonZeroUsize::new(self.layout.size().div_ceil(PAGE_SIZE_4K))?,
-            // Half open and never widened: the allocator only accepts a block
-            // that lies completely inside this candidate.
+            // Half open and never widened: the rounded block has to lie completely
+            // inside this candidate, so the page padding around the effective
+            // transfer stays inside the window as well.
             placement: Placement::Within(PhysAddrRange::new(
                 PhysAddr::from_usize(physical_start),
                 PhysAddr::from_usize(physical_end),
@@ -353,8 +376,8 @@ mod tests {
         DirectWindows::new(Vec::from([
             window(0x10_0000, 0x8000_1000, 0x4000),
             window(0x20_0000, 0x9000_2000, 0x4000),
-            // Translating by `0x7000_0800 - 0x30_0000` leaves the physical start
-            // on a `0x1800` residue, which no whole page can start on.
+            // This window's translation requires a physical start `0x1800` into
+            // its `0x2000` grid, which no whole page can express.
             window(0x30_0000, 0x7000_0800, 0x4000),
         ]))
         .expect("the test windows are disjoint")
@@ -572,6 +595,18 @@ mod tests {
             )
             .err(),
             Some(DmaError::DirectAlignUnsupported { align: 0x3000 })
+        );
+        // A device alignment that is not a power of two must not be masked by a
+        // stronger layout alignment: the plan would then request, and later
+        // validate, the rewritten alignment instead of the requested one.
+        assert_eq!(
+            DirectPagePlan::new(
+                &windows,
+                DmaConstraints::new(u64::MAX).with_align(3),
+                layout(PAGE_SIZE_4K, 64)
+            )
+            .err(),
+            Some(DmaError::DirectAlignUnsupported { align: 3 })
         );
         assert_eq!(
             DirectPagePlan::new(
