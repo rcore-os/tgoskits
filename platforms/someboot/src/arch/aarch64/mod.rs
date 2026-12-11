@@ -84,6 +84,22 @@ impl ArchTrait for Arch {
         _secondary_entry as *const ()
     }
 
+    fn secondary_kernel_entry_fn_address() -> *const () {
+        entry::secondary_kernel_entry as *const ()
+    }
+
+    fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> usize {
+        paging::secondary::secondary_boot_root(boot_table, final_table)
+    }
+
+    fn publish_secondary_boot_metadata(boot_table: usize, final_table: usize) {
+        paging::secondary::publish_secondary_boot_root(boot_table, final_table);
+    }
+
+    fn initial_wb_root_retired() -> bool {
+        paging::secondary::initial_wb_root_retired()
+    }
+
     fn kernel_page_table() -> PageTableInfo {
         elx::get_kernal_table()
     }

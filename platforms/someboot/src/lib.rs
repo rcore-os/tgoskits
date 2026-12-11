@@ -153,6 +153,43 @@ cfg_select! {
             }
             fn secondary_entry_fn_address() -> *const ();
 
+            /// Returns the entry a secondary CPU calls once it runs at its final
+            /// virtual address.
+            ///
+            /// The default is the shared secondary entry. An architecture that
+            /// must install its final address-space root before any shared code
+            /// runs overrides this with its own transition entry.
+            fn secondary_kernel_entry_fn_address() -> *const () {
+                crate::entry::secondary_entry as *const ()
+            }
+
+            /// Selects the page-table root recorded for secondary CPU startup.
+            ///
+            /// The default returns the boot root, which is the root every
+            /// architecture currently hands to a secondary CPU. An architecture
+            /// that keeps a smaller permanent root for the transition window
+            /// returns that root instead; a build without an independent final
+            /// page table keeps the boot root and publishes no transition
+            /// eligibility.
+            fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> usize {
+                let _ = final_table;
+                boot_table
+            }
+
+            /// Publishes the architecture facts implied by the finalized records.
+            ///
+            /// The default publishes nothing: a build without a minimal
+            /// transition root keeps starting secondaries on the boot root.
+            fn publish_secondary_boot_metadata(boot_table: usize, final_table: usize) {
+                let _ = (boot_table, final_table);
+            }
+
+            /// Reports whether this architecture retired its initial wide boot
+            /// root as the root for later CPU startup.
+            fn initial_wb_root_retired() -> bool {
+                false
+            }
+
             /// Delivers the architecture-specific wake request to one secondary CPU.
             ///
             /// # Safety
@@ -291,6 +328,21 @@ cfg_select! {
         /// Returns boot arguments captured from FDT, UEFI load options, or built into the image.
         pub fn bootargs() -> Option<&'static str> {
             cmdline::cmdline()
+        }
+
+        /// Reports whether the boot CPU retired the initial wide boot page table
+        /// as the root for later CPU startup.
+        ///
+        /// Only the AArch64 boot path carries this fact. It becomes `true` once
+        /// the primary installed a final root that differs from the boot root and
+        /// every reachable secondary boot record names the minimal transition
+        /// root. A build without an independent final page table keeps starting
+        /// secondaries on the boot root and stays `false`.
+        ///
+        /// The value proves that no later CPU startup loads the wide boot root.
+        /// It says nothing about TLB invalidation on CPUs that already run.
+        pub fn initial_wb_root_retired() -> bool {
+            arch::Arch::initial_wb_root_retired()
         }
 
         /// Get the current kernel page table physical address and ASID

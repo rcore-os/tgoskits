@@ -133,8 +133,11 @@ pub(crate) unsafe fn publish_percpu_layout() {
 pub(crate) fn finalize_secondary_boot_metadata() {
     let boot_table = crate::mem::mmu::boot_table_addr();
     let primary_table = kernel_page_table_paddr();
+    // AArch64 records its minimal transition root here; an architecture
+    // without one keeps starting secondaries on the boot root.
+    let secondary_table = Arch::secondary_boot_table_paddr(boot_table, primary_table);
     for meta in cpu_meta_list_mut() {
-        meta.boot_table_paddr = boot_table;
+        meta.boot_table_paddr = secondary_table;
         meta.primary_table_paddr = primary_table;
         dcache_range(
             DCacheOp::Clean,
@@ -142,6 +145,9 @@ pub(crate) fn finalize_secondary_boot_metadata() {
             size_of::<PerCpuMeta>(),
         );
     }
+    // Publish the derived architecture facts only once every kickable record
+    // names the root it must load.
+    Arch::publish_secondary_boot_metadata(boot_table, primary_table);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -479,8 +485,7 @@ fn set_cpu_area_region(start: usize, size: usize, cpu_count: usize) {
 }
 
 fn initialize_runtime_metadata() {
-    let entry_phys =
-        crate::mem::virt_to_phys(crate::entry::secondary_entry as *const () as *const u8);
+    let entry_phys = crate::mem::virt_to_phys(Arch::secondary_kernel_entry_fn_address().cast());
     let entry_virt = crate::mem::__kimage_va(entry_phys) as usize;
     let cpu_ids = cpu_iter::cpu_id_list();
     let capacities = cpu_ids

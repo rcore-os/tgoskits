@@ -58,7 +58,7 @@ pub use someboot::{
     boot_resources::PhysicalRange,
     bootargs, entry, fdt_addr, fdt_addr_phys,
     handoff::{ExecutionSnapshot, HandoffError},
-    mem, rsdp_addr_phys, smp,
+    initial_wb_root_retired, mem, rsdp_addr_phys, smp,
 };
 /// Declares the callback that continues secondary CPU startup in the kernel.
 ///
@@ -211,6 +211,9 @@ fn secondary_entry() {
             )
         });
 
+    // AArch64 installs the final kernel root in someboot before this shared
+    // entry: the minimal transition root must not outlive the low-PC window.
+    #[cfg(not(target_arch = "aarch64"))]
     someboot::set_kernel_page_table_paddr(meta.primary_table_paddr);
     arch::Plat::secondary_init();
     irq::init_secondary_boot_irqs(meta.cpu_idx);

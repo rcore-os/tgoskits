@@ -3,8 +3,13 @@ use core::{arch::naked_asm, mem::offset_of};
 use aarch64_cpu::registers::{CurrentEL, Readable};
 
 use super::{switch_to_elx, switch_to_elx_secondary};
+#[cfg(not(feature = "hv"))]
+use crate::mem::PageTableInfo;
 use crate::{
-    arch::{elx, paging::init_mmu_secondary},
+    arch::{
+        elx,
+        paging::{init_mmu_secondary, secondary},
+    },
     consts::VM_LOAD_ADDRESS,
     entry::PrimaryCpuInitInfo,
     smp::PerCpuMeta,
@@ -87,14 +92,41 @@ pub(crate) fn primary_info() -> PrimaryCpuInitInfo {
 }
 
 pub(crate) fn mmu_entry() -> ! {
-    #[cfg(uspace)]
-    elx::set_user_table(kernutil::memory::PageTableInfo::zero());
+    // The boot root also covers primary-only resources, so EL1 keeps a
+    // dedicated empty lower root: the physical address zero it would replace
+    // is firmware memory the walker must never read. EL2 has no EL1
+    // lower-half root to switch.
+    #[cfg(not(feature = "hv"))]
+    {
+        elx::set_user_table(PageTableInfo {
+            asid: 0,
+            addr: secondary::empty_lower_root_paddr(),
+        });
+        ax_cpu::barrier::data_sync_system();
+        ax_cpu::barrier::instruction_sync();
+    }
     elx::flush_tlb(None);
     super::trap::setup();
 
     // crate::mem::reset_memory_map();
     crate::arch::relocate::reset();
     crate::prime_entry()
+}
+
+/// Continues secondary startup once the trampoline runs at its final address.
+///
+/// # Safety
+/// Enter once on the target secondary with local IRQs masked, after the
+/// architecture trampoline installed the minimal transition root, switched to
+/// the CPU's final stack and jumped to this mapped entry. `cpu_meta_paddr`
+/// must name this CPU's published, immutable boot record.
+pub(crate) unsafe extern "C" fn secondary_kernel_entry(cpu_meta_paddr: usize) -> ! {
+    // SAFETY: the trampoline entered this CPU once with its boot record and
+    // the minimal root; only the final kernel root is still missing.
+    unsafe { secondary::enter_final_root(cpu_meta_paddr) };
+    // SAFETY: the root switch kept the shared entry, its stack and the record
+    // mapped, and this CPU still owns the same record.
+    unsafe { crate::entry::secondary_entry(cpu_meta_paddr) }
 }
 
 #[unsafe(naked)]
