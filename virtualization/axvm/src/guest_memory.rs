@@ -671,6 +671,15 @@ pub struct GuestMemoryPort {
 }
 
 impl GuestMemoryPort {
+    /// Returns the translation revision this port currently serves.
+    ///
+    /// The publication mutex is held only long enough to copy the revision; the
+    /// caller keeps the port (and therefore the backing) alive without it.
+    #[cfg(feature = "ram-aperture-test")]
+    pub fn revision(&self) -> MemoryRevision {
+        self.state.publication.lock_unpoisoned().snapshot.revision
+    }
+
     /// Copies from one revision while retaining its backing for the whole call.
     /// This task-context operation returns an error while access is closed.
     pub fn read_bytes(&self, address: GuestPhysAddr, output: &mut [u8]) -> AxVmResult {

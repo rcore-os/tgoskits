@@ -444,6 +444,22 @@ impl VmHandle {
         Ok(self.bound_services(expected_run)?.memory())
     }
 
+    /// Returns the run's live RAM port and the revision it currently serves.
+    ///
+    /// The port is cloned out of the run's installed services, so the returned
+    /// value keeps that run's backing alive without holding any publication or
+    /// services mutex. The revision is the one the same cloned port serves, so a
+    /// caller can bind a follow-up update to what it just read.
+    #[cfg(feature = "ram-aperture-test")]
+    pub fn guest_memory_revision(
+        &self,
+        expected_run: RunId,
+    ) -> AxVmResult<(GuestMemoryPort, MemoryRevision)> {
+        let port = self.bound_services(expected_run)?.memory();
+        let revision = port.revision();
+        Ok((port, revision))
+    }
+
     /// Binds a virtual edge source without publishing a mutable vCPU backend.
     pub fn interrupt_port(
         &self,

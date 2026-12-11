@@ -49,6 +49,9 @@ host-test = [
     "axdevice/host-test",
 ]
 axtest = ["ax-std/std-compat", "dep:axtest"]
+# Exposes the run's live RAM port and revision to the opt-in aperture probe used
+# by the Axvisor AArch64 QEMU suite. It is not part of any default build.
+ram-aperture-test = []
 # Selects the shorter guest workload expected by the board test.
 task-switch-latency = ["axtest"]
 sstc = ["ax-cpu/riscv-sstc"]
