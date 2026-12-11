@@ -1551,12 +1551,12 @@ command = "true"
         )
         real_axvisor_starry = (
             root
-            / "apps/axvisor/normal/board-ballpick-robot/robot-real-starry/smoke"
+            / "test-suit/axvisor/board/orangepi-5-plus/robot-real-starry/smoke"
             / "board-orangepi-5-plus-robot-real-starry.toml"
         )
         real_axvisor_linux = (
             root
-            / "apps/axvisor/normal/board-ballpick-robot/robot-real-linux/smoke"
+            / "test-suit/axvisor/board/orangepi-5-plus/robot-real-linux/smoke"
             / "board-orangepi-5-plus-robot-real-linux.toml"
         )
 
@@ -1951,9 +1951,12 @@ command = "true"
                         {
                             group
                             for group in declared_groups
-                            if board_types.get(board, board).lower() == group.lower()
-                            or board_types.get(board, board).lower().startswith(
-                                f"{group.lower()}-"
+                            # The suite name can identify a shared runner group
+                            # even when the case leases a registered board alias.
+                            if any(
+                                name.lower() == group.lower()
+                                or name.lower().startswith(f"{group.lower()}-")
+                                for name in (board, board_types.get(board, board))
                             )
                         }
                         for board in boards
