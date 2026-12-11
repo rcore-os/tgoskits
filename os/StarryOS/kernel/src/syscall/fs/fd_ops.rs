@@ -16,12 +16,11 @@ use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
-        Directory, FD_TABLE, File, FileLike, MountTableFile, MountTableSource,
+        Directory, File, FileLike, MountTableFile, MountTableSource,
         NsFd, Pipe, add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
     pseudofs::{dev::tty, proc::ProcFdLink},
-    sync::RawSpinRwLock,
 };
 
 /// Convert open flags to [`OpenOptions`].
@@ -538,26 +537,12 @@ pub fn sys_close_range(
     debug!("sys_close_range <= fds: [{first}, {last}], flags: {flags:?}");
     let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
     let end = last as usize;
+    // In close mode, leave the closing range out of a replacement table.
+    let exclude = (!cloexec).then_some((first as usize, end));
     if flags.contains(CloseRangeFlags::UNSHARE)
-        && let Some(shared) = crate::file::current_shared_fd_table()
+        && let Some(replacement) = crate::file::prepare_private_file_table(exclude)?
     {
-        // Only copy the table when it is actually shared. For close mode
-        // (without CLOSE_RANGE_CLOEXEC), punch out `[first, last]` during the
-        // copy so descriptors being closed do not inflate the new table.
-        let exclude = (!cloexec).then_some((first as usize, end));
-        let new_files = Arc::new(RawSpinRwLock::new(
-            crate::file::clone_file_table_excluding(&shared, exclude)?,
-        ));
-        let retired = current.as_thread().with_current_scope_mut(|scope| {
-            FD_TABLE
-                .scope_mut(scope)
-                .replace(crate::file::new_file_table_scope(new_files))
-        });
-        drop(shared);
-        // Releasing the last task owner of the old table closes its descriptors.
-        if let Some(retired) = retired {
-            crate::file::release_file_table_scope(retired);
-        }
+        crate::file::replace_current_file_table(current.as_thread(), replacement);
         if !cloexec {
             return Ok(0);
         }

@@ -2157,8 +2157,7 @@ mod reap_tests {
 
     use super::*;
     use crate::{
-        file::{FD_TABLE, FileTable, add_file_like, new_file_table_scope},
-        sync::RawSpinRwLock,
+        file::{FD_TABLE, FileTableScope, add_file_like},
         syscall::{sys_close, sys_ioctl, sys_mmap, sys_munmap},
         task::{
             self, PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit,
@@ -2384,9 +2383,7 @@ mod reap_tests {
             ),
         );
         let mut scope = scope_local::Scope::new();
-        *FD_TABLE.scope_mut(&mut scope) = Some(new_file_table_scope(Arc::new(
-            RawSpinRwLock::new(FileTable::new()),
-        )));
+        *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::try_new().unwrap());
         let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
         let prepared = task::prepare_user_thread(
             check_reap_writeback,

@@ -12,7 +12,7 @@ use crate::{
     StarryError, StarryResult,
     file::{FileDescriptor, FileSlot},
     sync::RawSpinRwLock,
-    task::NR_OPEN,
+    task::{NR_OPEN, thread_allocation_point, try_thread_arc},
 };
 
 const INITIAL_CAPACITY: usize = 64;
@@ -239,16 +239,18 @@ pub struct FileTable {
 }
 
 impl FileTable {
-    pub fn new() -> Self {
-        Self::try_with_capacity(INITIAL_CAPACITY).expect("initial file table allocation")
+    pub fn try_new() -> StarryResult<Self> {
+        Self::try_with_capacity(INITIAL_CAPACITY)
     }
 
     pub(super) fn try_with_capacity(capacity: usize) -> StarryResult<Self> {
+        thread_allocation_point().map_err(|_| StarryError::NoMemory)?;
         let storage = FileTableStorage::try_with_capacity(capacity)?;
+        let generation = try_thread_arc(AtomicUsize::new(0)).map_err(|_| StarryError::NoMemory)?;
         Ok(Self {
             storage,
             count: 0,
-            generation: Arc::new(AtomicUsize::new(0)),
+            generation,
         })
     }
 
@@ -501,29 +503,6 @@ impl FileTable {
     }
 }
 
-impl Clone for FileTable {
-    fn clone(&self) -> Self {
-        let needed = self
-            .last_id()
-            .and_then(|last| aligned_capacity(last + 1))
-            .unwrap_or(0)
-            .max(INITIAL_CAPACITY);
-        let mut cloned =
-            Self::try_with_capacity(needed).expect("file table clone allocation failed");
-        cloned.copy_installed_excluding_from(self, None);
-        cloned
-            .generation
-            .store(self.generation.load(Ordering::Acquire), Ordering::Release);
-        cloned
-    }
-}
-
-impl Default for FileTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Ensures `table` can hold descriptor number `fd` without allocating under
 /// the table lock.
 pub(crate) fn ensure_fd_capacity(table: &Arc<RawSpinRwLock<FileTable>>, fd: usize) -> StarryResult {
@@ -664,7 +643,7 @@ pub(crate) fn clone_file_table_excluding(
 }
 
 #[cfg(all(test, not(axtest)))]
-mod tests {
+pub(super) mod tests {
     use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 
     use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
@@ -712,7 +691,7 @@ mod tests {
         }
     }
 
-    fn dummy_descriptor(cloexec: bool) -> FileDescriptor {
+    pub(in crate::file) fn dummy_descriptor(cloexec: bool) -> FileDescriptor {
         FileDescriptor {
             inner: Arc::new(DummyFile),
             cloexec,
@@ -721,7 +700,7 @@ mod tests {
 
     #[test]
     fn dynamic_growth_crosses_legacy_1024_ceiling_and_reuses_released_slots() {
-        let table = Arc::new(RawSpinRwLock::new(FileTable::new()));
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
         assert_eq!(table.read().capacity(), INITIAL_CAPACITY);
 
         let limit = 1150;
@@ -769,7 +748,7 @@ mod tests {
 
     #[test]
     fn high_fd_reservation_range_scan_and_clone_semantics() {
-        let table = Arc::new(RawSpinRwLock::new(FileTable::new()));
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
         ensure_fd_capacity(&table, 1500).unwrap();
         assert!(table.write().add_at(1500, dummy_descriptor(true)).is_ok());
 
@@ -805,7 +784,7 @@ mod tests {
 
     #[test]
     fn clone_excluding_range_shrinks_tail_and_skips_middle_hole() {
-        let table = Arc::new(RawSpinRwLock::new(FileTable::new()));
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
         ensure_fd_capacity(&table, 2047).unwrap();
         {
             let mut guard = table.write();
