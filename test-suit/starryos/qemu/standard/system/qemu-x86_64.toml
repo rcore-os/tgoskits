@@ -4,7 +4,7 @@ args = [
     "-cpu",
     "Haswell,+avx",
     "-m",
-    "512M",
+    "768M",
     "-smp",
     "4",
     "-device",
