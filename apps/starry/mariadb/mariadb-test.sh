@@ -101,6 +101,34 @@ capture_stream() {
     )
 }
 
+dump_captured() {
+    label="$1"
+    path="/tmp/mariadb-${label}.out"
+
+    if [ -s "$path" ]; then
+        echo "MARIADB_CAPTURED_BEGIN $label"
+        tail -n 200 "$path" || true
+        echo "MARIADB_CAPTURED_END $label"
+    fi
+}
+
+dump_failure_state() {
+    dump_captured apk
+    dump_captured install-db
+    dump_captured start
+    if [ -s "$log_file" ]; then
+        echo "MARIADB_SERVER_LOG_BEGIN"
+        tail -n 200 "$log_file" || true
+        echo "MARIADB_SERVER_LOG_END"
+    fi
+}
+
+fail_with_logs() {
+    message="$1"
+    dump_failure_state
+    fail "$message"
+}
+
 start_mariadb() {
     rm -f "$socket" "$pid_file"
     mkdir -p /run/mysqld "$data_dir" /tmp
@@ -151,7 +179,7 @@ expect_sql() {
 }
 
 prep_step install
-capture_stream apk apk add mariadb mariadb-client || fail "apk add mariadb failed"
+capture_stream apk apk add mariadb mariadb-client || fail_with_logs "apk add mariadb failed"
 
 prep_step initdb
 stop_mariadb
@@ -159,16 +187,16 @@ rm -f "$log_file" "$install_log"
 mkdir -p /run/mysqld "$data_dir"
 
 if command -v mariadb-install-db >/dev/null 2>&1; then
-    capture_stream install-db mariadb-install-db --user=root --datadir="$data_dir" || fail "mariadb-install-db failed"
+    capture_stream install-db mariadb-install-db --user=root --datadir="$data_dir" || fail_with_logs "mariadb-install-db failed"
 elif command -v mysql_install_db >/dev/null 2>&1; then
-    capture_stream install-db mysql_install_db --user=root --datadir="$data_dir" || fail "mysql_install_db failed"
+    capture_stream install-db mysql_install_db --user=root --datadir="$data_dir" || fail_with_logs "mysql_install_db failed"
 else
-    fail "missing mariadb-install-db/mysql_install_db"
+    fail_with_logs "missing mariadb-install-db/mysql_install_db"
 fi
 
 : >"$log_file"
 prep_step start
-start_mariadb || fail "mariadbd did not become ready"
+start_mariadb || fail_with_logs "mariadbd did not become ready"
 
 capture_stream select1 run_sql -N -B -e "SELECT 1;" || fail "SELECT 1 failed"
 grep -qx "1" /tmp/mariadb-select1.out || fail "SELECT 1 returned unexpected output"
