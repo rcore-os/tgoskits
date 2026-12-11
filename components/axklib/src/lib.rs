@@ -175,17 +175,6 @@ pub trait Klib {
     /// Cleans and invalidates a CPU cache range for bidirectional DMA.
     fn dma_cache_clean_invalidate(_addr: VirtAddr, _size: usize) {}
 
-    /// Allocates contiguous DMA pages.
-    ///
-    /// `dma_mask` is the device-visible address mask. Implementations should
-    /// use a DMA32-capable allocator when the mask requires it. A non-empty
-    /// allocation must return a non-null CPU pointer. A zero-page request may
-    /// return [`NonNull::dangling`] and must be a deallocation no-op.
-    fn dma_alloc_pages(dma_mask: u64, num_pages: usize, align: usize) -> KlibResult<NonNull<u8>>;
-
-    /// Releases pages previously allocated by [`Klib::dma_alloc_pages`].
-    fn dma_dealloc_pages(addr: NonNull<u8>, num_pages: usize);
-
     /// Reports whether the cache maintenance operations of this platform are real.
     ///
     /// [`Klib::dma_cache_clean`], [`Klib::dma_cache_invalidate`] and

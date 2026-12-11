@@ -177,12 +177,6 @@ impl_trait! {
 
         fn dma_cache_clean_invalidate(_addr: VirtAddr, _size: usize) {}
 
-        fn dma_alloc_pages(_dma_mask: u64, _num_pages: usize, _align: usize) -> KlibResult<core::ptr::NonNull<u8>> {
-            Err(KlibError::Unsupported)
-        }
-
-        fn dma_dealloc_pages(_addr: core::ptr::NonNull<u8>, _num_pages: usize) {}
-
         fn time_busy_wait(_dur: Duration) {}
 
         fn time_monotonic_nanos() -> u64 {
