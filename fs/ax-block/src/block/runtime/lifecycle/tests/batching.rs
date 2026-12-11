@@ -4,7 +4,6 @@ use super::*;
 fn read_blocks_queues_the_next_bounded_window_before_waiting() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     *TEST_IRQ_REGISTRAR.log.lock().unwrap() = Some(log);
     *TEST_IRQ_REGISTRAR.action.lock().unwrap() = None;
@@ -110,7 +109,6 @@ fn read_blocks_queues_the_next_bounded_window_before_waiting() {
 fn fua_write_marks_every_split_request() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     *TEST_IRQ_REGISTRAR.log.lock().unwrap() = Some(log);
     *TEST_IRQ_REGISTRAR.action.lock().unwrap() = None;
@@ -210,7 +208,6 @@ fn failed_io_drains_windows(scenario: IoScenario) {
     };
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     *TEST_IRQ_REGISTRAR.log.lock().unwrap() = Some(log);
     *TEST_IRQ_REGISTRAR.action.lock().unwrap() = None;
@@ -390,7 +387,6 @@ fn zero_ranges_pipeline_across_gaps_and_recycle_completed_dma() {
     for native in [false, true] {
         let _registrar_guard = lock_test_irq_registrar();
         crate::os::task::install_test_runtime_ops();
-        install_dma_op(&TEST_DMA_OP);
         *TEST_IRQ_REGISTRAR.log.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
         *TEST_IRQ_REGISTRAR.action.lock().unwrap() = None;
         TEST_IRQ_REGISTRAR

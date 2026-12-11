@@ -76,6 +76,10 @@ impl HardwareQueue for DropTrackedQueue {
         self.info
     }
 
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
+    }
+
     fn submit_batch_owned(
         &mut self,
         _requests: &mut OwnedRequestBatch,

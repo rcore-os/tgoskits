@@ -1,4 +1,3 @@
-pub(crate) use ax_block::os::dma;
 pub mod entropy;
 pub(crate) use ax_block::os::irq;
 pub mod memory;
@@ -17,14 +16,12 @@ pub fn install(
     time_provider: &'static dyn time::BlockTimeProvider,
     page_provider: &'static dyn memory::FsPageProvider,
     runtime_ops: &'static dyn task::BlockRuntimeOps,
-    dma_op: &'static dyn dma_api::DmaOp,
     irq_registrar: Option<&'static dyn irq::BlockIrqRegistrar>,
     entropy_provider: Option<&'static dyn entropy::FsEntropyProvider>,
 ) {
     time::set_time_provider(time_provider);
     memory::install_page_provider(page_provider);
     task::set_runtime_ops(runtime_ops);
-    dma::install_dma_op(dma_op);
     if let Some(irq_registrar) = irq_registrar {
         irq::set_irq_registrar(irq_registrar);
     }
