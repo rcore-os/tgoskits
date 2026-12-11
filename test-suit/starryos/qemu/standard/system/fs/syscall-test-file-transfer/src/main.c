@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -109,12 +110,59 @@ cleanup:
     close(input);
 }
 
+static void eof_read_metadata(void)
+{
+    char path[] = "/tmp/file-transfer-eof-XXXXXX";
+    int input = mkstemp(path);
+    int pipefd[2] = {-1, -1};
+    check(input >= 0, "create empty input file");
+    if (input < 0) return;
+    close(input);
+    input = -1;
+
+    struct timespec times[2] = {{1000000000, 0}, {1000000000, 0}};
+    int stamped = syscall(SYS_utimensat, AT_FDCWD, path, times, 0) == 0;
+    check(stamped, "set distinguishable input timestamps");
+    if (!stamped) goto cleanup;
+    input = open(path, O_RDONLY);
+    check(input >= 0, "reopen input with no previous I/O accounting");
+    if (input < 0) goto cleanup;
+    int pipe_ok = pipe2(pipefd, O_NONBLOCK) == 0;
+    check(pipe_ok, "prepare writable pipe for EOF transfer");
+    if (!pipe_ok) goto cleanup;
+
+    long transferred = syscall(SYS_sendfile, pipefd[1], input, NULL, PAGE_BYTES);
+    check(transferred == 0, "report EOF without transferring bytes");
+    check(lseek(input, 0, SEEK_CUR) == 0, "EOF leaves the input position unchanged");
+    close(input);
+    input = -1;
+    struct stat metadata;
+    int stated = stat(path, &metadata) == 0;
+    check(stated, "observe input metadata after closing the reader");
+    if (stated) {
+        printf("METADATA_RESULT: sendfile=%ld atime=%lld mtime=%lld\n",
+               transferred, (long long)metadata.st_atim.tv_sec,
+               (long long)metadata.st_mtim.tv_sec);
+        check(metadata.st_atim.tv_sec != times[0].tv_sec,
+              "EOF read retains access-time bookkeeping");
+        check(metadata.st_mtim.tv_sec == times[1].tv_sec,
+              "EOF read preserves the modification time");
+    }
+
+cleanup:
+    if (input >= 0) close(input);
+    if (pipefd[0] >= 0) close(pipefd[0]);
+    if (pipefd[1] >= 0) close(pipefd[1]);
+    unlink(path);
+}
+
 int main(void)
 {
     transfer_with_backpressure(0, 0);
     transfer_with_backpressure(0, 1);
     transfer_with_backpressure(1, 0);
     transfer_with_backpressure(1, 1);
+    eof_read_metadata();
     puts(failures == 0 ? "TEST PASSED" : "TEST FAILED");
     return failures != 0;
 }

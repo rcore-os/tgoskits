@@ -924,6 +924,9 @@ fn sendfile(
     {
         file.inner().record_read_access();
         file.inner().seek(SeekFrom::Start(position))?;
+    } else if implicit_position.is_some() && len != 0 && result.is_ok() {
+        // A nonempty request that reaches EOF still counts as a read access.
+        file.inner().record_read_access();
     }
     result.map(|n| n as _)
 }
