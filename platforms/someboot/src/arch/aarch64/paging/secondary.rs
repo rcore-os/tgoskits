@@ -18,7 +18,9 @@
 //!   stays installed until the runtime installs a user address space;
 //! * a minimal secondary transition root. A secondary CPU loads it from its
 //!   immutable boot record, enables translation and reaches its final entry
-//!   with it.
+//!   with it. The trampoline installs that one root in both EL1 registers, so
+//!   every window below must own a distinct 48-bit index; only the empty root
+//!   replaces `TTBR0_EL1` once the high entry runs.
 //!
 //! The minimal root maps only permanently reserved pages: the exact kernel
 //! image range and the exact CPU-area range, each in identity form for the
@@ -184,8 +186,10 @@ fn map_transition_windows(table: &mut ArchPageTable<Ram>) -> PagingResult {
         cpu_area_phys_to_virt(cpu_area.start) as usize,
         cpu_area.len(),
     )?;
-    // EL1 selects `TTBR1` with a sign-extended address. EL2 keeps one
-    // zero-extended 48-bit root, so both aliases stay in the low selector.
+    // The selector only states the EL convention: EL1 reaches the aliases
+    // through a sign-extended address and EL2 keeps one zero-extended 48-bit
+    // root. It does not separate the windows, because the trampoline installs
+    // this same root in both EL1 registers.
     let identity_selector = 0;
     #[cfg(not(feature = "hv"))]
     let alias_selector = VA_SIGN_EXTENDED_SELECTOR;
@@ -253,8 +257,10 @@ fn selector(vaddr: usize) -> usize {
 
 /// Rejects a window that leaves its stage-one table or reuses its indexes.
 ///
-/// Two windows may only share index bits when they are indexed by different
-/// tables. The mapper would also reject a conflicting leaf, but stating the
+/// `init_mmu_secondary` installs this one root in both EL1 registers and EL2
+/// walks it as its only root, so a differing selector does not put two windows
+/// in different tables: every pair must stay disjoint in the 48-bit index
+/// space. The mapper would also reject a conflicting leaf, but stating the
 /// windows here keeps a boot with an unexpected virtual-address layout from
 /// reaching the transition at all.
 fn validate_windows(windows: [(&Range<usize>, usize); 4]) -> PagingResult {
@@ -273,8 +279,7 @@ fn validate_windows(windows: [(&Range<usize>, usize); 4]) -> PagingResult {
     }
     for (index, (window, _)) in windows.iter().enumerate() {
         for (other, _) in windows.iter().skip(index + 1) {
-            if selector(window.start) == selector(other.start)
-                && (window.start & VA_INDEX_MASK) <= ((other.end - 1) & VA_INDEX_MASK)
+            if (window.start & VA_INDEX_MASK) <= ((other.end - 1) & VA_INDEX_MASK)
                 && (other.start & VA_INDEX_MASK) <= ((window.end - 1) & VA_INDEX_MASK)
             {
                 return Err(PagingError::invalid_range(
