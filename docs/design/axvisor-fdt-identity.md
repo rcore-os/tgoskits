@@ -46,7 +46,7 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 ### 3.1 保留内存
 
-`/reserved-memory` 的静态 `reg` 若未被客户机内存记录完整覆盖，只记录告警并保留原节点，不阻止启动，也不自动追加 `MapReserved`。配置阶段检查固定 GPA；存在 `MapIdentical` 时覆盖诊断推迟到 `patch_guest_fdt_for_runtime()`，使用实际 `VMMemoryRegion` 地址。动态 `size` 保留区由客户机在自己的 RAM 内分配，不新增宿主映射。配置中的显式 `MapReserved` 继续表达管理员授权的 GPA=HPA 区间，并按配置权限建立映射。
+`/reserved-memory` 是 Guest 布局描述，不自动授权任何宿主物理区间。根据最终 RAM lease 校验固定/identity GPA 覆盖；动态 `size` 由客户机在其 RAM 内分配，不新增宿主映射。配置如需真实保留 RAM，必须引用由平台签发的 `AssignedRamLease`；见 [Stage-2 资源授权](axvisor-stage2-ownership.md)。
 
 保留区不等于物理授权，依据 [reserved-memory binding](https://raw.githubusercontent.com/devicetree-org/dt-schema/main/dtschema/schemas/reserved-memory/reserved-memory.yaml)。覆盖检查不是完整的地址空间授权检查：`GuestRegionPlanner` 在 passthrough 模式下还建立整体身份映射，并为已占用或排除的区间挖洞，不能把 `memory_regions` 当成全部映射清单。兼容策略保留已有地址空间行为，实际可访问性由映射规划决定；若设备确实需要当前策略未映射的区间，仍需补显式配置。地址溢出、错误 `reg` 布局和不支持的地址转换继续报错。
 

@@ -164,25 +164,13 @@ x86 EPT 使用真实 INVEPT。SVM 的失效采用逻辑退休：静默期间没�
 
 stop 先关闭 guest-entry 与 IRQ 准入，再发布停止并 kick/wake，随后屏蔽注销 producer，确认 vCPU、回调、worker/DMA 静默，join 并退休，最后发布 `Stopped`。kick 必须先于远端退出或注销的等待。
 
-ivshmem 端点的 BAR2 映射由 `IvshmemPciFunction` 管理。同组槽位的预留、释放及代际更新见[共享内存设备的生命周期](./ivshmem.md#14-槽位生命周期)。
+`IvshmemPciFunction` 提交 BAR2 变更意图；实际映射由 control owner 管理。同组槽位的预留、释放及代际更新见[共享内存设备的生命周期](./ivshmem.md#14-槽位生命周期)。
 
 ### 4.3 受控内存入口
 
-`VmHandle::update_memory` 消费新的映射所有权或校验过的撤销范围；`expected_run` 防止旧端口变更新运行。`MappingLease::allocate` 在任务上下文分配 page-aligned RAM，并校验权限和地址翻译；不能用它把 MMIO 当普通 RAM。
+`MappingUpdate` 使用 owner、generation 和预期 revision 约束 `Install`、`Remove`、`Replace`，只允许操作自身有权持有的 lease，不接受裸 HPA。静态映射和运行时 BAR 共同进入 control owner 的 Stage-2 事务，切根和失效确定后才完成相应设备操作。控制流程不持锁等待发起 BAR trap 的 vCPU 停自己。失败保存新旧根和 backing 供真实退休重试。详见 [Stage-2 资源授权与退休](axvisor-stage2-ownership.md)。
 
-```rust
-pub enum MemoryUpdate {
-    Map(MappingLease),
-    Unmap(GuestRange),
-}
-impl VmHandle {
-    pub fn update_memory(&self, expected_run: RunId, update: MemoryUpdate)
-        -> AxVmResult<VmOperation<MemoryRevision>>;
-    pub fn guest_memory(&self, expected_run: RunId) -> AxVmResult<GuestMemoryPort>;
-}
-```
-
-`GuestMemoryPort` 的复制固定 revision，并在关闭准入之后等待所有在途访问结束。`GuestRange` 和 `MemoryRevision` 的表示私有，只暴露校验构造或观察方法；不返回可以绕过退休协议的普通 Rust 引用。
+`GuestMemoryPort` 固定 revision，只提供 Host 有权访问的 RAM；关闭准入后等待在途操作结束，不返回绕过退休协议的普通 Rust 引用。
 
 ## 5. 迁移与证据
 

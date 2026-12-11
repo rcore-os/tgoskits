@@ -29,6 +29,11 @@ GEM、PRIME、dma-heap、VMA、RGA/JPU/NPU 的共享系统页引用同一真实 
 真实缓存维护交接。显式 NC 来源为 ax-mm 管理的动态转换 owner，不设板级固定池。
 具体映射、转换和回收规则见[共享 DMA 设计](dma-coherent-remap.md)。
 
+共享 backing 的 owner 与属性同样适用于 Axvisor ivshmem，但 Guest BAR 权限与
+Stage-2 退休由 VM control owner 管理。Host/Guest 均继承同一 backing 的真实属性，
+不接受独立 cache flag；退出或 fd/设备注册表清空不能代替实际映射退休。见
+[Stage-2 资源授权与退休](axvisor-stage2-ownership.md)和 [ivshmem](ivshmem.md)。
+
 ## 显示与同步
 
 Legacy 和 Atomic 统一译成原生显示事务。纯检查不发布硬件操作或事件；提交时
