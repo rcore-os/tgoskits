@@ -329,13 +329,13 @@ impl<O: IrqOps> Registry<O> {
     /// one queue node. Repeated messages keep their count on the same worker.
     ///
     /// The owner must have a dispatcher before acknowledging the source.
-    /// Success with no CPU means no registered actions consumed the IRQ.
+    /// An audited hard handler returns a pinned dispatch to the caller.
     pub fn publish_threaded(
         &self,
         irq: IrqId,
         cpu: CpuId,
         activation: DeferredActivation,
-    ) -> Result<Option<CpuId>, IrqError> {
+    ) -> Result<ThreadedRoute<'_, O>, IrqError> {
         if cpu.0 >= MAX_DISPATCH_CPUS {
             return Err(IrqError::InvalidCpu);
         }
@@ -344,11 +344,22 @@ impl<O: IrqOps> Registry<O> {
             // SAFETY: metadata and queue links are serialized by self.lock.
             let state = unsafe { &mut *self.state.get() };
             let Some(&index) = state.descriptor_ids.get(&irq) else {
-                return Ok(None);
+                return Ok(ThreadedRoute::Unclaimed);
             };
             let descriptor = &mut state.descriptors[index];
             if descriptor.head.is_null() {
-                return Ok(None);
+                return Ok(ThreadedRoute::Unclaimed);
+            }
+            if descriptor.hard_handler {
+                descriptor.in_flight.fetch_add(1, Ordering::AcqRel);
+                return Ok(ThreadedRoute::Immediate(self.retain_dispatch(
+                    IrqContext {
+                        irq,
+                        cpu,
+                        origin: IrqOrigin::Kernel,
+                    },
+                    descriptor.head.expose_provenance(),
+                )));
             }
             if let Some(pending) = &mut descriptor.pending {
                 if pending.activation != DeferredActivation::Message
@@ -357,7 +368,7 @@ impl<O: IrqOps> Registry<O> {
                     return Err(IrqError::Busy);
                 }
                 pending.count = pending.count.checked_add(1).ok_or(IrqError::Busy)?;
-                return Ok(Some(pending.cpu));
+                return Ok(ThreadedRoute::Queued(pending.cpu));
             }
             // The pending node holds a reference to this action generation.
             descriptor.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -368,7 +379,7 @@ impl<O: IrqOps> Registry<O> {
                 count: 1,
             });
             state.push_ready(cpu, index);
-            Ok(Some(cpu))
+            Ok(ThreadedRoute::Queued(cpu))
         })();
         self.lock.unlock(&self.ops, irq_state);
         result
@@ -397,24 +408,31 @@ impl<O: IrqOps> Registry<O> {
                 state.push_ready(cpu, index);
             }
             Some((
-                ThreadedIrq {
-                    ran: false,
-                    _reservation: DispatchGuard {
-                        registry: self,
-                        irq,
-                    },
-                    head: pending.head,
-                    context: IrqContext {
+                self.retain_dispatch(
+                    IrqContext {
                         irq,
                         cpu,
                         origin: IrqOrigin::Kernel,
                     },
-                },
+                    pending.head,
+                ),
                 pending.activation,
             ))
         })();
         self.lock.unlock(&self.ops, irq_state);
         result
+    }
+
+    fn retain_dispatch(&self, context: IrqContext, head: usize) -> ThreadedIrq<'_, O> {
+        ThreadedIrq {
+            ran: false,
+            _reservation: DispatchGuard {
+                registry: self,
+                irq: context.irq,
+            },
+            head,
+            context,
+        }
     }
 
     fn dispatch_actions(head: *mut Action, ctx: IrqContext) -> IrqOutcome {
@@ -961,6 +979,16 @@ impl LineStateSnapshot {
             },
         }
     }
+}
+
+/// Owners selected by the controller's task-capable dispatcher.
+pub enum ThreadedRoute<'a, O: IrqOps> {
+    /// The source has no registered action.
+    Unclaimed,
+    /// The scheduler must notify this CPU to run the pending callback.
+    Queued(CpuId),
+    /// An audited hard handler must capture this IRQ before returning.
+    Immediate(ThreadedIrq<'a, O>),
 }
 
 /// A pinned dispatch generation reserved for an IRQ worker.

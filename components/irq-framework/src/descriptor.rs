@@ -12,6 +12,7 @@ pub(crate) struct Descriptor {
     pub(crate) irq: IrqId,
     share_mode: ShareMode,
     pub(crate) global_affinity: IrqAffinity,
+    pub(crate) hard_handler: bool,
     pub(crate) in_flight: AtomicUsize,
     line_desired: bool,
     line_applied: bool,
@@ -28,6 +29,7 @@ impl Descriptor {
             irq,
             share_mode: request.share_mode,
             global_affinity: request.affinity,
+            hard_handler: request.hard_handler,
             in_flight: AtomicUsize::new(0),
             line_desired: false,
             line_applied: false,
@@ -59,10 +61,15 @@ impl Descriptor {
         if !has_active_actions {
             self.share_mode = request.share_mode;
             self.global_affinity = request.affinity;
+            self.hard_handler = request.hard_handler;
             return Ok(());
         }
 
         if self.share_mode != ShareMode::Shared || request.share_mode != ShareMode::Shared {
+            return Err(IrqError::Busy);
+        }
+
+        if self.hard_handler != request.hard_handler {
             return Err(IrqError::Busy);
         }
 

@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use irq_framework::{
     AutoEnable, CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqDomainId, IrqError,
     IrqExecution, IrqId, IrqOps, IrqOrigin, IrqRequest, IrqReturn, IrqScope, Registry, ShareMode,
+    ThreadedRoute,
 };
 
 const TEST_DOMAIN: IrqDomainId = IrqDomainId(7);
@@ -364,6 +365,7 @@ fn irq_framework_rejects_invalid_contexts_and_requests() {
 fn threaded_dispatch_preserves_controller_ownership_and_message_count() {
     static ACTIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
     static MESSAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HARD_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     let ops = leaked_ops();
     let registry = Registry::new(ops);
@@ -376,28 +378,46 @@ fn threaded_dispatch_preserves_controller_ownership_and_message_count() {
     let message = registry
         .request(message_irq, count_request(&MESSAGE_CALLS))
         .unwrap();
+    let hard_irq = irq(16);
+    let hard = registry
+        .request(hard_irq, count_request(&HARD_CALLS).hard_handler())
+        .unwrap();
+    registry.enable(hard).unwrap();
     registry.enable(active).unwrap();
     registry.enable(message).unwrap();
 
     let reply = DeferredActivation::Active(37);
     ops.set_current_cpu(cpu.0);
     ops.set_in_irq(true);
-    assert_eq!(
+    assert!(matches!(
         registry.publish_threaded(active_irq, cpu, reply),
-        Ok(Some(cpu))
-    );
-    assert_eq!(
+        Ok(ThreadedRoute::Queued(owner)) if owner == cpu
+    ));
+    assert!(matches!(
         registry.publish_threaded(active_irq, cpu, reply),
         Err(IrqError::Busy)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         registry.publish_threaded(message_irq, cpu, DeferredActivation::Message),
-        Ok(Some(cpu))
-    );
+        Ok(ThreadedRoute::Queued(owner)) if owner == cpu
+    ));
     ops.set_current_cpu(0);
-    assert_eq!(
+    assert!(matches!(
         registry.publish_threaded(message_irq, CpuId(0), DeferredActivation::Message),
-        Ok(Some(cpu))
+        Ok(ThreadedRoute::Queued(owner)) if owner == cpu
+    ));
+    let Ok(ThreadedRoute::Immediate(dispatch)) =
+        registry.publish_threaded(hard_irq, CpuId(0), DeferredActivation::Active(55))
+    else {
+        panic!("hardware capture must finish before the interrupt returns");
+    };
+    assert!(
+        dispatch
+            .run(|| {
+                assert_eq!(HARD_CALLS.load(Ordering::SeqCst), 1);
+                Ok::<(), IrqError>(())
+            })
+            .is_ok()
     );
     assert_eq!(ACTIVE_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(MESSAGE_CALLS.load(Ordering::SeqCst), 0);
@@ -431,4 +451,5 @@ fn threaded_dispatch_preserves_controller_ownership_and_message_count() {
     assert!(registry.take_threaded(cpu).is_none());
     registry.free(active).unwrap();
     registry.free(message).unwrap();
+    registry.free(hard).unwrap();
 }

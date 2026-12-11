@@ -32,7 +32,7 @@ Distributor 发布全局配置，SPI/LPI 各持有唯一 IRQ 记录，各 vCPU �
 
 vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表寄存器、执行客户机、回收硬件状态，再与双路定时器电平统一提交。物理应答在该 CPU 上完成或显式移交。发生装载或回收错误时，只有确认回滚后才允许重新入客。WFI 等待通过现有可重启定时器发布带世代的完成状态，在 park 前重查。
 
-普通设备 IRQ 通过有界 top-half 发布工作，由 housekeeping 处理。IRQ 登记项持有队列节点，发布时无需分配。SPI 在原 CPU 的线程完成回调后解除 Active，LPI 在控制器完成应答后记录消息次数，由同一所有者处理。PL011 与 16550 的 MMIO 修改虚拟寄存器和 FIFO，再通知现有 console worker。worker 在前端锁外完成格式化及宿主 I/O。FIFO 满时保留合法提交的数据及对应状态，消费后通知可写空间。
+普通设备 IRQ 通过有界 top-half 发布工作，由 housekeeping 处理。IRQ 登记项持有队列节点，发布时无需分配。SPI 在原 CPU 的线程完成回调后解除 Active，LPI 在控制器完成应答后记录消息次数，由同一所有者处理。物理 UART 接收使用已登记的 hard handler，在有限批次内收走硬件 FIFO 的数据，再由现有串口线程处理后续 I/O。串口 IRQ 和线程均留在 housekeeping。PL011 与 16550 的 MMIO 修改虚拟寄存器和 FIFO，再通知现有 console worker。worker 在前端锁外完成格式化及宿主 I/O。FIFO 满时保留合法提交的数据及对应状态，消费后通知可写空间。
 
 ## 3. 验证与对照
 

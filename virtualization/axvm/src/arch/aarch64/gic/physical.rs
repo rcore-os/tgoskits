@@ -333,8 +333,13 @@ pub(super) fn route_acknowledged_host_irq(token: usize) -> Result<(), GicV3Backe
         ));
     };
     match ax_runtime::irq::publish_deferred_irq(irq, activation) {
-        Ok(true) => Ok(()),
-        Ok(false) => finish_unclaimed(activation),
+        Ok(irq::ThreadedRoute::Queued(_)) => Ok(()),
+        Ok(irq::ThreadedRoute::Unclaimed) => finish_unclaimed(activation),
+        Ok(irq::ThreadedRoute::Immediate(dispatch)) => {
+            irq::run_hard_irq(dispatch, || finish_unclaimed(activation))
+                .map(|_| ())
+                .map_err(|(_, error)| error)
+        }
         Err(_) => {
             finish_unclaimed(activation)?;
             Err(GicV3BackendError::value(

@@ -3,7 +3,9 @@
 use alloc::{format, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use ax_hal::irq::{self, DeferredActivation, IrqError, IrqId, PlatIrqOps, ThreadedIrq};
+use ax_hal::irq::{
+    self, DeferredActivation, IrqError, IrqId, PlatIrqOps, ThreadedIrq, ThreadedRoute,
+};
 use ax_lazyinit::OnceLock;
 use ax_sync::RawSpinLock;
 use ax_task::{sched::CpuSet, thread::TaskError};
@@ -68,7 +70,10 @@ fn yield_for_dispatch() {
 }
 
 /// Publishes a controller acknowledgement to the matching housekeeping worker.
-pub fn publish_deferred_irq(irq: IrqId, activation: DeferredActivation) -> Result<bool, IrqError> {
+pub fn publish_deferred_irq(
+    irq: IrqId,
+    activation: DeferredActivation,
+) -> Result<ThreadedRoute<'static, PlatIrqOps>, IrqError> {
     let cpu = ax_hal::percpu::this_cpu_id();
     let workers = WORKERS.get().ok_or(IrqError::InvalidCpu)?;
     let current = workers
@@ -78,16 +83,17 @@ pub fn publish_deferred_irq(irq: IrqId, activation: DeferredActivation) -> Resul
     if current.stopping.load(Ordering::Acquire) {
         return Err(IrqError::Controller);
     }
-    let Some(owner) = irq::publish_threaded_irq(irq, activation)? else {
-        return Ok(false);
-    };
-    // A queued message can already have an owner on another housekeeping
-    // CPU during controller retargeting. The queue retains that owner.
-    let worker = workers[owner.0]
-        .as_ref()
-        .expect("queued IRQ has a housekeeping dispatcher");
-    worker.work.notify();
-    Ok(true)
+    let route = irq::publish_threaded_irq(irq, activation)?;
+    if let ThreadedRoute::Queued(owner) = route {
+        // A message can already have an owner on another housekeeping CPU
+        // during retargeting. The queue retains the first owner.
+        workers[owner.0]
+            .as_ref()
+            .expect("queued IRQ has a housekeeping dispatcher")
+            .work
+            .notify();
+    }
+    Ok(route)
 }
 
 fn run_worker(worker: &IrqWorker) {

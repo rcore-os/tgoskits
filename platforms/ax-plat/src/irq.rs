@@ -7,7 +7,7 @@ pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError,
     IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope,
-    IrqSource, IrqStatus, IrqTrigger, Registry, ShareMode, ThreadedIrq, TrapVector,
+    IrqSource, IrqStatus, IrqTrigger, Registry, ShareMode, ThreadedIrq, ThreadedRoute, TrapVector,
 };
 
 #[cfg(target_arch = "loongarch64")]
@@ -183,11 +183,11 @@ pub fn set_threaded_irq_wait(wait: fn()) {
     WAIT_THREADED_IRQ.call_once(|| wait);
 }
 
-/// Queues a registered source and returns the CPU to notify.
+/// Routes a registered source to its IRQ execution context.
 pub fn publish_threaded_irq(
     irq: IrqId,
     activation: DeferredActivation,
-) -> Result<Option<CpuId>, IrqError> {
+) -> Result<ThreadedRoute<'static, PlatIrqOps>, IrqError> {
     registry().publish_threaded(irq, PlatIrqOps.current_cpu(), activation)
 }
 

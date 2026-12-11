@@ -400,6 +400,7 @@ pub struct IrqRequest {
     pub(crate) scope: IrqScope,
     pub(crate) affinity: IrqAffinity,
     pub(crate) execution: IrqExecution,
+    pub(crate) hard_handler: bool,
     pub(crate) share_mode: ShareMode,
     pub(crate) auto_enable: AutoEnable,
 }
@@ -412,6 +413,7 @@ impl IrqRequest {
             scope: IrqScope::Global,
             affinity: IrqAffinity::Any,
             execution: IrqExecution::NonReentrant,
+            hard_handler: false,
             share_mode: ShareMode::Exclusive,
             auto_enable: AutoEnable::Yes,
         }
@@ -426,6 +428,7 @@ impl IrqRequest {
             scope: IrqScope::Global,
             affinity: IrqAffinity::Any,
             execution: IrqExecution::Concurrent,
+            hard_handler: false,
             share_mode: ShareMode::Exclusive,
             auto_enable: AutoEnable::Yes,
         }
@@ -450,6 +453,15 @@ impl IrqRequest {
     /// Sets the action execution contract.
     pub fn execution(mut self, execution: IrqExecution) -> Self {
         self.execution = execution;
+        self
+    }
+
+    /// Marks a bounded callback that must run before an interrupt return.
+    ///
+    /// A hard handler may only capture the local hardware event and publish
+    /// preallocated work. It must not perform blocking operations or task I/O.
+    pub fn hard_handler(mut self) -> Self {
+        self.hard_handler = true;
         self
     }
 

@@ -9,7 +9,7 @@ mod registry;
 mod threaded;
 mod types;
 
-pub use registry::{Registry, ThreadedIrq};
+pub use registry::{Registry, ThreadedIrq, ThreadedRoute};
 pub use threaded::DeferredActivation;
 pub use types::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
