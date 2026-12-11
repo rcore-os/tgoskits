@@ -10,7 +10,7 @@ use core::{
 use ax_sync::RawSpinLock;
 use dma_api::{
     DeviceDma, DmaAddr, DmaAllocHandle, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId,
-    DmaError, DmaMapHandle, DmaOp,
+    DmaError, DmaMapHandle, DmaOp, DmaPhysAddr,
 };
 use rdif_iommu::{IommuDomain, MapPermissions};
 
@@ -202,7 +202,7 @@ impl IommuDma {
             mapped_len,
             constraints,
             requested_layout.align(),
-            Some(physical),
+            Some(physical.as_u64()),
         ) {
             Ok(iova) => iova,
             Err(error) => {
@@ -216,7 +216,12 @@ impl IommuDma {
             let offset = mapped as u64;
             if self
                 .domain
-                .map_pages(iova + offset, physical + offset, PAGE_SIZE, permissions)
+                .map_pages(
+                    iova + offset,
+                    physical.as_u64() + offset,
+                    PAGE_SIZE,
+                    permissions,
+                )
                 .is_err()
             {
                 let rollback = if mapped == 0 {
@@ -242,13 +247,16 @@ impl IommuDma {
         }
 
         self.finish_reservation(iova, kind, Some(OwnedHandle(direct)));
-        // SAFETY: the direct handle owns the live allocation and the complete
-        // IOVA translation is visible. The adapter's record keeps the direct
-        // handle until invalidation precedes physical release.
+        // SAFETY: the record keeps the direct handle and releases it only after a
+        // successful IOTLB invalidation, so these pages stay live and have a
+        // single owner. The returned handle publishes the IOVA to the device and
+        // keeps the same proven physical backing; that owner frees through its
+        // own allocation pointer, not through this token.
         Ok(unsafe {
-            DmaAllocHandle::new(
+            DmaAllocHandle::new_contiguous_physical(
                 direct.as_ptr(),
                 direct.allocation_ptr(),
+                physical,
                 DmaAddr::from(iova),
                 requested_layout,
             )
@@ -492,7 +500,7 @@ fn physical_constraints(layout: Layout) -> DmaConstraints {
 /// be a page-aligned run of whole physical pages. A handle without physical
 /// evidence is rejected instead of falling back to its device address, which may
 /// be an IOVA, a relocated window address or a recycled value.
-fn backing_physical_addr(handle: &DmaAllocHandle) -> Result<u64, DmaError> {
+fn backing_physical_addr(handle: &DmaAllocHandle) -> Result<DmaPhysAddr, DmaError> {
     let Some(physical) = handle.physical_addr() else {
         log::error!("IOMMU DMA backing has no proven physical address; refusing to map it");
         return Err(DmaError::MappingFailed);
@@ -511,7 +519,7 @@ fn backing_physical_addr(handle: &DmaAllocHandle) -> Result<u64, DmaError> {
         );
         return Err(DmaError::MappingFailed);
     }
-    Ok(physical.as_u64())
+    Ok(physical)
 }
 
 fn check_segment_size(size: usize, constraints: DmaConstraints) -> Result<(), DmaError> {

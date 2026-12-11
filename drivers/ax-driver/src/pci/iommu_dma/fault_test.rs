@@ -20,6 +20,9 @@ static PHYSICAL: CountingPhysical = CountingPhysical {
 };
 static DIRTY_PHYSICAL: DirtyPhysical = DirtyPhysical;
 static REMAPPED_PHYSICAL: RemappedPhysical = RemappedPhysical;
+/// Physical page the delegated allocator returned before any relocation.
+static REMAPPED_ALLOCATED_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
+static REMAPPED_RELEASED: AtomicUsize = AtomicUsize::new(0);
 
 /// Device-address offset of the relocated window used by [`RemappedPhysical`].
 const RELOCATED_DEVICE_OFFSET: u64 = 0x4000_0000;
@@ -144,6 +147,7 @@ impl DmaOp for RemappedPhysical {
     ) -> Option<DmaAllocHandle> {
         // SAFETY: this wrapper preserves the allocation contract of axklib.
         let handle = unsafe { axklib::dma::op().alloc_contiguous(constraints, layout) }?;
+        record_allocated_physical(&handle);
         // SAFETY: `handle` owns the live allocation described by `layout`.
         Some(unsafe { relocated(handle, layout) })
     }
@@ -151,6 +155,7 @@ impl DmaOp for RemappedPhysical {
     unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
         // SAFETY: the handle still describes the delegated axklib allocation.
         unsafe { axklib::dma::op().dealloc_contiguous(handle) };
+        REMAPPED_RELEASED.fetch_add(1, Ordering::SeqCst);
     }
 
     unsafe fn alloc_coherent(
@@ -160,13 +165,16 @@ impl DmaOp for RemappedPhysical {
     ) -> Option<DmaAllocHandle> {
         // SAFETY: this wrapper preserves the allocation contract of axklib.
         let handle = unsafe { axklib::dma::op().alloc_coherent(constraints, layout) }?;
+        record_allocated_physical(&handle);
         // SAFETY: `handle` owns the live allocation described by `layout`.
         Some(unsafe { relocated(handle, layout) })
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         // SAFETY: the handle still describes the delegated axklib allocation.
-        unsafe { axklib::dma::op().dealloc_coherent(handle) }
+        unsafe { axklib::dma::op().dealloc_coherent(handle) }?;
+        REMAPPED_RELEASED.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     unsafe fn map_streaming(
@@ -180,6 +188,20 @@ impl DmaOp for RemappedPhysical {
     }
 
     unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+}
+
+/// Records the physical page of the first delegated allocation, before the
+/// device address is relocated, so a test can compare against a value that does
+/// not come from the handle under test.
+fn record_allocated_physical(handle: &DmaAllocHandle) {
+    if let Some(physical) = handle.physical_addr() {
+        let _ = REMAPPED_ALLOCATED_PHYSICAL.compare_exchange(
+            u64::MAX,
+            physical.as_u64(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
 }
 
 /// Re-declares one delegated allocation under a relocated device address.
@@ -352,6 +374,7 @@ pub fn verify_failure_paths() -> Result<(), &'static str> {
 /// Proves the IOMMU programs the proven physical pages of a backing whose device
 /// address is relocated by a window, and never that relocated address.
 fn verify_relocated_backing_maps_physical_pages() -> Result<(), &'static str> {
+    let released_before = REMAPPED_RELEASED.load(Ordering::SeqCst);
     let domain = Arc::new(FailingDomain::new(
         9004,
         IovaWindow {
@@ -366,24 +389,37 @@ fn verify_relocated_backing_maps_physical_pages() -> Result<(), &'static str> {
     // SAFETY: the test owns the returned handle until synchronized release.
     let mapped = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
         .map_err(|_| "relocated-window contiguous allocation failed")?;
-    let physical = mapped
+    // The fixture recorded the page the delegated allocator returned before the
+    // device address was relocated, so this comparison source is independent from
+    // the handle the adapter publishes.
+    let allocated = REMAPPED_ALLOCATED_PHYSICAL.load(Ordering::SeqCst);
+    if allocated == u64::MAX {
+        return Err("relocated fixture did not record the allocated physical page");
+    }
+    let published = mapped
         .physical_addr()
         .ok_or("published IOMMU handle lost its physical backing")?;
+    if published.as_u64() != allocated {
+        return Err("published handle does not carry the allocated physical page");
+    }
     let iova = mapped.dma_addr().as_u64();
     if !(0x1000..0x3000).contains(&iova) || !iova.is_multiple_of(PAGE_SIZE as u64) {
         return Err("translated handle did not publish a page-aligned IOVA in its window");
     }
-    if physical.as_u64() == mapped.dma_addr().as_u64() {
+    if iova == allocated {
         return Err("relocated fixture did not separate physical and device addresses");
     }
-    if domain.first_physical.load(Ordering::SeqCst) != physical.as_u64() {
-        return Err("IOMMU programmed the device address instead of the physical page");
+    if domain.first_physical.load(Ordering::SeqCst) != allocated {
+        return Err("IOMMU programmed a device address instead of the allocated physical page");
     }
     if domain.mapped_pages.load(Ordering::SeqCst) != 1 {
         return Err("relocated backing did not map exactly one physical page");
     }
     // SAFETY: the fake domain has no in-flight device access.
     unsafe { dma.try_dealloc_contiguous(mapped) }.map_err(|_| "relocated-window release failed")?;
+    if REMAPPED_RELEASED.load(Ordering::SeqCst) != released_before + 1 {
+        return Err("relocated backing was not released by its owning record");
+    }
     Ok(())
 }
 
