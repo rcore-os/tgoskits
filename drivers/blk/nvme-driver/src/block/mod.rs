@@ -184,7 +184,7 @@ impl NvmeBlockDriver {
                 depth,
                 name: self.name,
                 namespace,
-                dma: self.nvme.dma_info(),
+                dma: self.nvme.dma().clone(),
                 page_size: self.nvme.page_size(),
                 max_transfer_bytes: self.nvme.max_transfer_bytes(),
             },

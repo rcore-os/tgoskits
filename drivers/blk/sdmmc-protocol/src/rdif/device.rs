@@ -186,7 +186,7 @@ where
                 self.accelerator.take(),
             )?)
         } else {
-            Box::new(BlockQueue::new(card, self.config, 0))
+            Box::new(BlockQueue::new(card, self.config, 0)?)
         };
         self.started = true;
         let state = self.init_status.controller_state()?;
