@@ -82,7 +82,10 @@ fn same_dentry(a: &DirEntry, b: &DirEntry) -> bool {
     }
     let a_move = published_entry(a);
     let b_move = published_entry(b);
-    a_move.as_ref().unwrap_or(a).ptr_eq(b_move.as_ref().unwrap_or(b))
+    a_move
+        .as_ref()
+        .unwrap_or(a)
+        .ptr_eq(b_move.as_ref().unwrap_or(b))
 }
 
 fn descend(mut entry: DirEntry, suffix: &[DirEntry]) -> Option<DirEntry> {
@@ -154,7 +157,10 @@ pub(crate) fn display_path(location: &Location) -> VfsResult<String> {
         if let Some(parent) = dest.parent.as_ref().and_then(WeakDirEntry::upgrade) {
             let parent = Location::new(location.mountpoint().clone(), parent);
             if matches!(
-                parent.entry().as_dir().and_then(|dir| dir.lookup(&dest.name)),
+                parent
+                    .entry()
+                    .as_dir()
+                    .and_then(|dir| dir.lookup(&dest.name)),
                 Err(VfsError::NotFound)
             ) {
                 return display_spelling(&parent, &dest.name, true);
@@ -187,7 +193,6 @@ pub(crate) fn display_path(location: &Location) -> VfsResult<String> {
                     _ => display_spelling(&held_parent, &name, false),
                 };
             }
-            DentryPosition::Indeterminate { .. } => return Err(VfsError::Io),
             DentryPosition::Root | DentryPosition::Anonymous { .. } => {}
         }
     }
