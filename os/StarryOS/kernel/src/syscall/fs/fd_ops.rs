@@ -1,13 +1,12 @@
-use alloc::{format, sync::Arc};
+use alloc::{borrow::Cow, format, string::String, sync::Arc};
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
     ops::{ControlFlow, DerefMut},
 };
 
-use ax_fs_ng::vfs::{OpenOptions, OpenResult};
+use ax_fs_ng::vfs::{OpenOptions, OpenResult, ResolveFlags};
 use ax_memory_addr::PAGE_SIZE_4K;
-use axfs_ng_vfs::{Location, NodeType, VfsError};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
@@ -16,11 +15,12 @@ use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
-        Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, MountTableSource,
-        NsFd, Pipe, add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs_snapshot,
+        AnonymousPipePath, Directory, FD_TABLE, File, FileDescriptor, FileLike, Kstat,
+        MountTableFile, MountTableSource, NsFd, Pipe, add_file_like, close_file_like,
+        get_file_like, memfd::Memfd, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::{dev::tty, proc::ProcFdLink},
+    pseudofs::{ProcTerminal, StarryLinkResolver, dev::tty},
     sync::RawSpinRwLock,
 };
 
@@ -84,10 +84,6 @@ fn add_to_fd(
     let mut controlling_terminal = None;
     let f: Arc<dyn FileLike> = match result {
         OpenResult::File(file) => {
-            let namespace = file.location().user_data().get::<NsFd>();
-            if let Some(namespace) = namespace {
-                return add_file_like(namespace, flags & O_CLOEXEC != 0);
-            }
             if flags & O_PATH != 0 {
                 return add_file_like(Arc::new(File::new(file, flags)?), flags & O_CLOEXEC != 0);
             }
@@ -150,53 +146,170 @@ fn install_open_file(file: Arc<dyn FileLike>, flags: u32) -> StarryResult<i32> {
     add_file_like(file, flags & O_CLOEXEC != 0)
 }
 
-enum ProcOpen {
-    Location(Location),
-    Pipe(Arc<dyn FileLike>),
+/// Path-only reference to an anonymous object without a VFS dentry.
+enum OpaquePath {
+    Pipe(AnonymousPipePath),
+    Namespace(Arc<NsFd>),
+    Metadata { path: String, stat: Kstat },
 }
 
-fn proc_fd_target(
+impl OpaquePath {
+    fn open(target: ProcTerminal, flags: u32) -> StarryResult<i32> {
+        let cloexec = flags & O_CLOEXEC != 0;
+        let path = match target {
+            ProcTerminal::Namespace(ns) => Self::Namespace(ns),
+            ProcTerminal::Descriptor(file) => {
+                if file.downcast_ref::<Self>().is_some() {
+                    return add_file_like(file, cloexec);
+                }
+                match file.downcast_arc::<NsFd>() {
+                    Ok(ns) => Self::Namespace(ns),
+                    Err(file) => {
+                        if let Some(pipe) = file.downcast_ref::<Pipe>() {
+                            Self::Pipe(pipe.anonymous_path())
+                        } else {
+                            // Do not keep the source open description alive, for
+                            // example a socket whose peer expects EOF on close.
+                            Self::Metadata {
+                                path: file.path().into_owned(),
+                                stat: file.stat()?,
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        add_file_like(Arc::new(path), cloexec)
+    }
+
+    fn reopen(&self, current: &crate::task::UserTaskRef, flags: u32) -> StarryResult<i32> {
+        match self {
+            Self::Pipe(pipe) => reopen_proc_pipe(current, pipe, flags),
+            Self::Namespace(ns) => open_namespace(ns.clone(), flags),
+            Self::Metadata { stat, .. } => unsupported_opaque_open(*stat),
+        }
+    }
+}
+
+impl axpoll::Pollable for OpaquePath {
+    fn poll(&self) -> axpoll::IoEvents {
+        axpoll::IoEvents::empty()
+    }
+
+    unsafe fn register_shared(
+        &self,
+        _sink: &mut dyn axpoll::SharedRegistrationSink,
+        _events: axpoll::IoEvents,
+    ) {
+    }
+}
+
+impl FileLike for OpaquePath {
+    fn validate_write_access(&self) -> StarryResult {
+        Err(StarryError::BadFileDescriptor)
+    }
+
+    fn read(&self, _dst: &mut crate::file::IoDst) -> StarryResult<usize> {
+        Err(StarryError::BadFileDescriptor)
+    }
+
+    fn write(&self, _src: &mut crate::file::IoSrc) -> StarryResult<usize> {
+        Err(StarryError::BadFileDescriptor)
+    }
+
+    fn path(&self) -> Cow<'_, str> {
+        match self {
+            Self::Pipe(pipe) => pipe.path(),
+            Self::Namespace(ns) => ns.path(),
+            Self::Metadata { path, .. } => Cow::Borrowed(path),
+        }
+    }
+
+    fn stat(&self) -> StarryResult<Kstat> {
+        match self {
+            Self::Pipe(pipe) => Ok(pipe.stat()),
+            Self::Namespace(ns) => ns.stat(),
+            Self::Metadata { stat, .. } => Ok(*stat),
+        }
+    }
+
+    fn open_flags(&self) -> u32 {
+        O_PATH
+    }
+}
+
+fn open_proc_target(
     current: &crate::task::UserTaskRef,
-    location: &Location,
-) -> axfs_ng_vfs::VfsResult<Option<ProcOpen>> {
-    let source = location.user_data().get::<ProcFdLink>();
-    let Some(source) = source else {
-        return Ok(None);
-    };
-    let Some(file) = source.file_in_process(current)? else {
-        return Ok(None);
-    };
-    if let Some(pipe) = file.downcast_ref::<Pipe>() {
-        return Ok(Some(match pipe.named_file() {
-            Some(named) => ProcOpen::Location(named.inner().location().clone()),
-            None => ProcOpen::Pipe(file),
-        }));
+    target: ProcTerminal,
+    flags: u32,
+) -> StarryResult<i32> {
+    if flags & O_PATH != 0 {
+        return OpaquePath::open(target, flags);
     }
-    if let Some(dir) = file.downcast_ref::<Directory>() {
-        return Ok(Some(ProcOpen::Location(dir.inner().clone())));
+    match target {
+        ProcTerminal::Namespace(ns) => open_namespace(ns, flags),
+        ProcTerminal::Descriptor(file) => match file.downcast_arc::<NsFd>() {
+            Ok(ns) => open_namespace(ns, flags),
+            Err(file) => {
+                if let Some(pipe) = file.downcast_ref::<Pipe>() {
+                    let path = pipe.anonymous_path();
+                    drop(file);
+                    reopen_proc_pipe(current, &path, flags)
+                } else if let Some(path) = file.downcast_ref::<OpaquePath>() {
+                    path.reopen(current, flags)
+                } else {
+                    unsupported_opaque_open(file.stat()?)
+                }
+            }
+        },
     }
-    let target = file
-        .downcast_ref::<File>()
-        .map(|file| file.inner().location());
-    Ok(target
-        .filter(|location| location.node_type() == NodeType::RegularFile)
-        .map(|location| ProcOpen::Location(location.clone())))
 }
 
-fn reopen_proc_pipe(file: &dyn FileLike, flags: u32) -> StarryResult<i32> {
-    let pipe = file.downcast_ref::<Pipe>().ok_or(StarryError::BadState)?;
-    if flags & O_DIRECTORY != 0 {
-        return Err(StarryError::NotADirectory);
+fn unsupported_opaque_open(stat: Kstat) -> StarryResult<i32> {
+    Err(if stat.mode & S_IFMT == S_IFSOCK {
+        StarryError::NoSuchDeviceOrAddress
+    } else {
+        StarryError::OperationNotSupported
+    })
+}
+
+fn open_namespace(ns: Arc<NsFd>, flags: u32) -> StarryResult<i32> {
+    if flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0 {
+        return Err(StarryError::OperationNotPermitted);
     }
-    if flags & O_PATH != 0 {
-        return Err(StarryError::OperationNotSupported);
-    }
-    let expected = if pipe.is_read() { O_RDONLY } else { O_WRONLY };
-    if flags & O_ACCMODE != expected {
-        return Err(StarryError::PermissionDenied);
-    }
-    let opened = Arc::new(pipe.reopen(flags & O_NONBLOCK != 0));
-    add_file_like(opened, flags & O_CLOEXEC != 0)
+    add_file_like(ns, flags & O_CLOEXEC != 0)
+}
+
+fn reopen_proc_pipe(
+    current: &crate::task::UserTaskRef,
+    pipe: &AnonymousPipePath,
+    flags: u32,
+) -> StarryResult<i32> {
+    use axfs_ng_vfs::NodePermission as Perm;
+
+    let required = match flags & O_ACCMODE {
+        O_RDONLY => Perm::OTHER_READ,
+        O_WRONLY => Perm::OTHER_WRITE,
+        O_RDWR => Perm::OTHER_READ | Perm::OTHER_WRITE,
+        _ => return Err(StarryError::InvalidInput),
+    };
+    let stat = pipe.stat();
+    let cred = current.as_thread().cred();
+    PosixCredPolicy(&cred).check_inode(
+        stat.uid,
+        stat.gid,
+        Perm::from_bits_truncate(stat.mode as u16),
+        false,
+        required,
+    )?;
+    let reservation = crate::file::FileDescriptorReservation::new()?;
+    let opened = Arc::new(pipe.reopen(current, flags)?);
+    let fd = reservation.fd();
+    reservation.install(FileDescriptor {
+        inner: opened,
+        cloexec: flags & O_CLOEXEC != 0,
+    });
+    Ok(fd)
 }
 
 #[repr(C)]
@@ -295,11 +408,19 @@ pub fn sys_openat(
     // call tp:trace_sys_enter_openat
     trace_sys_enter_openat(dirfd, path as _, flags as _, mode);
 
-    let curr = current;
-    let thread = curr.as_thread();
     let path = vm_load_path_string(current, path)?;
-    debug!("sys_openat <= {dirfd} {path:?} {flags:#o} {mode:#o}");
+    open_path(current, dirfd, &path, flags, mode, ResolveFlags::empty())
+}
 
+fn open_path(
+    current: &crate::task::UserTaskRef,
+    dirfd: c_int,
+    path: &str,
+    flags: i32,
+    mode: __kernel_mode_t,
+    resolve: ResolveFlags,
+) -> StarryResult<isize> {
+    let thread = current.as_thread();
     let uflags = flags as u32;
 
     // Empty pathname → ENOENT. openat() does not accept AT_EMPTY_PATH.
@@ -332,41 +453,33 @@ pub fn sys_openat(
     // so invalid dirfd would EBADF before the abs-path shortcut applies.
     // Same pattern as resolve_at (PR #605) / sys_fchownat (PR #588).
     // Fixes bug-openat-abs-path-honors-invalid-dirfd.
-    let dirfd = if path.starts_with('/') {
-        AT_FDCWD as _
+    if path.starts_with('/') && resolve.contains(ResolveFlags::BENEATH) {
+        return Err(StarryError::CrossesDevices);
+    }
+    let dirfd = if path.starts_with('/') && !resolve.contains(ResolveFlags::IN_ROOT) {
+        AT_FDCWD
     } else {
         dirfd
     };
 
     let mode = mode & !thread.proc_data.umask();
-
     let cred = thread.cred();
     let mutation_cred = PosixCredPolicy(&cred);
     let options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
-    let should_notify_create = uflags & O_CREAT != 0
-        && uflags & O_PATH == 0
-        && with_fs_snapshot(dirfd, |fs| match fs.resolve_no_follow(&path) {
-            Ok(_) => Ok(false),
-            Err(VfsError::NotFound) => Ok(true),
-            Err(err) => Err(err.into()),
-        })?;
-
     let result = with_fs_snapshot(dirfd, |fs| {
-        Ok(
-            options.open_with_link_resolver(fs, &path, &mutation_cred, |location| {
-                proc_fd_target(current, location)
-            })?,
-        )
+        Ok(options.open_with_options_and_status(
+            fs,
+            path,
+            &mutation_cred,
+            resolve,
+            &mut StarryLinkResolver,
+        )?)
     })?;
-    let fd = match result {
-        ControlFlow::Continue(opened) => add_to_fd(current, opened, uflags)?,
-        ControlFlow::Break(ProcOpen::Location(location)) => {
-            let opened = options.open_loc_with_credentials(location, &mutation_cred)?;
-            add_to_fd(current, opened, uflags)?
-        }
-        ControlFlow::Break(ProcOpen::Pipe(pipe)) => reopen_proc_pipe(pipe.as_ref(), uflags)?,
+    let (fd, created) = match result {
+        ControlFlow::Continue((opened, created)) => (add_to_fd(current, opened, uflags)?, created),
+        ControlFlow::Break(target) => (open_proc_target(current, target, uflags)?, false),
     };
-    if should_notify_create {
+    if created {
         let file = get_file_like(fd)?;
         crate::file::inotify::notify_create_path(file.path().as_ref(), false);
     }
@@ -410,10 +523,17 @@ pub fn sys_openat2(
     if how_value.resolve & !OPENAT2_VALID_RESOLVE != 0 {
         return Err(StarryError::InvalidInput);
     }
-    const NIX_RESTORE_RESOLVE: u64 = (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) as u64;
-    if how_value.resolve != 0 && how_value.resolve != NIX_RESTORE_RESOLVE {
-        return Err(StarryError::OperationNotSupported);
+    if how_value.resolve & ((RESOLVE_BENEATH | RESOLVE_IN_ROOT) as u64)
+        == (RESOLVE_BENEATH | RESOLVE_IN_ROOT) as u64
+    {
+        return Err(StarryError::InvalidInput);
     }
+    if how_value.resolve & RESOLVE_CACHED as u64 != 0 {
+        // The walker has no cache-only mode; never perform blocking lookup.
+        return Err(StarryError::WouldBlock);
+    }
+    let resolve =
+        ResolveFlags::from_bits(how_value.resolve as u8).ok_or(StarryError::InvalidInput)?;
 
     let flags: i32 = how_value
         .flags
@@ -423,63 +543,8 @@ pub fn sys_openat2(
         .mode
         .try_into()
         .map_err(|_| StarryError::InvalidInput)?;
-    let uflags = flags as u32;
-
-    if uflags & O_CREAT != 0 && uflags & O_DIRECTORY != 0 && uflags & O_PATH == 0 {
-        return Err(StarryError::InvalidInput);
-    }
-    if uflags & O_TMPFILE == O_TMPFILE && uflags & 0b11 == O_RDONLY && uflags & O_PATH == 0 {
-        return Err(StarryError::InvalidInput);
-    }
-
-    if how_value.resolve == 0 {
-        return sys_openat(current, dirfd, path, flags, mode);
-    }
-
     let path = vm_load_path_string(current, path)?;
-    if path.is_empty() {
-        return Err(StarryError::NotFound);
-    }
-    if path.starts_with('/') {
-        return Err(StarryError::CrossesDevices);
-    }
-
-    let curr = current;
-    let thread = curr.as_thread();
-    let mode = mode & !thread.proc_data.umask();
-    let cred = thread.cred();
-    let mutation_cred = PosixCredPolicy(&cred);
-    let mut options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
-    let result = with_fs_snapshot(dirfd, |fs| {
-        let path_ref = axfs_ng_vfs::path::Path::new(&path);
-        let must_be_dir = path_ref.has_trailing_slash();
-        let (parent, name) = fs
-            .resolve_parent_beneath_no_symlinks_checked(path.as_ref(), |directory| {
-                fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
-            })?;
-        options.no_follow(true);
-        match parent.lookup_no_follow(name.as_ref()) {
-            Ok(location) => {
-                if uflags & (O_CREAT | O_EXCL | O_PATH) == (O_CREAT | O_EXCL) {
-                    return Err(StarryError::AlreadyExists);
-                }
-                if location.node_type() == NodeType::Symlink
-                    && (must_be_dir || uflags & (O_PATH | O_NOFOLLOW) != (O_PATH | O_NOFOLLOW))
-                {
-                    return Err(StarryError::FilesystemLoop);
-                }
-                if must_be_dir {
-                    location.check_is_dir()?;
-                }
-                return Ok(options.open_loc_with_credentials(location, &mutation_cred)?);
-            }
-            Err(VfsError::NotFound) if !must_be_dir => {}
-            Err(error) => return Err(error.into()),
-        }
-        let fs = fs.with_current_dir(parent)?;
-        Ok(options.open_with_credentials(&fs, name.as_ref(), &mutation_cred)?)
-    })?;
-    add_to_fd(current, result, flags as u32).map(|fd| fd as isize)
+    open_path(current, dirfd, &path, flags, mode, resolve)
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.

@@ -7,7 +7,7 @@ use axfs_ng_vfs::{
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
-    AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC,
+    AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC,
     FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC,
     MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, O_PATH,
     OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, fsconfig_command,
@@ -98,15 +98,22 @@ fn legacy_mount_options(flags: i32, readonly: bool) -> MountOptions {
     }
 }
 
-fn remount_legacy(mount: &Mountpoint, flags: i32) {
-    let requested = legacy_mount_options(flags, flags & MS_RDONLY != 0);
-    mount.update_mount_options(|options| {
+fn remount_legacy(mount: &Mountpoint, flags: i32) -> StarryResult<()> {
+    let readonly = flags & MS_RDONLY != 0;
+    let requested = legacy_mount_options(flags, readonly);
+    let update = |options: &mut MountOptions| {
         if flags & LEGACY_ATIME_FLAGS == 0 {
             options.flags = requested.flags;
         } else {
             *options = requested;
         }
-    });
+    };
+    if flags & MS_BIND != 0 {
+        mount.update_mount_options(update)?;
+    } else {
+        mount.remount_filesystem(readonly, update)?;
+    }
+    Ok(())
 }
 
 fn mount_legacy(
@@ -197,7 +204,7 @@ impl MountPhase {
             return Err(StarryError::ResourceBusy);
         };
         if *readonly {
-            filesystem.set_readonly(true);
+            filesystem.set_readonly(true)?;
             *readonly = false;
         }
         Ok(())
@@ -423,12 +430,12 @@ pub fn sys_move_mount(
         .or_else(|| source.downcast_ref::<File>().and_then(File::detached_mount))
         .ok_or(StarryError::InvalidInput)?;
     let path = vm_load_string(current, to_path)?;
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let target = if path.starts_with('/') {
-        fs_context.lock().resolve(&path)?
+    let dirfd = if path.starts_with('/') {
+        AT_FDCWD
     } else {
-        crate::file::with_fs(to_dirfd, |fs| Ok(fs.resolve(&path)?))?
+        to_dirfd
     };
+    let target = crate::file::fs_snapshot(dirfd)?.resolve(&path)?;
     mount.attach(&target)?;
     Ok(0)
 }
@@ -470,7 +477,7 @@ pub fn sys_mount_setattr(
     if !location.is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
-    update.apply(location.mountpoint());
+    update.apply(location.mountpoint())?;
     Ok(0)
 }
 
@@ -514,14 +521,15 @@ fn parse_mount_attributes(attributes: &MountAttr) -> StarryResult<MountAttribute
 }
 
 impl MountAttributeUpdate {
-    fn apply(&self, mountpoint: &Mountpoint) {
+    fn apply(&self, mountpoint: &Mountpoint) -> StarryResult<()> {
         mountpoint.update_mount_options(|options| {
             options.flags.remove(self.clear);
             options.flags.insert(self.set);
             if let Some(atime) = self.atime {
                 options.atime = atime;
             }
-        });
+        })?;
+        Ok(())
     }
 }
 
@@ -550,7 +558,6 @@ pub fn sys_mount(
         return Err(crate::StarryError::OperationNotPermitted);
     }
 
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
     let propagation = flags & PROPAGATION_FLAGS;
 
     if propagation.count_ones() > 1 {
@@ -563,7 +570,7 @@ pub fn sys_mount(
             return Err(StarryError::InvalidInput);
         }
 
-        let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
+        let target = crate::file::fs_snapshot(AT_FDCWD)?.resolve(target)?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
@@ -589,38 +596,27 @@ pub fn sys_mount(
     }
 
     if (flags & MS_REMOUNT) != 0 {
-        let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
+        let target = crate::file::fs_snapshot(AT_FDCWD)?.resolve(target)?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
-        // Reconfigure the same backend before publishing VFS write access.
-        // Physical read-only devices and conflicting owners leave flags intact.
-        if flags & MS_BIND == 0 && flags & MS_RDONLY == 0 {
-            target.filesystem().remount_read_write()?;
-        }
-        let mp = target.mountpoint();
-        if flags & MS_BIND == 0 {
-            mp.set_filesystem_readonly(flags & MS_RDONLY != 0);
-        }
-        remount_legacy(mp, flags);
+        remount_legacy(target.mountpoint(), flags)?;
         return Ok(0);
     }
 
     if (flags & MS_MOVE) != 0 {
-        let ctx = fs_context.lock();
+        let ctx = crate::file::fs_snapshot(AT_FDCWD)?;
         let source = ctx.resolve(source)?;
         let target = ctx.resolve(target)?;
         source.move_mount(&target)?;
-        drop(ctx);
         return Ok(0);
     }
 
     if (flags & MS_BIND) != 0 {
-        let ctx = fs_context.lock();
+        let ctx = crate::file::fs_snapshot(AT_FDCWD)?;
         let source = ctx.resolve(source)?;
         let target = ctx.resolve(target)?;
         target.bind_mount(&source, (flags & MS_REC) != 0)?;
-        drop(ctx);
         return Ok(0);
     }
 
@@ -628,7 +624,7 @@ pub fn sys_mount(
         .filesystem_types()
         .find(&fs_type)
         .ok_or(StarryError::NoSuchDevice)?;
-    let target = fs_context.lock().resolve(target)?;
+    let target = crate::file::fs_snapshot(AT_FDCWD)?.resolve(target)?;
     let mut backend = filesystem.create_context()?;
     if !data.is_null() {
         let parameters = vm_load_string(current, data.cast())?;
@@ -666,11 +662,11 @@ pub fn sys_umount2(
         return Err(StarryError::NotFound);
     }
 
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
+    let fs_context = crate::file::fs_snapshot(AT_FDCWD)?;
     let target = if (flags & UMOUNT_NOFOLLOW) != 0 {
-        fs_context.lock().resolve_no_follow(target)?
+        fs_context.resolve_no_follow(target)?
     } else {
-        fs_context.lock().resolve(target)?
+        fs_context.resolve(target)?
     };
     // LOOKUP_MOUNTPOINT follows covering mounts even when the last
     // component is ".". After pivot_root(".", "."), this selects the
@@ -728,19 +724,19 @@ pub fn sys_pivot_root(
     }
 
     let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mut ctx = fs_context.lock();
+    let snapshot = crate::file::fs_snapshot(AT_FDCWD)?;
 
     // The caller's current root must itself be a mount point (Linux
     // EINVAL if e.g. the process chroot'd into a subdirectory).
-    if !ctx.root_dir().is_root_of_mount() {
+    if !snapshot.root_dir().is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
 
     // Resolve both paths before checking their VFS relationship. Linux permits
     // callers to enter new_root and use pivot_root(".", "old").
-    let new_root_loc = ctx.resolve(&new_root)?;
+    let new_root_loc = snapshot.resolve(&new_root)?;
     new_root_loc.check_is_dir()?;
-    let put_old_loc = ctx.resolve(&put_old)?;
+    let put_old_loc = snapshot.resolve(&put_old)?;
     put_old_loc.check_is_dir()?;
 
     if !put_old_loc.is_descendant_of(&new_root_loc) {
@@ -750,7 +746,7 @@ pub fn sys_pivot_root(
     // `pivot_root` rearranges mounts rather than arbitrary directories.
     if new_root_loc.is_root()
         || !new_root_loc.is_root_of_mount()
-        || new_root_loc.ptr_eq(ctx.root_dir())
+        || new_root_loc.ptr_eq(snapshot.root_dir())
     {
         warn!(
             "sys_pivot_root: new_root {:?} is not a distinct non-global mount root",
@@ -764,6 +760,8 @@ pub fn sys_pivot_root(
     // chroot_fs_refs semantics).  We save the full Location (mountpoint +
     // dentry) rather than just the mountpoint, so that tasks chroot'd
     // into a subdirectory of the old root are not incorrectly updated.
+    let mut ctx = fs_context.lock();
+    ctx.check_snapshot(&snapshot)?;
     let old_root = ctx.root_dir().clone();
     let mount_namespace = ctx.mount_namespace().clone();
 

@@ -718,7 +718,7 @@ fn rejected_shutdown_update_keeps_emitted_queue_quarantined() {
 fn provisional_group_terminal_waits_for_shared_irq_owner() {
     crate::os::task::install_test_runtime_ops();
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let group_owner = Arc::new(GroupOwnerLink::new());
+    let group_owner = Arc::new(GroupOwnerLink::new(false));
     let handle = DeviceRef::bootstrap_group_member(
         0,
         String::from("provisional-terminal"),

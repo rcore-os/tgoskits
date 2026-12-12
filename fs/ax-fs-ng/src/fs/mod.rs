@@ -66,6 +66,32 @@ pub fn new_from_file(
     )
 }
 
+/// Mounts a loop image through a producer-bound native resident endpoint.
+///
+/// `opened` retains the actual DeviceOpen lease. The loop owner must obtain
+/// `endpoint` from that same binding and keep publishing readonly/rundown
+/// changes through its sole ResidentLoopBinding controller. No arbitrary
+/// OpenedFileIo implementation gains independence through this entry point.
+#[cfg(all(feature = "native-block", feature = "vfs"))]
+pub fn new_from_resident_loop(
+    opened: crate::file::FileBackend,
+    endpoint: crate::file::NativeLoopEndpoint,
+    kind: BlockFilesystemType,
+    read_only: bool,
+) -> VfsResult<Filesystem> {
+    let device =
+        crate::block::file_image::FileImageDevice::new_resident_loop(opened, endpoint, read_only)?;
+    let region = BlockRegion::from_num_blocks(device.num_blocks());
+    block_backend(kind)?.mount(
+        crate::filesystem_domain(),
+        Box::new(device),
+        region,
+        read_only,
+        crate::block_filesystem::page_cache_host(),
+        None,
+    )
+}
+
 #[cfg(feature = "native-block")]
 pub(crate) fn new_from_handle_with_kind(
     dev: Arc<DeviceRef>,
@@ -129,7 +155,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         crate::block_filesystem::page_cache_host(),
         Some(permissions),
     )?;
-    filesystem.set_readonly(readonly || filesystem.is_readonly());
+    filesystem.set_readonly(readonly || filesystem.is_readonly())?;
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.push(NativeFilesystem {
         device,

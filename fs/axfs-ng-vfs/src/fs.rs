@@ -1,9 +1,9 @@
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use inherit_methods_macro::inherit_methods;
 
-use crate::{CachedWriteAdmission, DirEntry, VfsResult};
+use crate::{CachedWriteAdmission, DirEntry, RawSpinLock, VfsError, VfsResult};
 
 pub struct StatFs {
     pub fs_type: u32,
@@ -33,6 +33,10 @@ bitflags::bitflags! {
         const SHARED_INODE_CACHE = 1 << 0;
         /// The directory backend can atomically exchange two names.
         const RENAME_EXCHANGE = 1 << 2;
+        /// Keep the backend's historical checked create after scoped walking
+        /// when terminal admission is unsupported. This is a compatibility
+        /// exception, not a guarantee that the namespace is reserved.
+        const LEGACY_SCOPED_CREATE = 1 << 3;
     }
 }
 
@@ -175,8 +179,25 @@ pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
     anonymous_device: u64,
-    readonly: AtomicBool,
+    /// Orders VFS read-only publication and terminal create admission across aliases.
+    pub(crate) write_policy: RawSpinLock<FilesystemWritePolicy>,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FilesystemWritePolicy {
+    pub(crate) readonly: bool,
+    pub(crate) terminal_writers: usize,
+}
+
+impl FilesystemWritePolicy {
+    pub(crate) fn set_readonly(&mut self, readonly: bool) -> VfsResult<()> {
+        if readonly && !self.readonly && self.terminal_writers != 0 {
+            return Err(VfsError::ResourceBusy);
+        }
+        self.readonly = readonly;
+        Ok(())
+    }
 }
 
 impl FilesystemMountState {
@@ -190,17 +211,20 @@ impl FilesystemMountState {
             id,
             domain: domain.clone(),
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
-            readonly: AtomicBool::new(readonly),
+            write_policy: RawSpinLock::new(FilesystemWritePolicy {
+                readonly,
+                terminal_writers: 0,
+            }),
             _instance_lease: lease,
         }
     }
 
     pub(crate) fn is_readonly(&self) -> bool {
-        self.readonly.load(Ordering::Acquire)
+        self.write_policy.lock().readonly
     }
 
-    pub(crate) fn set_readonly(&self, readonly: bool) {
-        self.readonly.store(readonly, Ordering::Release);
+    pub(crate) fn set_readonly(&self, readonly: bool) -> VfsResult<()> {
+        self.write_policy.lock().set_readonly(readonly)
     }
 }
 
@@ -303,9 +327,11 @@ impl Filesystem {
         self.mount_state.is_readonly()
     }
 
-    /// Configures VFS write protection before publishing a new mount.
-    /// This does not change the capabilities of the backing device.
-    pub fn set_readonly(&self, readonly: bool) {
-        self.mount_state.set_readonly(readonly);
+    /// Configures shared VFS write protection without reconfiguring the device.
+    ///
+    /// A new restriction returns `ResourceBusy` while a terminal create holds
+    /// write admission on any mount of this instance.
+    pub fn set_readonly(&self, readonly: bool) -> VfsResult<()> {
+        self.mount_state.set_readonly(readonly)
     }
 }

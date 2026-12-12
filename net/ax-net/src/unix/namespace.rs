@@ -5,9 +5,9 @@
 //!
 //! # Integration Boundary
 //!
-//! The network crate only needs to resolve, create, and remove bind slots for a
-//! path. It does not own dentries, permissions, mount namespaces, or lifecycle
-//! rules beyond unbinding the slot when the Unix socket transport is dropped.
+//! The network crate only needs to resolve and bind pathname slots. It does not
+//! own dentries, permissions, or mount namespaces. Pathname nodes are removed
+//! by filesystem operations, not by closing a socket.
 //! Kernels that do not enable filesystem support can leave this provider
 //! unregistered and still use unnamed or abstract Unix sockets.
 
@@ -22,17 +22,14 @@ use crate::{NetError, NetResult};
 ///
 /// Provides filesystem backing for Unix domain socket path bindings.
 /// Abstract namespace sockets are handled separately within ax-net.
-/// Callbacks run in sleepable task context: path lookup, creation, and removal
-/// can perform filesystem I/O and wait for filesystem locks.
+/// Callbacks run in sleepable task context: path lookup and creation can
+/// perform filesystem I/O and wait for filesystem locks.
 pub trait UnixNamespace: Send + Sync {
     /// Resolve an existing socket path binding.
     fn resolve(&self, path: &str) -> NetResult<Arc<BindSlot>>;
 
     /// Create or get a socket path binding.
     fn bind(&self, path: &str) -> NetResult<Arc<BindSlot>>;
-
-    /// Remove a socket path binding.
-    fn unbind(&self, path: &str) -> NetResult<()>;
 }
 
 static UNIX_NS: OnceLock<Box<dyn UnixNamespace>> = OnceLock::new();

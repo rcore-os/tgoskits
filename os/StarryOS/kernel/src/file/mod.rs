@@ -17,6 +17,7 @@ mod net;
 pub mod netlink;
 mod nsfd;
 mod packet;
+pub(crate) mod path_identity;
 mod pidfd;
 mod pipe;
 pub mod signalfd;
@@ -35,7 +36,7 @@ use core::{
     time::Duration,
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, OpenOptions, current_fs_context};
+use ax_fs_ng::vfs::{FileBackend, FileFlags, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FilesystemId, Location};
@@ -49,10 +50,6 @@ use linux_raw_sys::general::{
 
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
-pub(crate) use self::{
-    fs::with_fs_snapshot,
-    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
-};
 pub use self::{
     fs::{
         Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, resolve_at_checked,
@@ -64,6 +61,11 @@ pub use self::{
     packet::{PacketSocket, SockAddrLl},
     pidfd::PidFd,
     pipe::Pipe,
+};
+pub(crate) use self::{
+    fs::{current_fs_snapshot, fs_snapshot, resolve_at_metadata, with_fs_snapshot},
+    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
+    pipe::AnonymousPipePath,
 };
 use crate::{
     StarryError, StarryResult,
@@ -391,13 +393,23 @@ pub struct FileDescriptor {
 
 enum FileSlot {
     Reserved,
-    Installed(FileDescriptor),
+    Installed {
+        descriptor: FileDescriptor,
+        proc_identity: Option<Arc<()>>,
+    },
 }
 
 impl FileSlot {
+    fn installed(descriptor: FileDescriptor) -> Self {
+        Self::Installed {
+            descriptor,
+            proc_identity: None,
+        }
+    }
+
     fn into_descriptor(self) -> Option<FileDescriptor> {
         match self {
-            Self::Installed(descriptor) => Some(descriptor),
+            Self::Installed { descriptor, .. } => Some(descriptor),
             Self::Reserved => None,
         }
     }
@@ -433,7 +445,7 @@ impl FileTable {
 
     pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
         match self.entries.get(fd)? {
-            FileSlot::Installed(descriptor) => Some(descriptor),
+            FileSlot::Installed { descriptor, .. } => Some(descriptor),
             FileSlot::Reserved => None,
         }
     }
@@ -441,7 +453,7 @@ impl FileTable {
     pub fn add(&mut self, descriptor: FileDescriptor) -> Result<usize, FileDescriptor> {
         let result = self
             .entries
-            .add(FileSlot::Installed(descriptor))
+            .add(FileSlot::installed(descriptor))
             .map_err(|slot| {
                 slot.into_descriptor()
                     .expect("inserting an installed descriptor")
@@ -459,7 +471,7 @@ impl FileTable {
     ) -> Result<usize, FileDescriptor> {
         let result = self
             .entries
-            .add_at(fd, FileSlot::Installed(descriptor))
+            .add_at(fd, FileSlot::installed(descriptor))
             .map_err(|slot| {
                 slot.into_descriptor()
                     .expect("inserting an installed descriptor")
@@ -491,7 +503,7 @@ impl FileTable {
     }
 
     pub(crate) fn set_cloexec(&mut self, fd: usize, cloexec: bool) -> StarryResult {
-        let Some(FileSlot::Installed(descriptor)) = self.entries.get_mut(fd) else {
+        let Some(FileSlot::Installed { descriptor, .. }) = self.entries.get_mut(fd) else {
             return Err(StarryError::BadFileDescriptor);
         };
         if descriptor.cloexec != cloexec {
@@ -517,7 +529,7 @@ impl FileTable {
         let Some(slot @ FileSlot::Reserved) = self.entries.get_mut(fd) else {
             return Err(descriptor);
         };
-        *slot = FileSlot::Installed(descriptor);
+        *slot = FileSlot::installed(descriptor);
         self.changed();
         Ok(())
     }
@@ -535,11 +547,11 @@ impl FileTable {
 impl Clone for FileTable {
     fn clone(&self) -> Self {
         let mut entries = FlattenObjects::new();
-        // A copied table inherits only installed files, not the slots owned by
-        // syscalls that are still preparing in the original shared table.
+        // Fork and unshare copy open file descriptions, not installations.
+        // The private copy neither inherits reservations nor shares tokens.
         for fd in self.ids() {
-            let descriptor = self.get(fd).expect("installed file iterator").clone();
-            assert!(entries.add_at(fd, FileSlot::Installed(descriptor)).is_ok());
+            let slot = FileSlot::installed(self.get(fd).expect("installed file iterator").clone());
+            assert!(entries.add_at(fd, slot).is_ok());
         }
         Self {
             entries,
@@ -618,6 +630,56 @@ impl FileTableScope {
             table,
             generation,
             cache: UnsafeCell::new(FileLookupCache::new()),
+        }
+    }
+
+    /// Samples the file and the lifetime of its current installation together.
+    /// The token owns no file and is discarded on close or replacement.
+    pub(crate) fn proc_descriptor(&self, fd: usize) -> Option<(Arc<dyn FileLike>, Arc<()>)> {
+        {
+            let table = self.table.read();
+            let FileSlot::Installed {
+                descriptor,
+                proc_identity,
+            } = table.entries.get(fd)?
+            else {
+                return None;
+            };
+            if let Some(identity) = proc_identity {
+                return Some((descriptor.inner.clone(), identity.clone()));
+            }
+        }
+        // Allocate before taking the raw table lock, then sample the slot again.
+        let new_identity = Arc::new(());
+        let mut table = self.table.write();
+        let FileSlot::Installed {
+            descriptor,
+            proc_identity,
+        } = table.entries.get_mut(fd)?
+        else {
+            return None;
+        };
+        let identity = proc_identity.get_or_insert_with(|| new_identity.clone());
+        Some((descriptor.inner.clone(), identity.clone()))
+    }
+
+    /// Pins the file only if `fd` in this table still has the sampled installation.
+    /// The comparison and reference acquisition share one read guard; no file
+    /// operation or allocation takes place while it is held.
+    pub(crate) fn pin_proc_descriptor(
+        &self,
+        fd: usize,
+        installation: &Weak<()>,
+    ) -> Option<Arc<dyn FileLike>> {
+        let table = self.table.read();
+        match table.entries.get(fd)? {
+            FileSlot::Installed {
+                descriptor,
+                proc_identity: Some(current),
+            } if core::ptr::eq(installation.as_ptr(), Arc::as_ptr(current)) => {
+                Some(descriptor.inner.clone())
+            }
+            _ => None,
         }
     }
 
@@ -1046,8 +1108,7 @@ pub fn close_all_fds() {
 
 pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
     assert_eq!(fd_table.count(), 0);
-    let fs_context = current_fs_context();
-    let cx = fs_context.lock();
+    let cx = fs_snapshot(linux_raw_sys::general::AT_FDCWD)?;
     let open = |options: &mut OpenOptions, flags| {
         StarryResult::Ok(Arc::new(File::open_device(
             options.open(&cx, "/dev/console")?.into_file()?,
@@ -1260,6 +1321,43 @@ fn cloned_table_scope_invalidates_after_fd_reuse_for_test() -> bool {
 
 #[cfg(all(test, axtest))]
 mod tests {
+    #[axtest::axtest]
+    fn proc_installation_identity_follows_the_table_not_the_file() {
+        use super::*;
+
+        let original = FileTableScope::new();
+        let (read_end, _write_end) = Pipe::new();
+        let descriptor = FileDescriptor {
+            inner: Arc::new(read_end),
+            cloexec: false,
+        };
+        let fd = original.write().add(descriptor.clone()).ok().unwrap();
+        let duplicate = original.write().add(descriptor).ok().unwrap();
+        let (file, token) = original.proc_descriptor(fd).unwrap();
+        let (_, duplicate_token) = original.proc_descriptor(duplicate).unwrap();
+        assert!(!Arc::ptr_eq(&token, &duplicate_token));
+
+        let shared = original.clone();
+        original.write().set_cloexec(fd, true).unwrap();
+        let (_, shared_token) = shared.proc_descriptor(fd).unwrap();
+        assert!(Arc::ptr_eq(&token, &shared_token));
+        let pinned = shared
+            .pin_proc_descriptor(fd, &Arc::downgrade(&token))
+            .unwrap();
+        assert!(Arc::ptr_eq(&file, &pinned));
+
+        let copied = clone_file_table_scope(&original);
+        let (copied_file, copied_token) = copied.proc_descriptor(fd).unwrap();
+        assert!(Arc::ptr_eq(&file, &copied_file));
+        assert!(!Arc::ptr_eq(&token, &copied_token));
+        assert!(Arc::ptr_eq(
+            &copied_file,
+            &copied
+                .pin_proc_descriptor(fd, &Arc::downgrade(&copied_token))
+                .unwrap()
+        ));
+    }
+
     #[axtest::axtest]
     fn descriptor_reservation_precedes_fallible_file_creation() {
         use super::*;

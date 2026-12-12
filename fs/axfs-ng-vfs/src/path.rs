@@ -185,6 +185,18 @@ impl Path {
         self.inner.len() > 1 && self.inner.ends_with('/')
     }
 
+    /// Directory work left after iterating this path's components.
+    pub fn directory_requirement(&self) -> PathDirectoryRequirement {
+        let text = self.as_str().trim_end_matches('/');
+        if text == "." || text.ends_with("/.") {
+            PathDirectoryRequirement::Search
+        } else if self.has_trailing_slash() {
+            PathDirectoryRequirement::Directory
+        } else {
+            PathDirectoryRequirement::None
+        }
+    }
+
     /// Produces an iterator over the [`Components`] of the path.
     pub fn components(&self) -> Components<'_> {
         Components {
@@ -247,6 +259,18 @@ impl Path {
         }
         Some(ret)
     }
+}
+
+/// What an ending that was normalized by component iteration still requires.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathDirectoryRequirement {
+    /// No extra work at the end of the component sequence.
+    #[default]
+    None,
+    /// A trailing slash requires a directory.
+    Directory,
+    /// A final dot also requires searching that directory.
+    Search,
 }
 
 impl fmt::Display for Path {

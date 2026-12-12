@@ -6,17 +6,22 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::ops::ControlFlow;
 
 use ax_io::{Read, Write};
 use ax_lazyinit::OnceLock;
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
-    NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError, VfsResult,
-    path::{Component, Components, Path, PathBuf},
+    NodePermission, NodeType, PinnedLocation, RenameOptions, RenameReport, VfsError, VfsResult,
+    path::{Path, PathBuf},
 };
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::{MountNamespace, TerminalCoveredStart, TerminalSlotError, TerminalStart};
 
+use super::{
+    DefaultLinkResolver, LinkResolver, ResolveFlags,
+    walk::{Lookup, PathWalk, WalkEnd, WalkTarget, lookup_result},
+};
 use crate::{
     file::File,
     os::sync::{Mutex, RawSpinLock},
@@ -24,27 +29,27 @@ use crate::{
 
 type SearchCheck<'a> = Option<&'a dyn Fn(&Location) -> VfsResult<()>>;
 
-#[derive(Clone, Copy)]
-enum LookupScope {
-    ProcessRoot,
-    BeneathNoSymlinks,
-}
-
-trait ResolveObserver {
-    fn search(&mut self, directory: &Location) -> VfsResult<()>;
-}
-
 #[derive(Default)]
-struct SearchObserver<'a, 'trace> {
+pub(super) struct SearchObserver<'a, 'trace> {
     check: SearchCheck<'a>,
     trace: Option<&'trace mut Vec<Location>>,
+    open_access: Option<(&'a FsContext, &'a dyn AccessPolicy)>,
+    pub(super) jumped: bool,
 }
 
-impl ResolveObserver for SearchObserver<'_, '_> {
-    fn search(&mut self, directory: &Location) -> VfsResult<()> {
+impl SearchObserver<'_, '_> {
+    pub(super) fn search(&mut self, directory: &Location) -> VfsResult<()> {
         directory.check_is_dir()?;
         if let Some(check) = self.check {
             check(directory)?;
+        }
+        if let Some((context, credentials)) = self.open_access {
+            if self.jumped {
+                // A jump establishes a new walk position without searching its ancestors.
+                FsContext::check_permission(directory, credentials, NodePermission::OTHER_EXEC)?;
+            } else {
+                context.check_search_path(directory, context.permission_boundary(), credentials)?;
+            }
         }
         if let Some(trace) = &mut self.trace {
             trace.push(directory.clone());
@@ -162,12 +167,16 @@ pub struct FsContext {
     mnt_ns: Arc<MountNamespace>,
     root_dir: PinnedLocation,
     current_dir: PinnedLocation,
+    /// Changes with every publication of root, cwd, or namespace. Shared
+    /// contexts publish these paths and their generation under one mutex.
+    paths_generation: u64,
     /// The directory at which relative-path permission checks must stop.
     ///
     /// A context created for an `*at` call carries its directory fd here. This
     /// is deliberately separate from `root_dir`: the fd supplies a path-walk
     /// starting point, not a process root or a `..`-containment boundary.
     permission_root: Option<PinnedLocation>,
+    link_resolver: Option<fn() -> Box<dyn LinkResolver>>,
 }
 
 impl FsContext {
@@ -201,7 +210,9 @@ impl FsContext {
             Ok(Self {
                 root_dir: root_dir.clone(),
                 current_dir: root_dir,
+                paths_generation: 0,
                 permission_root: None,
+                link_resolver: None,
             })
         }
     }
@@ -211,7 +222,9 @@ impl FsContext {
         Self {
             root_dir: root_dir.clone(),
             current_dir: root_dir,
+            paths_generation: 0,
             permission_root: None,
+            link_resolver: None,
             mnt_ns,
         }
     }
@@ -232,17 +245,81 @@ impl FsContext {
         &self.current_dir
     }
 
-    /// Changes the current working directory to `current_dir`.
-    pub fn set_current_dir(&mut self, current_dir: Location) -> VfsResult<()> {
-        current_dir.check_is_dir()?;
-        self.current_dir = PinnedLocation::new(current_dir)?;
+    #[cfg(feature = "vfs")]
+    pub(super) fn observe_current_terminal_start(
+        &self,
+    ) -> Result<TerminalStart<'_>, TerminalSlotError> {
+        self.mnt_ns.observe_terminal_start(&self.current_dir)
+    }
+
+    #[cfg(feature = "vfs")]
+    pub(super) fn observe_current_covered_terminal_start(
+        &self,
+    ) -> Result<TerminalCoveredStart<'_>, TerminalSlotError> {
+        self.mnt_ns
+            .observe_terminal_covered_start(&self.current_dir)
+    }
+
+    /// Checks a snapshot taken from this context before publishing an update.
+    ///
+    /// Returns `WouldBlock` if this context published root, cwd, or namespace
+    /// changes since `snapshot`, even when the original paths were restored.
+    /// Call under the same context lock used for the update. This does not
+    /// validate the topology of the referenced mounts or dentries.
+    pub fn check_snapshot(&self, snapshot: &Self) -> VfsResult<()> {
+        if self.paths_generation != snapshot.paths_generation
+            || !self.root_dir.ptr_eq(&snapshot.root_dir)
+            || !self.current_dir.ptr_eq(&snapshot.current_dir)
+        {
+            return Err(VfsError::WouldBlock);
+        }
         Ok(())
     }
 
-    /// Changes the process root without changing its cwd or mount namespace.
-    pub fn set_root_dir(&mut self, root_dir: Location) -> VfsResult<()> {
-        root_dir.check_is_dir()?;
-        self.root_dir = PinnedLocation::new(root_dir)?;
+    /// Changes the cwd if the shared context still matches `snapshot`.
+    ///
+    /// Resolve and pin `target` outside the context lock. On success the caller
+    /// owns the old pin and should release it after unlocking.
+    pub fn commit_current_dir(
+        &mut self,
+        snapshot: &Self,
+        target: &PinnedLocation,
+    ) -> VfsResult<PinnedLocation> {
+        self.check_snapshot(snapshot)?;
+        target.check_is_dir()?;
+        Ok(self.replace_current_dir(target.clone()))
+    }
+
+    /// Changes the process root if the shared context still matches `snapshot`.
+    ///
+    /// Like [`Self::commit_current_dir`], this neither resolves nor pins under
+    /// the context lock. It does not change the cwd or mount namespace.
+    pub fn commit_root_dir(
+        &mut self,
+        snapshot: &Self,
+        target: &PinnedLocation,
+    ) -> VfsResult<PinnedLocation> {
+        self.check_snapshot(snapshot)?;
+        target.check_is_dir()?;
+        self.paths_changed();
+        Ok(core::mem::replace(&mut self.root_dir, target.clone()))
+    }
+
+    fn paths_changed(&mut self) {
+        // A single snapshot cannot survive 2^64 context publications.
+        self.paths_generation = self.paths_generation.wrapping_add(1);
+    }
+
+    fn replace_current_dir(&mut self, target: PinnedLocation) -> PinnedLocation {
+        self.paths_changed();
+        core::mem::replace(&mut self.current_dir, target)
+    }
+
+    /// Changes the current working directory to `current_dir`.
+    pub fn set_current_dir(&mut self, current_dir: Location) -> VfsResult<()> {
+        current_dir.check_is_dir()?;
+        let target = PinnedLocation::new(current_dir)?;
+        drop(self.replace_current_dir(target));
         Ok(())
     }
 
@@ -253,7 +330,9 @@ impl FsContext {
         Ok(Self {
             root_dir: self.root_dir.clone(),
             current_dir: PinnedLocation::new(current_dir)?,
+            paths_generation: self.paths_generation,
             permission_root: self.permission_root.clone(),
+            link_resolver: self.link_resolver,
             #[cfg(feature = "vfs")]
             mnt_ns: self.mnt_ns.clone(),
         })
@@ -265,6 +344,20 @@ impl FsContext {
         let mut context = self.with_current_dir(dirfd)?;
         context.permission_root = Some(context.current_dir.clone());
         Ok(context)
+    }
+
+    /// Installs a per-walk resolver factory on this owned context.
+    ///
+    /// Use on a snapshot after releasing the shared context lock. Explicit
+    /// resolver arguments take precedence over the configured default.
+    pub fn with_link_resolver(mut self, factory: fn() -> Box<dyn LinkResolver>) -> Self {
+        self.link_resolver = Some(factory);
+        self
+    }
+
+    pub(crate) fn link_resolver(&self) -> Box<dyn LinkResolver> {
+        self.link_resolver
+            .map_or_else(|| Box::new(DefaultLinkResolver) as _, |make| make())
     }
 
     /// Returns the directory boundary used for relative-path permissions.
@@ -288,6 +381,7 @@ impl FsContext {
         self.root_dir = root;
         self.current_dir = cwd;
         self.permission_root = boundary;
+        self.paths_changed();
         Ok(())
     }
 
@@ -301,7 +395,10 @@ impl FsContext {
             return Err(VfsError::CrossesDevices);
         }
         let new_root = new_ns.pin_root()?;
-        *self = Self::new_in_namespace(new_ns, new_root);
+        let mut replacement = Self::new_in_namespace(new_ns, new_root);
+        replacement.paths_generation = self.paths_generation;
+        replacement.paths_changed();
+        *self = replacement;
         Ok(())
     }
 
@@ -311,12 +408,7 @@ impl FsContext {
         loc: Location,
         follow_count: &mut usize,
     ) -> VfsResult<Location> {
-        self.follow_link(
-            &self.current_dir,
-            loc,
-            follow_count,
-            &mut SearchObserver::default(),
-        )
+        self.try_resolve_symlink_checked(loc, follow_count, |_| Ok(()))
     }
 
     /// Resolves a possible symlink while checking each directory it searches.
@@ -326,75 +418,26 @@ impl FsContext {
         follow_count: &mut usize,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<Location> {
-        let mut observer = SearchObserver {
-            check: Some(&check_search),
-            trace: None,
-        };
-        self.follow_link(&self.current_dir, loc, follow_count, &mut observer)
-    }
-
-    fn follow_link(
-        &self,
-        parent: &Location,
-        loc: Location,
-        follow_count: &mut usize,
-        observer: &mut impl ResolveObserver,
-    ) -> VfsResult<Location> {
-        if loc.node_type() != NodeType::Symlink {
-            return Ok(loc);
-        }
-        let target = Self::read_symlink_target(&loc, follow_count)?;
-        let resolved = self.resolve_core(
-            parent.clone(),
-            target.components(),
-            LookupScope::ProcessRoot,
-            follow_count,
-            observer,
+        let mut custom = self.link_resolver.map(|make| make());
+        let mut default = DefaultLinkResolver;
+        let resolver = custom.as_deref_mut().unwrap_or(&mut default);
+        let mut walk = PathWalk::new(
+            self,
+            ResolveFlags::empty(),
+            resolver,
+            SearchObserver {
+                check: Some(&check_search),
+                ..Default::default()
+            },
         )?;
-        Self::finish_path(&target, resolved, observer)
+        walk.followed = *follow_count;
+        let result = walk.resolve_link_from_cwd(loc);
+        *follow_count = walk.followed;
+        result
     }
 
-    pub(crate) fn charge_symlink(follow_count: &mut usize) -> VfsResult<()> {
-        if *follow_count >= SYMLINKS_MAX {
-            return Err(VfsError::FilesystemLoop);
-        }
-        *follow_count += 1;
-        Ok(())
-    }
-
-    pub(crate) fn read_symlink_target(
-        loc: &Location,
-        follow_count: &mut usize,
-    ) -> VfsResult<PathBuf> {
-        Self::charge_symlink(follow_count)?;
-        let target = PathBuf::from(loc.read_link()?);
-        if target.as_str().is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        Ok(target)
-    }
-
-    pub(crate) fn ends_in_dot(path: &Path) -> bool {
-        let path = path.as_str().trim_end_matches('/');
-        path == "." || path.ends_with("/.")
-    }
-
-    fn finish_path(
-        path: &Path,
-        resolved: Location,
-        observer: &mut impl ResolveObserver,
-    ) -> VfsResult<Location> {
-        if Self::ends_in_dot(path) {
-            observer.search(&resolved)?;
-        } else if path.as_str().ends_with('/') {
-            resolved.check_is_dir()?;
-        }
-        Ok(resolved)
-    }
-
-    /// Recognizes a saved root through covering mounts without turning a
-    /// permission boundary into a containment root.
-    fn at_lookup_root(directory: &Location, root: &Location) -> bool {
+    /// Recognizes a saved root through covering mounts.
+    pub(super) fn at_lookup_root(directory: &Location, root: &Location) -> bool {
         if directory.ptr_eq(root) {
             return true;
         }
@@ -414,87 +457,17 @@ impl FsContext {
         false
     }
 
-    fn is_process_root(&self, directory: &Location) -> bool {
-        Self::at_lookup_root(directory, &self.root_dir)
-    }
-
-    fn resolve_core(
-        &self,
-        mut directory: Location,
-        components: Components<'_>,
-        scope: LookupScope,
-        follow_count: &mut usize,
-        observer: &mut impl ResolveObserver,
-    ) -> VfsResult<Location> {
-        for component in components {
-            match component {
-                Component::CurDir => {}
-                Component::RootDir => match scope {
-                    LookupScope::ProcessRoot => directory = self.root_dir().clone(),
-                    LookupScope::BeneathNoSymlinks => return Err(VfsError::CrossesDevices),
-                },
-                Component::ParentDir => {
-                    observer.search(&directory)?;
-                    match scope {
-                        LookupScope::ProcessRoot => {
-                            if !self.is_process_root(&directory) {
-                                directory = directory
-                                    .parent()
-                                    .unwrap_or_else(|| self.root_dir().clone());
-                            }
-                        }
-                        LookupScope::BeneathNoSymlinks => {
-                            if Self::at_lookup_root(&directory, &self.current_dir) {
-                                return Err(VfsError::CrossesDevices);
-                            }
-                            directory = directory.parent().ok_or(VfsError::CrossesDevices)?;
-                            if !Self::at_lookup_root(&directory, &self.current_dir)
-                                && !directory.is_descendant_of(&self.current_dir)
-                            {
-                                return Err(VfsError::CrossesDevices);
-                            }
-                        }
-                    }
-                }
-                Component::Normal(name) => {
-                    observer.search(&directory)?;
-                    let next = directory.lookup_no_follow(name)?;
-                    directory = match scope {
-                        LookupScope::ProcessRoot => {
-                            self.follow_link(&directory, next, follow_count, observer)?
-                        }
-                        LookupScope::BeneathNoSymlinks => {
-                            if next.node_type() == NodeType::Symlink {
-                                return Err(VfsError::FilesystemLoop);
-                            }
-                            next
-                        }
-                    };
-                }
-            }
-        }
-        Ok(directory)
-    }
-
-    fn resolve_parent_components<'a>(
-        &self,
+    fn walk_parent<'a>(
         path: &'a Path,
-        scope: LookupScope,
-        follow_count: &mut usize,
-        observer: &mut impl ResolveObserver,
+        walk: &mut PathWalk<'_, '_, '_>,
     ) -> VfsResult<(Location, Option<&'a str>)> {
         let name = path.file_name();
-        let mut components = path.components();
-        if name.is_some() {
-            components.next_back();
-        }
-        let dir = self.resolve_core(
-            self.current_dir().clone(),
-            components,
-            scope,
-            follow_count,
-            observer,
-        )?;
+        let prefix = if name.is_some() {
+            path.parent().ok_or(VfsError::InvalidInput)?
+        } else {
+            path
+        };
+        let dir = lookup_result(walk.resolve(prefix, true, &mut Lookup))?;
         dir.check_is_dir()?;
         Ok((dir, name))
     }
@@ -503,27 +476,13 @@ impl FsContext {
         &self,
         path: &Path,
         follow_final: bool,
-        observer: &mut impl ResolveObserver,
+        observer: SearchObserver<'_, '_>,
     ) -> VfsResult<Location> {
-        let mut followed = 0;
-        let (parent, name) = self.resolve_parent_components(
-            path,
-            LookupScope::ProcessRoot,
-            &mut followed,
-            observer,
-        )?;
-        let location = if let Some(name) = name {
-            observer.search(&parent)?;
-            let location = parent.lookup_no_follow(name)?;
-            if follow_final || path.as_str().ends_with('/') || Self::ends_in_dot(path) {
-                self.follow_link(&parent, location, &mut followed, observer)?
-            } else {
-                location
-            }
-        } else {
-            parent
-        };
-        Self::finish_path(path, location, observer)
+        let mut custom = self.link_resolver.map(|make| make());
+        let mut default = DefaultLinkResolver;
+        let resolver = custom.as_deref_mut().unwrap_or(&mut default);
+        let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, observer)?;
+        lookup_result(walk.resolve(path, follow_final, &mut Lookup))
     }
 
     fn resolve_traced(
@@ -533,23 +492,127 @@ impl FsContext {
         check: SearchCheck<'_>,
     ) -> VfsResult<(Location, Vec<Location>)> {
         let mut trace = Vec::new();
-        let mut observer = SearchObserver {
+        let observer = SearchObserver {
             check,
             trace: Some(&mut trace),
+            ..Default::default()
         };
-        let location = self.resolve_entry(path, follow_final, &mut observer)?;
+        let location = self.resolve_entry(path, follow_final, observer)?;
         Ok((location, trace))
     }
 
     /// Resolves a path starting from the current directory.
     pub fn resolve(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
-        self.resolve_entry(path.as_ref(), true, &mut SearchObserver::default())
+        self.resolve_entry(path.as_ref(), true, SearchObserver::default())
     }
 
     /// Resolves a path without following its final symlink unless the path
     /// requires a directory.
     pub fn resolve_no_follow(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
-        self.resolve_entry(path.as_ref(), false, &mut SearchObserver::default())
+        self.resolve_entry(path.as_ref(), false, SearchObserver::default())
+    }
+
+    /// Resolves a path with restrictions and a per-walk link resolver.
+    pub fn resolve_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver,
+    ) -> VfsResult<Location> {
+        self.resolve_with_options_checked(path, flags, resolver, |_| Ok(()))
+    }
+
+    /// Resolves a path with restrictions, checking each directory immediately
+    /// before it is searched.
+    pub fn resolve_with_options_checked(
+        &self,
+        path: impl AsRef<Path>,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver,
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<Location> {
+        let observer = SearchObserver {
+            check: Some(&check_search),
+            ..Default::default()
+        };
+        let mut walk = PathWalk::new(self, flags, resolver, observer)?;
+        lookup_result(walk.resolve(path.as_ref(), true, &mut Lookup))
+    }
+
+    /// Resolves a path with restrictions while leaving the final link intact,
+    /// unless the path requires it to be a directory.
+    pub fn resolve_no_follow_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver,
+    ) -> VfsResult<Location> {
+        self.resolve_no_follow_with_options_checked(path, flags, resolver, |_| Ok(()))
+    }
+
+    /// Resolves without following the final link, unless a directory is
+    /// required, and checks each directory immediately before searching it.
+    pub fn resolve_no_follow_with_options_checked(
+        &self,
+        path: impl AsRef<Path>,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver,
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<Location> {
+        let observer = SearchObserver {
+            check: Some(&check_search),
+            ..Default::default()
+        };
+        let mut walk = PathWalk::new(self, flags, resolver, observer)?;
+        lookup_result(walk.resolve(path.as_ref(), false, &mut Lookup))
+    }
+
+    /// Resolves and traces directory searches, accepting a caller-owned terminal
+    /// object only when no path components or directory requirements remain.
+    /// `Break` owns the object; it must not be looked up again by name.
+    pub fn resolve_with_terminal<T>(
+        &self,
+        path: impl AsRef<Path>,
+        flags: ResolveFlags,
+        follow_final: bool,
+        resolver: &mut dyn LinkResolver<T>,
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<(ControlFlow<T, Location>, Vec<Location>)> {
+        let mut trace = Vec::new();
+        let observer = SearchObserver {
+            check: Some(&check_search),
+            trace: Some(&mut trace),
+            ..Default::default()
+        };
+        let result = PathWalk::new(self, flags, resolver, observer)?.resolve(
+            path.as_ref(),
+            follow_final,
+            &mut Lookup,
+        )?;
+        let result = match result {
+            ControlFlow::Continue(target) => ControlFlow::Continue(target.into_existing()?.0),
+            ControlFlow::Break(target) => ControlFlow::Break(target),
+        };
+        Ok((result, trace))
+    }
+
+    pub(crate) fn walk_open<'walk, T>(
+        &'walk self,
+        path: &'walk Path,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver<T>,
+        mut end: impl WalkEnd,
+        access: (&dyn AccessPolicy, bool),
+    ) -> VfsResult<ControlFlow<T, WalkTarget<'walk>>> {
+        if path.as_str().is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        let (credentials, follow_final) = access;
+        let observer = SearchObserver {
+            open_access: Some((self, credentials)),
+            ..Default::default()
+        };
+        PathWalk::new(self, flags, resolver, observer)?.resolve(path, follow_final, &mut end)
     }
 
     /// Resolves a path and records every directory searched during traversal.
@@ -584,36 +647,25 @@ impl FsContext {
         path: &'a Path,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<(Location, Cow<'a, str>, Vec<Location>)> {
-        let (dir, name, trace) = self.resolve_open_parent(path, &mut 0, check_search)?;
-        let (parent, name) = self.named_parent(dir, name)?;
-        Ok((parent, name, trace))
-    }
-
-    pub(crate) fn resolve_open_parent<'a>(
-        &self,
-        path: &'a Path,
-        follow_count: &mut usize,
-        check_search: impl Fn(&Location) -> VfsResult<()>,
-    ) -> VfsResult<(Location, Option<&'a str>, Vec<Location>)> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound);
         }
         let mut trace = Vec::new();
-        let mut observer = SearchObserver {
+        let mut custom = self.link_resolver.map(|make| make());
+        let mut default = DefaultLinkResolver;
+        let resolver = custom.as_deref_mut().unwrap_or(&mut default);
+        let observer = SearchObserver {
             check: Some(&check_search),
             trace: Some(&mut trace),
+            ..Default::default()
         };
-        let (dir, name) = self.resolve_parent_components(
-            path,
-            LookupScope::ProcessRoot,
-            follow_count,
-            &mut observer,
-        )?;
-        // A final ".." resolves its parent without searching that parent.
-        if name.is_some() || Self::ends_in_dot(path) {
-            observer.search(&dir)?;
+        let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, observer)?;
+        let (dir, name) = Self::walk_parent(path, &mut walk)?;
+        if name.is_some() {
+            walk.observer.search(&dir)?;
         }
-        Ok((dir, name, trace))
+        let (parent, name) = self.named_parent(dir, name, false)?;
+        Ok((parent, name, trace))
     }
 
     /// Resolves and records the searched directories, checking each before lookup.
@@ -641,11 +693,14 @@ impl FsContext {
         path: impl AsRef<Path>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<Location> {
-        let mut observer = SearchObserver {
-            check: Some(&check_search),
-            trace: None,
-        };
-        self.resolve_entry(path.as_ref(), true, &mut observer)
+        self.resolve_entry(
+            path.as_ref(),
+            true,
+            SearchObserver {
+                check: Some(&check_search),
+                ..Default::default()
+            },
+        )
     }
 
     /// Resolves with search checks while leaving the final symlink intact
@@ -655,11 +710,14 @@ impl FsContext {
         path: impl AsRef<Path>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<Location> {
-        let mut observer = SearchObserver {
-            check: Some(&check_search),
-            trace: None,
-        };
-        self.resolve_entry(path.as_ref(), false, &mut observer)
+        self.resolve_entry(
+            path.as_ref(),
+            false,
+            SearchObserver {
+                check: Some(&check_search),
+                ..Default::default()
+            },
+        )
     }
 
     /// Resolves a relative path's parent beneath the current directory,
@@ -678,46 +736,27 @@ impl FsContext {
         path: &'a Path,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<(Location, Cow<'a, str>)> {
-        if path.as_str().is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        let mut observer = SearchObserver {
-            check: Some(&check_search),
-            trace: None,
-        };
-        let (dir, name) = self.resolve_parent_components(
+        self.resolve_parent_with_options(
             path,
-            LookupScope::BeneathNoSymlinks,
-            &mut 0,
-            &mut observer,
-        )?;
-        if let Some(name) = name {
-            observer.search(&dir)?;
-            return Ok((dir, Cow::Borrowed(name)));
-        }
-        if Self::ends_in_dot(path) {
-            observer.search(&dir)?;
-        }
-        if Self::at_lookup_root(&dir, &self.current_dir) {
-            return Ok((dir, Cow::Borrowed(".")));
-        }
-        // Convert a resolved dot component back into (parent, name). The
-        // manufactured parent was never searched during the path walk.
-        Ok(match dir.parent() {
-            Some(parent) => (parent, dir.name().into_owned().into()),
-            None => (dir, Cow::Borrowed(".")),
-        })
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            &mut DefaultLinkResolver,
+            check_search,
+        )
     }
 
     fn named_parent<'a>(
         &self,
         dir: Location,
         name: Option<&'a str>,
+        scoped: bool,
     ) -> VfsResult<(Location, Cow<'a, str>)> {
         if let Some(name) = name {
             return Ok((dir, Cow::Borrowed(name)));
         }
-        if self.is_process_root(&dir) {
+        if scoped && Self::at_lookup_root(&dir, self.current_dir()) {
+            return Ok((dir, Cow::Borrowed(".")));
+        }
+        if !scoped && Self::at_lookup_root(&dir, self.root_dir()) {
             return Err(VfsError::InvalidInput);
         }
         let parent = dir.parent().ok_or(VfsError::InvalidInput)?;
@@ -727,24 +766,56 @@ impl FsContext {
     /// Resolves a path starting from the current directory and returns its
     /// parent with the final name.
     pub fn resolve_parent<'a>(&self, path: &'a Path) -> VfsResult<(Location, Cow<'a, str>)> {
-        let (dir, name) = self.resolve_parent_components(
-            path,
-            LookupScope::ProcessRoot,
-            &mut 0,
-            &mut SearchObserver::default(),
+        let mut custom = self.link_resolver.map(|make| make());
+        let mut default = DefaultLinkResolver;
+        let resolver = custom.as_deref_mut().unwrap_or(&mut default);
+        let mut walk = PathWalk::new(
+            self,
+            ResolveFlags::empty(),
+            resolver,
+            SearchObserver::default(),
         )?;
-        self.named_parent(dir, name)
+        let (dir, name) = Self::walk_parent(path, &mut walk)?;
+        self.named_parent(dir, name, false)
+    }
+
+    /// Resolves a path's parent with restrictions, a link resolver and search
+    /// checks. Returns the final name without looking it up.
+    pub fn resolve_parent_with_options<'a>(
+        &self,
+        path: &'a Path,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver,
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<(Location, Cow<'a, str>)> {
+        if path.as_str().is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        let observer = SearchObserver {
+            check: Some(&check_search),
+            ..Default::default()
+        };
+        let mut walk = PathWalk::new(self, flags, resolver, observer)?;
+        let (dir, name) = Self::walk_parent(path, &mut walk)?;
+        if name.is_some() {
+            walk.observer.search(&dir)?;
+        }
+        self.named_parent(dir, name, walk.scoped())
     }
 
     /// Resolves the parent of a path that must include a final filename.
     /// Does not check whether the final entry already exists.
     pub fn resolve_nonexistent<'a>(&self, path: &'a Path) -> VfsResult<(Location, &'a str)> {
-        let (dir, name) = self.resolve_parent_components(
-            path,
-            LookupScope::ProcessRoot,
-            &mut 0,
-            &mut SearchObserver::default(),
+        let mut custom = self.link_resolver.map(|make| make());
+        let mut default = DefaultLinkResolver;
+        let resolver = custom.as_deref_mut().unwrap_or(&mut default);
+        let mut walk = PathWalk::new(
+            self,
+            ResolveFlags::empty(),
+            resolver,
+            SearchObserver::default(),
         )?;
+        let (dir, name) = Self::walk_parent(path, &mut walk)?;
         Ok((dir, name.ok_or(VfsError::InvalidInput)?))
     }
 
@@ -1039,6 +1110,28 @@ impl FsContext {
         searches: (&[Location], &[Location]),
         policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
+        self.rename_locations_with_report(
+            source,
+            destination,
+            options,
+            boundaries,
+            searches,
+            policy,
+        )?
+        .status
+    }
+
+    /// Runs the normal checked rename and retains its verified namespace effect
+    /// independently of the backend's completion status.
+    pub fn rename_locations_with_report(
+        &self,
+        source: (&Location, &str),
+        destination: (&Location, &str),
+        options: RenameOptions,
+        boundaries: (Option<&Location>, Option<&Location>),
+        searches: (&[Location], &[Location]),
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<RenameReport<Location>> {
         let (src_dir, src_name) = source;
         let (dst_dir, dst_name) = destination;
         let (src_boundary, dst_boundary) = boundaries;
@@ -1085,7 +1178,7 @@ impl FsContext {
                 .as_ref()
                 .is_some_and(|destination| destination.inode() == source.inode())
         {
-            return Ok(());
+            return Ok(RenameReport::unchanged());
         }
 
         policy.check_sticky_delete(src_dir, &source)?;
@@ -1094,7 +1187,7 @@ impl FsContext {
         {
             policy.check_sticky_delete(dst_dir, destination)?;
         }
-        src_dir.rename_with_options(src_name, dst_dir, dst_name, options)
+        src_dir.rename_with_report(src_name, dst_dir, dst_name, options)
     }
 
     /// Creates a new, empty directory at the provided path.
@@ -1288,6 +1381,7 @@ impl FsContext {
         if old_root.ptr_eq(&self.current_dir) {
             self.current_dir = new_root_loc.clone();
         }
+        self.paths_changed();
         Ok(new_root_loc)
     }
 
@@ -1338,6 +1432,9 @@ impl FsContext {
             }
             if update_cwd {
                 ctx.current_dir = new_root.clone();
+            }
+            if update_root || update_cwd {
+                ctx.paths_changed();
             }
         }
     }
@@ -1425,6 +1522,42 @@ mod tests {
 
     use super::*;
     use crate::test_memory;
+
+    #[test]
+    fn stale_shared_context_snapshot_cannot_replace_current_paths() {
+        let root = Mountpoint::new_root(&test_memory::tmpfs()).root_location();
+        let mut context = FsContext::new(root.clone()).unwrap();
+        let destination = context
+            .create_dir(
+                "/work",
+                NodePermission::from_bits_truncate(0o755),
+                0,
+                0,
+                &axfs_ng_vfs::AllowAllPolicy,
+            )
+            .unwrap();
+        let target = PinnedLocation::new(destination).unwrap();
+        let stale = context.clone();
+
+        // Two successful updates restore the original cwd without restoring
+        // the original context snapshot.
+        context.commit_current_dir(&stale, &target).unwrap();
+        let latest = context.clone();
+        let original = PinnedLocation::new(root.clone()).unwrap();
+        context.commit_current_dir(&latest, &original).unwrap();
+
+        assert!(matches!(
+            context.commit_root_dir(&stale, &target),
+            Err(VfsError::WouldBlock)
+        ));
+        assert!(context.root_dir().ptr_eq(&root));
+        assert!(context.current_dir().ptr_eq(&root));
+
+        let latest = context.clone();
+        context.commit_root_dir(&latest, &target).unwrap();
+        assert!(context.root_dir().ptr_eq(&target));
+        assert!(context.current_dir().ptr_eq(&root));
+    }
 
     #[test]
     fn private_contexts_keep_mounts_busy_until_root_and_cwd_are_released() {

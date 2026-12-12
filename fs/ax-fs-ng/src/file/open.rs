@@ -1,16 +1,27 @@
-use alloc::{borrow::Cow, sync::Arc};
-use core::{convert::Infallible, ops::ControlFlow};
+use alloc::sync::Arc;
+use core::ops::ControlFlow;
 
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
     OpenCreateKind, VfsError, VfsResult, path::Path,
 };
+#[cfg(any(test, feature = "vfs"))]
+use axfs_ng_vfs::{CreateAttr, MountNamespace, PinnedLocation, TerminalSlotError};
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::{FilesystemCapabilities, TerminalObservation};
 
 use super::{
     WriteAccess,
     handle::{File, FileBackend},
 };
-use crate::fs_core::FsContext;
+#[cfg(any(test, feature = "vfs"))]
+use crate::fs_core::walk::TerminalName;
+#[cfg(feature = "vfs")]
+use crate::fs_core::walk::{DirectFromSnapshot, RootAncestry};
+use crate::fs_core::{
+    FsContext, LinkResolver, ResolveFlags,
+    walk::{FinalLookup, WalkEnd, WalkTarget},
+};
 
 bitflags::bitflags! {
     /// Flags describing the access mode of an opened file.
@@ -329,91 +340,438 @@ impl OpenOptions {
         path: impl AsRef<Path>,
         credentials: &dyn AccessPolicy,
     ) -> VfsResult<OpenResult> {
-        match self
-            .open_with_link_resolver(context, path, credentials, |_| Ok(None::<Infallible>))?
-        {
+        let mut resolver = context.link_resolver();
+        match self.open_with_options(
+            context,
+            path,
+            credentials,
+            ResolveFlags::empty(),
+            resolver.as_mut(),
+        )? {
             ControlFlow::Continue(opened) => Ok(opened),
             ControlFlow::Break(unreachable) => match unreachable {},
         }
     }
 
-    /// Lets the caller resolve a terminal link to a typed open target.
-    /// Search and creation checks have already run when the resolver is called.
-    pub fn open_with_link_resolver<T>(
+    /// Opens with a per-walk resolver. `Break` returns a terminal object
+    /// for the caller to open after path search and link policy checks.
+    pub fn open_with_options<T>(
         &self,
         context: &FsContext,
         path: impl AsRef<Path>,
         credentials: &dyn AccessPolicy,
-        mut resolve: impl FnMut(&Location) -> VfsResult<Option<T>>,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver<T>,
     ) -> VfsResult<ControlFlow<T, OpenResult>> {
+        self.open_with_options_and_status(context, path, credentials, flags, resolver)
+            .map(|result| result.map_continue(|(opened, _)| opened))
+    }
+
+    /// Opens a path and reports whether this operation created the final
+    /// regular file. Opaque targets never create a VFS entry.
+    pub fn open_with_options_and_status<T>(
+        &self,
+        context: &FsContext,
+        path: impl AsRef<Path>,
+        credentials: &dyn AccessPolicy,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver<T>,
+    ) -> VfsResult<ControlFlow<T, (OpenResult, bool)>> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
-
-        let mut context = Cow::Borrowed(context);
-        let mut path = Cow::Borrowed(path.as_ref());
-        let mut followed = 0;
-        let mut must_be_dir = false;
-        loop {
-            must_be_dir |= path.has_trailing_slash() || FsContext::ends_in_dot(&path);
-            let boundary = context.permission_boundary();
-            let (parent, name, searched) =
-                context.resolve_open_parent(&path, &mut followed, |directory| {
-                    context.check_search_path(directory, boundary, credentials)
-                })?;
-            context.check_search_trace(&searched, boundary, credentials)?;
-
-            let Some(name) = name else {
-                if self.create_new {
-                    return Err(VfsError::AlreadyExists);
-                }
-                return self
-                    ._open(parent, credentials, false)
-                    .map(ControlFlow::Continue);
-            };
-
-            let existing = match parent.lookup_no_follow(name) {
-                Ok(_) => true,
-                Err(VfsError::NotFound) => false,
-                Err(error) => return Err(error),
-            };
-            // A path that requires a directory cannot create a regular inode.
-            let create = self.create && (!must_be_dir || existing);
-            let create_new = self.create_new && (!must_be_dir || existing);
-            if (create || create_new) && !existing {
-                context.check_mutation_parent_with_search(&parent, &searched, credentials)?;
-            }
-            let (location, newly_created) = parent.open_file_with_status(
-                name,
-                &axfs_ng_vfs::OpenOptions {
-                    create,
-                    create_new,
-                    create_kind: self.create_kind,
-                    permission: NodePermission::from_bits_truncate(self.mode as _),
-                    user: self.user,
+        let path = path.as_ref();
+        // Without resolution restrictions or final-link following, a raced
+        // existing entry returned by checked-open needs only the ordinary
+        // final open checks. Other creates retain their original walk.
+        // This checkpoint does not admit the original lookup atomically:
+        // checked-open can select a different binding from the observation.
+        let can_create_after_walk = self.creates_regular_without_following() && flags.is_empty();
+        let target = if (self.create || self.create_new) && !can_create_after_walk {
+            context.walk_open(
+                path,
+                flags,
+                resolver,
+                CheckedCreateEnd {
+                    options: self,
+                    credentials,
+                    #[cfg(feature = "vfs")]
+                    scoped: flags.intersects(ResolveFlags::IN_ROOT | ResolveFlags::BENEATH),
                 },
-            )?;
-            if location.node_type() == NodeType::Symlink {
-                if !self.no_follow || must_be_dir {
-                    if !must_be_dir && let Some(target) = resolve(&location)? {
-                        FsContext::charge_symlink(&mut followed)?;
-                        return Ok(ControlFlow::Break(target));
+                (credentials, !self.no_follow),
+            )?
+        } else {
+            let end = OpenEnd::observing(self);
+            #[cfg(feature = "vfs")]
+            let end = if !self.path && !self.directory {
+                OpenEnd {
+                    credentials: Some(credentials),
+                    ..end
+                }
+            } else {
+                end
+            };
+            context.walk_open(path, flags, resolver, end, (credentials, !self.no_follow))?
+        };
+        #[cfg(feature = "vfs")]
+        // Library callers can request path-only handles with create flags.
+        // Keep their legacy checked-open path, independent of syscall flags.
+        let target = if can_create_after_walk && !self.path {
+            let mut target = target;
+            for reobserved in [false, true] {
+                match &target {
+                    ControlFlow::Continue(WalkTarget::Missing(terminal)) => {
+                        let namespace = match terminal.direct_from_snapshot() {
+                            Some(direct @ DirectFromSnapshot::Root(_)) => Some(direct.namespace()),
+                            _ => terminal.root_ancestry().map(RootAncestry::namespace),
+                        };
+                        let Some(namespace) = namespace else {
+                            if reobserved {
+                                return Err(VfsError::WouldBlock);
+                            }
+                            break;
+                        };
+                        match self.create_terminal(namespace, terminal, credentials) {
+                            Ok(admitted) => return admitted.open().map(ControlFlow::Continue),
+                            // Only this outcome proves no policy or mutation ran.
+                            Err(TerminalSlotError::Unsupported) if !reobserved => break,
+                            Err(TerminalSlotError::Reobserve) if !reobserved => {
+                                target =
+                                    self.prepare_open(context, path, credentials, flags, resolver)?;
+                            }
+                            Err(TerminalSlotError::Reobserve | TerminalSlotError::Unsupported) => {
+                                return Err(VfsError::WouldBlock);
+                            }
+                            Err(
+                                TerminalSlotError::Rejected(error)
+                                | TerminalSlotError::Committed(error)
+                                | TerminalSlotError::Indeterminate(error),
+                            ) => {
+                                return Err(error);
+                            }
+                        }
                     }
-                    path = Cow::Owned(FsContext::read_symlink_target(&location, &mut followed)?);
-                    context = Cow::Owned(context.with_current_dir(parent)?);
-                    continue;
-                }
-                if !self.path {
-                    return Err(VfsError::FilesystemLoop);
+                    ControlFlow::Continue(WalkTarget::Existing {
+                        location,
+                        observed_name,
+                        ..
+                    }) if reobserved => {
+                        if !matches!(
+                            observed_name
+                                .as_ref()
+                                .and_then(TerminalName::direct_from_snapshot),
+                            Some(DirectFromSnapshot::Root(_))
+                        ) {
+                            // The pure lookup has already checked readonly
+                            // and exclusive create. An unfollowed link can
+                            // return ELOOP, but must never reach open.
+                            if !self.path
+                                && self.no_follow
+                                && location.node_type() == NodeType::Symlink
+                            {
+                                return Err(VfsError::FilesystemLoop);
+                            }
+                            return Err(VfsError::WouldBlock);
+                        }
+                        break;
+                    }
+                    _ if reobserved => return Err(VfsError::WouldBlock),
+                    _ => break,
                 }
             }
-            if must_be_dir {
-                location.check_is_dir()?;
+            target
+        } else {
+            target
+        };
+        #[cfg(feature = "vfs")]
+        if self.observes_truncate_ancestry()
+            && let ControlFlow::Continue(WalkTarget::Existing {
+                location,
+                observed_name: Some(terminal),
+                newly_created: false,
+            }) = &target
+            && location.node_type() == NodeType::RegularFile
+            && let Some(chain) = terminal.root_ancestry()
+        {
+            match self.pin_terminal(chain, terminal, location, credentials) {
+                Ok(pinned) => return pinned.open().map(ControlFlow::Continue),
+                Err(TerminalSlotError::Unsupported) => {}
+                Err(TerminalSlotError::Reobserve) => return Err(VfsError::WouldBlock),
+                Err(
+                    TerminalSlotError::Rejected(error)
+                    | TerminalSlotError::Committed(error)
+                    | TerminalSlotError::Indeterminate(error),
+                ) => {
+                    return Err(error);
+                }
             }
-            return self
-                ._open(location, credentials, newly_created)
-                .map(ControlFlow::Continue);
         }
+        let (location, newly_created) = match target {
+            ControlFlow::Break(target) => return Ok(ControlFlow::Break(target)),
+            ControlFlow::Continue(WalkTarget::Existing {
+                location,
+                newly_created,
+                ..
+            }) => (location, newly_created),
+            #[cfg(feature = "vfs")]
+            ControlFlow::Continue(WalkTarget::AdmittedCreate(pin)) => {
+                return AdmittedTerminal {
+                    pin,
+                    newly_created: true,
+                    options: self,
+                    credentials,
+                }
+                .open()
+                .map(ControlFlow::Continue);
+            }
+            #[cfg(feature = "vfs")]
+            ControlFlow::Continue(WalkTarget::AdmittedExisting(pin)) => {
+                return AdmittedTerminal {
+                    pin,
+                    newly_created: false,
+                    options: self,
+                    credentials,
+                }
+                .open()
+                .map(ControlFlow::Continue);
+            }
+            ControlFlow::Continue(WalkTarget::Missing(terminal)) => {
+                self.open_name_checked(terminal.parent(), &terminal.name, credentials)?
+            }
+        };
+        self.finish_path_open(location, credentials, newly_created)
+            .map(ControlFlow::Continue)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_truncate_ancestry(&self) -> bool {
+        self.truncate && !self.path && !self.directory && !self.create && !self.create_new
+    }
+
+    #[cfg(feature = "vfs")]
+    fn pin_terminal<'a>(
+        &'a self,
+        chain: &RootAncestry<'_>,
+        terminal: &TerminalName<'_>,
+        expected: &Location,
+        credentials: &'a dyn AccessPolicy,
+    ) -> Result<AdmittedTerminal<'a>, TerminalSlotError> {
+        let observation = chain
+            .namespace()
+            .terminal_observation(terminal.parent(), &terminal.name, Some(expected))
+            .map_err(TerminalSlotError::Rejected)?;
+        let pin = chain
+            .bind_existing(observation)?
+            .pin_existing(&TerminalCreateAccess {
+                credentials,
+                ancestry: Some(chain),
+                path_search: None,
+            })?;
+
+        // The existing object is selected under the VFS reservations. Final
+        // open checks and I/O use only that pinned object, not its name.
+        Ok(AdmittedTerminal {
+            pin,
+            newly_created: false,
+            options: self,
+            credentials,
+        })
+    }
+
+    fn creates_regular_without_following(&self) -> bool {
+        self.create
+            && self.no_follow
+            && !self.directory
+            && matches!(self.create_kind, OpenCreateKind::Regular)
+    }
+
+    #[cfg(any(test, feature = "vfs"))]
+    fn create_attributes(&self) -> CreateAttr {
+        let (uid, gid) = self.user.unwrap_or((0, 0));
+        CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid)
+    }
+
+    #[cfg(any(test, feature = "vfs"))]
+    fn create_terminal<'a>(
+        &'a self,
+        namespace: &MountNamespace,
+        terminal: &TerminalName<'_>,
+        credentials: &'a dyn AccessPolicy,
+    ) -> Result<AdmittedTerminal<'a>, TerminalSlotError> {
+        let observation = namespace
+            .terminal_observation(terminal.parent(), &terminal.name, None)
+            .map_err(TerminalSlotError::Rejected)?;
+        #[cfg(feature = "vfs")]
+        let ancestry = terminal.root_ancestry();
+        #[cfg(feature = "vfs")]
+        let observation = match ancestry {
+            Some(chain) => chain.bind_observation(observation)?,
+            None => observation,
+        };
+        let policy = TerminalCreateAccess {
+            credentials,
+            #[cfg(feature = "vfs")]
+            ancestry,
+            #[cfg(feature = "vfs")]
+            path_search: None,
+        };
+        let pin = observation.create_missing(self.create_attributes(), &policy)?;
+        Ok(AdmittedTerminal {
+            pin,
+            newly_created: true,
+            options: self,
+            credentials,
+        })
+    }
+
+    #[cfg(feature = "vfs")]
+    fn pin_covered_terminal(
+        &self,
+        terminal: &TerminalName<'_>,
+        expected: &Location,
+        credentials: &dyn AccessPolicy,
+    ) -> VfsResult<Option<PinnedLocation>> {
+        let Some(chain) = terminal
+            .root_ancestry()
+            .filter(|chain| chain.is_covered_start())
+        else {
+            return Ok(None);
+        };
+        let observation = chain.namespace().terminal_observation(
+            terminal.parent(),
+            &terminal.name,
+            Some(expected),
+        )?;
+        let result = chain.bind_observation(observation).and_then(|observation| {
+            observation.pin_existing(&TerminalCreateAccess {
+                credentials,
+                ancestry: Some(chain),
+                path_search: None,
+            })
+        });
+        match result {
+            Ok(pin) => Ok(Some(pin)),
+            Err(TerminalSlotError::Unsupported) if !self.truncate => Ok(None),
+            Err(TerminalSlotError::Unsupported) => Err(VfsError::OperationNotSupported),
+            Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
+            Err(
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error),
+            ) => Err(error),
+        }
+    }
+
+    fn finish_path_open(
+        &self,
+        location: Location,
+        credentials: &dyn AccessPolicy,
+        newly_created: bool,
+    ) -> VfsResult<(OpenResult, bool)> {
+        if self.create_new && !newly_created {
+            return Err(VfsError::AlreadyExists);
+        }
+        if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
+            return Err(VfsError::FilesystemLoop);
+        }
+        self._open(location, credentials, newly_created)
+            .map(|opened| (opened, newly_created))
+    }
+
+    // Exercise observation kinds that are not routed to production admission.
+    #[cfg(test)]
+    fn admit_prepared_terminal<'a>(
+        &'a self,
+        namespace: &MountNamespace,
+        target: &WalkTarget<'_>,
+        credentials: &'a dyn AccessPolicy,
+    ) -> Result<Option<AdmittedTerminal<'a>>, TerminalSlotError> {
+        let (terminal, expected) = match target {
+            WalkTarget::Missing(terminal)
+                if self.create && matches!(self.create_kind, OpenCreateKind::Regular) =>
+            {
+                (terminal, None)
+            }
+            WalkTarget::Existing {
+                location,
+                observed_name: Some(terminal),
+                newly_created: false,
+            } => (terminal, Some(location)),
+            _ => return Ok(None),
+        };
+        #[cfg(feature = "vfs")]
+        let namespace = match terminal
+            .direct_from_snapshot()
+            .map(DirectFromSnapshot::namespace)
+            .or_else(|| terminal.root_ancestry().map(RootAncestry::namespace))
+        {
+            Some(observed) if !core::ptr::eq(namespace, observed.as_ref()) => {
+                return Ok(None);
+            }
+            Some(observed) => observed.as_ref(),
+            None => namespace,
+        };
+        let Some(expected) = expected else {
+            return self
+                .create_terminal(namespace, terminal, credentials)
+                .map(Some);
+        };
+        let pin = namespace
+            .terminal_observation(terminal.parent(), &terminal.name, Some(expected))
+            .map_err(TerminalSlotError::Rejected)?
+            .pin_existing(credentials)?;
+        Ok(Some(AdmittedTerminal {
+            pin,
+            newly_created: false,
+            options: self,
+            credentials,
+        }))
+    }
+
+    /// Observes the target using the same link resolver and flags as the open.
+    ///
+    /// A VFS admission step must take either the observed object or the
+    /// observed parent and final name, with VFS evidence for the bindings
+    /// (including links and mounts) on which the walk depended. A `Location`
+    /// or a missing name alone is not that evidence. Before any effect, a
+    /// changed binding must be rejected or handed back to the walk's policy
+    /// (e.g. a newly occupied name may need link resolution). After create
+    /// commits, admission must report that effect, never ask to retry it.
+    #[cfg(any(test, feature = "vfs"))]
+    fn prepare_open<'ctx, T>(
+        &self,
+        context: &'ctx FsContext,
+        path: &'ctx Path,
+        credentials: &dyn AccessPolicy,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver<T>,
+    ) -> VfsResult<ControlFlow<T, WalkTarget<'ctx>>> {
+        context.walk_open(
+            path,
+            flags,
+            resolver,
+            OpenEnd::observing(self),
+            (credentials, !self.no_follow),
+        )
+    }
+
+    fn open_name_checked(
+        &self,
+        directory: &Location,
+        name: &str,
+        credentials: &dyn AccessPolicy,
+    ) -> VfsResult<(Location, bool)> {
+        directory.open_file_with_status_checked(
+            name,
+            &axfs_ng_vfs::OpenOptions {
+                create: self.create,
+                create_new: self.create_new,
+                create_kind: self.create_kind,
+                permission: NodePermission::from_bits_truncate(self.mode as _),
+                user: self.user,
+            },
+            || FsContext::check_permission(directory, credentials, NodePermission::OTHER_WRITE),
+        )
     }
 
     fn check_open_access(
@@ -476,6 +834,396 @@ impl OpenOptions {
     }
 }
 
+#[cfg(any(test, feature = "vfs"))]
+struct TerminalCreateAccess<'a> {
+    credentials: &'a dyn AccessPolicy,
+    #[cfg(feature = "vfs")]
+    ancestry: Option<&'a RootAncestry<'a>>,
+    #[cfg(feature = "vfs")]
+    path_search: Option<(&'a FsContext, &'a [Location])>,
+}
+
+#[cfg(any(test, feature = "vfs"))]
+impl TerminalCreateAccess<'_> {
+    fn check_search(&self, parent: &Location) -> VfsResult<()> {
+        #[cfg(feature = "vfs")]
+        if let Some((snapshot, searched)) = self.path_search {
+            // An ascent can leave searched directories out of the terminal
+            // parent's ancestry. Recheck the actual searches while the
+            // VFS still reserves every walked binding.
+            for directory in searched {
+                snapshot.check_search_path(
+                    directory,
+                    snapshot.permission_boundary(),
+                    self.credentials,
+                )?;
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "vfs")]
+        if let Some(snapshot) = self
+            .ancestry
+            .and_then(RootAncestry::selected_start_snapshot)
+        {
+            // The VFS protects the selected start and the downward chain,
+            // not the DAC path above cwd. Use the same cutoff as the walker.
+            return snapshot.check_search_path(
+                parent,
+                snapshot.permission_boundary(),
+                self.credentials,
+            );
+        }
+        self.credentials
+            .check_access(parent, NodePermission::OTHER_EXEC)?;
+        #[cfg(feature = "vfs")]
+        if let Some(chain) = self.ancestry.filter(|chain| !chain.edges.is_empty()) {
+            // The last child is parent, which has already been checked.
+            for edge in chain.edges.iter().rev().skip(1) {
+                self.credentials
+                    .check_access(edge.child(), NodePermission::OTHER_EXEC)?;
+            }
+            self.credentials
+                .check_access(chain.start(), NodePermission::OTHER_EXEC)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "vfs"))]
+impl AccessPolicy for TerminalCreateAccess<'_> {
+    fn check_access(&self, parent: &Location, required: NodePermission) -> VfsResult<()> {
+        // Search capabilities may satisfy EXEC but not WRITE. Keep the
+        // independent checks (in the same order) used by the legacy open.
+        let create = NodePermission::OTHER_EXEC | NodePermission::OTHER_WRITE;
+        if required.bits() == create.bits() {
+            self.check_search(parent)?;
+            self.credentials
+                .check_access(parent, NodePermission::OTHER_WRITE)
+        } else if required.bits() == NodePermission::OTHER_EXEC.bits() {
+            self.check_search(parent)
+        } else {
+            self.credentials.check_access(parent, required)
+        }
+    }
+
+    fn check_sticky_delete(&self, parent: &Location, target: &Location) -> VfsResult<()> {
+        self.credentials.check_sticky_delete(parent, target)
+    }
+
+    fn check_hard_link(&self, target: &Location) -> VfsResult<()> {
+        self.credentials.check_hard_link(target)
+    }
+}
+
+#[cfg(any(test, feature = "vfs"))]
+struct AdmittedTerminal<'a> {
+    pin: PinnedLocation,
+    newly_created: bool,
+    options: &'a OpenOptions,
+    credentials: &'a dyn AccessPolicy,
+}
+
+#[cfg(any(test, feature = "vfs"))]
+impl AdmittedTerminal<'_> {
+    fn open(self) -> VfsResult<(OpenResult, bool)> {
+        // The mount pin stays live through open, including any truncation.
+        self.options.finish_path_open(
+            self.pin.location().clone(),
+            self.credentials,
+            self.newly_created,
+        )
+    }
+}
+
+// Observes the final name without invoking an open or create operation.
+struct OpenEnd<'a> {
+    options: &'a OpenOptions,
+    #[cfg(feature = "vfs")]
+    credentials: Option<&'a dyn AccessPolicy>,
+}
+
+impl<'a> OpenEnd<'a> {
+    fn observing(options: &'a OpenOptions) -> Self {
+        Self {
+            options,
+            #[cfg(feature = "vfs")]
+            credentials: None,
+        }
+    }
+
+    fn observe_selected(
+        &self,
+        directory: &Location,
+        selected: VfsResult<Location>,
+        require_dir: bool,
+    ) -> VfsResult<FinalLookup> {
+        let location = match selected {
+            Err(VfsError::NotFound) if self.options.create && !require_dir => {
+                return Ok(FinalLookup::Missing);
+            }
+            result => result?,
+        };
+        if !require_dir
+            && (self.options.create || self.options.create_new)
+            && directory.is_readonly()
+        {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        if self.options.create_new {
+            return Err(VfsError::AlreadyExists);
+        }
+        Ok(FinalLookup::Observed(location))
+    }
+}
+
+impl WalkEnd for OpenEnd<'_> {
+    fn lookup(
+        &mut self,
+        directory: &Location,
+        name: &str,
+        require_dir: bool,
+    ) -> VfsResult<FinalLookup> {
+        self.observe_selected(directory, directory.lookup_no_follow(name), require_dir)
+    }
+
+    fn accepts_terminal(&self) -> bool {
+        !self.options.directory
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_create_ancestry(&self) -> bool {
+        self.options.creates_regular_without_following() && !self.options.path
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_scoped_create_ancestry(&self) -> bool {
+        self.credentials.is_some() && self.options.creates_regular_without_following()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_covered_terminal(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn pin_covered_existing(
+        &self,
+        terminal: &TerminalName<'_>,
+        expected: &Location,
+    ) -> VfsResult<Option<PinnedLocation>> {
+        match self.credentials {
+            Some(credentials) => self
+                .options
+                .pin_covered_terminal(terminal, expected, credentials),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_truncate_ancestry(&self) -> bool {
+        self.options.observes_truncate_ancestry()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+        match self.credentials {
+            Some(credentials) => CheckedCreateEnd {
+                options: self.options,
+                credentials,
+                // Creating with scoped flags uses CheckedCreateEnd directly.
+                scoped: false,
+            }
+            .lookup_scoped_create(terminal),
+            None => self.lookup(terminal.parent(), &terminal.name, false),
+        }
+    }
+}
+
+struct CheckedCreateEnd<'a> {
+    options: &'a OpenOptions,
+    credentials: &'a dyn AccessPolicy,
+    #[cfg(feature = "vfs")]
+    scoped: bool,
+}
+
+#[cfg(feature = "vfs")]
+impl CheckedCreateEnd<'_> {
+    fn uses_legacy_scoped_create(directory: &Location) -> bool {
+        directory
+            .filesystem()
+            .capabilities()
+            .contains(FilesystemCapabilities::LEGACY_SCOPED_CREATE)
+    }
+
+    fn reject_unadmitted_create(&self, directory: &Location) -> VfsError {
+        if let Err(error) =
+            FsContext::check_permission(directory, self.credentials, NodePermission::OTHER_WRITE)
+        {
+            return error;
+        }
+        if directory.is_readonly() {
+            return VfsError::ReadOnlyFilesystem;
+        }
+        VfsError::OperationNotSupported
+    }
+
+    fn lookup_after_unsupported(
+        &mut self,
+        directory: &Location,
+        name: &str,
+    ) -> VfsResult<FinalLookup> {
+        if Self::uses_legacy_scoped_create(directory) {
+            return self.lookup(directory, name, false);
+        }
+        // Other backends may reobserve a newly visible existing object,
+        // never retry a missing slot as a legacy write.
+        let observed = OpenEnd::observing(self.options).lookup(directory, name, false)?;
+        if matches!(observed, FinalLookup::Missing) {
+            Err(self.reject_unadmitted_create(directory))
+        } else {
+            Ok(observed)
+        }
+    }
+}
+
+impl WalkEnd for CheckedCreateEnd<'_> {
+    fn lookup(
+        &mut self,
+        directory: &Location,
+        name: &str,
+        require_dir: bool,
+    ) -> VfsResult<FinalLookup> {
+        let options = self.options;
+        if require_dir {
+            // Even an existing entry can disappear before a second lookup.
+            // Never pass a regular-file creation intent for this spelling.
+            return OpenEnd::observing(options).lookup(directory, name, require_dir);
+        }
+        options
+            .open_name_checked(directory, name, self.credentials)
+            .map(|(location, created)| {
+                if created {
+                    FinalLookup::Created(location)
+                } else {
+                    FinalLookup::Existing(location)
+                }
+            })
+    }
+
+    fn accepts_terminal(&self) -> bool {
+        !self.options.directory
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_scoped_create_ancestry(&self) -> bool {
+        self.options.creates_regular_without_following() && !self.options.path
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_relative_path_create(&self) -> bool {
+        self.options.create
+            && !self.options.directory
+            && !self.options.path
+            && matches!(self.options.create_kind, OpenCreateKind::Regular)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_covered_terminal(&self) -> bool {
+        self.observes_relative_path_create()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn pin_covered_existing(
+        &self,
+        terminal: &TerminalName<'_>,
+        expected: &Location,
+    ) -> VfsResult<Option<PinnedLocation>> {
+        self.options
+            .pin_covered_terminal(terminal, expected, self.credentials)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observe_path_terminal(
+        &self,
+        directory: &Location,
+        selected: VfsResult<Location>,
+        require_dir: bool,
+    ) -> VfsResult<FinalLookup> {
+        OpenEnd::observing(self.options).observe_selected(directory, selected, require_dir)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn create_path_terminal(
+        &mut self,
+        observation: TerminalObservation<'_>,
+        directory: &Location,
+        name: &str,
+        context: &FsContext,
+        searched: &[Location],
+    ) -> VfsResult<FinalLookup> {
+        let policy = TerminalCreateAccess {
+            credentials: self.credentials,
+            ancestry: None,
+            path_search: Some((context, searched)),
+        };
+        match observation.create_missing(self.options.create_attributes(), &policy) {
+            Ok(pin) => Ok(FinalLookup::AdmittedCreate(pin)),
+            Err(TerminalSlotError::Unsupported) => self.lookup_after_unsupported(directory, name),
+            Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
+            Err(
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error),
+            ) => Err(error),
+        }
+    }
+
+    #[cfg(feature = "vfs")]
+    fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+        if !self.scoped && terminal.root_ancestry().is_none() {
+            return self.lookup(terminal.parent(), &terminal.name, false);
+        }
+        let observed =
+            OpenEnd::observing(self.options).lookup(terminal.parent(), &terminal.name, false)?;
+        if !matches!(observed, FinalLookup::Missing) {
+            return Ok(observed);
+        }
+        self.create_observed_missing(terminal)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn create_observed_missing(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+        let directory = terminal.parent();
+        let name = &terminal.name;
+        let Some(chain) = terminal.root_ancestry() else {
+            if self.scoped && !Self::uses_legacy_scoped_create(directory) {
+                return Err(self.reject_unadmitted_create(directory));
+            }
+            return self.lookup(directory, name, false);
+        };
+        match self
+            .options
+            .create_terminal(chain.namespace(), terminal, self.credentials)
+        {
+            Ok(admitted) => Ok(FinalLookup::AdmittedCreate(admitted.pin)),
+            Err(TerminalSlotError::Unsupported) if self.scoped => {
+                self.lookup_after_unsupported(directory, name)
+            }
+            Err(TerminalSlotError::Unsupported) if chain.is_covered_start() => {
+                Err(VfsError::OperationNotSupported)
+            }
+            // Feed the legacy result back to this walk's normal final checks.
+            Err(TerminalSlotError::Unsupported) => self.lookup(directory, name, false),
+            Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
+            Err(
+                TerminalSlotError::Rejected(error)
+                | TerminalSlotError::Committed(error)
+                | TerminalSlotError::Indeterminate(error),
+            ) => Err(error),
+        }
+    }
+}
+
 impl Default for OpenOptions {
     fn default() -> Self {
         Self::new()
@@ -493,6 +1241,8 @@ mod tests {
     };
 
     use super::*;
+
+    mod terminal_slot;
 
     #[derive(Clone, Copy)]
     struct TestFilesystem;
@@ -717,5 +1467,286 @@ mod tests {
             options._open(location, &credentials, false),
             Err(VfsError::PermissionDenied)
         ));
+    }
+
+    #[test]
+    fn open_with_create_only_requires_parent_write_for_a_missing_name() {
+        use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
+        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let fs = FsContext::new(root.clone()).unwrap();
+        root.create(
+            "existing",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+        )
+        .unwrap();
+        let reader = credentials(1000, 1000, &[]);
+        for (no_follow, missing) in [(false, "/follow"), (true, "/no-follow")] {
+            let mut options = OpenOptions::new();
+            options.read(true).create(true).direct(true);
+            options.no_follow = no_follow;
+            options
+                .open_with_credentials(&fs, "/existing", &reader)
+                .unwrap();
+            assert!(matches!(
+                options.open_with_credentials(&fs, missing, &reader),
+                Err(VfsError::PermissionDenied)
+            ));
+            assert!(matches!(fs.resolve(missing), Err(VfsError::NotFound)));
+            options
+                .open_with_credentials(&fs, missing, &credentials(0, 0, &[]))
+                .unwrap();
+            assert!(fs.resolve(missing).is_ok());
+        }
+    }
+
+    #[test]
+    fn preparing_open_does_not_create_or_truncate() {
+        use crate::os::memory::test_support::with_test_page_provider;
+
+        with_test_page_provider(true, |_| {
+            let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+            let fs = FsContext::new(root.clone()).unwrap();
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true);
+            options.no_follow = true;
+            let prepare = |options: &OpenOptions, path| {
+                options.prepare_open(
+                    &fs,
+                    Path::new(path),
+                    &AllowAllPolicy,
+                    ResolveFlags::empty(),
+                    fs.link_resolver().as_mut(),
+                )
+            };
+
+            assert!(matches!(
+                prepare(&options, "/file"),
+                Ok(ControlFlow::Continue(WalkTarget::Missing(terminal)))
+                    if terminal.parent().ptr_eq(&root) && terminal.name == "file"
+            ));
+            assert!(matches!(fs.resolve("/file"), Err(VfsError::NotFound)));
+            assert!(matches!(
+                prepare(&options, "/file/"),
+                Err(VfsError::NotFound)
+            ));
+
+            let open = |options: &OpenOptions| {
+                let ControlFlow::Continue((opened, created)) = options
+                    .open_with_options_and_status(
+                        &fs,
+                        "/file",
+                        &AllowAllPolicy,
+                        ResolveFlags::empty(),
+                        fs.link_resolver().as_mut(),
+                    )
+                    .unwrap();
+                (opened.into_file().unwrap(), created)
+            };
+            let (file, created) = open(&options);
+            assert!(created);
+            let data = b"content";
+            assert_eq!(file.write_at(&data[..], 0).unwrap(), data.len());
+
+            options.create_new(true);
+            assert!(matches!(
+                prepare(&options, "/file"),
+                Err(VfsError::AlreadyExists)
+            ));
+            options.create_new(false).truncate(true);
+            assert!(matches!(
+                prepare(&options, "/file"),
+                Ok(ControlFlow::Continue(WalkTarget::Existing { location, .. }))
+                    if location.ptr_eq(file.location())
+            ));
+            let mut bytes = [0; 7];
+            assert_eq!(file.read_at(&mut bytes[..], 0).unwrap(), data.len());
+            assert_eq!(&bytes, data);
+
+            let (opened, created) = open(&options);
+            assert!(!created);
+            assert!(opened.location().ptr_eq(file.location()));
+            assert_eq!(file.read_at(&mut bytes[..], 0).unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn preparing_create_observes_the_final_symlink_target_slot() {
+        use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
+        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+        let scope = root.create("scope", CreateSpec::Directory, attr).unwrap();
+        let links = scope.create("links", CreateSpec::Directory, attr).unwrap();
+        let local = scope.create("files", CreateSpec::Directory, attr).unwrap();
+        let global = root.create("files", CreateSpec::Directory, attr).unwrap();
+        for (name, target) in [
+            ("relative", "../files/relative"),
+            ("absolute", "/files/absolute"),
+            ("directory-required", "../files/absent/"),
+            ("missing-parent", "../absent/child"),
+        ] {
+            links
+                .create(name, CreateSpec::Symlink { target }, attr)
+                .unwrap();
+        }
+        let fs = FsContext::new(root)
+            .unwrap()
+            .with_current_dir(scope)
+            .unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true).create(true);
+        let prepare = |options: &OpenOptions, path, flags| {
+            options.prepare_open(
+                &fs,
+                Path::new(path),
+                &AllowAllPolicy,
+                flags,
+                fs.link_resolver().as_mut(),
+            )
+        };
+        let mut exclusive = options.clone();
+        exclusive.create_new(true);
+        assert!(matches!(
+            prepare(&exclusive, "links/relative", ResolveFlags::NO_SYMLINKS),
+            Err(VfsError::AlreadyExists)
+        ));
+        for path in [
+            "links/relative/",
+            "links/directory-required",
+            "links/missing-parent",
+        ] {
+            assert!(
+                matches!(
+                    prepare(&options, path, ResolveFlags::empty()),
+                    Err(VfsError::NotFound)
+                ),
+                "{path}"
+            );
+        }
+        assert!(matches!(
+            prepare(&options, "links/absolute", ResolveFlags::BENEATH),
+            Err(VfsError::CrossesDevices)
+        ));
+
+        for (path, flags, expected_parent, expected_name) in [
+            (
+                "links/relative",
+                ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+                &local,
+                "relative",
+            ),
+            ("links/absolute", ResolveFlags::empty(), &global, "absolute"),
+            ("links/absolute", ResolveFlags::IN_ROOT, &local, "absolute"),
+        ] {
+            assert!(
+                matches!(
+                    prepare(&options, path, flags),
+                    Ok(ControlFlow::Continue(WalkTarget::Missing(terminal)))
+                        if terminal.parent().ptr_eq(expected_parent) && terminal.name == expected_name
+                ),
+                "{path} {flags:?}"
+            );
+            assert!(matches!(
+                expected_parent.lookup_no_follow(expected_name),
+                Err(VfsError::NotFound)
+            ));
+            let target = expected_parent
+                .create(expected_name, CreateSpec::Regular, attr)
+                .unwrap();
+            assert!(
+                matches!(
+                    prepare(&options, path, flags),
+                    Ok(ControlFlow::Continue(WalkTarget::Existing {
+                        location,
+                        observed_name: Some(terminal),
+                        newly_created: false,
+                    })) if location.ptr_eq(&target)
+                        && terminal.parent().ptr_eq(expected_parent)
+                        && terminal.name == expected_name
+                ),
+                "{path} {flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preparing_create_preserves_terminal_link_policy() {
+        use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
+        use crate::fs_core::walk::FollowTarget;
+
+        struct MagicTerminal(usize);
+
+        impl LinkResolver<u8> for MagicTerminal {
+            fn is_magic_link(&self, _: &Location) -> bool {
+                true
+            }
+
+            fn resolve_link(&mut self, _: &Location) -> VfsResult<FollowTarget<u8>> {
+                self.0 += 1;
+                Ok(FollowTarget::Terminal(17))
+            }
+        }
+
+        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        root.create(
+            "link",
+            CreateSpec::Symlink { target: "unused" },
+            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+        )
+        .unwrap();
+        let fs = FsContext::new(root).unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true).create(true);
+        let prepare = |path, flags, resolver: &mut MagicTerminal| {
+            options.prepare_open(&fs, Path::new(path), &AllowAllPolicy, flags, resolver)
+        };
+        let mut resolver = MagicTerminal(0);
+        assert!(matches!(
+            prepare("link", ResolveFlags::NO_MAGICLINKS, &mut resolver),
+            Err(VfsError::FilesystemLoop)
+        ));
+        assert_eq!(resolver.0, 0);
+        assert!(matches!(
+            prepare("link", ResolveFlags::empty(), &mut resolver),
+            Ok(ControlFlow::Break(17))
+        ));
+        assert!(matches!(
+            prepare("link/", ResolveFlags::empty(), &mut resolver),
+            Err(VfsError::NotADirectory)
+        ));
+        assert!(matches!(
+            prepare("link", ResolveFlags::IN_ROOT, &mut resolver),
+            Err(VfsError::CrossesDevices)
+        ));
+
+        // The production create path returns the typed target without
+        // creating its display name. An exclusive open never calls the resolver.
+        assert!(matches!(
+            options.open_with_options_and_status(
+                &fs,
+                "link",
+                &AllowAllPolicy,
+                ResolveFlags::empty(),
+                &mut resolver
+            ),
+            Ok(ControlFlow::Break(17))
+        ));
+        let followed = resolver.0;
+        options.create_new(true);
+        assert!(matches!(
+            options.open_with_options_and_status(
+                &fs,
+                "link",
+                &AllowAllPolicy,
+                ResolveFlags::empty(),
+                &mut resolver
+            ),
+            Err(VfsError::AlreadyExists)
+        ));
+        assert_eq!(resolver.0, followed);
+        assert!(matches!(fs.resolve("unused"), Err(VfsError::NotFound)));
     }
 }

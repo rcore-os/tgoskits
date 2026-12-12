@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define FIXTURE "/tmp/vfat-mount-test"
@@ -23,6 +24,12 @@
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef RESOLVE_BENEATH
+#define RESOLVE_BENEATH 0x08ULL
+#endif
 
 static void require(int condition, const char *operation)
 {
@@ -90,11 +97,68 @@ static void check_registry(void)
     close(fsfd);
 }
 
+/*
+ * Reuse this mount batch for the real native-tmpfs -> Starry loop -> ext4
+ * route. The shared system prebuild stages mkfs.ext4 when this case is selected.
+ * No journal/fork endpoint is needed for this synchronous backing contract.
+ */
+static void test_native_resident_ext4(void)
+{
+    const char *image_path = FIXTURE "/ext4.img";
+    const char *block_path = FIXTURE "/ext4-block";
+    int image = open(image_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    require(image >= 0 && ftruncate(image, 16 * 1024 * 1024) == 0,
+            "size native tmpfs ext4 image");
+    pid_t child = fork();
+    require(child >= 0, "start the guest ext4 formatter");
+    if (child == 0) {
+        execl("/sbin/mkfs.ext4", "mkfs.ext4", "-q", "-F", "-b", "4096",
+              "-I", "256", "-O", "none,filetype,extent", image_path, (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 0, "format native tmpfs ext4 image");
+    require(mknod(block_path, S_IFBLK | 0600, makedev(7, 14)) == 0,
+            "create ext4 loop block inode");
+    int loop = open(block_path, O_RDWR | O_CLOEXEC);
+    require(loop >= 0 && ioctl(loop, LOOP_SET_FD, image) == 0,
+            "bind the concrete native resident backing");
+    require(close(image) == 0 && unlink(image_path) == 0,
+            "loop retains backing after the original fd and name are gone");
+    require(mount(block_path, MOUNTPOINT, "ext4", 0, NULL) == 0,
+            "mount ext4 through the original Starry loop route");
+
+    int dir = open(MOUNTPOINT, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    require(dir >= 0, "retain native-loop ext4 directory");
+    const struct {
+        uint64_t flags, mode, resolve;
+    } how = {O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600, RESOLVE_BENEATH};
+    int fd = syscall(SYS_openat2, dir, "scoped", &how, sizeof how);
+    require(fd >= 0, "scoped create on native tmpfs loop ext4");
+    require(write(fd, "resident", 8) == 8 && fsync(fd) == 0,
+            "write and sync the scoped ext4 file");
+    char bytes[8];
+    require(pread(fd, bytes, sizeof bytes, 0) == sizeof bytes &&
+                memcmp(bytes, "resident", sizeof bytes) == 0,
+            "read the exact scoped ext4 file");
+    errno = 0;
+    require(syscall(SYS_openat2, dir, "scoped", &how, sizeof how) == -1 &&
+                errno == EEXIST, "exclusive create preserves an installed name");
+    require(close(fd) == 0 && close(dir) == 0 && umount(MOUNTPOINT) == 0,
+            "release native-loop ext4 file and mount");
+    require(ioctl(loop, LOOP_CLR_FD, 0) == 0 && close(loop) == 0,
+            "release the retained native loop binding");
+    require(unlink(block_path) == 0, "remove ext4 loop block inode");
+}
+
 int main(void)
 {
     check_registry();
-    require(mkdir(FIXTURE, 0700) == 0 && mkdir(MOUNTPOINT, 0700) == 0,
-            "create mount fixture directory");
+    require(mkdir(FIXTURE, 0700) == 0, "create mount fixture directory");
+    require(mount("tmpfs", FIXTURE, "tmpfs", 0, NULL) == 0 &&
+                mkdir(MOUNTPOINT, 0700) == 0,
+            "use the actual native tmpfs resident producer for loop images");
     int image = open(VOLUME, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     require(image >= 0, "create sparse FAT image");
     make_volume(image);
@@ -109,9 +173,15 @@ int main(void)
             "vfat rejects a regular file as a block source");
     require(mount(BLOCK_NODE, MOUNTPOINT, "vfat", 0, NULL) == 0,
             "mount VFAT through the registered block driver");
-    int file = open(DATA_FILE, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    require(file >= 0 && write(file, "vfat", 4) == 4, "write file through legacy mount");
+    int dir = open(MOUNTPOINT, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    require(dir >= 0, "hold the mounted VFAT directory");
+    const struct {
+        uint64_t flags, mode, resolve;
+    } how = {O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600, RESOLVE_BENEATH};
+    int file = syscall(SYS_openat2, dir, "value.txt", &how, sizeof how);
+    require(file >= 0 && write(file, "vfat", 4) == 4, "write file through scoped VFAT open");
     close(file);
+    require(close(dir) == 0, "release the VFAT directory before unmount");
     require(umount(MOUNTPOINT) == 0, "unmount after writing FAT data");
 
     int fsfd = syscall(SYS_fsopen, "vfat", 0);
@@ -136,8 +206,10 @@ int main(void)
             "release VFAT mount and loop binding");
     close(loop);
     close(image);
+    test_native_resident_ext4();
     require(unlink(VOLUME) == 0 && unlink(BLOCK_NODE) == 0 &&
-                rmdir(MOUNTPOINT) == 0 && rmdir(FIXTURE) == 0,
+                rmdir(MOUNTPOINT) == 0 && umount(FIXTURE) == 0 &&
+                rmdir(FIXTURE) == 0,
             "remove VFAT test fixture");
     puts("VFAT mount APIs and registry passed");
     return 0;

@@ -229,6 +229,25 @@ pub fn register_fdt_transport<T: Transport + Send + 'static>(
     platform: PlatformDevice,
     transport: T,
 ) -> Result<(), OnProbeError> {
+    register_transport(info, platform, transport, false)
+}
+
+/// The built-in probe supplies the concrete MMIO transport and this module
+/// supplies its DMA/IRQ endpoints. No external transport can opt into this path.
+pub(super) fn register_fdt_mmio_transport(
+    info: &rdrive::register::FdtInfo<'_>,
+    platform: PlatformDevice,
+    transport: virtio_drivers::transport::mmio::MmioTransport<'static>,
+) -> Result<(), OnProbeError> {
+    register_transport(info, platform, transport, true)
+}
+
+fn register_transport<T: Transport + Send + 'static>(
+    info: &rdrive::register::FdtInfo<'_>,
+    platform: PlatformDevice,
+    transport: T,
+    namespace_independent_io: bool,
+) -> Result<(), OnProbeError> {
     let binding = binding_info_from_fdt(info)?;
     if binding.irq().is_none() {
         return Err(OnProbeError::other("virtio-blk requires a wired IRQ"));
@@ -266,6 +285,7 @@ pub fn register_fdt_transport<T: Transport + Send + 'static>(
         device,
         dma,
         started: false,
+        namespace_independent_io,
     };
     platform.register_block_with_info(controller, binding);
     Ok(())
@@ -278,6 +298,7 @@ struct VirtioBlockController<T: Transport + Send + 'static> {
     device: DeviceInfo,
     dma: DmaDeviceInfo,
     started: bool,
+    namespace_independent_io: bool,
     control: Arc<RawSpinLock<TransportControl<T>>>,
 }
 
@@ -288,6 +309,12 @@ impl<T: Transport + Send + 'static> DriverGeneric for VirtioBlockController<T> {
 }
 
 impl<T: Transport + Send + 'static> BlockController for VirtioBlockController<T> {
+    fn namespace_independent_io(&self) -> bool {
+        // Only register_fdt_mmio_transport sets this for the concrete built-in
+        // MMIO transport, VirtIoHalImpl and register-only IRQ endpoint.
+        self.namespace_independent_io
+    }
+
     fn device_info(&self) -> DeviceInfo {
         self.device
     }

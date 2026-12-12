@@ -31,6 +31,7 @@ pub(crate) struct BlockCacheShared {
     // endpoint, whose final drop can wait for IO or scheduler work.
     state: Arc<BlockAddressSpace>,
     endpoint: Mutex<Box<dyn BlockDevice>>,
+    namespace_independent_io: bool,
 }
 
 impl BlockCacheShared {
@@ -38,11 +39,13 @@ impl BlockCacheShared {
         device_key: usize,
         geometry: FolioGeometry,
         endpoint: Box<dyn BlockDevice>,
+        namespace_independent_io: bool,
     ) -> Self {
         Self {
             device_key,
             consumers: AtomicUsize::new(0),
             state: Arc::new(BlockAddressSpace::new(geometry)),
+            namespace_independent_io,
             endpoint: Mutex::new(endpoint),
         }
     }
@@ -175,6 +178,12 @@ impl<T: BlockDevice> BufferedBlockDevice<T> {
 }
 
 impl<T: BlockDevice> BlockDevice for BufferedBlockDevice<T> {
+    fn namespace_independent_io(&self) -> bool {
+        self.shared.namespace_independent_io
+            && self.inner.namespace_independent_io()
+            && self.writeback.namespace_independent_io()
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[crate::block::BlockRegion]) -> BlockResult<()> {
         self.shared

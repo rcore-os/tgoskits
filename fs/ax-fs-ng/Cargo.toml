@@ -8,13 +8,15 @@ description = "ArceOS filesystem module"
 license.workspace = true
 
 [features]
-host-test = ["ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
+host-test = ["native-resident", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
+native-resident = ["dep:axfs-ramfs"]
 native-block = ["ax-block/cache", "ax-block/write-zeroes"]
 vfs = ["ax-sync/sleep", "ax-block/reclaim"]
 
 [dependencies]
 ax-block.workspace = true
 axfs-ng-vfs = { workspace = true }
+axfs-ramfs = { workspace = true, optional = true }
 ax-io = { workspace = true, features = ["alloc"] }
 ax-lazyinit.workspace = true
 axpoll.workspace = true

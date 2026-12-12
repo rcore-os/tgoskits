@@ -56,12 +56,15 @@ pub use highlevel::*;
 pub(crate) use mounts::register_mounted_filesystem;
 #[cfg(feature = "vfs")]
 pub mod vfs {
-    /// Create a filesystem from an owned file source.
-    #[cfg(feature = "native-block")]
-    pub use crate::fs::new_from_file as new_filesystem_from_file;
     /// Create a filesystem from a native block runtime handle.
     #[cfg(feature = "native-block")]
     pub use crate::fs::new_from_handle as new_filesystem_from_handle;
+    /// Create a filesystem from an owned file source.
+    #[cfg(feature = "native-block")]
+    pub use crate::fs::{
+        new_from_file as new_filesystem_from_file,
+        new_from_resident_loop as new_filesystem_from_resident_loop,
+    };
     pub use crate::highlevel::*;
 }
 
@@ -76,7 +79,9 @@ fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location
         SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
     });
     let anchor = axfs_ng_vfs::Mountpoint::new_root_with_source(&anchor_fs, "nullfs");
-    anchor.set_readonly(true);
+    anchor
+        .set_readonly(true)
+        .expect("unpublished namespace anchor has no writers");
     let mp = anchor
         .root_location()
         .mount_with_source(&fs, source)

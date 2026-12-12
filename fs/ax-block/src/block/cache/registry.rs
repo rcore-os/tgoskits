@@ -71,6 +71,7 @@ pub(crate) fn shared_cache_for(
     endpoint: Box<dyn BlockDevice>,
 ) -> BlockResult<Arc<BlockCacheShared>> {
     let geometry = FolioGeometry::new(block_size)?;
+    let namespace_independent_io = endpoint.namespace_independent_io();
     // Geometry is immutable; a registry lookup never waits for folio I/O.
     let mut registry = BLOCK_CACHE_REGISTRY.lock();
     prune_stale_entries(&mut registry);
@@ -99,7 +100,12 @@ pub(crate) fn shared_cache_for(
         }
         registry.try_reserve(1).map_err(|_| BlockError::NoMemory)?;
     }
-    let shared = Arc::new(BlockCacheShared::new(device_key, geometry, endpoint));
+    let shared = Arc::new(BlockCacheShared::new(
+        device_key,
+        geometry,
+        endpoint,
+        namespace_independent_io,
+    ));
     let entry = DeviceCacheEntry {
         device_key,
         cache: Arc::downgrade(&shared),
@@ -306,6 +312,7 @@ mod tests {
             usize::MAX,
             FolioGeometry::new(512).unwrap(),
             Box::new(EndpointDropProbe(drops.clone())),
+            false,
         ));
         let entry = DeviceCacheEntry {
             device_key: usize::MAX,

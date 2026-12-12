@@ -13,8 +13,8 @@ use core::{
 use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
-    RenameOptions, VfsError, path::Path,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
+    NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -25,8 +25,8 @@ use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, File, FileLike, current_fd_table, fd_is_path, get_file_like, resolve_at,
-        resolve_at_with_boundary_checked, with_fs,
+        Directory, FileLike, current_fd_table, fd_is_path, fs_snapshot, get_file_like,
+        path_identity, resolve_at, resolve_at_with_boundary_checked, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
     task::UserTaskRef,
@@ -242,12 +242,23 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
     let path = vm_load_path_string(current, path)?;
     debug_fn!("sys_chdir <= path: {path}");
 
-    let fs_context = current_fs_context();
-    let mut fs = fs_context.lock();
-    let entry = fs.resolve(path)?;
-    fs.set_current_dir(entry)?;
-    let cwd = fs.current_dir().absolute_path()?.to_string();
+    let context = current_fs_context();
+    let snapshot = fs_snapshot(AT_FDCWD)?;
+    let cred = current.as_thread().cred();
+    let policy = PosixCredPolicy(&cred);
+    let search = |dir: &axfs_ng_vfs::Location| {
+        FsContext::check_permission(dir, &policy, NodePermission::OTHER_EXEC)
+    };
+    let entry = snapshot.resolve_checked(path, search)?;
+    entry.check_is_dir()?;
+    search(&entry)?;
+    let cwd = entry.absolute_path()?.to_string();
+    let target = PinnedLocation::new(entry)?;
+    let mut fs = context.lock();
+    let previous = fs.commit_current_dir(&snapshot, &target)?;
     current.as_thread().proc_data.set_cwd_path(cwd);
+    drop(fs);
+    drop(previous);
     Ok(0)
 }
 
@@ -281,20 +292,24 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let thread = current.as_thread();
     let credentials = thread.cred();
     let mutation = PosixCredPolicy(&credentials);
-    let fs_context = current_fs_context();
-    let mut fs = fs_context.lock();
+    let context = current_fs_context();
+    let snapshot = fs_snapshot(AT_FDCWD)?;
     let check_search = |dir: &axfs_ng_vfs::Location| {
         FsContext::check_permission(dir, &mutation, NodePermission::OTHER_EXEC)
     };
-    let loc = fs.resolve_checked(path, check_search)?;
+    let loc = snapshot.resolve_checked(path, check_search)?;
     loc.check_is_dir()?;
     check_search(&loc)?;
     if !credentials.has_cap_sys_chroot() {
         return Err(StarryError::OperationNotPermitted);
     }
     let root = loc.absolute_path()?.to_string();
-    fs.set_root_dir(loc)?;
+    let target = PinnedLocation::new(loc)?;
+    let mut fs = context.lock();
+    let previous = fs.commit_root_dir(&snapshot, &target)?;
     thread.proc_data.set_root_path(root);
+    drop(fs);
+    drop(previous);
     Ok(0)
 }
 
@@ -418,7 +433,11 @@ pub fn sys_mknodat(
     if spec.device().is_some() && !is_whiteout && !cred.has_cap_mknod() {
         return Err(StarryError::OperationNotPermitted);
     }
-    let attr = CreateAttr::new(NodePermission::from_bits_truncate(perm as u16), cred.fsuid, cred.fsgid);
+    let attr = CreateAttr::new(
+        NodePermission::from_bits_truncate(perm as u16),
+        cred.fsuid,
+        cred.fsgid,
+    );
     let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
@@ -695,9 +714,8 @@ pub fn sys_unlink(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
 
 pub fn sys_getcwd(current: &UserTaskRef, buf: *mut u8, size: usize) -> StarryResult<isize> {
     let cwd = {
-        let fs_context = current_fs_context();
-        let fs = fs_context.lock();
-        let current_dir = fs.current_dir();
+        let fs = fs_snapshot(AT_FDCWD)?;
+        let current_dir = path_identity::current_location(fs.current_dir());
         match current_dir.path_from(fs.root_dir()) {
             Ok(path) => path,
             Err(VfsError::InvalidInput) => {
@@ -779,32 +797,30 @@ pub fn sys_readlinkat(
 
     debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
 
-    let link = if path.is_empty() {
+    let entry = if path.is_empty() {
         if dirfd == AT_FDCWD {
             return Err(StarryError::NotFound);
         }
-
-        // An empty path names the open object, including an O_PATH symlink.
-        let file_like = get_file_like(dirfd)?;
-        let file = file_like
-            .downcast_ref::<File>()
+        let entry = crate::file::resolve_fd(dirfd)?
+            .into_file()
             .ok_or(StarryError::NotFound)?;
-        let entry = file.inner().location();
         if entry.node_type() != NodeType::Symlink {
             return Err(StarryError::NotFound);
         }
-        entry.read_link()?
+        entry
     } else {
-        let resolve_dirfd = if path.starts_with('/') {
+        let dirfd = if path.starts_with('/') {
             AT_FDCWD
         } else {
             dirfd
         };
-        with_fs(resolve_dirfd, |fs| {
-            let entry = fs.resolve_no_follow(path)?;
-            Ok(entry.read_link()?)
+        let cred = current.as_thread().cred();
+        let policy = PosixCredPolicy(&cred);
+        fs_snapshot(dirfd)?.resolve_no_follow_checked(path, |dir| {
+            FsContext::check_permission(dir, &policy, NodePermission::OTHER_EXEC)
         })?
     };
+    let link = entry.read_link()?;
     let read = size.min(link.len());
     vm_write_slice(current, buf, &link.as_bytes()[..read])?;
     Ok(read as isize)
@@ -1201,6 +1217,10 @@ pub fn sys_renameat2(
     } else {
         new_dirfd
     };
+    // Keep rename completion and move records ordered with other Starry
+    // renames, including a commit whose persistence reports an error.
+    static RENAME: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+    let _rename = RENAME.lock();
     // Check search permissions while resolving each parent, before a missing
     // entry or dangling symlink target can mask EACCES.
     let cred = current.as_thread().cred();
@@ -1230,9 +1250,20 @@ pub fn sys_renameat2(
         ))
     })?;
 
-    // Propagate the filesystem errno directly to match renameat2 callers.
-    with_fs(AT_FDCWD, |fs| {
-        Ok(fs.rename_locations_with_boundaries_and_search(
+    let old_entry = old_dir.lookup_no_follow(&old_name).ok();
+    let new_entry = if options.exchange() {
+        new_dir.lookup_no_follow(&new_name).ok()
+    } else {
+        None
+    };
+    let old_spellings = old_entry
+        .as_ref()
+        .map_or_else(Vec::new, path_identity::prior_spellings);
+    let new_spellings = new_entry
+        .as_ref()
+        .map_or_else(Vec::new, path_identity::prior_spellings);
+    let report = with_fs(AT_FDCWD, |fs| {
+        Ok(fs.rename_locations_with_report(
             (&old_dir, &old_name),
             (&new_dir, &new_name),
             options,
@@ -1241,6 +1272,32 @@ pub fn sys_renameat2(
             &mutation_cred,
         )?)
     })?;
+    let mut moves = Vec::new();
+    for (index, (from, to)) in report
+        .moves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pair)| pair.as_ref().map(|pair| (i, pair)))
+    {
+        let (observed, spellings) = if index == 0 {
+            (&old_entry, &old_spellings)
+        } else {
+            (&new_entry, &new_spellings)
+        };
+        // The VFS pair is authoritative. A racing lookup cannot make our
+        // captured aliases apply to a different entry with the same name.
+        moves.push((from, to));
+        if observed.as_ref().is_some_and(|entry| entry.ptr_eq(from)) {
+            moves.extend(
+                spellings
+                    .iter()
+                    .filter(|entry| !entry.ptr_eq(from))
+                    .map(|entry| (entry, to)),
+            );
+        }
+    }
+    path_identity::record_moves(&moves);
+    report.status?;
     Ok(0)
 }
 

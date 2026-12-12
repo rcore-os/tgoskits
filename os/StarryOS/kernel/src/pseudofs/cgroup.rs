@@ -1,17 +1,27 @@
-use alloc::{string::ToString, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    boxed::Box,
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{any::Any, fmt};
 
 use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
+use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
-    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, RenameOptions, VfsError,
+    DirectoryCursor, DirectoryReadState, FileNode, Filesystem, FilesystemMountLease, FilesystemOps,
+    Location, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, RenameOptions, VfsError,
     VfsResult, WeakDirEntry,
-    path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
 
-use super::{DirMaker, DirectRwFsFileOps, SimpleFs, SimpleFsNode, SpecialFsFile};
+use super::{
+    DirMaker, DirectRwFsFileOps, SimpleFs, SimpleFsNode, SpecialFsFile,
+    static_dir::{FIRST_CHILD, child_reference, read_entries},
+};
+use crate::sync::Mutex;
 
 const CGROUP2_SUPER_MAGIC: u32 = 0x6367_7270;
 
@@ -79,31 +89,28 @@ const CGROUP_FILES: [CgroupFileKind; 7] = [
 ];
 
 struct CgroupFile {
-    cgroup: Arc<CgroupNode>,
+    cgroup: Weak<CgroupNode>,
     kind: CgroupFileKind,
 }
 
 impl CgroupFile {
     fn read_content(&self) -> VfsResult<Vec<u8>> {
+        let cgroup = self.cgroup.upgrade().ok_or(VfsError::NotFound)?;
         Ok(match self.kind {
-            CgroupFileKind::Controllers => crate::cgroup::controllers_text(&self.cgroup)
-                .as_bytes()
-                .to_vec(),
+            CgroupFileKind::Controllers => {
+                crate::cgroup::controllers_text(&cgroup).as_bytes().to_vec()
+            }
             CgroupFileKind::Procs => {
                 let current = crate::task::current_user_task();
-                crate::cgroup::procs_text(&current, &self.cgroup).into_bytes()
+                crate::cgroup::procs_text(&current, &cgroup).into_bytes()
             }
-            CgroupFileKind::SubtreeControl => crate::cgroup::subtree_control_text(&self.cgroup)
+            CgroupFileKind::SubtreeControl => crate::cgroup::subtree_control_text(&cgroup)
                 .as_bytes()
                 .to_vec(),
-            CgroupFileKind::PidsMax => crate::cgroup::pids_max_text(&self.cgroup)?.into_bytes(),
-            CgroupFileKind::PidsCurrent => {
-                crate::cgroup::pids_current_text(&self.cgroup)?.into_bytes()
-            }
-            CgroupFileKind::PidsPeak => crate::cgroup::pids_peak_text(&self.cgroup)?.into_bytes(),
-            CgroupFileKind::PidsEvents => {
-                crate::cgroup::pids_events_text(&self.cgroup)?.into_bytes()
-            }
+            CgroupFileKind::PidsMax => crate::cgroup::pids_max_text(&cgroup)?.into_bytes(),
+            CgroupFileKind::PidsCurrent => crate::cgroup::pids_current_text(&cgroup)?.into_bytes(),
+            CgroupFileKind::PidsPeak => crate::cgroup::pids_peak_text(&cgroup)?.into_bytes(),
+            CgroupFileKind::PidsEvents => crate::cgroup::pids_events_text(&cgroup)?.into_bytes(),
         })
     }
 }
@@ -123,18 +130,17 @@ impl DirectRwFsFileOps for CgroupFile {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        let cgroup = self.cgroup.upgrade().ok_or(VfsError::NotFound)?;
         match self.kind {
             CgroupFileKind::Controllers => {
                 return Err(VfsError::PermissionDenied);
             }
             CgroupFileKind::Procs => {
                 let current = crate::task::current_user_task();
-                crate::cgroup::write_procs(&current, self.cgroup.clone(), buf)?
+                crate::cgroup::write_procs(&current, cgroup, buf)?
             }
-            CgroupFileKind::SubtreeControl => {
-                crate::cgroup::write_subtree_control(&self.cgroup, buf)?
-            }
-            CgroupFileKind::PidsMax => crate::cgroup::write_pids_max(&self.cgroup, buf)?,
+            CgroupFileKind::SubtreeControl => crate::cgroup::write_subtree_control(&cgroup, buf)?,
+            CgroupFileKind::PidsMax => crate::cgroup::write_pids_max(&cgroup, buf)?,
             CgroupFileKind::PidsCurrent | CgroupFileKind::PidsPeak | CgroupFileKind::PidsEvents => {
                 return Err(VfsError::OperationNotPermitted);
             }
@@ -143,55 +149,113 @@ impl DirectRwFsFileOps for CgroupFile {
     }
 }
 
+struct CgroupInode {
+    identity: Weak<CgroupNode>,
+    node: Arc<SimpleFsNode>,
+    controls: [OnceLock<Arc<SpecialFsFile<CgroupFile>>>; CGROUP_FILES.len()],
+}
+
+/// The superblock owns inode allocations, not dentries. Another proc namespace
+/// view may mutate the same hierarchy, so child names stay uncached.
+#[derive(Default)]
+struct CgroupInodes(Mutex<BTreeMap<u64, Arc<CgroupInode>>>);
+
+impl CgroupInodes {
+    fn get(&self, fs: &Arc<SimpleFs>, group: &Arc<CgroupNode>) -> Arc<CgroupInode> {
+        let mut inodes = self.0.lock();
+        if let Some(inode) = inodes.get(&group.id()) {
+            return inode.clone();
+        }
+        inodes.retain(|_, inode| inode.identity.strong_count() != 0);
+        let inode = Arc::new(CgroupInode {
+            identity: Arc::downgrade(group),
+            node: Arc::new(SimpleFsNode::new(
+                fs.clone(),
+                NodeType::Directory,
+                NodePermission::from_bits_truncate(0o755),
+            )),
+            controls: [const { OnceLock::new() }; CGROUP_FILES.len()],
+        });
+        inodes.insert(group.id(), inode.clone());
+        inode
+    }
+}
+
 struct CgroupDir {
-    node: SimpleFsNode,
+    node: Arc<SimpleFsNode>,
     this: WeakDirEntry,
     fs: Arc<SimpleFs>,
+    inodes: Arc<CgroupInodes>,
+    inode: Arc<CgroupInode>,
     cgroup: Arc<CgroupNode>,
 }
 
 impl CgroupDir {
-    fn new(fs: Arc<SimpleFs>, cgroup: Arc<CgroupNode>, this: WeakDirEntry) -> Arc<Self> {
-        Arc::new(Self {
-            node: SimpleFsNode::new(
-                fs.clone(),
-                NodeType::Directory,
-                NodePermission::from_bits_truncate(0o755),
-            ),
-            this,
-            fs,
-            cgroup,
+    fn new_maker(
+        fs: Arc<SimpleFs>,
+        cgroup: Arc<CgroupNode>,
+        inodes: Arc<CgroupInodes>,
+    ) -> DirMaker {
+        let inode = inodes.get(&fs, &cgroup);
+        Arc::new(move |this| {
+            Arc::new(Self {
+                node: inode.node.clone(),
+                this,
+                fs: fs.clone(),
+                inodes: inodes.clone(),
+                inode: inode.clone(),
+                cgroup: cgroup.clone(),
+            })
         })
     }
 
-    fn new_maker(fs: Arc<SimpleFs>, cgroup: Arc<CgroupNode>) -> DirMaker {
-        Arc::new(move |this| Self::new(fs.clone(), cgroup.clone(), this))
-    }
-
-    fn this_entry(&self) -> VfsResult<DirEntry> {
-        self.this.upgrade().ok_or(VfsError::NotFound)
-    }
-
     fn file_entry(&self, kind: CgroupFileKind) -> VfsResult<DirEntry> {
+        let reference = child_reference(&self.this, kind.name())?;
         if !kind.is_available(&self.cgroup) {
             return Err(VfsError::NotFound);
         }
-        let file = SpecialFsFile::new_regular_with_perm(
-            self.fs.clone(),
-            CgroupFile {
-                cgroup: self.cgroup.clone(),
-                kind,
-            },
-            kind.permission(),
-        );
-        let reference = Reference::new(self.this.upgrade(), kind.name().to_string());
-        Ok(DirEntry::new_file(FileNode::new(file), reference))
+        let file = self.inode.controls[kind as usize].get_or_try_init(|| {
+            Ok::<_, VfsError>(SpecialFsFile::new_regular_with_perm(
+                self.fs.clone(),
+                CgroupFile {
+                    cgroup: Arc::downgrade(&self.cgroup),
+                    kind,
+                },
+                kind.permission(),
+            ))
+        })?;
+        Ok(DirEntry::new_file(FileNode::new(file.clone()), reference))
     }
 
-    fn child_dir_entry(&self, name: &str, cgroup: Arc<CgroupNode>) -> DirEntry {
-        let maker = Self::new_maker(self.fs.clone(), cgroup);
-        let reference = Reference::new(self.this.upgrade(), name.to_string());
-        DirEntry::new_dir(|this| DirNode::new(maker(this)), reference)
+    fn child_dir_entry(&self, name: &str, cgroup: Arc<CgroupNode>) -> VfsResult<DirEntry> {
+        let reference = child_reference(&self.this, name)?;
+        let maker = Self::new_maker(self.fs.clone(), cgroup, self.inodes.clone());
+        Ok(DirEntry::new_dir(
+            |this| DirNode::new(maker(this)),
+            reference,
+        ))
+    }
+
+    fn cookies(&self) -> Vec<(u64, Cow<'static, str>)> {
+        let mut names: Vec<_> = CGROUP_FILES
+            .iter()
+            .enumerate()
+            .filter(|(_, kind)| kind.is_available(&self.cgroup))
+            .map(|(index, kind)| (FIRST_CHILD + index as u64, Cow::Borrowed(kind.name())))
+            .collect();
+        let base = FIRST_CHILD + CGROUP_FILES.len() as u64;
+        let mut children: Vec<_> = self
+            .cgroup
+            .child_names()
+            .into_iter()
+            .filter_map(|name| {
+                let child = self.cgroup.lookup_child(&name).ok()?;
+                Some((base + child.id(), Cow::Owned(name)))
+            })
+            .collect();
+        children.sort_unstable_by_key(|(cookie, _)| *cookie);
+        names.extend(children);
+        names
     }
 }
 
@@ -214,38 +278,28 @@ impl NodeOps for CgroupDir {
 
 impl DirNodeOps for CgroupDir {
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        let mut names = Vec::new();
-        names.push(DOT.to_string());
-        names.push(DOTDOT.to_string());
-        for kind in CGROUP_FILES {
-            if kind.is_available(&self.cgroup) {
-                names.push(kind.name().to_string());
-            }
-        }
-        names.extend(self.cgroup.child_names());
+        read_entries(&self.this, self.cookies().into_iter(), cursor, sink)
+    }
 
-        let this_entry = self.this_entry()?;
-        let this_dir = this_entry.as_dir()?;
-        let mut count = 0;
-        for (i, name) in names.iter().enumerate().skip(cursor.offset() as usize) {
-            let metadata = match name.as_str() {
-                DOT => this_entry.metadata(),
-                DOTDOT => this_entry
-                    .parent()
-                    .map_or_else(|| this_entry.metadata(), |parent| parent.metadata()),
-                other => this_dir.lookup(other)?.metadata(),
-            }?;
-            if !sink.accept(
-                name.as_bytes(),
-                metadata.inode,
-                metadata.node_type,
-                DirectoryCursor::new(i as u64 + 1),
-            ) {
-                break;
-            }
-            count += 1;
-        }
-        Ok(count)
+    fn open_directory_read_state(&self) -> VfsResult<Box<dyn DirectoryReadState>> {
+        Ok(Box::new(()))
+    }
+
+    fn read_dir_with_state(
+        &self,
+        _state: &mut dyn DirectoryReadState,
+        cursor: DirectoryCursor,
+        sink: &mut dyn DirEntrySink,
+    ) -> VfsResult<usize> {
+        self.read_dir(cursor, sink)
+    }
+
+    fn directory_end_cursor(&self) -> VfsResult<DirectoryCursor> {
+        Ok(DirectoryCursor::new(
+            self.cookies()
+                .last()
+                .map_or(FIRST_CHILD, |(cookie, _)| cookie + 1),
+        ))
     }
 
     fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
@@ -258,7 +312,7 @@ impl DirNodeOps for CgroupDir {
             .cgroup
             .lookup_child(name)
             .map_err(cgroup_error_to_vfs_error)?;
-        Ok(self.child_dir_entry(name, child))
+        self.child_dir_entry(name, child)
     }
 
     fn is_cacheable(&self) -> bool {
@@ -293,16 +347,29 @@ impl DirMutOps for CgroupDir {
             .cgroup
             .create_child(name)
             .map_err(cgroup_error_to_vfs_error)?;
-        Ok(self.child_dir_entry(name, child))
+        self.child_dir_entry(name, child)
     }
 
     fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
         Err(VfsError::OperationNotPermitted)
     }
 
-    fn unlink(&self, name: &str, _is_dir: bool) -> VfsResult<()> {
-        if crate::cgroup::is_interface_file_name(name) {
-            return Err(VfsError::OperationNotPermitted);
+    fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
+        if let Some(kind) = CgroupFileKind::from_name(name) {
+            if !kind.is_available(&self.cgroup) {
+                return Err(VfsError::NotFound);
+            }
+            return Err(if is_dir {
+                VfsError::NotADirectory
+            } else {
+                VfsError::OperationNotPermitted
+            });
+        }
+        if !is_dir {
+            self.cgroup
+                .lookup_child(name)
+                .map_err(cgroup_error_to_vfs_error)?;
+            return Err(VfsError::IsADirectory);
         }
         self.cgroup
             .remove_child(name)
@@ -340,7 +407,7 @@ pub(crate) fn new_cgroup2fs(pin: CgroupPin) -> Filesystem {
         "cgroup2".into(),
         CGROUP2_SUPER_MAGIC,
         Some(Arc::new(CgroupRootLease(pin))),
-        move |fs| CgroupDir::new_maker(fs, root),
+        move |fs| CgroupDir::new_maker(fs, root, Arc::new(CgroupInodes::default())),
     )
 }
 

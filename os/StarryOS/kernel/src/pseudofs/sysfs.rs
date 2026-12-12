@@ -33,12 +33,54 @@ use alloc::{
     vec::Vec,
 };
 
-use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
-use rdif_gpu::{BusIdentity, GpuIdentity};
+use axfs_ng_vfs::{Filesystem, MetadataUpdate, NodeOps, VfsError, VfsResult};
+use rdif_gpu::{BusIdentity, GpuIdentity, PciIdentity};
 
+use super::static_dir::{StaticDir, StaticEntry, make_entry, mode};
 use crate::pseudofs::{
-    DirMaker, DirSchema, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs, SimpleSymlink,
+    DirMaker, DirSchema, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFileOps, SimpleFs,
+    SimpleSymlink,
 };
+
+macro_rules! sysfs_entry {
+    ($name:expr, | $context:ident | $ops:expr) => {
+        StaticEntry {
+            name: $name,
+            make: |$context, reference| {
+                let ops: VfsResult<NodeOpsMux> = $ops;
+                Ok(make_entry(ops?, reference))
+            },
+        }
+    };
+}
+
+fn sysfs_file(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<SimpleFile> {
+    let file = SimpleFile::new_regular(fs, ops);
+    file.update_metadata(MetadataUpdate {
+        mode: Some(mode(0o444)),
+        ..Default::default()
+    })
+    .expect("SimpleFile mode update is infallible");
+    file
+}
+
+fn sysfs_link(fs: Arc<SimpleFs>, target: impl SimpleFileOps) -> Arc<SimpleSymlink> {
+    let link = SimpleSymlink::new(fs, target);
+    link.update_metadata(MetadataUpdate {
+        mode: Some(mode(0o777)),
+        ..Default::default()
+    })
+    .expect("SimpleSymlink mode update is infallible");
+    link
+}
+
+fn sysfs_directory<C: Send + Sync + 'static>(
+    fs: &Arc<SimpleFs>,
+    context: C,
+    entries: &'static [StaticEntry<C>],
+) -> DirMaker {
+    StaticDir::new_maker(fs, context, entries).expect("valid, distinct sysfs names")
+}
 
 /// The DRM major number. Matches Linux's DRM_MAJOR (226).
 const DRM_MAJOR: u32 = 226;
@@ -82,15 +124,9 @@ pub fn new_sysfs() -> Filesystem {
 
 fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     let mut root = DirSchema::new();
-    root.add(
-        "class",
-        SimpleDir::new_maker(fs.clone(), Arc::new(ClassDir { fs: fs.clone() })),
-    );
+    root.add("class", sysfs_directory(&fs, fs.clone(), CLASS_ENTRIES));
     root.add("bus", bus_directory(fs.clone()));
-    root.add(
-        "devices",
-        SimpleDir::new_maker(fs.clone(), Arc::new(DevicesDir { fs: fs.clone() })),
-    );
+    root.add("devices", sysfs_directory(&fs, fs.clone(), DEVICES_ENTRIES));
     // /sys/dev/{char,block}/<major>:<minor> — symlinks to the real
     // device dirs under /sys/devices/.  libudev's
     // udev_device_new_from_devnum() uses these to map a (char, major,
@@ -178,7 +214,7 @@ impl SimpleDirOps for DevCharDir {
             }
             _ => return Err(VfsError::NotFound),
         };
-        Ok(SimpleSymlink::new(self.fs.clone(), move || Ok(target.clone())).into())
+        Ok(sysfs_link(self.fs.clone(), move || Ok(target.clone())).into())
     }
 }
 
@@ -186,78 +222,49 @@ impl SimpleDirOps for DevCharDir {
 // /sys/class
 // ========================================================================
 
-struct ClassDir {
-    fs: Arc<SimpleFs>,
-}
+const CLASS_ENTRIES: &[StaticEntry<Arc<SimpleFs>>] = &[
+    sysfs_entry!("drm", |fs| Ok(
+        sysfs_directory(fs, fs.clone(), DRM_CLASS).into()
+    )),
+    sysfs_entry!("graphics", |fs| Ok(sysfs_directory(
+        fs,
+        fs.clone(),
+        GRAPHICS_CLASS
+    )
+    .into())),
+    sysfs_entry!("input", |fs| Ok(SimpleDir::new_maker(
+        fs.clone(),
+        Arc::new(InputClassDir { fs: fs.clone() }),
+    )
+    .into())),
+    sysfs_entry!("pwm", |fs| Ok(
+        crate::pseudofs::dev::pwm::pwm_class_dir_maker(fs.clone()).into()
+    )),
+];
 
-impl SimpleDirOps for ClassDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let names: &'static [&'static str] = &["drm", "graphics", "input", "pwm"];
-        Box::new(names.iter().copied().map(Cow::Borrowed))
+const DRM_CLASS: &[StaticEntry<Arc<SimpleFs>>] = &[
+    sysfs_entry!("card0", |fs| class_link(fs, gpu_present(), "drm/card0")),
+    sysfs_entry!("renderD128", |fs| class_link(
+        fs,
+        gpu_present(),
+        "drm/renderD128"
+    )),
+];
+
+const GRAPHICS_CLASS: &[StaticEntry<Arc<SimpleFs>>] = &[sysfs_entry!("fb0", |fs| class_link(
+    fs,
+    framebuffer_present(),
+    "graphics/fb0"
+))];
+
+fn class_link(fs: &Arc<SimpleFs>, available: bool, device: &'static str) -> VfsResult<NodeOpsMux> {
+    if !available {
+        return Err(VfsError::NotFound);
     }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        Ok(NodeOpsMux::Dir(match name {
-            "drm" => {
-                let names = if gpu_present() {
-                    &["card0", "renderD128"][..]
-                } else {
-                    &[]
-                };
-                SimpleDir::new_maker(
-                    fs.clone(),
-                    Arc::new(ClassSubsystemDir::new(fs, "drm", names)),
-                )
-            }
-            "graphics" => {
-                let names = if framebuffer_present() {
-                    &["fb0"][..]
-                } else {
-                    &[]
-                };
-                SimpleDir::new_maker(
-                    fs.clone(),
-                    Arc::new(ClassSubsystemDir::new(fs, "graphics", names)),
-                )
-            }
-            "input" => SimpleDir::new_maker(fs.clone(), Arc::new(InputClassDir { fs })),
-            "pwm" => crate::pseudofs::dev::pwm::pwm_class_dir_maker(fs),
-            _ => return Err(VfsError::NotFound),
-        }))
-    }
-}
-
-/// `/sys/class/<subsystem>/<name>` — every entry is a symlink into
-/// `/sys/devices/virtual/<subsystem>/...`.
-struct ClassSubsystemDir {
-    fs: Arc<SimpleFs>,
-    subsystem: &'static str,
-    names: Vec<&'static str>,
-}
-
-impl ClassSubsystemDir {
-    fn new(fs: Arc<SimpleFs>, subsystem: &'static str, names: &[&'static str]) -> Self {
-        Self {
-            fs,
-            subsystem,
-            names: names.to_vec(),
-        }
-    }
-}
-
-impl SimpleDirOps for ClassSubsystemDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(self.names.iter().copied().map(Cow::Borrowed))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        if !self.names.contains(&name) {
-            return Err(VfsError::NotFound);
-        }
-        let target = format!("../../devices/virtual/{}/{}", self.subsystem, name);
-        Ok(SimpleSymlink::new(self.fs.clone(), move || Ok(target.clone())).into())
-    }
+    Ok(sysfs_link(fs.clone(), move || {
+        Ok(format!("../../devices/virtual/{device}"))
+    })
+    .into())
 }
 
 /// `/sys/class/input/event<N>` — symlinks based on how many evdev devices
@@ -285,7 +292,7 @@ impl SimpleDirOps for InputClassDir {
             return Err(VfsError::NotFound);
         }
         let target = format!("../../devices/virtual/input/input{n}/event{n}");
-        Ok(SimpleSymlink::new(self.fs.clone(), move || Ok(target.clone())).into())
+        Ok(sysfs_link(self.fs.clone(), move || Ok(target.clone())).into())
     }
 }
 
@@ -401,9 +408,14 @@ impl SimpleDirOps for EventSourceDevicesDir {
         let fs = self.fs.clone();
         #[cfg(target_arch = "aarch64")]
         if let Some((ty, cluster)) = hw_pmu_source(name) {
-            return Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-                fs.clone(),
-                Arc::new(HwPmuDeviceDir { fs, ty, cluster }),
+            return Ok(NodeOpsMux::Dir(sysfs_directory(
+                &fs,
+                HwPmuDeviceDir {
+                    fs: fs.clone(),
+                    ty,
+                    cluster,
+                },
+                HW_PMU_ATTRIBUTES,
             )));
         }
         let ty = PERF_EVENT_SOURCES
@@ -411,9 +423,10 @@ impl SimpleDirOps for EventSourceDevicesDir {
             .find(|(n, _)| *n == name)
             .map(|(_, t)| *t)
             .ok_or(VfsError::NotFound)?;
-        Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(EventSourceDeviceDir { fs: fs.clone(), ty }),
+        Ok(NodeOpsMux::Dir(sysfs_directory(
+            &fs,
+            EventSourceDeviceDir { fs: fs.clone(), ty },
+            EVENT_SOURCE_ATTRIBUTES,
         )))
     }
 }
@@ -431,71 +444,42 @@ struct HwPmuDeviceDir {
 }
 
 #[cfg(target_arch = "aarch64")]
-impl SimpleDirOps for HwPmuDeviceDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(
-            ["type", "cpus", "format", "events"]
-                .into_iter()
-                .map(Cow::Borrowed),
+const HW_PMU_ATTRIBUTES: &[StaticEntry<HwPmuDeviceDir>] = &[
+    sysfs_entry!("type", |device| {
+        let body = format!("{}\n", device.ty);
+        Ok(sysfs_file(device.fs.clone(), move || Ok(body.clone())).into())
+    }),
+    sysfs_entry!("cpus", |device| {
+        let cluster = device.cluster;
+        Ok(sysfs_file(device.fs.clone(), move || {
+            Ok(crate::perf::percpu::cpu_list(cluster))
+        })
+        .into())
+    }),
+    sysfs_entry!("format", |device| {
+        let fs = &device.fs;
+        Ok(sysfs_directory(fs, fs.clone(), HW_PMU_FORMAT).into())
+    }),
+    sysfs_entry!("events", |device| {
+        let fs = &device.fs;
+        Ok(SimpleDir::new_maker(
+            fs.clone(),
+            Arc::new(HwPmuEventsDir {
+                fs: fs.clone(),
+                cluster: device.cluster,
+            }),
         )
-    }
+        .into())
+    }),
+];
 
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        match name {
-            // The dynamic perf type `perf` puts in `perf_event_attr.type`; the
-            // dispatcher routes it to the hardware-PMU backend.
-            "type" => {
-                let body = format!("{}\n", self.ty);
-                Ok(SimpleFile::new_regular(fs, move || Ok(body.clone())).into())
-            }
-            "cpus" => {
-                let cluster = self.cluster;
-                Ok(
-                    SimpleFile::new_regular(fs, move || Ok(crate::perf::percpu::cpu_list(cluster)))
-                        .into(),
-                )
-            }
-            "format" => Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-                fs.clone(),
-                Arc::new(HwPmuFormatDir { fs }),
-            ))),
-            "events" => Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-                fs.clone(),
-                Arc::new(HwPmuEventsDir {
-                    fs,
-                    cluster: self.cluster,
-                }),
-            ))),
-            _ => Err(VfsError::NotFound),
-        }
-    }
-}
-
-/// `/sys/bus/event_source/devices/armv8_pmuv3_0/format/` — declares the bit
-/// layout of `perf_event_attr.config`. `perf` parses `event=config:0-15` to
-/// learn that the event number it looks up under `events/` belongs in bits
-/// `0..=15` of `config`, exactly where [`crate::perf::hw::perf_event_open_hw`]
-/// reads it (`config & 0xFFFF`).
+/// `perf` reads this format to place the event number in config bits 0..=15.
 #[cfg(target_arch = "aarch64")]
-struct HwPmuFormatDir {
-    fs: Arc<SimpleFs>,
-}
-
-#[cfg(target_arch = "aarch64")]
-impl SimpleDirOps for HwPmuFormatDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(["event"].into_iter().map(Cow::Borrowed))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        match name {
-            "event" => Ok(SimpleFile::new_regular(fs, || Ok("config:0-15\n".to_owned())).into()),
-            _ => Err(VfsError::NotFound),
-        }
-    }
-}
+const HW_PMU_FORMAT: &[StaticEntry<Arc<SimpleFs>>] = &[sysfs_entry!("event", |fs| Ok(sysfs_file(
+    fs.clone(),
+    || Ok("config:0-15\n")
+)
+.into()))];
 
 /// `/sys/bus/event_source/devices/armv8_pmuv3_0/events/` — named event aliases.
 /// Each file `<name>` serves `"event=0xNN\n"`; `perf` substitutes the value
@@ -521,7 +505,7 @@ impl SimpleDirOps for HwPmuEventsDir {
         let fs = self.fs.clone();
         let event = hw_pmu_alias(self.cluster, name).ok_or(VfsError::NotFound)?;
         let body = format!("event={event:#04x}\n");
-        Ok(SimpleFile::new_regular(fs, move || Ok(body.clone())).into())
+        Ok(sysfs_file(fs, move || Ok(body.clone())).into())
     }
 }
 
@@ -571,41 +555,25 @@ impl EventSourceDeviceDir {
     }
 }
 
-impl SimpleDirOps for EventSourceDeviceDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        if self.supports_retprobe() {
-            Box::new(["type", "format"].into_iter().map(Cow::Borrowed))
+const EVENT_SOURCE_ATTRIBUTES: &[StaticEntry<EventSourceDeviceDir>] = &[
+    sysfs_entry!("type", |device| {
+        let body = format!("{}\n", device.ty);
+        Ok(sysfs_file(device.fs.clone(), move || Ok(body.clone())).into())
+    }),
+    // aya reads `format/retprobe` to learn the bit for kretprobe/uretprobe.
+    sysfs_entry!("format", |device| {
+        if device.supports_retprobe() {
+            Ok(event_source_probe_format(device.fs.clone()).into())
         } else {
-            Box::new(["type"].into_iter().map(Cow::Borrowed))
+            Err(VfsError::NotFound)
         }
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        match name {
-            "type" => {
-                let body = format!("{}\n", self.ty);
-                Ok(SimpleFile::new_regular(fs, move || Ok(body.clone())).into())
-            }
-            // `/sys/bus/event_source/devices/<k|u>probe/format/` — aya reads
-            // `format/retprobe` to learn which `config` bit selects the
-            // return-probe variant before `perf_event_open` for a kretprobe /
-            // uretprobe.
-            "format" if self.supports_retprobe() => {
-                Ok(NodeOpsMux::Dir(event_source_probe_format(fs)))
-            }
-            _ => Err(VfsError::NotFound),
-        }
-    }
-}
+    }),
+];
 
 fn event_source_probe_format(fs: Arc<SimpleFs>) -> DirMaker {
     let mut entries = DirSchema::new();
     // The return-probe flag occupies bit zero of the perf config word.
-    entries.add(
-        "retprobe",
-        SimpleFile::new_regular(fs.clone(), || Ok("config:0\n")),
-    );
+    entries.add("retprobe", sysfs_file(fs.clone(), || Ok("config:0\n")));
     SimpleDir::new_maker(fs, Arc::new(entries))
 }
 
@@ -613,67 +581,37 @@ fn event_source_probe_format(fs: Arc<SimpleFs>) -> DirMaker {
 // /sys/devices
 // ========================================================================
 
-struct DevicesDir {
-    fs: Arc<SimpleFs>,
-}
+const DEVICES_ENTRIES: &[StaticEntry<Arc<SimpleFs>>] = &[
+    sysfs_entry!("platform", |fs| Ok(SimpleDir::new_maker(
+        fs.clone(),
+        Arc::new(PlatformBusDir { fs: fs.clone() }),
+    )
+    .into())),
+    sysfs_entry!("system", |fs| Ok(system_directory(fs.clone()).into())),
+    sysfs_entry!("virtual", |fs| Ok(sysfs_directory(
+        fs,
+        fs.clone(),
+        VIRTUAL_ENTRIES
+    )
+    .into())),
+    #[cfg(target_arch = "aarch64")]
+    sysfs_entry!(ARMV8_PMUV3_DEVICE, |fs| Ok(sysfs_directory(
+        fs,
+        fs.clone(),
+        CPU_PMU_ATTRIBUTES,
+    )
+    .into())),
+];
 
-impl SimpleDirOps for DevicesDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        #[cfg(target_arch = "aarch64")]
-        let pmu = core::iter::once(Cow::Borrowed(ARMV8_PMUV3_DEVICE));
-        #[cfg(not(target_arch = "aarch64"))]
-        let pmu = core::iter::empty();
-        Box::new(
-            ["platform", "system", "virtual"]
-                .into_iter()
-                .map(Cow::Borrowed)
-                .chain(pmu),
-        )
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        Ok(NodeOpsMux::Dir(match name {
-            "platform" => SimpleDir::new_maker(fs.clone(), Arc::new(PlatformBusDir { fs })),
-            "system" => system_directory(fs),
-            "virtual" => SimpleDir::new_maker(fs.clone(), Arc::new(VirtualDir { fs })),
-            #[cfg(target_arch = "aarch64")]
-            ARMV8_PMUV3_DEVICE => SimpleDir::new_maker(fs.clone(), Arc::new(PmuDeviceDir { fs })),
-            _ => return Err(VfsError::NotFound),
-        }))
-    }
-}
-
-/// `/sys/devices/armv8_pmuv3_0/` — the ARM CPU PMU device node.
-///
-/// `perf record` reads `cpuid` (the raw MIDR_EL1, hex-encoded) to select the
-/// right `pmu-events` JSON map for the detected CPU microarchitecture.
+/// `perf record` uses the raw MIDR_EL1 to choose its microarchitectural event map.
 #[cfg(target_arch = "aarch64")]
-struct PmuDeviceDir {
-    fs: Arc<SimpleFs>,
-}
-
-#[cfg(target_arch = "aarch64")]
-impl SimpleDirOps for PmuDeviceDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(["cpuid"].into_iter().map(Cow::Borrowed))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        match name {
-            "cpuid" => Ok(SimpleFile::new_regular(self.fs.clone(), || {
-                // perf reads this to identify the CPU core and select a
-                // microarchitectural event map. Format is the raw MIDR_EL1
-                // as hex (no 0x prefix) — perf's filename__read_str reads
-                // until EOF and compares bytewise.
-                let midr = crate::perf::read_midr_el1();
-                Ok(alloc::format!("{midr:016x}\n"))
-            })
-            .into()),
-            _ => Err(VfsError::NotFound),
-        }
-    }
-}
+const CPU_PMU_ATTRIBUTES: &[StaticEntry<Arc<SimpleFs>>] = &[sysfs_entry!("cpuid", |fs| Ok(
+    sysfs_file(fs.clone(), || {
+        let midr = crate::perf::read_midr_el1();
+        Ok(format!("{midr:016x}\n"))
+    })
+    .into()
+))];
 
 fn system_directory(fs: Arc<SimpleFs>) -> DirMaker {
     let mut entries = DirSchema::new();
@@ -704,7 +642,7 @@ impl SimpleDirOps for SystemCpuDir {
         let fs = self.fs.clone();
         Ok(match name {
             "online" | "possible" | "present" => {
-                SimpleFile::new_regular(fs, || Ok(format!("{}\n", cpu_range_string()))).into()
+                sysfs_file(fs, || Ok(format!("{}\n", cpu_range_string()))).into()
             }
             _ => {
                 let cpu = name
@@ -724,7 +662,7 @@ fn cpu_directory(fs: Arc<SimpleFs>, cpu: usize) -> DirMaker {
     let mut entries = DirSchema::new();
     entries.add(
         "online",
-        SimpleFile::new_regular(fs.clone(), move || {
+        sysfs_file(fs.clone(), move || {
             Ok(if cpu < ax_runtime::hal::cpu_num() {
                 "1\n"
             } else {
@@ -735,7 +673,7 @@ fn cpu_directory(fs: Arc<SimpleFs>, cpu: usize) -> DirMaker {
     let mut identification = DirSchema::new();
     identification.add(
         "midr_el1",
-        SimpleFile::new_regular(fs.clone(), move || {
+        sysfs_file(fs.clone(), move || {
             let midr = crate::perf::cpu_midr(cpu);
             Ok(format!("{midr:016x}\n"))
         }),
@@ -760,48 +698,40 @@ fn cpu_range_string() -> String {
 
 /// `/sys/devices/virtual/` — one subdirectory per subsystem hosting
 /// "virtual" (non-bus) devices.
-struct VirtualDir {
-    fs: Arc<SimpleFs>,
-}
-
-impl SimpleDirOps for VirtualDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(["drm", "graphics", "input"].into_iter().map(Cow::Borrowed))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        Ok(NodeOpsMux::Dir(match name {
-            "drm" => {
-                let entries = if gpu_present() {
-                    &[
-                        ("card0", (DRM_MAJOR, 0), "dri/card0"),
-                        ("renderD128", (DRM_MAJOR, 128), "dri/renderD128"),
-                    ][..]
-                } else {
-                    &[]
-                };
-                SimpleDir::new_maker(
-                    fs.clone(),
-                    Arc::new(DeviceContainer::new(fs, "drm", entries)),
-                )
-            }
-            "graphics" => {
-                let entries = if framebuffer_present() {
-                    &[("fb0", (FB_MAJOR, 0), "fb0")][..]
-                } else {
-                    &[]
-                };
-                SimpleDir::new_maker(
-                    fs.clone(),
-                    Arc::new(DeviceContainer::new(fs, "graphics", entries)),
-                )
-            }
-            "input" => SimpleDir::new_maker(fs.clone(), Arc::new(InputDevicesDir { fs })),
-            _ => return Err(VfsError::NotFound),
-        }))
-    }
-}
+const VIRTUAL_ENTRIES: &[StaticEntry<Arc<SimpleFs>>] = &[
+    sysfs_entry!("drm", |fs| {
+        let entries = if gpu_present() {
+            &[
+                ("card0", (DRM_MAJOR, 0), "dri/card0"),
+                ("renderD128", (DRM_MAJOR, 128), "dri/renderD128"),
+            ][..]
+        } else {
+            &[]
+        };
+        Ok(SimpleDir::new_maker(
+            fs.clone(),
+            Arc::new(DeviceContainer::new(fs.clone(), "drm", entries)),
+        )
+        .into())
+    }),
+    sysfs_entry!("graphics", |fs| {
+        let entries = if framebuffer_present() {
+            &[("fb0", (FB_MAJOR, 0), "fb0")][..]
+        } else {
+            &[]
+        };
+        Ok(SimpleDir::new_maker(
+            fs.clone(),
+            Arc::new(DeviceContainer::new(fs.clone(), "graphics", entries)),
+        )
+        .into())
+    }),
+    sysfs_entry!("input", |fs| Ok(SimpleDir::new_maker(
+        fs.clone(),
+        Arc::new(InputDevicesDir { fs: fs.clone() }),
+    )
+    .into())),
+];
 
 /// Per-subsystem container under `/sys/devices/virtual/<subsystem>/`
 /// with a static list of children.
@@ -837,16 +767,17 @@ impl SimpleDirOps for DeviceContainer {
             .iter()
             .find(|(n, ..)| *n == name)
             .ok_or(VfsError::NotFound)?;
-        Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-            self.fs.clone(),
-            Arc::new(DeviceAttributesDir {
+        Ok(NodeOpsMux::Dir(sysfs_directory(
+            &self.fs,
+            DeviceAttributesDir {
                 fs: self.fs.clone(),
                 subsystem: self.subsystem,
                 name: name.to_owned(),
                 dev,
                 devname: devname.to_owned(),
                 parent_kind: ParentKind::ClassRoot,
-            }),
+            },
+            DEVICE_ATTRIBUTES,
         )))
     }
 }
@@ -911,7 +842,7 @@ impl SimpleDirOps for InputParentDir {
         let fs = self.fs.clone();
         let n = self.index;
         Ok(match name {
-            "uevent" => SimpleFile::new_regular(fs, move || {
+            "uevent" => sysfs_file(fs, move || {
                 let mut body = format!("PRODUCT=0/0/0/0\nNAME=\"starry-input{n}\"\n");
                 for tag in EVDEV_TAGS {
                     body.push_str(tag);
@@ -922,21 +853,20 @@ impl SimpleDirOps for InputParentDir {
             .into(),
             "name" => {
                 let body = format!("starry-input{n}\n");
-                SimpleFile::new_regular(fs, move || Ok(body.clone())).into()
+                sysfs_file(fs, move || Ok(body.clone())).into()
             }
-            "subsystem" => {
-                SimpleSymlink::new(fs, || Ok("../../../../class/input".to_owned())).into()
-            }
-            _ if name == format!("event{n}") => NodeOpsMux::Dir(SimpleDir::new_maker(
-                self.fs.clone(),
-                Arc::new(DeviceAttributesDir {
+            "subsystem" => sysfs_link(fs, || Ok("../../../../class/input".to_owned())).into(),
+            _ if name == format!("event{n}") => NodeOpsMux::Dir(sysfs_directory(
+                &self.fs,
+                DeviceAttributesDir {
                     fs: self.fs.clone(),
                     subsystem: "input",
                     name: name.to_owned(),
                     dev: (INPUT_MAJOR, EVDEV_MINOR_BASE + n),
                     devname: format!("input/event{n}"),
                     parent_kind: ParentKind::InputInputN,
-                }),
+                },
+                DEVICE_ATTRIBUTES,
             )),
             _ => return Err(VfsError::NotFound),
         })
@@ -960,81 +890,66 @@ struct DeviceAttributesDir {
     parent_kind: ParentKind,
 }
 
-impl SimpleDirOps for DeviceAttributesDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(
-            ["uevent", "dev", "name", "subsystem", "device"]
-                .into_iter()
-                .map(Cow::Borrowed),
-        )
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        Ok(match name {
-            "uevent" => {
-                let (major, minor) = self.dev;
-                let devname = self.devname.clone();
-                let subsystem = self.subsystem;
-                SimpleFile::new_regular(fs, move || {
-                    let mut buf = format!(
-                        "MAJOR={major}\nMINOR={minor}\nDEVNAME={devname}\nSUBSYSTEM={subsystem}\n"
-                    );
-                    // DRM devices need DRIVER= so Mesa's loader_get_driver_for_fd()
-                    // can match the device to a DRI driver for GBM.
-                    if subsystem == "drm"
-                        && let Some(identity) = gpu_identity()
-                    {
-                        buf.push_str("DRIVER=");
-                        buf.push_str(&identity.driver_name);
-                        buf.push('\n');
-                    }
-                    if subsystem == "input" && devname.starts_with("input/event") {
-                        for tag in EVDEV_TAGS {
-                            buf.push_str(tag);
-                            buf.push_str("=1\n");
-                        }
-                    }
-                    Ok(buf)
-                })
-                .into()
+const DEVICE_ATTRIBUTES: &[StaticEntry<DeviceAttributesDir>] = &[
+    sysfs_entry!("uevent", |device| {
+        let (major, minor) = device.dev;
+        let devname = device.devname.clone();
+        let subsystem = device.subsystem;
+        Ok(sysfs_file(device.fs.clone(), move || {
+            let mut buf =
+                format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={devname}\nSUBSYSTEM={subsystem}\n");
+            // DRM devices need DRIVER= so Mesa's loader_get_driver_for_fd()
+            // can match the device to a DRI driver for GBM.
+            if subsystem == "drm"
+                && let Some(identity) = gpu_identity()
+            {
+                buf.push_str("DRIVER=");
+                buf.push_str(&identity.driver_name);
+                buf.push('\n');
             }
-            "dev" => {
-                let (major, minor) = self.dev;
-                SimpleFile::new_regular(fs, move || Ok(format!("{major}:{minor}\n"))).into()
+            if subsystem == "input" && devname.starts_with("input/event") {
+                for tag in EVDEV_TAGS {
+                    buf.push_str(tag);
+                    buf.push_str("=1\n");
+                }
             }
-            "name" => {
-                let body = format!("{}\n", self.name);
-                SimpleFile::new_regular(fs, move || Ok(body.clone())).into()
-            }
-            "subsystem" => {
-                // /sys/class/<subsystem>, relative from the real devpath.
-                // ClassRoot   depth: devices/virtual/<subsystem>/<name>          → 3 ups.
-                // InputInputN depth: devices/virtual/input/inputN/eventN         → 4 ups.
-                let ups = match self.parent_kind {
-                    ParentKind::ClassRoot => "../../../..",
-                    ParentKind::InputInputN => "../../../../..",
-                };
-                let target = format!("{}/class/{}", ups, self.subsystem);
-                SimpleSymlink::new(fs, move || Ok(target.clone())).into()
-            }
-            "device" => {
-                // Point DRM and framebuffer nodes to their bound GPU. The
-                // parent exports the identity Mesa uses to select a driver.
-                let target = match (self.parent_kind, self.subsystem) {
-                    (ParentKind::ClassRoot, "drm") | (ParentKind::ClassRoot, "graphics") => {
-                        let identity = gpu_identity().ok_or(VfsError::NotFound)?;
-                        format!("../../../../devices/platform/{}", identity.device_name)
-                    }
-                    (ParentKind::ClassRoot, _) => "..".to_owned(),
-                    (ParentKind::InputInputN, _) => "..".to_owned(),
-                };
-                SimpleSymlink::new(fs, move || Ok(target.clone())).into()
-            }
-            _ => return Err(VfsError::NotFound),
+            Ok(buf)
         })
-    }
-}
+        .into())
+    }),
+    sysfs_entry!("dev", |device| {
+        let (major, minor) = device.dev;
+        Ok(sysfs_file(device.fs.clone(), move || Ok(format!("{major}:{minor}\n"))).into())
+    }),
+    sysfs_entry!("name", |device| {
+        let body = format!("{}\n", device.name);
+        Ok(sysfs_file(device.fs.clone(), move || Ok(body.clone())).into())
+    }),
+    sysfs_entry!("subsystem", |device| {
+        // /sys/class/<subsystem>, relative from the real devpath.
+        // ClassRoot   depth: devices/virtual/<subsystem>/<name>          → 3 ups.
+        // InputInputN depth: devices/virtual/input/inputN/eventN         → 4 ups.
+        let ups = match device.parent_kind {
+            ParentKind::ClassRoot => "../../../..",
+            ParentKind::InputInputN => "../../../../..",
+        };
+        let target = format!("{}/class/{}", ups, device.subsystem);
+        Ok(sysfs_link(device.fs.clone(), move || Ok(target.clone())).into())
+    }),
+    sysfs_entry!("device", |device| {
+        // Point DRM and framebuffer nodes to their bound GPU. The
+        // parent exports the identity Mesa uses to select a driver.
+        let target = match (device.parent_kind, device.subsystem) {
+            (ParentKind::ClassRoot, "drm") | (ParentKind::ClassRoot, "graphics") => {
+                let identity = gpu_identity().ok_or(VfsError::NotFound)?;
+                format!("../../../../devices/platform/{}", identity.device_name)
+            }
+            (ParentKind::ClassRoot, _) => "..".to_owned(),
+            (ParentKind::InputInputN, _) => "..".to_owned(),
+        };
+        Ok(sysfs_link(device.fs.clone(), move || Ok(target.clone())).into())
+    }),
+];
 
 // ========================================================================
 // /sys/devices/platform — parent-bus stubs.
@@ -1060,13 +975,14 @@ impl SimpleDirOps for PlatformBusDir {
             ("virtio-input", None) => "virtio-input".to_owned(),
             _ => return Err(VfsError::NotFound),
         };
-        Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-            self.fs.clone(),
-            Arc::new(PlatformDeviceDir {
+        Ok(NodeOpsMux::Dir(sysfs_directory(
+            &self.fs,
+            PlatformDeviceDir {
                 fs: self.fs.clone(),
                 driver,
                 identity,
-            }),
+            },
+            PLATFORM_ATTRIBUTES,
         )))
     }
 }
@@ -1077,71 +993,72 @@ struct PlatformDeviceDir {
     identity: Option<GpuIdentity>,
 }
 
-impl SimpleDirOps for PlatformDeviceDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let mut names: Vec<&'static str> = alloc::vec!["uevent", "subsystem"];
-        if let Some(identity) = &self.identity {
-            names.push("drm");
-            if matches!(&identity.bus, BusIdentity::Pci(_)) {
-                names.extend_from_slice(&[
-                    "vendor",
-                    "device",
-                    "subsystem_vendor",
-                    "subsystem_device",
-                    "revision",
-                    "class",
-                ]);
+const PLATFORM_ATTRIBUTES: &[StaticEntry<PlatformDeviceDir>] = &[
+    sysfs_entry!("uevent", |device| {
+        let driver = device.driver.clone();
+        let modalias = device
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.modalias.clone());
+        Ok(sysfs_file(device.fs.clone(), move || {
+            let mut body = format!("DRIVER={driver}\nSUBSYSTEM=platform\n");
+            if let Some(modalias) = &modalias {
+                body.push_str("MODALIAS=");
+                body.push_str(modalias);
+                body.push('\n');
             }
-        }
-        Box::new(names.into_iter().map(Cow::Borrowed))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        Ok(match name {
-            "uevent" => {
-                let driver = self.driver.clone();
-                let modalias = self
-                    .identity
-                    .as_ref()
-                    .and_then(|identity| identity.modalias.clone());
-                SimpleFile::new_regular(fs, move || {
-                    let mut body = format!("DRIVER={driver}\nSUBSYSTEM=platform\n");
-                    if let Some(modalias) = &modalias {
-                        body.push_str("MODALIAS=");
-                        body.push_str(modalias);
-                        body.push('\n');
-                    }
-                    Ok(body)
-                })
-                .into()
-            }
-            "subsystem" => SimpleSymlink::new(fs, || Ok("../../../bus/platform".to_owned())).into(),
-            "vendor" | "device" | "subsystem_vendor" | "subsystem_device" | "revision"
-            | "class" => {
-                let pci = match self.identity.as_ref().map(|identity| &identity.bus) {
-                    Some(BusIdentity::Pci(pci)) => pci,
-                    _ => return Err(VfsError::NotFound),
-                };
-                let value = match name {
-                    "vendor" => format!("0x{:04x}\n", pci.vendor),
-                    "device" => format!("0x{:04x}\n", pci.device),
-                    "subsystem_vendor" => format!("0x{:04x}\n", pci.subsystem_vendor),
-                    "subsystem_device" => format!("0x{:04x}\n", pci.subsystem_device),
-                    "revision" => format!("0x{:02x}\n", pci.revision),
-                    "class" => format!("0x{:06x}\n", pci.class),
-                    _ => unreachable!(),
-                };
-                SimpleFile::new_regular(fs, move || Ok(value.clone())).into()
-            }
-            // libdrm `drmNodeIsDRM` stat's `/sys/dev/char/<maj>:<min>/device/drm`
-            // to decide a node is a DRM node. Without this dir, drmGetDevice2
-            // fails with -EINVAL → EGL device enumeration empty → gbm device
-            // creation fails.
-            "drm" if self.identity.is_some() => platform_drm_directory(fs).into(),
-            _ => return Err(VfsError::NotFound),
+            Ok(body)
         })
-    }
+        .into())
+    }),
+    sysfs_entry!("subsystem", |device| Ok(sysfs_link(
+        device.fs.clone(),
+        || Ok("../../../bus/platform"),
+    )
+    .into())),
+    // libdrm stats this directory to recognize that the device is DRM.
+    sysfs_entry!("drm", |device| {
+        if device.identity.is_some() {
+            Ok(platform_drm_directory(device.fs.clone()).into())
+        } else {
+            Err(VfsError::NotFound)
+        }
+    }),
+    sysfs_entry!("vendor", |device| pci_attribute(device, |pci| format!(
+        "0x{:04x}\n",
+        pci.vendor
+    ))),
+    sysfs_entry!("device", |device| pci_attribute(device, |pci| format!(
+        "0x{:04x}\n",
+        pci.device
+    ))),
+    sysfs_entry!("subsystem_vendor", |device| pci_attribute(
+        device,
+        |pci| format!("0x{:04x}\n", pci.subsystem_vendor)
+    )),
+    sysfs_entry!("subsystem_device", |device| pci_attribute(
+        device,
+        |pci| format!("0x{:04x}\n", pci.subsystem_device)
+    )),
+    sysfs_entry!("revision", |device| pci_attribute(device, |pci| format!(
+        "0x{:02x}\n",
+        pci.revision
+    ))),
+    sysfs_entry!("class", |device| pci_attribute(device, |pci| format!(
+        "0x{:06x}\n",
+        pci.class
+    ))),
+];
+
+fn pci_attribute(
+    device: &PlatformDeviceDir,
+    render: impl FnOnce(&PciIdentity) -> String,
+) -> VfsResult<NodeOpsMux> {
+    let Some(BusIdentity::Pci(pci)) = device.identity.as_ref().map(|identity| &identity.bus) else {
+        return Err(VfsError::NotFound);
+    };
+    let body = render(pci);
+    Ok(sysfs_file(device.fs.clone(), move || Ok(body.clone())).into())
 }
 
 /// DRM children of the currently bound GPU's sysfs parent.
@@ -1151,10 +1068,7 @@ fn platform_drm_directory(fs: Arc<SimpleFs>) -> DirMaker {
         ("card0", "../../../virtual/drm/card0"),
         ("renderD128", "../../../virtual/drm/renderD128"),
     ] {
-        entries.add(
-            name,
-            SimpleSymlink::new(fs.clone(), move || Ok(target.to_owned())),
-        );
+        entries.add(name, sysfs_link(fs.clone(), move || Ok(target.to_owned())));
     }
     SimpleDir::new_maker(fs, Arc::new(entries))
 }

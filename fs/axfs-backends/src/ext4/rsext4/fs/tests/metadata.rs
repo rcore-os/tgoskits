@@ -136,33 +136,40 @@ fn negative_directory_cache_follows_create_link_symlink_and_unlink() {
 
 #[test]
 fn negative_directory_cache_is_revalidated_through_a_renamed_open_directory() {
-    let (_, root, _) = super::sync_policy::background_mount();
-    let original = root
-        .create(
-            "original",
-            CreateSpec::Directory,
-            CreateAttr::new(NodePermission::default(), 0, 0),
-        )
-        .unwrap();
-    root.rename("original", &root, "renamed").unwrap();
-    let renamed = root.lookup_no_follow("renamed").unwrap();
-    assert!(!original.entry().ptr_eq(renamed.entry()));
-    assert_eq!(original.inode(), renamed.inode());
-    assert!(matches!(
-        original.lookup_no_follow("created"),
-        Err(VfsError::NotFound)
-    ));
-    let created = renamed
-        .create(
-            "created",
-            CreateSpec::Regular,
-            CreateAttr::new(NodePermission::default(), 0, 0),
-        )
-        .unwrap();
-    assert_eq!(
-        original.lookup_no_follow("created").unwrap().inode(),
-        created.inode()
-    );
+    for ordered_names in [false, true] {
+        let (_, root, _) = super::sync_policy::background_mount_with_ordering(ordered_names);
+        let original = root
+            .create(
+                "original",
+                CreateSpec::Directory,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        root.rename("original", &root, "renamed").unwrap();
+        let renamed = root.lookup_no_follow("renamed").unwrap();
+        assert_eq!(original.ptr_eq(&renamed), ordered_names);
+        assert_eq!(original.inode(), renamed.inode());
+        assert!(matches!(
+            root.lookup_no_follow("original"),
+            Err(VfsError::NotFound)
+        ));
+        assert!(matches!(
+            original.lookup_no_follow("created"),
+            Err(VfsError::NotFound)
+        ));
+        let created = renamed
+            .create(
+                "created",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        let visible = original.lookup_no_follow("created").unwrap();
+        assert_eq!(visible.inode(), created.inode());
+        if ordered_names {
+            assert!(visible.ptr_eq(&created));
+        }
+    }
 }
 
 #[test]
@@ -322,4 +329,53 @@ fn hardlink_metadata_updates_remain_visible_without_global_lock_after_unlink() {
         assert_eq!(metadata.size, 7);
         assert_eq!(location.len(), Ok(7));
     }
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn scoped_create_follows_the_retained_ordinary_ext4_link() {
+    use core::ops::ControlFlow;
+
+    use ax_fs_ng::{FsContext, ResolveFlags, file::OpenOptions};
+    use axfs_ng_vfs::AllowAllPolicy;
+
+    let (_, root, _) = super::sync_policy::background_mount();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let directory = root
+        .create("directory", CreateSpec::Directory, attr)
+        .unwrap();
+    root.create(
+        "alias",
+        CreateSpec::Symlink {
+            target: "directory",
+        },
+        attr,
+    )
+    .unwrap();
+    let context = FsContext::new(root.clone())
+        .unwrap()
+        .with_dirfd(root)
+        .unwrap();
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).direct(true);
+    let ControlFlow::Continue((opened, created)) = options
+        .open_with_options_and_status(
+            &context,
+            "alias/file",
+            &AllowAllPolicy,
+            ResolveFlags::BENEATH,
+            &mut ax_fs_ng::DefaultLinkResolver as &mut dyn ax_fs_ng::LinkResolver,
+        )
+        .unwrap();
+    let file = opened.into_file().unwrap();
+    assert!(
+        created
+            && file
+                .location()
+                .ptr_eq(&directory.lookup_no_follow("file").unwrap())
+    );
+    assert_eq!(file.write_at(b"native".as_slice(), 0), Ok(6));
+    let mut bytes = [0; 6];
+    assert_eq!(file.read_at(&mut bytes[..], 0), Ok(6));
+    assert_eq!(&bytes, b"native");
 }

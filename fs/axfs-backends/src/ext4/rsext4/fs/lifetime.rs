@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 
 use axfs_ng_vfs::VfsResult;
-use rsext4::InodeNumber;
+use rsext4::{CreateEffect, FileName, FilePermissions, InodeNumber, MutationContext};
 
 use super::{AccessGate, Ext4Filesystem, Ext4State, into_vfs_err, namespace::NamespaceChange};
 
@@ -23,6 +23,23 @@ pub(crate) struct InodeLifetime {
 pub(crate) struct LocatedInode {
     pub(crate) lifetime: InodeLifetime,
     pub(crate) file_type: rsext4::DirectoryEntryType,
+}
+
+/// Kept outside generic retry errors so a published/uncertain name is terminal.
+pub(crate) struct RetainedRegularCreate<'a> {
+    pub(crate) effect: CreateEffect<'a>,
+    pub(crate) lifetime: Option<VfsResult<InodeLifetime>>,
+    pub(crate) completion: VfsResult<()>,
+}
+
+impl<'a> RetainedRegularCreate<'a> {
+    fn failed(effect: CreateEffect<'a>, error: axfs_ng_vfs::VfsError) -> Self {
+        Self {
+            effect,
+            lifetime: None,
+            completion: Err(error),
+        }
+    }
 }
 
 impl Ext4State {
@@ -54,6 +71,22 @@ impl Ext4State {
             access,
         }
     }
+
+    /// Retain a proven allocation, without turning pin failure into absence.
+    fn try_retain_created_inode(
+        &mut self,
+        filesystem: &Arc<Ext4Filesystem>,
+        number: InodeNumber,
+    ) -> rsext4::Ext4Result<InodeLifetime> {
+        #[cfg(test)]
+        super::tests::observe_create_pin()?;
+        if self.lifetimes.live_refs.get(&number) == Some(&usize::MAX) {
+            return Err(rsext4::Ext4Error::overflow().with_operation("create:pin_reference"));
+        }
+        // State ownership excludes refcount changes between the check and pin.
+        // Existing allocator OOM remains aborting, not a recoverable error.
+        Ok(self.retain_inode(filesystem, number))
+    }
 }
 
 impl InodeLifetime {
@@ -82,6 +115,97 @@ impl InodeLifetime {
                 .map_err(into_vfs_err)?
             {
                 return Ok(value);
+            }
+        }
+    }
+
+    /// Exact regular-create path. Only proven absence/restoration may enter
+    /// journal-pressure replay. Installed/Unknown never become retry errors.
+    pub(crate) fn create_regular_with_effect<'a>(
+        &self,
+        context: MutationContext,
+        name: FileName<'a>,
+        permissions: FilePermissions,
+    ) -> RetainedRegularCreate<'a> {
+        use super::mutation::MutationAttempt;
+
+        let filesystem = &self.filesystem;
+        let _admission = match filesystem.admission.enter() {
+            Ok(admission) => admission,
+            Err(error) => {
+                return RetainedRegularCreate::failed(
+                    CreateEffect::NotInstalled,
+                    into_vfs_err(error),
+                );
+            }
+        };
+        loop {
+            let mut effect = CreateEffect::NotInstalled;
+            let attempt = {
+                let _namespace = match filesystem
+                    .namespace
+                    .change(self.number, NamespaceChange::Directory)
+                {
+                    Ok(namespace) => namespace,
+                    Err(error) => return RetainedRegularCreate::failed(effect, error),
+                };
+                filesystem.attempt_admitted_mutation(|state| {
+                    state.ensure_linked_parent(self.number)?;
+                    let outcome = state.ext4.create_regular_file_with_effect(
+                        context,
+                        self.number,
+                        name,
+                        permissions,
+                    );
+                    effect = outcome.effect;
+                    match effect {
+                        CreateEffect::Installed(entry) => {
+                            // The authoritative create result and allocation
+                            // pin share the namespace/state owner interval.
+                            let lifetime = state
+                                .try_retain_created_inode(filesystem, entry.inode)
+                                .map_err(into_vfs_err);
+                            Ok(RetainedRegularCreate {
+                                effect,
+                                lifetime: Some(lifetime),
+                                completion: outcome.completion.map(|_| ()).map_err(into_vfs_err),
+                            })
+                        }
+                        CreateEffect::Unknown(_) => Ok(RetainedRegularCreate::failed(
+                            effect,
+                            outcome
+                                .completion
+                                .err()
+                                .map(into_vfs_err)
+                                .unwrap_or(axfs_ng_vfs::VfsError::BadState),
+                        )),
+                        CreateEffect::NotInstalled | CreateEffect::RolledBack(_) => {
+                            // This is the only core result admitted to the
+                            // existing typed journal-progress retry protocol.
+                            Err(outcome.completion.err().unwrap_or_else(|| {
+                                rsext4::Ext4Error::corrupted()
+                                    .with_operation("create:missing_effect")
+                            }))
+                        }
+                    }
+                })
+            };
+            // No namespace or mount guard survives into recovery, pin drop,
+            // device completion, or the caller's VFS wrapper construction.
+            match attempt {
+                MutationAttempt::Finished(Ok(outcome)) => {
+                    if outcome.completion.is_err() {
+                        filesystem.persist_latched_abort();
+                    }
+                    return outcome;
+                }
+                attempt => match filesystem.finish_mutation_attempt(attempt) {
+                    Ok(None) => {}
+                    Ok(Some(outcome)) => return outcome,
+                    Err(error) => {
+                        return RetainedRegularCreate::failed(effect, into_vfs_err(error));
+                    }
+                },
             }
         }
     }

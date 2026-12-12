@@ -2,10 +2,11 @@ use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use core::{
     ffi::c_int,
     hint::likely,
+    ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
+use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, ResolveFlags};
 use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
     NodeFlags, NodeType, PinnedLocation, VfsResult,
@@ -22,6 +23,7 @@ use crate::{
     device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmPtr},
+    pseudofs::StarryLinkResolver,
     sync::Mutex,
     task::{
         PidIdentity, PidNumber, current_pid_view, current_user_task,
@@ -32,33 +34,31 @@ use crate::{
 // FusionIO/directFS atomic-write toggle used by MySQL.
 const DFS_IOCTL_ATOMIC_WRITE_SET: u32 = 0x4004_9502;
 
-pub fn with_fs<R>(
-    dirfd: c_int,
-    f: impl FnOnce(&mut FsContext) -> StarryResult<R>,
-) -> StarryResult<R> {
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mut fs = fs_context.lock();
+pub fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&FsContext) -> StarryResult<R>) -> StarryResult<R> {
+    f(&fs_snapshot(dirfd)?)
+}
+
+/// Takes the context before invoking inode operations.
+pub(crate) fn current_fs_snapshot() -> FsContext {
+    let fs = ax_fs_ng::vfs::current_fs_context().lock().clone();
+    fs.with_link_resolver(crate::pseudofs::starry_link_resolver)
+}
+
+pub(crate) fn fs_snapshot(dirfd: c_int) -> StarryResult<FsContext> {
+    let fs = current_fs_snapshot();
     if dirfd == AT_FDCWD {
-        f(&mut fs)
+        Ok(fs)
     } else {
         let directory = Directory::from_fd(dirfd)?;
-        f(&mut fs.with_dirfd(directory.inner().clone())?)
+        Ok(fs.with_dirfd(super::path_identity::current_location(directory.inner()))?)
     }
 }
 
-/// Captures the pathname start and root before invoking inode operations.
 pub(crate) fn with_fs_snapshot<R>(
     dirfd: c_int,
     f: impl FnOnce(&FsContext) -> StarryResult<R>,
 ) -> StarryResult<R> {
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let fs = fs_context.lock().clone();
-    if dirfd == AT_FDCWD {
-        f(&fs)
-    } else {
-        let directory = Directory::from_fd(dirfd)?;
-        f(&fs.with_dirfd(directory.inner().clone())?)
-    }
+    f(&fs_snapshot(dirfd)?)
 }
 
 pub enum ResolveAtResult {
@@ -112,7 +112,26 @@ pub fn resolve_at_checked(
     check_search: impl Fn(&Location) -> VfsResult<()>,
 ) -> StarryResult<ResolveAtResult> {
     let check = |_: &FsContext, directory: &Location| check_search(directory);
-    resolve_at_with_search(dirfd, path, flags, Some(&check)).map(|(result, ..)| result)
+    resolve_at_with_search(dirfd, path, flags, Some(&check), AtTarget::Location)
+        .map(|(result, ..)| result)
+}
+
+/// Resolves a metadata target without reopening it, including terminal objects.
+pub(crate) fn resolve_at_metadata(
+    dirfd: c_int,
+    path: Option<&str>,
+    flags: u32,
+    check_search: impl Fn(&Location) -> VfsResult<()>,
+) -> StarryResult<ResolveAtResult> {
+    let check = |_: &FsContext, directory: &Location| check_search(directory);
+    resolve_at_with_search(dirfd, path, flags, Some(&check), AtTarget::Metadata)
+        .map(|(result, ..)| result)
+}
+
+#[derive(Clone, Copy)]
+enum AtTarget {
+    Location,
+    Metadata,
 }
 
 type SearchCheck<'a> = Option<&'a dyn Fn(&FsContext, &Location) -> VfsResult<()>>;
@@ -122,6 +141,7 @@ fn resolve_at_with_search(
     path: Option<&str>,
     flags: u32,
     search: SearchCheck<'_>,
+    target: AtTarget,
 ) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
     match path {
         Some("") | None => {
@@ -147,6 +167,22 @@ fn resolve_at_with_search(
             };
             with_fs_snapshot(dirfd, |fs| {
                 let boundary = fs.permission_boundary().cloned();
+                if matches!(target, AtTarget::Metadata) {
+                    let (result, searched) = fs.resolve_with_terminal(
+                        path,
+                        ResolveFlags::empty(),
+                        flags & AT_SYMLINK_NOFOLLOW == 0,
+                        &mut StarryLinkResolver,
+                        |directory| search.map_or(Ok(()), |check| check(fs, directory)),
+                    )?;
+                    let result = match result {
+                        ControlFlow::Continue(location) => ResolveAtResult::File(location),
+                        ControlFlow::Break(terminal) => {
+                            ResolveAtResult::Other(terminal.into_file_like())
+                        }
+                    };
+                    return Ok((result, boundary, searched));
+                }
                 if let Some(check) = search {
                     let (location, searched) = if flags & AT_SYMLINK_NOFOLLOW != 0 {
                         fs.resolve_no_follow_with_search_checked(path, |directory| {
@@ -173,7 +209,7 @@ pub fn resolve_at_with_boundary(
     path: Option<&str>,
     flags: u32,
 ) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
-    resolve_at_with_search(dirfd, path, flags, None)
+    resolve_at_with_search(dirfd, path, flags, None, AtTarget::Location)
 }
 
 /// Resolves an `*at` path with a credential-aware search check while retaining
@@ -184,7 +220,7 @@ pub fn resolve_at_with_boundary_checked(
     flags: u32,
     check_search: impl Fn(&FsContext, &Location) -> VfsResult<()>,
 ) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
-    resolve_at_with_search(dirfd, path, flags, Some(&check_search))
+    resolve_at_with_search(dirfd, path, flags, Some(&check_search), AtTarget::Location)
 }
 
 pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> StarryResult<ResolveAtResult> {

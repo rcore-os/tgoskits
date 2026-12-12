@@ -1,4 +1,5 @@
 use alloc::{borrow::Cow, boxed::Box, format, sync::Arc, vec::Vec};
+use core::time::Duration;
 
 use ax_lazyinit::LazyLock;
 use axfs_ng_vfs::{NodePermission, VfsError, VfsResult};
@@ -194,10 +195,20 @@ impl SimpleDirOps for PwmChipDir {
                     }),
                 ))
             }
-            "npwm" => Ok(SimpleFile::new_regular(self.fs.clone(), move || {
-                Ok(format!("{}\n", CHIPS[index].channels.lock().len()))
-            })
-            .into()),
+            "npwm" => {
+                let file = SimpleFile::new_regular(self.fs.clone(), move || {
+                    Ok(format!("{}\n", CHIPS[index].channels.lock().len()))
+                });
+                file.set_attrs(
+                    NodePermission::from_bits_truncate(0o444),
+                    0,
+                    0,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                );
+                Ok(file.into())
+            }
             _ => {
                 let channel = name
                     .strip_prefix("pwm")

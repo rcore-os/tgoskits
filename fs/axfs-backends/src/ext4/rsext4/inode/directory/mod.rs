@@ -5,8 +5,9 @@ use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
-    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, NodeType, Reference,
-    RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
+    FileExtentTarget as VfsFileExtentTarget, FileNode, InstalledEntry, NodeOps, NodeType,
+    Reference, RenameCommit, RenameOptions as VfsRenameOptions, UnlinkOutcome, VfsError, VfsResult,
+    WeakDirEntry,
 };
 use rsext4::{
     DeviceNumber, FileName, FilePermissions, InodeFlags, MutationContext, SpecialInodeKind,
@@ -20,6 +21,8 @@ use super::{
     Inode, LocatedInode, into_vfs_err,
 };
 
+mod create;
+pub use create::RegularCreateOutcome;
 mod cursor;
 use cursor::{
     core_to_vfs_directory_cursor, normalize_directory_cursor, vfs_to_core_directory_cursor,
@@ -32,6 +35,10 @@ struct Ext4DirectoryReadState {
 }
 
 impl DirNodeOps for Inode {
+    fn ordered_namespace(&self) -> Option<&Arc<axfs_ng_vfs::NamespaceMutex<()>>> {
+        self.fs().ordered_names.as_ref()
+    }
+
     fn negative_cache_generation(&self) -> VfsResult<Option<u64>> {
         // This mount owns exact-byte names and namespace mutation. Unsupported
         // casefold/encryption features are rejected by the core mount checks.
@@ -124,12 +131,41 @@ impl DirNodeOps for Inode {
 }
 
 impl DirMutOps for Inode {
+    fn prepare_namespace_retirement(&self) {
+        if self.fs().ordered_names.is_some() {
+            self.prune_namespace_orphans();
+        }
+    }
+
     fn create(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        self.create_with_outcome(name, spec, attr)?.into_result()
+    }
+
+    fn create_regular_with_outcome(
+        &self,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        attr: CreateAttr,
+    ) -> axfs_ng_vfs::CreateOutcome {
+        let outcome: super::RegularCreateOutcome<'_> = self.create_regular_with_effect(name, attr);
+        outcome.into_vfs_outcome()
+    }
+
+    fn create_with_outcome(
+        &self,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<InstalledEntry> {
+        if matches!(spec, CreateSpec::Regular) {
+            return self
+                .create_regular_with_outcome(name, attr)
+                .into_legacy_result();
+        }
         let name = name.as_str();
         let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
         let permissions = FilePermissions::new(attr.permission.bits()).map_err(into_vfs_err)?;
@@ -140,9 +176,7 @@ impl DirMutOps for Inode {
             .mutate_namespace(NamespaceChange::Directory, |state| {
                 let fs = &mut state.ext4;
                 let info = match spec {
-                    CreateSpec::Regular => {
-                        fs.create_regular_file(context, parent, raw_name, permissions)
-                    }
+                    CreateSpec::Regular => unreachable!("regular create uses its effect boundary"),
                     CreateSpec::Directory => {
                         fs.create_directory(context, parent, raw_name, permissions)
                     }
@@ -190,11 +224,17 @@ impl DirMutOps for Inode {
                 })
             })?;
         let entry = self.create_entry(info, name)?;
-        self.finish_directory_change()?;
-        Ok(entry)
+        Ok(InstalledEntry {
+            entry,
+            status: self.finish_directory_change(),
+        })
     }
 
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
+        self.link_with_outcome(name, node)?.into_result()
+    }
+
+    fn link_with_outcome(&self, name: &str, node: &DirEntry) -> VfsResult<InstalledEntry> {
         let target: Arc<Self> = node.downcast().map_err(|_| VfsError::InvalidInput)?;
         if !Arc::ptr_eq(self.fs(), target.fs()) {
             return Err(VfsError::CrossesDevices);
@@ -212,28 +252,30 @@ impl DirMutOps for Inode {
                 })
             })?;
         let entry = self.create_entry(info, name)?;
-        self.finish_directory_change()?;
-        Ok(entry)
+        Ok(InstalledEntry {
+            entry,
+            status: self.finish_directory_change(),
+        })
     }
 
     fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        #[cfg(feature = "vfs")]
-        {
-            // Release closed, clean cache owners before another orphan-chain
-            // mutation. Drop the state lock before pruning: the final cache
-            // owner may reap its inode when dropped.
-            let has_orphans = self.fs().lock().has_pending_reaps();
-            if has_orphans {
-                self.fs().cache.prune_unused();
-            }
+        self.unlink_with_outcome(name, is_dir).into_result()
+    }
+
+    fn unlink_with_outcome(&self, name: &str, is_dir: bool) -> UnlinkOutcome {
+        if self.fs().ordered_names.is_none() {
+            self.prune_namespace_orphans();
         }
-        let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
+        let raw_name = match FileName::new(name.as_bytes()) {
+            Ok(raw_name) => raw_name,
+            Err(error) => return UnlinkOutcome::Unchanged(into_vfs_err(error)),
+        };
         let scope = if is_dir {
             NamespaceChange::Topology
         } else {
             NamespaceChange::Directory
         };
-        let transition = self.lifetime.mutate_namespace(scope, |state| {
+        let committed = self.lifetime.mutate_namespace(scope, |state| {
             let info = state
                 .ext4
                 .lookup_child(self.number(), raw_name)?
@@ -254,9 +296,19 @@ impl DirMutOps for Inode {
             } else {
                 ZeroLinkTransition::None
             })
-        })?;
-        self.fs().finish_zero_link(transition)?;
-        self.finish_directory_change()
+        });
+        let transition = match committed {
+            Ok(transition) => transition,
+            Err(error) => return UnlinkOutcome::Unchanged(error),
+        };
+
+        // Removal is already committed. Cache marking, reap, or persistence
+        // failures change completion, never the observed namespace effect.
+        let completion = self
+            .fs()
+            .finish_zero_link(transition)
+            .and_then(|()| self.finish_directory_change());
+        UnlinkOutcome::Removed(completion)
     }
 
     fn rename(
@@ -266,12 +318,46 @@ impl DirMutOps for Inode {
         dst_name: &str,
         options: VfsRenameOptions,
     ) -> VfsResult<()> {
+        self.rename_with_effect(src_name, dst_dir, dst_name, options, |_| {})
+    }
+
+    fn rename_with_publication(
+        &self,
+        src_name: &str,
+        dst_dir: &DirNode,
+        dst_name: &str,
+        options: VfsRenameOptions,
+        publish: &mut dyn FnMut(RenameCommit),
+    ) -> VfsResult<Option<RenameCommit>> {
+        self.rename_with_effect(src_name, dst_dir, dst_name, options, publish)
+            .map(|()| None)
+    }
+}
+
+impl Inode {
+    fn prune_namespace_orphans(&self) {
         #[cfg(feature = "vfs")]
         {
+            // Global reclaim can drop owners of other filesystems. Do this
+            // before acquiring the ordered namespace gate, if any.
             let has_orphans = self.fs().lock().has_pending_reaps();
             if has_orphans {
                 self.fs().cache.prune_unused();
             }
+        }
+    }
+
+    /// Publish the live result before cleanup or persistence can fail.
+    pub(crate) fn rename_with_effect(
+        &self,
+        src_name: &str,
+        dst_dir: &DirNode,
+        dst_name: &str,
+        options: VfsRenameOptions,
+        mut publish: impl FnMut(RenameCommit),
+    ) -> VfsResult<()> {
+        if self.fs().ordered_names.is_none() {
+            self.prune_namespace_orphans();
         }
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::InvalidInput)?;
         if !Arc::ptr_eq(self.fs(), dst_dir.fs()) {
@@ -298,12 +384,24 @@ impl DirMutOps for Inode {
                     dst_name,
                     core_options,
                 )?;
-                Ok(
-                    match outcome.replaced.filter(|outcome| outcome.requires_reap()) {
-                        Some(outcome) => state.publish_zero_link_transition(outcome.inode),
-                        None => ZeroLinkTransition::None,
+                let transition = match outcome.replaced.filter(|outcome| outcome.requires_reap()) {
+                    Some(outcome) => state.publish_zero_link_transition(outcome.inode),
+                    None => ZeroLinkTransition::None,
+                };
+                // The successful transaction and the VFS cache edit are
+                // ordered by ext4's existing namespace exclusion.
+                publish(match outcome.effect {
+                    rsext4::RenameEffect::Unchanged => RenameCommit::Unchanged,
+                    rsext4::RenameEffect::Moved { source } => RenameCommit::Moved {
+                        source: source.as_u64(),
+                        replaced: outcome.replaced.map(|old| old.inode.as_u64()),
                     },
-                )
+                    rsext4::RenameEffect::Exchanged { source, target } => RenameCommit::Exchanged {
+                        source: source.as_u64(),
+                        target: target.as_u64(),
+                    },
+                });
+                Ok(transition)
             })?;
         self.fs().finish_zero_link(transition)?;
         if !self.fs().background_writeback_enabled()
@@ -314,9 +412,7 @@ impl DirMutOps for Inode {
         }
         Ok(())
     }
-}
 
-impl Inode {
     fn create_entry(&self, located: LocatedInode, name: &str) -> VfsResult<DirEntry> {
         let name = name.to_owned();
         let reference = Reference::new(

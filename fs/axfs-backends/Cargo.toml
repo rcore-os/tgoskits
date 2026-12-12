@@ -8,11 +8,11 @@ license.workspace = true
 
 [features]
 default = []
-memory = ["dep:axfs-ramfs", "dep:ax-fs-ng", "dep:axfs-ng-vfs"]
+memory = ["ax-fs-ng/native-resident", "dep:axfs-ramfs", "dep:ax-fs-ng", "dep:axfs-ng-vfs"]
 fat = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:chrono", "dep:fatfs", "dep:log", "dep:slab"]
 ext4 = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:rsext4", "dep:log"]
 vfs = ["ax-fs-ng?/vfs"]
-host-test = ["fat", "ext4", "memory", "ax-fs-ng/host-test", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
+host-test = ["fat", "ext4", "memory", "overlay", "ax-fs-ng/host-test", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
 overlay = ["dep:ax-fs-ng", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:log"]
 
 [dependencies]

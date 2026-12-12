@@ -56,10 +56,25 @@ impl Default for RenameOptions {
     }
 }
 
+/// The namespace transition committed by the core rename transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenameEffect {
+    #[default]
+    Unchanged,
+    Moved {
+        source: InodeNumber,
+    },
+    Exchanged {
+        source: InodeNumber,
+        target: InodeNumber,
+    },
+}
+
 /// Result of a rename that may have detached an existing target inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[must_use]
 pub struct RenameOutcome {
+    pub effect: RenameEffect,
     pub replaced: Option<UnlinkOutcome>,
 }
 
@@ -374,7 +389,10 @@ fn rename_replace<B: BlockIo>(
         (Some(target), Some(links)) => Some(publish_replacement_unlink(fs, device, target, links)?),
         _ => None,
     };
-    Ok(RenameOutcome { replaced })
+    Ok(RenameOutcome {
+        effect: RenameEffect::Moved { source: source.ino },
+        replaced,
+    })
 }
 
 fn exchange_parent_links(
@@ -494,7 +512,13 @@ fn rename_exchange<B: BlockIo>(
     )?;
     fs.touch_inode_ctime_for_link_change(device, source.ino)?;
     fs.touch_inode_ctime_for_link_change(device, target.ino)?;
-    Ok(RenameOutcome::default())
+    Ok(RenameOutcome {
+        effect: RenameEffect::Exchanged {
+            source: source.ino,
+            target: target.ino,
+        },
+        replaced: None,
+    })
 }
 
 fn prepare_rename<B: BlockIo>(

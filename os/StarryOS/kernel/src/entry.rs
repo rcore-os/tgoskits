@@ -3,7 +3,6 @@ use alloc::{
     sync::Arc,
 };
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
@@ -45,6 +44,26 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     // regardless of which GPU backend owns the device.
     crate::pseudofs::dev::init_drm_kapi();
 
+    ax_runtime::configure_unix_pathnames(|| {
+        use ax_runtime::UnixPathContext;
+        use axfs_ng_vfs::{CreateAttr, NodePermission, VfsError};
+
+        let task = crate::task::try_current_user_task().map_err(|_| VfsError::BadState)?;
+        let fs = crate::file::current_fs_snapshot();
+        let Some(current) = task else {
+            // Boot-time kernel sockets, including /dev/log, are trusted callers.
+            return Ok(UnixPathContext::Kernel(fs));
+        };
+        let thread = current.as_thread();
+        let cred = thread.cred();
+        let mode = NodePermission::from_bits_truncate((0o777 & !thread.proc_data.umask()) as _);
+        let create_attr = CreateAttr::new(mode, cred.fsuid, cred.fsgid);
+        Ok(UnixPathContext::User {
+            fs,
+            credentials: cred,
+            create_attr,
+        })
+    });
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();
@@ -55,7 +74,9 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
     let mut selected = None;
     for candidate in paths {
-        let Ok(loc) = current_fs_context().lock().resolve(candidate) else {
+        let Ok(loc) = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)
+            .and_then(|fs| Ok(fs.resolve(candidate)?))
+        else {
             continue;
         };
         let mut builder =

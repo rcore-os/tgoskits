@@ -8,7 +8,16 @@ use axfs_ng_vfs::{
 
 use super::*;
 
+mod create_effect;
 mod revalidation;
+
+pub(super) fn observe_create_device_write(block_id: u64, bytes: usize) -> BlockResult {
+    create_effect::observe_device_write(block_id, bytes)
+}
+
+pub(super) fn observe_create_pin() -> rsext4::Ext4Result<()> {
+    create_effect::observe_pin()
+}
 
 type FlushAction = Box<dyn FnOnce() -> BlockResult>;
 
@@ -161,6 +170,8 @@ fn unlink_and_rmdir_staging_release_both_namespace_scopes() {
 
 #[test]
 fn rename_replace_and_exchange_retain_current_successful_inodes() {
+    use axfs_ng_vfs::RenameCommit;
+
     for options in [RenameOptions::REPLACE, RenameOptions::EXCHANGE] {
         let (filesystem, root) = fixture();
         let source = create_file(&root, "source");
@@ -168,8 +179,17 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
         let directory = filesystem.root_dir();
         let probe = lookup_during_staging(&filesystem, &root);
 
-        root.rename("source", directory.as_dir().unwrap(), "target", options)
-            .unwrap();
+        let mut effect = None;
+        root.rename_with_effect(
+            "source",
+            directory.as_dir().unwrap(),
+            "target",
+            options,
+            |commit| {
+                assert!(effect.replace(commit).is_none());
+            },
+        )
+        .unwrap();
 
         probe.finish();
         assert_eq!(
@@ -180,6 +200,13 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
         );
         if options.exchange() {
             assert_eq!(
+                effect,
+                Some(RenameCommit::Exchanged {
+                    source: source.inode(),
+                    target: target.inode()
+                })
+            );
+            assert_eq!(
                 root.lookup(ValidatedName::parse("source").unwrap())
                     .unwrap()
                     .inode(),
@@ -187,6 +214,13 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
             );
             assert_eq!(target.metadata().unwrap().nlink, 1);
         } else {
+            assert_eq!(
+                effect,
+                Some(RenameCommit::Moved {
+                    source: source.inode(),
+                    replaced: Some(target.inode())
+                })
+            );
             assert_eq!(
                 root.lookup(ValidatedName::parse("source").unwrap())
                     .unwrap_err(),
