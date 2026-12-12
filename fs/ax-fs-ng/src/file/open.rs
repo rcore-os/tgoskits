@@ -290,9 +290,16 @@ impl OpenOptions {
                 FileBackend::new_direct(loc)
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
+                let preserve_privs = crate::os::current_has_setid_exemption();
                 backend.location().with_inode_lock(|guard| {
-                    super::handle::clear_file_privs_locked(backend.location(), guard)?;
-                    backend.set_len(0)?;
+                    if !preserve_privs {
+                        super::handle::clear_file_privs_locked(backend.location(), guard)?;
+                    }
+                    if preserve_privs {
+                        backend.set_len_preserving_privs(0)?;
+                    } else {
+                        backend.set_len(0)?;
+                    }
                     super::handle::touch_file_modified_time_locked(backend.location(), guard);
                     VfsResult::Ok(())
                 })?;

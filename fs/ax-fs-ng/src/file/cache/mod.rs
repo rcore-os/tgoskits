@@ -987,18 +987,41 @@ impl CachedFile {
         &self.location
     }
 
-    /// Clears set-id privilege bits, performs `operation` on `[offset, offset + len)`,
-    /// and updates `mtime` atomically under this inode's lock.
+    /// Clears set-id privilege bits (unless exempt via `CAP_FSETID` or pure
+    /// preallocation), performs `operation` on `[offset, offset + len)`, and
+    /// updates `mtime` atomically under this inode's lock.
     pub fn operate_range_clearing_privs(
         &self,
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
+        let is_allocate = matches!(operation, FileRangeOperation::Allocate(_));
+        let preserve_privs = crate::os::current_has_setid_exemption() || is_allocate;
         self.location.with_inode_lock(|guard| {
-            super::handle::clear_file_privs_locked(&self.location, guard)?;
-            self.operate_range(offset, len, operation)?;
-            super::handle::touch_file_modified_time_locked(&self.location, guard);
+            let old_len = if is_allocate {
+                Some(self.location.len()?)
+            } else {
+                None
+            };
+            if !preserve_privs {
+                super::handle::clear_file_privs_locked(&self.location, guard)?;
+            }
+            if preserve_privs {
+                self.operate_range_preserving_privs(offset, len, operation)?;
+            } else {
+                self.operate_range(offset, len, operation)?;
+            }
+            let should_touch_mtime = match operation {
+                FileRangeOperation::Allocate(axfs_ng_vfs::PreallocationMode::ExtendSize) => {
+                    offset.saturating_add(len) > old_len.unwrap_or(0)
+                }
+                FileRangeOperation::Allocate(axfs_ng_vfs::PreallocationMode::KeepSize) => false,
+                _ => true,
+            };
+            if should_touch_mtime {
+                super::handle::touch_file_modified_time_locked(&self.location, guard);
+            }
             Ok(())
         })
     }
@@ -1065,27 +1088,34 @@ impl CachedFile {
 }
 
 impl CacheIo {
-    fn resize_backing(&self, len: u64) -> VfsResult<()> {
+    fn resize_backing_with_privs(&self, len: u64, preserve_privs: bool) -> VfsResult<()> {
         match &self.resident_resize {
             Some(resize) => resize.set_len(len),
+            None if preserve_privs => self.file.set_len_preserving_privs(len),
             None => self.file.set_len(len),
         }
     }
 
-    fn operate_backing(
+    fn operate_backing_with_privs(
         &self,
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
+        preserve_privs: bool,
     ) -> VfsResult<()> {
         if self.resident_resize.is_none() {
-            return self.file.operate_range(offset, len, operation);
+            return if preserve_privs {
+                self.file
+                    .operate_range_preserving_privs(offset, len, operation)
+            } else {
+                self.file.operate_range(offset, len, operation)
+            };
         }
         use axfs_ng_vfs::{FileRangeOperation::*, PreallocationMode::*};
         match operation {
             Allocate(ExtendSize) | ZeroRange(ExtendSize) => {
                 let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-                self.resize_backing(self.shared.len().max(end))
+                self.resize_backing_with_privs(self.shared.len().max(end), preserve_privs)
             }
             PunchHole | ZeroRange(KeepSize) => Ok(()),
             Allocate(KeepSize) | CollapseRange | InsertRange => {
@@ -1511,6 +1541,7 @@ impl CacheIo {
         &self,
         mut buf: impl Read + IoBuf,
         offset: u64,
+        preserve_privs: bool,
         update: &mut update::CacheUpdateGuard<'_>,
     ) -> VfsResult<usize> {
         self.shared.ensure_writeback_owner_active()?;
@@ -1536,7 +1567,7 @@ impl CacheIo {
                         (end - page_start).min(PAGE_SIZE as u64) as usize,
                     )?;
                 }
-                self.resize_backing(end)?;
+                self.resize_backing_with_privs(end, preserve_privs)?;
                 self.shared.update_len_max(end);
                 self.shared.publish_mapping_epoch(next_epoch);
                 Ok(())
@@ -1580,21 +1611,22 @@ impl CacheIo {
 
     /// Writes `buf` to the file at `offset`.
     pub fn write_at(&self, buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.write_at_with_completion(buf, offset, |_| Ok(()))
+        self.write_at_with_completion_and_privs(buf, offset, false, |_| Ok(()))
     }
 
     /// Runs completion after releasing cache locks while retaining write admission.
-    pub(crate) fn write_at_with_completion(
+    pub(crate) fn write_at_with_completion_and_privs(
         &self,
         buf: impl Read + IoBuf,
         offset: u64,
+        preserve_privs: bool,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<usize> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let written = {
             let _layout = self.shared.mapping_layout_lock.lock();
             let mut update = self.shared.lock_for_update();
-            self.write_at_locked(buf, offset, &mut update)
+            self.write_at_locked(buf, offset, preserve_privs, &mut update)
         }?;
         complete(written)?;
         Ok(written)
@@ -1602,13 +1634,14 @@ impl CacheIo {
 
     /// Appends `buf` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        self.append_with_completion(buf, |_| Ok(()))
+        self.append_with_completion_and_privs(buf, false, |_| Ok(()))
     }
 
     /// Runs completion after releasing cache locks while retaining write admission.
-    pub(crate) fn append_with_completion(
+    pub(crate) fn append_with_completion_and_privs(
         &self,
         buf: impl Read + IoBuf,
+        preserve_privs: bool,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<(usize, u64)> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
@@ -1616,7 +1649,7 @@ impl CacheIo {
             let _layout = self.shared.mapping_layout_lock.lock();
             let mut update = self.shared.lock_for_update();
             let len = self.shared.len();
-            self.write_at_locked(buf, len, &mut update)
+            self.write_at_locked(buf, len, preserve_privs, &mut update)
                 .map(|written| (written, len + written as u64))
         }?;
         complete(written)?;

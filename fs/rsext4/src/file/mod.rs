@@ -53,7 +53,8 @@ pub use io::{
     read_inode_data_into, truncate, truncate_inode, zero_range_inode,
 };
 pub(crate) use io::{
-    finish_pending_truncate, recover_linked_truncate_inode, truncate_inode_for_reap,
+    finish_pending_truncate, operate_inode_range_with_privs, recover_linked_truncate_inode,
+    truncate_inode_for_reap,
 };
 pub use link::link;
 pub(crate) use link::link_inode_at;

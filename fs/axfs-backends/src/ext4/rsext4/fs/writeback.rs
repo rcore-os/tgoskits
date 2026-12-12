@@ -238,7 +238,16 @@ impl Ext4Filesystem {
         offset: u64,
         bytes: &[u8],
     ) -> Ext4Result<()> {
-        self.write_legacy_inode_with_policy(inode, offset, bytes, true)
+        self.write_legacy_inode_with_policy(inode, offset, bytes, true, true)
+    }
+
+    pub(crate) fn write_legacy_inode_preserving_privs(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Ext4Result<()> {
+        self.write_legacy_inode_with_policy(inode, offset, bytes, true, false)
     }
 
     pub(crate) fn write_legacy_inode_without_timestamps(
@@ -247,7 +256,7 @@ impl Ext4Filesystem {
         offset: u64,
         bytes: &[u8],
     ) -> Ext4Result<()> {
-        self.write_legacy_inode_with_policy(inode, offset, bytes, false)
+        self.write_legacy_inode_with_policy(inode, offset, bytes, false, false)
     }
 
     fn write_legacy_inode_with_policy(
@@ -256,6 +265,7 @@ impl Ext4Filesystem {
         offset: u64,
         bytes: &[u8],
         update_timestamps: bool,
+        clear_setid: bool,
     ) -> Ext4Result<()> {
         let _operation = self.admission.enter()?;
         let _commit = self.writeback.gate.lock();
@@ -266,7 +276,9 @@ impl Ext4Filesystem {
         }
         state.dirty = true;
         let result = if update_timestamps {
-            state.ext4.write_inode(inode, offset, bytes)
+            state
+                .ext4
+                .write_inode_with_privs(inode, offset, bytes, clear_setid)
         } else {
             state
                 .ext4

@@ -48,6 +48,9 @@ pub(crate) fn clear_file_privs_locked(
     location: &Location,
     guard: &InodeMetadataGuard<'_>,
 ) -> VfsResult<()> {
+    if crate::os::current_has_setid_exemption() {
+        return Ok(());
+    }
     if location.entry().clear_privs_override()? {
         return Ok(());
     }
@@ -254,18 +257,48 @@ impl File {
 
     /// Writes a number of bytes starting from a given offset.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        self.write_at_with_privs(src, offset, crate::os::current_has_setid_exemption())
+    }
+
+    /// Writes a number of bytes starting from a given offset while preserving
+    /// `S_ISUID` and executable `S_ISGID` bits (used for `CAP_FSETID` across
+    /// asynchronous workers and overlayfs delegation).
+    pub fn write_at_preserving_privs(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+    ) -> VfsResult<usize> {
+        self.write_at_with_privs(src, offset, true)
+    }
+
+    fn write_at_with_privs(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+        preserve_privs: bool,
+    ) -> VfsResult<usize> {
         let file = self.access(FileFlags::WRITE)?;
         if file.location().node_type() == NodeType::RegularFile && !src.is_empty() {
             file.location().with_inode_lock(|guard| {
-                clear_file_privs_locked(file.location(), guard)?;
-                let written = file.write_at(src, offset)?;
+                if !preserve_privs {
+                    clear_file_privs_locked(file.location(), guard)?;
+                }
+                let written = if preserve_privs {
+                    file.write_at_preserving_privs(src, offset)?
+                } else {
+                    file.write_at(src, offset)?
+                };
                 if written > 0 {
                     touch_file_modified_time_locked(file.location(), guard);
                 }
                 Ok(written)
             })
         } else {
-            let written = file.write_at(src, offset)?;
+            let written = if preserve_privs {
+                file.write_at_preserving_privs(src, offset)?
+            } else {
+                file.write_at(src, offset)?
+            };
             if written > 0 {
                 touch_file_modified_time_unlocked(file.location());
             }
@@ -275,16 +308,35 @@ impl File {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.set_len_with_privs(len, crate::os::current_has_setid_exemption())
+    }
+
+    /// Truncates or extends the file to `len` bytes while preserving set-id bits.
+    pub fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
+        self.set_len_with_privs(len, true)
+    }
+
+    fn set_len_with_privs(&self, len: u64, preserve_privs: bool) -> VfsResult<()> {
         let file = self.access(FileFlags::WRITE)?;
         if file.location().node_type() == NodeType::RegularFile {
             file.location().with_inode_lock(|guard| {
-                clear_file_privs_locked(file.location(), guard)?;
-                file.set_len(len)?;
+                if !preserve_privs {
+                    clear_file_privs_locked(file.location(), guard)?;
+                }
+                if preserve_privs {
+                    file.set_len_preserving_privs(len)?;
+                } else {
+                    file.set_len(len)?;
+                }
                 touch_file_modified_time_locked(file.location(), guard);
                 Ok(())
             })
         } else {
-            file.set_len(len)?;
+            if preserve_privs {
+                file.set_len_preserving_privs(len)?;
+            } else {
+                file.set_len(len)?;
+            }
             touch_file_modified_time_unlocked(file.location());
             Ok(())
         }
@@ -302,17 +354,85 @@ impl File {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
+        self.operate_range_with_privs(
+            offset,
+            len,
+            operation,
+            crate::os::current_has_setid_exemption(),
+        )
+    }
+
+    /// Applies a storage or mapping operation to a byte range while preserving
+    /// set-id bits.
+    pub fn operate_range_preserving_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        self.operate_range_with_privs(offset, len, operation, true)
+    }
+
+    fn operate_range_with_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+        preserve_privs: bool,
+    ) -> VfsResult<()> {
         let file = self.access(FileFlags::WRITE)?;
+        let is_allocate = matches!(operation, FileRangeOperation::Allocate(_));
+        // Aligned with Linux 7.2.10 `ext4_fallocate`: pure preallocation never
+        // clears set-id bits and only advances `mtime` when extending `i_size`.
+        let preserve_privs = preserve_privs || is_allocate;
         if file.location().node_type() == NodeType::RegularFile {
             file.location().with_inode_lock(|guard| {
-                clear_file_privs_locked(file.location(), guard)?;
-                file.operate_range(offset, len, operation)?;
-                touch_file_modified_time_locked(file.location(), guard);
+                let old_len = if is_allocate {
+                    Some(file.location().len()?)
+                } else {
+                    None
+                };
+                if !preserve_privs {
+                    clear_file_privs_locked(file.location(), guard)?;
+                }
+                if preserve_privs {
+                    file.operate_range_preserving_privs(offset, len, operation)?;
+                } else {
+                    file.operate_range(offset, len, operation)?;
+                }
+                let should_touch_mtime = match operation {
+                    FileRangeOperation::Allocate(PreallocationMode::ExtendSize) => {
+                        offset.saturating_add(len) > old_len.unwrap_or(0)
+                    }
+                    FileRangeOperation::Allocate(PreallocationMode::KeepSize) => false,
+                    _ => true,
+                };
+                if should_touch_mtime {
+                    touch_file_modified_time_locked(file.location(), guard);
+                }
                 Ok(())
             })
         } else {
-            file.operate_range(offset, len, operation)?;
-            touch_file_modified_time_unlocked(file.location());
+            let old_len = if is_allocate {
+                Some(file.location().len()?)
+            } else {
+                None
+            };
+            if preserve_privs {
+                file.operate_range_preserving_privs(offset, len, operation)?;
+            } else {
+                file.operate_range(offset, len, operation)?;
+            }
+            let should_touch_mtime = match operation {
+                FileRangeOperation::Allocate(PreallocationMode::ExtendSize) => {
+                    offset.saturating_add(len) > old_len.unwrap_or(0)
+                }
+                FileRangeOperation::Allocate(PreallocationMode::KeepSize) => false,
+                _ => true,
+            };
+            if should_touch_mtime {
+                touch_file_modified_time_unlocked(file.location());
+            }
             Ok(())
         }
     }
@@ -365,11 +485,19 @@ impl File {
             if !self.location().node_type().is_device()
                 && let Ok(f) = self.access(FileFlags::APPEND)
             {
+                let preserve_privs = crate::os::current_has_setid_exemption();
                 if f.location().node_type() == NodeType::RegularFile && !src.is_empty() {
                     f.location().with_inode_lock(|guard| {
-                        clear_file_privs_locked(f.location(), guard)
-                            .map_err(vfs_error_to_io_error)?;
-                        let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+                        if !preserve_privs {
+                            clear_file_privs_locked(f.location(), guard)
+                                .map_err(vfs_error_to_io_error)?;
+                        }
+                        let (written, new_size) = if preserve_privs {
+                            f.append_preserving_privs(src)
+                        } else {
+                            f.append(src)
+                        }
+                        .map_err(vfs_error_to_io_error)?;
                         if written != 0 {
                             *pos = new_size;
                             touch_file_modified_time_locked(f.location(), guard);
@@ -377,7 +505,12 @@ impl File {
                         Ok(written)
                     })
                 } else {
-                    let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+                    let (written, new_size) = if preserve_privs {
+                        f.append_preserving_privs(src)
+                    } else {
+                        f.append(src)
+                    }
+                    .map_err(vfs_error_to_io_error)?;
                     if written != 0 {
                         *pos = new_size;
                         touch_file_modified_time_unlocked(f.location());

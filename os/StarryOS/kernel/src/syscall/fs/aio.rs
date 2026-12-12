@@ -140,6 +140,7 @@ enum AioOperation {
         target: AioWriteTarget,
         offset: u64,
         data: Vec<u8>,
+        preserve_setid: bool,
     },
     Fsync {
         target: AioSyncTarget,
@@ -669,10 +670,14 @@ fn prepare_request(
                 VirtAddr::from(usize::try_from(cb.buf).map_err(|_| StarryError::BadAddress)?);
             let len = u64_to_usize(cb.nbytes)?;
             let data = read_user_region(&context.aspace, start, len)?;
+            // Capture CAP_FSETID from the submitting thread because `aio_worker`
+            // executes in a kernel worker thread without user credentials.
+            let preserve_setid = current.as_thread().cred().has_cap_fsetid();
             AioOperation::Write {
                 target: write_target_from_fd(fd)?,
                 offset: u64_to_offset(cb.offset)?,
                 data,
+                preserve_setid,
             }
         }
         IOCB_CMD_FSYNC => AioOperation::Fsync {
@@ -722,10 +727,12 @@ fn prepare_request(
                 MappingFlags::READ,
             )?;
             let data = read_user_segments(&context.aspace, &src)?;
+            let preserve_setid = current.as_thread().cred().has_cap_fsetid();
             AioOperation::Write {
                 target: write_target_from_fd(fd)?,
                 offset: u64_to_offset(cb.offset)?,
                 data,
+                preserve_setid,
             }
         }
         _ => return Err(StarryError::InvalidInput),
@@ -763,10 +770,24 @@ fn execute_read(
 }
 
 // Execute a positioned write to a regular file or memfd.
-fn execute_write(target: &AioWriteTarget, offset: u64, data: &[u8]) -> StarryResult<isize> {
+fn execute_write(
+    target: &AioWriteTarget,
+    offset: u64,
+    data: &[u8],
+    preserve_setid: bool,
+) -> StarryResult<isize> {
     match target {
-        AioWriteTarget::File(file) => Ok(file.inner().write_at(data, offset).map(|n| n as isize)?),
-        AioWriteTarget::Memfd(memfd) => memfd.write_at(data, offset).map(|n| n as isize),
+        AioWriteTarget::File(file) => {
+            let written = if preserve_setid {
+                file.inner().write_at_preserving_privs(data, offset)?
+            } else {
+                file.inner().write_at(data, offset)?
+            };
+            Ok(written as isize)
+        }
+        AioWriteTarget::Memfd(memfd) => memfd
+            .write_at_with_privs(data, offset, preserve_setid)
+            .map(|n| n as isize),
     }
 }
 
@@ -835,13 +856,15 @@ fn execute_request(context: &AioContext, request: &AioRequest) -> StarryResult<i
             target,
             offset,
             data,
+            preserve_setid,
         } => {
             debug!(
-                "execute_request: WRITE offset={}, len={}",
+                "execute_request: WRITE offset={}, len={}, preserve_setid={}",
                 offset,
-                data.len()
+                data.len(),
+                preserve_setid
             );
-            execute_write(target, *offset, data)
+            execute_write(target, *offset, data, *preserve_setid)
         }
         AioOperation::Fsync { target, data_only } => {
             debug!("execute_request: FSYNC data_only={}", data_only);

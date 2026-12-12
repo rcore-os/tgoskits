@@ -45,6 +45,13 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     // regardless of which GPU backend owns the device.
     crate::pseudofs::dev::init_drm_kapi();
 
+    ax_fs_ng::os::set_setid_exemption_checker(|| {
+        crate::task::try_current_user_task()
+            .ok()
+            .flatten()
+            .is_some_and(|task| task.as_thread().cred().has_cap_fsetid())
+    });
+
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();

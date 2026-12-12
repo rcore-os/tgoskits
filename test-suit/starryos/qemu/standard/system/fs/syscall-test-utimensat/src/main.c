@@ -85,6 +85,13 @@ struct open_how_abi {
 #define MADV_POPULATE_WRITE 23
 #endif
 
+#ifndef FALLOC_FL_KEEP_SIZE
+#define FALLOC_FL_KEEP_SIZE 0x01
+#endif
+#ifndef FALLOC_FL_PUNCH_HOLE
+#define FALLOC_FL_PUNCH_HOLE 0x02
+#endif
+
 #define AIO_IOCB_CMD_PWRITE 1
 
 struct aio_io_event_abi {
@@ -1257,6 +1264,252 @@ void test_aio_pwrite_setid_and_times(void)
 	TEST_DONE();
 }
 
+#if defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && \
+	defined(SYS_io_destroy)
+static int run_aio_pwrite_once(int fd, const char *payload, size_t len, int64_t offset)
+{
+	unsigned long ctx = 0;
+	if (syscall(SYS_io_setup, 4U, &ctx) != 0)
+		return errno == ENOSYS ? 77 : 12;
+
+	struct aio_iocb_abi cb;
+	memset(&cb, 0, sizeof(cb));
+	cb.aio_fildes = (uint32_t)fd;
+	cb.aio_lio_opcode = AIO_IOCB_CMD_PWRITE;
+	cb.aio_buf = (uint64_t)(uintptr_t)payload;
+	cb.aio_nbytes = len;
+	cb.aio_offset = offset;
+
+	struct aio_iocb_abi *cbs[1] = { &cb };
+	if (syscall(SYS_io_submit, ctx, 1L, cbs) != 1) {
+		syscall(SYS_io_destroy, ctx);
+		return 13;
+	}
+
+	struct aio_io_event_abi ev;
+	memset(&ev, 0, sizeof(ev));
+	if (syscall(SYS_io_getevents, ctx, 1L, 1L, &ev, NULL) != 1 || ev.res != (int64_t)len) {
+		syscall(SYS_io_destroy, ctx);
+		return 14;
+	}
+
+	if (syscall(SYS_io_destroy, ctx) != 0)
+		return 15;
+	return 0;
+}
+#endif
+
+static void run_unprivileged_mutation_and_check_cleared(const char *path, int kind)
+{
+	CHECK_RET(chmod(path, 04757), 0, "re-arm 04757 before unprivileged mutation");
+
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork unprivileged cap_fsetid child");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+		int wfd = open(path, O_RDWR);
+		if (wfd < 0)
+			_exit(11);
+		int rc = 0;
+		if (kind == 0) {
+			if (pwrite(wfd, "U", 1, 0) != 1)
+				rc = 21;
+		} else if (kind == 1) {
+			if (ftruncate(wfd, 8192) != 0)
+				rc = 22;
+		} else if (kind == 2) {
+			if (fallocate(wfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) != 0)
+				rc = 23;
+		} else if (kind == 3) {
+#if defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && \
+	defined(SYS_io_destroy)
+			rc = run_aio_pwrite_once(wfd, "UNPR", 4, 0);
+#endif
+		}
+		close(wfd);
+		_exit(rc);
+	}
+
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged cap_fsetid child");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged mutation succeeded");
+
+	struct stat st;
+	CHECK_RET(stat(path, &st), 0, "stat after unprivileged mutation");
+	CHECK((st.st_mode & S_ISUID) == 0,
+	      "unprivileged mutation did not clear S_ISUID");
+}
+
+static void check_cap_fsetid_exemption(const char *path, int check_ctime)
+{
+	unlink(path);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "create cap_fsetid test file");
+	char seed[8192];
+	memset(seed, 'S', sizeof(seed));
+	CHECK(write(fd, seed, sizeof(seed)) == (ssize_t)sizeof(seed),
+	      "seed cap_fsetid test file");
+	CHECK_RET(fchmod(fd, 04757), 0, "chmod 04757 for cap_fsetid test");
+
+	struct timespec old_ts[2];
+	time_t old_sec = time(NULL) - 60;
+	old_ts[0].tv_sec = old_sec;
+	old_ts[0].tv_nsec = 0;
+	old_ts[1].tv_sec = old_sec;
+	old_ts[1].tv_nsec = 0;
+	CHECK_RET(futimens(fd, old_ts), 0, "set baseline times for cap_fsetid test");
+
+	struct stat st_before;
+	CHECK_RET(fstat(fd, &st_before), 0, "fstat before root cap_fsetid mutations");
+	sleep(1);
+
+	/* Root (CAP_FSETID) retains S_ISUID on pwrite, ftruncate, PUNCH_HOLE, and AIO PWRITE. */
+	struct stat st;
+	CHECK(pwrite(fd, "R", 1, 0) == 1, "root pwrite");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after root pwrite");
+	CHECK((st.st_mode & S_ISUID) != 0, "root pwrite cleared S_ISUID despite CAP_FSETID");
+	CHECK(st.st_mtim.tv_sec > st_before.st_mtim.tv_sec, "root pwrite did not update mtime");
+	if (check_ctime) {
+		CHECK(st.st_ctim.tv_sec > st_before.st_ctim.tv_sec,
+		      "root pwrite did not update ctime");
+	}
+
+	CHECK_RET(ftruncate(fd, 6144), 0, "root ftruncate");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after root ftruncate");
+	CHECK((st.st_mode & S_ISUID) != 0, "root ftruncate cleared S_ISUID despite CAP_FSETID");
+
+	CHECK_RET(ftruncate(fd, 8192), 0, "root restore size before punch hole");
+	CHECK_RET(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096), 0,
+		  "root fallocate PUNCH_HOLE");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after root PUNCH_HOLE");
+	CHECK((st.st_mode & S_ISUID) != 0,
+	      "root fallocate PUNCH_HOLE cleared S_ISUID despite CAP_FSETID");
+
+#if defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && \
+	defined(SYS_io_destroy)
+	CHECK(run_aio_pwrite_once(fd, "ROOT", 4, 0) == 0, "root aio pwrite");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after root aio pwrite");
+	CHECK((st.st_mode & S_ISUID) != 0,
+	      "root aio pwrite cleared S_ISUID despite CAP_FSETID");
+#endif
+	CHECK_RET(close(fd), 0, "close root cap_fsetid fd");
+
+	/* Unprivileged uid=1000 strips S_ISUID on the same operations. */
+	run_unprivileged_mutation_and_check_cleared(path, 0);
+	run_unprivileged_mutation_and_check_cleared(path, 1);
+	run_unprivileged_mutation_and_check_cleared(path, 2);
+#if defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && \
+	defined(SYS_io_destroy)
+	run_unprivileged_mutation_and_check_cleared(path, 3);
+#endif
+
+	unlink(path);
+}
+
+void test_cap_fsetid_exemption(void)
+{
+	TEST_START("cap_fsetid_exemption");
+	check_cap_fsetid_exemption(TMPFILE, 0);
+	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
+	      "ext4 test dir not available for cap_fsetid test");
+	check_cap_fsetid_exemption(EXT4FILE, 1);
+	TEST_DONE();
+}
+
+void test_fallocate_allocate_semantics(void)
+{
+	TEST_START("fallocate_allocate_semantics");
+	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
+	      "ext4 test dir not available for fallocate allocate test");
+
+	unlink(EXT4FILE);
+	int fd = open(EXT4FILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "create ext4 fallocate allocate test file");
+	CHECK_RET(ftruncate(fd, 8192), 0, "ftruncate ext4 fallocate file to 8192");
+	CHECK_RET(fchmod(fd, 04757), 0, "chmod 04757 for ext4 fallocate allocate test");
+
+	struct timespec old_ts[2];
+	time_t old_sec = time(NULL) - 60;
+	old_ts[0].tv_sec = old_sec;
+	old_ts[0].tv_nsec = 0;
+	old_ts[1].tv_sec = old_sec;
+	old_ts[1].tv_nsec = 0;
+	CHECK_RET(futimens(fd, old_ts), 0, "set baseline times before fallocate");
+
+	struct stat st0;
+	CHECK_RET(fstat(fd, &st0), 0, "fstat baseline before fallocate");
+	sleep(1);
+
+	/* 1. FALLOC_FL_KEEP_SIZE preserves mtime and S_ISUID while advancing ctime. */
+	CHECK_RET(fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 4096), 0,
+		  "fallocate FALLOC_FL_KEEP_SIZE");
+	struct stat st1;
+	CHECK_RET(fstat(fd, &st1), 0, "fstat after FALLOC_FL_KEEP_SIZE");
+	CHECK(st1.st_size == 8192, "FALLOC_FL_KEEP_SIZE changed file size");
+	CHECK((st1.st_mode & S_ISUID) != 0, "FALLOC_FL_KEEP_SIZE cleared S_ISUID");
+	CHECK(st1.st_mtim.tv_sec == st0.st_mtim.tv_sec &&
+	      st1.st_mtim.tv_nsec == st0.st_mtim.tv_nsec,
+	      "FALLOC_FL_KEEP_SIZE modified mtime");
+	CHECK(st1.st_ctim.tv_sec > st0.st_ctim.tv_sec,
+	      "FALLOC_FL_KEEP_SIZE did not advance ctime");
+
+	sleep(1);
+
+	/* 2. Non-extending mode=0 preserves mtime and S_ISUID while advancing ctime. */
+	CHECK_RET(fallocate(fd, 0, 0, 4096), 0, "non-extending fallocate mode=0");
+	struct stat st2;
+	CHECK_RET(fstat(fd, &st2), 0, "fstat after non-extending fallocate mode=0");
+	CHECK(st2.st_size == 8192, "non-extending fallocate mode=0 changed file size");
+	CHECK((st2.st_mode & S_ISUID) != 0, "non-extending fallocate mode=0 cleared S_ISUID");
+	CHECK(st2.st_mtim.tv_sec == st0.st_mtim.tv_sec &&
+	      st2.st_mtim.tv_nsec == st0.st_mtim.tv_nsec,
+	      "non-extending fallocate mode=0 modified mtime");
+	CHECK(st2.st_ctim.tv_sec > st1.st_ctim.tv_sec,
+	      "non-extending fallocate mode=0 did not advance ctime");
+
+	sleep(1);
+
+	/* 3. Extending mode=0 advances both mtime and ctime while preserving S_ISUID. */
+	CHECK_RET(fallocate(fd, 0, 8192, 8192), 0, "extending fallocate mode=0");
+	struct stat st3;
+	CHECK_RET(fstat(fd, &st3), 0, "fstat after extending fallocate mode=0");
+	CHECK(st3.st_size == 16384, "extending fallocate mode=0 did not update size");
+	CHECK((st3.st_mode & S_ISUID) != 0, "extending fallocate mode=0 cleared S_ISUID");
+	CHECK(st3.st_mtim.tv_sec > st2.st_mtim.tv_sec,
+	      "extending fallocate mode=0 did not advance mtime");
+	CHECK(st3.st_ctim.tv_sec > st2.st_ctim.tv_sec,
+	      "extending fallocate mode=0 did not advance ctime");
+	CHECK_RET(close(fd), 0, "close ext4 fallocate allocate fd");
+
+	/* 4. Even an unprivileged caller preserves S_ISUID on pure fallocate(0). */
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork unprivileged fallocate allocate child");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+		int wfd = open(EXT4FILE, O_RDWR);
+		if (wfd < 0)
+			_exit(11);
+		int rc = fallocate(wfd, 0, 16384, 4096) == 0 ? 0 : 12;
+		close(wfd);
+		_exit(rc);
+	}
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged fallocate child");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged extending fallocate mode=0 succeeded");
+	struct stat st4;
+	CHECK_RET(stat(EXT4FILE, &st4), 0, "stat after unprivileged fallocate mode=0");
+	CHECK(st4.st_size == 20480, "unprivileged extending fallocate size mismatch");
+	CHECK((st4.st_mode & S_ISUID) != 0,
+	      "unprivileged extending fallocate mode=0 cleared S_ISUID");
+
+	unlink(EXT4FILE);
+	TEST_DONE();
+}
+
 /* ================================================================ */
 
 int main(void)
@@ -1282,6 +1535,8 @@ int main(void)
 	test_ebadf();
 	test_utime_utimes_perms_and_validation();
 	test_aio_pwrite_setid_and_times();
+	test_cap_fsetid_exemption();
+	test_fallocate_allocate_semantics();
 
 	printf("UTIMENSAT_TESTS_PASSED\n");
 	return 0;

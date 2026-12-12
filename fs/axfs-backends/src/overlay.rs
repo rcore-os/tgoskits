@@ -1187,6 +1187,10 @@ impl RegularFileOps for OverlayFile {
         open_write(self.ensure_upper()?)?.write_at(buf, offset)
     }
 
+    fn write_at_preserving_privs(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        open_write(self.ensure_upper()?)?.write_at_preserving_privs(buf, offset)
+    }
+
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let upper = self.ensure_upper()?;
         let file = open_write(upper.clone())?;
@@ -1200,12 +1204,35 @@ impl RegularFileOps for OverlayFile {
         })
     }
 
+    fn append_preserving_privs(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        let upper = self.ensure_upper()?;
+        let file = open_write(upper.clone())?;
+        let backend = file.backend()?;
+        if buf.is_empty() {
+            return backend.append_preserving_privs(buf);
+        }
+        upper.with_inode_lock(|_guard| backend.append_preserving_privs(buf))
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         open_write(self.ensure_upper()?)?.set_len(len)
     }
 
+    fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
+        open_write(self.ensure_upper()?)?.set_len_preserving_privs(len)
+    }
+
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {
         open_write(self.ensure_upper()?)?.operate_range(offset, len, operation)
+    }
+
+    fn operate_range_preserving_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        open_write(self.ensure_upper()?)?.operate_range_preserving_privs(offset, len, operation)
     }
 
     fn map_extents(

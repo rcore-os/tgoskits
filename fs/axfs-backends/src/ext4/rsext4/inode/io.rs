@@ -39,66 +39,55 @@ impl RegularFileOps for Inode {
         let _inode = self.content_access().write()?;
         // Use inode-number-based write so open-unlinked regular files remain
         // writable after their directory entry has been removed.
-        self.write_locked(buf, offset, true).map_err(into_vfs_err)?;
+        self.write_locked(buf, offset, true, true)
+            .map_err(into_vfs_err)?;
+        self.finish_metadata_change()?;
+        Ok(buf.len())
+    }
+
+    fn write_at_preserving_privs(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        let _inode = self.content_access().write()?;
+        self.write_locked(buf, offset, true, false)
+            .map_err(into_vfs_err)?;
         self.finish_metadata_change()?;
         Ok(buf.len())
     }
 
     fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let _inode = self.content_access().write()?;
-        self.write_locked(buf, offset, false)
+        self.write_locked(buf, offset, false, false)
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()?;
         Ok(buf.len())
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        let _inode = self.content_access().write()?;
-        // The chosen append offset is stable across log-space waits. Every
-        // independently opened handle for this inode shares content-write exclusion.
-        let length = self
-            .fs()
-            .lock()
-            .ext4
-            .inode(self.number())
-            .map_err(into_vfs_err)?
-            .size;
-        self.write_locked(buf, length, true).map_err(into_vfs_err)?;
-        self.finish_metadata_change()?;
-        let end = length
-            .checked_add(buf.len() as u64)
-            .ok_or_else(|| into_vfs_err(rsext4::Ext4Error::overflow()))?;
-        Ok((buf.len(), end))
+        self.append_with_privs(buf, true)
+    }
+
+    fn append_preserving_privs(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.append_with_privs(buf, false)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        let _inode = self.content_access().write()?;
-        // An open-unlinked regular file stays alive by inode number, not by a
-        // directory entry.
-        let mut resize = rsext4::InodeResize::new(self.number(), len);
-        self.mutate(|ext4| ext4.resize_inode(&mut resize))
-            .map_err(into_vfs_err)?;
-        self.finish_metadata_change()
+        self.set_len_with_privs(len, true)
+    }
+
+    fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
+        self.set_len_with_privs(len, false)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: VfsRangeOperation) -> VfsResult<()> {
-        let operation = match operation {
-            VfsRangeOperation::Allocate(mode) => RangeOperation::Allocate(match mode {
-                VfsPreallocationMode::ExtendSize => PreallocationOptions::EXTEND_SIZE,
-                VfsPreallocationMode::KeepSize => PreallocationOptions::KEEP_SIZE,
-            }),
-            VfsRangeOperation::PunchHole => RangeOperation::PunchHole,
-            VfsRangeOperation::ZeroRange(mode) => RangeOperation::Zero(match mode {
-                VfsPreallocationMode::ExtendSize => ZeroRangeOptions::EXTEND_SIZE,
-                VfsPreallocationMode::KeepSize => ZeroRangeOptions::KEEP_SIZE,
-            }),
-            VfsRangeOperation::CollapseRange => RangeOperation::Collapse,
-            VfsRangeOperation::InsertRange => RangeOperation::Insert,
-        };
-        let _inode = self.content_access().write()?;
-        self.mutate(|ext4| ext4.operate_inode_range(self.number(), offset, len, operation))
-            .map_err(into_vfs_err)?;
-        self.finish_metadata_change()
+        self.operate_range_with_privs(offset, len, operation, true)
+    }
+
+    fn operate_range_preserving_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: VfsRangeOperation,
+    ) -> VfsResult<()> {
+        self.operate_range_with_privs(offset, len, operation, false)
     }
 
     fn map_extents(
@@ -113,11 +102,70 @@ impl RegularFileOps for Inode {
 }
 
 impl Inode {
+    fn append_with_privs(&self, buf: &[u8], clear_setid: bool) -> VfsResult<(usize, u64)> {
+        let _inode = self.content_access().write()?;
+        // The chosen append offset is stable across log-space waits. Every
+        // independently opened handle for this inode shares content-write exclusion.
+        let length = self
+            .fs()
+            .lock()
+            .ext4
+            .inode(self.number())
+            .map_err(into_vfs_err)?
+            .size;
+        self.write_locked(buf, length, true, clear_setid)
+            .map_err(into_vfs_err)?;
+        self.finish_metadata_change()?;
+        let end = length
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| into_vfs_err(rsext4::Ext4Error::overflow()))?;
+        Ok((buf.len(), end))
+    }
+
+    fn set_len_with_privs(&self, len: u64, clear_setid: bool) -> VfsResult<()> {
+        let _inode = self.content_access().write()?;
+        // An open-unlinked regular file stays alive by inode number, not by a
+        // directory entry.
+        let mut resize = rsext4::InodeResize::new(self.number(), len).with_clear_setid(clear_setid);
+        self.mutate(|ext4| ext4.resize_inode(&mut resize))
+            .map_err(into_vfs_err)?;
+        self.finish_metadata_change()
+    }
+
+    fn operate_range_with_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: VfsRangeOperation,
+        clear_setid: bool,
+    ) -> VfsResult<()> {
+        let operation = match operation {
+            VfsRangeOperation::Allocate(mode) => RangeOperation::Allocate(match mode {
+                VfsPreallocationMode::ExtendSize => PreallocationOptions::EXTEND_SIZE,
+                VfsPreallocationMode::KeepSize => PreallocationOptions::KEEP_SIZE,
+            }),
+            VfsRangeOperation::PunchHole => RangeOperation::PunchHole,
+            VfsRangeOperation::ZeroRange(mode) => RangeOperation::Zero(match mode {
+                VfsPreallocationMode::ExtendSize => ZeroRangeOptions::EXTEND_SIZE,
+                VfsPreallocationMode::KeepSize => ZeroRangeOptions::KEEP_SIZE,
+            }),
+            VfsRangeOperation::CollapseRange => RangeOperation::Collapse,
+            VfsRangeOperation::InsertRange => RangeOperation::Insert,
+        };
+        let _inode = self.content_access().write()?;
+        self.mutate(|ext4| {
+            ext4.operate_inode_range_with_privs(self.number(), offset, len, operation, clear_setid)
+        })
+        .map_err(into_vfs_err)?;
+        self.finish_metadata_change()
+    }
+
     fn write_locked(
         &self,
         bytes: &[u8],
         offset: u64,
         update_timestamps: bool,
+        clear_setid: bool,
     ) -> rsext4::Ext4Result<()> {
         if self
             .fs()
@@ -126,13 +174,23 @@ impl Inode {
             .inode_has_restartable_writes(self.number())?
         {
             if update_timestamps {
-                self.fs().write_extent_inode(self.number(), offset, bytes)
+                if clear_setid {
+                    self.fs().write_extent_inode(self.number(), offset, bytes)
+                } else {
+                    self.fs()
+                        .write_extent_inode_preserving_privs(self.number(), offset, bytes)
+                }
             } else {
                 self.fs()
                     .write_extent_inode_without_timestamps(self.number(), offset, bytes)
             }
         } else if update_timestamps {
-            self.fs().write_legacy_inode(self.number(), offset, bytes)
+            if clear_setid {
+                self.fs().write_legacy_inode(self.number(), offset, bytes)
+            } else {
+                self.fs()
+                    .write_legacy_inode_preserving_privs(self.number(), offset, bytes)
+            }
         } else {
             self.fs()
                 .write_legacy_inode_without_timestamps(self.number(), offset, bytes)

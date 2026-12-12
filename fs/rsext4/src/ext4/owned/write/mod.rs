@@ -114,11 +114,26 @@ where
     where
         D: ForkBlockIo,
     {
+        self.prepare_inode_write_with_privs(number, offset, input, true)
+    }
+
+    /// Prepares an extent write with explicit control over whether `S_ISUID`
+    /// and executable `S_ISGID` are cleared on completion.
+    pub fn prepare_inode_write_with_privs<'a>(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &'a [u8],
+        clear_setid: bool,
+    ) -> Ext4Result<Option<PreparedInodeWrite<'a, D>>>
+    where
+        D: ForkBlockIo,
+    {
         self.prepare_inode_write_with_policy(
             number,
             offset,
             input,
-            WriteTimestampPolicy::UpdateWriteAccess,
+            WriteTimestampPolicy::write_access(clear_setid),
         )
     }
 

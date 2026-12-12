@@ -42,9 +42,8 @@ use crate::{
         RenameEntryRequest, RenameOptions, RenameOutcome, UnlinkOutcome, XattrName, XattrNamespace,
         XattrSetMode, create_inode_at, error_after_cleanup, find_named_entry_in_parent,
         get_inode_xattr, inspect_inode_extents, link_inode_at, list_inode_xattrs,
-        operate_inode_range, read_inode_data_into, reap_unlinked_inode, remove_inode_xattr,
-        rename_inode_at, set_inode_xattr, truncate_inode, unlink_empty_directory_at,
-        unlink_inode_at, write_inode_data,
+        read_inode_data_into, reap_unlinked_inode, remove_inode_xattr, rename_inode_at,
+        set_inode_xattr, truncate_inode, unlink_empty_directory_at, unlink_inode_at,
     },
     hashtree::{
         Ext4InodeHashTreeExt, IndexedDirectoryRange, IndexedDirectoryRecord,

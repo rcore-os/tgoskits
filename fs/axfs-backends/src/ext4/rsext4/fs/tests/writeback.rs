@@ -630,6 +630,139 @@ fn symlink_read_link_honors_mount_atime_policies() {
     assert_eq!(after_strict.ctime, ctime_after_utimens);
 }
 
+#[test]
+fn ext4_preserving_privs_ops_retain_setid_while_ordinary_ops_clear_it() {
+    with_test_page_provider(true, |_| {
+        let (filesystem, _) = test_filesystem(false);
+        let (_filesystem, vfs) = publish_fixture(filesystem);
+        let mount = Mountpoint::new_root(&vfs);
+        let root = mount.root_location();
+        let location = root
+            .create(
+                "cap-fsetid",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o4755), 0, 0),
+            )
+            .unwrap();
+        let file = location.entry().as_file().unwrap();
+        let initial = alloc::vec![0x5au8; 8192];
+        assert_eq!(file.write_at_preserving_privs(&initial, 0).unwrap(), 8192);
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o4755);
+
+        assert_eq!(file.append_preserving_privs(b"tail").unwrap(), (4, 8196));
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o4755);
+
+        file.set_len_preserving_privs(8192).unwrap();
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o4755);
+
+        file.operate_range_preserving_privs(0, 4096, FileRangeOperation::PunchHole)
+            .unwrap();
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o4755);
+
+        // Ordinary write/set_len/punch-hole clear S_ISUID.
+        assert_eq!(file.write_at(b"x", 0).unwrap(), 1);
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o0755);
+
+        location
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o4755)),
+                ..Default::default()
+            })
+            .unwrap();
+        file.set_len(4096).unwrap();
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o0755);
+
+        location
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o4755)),
+                ..Default::default()
+            })
+            .unwrap();
+        file.operate_range(0, 4096, FileRangeOperation::PunchHole)
+            .unwrap();
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o0755);
+    });
+}
+
+#[test]
+fn ext4_preallocate_timestamp_and_setid_semantics() {
+    with_test_page_provider(true, |_| {
+        let (filesystem, _) = test_filesystem(false);
+        let (_filesystem, vfs) = publish_fixture(filesystem);
+        let mount = Mountpoint::new_root(&vfs);
+        let root = mount.root_location();
+        let location = root
+            .create(
+                "falloc-meta",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o4755), 0, 0),
+            )
+            .unwrap();
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+
+        // Set a known old mtime and sleep briefly so wall-clock ctime progression is observable.
+        let baseline_mtime = Duration::from_secs(1_111_000_000);
+        location
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o4755)),
+                mtime: Some(baseline_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let ctime_before_keep = location.metadata().unwrap().ctime;
+        std::thread::sleep(Duration::from_millis(5));
+
+        // 1. KeepSize preallocation preserves S_ISUID, size, and mtime, while advancing ctime.
+        file.preallocate(0, 4096, PreallocationMode::KeepSize)
+            .unwrap();
+        let after_keep = location.metadata().unwrap();
+        assert_eq!(after_keep.mode.bits(), 0o4755);
+        assert_eq!(after_keep.size, 0);
+        assert_eq!(after_keep.mtime, baseline_mtime);
+        assert!(after_keep.ctime > ctime_before_keep);
+
+        // Grow file to 8192 bytes, re-arm 0o4755 and reset baseline mtime.
+        file.set_len(8192).unwrap();
+        location
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o4755)),
+                mtime: Some(baseline_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let ctime_before_non_extend = location.metadata().unwrap().ctime;
+        std::thread::sleep(Duration::from_millis(5));
+
+        // 2. Non-extending ExtendSize preallocation preserves S_ISUID and mtime, while advancing ctime.
+        file.preallocate(0, 4096, PreallocationMode::ExtendSize)
+            .unwrap();
+        let after_non_extend = location.metadata().unwrap();
+        assert_eq!(after_non_extend.mode.bits(), 0o4755);
+        assert_eq!(after_non_extend.size, 8192);
+        assert_eq!(after_non_extend.mtime, baseline_mtime);
+        assert!(after_non_extend.ctime > ctime_before_non_extend);
+
+        // 3. Extending ExtendSize preallocation updates mtime and ctime while preserving S_ISUID.
+        let old_len = after_non_extend.size;
+        let ctime_before_extend = after_non_extend.ctime;
+        std::thread::sleep(Duration::from_millis(5));
+        file.preallocate(old_len, 4096, PreallocationMode::ExtendSize)
+            .unwrap();
+        let after_extend = location.metadata().unwrap();
+        assert_eq!(after_extend.mode.bits(), 0o4755);
+        assert_eq!(after_extend.size, old_len + 4096);
+        assert_ne!(after_extend.mtime, baseline_mtime);
+        assert!(after_extend.ctime > ctime_before_extend);
+    });
+}
+
 fn cached_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {
     let (filesystem, _) = test_filesystem(false);
     let (filesystem, _, file) = cache_on_filesystem(filesystem);

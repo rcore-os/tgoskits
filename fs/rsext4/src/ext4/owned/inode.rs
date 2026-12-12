@@ -375,14 +375,27 @@ where
         offset: u64,
         input: &[u8],
     ) -> Ext4Result<()> {
+        self.write_inode_with_privs(number, offset, input, true)
+    }
+
+    /// Writes file data with explicit control over whether `S_ISUID` and
+    /// executable `S_ISGID` are cleared on modification.
+    pub fn write_inode_with_privs(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &[u8],
+        clear_setid: bool,
+    ) -> Ext4Result<()> {
         self.ensure_writable("inode:write")?;
         self.writes.ensure_inode_idle(number)?;
-        write_inode_data(
+        crate::file::write_inode_data_with_policy(
             &mut self.device,
             &mut self.filesystem,
             number,
             offset,
             input,
+            crate::file::WriteTimestampPolicy::write_access(clear_setid),
         )
     }
 
@@ -448,15 +461,30 @@ where
         len: u64,
         operation: RangeOperation,
     ) -> Ext4Result<()> {
+        self.operate_inode_range_with_privs(number, offset, len, operation, true)
+    }
+
+    /// Applies one allocation or mapping operation to a byte range with
+    /// explicit control over whether data-modifying variants clear `S_ISUID`
+    /// and executable `S_ISGID`.
+    pub fn operate_inode_range_with_privs(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        len: u64,
+        operation: RangeOperation,
+        clear_setid: bool,
+    ) -> Ext4Result<()> {
         self.ensure_writable("inode:operate_range")?;
         self.writes.ensure_inode_idle(number)?;
-        operate_inode_range(
+        crate::file::operate_inode_range_with_privs(
             &mut self.device,
             &mut self.filesystem,
             number,
             offset,
             len,
             operation,
+            clear_setid,
         )
     }
 }
