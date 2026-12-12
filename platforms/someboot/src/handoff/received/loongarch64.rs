@@ -1,4 +1,7 @@
 //! LoongArch consumption of the architecture-neutral handoff record.
+
+use ranges_ext::RangeOp;
+
 use crate::{
     boot_cell::BootCell,
     handoff::protocol::{HandoffRecord, memory_kind},
@@ -77,17 +80,20 @@ pub(crate) fn restore_inherited_memory_map() {
     }
 }
 
-pub(crate) fn encode_kind(kind: MemoryType) -> u32 {
-    match kind {
+#[cfg(feature = "efi-handoff")]
+fn encode_kind(kind: MemoryType) -> Result<u32, crate::handoff::HandoffError> {
+    Ok(match kind {
         MemoryType::Free => memory_kind::FREE,
         MemoryType::Ram => memory_kind::RAM,
         MemoryType::KImage => memory_kind::KIMAGE,
-        MemoryType::Reserved => memory_kind::RESERVED,
+        // The inherited wire format can retain runtime RAM as reserved
+        // when its mapping uses the same policy as ordinary reservations.
+        MemoryType::Reserved | MemoryType::FirmwareRuntime => memory_kind::RESERVED,
         MemoryType::Mmio => memory_kind::MMIO,
         MemoryType::PerCpuData => memory_kind::PER_CPU,
-        MemoryType::BootData => memory_kind::BOOT_DATA,
+        MemoryType::BootData | MemoryType::ReclaimableInitramfs => memory_kind::BOOT_DATA,
         MemoryType::BootReclaimable => memory_kind::RECLAIMABLE,
-    }
+    })
 }
 fn decode_kind(kind: u32) -> MemoryType {
     match kind {
@@ -124,7 +130,7 @@ pub(crate) unsafe fn complete_takeover() {
     let mut ram = 0usize;
     let mut pools = 0usize;
     for region in crate::mem::memory_map() {
-        let region = region.clone();
+        let mut region = region.clone();
         if region.memory_type == MemoryType::BootReclaimable {
             let range = crate::boot_resources::PhysicalRange::new(
                 region.physical_start as u64,
@@ -151,16 +157,17 @@ pub(crate) unsafe fn complete_takeover() {
             reclaimed_count += 1;
             pools += pool_bytes as usize;
             ram += region.size_in_bytes - pool_bytes as usize;
+            region.memory_type = MemoryType::Free;
+            region.mapping = region.memory_type.default_mapping();
         }
-    }
-    let mut completed = current_map::<512>().expect("receiver boot map capacity");
-    completed.complete_takeover();
-    for region in &completed.regions[..completed.len] {
-        next.push(MemoryDescriptor::new_with_range(
-            region.range.start as usize..region.range.end().unwrap() as usize,
-            decode_kind(region.kind),
-        ))
-        .expect("boot memory map capacity");
+        if let Some(previous) = next.last_mut()
+            && previous.mergeable(&region)
+            && previous.range().end == region.physical_start
+        {
+            previous.size_in_bytes += region.size_in_bytes;
+        } else {
+            next.push(region).expect("boot memory map capacity");
+        }
     }
     crate::mem::replace_boot_map(next);
     // SAFETY: the boot CPU publishes the completed report once before SMP.
@@ -218,6 +225,7 @@ pub(crate) fn takeover_completed() -> bool {
     RECLAIMED.is_some()
 }
 
+#[cfg(feature = "efi-handoff")]
 fn current_map<const N: usize>()
 -> Result<crate::handoff::memory::BootMap<N>, crate::handoff::HandoffError> {
     use crate::handoff::{memory::BootMap, protocol::MemoryRegion};
@@ -227,12 +235,40 @@ fn current_map<const N: usize>()
         return Err(crate::handoff::HandoffError::InvalidProtocol);
     }
     for (i, r) in regions.iter().enumerate() {
+        use crate::mem::{MemoryCache, MemoryMapping};
+
+        let kind = match (r.memory_type, r.mapping) {
+            // LoongArch EFI runtime accesses these regions through DMWs.
+            // The windows select the cache policy and have no per-page
+            // write or execute permissions. Preserve the actual window and
+            // reservation using the v4 record's existing kinds.
+            (
+                MemoryType::FirmwareRuntime,
+                MemoryMapping::Mapped {
+                    cache: MemoryCache::Normal,
+                    ..
+                },
+            ) => memory_kind::RESERVED,
+            (
+                MemoryType::FirmwareRuntime,
+                MemoryMapping::Mapped {
+                    cache: MemoryCache::Device,
+                    ..
+                },
+            ) => memory_kind::MMIO,
+            (_, MemoryMapping::NoMap) => {
+                // The receiver re-applies exclusions from the retained FDT.
+                memory_kind::RESERVED
+            }
+            (kind, mapping) if mapping == kind.default_mapping() => encode_kind(kind)?,
+            _ => return Err(crate::handoff::HandoffError::InvalidProtocol),
+        };
         map.regions[i] = MemoryRegion {
             range: crate::boot_resources::PhysicalRange::new(
                 r.physical_start as u64,
                 r.size_in_bytes as u64,
             ),
-            kind: encode_kind(r.memory_type),
+            kind,
             reserved: 0,
         };
     }

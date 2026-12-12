@@ -26,12 +26,12 @@ pub fn sys_sysconf(name: c_int) -> c_long {
                 }
                 #[cfg(not(feature = "alloc"))]
                 {
-                    let total_pages = ax_hal::mem::total_ram_size() / PAGE_SIZE_4K;
-                    let reserved_pages = ax_hal::mem::reserved_phys_ram_ranges()
-                        .iter()
-                        .map(|range| range.1 / PAGE_SIZE_4K)
-                        .sum::<usize>();
-                    Ok(total_pages - reserved_pages)
+                    use ax_hal::mem::{MemRegionFlags, memory_regions};
+
+                    Ok(memory_regions()
+                        .filter(|region| region.flags.contains(MemRegionFlags::FREE))
+                        .map(|region| region.size / PAGE_SIZE_4K)
+                        .sum::<usize>())
                 }
             }
             // Maximum number of files per process

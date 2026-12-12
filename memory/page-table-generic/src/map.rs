@@ -65,178 +65,133 @@ impl<C> core::fmt::Debug for MapConfig<C> {
     }
 }
 
+enum MapChunk<C> {
+    Leaf {
+        vaddr: VirtAddr,
+        paddr: PhysAddr,
+        huge: bool,
+    },
+    Table(MapRecursiveConfig<C>),
+}
+
+impl<C: Copy> MapRecursiveConfig<C> {
+    /// Visits each entry touched at this level in address order.
+    fn for_each_chunk<T: TableMeta, A: FrameAllocator>(
+        self,
+        mut visit: impl FnMut(MapChunk<C>) -> PagingResult,
+    ) -> PagingResult {
+        let level_size = Frame::<T, A>::level_size(self.level);
+        let mut vaddr = self.start_vaddr;
+        let mut paddr = self.start_paddr;
+
+        while vaddr < self.end_vaddr {
+            let remaining = self.end_vaddr - vaddr;
+            // Work from the offset to avoid overflowing at the final
+            // sign-extended page-table entry.
+            let entry_remaining = level_size - vaddr.as_usize() % level_size;
+            let covered = remaining.min(entry_remaining);
+            let huge = self.level > 1
+                && self.allow_huge
+                && self.level <= T::MAX_BLOCK_LEVEL
+                && covered == level_size
+                && paddr.as_usize().is_multiple_of(level_size);
+
+            let size = if self.level == 1 || huge {
+                visit(MapChunk::Leaf { vaddr, paddr, huge })?;
+                level_size
+            } else {
+                visit(MapChunk::Table(Self {
+                    start_vaddr: vaddr,
+                    start_paddr: paddr,
+                    end_vaddr: checked_advance(vaddr, covered)?,
+                    level: self.level - 1,
+                    ..self
+                }))?;
+                covered
+            };
+
+            vaddr = checked_advance(vaddr, size)?;
+            paddr = paddr
+                .as_usize()
+                .checked_add(size)
+                .map(PhysAddr::from_usize)
+                .ok_or_else(|| PagingError::address_overflow("Physical address advance in map"))?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn table_frames<T: TableMeta, A: FrameAllocator>(self) -> PagingResult<usize> {
+        if self.level == 1 {
+            return Ok(0);
+        }
+
+        let mut frames = 0usize;
+        self.for_each_chunk::<T, A>(|chunk| {
+            if let MapChunk::Table(child) = chunk {
+                // One frame is enough for each child entry. The live mapper
+                // can reuse an existing child and consume fewer frames.
+                let descendants = child.table_frames::<T, A>()?;
+                frames = frames
+                    .checked_add(1)
+                    .and_then(|frames| frames.checked_add(descendants))
+                    .ok_or_else(|| PagingError::address_overflow("Page-table frame count"))?;
+            }
+            Ok(())
+        })?;
+        Ok(frames)
+    }
+}
+
 impl<T, A> Frame<T, A>
 where
     T: TableMeta,
     A: FrameAllocator,
 {
-    /// 递归映射的核心实现
+    /// Maps a range beginning at this table level.
     pub fn map_range_recursive(
         &mut self,
         config: MapRecursiveConfig<PteConfigOf<T>>,
     ) -> PagingResult<()> {
-        let mut vaddr = config.start_vaddr;
-        let mut paddr = config.start_paddr;
-
-        while vaddr < config.end_vaddr {
-            let index = Self::virt_to_index(vaddr, config.level);
-            let level_size = Self::level_size(config.level);
-            let remaining_size = config.end_vaddr - vaddr;
-
-            // 检查是否可以使用大页映射
-            if config.allow_huge
-                && config.level > 1
-                && config.level <= T::MAX_BLOCK_LEVEL
-                && level_size <= remaining_size
-                && vaddr.as_usize().is_multiple_of(level_size)
-                && paddr.as_usize().is_multiple_of(level_size)
-            {
-                // 创建大页映射
-                let entries = self.as_slice_mut();
-                let pte_ref = &mut entries[index];
-                if !pte_ref.unused() {
-                    return Err(PagingError::mapping_conflict(vaddr, pte_ref.paddr(true)));
+        config.for_each_chunk::<T, A>(|chunk| match chunk {
+            MapChunk::Leaf { vaddr, paddr, huge } => {
+                let index = Self::virt_to_index(vaddr, config.level);
+                let entry = &mut self.as_slice_mut()[index];
+                if !entry.unused() {
+                    return Err(PagingError::mapping_conflict(vaddr, entry.paddr(huge)));
                 }
-                *pte_ref = T::P::new_page(paddr, config.pte_template, true);
+                *entry = T::P::new_page(paddr, config.pte_template, huge);
 
-                // 如果需要刷新TLB，立即执行
                 if config.flush {
                     T::flush(Some(vaddr));
                 }
-
-                vaddr = VirtAddr::from_usize(vaddr.as_usize().checked_add(level_size).ok_or_else(
-                    || {
-                        PagingError::address_overflow(
-                            "Virtual address overflow in map_range_recursive",
-                        )
-                    },
-                )?);
-                paddr = PhysAddr::from_usize(paddr.as_usize().checked_add(level_size).ok_or_else(
-                    || {
-                        PagingError::address_overflow(
-                            "Physical address overflow in map_range_recursive",
-                        )
-                    },
-                )?);
-                continue;
+                Ok(())
             }
-
-            // 如果到达页表级别，进行普通页映射
-            if config.level == 1 {
-                // 创建普通页面映射
-                let entries = self.as_slice_mut();
-                let pte_ref = &mut entries[index];
-                if !pte_ref.unused() {
-                    return Err(PagingError::mapping_conflict(vaddr, pte_ref.paddr(false)));
-                }
-
-                *pte_ref = T::P::new_page(paddr, config.pte_template, false);
-
-                // 如果需要刷新TLB，立即执行
-                if config.flush {
-                    T::flush(Some(vaddr));
-                }
-
-                vaddr = VirtAddr::from_usize(
-                    vaddr.as_usize().checked_add(T::PAGE_SIZE).ok_or_else(|| {
-                        PagingError::address_overflow(
-                            "Virtual address overflow in map_range_recursive",
-                        )
-                    })?,
-                );
-                paddr = PhysAddr::from_usize(
-                    paddr.as_usize().checked_add(T::PAGE_SIZE).ok_or_else(|| {
-                        PagingError::address_overflow(
-                            "Physical address overflow in map_range_recursive",
-                        )
-                    })?,
-                );
-                continue;
+            MapChunk::Table(child) => {
+                let index = Self::virt_to_index(child.start_vaddr, config.level);
+                let entry = self.as_slice()[index];
+                let allocator = self.allocator.clone();
+                let mut frame = if entry.unused() {
+                    let frame = Self::new(allocator)?;
+                    self.as_slice_mut()[index] = T::P::new_table(frame.paddr);
+                    frame
+                } else {
+                    if entry.huge(true) {
+                        return Err(PagingError::mapping_conflict(
+                            child.start_vaddr,
+                            entry.paddr(true),
+                        ));
+                    }
+                    if !entry.present() {
+                        return Err(PagingError::hierarchy_error(
+                            "Non-present intermediate entry is not a leaf",
+                        ));
+                    }
+                    Self::from_paddr(entry.paddr(true), allocator)
+                };
+                frame.map_range_recursive(child)
             }
-
-            // 检查当前页表项状态并决定如何处理
-            let allocator = self.allocator.clone();
-            let current_pte = self.as_slice()[index];
-
-            let child_frame = if !current_pte.unused() {
-                if current_pte.huge(true) {
-                    return Err(PagingError::mapping_conflict(
-                        vaddr,
-                        current_pte.paddr(true),
-                    ));
-                }
-                if !current_pte.present() {
-                    return Err(PagingError::hierarchy_error(
-                        "Non-present intermediate entry is not a leaf",
-                    ));
-                }
-
-                // 子页表已存在，获取它
-                Frame::from_paddr(current_pte.paddr(true), allocator)
-            } else {
-                // 需要创建新的子页表
-                let new_frame = Frame::<T, A>::new(allocator)?;
-                let new_frame_paddr = new_frame.paddr;
-
-                // 链接子页表 - 子页表指针必须是 NON_BLOCK（不是大页）
-                let entries = self.as_slice_mut();
-                let pte_ref = &mut entries[index];
-                *pte_ref = T::P::new_table(new_frame_paddr);
-
-                new_frame
-            };
-
-            // 计算当前页表条目对应的范围结束地址。  All arithmetic is
-            // checked: a wrapped boundary could make the recursive walker
-            // revisit a low address and install aliases outside the request.
-            let entry_base = (vaddr.as_usize() / level_size)
-                .checked_mul(level_size)
-                .ok_or_else(|| {
-                    PagingError::address_overflow(
-                        "Page-table entry base overflow in map_range_recursive",
-                    )
-                })?;
-            // A sign-extended canonical address can legitimately occupy the
-            // final page-table entry.  Its mathematical entry end is 2^N,
-            // which is represented by the request's exclusive end only (and
-            // cannot be stored in a `usize` address).  Clamp that one boundary
-            // to the request end; every other overflow remains an error.
-            let current_entry_end = match entry_base.checked_add(level_size) {
-                Some(end) => end,
-                None if config.end_vaddr.as_usize() > entry_base => config.end_vaddr.as_usize(),
-                None => {
-                    return Err(PagingError::address_overflow(
-                        "Page-table entry end overflow in map_range_recursive",
-                    ));
-                }
-            };
-            let next_level_vaddr =
-                VirtAddr::from_usize(current_entry_end.min(config.end_vaddr.as_usize()));
-            let mut child_frame = child_frame;
-            let child_config = MapRecursiveConfig {
-                start_vaddr: vaddr,
-                start_paddr: paddr,
-                end_vaddr: next_level_vaddr,
-                level: config.level - 1,
-                allow_huge: config.allow_huge,
-                flush: config.flush,
-                pte_template: config.pte_template,
-            };
-            child_frame.map_range_recursive(child_config)?;
-
-            // 计算本轮映射的虚拟地址范围
-            let mapped_size = next_level_vaddr - vaddr;
-            vaddr = next_level_vaddr;
-            paddr = PhysAddr::from_usize(paddr.as_usize().checked_add(mapped_size).ok_or_else(
-                || {
-                    PagingError::address_overflow(
-                        "Physical address overflow in map_range_recursive",
-                    )
-                },
-            )?);
-        }
-
-        Ok(())
+        })
     }
 
     /// Recursively clears leaf mappings.

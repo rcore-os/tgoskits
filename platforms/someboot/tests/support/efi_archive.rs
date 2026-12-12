@@ -7,8 +7,7 @@ use std::{
 };
 
 pub(crate) struct EfiArchive {
-    path: PathBuf,
-    _directory: TemporaryDirectory,
+    directory: TemporaryDirectory,
 }
 
 impl EfiArchive {
@@ -38,15 +37,11 @@ impl EfiArchive {
         );
         // Multiple feature configurations can export the same entry symbol.
         // Only look for the archive produced by this invocation.
-        let path = find_archive(&directory.0);
-        Self {
-            path,
-            _directory: directory,
-        }
+        Self { directory }
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    pub(crate) fn path(&self, crate_name: &str) -> PathBuf {
+        find_archive(&self.directory.0, crate_name)
     }
 }
 
@@ -74,7 +69,8 @@ impl Drop for TemporaryDirectory {
     }
 }
 
-fn find_archive(target_directory: &Path) -> PathBuf {
+pub(crate) fn find_archive(target_directory: &Path, crate_name: &str) -> PathBuf {
+    let prefix = format!("lib{crate_name}-");
     let mut directories = vec![target_directory.to_path_buf()];
     let mut archives = Vec::new();
     while let Some(directory) = directories.pop() {
@@ -86,7 +82,7 @@ fn find_archive(target_directory: &Path) -> PathBuf {
             } else if path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("libsomeboot-") && name.ends_with(".rlib"))
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".rlib"))
             {
                 archives.push(path);
             }
@@ -95,9 +91,9 @@ fn find_archive(target_directory: &Path) -> PathBuf {
     assert_eq!(
         archives.len(),
         1,
-        "expected one someboot archive under {target_directory:?}, found {archives:?}"
+        "expected one {crate_name} archive under {target_directory:?}, found {archives:?}"
     );
-    archives.pop().expect("the someboot archive must exist")
+    archives.pop().expect("the requested archive must exist")
 }
 
 fn run_output(command: &mut Command, operation: &str) -> String {

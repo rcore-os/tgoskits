@@ -1,28 +1,28 @@
 //! Standard firmware LoadOptions and Linux LoadFile2 publication.
-use core::{ffi::c_void, mem};
+use core::mem;
 
-use uefi::{Handle, Status, boot};
+use efi_boot::publish::{
+    ConfigTablePublication, ExitWatch, InitrdPublication, InstalledLoadOptions,
+};
+use uefi::{Status, boot};
 
 use crate::{
     boot_resources::{PhysicalRange, boot_services_active},
     handoff::{
-        HandoffError, HandoffGuard, HandoffSpec, rollback,
-        uefi_protocol::options::PreparedLoadOptions,
+        HandoffError, HandoffGuard, HandoffSpec,
+        load_options::PreparedLoadOptions,
+        protocol::{HANDOFF_GUID, HandoffRecord},
+        rollback,
     },
 };
-
-mod exit;
-mod metadata;
-mod options;
-mod payload;
 
 /// Firmware publication and its rollback state.
 pub struct PreparedHandoff<G> {
     image: PhysicalRange,
-    options: Option<options::InstalledLoadOptions>,
-    payload: Option<payload::PublishedPayload>,
-    metadata: Option<metadata::Publication>,
-    exit_watch: Option<exit::ExitWatch>,
+    options: Option<InstalledLoadOptions>,
+    payload: Option<InitrdPublication>,
+    metadata: Option<ConfigTablePublication>,
+    exit_watch: Option<ExitWatch>,
     guard: Option<HandoffGuard<G>>,
 }
 
@@ -50,19 +50,36 @@ impl<G> PreparedHandoff<G> {
 
     fn install(&mut self, spec: HandoffSpec<'_>) -> Result<(), HandoffError> {
         let options = PreparedLoadOptions::new(spec.cmdline)?;
-        self.exit_watch = Some(exit::ExitWatch::install()?);
-        self.payload = payload::prepare_uploaded(spec.initramfs)?;
+        // SAFETY: this transaction closes the watch before dropping it, or
+        // retains it when the child exits Boot Services.
+        self.exit_watch = Some(unsafe { ExitWatch::install() }.map_err(firmware_error)?);
+        self.payload = spec
+            .initramfs
+            .map(InitrdPublication::new)
+            .transpose()
+            .map_err(firmware_error)?;
         if let Some(payload) = self.payload.as_mut() {
-            payload.publish()?;
+            // SAFETY: even a partially installed provider remains owned by
+            // this transaction and is revoked on rollback before it is dropped.
+            unsafe { payload.publish() }.map_err(firmware_error)?;
             log::info!(
                 "linux_initrd_provider_ready: archive_bytes={}",
                 spec.initramfs.map_or(0, <[u8]>::len),
             );
         }
         if spec.metadata.is_some() {
-            self.metadata = Some(metadata::Publication::install(spec)?);
+            let record = HandoffRecord::for_firmware(spec)?;
+            // SAFETY: the exclusive handoff owns HANDOFF_GUID and uses the
+            // wire layout recognized by the receiver of this record.
+            self.metadata = Some(
+                unsafe { ConfigTablePublication::install(&HANDOFF_GUID, record) }
+                    .map_err(firmware_error)?,
+            );
         }
-        self.options = Some(options::InstalledLoadOptions::install(options)?);
+        // SAFETY: the exclusive transaction retains the original image's
+        // storage and restores the pointer before releasing the guard.
+        self.options =
+            Some(unsafe { InstalledLoadOptions::install(options.words) }.map_err(firmware_error)?);
         Ok(())
     }
 
@@ -79,9 +96,7 @@ impl<G> PreparedHandoff<G> {
         let system = uefi::table::system_table_raw().ok_or(HandoffError::Unavailable)?;
         let address = usize::try_from(entry).map_err(|_| HandoffError::InvalidTarget)?;
         // SAFETY: the caller guarantees the ABI, executable entry and lifetime.
-        let entry: extern "efiapi" fn(Handle, *const c_void) -> Status =
-            unsafe { core::mem::transmute(address) };
-        let status = entry(boot::image_handle(), system.as_ptr().cast());
+        let status = unsafe { efi_boot::entry::enter(address, boot::image_handle(), system) };
         if self.services_active() {
             log::info!("uefi_entry_returned: {status:?}");
         }
@@ -101,11 +116,7 @@ impl<G> PreparedHandoff<G> {
     }
 
     fn services_active(&self) -> bool {
-        !self
-            .exit_watch
-            .as_ref()
-            .is_some_and(exit::ExitWatch::exited)
-            && boot_services_active()
+        !self.exit_watch.as_ref().is_some_and(ExitWatch::exited) && boot_services_active()
     }
 
     fn rollback(&mut self) -> Result<(), HandoffError> {
@@ -131,16 +142,16 @@ impl<G> PreparedHandoff<G> {
             [
                 self.options
                     .take()
-                    .map_or(Ok(()), options::InstalledLoadOptions::restore),
+                    .map_or(Ok(()), |options| options.restore().map_err(rollback_error)),
                 self.metadata
                     .take()
-                    .map_or(Ok(()), metadata::Publication::revoke),
+                    .map_or(Ok(()), |table| table.revoke().map_err(rollback_error)),
                 self.payload
                     .take()
-                    .map_or(Ok(()), payload::PublishedPayload::revoke),
+                    .map_or(Ok(()), |payload| payload.revoke().map_err(rollback_error)),
                 self.exit_watch
                     .take()
-                    .map_or(Ok(()), exit::ExitWatch::close),
+                    .map_or(Ok(()), |watch| watch.close().map_err(rollback_error)),
             ],
         )
     }
@@ -158,4 +169,12 @@ impl<G> Drop for PreparedHandoff<G> {
             log::error!("{error}");
         }
     }
+}
+
+fn firmware_error(status: Status) -> HandoffError {
+    HandoffError::Firmware(status.0)
+}
+
+fn rollback_error(status: Status) -> HandoffError {
+    HandoffError::RollbackFailed(status.0)
 }

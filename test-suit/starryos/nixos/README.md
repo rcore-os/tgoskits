@@ -71,7 +71,7 @@ The shared `apps/starry/nixos/qemu-x86_64.toml` sets `cmdline = "init=/init"`
 to select the generated NixOS initializer on the root disk. The application
 path uses `ostool` to write `EFI/BOOT/cmdline.txt`; the independent framework's
 `prepare_launch_plan()` reads the same field and writes that file to its own
-ESP. `someboot::efi_stub::load_efi_payload()` passes the command line to
+ESP. `someboot::source::efi::payload::load_efi_payload()` passes the command line to
 StarryOS's `init_options()`, which selects `/init` for the block root.
 
 ## 4. Author a case

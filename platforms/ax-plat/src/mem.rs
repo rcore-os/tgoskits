@@ -148,6 +148,10 @@ bitflags::bitflags! {
         const RESERVED      = 1 << 6;
         /// Free memory for allocation.
         const FREE          = 1 << 7;
+        /// This physical interval must not be included in the direct map.
+        const NO_MAP        = 1 << 8;
+        /// Archive-backed RAM released after consuming the initramfs.
+        const RECLAIMABLE   = 1 << 9;
     }
 }
 
@@ -263,23 +267,11 @@ pub trait MemIf {
     /// replacement and keep it true for every CPU it subsequently starts.
     fn stage_one_tlb_domain() -> StageOneTlbDomain;
 
-    /// Returns all physical memory (RAM) ranges on the platform.
+    /// Returns the sorted physical memory inventory after boot handoff.
     ///
-    /// All memory ranges except reserved ranges (including the kernel loaded
-    /// range) are free for allocation.
-    fn phys_ram_ranges() -> &'static [RawRange];
-
-    /// Returns all reserved physical memory ranges on the platform.
-    ///
-    /// Reserved memory can be contained in [`phys_ram_ranges`], they are not
-    /// allocatable but should be mapped to kernel's address space.
-    ///
-    /// Note that the ranges returned should not include the range where the
-    /// kernel is loaded.
-    fn reserved_phys_ram_ranges() -> &'static [RawRange];
-
-    /// Returns all device memory (MMIO) ranges on the platform.
-    fn mmio_ranges() -> &'static [RawRange];
+    /// Ownership and mapping flags describe the same interval. Entries are
+    /// disjoint; excluded memory is marked with [`MemRegionFlags::NO_MAP`].
+    fn phys_memory_regions() -> &'static [PhysMemRegion];
 
     /// Prepares an MMIO mapping request.
     ///
@@ -325,12 +317,20 @@ pub trait MemIf {
     fn dma_coherent_after_mapping_update();
 }
 
-/// Returns the total size of physical memory (RAM) on the platform.
-///
-/// It should be equal to the sum of sizes of all physical memory ranges (returned
-/// by [`phys_ram_ranges`]).
+/// Projects allocator RAM, including directly mapped initramfs pages that
+/// become allocatable after consumption. Initial allocation uses only `FREE`.
+pub fn phys_ram_ranges() -> impl Iterator<Item = RawRange> {
+    phys_memory_regions().iter().filter_map(|region| {
+        region
+            .flags
+            .intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
+            .then_some((region.paddr.as_usize(), region.size))
+    })
+}
+
+/// Returns the size of free RAM and RAM reclaimed when consuming the initramfs.
 pub fn total_ram_size() -> usize {
-    phys_ram_ranges().iter().map(|range| range.1).sum()
+    phys_ram_ranges().map(|(_, size)| size).sum()
 }
 
 /// The error type for overlapping check.

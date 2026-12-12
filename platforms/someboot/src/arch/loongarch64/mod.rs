@@ -3,6 +3,8 @@ mod _macros;
 
 mod addrspace;
 mod console;
+#[cfg(efi)]
+pub(crate) mod efi;
 pub(crate) mod entry;
 mod head;
 pub(crate) mod irq;
@@ -19,9 +21,12 @@ use core::{hint::spin_loop, ptr::null};
 pub(crate) use entry::_secondary_entry;
 use loongArch64::register::*;
 pub use paging::Entry as Pte;
+pub(crate) use paging::{
+    BootMappingInputs, boot_mapping_inputs, reserve_fixed_resources, visit_boot_mappings,
+};
 pub use relocate::relocate;
 
-use crate::{ArchTrait, DCacheOp, SystimerArch, efi_stub, irq::IrqId, power::CpuOnError};
+use crate::{ArchTrait, DCacheOp, SystimerArch, irq::IrqId, power::CpuOnError};
 
 #[cfg(kernel_tls)]
 const BOOT_TLS_SIZE: usize = 64 * 1024;
@@ -36,6 +41,9 @@ struct BootTls {
 static mut BOOT_TLS: BootTls = BootTls {
     bytes: [0; BOOT_TLS_SIZE],
 };
+
+#[cfg(efi)]
+pub(crate) const SUPPORTS_UNCACHED_RAM: bool = false;
 
 pub struct Arch;
 
@@ -102,12 +110,8 @@ impl ArchTrait for Arch {
     }
 
     fn shutdown() -> ! {
-        if efi_stub::is_uefi_available() {
-            efi_stub::reset(
-                efi_stub::ResetType::SHUTDOWN,
-                efi_stub::Status::SUCCESS,
-                None,
-            );
+        if crate::source::efi::system_table().is_some() {
+            efi::reset(efi::ResetType::SHUTDOWN, uefi::Status::SUCCESS, None);
         }
 
         loop {
@@ -116,8 +120,8 @@ impl ArchTrait for Arch {
     }
 
     fn reset() -> ! {
-        if efi_stub::is_uefi_available() {
-            efi_stub::reset(efi_stub::ResetType::COLD, efi_stub::Status::SUCCESS, None);
+        if crate::source::efi::system_table().is_some() {
+            efi::reset(efi::ResetType::COLD, uefi::Status::SUCCESS, None);
         }
 
         loop {
@@ -248,11 +252,8 @@ impl ArchTrait for Arch {
     // Safety: `system_table` originates from the EFI entry path and follows
     // the `ArchTrait::efi_enter_kernel` contract.
     unsafe fn efi_enter_kernel(system_table: *const ::core::ffi::c_void) -> bool {
-        let firmware_stack = usize::from(!efi_stub::loongarch64::inherited_handoff());
-        // SAFETY: native EFI retains its identity mappings until boot services
-        // exit; inherited handoff retains its caller-owned direct mappings.
-        unsafe { crate::arch::entry::kernel_entry(1, null(), system_table, firmware_stack) };
-        unreachable!()
+        // SAFETY: the inherited handoff keeps its caller-owned direct mappings.
+        unsafe { crate::arch::entry::kernel_entry(1, null(), system_table, 0) }
     }
 }
 

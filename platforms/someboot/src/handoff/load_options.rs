@@ -13,7 +13,7 @@ impl PreparedLoadOptions {
         let words = cmdline
             .filter(|cmdline| !cmdline.is_empty())
             .map(|cmdline| {
-                if super::super::validate_cmdline(cmdline).is_err() {
+                if super::validate_cmdline(cmdline).is_err() {
                     return Err(HandoffError::InvalidCommandLine);
                 }
                 let mut words = Vec::new();

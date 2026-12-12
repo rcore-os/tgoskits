@@ -1,10 +1,5 @@
 //! Shared initramfs publication and ownership transfer.
 
-#[cfg(efi)]
-use ranges_ext::RangeError;
-
-#[cfg(efi)]
-use crate::mem::{MemoryDescriptor, MemoryType, add_memory_descriptor};
 use crate::{boot_cell::BootCell, boot_resources::PhysicalRange};
 
 static PUBLISHED: BootCell<Option<InitramfsRange>> = BootCell::new(None);
@@ -69,7 +64,7 @@ impl Initramfs {
     }
 }
 
-fn complete_archive_pages(
+pub(crate) fn complete_archive_pages(
     range: InitramfsRange,
     owned: Option<PhysicalRange>,
 ) -> Option<PhysicalRange> {
@@ -86,9 +81,17 @@ fn complete_archive_pages(
 }
 
 /// Complete pages backed by the archive captured during this image's boot.
-#[cfg(all(efi, target_arch = "loongarch64", feature = "efi-handoff"))]
 pub(crate) fn reclaimable_archive_pages() -> Option<PhysicalRange> {
-    complete_archive_pages(boot_range()?, *OWNED)
+    let archive = boot_range();
+    #[cfg(efi)]
+    let archive = archive.or_else(|| {
+        staged_uefi().map(|(start, end)| InitramfsRange {
+            start,
+            end,
+            reclaimable: true,
+        })
+    });
+    complete_archive_pages(archive?, *OWNED)
 }
 
 /// Complete archive pages and the original inherited arena allocation, if any.
@@ -129,24 +132,21 @@ pub(crate) fn stage_uefi(start: usize, end: usize) {
 }
 
 #[cfg(efi)]
-pub(crate) fn reserve_staged_uefi() -> Result<(), RangeError<MemoryDescriptor>> {
-    let Some((start, end)) = staged_uefi() else {
-        return Ok(());
-    };
-    let reservation = MemoryDescriptor::new_aligned(
-        start,
-        end - start,
-        MemoryType::BootData,
-        crate::consts::PAGE_SIZE,
-    );
-    add_memory_descriptor(reservation)?;
-    publish(start, end, true);
-    Ok(())
+pub(crate) fn publish_staged_uefi() {
+    if let Some((start, end)) = staged_uefi() {
+        publish(start, end, true);
+    }
 }
 
 #[cfg(efi)]
 pub(crate) fn staged_uefi() -> Option<(usize, usize)> {
     *PENDING
+}
+
+#[cfg(efi)]
+pub(crate) fn take_staged_uefi() -> Option<(usize, usize)> {
+    // SAFETY: only the boot CPU may discard an unpublished archive.
+    unsafe { PENDING.update(Option::take) }
 }
 
 #[cfg(test)]

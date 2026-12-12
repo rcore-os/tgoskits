@@ -9,9 +9,11 @@ use page_table_generic::{MapConfig, TableMeta, VirtAddr};
 pub use super::pte::Entry;
 use crate::{
     arch::addrspace::to_phys,
-    console::print_mapping,
     consts::PAGE_SIZE,
-    mem::{__kimage_va, __va, MemAttributes, PageTableInfo, PteConfig},
+    mem::{
+        __kimage_va, __va, BootMapView, BootMappingMemory, MemAttributes, MemoryDescriptor,
+        NoMapError, PageTableInfo, PteConfig,
+    },
     smp::PerCpuMeta,
 };
 
@@ -76,11 +78,17 @@ impl TableMeta for Generic {
     }
 }
 
-pub fn relocate_kernel_to_vm_code() -> ! {
-    let kimage = crate::mem::kimage_mapping_range();
-    let k_start = kimage.start;
-    let mut table = crate::mem::mmu::new_boot_table();
-
+// Runtime RAM and MMIO use DMWs with segment-wide cache and privilege settings.
+// Per-page inventory permissions and exclusions govern software-created
+// mappings and allocation. A DMW access does not consult those page tables.
+pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
+    _map: BootMapView<'_>,
+    inputs: &crate::mem::mmu::MappingInputs<'_>,
+    mut visit: impl FnMut(crate::mem::mmu::MappingPurpose, MapConfig<PteConfig>) -> Result<(), E>,
+) -> Result<(), E> {
+    use crate::mem::mmu::MappingPurpose;
+    let excluded = inputs.excluded;
+    let kernel = inputs.kernel.clone();
     let pte = PteConfig {
         read: true,
         writable: true,
@@ -88,53 +96,85 @@ pub fn relocate_kernel_to_vm_code() -> ! {
         mem_attr: MemAttributes::Normal,
         ..Default::default()
     };
-
-    println!("Page table entry flags: {:?}", pte);
-
-    let v_start = __kimage_va(k_start);
-    let size = kimage.len();
-
-    print_mapping("KImage", v_start as _, k_start, size);
-    println!(
-        "Mapping: vaddr={:#x}, paddr={:#x}, size={:#x}",
-        v_start as usize, k_start, size
-    );
-
-    table
-        .map(&MapConfig {
-            vaddr: VirtAddr::from_usize(v_start as usize),
-            paddr: k_start.into(),
-            size,
+    visit(
+        MappingPurpose::Memory(crate::mem::MemoryType::KImage),
+        MapConfig {
+            vaddr: VirtAddr::from_usize(inputs.kernel_va),
+            paddr: kernel.start.into(),
+            size: kernel.len(),
             pte,
             allow_huge: true,
             flush: false,
-        })
-        .unwrap();
+        },
+    )?;
 
-    if super::entry::is_boot_from_uefi() && !crate::efi_stub::loongarch64::inherited_handoff() {
-        // Native EFI still uses the image-owned identity stack here. Retain
-        // every stack page across the root replacement; the final jump below
-        // starts a fresh call chain on the permanent direct-map stack.
-        let stack_start = to_phys(sym_running_addr!(__cpu0_stack)) & !(PAGE_SIZE - 1);
-        let stack_end = to_phys(sym_running_addr!(__cpu0_stack_top))
-            .checked_next_multiple_of(PAGE_SIZE)
-            .expect("native EFI boot stack alignment overflow");
-        table
-            .map(&MapConfig {
-                vaddr: VirtAddr::from_usize(stack_start),
-                paddr: stack_start.into(),
-                size: stack_end - stack_start,
+    if let Some(core::ops::Range { start, end }) = inputs.native_stack.clone() {
+        excluded.ensure_mappable(start..end)?;
+        visit(
+            MappingPurpose::FirmwareStack,
+            MapConfig {
+                vaddr: start.into(),
+                paddr: start.into(),
+                size: end.checked_sub(start).ok_or(NoMapError::InvalidRange)?,
                 pte: PteConfig {
-                    read: true,
-                    writable: true,
-                    mem_attr: MemAttributes::Normal,
-                    ..Default::default()
+                    executable: false,
+                    ..pte
                 },
                 allow_huge: false,
                 flush: false,
-            })
-            .expect("failed to retain the native EFI boot stack");
+            },
+        )?;
     }
+    Ok(())
+}
+
+pub(crate) fn boot_mapping_inputs(
+    source: crate::source::BootSource,
+) -> Result<BootMappingInputs, NoMapError> {
+    use crate::source::BootSource;
+    if !matches!(source, BootSource::Efi) {
+        return Ok(BootMappingInputs {
+            native_stack: None,
+            reserve_low_dma: !matches!(source, BootSource::Inherited),
+        });
+    }
+    // The native EFI stack remains identity-mapped through the final jump.
+    let start = to_phys(sym_running_addr!(__cpu0_stack)) & !(PAGE_SIZE - 1);
+    let end = to_phys(sym_running_addr!(__cpu0_stack_top))
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(NoMapError::InvalidRange)?;
+    Ok(BootMappingInputs {
+        native_stack: Some(start..end),
+        reserve_low_dma: true,
+    })
+}
+
+pub(crate) struct BootMappingInputs {
+    pub(crate) native_stack: Option<core::ops::Range<usize>>,
+    reserve_low_dma: bool,
+}
+
+pub(crate) fn reserve_fixed_resources(
+    map: &mut crate::mem::MemoryMap,
+    inputs: &BootMappingInputs,
+) -> Result<(), NoMapError> {
+    if inputs.reserve_low_dma {
+        // QEMU virt's low DMA RAM remains identity-addressable. Inherited
+        // handoffs already describe the previous context and backing RAM.
+        crate::mem::reserve_platform_region(
+            map,
+            MemoryDescriptor::new_with_range(0..0x1000_0000, crate::mem::MemoryType::Reserved),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn relocate_kernel_to_vm_code(memory: BootMappingMemory) -> ! {
+    let table = memory.mappings.build().unwrap_or_else(|error| {
+        crate::entry::abort_boot(format_args!(
+            "failed to build LoongArch page tables: {error}"
+        ))
+    });
 
     let tb_addr = table.root_paddr();
     crate::mem::mmu::set_boot_table(table);

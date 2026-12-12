@@ -43,6 +43,15 @@ fn standard_efi_kernel_dependencies_do_not_require_a_handoff_producer() {
                 .any(|line| line.starts_with("axloader v")),
             "{target}: firmware-booted kernels must build independently of axloader"
         );
+        let efi_boot = dependency_graph
+            .lines()
+            .find(|line| line.starts_with("efi-boot v"))
+            .expect("the EFI kernel must link the receiver library");
+        let (_, features) = efi_boot.rsplit_once('|').expect("resolved Cargo features");
+        assert!(
+            !features.split(',').any(|feature| feature == "alloc"),
+            "{target}: EFI receiver must not enable the publication allocator: {efi_boot}"
+        );
         let someboot = dependency_graph
             .lines()
             .find(|line| line.starts_with("someboot v"))
@@ -102,7 +111,6 @@ fn native_uefi_capabilities_do_not_compile_kernel_startup() {
             }
         }
     }
-    let mut archive = None;
     for path in &files {
         let name = path.file_name().unwrap().to_str().unwrap();
         assert!(
@@ -111,24 +119,30 @@ fn native_uefi_capabilities_do_not_compile_kernel_startup() {
                 && !name.starts_with("libsome_serial-"),
             "kernel dependency compiled into native UEFI: {name}"
         );
-        if name.starts_with("libsomeboot-") && name.ends_with(".rlib") {
-            assert!(
-                archive.replace(path.clone()).is_none(),
-                "ambiguous native UEFI artifact"
-            );
-        }
     }
-    let output = Command::new("rust-nm")
-        .args(["--demangle", "--defined-only"])
-        .arg(archive.expect("native UEFI library archive"))
-        .output()
-        .expect("inspect native UEFI symbols");
-    assert!(
-        output.status.success(),
-        "native UEFI symbol inspection failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let symbols = String::from_utf8(output.stdout).unwrap();
+    let archive_symbols = |prefix: &str| {
+        let mut archives = files.iter().filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with(prefix) && name.ends_with(".rlib")
+        });
+        let archive = archives.next().expect("native UEFI library archive");
+        assert!(
+            archives.next().is_none(),
+            "ambiguous native UEFI artifact: {prefix}"
+        );
+        let output = Command::new("rust-nm")
+            .args(["--demangle", "--defined-only"])
+            .arg(archive)
+            .output()
+            .expect("inspect native UEFI symbols");
+        assert!(
+            output.status.success(),
+            "native UEFI symbol inspection failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let symbols = archive_symbols("libsomeboot-");
     assert!(
         symbols
             .lines()
@@ -142,11 +156,12 @@ fn native_uefi_capabilities_do_not_compile_kernel_startup() {
         }),
         "artifact must contain the firmware handoff record encoder"
     );
+    let publisher = archive_symbols("libefi_boot-");
     assert!(
-        symbols.lines().any(|symbol| {
-            symbol.ends_with("someboot::handoff::firmware::payload::prepare_uploaded")
+        publisher.lines().any(|symbol| {
+            symbol.ends_with("<efi_boot::publish::payload::InitrdPublication>::publish")
         }),
-        "artifact must contain the reusable firmware handoff publisher"
+        "efi-boot must contain the reusable firmware initramfs publisher"
     );
     for forbidden in [
         "someboot::arch::",
@@ -159,7 +174,7 @@ fn native_uefi_capabilities_do_not_compile_kernel_startup() {
         "__someboot_main",
     ] {
         assert!(
-            !symbols.contains(forbidden),
+            !symbols.contains(forbidden) && !publisher.contains(forbidden),
             "kernel startup symbol in native UEFI artifact: {forbidden}"
         );
     }

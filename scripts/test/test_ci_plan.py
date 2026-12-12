@@ -1082,6 +1082,27 @@ command = "cargo xtask clippy --all"
             with self.assertRaisesRegex(ci_plan.SuiteRouteError, "missing"):
                 ci_plan.validate_suite_catalog(root, checks)
 
+    def test_uefi_suite_changes_keep_the_complete_firmware_boot_command(self) -> None:
+        root = Path("test-suit/arceos/uefi/riscv64")
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT, [root / "qemu.py", root / "src/main.rs"], {}
+        )
+        plan = ci_plan.build_main_plan(ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
+            base_ref="dev",
+            impact=impact,
+        ))
+        rows = main_test_rows(plan)
+        self.assertEqual(len(rows), 1)
+        command = rows[0]["command"]
+        self.assertIn("cargo xtask image pack-initramfs", command)
+        self.assertIn(f"--config {root}/build.toml", command)
+        self.assertIn(f"python3 {root}/qemu.py", command)
+        self.assertIn("--load-address", command)
+
     def test_cpu_vmx_suite_routes_to_the_registered_cpu_case(self) -> None:
         path = "test-suit/arceos/cpu/normal/configs/x86_64/x86-vmx/qemu.toml"
         context = ci_plan.PlanContext(

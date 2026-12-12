@@ -1,15 +1,19 @@
 use core::ops::Range;
 
 use byte_unit::{Byte, UnitType};
-pub use kernutil::memory::{MemoryDescriptor, MemoryType, PageTableInfo};
+pub use kernutil::memory::{
+    MemoryCache, MemoryDescriptor, MemoryMapping, MemoryType, PageTableInfo,
+};
 use num_align::NumAlign;
 use ranges_ext::*;
 
 pub mod mmu;
+pub(crate) mod no_map;
 pub(crate) mod ram;
 pub(crate) mod region;
 
 pub use mmu::{MemAttributes, PteConfig};
+pub use no_map::{NoMapError, NoMapRegions};
 pub use page_table_generic::*;
 
 use crate::{ArchTrait, DCacheOp, arch::Arch, boot_cell::BootCell, smp::cpu_area_region};
@@ -17,8 +21,8 @@ use crate::{ArchTrait, DCacheOp, arch::Arch, boot_cell::BootCell, smp::cpu_area_
 pub const KB: usize = 1024;
 pub const MB: usize = 1024 * KB;
 pub const GB: usize = 1024 * MB;
-/// Alignment of the boot page-table mapping, not physical KImage ownership.
-pub const KIMAGE_MAP_ALIGN: usize = 2 * MB;
+/// Granularity of the kernel image alias. Large leaves are selected inside it.
+pub const KIMAGE_MAP_ALIGN: usize = crate::consts::PAGE_SIZE;
 
 /// Invalid platform virtual-address geometry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -94,7 +98,15 @@ static mut KIMAGE_START: Option<PhysAddr> = None;
 /// Load address of the kernel end
 static mut KIMAGE_END: PhysAddr = PhysAddr::from_usize(0);
 
-const MEMORY_MAP_CAPACITY: usize = 512;
+const BOOT_INPUT_MAP_CAPACITY: usize = 512;
+// Each committed subrange can split its backing range at two boundaries.
+const BOOT_ALLOCATION_RANGES: usize = 3; // DTB, per-CPU areas, and page tables.
+const BOOT_CONSOLE_RANGES: usize = 1;
+pub(crate) const MEMORY_MAP_CAPACITY: usize =
+    BOOT_INPUT_MAP_CAPACITY + 2 * (BOOT_ALLOCATION_RANGES + BOOT_CONSOLE_RANGES);
+
+/// Bound for the final inventory, including platform resources and boot allocations.
+pub const MAX_PHYS_MEMORY_REGIONS: usize = MEMORY_MAP_CAPACITY;
 
 pub type MemoryMap = heapless::Vec<MemoryDescriptor, MEMORY_MAP_CAPACITY>;
 
@@ -177,6 +189,10 @@ pub fn phys_to_virt(paddr: usize) -> *mut u8 {
             __va(paddr)
         }
     } else if cfg!(target_arch = "loongarch64") {
+        #[cfg(all(efi, target_arch = "loongarch64"))]
+        if crate::arch::efi::preparing_native() {
+            return paddr as *mut u8;
+        }
         __va(paddr)
     } else {
         paddr as *mut u8
@@ -195,29 +211,6 @@ pub(crate) fn _fixmap_io(paddr: usize) -> *mut u8 {
     }
 }
 
-pub(crate) fn establish_boot_memory_map() {
-    #[cfg(efi)]
-    crate::efi_stub::init_boot_memory_map();
-    #[cfg(not(efi))]
-    crate::fdt::init_memory_map();
-
-    let kernel_range = kimage_range();
-    let result = add_memory_descriptor(MemoryDescriptor {
-        physical_start: kernel_range.start,
-        size_in_bytes: kernel_range.end - kernel_range.start,
-        memory_type: MemoryType::KImage,
-    });
-    if let Err(error) = result {
-        #[cfg(target_arch = "loongarch64")]
-        println!(
-            "KImage reservation failed: range={kernel_range:#x?}, entries={}, error={error:?}",
-            memory_map().len(),
-        );
-        panic!("failed to add KImage memory descriptor {kernel_range:#x?}: {error:?}");
-    }
-    reserve_arch_early_ranges();
-}
-
 /// Gives the boot CPU exclusive access to amend the physical resource map.
 ///
 /// # Safety
@@ -228,41 +221,145 @@ pub(crate) unsafe fn update_boot_memory_map<R>(f: impl FnOnce(&mut MemoryMap) ->
     unsafe { MEMORY_MAP.update(f) }
 }
 
-pub(crate) fn start_boot_allocation() {
-    print_memory_map();
-
-    let mut free_range = None;
-
-    for desc in memory_map().iter() {
-        if desc.memory_type == MemoryType::Free && desc.size_in_bytes > 8 * MB {
-            free_range = Some(desc.physical_start..(desc.physical_start + desc.size_in_bytes));
-            break;
+fn check_required_memory(
+    map: &[MemoryDescriptor],
+    excluded: &NoMapRegions,
+) -> Result<(), NoMapError> {
+    for descriptor in map {
+        if matches!(
+            descriptor.memory_type,
+            MemoryType::KImage
+                | MemoryType::PerCpuData
+                | MemoryType::BootData
+                | MemoryType::ReclaimableInitramfs
+                | MemoryType::BootReclaimable
+                | MemoryType::FirmwareRuntime
+        ) {
+            let end = descriptor
+                .physical_start
+                .checked_add(descriptor.size_in_bytes)
+                .ok_or(NoMapError::InvalidRange)?;
+            excluded.ensure_mappable(descriptor.physical_start..end)?;
         }
     }
-
-    ram::init(free_range.expect("No free memory"));
-
-    crate::fdt::save_fdt();
-    crate::smp::alloc_percpu();
+    Ok(())
 }
 
-fn reserve_arch_early_ranges() {
+// The allocation ranges are published in the final inventory after the boot
+// mapper finishes reading the inventory used during preflight.
+static ALLOCATED_BOOT_RANGES: BootCell<Option<BootAllocatedRanges>> = BootCell::new(None);
+
+struct BootAllocatedRanges {
+    fdt: Option<Range<usize>>,
+    percpu: Range<usize>,
+}
+
+fn begin_early_allocation(plan: ram::BootAllocations) {
+    print_memory_map();
+    crate::fdt::save_fdt(plan.fdt.clone());
+    crate::smp::initialize_cpu_areas(plan.cpus, plan.percpu.clone());
+    ram::init(plan.tables);
+    // SAFETY: only the primary reaches this stage, before starting secondary CPUs.
+    unsafe {
+        ALLOCATED_BOOT_RANGES.update(|ranges| {
+            *ranges = Some(BootAllocatedRanges {
+                fdt: plan.fdt,
+                percpu: plan.percpu,
+            });
+        });
+    }
+}
+
+/// Capture platform state once, before any attempt to exit firmware services.
+pub(crate) struct BootPlatform {
     #[cfg(target_arch = "x86_64")]
-    {
-        // AP trampoline lives in low memory and must stay reserved.
-        let tramp = crate::arch::power::AP_TRAMPOLINE_PADDR;
-        let desc =
-            MemoryDescriptor::new_aligned(tramp, page_size(), MemoryType::Reserved, page_size());
-        match add_memory_descriptor(desc) {
-            Ok(()) => {}
-            Err(RangeError::Conflict { existing, .. })
-                if existing.memory_type != MemoryType::Free =>
-            {
-                // Already reserved by firmware map; keep it as-is.
+    lapic: usize,
+    cpus: crate::smp::BootCpuLayout,
+    #[cfg(target_arch = "loongarch64")]
+    inputs: crate::arch::BootMappingInputs,
+}
+
+impl BootPlatform {
+    pub(crate) fn capture(
+        _source: crate::source::BootSource,
+        cpus: crate::smp::BootCpuLayout,
+    ) -> Result<Self, NoMapError> {
+        Ok(Self {
+            #[cfg(target_arch = "x86_64")]
+            lapic: crate::arch::lapic_address(),
+            cpus,
+            #[cfg(target_arch = "loongarch64")]
+            inputs: crate::arch::boot_mapping_inputs(_source)?,
+        })
+    }
+
+    fn reserve(&self, _map: &mut MemoryMap, _excluded: &NoMapRegions) -> Result<(), NoMapError> {
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::reserve_fixed_resources(_map, _excluded, self.lapic, self.cpus.count)?;
+        #[cfg(target_arch = "loongarch64")]
+        crate::arch::reserve_fixed_resources(_map, &self.inputs)?;
+        Ok(())
+    }
+}
+
+fn reservation_error(error: RangeError<MemoryDescriptor>) -> NoMapError {
+    match error {
+        RangeError::Capacity => NoMapError::Capacity,
+        RangeError::Conflict { .. } => NoMapError::ReservationConflict,
+    }
+}
+
+/// Adds a platform-owned interval after firmware ownership and no-map
+/// exclusions have been recorded. RAM reservations may only clip free RAM.
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+pub(crate) fn reserve_platform_region(
+    map: &mut MemoryMap,
+    region: MemoryDescriptor,
+) -> Result<(), NoMapError> {
+    let range = region.range();
+    if range.is_empty() {
+        return Err(NoMapError::InvalidRange);
+    }
+    if region.memory_type == MemoryType::Mmio {
+        // Fixed MMIO has hardware backing even when omitted from the map.
+        // Existing firmware-owned device memory keeps its original attributes.
+        if map
+            .iter()
+            .any(|entry| overlaps(&entry.range(), &range) && entry.memory_type != MemoryType::Free)
+        {
+            if map.iter().any(|entry| {
+                entry.mapping.cache() == Some(MemoryCache::Device)
+                    && entry.physical_start <= range.start
+                    && entry.range().end >= range.end
+            }) {
+                return Ok(());
             }
-            Err(err) => panic!("failed to reserve x86 AP trampoline: {err:?}"),
+            return Err(NoMapError::ReservationConflict);
+        }
+        insert_memory_descriptor(map, region).map_err(reservation_error)?;
+    } else {
+        // Low-memory policy covers only the free fragments. Firmware holes
+        // have no implicit RAM backing and must stay absent.
+        let mut index = 0;
+        while index < map.len() {
+            let entry = &map[index];
+            if entry.memory_type == MemoryType::Free && overlaps(&entry.range(), &range) {
+                let original = entry.range();
+                let start = original.start.max(range.start);
+                let end = original.end.min(range.end);
+                let trailing =
+                    (end < original.end).then(|| entry.clone_with_range(end..original.end));
+                let leading =
+                    (original.start < start).then(|| entry.clone_with_range(original.start..start));
+                map[index] = region.clone_with_range(start..end);
+                for fragment in [leading, trailing].into_iter().flatten() {
+                    map.push(fragment).map_err(|_| NoMapError::Capacity)?;
+                }
+            }
+            index += 1;
         }
     }
+    Ok(())
 }
 
 /// Get the physical range of the kernel image
@@ -277,29 +374,53 @@ pub(crate) fn kimage_range() -> core::ops::Range<usize> {
 }
 
 /// Physical range covered by the boot page-table KImage mapping.
-pub(crate) fn kimage_mapping_range() -> core::ops::Range<usize> {
-    #[cfg(target_arch = "riscv64")]
-    return kimage_range();
-
-    #[cfg(not(target_arch = "riscv64"))]
-    kimage_mapping_cover(&kimage_range())
+pub(crate) fn kimage_mapping_range() -> Range<usize> {
+    kimage_mapping_cover(kimage_range()).expect("invalid kernel image mapping range")
 }
 
-#[cfg(any(not(target_arch = "riscv64"), test))]
-fn kimage_mapping_cover(range: &core::ops::Range<usize>) -> core::ops::Range<usize> {
-    let size = range
-        .len()
-        .checked_next_multiple_of(KIMAGE_MAP_ALIGN)
-        .expect("kernel image mapping range overflows");
-    range.start
-        ..range
-            .start
-            .checked_add(size)
-            .expect("kernel image mapping address overflows")
+fn kimage_mapping_cover(range: Range<usize>) -> Result<Range<usize>, NoMapError> {
+    // A writable, executable alias must never extend into adjacent firmware
+    // or device pages, even if they would complete a large page.
+    if !range.start.is_multiple_of(KIMAGE_MAP_ALIGN) {
+        return Err(NoMapError::InvalidRange);
+    }
+    no_map::page_range(range)
 }
 
 fn kimage_reservation_end(end: usize) -> usize {
     end.align_up(crate::consts::PAGE_SIZE)
+}
+
+fn kimage_descriptor(range: Range<usize>) -> MemoryDescriptor {
+    MemoryDescriptor::new_with_range(
+        range.start..kimage_reservation_end(range.end),
+        MemoryType::KImage,
+    )
+}
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn kimage_is_initialized() -> bool {
+    // SAFETY: primary setup publishes these immutable image bounds before
+    // starting other CPUs. The EFI entry can query them before publication.
+    let image_start = unsafe { KIMAGE_START };
+    image_start.is_some()
+}
+
+/// Validates the physical extent of the mandatory kernel and per-CPU mappings.
+pub(crate) fn required_boot_mappings(
+    excluded: &NoMapRegions,
+    range: Range<usize>,
+    percpu: Range<usize>,
+) -> Result<Range<usize>, NoMapError> {
+    let kernel = kimage_mapping_cover(range)?;
+    excluded.ensure_mappable(kernel.clone())?;
+    if percpu.start > percpu.end {
+        return Err(NoMapError::InvalidRange);
+    }
+    if !percpu.is_empty() {
+        excluded.ensure_mappable(percpu)?;
+    }
+    Ok(kernel)
 }
 
 pub fn page_size() -> usize {
@@ -310,22 +431,34 @@ pub fn page_size() -> usize {
 }
 
 pub(crate) fn memory_map_setup() {
-    // let kernel_range = kimage_range();
-    // let desc = MemoryDescriptor::new_with_range(kernel_range, MemoryType::KImage);
-
-    // add_memory_descriptor(desc).unwrap();
+    // SAFETY: no boot mapping reader survives the switch to the final entry.
+    let ranges = unsafe { ALLOCATED_BOOT_RANGES.update(Option::take) }
+        .expect("boot allocation layout was not applied");
+    if let Some(fdt) = ranges.fdt {
+        add_memory_descriptor(MemoryDescriptor::new_with_range_aligned(
+            fdt,
+            MemoryType::BootData,
+            page_size(),
+        ))
+        .expect("failed to reserve planned FDT copy");
+    }
+    add_memory_descriptor(MemoryDescriptor::new_with_range(
+        ranges.percpu,
+        MemoryType::PerCpuData,
+    ))
+    .expect("failed to reserve planned CPU areas");
 
     let ram_range = ram::used_range();
     if !ram_range.is_empty() {
         let desc = MemoryDescriptor::new_with_range(ram_range, MemoryType::BootData);
         add_memory_descriptor(desc).unwrap();
     }
+    // SAFETY: the primary finishes resource publication before starting SMP.
+    unsafe { MEMORY_MAP.update(|map| map.sort_unstable_by_key(|m| m.physical_start)) };
 }
 
 pub(crate) fn print_memory_map() {
     println!("Memory Map:");
-    // This is also called before heap initialization from start_boot_allocation().
-    unsafe { MEMORY_MAP.update(|m| m.sort_unstable_by_key(|m| m.physical_start)) };
 
     for desc in memory_map().iter() {
         let fmt = Byte::from(desc.size_in_bytes).get_appropriate_unit(UnitType::Binary);
@@ -345,29 +478,91 @@ pub(crate) fn add_memory_descriptor(
     unsafe { MEMORY_MAP.update(|mem| insert_memory_descriptor(mem, desc)) }
 }
 
-fn insert_memory_descriptor(
+pub(crate) fn insert_memory_descriptor(
     map: &mut MemoryMap,
-    desc: MemoryDescriptor,
+    mut desc: MemoryDescriptor,
 ) -> Result<(), RangeError<MemoryDescriptor>> {
+    let range = desc.range();
+    if let Some(neighbor) = map.iter().find(|entry| {
+        let existing = entry.range();
+        entry.mergeable(&desc) && existing.end >= range.start && range.end >= existing.start
+    }) {
+        // Cover an existing slot so merge_add can reuse it on a full map.
+        let existing = neighbor.range();
+        desc = desc.clone_with_range(range.start.min(existing.start)..range.end.max(existing.end));
+    }
     map.merge_add(desc)
 }
 
 /// A checked physical mapping change. Dropping it preserves existing ownership.
 pub(crate) struct BootMmioReservation<'a> {
     map: &'a mut MemoryMap,
-    desc: MemoryDescriptor,
+    desc: Option<MemoryDescriptor>,
     fragments: heapless::Vec<MemoryDescriptor, 2>,
 }
 
+/// An ordered candidate inventory over an existing map and a checked UART edit.
+#[derive(Clone, Copy)]
+pub(crate) struct BootMapView<'a> {
+    map: &'a [MemoryDescriptor],
+    edit: Option<(&'a MemoryDescriptor, &'a [MemoryDescriptor])>,
+}
+
+impl<'a> BootMapView<'a> {
+    pub(crate) fn new(map: &'a [MemoryDescriptor]) -> Self {
+        Self { map, edit: None }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a MemoryDescriptor> + Clone {
+        let pages = self.edit.map(|(region, _)| region.range());
+        let ordered = self.map;
+        let prefix_len = pages.as_ref().map_or(ordered.len(), |pages| {
+            ordered.partition_point(|entry| entry.range().end <= pages.start)
+        });
+        let suffix_start = pages.as_ref().map_or(ordered.len(), |pages| {
+            ordered.partition_point(|entry| entry.physical_start < pages.end)
+        });
+        let (device, fragments) = self.edit.map_or((None, &[][..]), |(region, fragments)| {
+            (Some(region), fragments)
+        });
+        let start = device.map_or(0, |entry| entry.physical_start);
+        ordered[..prefix_len]
+            .iter()
+            .chain(
+                fragments
+                    .iter()
+                    .filter(move |entry| entry.physical_start < start),
+            )
+            .chain(device)
+            .chain(
+                fragments
+                    .iter()
+                    .filter(move |entry| entry.physical_start >= start),
+            )
+            .chain(&ordered[suffix_start..])
+    }
+}
+
 impl BootMmioReservation<'_> {
+    pub(crate) fn candidate(&self) -> BootMapView<'_> {
+        BootMapView {
+            map: self.map,
+            edit: self
+                .desc
+                .as_ref()
+                .map(|desc| (desc, self.fragments.as_slice())),
+        }
+    }
+
     pub(crate) fn commit(self) {
-        let pages = self.desc.range();
+        let Some(desc) = self.desc else {
+            return;
+        };
+        let pages = desc.range();
         self.map.retain(|entry| !overlaps(&entry.range(), &pages));
         self.map.extend(self.fragments);
-        self.map
-            .push(self.desc)
-            .expect("prechecked boot MMIO capacity");
-        self.map.merge_same_kind();
+        self.map.push(desc).expect("prechecked boot MMIO capacity");
+        self.map.sort_unstable_by_key(|entry| entry.physical_start);
     }
 }
 
@@ -375,19 +570,41 @@ pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) fn ram_without_mmio(
-    ram: impl Iterator<Item = Range<usize>>,
-    mmio: Option<&MemoryDescriptor>,
-) -> impl Iterator<Item = Range<usize>> {
-    let device = mmio.map_or(0..0, RangeOp::range);
-    ram.flat_map(move |range| {
-        [
-            range.start..range.end.min(device.start),
-            range.start.max(device.end)..range.end,
-        ]
-    })
-    .filter(|range| !range.is_empty())
+/// Coalesces temporary RAM aliases after no-map pages have been split out.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
+    map: impl IntoIterator<Item = &'a MemoryDescriptor>,
+    mut visit: impl FnMut(Range<usize>, MemoryMapping) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut pending: Option<(Range<usize>, MemoryMapping)> = None;
+    for region in map {
+        if region.mapping == MemoryMapping::NoMap
+            || region.mapping.cache() == Some(MemoryCache::Device)
+        {
+            continue;
+        }
+        let policy = if region.memory_type == MemoryType::FirmwareRuntime {
+            region.mapping
+        } else {
+            // The early identity mapping can carry executable bootstrap code.
+            MemoryType::Reserved.default_mapping()
+        };
+        let range = region.range();
+        if let Some((previous, previous_policy)) = pending.as_mut()
+            && previous.end == range.start
+            && *previous_policy == policy
+        {
+            previous.end = range.end;
+            continue;
+        }
+        if let Some((previous, previous_policy)) = pending.replace((range, policy)) {
+            visit(previous, previous_policy)?;
+        }
+    }
+    if let Some((last, policy)) = pending {
+        visit(last, policy)?;
+    }
+    Ok(())
 }
 
 /// Boot-time authorization after checking the original firmware resources.
@@ -402,10 +619,14 @@ pub(crate) fn prepare_boot_mmio(
     map: &mut MemoryMap,
     desc: MemoryDescriptor,
     authorization: EarlyMmioAuthorization,
-) -> Result<Option<BootMmioReservation<'_>>, RangeError<MemoryDescriptor>> {
+) -> Result<BootMmioReservation<'_>, RangeError<MemoryDescriptor>> {
     let pages = desc.range();
     if covers_range(map, &pages, MemoryType::Mmio) {
-        return Ok(None);
+        return Ok(BootMmioReservation {
+            map,
+            desc: None,
+            fragments: heapless::Vec::new(),
+        });
     }
     let mut fragments = heapless::Vec::<MemoryDescriptor, 2>::new();
     let mut replaced = 0;
@@ -435,11 +656,11 @@ pub(crate) fn prepare_boot_mmio(
     if map.len() - replaced + fragments.len() + 1 > map.capacity() {
         return Err(RangeError::Capacity);
     }
-    Ok(Some(BootMmioReservation {
+    Ok(BootMmioReservation {
         map,
-        desc,
+        desc: Some(desc),
         fragments,
-    }))
+    })
 }
 
 /// Requires complete page coverage by an existing, disjoint descriptor.
@@ -457,6 +678,141 @@ pub(crate) fn covers_range(
         && range.start <= pages.start
         && pages.end <= range.end
         && entries.next().is_none()
+}
+
+fn reserve_fdt_layout(
+    map: &mut MemoryMap,
+    fdt: &fdt_raw::Fdt<'_>,
+    archive: Option<crate::boot_payload::InitramfsRange>,
+) -> Result<(NoMapRegions, Option<crate::boot_payload::InitramfsRange>), NoMapError> {
+    let excluded = crate::fdt::reserve_static_memory(map, fdt)?;
+    let archive = archive
+        .map(|archive| crate::fdt::reserve_fdt_initramfs(map, archive))
+        .transpose()?;
+    Ok((excluded, archive))
+}
+
+/// Marks the complete archive pages in the prepared physical inventory.
+fn mark_reclaimable_archive(
+    map: &mut MemoryMap,
+    pages: crate::boot_resources::PhysicalRange,
+) -> Result<(), NoMapError> {
+    let start = pages.start as usize;
+    let end = pages.end().ok_or(NoMapError::InvalidRange)? as usize;
+    let mut covered = 0;
+    let mut fragments = heapless::Vec::<_, 2>::new();
+    for entry in map
+        .iter_mut()
+        .filter(|entry| overlaps(&entry.range(), &(start..end)))
+    {
+        if !matches!(
+            entry.memory_type,
+            MemoryType::Reserved | MemoryType::BootData
+        ) {
+            return Err(NoMapError::ReservationConflict);
+        }
+        let range = entry.range();
+        let first = range.start.max(start);
+        let last = range.end.min(end);
+        if range.start < first {
+            fragments
+                .push(entry.clone_with_range(range.start..first))
+                .map_err(|_| NoMapError::ReservationConflict)?;
+        }
+        if last < range.end {
+            fragments
+                .push(entry.clone_with_range(last..range.end))
+                .map_err(|_| NoMapError::ReservationConflict)?;
+        }
+        *entry = entry.clone_with_range(first..last);
+        entry.memory_type = MemoryType::ReclaimableInitramfs;
+        covered += last - first;
+    }
+    if covered != end - start {
+        return Err(NoMapError::ReservationConflict);
+    }
+    for fragment in fragments {
+        map.push(fragment).map_err(|_| NoMapError::Capacity)?;
+    }
+    Ok(())
+}
+
+/// Validated mapping requests carried across the handoff boundary.
+pub(crate) struct BootMappingMemory {
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    pub(crate) uart: Option<MemoryDescriptor>,
+    pub(crate) mappings: mmu::MappingPlan,
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparedBootMemory {
+    pub(crate) mappings: mmu::MappingPlan,
+    pub(crate) allocations: ram::BootAllocations,
+    pub(crate) archive: Option<crate::boot_payload::InitramfsRange>,
+}
+
+impl PreparedBootMemory {
+    pub(crate) fn activate_allocations(self) -> BootMappingMemory {
+        let memory = BootMappingMemory {
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            uart: None,
+            mappings: self.mappings,
+        };
+        begin_early_allocation(self.allocations);
+        memory
+    }
+}
+
+pub(crate) fn prepare_boot_memory(
+    map: &mut MemoryMap,
+    fdt: Option<&fdt_raw::Fdt<'_>>,
+    kernel: Range<usize>,
+    boot_reservations: impl IntoIterator<Item = MemoryDescriptor>,
+    archive: Option<crate::boot_payload::InitramfsRange>,
+    platform: &BootPlatform,
+    select_free_range: impl FnOnce(
+        &mut MemoryMap,
+        &NoMapRegions,
+        Range<usize>,
+        &mut mmu::MappingPlan,
+    ) -> Result<ram::BootAllocations, NoMapError>,
+) -> Result<PreparedBootMemory, NoMapError> {
+    for reservation in boot_reservations {
+        insert_memory_descriptor(map, reservation).map_err(reservation_error)?;
+    }
+    let (excluded, archive) = if let Some(fdt) = fdt {
+        reserve_fdt_layout(map, fdt, archive)?
+    } else {
+        (NoMapRegions::current()?, None)
+    };
+    if let Some(archive) = archive {
+        excluded.ensure_mappable(archive.start..archive.end)?;
+    }
+    if let Some(pages) = archive
+        .and_then(|archive| crate::boot_payload::complete_archive_pages(archive, None))
+        .or_else(crate::boot_payload::reclaimable_archive_pages)
+    {
+        mark_reclaimable_archive(map, pages)?;
+    }
+    insert_memory_descriptor(map, kimage_descriptor(kernel.clone())).map_err(reservation_error)?;
+    let kernel = required_boot_mappings(&excluded, kernel, 0..0)?;
+    check_required_memory(map, &excluded)?;
+    map.sort_unstable_by_key(|entry| entry.physical_start);
+    excluded.apply(map)?;
+    platform.reserve(map, &excluded)?;
+    map.sort_unstable_by_key(|entry| entry.physical_start);
+    if map.len() > BOOT_INPUT_MAP_CAPACITY {
+        return Err(NoMapError::Capacity);
+    }
+    // SAFETY: the boot CPU is preparing a single candidate. EFI drops a
+    // rejected candidate before obtaining and validating another map key.
+    let mut mappings = unsafe { mmu::MappingPlan::acquire() };
+    let allocations = select_free_range(map, &excluded, kernel, &mut mappings)?;
+    Ok(PreparedBootMemory {
+        mappings,
+        allocations,
+        archive,
+    })
 }
 
 pub fn virtual_address_space() -> Result<VirtualAddressSpaceLayout, VirtualAddressSpaceError> {
@@ -509,11 +865,9 @@ mod tests {
         let before = map.clone();
         let uart = MemoryDescriptor::new_with_range(0x2000..0x3000, MemoryType::Mmio);
 
-        assert!(
-            prepare_boot_mmio(&mut map, uart, OutsideRam)
-                .expect("existing ownership needs no new descriptors")
-                .is_none()
-        );
+        prepare_boot_mmio(&mut map, uart, OutsideRam)
+            .expect("existing ownership needs no new descriptors")
+            .commit();
         assert_eq!(map, before);
     }
 
@@ -531,8 +885,30 @@ mod tests {
         .unwrap();
         map.push(ordinary_ram.clone()).unwrap();
 
+        // Reserving the middle page leaves no bank large enough for both
+        // the CPU area and the root table. The fallback must see intact RAM.
+        let select = |view: BootMapView<'_>| {
+            ram::select_boot_allocations(
+                view.iter(),
+                &NoMapRegions::default(),
+                None,
+                crate::smp::BootCpuLayout::test_layout(0x1000),
+                Ok,
+            )
+        };
+        let before = map.clone();
+        {
+            let edit = prepare_boot_mmio(&mut map, mmio.clone(), ConfirmedDevice).unwrap();
+            assert!(matches!(
+                select(edit.candidate()),
+                Err(NoMapError::Capacity)
+            ));
+        }
+        assert_eq!(map, before);
+        let fallback = select(BootMapView::new(&map)).unwrap();
+        assert_eq!(fallback.tables.start, mmio.physical_start);
+
         prepare_boot_mmio(&mut map, mmio.clone(), ConfirmedDevice)
-            .unwrap()
             .unwrap()
             .commit();
         map.sort_unstable_by_key(|entry| entry.physical_start);
@@ -635,7 +1011,6 @@ mod tests {
         ));
         prepare_boot_mmio(&mut map, uncovered_mmio.clone(), OutsideRam)
             .unwrap()
-            .unwrap()
             .commit();
         assert!(map.iter().any(|descriptor| descriptor == &uncovered_mmio));
 
@@ -665,14 +1040,19 @@ mod tests {
     }
 
     #[test]
-    fn kimage_reservation_keeps_mapping_padding_owned_by_other_regions() {
+    fn kimage_mapping_and_reservation_stop_before_adjacent_pages() {
         let page = crate::consts::PAGE_SIZE;
         let start = 0xf85d_e000;
         let image_end = start + 0x4b2_345;
         let reserved_end = kimage_reservation_end(image_end);
-        let mapping = kimage_mapping_cover(&(start..reserved_end));
-        assert!(mapping.end > reserved_end);
-        assert_eq!(mapping.len(), 0x60_0000);
+        let mut excluded = NoMapRegions::default();
+        excluded.insert(reserved_end..reserved_end + page).unwrap();
+        let mapping = required_boot_mappings(&excluded, start..reserved_end, 0..0).unwrap();
+        assert_eq!(mapping, start..reserved_end);
+        assert!(matches!(
+            required_boot_mappings(&excluded, start..reserved_end + 1, 0..0),
+            Err(NoMapError::MappingConflict { .. })
+        ));
 
         // UEFI ACPI_RECLAIM entries are represented as Reserved by memmap.
         let reserved = MemoryDescriptor::new_with_range(
@@ -696,7 +1076,7 @@ mod tests {
         assert!(map.iter().any(|entry| entry == &reserved));
         assert!(map.iter().any(|entry| entry == &archive));
 
-        let old_reservation_end = image_end.align_up(KIMAGE_MAP_ALIGN);
+        let old_reservation_end = image_end.align_up(2 * MB);
         assert_ne!(old_reservation_end, mapping.end);
         let expanded =
             MemoryDescriptor::new_with_range(start..old_reservation_end, MemoryType::KImage);

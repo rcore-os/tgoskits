@@ -20,10 +20,9 @@ use efi_archive::EfiArchive;
 const TARGET: &str = "aarch64-unknown-none-softfloat";
 const EFI_ENTRY: &str = "<someboot::arch::Arch as someboot::ArchTrait>::efi_enter_kernel";
 const EFI_CONTINUATION: &str = "someboot::arch::entry::enter_with_boot_state";
-const EFI_ENTRY_MAIN: &str = "someboot::efi_stub::efi_pe_entry_main";
-const EFI_PREPARE_PRIMARY: &str = "someboot::efi_stub::prepare_firmware_primary";
-const EXIT_BOOT_SERVICES: &str =
-    "<someboot::efi_stub::boot_services::FirmwareBootContext>::exit_boot_services";
+const EFI_ENTRY_MAIN: &str = "someboot::arch::efi::efi_pe_entry_main";
+const EFI_PREPARE_PRIMARY: &str = "someboot::arch::efi::prepare_firmware_primary";
+const EXIT_BOOT_SERVICES: &str = "someboot::source::efi::exit::exit_boot_services";
 const FDT_ADDR: &str = "someboot::fdt::FDT_ADDR";
 const CAPTURE: &str = "someboot::entropy::capture";
 
@@ -37,7 +36,8 @@ const PRE_MMU: &[&str] = &[
     "someboot::arch::relocate::apply",
     "someboot::arch::paging::setup_page_table",
     "someboot::entry::prepare_primary",
-    "someboot::entry::finish_primary",
+    "someboot::entry::direct_plan",
+    "someboot::entry::plan_from_inventory",
     CAPTURE,
     "someboot::cmdline::set_cmdline",
     "someboot::boot_payload::publish",
@@ -45,8 +45,8 @@ const PRE_MMU: &[&str] = &[
     "someboot::console::_print",
     "<someboot::console::BootConsoleSlot>::runtime_print",
     "someboot::console::mask_boot_console_irqs",
-    "someboot::entry::select_boot_console",
-    "someboot::entry::activate_boot_mmio",
+    "someboot::entry::execute_primary",
+    "someboot::entry::activate_console",
     "someboot::entry::begin_mmu_switch",
     "someboot::console::activate_mmio",
     "<someboot::console::BootConsole>::activate_mmio",
@@ -62,13 +62,14 @@ const PRE_MMU: &[&str] = &[
 fn aarch64_direct_boot_state_avoids_exclusive_atomics() {
     let archive = EfiArchive::build(TARGET, "");
     let disassembly = disassemble(&archive);
-    assert_pre_mmu_publications(&disassembly);
+    assert_pre_mmu_publications(&resolve_branch_targets(&disassembly));
 }
 
 #[test]
 fn aarch64_efi_handoff_preserves_firmware_state() {
     let archive = EfiArchive::build(TARGET, "efi");
     let disassembly = disassemble(&archive);
+    let disassembly = resolve_branch_targets(&(disassembly + &disassemble_efi_boot(&archive)));
     assert_protocol_cannot_outlive_boot_services(&archive);
     assert_pre_mmu_publications(&disassembly);
     assert_no_exclusive_atomics(
@@ -79,13 +80,12 @@ fn aarch64_efi_handoff_preserves_firmware_state() {
             EFI_ENTRY,
             EFI_PREPARE_PRIMARY,
             EXIT_BOOT_SERVICES,
-            "someboot::efi_stub::boot_entropy",
-            "someboot::efi_stub::exit_boot_services_no_alloc",
-            "someboot::efi_stub::completed_firmware_el",
-            "someboot::efi_stub::finish_firmware_handoff",
-            "someboot::efi_stub::publish_runtime_table",
+            "efi_boot::payload::boot_entropy",
+            "someboot::arch::efi::completed_firmware_el",
+            "someboot::source::efi::entry::finish_firmware_handoff",
+            "someboot::source::efi::runtime::publish_runtime_table",
             "someboot::console::set_efi_output",
-            "<someboot::efi_stub::UefiPrinter as someboot::console::Con>::write_str",
+            "<someboot::source::efi::console::UefiPrinter as someboot::console::Con>::write_str",
             "someboot::boot_payload::stage_uefi",
         ],
     );
@@ -115,9 +115,11 @@ fn aarch64_efi_handoff_preserves_firmware_state() {
     let disassembly = disassembly.replace(fdt_section, FDT_ADDR);
 
     let pe_entry = function_disassembly(&disassembly, "efi_pe_entry");
-    assert_symbol_order(pe_entry, "R_AARCH64_CALL26", "R_AARCH64_JUMP26");
+    assert_symbol_order(pe_entry, "someboot::arch::relocate::try_apply", "tbz");
+    assert_symbol_order(pe_entry, "tbz", "R_AARCH64_JUMP26");
+    assert_symbol_order(pe_entry, "R_AARCH64_JUMP26", "ret");
     assert!(pe_entry.lines().any(|line| {
-        line.contains("R_AARCH64_CALL26") && line.contains("someboot::arch::relocate::apply")
+        line.contains("R_AARCH64_CALL26") && line.contains("someboot::arch::relocate::try_apply")
     }));
     // A local branch relocation may name the mangled text section.
     assert!(
@@ -136,13 +138,24 @@ fn aarch64_efi_handoff_preserves_firmware_state() {
     );
 
     let firmware_prepare = function_disassembly(&disassembly, EFI_PREPARE_PRIMARY);
-    assert_symbol_order(firmware_prepare, "find_fdt", "find_acpi_rsdp");
+    let firmware_resources = function_disassembly(
+        &disassembly,
+        "someboot::source::efi::entry::prepare_firmware_boot",
+    );
+    assert_symbol_order(firmware_resources, "find_fdt", "find_acpi_rsdp");
+    assert_symbol_order(firmware_prepare, "prepare_firmware_boot", "prepare_primary");
     assert_symbol_order(firmware_prepare, "prepare_primary", "exit_boot_services");
     let exit = function_disassembly(&disassembly, EXIT_BOOT_SERVICES);
+    let validated_exit = exit
+        .lines()
+        .filter_map(|line| line.split_once("R_AARCH64_CALL26"))
+        .map(|(_, target)| target.trim())
+        .find(|target| target.contains("someboot::source::efi::exit::exit_validated"))
+        .expect("the EFI exit must call the validated exit implementation");
     assert_symbol_order(
-        exit,
+        function_disassembly(&disassembly, validated_exit),
         "retire_firmware_output",
-        "exit_boot_services_no_alloc",
+        "FirmwareBootContext>::exit_validated",
     );
     assert_symbol_order(
         firmware_prepare,
@@ -168,14 +181,15 @@ fn aarch64_efi_handoff_preserves_firmware_state() {
     );
     assert_no_firmware_state_reset(continuation, "the common EFI continuation");
 
-    let available = function_disassembly(&disassembly, "someboot::efi_stub::is_uefi_available");
-    let runtime_table = function_disassembly(&disassembly, "someboot::efi_stub::system_table");
+    let available = function_disassembly(&disassembly, "someboot::firmware_system_table");
+    let runtime_table =
+        function_disassembly(&disassembly, "someboot::source::efi::runtime::system_table");
     assert!(
         available.contains("system_table")
             && runtime_table.contains("EFI_RUNTIME_TABLE")
             && !available.contains("EFI_IMAGE_HANDLE")
             && !runtime_table.contains("EFI_IMAGE_HANDLE"),
-        "the firmware boot source must survive even when no image handle was \
+        "the retained runtime table must remain accessible even when no image handle was \
          captured:\n{available}"
     );
 
@@ -192,7 +206,7 @@ fn disassemble(archive: &EfiArchive) -> String {
     let disassembly = run_output(
         Command::new("rust-objdump")
             .args(["-drt", "-C", "--no-show-raw-insn"])
-            .arg(archive.path()),
+            .arg(archive.path("someboot")),
         "disassemble the AArch64 someboot archive",
     );
     assert!(
@@ -202,9 +216,19 @@ fn disassemble(archive: &EfiArchive) -> String {
     disassembly
 }
 
+fn disassemble_efi_boot(archive: &EfiArchive) -> String {
+    let efi_boot = archive.path("efi_boot");
+    run_output(
+        Command::new("rust-objdump")
+            .args(["-drt", "-C", "--no-show-raw-insn"])
+            .arg(efi_boot),
+        "disassemble the AArch64 efi-boot archive",
+    )
+}
+
 fn assert_protocol_cannot_outlive_boot_services(archive: &EfiArchive) {
     let directory = archive
-        .path()
+        .path("someboot")
         .parent()
         .expect("EFI artifact directory")
         .join("borrow-contract");
@@ -259,32 +283,55 @@ fn assert_pre_mmu_publications(disassembly: &str) {
     );
 }
 
-fn assert_no_exclusive_atomics(disassembly: &str, roots: &[&str]) {
-    let mut sections = HashMap::new();
-    let mut functions = HashMap::<_, Vec<_>>::new();
+// A call within a codegen unit can relocate against its local text section.
+// Use the function at the section start for both call ordering and traversal.
+fn resolve_branch_targets(disassembly: &str) -> String {
+    let sections: HashMap<_, _> = disassembled_functions(disassembly)
+        .filter_map(|(section, name, _)| Some((section?, name)))
+        .collect();
+    let mut resolved = String::with_capacity(disassembly.len());
+    for line in disassembly.lines() {
+        if let Some(target) = branch_target(line)
+            && let Some(name) = sections.get(target)
+        {
+            resolved.push_str(line.trim_end().strip_suffix(target).unwrap());
+            resolved.push_str(name);
+        } else {
+            resolved.push_str(line);
+        }
+        resolved.push('\n');
+    }
+    resolved
+}
+
+fn disassembled_functions(disassembly: &str) -> impl Iterator<Item = (Option<&str>, &str, &str)> {
     let mut section = "";
-    for block in disassembly.split("\n\n") {
+    disassembly.split("\n\n").filter_map(move |block| {
         if let Some(name) = block
             .strip_prefix("Disassembly of section ")
             .and_then(|heading| heading.strip_suffix(':'))
         {
             section = name;
-            continue;
+            return None;
         }
-        let Some((header, body)) = block.split_once('\n') else {
-            continue;
-        };
-        let Some((offset, name)) = header.split_once(" <") else {
-            continue;
-        };
-        let Some(name) = name.strip_suffix(">:") else {
-            continue;
-        };
+        let (header, body) = block.split_once('\n')?;
+        let (offset, name) = header.split_once(" <")?;
+        let name = name.strip_suffix(">:")?;
+        let at_section_start = offset == "0000000000000000" && section.starts_with(".text.");
+        Some((at_section_start.then_some(section), name, body))
+    })
+}
+
+fn branch_target(line: &str) -> Option<&str> {
+    let (_, operation) = line.split_once(':')?;
+    let (kind, target) = operation.trim().split_once(char::is_whitespace)?;
+    matches!(kind, "R_AARCH64_CALL26" | "R_AARCH64_JUMP26").then(|| target.trim())
+}
+
+fn assert_no_exclusive_atomics(disassembly: &str, roots: &[&str]) {
+    let mut functions = HashMap::<_, Vec<_>>::new();
+    for (_, name, body) in disassembled_functions(disassembly) {
         functions.entry(name).or_default().push(body);
-        // LLVM can relocate direct calls against the callee's section.
-        if offset == "0000000000000000" && section.starts_with(".text.") {
-            sections.insert(section, name);
-        }
     }
 
     let mut pending = roots.to_vec();
@@ -293,23 +340,16 @@ fn assert_no_exclusive_atomics(disassembly: &str, roots: &[&str]) {
         if !visited.insert(name) {
             continue;
         }
-        for body in &functions[name] {
+        let bodies = functions
+            .get(name)
+            .unwrap_or_else(|| panic!("compiled archive must define {name}"));
+        for body in bodies {
             check_instructions(name, body);
-            for line in body.lines() {
-                let Some((_, operation)) = line.split_once(':') else {
-                    continue;
-                };
-                let Some((kind, target)) = operation.trim().split_once(char::is_whitespace) else {
-                    continue;
-                };
-                if matches!(kind, "R_AARCH64_CALL26" | "R_AARCH64_JUMP26") {
-                    let target = target.trim();
-                    let callee = sections.get(target).copied().unwrap_or(target);
-                    if functions.contains_key(callee) {
-                        pending.push(callee);
-                    }
-                }
-            }
+            pending.extend(
+                body.lines()
+                    .filter_map(branch_target)
+                    .filter(|callee| functions.contains_key(callee)),
+            );
         }
     }
 }

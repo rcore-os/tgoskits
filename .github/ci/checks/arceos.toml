@@ -32,6 +32,34 @@ kind = "arceos-qemu"
 arch = "riscv64"
 
 [[check]]
+id = "test-arceos-riscv64-uefi"
+impact_packages = ["someboot"]
+impact_targets = ["arceos:riscv64"]
+name = "UEFI riscv64 · ArceOS kernel handoff"
+runner = "ubuntu-base"
+cache_key = ""
+command = '''
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}"
+artifacts="$CARGO_TARGET_DIR/axbuild/arceos-riscv64-uefi"
+mkdir -p "$artifacts"
+AXBUILD_NO_SNAPSHOT=1 FEATURES=boot-resources-smoke,initramfs-smoke \
+  cargo xtask arceos build --package arceos-helloworld --arch riscv64 --smp 1
+cargo xtask image pack-initramfs test-suit/host-initramfs "$artifacts/host-initramfs.cpio"
+python3 test-suit/arceos/uefi/riscv64/qemu.py \
+  "$CARGO_TARGET_DIR/riscv64gc-unknown-linux-musl/release/arceos-helloworld" \
+  "$artifacts/host-initramfs.cpio" "$artifacts"
+AXBUILD_NO_SNAPSHOT=1 \
+  cargo xtask arceos build --config test-suit/arceos/uefi/riscv64/build.toml
+python3 test-suit/arceos/uefi/riscv64/qemu.py \
+  "$CARGO_TARGET_DIR/riscv64gc-unknown-none-elf/release/arceos-riscv64-efi-test" \
+  "$artifacts/host-initramfs.cpio" "$artifacts" --load-address 0x88000000
+'''
+
+[[check.suite]]
+kind = "arceos-uefi-qemu"
+arch = "riscv64"
+
+[[check]]
 id = "test-arceos-aarch64-qemu-app-suites"
 impact_targets = ["arceos:aarch64"]
 name = "QEMU aarch64 · DTB and ACPI boot + SMP4 IPI + suites"

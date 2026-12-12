@@ -28,7 +28,7 @@ impl PageTableEntry for Entry {
             match config.mem_attr {
                 MemAttributes::Device => flags |= DescriptorFlags::SO,
                 MemAttributes::Uncached => flags |= DescriptorFlags::B,
-                MemAttributes::Normal | MemAttributes::PerCpu => {
+                MemAttributes::Normal => {
                     flags |= DescriptorFlags::B | DescriptorFlags::C;
                 }
             }
