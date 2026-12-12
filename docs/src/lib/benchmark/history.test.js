@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import {compareSeries, summarizeComparisons} from './compare.js';
 import {
   buildIndex,
   buildLabel,
@@ -8,6 +9,7 @@ import {
   normalizeHistory,
   sourceTitle,
 } from './history.js';
+import {resolveView} from './view.js';
 
 const raw = {
   axvisor: [
@@ -57,6 +59,54 @@ test('normalizeHistory sorts builds and keeps one entry per source', () => {
   assert.equal(sources[0].builds[1].id, '2026-09-21~bbbbbbb');
   assert.equal(sources[0].builds[1].shortRevision, 'bbbbbbb');
   assert.equal(sources[0].builds[1].metricCount, 2);
+});
+
+test('same-day baselines and the default build follow run order, not revision order', () => {
+  const date = '2026-10-27';
+  const sources = normalizeHistory({
+    starry: [
+      {date, revision: 'aaaaaaa1', run_id: '10', metrics: [{name: 'sysbench/cpu-1', unit: 'ns', value: 120}]},
+      {date, revision: 'fffffff2', run_id: '9', metrics: [{name: 'sysbench/cpu-1', unit: 'ns', value: 100}]},
+    ],
+  });
+  const [source] = sources;
+  const series = source.seriesById.get('sysbench/cpu-1');
+  const early = compareSeries(series, buildIndex(source, `${date}~fffffff`));
+  assert.equal(early.current, 100);
+  assert.equal(early.baseline, null);
+  assert.equal(early.status, 'new');
+  assert.equal(summarizeComparisons([early]).comparable, 0);
+  assert.deepEqual(source.builds.map(({revision}) => revision), ['fffffff2', 'aaaaaaa1']);
+
+  const latest = resolveView({}, sources);
+  assert.equal(latest.currentBuild.revision, 'aaaaaaa1');
+  const late = compareSeries(series, latest.currentIndex);
+  assert.equal(late.current, 120);
+  assert.equal(late.baseline, 100);
+});
+
+test('history keeps date precedence and a separate compatibility order for unknown run IDs', () => {
+  const date = '2026-10-27';
+  const [source] = normalizeHistory([
+    {date, revision: 'aaaaaaa', run_id: '9007199254740993', metrics: []},
+    {date, revision: 'bbbbbbb', run_id: '9007199254740992', metrics: []},
+    {date, revision: 'ccccccc', run_id: 10, metrics: []},
+    {date, revision: 'ddddddd', run_id: '00010', metrics: []},
+    {date, revision: 'eeeeeee', run_id: Number.MAX_SAFE_INTEGER + 1, metrics: []},
+    {date, revision: 'fffffff', metrics: []},
+    {date, revision: 'fffffff1', run_id: '000', metrics: []},
+    {date: '2026-10-28', revision: 'next', run_id: '1', metrics: []},
+  ]);
+  assert.deepEqual(source.builds.map(({revision, runId}) => [revision, runId]), [
+    ['eeeeeee', null],
+    ['fffffff', null],
+    ['fffffff1', null],
+    ['ccccccc', '10'],
+    ['ddddddd', '10'],
+    ['bbbbbbb', '9007199254740992'],
+    ['aaaaaaa', '9007199254740993'],
+    ['next', '1'],
+  ]);
 });
 
 test('series values align with builds and keep gaps as null', () => {
@@ -136,17 +186,17 @@ test('unusable history payloads are rejected or skipped', () => {
   assert.deepEqual(normalizeHistory({axvisor: [null, {date: '2026-09-20'}]}), []);
 });
 
-test('build ids stay unique when short revisions collide', () => {
-  const [source] = normalizeHistory({
+test('short-revision collision keys keep selecting the same builds after chronological reordering', () => {
+  const date = '2026-10-27';
+  const sources = normalizeHistory({
     starry: [
-      {date: '2026-10-27', revision: 'abcdef1234', metrics: [{name: 'a/b', unit: 'ns', value: 1}]},
-      {date: '2026-10-27', revision: 'abcdef1567', metrics: [{name: 'a/b', unit: 'ns', value: 2}]},
+      {date, revision: 'abcdef1234', run_id: '10', metrics: []},
+      {date, revision: 'abcdef1567', run_id: '9', metrics: []},
     ],
   });
-  assert.deepEqual(source.builds.map((build) => build.id), [
-    '2026-10-27~abcdef1',
-    '2026-10-27~abcdef1-2',
-  ]);
+  assert.deepEqual(sources[0].builds.map(({id}) => id), [`${date}~abcdef1-2`, `${date}~abcdef1`]);
+  assert.equal(resolveView({build: `${date}~abcdef1`}, sources).currentBuild.revision, 'abcdef1234');
+  assert.equal(resolveView({build: `${date}~abcdef1-2`}, sources).currentBuild.revision, 'abcdef1567');
 });
 
 test('build helpers resolve ids and labels', () => {

@@ -89,7 +89,9 @@ function readMetrics(entry) {
 
 function readRunId(entry) {
   const runId = entry.run_id;
-  return typeof runId === 'string' && /^\d+$/.test(runId) ? runId : null;
+  if (Number.isSafeInteger(runId) && runId > 0) return String(runId);
+  if (typeof runId !== 'string' || !/^\d+$/.test(runId)) return null;
+  return runId.replace(/^0+/, '') || null;
 }
 
 function makeBuildId(date, revision, taken) {
@@ -110,31 +112,49 @@ function splitMetricName(name) {
 }
 
 function buildSource(sourceId, entries) {
-  const sorted = entries.filter(isEntry).sort((left, right) => {
-    const byDate = compareText(left.date, right.date);
+  const sorted = entries.filter(isEntry).map((entry) => ({
+    entry,
+    revision: String(entry.revision ?? ''),
+    runId: readRunId(entry),
+  }));
+
+  // Assign link keys in the original date/revision order so collision suffixes
+  // still point to the same builds after chronological reordering.
+  const takenIds = new Set();
+  sorted.sort((left, right) =>
+    compareText(left.entry.date, right.entry.date) || compareText(left.revision, right.revision),
+  );
+  for (const build of sorted) {
+    build.id = makeBuildId(build.entry.date, build.revision, takenIds);
+    takenIds.add(build.id);
+  }
+
+  sorted.sort((left, right) => {
+    const byDate = compareText(left.entry.date, right.entry.date);
     if (byDate !== 0) return byDate;
-    return compareText(String(left.revision ?? ''), String(right.revision ?? ''));
+    if (left.runId === right.runId) return compareText(left.revision, right.revision);
+    // Unknown IDs go first for compatibility, not because their chronology is known.
+    if (left.runId === null) return -1;
+    if (right.runId === null) return 1;
+    return left.runId.length - right.runId.length || compareText(left.runId, right.runId);
   });
 
   const builds = [];
   const valuesByName = new Map();
   const unitsByName = new Map();
-  const takenIds = new Set();
-  for (const entry of sorted) {
+  for (const {entry, id, revision, runId} of sorted) {
     const {names, units, values} = readMetrics(entry);
-    const revision = String(entry.revision ?? '');
     const index = builds.length;
     builds.push({
-      id: makeBuildId(entry.date, revision, takenIds),
+      id,
       index: index + 1,
       date: entry.date,
       revision,
       shortRevision: revision.slice(0, 7),
-      runId: readRunId(entry),
+      runId,
       metricCount: names.length,
       names,
     });
-    takenIds.add(builds[index].id);
     for (const name of names) {
       if (!valuesByName.has(name)) {
         valuesByName.set(name, new Array(index).fill(null));
