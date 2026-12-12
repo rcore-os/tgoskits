@@ -13,6 +13,10 @@ pub enum SignalError {
         #[source]
         VmError,
     ),
+    /// A signal frame failed architecture UABI validation (e.g. a missing or
+    /// malformed aarch64 FPSIMD record, or an illegal user return state).
+    #[error("invalid signal frame")]
+    BadFrame,
 }
 
 /// A signal-management result.

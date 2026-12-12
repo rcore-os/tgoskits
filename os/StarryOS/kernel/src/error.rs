@@ -201,6 +201,9 @@ impl StarryError {
             Self::Vm(error) => vm_errno(*error),
             Self::Signal(SignalError::UserMemory(error)) => vm_errno(*error),
             Self::Signal(SignalError::NoMemory) => Errno::ENOMEM,
+            // A bad frame is force-delivered as a synchronous SIGSEGV before
+            // it can reach this mapping; EFAULT is the defensive fallback.
+            Self::Signal(SignalError::BadFrame) => Errno::EFAULT,
             Self::Mm(error) => mm_errno(*error),
             Self::Vfs(error) => vfs_errno(*error),
             Self::Mapping(error) => mapping_errno(error),

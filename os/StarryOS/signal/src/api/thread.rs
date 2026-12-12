@@ -371,18 +371,20 @@ impl ThreadSignalManager {
             )
         };
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = fpstate;
-        #[cfg(not(target_arch = "x86_64"))]
         let aligned_sp = {
+            // aarch64 carries its FP state as the in-frame Linux FPSIMD record
+            // (encoded below), so only the rt_sigframe itself is reserved.
             let Some(frame_address) = sp.checked_sub(layout.size()) else {
                 return SignalOSAction::CoreDump;
             };
             frame_address & !(layout.align() - 1)
         };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = fpstate;
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut ucontext = UContext::new(uctx, prepared.restore_blocked);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let ucontext = UContext::new(uctx, prepared.restore_blocked);
         #[cfg(target_arch = "x86_64")]
         {
@@ -391,6 +393,8 @@ impl ThreadSignalManager {
                 return SignalOSAction::CoreDump;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        fpstate.encode_into(&mut ucontext);
         let frame_ptr = aligned_sp as *mut SignalFrame;
         if frame_ptr
             .vm_write(
@@ -549,21 +553,45 @@ impl ThreadSignalManager {
         // copy the saved frame back from uspace
         let frame: SignalFrame = unsafe { frame_ptr.vm_read_uninit(vm)?.assume_init() };
 
-        #[cfg(target_arch = "x86_64")]
-        let restored_fpstate = crate::arch::SignalFpState::restore(vm, frame.ucontext.fpstate())?;
-
-        *uctx = frame.uctx;
-        frame.ucontext.mcontext.restore(uctx);
-
-        *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
-        if frame.used_sigaltstack != 0 {
-            self.leave_stack();
+        // aarch64 validates the complete user return state and the Linux
+        // FPSIMD record before any part of the frame is committed; a frame
+        // that fails validation is reported as `BadFrame` for the kernel's
+        // synchronous SIGSEGV path.
+        #[cfg(target_arch = "aarch64")]
+        {
+            if !frame.uctx.has_interruptible_user_return_mode() {
+                return Err(crate::SignalError::BadFrame);
+            }
+            let restored_fpstate = frame.ucontext.parse_fpsimd()?;
+            *uctx = frame.uctx;
+            frame.ucontext.mcontext.restore(uctx);
+            *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
+            if frame.used_sigaltstack != 0 {
+                self.leave_stack();
+            }
+            self.possibly_has_signal.store(true, Ordering::Release);
+            return Ok(restored_fpstate);
         }
-        self.possibly_has_signal.store(true, Ordering::Release);
-        #[cfg(target_arch = "x86_64")]
-        return Ok(restored_fpstate);
-        #[cfg(not(target_arch = "x86_64"))]
-        Ok(())
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            let restored_fpstate =
+                crate::arch::SignalFpState::restore(vm, frame.ucontext.fpstate())?;
+
+            *uctx = frame.uctx;
+            frame.ucontext.mcontext.restore(uctx);
+
+            *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
+            if frame.used_sigaltstack != 0 {
+                self.leave_stack();
+            }
+            self.possibly_has_signal.store(true, Ordering::Release);
+            #[cfg(target_arch = "x86_64")]
+            return Ok(restored_fpstate);
+            #[cfg(not(target_arch = "x86_64"))]
+            Ok(())
+        }
     }
 
     /// Publishes a synchronous signal to this thread without scheduling it.

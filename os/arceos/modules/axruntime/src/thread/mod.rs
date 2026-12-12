@@ -144,16 +144,24 @@ pub fn reset_current_user_fp_state() -> Result<(), TaskError> {
     context::reset_current_user_fp_state()
 }
 
-/// Captures the current x86 task's complete standard user xstate image.
-#[cfg(all(target_arch = "x86_64", feature = "fp-simd", feature = "uspace"))]
-pub fn capture_current_user_fp_state() -> Result<ax_hal::cpu::registers::UserXstate, TaskError> {
+/// Captures the current task's complete standard user FP state image.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "fp-simd",
+    feature = "uspace"
+))]
+pub fn capture_current_user_fp_state() -> Result<ax_hal::cpu::registers::UserFpState, TaskError> {
     context::capture_current_user_fp_state()
 }
 
-/// Replaces the current x86 task's user xstate and physical FPU owner image.
-#[cfg(all(target_arch = "x86_64", feature = "fp-simd", feature = "uspace"))]
+/// Replaces the current task's user FP state and physical FPU owner image.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "fp-simd",
+    feature = "uspace"
+))]
 pub fn replace_current_user_fp_state(
-    state: ax_hal::cpu::registers::UserXstate,
+    state: ax_hal::cpu::registers::UserFpState,
 ) -> Result<(), TaskError> {
     context::replace_current_user_fp_state(state)
 }
