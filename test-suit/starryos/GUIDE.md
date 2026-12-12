@@ -63,6 +63,13 @@ QEMU 的首个镜像；它也不验证由 StarryOS 发起的 kexec。CI 检查
 `test-starry-riscv64-linux-kexec` 单独运行它，验证 Linux 装载、Starry PID 1
 收到的启动参数和第二份 initramfs 内容。
 
+[AArch64 Linux kexec 接收用例](qemu/linux-kexec-aarch64/README.md) 不走默认
+`starry test qemu` 批次；CI 的 `test-starry-aarch64-linux-kexec` 检查在
+`starry:aarch64` 变更时运行 [ci.sh](qemu/linux-kexec-aarch64/ci.sh)，构建固定的
+arm64 Linux `Image` 后调用 `run.sh`。该检查通过 `suite_paths` 拥有
+`qemu/linux-kexec-aarch64`，只修改该目录内的脚本、init 程序或配置时也会单独
+选中这项检查。
+
 ## 发现规则与当前目录
 
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。

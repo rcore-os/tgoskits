@@ -341,6 +341,10 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 地址重绑重新初始化硬件。不要通过增加 timeout、丢弃输出或降低 vCPU 负载
 处理这一所有权错误，也不要在 SCTLR.M 开启到重定位之间新增串口探针。
 
+## AArch64 Linux Image 装载范围
+
+AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。
+
 ## GICv3 ITS 挂起表
 
 `somehal::arch::gic::its::GicItsProvider::new` 必须为每个 redistributor 分配独立且按 64 KiB 对齐的 LPI pending table。`GICR_PENDBASER` 只保存物理地址位 `[51:16]`；即使 16 位 INTID 只需要 8 KiB 位图，也不能采用 8 KiB 步长。只对齐整个分配会让多个 CPU 的挂起表地址被截断为同一地址。按 [Linux v7.1 的 `LPI_PENDBASE_SZ`](https://github.com/torvalds/linux/blob/v7.1/drivers/irqchip/irq-gic-v3-its.c) 将每张表向上对齐，并检查总分配长度的乘法溢出。

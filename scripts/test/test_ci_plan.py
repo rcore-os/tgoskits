@@ -837,6 +837,100 @@ command = "cargo xtask clippy --all"
                 self.assertEqual(with_impact, baseline)
                 self.assert_unique_ids(main_test_rows(with_impact))
 
+    def test_custom_kexec_suite_change_selects_its_owned_check(self) -> None:
+        path = "test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh"
+        context = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
+            base_ref="dev",
+            impact=ci_plan.CiImpact(
+                full=False,
+                reason="fixture",
+                changed_paths=(path,),
+                test_suite_paths=(path,),
+                exclusive=True,
+            ),
+        )
+
+        plan = ci_plan.build_main_plan(context)
+
+        self.assertFalse(plan["static_required"])
+        self.assertEqual(plan["static_matrix"]["include"], [])
+        self.assertTrue(plan["starry_required"])
+        self.assertEqual(
+            [row["name"] for row in plan["starry_matrix"]["include"]],
+            ["QEMU aarch64 · Linux kexec"],
+        )
+        self.assertEqual(
+            plan["starry_matrix"]["include"][0]["command"],
+            "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
+        )
+
+    def test_mixed_kexec_suite_and_os_input_runs_check_once(self) -> None:
+        paths = (
+            "test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
+            "os/StarryOS/configs/board/k230-canmv.dts",
+        )
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT,
+            [Path(path) for path in paths],
+            {},
+        )
+        self.assertFalse(impact.exclusive)
+        self.assertEqual(impact.input_selections, ("starry:all",))
+        self.assertEqual(
+            impact.test_suite_paths,
+            ("test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",),
+        )
+
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+        rows = [
+            row
+            for row in main_test_rows(plan)
+            if row["id"] == "test-starry-aarch64-linux-kexec"
+            or row.get("template_id") == "test-starry-aarch64-linux-kexec"
+        ]
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "test-starry-aarch64-linux-kexec")
+        self.assertEqual(
+            rows[0]["command"],
+            "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
+        )
+
+    def test_mixed_os_input_keeps_precise_suite_case_rows(self) -> None:
+        paths = (
+            "test-suit/starryos/qemu/system/qemu-aarch64.toml",
+            "os/StarryOS/configs/board/k230-canmv.dts",
+        )
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT,
+            [Path(path) for path in paths],
+            {},
+        )
+        self.assertFalse(impact.exclusive)
+        self.assertEqual(impact.input_selections, ("starry:all",))
+
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+        rows = [
+            row
+            for row in main_test_rows(plan)
+            if row["id"] == "test-starry-aarch64-qemu"
+            or row.get("template_id") == "test-starry-aarch64-qemu"
+        ]
+
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(any(row["id"] == "test-starry-aarch64-qemu" for row in rows))
+        case_rows = [
+            row
+            for row in rows
+            if row.get("template_id") == "test-starry-aarch64-qemu"
+        ]
+        self.assertEqual(len(case_rows), 1)
+        self.assertIn("--test-case qemu/system", case_rows[0]["command"])
+
     def test_pure_test_suite_change_runs_only_the_exact_registered_case(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
@@ -2025,6 +2119,31 @@ node_version = "latest"
             with self.assertRaisesRegex(
                 ci_plan.PlanError,
                 "node_version must be a Node version",
+            ):
+                ci_plan.load_catalog((manifest,))
+
+    def test_manifest_rejects_backslash_in_suite_path(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ci_plan.WORKSPACE_ROOT) as temp_dir:
+            manifest = Path(temp_dir) / "suite-path.toml"
+            manifest.write_text(
+                r"""
+schema_version = 3
+phase = "static"
+group = "Static"
+
+[[check]]
+id = "suite-path-check"
+name = "Suite path check"
+command = "true"
+upload_xtask_bin_artifact = true
+suite_paths = ['test-suit\example\custom']
+""",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(
+                ci_plan.PlanError,
+                "suite_paths must be normalized relative paths",
             ):
                 ci_plan.load_catalog((manifest,))
 

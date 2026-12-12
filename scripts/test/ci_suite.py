@@ -133,6 +133,7 @@ class SuiteSelection:
     batch_key: tuple[str, str | None, Path] | None = None
     batch_cases: tuple[str, ...] = ()
     batch_command: str | None = None
+    from_suite_paths: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,26 @@ class _RuntimeCase:
     runtime_config: Path
     build_config: Path
     check: Path | None = None
+
+
+def _owned_suite_path_selections(
+    checks: Sequence[dict[str, Any]], path: Path
+) -> list[SuiteSelection]:
+    selections = []
+    for check in checks:
+        for prefix in check.get("suite_paths", ()):
+            if _is_prefix(path, Path(prefix)):
+                selections.append(
+                    SuiteSelection(
+                        template_id=check["id"],
+                        row_id=_slugify(f"suite-{check['id']}"),
+                        leaf_name=check["name"],
+                        command=check["command"].strip(),
+                        source_path=path.as_posix(),
+                        from_suite_paths=True,
+                    )
+                )
+    return selections
 
 
 def resolve_suite_selections(
@@ -162,6 +183,12 @@ def resolve_suite_selections(
         path = Path(rendered_path)
         # The Starry NixOS flake has its own manual runner.
         if _is_prefix(path, SUITE_ROOTS["starry"] / "nixos"):
+            continue
+        owned_selections = _owned_suite_path_selections(checks, path)
+        if owned_selections:
+            for selection in owned_selections:
+                key = (selection.template_id, selection.leaf_name, selection.command)
+                selections.setdefault(key, selection)
             continue
         path_selections = _selections_for_path(
             workspace_root,
