@@ -11,7 +11,8 @@ use crate::{
     namespace::{ROOT_USER_NS, UserNamespace},
     sync::RawSpinLock,
     task::{
-        Cred, ProcessData, Rlimit, TgidNumber, Thread, UserTaskRef, get_user_process_data_by_number,
+        Cred, ProcessCpuTime, ProcessData, Rlimit, TgidNumber, Thread, UserTaskRef,
+        get_user_process_data_by_number,
     },
     time::TimeValueLike,
 };
@@ -200,6 +201,20 @@ impl Rusage {
             max_rss_kb: 0,
         }
     }
+
+    /// Resource usage of one child reaped by wait4 or waitid.
+    ///
+    /// The zombie snapshot only retains CPU time. Linux also reports the
+    /// child's peak RSS here, which StarryOS does not track per process yet.
+    fn from_reaped_child(cpu_time: ProcessCpuTime) -> Self {
+        let utime = cpu_time.user();
+        let stime = cpu_time.system();
+        Self {
+            utime: TimeValue::new(utime.as_secs(), utime.subsec_nanos()),
+            stime: TimeValue::new(stime.as_secs(), stime.subsec_nanos()),
+            max_rss_kb: 0,
+        }
+    }
 }
 
 impl From<Rusage> for rusage {
@@ -213,7 +228,7 @@ impl From<Rusage> for rusage {
     }
 }
 
-fn write_rusage(
+pub(crate) fn write_rusage(
     current: &crate::task::UserTaskRef,
     user: *mut rusage,
     usage: rusage,
@@ -255,6 +270,15 @@ fn write_rusage(
     user.write_field(current, offset_of!(rusage, ru_nsignals), usage.ru_nsignals)?;
     user.write_field(current, offset_of!(rusage, ru_nvcsw), usage.ru_nvcsw)?;
     user.write_field(current, offset_of!(rusage, ru_nivcsw), usage.ru_nivcsw)
+}
+
+/// Writes the Linux `wait4`/`waitid` rusage of one reaped child.
+pub(crate) fn write_reaped_child_rusage(
+    current: &crate::task::UserTaskRef,
+    user: *mut rusage,
+    cpu_time: ProcessCpuTime,
+) -> crate::StarryResult<()> {
+    write_rusage(current, user, Rusage::from_reaped_child(cpu_time).into())
 }
 
 pub fn sys_getrusage(
