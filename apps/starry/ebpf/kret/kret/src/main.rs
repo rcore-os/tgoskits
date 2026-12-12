@@ -11,9 +11,11 @@ use tokio::signal;
 fn resolve_sysno() -> anyhow::Result<String> {
     let buf = BufReader::new(fs::File::open("/proc/kallsyms")?);
     for line in buf.lines() {
-        // Format: "<addr> <type> <name>".
+        // Format: "<addr> <type> <name>". Linux may list a prefix symbol
+        // before the function entry, and that prefix is not probeable.
         if let Some(name) = line?.split_whitespace().nth(2)
             && name.contains("sys_getpid")
+            && !name.starts_with("__pfx_")
         {
             return Ok(name.to_string());
         }

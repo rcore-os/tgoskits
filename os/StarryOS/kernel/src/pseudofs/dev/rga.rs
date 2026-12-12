@@ -25,7 +25,7 @@ use crate::{
     StarryError, StarryResult,
     device::DeviceDriver,
     file::{
-        File as KernelFile, FileLike, IoDst, IoSrc, Kstat,
+        File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
         dmabuf::{DmaBufFile, resolve_contiguous_dmabuf},
     },
     mm::{VmMutPtr, VmPtr},
@@ -672,6 +672,10 @@ impl RgaFile {
 }
 
 impl FileLike for RgaFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }

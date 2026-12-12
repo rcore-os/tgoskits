@@ -1,6 +1,6 @@
 use crate::task::{PidView, UserTaskRef};
 
-// The kret example observes this infallible function's scalar return value.
+// Keep the PID as a scalar return value so the kret example can observe it.
 #[inline(never)]
 pub fn sys_getpid(current: &UserTaskRef) -> isize {
     current

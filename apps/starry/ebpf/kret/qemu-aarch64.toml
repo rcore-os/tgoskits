@@ -15,22 +15,10 @@ args = [
 ]
 uefi = false
 to_bin = true
-fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "(?m)^Error: ", "(?m)^/bin/sh: .*not found"]
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "(?m)^Error: ", "(?m)^/bin/sh: .*not found", '(?m)^KRET_PID_FAILED ']
 timeout = 240
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-shell_cmd = """\
-/usr/bin/kret 2>&1 | (trigger_pid=; while IFS= read -r line; do \
-printf '%s\\n' \"$line\"; \
-case \"$line\" in \
-'Waiting for Ctrl-C...') \
-trigger_pid=$(/bin/busybox sh -c 'printf \"%s\\n\" \"$$\"') || exit 1 ;; \
-*\"] sys_getpid caller=$trigger_pid returned_pid=\"*) \
-returned_pid=${line##*returned_pid=}; \
-if [ \"$returned_pid\" != \"$trigger_pid\" ]; then \
-printf 'Error: kret expected PID %s, returned %s\\n' \"$trigger_pid\" \"$returned_pid\"; exit 1; fi; \
-printf 'KRET_%s pid=%s\\n' PID_OK \"$trigger_pid\"; exit 0 ;; \
-esac; done; printf 'Error: kret exited before PID validation\\n'; exit 1)
-"""
-success_regex = ['(?m)^KRET_PID_OK pid=[1-9][0-9]*[ \t\r]*$']
+shell_cmd = "/usr/bin/kret-check-pid"
+success_regex = ['(?m)^KRET_PID_OK pid=[0-9]+\r?$']

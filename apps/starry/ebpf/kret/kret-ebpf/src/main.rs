@@ -1,18 +1,42 @@
 #![no_std]
 #![no_main]
 #![allow(unexpected_cfgs)]
-use aya_ebpf::{EbpfContext, macros::kretprobe, programs::RetProbeContext};
+use aya_ebpf::{
+    EbpfContext,
+    macros::kretprobe,
+    programs::{ProbeContext, RetProbeContext},
+};
 use aya_log_ebpf::info;
 
 #[kretprobe]
 pub fn kret(ctx: RetProbeContext) -> u32 {
+    match try_kret(ctx) {
+        Ok(ret) => ret,
+        Err(ret) => ret,
+    }
+}
+
+#[cfg(bpf_target_arch = "x86_64")]
+fn ret1_value(ctx: &ProbeContext) -> u64 {
+    // rdx
+    ctx.arg(2).unwrap()
+}
+
+#[cfg(not(bpf_target_arch = "x86_64"))]
+fn ret1_value(ctx: &ProbeContext) -> u64 {
+    ctx.arg(1).unwrap()
+}
+
+fn try_kret(ctx: RetProbeContext) -> Result<u32, u32> {
+    let probe_context = ProbeContext::new(ctx.as_ptr());
+    let ret0 = ctx.ret::<u64>();
+    // The second register is logged for diagnostics. The PID is in ret0.
+    let ret1 = ret1_value(&probe_context);
     info!(
         &ctx,
-        "sys_getpid caller={} returned_pid={}",
-        ctx.tgid(),
-        ctx.ret::<u64>()
+        "Function (sys_getpid) returned: a0={}, a1={}", ret0, ret1
     );
-    0
+    Ok(0)
 }
 
 #[cfg(not(test))]

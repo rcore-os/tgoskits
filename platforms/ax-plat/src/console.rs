@@ -3,6 +3,7 @@
 use core::fmt::{Arguments, Result, Write};
 
 use bitflags::bitflags;
+pub use rdif_serial::SerialAddress;
 pub use rdrive::DeviceId as ConsoleDeviceId;
 
 /// Why the platform could not provide a hardware console device id.
@@ -59,6 +60,12 @@ pub trait ConsoleIf {
     /// Static platforms that do not have a runtime device manager should return
     /// [`ConsoleDeviceIdError::NotSpecified`].
     fn device_id() -> ConsoleDeviceIdResult;
+
+    /// Returns the hardware UART held by the early console, if any.
+    ///
+    /// This value identifies the active early hardware independently of the
+    /// runtime console selected by [`Self::device_id`].
+    fn early_serial_address() -> Option<SerialAddress>;
 
     /// Stops new low-level console accesses and drains in-flight accesses.
     fn begin_runtime_handoff() -> ConsoleHandoffResult;

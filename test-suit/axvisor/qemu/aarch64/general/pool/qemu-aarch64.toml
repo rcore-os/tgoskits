@@ -139,6 +139,72 @@ success_regex = ["(?m)^✓ VM\\[5\\] deleted completely\\s*$"]
 timeout = 120
 
 [[shell_check_steps]]
+shell_cmd = "cp /usr/bin/pool-guest-1.toml /pool/pool-guest-1.toml"
+
+[[shell_check_steps]]
+shell_cmd = "cp /usr/bin/pool-guest-2.toml /pool/pool-guest-2.toml"
+
+# 1024 IDs in the range plus the explicit ID must be rejected before any VM starts.
+[[shell_check_steps]]
+shell_cmd = "vm start 12 13-1036"
+success_regex = ['(?m)^Error: Too many VM IDs \(maximum 1024\)\s*$']
+
+[[shell_check_steps]]
+shell_cmd = "vm list"
+success_regex = ['(?m)^No virtual machines found\.\s*$']
+
+[[shell_check_steps]]
+shell_cmd = "vm start 12-13"
+success_regex = ['(?ms)^✓ VM\[12\] started successfully\r?$.*?^✓ VM\[13\] started successfully\r?$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm list"
+success_regex = ['(?m)^12[ \t]+pool-guest-1[ \t]+running[ \t]+', '(?m)^13[ \t]+pool-guest-2[ \t]+running[ \t]+']
+
+[[shell_check_steps]]
+shell_cmd = "vm stop --force 13-12"
+success_regex = ['(?ms)^✓ VM\[13\] stopped successfully\r?$.*?^✓ VM\[12\] stopped successfully\r?$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm list"
+success_regex = ['(?m)^12[ \t]+pool-guest-1[ \t]+stopped[ \t]+', '(?m)^13[ \t]+pool-guest-2[ \t]+stopped[ \t]+']
+
+[[shell_check_steps]]
+shell_cmd = "vm delete 13 13-12"
+success_regex = ['(?ms)^✓ VM\[13\] deleted completely\r?$.*?^✓ VM\[12\] deleted completely\r?$']
+fail_regex = ['(?m)^Batch delete stopped at VM\[']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm list"
+success_regex = ['(?m)^No virtual machines found\.\s*$']
+
+# VM 14 is absent. Deleting 13 must succeed, and the remaining VM 12 must survive.
+[[shell_check_steps]]
+shell_cmd = "vm create /pool/pool-guest-1.toml /pool/pool-guest-2.toml"
+success_regex = ['(?m)^Successfully created 2 VM\(s\)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm delete --force 13-14 12"
+success_regex = ['(?ms)^✓ VM\[13\] deleted completely\r?$.*?^✗ VM\[14\] not found\r?$.*?^Batch delete stopped at VM\[14\] after deleting 1 VM\(s\)\r?$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm pool"
+success_regex = ['(?m)^12\s+pool-guest-1\s+ready\s+/pool/pool-guest-1\.toml\s*$', '(?m)^13\s+pool-guest-2\s+not-created\s+/pool/pool-guest-2\.toml\s*$']
+
+[[shell_check_steps]]
+shell_cmd = "vm delete --force 12"
+success_regex = ['(?m)^✓ VM\[12\] deleted completely\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "rm -f /pool/pool-guest-1.toml /pool/pool-guest-2.toml"
+
+[[shell_check_steps]]
 shell_cmd = "echo AXVISOR_VM_POOL_PASSED"
 success_regex = ["(?m)^AXVISOR_VM_POOL_PASSED\\s*$"]
 

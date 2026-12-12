@@ -1516,8 +1516,8 @@ pub fn handle_syscall(
 
         Sysno::fspick => Err(StarryError::Unsupported),
 
-        // dummy fds
-        Sysno::userfaultfd | Sysno::memfd_secret => sys_dummy_fd(current, sysno),
+        // Neither operation is implemented; do not publish a placeholder fd.
+        Sysno::userfaultfd | Sysno::memfd_secret => Err(StarryError::Unsupported),
 
         Sysno::bpf => {
             crate::ebpf::sys_bpf(current, uctx.arg0() as _, uctx.arg1(), uctx.arg2() as _)

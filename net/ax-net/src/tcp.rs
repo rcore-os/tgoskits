@@ -44,7 +44,7 @@ use smoltcp::{
     iface::SocketHandle,
     socket::tcp as smol,
     time::Duration,
-    wire::{IpEndpoint, IpListenEndpoint, IpProtocol},
+    wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol},
 };
 
 use self::ip_options::TcpIpOptions;
@@ -1016,8 +1016,18 @@ impl TcpSocket {
                 self.pending_error.store(0, Ordering::Release);
                 // TODO: check remote addr unreachable
                 // let (bound_endpoint, remote_endpoint) = self.get_endpoint_pair(remote_addr)?;
-                let remote_endpoint = IpEndpoint::from(remote_addr);
+                let mut remote_endpoint = IpEndpoint::from(remote_addr);
                 let mut bound_endpoint = *self.bound_endpoint.lock();
+                if remote_endpoint.addr == IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED) {
+                    // Linux uses the bound IPv4 source for an unspecified destination,
+                    // falling back to the loopback address for an unbound source.
+                    remote_endpoint.addr = match bound_endpoint.addr {
+                        Some(IpAddress::Ipv4(addr)) if !addr.is_unspecified() => {
+                            IpAddress::Ipv4(addr)
+                        }
+                        _ => IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+                    };
+                }
 
                 // Record original bind state before modifying
                 let was_unbound_or_unspecified =

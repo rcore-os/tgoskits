@@ -23,7 +23,7 @@ use linux_raw_sys::{
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc},
+    file::{FileLike, IoDst, IoSrc, StatfsIdentity},
     mm::VmMutPtr,
     sync::Mutex,
     task::{
@@ -193,6 +193,12 @@ impl Inotify {
 }
 
 impl FileLike for Inotify {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::BadFileDescriptor)
     }

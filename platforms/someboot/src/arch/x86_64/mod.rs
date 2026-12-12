@@ -2,7 +2,7 @@
 mod _macros;
 
 mod addrspace;
-mod console;
+pub(crate) mod console;
 pub(crate) mod entry;
 mod head;
 pub(crate) mod irq;

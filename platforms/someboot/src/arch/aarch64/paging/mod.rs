@@ -1,5 +1,5 @@
-use num_align::NumAlign;
 use page_table_generic::{MapConfig, PagingResult, VirtAddr};
+use ranges_ext::RangeOp;
 
 #[cfg(not(feature = "hv"))]
 use crate::arch::elx::set_user_table;
@@ -8,8 +8,8 @@ use crate::{
     console::print_mapping,
     entry::abort_boot,
     mem::{
-        __kimage_va, __va, MB, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt,
-        page_size,
+        __io, __kimage_va, __va, MemAttributes, MemoryDescriptor, MemoryType, PageTableInfo,
+        PteConfig, cpu_area_phys_to_virt, mmu::verify_uart_mapping,
     },
     smp::PerCpuMeta,
 };
@@ -18,12 +18,12 @@ mod pte;
 
 pub use pte::{Entry, Generic};
 
-pub fn enable_mmu() -> ! {
-    if let Err(error) = setup_page_table() {
+pub fn enable_mmu(early_mmio: Option<MemoryDescriptor>) -> ! {
+    let uart_mapping = setup_page_table(early_mmio).unwrap_or_else(|error| {
         abort_boot(format_args!(
             "failed to set up the AArch64 boot page table: {error}"
-        ));
-    }
+        ))
+    });
     // Use physical address to avoid virtual address mapping issues
     let mmu_entry_phys = super::entry::mmu_entry as *const () as usize;
     println!("MMU Entry point at physical address: {:#x}", mmu_entry_phys);
@@ -36,6 +36,8 @@ pub fn enable_mmu() -> ! {
     // boards can leave the early UART TX FIFO full here, and any console access
     // after SCTLR.M is set can observe hardware MMU state before the kernel has
     // actually jumped to the relocated virtual entry.
+    // SAFETY: the boot CPU has masked interrupts and finished logging.
+    unsafe { crate::entry::begin_mmu_switch(uart_mapping) };
     setup_sctlr();
 
     super::relocate::reset();
@@ -65,10 +67,11 @@ pub fn init_mmu_secondary(cpu_meta_paddr: usize) -> usize {
     cpu_meta_paddr
 }
 
-fn setup_page_table() -> PagingResult {
+fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<PagingResult> {
     println!("Mapping early memory regions...");
 
-    let k_start = crate::mem::kimage_range().start;
+    let kimage = crate::mem::kimage_mapping_range();
+    let k_start = kimage.start;
 
     let mut table = crate::mem::mmu::new_boot_table();
 
@@ -80,7 +83,16 @@ fn setup_page_table() -> PagingResult {
         ..Default::default()
     };
 
-    for memory in crate::fdt::memories() {
+    let mut fdt_ram = crate::fdt::memories().peekable();
+    let use_boot_map = fdt_ram.peek().is_none();
+    // ACPI-only EFI boot still needs the running image, stack and retained
+    // firmware tables mapped while TTBR0 and TTBR1 change. The normalized
+    // boot map already separates known device pages from these regions.
+    let boot_ram = crate::mem::memory_map()
+        .iter()
+        .filter(|region| use_boot_map && region.memory_type != MemoryType::Mmio)
+        .map(RangeOp::range);
+    for memory in crate::mem::ram_without_mmio(fdt_ram.chain(boot_ram), early_mmio.as_ref()) {
         let start = memory.start;
         let size = memory.len();
         if size == 0 {
@@ -99,7 +111,7 @@ fn setup_page_table() -> PagingResult {
         })?;
     }
     let v_start = __kimage_va(k_start);
-    let size = crate::mem::kimage_range().len().align_up(2 * MB);
+    let size = kimage.len();
 
     print_mapping("KImage", v_start as _, k_start, size);
 
@@ -135,10 +147,9 @@ fn setup_page_table() -> PagingResult {
         flush: false,
     })?;
 
-    let debug_base = unsafe { crate::console::DEBUG_BASE };
-    if debug_base != 0 {
-        let start = debug_base.align_down(page_size());
-        let size = page_size();
+    let uart_mapping = early_mmio.map_or(Ok(()), |region| {
+        let start = region.physical_start;
+        let size = region.size_in_bytes;
         let pte = PteConfig {
             read: true,
             writable: true,
@@ -147,17 +158,21 @@ fn setup_page_table() -> PagingResult {
             ..Default::default()
         };
 
-        print_mapping("Debug serial", __va(start) as _, start, size);
-
+        // EL1 uses the same root for TTBR0 and TTBR1 during boot. The identity
+        // window and the kernel I/O alias therefore share these table entries.
         table.map(&MapConfig {
             vaddr: start.into(),
             paddr: start.into(),
             size,
             pte,
-            allow_huge: true,
+            allow_huge: false,
             flush: false,
         })?;
-    }
+        let virt = __io(start) as usize;
+        verify_uart_mapping(&table, &region, virt)?;
+        print_mapping("Debug serial", virt, start, size);
+        Ok(())
+    });
 
     let tb_addr = table.root_paddr();
 
@@ -175,5 +190,5 @@ fn setup_page_table() -> PagingResult {
     set_user_table(tb);
     flush_tlb(None);
 
-    Ok(())
+    Ok(uart_mapping)
 }

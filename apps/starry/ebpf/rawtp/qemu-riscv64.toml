@@ -21,14 +21,18 @@ timeout = 240
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
 shell_cmd = """\
-/usr/bin/rawtp 2>&1 | (parent_tid=; while IFS= read -r line; do \
-printf '%s\\n' \"$line\"; \
-case \"$line\" in \
-'Waiting for Ctrl-C...') \
-parent_tid=$(/usr/bin/rawtp-clone-trigger) || { printf 'Error: rawtp clone trigger failed\\n'; exit 1; } ;; \
-*\"] sys_clone called with flags: 100000, stack: 0x0, parent_tid: $parent_tid\") \
-[ -n \"$parent_tid\" ] || continue; \
-printf 'RAWTP_%s parent_tid=%s\\n' EVENT_OK \"$parent_tid\"; exit 0 ;; \
-esac; done; printf 'Error: rawtp exited before event validation\\n'; exit 1)
+/usr/bin/rawtp 2>&1 | (expected_addr=; while IFS= read -r line; do \
+printf '%s\\n' "$line"; \
+if [ -z "$expected_addr" ] && [ "$line" = 'Waiting for Ctrl-C...' ]; then \
+trigger_output=$(/usr/bin/rawtp-clone-trigger 2>&1) || { printf '%s\\n' "$trigger_output"; printf 'Error: rawtp clone trigger failed\\n'; exit 1; }; \
+printf '%s\\n' "$trigger_output"; \
+expected_addr=$(printf '%s\\n' "$trigger_output" | /bin/busybox sed -n 's/^rawtp-trigger: .* parent_tid=\\([1-9][0-9]*\\)$/\\1/p'); \
+[ -n "$expected_addr" ] || { printf 'Error: rawtp trigger address missing\\n'; exit 1; }; \
+elif [ -n "$expected_addr" ]; then \
+case "$line" in \
+*"sys_clone called with flags: 1100000, stack: 0x0, parent_tid: $expected_addr") \
+printf 'RAWTP_%s parent_tid=%s\\n' EVENT_OK "$expected_addr"; exit 0 ;; \
+esac; fi; done; printf 'Error: rawtp exited before address verification\\n'; exit 1)
 """
 success_regex = ['(?m)^RAWTP_EVENT_OK parent_tid=[1-9][0-9]*[ \t\r]*$']
+timeout = 12

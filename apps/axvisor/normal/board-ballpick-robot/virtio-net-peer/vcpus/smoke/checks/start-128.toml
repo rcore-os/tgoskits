@@ -1,0 +1,115 @@
+description = "Boot 128 ArceOS guests and ping every address from VM129"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm list"
+success_regex = ['(?m)^129\s+linux-net-observer\s+running\b']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 129"
+success_regex = ['Attached VM\[129\] console']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = ":~#"
+shell_cmd = '''
+PS1='root@linux-observer:~# '
+if sh -s <<'LINUX_PREPARE_OBSERVER'
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+test "$(cat /proc/1/comm)" = systemd
+test -d /sys/class/net
+ip link set eth0 up
+ip addr replace 10.0.2.2/24 dev eth0
+ip addr replace 10.0.2.143/24 dev eth0
+addresses=$(ip -4 -o addr show dev eth0)
+printf '%s\n' "$addresses"
+printf '%s\n' "$addresses" | grep -Fq 'inet 10.0.2.2/24 '
+printf '%s\n' "$addresses" | grep -Fq 'inet 10.0.2.143/24 '
+test "$(cat /sys/class/net/eth0/carrier)" = 1
+LINUX_PREPARE_OBSERVER
+then printf '\nSCALE_OBSERVER_%s\n' READY
+else printf '\nSCALE_OBSERVER_%s\n' FAILED
+fi
+'''
+success_regex = ['(?m)^SCALE_OBSERVER_READY[[:space:]]*$']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "root@linux-observer:~#"
+shell_cmd = "\u0018h"
+timeout = 120
+
+# Launch the whole range using AxVisor's ordinary per-guest lifecycle.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 128-1"
+success_regex = ['VM\[1\] started successfully']
+timeout = 1500
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm list"
+success_regex = ['(?m)^129[ \t]+linux-net-observer[ \t]+running\b']
+fail_regex = ['(?m)^\d+[ \t]+arceos-net-vm\d+[ \t]+(?:stopped|ready|paused|failed)\b']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ['Attached VM\[1\] console']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "VM1_VIRTIO_NET_READY"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 129\n:"
+success_regex = ['Attached VM\[129\] console']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "root@linux-observer:~#"
+shell_cmd = '''
+if sh -s <<'SCALE_PING_STARTED'
+set -eu
+ip -br -4 addr show dev eth0
+ip -4 route show dev eth0
+ip addr replace 10.0.2.2/24 dev eth0
+ip addr replace 10.0.2.143/24 dev eth0
+test "$(cat /sys/class/net/eth0/carrier)" = 1
+n=1
+reachable=0
+while [ "$n" -le 128 ]; do
+    address=10.0.2.$((14 + n))
+    # A VM can be running before its guest network stack is ready to reply.
+    rc=1
+    for attempt in $(seq 1 20); do
+        rc=0
+        ping -n -I 10.0.2.2 -c 1 -W 1 "$address" >/dev/null || rc=$?
+        [ "$rc" -eq 1 ] || break
+    done
+    printf 'VM%s %s ping_exit=%s\n' "$n" "$address" "$rc"
+    if [ "$rc" -eq 0 ]; then
+        reachable=$((reachable + 1))
+    fi
+    n=$((n + 1))
+done
+test "$reachable" -eq 128
+SCALE_PING_STARTED
+then printf '\nSCALE_START_%s reachable=128/128\n' PASS
+else printf '\nSCALE_START_%s\n' FAILED
+fi
+'''
+success_regex = ['(?m)^SCALE_START_PASS reachable=128/128\r?$']
+timeout = 600
+
+[[shell_check_steps]]
+shell_prefix = "root@linux-observer:~#"
+shell_cmd = "\u0018h"
+timeout = 120

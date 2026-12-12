@@ -148,16 +148,17 @@ impl CachedFileShared {
         requested: Option<&[u32]>,
         protection: WritebackProtection,
     ) -> VfsResult<()> {
+        #[cfg(feature = "vfs")]
+        if self.retired.load(core::sync::atomic::Ordering::Acquire)
+            || self.unlinked.load(core::sync::atomic::Ordering::Acquire)
+            || self.is_closed_zero_link()
+        {
+            return Ok(());
+        }
         let mut round = WritebackPages::begin(self, requested)?;
         match protection {
             WritebackProtection::Required => round.protect()?,
             WritebackProtection::Opportunistic => round.protect_available()?,
-        }
-        #[cfg(feature = "vfs")]
-        if self.retired.load(core::sync::atomic::Ordering::Acquire)
-            || self.unlinked.load(core::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
         }
         round.write_back()
     }
@@ -196,6 +197,10 @@ impl CachedFileShared {
         #[cfg(test)]
         self.notify_retirement_lock_attempt();
         let _writeback = self.writeback_lock.lock();
+        if self.is_closed_zero_link() {
+            super::reclaim::reclaim_closed_zero_link(self);
+            return Ok(());
+        }
         {
             let _io = self.io_lock.lock();
             self.retired
@@ -212,7 +217,11 @@ impl CachedFileShared {
                 .store(false, core::sync::atomic::Ordering::Release);
             return Err(error);
         }
-        super::reclaim::release_cached_file(self);
+        if self.is_closed_zero_link() {
+            super::reclaim::reclaim_closed_zero_link(self);
+        } else {
+            super::reclaim::release_cached_file(self);
+        }
         Ok(())
     }
 

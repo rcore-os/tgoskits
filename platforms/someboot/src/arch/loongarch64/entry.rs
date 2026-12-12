@@ -187,7 +187,6 @@ fn rust_main() -> ! {
 }
 
 pub(crate) fn mmu_entry() -> ! {
-    println!("MMU ok...");
     crate::prime_entry()
 }
 

@@ -1,37 +1,37 @@
 #define _GNU_SOURCE
-#include <errno.h>
+#include <inttypes.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-int main(void) {
-    pid_t parent_tid = 0;
-    long child = syscall(SYS_clone, CLONE_PARENT_SETTID | SIGCHLD,
-                         0UL, &parent_tid, 0UL, 0UL);
-    if (child < 0) {
-        perror("clone");
-        return 1;
-    }
-    if (child == 0) {
-        _exit(0);
-    }
-
+int main(void)
+{
+    const unsigned long flags = CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | SIGCHLD;
+    int parent_tid = 0;
+    int child_tid = 0;
     int status;
-    pid_t waited;
-    do {
-        waited = waitpid((pid_t)child, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    if (waited < 0) {
-        perror("waitpid");
+
+    printf("rawtp-trigger: flags=0x%lx stack=0 parent_tid=%" PRIuPTR "\n",
+           flags, (uintptr_t)&parent_tid);
+    fflush(stdout);
+
+    /* StarryOS takes child_tid before TLS on x86_64 and LoongArch64. */
+#if defined(__x86_64__) || defined(__loongarch64)
+    long child = syscall(SYS_clone, flags, 0UL, &parent_tid, &child_tid, 0UL);
+#else
+    long child = syscall(SYS_clone, flags, 0UL, &parent_tid, 0UL, &child_tid);
+#endif
+    if (child == 0)
+        _exit(child_tid == getpid() ? 0 : 1);
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0 || parent_tid != child) {
+        fputs("RAWTP_CLONE_FAILED\n", stderr);
         return 1;
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || parent_tid != child) {
-        fputs("clone trigger did not exit cleanly or publish its child PID\n", stderr);
-        return 1;
-    }
-    printf("%lu\n", (unsigned long)&parent_tid);
+    printf("RAWTP_CLONE_OK child_pid=%ld parent_tid_value=%d\n", child, parent_tid);
     return 0;
 }

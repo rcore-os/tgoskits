@@ -1,0 +1,32 @@
+[package]
+name = "ballpick-zephyr-task-switch"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.axtest]
+runtime = "axvisor"
+target_triples = ["aarch64-unknown-none-softfloat"]
+
+[package.metadata.axtest.targets.zephyr_task_switch]
+board_only = true
+
+[[test]]
+name = "zephyr_task_switch"
+path = "tests/zephyr_task_switch.rs"
+harness = false
+
+[features]
+axtest = []
+
+[dependencies]
+anyhow.workspace = true
+axtest.workspace = true
+ax-driver.workspace = true
+ax-runtime = { workspace = true, features = ["deferred-rootfs"] }
+ax-std = { workspace = true, features = ["std-compat"] }
+ax-sync = { workspace = true, features = ["sleep"] }
+axvm = { workspace = true, features = ["tls", "host-fs"] }
+axvmconfig.workspace = true
+axvisor = { path = "../../../../../../../os/axvisor", default-features = false }

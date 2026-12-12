@@ -45,8 +45,12 @@ const PRE_MMU: &[&str] = &[
     "someboot::console::_print",
     "<someboot::console::BootConsoleSlot>::runtime_print",
     "someboot::console::mask_boot_console_irqs",
-    "someboot::console::bind_earlycon_pl011",
-    "someboot::console::set_earlycon_serial",
+    "someboot::entry::select_boot_console",
+    "someboot::entry::activate_boot_mmio",
+    "someboot::entry::begin_mmu_switch",
+    "someboot::console::activate_mmio",
+    "<someboot::console::BootConsole>::activate_mmio",
+    "someboot::console::begin_relocation",
     "<someboot::console::BootConsoleSlot>::state_is",
     "<someboot::console::BootConsoleSlot>::acquire",
     "<someboot::console::BootConsoleAccess as core::ops::drop::Drop>::drop",
@@ -109,6 +113,20 @@ fn aarch64_efi_handoff_preserves_firmware_state() {
         .find(|field| field.starts_with(".bss."))
         .expect("the FDT static must have its own BSS section");
     let disassembly = disassembly.replace(fdt_section, FDT_ADDR);
+
+    let pe_entry = function_disassembly(&disassembly, "efi_pe_entry");
+    assert_symbol_order(pe_entry, "R_AARCH64_CALL26", "R_AARCH64_JUMP26");
+    assert!(pe_entry.lines().any(|line| {
+        line.contains("R_AARCH64_CALL26") && line.contains("someboot::arch::relocate::apply")
+    }));
+    // A local branch relocation may name the mangled text section.
+    assert!(
+        !pe_entry.contains("__stack_chk_guard")
+            && pe_entry.lines().any(|line| {
+                line.contains("R_AARCH64_JUMP26") && line.contains("efi_pe_entry_main")
+            }),
+        "the PE entry must relocate before entering stack-protected Rust code:\n{pe_entry}"
+    );
 
     let firmware_entry = function_disassembly(&disassembly, EFI_ENTRY_MAIN);
     assert_symbol_order(

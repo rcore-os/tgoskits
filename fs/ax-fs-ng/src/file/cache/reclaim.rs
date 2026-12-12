@@ -79,30 +79,37 @@ impl CachedFileRegistry {
                         break;
                     };
                     remaining -= 1;
-                    let closed_and_clean = Arc::strong_count(cached) == 1
-                        && cached
-                            .page_cache
-                            .try_lock()
-                            .is_some_and(|pages| !pages.iter().any(|(_, page)| page.dirty));
-                    if closed_and_clean {
+                    let reclaimable = |cached: &Arc<CachedFileShared>| {
+                        Arc::strong_count(cached) == 1
+                            && (cached.is_closed_zero_link()
+                                || cached
+                                    .page_cache
+                                    .try_lock()
+                                    .is_some_and(|pages| !pages.iter().any(|(_, page)| page.dirty)))
+                    };
+                    if reclaimable(cached) {
                         before_claim(cached);
                         // Freeze production Weak upgrades only for a possible
                         // victim. Never block on the index under the registry.
-                        let Some(_index) = inode_index.try_lock() else {
+                        let Some(mut index) = inode_index.try_lock() else {
                             position += 1;
                             continue;
                         };
                         // An opener may have written and closed between the
                         // first check and index acquisition. Count alone cannot
-                        // detect that completed lifetime; recheck dirty pages.
-                        let still_closed_and_clean = Arc::strong_count(cached) == 1
-                            && cached
-                                .page_cache
-                                .try_lock()
-                                .is_some_and(|pages| !pages.iter().any(|(_, page)| page.dirty));
-                        if still_closed_and_clean {
+                        // detect that completed lifetime; recheck dirty/unlinked state.
+                        if reclaimable(cached) {
+                            let discard_dirty = cached.is_closed_zero_link();
                             cached.retired.store(true, Ordering::Release);
-                            removed = Some(registry.swap_remove(position));
+                            if discard_dirty
+                                && let Some(key) = cached.inode_key
+                                && index
+                                    .get(&key)
+                                    .is_some_and(|weak| weak.as_ptr() == Arc::as_ptr(cached))
+                            {
+                                index.remove(&key);
+                            }
+                            removed = Some((registry.swap_remove(position), discard_dirty));
                             break;
                         }
                     }
@@ -111,8 +118,11 @@ impl CachedFileRegistry {
                 removed
             };
             // The backing FileNode can reap an ext4 inode in Drop.
-            if removed.is_none() {
+            let Some((removed, discard_dirty)) = removed else {
                 break;
+            };
+            if discard_dirty {
+                removed.mark_unlinked();
             }
             drop(removed);
         }
@@ -220,6 +230,38 @@ pub(super) fn release_cached_file(file: &Arc<CachedFileShared>) {
     GLOBAL_CACHED_FILES.release(file);
 }
 
+/// Immediately retires a closed zero-link cached file outside registry and index
+/// locks so dirty pages are discarded rather than flushed to disk.
+pub(super) fn reclaim_closed_zero_link(file: &Arc<CachedFileShared>) {
+    let (should_unlink, removed) = {
+        let mut index = super::CACHED_FILE_BY_INODE.lock();
+        let mut registry = GLOBAL_CACHED_FILES.files.write();
+        if file.is_closed_zero_link() {
+            file.retired.store(true, Ordering::Release);
+            if let Some(key) = file.inode_key
+                && index
+                    .get(&key)
+                    .is_some_and(|weak| weak.as_ptr() == Arc::as_ptr(file))
+            {
+                index.remove(&key);
+            }
+            let removed = registry
+                .iter()
+                .position(|cached| Arc::ptr_eq(cached, file))
+                .map(|idx| registry.swap_remove(idx));
+            (true, removed)
+        } else {
+            (false, None)
+        }
+    };
+    if should_unlink {
+        // Always mark unlinked outside locks even if concurrent retirement
+        // already removed `file` from GLOBAL_CACHED_FILES.
+        file.mark_unlinked();
+    }
+    drop(removed);
+}
+
 pub fn sync_all_cached_files(_data_only: bool) -> VfsResult<()> {
     writeback_cached_files(None, CachedFileShared::writeback_dirty_for_global_sync)
 }
@@ -230,18 +272,16 @@ pub(super) fn writeback_cached_files(
 ) -> VfsResult<()> {
     let files = GLOBAL_CACHED_FILES.files.read().clone();
     let mut first_error = None;
-    for file in &files {
+    for file in files {
         if filesystem.is_some_and(|id| file.filesystem_id != Some(id)) {
             continue;
         }
-        if let Err(error) = writeback(file)
+        if let Err(error) = writeback(&file)
             && first_error.is_none()
         {
             first_error = Some(error);
         }
     }
-
-    drop(files);
     prune_cached_files();
     first_error.map_or(Ok(()), Err)
 }
@@ -533,5 +573,50 @@ mod tests {
                 "pruning restored retired cache ownership: unlinked={unlinked}"
             );
         }
+    }
+
+    #[cfg(feature = "vfs")]
+    #[test]
+    fn prune_discards_closed_zero_link_dirty_file_and_clears_inode_index() {
+        use core::sync::atomic::AtomicUsize;
+
+        use axfs_ng_vfs::InodeId;
+
+        let inode_index = Mutex::new(InodeCacheIndex::new());
+        let registry = CachedFileRegistry::new();
+        let key = (
+            FilesystemId::allocate(crate::filesystem_domain()),
+            InodeId::new(42),
+        );
+        let mut shared = CachedFileShared::new_unbounded(4096);
+        shared.inode_key = Some(key);
+        let cached = Arc::new(shared);
+
+        let dirty_drops = Arc::new(AtomicUsize::new(0));
+        let mut page = PageCache::detached_for_test();
+        page.dirty = true;
+        page.observe_dirty_drop(Arc::clone(&dirty_drops));
+        cached.page_cache.lock().put(0, page);
+
+        let weak = Arc::downgrade(&cached);
+        inode_index.lock().insert(key, weak.clone());
+        cached.mark_zero_link();
+        registry.files.write().push(cached);
+
+        registry.prune(&inode_index);
+
+        assert!(
+            weak.upgrade().is_none(),
+            "closed zero-link dirty cache must be reclaimed by prune"
+        );
+        assert!(
+            !inode_index.lock().contains_key(&key),
+            "prune must remove discarded closed zero-link entry from inode index"
+        );
+        assert_eq!(
+            dirty_drops.load(Ordering::Acquire),
+            0,
+            "prune must mark discarded dirty pages unlinked before dropping"
+        );
     }
 }

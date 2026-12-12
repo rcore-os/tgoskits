@@ -16,7 +16,7 @@ use linux_raw_sys::{
     ioctl::TIOCSCTTY,
 };
 
-use super::{FileLike, InodeKey, Kstat, get_file_like};
+use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
@@ -358,6 +358,10 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
 }
 
 impl FileLike for File {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Mounted(self.inner.location()))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         if self.inner().flags().contains(FileFlags::WRITE) && !self.inner().is_path() {
             Ok(())
@@ -633,6 +637,10 @@ impl Directory {
 }
 
 impl FileLike for Directory {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Mounted(self.inner()))
+    }
+
     fn supports_epoll(&self) -> bool {
         false
     }

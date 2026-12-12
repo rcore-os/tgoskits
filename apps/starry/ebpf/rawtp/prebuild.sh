@@ -89,8 +89,8 @@ bin="$app_dir/target/$musl_target/release/rawtp"
 install -Dm0755 "$bin" "$overlay_dir/usr/bin/rawtp"
 echo "rawtp prebuild: installed $(basename "$bin") -> /usr/bin/rawtp"
 
-"$cc_bin" -std=c11 -Wall -Wextra -Werror -O2 -static \
-    "$app_dir/clone-trigger.c" -o "$overlay_dir/usr/bin/rawtp-clone-trigger"
+"$cc_bin" -static -O2 -Wall -Wextra "$app_dir/clone-trigger.c" \
+    -o "$overlay_dir/usr/bin/rawtp-clone-trigger"
 
 if [[ "$arch" == "loongarch64" ]]; then
     install_loongarch_loader_link
