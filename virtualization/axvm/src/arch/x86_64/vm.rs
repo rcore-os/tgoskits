@@ -51,7 +51,8 @@ impl X86_64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
             let placements = resources.vcpu_placements(config);
@@ -75,7 +76,7 @@ impl X86_64Arch {
                 )))
             })?;
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &ARCH_OWNED_REGIONS,
                 &devices
@@ -85,6 +86,15 @@ impl X86_64Arch {
                     .map(|(_, mapping)| *mapping)
                     .collect::<std::vec::Vec<_>>(),
             )?;
+            // VMX and SVM report an unclaimed EPT/NPT miss without advancing
+            // RIP. Defer implicit windows until that exit. Declared devices may
+            // also be reached through intercepted MMIO or host I/O ports.
+            if !config.pass_through_devices().is_empty()
+                || !config.pass_through_addresses().is_empty()
+                || !config.pass_through_ports().is_empty()
+            {
+                resources.install_host_mappings()?;
+            }
             resources.map_arch_address_space()?;
             let intercepted_ports = resources.resolved_port_intercepts()?;
             let intercepted_mmio = resources.resolved_mmio_intercepts()?;
@@ -171,6 +181,19 @@ fn plan_devices(
         )
         .with_dependency(controller_id.clone()),
     ];
+    let ovmf = matches!(
+        config.boot_policy(),
+        GuestBootPolicy::AdjustKernelForBootProtocol {
+            protocol: axvmconfig::VMBootProtocol::Uefi,
+        }
+    );
+    if ovmf {
+        // Q35 has no virtual TPM. Keep firmware discovery off the host TPM.
+        nodes.push(DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("unassigned-tpm")?,
+            super::unassigned_mmio_model(0xfed4_0000, 0x1_0000),
+        ));
+    }
     for port in config.pass_through_ports() {
         let id = DeviceNodeId::new(std::format!("host-port-{:x}", port.base))?;
         nodes.push(DeviceNodeSpec::virtual_device(
@@ -194,7 +217,7 @@ fn plan_devices(
         nodes,
         &[],
         super::resource_pools::create(config)?,
-        super::pci_config::provider()?,
+        super::pci_config::provider(ovmf)?,
     )?))
 }
 

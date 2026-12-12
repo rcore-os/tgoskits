@@ -32,7 +32,8 @@ impl Aarch64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
             let vcpu_mappings = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
@@ -67,7 +68,7 @@ impl Aarch64Arch {
             }
 
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &[],
                 &devices
@@ -77,6 +78,7 @@ impl Aarch64Arch {
                     .map(|(_, mapping)| *mapping)
                     .collect::<std::vec::Vec<_>>(),
             )?;
+            resources.install_host_mappings()?;
             vcpus.setup(resources, config, move |_config, _memory_regions| {
                 Ok(ArmVcpuSetupConfig::new(timer_config, host_irq_config))
             })?;

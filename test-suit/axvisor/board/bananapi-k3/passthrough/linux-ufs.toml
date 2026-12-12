@@ -1,0 +1,19 @@
+[base]
+id = 2
+name = "k3-vendor-linux-ufs"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [1]
+phys_cpu_sets = [0x2]
+[kernel]
+entry_point = 0x180200000
+kernel_path = "../../../../../target/axbuild/board-assets/bananapi-k3/passthrough/Image"
+kernel_load_addr = 0x180200000
+dtb_path = "../../../../../target/axbuild/board-assets/bananapi-k3/passthrough/ufs.dtb"
+dtb_load_addr = 0x184000000
+ramdisk_path = "../../../../../target/axbuild/board-assets/bananapi-k3/passthrough/initramfs.cpio.gz"
+ramdisk_load_addr = 0x188000000
+cmdline = "earlycon=sbi console=ttyS0,115200 rdinit=/init clk_ignore_unused pd_ignore_unused"
+memory_regions = [[0x180000000, 0x20000000, 0x7, 1]]
+[devices]
+passthrough = [{ path = "/soc/system-controller@d4050000" }, { path = "/soc/clock-controller@d4090000" }, { path = "/soc/system-controller@d4282800" }, { path = "/soc/ufshc@0xc0e00000" }]

@@ -7,6 +7,8 @@ mod aia;
 mod irq;
 mod plic;
 
+pub(crate) use irq::ExternalIrqClaim;
+
 use crate::irq_routing::{
     RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_runtime_irq, riscv_local_irq_raw,
     riscv_resolve_controller_line,
@@ -14,14 +16,63 @@ use crate::irq_routing::{
 
 pub struct Plat;
 
-pub(crate) fn take_plic_claim(
+pub(crate) fn take_external_claim(
     active: &mut irq::ActiveIrq,
-) -> Option<(usize, core::num::NonZeroU32)> {
-    active.take_plic_claim().map(plic::PlicClaim::into_parts)
+) -> Option<crate::irq::RiscvExternalIrqClaim> {
+    active.take_external_claim()
 }
 
-pub(crate) fn complete_deferred_plic_claim(context: usize, source: core::num::NonZeroU32) -> bool {
-    plic::complete_deferred_claim(context, source)
+pub(crate) fn complete_external_claim(claim: ExternalIrqClaim) -> bool {
+    match claim {
+        ExternalIrqClaim::Plic { context, source } => {
+            plic::complete_deferred_claim(context, source)
+        }
+        ExternalIrqClaim::Aplic { source } => aia::finish_deferred(source),
+    }
+}
+
+pub(crate) fn activate_guest_aplic_sources(
+    sources: &[(u32, Option<rdif_intc::Trigger>)],
+    target_cpu: usize,
+) -> Result<(), IrqError> {
+    aia::activate_guest_sources(sources, target_cpu)
+}
+
+pub(crate) fn activate_guest_plic_sources(
+    sources: &[(u32, Option<rdif_intc::Trigger>)],
+    target_cpu: usize,
+) -> Result<(), IrqError> {
+    plic::activate_guest_sources(sources, target_cpu)
+}
+
+pub(crate) fn claim_host_external_line(irq: IrqId) -> Result<(), IrqError> {
+    use crate::irq::{IrqDomainKind, domain_is_kind};
+
+    if domain_is_kind(irq.domain, IrqDomainKind::RiscvPlic) {
+        plic::claim_host_line(irq.hwirq)
+    } else if domain_is_kind(irq.domain, IrqDomainKind::RiscvAplic) {
+        aia::claim_host_line(irq.hwirq)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn release_host_external_line(irq: IrqId) {
+    use crate::irq::{IrqDomainKind, domain_is_kind};
+
+    if domain_is_kind(irq.domain, IrqDomainKind::RiscvPlic) {
+        plic::release_host_line(irq.hwirq);
+    } else if domain_is_kind(irq.domain, IrqDomainKind::RiscvAplic) {
+        aia::release_host_line(irq.hwirq);
+    }
+}
+
+pub(crate) fn deactivate_guest_plic_source(source: core::num::NonZeroU32) -> Result<(), IrqError> {
+    plic::deactivate_guest_source(source)
+}
+
+pub(crate) fn retire_guest_aplic_source(source: core::num::NonZeroU32) -> Result<(), IrqError> {
+    aia::retire_guest_source(source)
 }
 
 fn external_backend_for(

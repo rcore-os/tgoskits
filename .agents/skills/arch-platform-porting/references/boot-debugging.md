@@ -83,6 +83,8 @@ x86 直接启动 Linux 时，修改内核命令行策略前核验：
 
 Q35 的 PCI ECAM 地址和几何必须由同一个已解析设备图同时驱动运行时映射、PCIEXBAR、MCFG 与资源保留。MCFG 和根级 `PNP0C02` `_CRS` 描述 ECAM；不要把 ECAM 加入 `PCI0._CRS` 的转发窗口。直接 Linux 启动还需在 E820 保留同一区间。验证时让 direct、fw_cfg/OVMF 与 PCI 枚举断言确认 MCFG 可读且 Linux `/proc/iomem` 登记相同的 `PCI MMCONFIG` 范围。细节见 [x86 Q35 ECAM 设计](../../../../docs/design/axvisor-x86-q35-ecam.md)。
 
+x86 Q35 上，OVMF 使用[固件内置的 ECAM 基址](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) `0xe0000000`。UEFI 客户机在这里使用同一虚拟 PCI 根的别名窗口，MCFG 与 PCIEXBAR 仍指向 `0xb0000000`。[固件探测的 TPM 窗口](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/Platform.c) `0xfed40000..0xfed50000` 按未安装设备处理。两者均由客户机设备图占用。验证时确认固件探测没有触发宿主直通映射，另用实际读写隐式窗口的客户机确认缺少 DMA 停稳证明时删除被拒绝。
+
 x86 OVMF 或基本输入输出系统启动时，核验设备图固定的端口窗口 `0x510..0x512` 与 `0x514..0x51c` 已陷入，并确认 fw_cfg 发布 `etc/acpi/tables`、`etc/acpi/rsdp` 和 `etc/table-loader`。选择器读取成功不能证明表已安装；检查表加载器的直接内存访问操作，并确认 Linux 通过扩展系统描述表发现 `DSDT`、`APIC`、`FACP`、`SPCR`。Linux 的 `/sys/firmware/acpi/tables` 不导出根扩展系统描述表。
 
 Axvisor x86 嵌套 OVMF 用例按下列顺序调试：
@@ -465,6 +467,69 @@ cargo xtask starry test board --board bananapi-k3 --server <板卡服务地址> 
 
 板卡配置依次核对早期 UART 重绑、监管者 IMSIC/APLIC 注册、`ttyS0` 中断式运行时串口启动、
 串口接收 shell 命令、RISC-V 用户程序运行及 16 个在线 CPU。
+
+### AIA 硬件与完成责任边界
+
+先探测 IMSIC，再探测 APLIC；按 `interrupts-extended` 和文件地址建立逻辑 CPU 到 APLIC Hart Index 的对应，不能直接使用逻辑编号。当前实现以来源号作为 EIID，超过 IMSIC 容量时拒绝配置。每核初始化自身 IMSIC，运行期屏蔽来源只操作 APLIC，不临时改写调用核的 IMSIC EIE。机器域和 MSI 地址配置归 SBI 固件所有。
+
+宿主 APLIC／IMSIC 的 MMIO 由 AxVM 的 `interrupt::is_host_owned_interrupt_provider()` 识别并预留，显式设备树路径直通应拒绝。恒等直通还须由 `build_guest_dtb()` 从宿主树调用 `reserve_host_interrupt_controllers()`，客户机省略节点不能撤销物理范围保护；完全虚拟化的 GPA 则独立于宿主地址布局。客户机设备树需要保留的虚拟控制器由 `is_machine_interrupt_provider()` 单独判断，不能因此继承宿主 AIA 节点。中断控制器连到上游的 `interrupts-extended` 不属于设备来源列表，例如 IMSIC 的 CPU-local cause 9 不能排除物理 APLIC source 9。相关资源选择与排除逻辑位于 [`boot/fdt/core/parser.rs`](../../../../virtualization/axvm/src/boot/fdt/core/parser.rs)。
+
+APLIC 寄存器操作和监管者 IMSIC 的 CSR/文件几何由 `drivers/intc/riscv-aia-driver` 提供，保持 `no_std` 且不依赖堆分配。`somehal::arch::aia` 负责 FDT、映射、CPU 对应和共享来源锁，保留延期与退休状态；不能把客户机分配策略移入驱动。`RiscvExternalIrqClaim` 的内部完成表示仅由 SomeHAL 构造，`axplat-dyn` 通过 `RiscvExternalIrqClaimSlot` 转移整个令牌，不按 PLIC/APLIC 再编码。显式完成先取走责任，析构只完成剩余责任；槽冲突返回原令牌。槽锁内不完成、不访问 MMIO，避免与来源事务锁嵌套。
+
+宿主来源首次开放后，`Enabled` 和 `Masked` 状态均固定其有效目标；`Any` 与 CPU0 等价。宿主配置或注册即保留来源。`activate_guest_external_sources()` 在同一个来源事务内确认整批均可分配，再配置并开放投递。`plan_devices()` 从启动 vCPU 的宿主亲和性选择投递核，客户机 hart ID 只用于客户机拓扑。来源 45 的 MSI 和批量申请回归与延期完成测试共用同一次 QEMU 启动。
+
+### QEMU AIA 回归
+
+AxVisor 的 RISC-V 回归通过以下用例区分宿主控制器、客户机中断模型和物理转发路径。
+
+| 用例 | 覆盖内容 |
+| --- | --- |
+| `qemu/riscv64/smoke` | PLIC 宿主兼容性和虚拟化 Linux 的多 vCPU IPI |
+| `qemu/riscv64/aia` | APLIC/IMSIC 宿主、虚拟 PLIC 双客户机、块设备读写与隔离 |
+| `qemu/riscv64/aplic-passthrough` | 单 vCPU Linux 的物理 virtio-mmio 磁盘 IRQ、数据回读与关机后资源保留 |
+| `qemu/riscv64/plic-passthrough` | Linux 物理盘直通、多 vCPU IPI、管理操作与自主关机 |
+
+这些用例由 RISC-V CI 执行，也可在仓库根目录定向运行：
+
+```bash
+cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/smoke,qemu/riscv64/aia,qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough
+```
+
+同一目标的不同配置共用构建产物，构建和镜像准备阶段串行执行。APLIC/IMSIC 宿主上的 Linux 当前通过 `dtb_path` 或静态镜像提供带虚拟 PLIC 的客户机 DTB。修改 `test-suit/axvisor/qemu/riscv64/aia/riscv-plic-guest.dts` 或 `test-suit/axvisor/qemu/riscv64/aplic-passthrough/guest.dts` 后，按源码顶部命令同步生成 DTB。直通设备的客户机 PLIC 中断号必须和宿主 PLIC 或 APLIC 来源号一致，APLIC 触发属性由宿主树提供。
+
+PLIC 和 APLIC 批量启用前检查整批来源的归属。每个宿主 IRQ 登记都持有一份预留，直到登记失败回滚或动作释放。宿主已配置或已打开的线路保留宿主归属，单独屏蔽空闲线路不改变归属。客户机占用期间，宿主的配置、登记、使能和亲和性操作返回 `Busy`。
+
+PLIC 退休来源时，在原上下文仍使能的情况下完成已认领中断，再屏蔽线路。认领、完成和退休共享中断安全锁，迟到令牌不会重复写入完成寄存器。来源在宿主复位前不能再次分配。`cargo xtask arceos test qemu --arch riscv64 --test-group drivers --test-case riscv-plic` 用 VirtIO RNG 核对原认领已完成、各上下文已屏蔽、迟到令牌不能完成后续中断。完成写入前的原上下文使能条件由驱动读取控制器确认。
+
+APLIC 完成令牌、延期屏蔽、禁用后完成及退休后迟到完成由[平台状态用例](../../../../test-suit/arceos/drivers/APLIC.md)覆盖，入口为 `cargo xtask arceos test qemu --arch riscv64 --test-group drivers --test-case aplic`。该用例检查真实控制器状态；物理盘用例检查完整客户机 I/O 链路。两者均不证明设备 DMA 已停稳或来源可以安全复用。
+
+## K3 上的 Axvisor 客户机
+
+K3 板卡的固件和发行版约束只适用于对应硬件与镜像。本节说明串口接管、客户机资源和处理器差异；通用中断与 CSR 契约见上面的 RISC-V 部分。
+
+### 固件与串口
+
+K3 固件使用 APLIC/IMSIC。宿主由 `somehal::arch::aia::aplic` 注册 `RiscvAplic` 中断域；虚拟化 Linux 客户机可以使用独立的 PLIC、NS16550 和 virtio-mmio 设备树，不把宿主 APLIC 节点当作虚拟 PLIC。`spacemit,k1-uart`、`spacemit,k3-uart` 或 `intel,xscale-uart` 必须经 `Ns16550::new_mmio_with_layout(..., UartVariant::XScale)` 保留 IER 的 UART Unit Enable 位。构造时必须将寄存器步长与总线访问宽度分开：K3 的 `reg-shift=2` 和 `reg-io-width=4` 对应四字节间隔的 32 位访问，不能只用字节事务。`mmio32` 同样执行 32 位事务；SPCR GAS 编码 3 应解码为四字节，不能直接当步长。屏蔽中断和紧急输出不能清掉该位，DLAB 选择的 DLH 分频寄存器写入则不能强制置位。固件可能以 MCR.OUT2 关闭的轮询模式运行 UART；`Ns16550::rearm()` 须在启用设备中断前打开输出门控，保留固件线路配置及 FIFO，不能仅设置 IER。服务 DTB 的 UART0 缺少中断属性时，应在本地板卡 DTB 中按 Linux K3 声明补齐 APLIC 父节点和 `<42 4>`，不得在通用驱动中按地址猜测来源。诊断接管后输出变慢或输入停滞时，分别检查 DTB 绑定、UART IIR 与 MCR.OUT2，以及 APLIC 来源输入，再检查中断分派与调度。
+
+### 双客户机启动
+
+K3 手动双客户机启动用例位于 `test-suit/axvisor/board/bananapi-k3/smoke/`，通过 `cargo xtask axvisor test board --board bananapi-k3 --test-case board/bananapi-k3/smoke` 执行，不注册到 CI。该用例使用板上 `/guest/linux/`、`/guest/starry/` 资源；当前宿主没有 K3 UFS 驱动，首次部署后将板上 `/guest/axvisor-host.cpio.gz` 缓存到 `target/axbuild/board-assets/bananapi-k3/host-root.cpio.gz`，运行器通过 FIT 提供内存根和上文准备的 `board.dtb`，宿主使用相同的 XScale `earlycon`，客户机配置保留原绝对路径。测试入口校验这两个缓存，不自动下载镜像或构建客户机，不包含物理设备直通；资源更新后同步归档和缓存，布局与 hart/设备树约束见该目录 README。GMAC 和 UFS 直通分别由 `passthrough/gmac` 和 `passthrough/ufs` 验证。正式操作步骤见 [K3 双客户机启动测试](../../../../test-suit/axvisor/board/bananapi-k3/README.md)。
+
+### 处理器与发行版
+
+K3 的 8 个 X100 支持 H 扩展，8 个 A100 不支持，依据见[厂商 OpenSBI 补丁说明](https://lists.infradead.org/pipermail/opensbi/2026-September/010600.html)。本板实测 CPU0–7 可启用虚拟化，CPU8–15 返回不支持；16 核宿主的虚拟化可用掩码为 `0xff`。客户机不能把 A100 加进 vCPU 亲和，或通过缩小宿主核心数掩盖能力差异；运行时按逐核探测结果分配客户机。
+
+原生 StarryOS 在 A100 上的用户态稳定性暂列为已知限制：此前将 BusyBox `sha256sum` 绑定到 CPU8、CPU15 时出现过 SIGSEGV，根因尚未确认，也未完成修复后的同条件验证。16 核上线不能作为该问题已解决的证据。A100 原生用户态适配及跨 X100/A100 核组迁移留待独立处理，本轮不继续扩大到异构核调度和上下文管理。
+
+板载原生 Linux `6.18.3-generic #1.0.2.4` 的对照使用同一份 BusyBox：X100 CPU0–7、A100 CPU8–15 各核运行三次，两组均为 24/24 次退出码及 SHA-256 正确。普通进程直接绑定 A100 返回 EINVAL；测试通过 `/proc/set_ai_thread` 注册无 libc、无向量指令的子进程，在 `execve` 前固定到目标 A100，并检查实际 `Cpus_allowed_list`。该进程级启动方式可参考 [k3_ai 实现说明](https://github.com/brucehoult/k3_ai)。此结果证明 A100 能执行该工作负载，不能据此确认 Starry 的故障根因，或宣称已排除所有硬件问题；该限制与仅在 X100 上运行的 AxVisor Linux 客户机 udev 崩溃分别跟踪。
+
+K3 厂商 Linux `6.18.3-generic #1.0.2.4` 的 `hmp_cpumask_init()` 按硬件 hart ID 填 HMP CPU 掩码；客户机 hart 从 1 开始时，SMP 启动可能在 `select_fallback_rq()` 因逻辑 CPU0 不在掩码中触发 BUG。保留该内核时使用连续客户机 hart 0..N-1，例如 `phys_cpu_ids = [0, 1, 2, 3]`、`phys_cpu_sets = [2, 4, 8, 16]` 绑定宿主 CPU1..4；对应调整客户机 CPU 节点和 PLIC `interrupts-extended`。这是该厂商镜像的兼容约束，不能据此重编号宿主固件 CPU。
+
+K3 的 Bianbu 用户态动态加载器使用标准 RVV，BusyBox 内存根启动成功不能证明原生发行版可以启动。若物理 UFS 根已挂载，PID1 却在 `ld-linux-riscv64-lp64d.so.1` 的 `vsetvli` 收到 SIGILL，检查客户机 ISA 的 V 扩展、HS `sstatus.VS` 与完整向量银行。`ax_cpu::capability::vector_register_bytes()` 在保留原 CSR 状态的探测窗口读取实际 `vlenb`，AxVM 在构造时分配两份 `32*vlenb` 银行，通过 `ax_cpu::virtualization::Vcpu::with_vector_memory(vlenb, host, guest)` 移交 `StateMemory` 所有权租约，CPU 层不分配内存；`enter_guest(&mut vcpu)` 从自有状态生成本次入口的临时描述符，由汇编保存并恢复全部 v0–v31 以及 vstart、vl、vtype、vcsr。禁止只打开 VS 而不保存银行，也禁止在 CPU 绑定或入口中分配缓冲。没有 V 的 CPU 使用默认构造，HS.VS 保持 Off。启用向量的 vCPU 必须固定到单个物理 CPU，绑定前核对身份和已记录长度；VM 各目标的长度一致，ISA 与 ELEN 同构仍是平台配置前提，不支持跨异构向量 CPU 迁移。
+
+### 物理设备启动
+
+直接启动 K3 UFS 发行版时，客户机配置移除 ramdisk，使用 `root=/dev/sda3 rootfstype=ext4 rootwait rw devtmpfs.mount=1 systemd.unit=multi-user.target`，并保持 UFS、GMAC 及必要时钟、复位和引脚控制映射。验收以 systemd、真实 ext4 根、四 vCPU、物理驱动绑定、双向网络校验及同步写入后板级重启回读为准。`AxVM::host_dma_blocker()` 根据最终 `VmAddressLayout` 中的 `Passthrough` 映射和宿主 PIO 分配识别需保留的物理资源，相关生命周期操作继续受限；客户机关闭用户态后通过板级复位重跑，不将逻辑停止当作设备隔离或安全热复用证明。
 
 ## RK3576 ROCK 4D 板卡
 

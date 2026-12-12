@@ -1,13 +1,14 @@
 //! Generic ECAM host encoding from one resolved guest PCI firmware view.
 
-mod registers;
-
 use core::ops::Range;
 use std::{format, vec::Vec};
 
 use fdt_edit::{Node, Property};
 
-use super::tree::{FdtTree, prop_string};
+use super::{
+    registers,
+    tree::{FdtTree, prop_string},
+};
 use crate::{AxVmError, AxVmResult};
 
 /// Size of one bus-zero ECAM window in the `pci-host-ecam-generic` binding.
@@ -171,7 +172,7 @@ fn is_pci_bridge(node: &Node) -> bool {
 /// device relies on this validation as its sole aperture-conflict guard.
 fn validate_node_registers(tree: &FdtTree, node_id: usize, host: GuestPciHost) -> AxVmResult {
     let path = tree.inner().path_of(node_id);
-    let registers = registers::cpu_registers(tree.inner(), node_id).map_err(|error| {
+    let registers = registers::cpu_registers(tree.inner(), node_id, false).map_err(|error| {
         AxVmError::invalid_config(format!("FDT register translation for {path}: {error}"))
     })?;
     for register_range in registers {

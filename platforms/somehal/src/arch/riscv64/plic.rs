@@ -2,6 +2,8 @@ use alloc::{format, vec, vec::Vec};
 use core::{num::NonZeroU32, ptr::NonNull};
 
 use ax_riscv_plic::{PLICRegs, Plic, PlicIrqHandler};
+use ax_sync::RawSpinLock;
+use kernutil::StaticCell;
 use rdif_intc::Interface;
 use rdrive::{
     DriverGeneric, Phandle, module_driver,
@@ -21,6 +23,8 @@ const DEFAULT_PRIORITY: u32 = 1;
 const DEFAULT_PLIC_SIZE: usize = 0x400_0000;
 
 const MAX_PLIC_SOURCES: usize = 1023;
+static PLIC_HANDLER: StaticCell<RiscvPlicIrqHandler> = StaticCell::uninit();
+
 const MAX_PLIC_CONTEXTS: usize = 15872;
 
 module_driver!(
@@ -45,6 +49,8 @@ pub(super) fn irq_set_affinity(
     let mut intc = intc.lock().map_err(|_| IrqError::Controller)?;
     let plic = intc.typed_mut::<RiscvPlic>().ok_or(IrqError::Controller)?;
     let source = NonZeroU32::new(irq.hwirq.0).ok_or(IrqError::InvalidIrq)?;
+    let index = plic.source_from_hwirq(irq.hwirq)?;
+    plic.handler.check_host_access(index)?;
     plic.set_source_affinity(source, affinity)
         .ok_or(IrqError::InvalidIrq)
 }
@@ -54,6 +60,7 @@ pub(super) struct PlicClaim {
     handler: &'static RiscvPlicIrqHandler,
     context: usize,
     source: NonZeroU32,
+    pub(super) guest_owned: bool,
 }
 
 impl PlicClaim {
@@ -62,8 +69,163 @@ impl PlicClaim {
     }
 
     pub(super) fn complete(self) {
-        self.handler.inner.complete(self.context, self.source);
+        self.handler.complete_claim(self);
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PlicSourceState {
+    host_actions: usize,
+    guest: GuestSource,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GuestSource {
+    #[default]
+    Free,
+    Active {
+        claimed_context: Option<usize>,
+    },
+    Retired,
+}
+
+pub(crate) fn claim_host_line(hwirq: rdif_intc::HwIrq) -> Result<(), rdif_intc::IrqError> {
+    use crate::irq::IrqError;
+
+    let index = NonZeroU32::new(hwirq.0).ok_or(IrqError::InvalidIrq)?.get() as usize;
+    let handler = get_irq_handler().ok_or(IrqError::Controller)?;
+    let mut sources = handler.states.lock_irqsave();
+    let source = sources.get_mut(index).ok_or(IrqError::InvalidIrq)?;
+    if source.guest != GuestSource::Free {
+        return Err(IrqError::Busy);
+    }
+    source.host_actions = source.host_actions.checked_add(1).ok_or(IrqError::Busy)?;
+    Ok(())
+}
+
+pub(crate) fn release_host_line(hwirq: rdif_intc::HwIrq) {
+    let handler = get_irq_handler().expect("reserved host PLIC IRQ has a controller");
+    let mut sources = handler.states.lock_irqsave();
+    let actions = &mut sources[hwirq.0 as usize].host_actions;
+    *actions = actions.checked_sub(1).expect("reserved host PLIC IRQ");
+}
+
+pub(super) fn activate_guest_sources(
+    sources: &[(u32, Option<rdif_intc::Trigger>)],
+    target_cpu: usize,
+) -> Result<(), crate::irq::IrqError> {
+    use crate::irq::{IrqAffinity, IrqError};
+
+    let handler = get_irq_handler().ok_or(IrqError::Controller)?;
+    with_plic("activating guest PLIC sources", |plic| {
+        if plic
+            .context_by_cpu
+            .get(target_cpu)
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Err(IrqError::InvalidCpu);
+        }
+        {
+            // Keep host action reservations stable through the whole batch commit.
+            let mut states = handler.states.lock_irqsave();
+            let mut seen = [0u64; (MAX_PLIC_SOURCES + 1) / u64::BITS as usize];
+            for &(source, _) in sources {
+                let index = plic.source_from_hwirq(rdif_intc::HwIrq(source))?;
+                let word = &mut seen[index / u64::BITS as usize];
+                let bit = 1 << (index % u64::BITS as usize);
+                if *word & bit != 0 {
+                    return Err(IrqError::InvalidIrq);
+                }
+                *word |= bit;
+                let state = &states[index];
+                if plic.host_reserved[index]
+                    || state.host_actions != 0
+                    || state.guest != GuestSource::Free
+                {
+                    return Err(IrqError::Busy);
+                }
+            }
+            for &(source, _) in sources {
+                states[source as usize].guest = GuestSource::Active {
+                    claimed_context: None,
+                };
+            }
+        }
+        // SAFETY: this fence orders publication of the validated owner and
+        // bridge state before the PLIC MMIO writes that allow delivery.
+        unsafe { core::arch::asm!("fence w, o", options(nostack)) };
+        let affinity = IrqAffinity::Fixed { cpu_id: target_cpu };
+        for &(source, _) in sources {
+            let source = NonZeroU32::new(source).expect("validated PLIC source");
+            plic.set_source_affinity(source, affinity)
+                .expect("validated PLIC source and CPU");
+            plic.enable_source(source).expect("validated PLIC source");
+        }
+        // SAFETY: commit context enables before another hart can acquire the
+        // controller lock and retire those sources.
+        unsafe { core::arch::asm!("fence o, w", options(nostack)) };
+        Ok(())
+    })
+    .ok_or(IrqError::Controller)?
+}
+
+pub(super) fn deactivate_guest_source(source: NonZeroU32) -> Result<(), crate::irq::IrqError> {
+    use crate::irq::IrqError;
+
+    let handler = get_irq_handler().ok_or(IrqError::Controller)?;
+    with_plic("deactivating guest PLIC source", |plic| {
+        let index = plic.source_from_hwirq(rdif_intc::HwIrq(source.get()))?;
+        let mut states = handler.states.lock_irqsave();
+        let guest = &mut states[index].guest;
+        let completion = match *guest {
+            GuestSource::Free => return Err(IrqError::Busy),
+            GuestSource::Retired => return Ok(()),
+            GuestSource::Active {
+                claimed_context: Some(context),
+            } => {
+                // SAFETY: observe the enable bit after acquiring the controller lock.
+                unsafe { core::arch::asm!("fence r, i", options(nostack)) };
+                if plic.inner.is_enabled(source, context) {
+                    // SAFETY: order the enable read before the completion write.
+                    unsafe { core::arch::asm!("fence i, o", options(nostack)) };
+                    handler.inner.complete(context, source);
+                    // SAFETY: order completion before clearing the enables.
+                    unsafe { core::arch::asm!("fence o, o", options(nostack)) };
+                    Ok(())
+                } else {
+                    Err(IrqError::Controller)
+                }
+            }
+            GuestSource::Active {
+                claimed_context: None,
+            } => Ok(()),
+        };
+        plic.disable_source(source)?;
+        // SAFETY: publish the hardware masks before releasing the claim lock.
+        unsafe { core::arch::asm!("fence o, w", options(nostack)) };
+        *guest = GuestSource::Retired;
+        completion
+    })
+    .ok_or(IrqError::Controller)?
+}
+
+fn get_irq_handler() -> Option<&'static RiscvPlicIrqHandler> {
+    match external_backend()? {
+        ExternalIrqBackend::Plic(handler) => Some(*handler),
+        ExternalIrqBackend::AplicImsic(_) => None,
+    }
+}
+
+fn with_plic<R>(op: &str, f: impl FnOnce(&mut RiscvPlic) -> R) -> Option<R> {
+    let handler = get_irq_handler()?;
+    let intc = crate::irq::intc_by_domain(handler.domain()).ok()?;
+    let Ok(mut intc) = intc.lock() else {
+        warn!("PLIC controller lock failed while {op}");
+        return None;
+    };
+    intc.typed_mut::<RiscvPlic>().map(f)
 }
 
 fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
@@ -118,11 +280,16 @@ fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             domain,
             context_by_cpu: contexts.clone(),
             sources: ndev,
+            states: RawSpinLock::new(vec![PlicSourceState::default(); ndev + 1]),
         };
+        PLIC_HANDLER.init(handler);
+        let handler = &*PLIC_HANDLER;
         dev.register(rdif_intc::Intc::new(
             domain,
             RiscvPlic {
                 inner: plic,
+                handler,
+                host_reserved: vec![false; ndev + 1],
                 context_by_cpu: contexts,
                 affinity_by_source: vec![crate::irq::IrqAffinity::Any; ndev + 1],
                 enabled_by_source: vec![false; ndev + 1],
@@ -166,6 +333,8 @@ fn parse_supervisor_contexts(info: &FdtInfo<'_>) -> Result<Vec<Option<usize>>, O
 
 struct RiscvPlic {
     inner: Plic,
+    handler: &'static RiscvPlicIrqHandler,
+    host_reserved: Vec<bool>,
     context_by_cpu: Vec<Option<usize>>,
     affinity_by_source: Vec<crate::irq::IrqAffinity>,
     enabled_by_source: Vec<bool>,
@@ -177,6 +346,8 @@ pub(super) struct RiscvPlicIrqHandler {
     domain: IrqDomainId,
     context_by_cpu: Vec<Option<usize>>,
     sources: usize,
+    // Lock order is Intc then source state. The trap path takes only source state.
+    states: RawSpinLock<Vec<PlicSourceState>>,
 }
 
 impl RiscvPlicIrqHandler {
@@ -203,15 +374,57 @@ impl RiscvPlicIrqHandler {
             warn_missing_current_context();
             return None;
         };
+        let mut states = self.states.lock_irqsave();
+        // SAFETY: order the acquired lock before reading the claim register.
+        unsafe { core::arch::asm!("fence r, i", options(nostack)) };
         let Some(source) = self.inner.claim(context) else {
+            drop(states);
             debug!("Spurious external IRQ");
             return None;
+        };
+        // SAFETY: publish the context only after the hardware claim.
+        unsafe { core::arch::asm!("fence i, rw", options(nostack)) };
+        let guest_owned = if let Some(state) = states.get_mut(source.get() as usize)
+            && let GuestSource::Active { claimed_context } = &mut state.guest
+        {
+            debug_assert!(claimed_context.is_none());
+            *claimed_context = Some(context);
+            true
+        } else {
+            false
         };
         Some(PlicClaim {
             handler: self,
             context,
             source,
+            guest_owned,
         })
+    }
+
+    fn check_host_access(&self, source: usize) -> Result<(), rdif_intc::IrqError> {
+        if self.states.lock_irqsave()[source].guest != GuestSource::Free {
+            return Err(rdif_intc::IrqError::Busy);
+        }
+        Ok(())
+    }
+
+    fn complete_claim(&self, claim: PlicClaim) {
+        if !claim.guest_owned {
+            self.inner.complete(claim.context, claim.source);
+            return;
+        }
+        let mut states = self.states.lock_irqsave();
+        if let GuestSource::Active { claimed_context } =
+            &mut states[claim.source.get() as usize].guest
+            && *claimed_context == Some(claim.context)
+        {
+            // SAFETY: order the locked claim state before its completion.
+            unsafe { core::arch::asm!("fence r, o", options(nostack)) };
+            self.inner.complete(claim.context, claim.source);
+            // SAFETY: order completion before another hart can claim.
+            unsafe { core::arch::asm!("fence o, w", options(nostack)) };
+            *claimed_context = None;
+        }
     }
 }
 
@@ -224,6 +437,7 @@ pub(super) fn complete_deferred_claim(context: usize, source: NonZeroU32) -> boo
         handler,
         context,
         source,
+        guest_owned: true,
     }
     .complete();
     true
@@ -353,6 +567,13 @@ impl Interface for RiscvPlic {
         ))
     }
 
+    fn configure(&mut self, translation: &rdif_intc::IrqTranslation) -> Result<(), IrqError> {
+        let index = self.source_from_hwirq(translation.id.hwirq)?;
+        self.handler.check_host_access(index)?;
+        self.host_reserved[index] = true;
+        Ok(())
+    }
+
     fn set_enabled(
         &mut self,
         hwirq: rdif_intc::HwIrq,
@@ -360,7 +581,10 @@ impl Interface for RiscvPlic {
     ) -> Result<(), rdif_intc::IrqError> {
         let source = NonZeroU32::new(self.source_from_hwirq(hwirq)? as u32)
             .ok_or(rdif_intc::IrqError::InvalidIrq)?;
+        let index = source.get() as usize;
+        self.handler.check_host_access(index)?;
         if enabled {
+            self.host_reserved[index] = true;
             self.enable_source(source)
         } else {
             self.disable_source(source)
