@@ -370,7 +370,7 @@ where
 
 /// Waits until the trap handlers running on any CPU when it is called have
 /// returned. Handlers that start later cannot find the probes removed before.
-fn wait_for_trap_handlers() {
+pub(crate) fn wait_for_trap_handlers() {
     let Some(counts) = KPROBE_TRAP_HANDLERS.get() else {
         return;
     };

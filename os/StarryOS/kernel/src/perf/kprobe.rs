@@ -29,7 +29,7 @@ use crate::{
     file::FileLike,
     kprobe::{
         KernelKprobe, KernelKretprobe, KprobeAuxiliary, UprobeTargetLease, register_kprobe,
-        register_kretprobe, unregister_kprobe, unregister_kretprobe,
+        register_kretprobe, unregister_kprobe, unregister_kretprobe, wait_for_trap_handlers,
     },
     perf::{PerfEventOps, bpf::OwnedEbpfVm},
     sync::RawSpinLockIrqSaveBackend,
@@ -77,10 +77,8 @@ impl ProbePerfEvent {
             _uprobe_target: Some(target),
         }
     }
-}
 
-impl Drop for ProbePerfEvent {
-    fn drop(&mut self) {
+    fn unregister_callbacks(&self) {
         for (cid, _) in &self.callback_list {
             match self.probe {
                 ProbeTy::Kprobe(ref k) => k.unregister_event_callback(*cid),
@@ -88,6 +86,12 @@ impl Drop for ProbePerfEvent {
                 ProbeTy::Uprobe(ref u) => u.unregister_event_callback(*cid),
             }
         }
+    }
+}
+
+impl Drop for ProbePerfEvent {
+    fn drop(&mut self) {
+        self.unregister_callbacks();
         match self.probe {
             ProbeTy::Kprobe(ref k) => unregister_kprobe(k.clone()),
             ProbeTy::Kretprobe(ref k) => unregister_kretprobe(k.clone()),
@@ -137,6 +141,9 @@ impl PerfEventOps for ProbePerfEvent {
 
     fn set_bpf_prog(&mut self, bpf_prog: Arc<dyn FileLike>) -> StarryResult<()> {
         let vm = OwnedEbpfVm::new(bpf_prog)?;
+        self.callback_list
+            .try_reserve(1)
+            .map_err(|_| StarryError::NoMemory)?;
 
         // Monotonically-increasing per-probe callback id. `fetch_add` is
         // itself atomic and never returns the same value twice regardless
@@ -156,6 +163,12 @@ impl PerfEventOps for ProbePerfEvent {
         }
         self.callback_list.push((id, callback));
         Ok(())
+    }
+
+    fn clear_bpf_link(&mut self) {
+        self.unregister_callbacks();
+        wait_for_trap_handlers();
+        self.callback_list.clear();
     }
 }
 
