@@ -122,6 +122,12 @@ entry = "crate::task::kernel_timer::run"
 category = "task"
 
 [[batches.general.tests]]
+id = "task-stream-buffer"
+name = "bounded byte stream buffer"
+entry = "crate::task::stream_buffer::run"
+category = "task"
+
+[[batches.general.tests]]
 id = "task-mutex"
 name = "mutex contention and wakeup"
 entry = "crate::task::mutex::run"

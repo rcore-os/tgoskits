@@ -10,6 +10,7 @@ use crate::{
         TaskError, ThreadWakeHandle,
         current::park::{CurrentParkStart, begin_current_park},
     },
+    time::MonotonicDeadline,
 };
 
 /// Fixed-owner waiter for one hard-IRQ notification cell.
@@ -29,6 +30,20 @@ impl IrqWorkerWaiter {
         Self {
             registration: IrqWaitRegistration::new(wake_owner),
         }
+    }
+
+    /// Retires the reusable registration in task context.
+    ///
+    /// The owner must stop waiting first; see
+    /// [`IrqWaitRegistration::retire`] for the in-flight-notifier rule.
+    pub fn retire(self) {
+        self.registration.retire();
+    }
+
+    /// Retires the registration like [`Self::retire`], invoking `on_wait`
+    /// exactly once if an in-flight notifier reference had to be awaited.
+    pub(crate) fn retire_with_observer(self, on_wait: impl FnMut()) {
+        self.registration.retire_with_observer(on_wait);
     }
 
     /// Waits until the cell consumes one pending or concurrent notification.
@@ -63,13 +78,30 @@ impl IrqWorkerWaiter {
     /// The unbounded completion hot path uses [`Self::wait`] and owns no
     /// detached task wait queue.
     pub fn wait_timeout(&self, event: &IrqWaitCell, timeout: Duration) -> Result<bool, TaskError> {
+        self.wait_until_deadline(
+            event,
+            crate::runtime::task_runtime::monotonic_now().deadline_after(timeout),
+        )
+    }
+
+    /// Waits until notification or an absolute deadline, without rebasing it.
+    ///
+    /// Unlike sampling a rounded remaining duration across retries, the
+    /// caller's deadline is armed directly on each park, so repeated
+    /// unrelated wakes or notifications cannot extend the wait. Returns
+    /// `true` when the deadline was reached without a consumed notification.
+    pub fn wait_until_deadline(
+        &self,
+        event: &IrqWaitCell,
+        deadline: MonotonicDeadline,
+    ) -> Result<bool, TaskError> {
         match event.register(&self.registration) {
             IrqRegisterResult::Occupied => Err(TaskError::InvalidConfiguration),
             IrqRegisterResult::ConsumedPending => Ok(false),
             IrqRegisterResult::Registered(token)
             | IrqRegisterResult::NotificationInFlight(token) => {
                 let park = WaitQueue::new();
-                let timed_out = park.wait_timeout_until(timeout, || !token.is_attached());
+                let timed_out = park.wait_until_deadline(deadline, || !token.is_attached());
                 quiesce_irq_wait(token)?;
                 Ok(timed_out)
             }
