@@ -22,7 +22,8 @@ pub fn ax_exit(exit_code: i32) -> ! {
 
 cfg_task! {
     use core::time::Duration;
-    use {ax_runtime::task::sched::CpuId, ax_runtime::task::sched::CpuSet};
+    pub use ax_runtime::task::sched::SchedulePolicy;
+    use ax_runtime::task::sched::{CpuId, CpuSet};
 
     /// A handle to a task.
     pub struct AxTaskHandle {
@@ -86,7 +87,7 @@ cfg_task! {
     }
 
     pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult {
-        use {ax_runtime::task::sched::Nice, ax_runtime::task::sched::SchedulePolicy};
+        use ax_runtime::task::sched::Nice;
 
         let nice = i8::try_from(prio)
             .ok()
@@ -104,6 +105,17 @@ cfg_task! {
             thread.set_policy(SchedulePolicy::fair(nice, mode)),
             "set current task priority",
         )
+    }
+
+    pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult {
+        if policy == SchedulePolicy::KernelStop {
+            return Err(crate::ApiError::OperationNotSupported);
+        }
+        let thread = task_result(
+            ax_runtime::task::thread::current::current_thread_handle(),
+            "read current task handle",
+        )?;
+        task_result(thread.set_policy(policy), "set current task policy")
     }
 
     #[track_caller]

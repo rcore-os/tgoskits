@@ -6,6 +6,13 @@ use core::num::NonZero;
 use ax_api::task as api;
 pub use multi::*;
 
+/// Sets the scheduling policy and parameters of the current thread.
+///
+/// See [`ax_api::task::ax_set_current_policy`] for context and error semantics.
+pub fn set_current_policy(policy: api::SchedulePolicy) -> crate::StdResult {
+    Ok(api::ax_set_current_policy(policy)?)
+}
+
 /// Current thread gives up the CPU time voluntarily, and switches to another
 /// ready thread.
 #[track_caller]
