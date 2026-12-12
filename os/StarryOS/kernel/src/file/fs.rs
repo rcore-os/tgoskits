@@ -443,7 +443,6 @@ pub(crate) struct TtyChunk {
     pub taken: usize,
     pub copied: usize,
     /// Canonical-mode flag sampled together with this chunk's policy.
-    #[expect(dead_code, reason = "consumed by the canonical-switch task")]
     pub canonical: bool,
 }
 
@@ -457,7 +456,7 @@ pub(crate) enum TtyWait<T> {
     Interrupted,
 }
 
-/// Reads a blocking tty that started in non-canonical mode.
+/// Reads a blocking tty, snapshotting its policy once for the whole read.
 ///
 /// The first attempt samples the terminal policy under the tty's serialization
 /// lock and returns it as this read's VMIN/VTIME snapshot. Linux's
@@ -509,13 +508,16 @@ where
         Err(err) => return Err(err),
     };
 
-    let timeout = (policy.vtime > 0)
+    // POSIX: VTIME applies only to non-canonical reads; a canonical read has
+    // no deadline and waits for its line.
+    let timeout = (!policy.canonical && policy.vtime > 0)
         .then(|| Duration::from_millis(policy.vtime.saturating_mul(100)));
 
     // The canonical flag can change while the read sleeps; the VMIN/VTIME
-    // snapshot cannot. The caller routes non-canonical reads here, so a
-    // canonical policy observed now means the mode changed before the first
-    // attempt and the read waits for a line.
+    // snapshot cannot. A canonical policy on this first sample means the read
+    // entered in canonical mode (or the mode changed before this attempt):
+    // wait for one chunk and return it, as Linux's n_tty_read does when it
+    // copies a canonical line.
     if policy.canonical || policy.vmin == 0 {
         if total > 0 {
             return Ok(total);
@@ -562,6 +564,12 @@ where
                 // read instead of failing with EFAULT (Linux's `do_tty_read`
                 // stops when `copy_to_iter` returns short).
                 if chunk.copied < chunk.taken {
+                    return Ok(total);
+                }
+                // A canonical copy is a complete line: Linux's n_tty_read
+                // breaks out after copying it, so the entry VMIN no longer
+                // gates this read.
+                if chunk.canonical {
                     return Ok(total);
                 }
                 if total >= target {
@@ -621,14 +629,14 @@ impl FileLike for File {
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         let inner = self.inner();
-        // Non-canonical tty reads snapshot VMIN/VTIME during the first attempt
-        // and release the terminal lock before sleeping. Linux releases
+        // Every blocking tty read samples VMIN/VTIME on the first attempt and
+        // releases the terminal lock before sleeping. Linux releases
         // `termios_rwsem` while sleeping, so a concurrent `TCSETS` completes
-        // but does not change this read's decisions.
-        if let Some(policy) = self.tty_read_policy()
-            && !policy.canonical
-            && !self.nonblocking()
-        {
+        // but does not change this read's decisions. The pty master carries
+        // no termios (`tty_read_policy` is `None`) and must stay on the
+        // ordinary path below: `read_tty_policy_at` reports `WouldBlock` for
+        // it forever, so the helper would never finish.
+        if self.tty_read_policy().is_some() && !self.nonblocking() {
             return read_tty_with_policy_user(self, dst);
         }
         if likely(self.is_blocking()) {
