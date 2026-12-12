@@ -985,7 +985,8 @@ mod tests {
         probe_layout(&file, spec)?.finalize(&file)
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn accepts_valid_riscv_layout_and_relocations() {
         let file = valid_file(RISCV_SPEC);
         let layout = parse(&file, RISCV_SPEC).unwrap();
@@ -1005,7 +1006,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn accepts_valid_aarch64_layout() {
         let file = valid_file(AARCH64_SPEC);
         let layout = parse(&file, AARCH64_SPEC).unwrap();
@@ -1016,7 +1018,8 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_linux_and_foreign_machine_images() {
         let file = valid_file(RISCV_SPEC);
         assert!(parse(&file, AARCH64_SPEC).is_err());
@@ -1026,7 +1029,8 @@ mod tests {
         assert!(parse(&exec, RISCV_SPEC).is_err());
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_missing_or_duplicate_hot_note() {
         let mut file = valid_file(RISCV_SPEC);
         // Remove the note type from the only PT_NOTE payload.
@@ -1056,7 +1060,8 @@ mod tests {
         assert!(parse(&duplicate, RISCV_SPEC).is_err());
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_entry_outside_executable_file_bytes() {
         let mut file = valid_file(RISCV_SPEC);
         let note_at = NOTE_OFFSET as usize;
@@ -1072,7 +1077,8 @@ mod tests {
         assert!(parse(&file, RISCV_SPEC).is_err());
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_note_version_abi_and_rela_bounds() {
         let mut version = valid_file(RISCV_SPEC);
         write_u16(&mut version, NOTE_OFFSET as usize + 12 + 12 + 4, 2);
@@ -1095,7 +1101,8 @@ mod tests {
         assert!(parse(&rela_short, RISCV_SPEC).is_err());
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_relocation_writes_to_read_only_or_table() {
         let file = valid_file(RISCV_SPEC);
         let layout = parse(&file, RISCV_SPEC).unwrap();
@@ -1129,7 +1136,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_note_with_unpadded_tail() {
         let mut file = valid_file(RISCV_SPEC);
         // A descriptor ending three bytes before the end of PT_NOTE walks the
@@ -1152,7 +1160,8 @@ mod tests {
         assert!(parse(&file, RISCV_SPEC).is_err());
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_rela_symbol_mismatch() {
         let mut file = valid_file(RISCV_SPEC);
         // __rela_dyn_end disagrees with DT_RELASZ: the proven write range
@@ -1161,7 +1170,8 @@ mod tests {
         assert!(parse(&file, RISCV_SPEC).is_err());
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_foreign_load_base() {
         let mut file = valid_file(RISCV_SPEC);
         // Shift every vaddr consistently: an image not linked at
@@ -1180,14 +1190,16 @@ mod tests {
         assert!(parse(&file, RISCV_SPEC).is_err());
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_unaligned_final_entry() {
         let file = valid_file(RISCV_SPEC);
         let layout = parse(&file, RISCV_SPEC).unwrap();
         assert!(layout.final_entry(BASE + 1, 2).is_err());
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn accepts_dynamic_segment_with_trailing_bytes() {
         let mut bytes = Vec::new();
         for (tag, value) in [(7u64, RELA_VADDR), (8, 0x18), (9, RELA_SIZE as u64), (0, 0)] {

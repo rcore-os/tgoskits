@@ -434,7 +434,7 @@ fn build_image(
     let identity = Some(ax_mm::prepare_kexec_identity_page(
         ax_memory_addr::PhysAddr::from(trampoline_paddr as usize),
     )?);
-    #[cfg(all(not(test), target_arch = "riscv64"))]
+    #[cfg(target_arch = "riscv64")]
     let identity = ax_mm::map_kernel_identity_page(ax_memory_addr::PhysAddr::from(
         trampoline_paddr as usize,
     ))?;
@@ -708,7 +708,8 @@ pub fn sys_reboot_kexec(current: &crate::task::UserTaskRef) -> StarryResult<isiz
 mod tests {
     use super::*;
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn transaction_is_a_trylock() {
         let first = Transaction::try_acquire().expect("initial transaction");
         assert!(Transaction::try_acquire().is_none());
@@ -717,7 +718,8 @@ mod tests {
         drop(second);
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn reads_unaligned_initrd_and_zeroes_page_tail() {
         let data = [0x5au8; 37];
         let mut page = [0xffu8; 4096];
@@ -727,7 +729,8 @@ mod tests {
         assert!(page[data.len()..].iter().all(|byte| *byte == 0));
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn rejects_initrd_larger_than_the_allocation() {
         let data = [0u8; 8];
         let reader = &data[..];
