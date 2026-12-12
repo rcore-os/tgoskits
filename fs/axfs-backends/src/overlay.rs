@@ -28,9 +28,10 @@ use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
-    Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, RenameOptions, StatFs,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
+    InodeMetadataGuard, Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter,
+    MountRequest, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
+    RenameOptions, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    tree::dummy_stat_fs,
 };
 
 const COPY_BUF_SIZE: usize = 4096;
@@ -394,6 +395,30 @@ fn open_read(loc: Location) -> VfsResult<File> {
 
 fn open_write(loc: Location) -> VfsResult<File> {
     OpenOptions::new().write(true).open_loc(loc)?.into_file()
+}
+
+/// Clears `S_ISUID` and executable `S_ISGID` on the upper regular file while
+/// holding the upper inode's lock.
+fn clear_upper_privs_locked(location: &Location, guard: &InodeMetadataGuard<'_>) -> VfsResult<()> {
+    if location.entry().clear_privs_override()? || location.node_type() != NodeType::RegularFile {
+        return Ok(());
+    }
+    let meta = location.metadata()?;
+    let mut updated = meta.mode;
+    updated.remove(NodePermission::SET_UID);
+    if updated.contains(NodePermission::GROUP_EXEC) {
+        updated.remove(NodePermission::SET_GID);
+    }
+    if updated.bits() != meta.mode.bits() {
+        location.update_metadata_locked(
+            guard,
+            MetadataUpdate {
+                mode: Some(updated),
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Copy metadata that should survive copy-up.
@@ -1057,10 +1082,10 @@ impl NodeOps for OverlayFile {
     }
 
     /// Every mutating entry point (`write_at`, `append`, `set_len`,
-    /// `operate_range`, and `O_TRUNC` via `set_len`) routes through
-    /// `open_write(self.ensure_upper()?)`, so the inner upper `File` clears
-    /// set-id bits atomically under the upper inode's lock. Skipping the outer
-    /// RMW avoids racing with concurrent metadata updates on the upper inode.
+    /// `operate_range`, and `O_TRUNC` via `set_len`) routes through the upper
+    /// inode's lock (`open_write(self.ensure_upper()?)`), clearing set-id bits
+    /// atomically under the upper inode's lock. Skipping the outer RMW avoids
+    /// racing with concurrent metadata updates on the upper inode.
     fn clear_privs_override(&self) -> VfsResult<bool> {
         Ok(true)
     }
@@ -1106,10 +1131,15 @@ impl RegularFileOps for OverlayFile {
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let upper = self.ensure_upper()?;
-        let len = upper.len()?;
-        open_write(upper)?
-            .write_at(buf, len)
-            .map(|written| (written, len + written as u64))
+        let file = open_write(upper.clone())?;
+        let backend = file.backend()?;
+        if buf.is_empty() {
+            return backend.append(buf);
+        }
+        upper.with_inode_lock(|guard| {
+            clear_upper_privs_locked(&upper, guard)?;
+            backend.append(buf)
+        })
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
@@ -1283,6 +1313,112 @@ mod tests {
             assert_ne!(first, second);
             writer.join().unwrap();
             metadata_updater.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn overlay_concurrent_o_append_is_atomic_across_independent_opens() {
+        use std::sync::Barrier;
+
+        with_test_page_provider(true, |_| {
+            const THREADS: usize = 4;
+            const RECORDS_PER_THREAD: usize = 32;
+            const RECORD_LEN: usize = 64;
+
+            let root = build_overlay_root();
+            let initial_len = root.lookup_no_follow("target").unwrap().len().unwrap() as usize;
+            assert_eq!(initial_len, 4096);
+
+            let run_wave =
+                |wave: u8, expected_start_len: usize| -> Vec<([u8; RECORD_LEN], usize)> {
+                    let barrier = Arc::new(Barrier::new(THREADS));
+                    let mut handles = Vec::with_capacity(THREADS);
+                    for tid in 0..THREADS {
+                        let root = root.clone();
+                        let barrier = barrier.clone();
+                        handles.push(std::thread::spawn(move || {
+                            let loc = root.lookup_no_follow("target").unwrap();
+                            let file = OpenOptions::new()
+                                .write(true)
+                                .append(true)
+                                .open_loc(loc)
+                                .unwrap()
+                                .into_file()
+                                .unwrap();
+                            let mut records = Vec::with_capacity(RECORDS_PER_THREAD);
+                            barrier.wait();
+                            for seq in 0..RECORDS_PER_THREAD {
+                                let mut rec = [0u8; RECORD_LEN];
+                                rec[0] = wave;
+                                rec[1] = tid as u8;
+                                rec[2] = seq as u8;
+                                for (idx, byte) in rec[3..].iter_mut().enumerate() {
+                                    *byte = ((wave as usize * 31 + tid * 17 + seq * 7 + idx) & 0xff)
+                                        as u8;
+                                }
+                                let written = file.write(&rec[..]).unwrap();
+                                assert_eq!(written, RECORD_LEN);
+                                let new_pos = file.position().unwrap() as usize;
+                                records.push((rec, new_pos));
+                            }
+                            records
+                        }));
+                    }
+
+                    let mut all_records = Vec::with_capacity(THREADS * RECORDS_PER_THREAD);
+                    for handle in handles {
+                        all_records.extend(handle.join().unwrap());
+                    }
+
+                    let expected_end_len =
+                        expected_start_len + THREADS * RECORDS_PER_THREAD * RECORD_LEN;
+                    let mut offsets: Vec<usize> = all_records.iter().map(|(_, pos)| *pos).collect();
+                    offsets.sort_unstable();
+                    let expected_offsets: Vec<usize> = (1..=(THREADS * RECORDS_PER_THREAD))
+                        .map(|idx| expected_start_len + idx * RECORD_LEN)
+                        .collect();
+                    assert_eq!(
+                        offsets, expected_offsets,
+                        "concurrent O_APPEND produced colliding or gapped offsets in wave {wave}"
+                    );
+
+                    let check_loc = root.lookup_no_follow("target").unwrap();
+                    assert_eq!(check_loc.len().unwrap() as usize, expected_end_len);
+                    all_records
+                };
+
+            // Wave 1: file starts in lower only, exercising concurrent copy-up + O_APPEND.
+            let wave1 = run_wave(1, initial_len);
+            let target_after_wave1 = root.lookup_no_follow("target").unwrap();
+            assert_eq!(target_after_wave1.metadata().unwrap().mode.bits(), 0o0755);
+
+            // Wave 2: file is already materialized in upper across fresh independent opens.
+            let wave1_end = initial_len + THREADS * RECORDS_PER_THREAD * RECORD_LEN;
+            let wave2 = run_wave(2, wave1_end);
+
+            let total_len = wave1_end + THREADS * RECORDS_PER_THREAD * RECORD_LEN;
+            let reader_loc = root.lookup_no_follow("target").unwrap();
+            assert_eq!(reader_loc.len().unwrap() as usize, total_len);
+            let reader = open_read(reader_loc).unwrap();
+            let mut content = alloc::vec![0u8; total_len];
+            let mut read_offset = 0;
+            while read_offset < total_len {
+                let n = reader
+                    .read_at(&mut content[read_offset..], read_offset as u64)
+                    .unwrap();
+                assert!(n > 0);
+                read_offset += n;
+            }
+
+            assert!(content[..initial_len].iter().all(|&b| b == b'x'));
+            for (rec, end_pos) in wave1.into_iter().chain(wave2) {
+                let start_pos = end_pos - RECORD_LEN;
+                assert_eq!(
+                    &content[start_pos..end_pos],
+                    &rec[..],
+                    "record at offset {start_pos} was overwritten or corrupted"
+                );
+            }
         });
     }
 }

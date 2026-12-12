@@ -4557,10 +4557,31 @@ impl AddrSpace {
                 } else {
                     PopulateRequest::area(range, backend.page_size())?
                 };
-                let materialization =
-                    backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
-                let publication =
-                    self.publish_prepared_pte_owners(&backend, range, &materialization)?;
+                let publication = if backend.is_shared_file_mapping()
+                    && access_flags.contains(MappingFlags::WRITE)
+                    && flags.contains(MappingFlags::WRITE)
+                {
+                    // Publish any unmapped shared file leaves into rmap as
+                    // read-only before upgrading PTEs to writable. That ensures
+                    // concurrent writeback sees this address space in rmap and
+                    // cannot clean a page after `with_current_writable_backing`
+                    // releases the cache lock.
+                    let read_materialization = backend.populate(
+                        self.id,
+                        request,
+                        flags,
+                        access_flags - MappingFlags::WRITE,
+                        &mut self.pt,
+                    )?;
+                    self.publish_prepared_pte_owners(&backend, range, &read_materialization)?;
+                    let write_materialization =
+                        backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
+                    self.publish_prepared_pte_owners(&backend, range, &write_materialization)?
+                } else {
+                    let materialization =
+                        backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
+                    self.publish_prepared_pte_owners(&backend, range, &materialization)?
+                };
                 populated = populated
                     .checked_add(publication.satisfied_pages)
                     .ok_or(StarryError::NoMemory)?;

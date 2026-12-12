@@ -770,7 +770,7 @@ static void check_mmap_shared_timestamps(const char *path, int check_ctime)
 	unlink(path);
 	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
 	CHECK(fd >= 0, "create mmap shared test file");
-	CHECK_RET(ftruncate(fd, 8192), 0, "ftruncate mmap test file");
+	CHECK_RET(ftruncate(fd, 12288), 0, "ftruncate mmap test file");
 
 	struct timespec ts[2];
 	time_t old_sec = time(NULL) - 60;
@@ -783,7 +783,7 @@ static void check_mmap_shared_timestamps(const char *path, int check_ctime)
 	struct stat st0;
 	CHECK_RET(fstat(fd, &st0), 0, "fstat before mmap");
 
-	char *map = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *map = mmap(NULL, 12288, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	CHECK(map != MAP_FAILED, "mmap MAP_SHARED");
 
 	/* Read fault alone must not advance mtime. */
@@ -826,17 +826,110 @@ static void check_mmap_shared_timestamps(const char *path, int check_ctime)
 	CHECK(st_rewrite.st_mtim.tv_sec > 2222222,
 	      "MAP_SHARED store after futimens did not update mtime");
 
-	/* MADV_POPULATE_WRITE on unmapped page 1 updates mtime immediately. */
+	/* MADV_POPULATE_WRITE on unmapped page 1 (NotMapped -> RW) updates mtime
+	 * immediately and marks the page dirty so subsequent stores persist. */
 	CHECK_RET(futimens(fd, ts), 0, "reset explicit mtime before MADV_POPULATE_WRITE");
 	CHECK_RET(madvise((void *)(map + 4096), 4096, MADV_POPULATE_WRITE), 0,
-		  "madvise MADV_POPULATE_WRITE on MAP_SHARED page");
+		  "madvise MADV_POPULATE_WRITE on unmapped MAP_SHARED page");
 	struct stat st_pop;
-	CHECK_RET(fstat(fd, &st_pop), 0, "fstat after MADV_POPULATE_WRITE");
+	CHECK_RET(fstat(fd, &st_pop), 0, "fstat after MADV_POPULATE_WRITE (NotMapped)");
 	CHECK(st_pop.st_mtim.tv_sec > 2222222,
-	      "MADV_POPULATE_WRITE did not update mtime");
+	      "MADV_POPULATE_WRITE (NotMapped) did not update mtime");
+	*(volatile char *)(map + 4096) = 'P';
 
-	CHECK_RET(munmap((void *)map, 8192), 0, "munmap shared mapping");
+	/* MADV_POPULATE_WRITE on already read-faulted page 2 (RO -> RW) updates
+	 * mtime immediately and marks the page dirty so subsequent stores persist. */
+	volatile char dummy2 = *(volatile char *)(map + 8192);
+	(void)dummy2;
+	CHECK_RET(futimens(fd, ts), 0, "reset explicit mtime before RO->RW MADV_POPULATE_WRITE");
+	CHECK_RET(madvise((void *)(map + 8192), 4096, MADV_POPULATE_WRITE), 0,
+		  "madvise MADV_POPULATE_WRITE on read-faulted MAP_SHARED page");
+	struct stat st_pop_ro;
+	CHECK_RET(fstat(fd, &st_pop_ro), 0, "fstat after MADV_POPULATE_WRITE (RO->RW)");
+	CHECK(st_pop_ro.st_mtim.tv_sec > 2222222,
+	      "MADV_POPULATE_WRITE (RO->RW) did not update mtime");
+	*(volatile char *)(map + 8192) = 'Q';
+
+	CHECK_RET(fsync(fd), 0, "fsync after MADV_POPULATE_WRITE stores");
+	CHECK_RET(munmap((void *)map, 12288), 0, "munmap shared mapping");
 	CHECK_RET(close(fd), 0, "close mmap file");
+
+	int rfd = open(path, O_RDONLY);
+	CHECK(rfd >= 0, "reopen after MADV_POPULATE_WRITE");
+	char verify_p = 0;
+	char verify_q = 0;
+	CHECK(pread(rfd, &verify_p, 1, 4096) == 1 && verify_p == 'P',
+	      "MADV_POPULATE_WRITE (NotMapped) store did not persist after fsync");
+	CHECK(pread(rfd, &verify_q, 1, 8192) == 1 && verify_q == 'Q',
+	      "MADV_POPULATE_WRITE (RO->RW) store did not persist after fsync");
+	CHECK_RET(close(rfd), 0, "close verify fd after MADV_POPULATE_WRITE");
+
+	unlink(path);
+}
+
+static void check_mmap_mprotect_shared_write(const char *path, int check_ctime)
+{
+	unlink(path);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "create mprotect shared test file");
+	CHECK_RET(ftruncate(fd, 4096), 0, "ftruncate mprotect shared test file");
+	CHECK(pwrite(fd, "A", 1, 0) == 1, "seed mprotect shared test file");
+	CHECK_RET(fsync(fd), 0, "fsync seeded mprotect shared file");
+
+	struct timespec ts[2];
+	time_t old_sec = time(NULL) - 60;
+	ts[0].tv_sec  = old_sec;
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec  = old_sec;
+	ts[1].tv_nsec = 0;
+	CHECK_RET(futimens(fd, ts), 0, "set baseline times before PROT_READ mmap");
+
+	struct stat st0;
+	CHECK_RET(fstat(fd, &st0), 0, "fstat before PROT_READ mmap");
+
+	char *map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+	CHECK(map != MAP_FAILED, "mmap PROT_READ MAP_SHARED");
+
+	/* Fault the clean page in with a read-only PTE. */
+	volatile char initial = *(volatile char *)map;
+	CHECK(initial == 'A', "unexpected initial byte in PROT_READ MAP_SHARED");
+
+	struct stat st_after_read;
+	CHECK_RET(fstat(fd, &st_after_read), 0, "fstat after PROT_READ fault");
+	CHECK(st_after_read.st_mtim.tv_sec == st0.st_mtim.tv_sec &&
+	      st_after_read.st_mtim.tv_nsec == st0.st_mtim.tv_nsec,
+	      "PROT_READ fault must not advance mtime");
+
+	/* Upgrading VMA permissions via mprotect must keep hardware PTEs
+	 * write-protected until the first store dirties the page. */
+	CHECK_RET(mprotect((void *)map, 4096, PROT_READ | PROT_WRITE), 0,
+		  "mprotect MAP_SHARED PROT_READ->PROT_READ|PROT_WRITE");
+
+	struct stat st_before_write;
+	CHECK_RET(fstat(fd, &st_before_write), 0, "fstat after mprotect before write");
+	sleep(1);
+
+	*(volatile char *)map = 'Z';
+
+	struct stat st_after_write;
+	CHECK_RET(fstat(fd, &st_after_write), 0, "fstat immediately after mprotect+write");
+	CHECK(st_after_write.st_mtim.tv_sec > st_before_write.st_mtim.tv_sec,
+	      "mprotect(+W) MAP_SHARED write did not update mtime immediately");
+	if (check_ctime) {
+		CHECK(st_after_write.st_ctim.tv_sec > st_before_write.st_ctim.tv_sec,
+		      "mprotect(+W) MAP_SHARED write did not update ext4 ctime");
+	}
+
+	CHECK_RET(fsync(fd), 0, "fsync after mprotect+write");
+	CHECK_RET(munmap((void *)map, 4096), 0, "munmap after mprotect+write");
+	CHECK_RET(close(fd), 0, "close after mprotect+write");
+
+	int rfd = open(path, O_RDONLY);
+	CHECK(rfd >= 0, "reopen after mprotect+write");
+	char persisted = 0;
+	CHECK(read(rfd, &persisted, 1) == 1 && persisted == 'Z',
+	      "mprotect(+W) MAP_SHARED write was lost after fsync");
+	CHECK_RET(close(rfd), 0, "close verify fd after mprotect+write");
 
 	unlink(path);
 }
@@ -845,9 +938,11 @@ void test_mmap_shared_timestamps(void)
 {
 	TEST_START("mmap_shared_timestamps");
 	check_mmap_shared_timestamps(TMPFILE, 0);
+	check_mmap_mprotect_shared_write(TMPFILE, 0);
 	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
 	      "ext4 test dir not available for mmap test");
 	check_mmap_shared_timestamps(EXT4FILE, 1);
+	check_mmap_mprotect_shared_write(EXT4FILE, 1);
 	TEST_DONE();
 }
 
