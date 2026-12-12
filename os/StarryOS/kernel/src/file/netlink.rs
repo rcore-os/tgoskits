@@ -274,6 +274,7 @@ struct NetlinkState {
     receive_buffer_size: usize,
     passcred: bool,
     reuse_address: bool,
+    broadcast: bool,
 }
 
 pub struct NetlinkSocket {
@@ -347,6 +348,16 @@ impl NetlinkSocket {
     }
     pub fn set_reuse_address(&self, enabled: bool) {
         self.state.lock().reuse_address = enabled;
+    }
+
+    /// Returns the generic SO_BROADCAST policy stored on this socket.
+    pub fn broadcast(&self) -> bool {
+        self.state.lock().broadcast
+    }
+
+    /// Updates socket policy without changing netlink multicast membership.
+    pub fn set_broadcast(&self, enabled: bool) {
+        self.state.lock().broadcast = enabled;
     }
     pub fn protocol(&self) -> u32 {
         self.protocol
