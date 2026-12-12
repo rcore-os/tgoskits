@@ -244,7 +244,11 @@ impl File {
     ///
     /// Returns the underlying filesystem error when metadata cannot be updated.
     pub fn set_times(&self, atime: Option<Duration>, mtime: Option<Duration>) -> VfsResult {
-        self.inner.location().update_metadata(MetadataUpdate {
+        let location = self.inner.location();
+        if mtime.is_some() {
+            crate::file::CachedFile::writeback_location(location)?;
+        }
+        location.update_metadata(MetadataUpdate {
             atime,
             mtime,
             ..MetadataUpdate::default()

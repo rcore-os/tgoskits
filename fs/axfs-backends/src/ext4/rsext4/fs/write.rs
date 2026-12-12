@@ -34,9 +34,46 @@ impl Ext4Filesystem {
         offset: u64,
         input: &[u8],
     ) -> rsext4::Ext4Result<()> {
+        self.write_extent_inode_with_policy(inode, offset, input, true, true)
+    }
+
+    pub(crate) fn write_extent_inode_preserving_privs(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        input: &[u8],
+    ) -> rsext4::Ext4Result<()> {
+        self.write_extent_inode_with_policy(inode, offset, input, true, false)
+    }
+
+    pub(crate) fn write_extent_inode_without_timestamps(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        input: &[u8],
+    ) -> rsext4::Ext4Result<()> {
+        self.write_extent_inode_with_policy(inode, offset, input, false, false)
+    }
+
+    fn write_extent_inode_with_policy(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        input: &[u8],
+        update_timestamps: bool,
+        clear_setid: bool,
+    ) -> rsext4::Ext4Result<()> {
         let _admission = self.admission.enter()?;
         let prepared = self.with_admitted_writeback_progress(|state| {
-            state.ext4.prepare_inode_write(inode, offset, input)
+            if update_timestamps {
+                state
+                    .ext4
+                    .prepare_inode_write_with_privs(inode, offset, input, clear_setid)
+            } else {
+                state
+                    .ext4
+                    .prepare_inode_write_without_timestamps(inode, offset, input)
+            }
         })?;
         match prepared {
             Some(prepared) => {
@@ -49,7 +86,15 @@ impl Ext4Filesystem {
                 })
             }
             None => self.with_admitted_writeback_progress(|state| {
-                state.ext4.write_inode(inode, offset, input)
+                if update_timestamps {
+                    state
+                        .ext4
+                        .write_inode_with_privs(inode, offset, input, clear_setid)
+                } else {
+                    state
+                        .ext4
+                        .write_inode_without_timestamps(inode, offset, input)
+                }
             }),
         }
     }

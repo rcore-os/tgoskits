@@ -8,6 +8,7 @@ impl CompletedUnwrittenWrite {
         device: &mut Jbd2Dev<B>,
         fs: &mut Ext4FileSystem,
         write_end: u64,
+        timestamps: WriteTimestampPolicy,
     ) -> Ext4Result<()> {
         let mut prepared = self.prepared;
         if let Err(error) = self.result {
@@ -16,7 +17,7 @@ impl CompletedUnwrittenWrite {
             return Err(error_after_cleanup(error, cleanup));
         }
         let inode = prepared.inode;
-        prepared.finish_at_inode(device, fs, inode, write_end)
+        prepared.finish_at_inode(device, fs, inode, write_end, timestamps)
     }
 }
 
@@ -26,12 +27,13 @@ impl PreparedUnwrittenWrite {
         device: &mut Jbd2Dev<B>,
         fs: &mut Ext4FileSystem,
         write_end: u64,
+        timestamps: WriteTimestampPolicy,
     ) -> Ext4Result<()> {
         // Namespace operations may change links, orphan pointers and times
         // while data I/O owns only content exclusion. Never restore those
         // fields from the inode snapshot captured before data submission.
         let inode = fs.get_inode_by_num(device, self.target.number)?;
-        self.finish_at_inode(device, fs, inode, write_end)
+        self.finish_at_inode(device, fs, inode, write_end, timestamps)
     }
 
     fn finish_at_inode<B: BlockIo>(
@@ -40,9 +42,9 @@ impl PreparedUnwrittenWrite {
         fs: &mut Ext4FileSystem,
         mut inode: Ext4Inode,
         write_end: u64,
+        timestamps: WriteTimestampPolicy,
     ) -> Ext4Result<()> {
         let inode_num = self.target.number;
-        let old_size = inode.size();
         let prepared_inode = inode;
         let Some(finish_credits) = self.leaf_snapshots.len().checked_add(1) else {
             let cleanup = free_unwritten_finish_reservation(device, &mut self.finish_reservation);
@@ -52,12 +54,12 @@ impl PreparedUnwrittenWrite {
         let finish = match self.finish_reservation.take() {
             Some(reserved) => device.with_reserved_transaction(reserved, |device| {
                 finish_prepared_unwritten(
-                    device, fs, inode_num, &mut inode, prepared, old_size, write_end,
+                    device, fs, inode_num, &mut inode, prepared, write_end, timestamps,
                 )
             }),
             None => device.with_transaction_handle(finish_credits, |device| {
                 finish_prepared_unwritten(
-                    device, fs, inode_num, &mut inode, prepared, old_size, write_end,
+                    device, fs, inode_num, &mut inode, prepared, write_end, timestamps,
                 )
             }),
         };
@@ -99,9 +101,10 @@ fn finish_prepared_unwritten<B: BlockIo>(
     inode_num: InodeNumber,
     inode: &mut Ext4Inode,
     prepared: &[PreparedUnwrittenRun],
-    old_size: u64,
     write_end: u64,
+    timestamps: WriteTimestampPolicy,
 ) -> Ext4Result<()> {
+    let old_size = inode.size();
     for run in prepared {
         ExtentTree::with_filesystem(inode, fs, inode_num).finish_unwritten_write(
             device,
@@ -113,12 +116,7 @@ fn finish_prepared_unwritten<B: BlockIo>(
         inode.i_size_lo = write_end as u32;
         inode.i_size_high = (write_end >> 32) as u32;
     }
-    fs.finalize_inode_update(
-        device,
-        inode_num,
-        inode,
-        Ext4InodeMetadataUpdate::write_access(),
-    )
+    fs.finalize_inode_update(device, inode_num, inode, timestamps.into_metadata_update())
 }
 
 fn restore_prepared_extent_state<B: BlockIo>(

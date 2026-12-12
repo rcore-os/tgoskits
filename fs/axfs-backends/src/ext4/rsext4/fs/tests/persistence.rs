@@ -3,7 +3,9 @@
 use core::time::Duration;
 
 use ax_fs_ng::file::OpenOptions;
-use axfs_ng_vfs::{Location, MetadataUpdate, Mountpoint, NodePermission};
+use axfs_ng_vfs::{
+    AtimePolicy, Location, MetadataUpdate, MountOptions, Mountpoint, NodePermission,
+};
 
 use super::*;
 
@@ -46,6 +48,13 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
 fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     let (storage, flushes) = formatted_test_storage();
     let (filesystem, root) = mount_background(storage, flushes.clone());
+    // Default mounts use AtimePolicy::Relative, which skips updating an atime
+    // newer than mtime/ctime (such as u32::MAX below); use Strict to verify
+    // implicit direct-read atime updates without forcing a journal commit.
+    root.mountpoint().set_mount_options(MountOptions {
+        atime: AtimePolicy::Strict,
+        ..Default::default()
+    });
     let entry = root
         .create(
             "input",

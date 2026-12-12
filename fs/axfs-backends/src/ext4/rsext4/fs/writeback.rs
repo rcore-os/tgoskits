@@ -238,6 +238,35 @@ impl Ext4Filesystem {
         offset: u64,
         bytes: &[u8],
     ) -> Ext4Result<()> {
+        self.write_legacy_inode_with_policy(inode, offset, bytes, true, true)
+    }
+
+    pub(crate) fn write_legacy_inode_preserving_privs(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Ext4Result<()> {
+        self.write_legacy_inode_with_policy(inode, offset, bytes, true, false)
+    }
+
+    pub(crate) fn write_legacy_inode_without_timestamps(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Ext4Result<()> {
+        self.write_legacy_inode_with_policy(inode, offset, bytes, false, false)
+    }
+
+    fn write_legacy_inode_with_policy(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        bytes: &[u8],
+        update_timestamps: bool,
+        clear_setid: bool,
+    ) -> Ext4Result<()> {
         let _operation = self.admission.enter()?;
         let _commit = self.writeback.gate.lock();
         self.sync_with_commit_gate(CheckpointPolicy::Drain)?;
@@ -246,7 +275,15 @@ impl Ext4Filesystem {
             state.ext4.disable_background_writeback()?;
         }
         state.dirty = true;
-        let result = state.ext4.write_inode(inode, offset, bytes);
+        let result = if update_timestamps {
+            state
+                .ext4
+                .write_inode_with_privs(inode, offset, bytes, clear_setid)
+        } else {
+            state
+                .ext4
+                .write_inode_without_timestamps(inode, offset, bytes)
+        };
         if self.writeback.enabled {
             // Re-enable without another mount-time sync. The caller retains
             // exclusion, so no mutation can observe the temporary mode.

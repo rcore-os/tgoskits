@@ -143,13 +143,81 @@ impl FileBackend {
 
     /// Writes `src` to the file at `offset`.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        self.write_at_with_privs(src, offset, false)
+    }
+
+    /// Writes `src` to the file at `offset` while preserving set-id bits.
+    pub fn write_at_preserving_privs(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+    ) -> VfsResult<usize> {
+        self.write_at_with_privs(src, offset, true)
+    }
+
+    fn write_at_with_privs(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+        preserve_privs: bool,
+    ) -> VfsResult<usize> {
         match self {
-            Self::Cached(cached) => cached.write_at_with_completion(src, offset, |written| {
-                Self::finish_cached_write(cached, written)
-            }),
-            Self::Direct(location) => Self::write_direct(location, src, offset),
+            Self::Cached(cached) => {
+                cached.write_at_with_completion_and_privs(src, offset, preserve_privs, |written| {
+                    Self::finish_cached_write(cached, written)
+                })
+            }
+            Self::Direct(location) => {
+                Self::write_direct_location(location, src, offset, preserve_privs)
+            }
             Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
         }
+    }
+
+    fn write_direct_location(
+        location: &Location,
+        mut src: impl Read + IoBuf,
+        mut offset: u64,
+        preserve_privs: bool,
+    ) -> VfsResult<usize> {
+        if !preserve_privs {
+            return Self::write_direct(location, src, offset);
+        }
+        if location.flags().contains(NodeFlags::PACKET) {
+            let record = Self::stage_record(src)?;
+            return location
+                .entry()
+                .as_file()?
+                .write_at_preserving_privs(&record, offset);
+        }
+        let mut total = 0;
+        let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
+        while !src.is_empty() {
+            let limit = src.remaining().min(buf.len());
+            let read = src.read(&mut buf[..limit]).map_err(io_error_to_vfs_error)?;
+            if read == 0 {
+                break;
+            }
+            let mut chunk_written = 0;
+            while chunk_written < read {
+                let written = match location
+                    .entry()
+                    .as_file()?
+                    .write_at_preserving_privs(&buf[chunk_written..read], offset)
+                {
+                    Ok(written) => written,
+                    Err(VfsError::WouldBlock) if total > 0 => return Ok(total),
+                    Err(err) => return Err(err),
+                };
+                if written == 0 {
+                    return Ok(total);
+                }
+                offset += written as u64;
+                total += written;
+                chunk_written += written;
+            }
+        }
+        Ok(total)
     }
 
     fn write_direct(
@@ -199,15 +267,36 @@ impl FileBackend {
     }
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
-    pub fn append(&self, mut src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+    pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        self.append_with_privs(src, false)
+    }
+
+    /// Appends `src` to the end of the file while preserving set-id bits.
+    pub fn append_preserving_privs(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        self.append_with_privs(src, true)
+    }
+
+    fn append_with_privs(
+        &self,
+        mut src: impl Read + IoBuf,
+        preserve_privs: bool,
+    ) -> VfsResult<(usize, u64)> {
         match self {
-            Self::Cached(cached) => cached
-                .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
+            Self::Cached(cached) => {
+                cached.append_with_completion_and_privs(src, preserve_privs, |written| {
+                    Self::finish_cached_write(cached, written)
+                })
+            }
             Self::Opened { .. } => Err(VfsError::InvalidInput),
             Self::Direct(loc) => {
                 if loc.flags().contains(NodeFlags::PACKET) {
                     let record = Self::stage_record(src)?;
-                    return loc.entry().as_file()?.append(&record);
+                    let file = loc.entry().as_file()?;
+                    return if preserve_privs {
+                        file.append_preserving_privs(&record)
+                    } else {
+                        file.append(&record)
+                    };
                 }
                 let mut total = 0;
                 let mut end = loc.entry().as_file()?.len()?;
@@ -215,15 +304,16 @@ impl FileBackend {
                     let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
                     let written = match src
                         .write_to(&mut ax_io::write_fn(|buf| {
-                            loc.entry()
-                                .as_file()
-                                .map_err(vfs_error_to_io_error)?
-                                .append(buf)
-                                .map_err(vfs_error_to_io_error)
-                                .map(|(n, offset)| {
-                                    end = offset;
-                                    n
-                                })
+                            let file = loc.entry().as_file().map_err(vfs_error_to_io_error)?;
+                            let res = if preserve_privs {
+                                file.append_preserving_privs(buf)
+                            } else {
+                                file.append(buf)
+                            };
+                            res.map_err(vfs_error_to_io_error).map(|(n, offset)| {
+                                end = offset;
+                                n
+                            })
                         }))
                         .map_err(io_error_to_vfs_error)
                     {
@@ -290,6 +380,15 @@ impl FileBackend {
         }
     }
 
+    /// Truncates or extends the file to `len` bytes while preserving set-id bits.
+    pub fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
+        match self {
+            Self::Cached(cached) => cached.set_len_preserving_privs(len),
+            Self::Direct(loc) => loc.entry().as_file()?.set_len_preserving_privs(len),
+            Self::Opened { .. } => Err(VfsError::InvalidInput),
+        }
+    }
+
     /// Reserves backing storage for a byte range.
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
         self.operate_range(offset, len, FileRangeOperation::Allocate(mode))
@@ -305,6 +404,24 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.operate_range(offset, len, operation),
             Self::Direct(loc) => loc.entry().as_file()?.operate_range(offset, len, operation),
+            Self::Opened { .. } => Err(VfsError::OperationNotSupported),
+        }
+    }
+
+    /// Applies a storage or mapping operation to a byte range while preserving
+    /// set-id bits.
+    pub fn operate_range_preserving_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        match self {
+            Self::Cached(cached) => cached.operate_range_preserving_privs(offset, len, operation),
+            Self::Direct(loc) => loc
+                .entry()
+                .as_file()?
+                .operate_range_preserving_privs(offset, len, operation),
             Self::Opened { .. } => Err(VfsError::OperationNotSupported),
         }
     }

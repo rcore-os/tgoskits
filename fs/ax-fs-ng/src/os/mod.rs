@@ -12,6 +12,23 @@ pub(crate) use task::{BlockNotification, BlockRuntimeOps, BlockThread, runtime_o
 pub(crate) use time::monotonic_time;
 pub(crate) use time::wall_time;
 
+static SETID_EXEMPTION_CHECKER: ax_lazyinit::OnceLock<fn() -> bool> = ax_lazyinit::OnceLock::new();
+
+/// Registers the OS predicate reporting whether the current thread is exempt
+/// from clearing `S_ISUID` and executable `S_ISGID` on file content
+/// modifications (Linux `CAP_FSETID`).
+pub fn set_setid_exemption_checker(checker: fn() -> bool) {
+    SETID_EXEMPTION_CHECKER.call_once(|| checker);
+}
+
+/// Returns `true` when the current thread holds `CAP_FSETID`. Defaults to
+/// `false` when no OS hook is installed.
+pub(crate) fn current_has_setid_exemption() -> bool {
+    SETID_EXEMPTION_CHECKER
+        .get()
+        .is_some_and(|checker| checker())
+}
+
 /// Installs all OS capabilities used by ax-fs-ng.
 pub fn install(
     time_provider: &'static dyn time::BlockTimeProvider,

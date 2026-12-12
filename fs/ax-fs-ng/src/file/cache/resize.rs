@@ -112,6 +112,16 @@ impl RetiredPageBatch {
 impl CacheIo {
     /// Reserves backing storage and keeps the cached length coherent.
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
+        self.preallocate_with_privs(offset, len, mode, true)
+    }
+
+    fn preallocate_with_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        mode: PreallocationMode,
+        preserve_privs: bool,
+    ) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         let _layout = self.shared.mapping_layout_lock.lock();
@@ -120,7 +130,12 @@ impl CacheIo {
         let next_epoch = (mode == PreallocationMode::ExtendSize && end > self.shared.len())
             .then(|| self.shared.prepare_mapping_epoch())
             .transpose()?;
-        self.operate_backing(offset, len, FileRangeOperation::Allocate(mode))?;
+        self.operate_backing_with_privs(
+            offset,
+            len,
+            FileRangeOperation::Allocate(mode),
+            preserve_privs,
+        )?;
         if let Some(next_epoch) = next_epoch {
             self.shared.update_len_max(end);
             self.shared.publish_mapping_epoch(next_epoch);
@@ -136,15 +151,35 @@ impl CacheIo {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
+        self.operate_range_with_privs(offset, len, operation, false)
+    }
+
+    /// Applies a mapping-changing range operation while preserving set-id bits.
+    pub fn operate_range_preserving_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        self.operate_range_with_privs(offset, len, operation, true)
+    }
+
+    fn operate_range_with_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+        preserve_privs: bool,
+    ) -> VfsResult<()> {
         if let FileRangeOperation::Allocate(mode) = operation {
-            return self.preallocate(offset, len, mode);
+            return self.preallocate_with_privs(offset, len, mode, true);
         }
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         if matches!(
             operation,
             FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange
         ) {
-            return self.operate_shifted_range(offset, len, operation);
+            return self.operate_shifted_range(offset, len, operation, preserve_privs);
         }
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         loop {
@@ -196,7 +231,7 @@ impl CacheIo {
             }
 
             let next_epoch = self.shared.prepare_mapping_epoch()?;
-            self.operate_backing(offset, len, operation)?;
+            self.operate_backing_with_privs(offset, len, operation, preserve_privs)?;
             let mut guard = self.shared.page_cache.lock();
             for page_number in affected_pages {
                 let Some(mut page) = guard.get_mut(&page_number) else {
@@ -226,6 +261,7 @@ impl CacheIo {
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
+        preserve_privs: bool,
     ) -> VfsResult<()> {
         if self.in_memory() {
             return Err(VfsError::OperationNotSupported);
@@ -312,7 +348,9 @@ impl CacheIo {
                 retired.restore(self);
                 continue;
             }
-            if let Err(error) = self.operate_backing(offset, len, operation) {
+            if let Err(error) =
+                self.operate_backing_with_privs(offset, len, operation, preserve_privs)
+            {
                 drop(io);
                 retired.restore(self);
                 return Err(error);
@@ -469,7 +507,7 @@ impl CacheIo {
         if self.in_memory() {
             return Ok(());
         }
-        if file.write_at(&prepared.zeroed_data, Self::prepared_offset(prepared))?
+        if file.write_without_timestamps(&prepared.zeroed_data, Self::prepared_offset(prepared))?
             != prepared.zeroed_data.len()
         {
             return Err(VfsError::Io);
@@ -507,7 +545,8 @@ impl CacheIo {
             return true;
         }
         let original_backing_data = &prepared.original_data[..prepared.zeroed_data.len()];
-        match file.write_at(original_backing_data, Self::prepared_offset(prepared)) {
+        match file.write_without_timestamps(original_backing_data, Self::prepared_offset(prepared))
+        {
             Ok(written) if written == original_backing_data.len() => true,
             Ok(_) => {
                 warn!("short write while rolling back a failed cached-file resize");
@@ -529,7 +568,7 @@ impl CacheIo {
         old_len: u64,
         fallback_len: u64,
     ) -> bool {
-        match self.resize_backing(old_len) {
+        match self.resize_backing_with_privs(old_len, true) {
             Ok(()) => true,
             Err(err) => {
                 warn!(
@@ -590,6 +629,15 @@ impl CacheIo {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.set_len_with_privs(len, false)
+    }
+
+    /// Truncates or extends the file to `len` bytes while preserving set-id bits.
+    pub fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
+        self.set_len_with_privs(len, true)
+    }
+
+    fn set_len_with_privs(&self, len: u64, preserve_privs: bool) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let file = &self.file;
         loop {
@@ -708,7 +756,7 @@ impl CacheIo {
                     None
                 };
 
-                if let Err(err) = self.resize_backing(len) {
+                if let Err(err) = self.resize_backing_with_privs(len, preserve_privs) {
                     let length_restored =
                         self.restore_backing_length_after_error(file, old_len, old_len);
                     if length_restored && let Some(prepared) = prepared.as_ref() {
@@ -788,7 +836,7 @@ impl CacheIo {
                     }
                     return Err(err);
                 }
-                if let Err(err) = self.resize_backing(len) {
+                if let Err(err) = self.resize_backing_with_privs(len, preserve_privs) {
                     let length_restored =
                         self.restore_backing_length_after_error(file, old_len, old_len);
                     if let Some(prepared) = prepared.as_ref() {
@@ -814,7 +862,7 @@ impl CacheIo {
                 return Ok(());
             }
 
-            self.resize_backing(len)?;
+            self.resize_backing_with_privs(len, preserve_privs)?;
             self.shared.set_len(len);
             drop(io);
             return Ok(());

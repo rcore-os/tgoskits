@@ -25,7 +25,6 @@
 use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use ax_fs_ng::vfs::FileFlags;
 use ax_io::{IoBuf, SeekFrom, prelude::*};
 use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::paging::MappingFlags;
@@ -185,10 +184,7 @@ impl Memfd {
         let _guard = self.truncate_mtx.lock();
         let current_len = self.inner.inner().backend()?.location().len()?;
         self.check_truncate(current_len, new_len)?;
-        self.inner
-            .inner()
-            .access(FileFlags::WRITE)?
-            .set_len(new_len)?;
+        self.inner.inner().set_len(new_len)?;
         Ok(())
     }
 
@@ -205,6 +201,15 @@ impl Memfd {
     /// the unsealed fast path could escape into a write that grows
     /// the file after the seal landed.
     pub fn write_at(&self, data: &[u8], offset: u64) -> StarryResult<usize> {
+        self.write_at_with_privs(data, offset, false)
+    }
+
+    pub fn write_at_with_privs(
+        &self,
+        data: &[u8],
+        offset: u64,
+        preserve_setid: bool,
+    ) -> StarryResult<usize> {
         // Zero-length pwrite/pwritev succeeds unconditionally on Linux,
         // even on a sealed memfd, and does not advance the file size.
         // Short-circuit before any seal check (verified against
@@ -213,14 +218,17 @@ impl Memfd {
         if data.is_empty() {
             return Ok(0);
         }
-        let f = self.inner.inner().access(FileFlags::WRITE)?;
         let _guard = self.truncate_mtx.lock();
         let seals = self.get_seals();
         if seals & F_SEAL_ANY_WRITE != 0 {
             return Err(StarryError::OperationNotPermitted);
         }
         if seals & F_SEAL_GROW == 0 {
-            return Ok(f.write_at(data, offset)?);
+            return if preserve_setid {
+                Ok(self.inner.inner().write_at_preserving_privs(data, offset)?)
+            } else {
+                Ok(self.inner.inner().write_at(data, offset)?)
+            };
         }
         // F_SEAL_GROW Linux semantics (verified against memfd_create +
         // F_ADD_SEALS(F_SEAL_GROW) on a stock host):
@@ -236,7 +244,14 @@ impl Memfd {
         if writable == 0 {
             return Err(StarryError::OperationNotPermitted);
         }
-        Ok(f.write_at(&data[..writable], offset)?)
+        if preserve_setid {
+            Ok(self
+                .inner
+                .inner()
+                .write_at_preserving_privs(&data[..writable], offset)?)
+        } else {
+            Ok(self.inner.inner().write_at(&data[..writable], offset)?)
+        }
     }
 }
 
@@ -350,13 +365,17 @@ pub(crate) fn punch_shared_file_backend(
         if memfd.get_seals() & F_SEAL_ANY_WRITE != 0 {
             return Err(StarryError::OperationNotPermitted);
         }
-        file_mapping
-            .cache()
-            .operate_range(file_offset, len, FileRangeOperation::PunchHole)?;
+        file_mapping.cache().operate_range_clearing_privs(
+            file_offset,
+            len,
+            FileRangeOperation::PunchHole,
+        )?;
     } else {
-        file_mapping
-            .cache()
-            .operate_range(file_offset, len, FileRangeOperation::PunchHole)?;
+        file_mapping.cache().operate_range_clearing_privs(
+            file_offset,
+            len,
+            FileRangeOperation::PunchHole,
+        )?;
     }
     Ok(())
 }
@@ -563,13 +582,12 @@ impl FileLike for Memfd {
         if want == 0 {
             return Ok(0);
         }
-        let f = self.inner.inner().access(FileFlags::WRITE)?;
         let mut buf = alloc::vec![0u8; want];
         let n = src.read(&mut buf)?;
         if n == 0 {
             return Ok(0);
         }
-        let written = f.write_at(&buf[..n], cursor)?;
+        let written = self.inner.inner().write_at(&buf[..n], cursor)?;
         if written > 0 {
             // Advance the inner cursor to match the sequential
             // semantics expected by the caller (write(2) leaves the

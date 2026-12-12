@@ -2559,3 +2559,75 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
         }
     });
 }
+
+#[test]
+fn mmap_dirty_page_does_not_deadlock_against_inode_lock_eviction() {
+    with_test_page_provider(true, |_| {
+        let filesystem = crate::test_memory::tmpfs();
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        let location = root
+            .create(
+                "mmap-abba",
+                axfs_ng_vfs::CreateSpec::Regular,
+                axfs_ng_vfs::CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+            )
+            .unwrap();
+        let file = crate::file::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert!(matches!(
+            file.backend().unwrap(),
+            crate::file::FileBackend::Cached(_)
+        ));
+        let payload = vec![0xaa; PAGE_SIZE];
+        assert_eq!(file.write_at(&payload[..], 0).unwrap(), PAGE_SIZE);
+        let cached = CachedFile::get_or_create(location).unwrap();
+        assert!(cached.in_memory());
+
+        let addr_space_lock = Arc::new(StdMutex::new(()));
+        let (x_locked_tx, x_locked_rx) = std::sync::mpsc::channel();
+        let (evict_entered_tx, evict_entered_rx) = std::sync::mpsc::channel();
+        let (x_done_tx, x_done_rx) = std::sync::mpsc::channel();
+
+        let evict_as_lock = Arc::clone(&addr_space_lock);
+        let endpoint = test_mapping_endpoint(move |event| {
+            if matches!(event, CacheMappingEvent::Evict(_)) {
+                evict_entered_tx.send(()).unwrap();
+                let _as_guard = evict_as_lock.lock().unwrap();
+                CacheMappingResult::Retired
+            } else {
+                CacheMappingResult::Protected
+            }
+        });
+        cached.install_mapping_endpoint(&endpoint).unwrap();
+
+        let x_as_lock = Arc::clone(&addr_space_lock);
+        let x_cached = cached.clone();
+        let worker = std::thread::spawn(move || {
+            let _as_guard = x_as_lock.lock().unwrap();
+            x_locked_tx.send(()).unwrap();
+            evict_entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("set_len did not reach Evict callback");
+            // Main thread now holds InodeLock and is waiting for addr_space_lock.
+            // mark_mmap_dirty_page must update mtime without taking InodeLock.
+            x_cached.mark_mmap_dirty_page(0).unwrap();
+            drop(_as_guard);
+            x_done_tx.send(()).unwrap();
+        });
+
+        x_locked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker did not acquire addr_space_lock");
+        file.set_len(0).unwrap();
+        x_done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("mark_mmap_dirty_page deadlocked against InodeLock");
+        worker.join().unwrap();
+        drop(endpoint);
+    });
+}

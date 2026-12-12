@@ -4452,18 +4452,26 @@ impl AddrSpace {
                 )
                 .map(|()| AddressSpaceMutationOutcome::Complete);
         }
-        if populate
-            && let Err(populate_error) =
-                self.apply_populate_area(start, size, permissions.current, None)
-        {
-            return self
-                .abort_unpublished_parked_mapping_mutation(
-                    range,
-                    mapping_preimage,
-                    replace.then_some(retire_epoch),
-                    populate_error,
-                )
-                .map(|()| AddressSpaceMutationOutcome::Complete);
+        if populate {
+            // Linux populate_vma_page_range does not set FOLL_WRITE on VM_SHARED
+            // mappings so MAP_POPULATE does not prematurely dirty pages or advance mtime.
+            let populate_access = if backend.is_shared_file_mapping() {
+                permissions.current - MappingFlags::WRITE
+            } else {
+                permissions.current
+            };
+            if let Err(populate_error) =
+                self.apply_populate_area(start, size, populate_access, None)
+            {
+                return self
+                    .abort_unpublished_parked_mapping_mutation(
+                        range,
+                        mapping_preimage,
+                        replace.then_some(retire_epoch),
+                        populate_error,
+                    )
+                    .map(|()| AddressSpaceMutationOutcome::Complete);
+            }
         }
         mutation.set_vma_delta(VmaDelta {
             inserted: 1,
@@ -4549,10 +4557,31 @@ impl AddrSpace {
                 } else {
                     PopulateRequest::area(range, backend.page_size())?
                 };
-                let materialization =
-                    backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
-                let publication =
-                    self.publish_prepared_pte_owners(&backend, range, &materialization)?;
+                let publication = if backend.is_shared_file_mapping()
+                    && access_flags.contains(MappingFlags::WRITE)
+                    && flags.contains(MappingFlags::WRITE)
+                {
+                    // Publish any unmapped shared file leaves into rmap as
+                    // read-only before upgrading PTEs to writable. That ensures
+                    // concurrent writeback sees this address space in rmap and
+                    // cannot clean a page after `with_current_writable_backing`
+                    // releases the cache lock.
+                    let read_materialization = backend.populate(
+                        self.id,
+                        request,
+                        flags,
+                        access_flags - MappingFlags::WRITE,
+                        &mut self.pt,
+                    )?;
+                    self.publish_prepared_pte_owners(&backend, range, &read_materialization)?;
+                    let write_materialization =
+                        backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
+                    self.publish_prepared_pte_owners(&backend, range, &write_materialization)?
+                } else {
+                    let materialization =
+                        backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
+                    self.publish_prepared_pte_owners(&backend, range, &materialization)?
+                };
                 populated = populated
                     .checked_add(publication.satisfied_pages)
                     .ok_or(StarryError::NoMemory)?;
@@ -6068,7 +6097,8 @@ impl AddrSpace {
                 .vma_root
                 .lookup_entry(address)
                 .ok_or(StarryError::BadAddress)?;
-            if entry.operation_clone().requires_fork_write_protect()
+            let operation = entry.operation_clone();
+            if (operation.requires_fork_write_protect() || operation.is_shared_file_mapping())
                 && !flags.contains(MappingFlags::WRITE)
             {
                 self.populate_area_for_access(
@@ -7055,7 +7085,7 @@ impl AddrSpace {
             .prepared()
             .plan
             .operation
-            .with_current_page_backing(&owner_page, || {
+            .with_current_page_backing(owner_va, desired_flags, &owner_page, || {
                 let _structure = (owner_transition == PteOwnerTransition::Installed)
                     .then(|| self.pte_domain.lock_structure());
                 let _stripe = self.pte_domain.lock_range(range);

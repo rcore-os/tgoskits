@@ -26,12 +26,59 @@ struct WriteTarget {
     logical: core::ops::RangeInclusive<u32>,
 }
 
+/// Controls whether a block-data write mutates logical inode timestamps and
+/// set-id privilege bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteTimestampPolicy {
+    UpdateWriteAccess,
+    UpdateWriteAccessPreservingPrivs,
+    Preserve,
+}
+
+impl WriteTimestampPolicy {
+    pub(crate) fn write_access(clear_setid: bool) -> Self {
+        if clear_setid {
+            Self::UpdateWriteAccess
+        } else {
+            Self::UpdateWriteAccessPreservingPrivs
+        }
+    }
+
+    pub(crate) fn into_metadata_update(self) -> Ext4InodeMetadataUpdate {
+        match self {
+            Self::UpdateWriteAccess => Ext4InodeMetadataUpdate::write_access(),
+            Self::UpdateWriteAccessPreservingPrivs => {
+                Ext4InodeMetadataUpdate::write_access().with_clear_privs(false)
+            }
+            Self::Preserve => Ext4InodeMetadataUpdate::preserve_timestamps(),
+        }
+    }
+}
+
 pub fn write_inode_data<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
     offset: u64,
     data: &[u8],
+) -> Ext4Result<()> {
+    write_inode_data_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        data,
+        WriteTimestampPolicy::UpdateWriteAccess,
+    )
+}
+
+pub(crate) fn write_inode_data_with_policy<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    offset: u64,
+    data: &[u8],
+    timestamps: WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     if data.is_empty() {
         return Ok(());
@@ -61,7 +108,7 @@ pub fn write_inode_data<B: BlockIo>(
 
     let write = WriteSlice { offset, end, data };
     if !inode.uses_extents() {
-        return write_legacy_inode_data(device, fs, inode_num, inode, write);
+        return write_legacy_inode_data(device, fs, inode_num, inode, write, timestamps);
     }
 
     if extent_write_needs_preparation(
@@ -80,6 +127,7 @@ pub fn write_inode_data<B: BlockIo>(
                 logical: start_lbn as u32..=end_lbn as u32,
             },
             &write,
+            timestamps,
         );
     }
 
@@ -128,7 +176,7 @@ pub fn write_inode_data<B: BlockIo>(
         device,
         inode_num,
         &mut inode,
-        Ext4InodeMetadataUpdate::write_access(),
+        timestamps.into_metadata_update(),
     )?;
 
     Ok(())
