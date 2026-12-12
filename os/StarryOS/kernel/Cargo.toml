@@ -39,6 +39,9 @@ rga = ["ax-driver/rga", "dep:rockchip-rga"]
 ivshmem = ["ax-driver/ivshmem-pci", "dep:axivshmem"]
 k230-kpu = ["ax-hal/riscv-thead-mae", "dep:k230-kpu"]
 dynamic_debug = []
+# Enables the `kexec_file_load`/`reboot(KEXEC)` hot-switch ABI. The code path is
+# only admitted on verified single-CPU AArch64/RISC-V QEMU configurations.
+kexec = []
 sg2002 = [
     "ax-driver/usb",
     "dep:sg2002-tpu",
@@ -80,6 +83,7 @@ ax-mm = { workspace = true, features = ["copy"] }
 ax-net = { workspace = true }
 ax-driver = { workspace = true, features = ["usb", "pwm"] }
 axklib.workspace = true
+mmio-api.workspace = true
 axplat-dyn.workspace = true
 ax-runtime = { workspace = true, features = [
     "uspace",
@@ -111,6 +115,8 @@ ax-media = { workspace = true, optional = true }
 media-uvc = { workspace = true, optional = true }
 ax-sync = { workspace = true, features = ["sleep"] }
 anyhow.workspace = true
+kernutil.workspace = true
+someboot.workspace = true
 
 axbacktrace = { workspace = true, features = ["alloc"] }
 ax-cgroup = { workspace = true }

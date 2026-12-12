@@ -15,7 +15,7 @@ mod policy;
 mod registry;
 pub mod tree;
 mod types;
-mod write_admission;
+pub mod write_admission;
 mod writeback_policy;
 
 pub use domain::VfsDomain;

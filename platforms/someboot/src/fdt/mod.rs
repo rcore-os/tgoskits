@@ -51,6 +51,30 @@ pub(crate) fn set_fdt_addr_phys_if_valid(fdt_addr: usize) -> bool {
     true
 }
 
+/// Installs the FDT without letting its header extend the supplied bounds.
+///
+/// # Safety
+/// `range` must cover immutable, readable bytes under the current boot mapping
+/// and remain reserved until the primary CPU makes its private copy.
+pub(crate) unsafe fn install_hot_fdt(range: crate::boot_resources::PhysicalRange) -> bool {
+    let size = range.len as usize;
+    if !(core::mem::size_of::<fdt_raw::Header>()..=MAX_FDT_SIZE).contains(&size) {
+        return false;
+    }
+    let ptr = phys_to_virt(range.start as usize);
+    // SAFETY: the caller proved this entire range readable, not just its header.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr.cast_const(), size) };
+    let Ok(fdt) = fdt_raw::Fdt::from_bytes(bytes) else {
+        return false;
+    };
+    if fdt.header().totalsize as usize != size {
+        return false;
+    }
+    // SAFETY: the hot entry is the only writer before platform publication.
+    unsafe { FDT_ADDR = range.start as usize };
+    true
+}
+
 pub(crate) fn fdt_base() -> Option<fdt_raw::Fdt<'static>> {
     let fdt_addr = fdt_addr()?;
     // SAFETY: the global FDT address points to firmware memory or the saved
@@ -70,6 +94,14 @@ fn boot_entropy_from_fdt(fdt: fdt_raw::Fdt<'_>) -> Option<[u8; 32]> {
 }
 
 pub fn set_cmdline() -> Option<()> {
+    if crate::kexec::active() {
+        // The hot record is the sole authority. An empty command line must not
+        // fall back to the inherited FDT's `/chosen/bootargs`.
+        if let Some(cmdline) = crate::kexec::cmdline() {
+            crate::cmdline::set_cmdline(cmdline);
+        }
+        return Some(());
+    }
     if crate::cmdline::has_handoff_cmdline() {
         return Some(());
     }
@@ -141,6 +173,15 @@ fn cpu_id_list_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> impl Iterator<Item = usize
 
 pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
     Some(cpu_id_list_from_fdt(fdt_base()?))
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn has_single_boot_cpu() -> bool {
+    let Some(fdt) = fdt_base() else { return false };
+    let mut cpus = cpu_nodes_from_fdt(fdt);
+    cpus.next()
+        .is_some_and(|cpu| cpu.reg().and_then(|mut regs| regs.next()).is_some())
+        && cpus.next().is_none()
 }
 
 pub fn platform_name() -> Option<&'static str> {
@@ -365,4 +406,29 @@ mod tests {
         }
         Property::new(name, data)
     }
+}
+
+/// Whether any device-tree node advertises one of the given compatible
+/// strings. Used by the kexec runtime gate to reject an enabled ITS.
+pub fn has_compatible(compatible: &str) -> bool {
+    fdt_base().is_some_and(|fdt| {
+        fdt.all_nodes()
+            .any(|node| node.compatibles().any(|candidate| candidate == compatible))
+    })
+}
+
+/// Returns the first PCI host bridge's ECAM address and size.
+pub fn pci_ecam() -> Option<(usize, usize)> {
+    let fdt = fdt_base()?;
+    let mut host_bridges = fdt
+        .all_nodes()
+        .filter(|node| node.find_property_str("device_type") == Some("pci"));
+    let node = host_bridges.next()?;
+    if host_bridges.next().is_some() {
+        return None;
+    }
+    let reg = node.reg()?.next()?;
+    let address = usize::try_from(reg.address).ok()?;
+    let size = usize::try_from(reg.size?).ok()?;
+    (address != 0 && size != 0).then_some((address, size))
 }

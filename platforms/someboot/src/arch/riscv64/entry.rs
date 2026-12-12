@@ -1,5 +1,25 @@
 use core::{arch::naked_asm, mem::offset_of};
 
+core::arch::global_asm!(
+    r#"
+    .section .kexec.note,"a",@note
+    .p2align 2
+    .word 9
+    .word 24
+    .word 0x53544B58
+    .asciz "StarryOS"
+    .p2align 2
+    .word 0x4B455843
+    .short 1
+    .short 24
+    .short 243
+    .short 1
+    .quad _kexec_entry_offset
+    .word 1
+    .word 0
+    "#
+);
+
 use crate::{entry::PrimaryCpuInitInfo, smp::PerCpuMeta};
 
 const RISCV_LINUX_IMAGE_TEXT_OFFSET: usize = 0x20_0000;
@@ -108,6 +128,114 @@ fn primary_head_entry(fdt_addr: usize) -> ! {
     primary_entry(fdt_addr)
 }
 
+/// Hot kexec entry declared by the `StarryOS` ELF note.
+///
+/// `a0` is the hardware hart ID and `a1` the validated handoff window. The
+/// outgoing kernel enters with `satp=0` and no warm register state borrowed
+/// from its own runtime.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".kexec.entry")]
+pub unsafe extern "C" fn _kexec_entry() -> ! {
+    naked_asm!(
+        // The contract is physical entry with translation disabled. Do it here
+        // as well so a sender that still has MMU on cannot silently run the new
+        // image under the old address space.
+        "csrci sstatus, 2",
+        "csrw sie, zero",
+        "csrw satp, zero",
+        "sfence.vma zero, zero",
+        "mv s0, a0",
+        "mv s1, a1",
+        // Install the same stack-resident CPU boot record the cold entry uses;
+        // someboot's early identity and trap paths read it from sscratch.
+        "lla sp, __cpu0_stack_top",
+        "addi sp, sp, -{boot_info_stack_size}",
+        "li t0, {abi_magic}",
+        "sw t0, {abi_magic_offset}(sp)",
+        "li t0, {abi_version}",
+        "sh t0, {abi_version_offset}(sp)",
+        "li t0, {record_size}",
+        "sh t0, {record_size_offset}(sp)",
+        "sd s0, {hart_id_offset}(sp)",
+        "sd zero, {cpu_meta_paddr_offset}(sp)",
+        "sd zero, {early_trap_cause_offset}(sp)",
+        "sd zero, {early_trap_pc_offset}(sp)",
+        "sd zero, {early_trap_value_offset}(sp)",
+        "csrw sscratch, sp",
+        "mv tp, zero",
+        // Establish the initial floating-point state before Rust can emit FP.
+        "li t0, 0x2000",
+        "csrs sstatus, t0",
+        "csrw fcsr, zero",
+        ".option push",
+        ".option norelax",
+        "lla gp, __global_pointer$",
+        ".option pop",
+        // Clear BSS before the physical relocation pass: RELATIVE targets in
+        // BSS must not be zeroed after the relocations write them. The bounds
+        // arrive via PC-relative `lla` (resolved at link time): the GOT slots
+        // backing plain symbol reads are themselves only filled by the
+        // relocations, so they read as zero before this pass.
+        ".option push",
+        ".option norelax",
+        "lla a0, __bss_start",
+        "lla a1, __bss_stop",
+        "lla a2, __cpu0_stack",
+        "lla a3, __cpu0_stack_top",
+        ".option pop",
+        "call {clear_bss}",
+        "mv a0, s1",
+        "call {apply_hot}",
+        "bnez a0, 9f",
+        "mv a0, s0",
+        "mv a1, s1",
+        "call {primary}",
+        "9:",
+        "wfi",
+        "j 9b",
+        apply_hot = sym super::relocate::apply_hot,
+        clear_bss = sym clear_bss_ranges,
+        primary = sym kexec_primary,
+        abi_magic = const super::boot::ABI_MAGIC_VALUE,
+        abi_version = const super::boot::ABI_VERSION_VALUE,
+        record_size = const super::boot::RECORD_SIZE,
+        boot_info_stack_size = const super::boot::STACK_SIZE,
+        abi_magic_offset = const super::boot::ABI_MAGIC_OFFSET,
+        abi_version_offset = const super::boot::ABI_VERSION_OFFSET,
+        record_size_offset = const super::boot::RECORD_SIZE_OFFSET,
+        hart_id_offset = const super::boot::HART_ID_OFFSET,
+        cpu_meta_paddr_offset = const super::boot::CPU_META_PADDR_OFFSET,
+        early_trap_cause_offset = const super::boot::EARLY_TRAP_CAUSE_OFFSET,
+        early_trap_pc_offset = const super::boot::EARLY_TRAP_PC_OFFSET,
+        early_trap_value_offset = const super::boot::EARLY_TRAP_VALUE_OFFSET,
+    )
+}
+
+fn kexec_primary(_hart_id: usize, boot_info_paddr: usize) -> ! {
+    early_trap_init();
+    // SBI output does not depend on the FDT, so a rejected record can still be
+    // diagnosed before any platform discovery runs.
+    <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
+    // SAFETY: the outgoing kernel guarantees a readable, aligned, immutable
+    // two-page handoff window at this physical address.
+    if let Err(error) = unsafe { crate::kexec::receive(boot_info_paddr) } {
+        crate::entry::abort_boot(format_args!("invalid kexec handoff record: {error}"));
+    }
+    println!("RISC-V64 kexec entry.");
+
+    let kernel_code_start_lma = ext_sym_addr!(_head);
+    let kernel_code_end_lma = ext_sym_addr!(__kernel_code_end);
+
+    crate::entry::primary_init_early(PrimaryCpuInitInfo {
+        kernel_start: kernel_code_start_lma.into(),
+        kernel_end: kernel_code_end_lma.into(),
+        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
+    });
+    super::initialize_timebase();
+    super::paging::enable_mmu(crate::console::early_mmio())
+}
+
 fn primary_entry(fdt_addr: usize) -> ! {
     clear_bss();
     early_trap_init();
@@ -152,7 +280,7 @@ pub(crate) unsafe extern "C" fn mmu_entry() -> ! {
 }
 
 fn mmu_entry_rust() -> ! {
-    super::relocate::reset();
+    super::relocate::reset_hot();
     super::trap::setup();
     crate::prime_entry()
 }
@@ -260,11 +388,19 @@ fn secondary_start(cpu_boot_info_paddr: usize) -> ! {
 }
 
 fn clear_bss() {
-    let start = __bss_start as *const () as usize;
-    let end = __bss_stop as *const () as usize;
-    let stack_start = __cpu0_stack as *const () as usize;
-    let stack_end = __cpu0_stack_top as *const () as usize;
+    clear_bss_ranges(
+        __bss_start as *const () as usize,
+        __bss_stop as *const () as usize,
+        __cpu0_stack as *const () as usize,
+        __cpu0_stack_top as *const () as usize,
+    );
+}
 
+/// Clears BSS except the live early stack range. The hot entry passes the
+/// boundary symbols as arguments from PC-relative `lla` operands because GOT
+/// slots are only filled by relocations; the cold path reads the symbols
+/// directly after its own relocation pass.
+fn clear_bss_ranges(start: usize, end: usize, stack_start: usize, stack_end: usize) {
     clear_bss_range(start, stack_start.min(end));
     clear_bss_range(stack_end.max(start), end);
 }

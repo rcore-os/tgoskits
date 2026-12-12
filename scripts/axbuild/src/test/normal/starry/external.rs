@@ -107,7 +107,11 @@ impl Starry {
             println!("  fixed elf: {}", fixed.path.display());
         }
 
-        let run_result = self.app.run_qemu_with_axtest_coverage(&cargo, qemu).await;
+        let run_result = if crate::context::kexec_qemu::requested(&external.qemu_config)? {
+            self.app.run_qemu_with_profile(&cargo, qemu, true).await
+        } else {
+            self.app.run_qemu_with_axtest_coverage(&cargo, qemu).await
+        };
         drop(staging);
 
         let immutable_result = fixed_elf

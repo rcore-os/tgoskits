@@ -79,6 +79,7 @@ const LINUX_REBOOT_CMD_CAD_ON: u32 = 0x89ab_cdef;
 const LINUX_REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
 const LINUX_REBOOT_CMD_HALT: u32 = 0xcdef_0123;
 const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
+const LINUX_REBOOT_CMD_KEXEC: u32 = 0x4558_4543;
 
 struct SyslogState {
     buffer: HeapRb<u8>,
@@ -146,7 +147,14 @@ pub fn sys_reboot(
     cmd: u32,
     _arg: usize,
 ) -> crate::StarryResult<isize> {
-    if !current.as_thread().cred().has_cap_sys_boot() {
+    // Linux scopes `reboot(CMD_KEXEC)` to the owner user namespace of the
+    // active PID namespace, not to the caller's current user namespace.
+    if cmd == LINUX_REBOOT_CMD_KEXEC {
+        let pid_ns = current.as_thread().active_pid_namespace();
+        if !pid_ns.capable_sys_boot(current.as_thread()) {
+            return Err(crate::StarryError::from(crate::Errno::EPERM));
+        }
+    } else if !current.as_thread().cred().has_cap_sys_boot() {
         return Err(crate::StarryError::from(crate::Errno::EPERM));
     }
 
@@ -160,6 +168,10 @@ pub fn sys_reboot(
         )
     {
         return Err(StarryError::from(Errno::EINVAL));
+    }
+
+    if cmd == LINUX_REBOOT_CMD_KEXEC {
+        return crate::kexec::sys_reboot_kexec(current);
     }
 
     match cmd {

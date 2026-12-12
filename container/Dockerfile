@@ -4,6 +4,10 @@ FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG QEMU_VERSION=11.1.1
+# QEMU_SHA256 must match QEMU_VERSION's upstream tarball:
+# 11.1.1=079ffbff8a7111bbc89022107cbabf3bbfd614d5fc9d7cc675991196aca12482
+# 11.1.2=731b5681e4bb18be313231579b8efd0296c5b015fa36dc533874b639ba838016
+ARG QEMU_SHA256=079ffbff8a7111bbc89022107cbabf3bbfd614d5fc9d7cc675991196aca12482
 ARG BUILD_JOBS=4
 
 ENV TZ=Etc/UTC \
@@ -81,6 +85,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 RUN set -eux; \
     wget -O /tmp/qemu.tar.xz "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz"; \
+    echo "${QEMU_SHA256}  /tmp/qemu.tar.xz" | sha256sum -c -; \
     tar -xf /tmp/qemu.tar.xz -C /tmp; \
     cd "/tmp/qemu-${QEMU_VERSION}"; \
     ./configure \

@@ -22,6 +22,7 @@ qperf = ["ax-driver/nvme", "ax-driver/virtio-net", "ax-driver/virtio-socket"]
 qperf-metrics = ["starry-kernel/qperf-metrics"]
 lockdep = ["ax-std/lockdep"]
 axtest-coverage = ["starry-kernel/axtest-coverage"]
+kexec = ["starry-kernel/kexec"]
 
 k230 = [
   "starry-kernel/k230-kpu",

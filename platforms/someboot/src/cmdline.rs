@@ -1,6 +1,9 @@
 use crate::{boot_cell::BootCell, console::EarlyUartInitError};
 
 static CMDLINE: BootCell<[u8; 0x1000]> = BootCell::new([0; 0x1000]);
+/// Whether the boot protocol supplied an authoritative command line, including
+/// an explicitly empty one. A built-in fallback must not replace it.
+static HANDOFF_SET: BootCell<bool> = BootCell::new(false);
 
 const BUILDIN_CMDLINE: Option<&str> = option_env!("KERNEL_BUILTIN_CMDLINE");
 
@@ -15,11 +18,12 @@ pub(crate) fn set_cmdline(cmdline: &str) {
             cmd[..len].copy_from_slice(&bytes[..len]);
             cmd[len] = 0;
         });
+        HANDOFF_SET.update(|set| *set = true);
     }
 }
 
 pub fn cmdline() -> Option<&'static str> {
-    if CMDLINE[0] == 0 {
+    if !*HANDOFF_SET {
         return BUILDIN_CMDLINE;
     }
 
@@ -31,7 +35,7 @@ pub fn cmdline() -> Option<&'static str> {
 }
 
 pub(crate) fn has_handoff_cmdline() -> bool {
-    CMDLINE[0] != 0
+    *HANDOFF_SET
 }
 
 pub fn var(key: &str) -> Option<&'static str> {

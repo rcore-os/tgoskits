@@ -103,6 +103,18 @@ fn case_asset_cache_key_with_lookup(
 
     hash_rootfs_fingerprint(&mut hasher, shared_rootfs)?;
     hash_tree(&mut hasher, &case.case_dir)?;
+    // A case may compile sources from a sibling case tree (for example a
+    // CMakeLists referencing `../kexec-abi/c`); list those trees in the case
+    // directory's `hash-deps` so edits to them invalidate the cached overlay.
+    if let Ok(deps) = std::fs::read_to_string(case.case_dir.join("hash-deps")) {
+        for line in deps.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            hash_tree(&mut hasher, &case.case_dir.join(line))?;
+        }
+    }
     if !case.qemu_config_path.starts_with(&case.case_dir) && case.qemu_config_path.is_file() {
         hash_file(&mut hasher, &case.qemu_config_path)?;
     }

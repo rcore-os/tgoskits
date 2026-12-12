@@ -98,7 +98,7 @@ pub struct InitramfsPages {
     pub inherited_allocation: Option<PhysicalRange>,
 }
 
-#[cfg(all(efi, target_arch = "loongarch64"))]
+/// Publishes an archive whose exclusive allocation includes its page-rounded tail.
 pub(crate) fn publish_inherited(start: usize, end: usize, allocation: PhysicalRange) {
     // SAFETY: the boot CPU records the validated allocation before publishing the archive.
     unsafe { OWNED.update(|owned| *owned = Some(allocation)) };

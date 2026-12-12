@@ -26,6 +26,7 @@ pub use boot::{
     initramfs_range, take_initramfs_range,
 };
 pub use generic_timer::try_init_epoch_offset;
+pub use someboot::kexec::complete_boot_takeover as complete_kexec_boot_takeover;
 #[doc(hidden)]
 pub use somehal::console::deferred_boot_console_failure;
 pub use somehal::{ExecutionSnapshot, HandoffError, PhysicalRange, boot_resources};

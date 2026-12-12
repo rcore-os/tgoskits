@@ -104,6 +104,10 @@ impl InitramfsReclaim {
     }
 }
 
+/// Returns retired ranges to the allocator at the hot-boot takeover boundary.
+#[cfg(not(any(test, feature = "host-test")))]
+pub use axplat_dyn::complete_kexec_boot_takeover;
+
 /// Returns the trusted firmware seed captured during early boot.
 pub fn boot_entropy() -> Option<[u8; 32]> {
     #[cfg(not(any(test, feature = "host-test")))]

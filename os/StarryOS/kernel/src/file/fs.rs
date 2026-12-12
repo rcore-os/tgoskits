@@ -363,6 +363,11 @@ impl FileLike for File {
     }
 
     fn validate_write_access(&self) -> StarryResult {
+        // A terminal handoff freezes write admission before it can discard
+        // dirty cache pages; refusing beats returning a lost write.
+        if ax_fs_ng::write_admission::write_admission_frozen() {
+            return Err(StarryError::ReadOnlyFilesystem);
+        }
         if self.inner().flags().contains(FileFlags::WRITE) && !self.inner().is_path() {
             Ok(())
         } else {
