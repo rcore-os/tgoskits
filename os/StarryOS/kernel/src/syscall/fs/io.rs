@@ -13,15 +13,11 @@ use linux_raw_sys::general::{
 };
 
 use super::memfd::{
-    memfd_check_resize_seals, memfd_check_write_seal, memfd_checks_before_stream_write,
-    memfd_checks_before_write_at,
+    memfd_checks_before_stream_write, memfd_checks_before_write_at, memfd_from_file_like,
 };
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{
-        Directory, File, FileLike, MountTableFile, Pipe, get_file_like,
-        memfd::{F_SEAL_ANY_WRITE, F_SEAL_GROW, Memfd},
-    },
+    file::{Directory, File, FileLike, MountTableFile, Pipe, get_file_like, memfd::Memfd},
     ipc::mqueue::MqDescriptor,
     mm::{
         IoVec, IoVectorBuf, UserConstPtr, VmBytes, VmBytesMut, VmMutPtr, VmPtr, check_access,
@@ -152,8 +148,8 @@ pub fn sys_writev(
         // Let available capacity bound user-memory access, including fault-in.
         return pipe.write(&mut source.into_io()).map(|n| n as _);
     }
-    // Other backends still require a stable payload before publishing state.
-    let data = copy_user_iov_read_buf(source)?;
+    // Stage user data before locking the target file.
+    let data = copy_user_iov_read_buf(source, &file_like)?;
     file_like.write(&mut data.as_slice()).map(|n| n as _)
 }
 
@@ -311,96 +307,51 @@ pub fn sys_fallocate(
     }
     let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
     let operation = mode & !FALLOC_FL_KEEP_SIZE;
-    let supported_mode = operation == 0
-        || operation == FALLOC_FL_ZERO_RANGE
-        || operation == FALLOC_FL_PUNCH_HOLE && keep_size
-        || operation == FALLOC_FL_COLLAPSE_RANGE && !keep_size
-        || operation == FALLOC_FL_INSERT_RANGE && !keep_size;
-    if !supported_mode {
-        return Err(StarryError::OperationNotSupported);
-    }
-    let f = file_or_espipe_write(fd)?;
-    memfd_check_write_seal(&f_like)?;
-    let end = (offset as u64)
-        .checked_add(len as u64)
-        .ok_or(StarryError::from(Errno::EFBIG))?;
-    // Reject sizes beyond what ext4 can represent (u32 block numbers × 4 KiB blocks).
-    if end > u32::MAX as u64 * 4096 {
-        return Err(StarryError::from(Errno::EFBIG));
-    }
-    // For memfd fds, enforce the seal mask before changing the size.
-    // `F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE` already forbid any data-mutating
-    // path; `F_SEAL_GROW` additionally forbids a fallocate that would extend
-    // EOF. Linux surfaces all as EPERM (shmem_fallocate checks the same
-    // `F_SEAL_WRITE | F_SEAL_FUTURE_WRITE` mask; memfd_test.c covers this).
-    if let Ok(memfd) = Memfd::from_fd(fd) {
-        let seals = memfd.get_seals();
-        if seals & F_SEAL_ANY_WRITE != 0 {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        let cur_len = f.inner().backend()?.location().len()?;
-        if !keep_size && end > cur_len && seals & F_SEAL_GROW != 0 {
-            return Err(StarryError::OperationNotPermitted);
-        }
-    }
-    let inner = f.inner();
-    let file = inner.access(FileFlags::WRITE)?;
-    let old_len = file.location().len()?;
-    let new_len = match operation {
-        FALLOC_FL_COLLAPSE_RANGE => old_len
-            .checked_sub(len as u64)
-            .ok_or(StarryError::InvalidInput)?,
-        FALLOC_FL_INSERT_RANGE => old_len
-            .checked_add(len as u64)
-            .ok_or(StarryError::from(Errno::EFBIG))?,
-        _ if keep_size => old_len,
-        _ => old_len.max(end),
+    let size_mode = if keep_size {
+        PreallocationMode::KeepSize
+    } else {
+        PreallocationMode::ExtendSize
     };
-    if new_len > u32::MAX as u64 * 4096 {
+    let operation = match operation {
+        0 => FileRangeOperation::Allocate(size_mode),
+        FALLOC_FL_ZERO_RANGE => FileRangeOperation::ZeroRange(size_mode),
+        FALLOC_FL_PUNCH_HOLE if keep_size => FileRangeOperation::PunchHole,
+        FALLOC_FL_COLLAPSE_RANGE if !keep_size => FileRangeOperation::CollapseRange,
+        FALLOC_FL_INSERT_RANGE if !keep_size => FileRangeOperation::InsertRange,
+        _ => return Err(StarryError::OperationNotSupported),
+    };
+    let file = positioned_write_file(&f_like)?
+        .inner()
+        .access(FileFlags::WRITE)?;
+    let offset = offset as u64;
+    let len = len as u64;
+    let end = offset
+        .checked_add(len)
+        .ok_or(StarryError::from(Errno::EFBIG))?;
+    // Page-cache and ext4 block indices are 32-bit.
+    let max_len = u64::from(u32::MAX) * 4096;
+    if end > max_len {
         return Err(StarryError::from(Errno::EFBIG));
     }
-    memfd_check_resize_seals(&f_like, old_len, new_len)?;
 
-    match operation {
-        0 => {
-            if Memfd::from_fd(fd).is_ok() {
-                if keep_size {
-                    return Err(StarryError::OperationNotSupported);
-                }
-                if new_len != old_len {
-                    file.set_len(new_len)?;
-                }
-            } else {
-                let mode = if keep_size {
-                    PreallocationMode::KeepSize
-                } else {
-                    PreallocationMode::ExtendSize
-                };
-                file.preallocate(offset as u64, len as u64, mode)?;
+    if let Some(memfd) = memfd_from_file_like(&f_like) {
+        memfd.fallocate_sealed(file, offset, len, operation)?;
+    } else {
+        let old_len = file.location().len()?;
+        let new_len = match operation {
+            FileRangeOperation::CollapseRange => {
+                old_len.checked_sub(len).ok_or(StarryError::InvalidInput)?
             }
+            FileRangeOperation::InsertRange => old_len
+                .checked_add(len)
+                .ok_or(StarryError::from(Errno::EFBIG))?,
+            _ if keep_size => old_len,
+            _ => old_len.max(end),
+        };
+        if new_len > max_len {
+            return Err(StarryError::from(Errno::EFBIG));
         }
-        FALLOC_FL_ZERO_RANGE => {
-            let mode = if keep_size {
-                PreallocationMode::KeepSize
-            } else {
-                PreallocationMode::ExtendSize
-            };
-            file.operate_range(
-                offset as u64,
-                len as u64,
-                FileRangeOperation::ZeroRange(mode),
-            )?;
-        }
-        FALLOC_FL_PUNCH_HOLE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::PunchHole)?;
-        }
-        FALLOC_FL_COLLAPSE_RANGE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::CollapseRange)?;
-        }
-        FALLOC_FL_INSERT_RANGE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::InsertRange)?;
-        }
-        _ => unreachable!(),
+        file.operate_range(offset, len, operation)?;
     }
     Ok(0)
 }
@@ -540,7 +491,7 @@ pub fn sys_pwrite64(
         }
         check_access(buf as usize, len)?;
         memfd.check_write_seal()?;
-        let data = copy_user_read_buf(current, buf, len)?;
+        let data = copy_write_prefix(VmBytes::new(current, buf, len))?;
         let write = memfd.write_at(data.as_slice(), offset as u64)?;
         return Ok(write as _);
     }
@@ -552,7 +503,11 @@ pub fn sys_pwrite64(
     let file_like = get_file_like(fd)?;
     check_access(buf as usize, len)?;
     memfd_checks_before_write_at(&file_like, offset as u64, len as u64)?;
-    let data = copy_user_read_buf(current, buf, len)?;
+    let data = if cached_write(&f) {
+        copy_write_prefix(VmBytes::new(current, buf, len))?
+    } else {
+        copy_user_read_buf(current, buf, len)?
+    };
     let write = f.inner().write_at(data.as_slice(), offset as _)?;
     Ok(write as _)
 }
@@ -643,16 +598,7 @@ pub fn sys_pwritev2(
         return Err(StarryError::InvalidInput);
     }
     if offset == -1 {
-        // offset == -1: use current file position (like writev)
-        let file_like = get_file_like(fd)?;
-        file_like.validate_write_access()?;
-        let source = IoVectorBuf::new_with_len_validator(current, iov, iovcnt, |len| {
-            file_like.validate_write_len(len)
-        })?;
-        file_like.validate_vectored_io(source.byte_len())?;
-        memfd_checks_before_stream_write(&file_like, source.byte_len() as u64)?;
-        let data = copy_user_iov_read_buf(source)?;
-        file_like.write(&mut data.as_slice()).map(|n| n as _)
+        sys_writev(current, fd, iov, iovcnt)
     } else {
         let file_like = get_file_like(fd)?;
         let file = positioned_write_file(&file_like)?;
@@ -662,11 +608,11 @@ pub fn sys_pwritev2(
             if source.byte_len() != 0 {
                 memfd.check_write_seal()?;
             }
-            let data = copy_user_iov_read_buf(source)?;
+            let data = copy_user_iov_read_buf(source, &file_like)?;
             Ok(memfd.write_at(data.as_slice(), offset as u64)? as _)
         } else {
             memfd_checks_before_write_at(&file_like, offset as u64, source.byte_len() as u64)?;
-            let data = copy_user_iov_read_buf(source)?;
+            let data = copy_user_iov_read_buf(source, &file_like)?;
             Ok(file.inner().write_at(data.as_slice(), offset as _)? as _)
         }
     }
@@ -680,7 +626,31 @@ fn copy_user_read_buf(current: &UserTaskRef, buf: *const u8, len: usize) -> Star
     UserConstPtr::<u8>::from(buf).read_slice(current, len)
 }
 
-fn copy_user_iov_read_buf(source: IoVectorBuf<'_>) -> StarryResult<Vec<u8>> {
+/// Copy outside file and seal locks. A regular file can commit the prefix
+/// before a fault; record-oriented descriptors require the complete payload.
+fn copy_write_prefix(mut reader: impl Read) -> StarryResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let result = reader.read_to_end(&mut bytes);
+    if bytes.is_empty() {
+        result?;
+    }
+    Ok(bytes)
+}
+
+fn cached_write(file: &File) -> bool {
+    matches!(
+        file.inner().backend(),
+        Ok(ax_fs_ng::vfs::FileBackend::Cached(_))
+    )
+}
+
+fn copy_user_iov_read_buf(
+    source: IoVectorBuf<'_>,
+    file: &Arc<dyn FileLike>,
+) -> StarryResult<Vec<u8>> {
+    if file.is::<Memfd>() || file.downcast_ref::<File>().is_some_and(cached_write) {
+        return copy_write_prefix(source.into_io());
+    }
     source.prepare_read()?;
     let mut src = source.into_io();
     let len = src.remaining();

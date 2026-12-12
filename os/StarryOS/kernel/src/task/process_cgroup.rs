@@ -29,8 +29,26 @@ impl ProcessCgroupState {
         self.membership.lock().current()
     }
 
-    pub(super) fn migrate(&self, target: Arc<CgroupNode>) -> CgroupResult<()> {
-        self.membership.lock().migrate(self.process, target)
+    pub(super) fn migrate(
+        &self,
+        target: Arc<CgroupNode>,
+        authority: &crate::cgroup::MigrationAuthority,
+    ) -> crate::StarryResult<()> {
+        let mut membership = self.membership.lock();
+        authority.check_migration(&membership.current(), &target)?;
+        membership.migrate(self.process, target).map_err(Into::into)
+    }
+
+    pub(super) fn begin_process_at(
+        &self,
+        target: Arc<CgroupNode>,
+        child: ProcessId,
+        authority: &crate::cgroup::MigrationAuthority,
+    ) -> crate::StarryResult<CgroupForkGuard> {
+        let membership = self.membership.lock();
+        authority.may_write_procs(&target)?;
+        authority.check_migration(&membership.current(), &target)?;
+        ax_cgroup::begin_process_at(target, child).map_err(Into::into)
     }
 
     pub(super) fn begin_task(

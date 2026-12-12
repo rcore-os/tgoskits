@@ -36,6 +36,7 @@ impl FatFilesystemInner {
 }
 
 pub struct FatFilesystem {
+    removals: axfs_ng_vfs::DentryRemovals,
     inner: Mutex<FatFilesystemInner>,
     disk_flusher: SeekableDiskFlusher,
     self_ref: Weak<Self>,
@@ -59,6 +60,7 @@ impl FatFilesystem {
             _pinned: PhantomPinned,
         };
         let result = Arc::new_cyclic(|self_ref| Self {
+            removals: Default::default(),
             inner: Mutex::new(inner),
             disk_flusher,
             self_ref: self_ref.clone(),
@@ -80,6 +82,10 @@ impl FatFilesystem {
 }
 
 impl FilesystemOps for FatFilesystem {
+    fn dentry_removals(&self) -> Option<&axfs_ng_vfs::DentryRemovals> {
+        Some(&self.removals)
+    }
+
     fn name(&self) -> &str {
         "vfat"
     }

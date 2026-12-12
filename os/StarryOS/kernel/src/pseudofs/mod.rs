@@ -20,6 +20,7 @@ pub use axfs_ng_vfs::tree::{
     SpecialFsFile,
 };
 use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, NodePermission};
+pub(crate) use mount_types::check_superblock_admin;
 
 pub(crate) use self::mount_types::mqueue_device;
 use crate::StarryResult;
@@ -56,8 +57,8 @@ pub fn mount_all() -> StarryResult<()> {
     let devtmpfs = dev::new_devfs(root_mount_device)?;
     mount_at(&fs, "/dev", devtmpfs.clone())?;
 
-    mount_at(&fs, "/dev/shm", axfs_backends::memory::tmpfs())?;
-    mount_at(&fs, "/tmp", axfs_backends::memory::tmpfs())?;
+    mount_at(&fs, "/dev/shm", mount_types::boot_tmpfs()?)?;
+    mount_at(&fs, "/tmp", mount_types::boot_tmpfs()?)?;
 
     let mqueue = mqueue::new_mqueuefs();
     mount_at(&fs, "/dev/mqueue", mqueue.clone())?;

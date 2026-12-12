@@ -527,6 +527,20 @@ impl Drop for Ext4Filesystem {
 }
 
 impl FilesystemOps for Ext4Filesystem {
+    fn check_remount_readonly(&self) -> VfsResult<()> {
+        if !self.lock().has_pending_reaps() {
+            return Ok(());
+        }
+        // A final backing reference or page pin can defer zero-link reclamation
+        // until pruning. An inode still held after pruning prevents the remount.
+        self.cache.prune_unused();
+        if self.lock().has_pending_reaps() {
+            Err(VfsError::ResourceBusy)
+        } else {
+            Ok(())
+        }
+    }
+
     fn capabilities(&self) -> axfs_ng_vfs::FilesystemCapabilities {
         use axfs_ng_vfs::FilesystemCapabilities;
 

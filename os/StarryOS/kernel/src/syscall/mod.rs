@@ -752,6 +752,12 @@ pub fn handle_syscall(
         Sysno::umount2 => sys_umount2(current, uctx.arg0() as _, uctx.arg1() as _) as _,
         Sysno::pivot_root => sys_pivot_root(current, uctx.arg0() as _, uctx.arg1() as _) as _,
         Sysno::fsopen => sys_fsopen(current, uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::fspick => sys_fspick(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
         Sysno::fsconfig => sys_fsconfig(
             current,
             uctx.arg0() as _,
@@ -1513,8 +1519,6 @@ pub fn handle_syscall(
             uctx.arg2(),
             uctx.arg3() as _,
         ),
-
-        Sysno::fspick => Err(StarryError::Unsupported),
 
         // Neither operation is implemented; do not publish a placeholder fd.
         Sysno::userfaultfd | Sysno::memfd_secret => Err(StarryError::Unsupported),

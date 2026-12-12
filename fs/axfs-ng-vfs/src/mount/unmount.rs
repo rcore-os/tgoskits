@@ -283,7 +283,7 @@ impl Mountpoint {
         if self.is_root() {
             return Err(VfsError::InvalidInput);
         }
-        let Some(location) = self.location.lock().clone() else {
+        let Some(location) = self.location() else {
             return Err(VfsError::InvalidInput);
         };
         let removed_child = {

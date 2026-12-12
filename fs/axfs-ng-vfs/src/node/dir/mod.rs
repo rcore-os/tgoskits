@@ -214,6 +214,11 @@ impl CreateAttr {
 }
 
 pub trait DirNodeOps: NodeOps {
+    /// Whether this directory is permanently empty, including after future device changes.
+    fn is_permanently_empty(&self) -> bool {
+        false
+    }
+
     /// Queries allocated mappings for a filesystem-backed directory inode.
     fn map_extents(
         &self,
@@ -442,6 +447,8 @@ impl DirNode {
 
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+        let tracker = self.ops.filesystem().dentry_removals();
+        let _mutation = tracker.map(|tracker| tracker.names.lock());
         self.lookup_and_cache(ValidatedName::parse(name)?)
     }
 
@@ -470,6 +477,9 @@ impl DirNode {
 
     /// Creates a link to a node.
     pub fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
+        let tracker = self.ops.filesystem().dentry_removals();
+        let _mutation = tracker.map(|tracker| tracker.names.lock());
+        let links = tracker.map(|tracker| tracker.track(node));
         ValidatedName::parse(name)?;
 
         self.ops
@@ -477,6 +487,10 @@ impl DirNode {
             .link(name, node)
             .inspect_err(|_| self.invalidate_missing_entries())
             .inspect(|entry| {
+                if let Some(links) = links {
+                    links.adopt_origin(entry);
+                    links.linked();
+                }
                 // Hard links must share the same page cache (user_data) as the
                 // source node.  Without this, in-memory filesystems like tmpfs
                 // would create a new empty page cache for the link, losing the
@@ -490,9 +504,11 @@ impl DirNode {
 
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        ValidatedName::parse(name)?;
+        let tracker = self.ops.filesystem().dentry_removals();
+        let _mutation = tracker.map(|tracker| tracker.names.lock());
+        let validated = ValidatedName::parse(name)?;
 
-        let entry = self.lookup(name)?;
+        let entry = self.lookup_and_cache(validated)?;
         match (entry.is_dir(), is_dir) {
             (true, false) => return Err(VfsError::IsADirectory),
             (false, true) => return Err(VfsError::NotADirectory),
@@ -503,9 +519,17 @@ impl DirNode {
             .mut_ops()?
             .unlink(name, is_dir)
             .inspect_err(|_| self.invalidate_missing_entries())?;
+        if let Some(tracker) = tracker {
+            tracker.track(&entry).unlinked();
+        }
         let removed = self.remove_cache_after_mutation(name);
         Self::forget_removed_entry(removed);
         Ok(())
+    }
+
+    /// Reports a directory that cannot gain children even when the backend changes.
+    pub fn is_permanently_empty(&self) -> bool {
+        self.ops.is_permanently_empty()
     }
 
     /// Returns whether the directory contains children.
@@ -520,6 +544,8 @@ impl DirNode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        let tracker = self.ops.filesystem().dentry_removals();
+        let _mutation = tracker.map(|tracker| tracker.names.lock());
         let name = ValidatedName::parse(name)?;
         let entry = self
             .ops
@@ -531,9 +557,11 @@ impl DirNode {
     }
 
     fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
-        // Clone rather than take so any externally retained pre-rename DirEntry
-        // (e.g. an O_PATH descriptor) keeps its shared FileUserData owner lease.
+        // An open pre-rename dentry must keep its cache owner and link state.
         let user_data = source.user_data().clone();
+        if let Some(links) = user_data.get::<crate::DentryLinks>() {
+            links.adopt_origin(destination);
+        }
         let replaced = mem::replace(destination.user_data().deref_mut(), user_data);
         drop(replaced);
         if let (Ok(source_dir), Ok(destination_dir)) = (source.as_dir(), destination.as_dir()) {
@@ -607,6 +635,8 @@ impl DirNode {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        let tracker = self.ops.filesystem().dentry_removals();
+        let _mutation = tracker.map(|tracker| tracker.names.lock());
         let source = ValidatedName::parse(src_name)?;
         let target = ValidatedName::parse(dst_name)?;
 
@@ -646,6 +676,14 @@ impl DirNode {
             return Ok(());
         }
 
+        if let Some(tracker) = tracker {
+            tracker.track(&src);
+            if options.exchange()
+                && let Some(dst) = &destination
+            {
+                tracker.track(dst);
+            }
+        }
         self.ops
             .mut_ops()?
             .rename(src_name, dst_dir, dst_name, options)
@@ -653,7 +691,20 @@ impl DirNode {
                 self.invalidate_missing_entries();
                 dst_dir.invalidate_missing_entries();
             })
-            .inspect(|_| self.update_cache_after_rename(source, dst_dir, target, options))
+            .inspect(|_| {
+                if !options.exchange()
+                    && let (Some(tracker), Some(dst)) = (tracker, destination)
+                {
+                    tracker.track(&dst).unlinked();
+                }
+                if let Some(tracker) = tracker
+                    && !dst_dir.ops.is_cacheable_child(target.as_str())
+                    && let Ok(fresh) = dst_dir.ops.lookup(target)
+                {
+                    tracker.track(&src).adopt_origin(&fresh);
+                }
+                self.update_cache_after_rename(source, dst_dir, target, options);
+            })
     }
 
     /// Opens (or creates) a file in the directory.
@@ -668,9 +719,7 @@ impl DirNode {
         name: &str,
         options: &OpenOptions,
     ) -> VfsResult<(DirEntry, bool)> {
-        let validated = ValidatedName::parse(name)?;
-
-        match self.lookup_and_cache(validated) {
+        match self.lookup(name) {
             Ok(val) => {
                 if options.create_new {
                     return Err(VfsError::AlreadyExists);
@@ -687,9 +736,7 @@ impl DirNode {
             CreateAttr::new(options.permission, uid, gid),
         ) {
             Ok(entry) => (entry, true),
-            Err(VfsError::AlreadyExists) if !options.create_new => {
-                (self.lookup_and_cache(validated)?, false)
-            }
+            Err(VfsError::AlreadyExists) if !options.create_new => (self.lookup(name)?, false),
             Err(err) => return Err(err),
         };
         Ok(entry)

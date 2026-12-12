@@ -3,7 +3,7 @@ args = [
     "-machine",
     "virt,gic-version=3,its=on",
     "-m",
-    "512M",
+    "768M",
     "-cpu",
     "cortex-a53,pmu=on",
     "-smp",

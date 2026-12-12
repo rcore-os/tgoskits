@@ -13,6 +13,9 @@ mod node;
 pub mod path;
 mod policy;
 mod registry;
+mod removals;
+pub(crate) use removals::DentryLinks;
+pub use removals::{DentryIdentity, DentryRemovals};
 pub mod tree;
 mod types;
 mod write_admission;
@@ -24,7 +27,8 @@ pub use mount::*;
 pub use node::*;
 pub use policy::{AccessPolicy, AllowAllPolicy};
 pub use registry::{
-    FilesystemRegistry, FilesystemType, MountConfigContext, MountParameter, MountRequest,
+    FilesystemRegistry, FilesystemType, MountConfigContext, MountParameter, MountReconfiguration,
+    MountRequest,
 };
 pub use types::*;
 pub use write_admission::*;
@@ -35,6 +39,8 @@ pub use writeback_policy::*;
 pub enum VfsError {
     #[error("filesystem object already exists")]
     AlreadyExists,
+    #[error("filesystem argument exceeds its size limit")]
+    ArgumentListTooLong,
     #[error("bad filesystem address")]
     BadAddress,
     #[error("bad file descriptor")]

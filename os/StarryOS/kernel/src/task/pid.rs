@@ -22,7 +22,11 @@ use axpoll_set::PollSet;
 use super::{
     Cred, Process, ProcessCpuTime, ProcessData, ProcessGroup, Session, UserTaskRef, WeakUserTaskRef,
 };
-use crate::{StarryError, StarryResult, sync::RawSpinLock};
+use crate::{
+    StarryError, StarryResult,
+    namespace::{ROOT_USER_NS, UserNamespace},
+    sync::RawSpinLock,
+};
 
 static NEXT_IDENTITY_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -221,6 +225,7 @@ struct PidNamespaceState {
 
 /// Immutable namespace topology plus its synchronized number slots.
 pub struct PidNamespace {
+    pub(crate) owner: Arc<RawSpinLock<UserNamespace>>,
     id: PidNamespaceId,
     level: u32,
     parent: Option<PidNamespaceRef>,
@@ -233,10 +238,14 @@ pub static ROOT_PID_NS: LazyLock<PidNamespaceRef> =
 
 impl PidNamespace {
     fn new_root() -> Self {
-        Self::new(None, PidNamespaceLifecycle::Active)
+        Self::new(None, PidNamespaceLifecycle::Active, ROOT_USER_NS.clone())
     }
 
-    fn new(parent: Option<PidNamespaceRef>, lifecycle: PidNamespaceLifecycle) -> Self {
+    fn new(
+        parent: Option<PidNamespaceRef>,
+        lifecycle: PidNamespaceLifecycle,
+        owner: Arc<RawSpinLock<UserNamespace>>,
+    ) -> Self {
         let level = parent.as_ref().map_or(0, |parent| {
             parent
                 .level
@@ -245,6 +254,7 @@ impl PidNamespace {
         });
         Self {
             id: PidNamespaceId::allocate(),
+            owner,
             level,
             parent,
             state: RawSpinLock::new(PidNamespaceState {
@@ -259,8 +269,15 @@ impl PidNamespace {
         }
     }
 
-    pub fn new_child(parent: PidNamespaceRef) -> PidNamespaceRef {
-        Arc::new(Self::new(Some(parent), PidNamespaceLifecycle::AwaitingInit))
+    pub fn new_child(
+        parent: PidNamespaceRef,
+        owner: Arc<RawSpinLock<UserNamespace>>,
+    ) -> PidNamespaceRef {
+        Arc::new(Self::new(
+            Some(parent),
+            PidNamespaceLifecycle::AwaitingInit,
+            owner,
+        ))
     }
 
     pub const fn id(&self) -> PidNamespaceId {
@@ -1624,7 +1641,7 @@ fn pid_identity_state_machine_rules_hold_for_test() -> bool {
     let root_init_tid = root_init.acquire_role::<Tid>().unwrap();
     let root_init_tgid = root_init.acquire_role::<Tgid>().unwrap();
 
-    let child = PidNamespace::new_child(root.clone());
+    let child = PidNamespace::new_child(root.clone(), root.owner.clone());
     let first = PidReservation::reserve(&child, PidReservationKind::ProcessLeader).unwrap();
     let first_root_number = first.number_in(&root).unwrap();
     let first_child_number = first.number_in(&child).unwrap();
@@ -1940,7 +1957,7 @@ mod tests {
     #[test]
     fn multi_namespace_reservation_drop_preserves_cyclic_cursors() {
         let (root, _root_init, _root_tid, _root_tgid) = root_process();
-        let child = PidNamespace::new_child(root.clone());
+        let child = PidNamespace::new_child(root.clone(), root.owner.clone());
         let first = PidReservation::reserve(&child, PidReservationKind::ProcessLeader).unwrap();
         let root_number = first.number_in(&root).unwrap();
         let child_number = first.number_in(&child).unwrap();

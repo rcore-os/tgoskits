@@ -104,6 +104,11 @@ impl<'a> CachedRead<'a> {
                 self.cached.prefetch_after_read(page_number);
                 return Ok(copied);
             }
+            if self.cached.in_memory() {
+                // A layout mutation hid both cached pages and holes from the fast path.
+                drop(self.cached.shared.mapping_layout_lock.lock());
+                continue;
+            }
             match self
                 .cached
                 .populate_page_window(self.file, page_number, self.window_pages)

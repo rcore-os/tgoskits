@@ -35,6 +35,7 @@ static int fail_count;
 #define CLONE_INTO_PATH CGROUP2_PATH "/clone-into"
 #define NESTED_PARENT_PATH CGROUP2_PATH "/nested-parent"
 #define NESTED_CHILD_PATH NESTED_PARENT_PATH "/nested-child"
+#define DELEGATE_SOURCE NESTED_PARENT_PATH "/delegate-source"
 #define CLONE_STACK_SIZE (64 * 1024)
 #define CLONE_INTO_CGROUP (1ULL << 33)
 
@@ -155,6 +156,102 @@ static void expect_write_errno(const char *path, const char *value,
     CHECK(result == -1 && saved_errno == expected_errno, msg);
 }
 
+static void check_control_write_size(void)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    CHECK(page > 0, "read cgroup control write limit");
+    if (page <= 0)
+        return;
+    size_t size = (size_t)page + 1;
+    char *command = malloc(size);
+    CHECK(command != NULL, "allocate control record");
+    if (command == NULL)
+        return;
+    memset(command, ' ', size);
+    command[0] = '4';
+    for (int append = 0; append <= 1; append++) {
+        int fd = open(CHILD_PATH "/pids.max", O_WRONLY | (append ? O_APPEND : 0));
+        CHECK(fd >= 0, "open control file for record write");
+        if (fd < 0)
+            continue;
+        errno = 0;
+        CHECK(write(fd, command, size) == -1 && errno == E2BIG,
+              "oversize cgroup write is rejected as one record");
+        expect_text(CHILD_PATH "/pids.max", "max\n", "oversize write preserves pids.max");
+        CHECK(lseek(fd, 0, SEEK_CUR) == 0, "rejected command preserves control cursor");
+        CHECK(write(fd, "max", 3) == 3 && write(fd, "max\n", 4) == 4 &&
+              lseek(fd, 0, SEEK_CUR) == 7, "successful commands advance the control cursor");
+        close(fd);
+    }
+    free(command);
+}
+
+/* The target's zero pids limit prevents publication in all three checks. */
+static void check_clone_authority(int expected_errno)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        if (write_text(DELEGATE_SOURCE "/cgroup.procs", "0") < 0 ||
+            setgid(1000) != 0 || setuid(1000) != 0)
+            _exit(2);
+        int target = open(NESTED_CHILD_PATH, O_RDONLY | O_DIRECTORY);
+        if (target < 0)
+            _exit(3);
+        struct clone_args args = {
+            .flags = CLONE_INTO_CGROUP, .exit_signal = SIGCHLD,
+            .cgroup = (unsigned long long)target,
+        };
+        long result = syscall(SYS_clone3, &args, sizeof(args));
+        _exit(result == -1 && errno == expected_errno ? 0 : 1);
+    }
+    int status;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "clone3 checks cgroup.procs write access before reserving a task");
+}
+
+static void check_delegated_permissions(void)
+{
+    const char *common = NESTED_PARENT_PATH "/cgroup.procs";
+    CHECK(mkdir(DELEGATE_SOURCE, 0755) == 0, "create source leaf for delegated moves");
+    const char *target = NESTED_CHILD_PATH "/cgroup.procs";
+    CHECK(write_text(NESTED_CHILD_PATH "/pids.max", "0") == 0,
+          "close the delegate target to new tasks during authorization checks");
+    check_clone_authority(EACCES);
+    CHECK(chown(target, 1000, 1000) == 0, "delegate the target procs file");
+    check_clone_authority(EACCES);
+    CHECK(chmod(common, 0666) == 0, "delegate write access at common ancestor");
+    check_clone_authority(EAGAIN);
+
+    pid_t child = fork();
+    if (child == 0) {
+        int procs = open(DELEGATE_SOURCE "/cgroup.procs", O_WRONLY);
+        if (procs < 0 || setgid(1000) != 0 || setuid(1000) != 0)
+            _exit(2);
+        if (write(procs, "0", 1) != 1)
+            _exit(3);
+        close(procs);
+        if (write_text(target, "0") != 0)
+            _exit(4);
+        /* A self-to-self move must still check the current common-ancestor mode. */
+        procs = open(target, O_WRONLY);
+        if (procs < 0 || fchmod(procs, 0444) != 0)
+            _exit(5);
+        errno = 0;
+        int denied = write(procs, "0", 1) == -1 && errno == EACCES;
+        _exit(denied && fchmod(procs, 0644) == 0 ? 0 : 6);
+    }
+    int status;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "cgroup.procs uses opener credentials and honors delegated access");
+    CHECK(chmod(common, 0644) == 0 && chown(target, 0, 0) == 0,
+          "restore delegation permissions");
+    CHECK(write_text(NESTED_CHILD_PATH "/pids.max", "max") == 0,
+          "restore target pids limit");
+    CHECK(rmdir(DELEGATE_SOURCE) == 0, "remove the empty delegation source");
+}
+
 int main(void)
 {
     printf("================================================\n");
@@ -164,7 +261,7 @@ int main(void)
     CHECK(mkdir(CGROUP2_PATH, 0755) == 0 || errno == EEXIST,
           "create cgroup2 mountpoint");
     errno = 0;
-    int mount_result = mount("none", CGROUP2_PATH, "cgroup2", 0, NULL);
+    int mount_result = mount("none", CGROUP2_PATH, "cgroup2", 0, "nsdelegate");
     CHECK(mount_result == 0, "mount cgroup2");
     if (mount_result != 0) {
         return 1;
@@ -205,6 +302,7 @@ int main(void)
           "child exposes pids.events");
     expect_text(CHILD_PATH "/pids.max", "max\n",
                 "pids.max starts unlimited");
+    check_control_write_size();
     expect_write_errno(CHILD_PATH "/pids.max", "-1", EINVAL,
                        "pids.max rejects negative limits");
     expect_text(CHILD_PATH "/pids.max", "max\n",
@@ -300,6 +398,24 @@ int main(void)
           "child exit releases one pids charge");
     CHECK(read_number(CHILD_PATH "/pids.peak") == 2,
           "child exit does not lower pids.peak");
+    int outer_limit = open(CHILD_PATH "/pids.max", O_WRONLY | O_APPEND | O_CLOEXEC);
+    CHECK(outer_limit >= 0, "open pids.max in the parent namespace");
+    pid_t delegate = fork();
+    if (delegate == 0) {
+        if (unshare(CLONE_NEWCGROUP) != 0) {
+            _exit(1);
+        }
+        expect_write_errno(CHILD_PATH "/pids.max", "3", EPERM,
+                           "delegated namespace root protects its pids limit");
+        CHECK(write(outer_limit, "2", 1) == 1,
+              "inherited pids.max descriptor retains its opening namespace");
+        _exit(fail_count ? 1 : 0);
+    }
+    int delegate_status;
+    CHECK(delegate > 0 && waitpid(delegate, &delegate_status, 0) == delegate &&
+          WIFEXITED(delegate_status) && WEXITSTATUS(delegate_status) == 0,
+          "nsdelegate applies to the opening cgroup namespace");
+    close(outer_limit);
     CHECK(write_text(CGROUP2_PATH "/cgroup.procs", "0") == 0,
           "echo 0 returns current process to root");
     CHECK(read_number(CHILD_PATH "/pids.current") == 0,
@@ -410,6 +526,8 @@ int main(void)
           "migration back preserves ancestor pids.peak");
     CHECK(read_number(NESTED_CHILD_PATH "/pids.peak") == 2,
           "migration back preserves leaf pids.peak");
+
+    check_delegated_permissions();
 
     printf("------------------------------------------------\n");
     printf("  DONE: %d pass, %d fail\n", pass_count, fail_count);

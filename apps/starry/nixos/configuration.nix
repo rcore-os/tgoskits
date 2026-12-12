@@ -8,6 +8,10 @@
 {
   imports = [ (modulesPath + "/profiles/docker-container.nix") ];
 
+  # Starry mounts its device registry before Stage 2. It has no tmpfs data
+  # quota. Remount it with the VFS flags appropriate for the device tree.
+  boot.specialFileSystems."/dev".options = lib.mkForce [ "nosuid" "strictatime" ];
+
   boot.isContainer = true;
   boot.kernel.enable = false;
   networking.hostName = "starrynixos";

@@ -118,10 +118,13 @@ pub fn sys_clone3(
             ResolveAtResult::File(location) => location,
             ResolveAtResult::Other(_) => return Err(StarryError::InvalidInput),
         };
-        Some(
-            crate::pseudofs::cgroup::node_from_location(&location)
-                .ok_or(StarryError::InvalidInput)?,
-        )
+        let target = crate::pseudofs::cgroup::node_from_location(&location)
+            .ok_or(StarryError::InvalidInput)?;
+        // Linux checks MAY_WRITE on the target's cgroup.procs inode in this superblock.
+        if location.mountpoint().is_filesystem_readonly() {
+            return Err(StarryError::ReadOnlyFilesystem);
+        }
+        Some(target)
     } else {
         if clone3_args.cgroup != 0 {
             return Err(StarryError::InvalidInput);

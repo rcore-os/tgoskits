@@ -25,7 +25,7 @@
 use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use ax_fs_ng::vfs::FileFlags;
+use ax_fs_ng::vfs::{FileBackend, FileFlags};
 use ax_io::{IoBuf, SeekFrom, prelude::*};
 use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::paging::MappingFlags;
@@ -189,6 +189,30 @@ impl Memfd {
             .inner()
             .access(FileFlags::WRITE)?
             .set_len(new_len)?;
+        Ok(())
+    }
+
+    /// Applies shmem's range-specific seals under the lock used to add seals
+    /// and change EOF. The backend is the one opened by the caller.
+    pub(crate) fn fallocate_sealed(
+        &self,
+        file: &FileBackend,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> StarryResult<()> {
+        let _guard = self.truncate_mtx.lock();
+        match operation {
+            FileRangeOperation::Allocate(_) => {
+                // KEEP_SIZE still reserves storage past EOF.
+                if self.get_seals() & F_SEAL_GROW != 0 && offset + len > file.len()? {
+                    return Err(StarryError::OperationNotPermitted);
+                }
+            }
+            FileRangeOperation::PunchHole => self.check_write_seal()?,
+            _ => return Err(StarryError::OperationNotSupported),
+        }
+        file.operate_range(offset, len, operation)?;
         Ok(())
     }
 

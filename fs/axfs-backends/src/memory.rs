@@ -4,9 +4,11 @@ use alloc::{boxed::Box, sync::Arc};
 use core::num::NonZeroU64;
 
 use ax_fs_ng::{file::ResidentPages, filesystem_domain};
-use axfs_ng_vfs::{FileNode, FileRangeOperation, Filesystem, TypeMap, VfsResult};
+use axfs_ng_vfs::{
+    FileNode, FileRangeOperation, Filesystem, ResidentPageQuota, TypeMap, VfsResult,
+};
 pub use axfs_ramfs::MemoryFs;
-use axfs_ramfs::{FileStorage, MemoryKind, QuotaCharge};
+use axfs_ramfs::{FileStorage, MemoryKind};
 
 /// Creates a tmpfs instance with its default limits.
 pub fn tmpfs() -> Filesystem {
@@ -37,8 +39,8 @@ pub fn ramfs() -> Filesystem {
     MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
 }
 
-fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {
-    let pages = ResidentPages::new(move |old, new| quota.resize(old, new));
+fn resident_file(quota: Arc<dyn ResidentPageQuota>, data: &mut TypeMap) -> Box<dyn FileStorage> {
+    let pages = ResidentPages::new(quota);
     data.insert(pages.clone());
     Box::new(ResidentFile(pages))
 }
@@ -85,40 +87,23 @@ mod tests {
 
     #[test]
     fn symlink_quota_failure_preserves_the_directory() {
-        assert!(failed_symlink_capacity_reservation_does_not_publish_name_for_test());
-    }
-
-    fn failed_symlink_capacity_reservation_does_not_publish_name_for_test() -> bool {
-        let filesystem = tmpfs_with_limits(Some(3), None);
+        let filesystem = tmpfs_with_limits(Some(4096), None);
         let root = filesystem.root_dir();
-        let Ok(directory) = root.as_dir() else {
-            return false;
-        };
+        let directory = root.as_dir().unwrap();
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001);
+        let target = "x".repeat(128);
+        directory
+            .create("allocated", CreateSpec::Symlink { target: &target }, attr)
+            .unwrap();
 
-        let capacity_failure_is_atomic =
-            matches!(
-                directory.create(
-                    "link",
-                    CreateSpec::Symlink { target: "four" },
-                    CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001)
-                ),
-                Err(VfsError::StorageFull)
-            ) && matches!(directory.lookup("link"), Err(VfsError::NotFound));
-
-        let filesystem = tmpfs_with_limits(Some(64), None);
-        let root = filesystem.root_dir();
-        let Ok(directory) = root.as_dir() else {
-            return false;
-        };
-        let successful_create_is_readable = directory
-            .create(
-                "link",
-                CreateSpec::Symlink { target: "target" },
-                CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001),
-            )
-            .and_then(|entry| entry.read_link())
-            .is_ok_and(|target| target == "target");
-
-        capacity_failure_is_atomic && successful_create_is_readable
+        assert!(matches!(
+            directory.create("link", CreateSpec::Symlink { target: &target }, attr),
+            Err(VfsError::StorageFull)
+        ));
+        assert!(matches!(directory.lookup("link"), Err(VfsError::NotFound)));
+        let link = directory
+            .create("link", CreateSpec::Symlink { target: "target" }, attr)
+            .unwrap();
+        assert_eq!(link.read_link().unwrap(), "target");
     }
 }

@@ -54,6 +54,7 @@ fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net::NetError {
 
     match error {
         VfsError::AlreadyExists => NetError::AlreadyExists,
+        VfsError::ArgumentListTooLong => NetError::InvalidInput,
         VfsError::BadAddress => NetError::BadAddress,
         VfsError::BadFileDescriptor => NetError::BadFileDescriptor,
         VfsError::BadState => NetError::BadState,

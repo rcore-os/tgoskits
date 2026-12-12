@@ -1,9 +1,10 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use ax_sync::Mutex;
 use inherit_methods_macro::inherit_methods;
 
-use crate::{CachedWriteAdmission, DirEntry, VfsResult};
+use crate::{CachedWriteAdmission, DentryRemovals, DirEntry, FileRangeOperation, VfsResult};
 
 pub struct StatFs {
     pub fs_type: u32,
@@ -46,9 +47,35 @@ pub trait FilesystemOps: Send + Sync {
         FilesystemCapabilities::empty()
     }
 
+    /// Rejects range operations the filesystem cannot provide before the
+    /// shared cache changes any mappings. The range implementation checks
+    /// its remaining constraints against the file and the requested offsets.
+    fn validate_range_operation(&self, _operation: FileRangeOperation) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Returns whether the native filesystem backend currently rejects writes.
     fn is_readonly(&self) -> bool {
         false
+    }
+
+    /// Checks whether removed inodes still need a writable filesystem.
+    /// Called with new writers excluded before a read-only transition.
+    fn check_remount_readonly(&self) -> VfsResult<()> {
+        if self
+            .dentry_removals()
+            .is_some_and(|removals| removals.has_pending())
+        {
+            Err(crate::VfsError::ResourceBusy)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Tracks removals in the VFS directory cache for filesystems with
+    /// name-backed handles. Native inode backends report their own reaps.
+    fn dentry_removals(&self) -> Option<&DentryRemovals> {
+        None
     }
 
     /// Reconfigures a native read-only backend before VFS publishes write access.
@@ -148,6 +175,14 @@ pub enum CacheWriteback {
     Periodic,
 }
 
+/// Quota for the data pages of a resident filesystem instance.
+pub trait ResidentPageQuota: Send + Sync {
+    /// Reserves one page before it may become visible to readers.
+    fn reserve_page(&self) -> VfsResult<()>;
+    /// Returns a previous reservation on rollback, truncation, or final drop.
+    fn release_page(&self);
+}
+
 /// Runtime page-cache operations available to filesystem backends.
 pub trait CacheHost: Send + Sync {
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()>;
@@ -170,13 +205,23 @@ pub trait CacheHost: Send + Sync {
 }
 
 /// VFS superblock flags shared by every mount of a filesystem instance.
-#[derive(Debug)]
 pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
     anonymous_device: u64,
     readonly: AtomicBool,
+    writers: Mutex<usize>,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
+}
+
+impl core::fmt::Debug for FilesystemMountState {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("FilesystemMountState")
+            .field("id", &self.id)
+            .field("readonly", &self.is_readonly())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FilesystemMountState {
@@ -191,6 +236,7 @@ impl FilesystemMountState {
             domain: domain.clone(),
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
             readonly: AtomicBool::new(readonly),
+            writers: Mutex::new(0),
             _instance_lease: lease,
         }
     }
@@ -202,17 +248,64 @@ impl FilesystemMountState {
     pub(crate) fn set_readonly(&self, readonly: bool) {
         self.readonly.store(readonly, Ordering::Release);
     }
+
+    pub(crate) fn acquire_writer(self: &Arc<Self>) -> VfsResult<FilesystemWriter> {
+        let mut writers = self.writers.lock();
+        if self.is_readonly() {
+            return Err(crate::VfsError::ReadOnlyFilesystem);
+        }
+        *writers = writers
+            .checked_add(1)
+            .ok_or(crate::VfsError::ValueOverflow)?;
+        Ok(FilesystemWriter(self.clone()))
+    }
+
+    pub(crate) fn reconfigure(
+        &self,
+        readonly: Option<bool>,
+        commit: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        // A new writer cannot enter between the last-writer check, backend
+        // reconfiguration and publication of the shared superblock flags.
+        let writers = self.writers.lock();
+        if readonly == Some(true) && *writers != 0 {
+            return Err(crate::VfsError::ResourceBusy);
+        }
+        commit()?;
+        if let Some(readonly) = readonly {
+            self.set_readonly(readonly);
+        }
+        Ok(())
+    }
+}
+
+/// Keeps a filesystem writable while an open file description or its mapping lives.
+pub struct FilesystemWriter(Arc<FilesystemMountState>);
+
+impl Drop for FilesystemWriter {
+    fn drop(&mut self) {
+        *self.0.writers.lock() -= 1;
+    }
+}
+
+/// A selected mount root and the backend resources required to keep the view alive.
+#[derive(Debug)]
+pub(crate) struct FilesystemMountView {
+    root: DirEntry,
+    _lease: Arc<dyn FilesystemMountLease>,
 }
 
 #[derive(Clone)]
 pub struct Filesystem {
     ops: Arc<dyn FilesystemOps>,
+    pub(crate) view: Option<Arc<FilesystemMountView>>,
     pub(crate) mount_state: Arc<FilesystemMountState>,
 }
 
 /// A registry entry that does not extend a filesystem's lifetime.
 #[derive(Clone)]
 pub struct WeakFilesystem {
+    view: Option<alloc::sync::Weak<FilesystemMountView>>,
     ops: alloc::sync::Weak<dyn FilesystemOps>,
     mount_state: alloc::sync::Weak<FilesystemMountState>,
 }
@@ -220,12 +313,21 @@ pub struct WeakFilesystem {
 impl WeakFilesystem {
     /// Reports whether both filesystem owners are still present.
     pub fn is_alive(&self) -> bool {
-        self.ops.strong_count() != 0 && self.mount_state.strong_count() != 0
+        self.ops.strong_count() != 0
+            && self.mount_state.strong_count() != 0
+            && self
+                .view
+                .as_ref()
+                .is_none_or(|view| view.strong_count() != 0)
     }
 
     /// Retains the instance only while a mount, file, or explicit owner is live.
     pub fn upgrade(&self) -> Option<Filesystem> {
         Some(Filesystem {
+            view: match &self.view {
+                Some(view) => Some(view.upgrade()?),
+                None => None,
+            },
             ops: self.ops.upgrade()?,
             mount_state: self.mount_state.upgrade()?,
         })
@@ -237,13 +339,19 @@ impl Filesystem {
     /// Creates a non-owning entry for shutdown and diagnostics registries.
     pub fn downgrade(&self) -> WeakFilesystem {
         WeakFilesystem {
+            view: self.view.as_ref().map(Arc::downgrade),
             ops: Arc::downgrade(&self.ops),
             mount_state: Arc::downgrade(&self.mount_state),
         }
     }
     pub fn name(&self) -> &str;
 
-    pub fn root_dir(&self) -> DirEntry;
+    /// Root of this mount view. Other views can share the same superblock.
+    pub fn root_dir(&self) -> DirEntry {
+        self.view
+            .as_ref()
+            .map_or_else(|| self.ops.root_dir(), |view| view.root.clone())
+    }
 
     pub fn stat(&self) -> VfsResult<StatFs>;
 
@@ -269,7 +377,11 @@ impl Filesystem {
             ops.is_readonly(),
             lease,
         ));
-        Self { ops, mount_state }
+        Self {
+            ops,
+            mount_state,
+            view: None,
+        }
     }
 
     /// Constructs a backend with its reserved identity before publishing a mount.
@@ -285,7 +397,30 @@ impl Filesystem {
             ops.is_readonly(),
             None,
         ));
-        Ok(Self { ops, mount_state })
+        Ok(Self {
+            ops,
+            mount_state,
+            view: None,
+        })
+    }
+
+    /// Select a directory within this superblock as the root of new mounts.
+    /// The shared device identity, writer admission and read-only state are retained.
+    /// The lease lives through bind mounts and namespace copies of this view.
+    pub fn with_mount_root(
+        mut self,
+        root: DirEntry,
+        lease: Arc<dyn FilesystemMountLease>,
+    ) -> VfsResult<Self> {
+        root.as_dir()?;
+        if !core::ptr::addr_eq(self.ops.as_ref(), root.filesystem()) {
+            return Err(crate::VfsError::CrossesDevices);
+        }
+        self.view = Some(Arc::new(FilesystemMountView {
+            root,
+            _lease: lease,
+        }));
+        Ok(self)
     }
 
     /// Returns the identity shared by every mount of this filesystem instance.

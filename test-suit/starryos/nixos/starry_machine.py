@@ -17,13 +17,15 @@ PHASE_UNEXPECTED_GUEST_EXIT = "unexpected-guest-exit"
 PHASE_SHUTDOWN = "shutdown"
 PHASE_TIMEOUT = "timeout"
 
+BOOT_PASSED = "STARRY_NIXOS_SYSTEM_PASSED"
 BOOT_SUCCESS_PATTERN = re.compile(
     r"(?s:STARRY_NIXOS_PHASE=pid1.*"
     r"STARRY_NIXOS_PHASE=activation.*"
     r"STARRY_NIXOS_PHASE=systemd.*"
     r"STARRY_NIXOS_PHASE=marker.*"
-    r"STARRY_NIXOS_SYSTEM_PASSED)"
+    rf"{BOOT_PASSED})"
 )
+ACTIVATION_FAILURE = re.compile(r"(?m:^Activation script snippet '[^'\n]+' failed \([1-9][0-9]*\))")
 BOOT_FAILURE_PATTERNS = [
     re.compile(r"(?i:\bpanic(?:ked)?\b)"),
     re.compile(r"(?i:\bfatal\b)"),
@@ -31,6 +33,9 @@ BOOT_FAILURE_PATTERNS = [
     re.compile(r"(?m:^Failed to start Verify the StarryNixOS stage-2 baseline\.?$)"),
     re.compile(r"(?m:^STARRY_NIXOS_SYSTEM_FAILED:)"),
 ]
+BOOT_TERMINAL_PATTERN = re.compile("|".join(
+    [BOOT_PASSED, ACTIVATION_FAILURE.pattern, *(p.pattern for p in BOOT_FAILURE_PATTERNS)]
+))
 ASSERT_PASSED = "STARRY_NIXOS_ASSERT_PASSED"
 ASSERT_FAILED_PREFIX = "STARRY_NIXOS_ASSERT_FAILED:"
 ASSERT_BEGIN = "STARRY_NIXOS_ASSERT_BEGIN"
@@ -149,56 +154,34 @@ def parse_assertion_record(console: str) -> dict[str, Any]:
     }
 
 
-def classify_boot_failure(console: str, *, terminal_seen: bool, qemu_exited: bool) -> str:
-    if any(pattern.search(console) for pattern in BOOT_FAILURE_PATTERNS):
-        if "STARRY_NIXOS_PHASE=" in console:
-            return PHASE_UNEXPECTED_GUEST_EXIT
-        return PHASE_UNEXPECTED_GUEST_EXIT
-    if not terminal_seen:
-        if qemu_exited and "STARRY_NIXOS_PHASE=" not in console:
-            return PHASE_MACHINE_STARTUP
-        if "STARRY_NIXOS_PHASE=" in console:
-            return PHASE_STAGE2_ACTIVATION
-        return PHASE_TIMEOUT
-    if not BOOT_SUCCESS_PATTERN.search(console):
-        return PHASE_STAGE2_ACTIVATION
-    return PHASE_STAGE2_ACTIVATION
-
-
 def evaluate_boot_console(
     console: str,
     *,
     terminal_seen: bool,
     qemu_exited: bool,
 ) -> None:
+    activation_error = ACTIVATION_FAILURE.search(console)
+    if activation_error:
+        raise_phase(PHASE_STAGE2_ACTIVATION, activation_error.group(), console)
     if any(pattern.search(console) for pattern in BOOT_FAILURE_PATTERNS):
         raise_phase(
             PHASE_UNEXPECTED_GUEST_EXIT,
             "console matched a terminal failure pattern",
             console,
         )
-    if not terminal_seen:
-        phase = classify_boot_failure(
-            console, terminal_seen=False, qemu_exited=qemu_exited
-        )
-        if phase == PHASE_TIMEOUT:
-            raise_phase(
-                PHASE_TIMEOUT,
-                "StarryNixOS boot produced no terminal evidence within 300 seconds",
-                console,
-            )
-        if phase == PHASE_MACHINE_STARTUP:
+    if not terminal_seen and "STARRY_NIXOS_PHASE=" not in console:
+        if qemu_exited:
             raise_phase(
                 PHASE_MACHINE_STARTUP,
                 "QEMU exited before any StarryNixOS stage-2 phase marker",
                 console,
             )
         raise_phase(
-            PHASE_STAGE2_ACTIVATION,
-            "StarryNixOS boot did not reach the ordered success contract",
+            PHASE_TIMEOUT,
+            "StarryNixOS boot produced no terminal evidence within 300 seconds",
             console,
         )
-    if not BOOT_SUCCESS_PATTERN.search(console):
+    if not terminal_seen or not BOOT_SUCCESS_PATTERN.search(console):
         raise_phase(
             PHASE_STAGE2_ACTIVATION,
             "StarryNixOS boot did not reach the ordered success contract",
@@ -246,7 +229,7 @@ def evaluate_service_assertion(
 
 def wait_for_console_evidence(
     machine: Any,
-    pattern: str,
+    pattern: str | re.Pattern[str],
     *,
     deadline: float,
     now: Any = time.monotonic,

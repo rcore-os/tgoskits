@@ -27,11 +27,12 @@ pub fn render_mountinfo(namespace: &MountNamespace, root: &Location) -> String {
         let dev = DeviceId(mp.device());
 
         let options = render_options(mp.mount_options(), false);
-        let super_options = if mp.is_filesystem_readonly() {
+        let mut super_options = String::from(if mp.is_filesystem_readonly() {
             "ro"
         } else {
             "rw"
-        };
+        });
+        append_super_options(&mut super_options, fstype);
 
         let optional_fields = if mp.is_shared() {
             let gid = mp.peer_group_id();
@@ -76,11 +77,25 @@ pub fn render_mounts(namespace: &MountNamespace, root: &Location) -> String {
 
         let fstype = root_loc.filesystem().name();
         let source = mp.source();
-        let options = render_options(mp.mount_options(), mp.is_filesystem_readonly());
+        let mut options = render_options(mp.mount_options(), mp.is_filesystem_readonly());
+        append_super_options(&mut options, fstype);
 
         let _ = writeln!(&mut buf, "{source} {mount_point} {fstype} {options} 0 0",);
     }
     buf
+}
+
+fn append_super_options(options: &mut String, fstype: &str) {
+    use crate::cgroup::{MountOptions, mount_options};
+    if fstype == "cgroup2" {
+        let flags = mount_options();
+        if flags.contains(MountOptions::NS_DELEGATE) {
+            options.push_str(",nsdelegate");
+        }
+        if flags.contains(MountOptions::MEMORY_RECURSIVE_PROT) {
+            options.push_str(",memory_recursiveprot");
+        }
+    }
 }
 
 fn render_options(options: MountOptions, filesystem_readonly: bool) -> String {

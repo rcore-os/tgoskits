@@ -192,16 +192,8 @@
         assert fixtureTest.systemToplevel == fixture.systemToplevel;
         assert fixtureTest.extraModules == [ ];
         assert (builtins.tryEval fixtureTest.drvPath).success;
-        pkgs.runCommand "starry-nixos-p1-interface-check" {
-          nativeBuildInputs = [ pkgs.python3 ];
-          TERMINAL_PATTERN = fixture.terminalPattern;
-        } ''
-          python - <<'PY'
-          import os
-          import re
-
-          re.compile(os.environ["TERMINAL_PATTERN"])
-          PY
+        pkgs.runCommand "starry-nixos-p1-interface-check" { } ''
+          ${pkgs.python3}/bin/python ${./starry_machine.py}
           touch "$out"
         '';
 

@@ -34,6 +34,7 @@ pub fn block_error_to_vfs_error(error: BlockError) -> VfsError {
 pub(crate) fn vfs_error_to_io_error(error: VfsError) -> IoError {
     match error {
         VfsError::AlreadyExists => IoError::AlreadyExists,
+        VfsError::ArgumentListTooLong => IoError::ArgumentListTooLong,
         VfsError::BadAddress => IoError::BadAddress,
         VfsError::BadFileDescriptor => IoError::BadFileDescriptor,
         VfsError::BadState => IoError::BadState,
@@ -82,6 +83,7 @@ pub(crate) fn vfs_error_to_io_error(error: VfsError) -> IoError {
 pub(crate) fn io_error_to_vfs_error(error: IoError) -> VfsError {
     match error {
         IoError::AlreadyExists => VfsError::AlreadyExists,
+        IoError::ArgumentListTooLong => VfsError::ArgumentListTooLong,
         IoError::BadAddress => VfsError::BadAddress,
         IoError::BadFileDescriptor => VfsError::BadFileDescriptor,
         IoError::BadState => VfsError::BadState,

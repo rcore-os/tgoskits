@@ -173,22 +173,38 @@ impl LaOta {
         Ok(Sha256::digest(&bytes).as_slice() == self.state.digest(slot))
     }
 
+    fn write_temporary_image(path: &str, image: &[u8]) -> Result<(), &'static str> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|_| "OTA image create failed")?;
+        // The complete image is already validated and resident. Reserve its
+        // FAT cluster chain once before copying it into the inactive slot.
+        let result = (|| {
+            file.set_len(image.len() as u64)
+                .map_err(|_| "OTA image reservation failed")?;
+            file.write_all(image)
+                .map_err(|_| "OTA image write failed")?;
+            file.flush().map_err(|_| "OTA image flush failed")
+        })();
+        drop(file);
+        if result.is_err()
+            && let Err(error) = fs::remove_file(path)
+        {
+            std::println!("ota_temp_cleanup_failed: {path}: {error}");
+        }
+        result
+    }
+
     fn persist_slot_image(slot: Slot, image: &[u8]) -> Result<(), &'static str> {
         // Preserve the parser's concrete reason so a bad firmware image or an
         // incorrect physical alias is diagnosable before it is persisted.
         LoadedPe::validate(image)?;
         let path = Self::slot_path(slot);
         let temporary = Self::slot_temporary_path(slot);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)
-            .map_err(|_| "initial slot create failed")?;
-        file.write_all(image)
-            .map_err(|_| "initial slot write failed")?;
-        file.flush().map_err(|_| "initial slot flush failed")?;
-        drop(file);
+        Self::write_temporary_image(&temporary, image)?;
         // axstd's FAT rename does not replace an existing directory entry. Remove the
         // inactive slot only after the complete temporary image has been flushed; the
         // state record still points at the previous stable slot if the rename fails.
@@ -343,17 +359,7 @@ impl LaOta {
         let target = self.state.active.other();
         let path = Self::slot_path(target);
         let temporary = Self::slot_temporary_path(target);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)
-            .map_err(|_| OtaStageError::Storage("OTA image create failed"))?;
-        file.write_all(image)
-            .map_err(|_| OtaStageError::Storage("OTA image write failed"))?;
-        file.flush()
-            .map_err(|_| OtaStageError::Storage("OTA image flush failed"))?;
-        drop(file);
+        Self::write_temporary_image(&temporary, image).map_err(OtaStageError::Storage)?;
         // Keep the replacement name within FAT's short-name format. The state is
         // committed only after readback validation, so an interrupted replacement
         // remains a rejected inactive candidate on the next boot.

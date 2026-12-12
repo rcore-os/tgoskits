@@ -30,10 +30,19 @@ impl Mountpoint {
         Ok(None)
     }
 
-    pub(super) fn rebuild_cloned_relations(clones: &[(Arc<Self>, Arc<Self>)]) {
+    pub(super) fn rebuild_cloned_relations(
+        clones: &[(Arc<Self>, Arc<Self>)],
+        shared_to_slave: bool,
+    ) {
         for (source, cloned) in clones {
             if source.is_shared() {
-                cloned.join_shared_group_locked(source);
+                if shared_to_slave {
+                    *cloned.propagation.lock() = PropagationType::Slave;
+                    cloned.peer_group_id.store(0, Ordering::Release);
+                    Self::attach_master_locked(cloned, source);
+                } else {
+                    cloned.join_shared_group_locked(source);
+                }
             }
         }
 
@@ -336,18 +345,38 @@ impl Mountpoint {
         Ok(destinations)
     }
 
+    fn namespace_locked(self: &Arc<Self>) -> Option<Arc<MountNamespace>> {
+        let mut root = self.clone();
+        while let Some(parent) = root.location() {
+            root = parent.mountpoint.clone();
+        }
+        root.namespaces.lock().iter().find_map(Weak::upgrade)
+    }
+
     /// Publishes the validated copies while the topology lock is still held.
     pub(super) fn publish_child_propagation(
         child: &Arc<Self>,
         destinations: Vec<Location>,
         topology: &mut TopologyUpdate<'_>,
     ) {
+        if destinations.is_empty() {
+            return;
+        }
+        let source = child.namespace_locked();
         for location in destinations {
             let parent = location.mountpoint();
             if !child.is_shared() {
                 child.set_shared_locked();
             }
             let propagated = Self::clone_shallow(child, Some(location.clone()));
+            let recipient = parent.namespace_locked();
+            if source
+                .as_ref()
+                .zip(recipient.as_ref())
+                .is_some_and(|(source, recipient)| !source.has_owner(&recipient.owner()))
+            {
+                propagated.lock_inherited_options(true);
+            }
             if parent.is_slave() {
                 *propagated.propagation.lock() = PropagationType::Slave;
                 propagated.peer_group_id.store(0, Ordering::Release);
@@ -359,7 +388,13 @@ impl Mountpoint {
                 .children
                 .lock()
                 .insert(location.entry.key(), propagated);
+            if let Some(recipient) = recipient {
+                topology.changed_namespace(recipient);
+            }
             topology.changed_at(parent);
+        }
+        if let Some(source) = source {
+            topology.changed_namespace(source);
         }
     }
 

@@ -6,8 +6,8 @@ mod uts;
 
 use alloc::sync::Arc;
 
-pub use ax_cgroup::{CgroupNamespace, CgroupNode};
-pub use cgroup::{ROOT_CGROUP_NS, new_cgroup_namespace};
+pub use ax_cgroup::CgroupNode;
+pub use cgroup::{CgroupNamespace, ROOT_CGROUP_NS, new_cgroup_namespace};
 pub use ipc::{IpcNamespace, ROOT_IPC_NS};
 pub use net::{NetNamespace, ROOT_NET_NS};
 pub use user::{ROOT_USER_NS, UserNamespace};
@@ -55,6 +55,15 @@ impl NsProxy {
     /// Whether these namespaces still belong to the initial user namespace.
     pub fn in_initial_user_ns(&self) -> bool {
         Arc::ptr_eq(&self.user_ns, &ROOT_USER_NS)
+    }
+
+    /// VFS uses None for the initial user namespace.
+    pub(crate) fn mount_namespace_owner(&self) -> axfs_ng_vfs::MountNamespaceOwner {
+        if self.in_initial_user_ns() {
+            None
+        } else {
+            Some(self.user_ns.clone())
+        }
     }
 
     /// Clone all namespace references (shallow `Arc` clone).
@@ -105,12 +114,11 @@ impl NsProxy {
     /// its current PID namespace; the new namespace is consumed by the
     /// next `fork` / `clone` child, which becomes PID 1 in that namespace.
     pub fn prepare_pid_ns_for_children(&mut self, active: PidNamespaceRef) {
-        self.pid_ns_for_children = PidNamespace::new_child(active);
+        self.pid_ns_for_children = PidNamespace::new_child(active, self.user_ns.clone());
     }
 
     pub fn unshare_net(&mut self) {
-        let new_inner = self.net_ns.lock_irqsave().clone_ns();
-        self.net_ns = Arc::new(RawSpinLock::new(new_inner));
+        self.net_ns = Arc::new(RawSpinLock::new(NetNamespace::new(self.user_ns.clone())));
     }
 
     pub fn unshare_user(&mut self, owner_uid: u32) -> crate::StarryResult<()> {
@@ -121,7 +129,7 @@ impl NsProxy {
     }
 
     pub fn unshare_cgroup(&mut self, root: Arc<CgroupNode>) {
-        self.cgroup_ns = new_cgroup_namespace(root);
+        self.cgroup_ns = new_cgroup_namespace(root, self.user_ns.clone());
     }
 
     /// Replace the UTS namespace with an existing one (used by `setns(2)`).

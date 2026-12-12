@@ -72,6 +72,9 @@ impl PreparedUnshare {
             .map(ProcessNamespaceUpdate::snapshot)
             .map(|snapshot| snapshot.clone_for_unshare());
         if let Some(nsproxy) = &mut nsproxy {
+            if flags & CLONE_NEWUSER != 0 {
+                nsproxy.unshare_user(thread.cred().euid)?;
+            }
             if flags & CLONE_NEWUTS != 0 {
                 nsproxy.unshare_uts();
             }
@@ -84,9 +87,6 @@ impl PreparedUnshare {
             if flags & CLONE_NEWIPC != 0 {
                 nsproxy.unshare_ipc();
             }
-            if flags & CLONE_NEWUSER != 0 {
-                nsproxy.unshare_user(thread.cred().euid)?;
-            }
             if flags & CLONE_NEWCGROUP != 0 {
                 nsproxy.unshare_cgroup(thread.proc_data.cgroup_node());
             }
@@ -96,7 +96,11 @@ impl PreparedUnshare {
         let fs_context = if want_mount_namespace || flags & CLONE_FS != 0 {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if want_mount_namespace {
-                fs_context.unshare_mount_namespace()?;
+                let owner = nsproxy
+                    .as_ref()
+                    .ok_or(crate::StarryError::BadState)?
+                    .mount_namespace_owner();
+                fs_context.unshare_mount_namespace_for_owner(owner)?;
             }
             Some(FsContextScope::new(fs_context))
         } else {

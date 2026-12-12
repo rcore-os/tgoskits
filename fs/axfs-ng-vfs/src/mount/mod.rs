@@ -33,7 +33,7 @@ mod propagation;
 mod unmount;
 
 use namespace::TopologyUpdate;
-pub use namespace::{MountEventObserver, MountNamespace, NamespaceId};
+pub use namespace::{MountEventObserver, MountNamespace, MountNamespaceOwner, NamespaceId};
 pub use options::{AtimePolicy, MountFlags, MountOptions};
 pub use unmount::*;
 
@@ -229,6 +229,17 @@ impl DetachedMount {
         Self::from_root(root)
     }
 
+    /// Selects a visible mount of the same type to authorize this detached view.
+    pub fn require_visible_source(
+        &self,
+        namespace: &MountNamespace,
+        process_root: &Location,
+    ) -> VfsResult<()> {
+        let _topology = self.root.domain().topology.lock();
+        self.root
+            .inherit_visible_options_locked(namespace, process_root)
+    }
+
     fn from_root(root: Arc<Mountpoint>) -> Self {
         Self {
             root,
@@ -252,24 +263,42 @@ impl Drop for DetachedMount {
         if self.attached.load(Ordering::Acquire) {
             return;
         }
-        let domain = self.root.domain();
-        let topology = domain.topology.lock();
-        let mut unlinked = vec![self.root.clone()];
+        self.root.dismantle_tree(self.root.domain().topology.lock());
+    }
+}
+
+impl Mountpoint {
+    /// Dismantle an abandoned tree without propagating unmounts into live
+    /// namespaces. Open locations retain their mount and filesystem independently.
+    fn dismantle_tree(self: &Arc<Self>, topology: ax_sync::MutexGuard<'_, ()>) {
+        let mut unlinked = vec![self.clone()];
         let mut detached_locations = Vec::new();
         let mut index = 0;
         while index < unlinked.len() {
             let mount = unlinked[index].clone();
             let children = core::mem::take(&mut *mount.children.lock());
-            unlinked.extend(children.into_values());
-            // Defer dropping detached Locations until both the RawSpinLock and
-            // domain.topology lock are released.
-            if let Some(detached) = mount.location.lock().take() {
-                detached_locations.push(detached);
+            for (key, child) in children {
+                if child.is_locked_cover() {
+                    let mut attachment = child.location.lock();
+                    if let Some(location) = attachment.as_ref().and_then(MountAttachment::location)
+                    {
+                        let old = attachment.replace(MountAttachment::RetiredCover {
+                            parent: Arc::downgrade(&mount),
+                            entry: location.entry.clone(),
+                        });
+                        detached_locations.extend(old);
+                    }
+                    drop(attachment);
+                    mount.children.lock().insert(key, child.clone());
+                } else {
+                    detached_locations.extend(child.location.lock().take());
+                }
+                unlinked.push(child);
             }
             mount.leave_propagation_relations_locked();
             index += 1;
         }
-        domain.topology_changed();
+        self.domain().topology_changed();
         drop(topology);
         // Releasing final filesystem owners may invoke sleepable callbacks.
         drop(detached_locations);
@@ -280,11 +309,33 @@ impl Drop for DetachedMount {
 type MountCopies = Vec<(Arc<Mountpoint>, Arc<Mountpoint>)>;
 
 #[derive(Debug)]
+enum MountAttachment {
+    Attached(Location),
+    // A retired tree still reachable through an open path must keep locked
+    // mounts covering their dentries. Only the parent owns this connection.
+    RetiredCover {
+        parent: Weak<Mountpoint>,
+        entry: DirEntry,
+    },
+}
+
+impl MountAttachment {
+    fn location(&self) -> Option<Location> {
+        match self {
+            Self::Attached(location) => Some(location.clone()),
+            Self::RetiredCover { parent, entry } => {
+                Some(Location::new(parent.upgrade()?, entry.clone()))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Mountpoint {
     /// Root dir entry in the mountpoint.
     root: DirEntry,
     /// Location in the parent mountpoint. `None` for the global root mount.
-    location: RawSpinLock<Option<Location>>,
+    location: RawSpinLock<Option<MountAttachment>>,
     /// Children of the mountpoint in this namespace-local mount tree.
     children: RawSpinLock<HashMap<ReferenceKey, Arc<Self>>>,
     namespaces: RawSpinLock<Vec<Weak<MountNamespace>>>,
@@ -303,6 +354,8 @@ pub struct Mountpoint {
     active_uses: RawSpinLock<MountUseState>,
     /// Per-mount restrictions and access time policy published together.
     mount_options: AtomicU8,
+    /// Snapshot of the restrictions received across a user-namespace boundary.
+    inherited_options: AtomicU8,
     /// Expire mark for umount2(MNT_EXPIRE).
     expired: AtomicBool,
     /// Mount propagation type.
@@ -313,6 +366,8 @@ pub struct Mountpoint {
     slaves: RawSpinLock<Vec<Weak<Self>>>,
     /// Shared masters that this slave receives propagation events from.
     masters: RawSpinLock<Vec<Weak<Self>>>,
+    /// Bind mounts and namespace copies retain the same backend root projection.
+    view: Option<Arc<crate::fs::FilesystemMountView>>,
     /// Resource ownership tied to the active mount rather than the cached
     /// lifetime of this mountpoint object.
     // Declared last: dentries retire before the filesystem drains its caches.
@@ -370,7 +425,7 @@ impl Mountpoint {
             root.filesystem().is_readonly(),
             None,
         ));
-        Self::new_with_root_and_source(root, location_in_parent, device, "none".into(), state)
+        Self::new_with_root_and_source(root, location_in_parent, device, "none".into(), state, None)
     }
 
     fn new_with_root_and_source(
@@ -379,11 +434,12 @@ impl Mountpoint {
         device: u64,
         source: String,
         filesystem_state: Arc<FilesystemMountState>,
+        view: Option<Arc<crate::fs::FilesystemMountView>>,
     ) -> Arc<Self> {
         let filesystem_lease = root.filesystem().mount_lease();
         Arc::new(Self {
             root,
-            location: RawSpinLock::new(location_in_parent),
+            location: RawSpinLock::new(location_in_parent.map(MountAttachment::Attached)),
             children: RawSpinLock::new(HashMap::default()),
             namespaces: RawSpinLock::new(Vec::new()),
             device,
@@ -396,12 +452,14 @@ impl Mountpoint {
             filesystem_state,
             active_uses: RawSpinLock::new(MountUseState::default()),
             mount_options: AtomicU8::new(MountOptions::default().encode()),
+            inherited_options: AtomicU8::new(0),
             expired: AtomicBool::new(false),
             propagation: RawSpinLock::new(PropagationType::Private),
             peers: RawSpinLock::default(),
             slaves: RawSpinLock::default(),
             masters: RawSpinLock::default(),
             _filesystem_lease: filesystem_lease,
+            view,
         })
     }
 
@@ -428,9 +486,82 @@ impl Mountpoint {
             device,
             source.to_owned(),
             fs.mount_state.clone(),
+            fs.view.clone(),
         );
         result.set_readonly(fs.is_readonly());
         result
+    }
+
+    /// Checks every covered component, including stacked mounts on the same dentry.
+    /// The caller holds the domain topology lock.
+    fn visible_from_locked(self: &Arc<Self>, process_root: &Location) -> bool {
+        let mut path = self.root_location();
+        let mut crossed = None;
+        loop {
+            if let Some(cover) = path.mountpoint.children.lock().get(&path.entry.key())
+                && crossed
+                    .as_ref()
+                    .is_none_or(|child| !Arc::ptr_eq(child, cover))
+            {
+                return false;
+            }
+            if path.ptr_eq(process_root) {
+                return true;
+            }
+            if path.is_root_of_mount() {
+                let Some(covered) = path.mountpoint.location() else {
+                    return false;
+                };
+                crossed = Some(path.mountpoint);
+                path = covered;
+            } else {
+                let Some(parent) = path.entry.parent() else {
+                    return false;
+                };
+                crossed = None;
+                path = path.wrap(parent);
+            }
+        }
+    }
+
+    fn inherit_visible_options_locked(
+        &self,
+        namespace: &MountNamespace,
+        process_root: &Location,
+    ) -> VfsResult<()> {
+        for (_, _, candidate) in namespace.walk_tree() {
+            if !Arc::ptr_eq(candidate.domain(), self.domain())
+                || candidate.root.filesystem().name() != self.root.filesystem().name()
+                || !candidate
+                    .root
+                    .ptr_eq(&candidate.root.filesystem().root_dir())
+                || !candidate.visible_from_locked(process_root)
+            {
+                continue;
+            }
+            let mut floor = candidate.inherited_options.load(Ordering::Acquire) & !Self::LOCK_COVER;
+            if candidate.is_filesystem_readonly() {
+                floor |= MountFlags::READ_ONLY.bits();
+            }
+            if Self::permits_options(floor, self.mount_options())
+                && candidate
+                    .children()
+                    .iter()
+                    .filter(|m| m.is_locked_cover())
+                    .all(|m| {
+                        m.location().is_some_and(|covered| {
+                            covered
+                                .entry()
+                                .as_dir()
+                                .is_ok_and(|dir| dir.is_permanently_empty())
+                        })
+                    })
+            {
+                self.inherited_options.store(floor, Ordering::Release);
+                return Ok(());
+            }
+        }
+        Err(VfsError::OperationNotPermitted)
     }
 
     pub fn new_root(fs: &Filesystem) -> Arc<Self> {
@@ -455,12 +586,17 @@ impl Mountpoint {
             source.mountpoint.device(),
             source.mountpoint.source.clone(),
             source.mountpoint.filesystem_state.clone(),
+            source.mountpoint.view.clone(),
+        );
+        result.inherited_options.store(
+            source.mountpoint.inherited_options.load(Ordering::Acquire) & !Self::LOCK_COVER,
+            Ordering::Release,
         );
         result.set_mount_options(source.mountpoint.mount_options());
         if recursive {
             let mut clones = Vec::new();
             Self::clone_children_from(&source.mountpoint, &result, true, Some(source), &mut clones);
-            Self::rebuild_cloned_relations(&clones);
+            Self::rebuild_cloned_relations(&clones, false);
         }
         result
     }
@@ -472,6 +608,11 @@ impl Mountpoint {
             source.device(),
             source.source.clone(),
             source.filesystem_state.clone(),
+            source.view.clone(),
+        );
+        result.inherited_options.store(
+            source.inherited_options.load(Ordering::Acquire),
+            Ordering::Release,
         );
         result.set_mount_options(source.mount_options());
         result
@@ -511,10 +652,8 @@ impl Mountpoint {
 
         for (key, child) in children {
             let location = child
-                .location
-                .lock()
-                .as_ref()
-                .map(|loc| Location::new(target.clone(), loc.entry.clone()));
+                .location()
+                .map(|loc| Location::new(target.clone(), loc.entry));
             let cloned = Self::clone_shallow(&child, location);
             clones.push((child.clone(), cloned.clone()));
             target.children.lock().insert(key, cloned.clone());
@@ -522,11 +661,11 @@ impl Mountpoint {
         }
     }
 
-    fn clone_tree_locked(self: &Arc<Self>) -> (Arc<Self>, MountCopies) {
+    fn clone_tree_locked(self: &Arc<Self>, shared_to_slave: bool) -> (Arc<Self>, MountCopies) {
         let result = Self::clone_shallow(self, None);
         let mut clones = vec![(self.clone(), result.clone())];
         Self::clone_children_from(self, &result, false, None, &mut clones);
-        Self::rebuild_cloned_relations(&clones);
+        Self::rebuild_cloned_relations(&clones, shared_to_slave);
         (result, clones)
     }
 
@@ -537,7 +676,7 @@ impl Mountpoint {
     /// to the clone.
     pub fn clone_tree(self: &Arc<Self>) -> Arc<Self> {
         let _topology = self.domain().topology.lock();
-        let (result, _) = self.clone_tree_locked();
+        let (result, _) = self.clone_tree_locked(false);
         self.domain().topology_changed();
         result
     }
@@ -553,11 +692,14 @@ impl Mountpoint {
 
     /// Returns the location in the parent mountpoint.
     pub fn location(&self) -> Option<Location> {
-        self.location.lock().clone()
+        self.location
+            .lock()
+            .as_ref()
+            .and_then(MountAttachment::location)
     }
 
     pub fn is_root(&self) -> bool {
-        self.location.lock().is_none()
+        self.location().is_none()
     }
 
     /// Pivot the mount tree: the old root (`self`) is detached and re-attached
@@ -623,11 +765,18 @@ impl Mountpoint {
             let namespaces = core::mem::take(&mut *self.namespaces.lock());
             for namespace in namespaces.iter().filter_map(Weak::upgrade) {
                 namespace.set_root(new_root_mp.clone());
+                topology.changed_namespace(namespace);
             }
             *new_root_mp.namespaces.lock() = namespaces;
         }
-        let previous_new = core::mem::replace(&mut *new_root_mp.location.lock(), old_parent);
-        let previous_old = self.location.lock().replace(put_old.clone());
+        let previous_new = core::mem::replace(
+            &mut *new_root_mp.location.lock(),
+            old_parent.map(MountAttachment::Attached),
+        );
+        let previous_old = self
+            .location
+            .lock()
+            .replace(MountAttachment::Attached(put_old.clone()));
         new_root_mp
             .children
             .lock()
@@ -713,9 +862,7 @@ impl Mountpoint {
         let mount_id = self.mount_id();
         // Root mount (location == None) is its own parent per Linux convention.
         let parent_id = self
-            .location
-            .lock()
-            .as_ref()
+            .location()
             .map_or(mount_id, |loc| loc.mountpoint().mount_id());
         result.push((mount_id, parent_id, self.clone()));
 
@@ -735,9 +882,23 @@ impl Mountpoint {
         self.filesystem_state.is_readonly()
     }
 
-    /// Updates the shared VFS superblock state, not a bind mount's local flags.
-    pub fn set_filesystem_readonly(&self, readonly: bool) {
-        self.filesystem_state.set_readonly(readonly);
+    /// Commits changes to the superblock after excluding conflicting writers.
+    /// The closure runs with writer admission blocked and may sleep. It must
+    /// leave its backend unchanged on error and must not acquire a writer here.
+    pub fn reconfigure_filesystem(
+        &self,
+        readonly: Option<bool>,
+        commit: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        self.filesystem_state.reconfigure(readonly, || {
+            if readonly == Some(true) && !self.is_filesystem_readonly() {
+                self.root.filesystem().check_remount_readonly()?;
+            }
+            if readonly == Some(false) && self.is_filesystem_readonly() {
+                self.root.filesystem().remount_read_write()?;
+            }
+            commit()
+        })
     }
 
     pub fn set_readonly(&self, readonly: bool) {
@@ -747,6 +908,33 @@ impl Mountpoint {
         } else {
             self.mount_options.fetch_and(!bit, Ordering::AcqRel);
         }
+    }
+
+    // Bits 4/5 are outside the MountOptions encoding (restrictions 0..3, atime 6/7).
+    const LOCK_ATIME: u8 = 1 << 4;
+    const LOCK_COVER: u8 = 1 << 5;
+
+    fn lock_inherited_options(&self, cover: bool) {
+        let lock = self.mount_options().encode()
+            | Self::LOCK_ATIME
+            | if cover { Self::LOCK_COVER } else { 0 };
+        self.inherited_options.store(lock, Ordering::Release);
+    }
+
+    fn permits_options(locked: u8, requested: MountOptions) -> bool {
+        let floor = MountOptions::decode(locked);
+        requested.flags.contains(floor.flags)
+            && (locked & Self::LOCK_ATIME == 0 || requested.atime == floor.atime)
+    }
+
+    /// Whether a change preserves the option floor captured at delegation.
+    pub fn permits_inherited_options(&self, requested: MountOptions) -> bool {
+        Self::permits_options(self.inherited_options.load(Ordering::Acquire), requested)
+    }
+
+    /// True when this mount covers an inherited object in a less privileged tree.
+    pub fn is_locked_cover(&self) -> bool {
+        self.inherited_options.load(Ordering::Acquire) & Self::LOCK_COVER != 0
     }
 
     /// Reads one consistent snapshot of this mount's options.
@@ -763,14 +951,36 @@ impl Mountpoint {
     /// Updates the options atomically. The closure may run again if a
     /// concurrent writer changes the options before publication.
     pub fn update_mount_options(&self, update: impl Fn(&mut MountOptions)) {
+        self.try_update_mount_options(|options| {
+            update(options);
+            Ok(())
+        })
+        .expect("infallible mount option update");
+    }
+
+    /// Validate and publish an option update against one consistent snapshot.
+    /// Rejected updates neither modify the mount nor notify observers.
+    pub fn try_update_mount_options(
+        &self,
+        update: impl Fn(&mut MountOptions) -> VfsResult<()>,
+    ) -> VfsResult<()> {
         let mut topology = TopologyUpdate::new(self.domain());
-        self.mount_options
-            .update(Ordering::AcqRel, Ordering::Acquire, |encoded| {
-                let mut options = MountOptions::decode(encoded);
-                update(&mut options);
-                options.encode()
-            });
+        let mut observed = self.mount_options.load(Ordering::Acquire);
+        loop {
+            let mut options = MountOptions::decode(observed);
+            update(&mut options)?;
+            match self.mount_options.compare_exchange_weak(
+                observed,
+                options.encode(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => observed = actual,
+            }
+        }
         topology.changed_at(self);
+        Ok(())
     }
 
     pub fn mark_expired(&self) -> bool {
@@ -804,7 +1014,7 @@ impl Mountpoint {
             current = location.parent();
         }
 
-        let Some(old_location) = self.location.lock().clone() else {
+        let Some(old_location) = self.location() else {
             return Err(VfsError::InvalidInput);
         };
 
@@ -820,7 +1030,7 @@ impl Mountpoint {
         };
         drop(replaced_child);
 
-        *self.location.lock() = Some(new_location.clone());
+        *self.location.lock() = Some(MountAttachment::Attached(new_location.clone()));
         topology.changed_at(old_location.mountpoint());
         self.domain().topology_changed();
         topology.changed_at(new_location.mountpoint());
@@ -836,7 +1046,7 @@ impl Mountpoint {
     pub fn attach_detached(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
         let mut topology = TopologyUpdate::new(self.domain());
-        if self.active_uses.lock().normally_unmounted || self.location.lock().is_some() {
+        if self.active_uses.lock().normally_unmounted || self.location().is_some() {
             return Err(VfsError::InvalidInput);
         }
         if new_location.is_mountpoint() {
@@ -856,7 +1066,7 @@ impl Mountpoint {
         }
 
         let destinations = Self::plan_child_propagation(new_location, self)?;
-        *self.location.lock() = Some(new_location.clone());
+        *self.location.lock() = Some(MountAttachment::Attached(new_location.clone()));
         new_location
             .mountpoint
             .children
@@ -928,24 +1138,27 @@ impl Location {
         self.entry.ptr_eq(&self.mountpoint.root)
     }
 
-    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        if self.is_readonly() {
+    /// Admits a mutation through this mount and excludes a conflicting read-only
+    /// superblock transition until the returned writer is released.
+    pub fn acquire_writer(&self) -> VfsResult<crate::FilesystemWriter> {
+        if self.mountpoint.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
+        self.mountpoint.filesystem_state.acquire_writer()
+    }
+
+    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        let _writer = self.acquire_writer()?;
         self.entry.update_metadata(update)
     }
 
     pub fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         self.entry.set_xattr(name, value, mode)
     }
 
     pub fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         self.entry.remove_xattr(name)
     }
 
@@ -958,9 +1171,7 @@ impl Location {
     pub fn name(&self) -> Cow<'_, str> {
         if self.is_root_of_mount() {
             self.mountpoint
-                .location
-                .lock()
-                .as_ref()
+                .location()
                 .map_or(Cow::Borrowed(""), |loc| Cow::Owned(loc.name().into_owned()))
         } else {
             Cow::Borrowed(self.entry.name())
@@ -1089,9 +1300,7 @@ impl Location {
     }
 
     pub fn create(&self, name: &str, spec: CreateSpec<'_>, attr: CreateAttr) -> VfsResult<Self> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         let entry = self.entry.as_dir()?.create(name, spec, attr)?;
         Ok(self.wrap(entry))
     }
@@ -1154,9 +1363,7 @@ impl Location {
     }
 
     pub fn link(&self, name: &str, node: &Self) -> VfsResult<Self> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         if !Arc::ptr_eq(&self.mountpoint, &node.mountpoint) {
             return Err(VfsError::CrossesDevices);
         }
@@ -1175,7 +1382,8 @@ impl Location {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
-        if self.is_readonly() || dst_dir.is_readonly() {
+        let _writer = self.acquire_writer()?;
+        if dst_dir.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         if !Arc::ptr_eq(&self.mountpoint, &dst_dir.mountpoint) {
@@ -1210,9 +1418,7 @@ impl Location {
     }
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         self.entry.as_dir()?.unlink(name, is_dir)
     }
 
@@ -1227,9 +1433,9 @@ impl Location {
         name: &str,
         options: &OpenOptions,
     ) -> VfsResult<(Location, bool)> {
-        if self.is_readonly() && (options.create || options.create_new) {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = (options.create || options.create_new)
+            .then(|| self.acquire_writer())
+            .transpose()?;
         let opened = self.entry.as_dir()?.open_file_with_status(name, options)?;
         Ok((self.wrap(opened.0).resolve_mountpoint(), opened.1))
     }
@@ -1281,7 +1487,26 @@ impl Location {
         source: &str,
         options: MountOptions,
     ) -> VfsResult<Arc<Mountpoint>> {
-        self.mount_with_device_options(fs, fs.anonymous_device(), source, options)
+        self.mount_with_device_options(fs, fs.anonymous_device(), source, options, None)
+    }
+
+    /// Publishes only if a complete, sufficiently permissive instance of this
+    /// filesystem type is visible from the supplied namespace and process root.
+    pub fn mount_from_visible_source(
+        &self,
+        fs: &Filesystem,
+        source: &str,
+        options: MountOptions,
+        namespace: &MountNamespace,
+        process_root: &Location,
+    ) -> VfsResult<Arc<Mountpoint>> {
+        self.mount_with_device_options(
+            fs,
+            fs.anonymous_device(),
+            source,
+            options,
+            Some((namespace, process_root)),
+        )
     }
 
     /// Mounts a filesystem with an explicitly selected device number and
@@ -1294,7 +1519,7 @@ impl Location {
     ) -> VfsResult<Arc<Mountpoint>> {
         let mut options = MountOptions::default();
         options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
-        self.mount_with_device_options(fs, device, source, options)
+        self.mount_with_device_options(fs, device, source, options, None)
     }
 
     fn mount_with_device_options(
@@ -1303,6 +1528,7 @@ impl Location {
         device: u64,
         source: &str,
         options: MountOptions,
+        visible_source: Option<(&MountNamespace, &Location)>,
     ) -> VfsResult<Arc<Mountpoint>> {
         if !Arc::ptr_eq(self.mountpoint.domain(), &fs.mount_state.domain) {
             return Err(VfsError::CrossesDevices);
@@ -1312,6 +1538,12 @@ impl Location {
         let result = Mountpoint::new_with_device_source(fs, Some(self.clone()), device, source);
         result.set_mount_options(options);
         let mut topology = TopologyUpdate::new(self.mountpoint.domain());
+        if let Some((namespace, root)) = visible_source {
+            if !namespace.contains_mountpoint(self.mountpoint()) {
+                return Err(VfsError::OperationNotPermitted);
+            }
+            result.inherit_visible_options_locked(namespace, root)?;
+        }
         self.check_is_dir()?;
         let destinations = Mountpoint::plan_child_propagation(self, &result)?;
         {
@@ -1949,6 +2181,49 @@ mod tests {
     }
 
     #[test]
+    fn last_namespace_releases_its_tree_but_not_a_pinned_mount() {
+        let filesystem = mock_filesystem();
+        let original =
+            MountNamespace::from_location(&Mountpoint::new_root(&filesystem).root_location());
+        let private = original.clone_namespace();
+        let private_root = private.root_mount();
+        let target = Location::new(
+            private_root.clone(),
+            make_child_dir_entry(Some(private_root.root_location().entry().clone()), "child"),
+        );
+        let child = target.mount(&filesystem).unwrap();
+        let cover_site = Location::new(
+            child.clone(),
+            make_child_dir_entry(Some(child.root.clone()), "covered"),
+        );
+        let cover = cover_site.mount(&filesystem).unwrap();
+        cover.lock_inherited_options(true);
+        let covered = Arc::downgrade(&cover);
+        drop((cover_site, cover));
+        let pinned = PinnedLocation::new(child.root_location()).unwrap();
+        let alias = MountNamespace::from_location(&pinned);
+        let root_reference = Arc::downgrade(&private_root);
+        let child_reference = Arc::downgrade(&child);
+        drop((target, child, private_root, private));
+        assert_eq!(alias.root_mount().children().len(), 1);
+        drop(alias);
+        assert!(root_reference.upgrade().is_none());
+        assert!(pinned.mountpoint().location().is_none());
+        assert!(pinned.is_root_of_mount());
+        let cover = covered
+            .upgrade()
+            .expect("pinned directory retains its locked cover");
+        assert!(Arc::ptr_eq(
+            cover.location().unwrap().mountpoint(),
+            pinned.mountpoint()
+        ));
+        drop((cover, pinned));
+        assert!(covered.upgrade().is_none());
+        assert!(child_reference.upgrade().is_none());
+        assert!(original.root_mount().children().is_empty());
+    }
+
+    #[test]
     fn bind_and_namespace_clone_preserve_mount_source() {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root_with_source(&fs, "/dev/vda");
@@ -2294,6 +2569,35 @@ mod tests {
     }
 
     #[test]
+    fn mounts_of_the_same_cached_root_release_their_view_leases_independently() {
+        use crate::tree::{DirSchema, SimpleDir, SimpleFs};
+
+        let fs = SimpleFs::new_with(&VfsDomain::new(), "shared".into(), 0, |fs| {
+            SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
+        });
+        let root = fs.root_dir();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mount = || {
+            let lease = Arc::new(LifetimeGuard(drops.clone()));
+            let view = fs.clone().with_mount_root(root.clone(), lease).unwrap();
+            Mountpoint::new_root(&view)
+        };
+        let first = mount();
+        let second = mount();
+        let bind = Mountpoint::bind(&first.root_location(), None, false);
+        let copy = Mountpoint::clone_shallow(&bind, None);
+
+        drop(second);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(first);
+        drop(bind);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(copy);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(fs.root_dir().ptr_eq(&root));
+    }
+
+    #[test]
     fn detach_retains_the_filesystem_lease_until_the_last_mount_reference() {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root(&fs);
@@ -2383,10 +2687,13 @@ mod tests {
 
         let cloned_master = Mountpoint::clone_shallow(&master, None);
         let cloned_slave = Mountpoint::clone_shallow(&slave, None);
-        Mountpoint::rebuild_cloned_relations(&[
-            (slave, cloned_slave.clone()),
-            (master, cloned_master.clone()),
-        ]);
+        Mountpoint::rebuild_cloned_relations(
+            &[
+                (slave, cloned_slave.clone()),
+                (master, cloned_master.clone()),
+            ],
+            false,
+        );
 
         assert!(
             cloned_master

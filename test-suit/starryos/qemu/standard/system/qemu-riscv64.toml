@@ -1,7 +1,7 @@
 args = [
     "-nographic",
     "-m",
-    "512M",
+    "768M",
     "-cpu",
     "rv64",
     "-smp",

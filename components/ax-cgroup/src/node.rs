@@ -13,6 +13,24 @@ const NESTED_CHILDREN_LOCK_SUBCLASS: u32 = 1;
 const PIDS_CONTROLLER: &[&str] = &["pids"];
 const NO_CONTROLLERS: &[&str] = &[];
 
+/// Discretionary permissions of the persistent cgroup.procs interface.
+#[derive(Clone, Copy, Debug)]
+pub struct ProcsAccess {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+}
+
+impl ProcsAccess {
+    fn new(uid: u32, gid: u32) -> Self {
+        Self {
+            uid,
+            gid,
+            mode: 0o644,
+        }
+    }
+}
+
 /// A stable node in the cgroup v2 hierarchy.
 pub struct CgroupNode {
     id: u64,
@@ -20,6 +38,7 @@ pub struct CgroupNode {
     parent: Option<Weak<Self>>,
     children: RawSpinLock<BTreeMap<String, Arc<Self>>>,
     members: RawSpinLock<BTreeSet<ProcessId>>,
+    procs_access: RawSpinLock<ProcsAccess>,
     pids: PidsState,
     pids_enabled_for_children: AtomicBool,
     pins: AtomicUsize,
@@ -38,6 +57,7 @@ impl CgroupNode {
             parent: None,
             children: RawSpinLock::new(BTreeMap::new()),
             members: RawSpinLock::new(BTreeSet::new()),
+            procs_access: RawSpinLock::new(ProcsAccess::new(0, 0)),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
             pins: AtomicUsize::new(0),
@@ -130,8 +150,35 @@ impl CgroupNode {
         self.pids.set_maximum(data)
     }
 
+    /// Return the cgroup.procs inode permissions shared by every mounted view.
+    pub fn procs_access(&self) -> ProcsAccess {
+        *self.procs_access.lock_irqsave()
+    }
+
+    /// Update only the requested cgroup.procs ownership and mode under one lock.
+    pub fn update_procs_access(&self, owner: Option<(u32, u32)>, mode: Option<u16>) {
+        let mut access = self.procs_access.lock_irqsave();
+        if let Some((uid, gid)) = owner {
+            access.uid = uid;
+            access.gid = gid;
+        }
+        if let Some(mode) = mode {
+            access.mode = mode;
+        }
+    }
+
     /// Create a direct child.
     pub fn create_child(self: &Arc<Self>, name: &str) -> CgroupResult<Arc<Self>> {
+        self.create_child_owned(name, 0, 0)
+    }
+
+    /// Create a direct child with cgroup.procs owned by the creating filesystem credentials.
+    pub fn create_child_owned(
+        self: &Arc<Self>,
+        name: &str,
+        uid: u32,
+        gid: u32,
+    ) -> CgroupResult<Arc<Self>> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(CgroupError::InvalidInput);
         }
@@ -146,6 +193,7 @@ impl CgroupNode {
             parent: Some(Arc::downgrade(self)),
             children: RawSpinLock::new(BTreeMap::new()),
             members: RawSpinLock::new(BTreeSet::new()),
+            procs_access: RawSpinLock::new(ProcsAccess::new(uid, gid)),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
             pins: AtomicUsize::new(0),

@@ -24,14 +24,7 @@ pub(crate) struct PosixCredPolicy<'a>(pub(crate) &'a Cred);
 
 impl PosixCredPolicy<'_> {
     fn mode_for(&self, metadata: &Metadata) -> NodePermission {
-        let cred = self.0;
-        let shift = if cred.fsuid == metadata.uid {
-            6
-        } else if cred.fsgid == metadata.gid || cred.groups.contains(&metadata.gid) {
-            3
-        } else {
-            0
-        };
+        let shift = self.0.permission_class_shift(metadata.uid, metadata.gid);
         NodePermission::from_bits_truncate(metadata.mode.bits() >> shift)
     }
 }

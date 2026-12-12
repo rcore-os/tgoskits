@@ -8,24 +8,6 @@
   expectPass ? true,
 }:
 let
-  successPattern =
-    "(?s:"
-    + builtins.concatStringsSep ".*" [
-      "STARRY_NIXOS_PHASE=pid1"
-      "STARRY_NIXOS_PHASE=activation"
-      "STARRY_NIXOS_PHASE=systemd"
-      "STARRY_NIXOS_PHASE=marker"
-      "STARRY_NIXOS_SYSTEM_PASSED"
-    ]
-    + ")";
-  failurePatterns = [
-    "(?i:\\bpanic(?:ked)?\\b)"
-    "(?i:\\bfatal\\b)"
-    "(?m:^.*(?:starry-nixos-)?marker\\.service: Failed with result)"
-    "(?m:^Failed to start Verify the StarryNixOS stage-2 baseline\\.?$)"
-    "(?m:^STARRY_NIXOS_SYSTEM_FAILED:)"
-  ];
-  terminalPattern = "STARRY_NIXOS_SYSTEM_PASSED|" + builtins.concatStringsSep "|" failurePatterns;
   starryMachinePath = builtins.toJSON (toString starryMachine);
   launcherJson = builtins.toJSON launcher;
   machineName = "starry-nixos-${caseName}";
@@ -53,7 +35,7 @@ let
 
     console, terminal_seen, qemu_exited = wait_for_console_evidence(
         machine,
-        ${builtins.toJSON terminalPattern},
+        starry_machine.BOOT_TERMINAL_PATTERN,
         deadline=time.monotonic() + 300,
     )
     evaluate_boot_console(console, terminal_seen=terminal_seen, qemu_exited=qemu_exited)
@@ -74,7 +56,7 @@ let
     global_deadline = time.monotonic() + 300
     console, terminal_seen, qemu_exited = wait_for_console_evidence(
         machine,
-        ${builtins.toJSON terminalPattern},
+        starry_machine.BOOT_TERMINAL_PATTERN,
         deadline=min(time.monotonic() + 300, global_deadline),
     )
     evaluate_boot_console(console, terminal_seen=terminal_seen, qemu_exited=qemu_exited)
@@ -128,19 +110,14 @@ let
       unsupportedScript;
 in
 {
-  patterns = {
-    inherit failurePatterns successPattern terminalPattern;
+  name = machineName;
+  nodes = { };
+  requiredFeatures = {
+    kvm = false;
+    devnet = false;
+    nixos-test = false;
   };
-  contract = {
-    name = machineName;
-    nodes = { };
-    requiredFeatures = {
-      kvm = false;
-      devnet = false;
-      nixos-test = false;
-    };
-    enableOCR = false;
-    globalTimeout = 300;
-    inherit testScript;
-  };
+  enableOCR = false;
+  globalTimeout = 300;
+  inherit testScript;
 }

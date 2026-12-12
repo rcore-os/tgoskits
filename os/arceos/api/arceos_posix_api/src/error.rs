@@ -121,6 +121,7 @@ fn io_error_to_errno(error: IoError) -> Errno {
 fn vfs_error_to_errno(error: VfsError) -> Errno {
     match error {
         VfsError::AlreadyExists => Errno::EEXIST,
+        VfsError::ArgumentListTooLong => Errno::E2BIG,
         VfsError::BadAddress | VfsError::BadState => Errno::EFAULT,
         VfsError::BadFileDescriptor => Errno::EBADF,
         VfsError::CrossesDevices => Errno::EXDEV,

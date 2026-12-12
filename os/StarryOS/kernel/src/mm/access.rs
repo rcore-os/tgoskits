@@ -1059,13 +1059,25 @@ impl Read for VmBytes<'_> {
     /// Reads bytes from the VM's memory into the provided buffer.
     fn read(&mut self, buf: &mut [u8]) -> ax_io::Result<usize> {
         let len = self.len.min(buf.len());
-        vm_read_slice(self.task, self.ptr, unsafe {
-            transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buf[..len])
-        })
-        .map_err(vm_error_to_io_error)?;
-        self.ptr = self.ptr.wrapping_add(len);
-        self.len -= len;
-        Ok(len)
+        // A later source fault must not discard the readable prefix of a write.
+        let mut copied = 0;
+        while copied < len {
+            let chunk = (PAGE_SIZE_4K - (self.ptr as usize % PAGE_SIZE_4K)).min(len - copied);
+            // SAFETY: the destination is exclusively borrowed and holds bytes.
+            let dst = unsafe {
+                transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buf[copied..copied + chunk])
+            };
+            if let Err(err) = vm_read_slice(self.task, self.ptr, dst) {
+                if copied == 0 {
+                    return Err(vm_error_to_io_error(err));
+                }
+                break;
+            }
+            self.ptr = self.ptr.wrapping_add(chunk);
+            self.len -= chunk;
+            copied += chunk;
+        }
+        Ok(copied)
     }
 }
 

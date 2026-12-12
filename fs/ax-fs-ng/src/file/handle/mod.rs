@@ -224,9 +224,9 @@ impl File {
             if !self.location().node_type().is_device()
                 && let Ok(f) = self.access(FileFlags::APPEND)
             {
-                let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+                let (written, next) = f.append_from(*pos, src).map_err(vfs_error_to_io_error)?;
                 if written != 0 {
-                    *pos = new_size;
+                    *pos = next;
                 }
                 Ok(written)
             } else {

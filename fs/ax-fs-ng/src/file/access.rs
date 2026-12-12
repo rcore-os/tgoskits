@@ -10,14 +10,17 @@ use crate::os::sync::Mutex;
 /// a mapping. The last owner releases write access, including on failed opens.
 pub struct WriteAccess {
     _lease: AccessLease,
+    _writer: axfs_ng_vfs::FilesystemWriter,
 }
 
 impl WriteAccess {
     /// Acquires write access, failing with `TextFileBusy` if execution holds it.
     /// Acquisition and destruction may block on the access registry mutex.
     pub fn acquire(location: Location) -> VfsResult<Self> {
+        let writer = location.acquire_writer()?;
         Ok(Self {
             _lease: AccessLease::acquire(location, AccessKind::Write)?,
+            _writer: writer,
         })
     }
 }

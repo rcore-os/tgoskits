@@ -12,8 +12,8 @@ use linux_raw_sys::general::CAP_SYS_RAWIO;
 use linux_raw_sys::general::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_IPC_LOCK, CAP_KILL,
     CAP_LAST_CAP, CAP_MKNOD, CAP_NET_RAW, CAP_PERFMON, CAP_SETGID, CAP_SETPCAP, CAP_SETUID,
-    CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE, CAP_SYS_PTRACE, CAP_SYS_RESOURCE,
-    CAP_SYS_TIME,
+    CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE, CAP_SYS_PTRACE,
+    CAP_SYS_RESOURCE, CAP_SYS_TIME,
 };
 
 const CAP_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
@@ -315,6 +315,16 @@ impl Cred {
         self.fsgid == gid || self.groups.contains(&gid)
     }
 
+    /// Selects the Unix mode class used by this filesystem credential.
+    pub(crate) fn permission_class_shift(&self, uid: u32, gid: u32) -> u32 {
+        if self.fsuid == uid {
+            6
+        } else if self.in_group(gid) {
+            3
+        } else {
+            0
+        }
+    }
     /// Return the per-credential `PR_SET_KEEPCAPS` state.
     pub fn keep_capabilities(&self) -> bool {
         self.keep_capabilities

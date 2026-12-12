@@ -19,7 +19,8 @@
 #define STACK_SIZE (1024 * 1024)
 
 #define GLOBAL_MOUNT "/tmp/cgroup-ns-global"
-#define VIEW_MOUNT "/tmp/cgroup-ns-view"
+#define VIEW_PARENT "/tmp"
+#define VIEW_MOUNT VIEW_PARENT "/cgroup-ns-view"
 #define LIFETIME_MOUNT "/tmp/cgroup-ns-lifetime-view"
 #define PARENT_GROUP GLOBAL_MOUNT "/parent"
 #define CHILD_GROUP PARENT_GROUP "/child"
@@ -268,18 +269,17 @@ static void test_mount_view(void)
 {
     mount_cgroup2(VIEW_MOUNT);
 
-    struct stat root;
-    struct stat parent;
-    require_true(stat(VIEW_MOUNT "/child", &root) == 0,
+    struct stat entry, parent;
+    require_true(stat(VIEW_MOUNT "/child", &entry) == 0,
                  "namespace-rooted mount exposes descendants");
-    require_true(stat(VIEW_MOUNT "/sibling", &root) == -1 && errno == ENOENT,
+    require_true(stat(VIEW_MOUNT "/sibling", &entry) == -1 && errno == ENOENT,
                  "namespace-rooted mount hides global siblings");
-    if (stat(VIEW_MOUNT, &root) != 0 ||
+    if (stat(VIEW_PARENT, &entry) != 0 ||
         stat(VIEW_MOUNT "/..", &parent) != 0) {
-        fail("stat cgroup mount root");
+        fail("stat cgroup mountpoint parent");
     }
-    require_true(root.st_ino == parent.st_ino,
-                 "dotdot at cgroup namespace root cannot escape");
+    require_true(entry.st_dev == parent.st_dev && entry.st_ino == parent.st_ino,
+                 "dotdot at the mount root reaches the mountpoint parent");
 }
 
 static void test_setns_preserves_membership(int parent_nsfd)
