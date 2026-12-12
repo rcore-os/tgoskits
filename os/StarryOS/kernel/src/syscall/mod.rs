@@ -929,7 +929,7 @@ pub fn handle_syscall(
         Sysno::munlock => sys_munlock(current, uctx.arg0(), uctx.arg1() as _),
 
         // task info
-        Sysno::getpid => sys_getpid(current),
+        Sysno::getpid => Ok(sys_getpid(current)),
         Sysno::getppid => sys_getppid(current),
         Sysno::gettid => sys_gettid(current),
         Sysno::getrusage => sys_getrusage(current, uctx.arg0() as _, uctx.arg1() as _),
