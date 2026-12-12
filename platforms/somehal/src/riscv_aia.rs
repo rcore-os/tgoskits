@@ -58,6 +58,36 @@ impl<'a> AplicMsiRoutes<'a> {
             .ok_or(IrqError::InvalidCpu)?;
         MsiTarget::new(*hart, self.identity_for(source)?).map_err(|_| IrqError::InvalidCpu)
     }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn plan_guest(
+        &self,
+        sources: &[(u32, Option<Trigger>)],
+        target_cpu: usize,
+    ) -> Result<GuestRoutePlan, IrqError> {
+        if sources.len() > self.usable_sources {
+            return Err(IrqError::InvalidIrq);
+        }
+        let affinity = IrqAffinity::Fixed { cpu_id: target_cpu };
+        let mut routes = Vec::new();
+        routes
+            .try_reserve_exact(sources.len())
+            .map_err(|_| IrqError::NoMemory)?;
+        for &(source, trigger) in sources {
+            let source = self.checked_source(HwIrq(source))?;
+            let mode = source_mode(trigger.ok_or(IrqError::Unsupported)?)?;
+            routes.push((
+                source,
+                SourceConfig { mode, affinity },
+                self.target(source, affinity)?,
+            ));
+        }
+        routes.sort_unstable_by_key(|(source, ..)| source.get());
+        if routes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(IrqError::InvalidIrq);
+        }
+        Ok(GuestRoutePlan(routes))
+    }
 }
 
 fn logical_cpu(affinity: IrqAffinity) -> usize {
@@ -93,9 +123,33 @@ impl SourceState {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+pub(crate) struct GuestRoutePlan(Vec<(AplicSource, SourceConfig, MsiTarget)>);
+
+#[cfg(target_arch = "riscv64")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GuestSource {
+    #[default]
+    Free,
+    Active,
+    Deferred,
+    Retired {
+        deferred: bool,
+    },
+}
+
+#[cfg(target_arch = "riscv64")]
+#[derive(Clone, Copy, Default)]
+struct SourceOwner {
+    host_actions: usize,
+    guest: GuestSource,
+}
+
 pub(crate) struct AplicState<'a> {
     registers: Aplic<'a>,
     sources: Vec<SourceState>,
+    #[cfg(target_arch = "riscv64")]
+    owners: Vec<SourceOwner>,
 }
 
 impl<'a> AplicState<'a> {
@@ -107,6 +161,8 @@ impl<'a> AplicState<'a> {
         Self {
             registers,
             sources: vec![SourceState::Unconfigured(default); usable_sources + 1],
+            #[cfg(target_arch = "riscv64")]
+            owners: vec![SourceOwner::default(); usable_sources + 1],
         }
     }
 
@@ -261,12 +317,176 @@ impl<'a> AplicState<'a> {
     }
 
     pub(crate) fn complete(&mut self, source: AplicSource) {
+        #[cfg(target_arch = "riscv64")]
+        if matches!(
+            self.owners[source.get() as usize].guest,
+            GuestSource::Deferred | GuestSource::Retired { .. }
+        ) {
+            return;
+        }
         if let SourceState::Enabled(config) | SourceState::Masked(config) =
             self.sources[source.get() as usize]
         {
             self.resample_level(source, config.mode)
                 .expect("enabled source already passed hardware configuration");
         }
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn guest_mmio_fence() {
+    // SAFETY: orders software ownership publication and device accesses
+    // without touching registers or changing privilege.
+    unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
+}
+
+#[cfg(target_arch = "riscv64")]
+impl AplicState<'_> {
+    fn check_host(&self, source: AplicSource) -> Result<(), IrqError> {
+        if self.owners[source.get() as usize].guest != GuestSource::Free {
+            return Err(IrqError::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn claim_host(&mut self, source: AplicSource) -> Result<(), IrqError> {
+        self.check_host(source)?;
+        let actions = &mut self.owners[source.get() as usize].host_actions;
+        *actions = actions.checked_add(1).ok_or(IrqError::Busy)?;
+        Ok(())
+    }
+
+    pub(crate) fn release_host(&mut self, source: AplicSource) {
+        let actions = &mut self.owners[source.get() as usize].host_actions;
+        *actions = actions.checked_sub(1).expect("reserved host APLIC source");
+    }
+
+    pub(crate) fn configure_host(
+        &mut self,
+        routes: &AplicMsiRoutes<'_>,
+        source: AplicSource,
+        trigger: Option<Trigger>,
+    ) -> Result<(), IrqError> {
+        self.check_host(source)?;
+        self.configure(routes, source, trigger)
+    }
+
+    pub(crate) fn set_host_affinity(
+        &mut self,
+        routes: &AplicMsiRoutes<'_>,
+        source: AplicSource,
+        affinity: IrqAffinity,
+    ) -> Result<(), IrqError> {
+        self.check_host(source)?;
+        self.set_affinity(routes, source, affinity)
+    }
+
+    pub(crate) fn enable_host_target_cpu(
+        &self,
+        source: AplicSource,
+    ) -> Result<Option<usize>, IrqError> {
+        self.check_host(source)?;
+        Ok(self.enable_target_cpu(source))
+    }
+
+    pub(crate) fn enable_host(
+        &mut self,
+        routes: &AplicMsiRoutes<'_>,
+        source: AplicSource,
+    ) -> Result<(), IrqError> {
+        self.check_host(source)?;
+        self.enable(routes, source)
+    }
+
+    pub(crate) fn disable_host(&mut self, source: AplicSource) -> Result<(), IrqError> {
+        self.check_host(source)?;
+        self.disable(source);
+        Ok(())
+    }
+
+    pub(crate) fn activate_guest(&mut self, plan: &GuestRoutePlan) -> Result<(), IrqError> {
+        for &(source, ..) in &plan.0 {
+            let index = source.get() as usize;
+            self.check_host(source)?;
+            if self.owners[index].host_actions != 0
+                || !matches!(self.sources[index], SourceState::Unconfigured(_))
+            {
+                return Err(IrqError::Busy);
+            }
+        }
+        // Check all WARL writes while delivery remains masked. Keep the old
+        // software configuration until the entire batch has been accepted.
+        for (position, &(source, config, target)) in plan.0.iter().enumerate() {
+            let original = self.sources[source.get() as usize].config();
+            if let Err(error) = self.write_config(source, config, target) {
+                self.sources[source.get() as usize] = SourceState::Unconfigured(original);
+                for &(source, ..) in &plan.0[..position] {
+                    self.invalidate_config(source, self.sources[source.get() as usize].config());
+                }
+                return Err(error);
+            }
+        }
+        for &(source, config, _) in &plan.0 {
+            let index = source.get() as usize;
+            self.owners[index].guest = GuestSource::Active;
+            self.sources[index] = SourceState::Enabled(config);
+        }
+        guest_mmio_fence();
+        for &(source, ..) in &plan.0 {
+            self.registers
+                .set_enabled(source, true)
+                .expect("configured APLIC source");
+        }
+        guest_mmio_fence();
+        Ok(())
+    }
+
+    pub(crate) fn defer_guest(&mut self, source: AplicSource) -> bool {
+        let index = source.get() as usize;
+        if self.owners[index].guest != GuestSource::Active {
+            return false;
+        }
+        self.disable(source);
+        guest_mmio_fence();
+        self.owners[index].guest = GuestSource::Deferred;
+        true
+    }
+
+    pub(crate) fn finish_guest(&mut self, source: AplicSource) -> bool {
+        let index = source.get() as usize;
+        match self.owners[index].guest {
+            GuestSource::Retired { deferred: true } => {
+                self.owners[index].guest = GuestSource::Retired { deferred: false };
+            }
+            GuestSource::Deferred => {
+                let config = self.sources[index].config();
+                self.resample_level(source, config.mode)
+                    .expect("configured APLIC source");
+                self.owners[index].guest = GuestSource::Active;
+                self.sources[index] = SourceState::Enabled(config);
+                guest_mmio_fence();
+                self.registers
+                    .set_enabled(source, true)
+                    .expect("configured APLIC source");
+                guest_mmio_fence();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn retire_guest(&mut self, source: AplicSource) -> Result<(), IrqError> {
+        let index = source.get() as usize;
+        let deferred = match self.owners[index].guest {
+            GuestSource::Active => false,
+            GuestSource::Deferred => true,
+            GuestSource::Retired { .. } => return Ok(()),
+            GuestSource::Free => return Err(IrqError::Busy),
+        };
+        self.disable(source);
+        guest_mmio_fence();
+        self.owners[index].guest = GuestSource::Retired { deferred };
+        Ok(())
     }
 }
 

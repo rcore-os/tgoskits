@@ -28,6 +28,7 @@ pub(crate) mod pci;
 mod policy;
 mod print;
 mod references;
+mod registers;
 mod reserved;
 pub(crate) mod serial;
 pub(crate) mod timer;
@@ -82,7 +83,12 @@ pub fn prepare_dtb_guest(
     }
 
     let guest_dtb = build_guest_dtb(vm_config, vm_create_config, provided_dtb, host_fdt_bytes)?;
-    enrich_guest_config(vm_config, vm_create_config, guest_dtb.as_ref())?;
+    enrich_guest_config(
+        vm_config,
+        vm_create_config,
+        guest_dtb.as_ref(),
+        host_fdt_bytes,
+    )?;
     Ok(guest_dtb)
 }
 
@@ -328,6 +334,19 @@ fn build_guest_dtb(
             let host_fdt = parse_host_fdt(host_bytes)?;
             set_phys_cpu_sets(vm_config, &host_fdt, vm_create_config)?;
             info!("VM[{}] found DTB, parsing...", vm_config.id());
+            if vm_config.uses_passthrough_address_space() {
+                // Physical holes belong to the host, even when the supplied
+                // firmware omits a controller or selects a different console.
+                if cfg!(target_arch = "riscv64") {
+                    reserve_excluded_device_ranges(vm_config, vm_create_config, host_bytes)?;
+                } else {
+                    parser::reserve_host_interrupt_controllers(
+                        vm_config,
+                        vm_create_config,
+                        &host_fdt,
+                    )?;
+                }
+            }
             reserve_excluded_device_ranges(vm_config, vm_create_config, &provided)?;
             update_provided_fdt(&provided, Some(host_bytes), vm_create_config)
                 .map(GuestDtbImage::new)
@@ -392,6 +411,7 @@ fn enrich_guest_config(
     vm_config: &mut AxVMConfig,
     vm_create_config: &mut GuestConfig,
     guest_dtb: Option<&GuestDtbImage>,
+    host_dtb: Option<&[u8]>,
 ) -> AxVmResult {
     let Some(dtb) = guest_dtb.map(GuestDtbImage::as_bytes) else {
         clear_unresolved_dtb_config(vm_config, vm_create_config);
@@ -401,8 +421,17 @@ fn enrich_guest_config(
     parse_reserved_memory_regions(vm_create_config, dtb)?;
     // Interrupt discovery needs the original FDT selectors. Address resolution
     // replaces them with MMIO mappings whose names need not be node paths.
-    parse_vm_interrupt(vm_config, vm_create_config, dtb)?;
-    parse_passthrough_devices_address(vm_config, vm_create_config, dtb)
+    parse_vm_interrupt(vm_config, vm_create_config, dtb, host_dtb)?;
+    if cfg!(target_arch = "riscv64")
+        && host_dtb.is_none()
+        && !vm_config.pass_through_irqs().is_empty()
+    {
+        return Err(crate::AxVmError::invalid_config(
+            "RISC-V physical interrupt passthrough requires the host DTB",
+        ));
+    }
+    let mmio_host_dtb = host_dtb.filter(|_| cfg!(target_arch = "riscv64"));
+    parse_passthrough_devices_address(vm_config, vm_create_config, dtb, mmio_host_dtb)
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -492,11 +521,9 @@ mod tests {
         assert_eq!(config.serial_profile(), original);
     }
 
-    /// Builds a supplied firmware DTB whose console is a PL011 in a window the
-    /// machine does not use by default, so an adopting path would replace the
-    /// serial profile.
+    /// Builds a supplied DTB with a console outside the machine's default window.
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    fn supplied_pl011_firmware() -> Vec<u8> {
+    fn supplied_console_firmware() -> Vec<u8> {
         use fdt_edit::{Node, Property};
         use fdt_raw::RegInfo;
 
@@ -521,32 +548,61 @@ mod tests {
         tree.set_property(root, prop_u32("#size-cells", 2)).unwrap();
         tree.set_property(root, prop_u32("interrupt-parent", 7))
             .unwrap();
-        let gic = tree.add_node(root, Node::new("intc@8000000"));
-        tree.set_property(gic, prop_string("compatible", "arm,gic-v3"))
+        let (name, compatible, interrupts, regs): (_, _, &[u32], &[RegInfo]) =
+            if cfg!(target_arch = "riscv64") {
+                (
+                    "interrupt-controller@c000000",
+                    "riscv,plic0",
+                    &[5],
+                    &[RegInfo::new(0x0c00_0000, Some(0x400_0000))],
+                )
+            } else {
+                (
+                    "intc@8000000",
+                    "arm,gic-v3",
+                    &[0, 1, 4],
+                    &[
+                        RegInfo::new(0x0800_0000, Some(0x1_0000)),
+                        RegInfo::new(0x080a_0000, Some(0xf6_0000)),
+                    ],
+                )
+            };
+        let controller = tree.add_node(root, Node::new(name));
+        tree.set_property(controller, prop_string("compatible", compatible))
             .unwrap();
-        tree.set_property(gic, Property::new("interrupt-controller", std::vec![]))
-            .unwrap();
-        tree.set_property(gic, prop_u32("#interrupt-cells", 3))
-            .unwrap();
-        tree.set_property(gic, prop_u32("phandle", 7)).unwrap();
-        tree.inner_mut().view_typed_mut(gic).unwrap().set_regs(&[
-            RegInfo::new(0x0800_0000, Some(0x1_0000)),
-            RegInfo::new(0x080a_0000, Some(0xf6_0000)),
-        ]);
-        let serial = tree.add_node(root, Node::new("pl011@fe000000"));
         tree.set_property(
-            serial,
-            Property::new("compatible", b"arm,pl011\0arm,primecell\0".to_vec()),
+            controller,
+            Property::new("interrupt-controller", std::vec![]),
         )
         .unwrap();
+        tree.set_property(
+            controller,
+            prop_u32("#interrupt-cells", interrupts.len() as u32),
+        )
+        .unwrap();
+        tree.set_property(controller, prop_u32("phandle", 7))
+            .unwrap();
+        tree.inner_mut()
+            .view_typed_mut(controller)
+            .unwrap()
+            .set_regs(regs);
+
+        let compatible = if cfg!(target_arch = "riscv64") {
+            "ns16550a"
+        } else {
+            "arm,pl011"
+        };
+        let serial = tree.add_node(root, Node::new("serial@fe000000"));
+        tree.set_property(serial, prop_string("compatible", compatible))
+            .unwrap();
         tree.inner_mut()
             .view_typed_mut(serial)
             .unwrap()
             .set_regs(&[RegInfo::new(0xfe00_0000, Some(0x1000))]);
-        tree.set_property(serial, prop_u32_list("interrupts", &[0, 1, 4]))
+        tree.set_property(serial, prop_u32_list("interrupts", interrupts))
             .unwrap();
         let chosen = tree.ensure_path("/chosen").unwrap();
-        tree.set_property(chosen, prop_string("stdout-path", "/pl011@fe000000"))
+        tree.set_property(chosen, prop_string("stdout-path", "/serial@fe000000"))
             .unwrap();
         tree.finish()
     }
@@ -556,7 +612,7 @@ mod tests {
     fn explicit_console0_keeps_the_machine_serial_profile() {
         use axvmconfig::VirtualDeviceRequest;
 
-        let supplied = supplied_pl011_firmware();
+        let supplied = supplied_console_firmware();
         let request = || VirtualDeviceRequest {
             id: String::from("console0"),
             model: String::from("mmio-serial"),
@@ -569,10 +625,10 @@ mod tests {
                 ..Default::default()
             })
         };
-        // The fixture's own GIC geometry doubles as the per-VM baseline, so this
-        // test isolates console priority rather than controller layout.
+        // Use the fixture's controller geometry as the per-VM baseline.
         let supplied_fdt = fdt_edit::Fdt::from_bytes(&supplied).unwrap();
         let baseline_gic = super::interrupt::host_gic_profile(&supplied_fdt).unwrap();
+        let baseline_plic = super::interrupt::host_plic_profile(&supplied_fdt).unwrap();
 
         // Control: without an explicit console0 the supplied firmware owns the
         // virtual UART, which is what makes the assertion below meaningful.
@@ -583,7 +639,7 @@ mod tests {
             None,
             Some(&supplied),
             baseline_gic.clone(),
-            None,
+            baseline_plic.clone(),
         )
         .expect("supplied firmware must be adoptable");
         assert_ne!(
@@ -596,7 +652,14 @@ mod tests {
         // profile must stay the source of truth for the console resolution.
         let mut explicit = config_with(vec![request()]);
         let original = explicit.serial_profile();
-        resolve_console_profile(&mut explicit, None, Some(&supplied), baseline_gic, None).unwrap();
+        resolve_console_profile(
+            &mut explicit,
+            None,
+            Some(&supplied),
+            baseline_gic,
+            baseline_plic,
+        )
+        .unwrap();
         assert_eq!(explicit.serial_profile(), original);
     }
 

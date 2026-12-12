@@ -1,0 +1,9 @@
+target = "riscv64gc-unknown-none-elf"
+features = ["sstc"]
+log = "Info"
+max_cpu_num = 16
+vm_configs = [
+    "test-suit/axvisor/board/bananapi-k3/passthrough/linux-gmac.toml",
+    "test-suit/axvisor/board/bananapi-k3/passthrough/linux-ufs.toml",
+    "test-suit/axvisor/board/bananapi-k3/passthrough/linux-contender.toml",
+]

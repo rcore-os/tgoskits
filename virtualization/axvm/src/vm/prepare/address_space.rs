@@ -15,7 +15,7 @@ use crate::{
 impl AxVMResources {
     pub(crate) fn prepare_guest_address_space(
         &mut self,
-        vm_id: usize,
+        key: VmKey,
         config: &AxVMConfig,
         architecture_regions: &[GuestOwnedRegion],
         direct_mappings: &[DirectMapping],
@@ -33,7 +33,7 @@ impl AxVMResources {
                 VmRegionKind::Reserved,
             )
         }));
-        self.map_guest_address_space(vm_id, config, &owned_regions, direct_mappings)
+        self.map_guest_address_space(key, config, &owned_regions, direct_mappings)
     }
 
     fn validate_guest_dtb(&self, config: &AxVMConfig) -> AxVmResult {
@@ -50,7 +50,7 @@ impl AxVMResources {
 
     fn map_guest_address_space(
         &mut self,
-        vm_id: usize,
+        key: VmKey,
         config: &AxVMConfig,
         owned_regions: &[GuestOwnedRegion],
         direct_mappings: &[DirectMapping],
@@ -108,21 +108,13 @@ impl AxVMResources {
             &emulated_resources,
         )?;
 
-        for mapping in address_layout.mappings() {
-            debug!(
-                "VM[{vm_id}] stage2 {:?}: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {:?}",
-                mapping.kind,
-                mapping.gpa.as_usize(),
-                mapping.gpa.as_usize() + mapping.size,
-                mapping.hpa.as_usize(),
-                mapping.hpa.as_usize() + mapping.size,
-                mapping.flags
-            );
-            self.address_space
-                .lock_irqsave()
-                .map_linear(mapping.gpa, mapping.hpa, mapping.size, mapping.flags)
-                .map_err(|error| AxVmError::from_addrspace("map guest address space", error))?;
-        }
+        // Reserve the final HPA ranges even when the first access is deferred.
+        self.host_access = Some(HostAccess::reserve_mappings(
+            key,
+            &address_layout,
+            config.pass_through_ports(),
+        )?);
+        let vm_id = key.vm_id();
         // Direct device mappings were installed through the stage-2 update
         // port when their endpoints bound; their GPA ranges were excluded
         // from the emulated registration above, so nothing else claims them.
@@ -137,8 +129,20 @@ impl AxVMResources {
                 if mapping.writable() { "rw" } else { "ro" }
             );
         }
-        self.address_layout = Some(address_layout);
+        Ok(())
+    }
 
+    /// Commit the DMA barrier before any page becomes visible to a vCPU.
+    pub(crate) fn install_host_mappings(&mut self) -> AxVmResult {
+        let access = self.host_access.as_mut().ok_or_else(|| {
+            AxVmError::invalid_state("install host mappings", "address space not prepared")
+        })?;
+        for mapping in access.activate() {
+            self.address_space
+                .lock_irqsave()
+                .map_linear(mapping.gpa, mapping.hpa, mapping.size, mapping.flags)
+                .map_err(|error| AxVmError::from_addrspace("map guest address space", error))?;
+        }
         Ok(())
     }
 

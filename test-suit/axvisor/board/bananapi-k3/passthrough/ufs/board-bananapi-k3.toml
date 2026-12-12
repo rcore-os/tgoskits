@@ -1,0 +1,70 @@
+board_type = "BananaPi-K3"
+dtb_file = "${workspace}/target/axbuild/board-assets/bananapi-k3/board.dtb"
+kernel_load_addr = "0x102200000"
+fit_load_addr = "0x140000000"
+bootm_addr = "0x140000000"
+# Cached copy of /guest/axvisor-host.cpio.gz from the board. The FIT supplies
+# this memory root; guest paths remain /guest/linux and /guest/starry.
+initramfs = "${workspace}/target/axbuild/board-assets/bananapi-k3/host-root.cpio.gz"
+cmdline = "earlycon=xscale,mmio32,0xd4017000 axvisor.vm_start=2"
+timeout = 300
+fail_regex = [
+    '(?i)\bpanic(?:ked)?\b',
+    'EARLY_UART_INIT_FAILED',
+    'EARLY_UART_RELOCATION_FAILED',
+    'failed to start selected builtin VMs',
+    'vCPU hardware attempt failed',
+    '(?m)^K3_PASSTHROUGH_FAILED\s*$',
+]
+uboot_cmd = [
+    'setexpr.l sm10_dline *0xd4282bf0',
+    'setexpr sm10_dline $sm10_dline "|" 0x10001',
+    'mw.l 0xd4282bf0 $sm10_dline 1',
+    'setenv tftpwindowsize 1 && setenv tftpblocksize 1024',
+    'setenv netretry no && setenv autoload no && dhcp && setenv autoload yes',
+]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 2"
+success_regex = ['Attached VM\[2\] console']
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = '''
+irq_count() {
+    awk '$5 == 135 && /ufshcd/ { total += $2 } END { print total + 0 }' /proc/interrupts
+}
+check_ufs() {
+    mkdir -p /tmp && test -b /dev/sda && blockdev --setro /dev/sda &&
+        test "$(blockdev --getro /dev/sda)" = 1 || return 1
+    before=$(irq_count)
+    test "$before" -gt 0 &&
+        dd if=/dev/sda of=/tmp/k3-ufs-read.bin bs=4096 count=256 &&
+        test "$(wc -c < /tmp/k3-ufs-read.bin)" -eq 1048576 || return 1
+    after=$(irq_count)
+    printf 'K3_UFS_IRQ before=%s after=%s\n' "$before" "$after"
+    test "$after" -gt "$before"
+}
+check_ufs && echo K3_UFS_"PASSED" || echo K3_PASSTHROUGH_"FAILED"
+'''
+success_regex = ['(?m)^K3_UFS_PASSED\s*$']
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = "poweroff -f"
+success_regex = ['VM\[2\] guest execution stopped; retaining physical device resources until host reset']
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 2"
+success_regex = ['has no DMA retirement capability']
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm create /guest/builtin/configs/vm-3.toml"
+success_regex = ['Failed to create VM from .*host passthrough MMIO.*held by VM\[2\] generation']
+fail_regex = ['Successfully created VM\[3\]']
+
+[axbuild]
+id = "board/bananapi-k3/passthrough/ufs"

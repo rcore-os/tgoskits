@@ -8,8 +8,13 @@ use crate::{AxVmError, AxVmResult};
 
 /// Returns CPU-addressable register windows, not bus-local identifiers.
 /// A missing `ranges` property means that a non-root bus has no CPU mapping;
-/// an empty property is an identity mapping. Every ancestor must be traversed.
-pub(super) fn cpu_registers(fdt: &Fdt, node_id: NodeId) -> AxVmResult<Vec<Range<u64>>> {
+/// an empty property is an identity mapping. A physical device assignment
+/// requires every declared MMIO span to have a CPU mapping.
+pub(super) fn cpu_registers(
+    fdt: &Fdt,
+    node_id: NodeId,
+    require_mapping: bool,
+) -> AxVmResult<Vec<Range<u64>>> {
     let node = fdt.node(node_id).expect("node originates from this FDT");
     let Some(reg) = node.get_property("reg") else {
         return Ok(Vec::new());
@@ -29,12 +34,33 @@ pub(super) fn cpu_registers(fdt: &Fdt, node_id: NodeId) -> AxVmResult<Vec<Range<
         if size == 0 {
             continue;
         }
-        let range = checked_range(address, size)?;
-        if let Some(range) = translate(fdt, parent_id, range)? {
+        if let Some(range) = cpu_window(fdt, node_id, address, size, require_mapping)? {
             registers.push(range);
         }
     }
     Ok(registers)
+}
+
+/// Translates a window expressed in the parent bus address space.
+pub(super) fn cpu_window(
+    fdt: &Fdt,
+    node_id: NodeId,
+    address: u64,
+    size: u64,
+    require_mapping: bool,
+) -> AxVmResult<Option<Range<u64>>> {
+    let range = checked_range(address, size)?;
+    let translated = match fdt.parent_of(node_id) {
+        Some(bus_id) => translate(fdt, bus_id, range)?,
+        None => Some(range),
+    };
+    if require_mapping && translated.is_none() {
+        return Err(AxVmError::invalid_config(format!(
+            "FDT window {address:#x} length {size:#x} for {} has no CPU mapping",
+            fdt.path_of(node_id)
+        )));
+    }
+    Ok(translated)
 }
 
 fn translate(
@@ -71,15 +97,17 @@ fn translate_bus(
     for [child, parent, length] in entries(ranges, cells)? {
         let window = checked_range(child, length)?;
         checked_range(parent, length)?;
-        if window.start <= range.start && range.end <= window.end {
-            let start = parent.checked_add(range.start - child).ok_or_else(|| {
-                AxVmError::invalid_config("FDT translated register address overflows")
-            })?;
-            let candidate = checked_range(start, range.end - range.start)?;
-            if translated.replace(candidate).is_some() {
-                return Err(AxVmError::invalid_config("ambiguous FDT ranges mapping"));
-            }
+        if window.is_empty() || window.end <= range.start || range.end <= window.start {
+            continue;
         }
+        // Every byte must resolve through the same unique bus window.
+        if translated.is_some() || window.start > range.start || window.end < range.end {
+            return Err(AxVmError::invalid_config("ambiguous FDT ranges mapping"));
+        }
+        let start = parent.checked_add(range.start - child).ok_or_else(|| {
+            AxVmError::invalid_config("FDT translated register address overflows")
+        })?;
+        translated = Some(checked_range(start, range.end - range.start)?);
     }
     translated.ok_or_else(|| {
         AxVmError::invalid_config("FDT register window is not contained in one ranges mapping")
