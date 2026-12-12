@@ -2119,6 +2119,31 @@ node_version = "latest"
             ):
                 ci_plan.load_catalog((manifest,))
 
+    def test_manifest_rejects_backslash_in_suite_path(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ci_plan.WORKSPACE_ROOT) as temp_dir:
+            manifest = Path(temp_dir) / "suite-path.toml"
+            manifest.write_text(
+                r"""
+schema_version = 3
+phase = "static"
+group = "Static"
+
+[[check]]
+id = "suite-path-check"
+name = "Suite path check"
+command = "true"
+upload_xtask_bin_artifact = true
+suite_paths = ['test-suit\example\custom']
+""",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(
+                ci_plan.PlanError,
+                "suite_paths must be normalized relative paths",
+            ):
+                ci_plan.load_catalog((manifest,))
+
     def test_event_and_boolean_input_select_checks_independently(self) -> None:
         check = {"events": ["schedule"], "enable_boolean_input": "run_optional"}
         for event, enabled, expected in (

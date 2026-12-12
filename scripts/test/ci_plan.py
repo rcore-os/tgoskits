@@ -603,7 +603,12 @@ def _validate_check(
         _validate_string_array(suite_paths, "suite_paths", location)
         for value in suite_paths:
             path = Path(value)
-            if path.is_absolute() or path.as_posix() != value or ".." in path.parts:
+            if (
+                "\\" in value
+                or path.is_absolute()
+                or path.as_posix() != value
+                or ".." in path.parts
+            ):
                 raise PlanError(
                     f"{location} suite_paths must be normalized relative paths"
                 )
