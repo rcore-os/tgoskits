@@ -19,6 +19,7 @@ rdif-block
 aic8800
 rdif-eth
 ax-runtime
+ax-std
 ax-block
 ax-fs-ng
 ax-io

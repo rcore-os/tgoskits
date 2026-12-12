@@ -425,6 +425,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-ipi"
         | "ax-log"
         | "ax-runtime"
+        | "ax-std"
         | "ax-api"
         | "ax-posix-api"
         | "rdrive"
