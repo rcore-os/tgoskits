@@ -396,19 +396,64 @@ impl FileLike for File {
         };
         let result: StarryResult<usize> = if likely(self.is_blocking()) {
             Ok(inner.write(src)?)
-        } else {
+        } else if let Some(record) = &packet_record {
             let task = current_user_task();
             block_on_user(
                 &task,
                 poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                    if let Some(record) = &packet_record {
-                        Ok(inner.write(record.as_slice())?)
-                    } else {
-                        Ok(inner.write(&mut *src)?)
-                    }
+                    Ok(inner.write(record.as_slice())?)
                 }),
             )
             .into_result()?
+        } else {
+            inner.access(FileFlags::WRITE)?;
+            if src.remaining() == 0 {
+                Ok(inner.write(&[][..])?)
+            } else {
+                let task = current_user_task();
+                let nonblocking = self.nonblocking();
+                let mut total = 0usize;
+                let mut chunk = [0u8; 4096];
+                'write: {
+                    while src.remaining() > 0 {
+                        let limit = src.remaining().min(chunk.len());
+                        let read = match src.read(&mut chunk[..limit]) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(_) if total > 0 => break,
+                            Err(err) => break 'write Err(err.into()),
+                        };
+                        let mut offset = 0usize;
+                        while offset < read {
+                            let step = match block_on_user(
+                                &task,
+                                poll_io(self, IoEvents::OUT, nonblocking, || {
+                                    Ok(inner.write(&chunk[offset..read])?)
+                                }),
+                            )
+                            .into_result()
+                            {
+                                Ok(res) => res,
+                                Err(_) if total > 0 => break 'write Ok(total),
+                                Err(err) => break 'write Err(err.into()),
+                            };
+                            match step {
+                                Ok(0) => break 'write Ok(total),
+                                Ok(written) => {
+                                    offset += written;
+                                    total += written;
+                                    if nonblocking && offset < read {
+                                        break 'write Ok(total);
+                                    }
+                                }
+                                Err(_) if total > 0 => break 'write Ok(total),
+                                Err(err) => break 'write Err(err),
+                            }
+                        }
+                    }
+                    Ok(total)
+                }
+            }
         };
         if let Ok(bytes) = result
             && bytes > 0
