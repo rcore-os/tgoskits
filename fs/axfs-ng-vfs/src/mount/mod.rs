@@ -881,7 +881,8 @@ pub struct InodeMetadataGuard<'a> {
 }
 
 impl InodeLock {
-    fn new(mutex: Arc<ax_sync::Mutex<()>>) -> Self {
+    /// Wraps a sleeping mutex as an inode-scoped lock.
+    pub fn new(mutex: Arc<ax_sync::Mutex<()>>) -> Self {
         Self(mutex)
     }
 
@@ -944,6 +945,8 @@ impl Location {
     pub fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>>;
 
     pub fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>>;
+
+    pub fn cache_backing_location(&self) -> Option<Location>;
 }
 
 impl Location {
@@ -974,14 +977,21 @@ impl Location {
     /// Returns the inode-scoped sleeping lock serializing metadata and content
     /// changes for this location's inode.
     ///
-    /// Filesystems advertising [`FilesystemCapabilities::SHARED_INODE_CACHE`]
-    /// share a single lock per `(filesystem, inode)` across hard links and
-    /// independent lookups. Other filesystems cache the lock in the entry's
-    /// user data (already inode-scoped for memory filesystems).
+    /// Nodes providing [`NodeOps::shared_inode_lock`] (such as overlayfs) supply
+    /// a backend-managed lock shared across independent lookups. Filesystems
+    /// advertising [`FilesystemCapabilities::SHARED_INODE_CACHE`] share a
+    /// single lock per `(filesystem, inode)` across hard links and independent
+    /// lookups. Other filesystems cache the lock in the entry's user data
+    /// (already inode-scoped for memory filesystems).
     pub fn inode_lock(&self) -> InodeLock {
         let cached = self.entry.user_data().get::<InodeLock>();
         if let Some(cached) = cached {
             return (*cached).clone();
+        }
+        // Resolve backend-provided shared locks outside `entry.user_data()`
+        // so backends can acquire their own lock tables safely.
+        if let Some(shared) = self.entry.shared_inode_lock() {
+            return (*self.entry.user_data().get_or_insert_with(|| shared)).clone();
         }
         if self
             .filesystem()

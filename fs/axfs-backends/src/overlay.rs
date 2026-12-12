@@ -15,7 +15,7 @@ use alloc::{
     collections::BTreeMap,
     format,
     string::{String, ToString},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
@@ -28,10 +28,10 @@ use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
-    InodeMetadataGuard, Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter,
-    MountRequest, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
-    RenameOptions, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
-    tree::dummy_stat_fs,
+    InodeLock, InodeMetadataGuard, Location, Metadata, MetadataUpdate, MountConfigContext,
+    MountParameter, MountRequest, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
+    RegularFileOps, RenameOptions, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps,
+    XattrSetMode, tree::dummy_stat_fs,
 };
 
 const COPY_BUF_SIZE: usize = 4096;
@@ -186,6 +186,7 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
         work_dir: options.work_dir,
         root: RawSpinLock::new(None),
         copy_up: Mutex::new(()),
+        inode_locks: Mutex::new(BTreeMap::new()),
     });
     let root = OverlayDir::entry(
         fs.clone(),
@@ -220,6 +221,27 @@ struct OverlayFs {
     // root_dir() may be called from VFS mount paths with preemption disabled.
     root: RawSpinLock<Option<WeakDirEntry>>,
     copy_up: Mutex<()>,
+    // Path-keyed sleeping inode locks shared across independent lookups and
+    // copy-up transitions. Uses a sleeping mutex so pruning dead entries on
+    // cache miss never runs under a spinlock.
+    inode_locks: Mutex<BTreeMap<Vec<String>, Weak<Mutex<()>>>>,
+}
+
+impl OverlayFs {
+    fn shared_lock_for_path(&self, path: &[String]) -> InodeLock {
+        const PRUNE_THRESHOLD: usize = 64;
+
+        let mut locks = self.inode_locks.lock();
+        if let Some(existing) = locks.get(path).and_then(Weak::upgrade) {
+            return InodeLock::new(existing);
+        }
+        if locks.len() >= PRUNE_THRESHOLD {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(path.to_vec(), Arc::downgrade(&lock));
+        InodeLock::new(lock)
+    }
 }
 
 impl FilesystemOps for OverlayFs {
@@ -768,8 +790,13 @@ impl NodeOps for OverlayDir {
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
     }
+
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self)
+    }
+
+    fn shared_inode_lock(&self) -> Option<InodeLock> {
+        Some(self.fs.shared_lock_for_path(&self.path))
     }
 }
 
@@ -986,6 +1013,24 @@ impl OverlayFile {
         self.upper_dir.lock().clone()
     }
 
+    /// Look up an already-materialized upper parent directory without
+    /// triggering copy-up.
+    fn lookup_existing_upper_dir(&self) -> Option<Location> {
+        if let Some(upper_dir) = self.existing_upper_dir() {
+            return Some(upper_dir);
+        }
+        let mut upper_dir = self.fs.upper_dir.clone()?;
+        for name in &self.parent_path {
+            let existing = lookup_visible_upper(&upper_dir, name).ok().flatten()?;
+            if !existing.is_dir() {
+                return None;
+            }
+            upper_dir = existing;
+        }
+        *self.upper_dir.lock() = Some(upper_dir.clone());
+        Some(upper_dir)
+    }
+
     /// Ensure the parent directory for this file exists in upper.
     fn materialize_upper_dir(&self) -> VfsResult<Location> {
         if let Some(upper_dir) = self.existing_upper_dir() {
@@ -1089,6 +1134,18 @@ impl NodeOps for OverlayFile {
     /// racing with concurrent metadata updates on the upper inode.
     fn clear_privs_override(&self) -> VfsResult<bool> {
         Ok(true)
+    }
+
+    fn shared_inode_lock(&self) -> Option<InodeLock> {
+        let mut path = Vec::with_capacity(self.parent_path.len() + 1);
+        path.extend(self.parent_path.iter().cloned());
+        path.push(self.name.clone());
+        Some(self.fs.shared_lock_for_path(&path))
+    }
+
+    fn cache_backing_location(&self) -> Option<Location> {
+        let upper_dir = self.lookup_existing_upper_dir()?;
+        lookup_visible_upper(&upper_dir, &self.name).ok().flatten()
     }
 }
 
@@ -1502,6 +1559,476 @@ mod tests {
             assert_eq!(upper_file.metadata().unwrap().atime, new_atime);
             assert_eq!(stale_handle.metadata().unwrap().atime, new_atime);
             assert_eq!(lower_file.metadata().unwrap().atime, initial_atime);
+        });
+    }
+
+    #[test]
+    fn overlay_independent_lookups_share_inode_lock_and_serialize_metadata_rmw() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Barrier;
+
+        with_test_page_provider(true, |_| {
+            let root = build_overlay_root();
+            let loc_a = root.lookup_no_follow("target").unwrap();
+            let loc_b = root.lookup_no_follow("target").unwrap();
+
+            // Two independent lower-only lookups must share the same InodeLock before copy-up.
+            assert!(loc_a.inode_lock().ptr_eq(&loc_b.inode_lock()));
+
+            // Phase 1: serialize concurrent metadata RMW across copy-up without stale mode overwrite.
+            let active = Arc::new(AtomicUsize::new(0));
+            let holder_entered = Arc::new(AtomicBool::new(false));
+            let holder_released = Arc::new(AtomicBool::new(false));
+
+            let loc_a_t1 = loc_a.clone();
+            let active_t1 = active.clone();
+            let entered_t1 = holder_entered.clone();
+            let released_t1 = holder_released.clone();
+            let t1 = std::thread::spawn(move || {
+                loc_a_t1.with_inode_lock(|guard| {
+                    assert_eq!(active_t1.fetch_add(1, Ordering::SeqCst), 0);
+                    entered_t1.store(true, Ordering::Release);
+                    let meta = loc_a_t1.metadata().unwrap();
+                    std::thread::sleep(Duration::from_millis(25));
+                    // Simulate fchownat RMW: update owner and clear set-id bits, triggering copy-up.
+                    let cleared = NodePermission::from_bits_truncate(meta.mode.bits() & !0o6000);
+                    loc_a_t1
+                        .update_metadata_locked(
+                            guard,
+                            MetadataUpdate {
+                                owner: Some((1001, 1002)),
+                                mode: Some(cleared),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    released_t1.store(true, Ordering::Release);
+                    assert_eq!(active_t1.fetch_sub(1, Ordering::SeqCst), 1);
+                });
+            });
+
+            let loc_b_t2 = loc_b.clone();
+            let active_t2 = active.clone();
+            let entered_t2 = holder_entered.clone();
+            let released_t2 = holder_released.clone();
+            let t2 = std::thread::spawn(move || {
+                while !entered_t2.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                loc_b_t2.with_inode_lock(|guard| {
+                    // Must wait until t1 finishes copy-up and releases the shared lock.
+                    assert!(released_t2.load(Ordering::Acquire));
+                    assert_eq!(active_t2.fetch_add(1, Ordering::SeqCst), 0);
+                    let meta = loc_b_t2.metadata().unwrap();
+                    // Must observe t1's updated owner and cleared set-id bits.
+                    assert_eq!((meta.uid, meta.gid), (1001, 1002));
+                    assert_eq!(meta.mode.bits(), 0o0755);
+                    let with_sticky = NodePermission::from_bits_truncate(meta.mode.bits() | 0o1000);
+                    loc_b_t2
+                        .update_metadata_locked(
+                            guard,
+                            MetadataUpdate {
+                                mode: Some(with_sticky),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(active_t2.fetch_sub(1, Ordering::SeqCst), 1);
+                });
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            // Fresh post-copy-up lookup (backed by upper) must still share the same lock.
+            let loc_c = root.lookup_no_follow("target").unwrap();
+            assert!(loc_a.inode_lock().ptr_eq(&loc_c.inode_lock()));
+            let after_phase1 = loc_c.metadata().unwrap();
+            assert_eq!((after_phase1.uid, after_phase1.gid), (1001, 1002));
+            assert_eq!(after_phase1.mode.bits(), 0o1755);
+
+            // Phase 2: repeated concurrent RMW rounds on already-upper independent lookups
+            // plus content writes must never lose chmod bits to a stale fchownat RMW (Window B).
+            for round in 0..32u32 {
+                loc_c
+                    .update_metadata(MetadataUpdate {
+                        owner: Some((0, 0)),
+                        mode: Some(NodePermission::from_bits_truncate(0o0750)),
+                        ..Default::default()
+                    })
+                    .unwrap();
+
+                let barrier = Arc::new(Barrier::new(3));
+                let active_round = Arc::new(AtomicUsize::new(0));
+
+                let b1 = barrier.clone();
+                let l1 = root.lookup_no_follow("target").unwrap();
+                let a1 = active_round.clone();
+                let chown_thread = std::thread::spawn(move || {
+                    b1.wait();
+                    l1.with_inode_lock(|guard| {
+                        assert_eq!(a1.fetch_add(1, Ordering::SeqCst), 0);
+                        let meta = l1.metadata().unwrap();
+                        std::thread::yield_now();
+                        l1.update_metadata_locked(
+                            guard,
+                            MetadataUpdate {
+                                owner: Some((2000 + round, 3000 + round)),
+                                mode: Some(meta.mode),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(a1.fetch_sub(1, Ordering::SeqCst), 1);
+                    });
+                });
+
+                let b2 = barrier.clone();
+                let l2 = root.lookup_no_follow("target").unwrap();
+                let a2 = active_round.clone();
+                let chmod_thread = std::thread::spawn(move || {
+                    b2.wait();
+                    l2.with_inode_lock(|guard| {
+                        assert_eq!(a2.fetch_add(1, Ordering::SeqCst), 0);
+                        let meta = l2.metadata().unwrap();
+                        std::thread::yield_now();
+                        let updated = NodePermission::from_bits_truncate(meta.mode.bits() | 0o1000);
+                        l2.update_metadata_locked(
+                            guard,
+                            MetadataUpdate {
+                                mode: Some(updated),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(a2.fetch_sub(1, Ordering::SeqCst), 1);
+                    });
+                });
+
+                let b3 = barrier.clone();
+                let l3 = root.lookup_no_follow("target").unwrap();
+                let writer_thread = std::thread::spawn(move || {
+                    b3.wait();
+                    open_write(l3)
+                        .unwrap()
+                        .write_at(&b"rmw-test"[..], 0)
+                        .unwrap();
+                });
+
+                chown_thread.join().unwrap();
+                chmod_thread.join().unwrap();
+                writer_thread.join().unwrap();
+
+                let final_meta = loc_c.metadata().unwrap();
+                assert_eq!(
+                    (final_meta.uid, final_meta.gid),
+                    (2000 + round, 3000 + round)
+                );
+                assert_eq!(
+                    final_meta.mode.bits() & 0o1000,
+                    0o1000,
+                    "round {round} lost sticky bit to stale RMW overwrite"
+                );
+            }
+        });
+    }
+
+    #[cfg(feature = "ext4")]
+    #[test]
+    fn overlay_writeback_location_flushes_ext4_upper_dirty_pages() {
+        use std::sync::Mutex as StdMutex;
+
+        use ax_block::{BlockDevice, BlockError, BlockResult, block::BlockRegion};
+        use ax_fs_ng::file::CachedFile;
+        use rsext4::{
+            BlockIo, Clock, DeviceCapabilities, DeviceGeometry, Ext4Timestamp, MkfsOptions,
+            SectorId, WriteFlags,
+            error::{Ext4Error, Ext4Result},
+        };
+
+        const DEVICE_BYTES: usize = 64 * 1024 * 1024;
+        const SECTOR_BYTES: usize = 512;
+
+        #[derive(Clone)]
+        struct MemDisk {
+            storage: Arc<StdMutex<Vec<u8>>>,
+        }
+
+        impl BlockDevice for MemDisk {
+            fn fork_io(&self) -> BlockResult<Box<dyn BlockDevice>> {
+                Ok(Box::new(self.clone()))
+            }
+
+            fn name(&self) -> &str {
+                "overlay-ext4-upper-test"
+            }
+
+            fn num_blocks(&self) -> u64 {
+                (self.storage.lock().unwrap().len() / SECTOR_BYTES) as u64
+            }
+
+            fn block_size(&self) -> usize {
+                SECTOR_BYTES
+            }
+
+            fn physical_block_size(&self) -> usize {
+                SECTOR_BYTES
+            }
+
+            fn is_read_only(&self) -> bool {
+                false
+            }
+
+            fn supports_flush(&self) -> bool {
+                true
+            }
+
+            fn supports_fua(&self) -> bool {
+                false
+            }
+
+            fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> BlockResult {
+                let start = usize::try_from(block_id)
+                    .map_err(|_| BlockError::InvalidRequest)?
+                    .checked_mul(SECTOR_BYTES)
+                    .ok_or(BlockError::InvalidRequest)?;
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or(BlockError::InvalidRequest)?;
+                let storage = self.storage.lock().unwrap();
+                let src = storage.get(start..end).ok_or(BlockError::InvalidRequest)?;
+                buf.copy_from_slice(src);
+                Ok(())
+            }
+
+            fn write_block(&mut self, block_id: u64, buf: &[u8]) -> BlockResult {
+                let start = usize::try_from(block_id)
+                    .map_err(|_| BlockError::InvalidRequest)?
+                    .checked_mul(SECTOR_BYTES)
+                    .ok_or(BlockError::InvalidRequest)?;
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or(BlockError::InvalidRequest)?;
+                let mut storage = self.storage.lock().unwrap();
+                let dst = storage
+                    .get_mut(start..end)
+                    .ok_or(BlockError::InvalidRequest)?;
+                dst.copy_from_slice(buf);
+                Ok(())
+            }
+
+            fn write_block_fua(&mut self, _block_id: u64, _buf: &[u8]) -> BlockResult {
+                Err(BlockError::Unsupported)
+            }
+
+            fn flush(&mut self) -> BlockResult {
+                Ok(())
+            }
+        }
+
+        impl BlockIo for MemDisk {
+            fn write(&mut self, buffer: &[u8], sector: SectorId, count: u32) -> Ext4Result<()> {
+                let len = SECTOR_BYTES
+                    .checked_mul(count as usize)
+                    .ok_or_else(Ext4Error::overflow)?;
+                self.write_block(sector.raw(), &buffer[..len])
+                    .map_err(|_| Ext4Error::io())
+            }
+
+            fn read(&mut self, buffer: &mut [u8], sector: SectorId, count: u32) -> Ext4Result<()> {
+                let len = SECTOR_BYTES
+                    .checked_mul(count as usize)
+                    .ok_or_else(Ext4Error::overflow)?;
+                self.read_block(sector.raw(), &mut buffer[..len])
+                    .map_err(|_| Ext4Error::io())
+            }
+
+            fn write_with_flags(
+                &mut self,
+                buffer: &[u8],
+                sector: SectorId,
+                count: u32,
+                _flags: WriteFlags,
+            ) -> Ext4Result<()> {
+                self.write(buffer, sector, count)
+            }
+
+            fn geometry(&self) -> DeviceGeometry {
+                DeviceGeometry::new(SECTOR_BYTES as u32, self.num_blocks())
+                    .with_physical_block_size(SECTOR_BYTES as u32)
+            }
+
+            fn capabilities(&self) -> DeviceCapabilities {
+                DeviceCapabilities {
+                    read_only: false,
+                    flush: true,
+                    barrier: true,
+                    fua: false,
+                    ..DeviceCapabilities::default()
+                }
+            }
+
+            fn flush(&mut self) -> Ext4Result<()> {
+                Ok(())
+            }
+
+            fn barrier(&mut self) -> Ext4Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FixedClock;
+
+        impl Clock for FixedClock {
+            fn now(&self) -> Ext4Result<Ext4Timestamp> {
+                Ok(Ext4Timestamp::new(1_700_000_000, 0))
+            }
+        }
+
+        with_test_page_provider(true, |_| {
+            let storage = Arc::new(StdMutex::new(alloc::vec![0u8; DEVICE_BYTES]));
+            let blocks = (DEVICE_BYTES / SECTOR_BYTES) as u64;
+            rsext4::format(
+                MemDisk {
+                    storage: Arc::clone(&storage),
+                },
+                FixedClock,
+                MkfsOptions::default(),
+            )
+            .expect("format ext4 upper image");
+
+            let upper_fs = crate::ext4::mount_test_volume(
+                Box::new(MemDisk {
+                    storage: Arc::clone(&storage),
+                }),
+                BlockRegion::from_num_blocks(blocks),
+                false,
+                None,
+            )
+            .expect("mount ext4 upper volume");
+            let upper_mount = Mountpoint::new_root(&upper_fs).root_location();
+            let upper_dir = upper_mount
+                .create(
+                    "upper",
+                    CreateSpec::Directory,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+                )
+                .unwrap();
+            let work_dir = upper_mount
+                .create(
+                    "work",
+                    CreateSpec::Directory,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+                )
+                .unwrap();
+
+            let lower_fs = crate::memory::ramfs();
+            let lower_root = Mountpoint::new_root(&lower_fs).root_location();
+            let lower_file = lower_root
+                .create(
+                    "target",
+                    CreateSpec::Regular,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+                )
+                .unwrap();
+            lower_file
+                .entry()
+                .as_file()
+                .unwrap()
+                .write_at(b"lower-init!", 0)
+                .unwrap();
+
+            let overlay_fs = new_overlayfs(
+                ax_fs_ng::filesystem_domain(),
+                OverlayOptions {
+                    lower_dirs: alloc::vec![lower_root],
+                    upper_dir: Some(upper_dir.clone()),
+                    work_dir: Some(work_dir),
+                },
+            )
+            .unwrap();
+            let overlay_root = Mountpoint::new_root(&overlay_fs).root_location();
+
+            // Pre-copy-up: writeback_location must be a no-op and must not trigger copy-up.
+            let overlay_loc = overlay_root.lookup_no_follow("target").unwrap();
+            assert!(overlay_loc.cache_backing_location().is_none());
+            CachedFile::writeback_location(&overlay_loc).unwrap();
+            assert!(upper_dir.lookup_no_follow("target").is_err());
+
+            // Copy up with an initial write and flush so the upper ext4 inode has baseline data.
+            open_write(overlay_loc.clone())
+                .unwrap()
+                .write_at(&b"start-upper"[..], 0)
+                .unwrap();
+            let upper_file = upper_dir.lookup_no_follow("target").unwrap();
+            let upper_cached = CachedFile::get_or_create(upper_file.clone()).unwrap();
+            upper_cached.sync(false).unwrap();
+            assert!(upper_cached.dirty_pages_in_range(0, 1).unwrap().is_empty());
+
+            // Write new data through the overlay; dirty page stays in upper's page cache.
+            open_write(overlay_loc.clone())
+                .unwrap()
+                .write_at(&b"dirty-upper"[..], 0)
+                .unwrap();
+            let backing = overlay_loc
+                .cache_backing_location()
+                .expect("copied-up overlay file exposes upper backing location");
+            assert_eq!(backing.inode(), upper_file.inode());
+            assert_eq!(upper_cached.dirty_pages_in_range(0, 1).unwrap(), [0]);
+
+            let mut raw_before = [0u8; 11];
+            assert_eq!(
+                upper_file
+                    .entry()
+                    .as_file()
+                    .unwrap()
+                    .read_at(&mut raw_before, 0)
+                    .unwrap(),
+                11
+            );
+            assert_eq!(&raw_before, b"start-upper");
+
+            // Calling CachedFile::writeback_location on the overlay Location must flush
+            // upper's dirty page into the ext4 backing inode.
+            CachedFile::writeback_location(&overlay_loc).unwrap();
+            assert!(upper_cached.dirty_pages_in_range(0, 1).unwrap().is_empty());
+
+            let mut raw_after = [0u8; 11];
+            assert_eq!(
+                upper_file
+                    .entry()
+                    .as_file()
+                    .unwrap()
+                    .read_at(&mut raw_after, 0)
+                    .unwrap(),
+                11
+            );
+            assert_eq!(&raw_after, b"dirty-upper");
+
+            // Flush the ext4 upper volume and verify persistence via a fresh read-only mount.
+            upper_file.sync(false).unwrap();
+            let snapshot = Arc::new(StdMutex::new(storage.lock().unwrap().clone()));
+            let recovered_fs = crate::ext4::mount_test_volume(
+                Box::new(MemDisk { storage: snapshot }),
+                BlockRegion::from_num_blocks(blocks),
+                true,
+                None,
+            )
+            .expect("remount snapshot read-only");
+            let recovered_root = Mountpoint::new_root(&recovered_fs).root_location();
+            let recovered_upper = recovered_root.lookup_no_follow("upper").unwrap();
+            let recovered_file = recovered_upper.lookup_no_follow("target").unwrap();
+            let mut persisted = [0u8; 11];
+            assert_eq!(
+                recovered_file
+                    .entry()
+                    .as_file()
+                    .unwrap()
+                    .read_at(&mut persisted, 0)
+                    .unwrap(),
+                11
+            );
+            assert_eq!(&persisted, b"dirty-upper");
         });
     }
 }

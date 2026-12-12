@@ -812,10 +812,24 @@ impl CachedFile {
     /// deferred page-cache writeback does not later overwrite the requested
     /// `mtime`.
     pub fn writeback_location(location: &Location) -> VfsResult<()> {
-        if location.is_readonly() || location.node_type() != axfs_ng_vfs::NodeType::RegularFile {
+        const MAX_CACHE_BACKING_DEPTH: usize = 8;
+
+        if location.is_readonly() {
             return Ok(());
         }
-        let resident = { location.user_data().get::<ResidentPages>() };
+        let mut resolved: Option<Location> = None;
+        for _ in 0..MAX_CACHE_BACKING_DEPTH {
+            let current = resolved.as_ref().unwrap_or(location);
+            let Some(next) = current.cache_backing_location() else {
+                break;
+            };
+            resolved = Some(next);
+        }
+        let target = resolved.as_ref().unwrap_or(location);
+        if target.is_readonly() || target.node_type() != axfs_ng_vfs::NodeType::RegularFile {
+            return Ok(());
+        }
+        let resident = { target.user_data().get::<ResidentPages>() };
         if let Some(pages) = resident {
             if !pages.shared.has_mapping_endpoint() {
                 return Ok(());
@@ -836,21 +850,21 @@ impl CachedFile {
             return Ok(());
         }
         let existing: Option<Arc<CachedFileShared>> = {
-            let guard = location.user_data();
+            let guard = target.user_data();
             guard
                 .get::<FileUserData>()
                 .as_deref()
                 .map(|FileUserData::Strong(owner)| Arc::clone(owner))
         }
         .or_else(|| {
-            location
+            target
                 .filesystem()
                 .capabilities()
                 .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
                 .then(|| {
                     let key = (
-                        location.mountpoint().filesystem_id(),
-                        InodeId::new(location.inode()),
+                        target.mountpoint().filesystem_id(),
+                        InodeId::new(target.inode()),
                     );
                     CACHED_FILE_BY_INODE
                         .lock()
