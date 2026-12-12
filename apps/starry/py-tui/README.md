@@ -52,10 +52,10 @@ posting 是最重的一个，闭包含真正的 C/Rust 扩展。分三层供给�
    （成对——纯 pydantic wheel 会钉死一个精确 core 版本，故二者必同源，从 apk 取）、`py3-watchfiles`（Rust）、
    `py3-brotli`（C）、`py3-yaml`（C `_yaml`）。经 qemu-user-static 装入 staging 树后连同 `.so` 闭包复制进 overlay。
    地毯对这几个 apk 供给包只断言**版本稳定不变量**（≥ 下限），不钉精确补丁号（对齐 py-sci）。
-3. **tree-sitter 核心 + 15 个语法（`textual[syntax]` 的 TextArea 语法高亮，C；不在 Alpine）**：由 staging 的
-   musl pip 在 qemu-user-static 下安装——**有 musllinux wheel 的架构（x86_64 全部、aarch64 多数）直接取 wheel，
-   缺的架构（aarch64 少数、riscv64/loongarch64 全部）就地用 apk 装的 `gcc/musl-dev/python3-dev` 从钉版 sdist
-   源码构建**（各语法自带的构建后端会正确处理 scanner 与 markdown/xml 的多解析器结构）。版本钉死（无漂移 URL）。
+3. **tree-sitter 核心与 15 个语法扩展**用于请求正文的语法高亮。x86_64 优先通过宿主 `python3 -m pip`
+   为暂存目录中的 CPython 版本安装 musllinux 二进制 wheel，宿主无需安装 `/lib/ld-musl-x86_64.so.1`。
+   缺少宿主 pip 时仍走暂存环境的 pip，这条路径需要宿主可执行该加载器。其余架构沿用暂存环境的 pip，
+   在没有匹配 wheel 时通过 `gcc`、`musl-dev` 和 `python3-dev` 从固定版本的源码构建。
 
 textual-tetris 无任何 C 扩展，全纯 Python，四架构逐字一致（`requirements-game.txt`，11 个 wheel）。
 
@@ -148,8 +148,8 @@ Python 传递依赖，共 11 个 `py3-none-any` wheel）。仓库中**不提交�
 3. 把解释器、其 `.so` 闭包、标准库复制进 per-app overlay；把 `/opt/pytui` 置于运行期 `PYTHONPATH`
    首位，使钉版胜出；地毯源码落 `/root/pytui`，启动器落 `/usr/bin/run-pytui.sh`。
 
-> textual 的可选 `[syntax]` 附加项（tree-sitter，C 扩展）**不纳入**闭包：它仅用于 TextArea 语法高亮，
-> 且会破坏纯 Python / 架构无关模型；TextArea 的纯文本能力不受影响。casca 无任何必需运行期依赖。
+> Textual 框架用例只验证 TextArea 的纯文本能力。Posting 的独立依赖目录包含 tree-sitter 及其语法扩展，
+> 用于验证 JSON 编辑和语法高亮。Casca 无其他必需的运行时依赖。
 
 `prebuild.sh` 在 harness 注入 overlay 之前按需**只增不减**地扩容 per-app rootfs 镜像
 （`truncate`+`e2fsck`+`resize2fs`，且 resize 失败不被吞掉），以免 debugfs 注入时静默截断文件。
@@ -161,11 +161,11 @@ Python 传递依赖，共 11 个 `py3-none-any` wheel）。仓库中**不提交�
 
 ## 架构说明
 
-- x86_64：`-cpu Haswell`；`uefi=false` / `to_bin=false`。
+- x86_64 使用 `-cpu Haswell`，按 [QEMU 配置](qemu-x86_64.toml) 启用 `uefi=true` 和 `to_bin=true`。
 - aarch64：`-cpu cortex-a72`（64 位 ARMv8 核心；virt 默认可能以 AArch32 启动导致 64 位内核不引导）。
 - riscv64：`-cpu rv64`。
-- loongarch64：`-machine virt -cpu la464`，**动态平台**（`build-loongarch64*.toml` 带 `ax-driver/serial`，
-  不使用已退休的静态 LoongArch 平台写法）；`uefi=false` / `to_bin=true` 为动态平台的裸二进制引导路径。
+- loongarch64 使用 `-machine virt -cpu la464` 和动态平台的 `ax-driver/serial`。
+  [QEMU 配置](qemu-loongarch64.toml) 使用 `uefi=true` 和 `to_bin=true`，由固件交接内核及 initramfs。
 
 四个 `qemu-<arch>.toml` 都用 `-m 2048M`。六个地毯**顺序**跑、各自独立子进程，`posting`（巨型 widget 树）刻意排在最后是峰值内存最高的一个。
 
@@ -173,7 +173,7 @@ Python 传递依赖，共 11 个 `py3-none-any` wheel）。仓库中**不提交�
 
 `posting` 依赖 `textual[syntax]` 的 tree-sitter 语法（C 扩展）。非 x86 架构里多数语法在 PyPI 无 musllinux 预编译轮子，需在目标架构下**从源码构建**，`prebuild.sh` 因此要求宿主具备：
 
-- **qemu-user-static + binfmt_misc（`F`/fix_binary 标志）**：把目标架构的 `python3`/编译子进程经模拟器路由（Debian `qemu-user-static` 包安装即注册 aarch64；riscv64/loongarch64 若缺可 `update-binfmts --install` 手动注册，见 `prebuild.sh` 内的守卫报错）。
+- **qemu-user-static 与 binfmt_misc**：跨架构执行需要已启用的 `qemu-<arch>` 注册项。若带有 `F` 标志，内核直接使用已打开的解释器。若不带 `F`，`prepare_chroot_interpreter()` 会将对应静态 QEMU 临时放到暂存根内的登记路径，供 Python 和编译子进程使用。该文件不会打包进客户机。
 - **user namespaces（`unshare -r`）**：在 staging rootfs 内以无 root 方式 chroot 运行目标 `pip`（`/lib/ld-musl-<arch>.so.1` 需在 rootfs 内解析，`qemu -L` 不重定向 packaging 对该 loader 的探测）。
 
 语法 sdist 常漏其 `src/tree_sitter/*.h`（乃至 split-parser 的 `common/`），`prebuild.sh` 优先取 musllinux 轮子，无轮子时从该语法**当前 git tag 的完整源码归档**构建（自动从 PyPI 元数据解析 repo，兼容 tree-sitter / tree-sitter-grammars / 其它 org），仓库中**不提交任何 wheel 或二进制**。

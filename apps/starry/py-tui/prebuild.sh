@@ -277,15 +277,37 @@ provision_posting_cext() {
     echo "prebuild: staged posting C-ext (pydantic{,-core}/watchfiles/brotli/pyyaml) into $dest"
 }
 
+# Without fix_binary (F), each exec inside chroot looks up the registered
+# interpreter there. Keep its basename for QEMU's preserve-argv[0] handling.
+prepare_chroot_interpreter() {
+    local rule="/proc/sys/fs/binfmt_misc/qemu-$arch" interpreter dest
+    grep -qx enabled "$rule" || {
+        echo "prebuild: enable the qemu-$arch binfmt_misc handler for chroot" >&2
+        return 9
+    }
+    if grep -q '^flags: .*F' "$rule"; then
+        return
+    fi
+    interpreter=$(awk '$1 == "interpreter" {print $2}' "$rule")
+    dest="$staging_root$interpreter"
+    if [[ "$interpreter" != /* || "$(realpath -m "$dest")" != "$(realpath "$staging_root")$interpreter" ]]; then
+        echo "prebuild: invalid chroot interpreter path: $interpreter" >&2
+        return 9
+    fi
+    if [[ ! -e "$dest" ]]; then
+        install -Dm0755 "$(command -v "$qemu_runner")" "$dest"
+    fi
+}
+
 # leg B (heavy): tree-sitter core + 15 grammars for textual[syntax] TextArea highlighting. NOT in
-# Alpine. Provisioned with the staging musl pip under qemu-user-static: pip takes a matching musllinux
-# wheel where PyPI has one (x86_64 all; aarch64 most) and BUILDS the misses from the pinned sdists
+# Alpine. Use host pip for x86_64 musllinux wheels when available. On other architectures the
+# staging pip takes matching wheels where available and BUILDS the misses from the pinned sdists
 # (aarch64 remainder; riscv64/loongarch64 all). Each grammar's own PEP-517 backend handles scanners
 # and the multi-parser markdown/xml packages correctly; the build toolchain is apk'd for the non-x86
 # arches that need it. Versions are pinned (no drifting URLs); wheels stay arch-specific so no single
 # sha256 is possible here — the carpet asserts tree-sitter==0.26.0 which pip enforces via the pins.
 provision_posting_treesitter() {
-    local dest="$1"
+    local dest="$1" python_version="$2"
     local ts=(tree-sitter==0.26.0 tree-sitter-bash==0.25.1 tree-sitter-css==0.25.0
         tree-sitter-go==0.25.0 tree-sitter-html==0.23.2 tree-sitter-java==0.23.5
         tree-sitter-javascript==0.25.0 tree-sitter-json==0.24.8 tree-sitter-markdown==0.5.1
@@ -299,20 +321,27 @@ provision_posting_treesitter() {
     fi
     echo "prebuild: pip install tree-sitter core + 15 grammars into $dest (arch=$arch)..."
     if [[ "$arch" == "x86_64" ]]; then
-        QEMU_LD_PREFIX="$staging_root" LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
-            "$qemu_runner" -L "$staging_root" "$staging_root/usr/bin/python3" -m pip install \
-                --no-deps --no-cache-dir "${ts[@]}" --target "$dest" \
+        # The staging pip probes musl by exec'ing /lib/ld-musl-x86_64.so.1 on the
+        # host even with qemu -L. Select wheels for Alpine's CPython, not the host.
+        local pip=(python3 -m pip)
+        if ! python3 -m pip --version >/dev/null 2>&1; then
+            pip=(env QEMU_LD_PREFIX="$staging_root" LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib"
+                "$qemu_runner" -L "$staging_root" "$staging_root/usr/bin/python3" -m pip)
+        fi
+        "${pip[@]}" install --only-binary=:all: --no-deps --no-cache-dir --no-compile \
+            --platform musllinux_1_2_x86_64 --platform musllinux_1_1_x86_64 \
+            --implementation cp --python-version "$python_version" --abi "cp${python_version//./}" \
+            "${ts[@]}" --target "$dest" \
             || { echo "prebuild: tree-sitter provisioning failed on $arch" >&2; exit 9; }
     else
         # packaging's musllinux probe EXECs /lib/ld-musl-$arch.so.1 to read the musl version; qemu-user
         # -L only redirects the ELF interpreter, not that exec, so under bare `qemu -L` it resolves to
         # the (nonexistent) host loader. Run pip inside a rootless user-namespace chroot of the staging
-        # root, where /lib IS the target-arch loader; binfmt_misc (F-flag) runs the foreign python under
-        # qemu with no sudo. Install to a staging-internal path, then copy into the overlay.
+        # root, where /lib IS the target-arch loader. Install to a staging-internal path, then copy
+        # only the target packages into the overlay.
         command -v unshare >/dev/null 2>&1 \
             || { echo "prebuild: unshare (util-linux) required for cross-arch tree-sitter build" >&2; exit 9; }
-        [[ -e "/proc/sys/fs/binfmt_misc/qemu-${arch}" ]] \
-            || { echo "prebuild: binfmt_misc handler qemu-${arch} not registered — install qemu-user-static and register it with the F (fix_binary) flag" >&2; exit 9; }
+        prepare_chroot_interpreter
         # Grammar sdists ship src/parser.c (+ scanner.c for external-scanner grammars) but OMIT their
         # vendored src/tree_sitter/*.h (parser.h, plus alloc.h/array.h scanners include) — a packaging
         # bug. The header set is version-specific (e.g. TSFieldMapSlice was renamed TSMapSlice at
@@ -433,7 +462,7 @@ populate_overlay() {
     provision_site_packages "$overlay_dir/opt/pytui-posting" "$ASSETS/requirements-posting.txt" \
         posting textual textual_autocomplete pydantic_settings httpx rich click
     provision_posting_cext "$overlay_dir/opt/pytui-posting"
-    provision_posting_treesitter "$overlay_dir/opt/pytui-posting"
+    provision_posting_treesitter "$overlay_dir/opt/pytui-posting" "${pyver#python}"
 
     # carpet sources -> /root/pytui, launcher -> /usr/bin
     mkdir -p "$overlay_dir/root/pytui"
