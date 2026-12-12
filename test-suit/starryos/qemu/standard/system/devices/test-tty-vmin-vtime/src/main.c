@@ -1,0 +1,1106 @@
+// test-tty-vmin-vtime: non-canonical termios read timing (VMIN / VTIME).
+//
+// Regression test for os/StarryOS/kernel/src/pseudofs/dev/tty/terminal/ldisc.rs.
+// The non-canonical branch used to hit todo!() whenever VTIME was non-zero, so
+// a program that put a terminal in raw mode with a read timeout panicked the
+// kernel.  The VMIN-only branch also blocked forever when the caller's buffer
+// was smaller than VMIN, even though Linux returns as soon as the user buffer
+// is full.
+//
+// Expected Linux semantics:
+//   count=0         return 0 immediately, regardless of VMIN/VTIME
+//   VMIN=0 VTIME=0  return immediately with whatever is available (0 if none)
+//   VMIN=0 VTIME>0  timer starts at the call; return at the first byte, or 0
+//                   when the timer expires
+//   VMIN>0 VTIME=0  block until min(VMIN, count) bytes are available
+//   VMIN>0 VTIME>0  block until the first byte, then a VTIME timer starts;
+//                   each new byte restarts that inter-byte timer.  Return
+//                   when min(VMIN, count) bytes are available or the timer
+//                   expires.  No timer runs before the first byte, so an idle
+//                   read blocks.
+//
+// The test drives the slave side of a pty pair, so it does not depend on the
+// serial console carrying extra input.  The suite is expected to fail on the
+// unmodified kernel (the first VTIME > 0 case panics it); that run is the
+// evidence that the implementation below is real.
+//
+// Output is line oriented so the serial runner can score it:
+//   test-tty-vmin-vtime: PASS <name>
+//   test-tty-vmin-vtime: FAIL <name> (<detail>)
+//   test-tty-vmin-vtime: PASS|FAIL (<n> failed)
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failed;
+static int master_fd = -1;
+static int slave_fd = -1;
+static volatile sig_atomic_t alarm_fired;
+
+static void check(const char *name, int ok, const char *detail)
+{
+    if (ok) {
+        printf("test-tty-vmin-vtime: PASS %s\n", name);
+    } else {
+        printf("test-tty-vmin-vtime: FAIL %s (%s)\n", name, detail);
+        failed++;
+    }
+    fflush(stdout);
+}
+
+static void on_alarm(int sig)
+{
+    (void)sig;
+    alarm_fired = 1;
+}
+
+static long elapsed_ms(const struct timespec *a, const struct timespec *b)
+{
+    return (b->tv_sec - a->tv_sec) * 1000L + (b->tv_nsec - a->tv_nsec) / 1000000L;
+}
+
+static int set_cc(unsigned char vmin, unsigned char vtime)
+{
+    struct termios t;
+    if (tcgetattr(slave_fd, &t) != 0)
+        return -1;
+    cfmakeraw(&t);
+    t.c_cc[VMIN] = vmin;
+    t.c_cc[VTIME] = vtime;
+    return tcsetattr(slave_fd, TCSANOW, &t);
+}
+
+// Switch to canonical input while keeping the other raw-mode flags.  Used to
+// change the mode while a read is already blocked.
+static int set_canonical(void)
+{
+    struct termios t;
+    if (tcgetattr(slave_fd, &t) != 0)
+        return -1;
+    t.c_lflag |= ICANON;
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    return tcsetattr(slave_fd, TCSANOW, &t);
+}
+
+// Drain input without blocking: VMIN=0 VTIME=0 returns whatever is there.
+static void drain(void)
+{
+    char buf[256];
+    if (set_cc(0, 0) != 0)
+        return;
+    while (read(slave_fd, buf, sizeof buf) > 0) {
+    }
+}
+
+struct write_plan {
+    int delay_ms;
+    char byte;
+};
+
+// Child writes one byte per plan entry to the pty master (i.e. into the slave
+// input queue).  The child exits after the last write.
+static pid_t spawn_writer(const struct write_plan *plan, int n)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (int i = 0; i < n; i++) {
+            usleep((useconds_t)plan[i].delay_ms * 1000);
+            if (write(master_fd, &plan[i].byte, 1) != 1)
+                _exit(2);
+        }
+        _exit(0);
+    }
+    return pid;
+}
+
+static void reap(pid_t pid)
+{
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+}
+
+// Read with a watchdog.  Returns the read() result, fills *elapsed and sets
+// *interrupted when the alarm fired first (read returned EINTR or was still
+// blocked when the handler ran).  The payload is copied to out.
+static ssize_t timed_read(int count, char *out, long *elapsed, int *interrupted)
+{
+    struct sigaction sa;
+    struct timespec t0, t1;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL); // no SA_RESTART: read must return EINTR
+    alarm_fired = 0;
+    alarm(3);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ssize_t ret = read(slave_fd, out, (size_t)count);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    alarm(0);
+
+    *elapsed = elapsed_ms(&t0, &t1);
+    *interrupted = alarm_fired;
+    return ret;
+}
+
+// readv twin of timed_read, for iovec reads.
+static ssize_t timed_readv(const struct iovec *iov, int iovcnt, long *elapsed,
+                           int *interrupted)
+{
+    struct sigaction sa;
+    struct timespec t0, t1;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL); // no SA_RESTART: read must return EINTR
+    alarm_fired = 0;
+    alarm(3);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ssize_t ret = readv(slave_fd, iov, iovcnt);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    alarm(0);
+
+    *elapsed = elapsed_ms(&t0, &t1);
+    *interrupted = alarm_fired;
+    return ret;
+}
+
+// pread twin of timed_read: same watchdog, positioned read with an offset
+// that a tty must ignore.
+static ssize_t timed_pread(char *out, size_t len, off_t offset, long *elapsed,
+                           int *interrupted)
+{
+    struct sigaction sa;
+    struct timespec t0, t1;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL); // no SA_RESTART: read must return EINTR
+    alarm_fired = 0;
+    alarm(3);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ssize_t ret = pread(slave_fd, out, len, offset);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    alarm(0);
+
+    *elapsed = elapsed_ms(&t0, &t1);
+    *interrupted = alarm_fired;
+    return ret;
+}
+
+static void report(const char *name, int ok, ssize_t ret, int interrupted,
+                   long elapsed)
+{
+    char detail[192];
+    snprintf(detail, sizeof detail, "ret=%zd interrupted=%d elapsed=%ldms",
+             ret, interrupted, elapsed);
+    check(name, ok, detail);
+}
+
+// Legacy AIO (io_submit) ABI. Starry executes tty requests through the same
+// line discipline as read(2), so these cases must observe VMIN/VTIME too.
+typedef unsigned long aio_context_t;
+
+struct io_event {
+    uint64_t data;
+    uint64_t obj;
+    int64_t res;
+    int64_t res2;
+};
+
+struct iocb {
+    uint64_t aio_data;
+    uint32_t aio_key;
+    uint32_t aio_rw_flags;
+    uint16_t aio_lio_opcode;
+    int16_t aio_reqprio;
+    uint32_t aio_fildes;
+    uint64_t aio_buf;
+    uint64_t aio_nbytes;
+    int64_t aio_offset;
+    uint64_t aio_reserved2;
+    uint32_t aio_flags;
+    uint32_t aio_resfd;
+};
+
+#define IOCB_CMD_PREAD 0
+
+static long aio_setup(aio_context_t *ctx)
+{
+    return syscall(SYS_io_setup, 8, ctx);
+}
+
+static long aio_submit_read(aio_context_t ctx, struct iocb *cb, int fd,
+                            char *buf, size_t len, uint64_t data)
+{
+    memset(cb, 0, sizeof *cb);
+    cb->aio_data = data;
+    cb->aio_lio_opcode = IOCB_CMD_PREAD;
+    cb->aio_fildes = (uint32_t)fd;
+    cb->aio_buf = (uint64_t)(uintptr_t)buf;
+    cb->aio_nbytes = (uint64_t)len;
+    cb->aio_offset = 0;
+    struct iocb *list[1] = {cb};
+    return syscall(SYS_io_submit, ctx, 1, list);
+}
+
+// Wait for one completion, bounded so a lost wakeup fails the case instead of
+// hanging the whole grouped suite.
+static long aio_wait_one(aio_context_t ctx, struct io_event *event)
+{
+    struct timespec timeout = {5, 0};
+    memset(event, 0, sizeof *event);
+    return syscall(SYS_io_getevents, ctx, 1, 1, event, &timeout);
+}
+
+int main(void)
+{
+    char buf[64];
+    long elapsed;
+    int interrupted;
+
+    master_fd = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master_fd < 0) {
+        printf("test-tty-vmin-vtime: FAIL (posix_openpt: %s)\n", strerror(errno));
+        return 2;
+    }
+    if (grantpt(master_fd) != 0 || unlockpt(master_fd) != 0) {
+        printf("test-tty-vmin-vtime: FAIL (grantpt/unlockpt: %s)\n", strerror(errno));
+        return 2;
+    }
+    char *name = ptsname(master_fd);
+    if (!name) {
+        printf("test-tty-vmin-vtime: FAIL (ptsname: %s)\n", strerror(errno));
+        return 2;
+    }
+    slave_fd = open(name, O_RDWR | O_NOCTTY);
+    if (slave_fd < 0) {
+        printf("test-tty-vmin-vtime: FAIL (open %s: %s)\n", name, strerror(errno));
+        return 2;
+    }
+
+    // 0. Harness sanity: this one passes on the unmodified kernel.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'A'}, {100, 'B'}, {150, 'C'}};
+        if (set_cc(3, 0) != 0) {
+            check("vmin3_vtime0_three_bytes", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 3);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime0_three_bytes",
+                   !interrupted && ret == 3 && memcmp(buf, "ABC", 3) == 0 &&
+                       elapsed >= 100,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    drain();
+    {
+        char two[2] = {'X', 'Y'};
+        if (set_cc(0, 0) != 0) {
+            check("vmin0_vtime0_returns_available", 0, "tcsetattr failed");
+        } else if (write(master_fd, two, 2) != 2) {
+            check("vmin0_vtime0_returns_available", 0, "master write failed");
+        } else {
+            // The pty slave's input is processed by a separate reader task;
+            // give it a chance to run before the non-blocking read.
+            usleep(100 * 1000);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            report("vmin0_vtime0_returns_available",
+                   !interrupted && ret == 2 && memcmp(buf, "XY", 2) == 0,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    drain();
+    {
+        if (set_cc(0, 0) != 0) {
+            check("vmin0_vtime0_empty_returns_zero", 0, "tcsetattr failed");
+        } else {
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            report("vmin0_vtime0_empty_returns_zero",
+                   !interrupted && ret == 0, ret, interrupted, elapsed);
+        }
+    }
+
+    // 1. Linux returns as soon as the user buffer is full even when
+    //    count < VMIN.  The unmodified kernel blocks here forever.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'A'}, {100, 'B'}};
+        if (set_cc(3, 0) != 0) {
+            check("vmin3_vtime0_count2_returns_two", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 2);
+            ssize_t ret = timed_read(2, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime0_count2_returns_two",
+                   !interrupted && ret == 2 && memcmp(buf, "AB", 2) == 0 &&
+                       elapsed >= 80,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 2. VMIN=0 VTIME=1: empty read returns 0 after ~100ms.
+    drain();
+    {
+        if (set_cc(0, 1) != 0) {
+            check("vmin0_vtime1_empty_returns_zero", 0, "tcsetattr failed");
+        } else {
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            report("vmin0_vtime1_empty_returns_zero",
+                   !interrupted && ret == 0 && elapsed >= 80,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 3. VMIN=0 VTIME=1: first byte wakes the read before the timer.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'Z'}};
+        if (set_cc(0, 1) != 0) {
+            check("vmin0_vtime1_first_byte_wakes", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 1);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin0_vtime1_first_byte_wakes",
+                   !interrupted && ret == 1 && buf[0] == 'Z' && elapsed >= 30,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 4. VMIN=3 VTIME=2: one byte then silence -> return 1 after ~200ms
+    //    counted from the first byte.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'Q'}};
+        if (set_cc(3, 2) != 0) {
+            check("vmin3_vtime2_partial_after_timeout", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 1);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime2_partial_after_timeout",
+                   !interrupted && ret == 1 && buf[0] == 'Q' && elapsed >= 180,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 5. VMIN=3 VTIME=2: the timeout fires without waiting for VMIN bytes;
+    //    a second byte at 1500ms must not be required.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'A'}, {1500, 'B'}};
+        if (set_cc(3, 2) != 0) {
+            check("vmin3_vtime2_does_not_wait_for_vmin", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 2);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime2_does_not_wait_for_vmin",
+                   !interrupted && ret == 1 && elapsed < 1000,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 6. No first byte -> no timer runs; the read stays blocked.  Watch it
+    //    from a child so the suite itself cannot hang.
+    drain();
+    {
+        int pipefd[2];
+        if (set_cc(3, 2) != 0) {
+            check("vmin3_vtime2_no_first_byte_blocks", 0, "tcsetattr failed");
+        } else if (pipe(pipefd) != 0) {
+            check("vmin3_vtime2_no_first_byte_blocks", 0, "pipe failed");
+        } else {
+            pid_t pid = fork();
+            if (pid == 0) {
+                char b[8];
+                close(pipefd[0]);
+                ssize_t r = read(slave_fd, b, sizeof b);
+                ssize_t w = write(pipefd[1], &r, sizeof r);
+                (void)w;
+                _exit(0);
+            }
+            close(pipefd[1]);
+            usleep(800 * 1000);
+            int status = 0;
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done == 0) {
+                check("vmin3_vtime2_no_first_byte_blocks", 1,
+                      "still blocked after 800ms");
+                kill(pid, SIGKILL);
+                waitpid(pid, NULL, 0);
+            } else {
+                ssize_t r = -99;
+                ssize_t got = read(pipefd[0], &r, sizeof r);
+                char detail[96];
+                snprintf(detail, sizeof detail,
+                         "read returned %zd (pipe got=%zd) instead of blocking",
+                         r, got);
+                check("vmin3_vtime2_no_first_byte_blocks", 0, detail);
+            }
+            close(pipefd[0]);
+        }
+    }
+
+    // 7. A zero-length read returns 0 immediately.  Linux short-circuits it
+    //    in vfs_read, so the VMIN>0 path must not wait for the first byte.
+    drain();
+    {
+        if (set_cc(3, 2) != 0) {
+            check("vmin3_vtime2_zero_length_returns_zero", 0, "tcsetattr failed");
+        } else {
+            ssize_t ret = timed_read(0, buf, &elapsed, &interrupted);
+            report("vmin3_vtime2_zero_length_returns_zero",
+                   !interrupted && ret == 0 && elapsed < 300,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 8. The VMIN=0 timer branch must short-circuit zero length as well.
+    drain();
+    {
+        if (set_cc(0, 5) != 0) {
+            check("vmin0_vtime5_zero_length_returns_zero", 0, "tcsetattr failed");
+        } else {
+            ssize_t ret = timed_read(0, buf, &elapsed, &interrupted);
+            report("vmin0_vtime5_zero_length_returns_zero",
+                   !interrupted && ret == 0 && elapsed < 300,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 9. VMIN=3 VTIME=9 (900ms): VTIME is an inter-byte timer, so every new
+    //    byte restarts the window.  The third byte arrives more than one
+    //    VTIME after the first, but only 500ms after the second, so a correct
+    //    implementation still accumulates all three.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'A'}, {700, 'B'}, {500, 'C'}};
+        if (set_cc(3, 9) != 0) {
+            check("vmin3_vtime9_inter_byte_timer_restarts", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 3);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime9_inter_byte_timer_restarts",
+                   !interrupted && ret == 3 && memcmp(buf, "ABC", 3) == 0 &&
+                       elapsed >= 900,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 10. Linux keeps the bytes already copied to the user buffer when a later
+    //     chunk hits a copy fault.  The first six buffer bytes end exactly at a
+    //     page boundary; six prefetched bytes satisfy that prefix and the last
+    //     two bytes live on an inaccessible page.  The delayed 'G' forces a
+    //     second inner read whose copy faults, so a correct implementation
+    //     returns the six-byte prefix instead of -EFAULT.
+    drain();
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (set_cc(8, 5) != 0) {
+            check("vmin8_vtime5_partial_progress_on_fault", 0,
+                  "tcsetattr failed");
+        } else if (area == MAP_FAILED) {
+            check("vmin8_vtime5_partial_progress_on_fault", 0,
+                  "mmap failed");
+        } else if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+            check("vmin8_vtime5_partial_progress_on_fault", 0,
+                  "mprotect failed");
+        } else if (write(master_fd, "ABCDEF", 6) != 6) {
+            check("vmin8_vtime5_partial_progress_on_fault", 0,
+                  "master write failed");
+        } else {
+            char *end = area + page - 6;
+            struct write_plan plan[] = {{200, 'G'}};
+            // Let the pty reader queue the prefetched bytes before reading.
+            usleep(100 * 1000);
+            pid_t w = spawn_writer(plan, 1);
+            ssize_t ret = timed_read(8, end, &elapsed, &interrupted);
+            reap(w);
+            report("vmin8_vtime5_partial_progress_on_fault",
+                   !interrupted && ret == 6 && memcmp(end, "ABCDEF", 6) == 0 &&
+                       elapsed >= 150,
+                   ret, interrupted, elapsed);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+    }
+
+    // 11. Legacy AIO on a tty must honor VMIN/VTIME: VMIN=0 VTIME=1 returns 0
+    //     after the timer, not EAGAIN immediately.
+    drain();
+    {
+        aio_context_t ctx = 0;
+        if (set_cc(0, 1) != 0) {
+            check("aio_vmin0_vtime1_empty_returns_zero", 0, "tcsetattr failed");
+        } else if (aio_setup(&ctx) != 0) {
+            check("aio_vmin0_vtime1_empty_returns_zero", 0, "io_setup failed");
+        } else {
+            char aio_buf[16] = {0};
+            struct iocb cb;
+            struct io_event event = {0};
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long submitted = aio_submit_read(ctx, &cb, slave_fd, aio_buf,
+                                             sizeof aio_buf, 0xA1);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long wait_ms = elapsed_ms(&t0, &t1);
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld events=%ld res=%lld elapsed=%ldms", submitted,
+                     got, (long long)event.res, wait_ms);
+            check("aio_vmin0_vtime1_empty_returns_zero",
+                  submitted == 1 && got == 1 && event.res == 0 &&
+                      wait_ms >= 80,
+                  detail);
+            syscall(SYS_io_destroy, ctx);
+        }
+    }
+
+    // 12. AIO with one byte then silence returns that byte when the inter-byte
+    //     timer fires, not a zero-wait short read.
+    drain();
+    {
+        aio_context_t ctx = 0;
+        if (set_cc(3, 2) != 0) {
+            check("aio_vmin3_vtime2_partial_after_timeout", 0,
+                  "tcsetattr failed");
+        } else if (aio_setup(&ctx) != 0) {
+            check("aio_vmin3_vtime2_partial_after_timeout", 0,
+                  "io_setup failed");
+        } else {
+            char aio_buf[16] = {0};
+            struct iocb cb;
+            struct io_event event = {0};
+            struct timespec t0, t1;
+            struct write_plan plan[] = {{50, 'Q'}};
+            pid_t w = spawn_writer(plan, 1);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long submitted = aio_submit_read(ctx, &cb, slave_fd, aio_buf,
+                                             sizeof aio_buf, 0xA2);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            reap(w);
+            long wait_ms = elapsed_ms(&t0, &t1);
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld events=%ld res=%lld elapsed=%ldms", submitted,
+                     got, (long long)event.res, wait_ms);
+            check("aio_vmin3_vtime2_partial_after_timeout",
+                  submitted == 1 && got == 1 && event.res == 1 &&
+                      aio_buf[0] == 'Q' && wait_ms >= 180,
+                  detail);
+            syscall(SYS_io_destroy, ctx);
+        }
+    }
+
+    // 13. Without VTIME the AIO read still waits for min(VMIN, count), so it
+    //     must not complete with EAGAIN while bytes are still arriving.
+    drain();
+    {
+        aio_context_t ctx = 0;
+        if (set_cc(3, 0) != 0) {
+            check("aio_vmin3_vtime0_waits_for_vmin", 0, "tcsetattr failed");
+        } else if (aio_setup(&ctx) != 0) {
+            check("aio_vmin3_vtime0_waits_for_vmin", 0, "io_setup failed");
+        } else {
+            char aio_buf[16] = {0};
+            struct iocb cb;
+            struct io_event event = {0};
+            struct timespec t0, t1;
+            struct write_plan plan[] = {{50, 'A'}, {150, 'B'}, {150, 'C'}};
+            pid_t w = spawn_writer(plan, 3);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long submitted = aio_submit_read(ctx, &cb, slave_fd, aio_buf,
+                                             sizeof aio_buf, 0xA3);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            reap(w);
+            long wait_ms = elapsed_ms(&t0, &t1);
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld events=%ld res=%lld elapsed=%ldms", submitted,
+                     got, (long long)event.res, wait_ms);
+            check("aio_vmin3_vtime0_waits_for_vmin",
+                  submitted == 1 && got == 1 && event.res == 3 &&
+                      memcmp(aio_buf, "ABC", 3) == 0 && wait_ms >= 250,
+                  detail);
+            syscall(SYS_io_destroy, ctx);
+        }
+    }
+
+    // 14. A blocking read keeps the termios snapshot it started with while a
+    //     concurrent tcsetattr completes immediately (Linux releases
+    //     termios_rwsem while the read sleeps). The VMIN=0/VTIME=8 read still
+    //     returns after its original ~800ms deadline, not when the new
+    //     VMIN=0/VTIME=0 takes effect.
+    drain();
+    {
+        int pipefd[2];
+        struct set_report {
+            int rc;
+            long ms;
+        };
+        if (set_cc(0, 8) != 0) {
+            check("vmin0_vtime8_tcset_during_read_keeps_deadline", 0,
+                  "tcsetattr failed");
+        } else if (pipe(pipefd) != 0) {
+            check("vmin0_vtime8_tcset_during_read_keeps_deadline", 0,
+                  "pipe failed");
+        } else {
+            pid_t pid = fork();
+            if (pid == 0) {
+                close(pipefd[0]);
+                usleep(200 * 1000);
+                struct timespec c0, c1;
+                clock_gettime(CLOCK_MONOTONIC, &c0);
+                int rc = set_cc(0, 0);
+                clock_gettime(CLOCK_MONOTONIC, &c1);
+                struct set_report report = {rc, elapsed_ms(&c0, &c1)};
+                ssize_t w = write(pipefd[1], &report, sizeof report);
+                (void)w;
+                _exit(0);
+            }
+            close(pipefd[1]);
+            char b[16];
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            ssize_t ret = read(slave_fd, b, sizeof b);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long read_ms = elapsed_ms(&t0, &t1);
+            struct set_report report = {-1, -1};
+            ssize_t got = read(pipefd[0], &report, sizeof report);
+            waitpid(pid, NULL, 0);
+            close(pipefd[0]);
+            struct termios after;
+            int vt = tcgetattr(slave_fd, &after) == 0 ? after.c_cc[VTIME] : -1;
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "ret=%zd read_ms=%ld child_rc=%d child_ms=%ld vt=%d got=%zd",
+                     ret, read_ms, report.rc, report.ms, vt, got);
+            check("vmin0_vtime8_tcset_during_read_keeps_deadline",
+                  ret == 0 && read_ms >= 650 &&
+                      got == (ssize_t)sizeof report && report.rc == 0 &&
+                      report.ms < 300 && vt == 0,
+                  detail);
+        }
+    }
+
+    // 15. The same rule for a VMIN>0/VTIME=0 read: the setter must not block
+    //     behind the reader, and the reader must stay blocked because its
+    //     snapshot still requires three bytes.
+    drain();
+    {
+        int set_pipe[2];
+        int read_pipe[2];
+        struct set_report {
+            int rc;
+            long ms;
+        };
+        if (set_cc(3, 0) != 0) {
+            check("vmin3_vtime0_tcset_while_blocked", 0, "tcsetattr failed");
+        } else if (pipe(set_pipe) != 0 || pipe(read_pipe) != 0) {
+            check("vmin3_vtime0_tcset_while_blocked", 0, "pipe failed");
+        } else {
+            pid_t setter = fork();
+            if (setter == 0) {
+                close(set_pipe[0]);
+                close(read_pipe[0]);
+                close(read_pipe[1]);
+                usleep(200 * 1000);
+                struct timespec c0, c1;
+                clock_gettime(CLOCK_MONOTONIC, &c0);
+                int rc = set_cc(0, 0);
+                clock_gettime(CLOCK_MONOTONIC, &c1);
+                struct set_report report = {rc, elapsed_ms(&c0, &c1)};
+                ssize_t w = write(set_pipe[1], &report, sizeof report);
+                (void)w;
+                _exit(0);
+            }
+            pid_t reader = fork();
+            if (reader == 0) {
+                char b[16];
+                close(set_pipe[0]);
+                close(set_pipe[1]);
+                close(read_pipe[0]);
+                ssize_t r = read(slave_fd, b, sizeof b);
+                ssize_t w = write(read_pipe[1], &r, sizeof r);
+                (void)w;
+                _exit(0);
+            }
+            close(set_pipe[1]);
+            close(read_pipe[1]);
+            struct set_report report = {-1, -1};
+            ssize_t got = read(set_pipe[0], &report, sizeof report);
+            waitpid(setter, NULL, 0);
+            close(set_pipe[0]);
+            // Give a wrongly-woken reader time to return before probing it.
+            usleep(200 * 1000);
+            int status = 0;
+            pid_t done = waitpid(reader, &status, WNOHANG);
+            long read_result = -99;
+            if (done == 0) {
+                read_result = -1; // still blocked, as expected
+                kill(reader, SIGKILL);
+                waitpid(reader, NULL, 0);
+            } else {
+                ssize_t r = -99;
+                ssize_t rg = read(read_pipe[0], &r, sizeof r);
+                if (rg == (ssize_t)sizeof r)
+                    read_result = (long)r;
+            }
+            close(read_pipe[0]);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "setter_rc=%d setter_ms=%ld got=%zd reader=%ld",
+                     report.rc, report.ms, got, read_result);
+            check("vmin3_vtime0_tcset_while_blocked",
+                  got == (ssize_t)sizeof report && report.rc == 0 &&
+                      report.ms < 300 && read_result == -1,
+                  detail);
+        }
+    }
+
+    // 16. A user-copy fault inside one tty chunk returns the copied prefix as
+    //     a short read (Linux's do_tty_read accumulates the copy_to_iter
+    //     prefix).  All eight bytes arrive in a single chunk and the copy
+    //     faults at byte seven because the buffer crosses into a PROT_NONE
+    //     page, so a correct implementation returns 6 with "ABCDEF" instead
+    //     of -EFAULT.
+    drain();
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (set_cc(8, 5) != 0) {
+            check("vmin8_vtime5_partial_copy_returns_prefix", 0,
+                  "tcsetattr failed");
+        } else if (area == MAP_FAILED) {
+            check("vmin8_vtime5_partial_copy_returns_prefix", 0,
+                  "mmap failed");
+        } else if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+            check("vmin8_vtime5_partial_copy_returns_prefix", 0,
+                  "mprotect failed");
+        } else if (write(master_fd, "ABCDEFGH", 8) != 8) {
+            check("vmin8_vtime5_partial_copy_returns_prefix", 0,
+                  "master write failed");
+        } else {
+            char *end = area + page - 6;
+            // Let the pty reader queue the prefetched bytes before reading.
+            usleep(100 * 1000);
+            ssize_t ret = timed_read(8, end, &elapsed, &interrupted);
+            report("vmin8_vtime5_partial_copy_returns_prefix",
+                   !interrupted && ret == 6 && memcmp(end, "ABCDEF", 6) == 0,
+                   ret, interrupted, elapsed);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+    }
+
+    // 17. The same short-read rule for readv with a single iovec spanning the
+    //     page boundary, covering the iovec write path.
+    drain();
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (set_cc(8, 5) != 0) {
+            check("readv_partial_copy_returns_prefix", 0, "tcsetattr failed");
+        } else if (area == MAP_FAILED) {
+            check("readv_partial_copy_returns_prefix", 0, "mmap failed");
+        } else if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+            check("readv_partial_copy_returns_prefix", 0, "mprotect failed");
+        } else if (write(master_fd, "ABCDEFGH", 8) != 8) {
+            check("readv_partial_copy_returns_prefix", 0,
+                  "master write failed");
+        } else {
+            char *end = area + page - 6;
+            struct iovec iov = {.iov_base = end, .iov_len = 8};
+            // Let the pty reader queue the prefetched bytes before reading.
+            usleep(100 * 1000);
+            ssize_t ret = timed_readv(&iov, 1, &elapsed, &interrupted);
+            report("readv_partial_copy_returns_prefix",
+                   !interrupted && ret == 6 && memcmp(end, "ABCDEF", 6) == 0,
+                   ret, interrupted, elapsed);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+    }
+
+    // 18. Linux routes pread64 through read_iter into n_tty_read
+    //     (fs/read_write.c:753-766, tty_io.c:459-470), so a positional read
+    //     on a tty ignores the offset and honors VMIN/VTIME: the one pending
+    //     byte must return only after the inter-byte timer expires, not
+    //     immediately from a raw ldisc pop.
+    drain();
+    {
+        if (set_cc(3, 2) != 0) {
+            check("pread64_vmin3_vtime2_interbyte_timeout", 0,
+                  "tcsetattr failed");
+        } else if (write(master_fd, "x", 1) != 1) {
+            check("pread64_vmin3_vtime2_interbyte_timeout", 0,
+                  "master write failed");
+        } else {
+            char pbuf[8] = {0};
+            // Let the pty reader queue the byte before the positioned read.
+            usleep(100 * 1000);
+            ssize_t ret = timed_pread(pbuf, sizeof pbuf, 42, &elapsed,
+                                      &interrupted);
+            report("pread64_vmin3_vtime2_interbyte_timeout",
+                   !interrupted && ret == 1 && pbuf[0] == 'x' &&
+                       elapsed >= 150 && elapsed <= 900,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 19. The same rule for preadv: the offset is ignored and the read waits
+    //     for min(VMIN, count) bytes, so one pending byte must not complete
+    //     it.  Watch the child for two seconds so a lost wakeup fails the
+    //     case instead of hanging the suite.
+    drain();
+    {
+        int pipefd[2];
+        if (set_cc(3, 0) != 0) {
+            check("preadv_vmin3_vtime0_waits_for_vmin", 0, "tcsetattr failed");
+        } else if (pipe(pipefd) != 0) {
+            check("preadv_vmin3_vtime0_waits_for_vmin", 0, "pipe failed");
+        } else {
+            pid_t pid = fork();
+            if (pid == 0) {
+                char b[8] = {0};
+                struct iovec iov = {.iov_base = b, .iov_len = sizeof b};
+                struct {
+                    ssize_t ret;
+                    char buf[8];
+                } out;
+                close(pipefd[0]);
+                out.ret = preadv(slave_fd, &iov, 1, 7);
+                memcpy(out.buf, b, sizeof out.buf);
+                ssize_t w = write(pipefd[1], &out, sizeof out);
+                (void)w;
+                _exit(0);
+            }
+            close(pipefd[1]);
+            // Give the child time to block in preadv before input arrives.
+            usleep(200 * 1000);
+            int wrote = write(master_fd, "a", 1) == 1;
+            usleep(300 * 1000);
+            wrote = write(master_fd, "bc", 2) == 2 && wrote;
+            struct timespec w0, w1;
+            clock_gettime(CLOCK_MONOTONIC, &w0);
+            int status = 0;
+            pid_t done;
+            do {
+                done = waitpid(pid, &status, WNOHANG);
+                if (done != 0)
+                    break;
+                clock_gettime(CLOCK_MONOTONIC, &w1);
+                if (elapsed_ms(&w0, &w1) >= 2000)
+                    break;
+                usleep(50 * 1000);
+            } while (1);
+            if (done == 0) {
+                kill(pid, SIGKILL);
+                waitpid(pid, NULL, 0);
+            }
+            struct {
+                ssize_t ret;
+                char buf[8];
+            } out = {-99, {0}};
+            ssize_t got = read(pipefd[0], &out, sizeof out);
+            close(pipefd[0]);
+            char detail[192];
+            snprintf(detail, sizeof detail, "ret=%zd got=%zd buf0=%d wrote=%d",
+                     out.ret, got,
+                     out.ret > 0 ? (unsigned char)out.buf[0] : -1, wrote);
+            check("preadv_vmin3_vtime0_waits_for_vmin",
+                  wrote && done == pid && got == (ssize_t)sizeof out &&
+                      out.ret == 3 && memcmp(out.buf, "abc", 3) == 0,
+                  detail);
+        }
+    }
+
+    // 16. A raw read switched to canonical mid-wait must return the complete
+    //     line even when it is shorter than the entry VMIN.  Linux's
+    //     n_tty_read breaks out after copying a canonical line; the entry
+    //     minimum only governs the non-canonical copy.  Without this, a
+    //     VMIN=5 read switched to canonical on "hi\n" would sleep forever.
+    drain();
+    {
+        int ready_pipe[2];
+        int read_pipe[2];
+        struct read_report {
+            ssize_t ret;
+            char data[16];
+        };
+        if (set_cc(5, 0) != 0) {
+            check("vmin5_vtime0_canonical_switch_returns_line", 0,
+                  "tcsetattr failed");
+        } else if (pipe(ready_pipe) != 0 || pipe(read_pipe) != 0) {
+            check("vmin5_vtime0_canonical_switch_returns_line", 0,
+                  "pipe failed");
+        } else {
+            pid_t reader = fork();
+            if (reader == 0) {
+                char b[16];
+                struct read_report report = {-99, {0}};
+                close(ready_pipe[0]);
+                close(read_pipe[0]);
+                char ready = 'R';
+                ssize_t w = write(ready_pipe[1], &ready, 1);
+                (void)w;
+                report.ret = read(slave_fd, b, sizeof b);
+                if (report.ret > 0) {
+                    size_t n = (size_t)report.ret < sizeof report.data
+                                   ? (size_t)report.ret
+                                   : sizeof report.data;
+                    memcpy(report.data, b, n);
+                }
+                w = write(read_pipe[1], &report, sizeof report);
+                (void)w;
+                _exit(0);
+            }
+            close(ready_pipe[1]);
+            close(read_pipe[1]);
+            char ready = 0;
+            ssize_t got_ready = read(ready_pipe[0], &ready, 1);
+            close(ready_pipe[0]);
+            // Let the child enter the raw blocking read before switching.
+            usleep(200 * 1000);
+            int rc = got_ready == 1 ? set_canonical() : -1;
+            ssize_t wrote = rc == 0 ? write(master_fd, "hi\n", 3) : -1;
+            // A correct read returns on the line; a broken one sleeps on.
+            usleep(500 * 1000);
+            int status = 0;
+            pid_t done = waitpid(reader, &status, WNOHANG);
+            struct read_report report = {-99, {0}};
+            long read_result = -99;
+            if (done == 0) {
+                kill(reader, SIGKILL);
+                waitpid(reader, NULL, 0);
+            } else {
+                ssize_t rg = read(read_pipe[0], &report, sizeof report);
+                if (rg == (ssize_t)sizeof report)
+                    read_result = (long)report.ret;
+            }
+            close(read_pipe[0]);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "rc=%d wrote=%zd reader=%ld", rc, wrote, read_result);
+            check("vmin5_vtime0_canonical_switch_returns_line",
+                  rc == 0 && wrote == 3 && read_result == 3 &&
+                      memcmp(report.data, "hi\n", 3) == 0,
+                  detail);
+        }
+    }
+
+    // 20. A canonical read switched to raw mid-wait must finish on the byte
+    //     that arrives after the switch: the read sampled its policy at entry
+    //     (ICANON, VMIN=1), so one byte completes it even though the new raw
+    //     mode asks for VMIN=3/VTIME=0.  Without the unified helper path the
+    //     reader keeps polling under the new occupied>=VMIN predicate and
+    //     sleeps until the watchdog kills it.
+    drain();
+    {
+        int ready_pipe[2];
+        int read_pipe[2];
+        struct read_report {
+            ssize_t ret;
+            char data[16];
+        };
+        if (set_canonical() != 0) {
+            check("vmin1_canonical_blocked_switch_raw_returns_byte", 0,
+                  "tcsetattr failed");
+        } else if (pipe(ready_pipe) != 0 || pipe(read_pipe) != 0) {
+            check("vmin1_canonical_blocked_switch_raw_returns_byte", 0,
+                  "pipe failed");
+        } else {
+            pid_t reader = fork();
+            if (reader == 0) {
+                char b[8];
+                struct read_report report = {-99, {0}};
+                close(ready_pipe[0]);
+                close(read_pipe[0]);
+                char ready = 'R';
+                ssize_t w = write(ready_pipe[1], &ready, 1);
+                (void)w;
+                report.ret = read(slave_fd, b, sizeof b);
+                if (report.ret > 0) {
+                    size_t n = (size_t)report.ret < sizeof report.data
+                                   ? (size_t)report.ret
+                                   : sizeof report.data;
+                    memcpy(report.data, b, n);
+                }
+                w = write(read_pipe[1], &report, sizeof report);
+                (void)w;
+                _exit(0);
+            }
+            close(ready_pipe[1]);
+            close(read_pipe[1]);
+            char ready = 0;
+            ssize_t got_ready = read(ready_pipe[0], &ready, 1);
+            close(ready_pipe[0]);
+            // Let the child enter the canonical blocking read before switching.
+            usleep(200 * 1000);
+            int rc = got_ready == 1 ? set_cc(3, 0) : -1;
+            usleep(50 * 1000);
+            ssize_t wrote = rc == 0 ? write(master_fd, "x", 1) : -1;
+            // A correct read returns the pending byte; a broken one sleeps on.
+            usleep(800 * 1000);
+            int status = 0;
+            pid_t done = waitpid(reader, &status, WNOHANG);
+            struct read_report report = {-99, {0}};
+            long read_result = -99;
+            if (done == 0) {
+                kill(reader, SIGKILL);
+                waitpid(reader, NULL, 0);
+            } else {
+                ssize_t rg = read(read_pipe[0], &report, sizeof report);
+                if (rg == (ssize_t)sizeof report)
+                    read_result = (long)report.ret;
+            }
+            close(read_pipe[0]);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "rc=%d wrote=%zd reader=%ld", rc, wrote, read_result);
+            check("vmin1_canonical_blocked_switch_raw_returns_byte",
+                  rc == 0 && wrote == 1 && read_result == 1 &&
+                      memcmp(report.data, "x", 1) == 0,
+                  detail);
+        }
+    }
+
+    if (set_cc(1, 0) != 0)
+        printf("test-tty-vmin-vtime: WARN could not restore termios\n");
+
+    printf("test-tty-vmin-vtime: %s (%d failed)\n", failed ? "FAIL" : "PASS", failed);
+    fflush(stdout);
+    return failed ? 1 : 0;
+}

@@ -13,6 +13,17 @@ pub enum DeviceOpenAction {
     Session(Arc<dyn crate::file::FileLike>),
 }
 
+/// Terminal read policy reported by a tty driver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TtyReadPolicy {
+    /// Whether the terminal is in canonical mode.
+    pub canonical: bool,
+    /// Minimum bytes for a non-canonical read (`VMIN`).
+    pub vmin: usize,
+    /// Inter-byte timeout in deciseconds (`VTIME`).
+    pub vtime: u64,
+}
+
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
     /// Returns the addressable byte length, independently of stat's size field.
@@ -64,6 +75,32 @@ pub trait DeviceDriver: Send + Sync {
     /// Returns the flags for the device node.
     fn flags(&self) -> NodeFlags {
         NodeFlags::empty()
+    }
+
+    /// Whether this device implements tty semantics.
+    fn is_tty(&self) -> bool {
+        false
+    }
+
+    /// Returns the terminal read policy when this device implements tty semantics.
+    fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
+        None
+    }
+
+    /// Reads from a tty and reports the policy sampled under the terminal's
+    /// serialization.
+    ///
+    /// `snapshot` is the VMIN/VTIME snapshot of an in-progress read; `None`
+    /// asks for the first attempt, whose returned policy becomes that
+    /// snapshot. Linux keeps these locals across sleeps and releases
+    /// `termios_rwsem` while waiting, so a concurrent `TCSETS` completes but
+    /// cannot change this read's decisions. Non-tty devices return `None`.
+    fn read_tty_policy_at(
+        &self,
+        _buf: &mut [u8],
+        _snapshot: Option<TtyReadPolicy>,
+    ) -> Option<(TtyReadPolicy, VfsResult<usize>)> {
+        None
     }
 
     /// Selects the open file implementation after VFS authorization.

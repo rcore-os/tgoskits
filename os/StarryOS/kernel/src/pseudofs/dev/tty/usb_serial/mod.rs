@@ -521,6 +521,17 @@ impl TtyWrite for UsbSerialWriter {
         Ok(())
     }
 
+    fn drain(&self) -> StarryResult<()> {
+        // TCSETSW/TCSETSF now drain through TtyWrite::drain() before the
+        // termios locks are taken, so the queue flush that used to hide in
+        // update_termios(drain=true) needs this override. Mirror that arm:
+        // ensure_started, then drain under this backend's own output_lock
+        // only — never termios_serial/ldisc/termios_update.
+        self.backend.ensure_started()?;
+        let _guard = self.backend.output_lock.lock();
+        self.backend.drain_tx_queue_locked()
+    }
+
     fn termios_changed(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
         let Some(new_baud) = new.baudrate() else {
             return Ok(());
