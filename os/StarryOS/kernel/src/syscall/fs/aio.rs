@@ -799,7 +799,7 @@ fn execute_read(
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
     let mut data = vec![0; dst.len];
-    let read = if let Some(policy) = file.tty_read_policy() {
+    let read = if file.tty_read_policy().is_some() {
         // A tty has no file position; Linux AIO reaches the line discipline
         // through `read_iter`, so honor the same blocking and VMIN/VTIME
         // semantics as a synchronous read instead of issuing one non-blocking
@@ -807,17 +807,10 @@ fn execute_read(
         let mut data_slice: &mut [u8] = &mut data;
         if file.nonblocking() {
             file.inner().read(&mut data_slice)?
-        } else if !policy.canonical {
+        } else {
             read_tty_with_policy(file, &mut data_slice, |deadline, operation| {
                 wait_tty_read(context, file, deadline, operation)
             })?
-        } else {
-            match wait_tty_read(context, file, None, || Ok(file.inner().read(&mut data_slice)?)) {
-                TtyWait::Ready(result) => result?,
-                TtyWait::Interrupted => return Err(StarryError::Interrupted),
-                // No deadline was supplied, so `timeout_at` cannot time out.
-                TtyWait::TimedOut => return Err(StarryError::TimedOut),
-            }
         }
     } else {
         file.inner().read_at(&mut data[..], offset)?

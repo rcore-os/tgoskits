@@ -83,6 +83,19 @@ static int set_cc(unsigned char vmin, unsigned char vtime)
     return tcsetattr(slave_fd, TCSANOW, &t);
 }
 
+// Switch to canonical input while keeping the other raw-mode flags.  Used to
+// change the mode while a read is already blocked.
+static int set_canonical(void)
+{
+    struct termios t;
+    if (tcgetattr(slave_fd, &t) != 0)
+        return -1;
+    t.c_lflag |= ICANON;
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    return tcsetattr(slave_fd, TCSANOW, &t);
+}
+
 // Drain input without blocking: VMIN=0 VTIME=0 returns whatever is there.
 static void drain(void)
 {
@@ -930,6 +943,156 @@ int main(void)
             check("preadv_vmin3_vtime0_waits_for_vmin",
                   wrote && done == pid && got == (ssize_t)sizeof out &&
                       out.ret == 3 && memcmp(out.buf, "abc", 3) == 0,
+                  detail);
+        }
+    }
+
+    // 16. A raw read switched to canonical mid-wait must return the complete
+    //     line even when it is shorter than the entry VMIN.  Linux's
+    //     n_tty_read breaks out after copying a canonical line; the entry
+    //     minimum only governs the non-canonical copy.  Without this, a
+    //     VMIN=5 read switched to canonical on "hi\n" would sleep forever.
+    drain();
+    {
+        int ready_pipe[2];
+        int read_pipe[2];
+        struct read_report {
+            ssize_t ret;
+            char data[16];
+        };
+        if (set_cc(5, 0) != 0) {
+            check("vmin5_vtime0_canonical_switch_returns_line", 0,
+                  "tcsetattr failed");
+        } else if (pipe(ready_pipe) != 0 || pipe(read_pipe) != 0) {
+            check("vmin5_vtime0_canonical_switch_returns_line", 0,
+                  "pipe failed");
+        } else {
+            pid_t reader = fork();
+            if (reader == 0) {
+                char b[16];
+                struct read_report report = {-99, {0}};
+                close(ready_pipe[0]);
+                close(read_pipe[0]);
+                char ready = 'R';
+                ssize_t w = write(ready_pipe[1], &ready, 1);
+                (void)w;
+                report.ret = read(slave_fd, b, sizeof b);
+                if (report.ret > 0) {
+                    size_t n = (size_t)report.ret < sizeof report.data
+                                   ? (size_t)report.ret
+                                   : sizeof report.data;
+                    memcpy(report.data, b, n);
+                }
+                w = write(read_pipe[1], &report, sizeof report);
+                (void)w;
+                _exit(0);
+            }
+            close(ready_pipe[1]);
+            close(read_pipe[1]);
+            char ready = 0;
+            ssize_t got_ready = read(ready_pipe[0], &ready, 1);
+            close(ready_pipe[0]);
+            // Let the child enter the raw blocking read before switching.
+            usleep(200 * 1000);
+            int rc = got_ready == 1 ? set_canonical() : -1;
+            ssize_t wrote = rc == 0 ? write(master_fd, "hi\n", 3) : -1;
+            // A correct read returns on the line; a broken one sleeps on.
+            usleep(500 * 1000);
+            int status = 0;
+            pid_t done = waitpid(reader, &status, WNOHANG);
+            struct read_report report = {-99, {0}};
+            long read_result = -99;
+            if (done == 0) {
+                kill(reader, SIGKILL);
+                waitpid(reader, NULL, 0);
+            } else {
+                ssize_t rg = read(read_pipe[0], &report, sizeof report);
+                if (rg == (ssize_t)sizeof report)
+                    read_result = (long)report.ret;
+            }
+            close(read_pipe[0]);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "rc=%d wrote=%zd reader=%ld", rc, wrote, read_result);
+            check("vmin5_vtime0_canonical_switch_returns_line",
+                  rc == 0 && wrote == 3 && read_result == 3 &&
+                      memcmp(report.data, "hi\n", 3) == 0,
+                  detail);
+        }
+    }
+
+    // 20. A canonical read switched to raw mid-wait must finish on the byte
+    //     that arrives after the switch: the read sampled its policy at entry
+    //     (ICANON, VMIN=1), so one byte completes it even though the new raw
+    //     mode asks for VMIN=3/VTIME=0.  Without the unified helper path the
+    //     reader keeps polling under the new occupied>=VMIN predicate and
+    //     sleeps until the watchdog kills it.
+    drain();
+    {
+        int ready_pipe[2];
+        int read_pipe[2];
+        struct read_report {
+            ssize_t ret;
+            char data[16];
+        };
+        if (set_canonical() != 0) {
+            check("vmin1_canonical_blocked_switch_raw_returns_byte", 0,
+                  "tcsetattr failed");
+        } else if (pipe(ready_pipe) != 0 || pipe(read_pipe) != 0) {
+            check("vmin1_canonical_blocked_switch_raw_returns_byte", 0,
+                  "pipe failed");
+        } else {
+            pid_t reader = fork();
+            if (reader == 0) {
+                char b[8];
+                struct read_report report = {-99, {0}};
+                close(ready_pipe[0]);
+                close(read_pipe[0]);
+                char ready = 'R';
+                ssize_t w = write(ready_pipe[1], &ready, 1);
+                (void)w;
+                report.ret = read(slave_fd, b, sizeof b);
+                if (report.ret > 0) {
+                    size_t n = (size_t)report.ret < sizeof report.data
+                                   ? (size_t)report.ret
+                                   : sizeof report.data;
+                    memcpy(report.data, b, n);
+                }
+                w = write(read_pipe[1], &report, sizeof report);
+                (void)w;
+                _exit(0);
+            }
+            close(ready_pipe[1]);
+            close(read_pipe[1]);
+            char ready = 0;
+            ssize_t got_ready = read(ready_pipe[0], &ready, 1);
+            close(ready_pipe[0]);
+            // Let the child enter the canonical blocking read before switching.
+            usleep(200 * 1000);
+            int rc = got_ready == 1 ? set_cc(3, 0) : -1;
+            usleep(50 * 1000);
+            ssize_t wrote = rc == 0 ? write(master_fd, "x", 1) : -1;
+            // A correct read returns the pending byte; a broken one sleeps on.
+            usleep(800 * 1000);
+            int status = 0;
+            pid_t done = waitpid(reader, &status, WNOHANG);
+            struct read_report report = {-99, {0}};
+            long read_result = -99;
+            if (done == 0) {
+                kill(reader, SIGKILL);
+                waitpid(reader, NULL, 0);
+            } else {
+                ssize_t rg = read(read_pipe[0], &report, sizeof report);
+                if (rg == (ssize_t)sizeof report)
+                    read_result = (long)report.ret;
+            }
+            close(read_pipe[0]);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "rc=%d wrote=%zd reader=%ld", rc, wrote, read_result);
+            check("vmin1_canonical_blocked_switch_raw_returns_byte",
+                  rc == 0 && wrote == 1 && read_result == 1 &&
+                      memcmp(report.data, "x", 1) == 0,
                   detail);
         }
     }
