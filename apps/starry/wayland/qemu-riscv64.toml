@@ -23,6 +23,11 @@ fail_regex = [
 ]
 timeout = 600
 
+# The guest installs the prefetched Weston/LLVM closure with `apk add` after
+# boot; keep room for the installed payload plus apk's own writes.
+[rootfs_preparation]
+min_free_mib = 512
+
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
 shell_cmd = "/usr/bin/wayland-test.sh"

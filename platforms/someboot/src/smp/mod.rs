@@ -1,14 +1,11 @@
-use core::{
-    alloc::Layout,
-    mem::size_of,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
-};
+use core::{alloc::Layout, mem::size_of};
 
 use kernutil::memory::MemoryType;
 
 use crate::{
     ArchTrait, DCacheOp,
     arch::Arch,
+    boot_cell::BootCell,
     kernel_page_table_paddr,
     mem::{cpu_area_phys_to_virt, dcache_range, page_size, phys_to_virt},
 };
@@ -16,104 +13,18 @@ use crate::{
 mod cpu_iter;
 mod layout;
 
-static mut CPU_AREA_REGION_START: usize = 0;
-static mut CPU_AREA_REGION_END: usize = 0;
-static CPU_AREA_LAYOUT_COUNT: AtomicUsize = AtomicUsize::new(0);
-static CPU_AREA_RUNTIME_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-const PERCPU_INIT_OK: u32 = 0;
-
-const CPU_BOOT_DEAD: u32 = 0;
-const CPU_BOOT_KICKED: u32 = 1;
-const CPU_BOOT_ALIVE: u32 = 2;
-const CPU_BOOT_SHOULD_ONLINE: u32 = 3;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CpuBootStatus {
-    WaitingForAlive,
-    Alive,
+struct ReservedCpuAreas {
+    start: usize,
+    end: usize,
+    count: usize,
 }
 
-/// Per-CPU synchronization owned by the generic secondary-boot core.
-///
-/// This object is deliberately separate from [`PerCpuMeta`]. Metadata is an
-/// immutable trampoline ABI after publication, while this object is the sole
-/// mutable owner of the `DEAD -> KICKED -> ALIVE -> SHOULD_ONLINE` handshake.
-#[repr(C)]
-pub(crate) struct CpuBootSync {
-    state: AtomicU32,
-}
-
-impl CpuBootSync {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU32::new(CPU_BOOT_DEAD),
-        }
-    }
-
-    fn prepare_kick(&self) -> Result<(), CpuBootPrepareError> {
-        self.state
-            .compare_exchange(
-                CPU_BOOT_DEAD,
-                CPU_BOOT_KICKED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(|_| ())
-            .map_err(|state| CpuBootPrepareError::UnexpectedState { state })
-    }
-
-    fn report_alive(&self) -> Result<(), CpuBootPrepareError> {
-        self.state
-            .compare_exchange(
-                CPU_BOOT_KICKED,
-                CPU_BOOT_ALIVE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(|_| ())
-            .map_err(|state| CpuBootPrepareError::UnexpectedState { state })
-    }
-
-    fn status(&self) -> Result<CpuBootStatus, CpuBootPrepareError> {
-        match self.state.load(Ordering::Acquire) {
-            CPU_BOOT_KICKED => Ok(CpuBootStatus::WaitingForAlive),
-            CPU_BOOT_ALIVE => Ok(CpuBootStatus::Alive),
-            state => Err(CpuBootPrepareError::UnexpectedState { state }),
-        }
-    }
-
-    fn release_alive(&self) -> Result<(), CpuBootPrepareError> {
-        self.state
-            .compare_exchange(
-                CPU_BOOT_ALIVE,
-                CPU_BOOT_SHOULD_ONLINE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(|_| ())
-            .map_err(|state| CpuBootPrepareError::UnexpectedState { state })
-    }
-
-    fn wait_until_released(&self) {
-        while self.state.load(Ordering::Acquire) != CPU_BOOT_SHOULD_ONLINE {
-            core::hint::spin_loop();
-        }
-    }
-
-    #[cfg(test)]
-    fn state(&self) -> u32 {
-        self.state.load(Ordering::Acquire)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub(crate) enum CpuBootPrepareError {
-    #[error("logical CPU {cpu_index} has no published boot synchronization")]
-    Missing { cpu_index: usize },
-    #[error("CPU boot synchronization is in unexpected state {state}")]
-    UnexpectedState { state: u32 },
-}
+static RESERVED_CPU_AREAS: BootCell<ReservedCpuAreas> = BootCell::new(ReservedCpuAreas {
+    start: 0,
+    end: 0,
+    count: 0,
+});
+static CPU_AREA_RUNTIME_COUNT: BootCell<usize> = BootCell::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 enum PerCpuLayoutError {
@@ -179,49 +90,24 @@ fn cpu_area_template_alignment() -> Result<usize, PerCpuLayoutError> {
     Ok(alignment)
 }
 
-pub fn alloc_percpu() {
+pub(crate) fn alloc_percpu() {
     layout::allocate_cpu_areas();
 }
 
-/// Constructs the final CPU-area values and publishes platform metadata.
+/// Returns the reserved, mapped storage for the platform to construct typed CPU-local data.
+pub fn reserved_percpu_layout() -> Option<PerCpuDataLayout> {
+    percpu_layout_for_count(allocated_cpu_count())
+}
+
+/// Finalizes the boot metadata and makes the typed areas visible to later accessors.
 ///
-/// Early boot reserves only raw physical storage. This function must run from
-/// the final high-address image, after relocation reset, and before any CPU is
-/// bound or made visible to runtime placement. The external ABI is scalar-only
-/// so someboot does not acquire a semantic dependency on `ax-percpu`.
-pub(crate) fn initialize_percpu_layout() {
-    unsafe extern "C" {
-        fn __percpu_initialize_layout(
-            runtime_base: usize,
-            area_stride: usize,
-            area_count: u32,
-        ) -> u32;
-    }
-
+/// # Safety
+/// Only the boot CPU may call this, once, after constructing the typed CPU-local
+/// data in the reserved areas. No secondary CPU or local IRQ handler may access
+/// boot metadata until after this function returns.
+pub(crate) unsafe fn publish_percpu_layout() {
     let cpu_count = allocated_cpu_count();
-    let area_count =
-        u32::try_from(cpu_count).expect("reserved per-CPU area count must fit the value-only ABI");
-    assert_ne!(area_count, 0, "per-CPU storage must contain CPU zero");
-    let runtime_base =
-        percpu_data_ptr(0).expect("reserved CPU zero data area must remain addressable") as usize;
-    let area_stride = layout::cpu_area_stride();
-    let last_offset = area_stride
-        .checked_mul(cpu_count - 1)
-        .expect("reserved per-CPU area offset must not overflow");
-    runtime_base
-        .checked_add(last_offset)
-        .expect("reserved per-CPU runtime layout must not wrap");
-
-    // SAFETY: prime_entry is the unique final-high caller. Early allocation
-    // reserved, zeroed, and mapped every area for the kernel lifetime; runtime
-    // metadata and online count remain unpublished until construction and
-    // cache maintenance complete below.
-    let status = unsafe { __percpu_initialize_layout(runtime_base, area_stride, area_count) };
-    assert_eq!(
-        status, PERCPU_INIT_OK,
-        "final CPU-local typed initialization rejected the reserved layout with status {status}"
-    );
-
+    assert_eq!(runtime_cpu_count(), 0, "CPU areas already published");
     initialize_runtime_metadata();
     let allocation = cpu_area_region();
     let allocation_size = allocation
@@ -233,7 +119,9 @@ pub(crate) fn initialize_percpu_layout() {
         cpu_area_phys_to_virt(allocation.start),
         allocation_size,
     );
-    publish_runtime_cpu_areas(cpu_count);
+    // SAFETY: the boot CPU is the sole publisher. Secondary startup publishes
+    // the completed area and metadata before any secondary observes the count.
+    unsafe { CPU_AREA_RUNTIME_COUNT.update(|count| *count = cpu_count) };
 }
 
 /// Publishes the page-table facts consumed by secondary boot trampolines.
@@ -306,8 +194,8 @@ pub enum RuntimeCpuTargetError {
 
 #[allow(dead_code)]
 pub(crate) fn cpu_area_virtual_region() -> core::ops::Range<usize> {
-    let start = cpu_area_phys_to_virt(unsafe { CPU_AREA_REGION_START });
-    let end = cpu_area_phys_to_virt(unsafe { CPU_AREA_REGION_END });
+    let start = cpu_area_phys_to_virt(RESERVED_CPU_AREAS.start);
+    let end = cpu_area_phys_to_virt(RESERVED_CPU_AREAS.end);
     start as usize..end as usize
 }
 
@@ -326,11 +214,9 @@ fn cpu_meta_slot(idx: usize) -> Option<PerCpuMeta> {
     let meta_start = cpu_meta_addr(idx)?;
     let meta_va = phys_to_virt(meta_start);
     debug_assert_eq!((meta_va as usize) % meta_align(), 0);
-    // SAFETY: callers reach this publication-independent reader only after an
-    // Acquire load observed a nonzero runtime count and bound `idx` by that
-    // count. The matching Release store happens after every aligned metadata
-    // slot is initialized and cache-maintained. CPU identity fields remain
-    // immutable after publication.
+    // SAFETY: the caller checked the published count. The boot CPU constructs
+    // every aligned slot before publishing the area. Later CPU startup makes
+    // those writes visible before a secondary accesses the metadata.
     Some(unsafe { *(meta_va as *const PerCpuMeta) })
 }
 
@@ -366,59 +252,12 @@ pub fn cpu_capacity(cpu_index: usize) -> Option<u16> {
 ///
 /// Unlike [`cpu_count`], this accessor never revisits firmware tables.
 pub fn runtime_cpu_count() -> usize {
-    CPU_AREA_RUNTIME_COUNT.load(Ordering::Acquire)
+    *CPU_AREA_RUNTIME_COUNT
 }
 
 /// Physical address of cpu meta
 pub(crate) fn cpu_meta_addr(idx: usize) -> Option<usize> {
     layout::cpu_meta_addr(idx)
-}
-
-fn cpu_boot_sync(idx: usize) -> Option<&'static CpuBootSync> {
-    if idx >= runtime_cpu_count() {
-        return None;
-    }
-    let sync_start = layout::cpu_boot_sync_addr(idx)?;
-    let sync_va = phys_to_virt(sync_start);
-    // SAFETY: initialization constructs one CpuBootSync in every reserved
-    // slot before the Release publication of CPU_AREA_RUNTIME_COUNT. Its
-    // address remains stable until shutdown and all mutation is atomic.
-    Some(unsafe { &*sync_va.cast::<CpuBootSync>() })
-}
-
-pub(crate) fn prepare_secondary_boot(cpu_index: usize) -> Result<(), CpuBootPrepareError> {
-    cpu_boot_sync(cpu_index)
-        .ok_or(CpuBootPrepareError::Missing { cpu_index })?
-        .prepare_kick()
-}
-
-pub(crate) fn secondary_boot_status(
-    cpu_index: usize,
-) -> Result<CpuBootStatus, CpuBootPrepareError> {
-    cpu_boot_sync(cpu_index)
-        .ok_or(CpuBootPrepareError::Missing { cpu_index })?
-        .status()
-}
-
-pub(crate) fn release_secondary_boot(cpu_index: usize) -> Result<(), CpuBootPrepareError> {
-    release_secondary_boot_from(cpu_boot_sync(cpu_index), cpu_index)
-}
-
-fn release_secondary_boot_from(
-    sync: Option<&CpuBootSync>,
-    cpu_index: usize,
-) -> Result<(), CpuBootPrepareError> {
-    sync.ok_or(CpuBootPrepareError::Missing { cpu_index })?
-        .release_alive()
-}
-
-pub(crate) fn synchronize_secondary_boot(cpu_index: usize) {
-    let sync = cpu_boot_sync(cpu_index)
-        .unwrap_or_else(|| panic!("missing boot synchronization for CPU {cpu_index}"));
-    sync.report_alive().unwrap_or_else(|error| {
-        panic!("CPU {cpu_index} reported alive from an invalid boot state: {error}")
-    });
-    sync.wait_until_released();
 }
 
 pub(crate) fn cpu_area_phys(idx: usize) -> Option<usize> {
@@ -431,9 +270,8 @@ pub fn percpu_data_ptr(idx: usize) -> Option<*mut u8> {
 
 /// Contiguous runtime layout of the platform-owned CPU-local data areas.
 ///
-/// The platform publishes this value only after [`initialize_percpu_layout`]
-/// has constructed every typed value and immutable prefix in CPU-lifetime
-/// storage.
+/// The runtime layout is published after all typed values and prefixes have
+/// been constructed in the reserved areas.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
 pub struct PerCpuDataLayout {
@@ -447,7 +285,11 @@ pub struct PerCpuDataLayout {
 
 /// Returns the platform-owned contiguous CPU-local data layout.
 pub fn percpu_data_layout() -> Option<PerCpuDataLayout> {
-    let area_count = u32::try_from(runtime_cpu_count()).ok()?;
+    percpu_layout_for_count(runtime_cpu_count())
+}
+
+fn percpu_layout_for_count(count: usize) -> Option<PerCpuDataLayout> {
+    let area_count = u32::try_from(count).ok()?;
     if area_count == 0 {
         return None;
     }
@@ -465,14 +307,10 @@ pub fn percpu_data_layout() -> Option<PerCpuDataLayout> {
 /// Returns the final mapped stack top without reading unpublished metadata.
 ///
 /// Primary MMU transitions use this pure reserved-layout calculation before
-/// [`initialize_percpu_layout`] constructs and publishes [`PerCpuMeta`].
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "x86_64"
-))]
-pub(crate) fn primary_stack_top_virtual(cpu_index: usize) -> Option<usize> {
-    layout::cpu_stack_top(cpu_index).map(|stack_top| cpu_area_phys_to_virt(stack_top) as usize)
+/// [`publish_percpu_layout`] constructs and publishes [`PerCpuMeta`].
+pub(crate) fn primary_stack_top_virtual() -> Option<usize> {
+    // Firmware CPU enumeration always places the boot CPU first.
+    layout::cpu_stack_top(0).map(|stack_top| cpu_area_phys_to_virt(stack_top) as usize)
 }
 
 /// Returns the current hardware CPU ID from the early boot register convention.
@@ -624,20 +462,20 @@ fn cpu_area_template_size() -> Result<usize, PerCpuLayoutError> {
 }
 
 fn set_cpu_area_region(start: usize, size: usize, cpu_count: usize) {
-    debug_assert_eq!(CPU_AREA_LAYOUT_COUNT.load(Ordering::Relaxed), 0);
     let end = start
         .checked_add(size)
         .expect("the allocator returned a wrapping per-CPU region");
+    // SAFETY: the boot CPU reserves the layout once, before publishing any CPU areas.
     unsafe {
-        CPU_AREA_REGION_START = start;
-        CPU_AREA_REGION_END = end;
+        RESERVED_CPU_AREAS.update(|areas| {
+            debug_assert_eq!(areas.count, 0);
+            *areas = ReservedCpuAreas {
+                start,
+                end,
+                count: cpu_count,
+            };
+        });
     }
-    CPU_AREA_LAYOUT_COUNT.store(cpu_count, Ordering::Relaxed);
-}
-
-fn publish_runtime_cpu_areas(cpu_count: usize) {
-    debug_assert_eq!(CPU_AREA_LAYOUT_COUNT.load(Ordering::Relaxed), cpu_count);
-    CPU_AREA_RUNTIME_COUNT.store(cpu_count, Ordering::Release);
 }
 
 fn initialize_runtime_metadata() {
@@ -666,35 +504,32 @@ fn initialize_runtime_metadata() {
                 .and_then(|caps| caps.get(hardware_id))
                 .unwrap_or(crate::fdt::CPU_CAPACITY_SCALE),
         };
-        let sync_start = layout::cpu_boot_sync_addr(cpu_index)
-            .expect("reserved per-CPU boot synchronization slot must remain addressable");
         let meta_va = phys_to_virt(meta_start);
-        let sync_va = phys_to_virt(sync_start);
         debug_assert_eq!((meta_va as usize) % meta_align(), 0);
-        // SAFETY: early allocation reserved this unique raw metadata slot and
-        // no consumer can observe it before runtime count publication.
+        // SAFETY: the boot CPU exclusively owns this reserved aligned slot.
         unsafe { meta_va.cast::<PerCpuMeta>().write(meta) };
-        // SAFETY: every CPU area owns exactly one disjoint synchronization
-        // slot and runtime publication has not occurred yet.
-        unsafe { sync_va.cast::<CpuBootSync>().write(CpuBootSync::new()) };
     }
 }
 
 pub(crate) fn allocated_cpu_count() -> usize {
-    CPU_AREA_LAYOUT_COUNT.load(Ordering::Relaxed)
+    RESERVED_CPU_AREAS.count
 }
 
 /// Physical region that owns every runtime CPU area, metadata record, and stack.
 pub(crate) fn cpu_area_region() -> core::ops::Range<usize> {
-    unsafe { CPU_AREA_REGION_START..CPU_AREA_REGION_END }
+    RESERVED_CPU_AREAS.start..RESERVED_CPU_AREAS.end
 }
 
 fn allocate_cpu_area_region(layout: Layout) -> usize {
     unsafe { crate::mem::ram::flush_to_memory_map(MemoryType::Reserved) };
 
-    let physical_base = unsafe {
-        crate::mem::ram::alloc_and_flush_to_memory_map(layout, MemoryType::PerCpuData)
-            .expect("validated per-CPU allocation must fit available boot memory")
+    let Some(physical_base) =
+        (unsafe { crate::mem::ram::alloc_and_flush_to_memory_map(layout, MemoryType::PerCpuData) })
+    else {
+        crate::entry::abort_boot(format_args!(
+            "not enough boot memory for {} bytes of per-CPU storage",
+            layout.size(),
+        ));
     };
     // SAFETY: the early bump allocator uniquely owns this complete allocation,
     // and the existing early physical mapping makes it writable. Clearing raw
@@ -719,75 +554,6 @@ mod tests {
             primary_table_paddr: 0,
             capacity: crate::fdt::CPU_CAPACITY_SCALE,
         })
-    }
-
-    #[test]
-    fn boot_sync_release_requires_the_matching_cpu_to_report_alive() {
-        let first = CpuBootSync::new();
-        let second = CpuBootSync::new();
-
-        first.prepare_kick().unwrap();
-        second.prepare_kick().unwrap();
-        second.report_alive().unwrap();
-
-        assert_eq!(
-            first.release_alive(),
-            Err(CpuBootPrepareError::UnexpectedState {
-                state: CPU_BOOT_KICKED
-            })
-        );
-        second.release_alive().unwrap();
-        assert_eq!(first.state(), CPU_BOOT_KICKED);
-        assert_eq!(second.state(), CPU_BOOT_SHOULD_ONLINE);
-    }
-
-    #[test]
-    fn boot_sync_observation_does_not_release_an_alive_cpu() {
-        let sync = CpuBootSync::new();
-
-        sync.prepare_kick().unwrap();
-        assert_eq!(sync.status(), Ok(CpuBootStatus::WaitingForAlive));
-
-        sync.report_alive().unwrap();
-        assert_eq!(sync.status(), Ok(CpuBootStatus::Alive));
-        assert_eq!(sync.state(), CPU_BOOT_ALIVE);
-    }
-
-    #[test]
-    fn boot_sync_rejects_a_cpu_already_released_to_online_startup() {
-        let sync = CpuBootSync::new();
-        sync.prepare_kick().unwrap();
-        sync.report_alive().unwrap();
-        sync.release_alive().unwrap();
-
-        assert_eq!(
-            sync.prepare_kick(),
-            Err(CpuBootPrepareError::UnexpectedState {
-                state: CPU_BOOT_SHOULD_ONLINE
-            })
-        );
-    }
-
-    #[test]
-    fn boot_sync_rejects_alive_before_the_cpu_is_kicked() {
-        let sync = CpuBootSync::new();
-
-        assert_eq!(
-            sync.report_alive(),
-            Err(CpuBootPrepareError::UnexpectedState {
-                state: CPU_BOOT_DEAD
-            })
-        );
-    }
-
-    #[test]
-    fn releasing_an_unpublished_cpu_returns_a_typed_error() {
-        assert_eq!(
-            release_secondary_boot_from(None, usize::MAX),
-            Err(CpuBootPrepareError::Missing {
-                cpu_index: usize::MAX
-            })
-        );
     }
 
     #[test]

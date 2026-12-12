@@ -30,7 +30,7 @@ Machine 事实、设备计划、地址布局和固件 composer 分处不同模�
 
 ### 1.1 MachineProfile 拥有什么
 
-`MachineProfile` 的字段是 `serial`、`serial_fdt_interrupt`、可选 `timer`、`gic`、`plic` 和 `default_passthrough_device_path`。它没有 IVC 字段，也不拥有通用设备 model 的 `DeviceFirmwareSpec` 或 `DeviceRuntime`。
+`MachineProfile` 的字段是 `serial`、`serial_fdt_interrupt`、可选 `timer`、`gic`、`plic` 和 `default_passthrough_device_path`。普通配置设备由各自的 model 声明 `DeviceFirmwareSpec`，构建结果装入 VM 的 `DeviceRuntime`。
 
 设备图则保存每个节点的 kind、依赖、firmware binding 和已解析资源。`VmDevicePlan::build()` 先声明节点和固定需求，再加入 host passthrough，最后一次性 resolve；固件 composer 与 runtime 都读取 `VmDevicePlan::graph()`，不会各自再做一次资源选择。`DeviceFirmwareSpec` 如何用 slot 把 model 元数据绑定到 resolved 资源，以及 `DeviceRuntime` 如何消费 claim，见[模拟设备框架](./emulated-devices.md)。
 
@@ -200,18 +200,18 @@ MADT 发布 vCPU APIC IDs、local APIC 和 IOAPIC；FADT/DSDT 发布 PM timer、
 
 UEFI FDT 在 `0x0010_0000` 发布 memory、CPU、CPUIC/EIOINTC/PCH-PIC/PCH-MSI、PCI、RTC、flash、GED、fw_cfg、serial 和普通配置设备；fw_cfg ACPI composer 生成 FACS、DSDT、FADT、MADT、SRAT、SPCR、MCFG、RSDT、RSDP 及普通配置设备 AML。
 
-SPCR 与 DSDT 使用 resolved `console0` 的 MMIO、IRQ 和 clock；PIO console 在这里明确 unsupported。PCH-PIC 的 runtime 节点与固件 platform topology 必须匹配。LoongArch 的启动协议会同时构造 FDT 和 ACPI，因此 graph 中每个 `Interfaces` 设备必须同时提供两侧 contribution；例如 FDT-only 的 IVC 在这里会明确失败，而不会只发布一半平台描述。
+SPCR 与 DSDT 使用 resolved `console0` 的 MMIO、IRQ 和 clock；PIO console 在这里明确 unsupported。PCH-PIC 的 runtime 节点与固件 platform topology 必须匹配。LoongArch 的启动协议会同时构造 FDT 和 ACPI，因此 graph 中每个 `Interfaces` 设备必须同时提供两侧 contribution。
 
 ## 6. 普通配置设备的固件边界
 
-IVC、virtio 及后续普通配置设备都遵守同一边界：
+virtio 等普通配置设备都遵守同一边界：
 
 1. `MachineProfile` 不包含某一种普通设备，也不预创建其地址或 IRQ。
 2. AxVM catalog 把用户 request 变成持有 `Arc<dyn DeviceModel>` 的 graph node，并由 model 的 `requirements()` 统一解析 MMIO/PIO/IRQ。
 3. node 创建时对强制实现的 `firmware()` 求值一次并冻结。它只引用命名 slot，不复制任何已分配数字。
 4. `boot/fdt/device.rs` 与 `boot/acpi/device.rs` 按平台选择解析 frozen contribution；composer 匹配 typed category，不匹配 model、ID 或固定地址。
 5. `DeviceFirmwareSpec::None` 表示设备无需固件节点；`Interfaces` 缺少平台选中的一侧则 VM prepare 失败，不自动回退或静默忽略。
-6. IVC aperture allocator、virtio DMA/backend 和其他运行期能力属于设备自己的 model/runtime 模块；Machine 层只保证平台描述与 runtime 使用同一份 resolved graph。
+6. virtio DMA/backend 和其他运行期能力属于设备自己的 model/runtime 模块；Machine 层只保证平台描述与 runtime 使用同一份 resolved graph。
 
 ## 7. 故障定位与验证
 
@@ -238,4 +238,4 @@ cargo test -p virtualization-tests --test configured_device_graph
 cargo xtask axvisor test qemu --list --arch aarch64
 ```
 
-涉及实际启动时，还应按受影响架构运行 `test-suit/axvisor/qemu/` 下相应启动组：AArch64 的 `general/shell-and-block`、RISC-V/LoongArch 的 `smoke/shell-and-block`、x86 的 `vmx/smoke` 或 `svm/smoke`；timer 变更再覆盖 `apps/axvisor/normal/qemu-timer-stress`，IVC 变更再覆盖 `qemu/aarch64/general/ivc`；`qemu/aarch64/ivc` 的混合 Linux/ArceOS 场景仍须按其独立环境要求验收。多成员组通过本目录 `boot-group.toml` 引用完整运行文件；公开组/成员选择名称保持。这里列出的是建议的 smoke 范围，不代表本文档修改已执行物理板或 QEMU 启动测试。
+涉及实际启动时，还应按受影响架构运行 `test-suit/axvisor/qemu/` 下相应启动组：AArch64 的 `general/shell-and-block`、RISC-V/LoongArch 的 `smoke/shell-and-block`、x86 的 `vmx/smoke` 或 `svm/smoke`；timer 变更再覆盖 `apps/axvisor/normal/qemu-timer-stress`。ivshmem 端点变更覆盖 `qemu/aarch64/ivshmem-mesh`，并在 `qemu-aarch64` 镜像包含配套 Linux、StarryOS 与 Zephyr 产物时运行 `qemu/aarch64/ivshmem-mix`。多成员组通过本目录 `boot-group.toml` 引用完整运行文件；公开组/成员选择名称保持。这里列出的是建议的 smoke 范围，不代表本文档修改已执行物理板或 QEMU 启动测试。

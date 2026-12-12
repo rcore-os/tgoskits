@@ -135,10 +135,8 @@ impl InodeLifetime {
 
 impl Drop for InodeLifetime {
     fn drop(&mut self) {
-        let claim = self.filesystem.lock().release_ref(self.number);
-        if let Some(claim) = claim
-            && let Err(error) = self.filesystem.reap(claim)
-        {
+        let transition = self.filesystem.lock().release_ref_transition(self.number);
+        if let Err(error) = self.filesystem.finish_zero_link(transition) {
             log::error!("failed to reap zero-link ext4 inode: {error:?}");
         }
     }

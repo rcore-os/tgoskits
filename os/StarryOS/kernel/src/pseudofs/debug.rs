@@ -17,6 +17,10 @@ pub fn new_debugfs() -> axfs_ng_vfs::Filesystem {
 
 fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
     let mut root = DirSchema::new();
+    root.add(
+        "serial_irq",
+        SimpleFile::new_regular(fs.clone(), || Ok(render_serial_irq())),
+    );
     let tracing = crate::tracepoint::init_tracing_dir(fs.clone());
     root.add("tracing", tracing);
     root.add(
@@ -64,6 +68,25 @@ fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
         ),
     );
     SimpleDir::new_maker(fs, Arc::new(root))
+}
+
+/// Renders UART callback counters for the runtime ports with a TTY number.
+fn render_serial_irq() -> alloc::string::String {
+    use core::fmt::Write;
+
+    let mut output = alloc::string::String::from("# tty handled_irqs rx_irqs\n");
+    for port in ax_runtime::serial::runtimes() {
+        if let Some(number) = ax_runtime::console::tty_number(port) {
+            writeln!(
+                output,
+                "ttyS{number} {} {}",
+                port.handled_irq_count(),
+                port.rx_irq_count()
+            )
+            .expect("write to String cannot fail");
+        }
+    }
+    output
 }
 
 /// Column order shared by the `net_queue` header and every record.

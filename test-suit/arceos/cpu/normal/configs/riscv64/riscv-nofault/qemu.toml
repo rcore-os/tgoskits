@@ -1,8 +1,33 @@
 args = ["-m", "1G", "-smp", "4", "-display", "none", "-serial", "mon:stdio"]
+cmdline = "earlycon=uart8250,mmio,0x10000000"
 timeout = 60
 uefi = false
 to_bin = true
-fail_regex = ["(?i)\\bpanic(?:ked)?\\b"]
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "EARLY_UART_INIT_FAILED", "EARLY_UART_RELOCATION_FAILED"]
+
+# Check that the low UART window is registered before the RAM allocator starts.
+[[shell_check_steps]]
+success_regex = ['(?m)^  MMIO\s+0x0*10000000 - 0x0*10001000\b']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Initialize RAM allocator:']
+
+# The freestanding kernel uses the high I/O alias after relocation.
+[[shell_check_steps]]
+success_regex = ['(?m)^Console\s+: \[0x0*10000000, 0x0*10001000\) -> \[0x0*10000000, 0x0*10001000\)']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Console\s+: \[0xffffffc010000000, 0xffffffc010001000\) -> \[0x0*10000000, 0x0*10001000\)']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^EARLY_UART_REBOUND phys=0x10000000 virt=0xffffffc010000000 len=0x7\s*$']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Trap vector at ']
+
+# The inherited console is still active after the kernel installs its own root.
+[[shell_check_steps]]
+success_regex = ['Initialize platform devices\.\.\.']
 
 [[shell_check_steps]]
 success_regex = ["(?m)^CPU_BATCH_OK batch=riscv-nofault selection=all\\s*$"]

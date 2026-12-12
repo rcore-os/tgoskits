@@ -929,7 +929,7 @@ pub fn handle_syscall(
         Sysno::munlock => sys_munlock(current, uctx.arg0(), uctx.arg1() as _),
 
         // task info
-        Sysno::getpid => sys_getpid(current),
+        Sysno::getpid => Ok(sys_getpid(current)),
         Sysno::getppid => sys_getppid(current),
         Sysno::gettid => sys_gettid(current),
         Sysno::getrusage => sys_getrusage(current, uctx.arg0() as _, uctx.arg1() as _),
@@ -1516,8 +1516,8 @@ pub fn handle_syscall(
 
         Sysno::fspick => Err(StarryError::Unsupported),
 
-        // dummy fds
-        Sysno::userfaultfd | Sysno::memfd_secret => sys_dummy_fd(current, sysno),
+        // Neither operation is implemented; do not publish a placeholder fd.
+        Sysno::userfaultfd | Sysno::memfd_secret => Err(StarryError::Unsupported),
 
         Sysno::bpf => {
             crate::ebpf::sys_bpf(current, uctx.arg0() as _, uctx.arg1(), uctx.arg2() as _)

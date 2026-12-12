@@ -8,7 +8,7 @@ use axfs_ng_vfs::{
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 
-use super::{File, FileLike, InodeKey, IoDst, IoSrc, Kstat};
+use super::{File, FileLike, InodeKey, IoDst, IoSrc, Kstat, StatfsIdentity};
 use crate::{
     StarryError, StarryResult,
     pseudofs::proc_mountinfo,
@@ -172,6 +172,10 @@ impl MountTableFile {
 }
 
 impl FileLike for MountTableFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.file.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.file.validate_write_access()
     }

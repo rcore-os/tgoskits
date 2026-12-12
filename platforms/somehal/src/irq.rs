@@ -43,6 +43,7 @@ pub enum IrqDomainKind {
     X86Msi,
     AArch64Gic,
     RiscvPlic,
+    RiscvAplic,
     LoongArchEioIntc,
     LoongArchPchPic,
     LoongArchLioIntc,
@@ -132,6 +133,7 @@ static X86_IOAPIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
 static X86_MSI_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
 static AARCH64_GIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
 static RISCV_PLIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
+static RISCV_APLIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
 static LOONGARCH_EIOINTC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
 static LOONGARCH_PCH_PIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
 static LOONGARCH_LIOINTC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
@@ -243,6 +245,7 @@ fn domain_slot(kind: IrqDomainKind) -> Option<&'static AtomicU16> {
         IrqDomainKind::X86Msi => Some(&X86_MSI_DOMAIN_SLOT),
         IrqDomainKind::AArch64Gic => Some(&AARCH64_GIC_DOMAIN_SLOT),
         IrqDomainKind::RiscvPlic => Some(&RISCV_PLIC_DOMAIN_SLOT),
+        IrqDomainKind::RiscvAplic => Some(&RISCV_APLIC_DOMAIN_SLOT),
         IrqDomainKind::LoongArchEioIntc => Some(&LOONGARCH_EIOINTC_DOMAIN_SLOT),
         IrqDomainKind::LoongArchPchPic => Some(&LOONGARCH_PCH_PIC_DOMAIN_SLOT),
         IrqDomainKind::LoongArchLioIntc => Some(&LOONGARCH_LIOINTC_DOMAIN_SLOT),
@@ -635,6 +638,7 @@ mod tests {
             IrqDomainKind::X86Msi,
             IrqDomainKind::AArch64Gic,
             IrqDomainKind::RiscvPlic,
+            IrqDomainKind::RiscvAplic,
             IrqDomainKind::LoongArchEioIntc,
             IrqDomainKind::LoongArchPchPic,
             IrqDomainKind::LoongArchLioIntc,
@@ -816,13 +820,11 @@ mod tests {
 
     #[test]
     fn irq_route_access_requires_irq_save_guard() {
-        let guard = IRQ_ROUTES.lock();
-        let irq_state = ax_sync::irq_save_and_disable();
-        // SAFETY: `irq_state` is restored exactly once on the same test thread.
-        unsafe { ax_sync::irq_restore(irq_state) };
-        drop(guard);
-
-        assert_eq!(irq_state, 0, "IRQ route access left IRQs enabled");
+        let _guard = IRQ_ROUTES.lock();
+        assert_eq!(
+            crate::host_sync::last_acquire_context(),
+            Some(ax_sync::interface::CONTEXT_PREEMPT_IRQSAVE),
+        );
     }
 
     #[test]

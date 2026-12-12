@@ -204,12 +204,22 @@ pub(crate) async fn ensure_rootfs_with_config(
     tokio::task::spawn_blocking(move || {
         // Retain the lock in the blocking task even if its async caller is cancelled.
         let _lock = image_lock;
-        sync_qemu_slirp_resolver_in_rootfs(&rootfs)?;
-        super::openrc::prepare(&workspace_root, &rootfs)?;
+        prepare_managed_rootfs_image(&workspace_root, &rootfs)?;
         Ok(rootfs)
     })
     .await
     .context("OpenRC rootfs preparation task failed")?
+}
+
+/// Applies every idempotent in-image preparation step of a managed rootfs.
+///
+/// The caller holds the managed image lock. Freshly pulled and cached images
+/// both go through this, so a cached image can never keep an APK mirror that
+/// disagrees with the current `STARRY_APK_REGION` / `STARRY_APK_MIRROR`.
+fn prepare_managed_rootfs_image(workspace_root: &Path, rootfs_img: &Path) -> anyhow::Result<()> {
+    sync_qemu_slirp_resolver_in_rootfs(rootfs_img)?;
+    super::openrc::prepare(workspace_root, rootfs_img)?;
+    ensure_apk_region_in_rootfs(rootfs_img)
 }
 
 /// Prepares the default Alpine image; explicit images are only checked for existence.
@@ -452,5 +462,114 @@ mod tests {
         );
         assert!(qemu.args.iter().any(|arg| arg == "-netdev"));
         assert!(qemu.args.iter().any(|arg| arg == "user,id=net0"));
+    }
+
+    #[cfg(unix)]
+    mod managed_rootfs_image {
+        use std::{
+            env,
+            ffi::OsString,
+            path::Path,
+            process::Command,
+            sync::{LazyLock, Mutex},
+        };
+
+        use tempfile::tempdir;
+
+        use super::*;
+
+        /// Serializes the tests that observe `STARRY_APK_*` through the
+        /// process environment.
+        static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+        struct TempEnvVar {
+            key: &'static str,
+            original: Option<OsString>,
+        }
+
+        impl TempEnvVar {
+            fn set(key: &'static str, value: &str) -> Self {
+                let original = env::var_os(key);
+                // SAFETY: `ENV_LOCK` serializes the only tests that mutate
+                // these variables, and the guard restores them before
+                // returning.
+                unsafe { env::set_var(key, value) };
+                Self { key, original }
+            }
+
+            fn unset(key: &'static str) -> Self {
+                let original = env::var_os(key);
+                // SAFETY: see `Self::set`.
+                unsafe { env::remove_var(key) };
+                Self { key, original }
+            }
+        }
+
+        impl Drop for TempEnvVar {
+            fn drop(&mut self) {
+                match self.original.take() {
+                    // SAFETY: see `TempEnvVar::set`.
+                    Some(value) => unsafe { env::set_var(self.key, value) },
+                    None => unsafe { env::remove_var(self.key) },
+                }
+            }
+        }
+
+        const MIRRORED_REPOSITORIES: &str = "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.23/main\nhttps://mirrors.tuna.tsinghua.edu.cn/alpine/v3.23/community\n";
+        const US_REPOSITORIES: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main\nhttps://dl-cdn.alpinelinux.org/alpine/v3.23/community\n";
+
+        /// Minimal package database accepted by the OpenRC overlay
+        /// preparation.
+        const INSTALLED_DATABASE: &str = "P:busybox\nV:1.37.0-r30\n\nP:openrc\nV:0.63-r1\n\nP:\
+                                          openrc-user\nV:0.63-r1\n\nP:bridge\nV:1.5-r5\n\nP:\
+                                          ifupdown-ng\nV:0.12.1-r7\n\nP:libcap2\nV:2.78-r0\n";
+
+        fn seed_managed_rootfs_image(image: &Path) {
+            let truncate = Command::new("truncate")
+                .args(["-s", "16M"])
+                .arg(image)
+                .status()
+                .unwrap();
+            assert!(truncate.success());
+            let mkfs = Command::new("mkfs.ext4")
+                .args(["-q", "-F"])
+                .arg(image)
+                .status()
+                .unwrap();
+            assert!(mkfs.success());
+
+            let overlay = image.with_file_name("seed-overlay");
+            fs::create_dir_all(overlay.join("etc/apk")).unwrap();
+            fs::create_dir_all(overlay.join("lib/apk/db")).unwrap();
+            fs::write(overlay.join("etc/apk/repositories"), MIRRORED_REPOSITORIES).unwrap();
+            fs::write(overlay.join("lib/apk/db/installed"), INSTALLED_DATABASE).unwrap();
+            inject::inject_overlay(image, &overlay).unwrap();
+        }
+
+        /// A cached image that still carries a foreign mirror must be
+        /// republished for the configured region, and preparing it again must
+        /// leave the image untouched.
+        #[test]
+        fn managed_rootfs_preparation_publishes_the_configured_apk_region() {
+            let _env_guard = ENV_LOCK.lock().unwrap();
+            let _region = TempEnvVar::set(apk::STARRY_APK_REGION_VAR, "us");
+            let _mirror = TempEnvVar::unset(apk::STARRY_APK_MIRROR_VAR);
+
+            let root = tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            fs::create_dir_all(workspace.join("os/StarryOS/starryos/rootfs")).unwrap();
+            let image = root.path().join("rootfs.img");
+            seed_managed_rootfs_image(&image);
+
+            prepare_managed_rootfs_image(&workspace, &image).unwrap();
+            assert_eq!(
+                inject::read_text_file(&image, APK_REPOSITORIES_PATH).unwrap(),
+                Some(US_REPOSITORIES.to_string())
+            );
+
+            let prepared = fs::read(&image).unwrap();
+            prepare_managed_rootfs_image(&workspace, &image).unwrap();
+            assert_eq!(fs::read(&image).unwrap(), prepared);
+        }
     }
 }
