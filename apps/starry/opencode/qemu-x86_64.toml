@@ -1,0 +1,15 @@
+uefi = true
+to_bin = true
+timeout = 650
+args = [
+  "-machine", "q35", "-cpu", "max", "-m", "3G", "-nographic",
+  "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+  "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+  "-device", "virtio-net-pci,netdev=net0",
+  "-netdev", "user,id=net0,restrict=on",
+]
+fail_regex = ['(?m)^OPENCODE_CASE_FAILED\s*$']
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/opencode-check || printf 'OPENCODE_CASE_%s\\n' FAILED"
+success_regex = ['(?m)^OPENCODE_(offline|run|tui)_PASS\s*$']
