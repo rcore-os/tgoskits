@@ -93,6 +93,7 @@ pub mod task {
     define_api_type! {
         pub type AxTaskHandle;
         pub type AxWaitQueueHandle;
+        pub type SchedulePolicy;
         pub type AxCpuMask;
         pub type MutexBackend;
     }
@@ -127,6 +128,12 @@ pub mod task {
         pub fn ax_wait_for_exit(task: AxTaskHandle) -> i32;
         /// Sets the priority of the current task.
         pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult;
+        /// Sets the scheduling policy and parameters of the current task.
+        ///
+        /// Must be called in task context. The internal kernel-stop policy is
+        /// rejected and validation or admission errors from the scheduler are
+        /// returned to the caller.
+        pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult;
         /// Sets the cpu affinity of the current task.
         #[track_caller]
         pub fn ax_set_current_affinity(cpumask: AxCpuMask) -> crate::ApiResult;
