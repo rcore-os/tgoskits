@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/rcore-os/tgoskits/compare/somehal-v0.11.3...somehal-v0.12.0) - 2026-12-12
+
+### Added
+
+- *(starry)* support interrupt-driven serial on Banana Pi K3 ([#3316](https://github.com/rcore-os/tgoskits/pull/3316))
+- *(axvisor)* boot Linux with Web management on Loongson 3A6000 ([#2799](https://github.com/rcore-os/tgoskits/pull/2799))
+- *(axloader)* support LoongArch native UEFI boot with protocol v7 ([#2791](https://github.com/rcore-os/tgoskits/pull/2791))
+- *(axloader)* add LoongArch EFI with shared someboot capabilities ([#2620](https://github.com/rcore-os/tgoskits/pull/2620))
+- *(initramfs)* unify host image boot flow ([#2528](https://github.com/rcore-os/tgoskits/pull/2528))
+
+### Fixed
+
+- *(someboot)* keep K3 early UART across the MMU switch ([#2823](https://github.com/rcore-os/tgoskits/pull/2823))
+- *(loongarch-intc-driver)* [**breaking**] acknowledge events before dispatch ([#2857](https://github.com/rcore-os/tgoskits/pull/2857))
+- *(somehal)* publish the IOAPIC handle before interrupt delivery ([#2795](https://github.com/rcore-os/tgoskits/pull/2795))
+- Remove obsolete scripts and update repository references ([#2655](https://github.com/rcore-os/tgoskits/pull/2655))
+
+### Other
+
+- *(someboot)* remove atomics from early boot ([#3292](https://github.com/rcore-os/tgoskits/pull/3292))
+- *(someboot)* transfer runtime state to its owners ([#3278](https://github.com/rcore-os/tgoskits/pull/3278))
+- *(ax-fs-ng)* connect owned ext4 IO and writeback lifecycles ([#2526](https://github.com/rcore-os/tgoskits/pull/2526))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+- *(axvisor)* install guest assets from initramfs ([#2567](https://github.com/rcore-os/tgoskits/pull/2567))
+- *(repo)* scope pre-PR validation to affected targets ([#2534](https://github.com/rcore-os/tgoskits/pull/2534))
+
 ## [0.11.3](https://github.com/rcore-os/tgoskits/compare/somehal-v0.11.2...somehal-v0.11.3) - 2026-09-22
 
 ### Other
