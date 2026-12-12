@@ -10,18 +10,19 @@ use axdevice::{
 use axvm_types::*;
 
 use crate::{
-    AxVmError, AxVmResult,
+    AxVmError, AxVmResult, VmKey,
     arch::current::{ArchNestedPageTable, ArchVCpu},
     ax_err_type,
     boot::GuestBootDescription,
     config::{AxVMConfig, PhysCpuList},
     guest_memory::{GuestRange, MappingLease, MemoryBacking},
     host::{HostMemory, default_host, paging::virt_to_phys},
-    layout::VmAddressLayout,
     vcpu::AxVCpu,
 };
 
 pub(crate) mod boot;
+mod host_access;
+pub(crate) use host_access::{HostAccess, HostDmaBlocker};
 pub(crate) mod memory;
 pub(crate) mod prepare;
 pub(crate) mod stage2;
@@ -73,10 +74,10 @@ pub(crate) struct AxVMResources {
     pub(crate) vcpu_list: Option<Box<[Option<VCpu>]>>,
     pub(crate) devices: Option<Arc<DeviceRuntime>>,
     pub(crate) interrupt_controller: Option<Arc<dyn axdevice_base::VirtualInterruptController>>,
-    pub(crate) address_layout: Option<VmAddressLayout>,
     pub(crate) boot_description: GuestBootDescription,
     pub(crate) device_plan: Arc<crate::arch::current::ArchVmPlan>,
     pub(crate) memory_leases: Vec<MappingLease>,
+    pub(crate) host_access: Option<HostAccess>,
 }
 
 impl AxVMResources {
@@ -103,10 +104,10 @@ impl AxVMResources {
             vcpu_list: None,
             devices: None,
             interrupt_controller: None,
-            address_layout: None,
             boot_description: GuestBootDescription::none(),
             device_plan: Arc::new(device_plan),
             memory_leases: Vec::new(),
+            host_access: None,
         })
     }
 
@@ -130,7 +131,6 @@ impl AxVMResources {
         }
         self.vcpu_list = None;
         self.interrupt_controller = None;
-        self.address_layout = None;
         let mut address_space = self.address_space.lock_irqsave();
         address_space.clear();
         self.stage2_remap.reset_registry();
@@ -144,6 +144,8 @@ impl AxVMResources {
                 )
                 .map_err(|error| AxVmError::from_addrspace("restore guest RAM mappings", error))?;
         }
+        drop(address_space);
+        self.host_access = None;
         Ok(self.devices.take())
     }
 }
@@ -190,7 +192,7 @@ impl VMMemoryRegion {
 
 /// Construction state. It is moved into one control owner and is never shared.
 pub(crate) struct AxVM {
-    id: VMId,
+    key: VmKey,
     name: String,
     config: AxVMConfig,
     pub(crate) resources: AxVMResources,
@@ -199,14 +201,18 @@ pub(crate) struct AxVM {
 }
 
 impl AxVM {
-    pub(crate) fn new(mut config: AxVMConfig, ports: RuntimeAccessPorts) -> AxVmResult<Self> {
+    pub(crate) fn new(
+        key: VmKey,
+        mut config: AxVMConfig,
+        ports: RuntimeAccessPorts,
+    ) -> AxVmResult<Self> {
         let fw_cfg_payload = Arc::new(FwCfgPayloadSlot::new());
         let resources = crate::arch::current::CurrentArch::create_vm_resources(
             &mut config,
             fw_cfg_payload.clone(),
         )?;
         Ok(Self {
-            id: config.id(),
+            key,
             name: config.name(),
             config,
             resources,
@@ -216,7 +222,10 @@ impl AxVM {
     }
 
     pub(crate) const fn id(&self) -> VMId {
-        self.id
+        self.key.vm_id()
+    }
+    pub(crate) const fn key(&self) -> VmKey {
+        self.key
     }
     pub(crate) fn name(&self) -> String {
         self.name.clone()
@@ -226,6 +235,12 @@ impl AxVM {
     }
     pub(crate) fn config_mut(&mut self) -> &mut AxVMConfig {
         &mut self.config
+    }
+    pub(crate) fn host_dma_blocker(&self) -> Option<HostDmaBlocker> {
+        match &self.resources.host_access {
+            Some(access) => access.dma_blocker(),
+            None => Some(HostDmaBlocker::UnpreparedAddressSpace),
+        }
     }
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn uses_passthrough_address_space(&self) -> bool {
@@ -413,7 +428,8 @@ impl AxVM {
         let configs = self.config.memory_regions().to_vec();
         let layout = memory::MemoryLayoutBuilder::new(self, &configs).prepare()?;
         let main = layout.main_memory();
-        boot::BootImagePlan::new(main.gpa, main.is_identical()).apply_to_config(&mut self.config);
+        boot::BootImagePlan::new(main.gpa, main.is_identical())
+            .apply_to_config(&mut self.config)?;
         Ok(layout)
     }
 
@@ -455,9 +471,17 @@ fn copy_owner_memory(
         .ok_or_else(|| ax_err_type!(InvalidInput, "guest copy range overflows"))?;
     let mut offset = 0;
     while offset < length {
-        let address = space
-            .translate(start + offset)
-            .ok_or_else(|| ax_err_type!(InvalidInput, "unmapped guest copy"))?;
+        let address = space.translate(start + offset).ok_or_else(|| {
+            ax_err_type!(
+                InvalidInput,
+                std::format!(
+                    "unmapped guest copy at GPA {:#x} (start={:#x}, length={:#x})",
+                    (start + offset).as_usize(),
+                    start.as_usize(),
+                    length
+                )
+            )
+        })?;
         let count = (0x1000 - address.as_usize() % 0x1000).min(length - offset);
         let pointer = default_host().phys_to_virt(address).as_mut_ptr();
         for index in 0..count {

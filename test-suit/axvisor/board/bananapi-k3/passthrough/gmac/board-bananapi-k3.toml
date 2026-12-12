@@ -1,0 +1,81 @@
+board_type = "BananaPi-K3"
+dtb_file = "${workspace}/target/axbuild/board-assets/bananapi-k3/board.dtb"
+kernel_load_addr = "0x102200000"
+fit_load_addr = "0x140000000"
+bootm_addr = "0x140000000"
+# Cached copy of /guest/axvisor-host.cpio.gz from the board. The FIT supplies
+# this memory root; guest paths remain /guest/linux and /guest/starry.
+initramfs = "${workspace}/target/axbuild/board-assets/bananapi-k3/host-root.cpio.gz"
+cmdline = "earlycon=xscale,mmio32,0xd4017000 axvisor.vm_start=1"
+timeout = 300
+fail_regex = [
+    '(?i)\bpanic(?:ked)?\b',
+    'EARLY_UART_INIT_FAILED',
+    'EARLY_UART_RELOCATION_FAILED',
+    'failed to start selected builtin VMs',
+    'vCPU hardware attempt failed',
+    '(?m)^K3_PASSTHROUGH_FAILED\s*$',
+]
+uboot_cmd = [
+    'setexpr.l sm10_dline *0xd4282bf0',
+    'setexpr sm10_dline $sm10_dline "|" 0x10001',
+    'mw.l 0xd4282bf0 $sm10_dline 1',
+    'setenv tftpwindowsize 1 && setenv tftpblocksize 1024',
+    'setenv netretry no && setenv autoload no && dhcp && setenv autoload yes',
+]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ['Attached VM\[1\] console']
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = '''
+irq_count() {
+    awk '$5 == 133 { total += $2 } END { print total + 0 }' /proc/interrupts
+}
+check_gmac() {
+    mkdir -p /tmp && ip link set eth0 up || return 1
+    cat > /tmp/k3-dhcp <<'EOF'
+#!/bin/sh
+case "$1" in
+    bound|renew)
+        /bin/busybox ifconfig "$interface" "$ip" netmask "$subnet" up || exit 1
+        set -- $router
+        /bin/busybox route add default gw "$1" dev "$interface"
+        ;;
+esac
+EOF
+    chmod +x /tmp/k3-dhcp &&
+        udhcpc -i eth0 -n -q -t 5 -T 3 -s /tmp/k3-dhcp || return 1
+    gateway=$(ip route show default | awk 'NR == 1 { print $3 }')
+    before=$(irq_count)
+    test "$before" -gt 0 && test -n "$gateway" &&
+        ping -I eth0 -c 5 -W 2 "$gateway" || return 1
+    after=$(irq_count)
+    printf 'K3_GMAC_IRQ before=%s after=%s\n' "$before" "$after"
+    test "$after" -gt "$before"
+}
+check_gmac && echo K3_GMAC_"PASSED" || echo K3_PASSTHROUGH_"FAILED"
+'''
+success_regex = ['(?m)^K3_GMAC_PASSED\s*$']
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = "poweroff -f"
+success_regex = ['VM\[1\] guest execution stopped; retaining physical device resources until host reset']
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 1"
+success_regex = ['has no DMA retirement capability']
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm create /guest/builtin/configs/vm-3.toml"
+success_regex = ['Failed to create VM from .*host passthrough MMIO.*held by VM\[1\] generation']
+fail_regex = ['Successfully created VM\[3\]']
+
+[axbuild]
+id = "board/bananapi-k3/passthrough/gmac"

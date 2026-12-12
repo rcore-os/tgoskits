@@ -325,10 +325,12 @@ impl FdtTree {
         let existing = self
             .node_paths()
             .into_iter()
-            .filter_map(|(_, path)| {
-                path.strip_prefix("/cpus/cpu@")
-                    .and_then(|id| id.split('/').next())
-                    .and_then(|id| usize::from_str_radix(id, 16).ok())
+            .filter_map(|(node_id, path)| {
+                let suffix = path.strip_prefix("/cpus/cpu@")?;
+                if suffix.contains('/') {
+                    return None;
+                }
+                cpu_reg_address(self.inner(), node_id)
             })
             .collect::<BTreeSet<_>>();
 
@@ -359,7 +361,19 @@ impl FdtTree {
         let template_has_phandle = template.get_property("phandle").is_some();
         let template_has_legacy_phandle = template.get_property("linux,phandle").is_some();
         for id in missing {
-            let node_id = self.add_node(cpus_id, Node::new(&format!("cpu@{id:x}")));
+            // A retained CPU can have a unit address different from its reg.
+            // Adding a sibling with the same name would shadow its path.
+            let name = format!("cpu@{id:x}");
+            if self
+                .fdt
+                .node(cpus_id)
+                .is_some_and(|cpus| cpus.get_child(&name).is_some())
+            {
+                return Err(crate::AxVmError::invalid_config(format!(
+                    "cannot add guest CPU {id:#x}: /cpus/{name} is already in use"
+                )));
+            }
+            let node_id = self.add_node(cpus_id, Node::new(&name));
             for prop in template.properties() {
                 if is_phandle_prop(prop.name())
                     || !guest_cpu_execution_property(prop.name())
@@ -395,6 +409,11 @@ impl FdtTree {
             self.fdt.remove_by_path(&path);
         }
     }
+}
+
+pub(super) fn cpu_reg_address(fdt: &Fdt, node_id: NodeId) -> Option<usize> {
+    let address = fdt.view_typed(node_id)?.regs().first()?.address;
+    usize::try_from(address).ok()
 }
 
 pub(super) fn checked_node_phandle(node: &Node) -> AxVmResult<Option<u32>> {
