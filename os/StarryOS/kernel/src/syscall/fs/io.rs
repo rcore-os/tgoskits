@@ -503,9 +503,7 @@ pub fn sys_pread64(
     }
     let f = file_or_espipe(fd)?;
     f.wait_device_readable(current)?;
-    let read = f
-        .inner()
-        .read_at(VmBytesMut::new(current, buf, len), offset as _)?;
+    let read = f.read_at(VmBytesMut::new(current, buf, len), offset as _)?;
     Ok(read as _)
 }
 
@@ -612,8 +610,7 @@ pub fn sys_preadv2(
     } else {
         let f = file_or_espipe(fd)?;
         f.wait_device_readable(current)?;
-        Ok(f.inner()
-            .read_at(destination.into_io(), offset as _)
+        Ok(f.read_at(destination.into_io(), offset as _)
             .map(|n| n as _)?)
     }
 }
