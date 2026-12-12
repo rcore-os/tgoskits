@@ -1,0 +1,4 @@
+package = "arceos-riscv64-efi-test"
+target = "riscv64gc-unknown-none-elf"
+freestanding = true
+max_cpu_num = 1

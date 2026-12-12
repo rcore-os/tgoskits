@@ -40,7 +40,7 @@ sidebar_label: "源码结构"
 | 源码目录 | 所属路径 | 主要职责 |
 | --- | --- | --- |
 | `platforms/someboot/src/fdt/memory.rs` | 动态设备树启动 | 收集全部 RAM bank、reservation block 和 `/reserved-memory` |
-| `platforms/someboot/src/efi_stub/memmap.rs` | UEFI 启动 | 把 UEFI memory type 归一为 `Free`、`Reserved` 或 `Mmio` |
+| `platforms/someboot/src/source/efi/memmap/mod.rs` | UEFI 启动 | 归一描述符的所有权与映射属性，保留 `FirmwareRuntime` 区间 |
 | `platforms/someboot/src/mem/` | 早期启动 | 选择线性分配区、分配启动对象、发布最终内存图 |
 | `platforms/axplat-dyn/src/mem.rs` | 动态平台 | 把启动描述符转换为固定容量平台内存区 |
 | `os/arceos/modules/axhal/src/mem.rs` | ArceOS 硬件抽象 | 扣除保留区并进行基础页对齐 |
@@ -90,20 +90,19 @@ StarryOS 的 Linux 语义留在 Starry kernel `mm/`、syscall 和 procfs 接线�
 
 ```text
 firmware entry
-  -> fdt::memory::init_memory_map() / efi_stub::memmap
-  -> ranges_ext::VecOp::merge_add()（kernutil 描述符）
-  -> mem::early_init()（排序 + 选第一个 > 8 MiB Free 段）
-  -> mem::ram::init()
+  -> FDT RAM / source::efi / inherited memory
+  -> entry::plan_primary_memory()
+  -> entry::execute_primary()
   -> boot page tables + saved DTB + per-CPU areas
   -> mem::memory_map_setup()
-  -> axplat-dyn::mem
+  -> MemIf::phys_memory_regions()
   -> axhal::mem::memory_regions()
   -> axruntime::init_allocator()
   -> ax_alloc::global_init() + global_add_memory()
   -> ax_alloc::init_percpu_slab(cpu_id)
 ```
 
-`memory_map_setup()` 是单向交接点。它把线性分配器尚未发布的已用前缀（和 memory-backed debug console 区间）加入保留区；此后 early bump 不再使用，剩余 `Free` 描述符进入 Buddy。当前代码没有强制冻结状态，“交接后不再调用 early allocator”由启动调用顺序约定保证。
+`memory_map_setup()` 在页表切换后发布 DTB 副本、逐核区域和实际使用的页表页。后续分配由运行时 allocator 使用 `Free` 区间。
 
 ### 3.2 运行时请求
 

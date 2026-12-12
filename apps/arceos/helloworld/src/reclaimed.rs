@@ -53,6 +53,15 @@ pub fn exercise() {
                 let start = physical.max(required.start).next_multiple_of(4096);
                 let end = allocation.end().unwrap().min(required.end().unwrap());
                 if !hit[i] && start.checked_add(4096).is_some_and(|v| v <= end) {
+                    assert!(
+                        ax_hal::mem::phys_ram_ranges().any(|(base, len)| {
+                            (start as usize)
+                                .checked_sub(base)
+                                .and_then(|offset| offset.checked_add(4096))
+                                .is_some_and(|end| end <= len)
+                        }),
+                        "reclaimed allocation is missing from the direct RAM ranges: {start:#x}"
+                    );
                     let pointer = (address + (start - physical) as usize) as *mut u64;
                     // SAFETY: this ordinary allocation exclusively owns the
                     // selected complete page. It lies in a reclaimed range.

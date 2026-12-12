@@ -190,7 +190,8 @@ fn typed_values_are_constructed_only_in_final_runtime_areas() {
     assert!(!someboot.contains("__percpu_initialize_layout"));
     assert!(someboot.contains("publish_percpu_layout"));
 
-    let allocation = function_body(&layout, "pub fn allocate_cpu_areas(");
+    let allocation = function_body(&layout, "pub(crate) fn initialize_cpu_areas(");
+    assert!(allocation.contains("write_bytes"));
     assert!(!allocation.contains("copy_nonoverlapping"));
     assert!(!allocation.contains("PerCpuMeta {"));
     assert!(!allocation.contains("publish_percpu_layout"));

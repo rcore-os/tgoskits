@@ -230,18 +230,22 @@ fn apply_production_relocations(
 ) {
     let relocation_start = elf.runtime_address(mapping, symbol(symbols, "__rela_dyn_begin"));
     let relocation_end = elf.runtime_address(mapping, symbol(symbols, "__rela_dyn_end"));
+    let target = elf
+        .runtime_address(mapping, symbol(symbols, "target_ptr"))
+        .addr();
     // SAFETY: the final ELF parser bounds-checked every PT_LOAD segment. The
     // linker script aligns a complete RELA table within that private writable
     // mapping, and every relative relocation target was verified to be a
     // loaded symbol before this call.
-    unsafe {
+    assert!(unsafe {
         production_elf::apply_reloc(
             elf.load_bias(mapping),
             relocation_start,
             relocation_end,
             architecture.relative_relocation_type,
+            target..target + core::mem::size_of::<u64>(),
         )
-    };
+    });
 }
 
 fn verify_runtime_addresses(

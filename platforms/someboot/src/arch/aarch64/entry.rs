@@ -56,7 +56,7 @@ pub(super) unsafe extern "C" fn enter_with_boot_state() -> ! {
 
 pub extern "C" fn el_entry(timer_mode_raw: usize) -> ! {
     let firmware_el = cfg_select! {
-        efi => crate::efi_stub::completed_firmware_el(),
+        efi => super::efi::completed_firmware_el(),
         _ => None::<u8>,
     };
     if firmware_el.is_none() {
@@ -65,17 +65,22 @@ pub extern "C" fn el_entry(timer_mode_raw: usize) -> ! {
     timer::set_aarch64_timer_mode(ArchTimerMode::from_raw(timer_mode_raw as u8));
     super::trap::setup();
 
-    if firmware_el.is_none() {
-        crate::entry::prepare_primary(primary_info(), None);
-    }
-    crate::entry::finish_primary();
+    let plan = match firmware_el {
+        #[cfg(efi)]
+        Some(_) => crate::source::efi::entry::take_primary_plan(),
+        _ => {
+            crate::entry::prepare_primary(primary_info(), None);
+            crate::entry::direct_plan()
+        }
+    };
+    let memory = crate::entry::execute_primary(plan);
 
     if let Some(level) = firmware_el {
         println!("UEFI handoff completed at EL{level}");
     }
     println!("EL: {}", CurrentEL.read(CurrentEL::EL));
 
-    crate::arch::paging::enable_mmu(crate::console::early_mmio())
+    crate::arch::paging::enable_mmu(memory)
 }
 
 pub(crate) fn primary_info() -> PrimaryCpuInitInfo {

@@ -11,7 +11,7 @@ use uefi_raw::{
     },
 };
 
-const LINUX_EFI_INITRD_MEDIA_GUID: Guid = uefi::guid!("5568e427-68fc-4f3d-ac74-ca555231cc68");
+use crate::payload::LINUX_EFI_INITRD_MEDIA_GUID;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -22,7 +22,7 @@ struct LinuxInitrdVendorPath {
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-pub(in crate::handoff) struct LinuxInitrdDevicePath {
+pub(super) struct LinuxInitrdDevicePath {
     vendor: LinuxInitrdVendorPath,
     end: DevicePathProtocol,
 }
@@ -48,14 +48,14 @@ impl LinuxInitrdDevicePath {
 }
 
 #[repr(C)]
-pub(in crate::handoff) struct InitrdProvider {
-    pub(in crate::handoff) protocol: LoadFile2Protocol,
-    pub(in crate::handoff) device_path: LinuxInitrdDevicePath,
+pub(super) struct InitrdProvider {
+    pub(super) protocol: LoadFile2Protocol,
+    pub(super) device_path: LinuxInitrdDevicePath,
     bytes: Box<[u8]>,
 }
 
 impl InitrdProvider {
-    pub(in crate::handoff) fn new(bytes: Box<[u8]>) -> Self {
+    pub(super) fn new(bytes: Box<[u8]>) -> Self {
         Self {
             protocol: LoadFile2Protocol {
                 load_file: load_file2,

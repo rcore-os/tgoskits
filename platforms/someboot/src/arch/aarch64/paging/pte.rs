@@ -51,7 +51,7 @@ impl PageTableEntry for Entry {
             MemAttributes::Device => (0, DescriptorFlags::SH_OUTER),
             // CPU-local aliases remain ordinary coherent RAM, including when
             // another CPU accesses their published runtime state.
-            MemAttributes::Normal | MemAttributes::PerCpu => (1, DescriptorFlags::SH_INNER),
+            MemAttributes::Normal => (1, DescriptorFlags::SH_INNER),
             MemAttributes::Uncached => (2, DescriptorFlags::SH_OUTER),
         };
         flags |= shareability;

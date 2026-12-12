@@ -5,11 +5,10 @@ use ranges_ext::RangeOp;
 use crate::arch::elx::set_user_table;
 use crate::{
     arch::elx::{flush_tlb, set_kernal_table, setup_sctlr, setup_table_regs},
-    console::print_mapping,
     entry::abort_boot,
     mem::{
-        __io, __kimage_va, __va, MemAttributes, MemoryDescriptor, MemoryType, PageTableInfo,
-        PteConfig, cpu_area_phys_to_virt, mmu::verify_uart_mapping,
+        __io, __kimage_va, BootMapView, BootMappingMemory, MemAttributes, MemoryCache, MemoryType,
+        NoMapError, PageTableInfo, PteConfig, cpu_area_phys_to_virt, mmu::verify_uart_mapping,
     },
     smp::PerCpuMeta,
 };
@@ -18,8 +17,8 @@ mod pte;
 
 pub use pte::{Entry, Generic};
 
-pub fn enable_mmu(early_mmio: Option<MemoryDescriptor>) -> ! {
-    let uart_mapping = setup_page_table(early_mmio).unwrap_or_else(|error| {
+pub(crate) fn enable_mmu(memory: BootMappingMemory) -> ! {
+    let uart_mapping = setup_page_table(memory).unwrap_or_else(|error| {
         abort_boot(format_args!(
             "failed to set up the AArch64 boot page table: {error}"
         ))
@@ -67,14 +66,16 @@ pub fn init_mmu_secondary(cpu_meta_paddr: usize) -> usize {
     cpu_meta_paddr
 }
 
-fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<PagingResult> {
-    println!("Mapping early memory regions...");
-
-    let kimage = crate::mem::kimage_mapping_range();
-    let k_start = kimage.start;
-
-    let mut table = crate::mem::mmu::new_boot_table();
-
+pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
+    map: BootMapView<'_>,
+    inputs: &crate::mem::mmu::MappingInputs<'_>,
+    mut visit: impl FnMut(crate::mem::mmu::MappingPurpose, MapConfig<PteConfig>) -> Result<(), E>,
+) -> Result<(), E> {
+    use crate::mem::mmu::MappingPurpose;
+    let excluded = inputs.excluded;
+    let kernel = inputs.kernel.clone();
+    let percpu = inputs.percpu.clone();
+    let uart = inputs.uart;
     let pte = PteConfig {
         read: true,
         writable: true,
@@ -82,98 +83,75 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
         mem_attr: MemAttributes::Normal,
         ..Default::default()
     };
-
-    let mut fdt_ram = crate::fdt::memories().peekable();
-    let use_boot_map = fdt_ram.peek().is_none();
-    // ACPI-only EFI boot still needs the running image, stack and retained
-    // firmware tables mapped while TTBR0 and TTBR1 change. The normalized
-    // boot map already separates known device pages from these regions.
-    let boot_ram = crate::mem::memory_map()
-        .iter()
-        .filter(|region| use_boot_map && region.memory_type != MemoryType::Mmio)
-        .map(RangeOp::range);
-    for memory in crate::mem::ram_without_mmio(fdt_ram.chain(boot_ram), early_mmio.as_ref()) {
-        let start = memory.start;
-        let size = memory.len();
-        if size == 0 {
-            continue;
-        }
-
-        print_mapping("Ram", __va(start) as _, start, size);
-
-        table.map(&MapConfig {
-            vaddr: start.into(),
-            paddr: start.into(),
-            size,
-            pte,
-            allow_huge: true,
-            flush: false,
-        })?;
-    }
-    let v_start = __kimage_va(k_start);
-    let size = kimage.len();
-
-    print_mapping("KImage", v_start as _, k_start, size);
-
-    table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(v_start as usize),
-        paddr: k_start.into(),
-        size,
+    let request = |vaddr, range: core::ops::Range<usize>, pte, allow_huge| MapConfig {
+        vaddr: VirtAddr::from_usize(vaddr),
+        paddr: range.start.into(),
+        size: range.len(),
         pte,
-        allow_huge: true,
+        allow_huge,
         flush: false,
+    };
+    crate::mem::visit_boot_ram::<E>(map.iter(), |range, policy| {
+        let mut pte = pte;
+        crate::mem::mmu::apply_mapping_policy(&mut pte, policy)?;
+        visit(
+            MappingPurpose::Memory(crate::mem::MemoryType::Ram),
+            request(range.start, range, pte, true),
+        )
     })?;
-
-    let cpu_area_region = crate::smp::cpu_area_region();
-    print_mapping(
-        "PerCpu",
-        cpu_area_phys_to_virt(cpu_area_region.start) as _,
-        cpu_area_region.start,
-        cpu_area_region.len(),
-    );
-
-    table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(cpu_area_phys_to_virt(cpu_area_region.start) as usize),
-        paddr: cpu_area_region.start.into(),
-        size: cpu_area_region.len(),
-        pte: PteConfig {
-            read: true,
-            writable: true,
-            executable: true,
-            mem_attr: MemAttributes::PerCpu,
-            ..Default::default()
-        },
-        allow_huge: true,
-        flush: false,
-    })?;
-
-    let uart_mapping = early_mmio.map_or(Ok(()), |region| {
-        let start = region.physical_start;
-        let size = region.size_in_bytes;
-        let pte = PteConfig {
-            read: true,
-            writable: true,
-            executable: false,
-            mem_attr: MemAttributes::Device,
-            ..Default::default()
-        };
-
-        // EL1 uses the same root for TTBR0 and TTBR1 during boot. The identity
-        // window and the kernel I/O alias therefore share these table entries.
-        table.map(&MapConfig {
-            vaddr: start.into(),
-            paddr: start.into(),
-            size,
+    for device in map.iter().filter(|region| {
+        region.memory_type == MemoryType::FirmwareRuntime
+            && region.mapping.cache() == Some(MemoryCache::Device)
+    }) {
+        let range = device.range();
+        excluded.ensure_mappable(range.clone())?;
+        let mut pte = pte;
+        crate::mem::mmu::apply_mapping_policy(&mut pte, device.mapping)?;
+        visit(
+            MappingPurpose::RuntimeDevice,
+            request(range.start, range, pte, false),
+        )?;
+    }
+    visit(
+        MappingPurpose::Memory(crate::mem::MemoryType::KImage),
+        request(inputs.kernel_va, kernel, pte, true),
+    )?;
+    visit(
+        MappingPurpose::Memory(crate::mem::MemoryType::PerCpuData),
+        request(
+            cpu_area_phys_to_virt(percpu.start) as usize,
+            percpu,
             pte,
-            allow_huge: false,
-            flush: false,
-        })?;
-        let virt = __io(start) as usize;
-        verify_uart_mapping(&table, &region, virt)?;
-        print_mapping("Debug serial", virt, start, size);
-        Ok(())
-    });
+            true,
+        ),
+    )?;
 
+    if let Some(uart) = uart {
+        // EL1 shares the root between TTBR0 and TTBR1 during boot. The UART's
+        // identity and I/O aliases use the same entries.
+        visit(
+            MappingPurpose::Console,
+            request(
+                uart.physical_start,
+                uart.range(),
+                PteConfig {
+                    executable: false,
+                    mem_attr: MemAttributes::Device,
+                    ..pte
+                },
+                false,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn setup_page_table(memory: BootMappingMemory) -> PagingResult<PagingResult> {
+    println!("Mapping early memory regions...");
+    let table = memory.mappings.build()?;
+    let uart_mapping = memory.uart.as_ref().map_or(Ok(()), |uart| {
+        verify_uart_mapping(&table, uart, __io(uart.physical_start) as usize)
+    });
     let tb_addr = table.root_paddr();
 
     println!("Boot page table at physical address: {:#x}", tb_addr);

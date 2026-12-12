@@ -1,20 +1,19 @@
 //! Boot Services adapter. No call in this module is legal after EBS.
 use core::ptr::NonNull;
 
+#[cfg(not(target_os = "uefi"))]
+use efi_boot::FirmwareBootContext;
 #[cfg(target_os = "uefi")]
 use uefi::boot;
 use uefi::{
     boot::{AllocateType, MemoryType},
     proto::{
-        device_path::media::FilePath,
         loaded_image::LoadedImage,
         media::file::{File, FileAttribute, FileInfo, FileMode, FileType},
     },
 };
 
 use super::{PAGE_SIZE, PageAllocator, PhysicalRange, Placement, ResourceError, ResourceRequest};
-#[cfg(not(target_os = "uefi"))]
-use crate::efi_stub::boot_services::FirmwareBootContext;
 
 pub(crate) struct FirmwarePages<'boot> {
     #[cfg(not(target_os = "uefi"))]
@@ -62,7 +61,7 @@ impl<'boot> FirmwarePages<'boot> {
 fn physical(pointer: *mut u8) -> Result<u64, ResourceError> {
     cfg_select! {
         all(target_arch = "loongarch64", not(target_os = "uefi")) => {
-            crate::efi_stub::loongarch64::physical_alias(pointer as usize)
+            crate::arch::efi::physical_alias(pointer as usize)
                 .map(|value| value as u64)
                 .ok_or(ResourceError::InvalidSnapshot)
         }
@@ -191,30 +190,15 @@ impl FirmwarePages<'_> {
             )
         };
         let image = image.map_err(|error| ResourceError::Firmware(error.status().0))?;
-        let path = image.file_path().ok_or(ResourceError::Unavailable)?;
         let mut words = [0u16; 4096];
-        let mut len = 0;
-        for node in path.node_iter() {
-            let Ok(node) = <&FilePath>::try_from(node) else {
-                continue;
-            };
-            let name = node.path_name();
-            if name.is_empty() || name.len() > words.len() - len {
-                return Err(ResourceError::Capacity);
+        let path = efi_boot::files::loaded_image_path(&image, &mut words).map_err(|error| {
+            use efi_boot::files::ImagePathError;
+            match error {
+                ImagePathError::Missing => ResourceError::Unavailable,
+                ImagePathError::BufferTooSmall => ResourceError::Capacity,
+                ImagePathError::Invalid => ResourceError::InvalidRequest,
             }
-            name.copy_to(&mut words[len..len + name.len()]);
-            // FilePath nodes each carry a terminator; concatenate their path parts.
-            len += name.len();
-            if words[len - 1] != 0 {
-                return Err(ResourceError::InvalidRequest);
-            }
-            len -= 1;
-        }
-        if len == 0 {
-            return Err(ResourceError::Unavailable);
-        }
-        let path = uefi::CStr16::from_u16_with_nul(&words[..=len])
-            .map_err(|_| ResourceError::InvalidRequest)?;
+        })?;
         drop(image);
         #[cfg(target_os = "uefi")]
         let filesystem = boot::get_image_file_system(handle);

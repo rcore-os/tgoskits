@@ -34,7 +34,7 @@ impl PageTableEntry for Entry {
         flags.set(DescriptorFlags::G, is_huge && config.global);
         flags |= match config.mem_attr {
             MemAttributes::Device => DescriptorFlags::empty(),
-            MemAttributes::Normal | MemAttributes::PerCpu => DescriptorFlags::MATL,
+            MemAttributes::Normal => DescriptorFlags::MATL,
             MemAttributes::Uncached => DescriptorFlags::MATH,
         };
         Self(Pte::from_parts(paddr, flags))

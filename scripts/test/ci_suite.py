@@ -17,6 +17,7 @@ KTEST_SUITE_KINDS = frozenset({KTEST_QEMU_KIND, KTEST_BOARD_KIND})
 IGNORED_MANIFEST_DIRS = frozenset({".git", "node_modules", "target"})
 SUPPORTED_SUITE_KINDS = {
     "arceos-qemu",
+    "arceos-uefi-qemu",
     "arceos-board",
     "starry-qemu",
     "starry-board",
@@ -249,6 +250,12 @@ def validate_suite_catalog(
             continue
         if kind in KTEST_SUITE_KINDS:
             _validate_ktest_registration(workspace_root, check, registration)
+            continue
+        if kind == "arceos-uefi-qemu":
+            root = workspace_root / SUITE_ROOTS["arceos"] / "uefi" / registration["arch"]
+            for name in ("build.toml", "qemu.py"):
+                if not (root / name).is_file():
+                    raise SuiteRouteError(f"check '{check['id']}' requires {root / name}")
             continue
         if kind == "arceos-qemu":
             arch = registration["arch"]
@@ -584,6 +591,14 @@ def _arceos_selections(
         return _arceos_all_selections(registrations, path)
 
     group = relative.parts[0]
+    if group == "uefi" and len(relative.parts) >= 2:
+        # The firmware runner packs both images and checks the rejected image
+        # in one transaction. A normal xtask case cannot replace this command.
+        arch = relative.parts[1]
+        template = _registered_template(registrations, kind="arceos-uefi-qemu", arch=arch)
+        if template is None:
+            return []
+        return [_selection(template, f"QEMU {arch}", group, template["command"], path)]
     if group not in {"rust", "c"}:
         return []
 

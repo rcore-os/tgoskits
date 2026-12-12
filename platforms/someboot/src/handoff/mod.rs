@@ -17,6 +17,7 @@ mod rollback;
     any(
         target_arch = "aarch64",
         target_arch = "loongarch64",
+        target_arch = "riscv64",
         target_arch = "x86_64"
     )
 ))]
@@ -124,7 +125,7 @@ impl<G> HandoffGuard<G> {
 
 cfg_select! {
     all(feature = "efi-handoff", target_os = "uefi") => {
-        mod uefi_protocol;
+        mod load_options;
         mod firmware;
         pub use firmware::PreparedHandoff;
     }
@@ -134,7 +135,7 @@ cfg_select! {
         not(target_os = "uefi"),
         feature = "boot-resources"
     ) => {
-        mod uefi_protocol;
+        mod load_options;
     }
     _ => {}
 }
@@ -152,7 +153,7 @@ pub fn inherited_metadata() -> Option<ApplicationMetadata<'static>> {
     target_arch = "loongarch64",
     not(target_os = "uefi")
 ))]
-pub use crate::efi_stub::loongarch64::handoff::{
+pub use crate::arch::efi::handoff::{
     SealedHandoff, current_image, flush_instruction_cache, physical_address,
 };
 

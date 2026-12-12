@@ -8,8 +8,8 @@ use crate::boot_resources::{
 };
 
 #[cfg(any(
-    target_os = "uefi",
-    efi,
+    all(target_os = "uefi", feature = "efi-handoff"),
+    all(not(target_os = "uefi"), efi),
     all(
         test,
         any(

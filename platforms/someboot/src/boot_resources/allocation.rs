@@ -170,7 +170,7 @@ pub fn reserve(request: ResourceRequest) -> Result<Allocation, ResourceError> {
 
 #[cfg(all(not(target_os = "uefi"), efi, feature = "boot-resources"))]
 pub(crate) fn prepare_static_plan(
-    boot: &crate::efi_stub::boot_services::FirmwareBootContext,
+    boot: &efi_boot::FirmwareBootContext,
 ) -> Result<(), ResourceError> {
     let requests = static_requests()?;
     let mut allocator = firmware::FirmwarePages::new(boot);
@@ -186,6 +186,21 @@ pub(crate) fn prepare_static_plan(
         }
     }
     result
+}
+
+#[cfg(all(not(target_os = "uefi"), efi))]
+/// # Safety
+/// Called by the boot CPU before EBS or any arena allocation.
+pub(crate) unsafe fn discard_static_plan(boot: &efi_boot::FirmwareBootContext) {
+    let mut allocator = firmware::FirmwarePages::new(boot);
+    // SAFETY: the caller owns the unpublished arena and firmware pages.
+    unsafe {
+        let resources = boot_snapshots();
+        restore(&[], &[]).expect("failed to discard EFI resource plan");
+        for resource in resources.into_iter().filter(|resource| resource.id != 0) {
+            allocator.release(resource.range);
+        }
+    }
 }
 
 #[cfg(all(not(target_os = "uefi"), efi))]

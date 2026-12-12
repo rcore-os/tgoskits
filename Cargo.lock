@@ -448,6 +448,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-riscv64-efi-test"
+version = "0.1.0"
+dependencies = [
+ "ax-alloc",
+ "ax-std",
+ "someboot",
+ "uefi-raw",
+]
+
+[[package]]
 name = "arceos-scheduler-latency-bench"
 version = "0.1.0"
 dependencies = [
@@ -3348,6 +3358,14 @@ name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
+
+[[package]]
+name = "efi-boot"
+version = "0.1.0"
+dependencies = [
+ "uefi",
+ "uefi-raw",
+]
 
 [[package]]
 name = "either"
@@ -8053,6 +8071,7 @@ dependencies = [
  "bit_field",
  "byte-unit",
  "byteorder",
+ "efi-boot",
  "fdt-edit",
  "fdt-raw",
  "heapless",

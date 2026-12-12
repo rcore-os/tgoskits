@@ -3,9 +3,9 @@
 use core::{alloc::Layout, mem::size_of};
 
 use super::{
-    PerCpuLayoutError, PerCpuMeta, allocate_cpu_area_region, allocated_cpu_count,
-    checked_align_up_pow2, checked_allocation_layout, cpu_area_region, cpu_area_region_alignment,
-    cpu_area_template_size, cpu_iter, meta_align, set_cpu_area_region,
+    PerCpuLayoutError, PerCpuMeta, allocated_cpu_count, checked_align_up_pow2,
+    checked_allocation_layout, cpu_area_region, cpu_area_region_alignment, cpu_area_template_size,
+    cpu_iter, meta_align, set_cpu_area_region,
 };
 use crate::mem::stack_size;
 
@@ -39,6 +39,50 @@ fn layout_info(cpu_count: usize) -> Result<LayoutInfo, PerCpuLayoutError> {
             region_alignment: cpu_area_region_alignment()?,
         },
     )
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BootCpuLayout {
+    pub(crate) layout: Layout,
+    pub(crate) count: usize,
+}
+
+impl BootCpuLayout {
+    #[cfg(test)]
+    pub(crate) fn test_layout(size: usize) -> Self {
+        Self {
+            layout: Layout::from_size_align(size, crate::consts::PAGE_SIZE).unwrap(),
+            count: 1,
+        }
+    }
+
+    fn from_count(count: usize) -> Result<Self, PerCpuLayoutError> {
+        Ok(Self {
+            layout: layout_info(count)?.allocation_layout,
+            count,
+        })
+    }
+}
+
+#[cfg(all(efi, target_arch = "riscv64"))]
+pub(crate) fn early_cpu_area_layout(hart_id: usize) -> Result<BootCpuLayout, PerCpuLayoutError> {
+    let count = boot_cpu_count(super::cpu_iter::CpuIdIter::for_boot_hart(hart_id), hart_id)?;
+    BootCpuLayout::from_count(count)
+}
+
+pub(crate) fn boot_cpu_layout() -> Result<BootCpuLayout, PerCpuLayoutError> {
+    BootCpuLayout::from_count(cpu_iter::cpu_id_list().count())
+}
+
+#[cfg(any(all(efi, target_arch = "riscv64"), test))]
+fn boot_cpu_count(
+    mut ids: impl Iterator<Item = usize>,
+    hart_id: usize,
+) -> Result<usize, PerCpuLayoutError> {
+    if ids.next() != Some(hart_id) {
+        return Err(PerCpuLayoutError::MissingBootHart { hart_id });
+    }
+    Ok(1 + ids.count())
 }
 
 fn calculate_layout(
@@ -90,24 +134,15 @@ fn cpu_area_start(cpu_index: usize) -> Option<usize> {
     (area_end <= allocation.end).then_some(area_start)
 }
 
-pub fn allocate_cpu_areas() {
-    println!("Reserving CPU-local areas");
-    let cpu_count = cpu_iter::cpu_id_list().count();
-    let layout = layout_info(cpu_count).unwrap_or_else(|error| {
-        crate::entry::abort_boot(format_args!("invalid firmware CPU-area layout: {error}"))
-    });
-    let total_size = layout.allocation_layout.size();
-
-    println!("CPU-local area stride: {:#x} bytes", layout.area_stride);
-    println!("Total CPU-local allocation: {total_size:#x} bytes ({cpu_count} CPUs)");
-
-    let region_start = allocate_cpu_area_region(layout.allocation_layout);
-    set_cpu_area_region(region_start, total_size, cpu_count);
-
+pub(crate) fn initialize_cpu_areas(planned: BootCpuLayout, range: core::ops::Range<usize>) {
+    debug_assert_eq!(planned.layout.size(), range.len());
+    debug_assert!(range.start.is_multiple_of(planned.layout.align()));
+    // SAFETY: the committed plan owns the complete writable allocation on the boot CPU.
+    unsafe { crate::mem::phys_to_virt(range.start).write_bytes(0, range.len()) };
+    set_cpu_area_region(range.start, range.len(), planned.count);
     println!(
-        "CPU-local areas allocated at {:#x} - {:#x}",
-        cpu_area_region().start,
-        cpu_area_region().end
+        "CPU-local areas allocated at {:#x} - {:#x} ({} CPUs)",
+        range.start, range.end, planned.count
     );
 }
 
@@ -154,6 +189,15 @@ mod tests {
             calculate_layout(0, TEST_REQUIREMENTS),
             Err(PerCpuLayoutError::EmptyCpuSet)
         ));
+    }
+
+    #[test]
+    fn efi_topology_requires_the_active_hart_as_logical_cpu_zero() {
+        assert_eq!(boot_cpu_count([7, 1].into_iter(), 7), Ok(2));
+        assert_eq!(
+            boot_cpu_count([1, 2].into_iter(), 7),
+            Err(PerCpuLayoutError::MissingBootHart { hart_id: 7 })
+        );
     }
 
     #[test]

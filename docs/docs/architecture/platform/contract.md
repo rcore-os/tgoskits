@@ -43,7 +43,7 @@ pub use ax_plat_macros::secondary_main;
 | `PlatformInfoIf` | `platform.rs` | `fn platform_name() -> &'static str` |
 | `InitIf` | `init.rs` | `init_early`、`init_later`，以及 `smp` feature 下的 `_secondary` 变种 |
 | `ConsoleIf` | `console.rs` | `write_bytes`、`read_bytes`、`device_id`、`claim_runtime_output`，以及始终存在的 IRQ 系列；具体 console 可返回无硬件 IRQ |
-| `MemIf` | `mem.rs` | `phys_ram_ranges`、`reserved_phys_ram_ranges`、`mmio_ranges`、`phys_to_virt`、`virt_to_phys`、`kernel_aspace` |
+| `MemIf` | `mem.rs` | `phys_memory_regions`、`phys_to_virt`、`virt_to_phys`、`virtual_address_space` |
 | `TimeIf` | `time.rs` | `current_ticks`、`ticks_to_nanos`、`nanos_to_ticks`、`epochoffset_nanos`、`irq_num`、`set_oneshot_timer` |
 | `PowerIf` | `power.rs` | `system_off`、`system_reset`、`cpu_num`，`smp` 下同步 `cpu_boot(cpu_id, stack_top_paddr)`；动态平台内部可轮询 someboot 的非阻塞启动 handle |
 | `IrqIf` | `irq.rs` | `set_enable`、`set_affinity`、`handle`、`send_ipi`、`ipi_irq`、`resolve_source`、`resolve_percpu` |
@@ -91,6 +91,8 @@ pub enum IpiTarget {
 | `DEFAULT_MMIO_FLAGS` | DEVICE \| UNCACHED | MMIO 寄存器区 |
 
 辅助函数 `total_ram_size`、`check_sorted_ranges_overlap`、`ranges_difference` 在平台 crate 内组合 ranges 时被反复使用。
+
+动态平台在 `someboot` 选择启动分配区前登记架构固定资源。x86_64 预先读取 LAPIC 地址，LoongArch 根据启动来源确定低地址 DMA 保留范围和 EFI 栈别名。`axplat-dyn` 将最终内存清单投影为 `PhysMemRegion`，保留设备缓存类型、固件归属、访问权限与 `NO_MAP` 排除范围。平台发布阶段只对可用 RAM 做整页裁剪。
 
 ### ConsoleIf 的 IRQ 事件
 

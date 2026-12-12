@@ -1,8 +1,6 @@
 use page_table_generic::{PhysAddr, VirtAddr};
 use ranges_ext::RangeOp;
 
-#[cfg(all(efi, target_arch = "loongarch64"))]
-use crate::mem::{MemoryType, covers_range};
 use crate::{
     ArchTrait,
     console::{ArchConsoleOps, ConsoleSpec, EarlyUartInitError, MmioUart},
@@ -18,6 +16,18 @@ enum ConsoleSource {
     Spcr,
     #[cfg(not(target_arch = "riscv64"))]
     DeviceTree,
+}
+
+impl ConsoleSource {
+    fn fallback_on_error(&self) -> bool {
+        // The fixed COM1 can recover from a failed firmware selection on x86.
+        cfg!(target_arch = "x86_64") && !matches!(self, Self::CommandLine)
+    }
+}
+
+struct ConsoleCandidate {
+    spec: Result<ConsoleSpec, EarlyUartInitError>,
+    source: ConsoleSource,
 }
 
 /// Finalizes boot metadata after platform CPU area and console initialization.
@@ -49,84 +59,309 @@ pub(crate) fn prepare_primary(params: PrimaryCpuInitInfo, uefi_seed: Option<[u8;
     crate::entropy::capture(uefi_seed);
 }
 
-pub(crate) fn finish_primary() {
-    crate::mem::establish_boot_memory_map();
-    if let Err(reason) = select_boot_console() {
+pub(crate) fn direct_plan() -> PrimaryBootPlan {
+    crate::fdt::append_fdt_ram();
+    plan_from_inventory(crate::source::BootSource::Direct, crate::fdt::fdt_base())
+}
+
+pub(crate) fn plan_from_inventory(
+    source: crate::source::BootSource,
+    fdt: Option<fdt_raw::Fdt<'_>>,
+) -> PrimaryBootPlan {
+    let archive = fdt
+        .as_ref()
+        .filter(|_| crate::boot_payload::boot_range().is_none())
+        .map(crate::fdt::direct_boot_initramfs)
+        .transpose()
+        .unwrap_or_else(|error| abort_boot(format_args!("invalid direct boot initramfs: {error}")))
+        .flatten();
+    let cpus = crate::smp::boot_cpu_layout()
+        .unwrap_or_else(|error| abort_boot(format_args!("invalid boot CPU layout: {error}")));
+    let platform = crate::mem::BootPlatform::capture(source, cpus)
+        .unwrap_or_else(|error| abort_boot(format_args!("invalid platform resources: {error}")));
+    // SAFETY: the boot CPU owns the map until memory publication.
+    unsafe {
+        crate::mem::update_boot_memory_map(|map| {
+            plan_primary_memory(map, fdt.as_ref(), [], |_| None, archive, &platform)
+        })
+    }
+    .unwrap_or_else(|error| abort_boot(format_args!("failed to prepare boot memory: {error}")))
+}
+
+pub(crate) struct PrimaryBootPlan {
+    pub(crate) memory: crate::mem::PreparedBootMemory,
+    console: Result<ConsolePlan, EarlyUartInitError>,
+}
+
+pub(crate) fn plan_primary_memory(
+    map: &mut MemoryMap,
+    fdt: Option<&fdt_raw::Fdt<'_>>,
+    reservations: impl IntoIterator<Item = crate::mem::MemoryDescriptor>,
+    mut firmware_memory: impl FnMut(&core::ops::Range<usize>) -> Option<ConsoleMemory>,
+    archive: Option<crate::boot_payload::InitramfsRange>,
+    platform: &crate::mem::BootPlatform,
+) -> Result<PrimaryBootPlan, crate::mem::NoMapError> {
+    let existing_archive = crate::boot_payload::boot_range();
+    #[cfg(efi)]
+    let existing_archive = existing_archive.or_else(|| {
+        crate::boot_payload::staged_uefi().map(|(start, end)| crate::boot_payload::InitramfsRange {
+            start,
+            end,
+            reclaimable: false,
+        })
+    });
+    let fdt_layout = crate::fdt::fdt_bytes()
+        .map(|bytes| core::alloc::Layout::from_size_align(bytes.len(), 8))
+        .transpose()
+        .map_err(|_| crate::mem::NoMapError::InvalidFdt)?;
+
+    let mut console = Ok(ConsolePlan::Default { diagnostic: None });
+    let memory = crate::mem::prepare_boot_memory(
+        map,
+        fdt,
+        crate::mem::kimage_range(),
+        reservations,
+        archive,
+        platform,
+        |map, exclusions, kernel, mappings| {
+            let selection = plan_console_memory(
+                map,
+                console_candidate(),
+                archive.or(existing_archive),
+                &mut firmware_memory,
+                |candidate, uart| {
+                    mappings.select(
+                        candidate,
+                        exclusions,
+                        &kernel,
+                        fdt_layout,
+                        platform,
+                        uart.as_ref(),
+                    )
+                },
+            )?;
+            console = selection.1;
+            Ok(selection.0)
+        },
+    )?;
+    Ok(PrimaryBootPlan { memory, console })
+}
+
+pub(crate) fn execute_primary(plan: PrimaryBootPlan) -> crate::mem::BootMappingMemory {
+    let PrimaryBootPlan { memory, console } = plan;
+    if let Some(archive) = memory.archive
+        && crate::boot_payload::boot_range().is_none()
+    {
+        crate::boot_payload::publish(archive.start, archive.end, archive.reclaimable);
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    let uart = match &console {
+        Ok(ConsolePlan::Device { mmio, .. }) => mmio.clone(),
+        _ => None,
+    };
+    if let Err(reason) = console.and_then(activate_console) {
         crate::console::report_initialization_failure(reason);
     }
+    print_boot_location();
+    let mappings = memory.activate_allocations();
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    let mappings = crate::mem::BootMappingMemory { uart, ..mappings };
+    mappings
+}
+
+/// Whether the boot source allows an early console in a physical window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConsoleMemory {
+    #[cfg(any(efi, test))]
+    Available,
+    #[cfg(any(efi, test))]
+    Reserved,
+    Protected,
+}
+
+pub(crate) enum ConsolePlan {
+    Default {
+        diagnostic: Option<EarlyUartInitError>,
+    },
+    Device {
+        spec: ConsoleSpec,
+        fallback_on_error: bool,
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        mmio: Option<crate::mem::MemoryDescriptor>,
+    },
+}
+
+/// Plans resources against a prospective console reservation. A rejected
+/// candidate leaves the original inventory available to the fallback.
+fn plan_console_memory(
+    map: &mut MemoryMap,
+    candidate: Option<ConsoleCandidate>,
+    archive: Option<crate::boot_payload::InitramfsRange>,
+    firmware_memory: impl FnOnce(&core::ops::Range<usize>) -> Option<ConsoleMemory>,
+    mut select: impl FnMut(
+        crate::mem::BootMapView<'_>,
+        Option<crate::mem::MemoryDescriptor>,
+    ) -> Result<crate::mem::ram::BootAllocations, crate::mem::NoMapError>,
+) -> Result<
+    (
+        crate::mem::ram::BootAllocations,
+        Result<ConsolePlan, EarlyUartInitError>,
+    ),
+    crate::mem::NoMapError,
+> {
+    use crate::mem::BootMapView;
+
+    let Some(ConsoleCandidate { spec, source }) = candidate else {
+        let allocations = select(BootMapView::new(map), None)?;
+        return Ok((allocations, Ok(ConsolePlan::Default { diagnostic: None })));
+    };
+
+    let fallback_on_error = source.fallback_on_error();
+    let prepared = spec.and_then(|spec| {
+        let reservation = match spec {
+            ConsoleSpec::Mmio(uart) => {
+                prepare_boot_mmio(map, uart, source, archive, firmware_memory)?
+            }
+            #[cfg(target_arch = "x86_64")]
+            ConsoleSpec::Port { .. } => None,
+        };
+        let plan = ConsolePlan::Device {
+            spec,
+            fallback_on_error,
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            mmio: reservation.as_ref().map(|(region, _)| region.clone()),
+        };
+        let Some((region, authorization)) = reservation else {
+            return Ok((plan, None));
+        };
+        let edit = reserve_console_mmio(map, region.clone(), authorization)?;
+        let allocations = select(edit.candidate(), Some(region))
+            .map_err(|_| EarlyUartInitError::MemoryMapConflict)?;
+        edit.commit();
+        Ok((plan, Some(allocations)))
+    });
+    let plan = match prepared {
+        Ok((plan, Some(allocations))) => return Ok((allocations, Ok(plan))),
+        Ok((plan, None)) => Ok(plan),
+        Err(reason) if fallback_on_error => Ok(ConsolePlan::Default {
+            diagnostic: Some(reason),
+        }),
+        Err(reason) => Err(reason),
+    };
+    Ok((select(BootMapView::new(map), None)?, plan))
+}
+
+fn activate_console(plan: ConsolePlan) -> Result<(), EarlyUartInitError> {
+    match plan {
+        ConsolePlan::Default { diagnostic } => {
+            ArchConsole::init();
+            diagnostic.map_or(Ok(()), Err)
+        }
+        ConsolePlan::Device {
+            spec: ConsoleSpec::Mmio(uart),
+            fallback_on_error,
+            ..
+        } => {
+            // SAFETY: planning validated the device access and the boot CPU
+            // has exclusive ownership in the current address space.
+            let result = unsafe { crate::console::activate_mmio(uart) };
+            if fallback_on_error && result.is_err() {
+                ArchConsole::init();
+            }
+            result
+        }
+        #[cfg(target_arch = "x86_64")]
+        ConsolePlan::Device {
+            spec: ConsoleSpec::Port { base, clock },
+            ..
+        } => {
+            crate::console::activate_port(base, clock);
+            Ok(())
+        }
+    }
+}
+
+fn print_boot_location() {
     if let Some(cmdline) = crate::cmdline::cmdline() {
         println!("{cmdline}");
     }
     println!("VM Load @PA:{:#x}", crate::mem::kimage_range().start);
     println!("VM Load Offset: {:#x}", crate::mem::vm_load_offset());
-
-    crate::mem::start_boot_allocation();
 }
 
-fn select_boot_console() -> Result<(), EarlyUartInitError> {
-    let cmdline = crate::console::cmdline_console()
-        .map(|result| result.map(|spec| (spec, ConsoleSource::CommandLine)));
+fn console_candidate() -> Option<ConsoleCandidate> {
+    let cmdline = crate::console::cmdline_console().map(|spec| ConsoleCandidate {
+        spec,
+        source: ConsoleSource::CommandLine,
+    });
     #[cfg(not(target_arch = "riscv64"))]
-    let candidate = cmdline.or_else(|| {
+    let cmdline = cmdline.or_else(|| {
         discover_firmware_console(crate::fdt::fdt_base(), crate::acpi::earlycon::discover)
     });
-    #[cfg(target_arch = "riscv64")]
-    let candidate = cmdline;
-
-    apply_console_selection(
-        candidate,
-        |(spec, source)| match spec {
-            ConsoleSpec::Mmio(uart) => {
-                // SAFETY: the boot CPU owns the map and allocation has not
-                // started. The callback uses the supplied map exclusively.
-                unsafe {
-                    crate::mem::update_boot_memory_map(|map| activate_boot_mmio(map, uart, source))
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            ConsoleSpec::Port { base, clock } => {
-                crate::console::activate_port(base, clock);
-                Ok(())
-            }
-        },
-        || {
-            ArchConsole::init();
-        },
-    )
+    cmdline
 }
 
 #[cfg(not(target_arch = "riscv64"))]
 fn discover_firmware_console(
     fdt: Option<fdt_raw::Fdt<'_>>,
     read_spcr: impl FnOnce() -> Option<Result<ConsoleSpec, EarlyUartInitError>>,
-) -> Option<Result<(ConsoleSpec, ConsoleSource), EarlyUartInitError>> {
+) -> Option<ConsoleCandidate> {
     // rdrive probes DTB devices whenever the firmware supplies a device tree.
     if let Some(fdt) = fdt {
-        crate::fdt::stdout_console(&fdt)
-            .map(|result| result.map(|uart| (ConsoleSpec::Mmio(uart), ConsoleSource::DeviceTree)))
+        crate::fdt::stdout_console(&fdt).map(|spec| ConsoleCandidate {
+            spec: spec.map(ConsoleSpec::Mmio),
+            source: ConsoleSource::DeviceTree,
+        })
     } else {
-        read_spcr().map(|result| result.map(|spec| (spec, ConsoleSource::Spcr)))
+        read_spcr().map(|spec| ConsoleCandidate {
+            spec,
+            source: ConsoleSource::Spcr,
+        })
     }
 }
 
-fn apply_console_selection(
-    candidate: Option<Result<(ConsoleSpec, ConsoleSource), EarlyUartInitError>>,
-    activate: impl FnOnce((ConsoleSpec, ConsoleSource)) -> Result<(), EarlyUartInitError>,
-    fallback: impl FnOnce(),
-) -> Result<(), EarlyUartInitError> {
-    if let Some(spec) = candidate {
-        activate(spec?)
-    } else {
-        fallback();
-        Ok(())
-    }
-}
-
-fn activate_boot_mmio(
-    map: &mut MemoryMap,
+fn prepare_boot_mmio(
+    map: &MemoryMap,
     uart: MmioUart,
     source: ConsoleSource,
-) -> Result<(), EarlyUartInitError> {
+    archive: Option<crate::boot_payload::InitramfsRange>,
+    firmware_memory: impl FnOnce(&core::ops::Range<usize>) -> Option<ConsoleMemory>,
+) -> Result<Option<(crate::mem::MemoryDescriptor, EarlyMmioAuthorization)>, EarlyUartInitError> {
+    #[cfg(not(all(efi, target_arch = "loongarch64")))]
+    let _ = map;
+    let (region, fdt_confirms_uart, _overlaps_fdt_ram) = check_boot_mmio(uart, archive)?;
+    let pages = region.range();
+    let efi_memory = firmware_memory(&pages);
+    if efi_memory == Some(ConsoleMemory::Protected) {
+        return Err(EarlyUartInitError::FirmwareMemoryConflict);
+    }
+    #[cfg(all(efi, target_arch = "loongarch64"))]
+    let uart_identified = match source {
+        ConsoleSource::CommandLine => true,
+        ConsoleSource::Spcr => true,
+        ConsoleSource::DeviceTree => fdt_confirms_uart,
+    };
+    #[cfg(not(all(efi, target_arch = "loongarch64")))]
+    let _ = source;
+    #[cfg(all(efi, target_arch = "loongarch64"))]
+    if uart_identified
+        && !_overlaps_fdt_ram
+        && crate::loongson::can_use_uart0(map, uart, &pages, efi_memory)
+    {
+        return Ok(None);
+    }
+    let authorization = if fdt_confirms_uart {
+        EarlyMmioAuthorization::ConfirmedDevice
+    } else {
+        EarlyMmioAuthorization::OutsideRam
+    };
+    Ok(Some((region, authorization)))
+}
+
+fn check_boot_mmio(
+    uart: MmioUart,
+    archive: Option<crate::boot_payload::InitramfsRange>,
+) -> Result<(crate::mem::MemoryDescriptor, bool, bool), EarlyUartInitError> {
     let registers = uart.registers();
     let region = crate::console::early_mmio_region(registers.start, registers.len())
         .ok_or(EarlyUartInitError::InvalidMmioPageRange)?;
@@ -145,86 +380,34 @@ fn activate_boot_mmio(
         .is_some_and(|(fdt, address)| {
             crate::fdt::console_shares_reserved_page(fdt, address, &pages)
         })
-        || crate::boot_payload::boot_range()
-            .is_some_and(|archive| overlaps(&pages, &(archive.start..archive.end)))
+        || archive.is_some_and(|archive| overlaps(&pages, &(archive.start..archive.end)))
     {
         return Err(EarlyUartInitError::BootDataConflict);
     }
     if crate::acpi::console_shares_table_page(&pages) {
         return Err(EarlyUartInitError::AcpiTableConflict);
     }
-    #[cfg(efi)]
-    let efi_memory = crate::efi_stub::memmap::console_memory(&pages);
-    #[cfg(efi)]
-    if efi_memory == Some(crate::efi_stub::memmap::ConsoleMemory::Protected) {
-        return Err(EarlyUartInitError::FirmwareMemoryConflict);
-    }
     let fdt_confirms_uart = fdt.is_some_and(|fdt| crate::fdt::confirms_uart(fdt, uart));
     let overlaps_fdt_ram = fdt.is_some_and(|fdt| crate::fdt::console_overlaps_ram(fdt, &pages));
     if overlaps_fdt_ram && !fdt_confirms_uart {
         return Err(EarlyUartInitError::RamConflict);
     }
-    #[cfg(all(efi, target_arch = "loongarch64"))]
-    let uart_identified = match source {
-        ConsoleSource::CommandLine => true,
-        ConsoleSource::Spcr => true,
-        ConsoleSource::DeviceTree => fdt_confirms_uart,
-    };
-    #[cfg(not(all(efi, target_arch = "loongarch64")))]
-    let _ = source;
-    #[cfg(all(efi, target_arch = "loongarch64"))]
-    if uart_identified
-        && !overlaps_fdt_ram
-        && loongson_uart0_window(uart, &pages)
-        && covers_range(map, &pages, MemoryType::Reserved)
-        && (efi_memory == Some(crate::efi_stub::memmap::ConsoleMemory::Reserved)
-            || efi_memory.is_none() && crate::efi_stub::loongarch64::inherited_handoff())
-    {
-        // SAFETY: the chip register window identifies the UART. Its checked
-        // reservation remains intact and the uncached DMW reaches it.
-        return unsafe { crate::console::activate_mmio(uart) };
-    }
-    let authorization = if fdt_confirms_uart {
-        EarlyMmioAuthorization::ConfirmedDevice
-    } else {
-        EarlyMmioAuthorization::OutsideRam
-    };
-    let reservation = crate::mem::prepare_boot_mmio(map, region, authorization)
-        .map_err(|_| EarlyUartInitError::MemoryMapConflict)?;
-    // SAFETY: the boot CPU owns the checked resource and has access through
-    // the boot identity mapping (or the LoongArch uncached direct window).
-    unsafe { crate::console::activate_mmio(uart) }?;
-    if let Some(reservation) = reservation {
-        reservation.commit();
-    }
-    Ok(())
+    Ok((region, fdt_confirms_uart, overlaps_fdt_ram))
 }
 
-#[cfg(any(all(efi, target_arch = "loongarch64"), test))]
-pub(crate) const LOONGSON_UART0_PAGE: core::ops::Range<usize> = 0x1fe0_0000..0x1fe0_1000;
-
-#[cfg(any(all(efi, target_arch = "loongarch64"), test))]
-fn loongson_uart0_window(uart: MmioUart, pages: &core::ops::Range<usize>) -> bool {
-    use some_serial::ns16550::{MmioLayout, UartVariant};
-
-    use crate::console::UartKind;
-
-    // Loongson 3A5000/3B5000 and 3A6000 manuals place UART0 at 0x1fe001e0
-    // in the chip configuration register page starting at 0x1fe00000.
-    let standard = UartKind::Ns16550 {
-        layout: MmioLayout::new(1, 1).expect("byte-spaced NS16550 registers"),
-        variant: UartVariant::Standard,
-    };
-    uart.kind == standard
-        && uart.paddr == 0x1fe0_01e0
-        && uart.registers().end <= 0x1fe0_01e8
-        && pages == &LOONGSON_UART0_PAGE
+fn reserve_console_mmio(
+    map: &mut MemoryMap,
+    region: crate::mem::MemoryDescriptor,
+    authorization: EarlyMmioAuthorization,
+) -> Result<crate::mem::BootMmioReservation<'_>, EarlyUartInitError> {
+    crate::mem::prepare_boot_mmio(map, region, authorization)
+        .map_err(|_| EarlyUartInitError::MemoryMapConflict)
 }
 
 #[cfg(target_arch = "riscv64")]
-pub(crate) fn primary_init_early(params: PrimaryCpuInitInfo) {
+pub(crate) fn primary_init_early(params: PrimaryCpuInitInfo) -> crate::mem::BootMappingMemory {
     prepare_primary(params, None);
-    finish_primary();
+    execute_primary(direct_plan())
 }
 
 /// Retires an unmapped optional device and makes the console silent before
@@ -287,24 +470,6 @@ pub(crate) unsafe extern "C" fn secondary_entry(cpu_meta_paddr: usize) -> ! {
 mod tests {
     use super::*;
 
-    #[test]
-    fn loongson_reserved_dmw_is_limited_to_uart0_registers() {
-        let variant = some_serial::ns16550::UartVariant::Standard;
-        let mut uart = MmioUart {
-            paddr: 0x1fe0_01e0,
-            clock: 0,
-            kind: crate::console::UartKind::Ns16550 {
-                layout: variant.mmio_layout(None, None).unwrap(),
-                variant,
-            },
-        };
-        let pages = 0x1fe0_0000..0x1fe0_1000;
-        assert!(loongson_uart0_window(uart, &pages));
-        assert!(!loongson_uart0_window(uart, &(0x1fe0_0000..0x1fe0_2000)));
-        uart.paddr = 0x1fe0_01e8;
-        assert!(!loongson_uart0_window(uart, &pages));
-    }
-
     #[cfg(not(target_arch = "riscv64"))]
     #[test]
     fn firmware_console_follows_the_device_tree_when_both_tables_exist() {
@@ -336,41 +501,26 @@ mod tests {
         };
         assert!(matches!(
             discover_firmware_console(Some(fdt), spcr),
-            Some(Ok((ConsoleSpec::Mmio(uart), ConsoleSource::DeviceTree))) if uart.paddr == 0x1000
+            Some(ConsoleCandidate {
+                spec: Ok(ConsoleSpec::Mmio(uart)),
+                source: ConsoleSource::DeviceTree,
+            }) if uart.paddr == 0x1000
         ));
         assert!(matches!(
             discover_firmware_console(None, spcr),
-            Some(Ok((ConsoleSpec::Mmio(uart), ConsoleSource::Spcr))) if uart.paddr == 0x2000
+            Some(ConsoleCandidate {
+                spec: Ok(ConsoleSpec::Mmio(uart)),
+                source: ConsoleSource::Spcr,
+            }) if uart.paddr == 0x2000
         ));
     }
 
     #[test]
-    fn hardware_fallback_requires_an_unspecified_console() {
-        let fallback_count = core::cell::Cell::new(0);
-        let fallback = || fallback_count.set(fallback_count.get() + 1);
-        let selected = ConsoleSpec::Mmio(MmioUart {
-            paddr: 0x1000,
-            clock: 0,
-            kind: crate::console::UartKind::Pl011,
-        });
-
-        assert_eq!(
-            apply_console_selection(
-                Some(Err(EarlyUartInitError::InvalidNs16550Layout)),
-                |_| unreachable!(),
-                fallback
-            ),
-            Err(EarlyUartInitError::InvalidNs16550Layout)
-        );
-        assert_eq!(
-            apply_console_selection(
-                Some(Ok((selected, ConsoleSource::CommandLine))),
-                |_| Err(EarlyUartInitError::MemoryMapConflict),
-                fallback,
-            ),
-            Err(EarlyUartInitError::MemoryMapConflict)
-        );
-        apply_console_selection(None, |_| unreachable!(), fallback).unwrap();
-        assert_eq!(fallback_count.get(), 1);
+    fn console_fallback_is_limited_to_x86_firmware_candidates() {
+        assert!(!ConsoleSource::CommandLine.fallback_on_error());
+        #[cfg(not(target_arch = "riscv64"))]
+        for source in [ConsoleSource::DeviceTree, ConsoleSource::Spcr] {
+            assert_eq!(source.fallback_on_error(), cfg!(target_arch = "x86_64"));
+        }
     }
 }

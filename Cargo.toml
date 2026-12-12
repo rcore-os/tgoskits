@@ -36,6 +36,7 @@ members = [
     "components/cpumask",
     "components/kdrm-core",
     "components/drm-kapi",
+    "components/efi-boot",
     "components/crate_interface",
     "components/trait-ffi/trait-ffi",
     "components/trait-ffi/trait-ffi-macros",
@@ -127,6 +128,7 @@ members = [
     "test-suit/arceos/cpu",
     "test-suit/arceos/cpu/normal/std",
     "test-suit/arceos/cpu/normal/freestanding",
+    "test-suit/arceos/uefi/riscv64",
     "test-suit/arceos/rust",
     "test-suit/arceos/drivers",
     "apps/arceos/*",
@@ -309,6 +311,7 @@ httpboot-protocol = { version = "0.6.0", default-features = false, features = ["
 x86_vlapic = { version = "0.5", path = "virtualization/x86_vlapic" }
 page-table-generic = { version = "0.9", path = "memory/page-table-generic" }
 someboot = { version = "0.7.2", path = "platforms/someboot" }
+efi-boot = { version = "0.1", path = "components/efi-boot" }
 some-serial = { version = "0.7", path = "drivers/serial/some-serial" }
 kernutil = { path = "components/kernutil", version = "0.3" }
 ranges-ext = { version = "0.6", path = "memory/ranges-ext" }

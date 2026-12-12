@@ -2,19 +2,24 @@ use alloc::boxed::Box;
 use core::{cell::UnsafeCell, ffi::c_void, mem, ptr::NonNull};
 
 use uefi::{
-    Event,
+    Event, Status,
     boot::{self, EventType, Tpl},
 };
 
-use crate::handoff::HandoffError;
-
-pub(super) struct ExitWatch {
+/// Notification flag for a child image's ExitBootServices transition.
+#[must_use]
+pub struct ExitWatch {
     event: Event,
     exited: Box<UnsafeCell<bool>>,
 }
 
 impl ExitWatch {
-    pub(super) fn install() -> Result<Self, HandoffError> {
+    /// Registers an ExitBootServices notification.
+    ///
+    /// # Safety
+    /// Call from the single firmware execution context. The caller must close
+    /// the event before dropping the watch, or retain it after Boot Services exit.
+    pub unsafe fn install() -> Result<Self, Status> {
         let exited = Box::new(UnsafeCell::new(false));
         let context = NonNull::new(exited.get().cast());
         // SAFETY: the boxed flag remains valid until the event is closed.
@@ -27,20 +32,22 @@ impl ExitWatch {
                 context,
             )
         }
-        .map_err(|error| HandoffError::Firmware(error.status().0))?;
+        .map_err(|error| error.status())?;
         Ok(Self { event, exited })
     }
 
-    pub(super) fn exited(&self) -> bool {
+    /// Reports whether the firmware delivered the notification.
+    pub fn exited(&self) -> bool {
         // SAFETY: the single firmware execution context owns the flag. The
         // notification uses the same context and only accesses it via a pointer.
         unsafe { self.exited.get().read_volatile() }
     }
 
-    pub(super) fn close(self) -> Result<(), HandoffError> {
+    /// Closes the event while Boot Services remain active.
+    pub fn close(self) -> Result<(), Status> {
         if let Err(error) = boot::close_event(self.event) {
             mem::forget(self.exited);
-            return Err(HandoffError::RollbackFailed(error.status().0));
+            return Err(error.status());
         }
         Ok(())
     }
