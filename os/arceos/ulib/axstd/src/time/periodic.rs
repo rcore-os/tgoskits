@@ -1,22 +1,19 @@
-use ax_runtime::task::{
-    thread::current::sleep_until,
-    time::{MonotonicDeadline, MonotonicInstant},
-};
+use ax_runtime::task::{thread::current::sleep_until, time::MonotonicDeadline};
 
 use super::{Duration, Instant};
 
-/// Whether the next planned release was in the future when sampled.
+/// The first monotonic clock sample relative to the planned release.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PeriodicDelayOutcome {
-    /// The deadline was in the future and passed to the absolute wait.
-    FutureDeadline,
-    /// The deadline was already reached, so no wait was requested.
-    ReachedDeadline,
+pub enum PeriodicSleepOutcome {
+    /// The sample preceded the release, even if the release passed before parking.
+    BeforeRelease,
+    /// The sample was at or after the release. The call did not block or yield.
+    ReleaseReached,
 }
 
-/// Why a periodic delay could not advance its planned release.
+/// Why a periodic sleep could not advance its planned release.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum PeriodicDelayError {
+pub enum PeriodicSleepError {
     /// The requested period is zero.
     #[error("period must be positive")]
     ZeroPeriod,
@@ -31,11 +28,10 @@ pub enum PeriodicDelayError {
 /// previous planned release, not to the current time. A constant period preserves the initial
 /// phase even when work or scheduling takes longer than expected. Missed periods are not skipped.
 ///
-/// The outcome describes the deadline at the time of the decision. A future deadline is passed
-/// to the absolute wait and cannot return early, but the thread might not have to block if the
-/// deadline passes before it parks. There is no guarantee of when the thread resumes. A reached
-/// deadline (including equality) is written back without blocking or voluntarily yielding.
-/// Call only from an ordinary thread context that permits blocking.
+/// The call never returns before the release. The outcome describes only the first clock
+/// sample, not whether the thread blocked or when the scheduler ran it. A release marks the
+/// planned start of an iteration, not a `SCHED_DEADLINE` completion deadline.
+/// Call only from a thread context that permits blocking.
 ///
 /// # Errors
 ///
@@ -46,21 +42,16 @@ pub enum PeriodicDelayError {
 ///
 /// ```no_run
 /// use ax_std::{
-///     thread::{PeriodicDelayError, PeriodicDelayOutcome, sleep_periodic},
+///     thread::{PeriodicSleepError, sleep_periodic},
 ///     time::{Duration, Instant},
 /// };
 ///
-/// fn sample_periodically(
-///     mut sample: impl FnMut(),
-///     mut missed: impl FnMut(),
-/// ) -> Result<(), PeriodicDelayError> {
+/// fn sample_periodically(mut sample: impl FnMut()) -> Result<(), PeriodicSleepError> {
 ///     let period = Duration::from_millis(20);
 ///     let mut release = Instant::now();
 ///     loop {
 ///         sample();
-///         if sleep_periodic(&mut release, period)? == PeriodicDelayOutcome::ReachedDeadline {
-///             missed();
-///         }
+///         sleep_periodic(&mut release, period)?;
 ///     }
 /// }
 /// ```
@@ -68,38 +59,34 @@ pub enum PeriodicDelayError {
 pub fn sleep_periodic(
     previous_release: &mut Instant,
     period: Duration,
-) -> Result<PeriodicDelayOutcome, PeriodicDelayError> {
-    let deadline = advance_periodic_release(previous_release, period, || {
-        MonotonicInstant::from_nanos(ax_hal::time::monotonic_time_nanos())
-            .expect("platform monotonic clock exceeded the signed ktime domain")
-    })?;
-    if let Some(deadline) = deadline {
-        sleep_until(deadline);
-        Ok(PeriodicDelayOutcome::FutureDeadline)
-    } else {
-        Ok(PeriodicDelayOutcome::ReachedDeadline)
-    }
+) -> Result<PeriodicSleepOutcome, PeriodicSleepError> {
+    sleep_periodic_with(previous_release, period, Instant::now, sleep_until)
 }
 
-// Sample only after validation; return a deadline only when the caller needs to wait.
-fn advance_periodic_release(
+fn sleep_periodic_with(
     previous_release: &mut Instant,
     period: Duration,
-    sample_now: impl FnOnce() -> MonotonicInstant,
-) -> Result<Option<MonotonicDeadline>, PeriodicDelayError> {
+    sample_now: impl FnOnce() -> Instant,
+    wait_until: impl FnOnce(MonotonicDeadline),
+) -> Result<PeriodicSleepOutcome, PeriodicSleepError> {
     if period.is_zero() {
-        return Err(PeriodicDelayError::ZeroPeriod);
+        return Err(PeriodicSleepError::ZeroPeriod);
     }
     let release = previous_release
         .checked_add(period)
-        .ok_or(PeriodicDelayError::DeadlineOverflow)?;
+        .ok_or(PeriodicSleepError::DeadlineOverflow)?;
     let deadline = u64::try_from(release.0.as_nanos())
         .ok()
         .and_then(MonotonicDeadline::from_nanos)
-        .ok_or(PeriodicDelayError::DeadlineOverflow)?;
-    let reached = sample_now().reached(deadline);
+        .ok_or(PeriodicSleepError::DeadlineOverflow)?;
+    let outcome = if sample_now().0 < release.0 {
+        wait_until(deadline);
+        PeriodicSleepOutcome::BeforeRelease
+    } else {
+        PeriodicSleepOutcome::ReleaseReached
+    };
     *previous_release = release;
-    Ok((!reached).then_some(deadline))
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -108,69 +95,97 @@ mod tests {
 
     use super::*;
 
-    fn sample(nanos: u64) -> MonotonicInstant {
-        MonotonicInstant::from_nanos(nanos).unwrap()
+    fn instant(nanos: u64) -> Instant {
+        Instant(Duration::from_nanos(nanos))
     }
 
     #[test]
     fn advances_one_planned_release_at_a_time() {
-        let anchor = Instant(Duration::from_nanos(100));
+        use PeriodicSleepOutcome::{BeforeRelease, ReleaseReached};
+
+        let anchor = instant(100);
         let period = Duration::from_nanos(10);
-        for (now, wait_until) in [(109, Some(110)), (110, None), (111, None)] {
+        for (now, expected) in [
+            (109, BeforeRelease),
+            (110, ReleaseReached),
+            (111, ReleaseReached),
+        ] {
             let mut release = anchor;
-            let deadline = advance_periodic_release(&mut release, period, || sample(now)).unwrap();
-            assert_eq!(
-                deadline.map(MonotonicDeadline::as_nanos),
-                wait_until,
-                "sample={now}"
+            let mut waited = None;
+            let outcome = sleep_periodic_with(
+                &mut release,
+                period,
+                || instant(now),
+                |deadline| {
+                    waited = Some(deadline.as_nanos());
+                },
             );
+            assert_eq!(outcome, Ok(expected), "sample={now}");
+            assert_eq!(waited, (expected == BeforeRelease).then_some(110));
             assert_eq!(release.0, Duration::from_nanos(110));
         }
 
         let mut release = anchor;
-        for (planned, wait_until) in [(110, None), (120, None), (130, Some(130))] {
-            let deadline = advance_periodic_release(&mut release, period, || sample(125)).unwrap();
-            assert_eq!(deadline.map(MonotonicDeadline::as_nanos), wait_until);
+        for (planned, expected) in [
+            (110, ReleaseReached),
+            (120, ReleaseReached),
+            (130, BeforeRelease),
+        ] {
+            let outcome = sleep_periodic_with(
+                &mut release,
+                period,
+                || instant(125),
+                |deadline| {
+                    assert_eq!(deadline.as_nanos(), 130);
+                },
+            );
+            assert_eq!(outcome, Ok(expected));
             assert_eq!(release.0, Duration::from_nanos(planned));
         }
     }
 
     #[test]
     fn rejects_invalid_periods_without_moving_the_release() {
-        use PeriodicDelayError::{DeadlineOverflow, ZeroPeriod};
+        use PeriodicSleepError::{DeadlineOverflow, ZeroPeriod};
 
         let anchor = Duration::from_nanos(100);
         let mut release = Instant(anchor);
         let not_sampled = || panic!("an invalid period must not sample the clock");
+        let no_wait = |_| panic!("unexpected wait");
         for (period, error) in [
             (Duration::ZERO, ZeroPeriod),
             (Duration::MAX, DeadlineOverflow),
             (Duration::from_nanos(u64::MAX), DeadlineOverflow),
         ] {
             assert_eq!(
-                advance_periodic_release(&mut release, period, not_sampled),
+                sleep_periodic_with(&mut release, period, not_sampled, no_wait),
                 Err(error)
             );
             assert_eq!(release.0, anchor);
         }
         let period = Duration::from_nanos(1);
         assert_eq!(
-            advance_periodic_release(&mut release, period, || sample(100))
-                .unwrap()
-                .map(MonotonicDeadline::as_nanos),
-            Some(101)
+            sleep_periodic_with(
+                &mut release,
+                period,
+                || instant(100),
+                |deadline| {
+                    assert_eq!(deadline.as_nanos(), 101);
+                }
+            ),
+            Ok(PeriodicSleepOutcome::BeforeRelease)
         );
         assert_eq!(release.0, anchor + period);
 
         let limit = Duration::from_nanos(KTIME_MAX_NANOS);
         let mut release = Instant(limit - period);
         assert_eq!(
-            advance_periodic_release(&mut release, period, || sample(KTIME_MAX_NANOS)),
-            Ok(None)
+            sleep_periodic_with(&mut release, period, || instant(KTIME_MAX_NANOS), no_wait),
+            Ok(PeriodicSleepOutcome::ReleaseReached)
         );
         assert_eq!(release.0, limit);
         assert_eq!(
-            advance_periodic_release(&mut release, period, not_sampled),
+            sleep_periodic_with(&mut release, period, not_sampled, no_wait),
             Err(DeadlineOverflow)
         );
         assert_eq!(release.0, limit);

@@ -8,8 +8,11 @@ use std::{
 };
 
 use ax_std::{
-    os::arceos::{task::thread::ThreadState, thread::builder},
-    thread::{PeriodicDelayOutcome, sleep_periodic},
+    os::arceos::{
+        task::thread::{ThreadState, WakeResult},
+        thread::builder,
+    },
+    thread::{PeriodicSleepOutcome, sleep_periodic},
     time::Instant as MonotonicInstant,
 };
 
@@ -30,7 +33,7 @@ fn test_periodic_sleep() {
     let period = Duration::from_millis(400);
     let start_after = period * 2 + period * 3 / 5;
     let release_at = period * 3;
-    // An extra relative sleep would finish no earlier than start_after + period.
+    // Watchdog for an erroneous full relative sleep, not a scheduling latency guarantee.
     let finish_before = release_at + period * 2 / 5;
     let anchor = MonotonicInstant::now();
     let waiting_for_third = Arc::new(AtomicBool::new(false));
@@ -50,7 +53,7 @@ fn test_periodic_sleep() {
                 let elapsed = anchor.elapsed();
                 assert_eq!(
                     outcome,
-                    PeriodicDelayOutcome::ReachedDeadline,
+                    PeriodicSleepOutcome::ReleaseReached,
                     "release {step} at {elapsed:?} since anchor"
                 );
                 assert_eq!(release - anchor, period * step, "phase of release {step}");
@@ -67,7 +70,7 @@ fn test_periodic_sleep() {
             let returned = anchor.elapsed();
             assert_eq!(
                 outcome,
-                PeriodicDelayOutcome::FutureDeadline,
+                PeriodicSleepOutcome::BeforeRelease,
                 "third release at {returned:?} since anchor"
             );
             assert_eq!(release - anchor, release_at, "phase of third release");
@@ -79,19 +82,30 @@ fn test_periodic_sleep() {
         })
         .expect("periodic worker must start");
 
-    let mut saw_blocked = false;
+    let mut runtime_at_wake = None;
+    let mut blocked_again = false;
     loop {
         let waiting = waiting_for_third.load(Ordering::Acquire);
         let state = worker.state();
         let elapsed = anchor.elapsed();
-        saw_blocked |= waiting && state == ThreadState::Blocked && elapsed < release_at;
+        if waiting && state == ThreadState::Blocked && !blocked_again && elapsed < release_at {
+            let runtime = worker.runtime().unwrap().charged_runtime_ns();
+            if let Some(before) = runtime_at_wake {
+                // A remote wake can leave the old Blocked state visible until activation.
+                blocked_again = runtime > before && worker.state() == ThreadState::Blocked;
+            } else {
+                runtime_at_wake = Some(runtime);
+                assert_eq!(worker.wake_handle().wake(), WakeResult::Notified);
+                assert!(anchor.elapsed() < release_at, "notification was not early");
+            }
+        }
         if state == ThreadState::Exited {
             break;
         }
         assert!(
-            saw_blocked || elapsed < release_at,
-            "no periodic block by {release_at:?} since anchor: now={elapsed:?}, third={waiting}, \
-             state={state:?}"
+            blocked_again || elapsed < release_at,
+            "no second block before {release_at:?}: now={elapsed:?}, third={waiting}, \
+             state={state:?}, runtime_at_wake={runtime_at_wake:?}"
         );
         assert!(
             elapsed < finish_before,
@@ -102,7 +116,7 @@ fn test_periodic_sleep() {
     }
     assert_eq!(worker.join().expect("periodic worker must be reaped"), 0);
     assert!(
-        saw_blocked,
-        "periodic worker exited without an observed block before {release_at:?} since anchor"
+        blocked_again,
+        "periodic worker did not block again after the early notification"
     );
 }
