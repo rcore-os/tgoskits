@@ -37,12 +37,12 @@ pub use ext4::{
     CompletedDirectoryLookup, CompletedInodeRead, CompletedInodeTableRead, CompletedInodeWrite,
     CompletedLiveInodeRead, DirectoryBlockRequest, DirectoryCursor, DirectoryEntry,
     DirectoryEntryType, DirectoryLookupOutcome, DirectoryLookupPreparation, DirectoryReadCache,
-    DirectoryReader, Ext4, Ext4FileSystem, Ext4Session, FilePermissions, InodeBlockRequest,
-    InodeDataRequest, InodeFlags, InodeInfo, InodeMetadataReader, InodeMetadataUpdate,
-    InodeReadCache, InodeReadPreparation, LiveInodeRead, MkfsOptions, MountOptions,
-    MutationContext, PreparedDirectoryLookup, PreparedInodeRead, PreparedInodeTableRead,
-    PreparedInodeWrite, PreparedLiveInodeRead, PreparedUnmount, SpecialInodeKind, UnmountReceipt,
-    ValidatedInodeRead, format, mkfs, mkfs_with_options, umount,
+    DirectoryReader, Ext4, Ext4FileSystem, Ext4Session, FilePermissions, FreezeOutcome,
+    InodeBlockRequest, InodeDataRequest, InodeFlags, InodeInfo, InodeMetadataReader,
+    InodeMetadataUpdate, InodeReadCache, InodeReadPreparation, LiveInodeRead, MkfsOptions,
+    MountOptions, MutationContext, PreparedDirectoryLookup, PreparedInodeRead,
+    PreparedInodeTableRead, PreparedInodeWrite, PreparedLiveInodeRead, PreparedUnmount,
+    SpecialInodeKind, UnmountReceipt, ValidatedInodeRead, format, mkfs, mkfs_with_options, umount,
 };
 pub use file::{
     FileExtent, FileExtentMap, FileExtentState, FileExtentTarget, InodeResize,

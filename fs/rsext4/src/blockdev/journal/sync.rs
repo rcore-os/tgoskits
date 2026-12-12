@@ -61,6 +61,45 @@ impl<B: BlockIo> Jbd2Dev<B> {
         Ok(())
     }
 
+    /// Records that a freeze is about to clear `RECOVER` on the medium, or
+    /// that its publication again succeeded. The flag is set before the clean
+    /// superblock write, since a failed write may still reach the medium.
+    /// Either way the clean superblock is not yet known to be written.
+    pub(crate) fn set_recovery_withdrawn(&mut self, withdrawn: bool) {
+        self.recovery_withdrawn = withdrawn;
+        self.clean_superblock_written = false;
+    }
+
+    /// Whether a freeze cleared `RECOVER` and nothing has published it again.
+    pub(crate) const fn recovery_withdrawn(&self) -> bool {
+        self.recovery_withdrawn
+    }
+
+    /// Records whether the clean superblock of the current freeze is known
+    /// to be on the medium: set after its write succeeds, cleared before any
+    /// write that may put `RECOVER` back: a thaw, or the publication of
+    /// `RECOVER` at mount and at a read-write remount.
+    pub(crate) fn set_clean_superblock_written(&mut self, written: bool) {
+        self.clean_superblock_written = written;
+    }
+
+    /// Whether `RECOVER` is withdrawn and the clean superblock that withdrew
+    /// it was written without error.
+    pub(crate) const fn clean_superblock_written(&self) -> bool {
+        self.clean_superblock_written
+    }
+
+    /// Refuses, before any I/O, to write a transaction to the log while the
+    /// medium may lack `RECOVER`: a power cut would then leave a committed
+    /// transaction that no mount replays.
+    pub(super) fn ensure_recovery_published(&self) -> Ext4Result<()> {
+        if self.recovery_withdrawn {
+            Err(Ext4Error::busy().with_operation("jbd2:commit_while_frozen"))
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn journal_abort_cause(&self) -> Option<Ext4Error> {
         self.abort_state.as_ref().map(|state| state.cause)
     }
@@ -134,6 +173,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
         if self.system.is_some() && !self.has_running_updates() {
             return Ok(false);
         }
+        self.ensure_recovery_published()?;
         self.commits.request_external_progress()?;
         self.commits.ensure_idle()?;
         let system = self.system.as_mut().ok_or_else(|| {
