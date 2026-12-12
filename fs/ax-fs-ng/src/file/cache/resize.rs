@@ -113,6 +113,7 @@ impl CacheIo {
     /// Reserves backing storage and keeps the cached length coherent.
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        let _direct = self.shared.direct_io_lock.lock();
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         let _layout = self.shared.mapping_layout_lock.lock();
         let _writeback = self.shared.writeback_lock.lock();
@@ -140,6 +141,7 @@ impl CacheIo {
             return self.preallocate(offset, len, mode);
         }
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        let _direct = self.shared.direct_io_lock.lock();
         if matches!(
             operation,
             FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange
@@ -591,6 +593,7 @@ impl CacheIo {
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        let _direct = self.shared.direct_io_lock.lock();
         let file = &self.file;
         loop {
             let observed_len = self.shared.len();

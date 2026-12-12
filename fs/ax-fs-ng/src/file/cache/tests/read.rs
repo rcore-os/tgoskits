@@ -195,3 +195,299 @@ impl IoBufMut for ReentrantWriter<'_> {
         self.capacity - self.received.len()
     }
 }
+
+#[test]
+fn direct_read_flushes_only_overlapping_dirty_cache_pages() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0u8; PAGE_SIZE * 3]));
+        let cached = reopen_cached_file(backing.clone());
+        let page0 = vec![0x11u8; PAGE_SIZE];
+        let page1 = vec![0x22u8; PAGE_SIZE];
+        let page2 = vec![0x33u8; PAGE_SIZE];
+        assert_eq!(cached.write_at(&page0[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(cached.write_at(&page1[..], PAGE_SIZE as u64), Ok(PAGE_SIZE));
+        assert_eq!(
+            cached.write_at(&page2[..], (PAGE_SIZE * 2) as u64),
+            Ok(PAGE_SIZE)
+        );
+        assert_eq!(cached.dirty_pages_in_range(0, 3).unwrap(), vec![0, 1, 2]);
+
+        let direct = FileBackend::new_direct(cached.location().clone());
+        let mut bytes = vec![MaybeUninit::uninit(); PAGE_SIZE];
+        let mut dst = BorrowedBuf::from(&mut bytes[..]);
+        assert_eq!(
+            direct.read_buf_at(dst.unfilled(), PAGE_SIZE as u64),
+            Ok(PAGE_SIZE)
+        );
+        assert_eq!(dst.filled(), &page1[..]);
+
+        // Only page 1 should have been flushed to backing; pages 0 and 2 remain dirty.
+        assert_eq!(cached.dirty_pages_in_range(0, 3).unwrap(), vec![0, 2]);
+        let write_calls_after_first = backing.state.lock().unwrap().write_calls;
+        assert_eq!(write_calls_after_first, 1);
+
+        // Second direct read on clean page 1 must not trigger any extra backing write.
+        let mut bytes2 = vec![MaybeUninit::uninit(); PAGE_SIZE];
+        let mut dst2 = BorrowedBuf::from(&mut bytes2[..]);
+        assert_eq!(
+            direct.read_buf_at(dst2.unfilled(), PAGE_SIZE as u64),
+            Ok(PAGE_SIZE)
+        );
+        assert_eq!(dst2.filled(), &page1[..]);
+        assert_eq!(
+            backing.state.lock().unwrap().write_calls,
+            write_calls_after_first
+        );
+    });
+}
+
+#[test]
+fn direct_write_and_append_keep_cached_file_coherent() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0u8; PAGE_SIZE * 2]));
+        let cached = reopen_cached_file(backing);
+
+        // Warm cached pages via buffered read.
+        let mut warm = vec![0u8; PAGE_SIZE * 2];
+        assert_eq!(cached.read_at(&mut warm[..], 0), Ok(PAGE_SIZE * 2));
+        assert!(cached.is_page_cached(0));
+        assert!(cached.is_page_cached(1));
+
+        // Direct overwrite of page 1 must invalidate cached page 1 so buffered reads observe it.
+        let direct = FileBackend::new_direct(cached.location().clone());
+        let new_page1 = vec![0x44u8; PAGE_SIZE];
+        assert_eq!(
+            direct.write_at(&new_page1[..], PAGE_SIZE as u64),
+            Ok(PAGE_SIZE)
+        );
+        let mut read_back = vec![0u8; PAGE_SIZE];
+        assert_eq!(
+            cached.read_at(&mut read_back[..], PAGE_SIZE as u64),
+            Ok(PAGE_SIZE)
+        );
+        assert_eq!(read_back, new_page1);
+
+        // Direct append must extend CachedFile len and expose appended bytes.
+        let tail = vec![0x55u8; PAGE_SIZE];
+        assert_eq!(
+            direct.append(&tail[..]),
+            Ok((PAGE_SIZE, (PAGE_SIZE * 3) as u64))
+        );
+        assert_eq!(cached.len(), (PAGE_SIZE * 3) as u64);
+        let mut tail_read = vec![0u8; PAGE_SIZE];
+        assert_eq!(
+            cached.read_at(&mut tail_read[..], (PAGE_SIZE * 2) as u64),
+            Ok(PAGE_SIZE)
+        );
+        assert_eq!(tail_read, tail);
+    });
+}
+
+#[test]
+fn direct_set_len_and_sync_delegate_to_existing_cache() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0u8; PAGE_SIZE * 2]));
+        let cached = reopen_cached_file(backing.clone());
+        let payload = vec![0x66u8; PAGE_SIZE * 2];
+        assert_eq!(cached.write_at(&payload[..], 0), Ok(PAGE_SIZE * 2));
+        assert_eq!(cached.dirty_pages_in_range(0, 2).unwrap(), vec![0, 1]);
+
+        let direct = FileBackend::new_direct(cached.location().clone());
+        assert_eq!(direct.sync(false), Ok(()));
+        assert!(cached.dirty_pages_in_range(0, 2).unwrap().is_empty());
+        assert_eq!(
+            &backing.state.lock().unwrap().physical_data[..PAGE_SIZE * 2],
+            &payload[..]
+        );
+
+        assert_eq!(direct.set_len(PAGE_SIZE as u64), Ok(()));
+        assert_eq!(cached.len(), PAGE_SIZE as u64);
+        assert!(!cached.is_page_cached(1));
+        assert_eq!(backing.state.lock().unwrap().logical_len, PAGE_SIZE);
+    });
+}
+
+#[test]
+fn direct_write_serializes_with_concurrent_buffered_write() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0x11u8; PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let direct = FileBackend::new_direct(cached.location().clone());
+
+        let direct_in_io = Arc::new(AtomicBool::new(false));
+        let buffered_attempting = Arc::new(AtomicBool::new(false));
+        let buffered_completed = Arc::new(AtomicBool::new(false));
+
+        {
+            let direct_in_io = direct_in_io.clone();
+            let buffered_attempting = buffered_attempting.clone();
+            let buffered_completed = buffered_completed.clone();
+            let cached_probe = cached.clone();
+            *backing.before_write.lock().unwrap() = Some(Box::new(move || {
+                assert!(cached_probe.shared.direct_io_lock.try_lock().is_none());
+                direct_in_io.store(true, Ordering::Release);
+                while !buffered_attempting.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..32 {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    !buffered_completed.load(Ordering::Acquire),
+                    "buffered write completed while direct write held direct_io_lock"
+                );
+                Ok(())
+            }));
+        }
+
+        let direct_payload = vec![0xAAu8; PAGE_SIZE];
+        let buffered_payload = vec![0xBBu8; PAGE_SIZE];
+        std::thread::scope(|scope| {
+            let buffered = scope.spawn(|| {
+                while !direct_in_io.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                buffered_attempting.store(true, Ordering::Release);
+                assert_eq!(cached.write_at(&buffered_payload[..], 0), Ok(PAGE_SIZE));
+                buffered_completed.store(true, Ordering::Release);
+            });
+            assert_eq!(direct.write_at(&direct_payload[..], 0), Ok(PAGE_SIZE));
+            buffered.join().unwrap();
+        });
+
+        assert_eq!(cached.sync(false), Ok(()));
+        assert_eq!(
+            &backing.state.lock().unwrap().physical_data[..PAGE_SIZE],
+            &buffered_payload[..]
+        );
+        let mut read_back = vec![0u8; PAGE_SIZE];
+        assert_eq!(cached.read_at(&mut read_back[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(read_back, buffered_payload);
+    });
+}
+
+#[test]
+fn direct_read_serializes_with_concurrent_buffered_write() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0u8; PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let initial_dirty = vec![0x11u8; PAGE_SIZE];
+        assert_eq!(cached.write_at(&initial_dirty[..], 0), Ok(PAGE_SIZE));
+
+        let direct = FileBackend::new_direct(cached.location().clone());
+        let direct_in_read = Arc::new(AtomicBool::new(false));
+        let buffered_attempting = Arc::new(AtomicBool::new(false));
+        let buffered_completed = Arc::new(AtomicBool::new(false));
+
+        backing.set_read_observer(Some(Arc::new({
+            let direct_in_read = direct_in_read.clone();
+            let buffered_attempting = buffered_attempting.clone();
+            let buffered_completed = buffered_completed.clone();
+            let cached_probe = cached.clone();
+            move || {
+                assert!(cached_probe.shared.direct_io_lock.try_lock().is_none());
+                direct_in_read.store(true, Ordering::Release);
+                while !buffered_attempting.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..32 {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    !buffered_completed.load(Ordering::Acquire),
+                    "buffered write completed while direct read held direct_io_lock"
+                );
+            }
+        })));
+
+        let later_buffered = vec![0x22u8; PAGE_SIZE];
+        std::thread::scope(|scope| {
+            let buffered = scope.spawn(|| {
+                while !direct_in_read.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                buffered_attempting.store(true, Ordering::Release);
+                assert_eq!(cached.write_at(&later_buffered[..], 0), Ok(PAGE_SIZE));
+                buffered_completed.store(true, Ordering::Release);
+            });
+            let mut bytes = vec![MaybeUninit::uninit(); PAGE_SIZE];
+            let mut dst = BorrowedBuf::from(&mut bytes[..]);
+            assert_eq!(direct.read_buf_at(dst.unfilled(), 0), Ok(PAGE_SIZE));
+            assert_eq!(dst.filled(), &initial_dirty[..]);
+            buffered.join().unwrap();
+        });
+
+        backing.set_read_observer(None);
+        let mut bytes2 = vec![MaybeUninit::uninit(); PAGE_SIZE];
+        let mut dst2 = BorrowedBuf::from(&mut bytes2[..]);
+        assert_eq!(direct.read_buf_at(dst2.unfilled(), 0), Ok(PAGE_SIZE));
+        assert_eq!(dst2.filled(), &later_buffered[..]);
+    });
+}
+
+#[test]
+fn direct_write_falls_back_to_cached_when_pre_invalidation_is_busy() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0x11u8; PAGE_SIZE * 2]));
+        let cached = reopen_cached_file(backing.clone());
+        let pin = cached.pin_page_or_insert(0).unwrap();
+
+        // Direct preparation must surface ResourceBusy when an overlapping page is pinned.
+        assert_eq!(
+            cached.prepare_direct_write(0, PAGE_SIZE),
+            Err(VfsError::ResourceBusy)
+        );
+
+        let direct = FileBackend::new_direct(cached.location().clone());
+        let new_page0 = vec![0xDDu8; PAGE_SIZE];
+        assert_eq!(direct.write_at(&new_page0[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(
+            &backing.state.lock().unwrap().physical_data[..PAGE_SIZE],
+            &new_page0[..]
+        );
+        let mut read_back = vec![0u8; PAGE_SIZE];
+        assert_eq!(cached.read_at(&mut read_back[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(read_back, new_page0);
+        drop(pin);
+
+        // Mapping-endpoint busy eviction must also trigger the safe fallback.
+        let endpoint = test_mapping_endpoint(|event| match event {
+            CacheMappingEvent::Evict(_) => CacheMappingResult::Busy,
+            CacheMappingEvent::WritebackProtect(_) => CacheMappingResult::Protected,
+        });
+        cached.install_mapping_endpoint(&endpoint).unwrap();
+        let next_page0 = vec![0xCCu8; PAGE_SIZE];
+        assert_eq!(direct.write_at(&next_page0[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(
+            &backing.state.lock().unwrap().physical_data[..PAGE_SIZE],
+            &next_page0[..]
+        );
+        assert_eq!(cached.read_at(&mut read_back[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(read_back, next_page0);
+    });
+}
+
+#[test]
+fn post_direct_write_invalidation_failure_refreshes_surviving_cache_pages() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0x11u8; PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let mut warm = vec![0u8; PAGE_SIZE];
+        assert_eq!(cached.read_at(&mut warm[..], 0), Ok(PAGE_SIZE));
+        assert!(cached.is_page_cached(0));
+
+        let endpoint = test_mapping_endpoint(|event| match event {
+            CacheMappingEvent::Evict(_) => CacheMappingResult::Failed,
+            CacheMappingEvent::WritebackProtect(_) => CacheMappingResult::Protected,
+        });
+        cached.install_mapping_endpoint(&endpoint).unwrap();
+
+        let updated = vec![0xEEu8; PAGE_SIZE];
+        assert_eq!(cached.file.write_at(&updated[..], 0), Ok(PAGE_SIZE));
+        cached.finish_direct_write(0, PAGE_SIZE);
+
+        let mut observed = vec![0u8; PAGE_SIZE];
+        assert_eq!(cached.read_at(&mut observed[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(observed, updated);
+    });
+}

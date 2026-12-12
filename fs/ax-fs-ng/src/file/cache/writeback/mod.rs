@@ -174,13 +174,24 @@ impl CachedFileShared {
         Ok(numbers)
     }
 
+    pub(super) fn writeback_pages_without_sync(&self, pns: &[u32]) -> VfsResult<()> {
+        self.writeback_pages_inner(pns, false)
+    }
+
     pub(super) fn writeback_pages(&self, pns: &[u32]) -> VfsResult<()> {
+        self.writeback_pages_inner(pns, true)
+    }
+
+    fn writeback_pages_inner(&self, pns: &[u32], sync_backing: bool) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock();
         let mut round = WritebackPages::begin(self, Some(pns))?;
         round.protect()?;
         round.write_back()?;
         drop(round);
-        self.backing()?.sync(false)
+        if sync_backing {
+            self.backing()?.sync(false)?;
+        }
+        Ok(())
     }
 
     pub(super) fn sync(&self, data_only: bool) -> VfsResult<()> {
