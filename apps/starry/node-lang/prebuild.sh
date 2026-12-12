@@ -206,7 +206,7 @@ copy_so_closure() {
                     break
                 fi
             done
-        done < <(readelf -d "$staging_root$gp" 2>/dev/null | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p')
+        done < <(LC_ALL=C readelf -d "$staging_root$gp" 2>/dev/null | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p')
     done
 }
 
