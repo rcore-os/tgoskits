@@ -35,6 +35,13 @@ pub use {
 pub use self::mutex::{
     InterruptibleMutexExt, LockdepMutexExt, Mutex, MutexBackend, MutexGuard, PiMutexLockInterrupted,
 };
+mod stream_buffer;
+pub use self::stream_buffer::{
+    IrqSendOutcome, StreamBuffer, StreamBufferError, StreamConsumer, StreamIrqProducer,
+    StreamProducer, StreamRecvError, StreamSendError,
+};
+#[cfg(feature = "fault-injection")]
+pub use self::stream_buffer::{StreamBufferProbe, StreamStateHold};
 #[cfg(not(feature = "lockdep"))]
 pub type LockSubclass = u32;
 #[cfg(not(feature = "lockdep"))]
