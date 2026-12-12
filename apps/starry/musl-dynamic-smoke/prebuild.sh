@@ -71,14 +71,8 @@ ensure_host_packages() {
 
 ensure_host_packages
 
-# Resolve the lld driver on PATH. Debian/Ubuntu installs the linker as
-# ld.lld, while some distributions also provide the lld wrapper. Accept either
-# so we do not fall back to GNU ld, which cannot consume the .relr.dyn section
-# shipped in current Alpine libc.so.
 lld_linker="$(resolve_lld_linker)"
 
-# Build into a temp directory so the compiled ELF never lands inside the
-# application source tree. The trap cleans both sysroot and build_dir on exit.
 sysroot="$(mktemp -d)"
 build_dir="$(mktemp -d)"
 trap 'rm -rf "$sysroot" "$build_dir"' EXIT
@@ -90,17 +84,9 @@ if command -v clang >/dev/null 2>&1 && [[ -n "$lld_linker" ]]; then
 elif command -v "${MUSL_TARGET}-gcc" >/dev/null 2>&1; then
     CC="${MUSL_TARGET}-gcc"
     if [[ -n "$lld_linker" ]]; then
-        # -nostdlib disables the toolchain's default CRT (crt1.o/crti.o/...)
-        # so the script can supply the Alpine musl Scrt1.o/crti.o/crtn.o
-        # trio by hand without producing _start/_init/_fini duplicates.
-        # -fuse-ld=lld routes the link through the resolved lld driver,
-        # which (unlike GNU ld) handles the .relr.dyn section in current
-        # Alpine libc.so.
         CC_FLAGS="--sysroot=$sysroot -nostdlib -fuse-ld=lld"
     else
         echo "ERROR: ${MUSL_TARGET}-gcc found, but no lld driver (lld or ld.lld) on PATH." >&2
-        echo "  The Alpine rootfs in this smoke case uses .relr.dyn, which GNU ld cannot consume." >&2
-        echo "  Install lld/lld.lld (e.g. 'apt-get install lld-14') and retry." >&2
         exit 1
     fi
 else
@@ -108,7 +94,18 @@ else
     exit 1
 fi
 
-$CC $CC_FLAGS \
+# Build the dynamically-loaded plugin shared library (tests dlopen, ctor, and dynamic TLS).
+$CC $CC_FLAGS -fPIC -shared \
+    -L"$sysroot/usr/lib" \
+    -Wl,--library-path="$sysroot/usr/lib" \
+    "$sysroot/usr/lib/crti.o" \
+    -lc \
+    "$sysroot/usr/lib/crtn.o" \
+    -o "$build_dir/libdynplug.so" \
+    "$app_dir/libdynplug.c"
+
+# Build the main musl dynamic test executable.
+$CC $CC_FLAGS -fPIE -pie \
     -L"$sysroot/usr/lib" \
     -Wl,--library-path="$sysroot/usr/lib" \
     "$sysroot/usr/lib/Scrt1.o" \
@@ -130,5 +127,6 @@ fi
 [[ -f "$MUSL_LD" ]] || { echo "ERROR: musl ld not found" >&2; exit 1; }
 
 install -Dm0755 "$build_dir/dynamic-test" "$overlay_dir/usr/bin/dynamic-test"
+install -Dm0755 "$build_dir/libdynplug.so" "$overlay_dir/usr/lib/libdynplug.so"
 install -Dm0755 "$MUSL_LD" "$overlay_dir/$INTERP"
 install -Dm0755 "$app_dir/dynamic-test.sh" "$overlay_dir/usr/bin/dynamic-test.sh"
