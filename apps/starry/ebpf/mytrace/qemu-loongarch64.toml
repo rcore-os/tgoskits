@@ -15,12 +15,20 @@ args = [
     "-netdev",
     "user,id=net0",
 ]
-uefi = false
+uefi = true
 to_bin = true
 fail_regex = ['(?i)\bpanic(?:ked)?\b', "(?m)^Error: "]
 timeout = 240
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-shell_cmd = "/usr/bin/mytrace&"
-success_regex = ["Waiting for Ctrl-C\\.\\.\\."]
+shell_cmd = """\
+path=/tmp/mytrace-openat-test; \
+: > \"$path\" || { printf 'Error: could not prepare mytrace test file\\n'; exit 1; }; \
+/usr/bin/mytrace 2>&1 | (while IFS= read -r line; do \
+printf '%s\\n' \"$line\"; \
+[ \"$line\" = 'Waiting for Ctrl-C...' ] || continue; \
+/bin/busybox cat \"$path\" >/dev/null || { printf 'Error: could not open mytrace test file\\n'; exit 1; }; \
+exec /bin/busybox cat; done)
+"""
+success_regex = ['(?m)^\[INFO[ \t]+mytrace\] Kernel tracepoint sys_enter_openat called, filename :/tmp/mytrace-openat-test[ \t\r]*$']
