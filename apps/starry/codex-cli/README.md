@@ -1,10 +1,10 @@
 # StarryOS Codex CLI Example
 
-这个目录提供 StarryOS x86_64 QEMU 中运行 Codex CLI 的手动示例。它不是 `test-suit/starryos` 用例，也不会进入 CI；下载 Codex CLI、注入 rootfs、在线请求模型都只会在用户显式执行本目录脚本或 QEMU 配置时发生。
+这个目录提供 StarryOS x86_64 QEMU 中运行 Codex CLI 的 app。默认配置执行离线 smoke，供 nightly 使用；在线模型请求和模拟 API 功能回归使用各自的显式入口，真实 API 请求不放入 nightly。
 
 ## 准备 Codex Rootfs
 
-先在 host 侧准备本地 rootfs。脚本会按固定版本下载 `@openai/codex@0.115.0-linux-x64`，提取 `codex` 和 `rg` 到 `target/codex/assets/`，然后把它们注入到本地 rootfs 镜像中。
+先在 host 侧准备本地 rootfs。脚本会按固定版本下载 `@openai/codex@0.115.0-linux-x64`，提取 `codex` 和 `rg` 到 `target/codex/assets/`，然后把它们注入到本地 rootfs 镜像中。`cargo xtask starry app qemu` 的 `prebuild.sh` 会复用通过哈希校验的资产。缓存校验失败时，它会重新下载固定版本，并在替换缓存前检查两个解包产物的哈希。
 
 离线 help 示例不需要认证：
 
@@ -39,6 +39,55 @@ cargo xtask starry qemu \
 ```text
 STARRY_CODEX_STAGE_G_CODEX_HELP_PASSED
 ```
+
+## 功能回归
+
+`tests/run.py` 启动一个本地模拟 Responses API，使用真实的 Codex 0.115.0 按顺序运行两个场景。每个场景使用独立的 API 路径、临时 Git 仓库和 `CODEX_HOME`。
+
+- 非交互场景执行读取、搜索、`apply_patch`、脚本、Git 提交和本地 HTTP 请求。模拟服务核对五次工具结果，脚本再检查文件内容、执行结果和 Git 历史。模拟服务收到六次模型请求，并验证 HTTP 资源确实被取回。
+- TUI 场景通过 `tests/tui.c` 在伪终端里检查两轮对话、上下文保留、Shell 写文件和 `/exit` 之后的终端属性。驱动核对屏幕输出，并等到 Codex 发出轮次完成通知再继续输入。模拟服务收到三次模型请求，测试脚本核对写出的文件内容。
+
+### Linux 基线
+
+先使用前面的资产准备脚本取得固定版本的 `codex` 和 `rg`，再运行共同测试。
+Python 3 只用于宿主机上的模拟服务。两端都需要 `git`、`rg`、`timeout` 和 `curl` 或 `wget`。
+Linux 使用系统 C 编译器，StarryOS 使用开发容器中的 `x86_64-linux-musl-gcc` 构建同一个终端驱动。
+
+```bash
+python3 apps/starry/codex-cli/tests/run.py \
+  --platform linux \
+  --codex target/codex/assets/codex \
+  --output-dir target/codex/test-results/linux
+```
+
+### StarryOS 对比
+
+`prebuild.sh` 把测试脚本和终端驱动注入客机。`tests/run.py` 通过 `cargo xtask starry app qemu` 选择 `qemu-x86_64-regression.toml`。
+完整回归包含两个场景，合成一批，只启动一次 QEMU。客机通过 `10.0.2.2` 访问宿主模拟服务，测试驱动和 QEMU 应在同一宿主环境中运行。
+
+```bash
+python3 apps/starry/codex-cli/tests/run.py \
+  --platform starry \
+  --output-dir target/codex/test-results/starry
+```
+
+两个场景都通过时，驱动输出 `CODEX_REGRESSION_SUITE_PASSED platform=...`。
+任一场景失败会结束整批并返回非零。排查单个场景时，可以给上述命令加 `--noninteractive` 或 `--tui`。
+
+每次运行在输出目录下创建独立子目录。完整回归的 `noninteractive/` 和 `tui/` 分别保留模型往返记录。
+单项模式把往返记录直接放在本次运行的目录下。
+
+- `requests.jsonl` 保存模型请求，包含 Codex 已回传的工具结果。
+- `responses.jsonl` 按响应和工具调用 ID 记录模拟服务的写入起止、请求校验错误和 I/O 错误。`send_finished` 表示宿主写入 socket 完成，客机是否处理了响应要看 Codex 事件。
+- `run.log` 保存各场景的开始和通过标记，以及 `CODEX_SCENARIO_FAILED` 里的场景名和退出状态。非交互场景实时输出 Codex JSON，可以用 `item.started`、`item.completed` 和 `exit_code` 查看命令执行情况。
+- `result.json` 汇总整批退出状态和各场景的请求数、结果及错误。
+
+模拟 SSE 流空闲 30 秒时由 Codex 报错，`exec` 进程另有 120 秒总时限。
+如果客机没有发出成功或失败信号，QEMU 仍以 420 秒为上限。发生超时时，
+可对照最后一条模型请求、响应写入记录和最后一个 Codex 事件，判断停在哪一步。
+
+测试通过本地模拟 API 运行，沿用现有在线示例的 `--dangerously-bypass-approvals-and-sandbox`。
+终端缩放、Ctrl+C 中断和默认沙箱仍待单独验证。
 
 ## 在线仓库 Demo
 
@@ -106,4 +155,10 @@ codex exec \
 
 ## 边界
 
-这个 example 只声明 x86_64 QEMU 下的手动演示流程。它不覆盖 Codex TUI、默认 Linux sandbox、CI 在线请求模型，或其他架构上的 Codex CLI。
+当前提供 x86_64 QEMU 离线 smoke、显式执行的模拟 API 非交互和 TUI 回归，以及手动在线 demo。
+默认 Linux sandbox、CI 真实模型请求和其他架构上的 Codex CLI 仍未覆盖。
+
+初次验证时有一次运行触发了 420 秒 QEMU 超时。第三次模型请求带回了成功的
+`apply_patch` 结果，随后没有收到执行 `sh hello.sh` 和 `git diff` 的工具结果。
+当时的日志没有记录第三次响应的写入状态，Codex JSON 也只留在了临时客机镜像里。
+现有记录还不足以判断当时卡在响应传输、命令执行还是结果回传。

@@ -5,7 +5,7 @@ workspace="${STARRY_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." &&
 app_dir="${STARRY_APP_DIR:-$workspace/apps/starry/codex-cli}"
 overlay_dir="${STARRY_OVERLAY_DIR:-}"
 asset_dir="$workspace/target/codex/assets"
-tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/starry-codex-assets.XXXXXX")"
+tmp_dir=""
 package="@openai/codex@0.115.0-linux-x64"
 
 codex_sha256="440269f35afeb90d38115af844629d98705fb7266fdcd5fe7c040a78ebc75b85"
@@ -17,7 +17,9 @@ env_file="${CODEX_ONLINE_ENV_FILE:-}"
 ca_cert="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
 
 cleanup() {
-    rm -rf "$tmp_dir"
+    if [[ -n "$tmp_dir" ]]; then
+        rm -rf "$tmp_dir"
+    fi
 }
 trap cleanup EXIT
 
@@ -59,12 +61,13 @@ verify_sha256() {
     local path="$2"
     local actual
 
-    actual="$(sha256sum "$path" | awk '{print $1}')"
+    actual="$(sha256sum < "$path")" || return 1
+    actual="${actual%% *}"
     if [[ "$actual" != "$expected" ]]; then
-        echo "error: SHA-256 mismatch for $path" >&2
+        echo "SHA-256 mismatch for $path" >&2
         echo "  expected: $expected" >&2
         echo "  actual:   $actual" >&2
-        exit 1
+        return 1
     fi
 }
 
@@ -87,8 +90,17 @@ install_codex_assets() {
 
     mkdir -p "$asset_dir"
 
+    if [[ -f "$asset_dir/codex" && -x "$asset_dir/codex" &&
+          -f "$asset_dir/rg" && -x "$asset_dir/rg" ]] &&
+        verify_sha256 "$codex_sha256" "$asset_dir/codex" &&
+        verify_sha256 "$rg_sha256" "$asset_dir/rg"; then
+        echo "Using verified Codex CLI assets in $asset_dir"
+        return
+    fi
+
     echo "Preparing Codex CLI assets from npm package $package"
     local pack_output tarball codex_src rg_src
+    tmp_dir="$(mktemp -d "$asset_dir/.prepare.XXXXXX")"
     pack_output="$(npm pack "$package" --pack-destination "$tmp_dir" --silent)"
     tarball="$(printf '%s\n' "$pack_output" | tail -n 1)"
     tar -xzf "$tmp_dir/$tarball" -C "$tmp_dir"
@@ -101,11 +113,11 @@ install_codex_assets() {
         exit 1
     fi
 
-    install -m 0755 "$codex_src" "$asset_dir/codex"
-    install -m 0755 "$rg_src" "$asset_dir/rg"
-
-    verify_sha256 "$codex_sha256" "$asset_dir/codex"
-    verify_sha256 "$rg_sha256" "$asset_dir/rg"
+    verify_sha256 "$codex_sha256" "$codex_src"
+    verify_sha256 "$rg_sha256" "$rg_src"
+    chmod 0755 "$codex_src" "$rg_src"
+    mv -fT "$codex_src" "$asset_dir/codex"
+    mv -fT "$rg_src" "$asset_dir/rg"
 
     "$asset_dir/codex" --version
     "$asset_dir/rg" --version | head -n 1
@@ -128,6 +140,30 @@ populate_overlay() {
 
     install -Dm0755 "$codex_bin" "$overlay_dir/usr/local/bin/codex"
     install -Dm0755 "$rg_bin" "$overlay_dir/usr/local/bin/rg"
+    if [[ -n "${CODEX_TEST_API_BASE:-}" ]]; then
+        : "${CODEX_TEST_TOKEN:?CODEX_TEST_TOKEN is required for the mock API test}"
+        : "${CODEX_TEST_SUITE:?CODEX_TEST_SUITE is required for the mock API test}"
+        install -Dm0755 "$app_dir/tests/suite.sh" \
+            "$overlay_dir/usr/libexec/codex-cli/suite.sh"
+        install -Dm0755 "$app_dir/tests/noninteractive.sh" \
+            "$overlay_dir/usr/libexec/codex-cli/noninteractive.sh"
+        mkdir -p "$overlay_dir/etc"
+        {
+            printf 'export CODEX_TEST_API_BASE=%s\n' "$(shell_quote "$CODEX_TEST_API_BASE")"
+            printf 'export CODEX_TEST_TOKEN=%s\n' "$(shell_quote "$CODEX_TEST_TOKEN")"
+            printf 'export CODEX_TEST_SUITE=%s\n' "$(shell_quote "$CODEX_TEST_SUITE")"
+            printf 'export CODEX_BIN=/usr/local/bin/codex\n'
+            printf 'export CODEX_TEST_BIN_DIR=/usr/local/bin\n'
+        } > "$overlay_dir/etc/codex-test-env"
+        if [[ "$CODEX_TEST_SUITE" != noninteractive ]]; then
+            x86_64-linux-musl-gcc -static -O2 -Wall -Wextra -Werror \
+                "$app_dir/tests/tui.c" -o "$overlay_dir/usr/libexec/codex-cli/codex-tui-drive"
+        fi
+        # Mock runs use a fresh CODEX_HOME and must not inject real credentials.
+        auth_json=""
+        proxy_url=""
+        env_file=""
+    fi
 
     install -Dm0755 /dev/stdin "$overlay_dir/usr/bin/codex-offline-smoke.sh" <<\SMOKEEOF
 #!/bin/sh
