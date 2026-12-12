@@ -169,6 +169,30 @@ static ssize_t timed_readv(const struct iovec *iov, int iovcnt, long *elapsed,
     return ret;
 }
 
+// pread twin of timed_read: same watchdog, positioned read with an offset
+// that a tty must ignore.
+static ssize_t timed_pread(char *out, size_t len, off_t offset, long *elapsed,
+                           int *interrupted)
+{
+    struct sigaction sa;
+    struct timespec t0, t1;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL); // no SA_RESTART: read must return EINTR
+    alarm_fired = 0;
+    alarm(3);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ssize_t ret = pread(slave_fd, out, len, offset);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    alarm(0);
+
+    *elapsed = elapsed_ms(&t0, &t1);
+    *interrupted = alarm_fired;
+    return ret;
+}
+
 static void report(const char *name, int ok, ssize_t ret, int interrupted,
                    long elapsed)
 {
@@ -815,6 +839,99 @@ int main(void)
         }
         if (area != MAP_FAILED)
             munmap(area, (size_t)page * 2);
+    }
+
+    // 18. Linux routes pread64 through read_iter into n_tty_read
+    //     (fs/read_write.c:753-766, tty_io.c:459-470), so a positional read
+    //     on a tty ignores the offset and honors VMIN/VTIME: the one pending
+    //     byte must return only after the inter-byte timer expires, not
+    //     immediately from a raw ldisc pop.
+    drain();
+    {
+        if (set_cc(3, 2) != 0) {
+            check("pread64_vmin3_vtime2_interbyte_timeout", 0,
+                  "tcsetattr failed");
+        } else if (write(master_fd, "x", 1) != 1) {
+            check("pread64_vmin3_vtime2_interbyte_timeout", 0,
+                  "master write failed");
+        } else {
+            char pbuf[8] = {0};
+            // Let the pty reader queue the byte before the positioned read.
+            usleep(100 * 1000);
+            ssize_t ret = timed_pread(pbuf, sizeof pbuf, 42, &elapsed,
+                                      &interrupted);
+            report("pread64_vmin3_vtime2_interbyte_timeout",
+                   !interrupted && ret == 1 && pbuf[0] == 'x' &&
+                       elapsed >= 150 && elapsed <= 900,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 19. The same rule for preadv: the offset is ignored and the read waits
+    //     for min(VMIN, count) bytes, so one pending byte must not complete
+    //     it.  Watch the child for two seconds so a lost wakeup fails the
+    //     case instead of hanging the suite.
+    drain();
+    {
+        int pipefd[2];
+        if (set_cc(3, 0) != 0) {
+            check("preadv_vmin3_vtime0_waits_for_vmin", 0, "tcsetattr failed");
+        } else if (pipe(pipefd) != 0) {
+            check("preadv_vmin3_vtime0_waits_for_vmin", 0, "pipe failed");
+        } else {
+            pid_t pid = fork();
+            if (pid == 0) {
+                char b[8] = {0};
+                struct iovec iov = {.iov_base = b, .iov_len = sizeof b};
+                struct {
+                    ssize_t ret;
+                    char buf[8];
+                } out;
+                close(pipefd[0]);
+                out.ret = preadv(slave_fd, &iov, 1, 7);
+                memcpy(out.buf, b, sizeof out.buf);
+                ssize_t w = write(pipefd[1], &out, sizeof out);
+                (void)w;
+                _exit(0);
+            }
+            close(pipefd[1]);
+            // Give the child time to block in preadv before input arrives.
+            usleep(200 * 1000);
+            int wrote = write(master_fd, "a", 1) == 1;
+            usleep(300 * 1000);
+            wrote = write(master_fd, "bc", 2) == 2 && wrote;
+            struct timespec w0, w1;
+            clock_gettime(CLOCK_MONOTONIC, &w0);
+            int status = 0;
+            pid_t done;
+            do {
+                done = waitpid(pid, &status, WNOHANG);
+                if (done != 0)
+                    break;
+                clock_gettime(CLOCK_MONOTONIC, &w1);
+                if (elapsed_ms(&w0, &w1) >= 2000)
+                    break;
+                usleep(50 * 1000);
+            } while (1);
+            if (done == 0) {
+                kill(pid, SIGKILL);
+                waitpid(pid, NULL, 0);
+            }
+            struct {
+                ssize_t ret;
+                char buf[8];
+            } out = {-99, {0}};
+            ssize_t got = read(pipefd[0], &out, sizeof out);
+            close(pipefd[0]);
+            char detail[192];
+            snprintf(detail, sizeof detail, "ret=%zd got=%zd buf0=%d wrote=%d",
+                     out.ret, got,
+                     out.ret > 0 ? (unsigned char)out.buf[0] : -1, wrote);
+            check("preadv_vmin3_vtime0_waits_for_vmin",
+                  wrote && done == pid && got == (ssize_t)sizeof out &&
+                      out.ret == 3 && memcmp(out.buf, "abc", 3) == 0,
+                  detail);
+        }
     }
 
     if (set_cc(1, 0) != 0)

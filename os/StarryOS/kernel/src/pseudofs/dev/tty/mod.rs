@@ -465,6 +465,13 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
 
+    // Both pty sides and hardware ttys are ttys: positional reads on any of
+    // them must run through the same blocking read path as read(2), even
+    // though only the slave carries termios.
+    fn is_tty(&self) -> bool {
+        true
+    }
+
     fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
         // The pty master side is a raw byte stream; termios applies to the
         // slave's line discipline.
