@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/rcore-os/tgoskits/compare/someboot-v0.7.2...someboot-v0.8.0) - 2026-12-12
+
+### Added
+
+- *(starry)* support interrupt-driven serial on Banana Pi K3 ([#3316](https://github.com/rcore-os/tgoskits/pull/3316))
+- *(axvisor)* boot Linux with Web management on Loongson 3A6000 ([#2799](https://github.com/rcore-os/tgoskits/pull/2799))
+- *(axloader)* support LoongArch native UEFI boot with protocol v7 ([#2791](https://github.com/rcore-os/tgoskits/pull/2791))
+- *(axloader)* add LoongArch EFI with shared someboot capabilities ([#2620](https://github.com/rcore-os/tgoskits/pull/2620))
+- *(ax-runtime)* bind stack hardening to paging ([#2605](https://github.com/rcore-os/tgoskits/pull/2605))
+- *(backtrace)* move symbolization into target runtime ([#2589](https://github.com/rcore-os/tgoskits/pull/2589))
+- *(axloader)* adopt Linux EFI initrd protocol ([#2591](https://github.com/rcore-os/tgoskits/pull/2591))
+- *(axloader)* serve HTTP boot with A/B OTA recovery ([#2535](https://github.com/rcore-os/tgoskits/pull/2535))
+- *(initramfs)* unify host image boot flow ([#2528](https://github.com/rcore-os/tgoskits/pull/2528))
+
+### Fixed
+
+- *(someboot)* initialize RISC-V floating point on direct boot ([#3319](https://github.com/rcore-os/tgoskits/pull/3319))
+- *(someboot)* keep K3 early UART across the MMU switch ([#2823](https://github.com/rcore-os/tgoskits/pull/2823))
+- *(boot)* preserve LoongArch firmware handoff state ([#2859](https://github.com/rcore-os/tgoskits/pull/2859))
+- *(someboot)* preserve PL011 state across early console rebinding ([#2677](https://github.com/rcore-os/tgoskits/pull/2677))
+- Remove obsolete scripts and update repository references ([#2655](https://github.com/rcore-os/tgoskits/pull/2655))
+
+### Other
+
+- *(someboot)* remove atomics from early boot ([#3292](https://github.com/rcore-os/tgoskits/pull/3292))
+- *(someboot)* transfer runtime state to its owners ([#3278](https://github.com/rcore-os/tgoskits/pull/3278))
+- *(axvisor)* install guest assets from initramfs ([#2567](https://github.com/rcore-os/tgoskits/pull/2567))
+- *(page-table-generic)* batch range unmaps with deferred retirement ([#2522](https://github.com/rcore-os/tgoskits/pull/2522))
+
 ## [0.7.2](https://github.com/rcore-os/tgoskits/compare/someboot-v0.7.1...someboot-v0.7.2) - 2026-09-22
 
 ### Other

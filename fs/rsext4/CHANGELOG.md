@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/rcore-os/tgoskits/compare/rsext4-v0.9.2...rsext4-v0.10.0) - 2026-12-12
+
+### Added
+
+- *(ax-fs-ng)* support boot-time root growth with exclusive block access ([#2706](https://github.com/rcore-os/tgoskits/pull/2706))
+
+### Fixed
+
+- *(rsext4)* answer false for is_numbers_power with a base below two ([#3273](https://github.com/rcore-os/tgoskits/pull/3273))
+- *(rsext4)* refuse a growth target no larger than the filesystem ([#3274](https://github.com/rcore-os/tgoskits/pull/3274))
+- *(rsext4)* commit a shrink's new size before zeroing its EOF tail ([#2845](https://github.com/rcore-os/tgoskits/pull/2845))
+- *(rsext4)* grow a filesystem that has the orphan file ([#2894](https://github.com/rcore-os/tgoskits/pull/2894))
+- *(rsext4)* keep a failed shrink from losing or re-exposing the tail ([#2829](https://github.com/rcore-os/tgoskits/pull/2829))
+- *(rsext4)* write RECOVER home before the first journal write ([#3120](https://github.com/rcore-os/tgoskits/pull/3120))
+- *(rsext4)* return ENAMETOOLONG for oversized symlink targets ([#2963](https://github.com/rcore-os/tgoskits/pull/2963))
+- *(rsext4)* bound the block size shift in the superblock geometry helpers ([#3023](https://github.com/rcore-os/tgoskits/pull/3023))
+- *(rsext4)* [**breaking**] remove the aarch64 CPU feature register read ([#2947](https://github.com/rcore-os/tgoskits/pull/2947))
+- *(rsext4)* normalize complete inode time ranges ([#2855](https://github.com/rcore-os/tgoskits/pull/2855))
+- *(rsext4)* require SSE4.2 on every CPU that may run crc32c_hardware ([#2879](https://github.com/rcore-os/tgoskits/pull/2879))
+- *(rsext4)* [**breaking**] bound read_file by the caller's maximum byte count ([#2896](https://github.com/rcore-os/tgoskits/pull/2896))
+- *(rsext4)* bound a symlink target's size by one block ([#2895](https://github.com/rcore-os/tgoskits/pull/2895))
+- *(rsext4)* reserve a revoke for folding the extent root in a restarted removal ([#2885](https://github.com/rcore-os/tgoskits/pull/2885))
+- *(rsext4)* [**breaking**] report whole inode times in InodeInfo ([#2840](https://github.com/rcore-os/tgoskits/pull/2840))
+- *(rsext4)* take hardware CRC32C availability from the environment ([#2831](https://github.com/rcore-os/tgoskits/pull/2831))
+- *(rsext4)* [**breaking**] decode group descriptors instead of casting ([#2833](https://github.com/rcore-os/tgoskits/pull/2833))
+- *(rsext4)* report why mount refused the superblock ([#2839](https://github.com/rcore-os/tgoskits/pull/2839))
+- *(rsext4)* free an emptied extent index node instead of writing it back ([#2827](https://github.com/rcore-os/tgoskits/pull/2827))
+- *(rsext4)* set the inode bitmap padding when initializing an uninit group ([#2825](https://github.com/rcore-os/tgoskits/pull/2825))
+- *(rsext4)* avoid dirtying unsuccessful allocation searches ([#2718](https://github.com/rcore-os/tgoskits/pull/2718))
+
+### Other
+
+- *(rsext4)* write the debugfs script from a thread of its own ([#3124](https://github.com/rcore-os/tgoskits/pull/3124))
+- *(rsext4)* checkpoint every committed transaction when a start lacks log space ([#3152](https://github.com/rcore-os/tgoskits/pull/3152))
+- *(rsext4)* state the full safety arguments of the hardware CRC32C tests ([#3146](https://github.com/rcore-os/tgoskits/pull/3146))
+- *(rsext4)* mark the uninit_bg fixture's inode tables zeroed on every host ([#3039](https://github.com/rcore-os/tgoskits/pull/3039))
+- *(rsext4)* preserve sparse growth recovery images ([#3095](https://github.com/rcore-os/tgoskits/pull/3095))
+- *(rsext4)* deny unsafe code outside the CRC32C module ([#2948](https://github.com/rcore-os/tgoskits/pull/2948))
+- *(axfs-ng-vfs)* isolate mount state and filesystem capabilities ([#2914](https://github.com/rcore-os/tgoskits/pull/2914))
+- *(rsext4)* add Kani harnesses for the on-disk parsers and CRC32C ([#2846](https://github.com/rcore-os/tgoskits/pull/2846))
+- *(rsext4)* add fuzz targets for the on-disk parsers, mount and journal replay ([#2835](https://github.com/rcore-os/tgoskits/pull/2835))
+- *(rsext4)* separate owned IO and journal commit phases ([#2525](https://github.com/rcore-os/tgoskits/pull/2525))
+
 ## [0.9.2](https://github.com/rcore-os/tgoskits/compare/rsext4-v0.9.1...rsext4-v0.9.2) - 2026-09-21
 
 ### Other
