@@ -453,7 +453,7 @@ pub fn sys_sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: u32) -> S
     // Linux resolves the descriptor before validating range arguments and
     // flags, so an invalid descriptor takes precedence over EINVAL.
     let any = get_file_like(fd)?;
-    if offset < 0 || nbytes < 0 {
+    if offset < 0 || nbytes < 0 || offset.checked_add(nbytes).is_none() {
         return Err(StarryError::from(Errno::EINVAL));
     }
     if (flags & !SYNC_FILE_RANGE_ALL) != 0 {
