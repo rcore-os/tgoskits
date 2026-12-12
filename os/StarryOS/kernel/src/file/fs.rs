@@ -7,7 +7,7 @@ use core::{
 };
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
-use ax_io::IoBufMut;
+use ax_io::{IoBufMut, Write};
 use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
     NodeFlags, NodeType, PinnedLocation, VfsResult,
@@ -337,6 +337,27 @@ impl File {
 
     fn is_blocking(&self) -> bool {
         self.node_flags().contains(NodeFlags::BLOCKING)
+    }
+
+    /// Whether this file's device implements tty semantics.
+    fn is_tty(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.driver.is_tty())
+    }
+
+    /// Reads from this file at `offset` without moving the file cursor.
+    ///
+    /// A positional read on a tty ignores `offset` and runs through the same
+    /// `VMIN`/`VTIME` wait as `read(2)`: Linux routes `pread64` and `preadv`
+    /// through `read_iter` into `n_tty_read`, so the offset never reaches the
+    /// line discipline (fs/read_write.c:753-766, tty_io.c:459-470).
+    pub fn read_at<W: Write + IoBufMut>(&self, mut dst: W, offset: u64) -> StarryResult<usize> {
+        if self.is_tty() {
+            FileLike::read(self, &mut dst)
+        } else {
+            Ok(self.inner().read_at(dst, offset)?)
+        }
     }
 
     /// Returns the tty read policy when this file's device owns a line

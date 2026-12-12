@@ -77,6 +77,11 @@ pub trait DeviceDriver: Send + Sync {
         NodeFlags::empty()
     }
 
+    /// Whether this device implements tty semantics.
+    fn is_tty(&self) -> bool {
+        false
+    }
+
     /// Returns the terminal read policy when this device implements tty semantics.
     fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
         None
