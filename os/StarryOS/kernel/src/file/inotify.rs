@@ -221,7 +221,15 @@ impl FileLike for Inotify {
                         }
                         break;
                     }
-                    written += dst.write(event)?;
+                    // Only consume the event once it copied in full: a short
+                    // write means the tail faulted, and popping would drop the
+                    // unwritten remainder (data loss). Report EFAULT with the
+                    // event still queued, like Linux's all-or-error copy.
+                    let copied = dst.write(event)?;
+                    if copied != event.len() {
+                        return Err(StarryError::BadAddress);
+                    }
+                    written += copied;
                     state.queue.pop_front();
                 }
                 if written == 0 {
