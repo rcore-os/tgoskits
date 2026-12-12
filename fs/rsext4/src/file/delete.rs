@@ -1,9 +1,13 @@
+use alloc::collections::BTreeSet;
+use core::ops::ControlFlow;
+
 use super::{
     xattr::{external_store_revoke_records, read_external_store, release_external_store},
     *,
 };
 use crate::{
     entries::{decode_directory_record_length, encode_directory_record_length},
+    extents_tree::ExtentTreeItem,
     hashtree::Ext4InodeHashTreeExt,
 };
 
@@ -77,36 +81,159 @@ fn truncate_legacy_indirect_mapping_before_free<B: BlockIo>(
     Ok(())
 }
 
-struct InodeOwnedBlocks {
-    data: Vec<AbsoluteBN>,
-    metadata: Vec<AbsoluteBN>,
+/// A run of `len` blocks from `start`, one extent or one tree node.
+///
+/// A reap keeps runs rather than single blocks: a keep-size preallocation of
+/// a terabyte is a few thousand extents but some 2^28 blocks of 4 KiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockRun {
+    start: u64,
+    len: u32,
 }
 
-impl InodeOwnedBlocks {
-    fn revoke_records(&self) -> usize {
-        self.metadata.len()
+impl BlockRun {
+    /// A run whose blocks all have block numbers, or none for an empty one.
+    fn new(start: AbsoluteBN, len: u32) -> Ext4Result<Option<Self>> {
+        if len == 0 {
+            return Ok(None);
+        }
+        start
+            .raw()
+            .checked_add(u64::from(len))
+            .ok_or_else(Ext4Error::overflow)?;
+        Ok(Some(Self {
+            start: start.raw(),
+            len,
+        }))
+    }
+
+    /// One past the last block; `new` checked that it fits.
+    fn end(self) -> u64 {
+        self.start + u64::from(self.len)
+    }
+
+    fn last(self) -> AbsoluteBN {
+        AbsoluteBN::new(self.end() - 1)
+    }
+
+    fn blocks(self) -> impl Iterator<Item = AbsoluteBN> {
+        (self.start..self.end()).map(AbsoluteBN::new)
     }
 }
 
+fn single_block_runs(blocks: Vec<AbsoluteBN>) -> Ext4Result<Vec<BlockRun>> {
+    let mut runs = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        runs.extend(BlockRun::new(block, 1)?);
+    }
+    Ok(runs)
+}
+
+/// Whether a run of `first` shares a block with a run of `second`, both
+/// sorted by start. Runs within one list may overlap each other.
+fn runs_overlap(first: &[BlockRun], second: &[BlockRun]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while let (Some(a), Some(b)) = (first.get(i), second.get(j)) {
+        if a.end() <= b.start {
+            i += 1;
+        } else if b.end() <= a.start {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+struct InodeOwnedBlocks {
+    data: Vec<BlockRun>,
+    metadata: Vec<BlockRun>,
+}
+
+impl InodeOwnedBlocks {
+    fn revoke_records(&self) -> Ext4Result<usize> {
+        self.metadata.iter().try_fold(0usize, |total, run| {
+            usize::try_from(run.len)
+                .ok()
+                .and_then(|len| total.checked_add(len))
+                .ok_or_else(Ext4Error::overflow)
+        })
+    }
+
+    /// The number of block groups the blocks lie in.
+    fn group_count(&self, fs: &Ext4FileSystem) -> Ext4Result<usize> {
+        let mut groups = BTreeSet::new();
+        for run in self.data.iter().chain(&self.metadata) {
+            let first = fs
+                .block_allocator
+                .global_to_group(AbsoluteBN::new(run.start))?
+                .0
+                .raw();
+            let last = fs.block_allocator.global_to_group(run.last())?.0.raw();
+            groups.extend(first..=last);
+        }
+        Ok(groups.len())
+    }
+}
+
+/// The most runs a reap gathers to plan its transaction, at 16 bytes each.
+///
+/// A regular file with more loses its mappings first, one bounded transaction
+/// at a time, as one too large for a single transaction does. A keep-size
+/// preallocation of a terabyte on 4 KiB blocks is some 8192 extents, so a
+/// plan of every run would grow with the reservation.
+const REAP_RUN_LIMIT: usize = 1024;
+
+/// The blocks an inode owns, as runs, or none for a regular extent file whose
+/// runs pass [`REAP_RUN_LIMIT`]. The walk stops there, so a reap never holds
+/// more of the tree than the limit and one node per level.
+///
+/// The runs of every extent count, written or unwritten: an unwritten extent
+/// maps no data yet and may lie past the file size, but the inode still owns
+/// it. A directory or symbolic link has no limit: neither can be
+/// preallocated, so its size bounds its runs, and its blocks are metadata the
+/// reap revokes in one transaction, which no batched removal does.
 fn inode_owned_blocks<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
     inode_num: InodeNumber,
     inode: &mut Ext4Inode,
-) -> Ext4Result<InodeOwnedBlocks> {
+) -> Ext4Result<Option<InodeOwnedBlocks>> {
     ensure_inode_free_is_supported(fs, inode)?;
-    let mut mapped_blocks: Vec<AbsoluteBN> = if inode.uses_extents() {
-        resolve_inode_blocks(fs, block_dev, inode_num, inode)?
-            .into_values()
-            .collect()
+    let (mut mapped_runs, mut metadata) = if inode.uses_extents() {
+        let limit = if inode.is_file() {
+            REAP_RUN_LIMIT
+        } else {
+            usize::MAX
+        };
+        let mut mapped = Vec::new();
+        let mut nodes = Vec::new();
+        let walk = ExtentTree::with_filesystem(inode, fs, inode_num).walk(block_dev, |item| {
+            match item {
+                ExtentTreeItem::Node(block) => nodes.extend(BlockRun::new(block, 1)?),
+                ExtentTreeItem::Extent(extent) => mapped.extend(BlockRun::new(
+                    AbsoluteBN::new(extent.start_block()),
+                    extent.len(),
+                )?),
+            }
+            Ok(if mapped.len().saturating_add(nodes.len()) > limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        if walk.is_break() {
+            return Ok(None);
+        }
+        (mapped, nodes)
     } else {
-        crate::indirect::collect_legacy_inode_ownership(fs, block_dev, inode_num, inode)?
-            .into_data_blocks()
-    };
-    let mut metadata = if inode.uses_extents() {
-        ExtentTree::with_filesystem(inode, fs, inode_num).external_node_blocks(block_dev)?
-    } else {
-        Vec::new()
+        (
+            single_block_runs(
+                crate::indirect::collect_legacy_inode_ownership(fs, block_dev, inode_num, inode)?
+                    .into_data_blocks(),
+            )?,
+            Vec::new(),
+        )
     };
 
     // Linux applies EXT4_FREE_BLOCKS_METADATA | EXT4_FREE_BLOCKS_FORGET to
@@ -114,22 +241,19 @@ fn inode_owned_blocks<B: BlockIo>(
     // filesystem structure and must be revoked just like external extent
     // nodes before allocator reuse.
     let mut data = if inode.is_dir() || inode.is_symlink() {
-        metadata.append(&mut mapped_blocks);
+        metadata.append(&mut mapped_runs);
         Vec::new()
     } else {
-        mapped_blocks
+        mapped_runs
     };
     data.sort_unstable();
     data.dedup();
     metadata.sort_unstable();
     metadata.dedup();
-    if metadata
-        .iter()
-        .any(|block| data.binary_search(block).is_ok())
-    {
+    if runs_overlap(&data, &metadata) {
         return Err(Ext4Error::corrupted().with_operation("inode:owned_block_kind_overlap"));
     }
-    Ok(InodeOwnedBlocks { data, metadata })
+    Ok(Some(InodeOwnedBlocks { data, metadata }))
 }
 
 fn release_inode_owned_blocks<B: BlockIo>(
@@ -137,11 +261,11 @@ fn release_inode_owned_blocks<B: BlockIo>(
     block_dev: &mut Jbd2Dev<B>,
     owned: InodeOwnedBlocks,
 ) -> Ext4Result<()> {
-    for block in owned.data {
+    for block in owned.data.into_iter().flat_map(BlockRun::blocks) {
         fs.datablock_cache.invalidate(block);
         fs.free_block(block_dev, block)?;
     }
-    for block in owned.metadata {
+    for block in owned.metadata.into_iter().flat_map(BlockRun::blocks) {
         block_dev.forget_detached_metadata(block)?;
         fs.datablock_cache.invalidate(block);
         fs.free_block(block_dev, block)?;
@@ -154,6 +278,7 @@ fn reap_transaction_credits(
     inode: &Ext4Inode,
     has_external_xattr: bool,
     revoke_records: usize,
+    group_count: usize,
 ) -> Ext4Result<TransactionCredits> {
     let block_size = u32::try_from(fs.superblock.block_size())
         .map_err(|_| Ext4Error::corrupted().with_operation("orphan:reap_block_size"))?;
@@ -177,13 +302,43 @@ fn reap_transaction_credits(
     let data_credits = owned_blocks
         .div_ceil(sectors_per_block)
         .clamp(2, REAP_MAX_TRANSACTION_DATA);
+    // Each group's block bitmap and descriptor change in this transaction.
+    // Loading the bitmaps may also write out ones that were dirty before, as
+    // far as the cache has no room. The base has room for the two bitmaps
+    // loaded for the inode and an external xattr.
+    let cache = fs.bitmap_cache.stats();
+    let evicted = (cache.total_entries.saturating_add(group_count))
+        .saturating_sub(cache.max_entries)
+        .min(cache.dirty_entries);
+    let group_credits = group_count
+        .checked_mul(2)
+        .and_then(|credits| credits.checked_add(evicted))
+        .ok_or_else(Ext4Error::overflow)?;
     let metadata_credits = REAP_BASE_TRANSACTION_CREDITS
-        .checked_add(usize::try_from(data_credits).map_err(|_| Ext4Error::overflow())?)
+        .checked_add(
+            usize::try_from(data_credits)
+                .map_err(|_| Ext4Error::overflow())?
+                .max(group_credits),
+        )
         .ok_or_else(Ext4Error::overflow)?;
     Ok(TransactionCredits::metadata_with_revokes(
         metadata_credits,
         revoke_records,
     ))
+}
+
+fn owned_reap_credits(
+    fs: &Ext4FileSystem,
+    inode: &Ext4Inode,
+    has_external_xattr: bool,
+    xattr_revoke_records: usize,
+    owned_blocks: &InodeOwnedBlocks,
+) -> Ext4Result<TransactionCredits> {
+    let revoke_records = xattr_revoke_records
+        .checked_add(owned_blocks.revoke_records()?)
+        .ok_or_else(Ext4Error::overflow)?;
+    let group_count = owned_blocks.group_count(fs)?;
+    reap_transaction_credits(fs, inode, has_external_xattr, revoke_records, group_count)
 }
 
 fn flush_reap_metadata<B: BlockIo>(
@@ -206,7 +361,10 @@ fn free_inode<B: BlockIo>(
     inode: &mut Ext4Inode,
 ) -> Ext4Result<()> {
     truncate_legacy_indirect_mapping_before_free(fs, block_dev, inode_num, inode)?;
-    let owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, inode)?;
+    // Only `delete_dir` frees an inode here, and only a directory, whose
+    // walk has no run limit, so the plan is always whole.
+    let owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, inode)?
+        .ok_or_else(|| Ext4Error::corrupted().with_operation("inode:free_unplanned"))?;
 
     let updated_inode = fs.apply_inode_dtime(block_dev, inode_num, Ext4DtimeUpdate::SetNow)?;
 
@@ -232,6 +390,23 @@ fn free_inode<B: BlockIo>(
     fs.free_inode(block_dev, inode_num)
 }
 
+/// The runs a reap frees and the credits its transaction needs, or none when
+/// the runs pass [`REAP_RUN_LIMIT`]. `xattr` says whether an external
+/// attribute block goes too, and how many revoke records it needs.
+fn reap_plan<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    block_dev: &mut Jbd2Dev<B>,
+    inode_num: InodeNumber,
+    inode: &mut Ext4Inode,
+    (has_xattr, xattr_revokes): (bool, usize),
+) -> Ext4Result<Option<(InodeOwnedBlocks, TransactionCredits)>> {
+    let Some(owned) = inode_owned_blocks(fs, block_dev, inode_num, inode)? else {
+        return Ok(None);
+    };
+    let credits = owned_reap_credits(fs, inode, has_xattr, xattr_revokes, &owned)?;
+    Ok(Some((owned, credits)))
+}
+
 /// Reclaims a zero-link inode after the VFS has dropped its final reference.
 pub fn reap_unlinked_inode<B: BlockIo>(
     fs: &mut Ext4FileSystem,
@@ -255,15 +430,26 @@ pub fn reap_unlinked_inode<B: BlockIo>(
     // crash after mapping removal simply resumes the final reap on mount.
     truncate_legacy_indirect_mapping_before_free(fs, block_dev, inode_num, &mut inode)?;
     let external_xattr = read_external_store(block_dev, fs, &inode)?;
-    let owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, &mut inode)?;
-    let credits = reap_transaction_credits(
-        fs,
-        &inode,
-        external_xattr.is_some(),
-        external_store_revoke_records(external_xattr.as_ref())
-            .checked_add(owned_blocks.revoke_records())
-            .ok_or_else(Ext4Error::overflow)?,
-    )?;
+    let xattr_revokes = external_store_revoke_records(external_xattr.as_ref());
+    let has_xattr = external_xattr.is_some();
+    let reap = (has_xattr, xattr_revokes);
+    let mut plan = reap_plan(fs, block_dev, inode_num, &mut inode, reap)?;
+    // A file with more runs than a plan holds, or in more groups than one
+    // transaction can hold, loses its mappings first, in as many
+    // transactions as that takes. It stays orphaned, as a legacy inode does
+    // above, so a power loss between two of them resumes the reap at mount.
+    let fits = match (&plan, block_dev.transaction_credit_limit()?) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some((_, credits)), Some(limit)) => block_dev.transaction_credit_cost(*credits)? <= limit,
+    };
+    if !fits && inode.is_file() && inode.uses_extents() {
+        crate::file::truncate_inode_for_reap(block_dev, fs, inode_num)?;
+        inode = fs.get_inode_by_num(block_dev, inode_num)?;
+        plan = reap_plan(fs, block_dev, inode_num, &mut inode, reap)?;
+    }
+    let (owned_blocks, credits) =
+        plan.ok_or_else(|| Ext4Error::corrupted().with_operation("orphan:reap_mapping_remains"))?;
     let counters_before = fs.group_counter_snapshot();
 
     fs.with_metadata_transaction(block_dev, credits, |fs, block_dev| {
@@ -1107,5 +1293,241 @@ mod tests {
         assert_eq!(u32::from_le_bytes(block[..4].try_into().unwrap()), 0);
         assert_eq!(u16::from_le_bytes(block[4..6].try_into().unwrap()), 0);
         assert!(block[6..].iter().all(|byte| *byte == 0));
+    }
+
+    // ---- block runs ----
+
+    fn run(start: u64, len: u32) -> BlockRun {
+        BlockRun::new(AbsoluteBN::new(start), len).unwrap().unwrap()
+    }
+
+    #[test]
+    fn runs_overlap_when_they_share_a_block() {
+        assert!(!runs_overlap(&[run(10, 5)], &[run(15, 1)]));
+        assert!(!runs_overlap(&[run(15, 1)], &[run(10, 5)]));
+        assert!(runs_overlap(&[run(10, 5)], &[run(14, 1)]));
+        assert!(runs_overlap(&[run(14, 1)], &[run(10, 5)]));
+        // A run is passed over only once no later run of the other list can
+        // reach it, even when runs within a list overlap.
+        assert!(runs_overlap(
+            &[run(1, 2), run(2, 100)],
+            &[run(5, 1), run(50, 1)]
+        ));
+        assert!(!runs_overlap(
+            &[run(1, 2), run(2, 10)],
+            &[run(0, 1), run(12, 1)]
+        ));
+        assert!(!runs_overlap(&[], &[run(0, 1)]));
+    }
+
+    #[test]
+    fn a_run_is_empty_or_ends_at_a_block_number() {
+        assert_eq!(BlockRun::new(AbsoluteBN::new(7), 0).unwrap(), None);
+        assert_eq!(
+            BlockRun::new(AbsoluteBN::new(u64::MAX - 2), 3)
+                .unwrap_err()
+                .kind(),
+            Ext4ErrorKind::Overflow
+        );
+        let blocks: Vec<u64> = run(7, 3).blocks().map(AbsoluteBN::raw).collect();
+        assert_eq!(blocks, [7, 8, 9]);
+        assert_eq!(run(7, 3).last(), AbsoluteBN::new(9));
+    }
+
+    mod mounted {
+        use alloc::{vec, vec::Vec};
+
+        use super::{super::*, run};
+        use crate::{
+            BLOCK_SIZE, DeviceCapabilities, DeviceGeometry, PreallocationOptions, SectorId,
+            dir::get_inode_with_num, file::preallocate_inode, mkfile, mkfs, runtime::Clock,
+        };
+
+        struct MemoryDevice {
+            bytes: Vec<u8>,
+        }
+
+        impl BlockIo for MemoryDevice {
+            fn write(&mut self, buffer: &[u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+                let start = sector.as_usize()? * BLOCK_SIZE;
+                let end = start + buffer.len();
+                self.bytes
+                    .get_mut(start..end)
+                    .ok_or_else(Ext4Error::io)?
+                    .copy_from_slice(buffer);
+                Ok(())
+            }
+
+            fn read(&mut self, buffer: &mut [u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+                let start = sector.as_usize()? * BLOCK_SIZE;
+                let end = start + buffer.len();
+                buffer.copy_from_slice(self.bytes.get(start..end).ok_or_else(Ext4Error::io)?);
+                Ok(())
+            }
+
+            fn geometry(&self) -> DeviceGeometry {
+                DeviceGeometry::new(BLOCK_SIZE as u32, (self.bytes.len() / BLOCK_SIZE) as u64)
+            }
+
+            fn capabilities(&self) -> DeviceCapabilities {
+                DeviceCapabilities {
+                    flush: true,
+                    ..DeviceCapabilities::default()
+                }
+            }
+
+            fn flush(&mut self) -> Ext4Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Clock for MemoryDevice {
+            fn now(&self) -> Ext4Result<Ext4Timestamp> {
+                Ok(Ext4Timestamp::new(1_700_000_000, 0))
+            }
+        }
+
+        fn mounted() -> (Jbd2Dev<MemoryDevice>, Ext4FileSystem) {
+            let device = MemoryDevice {
+                bytes: vec![0; 16 * 1024 * BLOCK_SIZE],
+            };
+            let mut journal = Jbd2Dev::initial_jbd2dev(0, device, true);
+            mkfs(&mut journal).expect("mkfs");
+            let filesystem = Ext4FileSystem::mount(&mut journal).expect("mount");
+            (journal, filesystem)
+        }
+
+        fn lookup(
+            fs: &mut Ext4FileSystem,
+            dev: &mut Jbd2Dev<MemoryDevice>,
+            path: &str,
+        ) -> (InodeNumber, Ext4Inode) {
+            get_inode_with_num(fs, dev, path)
+                .expect("lookup")
+                .expect("present")
+        }
+
+        fn blocks(runs: &[BlockRun]) -> usize {
+            runs.iter().map(|run| run.len as usize).sum()
+        }
+
+        /// A reap holds one run per extent, so its memory does not grow with
+        /// the blocks a preallocation reserves.
+        #[test]
+        fn owned_blocks_of_a_preallocated_file_are_one_run_per_extent() {
+            let (mut dev, mut fs) = mounted();
+            mkfile(&mut dev, &mut fs, "/f", None, None).unwrap();
+            let (number, _) = lookup(&mut fs, &mut dev, "/f");
+            let len = 4096 * BLOCK_SIZE as u64;
+            preallocate_inode(
+                &mut dev,
+                &mut fs,
+                number,
+                0,
+                len,
+                PreallocationOptions::KEEP_SIZE,
+            )
+            .unwrap();
+            let (_, mut inode) = lookup(&mut fs, &mut dev, "/f");
+            let extents = ExtentTree::with_filesystem(&mut inode, &fs, number)
+                .all_extents(&mut dev)
+                .unwrap();
+            let owned = inode_owned_blocks(&mut fs, &mut dev, number, &mut inode)
+                .unwrap()
+                .unwrap();
+            assert_eq!(blocks(&owned.data), 4096);
+            assert_eq!(owned.revoke_records().unwrap(), blocks(&owned.metadata));
+            assert_eq!(owned.data.len(), extents.len());
+            assert!(owned.data.len() < 8, "{} runs", owned.data.len());
+        }
+
+        /// A regular file whose runs pass the limit has no plan, so a reap
+        /// holds at most the limit's worth of runs, however many extents the
+        /// file has.
+        /// A file with exactly the limit's worth is still planned.
+        #[test]
+        fn owned_blocks_of_a_file_past_the_run_limit_are_not_planned() {
+            let (mut dev, mut fs) = mounted();
+            mkfile(&mut dev, &mut fs, "/f", None, None).unwrap();
+            let (number, _) = lookup(&mut fs, &mut dev, "/f");
+            let owned = |dev: &mut Jbd2Dev<MemoryDevice>, fs: &mut Ext4FileSystem| {
+                let (_, mut inode) = lookup(fs, dev, "/f");
+                inode_owned_blocks(fs, dev, number, &mut inode).unwrap()
+            };
+            // Every other block, so that each preallocation is its own extent.
+            let mut extents = 0;
+            let mut planned_at_the_limit = false;
+            while extents <= REAP_RUN_LIMIT {
+                preallocate_inode(
+                    &mut dev,
+                    &mut fs,
+                    number,
+                    2 * extents as u64 * BLOCK_SIZE as u64,
+                    BLOCK_SIZE as u64,
+                    PreallocationOptions::KEEP_SIZE,
+                )
+                .unwrap();
+                extents += 1;
+                if extents == REAP_RUN_LIMIT / 2 {
+                    let plan = owned(&mut dev, &mut fs).unwrap();
+                    assert_eq!(blocks(&plan.data), extents);
+                }
+                // The tree's nodes are runs too, so the limit falls a few
+                // extents before the extent count reaches it.
+                if extents + 8 >= REAP_RUN_LIMIT
+                    && let Some(plan) = owned(&mut dev, &mut fs)
+                {
+                    let runs = plan.data.len() + plan.metadata.len();
+                    assert!(runs <= REAP_RUN_LIMIT, "{runs} runs");
+                    planned_at_the_limit |= runs == REAP_RUN_LIMIT;
+                }
+            }
+            assert!(planned_at_the_limit);
+            assert!(owned(&mut dev, &mut fs).is_none());
+        }
+
+        #[test]
+        fn a_run_counts_every_group_it_crosses() {
+            let (_device, fs) = mounted();
+            let per_group = u64::from(fs.superblock.s_blocks_per_group);
+            let first = u64::from(fs.superblock.s_first_data_block);
+            let owned = InodeOwnedBlocks {
+                data: vec![run(first + per_group - 1, 2)],
+                metadata: Vec::new(),
+            };
+            assert_eq!(owned.group_count(&fs).unwrap(), 2);
+            let owned = InodeOwnedBlocks {
+                data: vec![run(first, 1)],
+                metadata: vec![run(first + 1, 1)],
+            };
+            assert_eq!(owned.group_count(&fs).unwrap(), 1);
+        }
+
+        /// Extents of a corrupt image may share blocks. Each shared block is
+        /// freed once: the second free finds its bit clear and changes
+        /// nothing, so the free counts rise by the blocks the runs cover
+        /// together.
+        #[test]
+        fn partly_overlapping_runs_free_each_block_once() {
+            let (mut dev, mut fs) = mounted();
+            let blocks = fs.alloc_blocks(&mut dev, 4).unwrap();
+            let start = blocks[0].raw();
+            assert_eq!(
+                blocks.iter().map(|block| block.raw()).collect::<Vec<_>>(),
+                [start, start + 1, start + 2, start + 3]
+            );
+            let (group, _) = fs.block_allocator.global_to_group(blocks[0]).unwrap();
+            let group_free =
+                |fs: &Ext4FileSystem| fs.get_group_desc(group).unwrap().free_blocks_count();
+            let (filesystem_before, group_before) =
+                (fs.superblock.free_blocks_count(), group_free(&fs));
+            let owned = InodeOwnedBlocks {
+                data: vec![run(start, 3), run(start + 1, 3)],
+                metadata: Vec::new(),
+            };
+            release_inode_owned_blocks(&mut fs, &mut dev, owned).unwrap();
+            assert_eq!(fs.superblock.free_blocks_count(), filesystem_before + 4);
+            assert_eq!(group_free(&fs), group_before + 4);
+        }
     }
 }

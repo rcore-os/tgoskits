@@ -4,6 +4,7 @@ use crate::{
     bmalloc::InodeNumber,
     crc32c::{ext4_crc32c_seed_from_superblock, ext4_superblock_has_metadata_csum},
     ext4::{BlockMapContext, Ext4FileSystem, SystemZoneMap},
+    extents_tree::ExtentTreeItem,
     superblock::Ext4Superblock,
 };
 
@@ -366,33 +367,14 @@ impl<'a> ExtentTree<'a> {
         &self,
         dev: &mut Jbd2Dev<B>,
     ) -> Ext4Result<Vec<AbsoluteBN>> {
-        let root = self.load_root_from_inode()?;
-        self.validate_node(&root, None, None, dev.total_blocks(), true)?;
-
-        fn walk<B: BlockIo>(
-            tree: &ExtentTree<'_>,
-            dev: &mut Jbd2Dev<B>,
-            node: &ExtentNode,
-            out: &mut Vec<AbsoluteBN>,
-        ) -> Ext4Result<()> {
-            match node {
-                ExtentNode::Leaf { .. } => Ok(()),
-                ExtentNode::Index { header, entries } => {
-                    for idx in entries {
-                        let child = AbsoluteBN::new(
-                            ((idx.ei_leaf_hi as u64) << 32) | idx.ei_leaf_lo as u64,
-                        );
-                        out.push(child);
-                        let child_node = tree.read_child_node(dev, idx, header.eh_depth - 1)?;
-                        walk(tree, dev, &child_node, out)?;
-                    }
-                    Ok(())
-                }
-            }
-        }
-
         let mut blocks = Vec::new();
-        walk(self, dev, &root, &mut blocks)?;
+        // The visitor never breaks, so the walk always reaches its end.
+        let _ = self.walk(dev, |item| {
+            if let ExtentTreeItem::Node(block) = item {
+                blocks.push(block);
+            }
+            Ok(core::ops::ControlFlow::Continue(()))
+        })?;
         blocks.sort_unstable();
         blocks.dedup();
         Ok(blocks)
@@ -483,7 +465,7 @@ impl<'a> ExtentTree<'a> {
         Ok(())
     }
 
-    pub(super) fn write_node_to_block<B: BlockIo>(
+    pub(crate) fn write_node_to_block<B: BlockIo>(
         &self,
         dev: &mut Jbd2Dev<B>,
         block_id: AbsoluteBN,

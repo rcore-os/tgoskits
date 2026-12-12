@@ -590,7 +590,7 @@ pub(crate) fn rename_inode_at<B: BlockIo>(
         RENAME_TRANSACTION_CREDITS
     };
     let counters_before = fs.group_counter_snapshot();
-    fs.with_metadata_transaction(device, credits, |fs, device| {
+    fs.with_allocating_transaction(device, credits, 0, |fs, device| {
         let outcome = if request.options.exchange() {
             rename_exchange(fs, device, request, resolved)?
         } else {

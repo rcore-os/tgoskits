@@ -4,7 +4,7 @@ use crate::dir::{CreateEntryRequest, FileName, insert_dir_entry_raw};
 // Linux ext4_create/ext4_mkdir/ext4_symlink reserve DATA_TRANS_BLOCKS,
 // INDEX_EXTRA_TRANS_BLOCKS, and three inode-allocation buffers. Writable quota
 // is not implemented, so extent filesystems reserve 24 + 12 + 3 blocks.
-const CREATE_TRANSACTION_CREDITS: usize = 39;
+pub(crate) const CREATE_TRANSACTION_CREDITS: usize = 39;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CreateInodePayload<'a> {
@@ -158,21 +158,32 @@ pub(crate) fn create_inode_at<B: BlockIo>(
     {
         return Err(Ext4Error::name_too_long().with_operation("symlink:target_too_long"));
     }
+    // Initial data may take more blocks than the transaction's credits.
+    let data_blocks = match payload {
+        CreateInodePayload::Data(data) => u64::try_from(data.len().div_ceil(fs.block_size()))
+            .map_err(|_| Ext4Error::overflow())?,
+        _ => 0,
+    };
     let counters_before = fs.group_counter_snapshot();
-    fs.with_metadata_transaction(device, CREATE_TRANSACTION_CREDITS, |fs, device| {
-        let created = create_inode_at_inner(device, fs, request, payload, file_type)?;
+    fs.with_allocating_transaction(
+        device,
+        CREATE_TRANSACTION_CREDITS,
+        data_blocks,
+        |fs, device| {
+            let created = create_inode_at_inner(device, fs, request, payload, file_type)?;
 
-        // Ordered create writes initialized payload blocks before the metadata
-        // transaction can commit their inode mapping and directory entry.
-        for &block in &created.data_blocks {
-            fs.datablock_cache.flush(device, block)?;
-        }
-        fs.inodetable_cache.flush(device, created.number)?;
-        fs.inodetable_cache.flush(device, request.parent)?;
-        fs.flush_changed_group_metadata(device, &counters_before)?;
-        fs.sync_superblock(device)?;
-        Ok(created.inode)
-    })
+            // Ordered create writes initialized payload blocks before the metadata
+            // transaction can commit their inode mapping and directory entry.
+            for &block in &created.data_blocks {
+                fs.datablock_cache.flush(device, block)?;
+            }
+            fs.inodetable_cache.flush(device, created.number)?;
+            fs.inodetable_cache.flush(device, request.parent)?;
+            fs.flush_changed_group_metadata(device, &counters_before)?;
+            fs.sync_superblock(device)?;
+            Ok(created.inode)
+        },
+    )
 }
 
 fn create_inode_at_inner<B: BlockIo>(

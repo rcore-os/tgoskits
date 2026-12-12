@@ -1,5 +1,13 @@
 use super::*;
 
+fn set_bitmap_bits(bitmap: &mut [u8], bits: core::ops::Range<u64>) -> Ext4Result<()> {
+    for bit in bits {
+        let byte = usize::try_from(bit / 8).map_err(|_| Ext4Error::overflow())?;
+        *bitmap.get_mut(byte).ok_or_else(Ext4Error::corrupted)? |= 1 << (bit % 8);
+    }
+    Ok(())
+}
+
 impl Ext4FileSystem {
     /// Allocates a contiguous run of data blocks anywhere in the filesystem.
     pub fn alloc_blocks<B: BlockIo>(
@@ -76,10 +84,7 @@ impl Ext4FileSystem {
                     .clone(),
             };
             let alloc =
-                match self
-                    .block_allocator
-                    .alloc_contiguous_blocks(&mut candidate, group_idx, count)
-                {
+                match self.allocate_available_run(block_dev, &mut candidate, group_idx, count) {
                     Ok(allocated) => allocated,
                     Err(error) if error.kind() == Ext4ErrorKind::NoSpace => continue,
                     Err(error) => return Err(error),
@@ -124,7 +129,80 @@ impl Ext4FileSystem {
             return Ok(blocks);
         }
 
+        // A caller that asked for a run may still ask for single blocks.
+        if count == 1 {
+            block_dev.require_published_freeing()?;
+        }
         Err(Ext4Error::no_space())
+    }
+
+    /// Marks the first run in `bitmap` that no uncommitted freeing holds.
+    ///
+    /// A held block reads as free in the bitmap, and stays so in the image
+    /// this leaves behind; only the search treats it as taken.
+    fn allocate_available_run<B: BlockIo>(
+        &self,
+        block_dev: &Jbd2Dev<B>,
+        bitmap: &mut [u8],
+        group_idx: BGIndex,
+        count: u32,
+    ) -> Ext4Result<BlockAlloc> {
+        let group_blocks = self.superblock.s_blocks_per_group;
+        let start = group_idx
+            .absolute_block(
+                RelativeBN::new(0),
+                self.superblock.s_first_data_block,
+                group_blocks,
+            )
+            .raw();
+        let end = start.saturating_add(u64::from(group_blocks));
+        let mut held = block_dev.held_freed_runs_in(start, end).peekable();
+        if held.peek().is_none() {
+            return self
+                .block_allocator
+                .alloc_contiguous_blocks(bitmap, group_idx, count);
+        }
+        let mut search = bitmap.to_vec();
+        for (from, to) in held {
+            set_bitmap_bits(&mut search, from - start..to - start)?;
+        }
+        let found = self
+            .block_allocator
+            .alloc_contiguous_blocks(&mut search, group_idx, count)?;
+        let first = u64::from(found.block_in_group.raw());
+        set_bitmap_bits(bitmap, first..first + u64::from(count))?;
+        Ok(found)
+    }
+
+    /// Commits held freed blocks when an operation may need them.
+    ///
+    /// Call before the operation's handle starts: a commit cannot run inside
+    /// it, so a nested call does nothing. `credits` bounds the metadata blocks
+    /// the operation allocates and `data_blocks` the others.
+    pub(crate) fn release_freed_blocks_for<B: BlockIo>(
+        &self,
+        block_dev: &mut Jbd2Dev<B>,
+        credits: impl Into<TransactionCredits>,
+        data_blocks: u64,
+    ) -> Ext4Result<()> {
+        let held = block_dev.held_freed_block_count();
+        if held == 0 {
+            return Ok(());
+        }
+        let needed = credits
+            .into()
+            .metadata_block_bound()
+            .saturating_add(data_blocks);
+        // The group descriptors are what allocation searches by.
+        let free: u64 = self
+            .group_descs
+            .iter()
+            .map(|descriptor| u64::from(descriptor.free_blocks_count()))
+            .sum();
+        if free.saturating_sub(held) >= needed {
+            return Ok(());
+        }
+        block_dev.commit_freed_blocks()
     }
 
     pub fn alloc_block<B: BlockIo>(
@@ -375,6 +453,7 @@ impl Ext4FileSystem {
         if !did_free {
             return Ok(());
         }
+        block_dev.hold_freed_block(global_block);
 
         let desc = self
             .get_group_desc_mut(group_idx)

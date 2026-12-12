@@ -29,6 +29,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
             .running_transaction
             .revoked_blocks
             .clone();
+        let freed_snapshot = self.freed_blocks_snapshot();
         let active_handle = self
             .active_handle
             .as_ref()
@@ -44,6 +45,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
                 })?;
                 system.running_transaction.updates = queue_snapshot;
                 system.running_transaction.revoked_blocks = revoke_snapshot;
+                system.running_transaction.freed_blocks = freed_snapshot;
                 let handle = self.active_handle.as_mut().ok_or_else(|| {
                     Ext4Error::corrupted().with_operation("jbd2:missing_active_handle")
                 })?;
@@ -79,6 +81,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
             .running_transaction
             .revoked_blocks
             .clone();
+        let freed_snapshot = self.freed_blocks_snapshot();
         self.active_handle = Some(ActiveJournalHandle {
             metadata_credits: 0,
             revoke_credits_requested: 0,
@@ -87,6 +90,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
             touched_metadata_blocks: Vec::with_capacity(credits.metadata_blocks),
             queue_snapshot,
             revoke_snapshot,
+            freed_snapshot,
         });
         match self.extend_transaction_credits(credits) {
             Ok(TransactionHandleExtension::Extended) => {}
@@ -116,6 +120,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
                 };
                 system.running_transaction.updates = handle.queue_snapshot;
                 system.running_transaction.revoked_blocks = handle.revoke_snapshot;
+                system.running_transaction.freed_blocks = handle.freed_snapshot;
                 // The active cache may contain buffers dirtied after journal
                 // write access was acquired. They must be discarded, never
                 // flushed to home locations from an aborted handle.

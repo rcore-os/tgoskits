@@ -7,7 +7,8 @@ use super::{
     },
     removal::{
         commit_extent_mapping_removal, extent_removal_restart_limit,
-        prepare_extent_mapping_removal, remove_extent_mapping_with_restarts,
+        prepare_extent_mapping_removal, remove_every_extent_mapping_for_reap,
+        remove_extent_mapping_with_restarts,
     },
     transaction::{
         MetadataTransactionStart, MetadataTransactionStep, finalize_restarted_inode_update,
@@ -140,12 +141,36 @@ pub(crate) fn recover_linked_truncate_inode<B: BlockIo>(
     finish_orphaned_truncate(device, fs, inode_num)
 }
 
+/// Removes every mapping of a zero-link inode before its final reap.
+///
+/// An extent file loses its mappings one bounded step at a time, without a
+/// plan of the whole tree, since the reap takes this path exactly when the
+/// tree is too large for one plan or one transaction.
 pub(crate) fn truncate_inode_for_reap<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
 ) -> Ext4Result<()> {
-    truncate_inode_mapping(device, fs, inode_num, 0, TruncatePurpose::FinalReap)
+    let mut inode = fs.get_inode_by_num(device, inode_num)?;
+    if !(fs.superblock.has_extents() && inode.uses_extents()) {
+        return truncate_inode_mapping(device, fs, inode_num, 0, TruncatePurpose::FinalReap);
+    }
+    remove_every_extent_mapping_for_reap(
+        device,
+        fs,
+        inode_num,
+        &mut inode,
+        u64::from(u32::MAX) + 1,
+    )?;
+    inode.i_size_lo = 0;
+    inode.i_size_high = 0;
+    finalize_restarted_inode_update(
+        device,
+        fs,
+        inode_num,
+        &mut inode,
+        Ext4InodeMetadataUpdate::truncate_access(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
