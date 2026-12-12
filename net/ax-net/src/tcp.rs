@@ -793,15 +793,28 @@ impl SocketOps for TcpSocket {
         }
 
         // listener
-        if let Ok(guard) = self.state.lock(State::Listening) {
+        let mut closed_listener = false;
+        if how.has_read()
+            && let Ok(guard) = self.state.lock(State::Listening)
+        {
             guard.transit(State::Closed, || {
                 LISTEN_TABLE.unlisten(self.bound_endpoint()?);
                 self.clear_tracked_egress_ip_tos();
                 self.unregister_bound_endpoint();
                 *self.bound_endpoint.lock() = empty_endpoint();
                 request_poll();
+                closed_listener = true;
                 Ok(())
             })?;
+        }
+        if closed_listener {
+            // Closed listener state is published before waking local accept/poll waiters.
+            self.readiness_version.publish();
+            unsafe {
+                self.poll_rx
+                    .wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP);
+                self.poll_tx.wake(IoEvents::OUT | IoEvents::HUP);
+            }
         }
 
         // ignore for other states
@@ -1202,5 +1215,15 @@ mod tests {
 
             assert_eq!(socket.state.get(), State::Connected);
         }
+    }
+
+    #[test]
+    fn write_shutdown_keeps_listening_public_state() {
+        let socket = TcpSocket::new();
+        socket.state.set(State::Listening);
+
+        socket.shutdown(Shutdown::Write).unwrap();
+
+        assert_eq!(socket.state.get(), State::Listening);
     }
 }

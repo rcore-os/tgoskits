@@ -333,7 +333,9 @@ impl TransportOps for StreamTransport {
         if self.conn_rx.lock().is_none() {
             return Err(NetError::InvalidInput);
         }
-        self.listening.store(true, Ordering::Release);
+        if !self.rx_closed.load(Ordering::Acquire) {
+            self.listening.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -363,14 +365,15 @@ impl TransportOps for StreamTransport {
     }
 
     fn try_accept(&self) -> NetResult<(Transport, UnixSocketAddr)> {
-        if !self.is_listening() {
-            return Err(NetError::InvalidInput);
-        }
         let Some((rx, _)) = self.conn_rx.lock().clone() else {
             // Not a listening socket: accept requires a prior listen(). Linux
             // returns EINVAL for accept on a non-listening socket.
             return Err(NetError::InvalidInput);
         };
+        let listening = self.is_listening();
+        if !listening && !self.rx_closed.load(Ordering::Acquire) {
+            return Err(NetError::InvalidInput);
+        }
         match rx.try_recv() {
             Ok(ConnRequest {
                 channel,
@@ -385,8 +388,20 @@ impl TransportOps for StreamTransport {
                 )),
                 peer_addr,
             )),
-            Err(async_channel::TryRecvError::Empty) => Err(NetError::WouldBlock),
-            Err(async_channel::TryRecvError::Closed) => Err(NetError::ConnectionReset),
+            Err(async_channel::TryRecvError::Empty) => {
+                if listening {
+                    Err(NetError::WouldBlock)
+                } else {
+                    Err(NetError::InvalidInput)
+                }
+            }
+            Err(async_channel::TryRecvError::Closed) => {
+                if listening {
+                    Err(NetError::ConnectionReset)
+                } else {
+                    Err(NetError::InvalidInput)
+                }
+            }
         }
     }
 
@@ -567,8 +582,12 @@ impl TransportOps for StreamTransport {
     }
 
     fn shutdown(&self, how: Shutdown) -> NetResult<()> {
+        let mut accept_poll = None;
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
+            if self.listening.swap(false, Ordering::AcqRel) {
+                accept_poll = self.conn_rx.lock().as_ref().map(|(_, poll)| poll.clone());
+            }
         }
         let mut peer_poll = None;
         if how.has_write() {
@@ -590,6 +609,10 @@ impl TransportOps for StreamTransport {
         if let Some(chan) = taken {
             peer_poll.get_or_insert(chan.peer_poll_update);
         }
+        if let Some(poll) = accept_poll {
+            // Listening teardown and rx_closed are published before waking accept/poll waiters.
+            unsafe { poll.wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
+        }
         if let Some(poll) = peer_poll {
             // The peer-visible write closure is published before waking readers.
             unsafe { poll.wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) };
@@ -598,7 +621,7 @@ impl TransportOps for StreamTransport {
             // Local shutdown flags are visible before waking local pollers.
             unsafe {
                 self.poll_state
-                    .wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP)
+                    .wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP)
             };
         }
         Ok(())
@@ -609,6 +632,7 @@ impl Pollable for StreamTransport {
     fn poll(&self) -> IoEvents {
         let mut events = IoEvents::empty();
         let rx_closed = self.rx_closed.load(Ordering::Acquire);
+        let tx_closed = self.tx_closed.load(Ordering::Acquire);
         let mut peer_eof = false;
         if let Some(chan) = self.channel.lock().as_ref() {
             peer_eof = chan.peer_tx_closed.load(Ordering::Acquire);
@@ -617,12 +641,10 @@ impl Pollable for StreamTransport {
                 IoEvents::IN,
                 !rx_closed && (chan.rx.occupied_len() > 0 || peer_eof),
             );
-            events.set(
-                IoEvents::OUT,
-                !self.tx_closed.load(Ordering::Acquire) && chan.tx.vacant_len() > 0,
-            );
-        } else if let Some((conn_tx, _)) = self.conn_rx.lock().as_ref() {
-            events.set(IoEvents::IN, !conn_tx.is_empty());
+            events.set(IoEvents::OUT, !tx_closed && chan.tx.vacant_len() > 0);
+        } else if let Some((conn_rx, _)) = self.conn_rx.lock().as_ref() {
+            events.set(IoEvents::IN, !conn_rx.is_empty() || rx_closed);
+            events.set(IoEvents::HUP, rx_closed && tx_closed);
         }
         events.set(IoEvents::RDHUP, peer_eof || rx_closed);
         events
@@ -672,6 +694,8 @@ impl StreamTransport {
 
 impl Drop for StreamTransport {
     fn drop(&mut self) {
+        self.listening.store(false, Ordering::Release);
+        let accept_poll = self.conn_rx.lock().as_ref().map(|(_, poll)| poll.clone());
         let peer_poll = if let Some(chan) = self.channel.lock().as_ref() {
             // Set the flag BEFORE waking the peer so poll() sees peer_eof=true
             // when it runs in the wake handler — even though our HeapProd hasn't
@@ -683,6 +707,10 @@ impl Drop for StreamTransport {
         } else {
             None
         };
+        if let Some(poll) = accept_poll {
+            // Listening teardown is published before waking accept/poll waiters.
+            unsafe { poll.wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
+        }
         if let Some(poll) = peer_poll {
             // Peer close flag is published before waking readers.
             unsafe { poll.wake(IoEvents::IN | IoEvents::RDHUP) };
@@ -690,7 +718,7 @@ impl Drop for StreamTransport {
         // Local state changed because this endpoint is being dropped.
         unsafe {
             self.poll_state
-                .wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP)
+                .wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP)
         };
     }
 }
@@ -790,5 +818,98 @@ mod tests {
         let peer_hup = observe(&peer, IoEvents::IN | IoEvents::RDHUP);
         drop(closing);
         assert_eq!(peer_hup.woke(), 1);
+    }
+
+    #[test]
+    fn listener_shutdown_stops_listening_on_read_and_preserves_on_write() {
+        let addr = UnixSocketAddr::Abstract(b"ax-net-unit-listener-shutdown".to_vec().into());
+
+        // SHUT_WR must keep a listening socket active and allow subsequent connects.
+        let slot_wr = super::super::BindSlot::default();
+        let listener_wr = StreamTransport::new(1);
+        listener_wr.bind(&slot_wr, &addr).unwrap();
+        listener_wr.listen().unwrap();
+        listener_wr.shutdown(Shutdown::Write).unwrap();
+        assert!(listener_wr.is_listening());
+        assert_eq!(listener_wr.poll(), IoEvents::empty());
+        assert!(matches!(
+            listener_wr.try_accept(),
+            Err(NetError::WouldBlock)
+        ));
+        let (wr_client, _) = slot_wr
+            .stream
+            .lock()
+            .as_ref()
+            .unwrap()
+            .connect(
+                addr.clone(),
+                UnixCredentials::new(2),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        drop(wr_client);
+        assert!(listener_wr.try_accept().is_ok());
+
+        // Fresh listener for SHUT_RD: drains queued connection, reports IN|RDHUP without HUP,
+        // stops listening, wakes observers, and rejects new connects.
+        let slot_rd = super::super::BindSlot::default();
+        let listener_rd = StreamTransport::new(1);
+        listener_rd.bind(&slot_rd, &addr).unwrap();
+        listener_rd.listen().unwrap();
+        let (rd_client, _) = slot_rd
+            .stream
+            .lock()
+            .as_ref()
+            .unwrap()
+            .connect(
+                addr.clone(),
+                UnixCredentials::new(2),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        drop(rd_client);
+
+        let observer = observe(&listener_rd, IoEvents::IN);
+        listener_rd.shutdown(Shutdown::Read).unwrap();
+        assert!(!listener_rd.is_listening());
+        assert!(observer.woke() >= 1);
+        assert!(listener_rd.poll().contains(IoEvents::IN | IoEvents::RDHUP));
+        assert!(!listener_rd.poll().contains(IoEvents::HUP));
+        assert!(listener_rd.try_accept().is_ok());
+        assert!(matches!(
+            listener_rd.try_accept(),
+            Err(NetError::InvalidInput)
+        ));
+        let err = slot_rd
+            .stream
+            .lock()
+            .as_ref()
+            .unwrap()
+            .connect(
+                addr.clone(),
+                UnixCredentials::new(3),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .err();
+        assert!(matches!(err, Some(NetError::ConnectionRefused)));
+
+        // SHUT_RDWR sets IN, RDHUP, and HUP on listener poll().
+        let slot_rdwr = super::super::BindSlot::default();
+        let listener_rdwr = StreamTransport::new(1);
+        listener_rdwr.bind(&slot_rdwr, &addr).unwrap();
+        listener_rdwr.listen().unwrap();
+        let obs2 = observe(&listener_rdwr, IoEvents::IN);
+        listener_rdwr.shutdown(Shutdown::Both).unwrap();
+        assert!(!listener_rdwr.is_listening());
+        assert!(obs2.woke() >= 1);
+        assert!(
+            listener_rdwr
+                .poll()
+                .contains(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP)
+        );
+        assert!(matches!(
+            listener_rdwr.try_accept(),
+            Err(NetError::InvalidInput)
+        ));
     }
 }

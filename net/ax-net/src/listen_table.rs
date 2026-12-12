@@ -206,7 +206,7 @@ impl ListenTable {
     /// Removes a listener and destroys any unaccepted child sockets.
     pub fn unlisten(&self, listen_endpoint: IpListenEndpoint) {
         debug!("TCP socket unlisten on {}", listen_endpoint);
-        let (handles, remove_port) = {
+        let (handles, accept_poll, remove_port) = {
             let Some(entries) = self.listen_entry(listen_endpoint.port) else {
                 return;
             };
@@ -217,8 +217,10 @@ impl ListenTable {
             else {
                 return;
             };
-            let handles = entries.swap_remove(idx).into_handles();
-            (handles, entries.is_empty())
+            let entry = entries.swap_remove(idx);
+            let accept_poll = entry.accept_poll.clone();
+            let handles = entry.into_handles();
+            (handles, accept_poll, entries.is_empty())
         };
         if remove_port {
             self.tcp.lock().remove(&listen_endpoint.port);
@@ -226,6 +228,8 @@ impl ListenTable {
         for handle in handles {
             SOCKET_SET.remove(handle);
         }
+        // Listener teardown and pending children removal are visible before waking accept waiters.
+        unsafe { accept_poll.wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
     }
 
     fn listen_entry(&self, port: u16) -> Option<ListenTableEntry> {
