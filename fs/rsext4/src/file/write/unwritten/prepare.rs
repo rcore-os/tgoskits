@@ -77,10 +77,7 @@ pub(super) fn prepare_unwritten_write<B: BlockIo>(
             .load_root_from_inode()?
             .header()
             .eh_depth;
-        let prepare_credits = usize::from(tree_depth)
-            .checked_mul(2)
-            .and_then(|credits| credits.checked_add(8))
-            .ok_or_else(Ext4Error::overflow)?;
+        let prepare_credits = extent_split_transaction_credits(fs, tree_depth)?;
         let is_last = index + 1 == planned.len();
         let reserve_finish = is_last
             && transaction_credit_limit.is_some_and(|limit| {
@@ -89,24 +86,22 @@ pub(super) fn prepare_unwritten_write<B: BlockIo>(
                         .checked_add(reserved_finish_credits)
                         .is_some_and(|total| total <= limit)
             });
-        let prepare = |device: &mut Jbd2Dev<B>| {
-            {
-                let mut tree = ExtentTree::with_filesystem(&mut inode, fs, inode_num);
-                tree.prepare_unwritten_write(fs, device, run.logical_start, run.len)?;
-            }
-            // Publish the still-unwritten split in the same journal operation
-            // as its external extent-node updates.
-            fs.modify_inode(device, inode_num, |on_disk| *on_disk = inode)
+        let counters_before = fs.group_counter_snapshot();
+        let original_inode = inode;
+        let prepare = |fs: &mut Ext4FileSystem, device: &mut Jbd2Dev<B>| {
+            split_unwritten_run(device, fs, inode_num, original_inode, run, &counters_before)
         };
         if reserve_finish {
-            let ((), reserved) = device.with_transaction_reservation(
-                TransactionCredits::metadata(prepare_credits),
-                TransactionCredits::metadata(reserved_finish_credits),
+            let (updated, reserved) = fs.with_metadata_transaction_reservation(
+                device,
+                prepare_credits,
+                reserved_finish_credits,
                 prepare,
             )?;
+            inode = updated;
             finish_reservation = Some(reserved);
         } else {
-            device.with_transaction_handle(prepare_credits, prepare)?;
+            inode = fs.with_metadata_transaction(device, prepare_credits, prepare)?;
         }
         prepared.push(*run);
     }
@@ -185,4 +180,28 @@ pub(in crate::file::write) fn extent_write_needs_preparation<B: BlockIo>(
         }
         logical = extent_end;
     }
+}
+
+/// Splits the tree so one run has an extent of its own, still unwritten.
+///
+/// Publishes the split in the same journal operation as its external
+/// extent-node updates and as the bitmaps and counts of the blocks those nodes
+/// take.
+fn split_unwritten_run<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    mut inode: Ext4Inode,
+    run: &PreparedUnwrittenRun,
+    counters_before: &[GroupCounters],
+) -> Ext4Result<Ext4Inode> {
+    ExtentTree::with_filesystem(&mut inode, fs, inode_num).prepare_unwritten_write(
+        fs,
+        device,
+        run.logical_start,
+        run.len,
+    )?;
+    fs.modify_inode(device, inode_num, |on_disk| *on_disk = inode)?;
+    fs.flush_split_metadata(device, inode_num, counters_before)?;
+    Ok(inode)
 }
