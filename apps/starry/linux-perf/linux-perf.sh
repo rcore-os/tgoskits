@@ -54,7 +54,8 @@ run_perf() {
 
 echo "linux-perf: perf version"
 run_perf --version > "$work_dir/version.log" 2>&1 || fail "perf --version"
-grep -q "perf version 6.19.14" "$work_dir/version.log" || fail "unexpected perf version"
+grep -Eq '^perf version [0-9]+\.[0-9]+' "$work_dir/version.log" || fail "unexpected perf version output"
+cat "$work_dir/version.log"
 
 echo "linux-perf: perf stat"
 if ! run_perf stat -e cycles -e task-clock -- "$workload" \

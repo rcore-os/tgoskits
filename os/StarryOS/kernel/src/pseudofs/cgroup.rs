@@ -1,19 +1,61 @@
 use alloc::{string::ToString, sync::Arc, vec::Vec};
-use core::{any::Any, fmt};
+use core::{
+    any::Any,
+    fmt,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
+use ax_fs_ng::vfs::{FileFlags, OpenedFileIo};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
-    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, RenameOptions, VfsError,
-    VfsResult, WeakDirEntry,
+    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RenameOptions,
+    VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
 
 use super::{DirMaker, DirectRwFsFileOps, SimpleFs, SimpleFsNode, SpecialFsFile};
+use crate::{namespace::ROOT_CGROUP_NS, task::UserTaskRef};
 
 const CGROUP2_SUPER_MAGIC: u32 = 0x6367_7270;
+
+// Every cgroup2 view in this kernel uses the same ax_cgroup hierarchy.
+static NSDELEGATE: AtomicBool = AtomicBool::new(false);
+
+// Absence means this filesystem was not created from the initial namespaces;
+// a present false value explicitly clears the shared option.
+struct PendingNsdelegate(bool);
+
+pub(crate) fn activate_mount_policy(current: &UserTaskRef, filesystem: &Filesystem) {
+    if let Some(options) = filesystem.root_dir().user_data().get::<PendingNsdelegate>() {
+        replace_mount_policy(current, options.0);
+    }
+}
+
+/// Commit the options of a successful legacy superblock remount.
+pub(crate) fn reconfigure_mount_policy(current: &UserTaskRef, target: &Location, nsdelegate: bool) {
+    let Some(node) = node_from_location(target) else {
+        return;
+    };
+    if !Arc::ptr_eq(&node, &ax_cgroup::root()) {
+        return;
+    }
+    replace_mount_policy(current, nsdelegate);
+}
+
+fn replace_mount_policy(current: &UserTaskRef, nsdelegate: bool) {
+    let thread = current.as_thread();
+    let namespaces = thread.proc_data.namespace_snapshot();
+    // The kernel does not scope capability bits to user namespaces yet.
+    if namespaces.in_initial_user_ns()
+        && Arc::ptr_eq(&namespaces.cgroup_ns, &ROOT_CGROUP_NS)
+        && thread.cred().has_cap_sys_admin()
+    {
+        NSDELEGATE.store(nsdelegate, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy)]
 enum CgroupFileKind {
@@ -66,6 +108,24 @@ impl CgroupFileKind {
             Self::PidsMax | Self::PidsCurrent | Self::PidsPeak | Self::PidsEvents
         ) || cgroup.has_pids_interface()
     }
+
+    fn is_parent_control(self) -> bool {
+        match self {
+            Self::PidsMax => true,
+            // The two writable core delegation interfaces keep their own
+            // checks. The remaining files are already read-only.
+            Self::Procs
+            | Self::SubtreeControl
+            | Self::Controllers
+            | Self::PidsCurrent
+            | Self::PidsPeak
+            | Self::PidsEvents => false,
+        }
+    }
+
+    fn needs_opener(self) -> bool {
+        matches!(self, Self::Procs) || self.is_parent_control()
+    }
 }
 
 const CGROUP_FILES: [CgroupFileKind; 7] = [
@@ -78,6 +138,7 @@ const CGROUP_FILES: [CgroupFileKind; 7] = [
     CgroupFileKind::PidsEvents,
 ];
 
+#[derive(Clone)]
 struct CgroupFile {
     cgroup: Arc<CgroupNode>,
     kind: CgroupFileKind,
@@ -106,6 +167,29 @@ impl CgroupFile {
             }
         })
     }
+    fn write_content(
+        &self,
+        buf: &[u8],
+        delegation_root: Option<&CgroupNode>,
+    ) -> VfsResult<usize> {
+        match self.kind {
+            CgroupFileKind::Controllers => {
+                return Err(VfsError::PermissionDenied);
+            }
+            CgroupFileKind::Procs => {
+                let current = crate::task::current_user_task();
+                crate::cgroup::write_procs(&current, self.cgroup.clone(), buf, delegation_root)?
+            }
+            CgroupFileKind::SubtreeControl => {
+                crate::cgroup::write_subtree_control(&self.cgroup, buf)?
+            }
+            CgroupFileKind::PidsMax => crate::cgroup::write_pids_max(&self.cgroup, buf)?,
+            CgroupFileKind::PidsCurrent | CgroupFileKind::PidsPeak | CgroupFileKind::PidsEvents => {
+                return Err(VfsError::OperationNotPermitted);
+            }
+        }
+        Ok(buf.len())
+    }
 }
 
 impl DirectRwFsFileOps for CgroupFile {
@@ -123,24 +207,88 @@ impl DirectRwFsFileOps for CgroupFile {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        match self.kind {
-            CgroupFileKind::Controllers => {
-                return Err(VfsError::PermissionDenied);
-            }
-            CgroupFileKind::Procs => {
-                let current = crate::task::current_user_task();
-                crate::cgroup::write_procs(&current, self.cgroup.clone(), buf)?
-            }
-            CgroupFileKind::SubtreeControl => {
-                crate::cgroup::write_subtree_control(&self.cgroup, buf)?
-            }
-            CgroupFileKind::PidsMax => crate::cgroup::write_pids_max(&self.cgroup, buf)?,
-            CgroupFileKind::PidsCurrent | CgroupFileKind::PidsPeak | CgroupFileKind::PidsEvents => {
+        if self.kind.needs_opener() && NSDELEGATE.load(Ordering::Acquire) {
+            // A backend without per-open context cannot establish delegation
+            // authority (for example, through a stacked filesystem).
+            return Err(VfsError::OperationNotPermitted);
+        }
+        self.write_content(buf, None)
+    }
+}
+
+struct OpenedCgroupControl {
+    location: Location,
+    control: Arc<CgroupFile>,
+    at_delegated_root: bool,
+    procs_root: Option<Arc<CgroupNode>>,
+}
+
+impl OpenedFileIo for OpenedCgroupControl {
+    fn len(&self) -> VfsResult<u64> {
+        self.location.len()
+    }
+
+    fn flags(&self) -> NodeFlags {
+        self.location.flags()
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.control.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        let delegation_root = if NSDELEGATE.load(Ordering::Acquire) {
+            if self.at_delegated_root {
                 return Err(VfsError::OperationNotPermitted);
             }
-        }
-        Ok(buf.len())
+            self.procs_root.as_deref()
+        } else {
+            None
+        };
+        self.control.write_content(buf, delegation_root)
     }
+
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        Ok((self.write_at(buf, 0)?, 0))
+    }
+
+    fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.location.entry().as_file()?.set_len(len)
+    }
+
+    fn sync(&self, data_only: bool) -> VfsResult<()> {
+        OpenedFileIo::sync(&self.location, data_only)
+    }
+}
+
+pub(crate) fn bind_opened_control(current: &UserTaskRef, file: ax_fs_ng::File) -> ax_fs_ng::File {
+    if !file.flags().contains(FileFlags::WRITE) {
+        return file;
+    }
+    let Some(control) = file.location().user_data().get::<CgroupFile>() else {
+        return file;
+    };
+    let snapshot = current.as_thread().proc_data.namespace_snapshot();
+    let (at_delegated_root, procs_root) =
+        if Arc::ptr_eq(&snapshot.cgroup_ns, &ROOT_CGROUP_NS) {
+            (false, None)
+        } else {
+            let namespace = snapshot.cgroup_ns.lock_irqsave();
+            if matches!(control.kind, CgroupFileKind::Procs) {
+                // Keep the opener's root identity even if policy is enabled
+                // later, without adding a mount or namespace removal pin.
+                (false, Some(namespace.root()))
+            } else {
+                (Arc::ptr_eq(&namespace.root(), &control.cgroup), None)
+            }
+        };
+    let location = file.location().clone();
+    file.bind_opened_io(Arc::new(OpenedCgroupControl {
+        location,
+        control,
+        at_delegated_root,
+        procs_root,
+    }))
 }
 
 struct CgroupDir {
@@ -176,16 +324,21 @@ impl CgroupDir {
         if !kind.is_available(&self.cgroup) {
             return Err(VfsError::NotFound);
         }
+        let control = CgroupFile {
+            cgroup: self.cgroup.clone(),
+            kind,
+        };
         let file = SpecialFsFile::new_regular_with_perm(
             self.fs.clone(),
-            CgroupFile {
-                cgroup: self.cgroup.clone(),
-                kind,
-            },
+            control.clone(),
             kind.permission(),
         );
         let reference = Reference::new(self.this.upgrade(), kind.name().to_string());
-        Ok(DirEntry::new_file(FileNode::new(file), reference))
+        let entry = DirEntry::new_file(FileNode::new(file), reference);
+        if kind.needs_opener() {
+            entry.user_data().insert(control);
+        }
+        Ok(entry)
     }
 
     fn child_dir_entry(&self, name: &str, cgroup: Arc<CgroupNode>) -> DirEntry {
@@ -333,15 +486,22 @@ fn cgroup_error_to_vfs_error(error: CgroupError) -> VfsError {
 }
 
 /// Create a cgroup2 filesystem rooted at a stable namespace snapshot.
-pub(crate) fn new_cgroup2fs(pin: CgroupPin) -> Filesystem {
+pub(crate) fn new_cgroup2fs(pin: CgroupPin, nsdelegate: Option<bool>) -> Filesystem {
     let root = pin.node();
-    SimpleFs::new_with_mount_lease(
+    let filesystem = SimpleFs::new_with_mount_lease(
         ax_fs_ng::filesystem_domain(),
         "cgroup2".into(),
         CGROUP2_SUPER_MAGIC,
         Some(Arc::new(CgroupRootLease(pin))),
         move |fs| CgroupDir::new_maker(fs, root),
-    )
+    );
+    if let Some(nsdelegate) = nsdelegate {
+        filesystem
+            .root_dir()
+            .user_data()
+            .insert(PendingNsdelegate(nsdelegate));
+    }
+    filesystem
 }
 
 struct CgroupRootLease(CgroupPin);

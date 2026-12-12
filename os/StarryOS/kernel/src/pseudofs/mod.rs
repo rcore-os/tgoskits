@@ -4,7 +4,7 @@ pub(crate) mod cgroup;
 pub mod debug;
 pub mod dev;
 mod dyn_debug;
-mod mount_types;
+pub(crate) mod mount_types;
 mod mqueue;
 pub(crate) mod proc;
 pub(crate) mod proc_mountinfo;

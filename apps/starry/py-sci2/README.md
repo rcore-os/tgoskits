@@ -89,6 +89,12 @@ conda 栈（`PYSCI2_CONDA=1`，x86_64 / aarch64 默认开启）：x86_64 上直�
 `CONDA_SUBDIR=linux-aarch64 conda create --platform linux-aarch64` **原生求解**（conda-forge 的 linux-aarch64
 预构建二进制随之下载解压，无需 aarch64 模拟）。overlay 注入前把 per-app rootfs 镜像扩容到 8G
 （truncate + e2fsck + resize2fs），以免 debugfs 注入多 GB conda 闭包时静默截断。
+构建路径超过 Conda 的 127 字节 shebang 重写阈值时，conda 会把 Python console script 的 shebang 改成
+`#!/usr/bin/env python`；`prebuild.sh` 会把这种形式以及绝对路径形式统一改回
+`/opt/miniconda/bin/python`（保留 `python3` / `python3.13` 后缀和原参数），同时不修改 `sh`、`perl`
+等非 Python wrapper。这样 guest 启动器即使把 `PATH` 固定为 `/usr/bin:/bin:/sbin:/usr/sbin`，也不会误用
+Alpine Python。构建阶段的 native `conda install/create` 也通过对应 prefix 的 Python 显式执行生成的
+Conda 入口脚本，避免尚未完成 guest 重写前被长 staging 路径或宿主 `PATH` 影响；求解错误仍直接输出到 stderr。
 
 地毯源码位于 `python/`；启动器 `programs/run-pysci2.sh` 设置 musl 加载器搜索路径、`ldconfig` 生成
 glibc 缓存、把 BLAS/OpenMP 线程固定为 1，然后执行 `run_pysci2.py`。

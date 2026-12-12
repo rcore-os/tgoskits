@@ -108,6 +108,7 @@ pub fn write_procs(
     current: &UserTaskRef,
     node: Arc<CgroupNode>,
     data: &[u8],
+    delegation_root: Option<&CgroupNode>,
 ) -> Result<(), StarryError> {
     let local_pid = core::str::from_utf8(data)
         .map_err(|_| StarryError::InvalidInput)?
@@ -123,7 +124,7 @@ pub fn write_procs(
     identity
         .live_data()
         .ok_or(StarryError::NoSuchProcess)?
-        .migrate_cgroup(node)
+        .migrate_cgroup(node, delegation_root)
         .map_err(StarryError::from)
 }
 

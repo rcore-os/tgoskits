@@ -238,7 +238,7 @@ StarryOS 动态平台通过 feature 判断选择 `ReplaceDriveOnly`，避免 roo
 
 ### 5.2 Starry App
 
-Starry app QEMU 配置由 `prepare_qemu_app_case()` 装载。默认模式下，如果 app 没有 `prebuild.sh`，它直接使用默认或配置中的 managed rootfs；如果存在 `prebuild.sh`，则先从默认 Alpine rootfs 复制出 app 专属 rootfs，再向脚本提供 staging 和 overlay 目录。
+Starry app QEMU 配置由 `prepare_qemu_app_case()` 装载。使用默认 Alpine rootfs 或需要运行 `prebuild.sh` 时，runner 从默认镜像创建本次运行的副本，并在任何预构建或 QEMU 启动前按 `STARRY_APK_REGION`（或显式的 `STARRY_APK_MIRROR`）改写副本中的 APK 源。不修改共享镜像，所以即使复用缓存，源的选择也不受上一次运行影响。预构建脚本仍使用对应的 staging 和 overlay 目录。没有预构建脚本且显式选择其他 rootfs 时，仍使用该镜像；app-owned 模式仍由构建脚本负责。
 
 | 环境变量 | 提供方 | 含义 |
 | --- | --- | --- |

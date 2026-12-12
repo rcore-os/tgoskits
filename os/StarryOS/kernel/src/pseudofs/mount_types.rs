@@ -1,4 +1,4 @@
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::num::NonZeroU64;
 
 use ax_cgroup::CgroupPin;
@@ -14,7 +14,10 @@ use super::{
     dev::{new_devptsfs, tty::DevPtsOptions},
     proc::new_procfs,
 };
-use crate::task::{PidNamespaceRef, current_user_task};
+use crate::{
+    namespace::ROOT_CGROUP_NS,
+    task::{PidNamespaceRef, current_user_task},
+};
 
 struct PseudoFilesystemType {
     name: &'static str,
@@ -69,7 +72,12 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
             let task = current_user_task();
             let snapshot = task.as_thread().proc_data.namespace_snapshot();
             let root = snapshot.cgroup_ns.lock_irqsave().pin_root();
-            Ok(Box::new(NamespaceMount::Cgroup(root)))
+            Ok(Box::new(NamespaceMount::Cgroup {
+                root,
+                initial_namespaces: snapshot.in_initial_user_ns()
+                    && Arc::ptr_eq(&snapshot.cgroup_ns, &ROOT_CGROUP_NS),
+                options: CgroupMountOptions::default(),
+            }))
         },
     },
     PseudoFilesystemType {
@@ -188,18 +196,63 @@ impl MountConfigContext for BlockMount {
 
 enum NamespaceMount {
     Proc(PidNamespaceRef),
-    Cgroup(CgroupPin),
+    Cgroup {
+        root: CgroupPin,
+        initial_namespaces: bool,
+        options: CgroupMountOptions,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct CgroupMountOptions {
+    pub(crate) nsdelegate: bool,
+}
+
+impl CgroupMountOptions {
+    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
+        match parameter {
+            MountParameter::Flag("nsdelegate") => self.nsdelegate = true,
+            // Stage-2 systemd compatibility only: no memory controller.
+            MountParameter::Flag("memory_recursiveprot") => {}
+            _ => return Err(VfsError::InvalidInput),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_legacy_remount(parameters: &str) -> VfsResult<Self> {
+        // Like Linux cgroup_reconfigure, replace the cgroup-specific option
+        // set, including when mount(2) supplies no data.
+        let mut options = Self::default();
+        for parameter in parameters
+            .split(',')
+            .filter(|parameter| !parameter.is_empty())
+        {
+            options.configure(MountParameter::from_legacy(parameter))?;
+        }
+        Ok(options)
+    }
 }
 
 impl MountConfigContext for NamespaceMount {
-    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
-        Err(VfsError::InvalidInput)
+    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
+        match self {
+            Self::Cgroup { options, .. } => options.configure(parameter),
+            Self::Proc(_) => Err(VfsError::InvalidInput),
+        }
     }
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = match *self {
             Self::Proc(namespace) => new_procfs(namespace),
-            Self::Cgroup(root) => new_cgroup2fs(root),
+            Self::Cgroup {
+                root,
+                initial_namespaces,
+                options,
+            } => {
+                // The successfully completing caller is also checked at
+                // activation, since an fsopen fd can cross namespaces.
+                new_cgroup2fs(root, initial_namespaces.then_some(options.nsdelegate))
+            }
         };
         filesystem.set_readonly(request.readonly);
         Ok(filesystem)
