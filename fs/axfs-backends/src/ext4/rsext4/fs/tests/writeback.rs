@@ -568,6 +568,68 @@ fn hardlink_entries_share_inode_lock_and_serialize_metadata_and_writes() {
     });
 }
 
+#[test]
+fn symlink_read_link_honors_mount_atime_policies() {
+    let (storage, flushes) = formatted_test_storage();
+    let (filesystem, _) = mount_test_storage(storage, flushes, false);
+    let (filesystem, vfs) = publish_fixture(filesystem);
+    let mount = Mountpoint::new_root(&vfs);
+    let entry = filesystem
+        .root_dir()
+        .as_dir()
+        .unwrap()
+        .create(
+            "symbolic",
+            CreateSpec::Symlink { target: "target" },
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    let location = Location::new(mount.clone(), entry);
+
+    let fresh_atime = Duration::from_secs(1_111_000_000);
+    let older_mtime = Duration::from_secs(100);
+    location
+        .update_metadata(MetadataUpdate {
+            atime: Some(fresh_atime),
+            mtime: Some(older_mtime),
+            ..Default::default()
+        })
+        .unwrap();
+    let ctime_after_utimens = location.metadata().unwrap().ctime;
+
+    // Raw backend read_link() must not update on-disk atime behind VFS mount policy.
+    assert_eq!(location.read_link().unwrap(), "target");
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Never (noatime): VFS-controlled atime helper must leave atime untouched.
+    mount.set_mount_options(MountOptions {
+        atime: AtimePolicy::Never,
+        ..Default::default()
+    });
+    assert_eq!(location.read_link().unwrap(), "target");
+    ax_fs_ng::file::touch_location_atime(&location);
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Read-only mount: even under Strict policy, atime must stay untouched.
+    mount.set_mount_options(MountOptions {
+        atime: AtimePolicy::Strict,
+        ..Default::default()
+    });
+    mount.set_readonly(true);
+    assert_eq!(location.read_link().unwrap(), "target");
+    ax_fs_ng::file::touch_location_atime(&location);
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Writable mount under Strict: VFS-controlled atime helper advances atime without changing ctime.
+    mount.set_readonly(false);
+    assert_eq!(location.read_link().unwrap(), "target");
+    ax_fs_ng::file::touch_location_atime(&location);
+    let after_strict = location.metadata().unwrap();
+    assert_ne!(after_strict.atime, fresh_atime);
+    assert_eq!(after_strict.mtime, older_mtime);
+    assert_eq!(after_strict.ctime, ctime_after_utimens);
+}
+
 fn cached_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {
     let (filesystem, _) = test_filesystem(false);
     let (filesystem, _, file) = cache_on_filesystem(filesystem);

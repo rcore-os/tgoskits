@@ -368,6 +368,7 @@ impl FsContext {
     ) -> VfsResult<PathBuf> {
         Self::charge_symlink(follow_count)?;
         let target = PathBuf::from(loc.read_link()?);
+        crate::file::touch_location_atime(loc);
         if target.as_str().is_empty() {
             return Err(VfsError::NotFound);
         }

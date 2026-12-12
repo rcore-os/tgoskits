@@ -28,6 +28,20 @@ pub struct File {
 
 const RELATIME_UPDATE_SECONDS: u64 = 24 * 60 * 60;
 
+pub(crate) fn touch_location_atime_at(location: &Location, now: core::time::Duration) {
+    if !File::should_touch_atime(location, now) {
+        return;
+    }
+    if let Err(err) = location.touch_atime(now) {
+        warn!("Failed to update file atime: {err:?}");
+    }
+}
+
+/// Updates `location`'s access time according to its mount's [`AtimePolicy`].
+pub fn touch_location_atime(location: &Location) {
+    touch_location_atime_at(location, crate::os::wall_time());
+}
+
 /// Clears `S_ISUID` and executable `S_ISGID` before content modification on regular files
 /// while holding the inode lock.
 pub(crate) fn clear_file_privs_locked(
@@ -221,13 +235,7 @@ impl File {
     }
 
     fn touch_atime_at(&self, now: core::time::Duration) {
-        let location = self.inner.location();
-        if !Self::should_touch_atime(location, now) {
-            return;
-        }
-        if let Err(err) = location.touch_atime(now) {
-            warn!("Failed to update file atime: {err:?}");
-        }
+        touch_location_atime_at(self.inner.location(), now);
     }
 
     fn touch_atime(&self) {

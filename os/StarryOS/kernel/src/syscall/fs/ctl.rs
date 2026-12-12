@@ -13,8 +13,8 @@ use core::{
 use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
-    RenameOptions, VfsError, path::Path,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, Location, MetadataUpdate,
+    NodePermission, NodeType, RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -793,7 +793,9 @@ pub fn sys_readlinkat(
         if entry.node_type() != NodeType::Symlink {
             return Err(StarryError::NotFound);
         }
-        entry.read_link()?
+        let target = entry.read_link()?;
+        ax_fs_ng::file::touch_location_atime(entry);
+        target
     } else {
         let resolve_dirfd = if path.starts_with('/') {
             AT_FDCWD
@@ -802,7 +804,9 @@ pub fn sys_readlinkat(
         };
         with_fs(resolve_dirfd, |fs| {
             let entry = fs.resolve_no_follow(path)?;
-            Ok(entry.read_link()?)
+            let target = entry.read_link()?;
+            ax_fs_ng::file::touch_location_atime(&entry);
+            Ok(target)
         })?
     };
     let read = size.min(link.len());
@@ -996,6 +1000,49 @@ pub fn sys_fchmodat(
     })
 }
 
+fn update_location_times(
+    current: &UserTaskRef,
+    loc: &Location,
+    atime: Option<Duration>,
+    mtime: Option<Duration>,
+    write_permission_suffices: bool,
+) -> StarryResult<()> {
+    let cred = current.as_thread().cred();
+    if mtime.is_some() {
+        ax_fs_ng::file::CachedFile::writeback_location(loc)?;
+    }
+    loc.with_inode_lock(|guard| {
+        if !cred.has_cap_fowner() {
+            let meta = loc.metadata()?;
+            if cred.fsuid != meta.uid {
+                if !write_permission_suffices {
+                    return Err(StarryError::OperationNotPermitted);
+                }
+                let has_write = if cred.has_cap_dac_override() {
+                    true
+                } else if cred.in_group(meta.gid) {
+                    meta.mode.contains(NodePermission::GROUP_WRITE)
+                } else {
+                    meta.mode.contains(NodePermission::OTHER_WRITE)
+                };
+                if !has_write {
+                    return Err(StarryError::PermissionDenied);
+                }
+            }
+        }
+
+        loc.update_metadata_locked(
+            guard,
+            MetadataUpdate {
+                atime,
+                mtime,
+                ..Default::default()
+            },
+        )?;
+        Ok(())
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 fn update_times(
     current: &UserTaskRef,
@@ -1004,6 +1051,7 @@ fn update_times(
     atime: Option<Duration>,
     mtime: Option<Duration>,
     flags: u32,
+    write_permission_suffices: bool,
 ) -> StarryResult<()> {
     let path = path
         .nullable()
@@ -1012,15 +1060,7 @@ fn update_times(
     let loc = resolve_at(dirfd, path.as_deref(), flags)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
-    if mtime.is_some() {
-        ax_fs_ng::file::CachedFile::writeback_location(&loc)?;
-    }
-    loc.update_metadata(MetadataUpdate {
-        atime,
-        mtime,
-        ..Default::default()
-    })?;
-    Ok(())
+    update_location_times(current, &loc, atime, mtime, write_permission_suffices)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1038,19 +1078,30 @@ pub fn sys_utime(
     path: *const c_char,
     times: *const utimbuf,
 ) -> StarryResult<isize> {
+    let write_permission_suffices = times.is_null();
     let (atime, mtime) = if let Some(times) = times.nullable() {
         // SAFETY: `utimbuf` is #[repr(C)] with only integer fields;
         // any bit pattern is a valid value.
         let times = unsafe { times.vm_read_uninit(current)?.assume_init() };
-        (
-            Duration::from_secs(times.actime as _),
-            Duration::from_secs(times.modtime as _),
-        )
+        if times.actime < 0 || times.modtime < 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let actime = u64::try_from(times.actime).map_err(|_| StarryError::InvalidInput)?;
+        let modtime = u64::try_from(times.modtime).map_err(|_| StarryError::InvalidInput)?;
+        (Duration::from_secs(actime), Duration::from_secs(modtime))
     } else {
         let time = wall_time();
         (time, time)
     };
-    update_times(current, AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
+    update_times(
+        current,
+        AT_FDCWD,
+        path,
+        Some(atime),
+        Some(mtime),
+        0,
+        write_permission_suffices,
+    )?;
     Ok(0)
 }
 
@@ -1060,6 +1111,7 @@ pub fn sys_utimes(
     path: *const c_char,
     times: *const [linux_raw_sys::general::timeval; 2],
 ) -> StarryResult<isize> {
+    let write_permission_suffices = times.is_null();
     let (atime, mtime) = if let Some(times) = times.nullable() {
         // SAFETY: `timeval` is #[repr(C)] with only integer fields;
         // any bit pattern is a valid value.
@@ -1069,7 +1121,15 @@ pub fn sys_utimes(
         let time = wall_time();
         (time, time)
     };
-    update_times(current, AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
+    update_times(
+        current,
+        AT_FDCWD,
+        path,
+        Some(atime),
+        Some(mtime),
+        0,
+        write_permission_suffices,
+    )?;
     Ok(0)
 }
 
@@ -1126,34 +1186,7 @@ pub fn sys_utimensat(
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
-    let cred = current.as_thread().cred();
-    if !cred.has_cap_fowner() {
-        let meta = loc.metadata()?;
-        if cred.fsuid != meta.uid {
-            if !write_permission_suffices {
-                return Err(StarryError::OperationNotPermitted);
-            }
-            let has_write = if cred.has_cap_dac_override() {
-                true
-            } else if cred.in_group(meta.gid) {
-                meta.mode.contains(NodePermission::GROUP_WRITE)
-            } else {
-                meta.mode.contains(NodePermission::OTHER_WRITE)
-            };
-            if !has_write {
-                return Err(StarryError::PermissionDenied);
-            }
-        }
-    }
-
-    if mtime.is_some() {
-        ax_fs_ng::file::CachedFile::writeback_location(&loc)?;
-    }
-    loc.update_metadata(MetadataUpdate {
-        atime,
-        mtime,
-        ..Default::default()
-    })?;
+    update_location_times(current, &loc, atime, mtime, write_permission_suffices)?;
     Ok(0)
 }
 

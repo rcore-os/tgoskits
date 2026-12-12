@@ -16,7 +16,9 @@ impl SymlinkOps for Inode {
         let _inode = self.content_access().read()?;
         let len = usize::try_from(self.len()?).map_err(|_| VfsError::ValueOverflow)?;
         let mut target = alloc::vec![0; len];
-        let read = self.fs().read_inode(self.number(), 0, &mut target)?;
+        let read = self
+            .fs()
+            .read_inode_without_atime(self.number(), 0, &mut target)?;
         target.truncate(read);
         String::from_utf8(target).map_err(|_| VfsError::InvalidData)
     }

@@ -9,9 +9,11 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include "test_framework.h"
 
@@ -82,6 +84,35 @@ struct open_how_abi {
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
 #endif
+
+#define AIO_IOCB_CMD_PWRITE 1
+
+struct aio_io_event_abi {
+	uint64_t data;
+	uint64_t obj;
+	int64_t res;
+	int64_t res2;
+};
+
+struct aio_iocb_abi {
+	uint64_t aio_data;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	uint32_t aio_rw_flags;
+	uint32_t aio_key;
+#else
+	uint32_t aio_key;
+	uint32_t aio_rw_flags;
+#endif
+	uint16_t aio_lio_opcode;
+	int16_t aio_reqprio;
+	uint32_t aio_fildes;
+	uint64_t aio_buf;
+	uint64_t aio_nbytes;
+	int64_t aio_offset;
+	uint64_t aio_reserved2;
+	uint32_t aio_flags;
+	uint32_t aio_resfd;
+};
 
 static int create_tmpfile(const char *path)
 {
@@ -1010,6 +1041,222 @@ void test_ebadf(void)
 	TEST_DONE();
 }
 
+void test_utime_utimes_perms_and_validation(void)
+{
+	TEST_START("utime_utimes_perms_and_validation");
+#if defined(SYS_utimes) || defined(SYS_utime)
+	unlink(TMPFILE);
+	create_tmpfile(TMPFILE);
+	CHECK_RET(chmod(TMPFILE, 0644), 0, "chmod 0644 for utime/utimes test");
+
+#ifdef SYS_utimes
+	{
+		struct timeval bad_sec[2] = { { -1, 0 }, { 1000, 0 } };
+		CHECK_ERR(syscall(SYS_utimes, TMPFILE, bad_sec), EINVAL,
+			  "utimes negative tv_sec");
+		struct timeval bad_usec_hi[2] = { { 1000, 1000000 }, { 1000, 0 } };
+		CHECK_ERR(syscall(SYS_utimes, TMPFILE, bad_usec_hi), EINVAL,
+			  "utimes tv_usec >= 1000000");
+		struct timeval bad_usec_lo[2] = { { 1000, -1 }, { 1000, 0 } };
+		CHECK_ERR(syscall(SYS_utimes, TMPFILE, bad_usec_lo), EINVAL,
+			  "utimes negative tv_usec");
+	}
+#endif
+
+#ifdef SYS_utime
+	{
+		struct utimbuf bad_actime = { -1, 1000 };
+		CHECK_ERR(syscall(SYS_utime, TMPFILE, &bad_actime), EINVAL,
+			  "utime negative actime");
+		struct utimbuf bad_modtime = { 1000, -1 };
+		CHECK_ERR(syscall(SYS_utime, TMPFILE, &bad_modtime), EINVAL,
+			  "utime negative modtime");
+	}
+#endif
+
+	/* Non-owner without write permission: explicit times -> EPERM, NULL -> EACCES. */
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork unprivileged utime/utimes 0644 check");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+#ifdef SYS_utimes
+		struct timeval tv[2] = { { 1000, 0 }, { 2000, 0 } };
+		if (syscall(SYS_utimes, TMPFILE, tv) != -1 || errno != EPERM)
+			_exit(11);
+		if (syscall(SYS_utimes, TMPFILE, NULL) != -1 || errno != EACCES)
+			_exit(12);
+#endif
+#ifdef SYS_utime
+		struct utimbuf ub = { 1000, 2000 };
+		if (syscall(SYS_utime, TMPFILE, &ub) != -1 || errno != EPERM)
+			_exit(13);
+		if (syscall(SYS_utime, TMPFILE, NULL) != -1 || errno != EACCES)
+			_exit(14);
+#endif
+		_exit(0);
+	}
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged utime/utimes 0644");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged utime/utimes on 0644 returned expected EPERM/EACCES");
+
+	/* Non-owner with write permission: explicit times -> EPERM, NULL -> succeeds. */
+	CHECK_RET(chmod(TMPFILE, 0666), 0, "chmod 0666 for utime/utimes test");
+	struct timespec old_ts[2];
+	time_t old_sec = time(NULL) - 60;
+	old_ts[0].tv_sec = old_sec;
+	old_ts[0].tv_nsec = 0;
+	old_ts[1].tv_sec = old_sec;
+	old_ts[1].tv_nsec = 0;
+	CHECK_RET(utimensat(AT_FDCWD, TMPFILE, old_ts, 0), 0,
+		  "set old baseline timestamps before writable NULL utime/utimes");
+
+	pid = fork();
+	CHECK(pid >= 0, "fork unprivileged utime/utimes 0666 check");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(20);
+#ifdef SYS_utimes
+		struct timeval tv[2] = { { 1000, 0 }, { 2000, 0 } };
+		if (syscall(SYS_utimes, TMPFILE, tv) != -1 || errno != EPERM)
+			_exit(21);
+		if (syscall(SYS_utimes, TMPFILE, NULL) != 0)
+			_exit(22);
+#endif
+#ifdef SYS_utime
+		struct utimbuf ub = { 1000, 2000 };
+		if (syscall(SYS_utime, TMPFILE, &ub) != -1 || errno != EPERM)
+			_exit(23);
+		if (syscall(SYS_utime, TMPFILE, NULL) != 0)
+			_exit(24);
+#endif
+		_exit(0);
+	}
+	status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged utime/utimes 0666");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged utime/utimes on 0666 allowed NULL and rejected explicit times");
+
+	struct stat st;
+	CHECK_RET(stat(TMPFILE, &st), 0, "stat after writable NULL utime/utimes");
+	CHECK(st.st_atim.tv_sec > old_sec && st.st_mtim.tv_sec > old_sec,
+	      "writable NULL utime/utimes did not advance atime/mtime");
+
+	unlink(TMPFILE);
+#endif
+	TEST_DONE();
+}
+
+#if defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && \
+	defined(SYS_io_destroy)
+static void check_aio_pwrite_clears_setid_and_updates_times(const char *path, int check_ctime)
+{
+	unlink(path);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "create aio setid test file");
+	CHECK(write(fd, "seed", 4) == 4, "seed aio setid test file");
+	CHECK_RET(fchmod(fd, 04757), 0, "chmod 04757 for aio pwrite");
+
+	struct timespec old_ts[2];
+	time_t old_sec = time(NULL) - 60;
+	old_ts[0].tv_sec = old_sec;
+	old_ts[0].tv_nsec = 0;
+	old_ts[1].tv_sec = old_sec;
+	old_ts[1].tv_nsec = 0;
+	CHECK_RET(futimens(fd, old_ts), 0, "set old baseline times before aio pwrite");
+
+	struct stat st_before;
+	CHECK_RET(fstat(fd, &st_before), 0, "fstat before aio pwrite");
+	CHECK_RET(close(fd), 0, "close seeded aio setid test file");
+
+	sleep(1);
+
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork unprivileged aio writer");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+		int wfd = open(path, O_RDWR);
+		if (wfd < 0)
+			_exit(11);
+
+		unsigned long ctx = 0;
+		if (syscall(SYS_io_setup, 4U, &ctx) != 0)
+			_exit(errno == ENOSYS ? 77 : 12);
+
+		char payload[4] = { 'A', 'I', 'O', '!' };
+		struct aio_iocb_abi cb;
+		memset(&cb, 0, sizeof(cb));
+		cb.aio_fildes = (uint32_t)wfd;
+		cb.aio_lio_opcode = AIO_IOCB_CMD_PWRITE;
+		cb.aio_buf = (uint64_t)(uintptr_t)payload;
+		cb.aio_nbytes = sizeof(payload);
+		cb.aio_offset = 0;
+
+		struct aio_iocb_abi *cbs[1] = { &cb };
+		if (syscall(SYS_io_submit, ctx, 1L, cbs) != 1) {
+			syscall(SYS_io_destroy, ctx);
+			close(wfd);
+			_exit(13);
+		}
+
+		struct aio_io_event_abi ev;
+		memset(&ev, 0, sizeof(ev));
+		if (syscall(SYS_io_getevents, ctx, 1L, 1L, &ev, NULL) != 1 || ev.res != 4) {
+			syscall(SYS_io_destroy, ctx);
+			close(wfd);
+			_exit(14);
+		}
+
+		if (syscall(SYS_io_destroy, ctx) != 0) {
+			close(wfd);
+			_exit(15);
+		}
+		close(wfd);
+		_exit(0);
+	}
+
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged aio writer");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged aio pwrite succeeded");
+
+	struct stat st_after;
+	CHECK_RET(stat(path, &st_after), 0, "stat after aio pwrite");
+	CHECK((st_after.st_mode & S_ISUID) == 0,
+	      "aio pwrite did not clear S_ISUID");
+	CHECK(st_after.st_mtim.tv_sec > st_before.st_mtim.tv_sec,
+	      "aio pwrite did not update mtime");
+	if (check_ctime) {
+		CHECK(st_after.st_ctim.tv_sec > st_before.st_ctim.tv_sec,
+		      "aio pwrite did not update ctime");
+	}
+
+	int rfd = open(path, O_RDONLY);
+	CHECK(rfd >= 0, "reopen after aio pwrite");
+	char verify[4] = { 0 };
+	CHECK(pread(rfd, verify, 4, 0) == 4 && memcmp(verify, "AIO!", 4) == 0,
+	      "aio pwrite data mismatch");
+	CHECK_RET(close(rfd), 0, "close verify fd after aio pwrite");
+
+	unlink(path);
+}
+#endif
+
+void test_aio_pwrite_setid_and_times(void)
+{
+	TEST_START("aio_pwrite_setid_and_times");
+#if defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && \
+	defined(SYS_io_destroy)
+	check_aio_pwrite_clears_setid_and_updates_times(TMPFILE, 0);
+	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
+	      "ext4 test dir not available for aio pwrite test");
+	check_aio_pwrite_clears_setid_and_updates_times(EXT4FILE, 1);
+#endif
+	TEST_DONE();
+}
+
 /* ================================================================ */
 
 int main(void)
@@ -1033,6 +1280,8 @@ int main(void)
 	test_invalid_nsec();
 	test_enoent();
 	test_ebadf();
+	test_utime_utimes_perms_and_validation();
+	test_aio_pwrite_setid_and_times();
 
 	printf("UTIMENSAT_TESTS_PASSED\n");
 	return 0;

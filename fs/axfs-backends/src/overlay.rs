@@ -1053,11 +1053,12 @@ impl NodeOps for OverlayFile {
     }
 
     fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
-        if let Some(upper) = &self.upper {
-            upper.touch_atime(atime)
-        } else {
-            Ok(())
+        if let Some(upper_dir) = self.existing_upper_dir()
+            && let Some(upper) = lookup_visible_upper(&upper_dir, &self.name)?
+        {
+            return upper.touch_atime(atime);
         }
+        Ok(())
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -1419,6 +1420,88 @@ mod tests {
                     "record at offset {start_pos} was overwritten or corrupted"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn overlay_stale_lower_handle_touches_upper_atime_after_copy_up() {
+        with_test_page_provider(true, |_| {
+            let lower_fs = crate::memory::ramfs();
+            let lower_root = Mountpoint::new_root(&lower_fs).root_location();
+            let lower_file = lower_root
+                .create(
+                    "target",
+                    CreateSpec::Regular,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+                )
+                .unwrap();
+            lower_file
+                .entry()
+                .as_file()
+                .unwrap()
+                .write_at(b"lower-data", 0)
+                .unwrap();
+            let initial_atime = Duration::from_secs(1_111_000_000);
+            lower_file
+                .update_metadata(MetadataUpdate {
+                    atime: Some(initial_atime),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let upper_fs = crate::memory::tmpfs();
+            let upper_mount = Mountpoint::new_root(&upper_fs).root_location();
+            let upper_dir = upper_mount
+                .create(
+                    "upper",
+                    CreateSpec::Directory,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+                )
+                .unwrap();
+            let work_dir = upper_mount
+                .create(
+                    "work",
+                    CreateSpec::Directory,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+                )
+                .unwrap();
+
+            let overlay_fs = new_overlayfs(
+                ax_fs_ng::filesystem_domain(),
+                OverlayOptions {
+                    lower_dirs: alloc::vec![lower_root],
+                    upper_dir: Some(upper_dir.clone()),
+                    work_dir: Some(work_dir),
+                },
+            )
+            .unwrap();
+            let root = Mountpoint::new_root(&overlay_fs).root_location();
+
+            // Open a handle while the file exists only in lower (upper == None).
+            let stale_handle = root.lookup_no_follow("target").unwrap();
+            assert!(upper_dir.lookup_no_follow("target").is_err());
+
+            // Touching atime before copy-up must neither copy up nor modify lower.
+            stale_handle
+                .touch_atime(Duration::from_secs(1_222_000_000))
+                .unwrap();
+            assert!(upper_dir.lookup_no_follow("target").is_err());
+            assert_eq!(lower_file.metadata().unwrap().atime, initial_atime);
+
+            // Trigger copy-up through the overlay filesystem.
+            let writer_loc = root.lookup_no_follow("target").unwrap();
+            open_write(writer_loc)
+                .unwrap()
+                .write_at(&b"upper-data"[..], 0)
+                .unwrap();
+            let upper_file = upper_dir.lookup_no_follow("target").unwrap();
+
+            // The original pre-copy-up handle must dynamically locate and update upper's atime.
+            let new_atime = Duration::from_secs(1_700_000_000);
+            stale_handle.touch_atime(new_atime).unwrap();
+            assert_eq!(upper_file.metadata().unwrap().atime, new_atime);
+            assert_eq!(stale_handle.metadata().unwrap().atime, new_atime);
+            assert_eq!(lower_file.metadata().unwrap().atime, initial_atime);
         });
     }
 }
