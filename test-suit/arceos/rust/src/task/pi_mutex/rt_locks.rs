@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) fn run() {
     pi_boost_checks_current_priority();
+    pi_cancellation_preserves_other_donation();
     rt_spin_lock_remains_preemptible();
     rt_lock_preserves_outer_timeout();
     reader_drain_uses_lock_wake();
@@ -9,6 +10,77 @@ pub(super) fn run() {
     local_lock_serializes_preempting_tasks();
     semaphore_grants_and_cancellation();
     semaphore_hard_irq_release();
+}
+
+fn pi_cancellation_preserves_other_donation() {
+    use ax_std::os::arceos::{
+        sync::{InterruptibleMutexExt, PiMutexLockInterrupted},
+        task::thread::{ThreadState, current},
+    };
+
+    let owner = current::current_thread_handle().unwrap();
+    let original_affinity = owner.affinity().unwrap();
+    pin_current_to_cpu(0);
+    let original_policy = owner.effective_policy();
+    let lower = SchedulePolicy::fifo(RtPriority::new(40).unwrap());
+    let higher = SchedulePolicy::fifo(RtPriority::new(80).unwrap());
+    let first = Arc::new(Mutex::new(()));
+    let second = Arc::new(Mutex::new(()));
+    let held_first = first.lock();
+    let held_second = second.lock();
+
+    // On the owner's CPU neither waiter can spin on a running owner.
+    let remaining = {
+        let first = Arc::clone(&first);
+        ax_std::os::arceos::thread::builder("pi-remaining".into())
+            .affinity(cpu_mask(0))
+            .policy(lower)
+            .spawn(move || drop(first.lock()))
+            .unwrap()
+    };
+    wait_until(
+        || remaining.state() == ThreadState::Blocked,
+        "the first PI waiter must park",
+    );
+    assert_eq!(owner.effective_policy(), lower);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let interrupted = {
+        let second = Arc::clone(&second);
+        let cancel = Arc::clone(&cancel);
+        ax_std::os::arceos::thread::builder("pi-cancel".into())
+            .affinity(cpu_mask(0))
+            .policy(higher)
+            .spawn(move || {
+                assert!(matches!(
+                    second.lock_interruptible(|| cancel.load(Ordering::Acquire)),
+                    Err(PiMutexLockInterrupted)
+                ));
+            })
+            .unwrap()
+    };
+    wait_until(
+        || interrupted.state() == ThreadState::Blocked,
+        "the second PI waiter must park before cancellation",
+    );
+    assert_eq!(owner.effective_policy(), higher);
+
+    cancel.store(true, Ordering::Release);
+    interrupted.wake_handle().wake();
+    interrupted.join().unwrap();
+    assert_eq!(owner.effective_policy(), lower);
+    assert_eq!(remaining.state(), ThreadState::Blocked);
+    drop(held_second);
+    drop(
+        second
+            .try_lock()
+            .expect("cancelled waiter left the mutex busy"),
+    );
+    assert_eq!(owner.effective_policy(), lower);
+    drop(held_first);
+    remaining.join().unwrap();
+    assert_eq!(owner.effective_policy(), original_policy);
+    current::set_current_thread_affinity(original_affinity).unwrap();
 }
 
 fn pi_boost_checks_current_priority() {
