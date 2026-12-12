@@ -137,6 +137,7 @@ members = [
     "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
     "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
     "apps/starry/qemu/rust-hello/rust",
+    "apps/starry/claude-code/runner",
     "tools/qperf",
     "tools/qperf/analyzer",
     "xtask",
