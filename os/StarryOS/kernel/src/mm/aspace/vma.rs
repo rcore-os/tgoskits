@@ -10,7 +10,8 @@ use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::paging::MappingFlags;
 
 use super::backend::{
-    MappingFileInfo, MappingOperation, SharedFileMappingLease, SharedMemoryObject,
+    CachedFilePrefetchLease, MappingFileInfo, MappingOperation, SharedFileMappingLease,
+    SharedMemoryObject,
 };
 use crate::{StarryError, StarryResult};
 
@@ -432,6 +433,7 @@ pub(crate) struct VmaAdviceFragment {
     pub gap_before: bool,
     pub range: VirtAddrRange,
     file: Option<SharedFileMappingLease>,
+    willneed_file: Option<CachedFilePrefetchLease>,
     kind: AdviceMappingKind,
     private_anonymous: bool,
     lock_mode: VmaLockMode,
@@ -542,6 +544,13 @@ impl VmaAdviceFragment {
 
     pub fn is_special(&self) -> bool {
         matches!(self.kind, AdviceMappingKind::Invalid)
+    }
+
+    pub fn willneed(&self, should_stop: impl FnMut() -> bool) -> StarryResult {
+        if let Some(prefetch) = &self.willneed_file {
+            prefetch.prefetch(should_stop)?;
+        }
+        Ok(())
     }
 
     pub fn pageout(&self) -> StarryResult {
@@ -724,6 +733,7 @@ impl VmaEntry {
         let fragment_end = self.end().min(end);
         let range = VirtAddrRange::try_new(fragment_start, fragment_end)?;
         let file = self.operation.shared_file_lease();
+        let willneed_file = self.operation.willneed_prefetch_lease(range);
         let kind = if file.is_some() {
             AdviceMappingKind::SharedFile
         } else if self.operation.is_linear() {
@@ -735,6 +745,7 @@ impl VmaEntry {
             gap_before: self.start() > cursor,
             range,
             file,
+            willneed_file,
             kind,
             private_anonymous: self.operation.is_private_anonymous(),
             lock_mode: self.snapshot.lock_mode,

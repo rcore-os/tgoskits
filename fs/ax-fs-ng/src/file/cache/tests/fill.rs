@@ -427,3 +427,140 @@ fn read_bytes(cached: &CachedFile, offset: u64, length: usize) -> Vec<u8> {
     assert_eq!(count, dst.len());
     dst.filled().to_vec()
 }
+
+#[test]
+fn prefetch_pages_queues_missing_disk_pages_without_blocking_caller() {
+    with_test_page_provider(true, |_| {
+        crate::os::task::install_test_runtime_ops();
+        super::super::prefetch::tests::with_queue(|queue| {
+            assert_eq!(queue.start(), Err(crate::BlockError::NoMemory));
+            queue.start().unwrap();
+
+            let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE * 6]));
+            let cached = reopen_cached_file(backing.clone());
+            // Seed page 0 and page 3 so prefetch must skip resident runs and
+            // enqueue only the missing gaps [1, 3) and [4, 6), while clamping
+            // past-EOF [6, 10).
+            assert_eq!(read_bytes(&cached, 0, PAGE_SIZE), vec![0x5a; PAGE_SIZE]);
+            cached.invalidate_clean_pages(1, 6).unwrap();
+            assert_eq!(
+                read_bytes(&cached, 3 * PAGE_SIZE as u64, PAGE_SIZE),
+                vec![0x5a; PAGE_SIZE]
+            );
+            cached.invalidate_clean_pages(4, 6).unwrap();
+            let reads_before = backing.state.lock().unwrap().read_calls;
+            assert!(cached.is_page_cached(0));
+            assert!(!cached.is_page_cached(1));
+            assert!(!cached.is_page_cached(2));
+            assert!(cached.is_page_cached(3));
+            assert!(!cached.is_page_cached(4));
+            assert!(!cached.is_page_cached(5));
+
+            let scheduled = cached.prefetch_pages(0, 10, || false).unwrap();
+            assert_eq!(scheduled, 4);
+            // Caller returns immediately without performing synchronous backing I/O.
+            assert_eq!(backing.state.lock().unwrap().read_calls, reads_before);
+            assert!(!cached.is_page_cached(1));
+            assert!(!cached.is_page_cached(4));
+            assert_eq!(queue.queued_len(), 2);
+
+            while queue.queued_len() != 0 {
+                queue.run_one();
+            }
+            for pn in 0..6 {
+                assert!(cached.is_page_cached(pn), "page {pn} must be cached");
+            }
+            assert!(!cached.is_page_cached(6));
+            assert_eq!(backing.state.lock().unwrap().read_calls, reads_before + 2);
+
+            // Second prefetch on fully cached range enqueues nothing.
+            assert_eq!(cached.prefetch_pages(0, 10, || false).unwrap(), 0);
+            assert_eq!(queue.queued_len(), 0);
+            assert_eq!(backing.state.lock().unwrap().read_calls, reads_before + 2);
+            assert_eq!(
+                cached.prefetch_pages(5, 2, || false),
+                Err(VfsError::InvalidInput)
+            );
+        });
+    });
+}
+
+#[test]
+fn prefetch_pages_skips_in_memory_files_and_honors_stop_and_io_errors() {
+    with_test_page_provider(true, |_| {
+        crate::os::task::install_test_runtime_ops();
+        super::super::prefetch::tests::with_queue(|queue| {
+            assert_eq!(queue.start(), Err(crate::BlockError::NoMemory));
+            queue.start().unwrap();
+
+            let backing = Arc::new(CacheTestFile::new(vec![0x33; PAGE_SIZE * 4]));
+            let cached = reopen_cached_file(backing.clone());
+            // Caller cancellation stops before enqueueing any job.
+            assert_eq!(cached.prefetch_pages(0, 4, || true).unwrap(), 0);
+            assert_eq!(queue.queued_len(), 0);
+            assert!(!cached.is_page_cached(0));
+            assert_eq!(backing.state.lock().unwrap().read_calls, 0);
+
+            // Background worker I/O failure is deferred cleanly and does not panic or block.
+            backing.fail_next_read.store(true, Ordering::Release);
+            assert_eq!(cached.prefetch_pages(0, 4, || false).unwrap(), 4);
+            assert_eq!(queue.queued_len(), 1);
+            queue.run_one();
+            assert!(!cached.is_page_cached(0));
+
+            // Subsequent prefetch succeeds once backing recovers.
+            assert_eq!(cached.prefetch_pages(0, 4, || false).unwrap(), 4);
+            assert_eq!(queue.queued_len(), 1);
+            queue.run_one();
+            for pn in 0..4 {
+                assert!(cached.is_page_cached(pn));
+            }
+
+            // In-memory files must not enqueue work or allocate untouched sparse holes.
+            let mem = super::super::ResidentPages::new(|_, _| Ok(()));
+            let mem_backing = Arc::new(CacheTestFile::new(vec![0; PAGE_SIZE * 4]));
+            let mem_io = mem.bind(FileNode::new(mem_backing));
+            mem_io.set_len((PAGE_SIZE * 4) as u64).unwrap();
+            assert_eq!(mem_io.prefetch_pages(0, 4, || false).unwrap(), 0);
+            assert_eq!(queue.queued_len(), 0);
+            for pn in 0..4 {
+                assert!(!mem_io.is_page_cached(pn));
+            }
+        });
+    });
+}
+
+#[test]
+fn prefetch_pages_stops_cleanly_on_concurrent_truncate_and_full_queue() {
+    with_test_page_provider(true, |_| {
+        crate::os::task::install_test_runtime_ops();
+        super::super::prefetch::tests::with_queue(|queue| {
+            assert_eq!(queue.start(), Err(crate::BlockError::NoMemory));
+            queue.start().unwrap();
+
+            let backing = Arc::new(CacheTestFile::new(vec![0x77; PAGE_SIZE * 40]));
+            let cached = reopen_cached_file(backing.clone());
+            let truncator = cached.clone();
+            *backing.after_read.lock().unwrap() = Some(Box::new(move || {
+                truncator.set_len((PAGE_SIZE * 2) as u64).unwrap();
+            }));
+            let scheduled = cached.prefetch_pages(0, 40, || false).unwrap();
+            assert_eq!(scheduled, 40);
+            assert_eq!(queue.queued_len(), 2);
+            while queue.queued_len() != 0 {
+                queue.run_one();
+            }
+            assert!(!cached.is_page_cached(35));
+
+            // Exceeding MAX_QUEUED_WINDOWS (16) stops scheduling promptly without erroring.
+            let huge = Arc::new(CacheTestFile::new(vec![0x88; PAGE_SIZE * 600]));
+            let huge_cached = reopen_cached_file(huge);
+            let capped = huge_cached.prefetch_pages(0, 600, || false).unwrap();
+            assert!(capped <= 512);
+            assert_eq!(queue.queued_len(), 16);
+            while queue.queued_len() != 0 {
+                queue.run_one();
+            }
+        });
+    });
+}

@@ -437,6 +437,38 @@ impl CowBackend {
         cache.is_page_cached(page)
     }
 
+    pub(crate) fn willneed_prefetch_lease(
+        &self,
+        range: VirtAddrRange,
+    ) -> Option<super::CachedFilePrefetchLease> {
+        let Some((FileBackend::Cached(cache), file_vaddr_base, file_start, file_end)) = &self.file
+        else {
+            return None;
+        };
+        if range.is_empty() || range.end <= *file_vaddr_base {
+            return None;
+        }
+        let effective_start = range.start.max(*file_vaddr_base);
+        let rel_start = (effective_start.as_usize() - file_vaddr_base.as_usize()) as u64;
+        let rel_end = (range.end.as_usize() - file_vaddr_base.as_usize()) as u64;
+        let byte_start = file_start.checked_add(rel_start)?;
+        let mut byte_end = file_start.saturating_add(rel_end);
+        if let Some(limit) = *file_end {
+            byte_end = byte_end.min(limit);
+        }
+        if byte_start >= byte_end {
+            return None;
+        }
+        let start_pn_u64 = byte_start / PAGE_SIZE_4K as u64;
+        let end_pn_u64 = byte_end.div_ceil(PAGE_SIZE_4K as u64);
+        if start_pn_u64 >= u64::from(u32::MAX) {
+            return None;
+        }
+        let start_pn = start_pn_u64 as u32;
+        let end_pn = end_pn_u64.min(u64::from(u32::MAX)) as u32;
+        super::CachedFilePrefetchLease::new(cache.clone(), start_pn, end_pn)
+    }
+
     pub fn with_start(&self, new_start: VirtAddr) -> StarryResult<Self> {
         let mut relocated = self.clone();
         if let Some((_, virtual_base, ..)) = &mut relocated.file {

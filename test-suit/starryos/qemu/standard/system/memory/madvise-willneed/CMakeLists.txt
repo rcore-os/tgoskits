@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(madvise-willneed C)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+add_executable(madvise-willneed src/main.c)
+target_compile_options(madvise-willneed PRIVATE -Wall -Wextra -Werror)
+install(TARGETS madvise-willneed RUNTIME DESTINATION usr/bin/starry-test-suit)
