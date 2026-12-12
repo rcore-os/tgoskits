@@ -439,9 +439,9 @@ populate_overlay() {
         mkdir -p "$overlay_dir/etc"; printf '/lib\n/usr/lib\n' > "$overlay_dir/etc/ld-musl-${arch}.path"
     fi
 
-    # leg A: pinned pure-Python textual+casca closure -> /opt/pytui (PYTHONPATH-first at runtime)
+    # The two utilities use the same Textual and Rich pins as the framework tests.
     provision_site_packages "$overlay_dir/opt/pytui" "$ASSETS/requirements.txt" \
-        textual casca rich markdown_it mdurl pygments typing_extensions platformdirs
+        textual casca rich markdown_it mdurl pygments typing_extensions platformdirs science_calc spark_tudu
     # leg B: two REAL Textualize apps, each in its OWN target dir (their textual pins conflict:
     # 0.58.1 for toolong, 0.43.2 for frogmouth, 8.2.8 for leg A).
     provision_site_packages "$overlay_dir/opt/pytui-toolong" "$ASSETS/requirements-toolong.txt" \

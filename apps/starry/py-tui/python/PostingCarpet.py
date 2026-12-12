@@ -12,38 +12,35 @@
 # `App.run_test()` virtual-terminal driver — then the `textual` library is proven through genuine,
 # demanding third-party usage.
 #
-# LONG SOAK, not a few frames: the carpet drives ~100 discrete interaction steps (URL editing, method
-# cycling, whole-collection-tree navigation, all 8 editor tabs cycled repeatedly, body TextArea edits,
-# header/query table edits, command palette + request-search palette + jump-mode + help-screen open/
-# filter/close round-trips, collection-browser toggle, section expand/collapse, theme switching). After
-# EVERY step the screen strips are re-captured from `app.screen._compositor.render_strips()` and
-# asserted across four dimensions: (1) CONTENT correct (expected text present, stale text gone),
-# (2) COLUMN ALIGNMENT (every row is exactly the terminal width — no ragged/smeared rows), (3) NO
-# RESIDUE (every transient overlay/screen, once dismissed, restores the underlying frame byte-for-byte),
-# (4) STATIC-REGION STABILITY (the app header row stays identical across the entire soak). This mixes
-# the display / interaction / display-after-interaction states and simulates continuous operation.
+# One session covers collection navigation, editor tabs, JSON edits, overlays and theme commands.
+# Loopback requests exercise HTTP responses, a disconnect followed by a retry, and sending an
+# edited request both before saving and after loading it from disk. Screen snapshots check the
+# rendered content, alignment, overlay dismissal and header stability.
 #
 # posting pins `textual==6.1.0` (leg A uses 8.2.8, toolong 0.58.1, frogmouth 0.43.2 — all conflict),
 # so it is installed into its OWN pip --target dir (/opt/pytui-posting) and run with PYTHONPATH there.
 # Its C-extension deps (pydantic-core=Rust, watchfiles=Rust, brotli=C, PyYAML _yaml=C) are provisioned
 # musl-native from Alpine for all four arches; its tree-sitter core + grammars are musllinux wheels
-# where available and cross-built from source otherwise (see prebuild-heavy).
+# where available and cross-built from source otherwise (see prebuild.sh).
 #
 # Determinism: a private throwaway XDG data/config/cache + HOME dir set BEFORE importing posting; a
 # fixed user@host header (USER + POSTING_HEADING__HOSTNAME); a fresh copy of the committed fixture
 # collection in a tempdir (so the app may save freely without mutating the committed fixture); a fixed
-# 120x40 virtual terminal; TEXTUAL_ANIMATIONS=none; NO network is ever touched (the carpet NEVER sends
-# a request — no ctrl+j). Every golden was recomputed from the live library's actual output.
+# 120x40 virtual terminal; TEXTUAL_ANIMATIONS=none. HTTP requests go only to a local loopback server.
 #
 # Emits `POSTING_RESULT ok=<N> fail=<F>` and, only when F==0, `POSTING_DONE`.
 
 import asyncio
 import importlib
 import importlib.metadata as _md
+import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
+from http import HTTPStatus
+from urllib.parse import urlsplit
 
 # --- isolate posting's on-disk state BEFORE importing it: a fresh empty XDG tree + a deterministic
 # --- user@host header make the run fully repeatable and identical on every build host / arch. ---
@@ -55,6 +52,7 @@ os.environ["HOME"] = _STATE
 os.environ["TEXTUAL_ANIMATIONS"] = "none"
 os.environ["NO_COLOR"] = "1"
 os.environ["TERM"] = "dumb"
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
 # getpass.getuser() reads these; posting's header reads POSTING_HEADING__HOSTNAME (pydantic-settings).
 for _k in ("USER", "LOGNAME", "LNAME", "USERNAME"):
     os.environ[_k] = "posting"
@@ -70,13 +68,14 @@ os.environ["POSTING_HEADING__HOSTNAME"] = "starry"
 # is pointless in a deterministic headless test, so we turn all three off via posting's own settings
 # (env prefix `posting_`). This removes the three watcher workers AND their AnyIO threads entirely
 # (verified: threads drop to just MainThread, watchfiles is never imported), so posting settles on
-# target. (HOST is unaffected: the same 171 assertions still pass, byte-for-byte deterministic.)
+# target.
 os.environ["POSTING_WATCH_ENV_FILES"] = "false"
 os.environ["POSTING_WATCH_COLLECTION_FILES"] = "false"
 os.environ["POSTING_WATCH_THEMES"] = "false"
 
 from pathlib import Path
 
+import h11
 import tree_sitter
 import textual.pilot as _pilot_mod
 from textual._tree_sitter import TREE_SITTER, get_language
@@ -93,8 +92,7 @@ from textual.widgets.text_area import SyntaxAwareDocument
 # (it assumes normal desktop CPU speed), NOT a posting logic error and NOT the carpet doing anything
 # wrong. We raise the ceiling (env-overridable via PYTUI_SCREEN_TIMEOUT, default 900s) so the SAME
 # real waits are allowed to COMPLETE instead of being aborted early. On the fast host these waits
-# finish in milliseconds, so the larger ceiling is never approached — host behaviour is unchanged
-# (verified: the full 171-assertion run still passes and stays byte-for-byte deterministic). This is
+# finish in milliseconds, so the larger ceiling is never approached. This is
 # the ONLY internal textual timeout that raises: wait_for_idle() is a bounded (<=1s) no-raise loop,
 # animations are disabled (TEXTUAL_ANIMATIONS=none), and App.CLOSE_TIMEOUT is unused in textual 6.1.0.
 _SCREEN_TIMEOUT = float(os.environ.get("PYTUI_SCREEN_TIMEOUT", "900"))
@@ -111,7 +109,7 @@ _pilot_mod.Pilot._wait_for_screen = _wait_for_screen_slowcpu
 
 import posting
 from posting.__main__ import make_posting
-from posting.collection import Collection, RequestModel
+from posting.collection import Collection, RequestModel, load_request_from_yaml
 from posting.widgets.collection.browser import CollectionTree
 from posting.widgets.request.request_editor import RequestEditorTabbedContent
 from posting.widgets.request.request_body import RequestBodyEditor
@@ -122,7 +120,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE_SRC = os.path.join(HERE, "posting-collection")
 WIDTH, HEIGHT = 120, 40
 
-# The 16 tree-sitter grammars textual[syntax] bundles for TextArea highlighting (posting deps).
+# Pinned tree-sitter grammars for TextArea highlighting (posting deps).
 GRAMMARS = ["bash", "css", "go", "html", "java", "javascript", "json", "markdown",
             "python", "regex", "rust", "sql", "toml", "xml", "yaml"]
 
@@ -215,6 +213,79 @@ def frame(app, label, objs=None):
 async def settle(pilot, n=1):
     for _ in range(n):
         await pilot.pause()
+
+
+async def serve_once(listener, status, reply):
+    """Capture a complete HTTP request, including bodies split across TCP reads."""
+    loop = asyncio.get_running_loop()
+    client, _ = await loop.sock_accept(listener)
+    with client:
+        http = h11.Connection(h11.SERVER)
+        body = bytearray()
+        while True:
+            event = http.next_event()
+            if event is h11.NEED_DATA:
+                http.receive_data(await loop.sock_recv(client, 4096))
+            elif isinstance(event, h11.Request):
+                request = event
+            elif isinstance(event, h11.Data):
+                body.extend(event.data)
+            elif isinstance(event, h11.EndOfMessage):
+                break
+            else:
+                raise RuntimeError(f"unexpected HTTP event: {event!r}")
+
+        # Close after receiving the full request to simulate a lost response.
+        if status is None:
+            return request, body
+
+        payload = reply.encode()
+        headers = [("Content-Type", "text/plain"), ("Content-Length", str(len(payload)))]
+        response = h11.Response(status_code=status, reason=HTTPStatus(status).phrase, headers=headers)
+        data = http.send(response) + http.send(h11.Data(data=payload)) + http.send(h11.EndOfMessage())
+        await loop.sock_sendall(client, data)
+        return request, body
+
+
+async def send_loopback(app, pilot, url, method, target, status, reply, *, retry=False):
+    """Send via Posting, optionally retrying a disconnect at the same URL."""
+    label = f"{method} {target}"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.setblocking(False)
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        url.value = f"http://127.0.0.1:{port}{urlsplit(url.value).path}"
+        url.focus()
+        await settle(pilot)
+
+        async def send(response_status):
+            try:
+                async with asyncio.timeout(_SCREEN_TIMEOUT), asyncio.TaskGroup() as tasks:
+                    exchange = tasks.create_task(serve_once(listener, response_status, reply))
+                    await pilot.press("ctrl+j")
+                    await app.workers.wait_for_complete()
+                    if url.has_class("error") and not exchange.done():
+                        raise RuntimeError(f"Posting could not send {label}")
+            except TimeoutError as exc:
+                raise TimeoutError(f"Posting timed out sending {label}") from exc
+            request, body = exchange.result()
+            eq((request.method, request.target), (method.encode(), target.encode()), f"{label}: request line")
+            await settle(pilot)
+            return dict(request.headers), body
+
+        if retry:
+            # Editing the URL would clear the error itself, masking a broken retry.
+            await send(None)
+            check(url.has_class("error"), f"{label}: disconnect marks the URL as failed")
+        headers, body = await send(status)
+        check(not url.has_class("error"), f"{label}: response clears the URL error")
+    rendered = obj_blob(frame(app, "response." + label))
+    title = f"Response {status} {HTTPStatus(status).phrase}"
+    check(title in " ".join(rendered.split()), f"{label}: {title} shown in response title")
+    eq(app.screen.query_one("ResponseTextArea").text, reply, f"{label}: response replaces previous body")
+    check(reply in rendered, f"{label}: server response body displayed")
+    return headers, body
 
 
 async def roundtrip_overlay(app, pilot, open_keys, close_keys, screen_name, label):
@@ -393,20 +464,28 @@ async def test_boot_and_soak():
         await settle(pilot)
         frame(app, "tree.nav")
 
-        # ---------- open representative requests (GET + POST; headers + body). create-user is opened
-        # LAST and stays open through the tab + body sections below (no re-open needed). ----------
+        # Open representative requests, keeping create-user open for the tab and body checks.
         nodes = {getattr(n, "data").name: n for n in ct.walk_nodes()
                  if isinstance(getattr(n, "data", None), RequestModel)}
-        expect = [
-            ("health", ("GET", "http://api.local/health")),
-            ("create-user", ("POST", "http://api.local/users")),
-        ]
-        for name, (want_method, want_url) in expect:
+
+        async def open_request(name, method, path):
             ct.select_node(nodes[name])
             await settle(pilot, 2)
-            eq(url.value, want_url, "opening %r loads its URL into the bar" % name)
-            eq(ms.value, want_method, "opening %r loads its method (%s)" % (name, want_method))
+            eq(url.value, "http://api.local" + path, "opening %r loads its URL into the bar" % name)
+            eq(ms.value, method, "opening %r loads its method (%s)" % (name, method))
             frame(app, "open.%s" % name)
+
+        for name, path, status, reply in (
+            ("health", "/health", 200, "service-ready"),
+            ("get-user", "/users/42", 404, "user-not-found"),
+        ):
+            await open_request(name, "GET", path)
+            headers, data = await send_loopback(app, pilot, url, "GET", path, status, reply)
+            eq(data, b"", f"GET {path}: no request body")
+            if name == "get-user":
+                eq(headers.get(b"accept"), b"application/json", "user lookup accepts JSON")
+
+        await open_request("create-user", "POST", "/users")
         # create-user is now open on the (default) Headers tab -> its Content-Type header is rendered
         objs = frame(app, "headers.shown")
         check(obj_row_with(objs, "Content-Type") is not None or "Content-Type" in obj_blob(objs),
@@ -424,7 +503,6 @@ async def test_boot_and_soak():
         frame(app, "tab.back")
 
         # ---------- body TextArea + live tree-sitter parse (hard asserts, concentrated here) ----------
-        # create-user (json body) is still the open request from the opens loop above; just switch tab.
         rc.active = "body-pane"
         await settle(pilot)
         body = app.screen.query_one(RequestBodyEditor)
@@ -440,14 +518,23 @@ async def test_boot_and_soak():
         # a single real edit re-triggers a full tree-sitter reparse; assert the tree stays valid
         ta.focus()
         await settle(pilot)
-        ta.move_cursor(ta.document.end)
-        ta.insert('\n{"extra": [true, false, null, 3.14]}\n')
+        ta.insert('\n  "extra": [true, false, null, 3.14],', location=(0, 1))
         await settle(pilot)
         check("extra" in ta.text, "editing inserted new JSON content into the body")
         tree2 = ta.document._syntax_tree
-        check(tree2 is not None and tree2.root_node.type == "document",
-              "tree-sitter re-parsed the edited body (root still a json document)")
+        check(tree2 is not None and tree2.root_node.type == "document" and not tree2.root_node.has_error,
+              "tree-sitter re-parsed the edited body as valid JSON")
         frame(app, "body.edited")
+
+        # The POST must carry the live editor contents, including the unsaved change.
+        async def send_user(reply):
+            headers, data = await send_loopback(app, pilot, url, "POST", "/users", 201, reply)
+            eq(headers.get(b"content-type"), b"application/json", f"{reply}: JSON content type")
+            eq(json.loads(data), {"name": "Ada Lovelace", "age": 36, "roles": ["admin", "user"],
+                                  "active": True, "extra": [True, False, None, 3.14]},
+               f"{reply}: complete edited JSON on the wire")
+
+        await send_user("created-user-42")
 
         # ---------- overlay round-trips: each must restore the base frame byte-for-byte ----------
         await roundtrip_overlay(app, pilot, ["ctrl+shift+p"], ["escape"], "CommandPalette", "req-search")
@@ -496,6 +583,25 @@ async def test_boot_and_soak():
         await pilot.press("ctrl+m")
         await settle(pilot)
         frame(app, "expand.off")
+
+        # Save in the disposable collection, then replace the editor contents.
+        saved_path = nodes["create-user"].data.path
+        saved_url = url.value
+        url.focus()
+        await pilot.press("ctrl+s")
+        await settle(pilot)
+        await open_request("list-users", "GET", "/users")
+        headers, data = await send_loopback(
+            app, pilot, url, "GET", "/users?page=1&limit=20", 200, "users-page-1", retry=True
+        )
+        eq(headers.get(b"x-trace-id"), b"carpet-0001", "pagination preserves the custom header")
+        eq(data, b"", "switching to GET drops the previous JSON body")
+
+        # Read the YAML afresh. Selecting the original tree node would reuse its cached model.
+        app.screen.load_request_model(load_request_from_yaml(str(saved_path)))
+        await settle(pilot)
+        eq(url.value, saved_url, "reloaded request restores the saved URL")
+        await send_user("reloaded-user-42")
 
         check(_steps >= 24, "long soak executed at least 24 asserted render frames (got %d)" % _steps)
 

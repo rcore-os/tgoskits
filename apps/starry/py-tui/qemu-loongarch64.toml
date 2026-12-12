@@ -14,4 +14,4 @@ timeout = 18000
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
 shell_cmd = "sh /usr/bin/run-pytui.sh"
-success_regex = ['(?m)^PY_TUI_OK=6/6', '(?m)^TEST PASSED\s*$']
+success_regex = ['(?m)^PY_TUI_OK=8/8\s*$', '(?m)^TEST PASSED\s*$']

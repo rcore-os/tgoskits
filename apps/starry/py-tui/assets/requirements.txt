@@ -5,11 +5,11 @@
 # with:  pip install --require-hashes --no-deps -r assets/requirements.txt --target <overlay>/opt/pytui
 #
 # NO wheels are committed to the repository. Every entry pins an exact version + its PyPI
-# sha256 so the install is byte-reproducible across the four target arches; because all eleven
+# sha256 so the install is byte-reproducible across the four target arches; because all
 # wheels are py3-none-any (pure Python) the resulting site-packages tree is architecture-
 # independent and therefore identical for x86_64 / aarch64 / riscv64 / loongarch64.
 #
-# Closure = textual + casca + rich + their transitive pure-Python runtime deps. textual's
+# ScienceCalc and spark-tudu share the framework tests' Textual and Rich versions. Textual's
 # optional [syntax] extra (tree-sitter, a C-extension) is intentionally NOT included: it is only
 # needed for TextArea syntax highlighting and would break the pure-Python / arch-independent model.
 # casca has zero required runtime dependencies (all of its Requires-Dist are optional extras).
@@ -18,6 +18,10 @@ textual==8.2.8 \
     --hash=sha256:267375fd402dc8d981457212efa71f0e3365fd17bba144ba9bb3ed7563cb374a
 casca==1.0.4 \
     --hash=sha256:90b4946493ba6052f42d0d7d5f24f271a1978da1bd8d6fe0d3cc63ee6bd19d72
+science-calc==0.1.2 \
+    --hash=sha256:f1ce857801d38967ccdc7663f09618028ed55a93edb1fd95e812b1c43ee7fd3b
+spark-tudu==0.1.2 \
+    --hash=sha256:dbfb923ec76cd5bdf1cc6c42f635adc7adcad7eba853c48d2b070c038c01b437
 rich==15.0.0 \
     --hash=sha256:33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb
 markdown-it-py==4.2.0 \
