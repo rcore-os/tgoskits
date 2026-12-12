@@ -198,10 +198,24 @@ impl GuestContext {
         }
         let period = self.gcsr_tcfg & !3;
         let periodic = self.gcsr_tcfg & 2 != 0;
-        // An expired one-shot retains the all-ones TVAL sentinel even after
-        // its interrupt has been acknowledged; it must never be re-armed.
-        if !periodic && self.gcsr_tval > period {
-            return;
+        if self.gcsr_tval > period {
+            // QEMU-LVZ can sample (deadline - now) after expiry but before
+            // its timer callback posts TI. A wrapped sample exceeds the
+            // physical counter width. Keep both forms of the architectural
+            // all-ones sentinel intact, including after acknowledgment.
+            if self.gcsr_tval != usize::MAX
+                && self.gcsr_tval.ilog2() as usize
+                    >= loongArch64::register::prcfg1::read().timer_bits()
+            {
+                self.gcsr_tval = 0;
+                if !periodic {
+                    // Match the one-shot callback. Restoring an enabled zero
+                    // TVAL would start the full interval again on QEMU-LVZ.
+                    self.gcsr_tcfg &= !1;
+                }
+            } else if !periodic {
+                return;
+            }
         }
         if elapsed < self.gcsr_tval as u64 {
             self.gcsr_tval -= elapsed as usize;
