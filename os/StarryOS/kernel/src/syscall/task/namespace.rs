@@ -1,5 +1,4 @@
 use alloc::sync::Arc;
-use core::ops::DerefMut;
 
 use ax_fs_ng::{FS_CONTEXT, FsContextScope, exclusive_fs_context};
 use linux_raw_sys::general::{
@@ -9,9 +8,8 @@ use linux_raw_sys::general::{
 
 use crate::{
     StarryError,
-    file::{FD_TABLE, FileTable, NsFd, PidFd, get_file_like},
+    file::{FD_TABLE, FileTableScope, NsFd, PidFd, get_file_like, prepare_private_file_table},
     namespace::NsProxy,
-    sync::RawSpinRwLock,
     task::{ProcessNamespaceUpdate, Thread},
 };
 
@@ -48,10 +46,8 @@ fn join_mount_namespace(
     Ok(())
 }
 
-type SharedFileTable = Arc<RawSpinRwLock<FileTable>>;
-
 struct PreparedUnshare {
-    file_table: Option<SharedFileTable>,
+    file_table: Option<FileTableScope>,
     fs_context: Option<FsContextScope>,
     nsproxy: Option<NsProxy>,
 }
@@ -62,11 +58,11 @@ impl PreparedUnshare {
         thread: &Thread,
         namespace_update: Option<&ProcessNamespaceUpdate<'_>>,
     ) -> crate::StarryResult<Self> {
-        let file_table = (flags & CLONE_FILES != 0).then(|| {
-            Arc::new(RawSpinRwLock::new(
-                crate::file::current_fd_table().read().clone(),
-            ))
-        });
+        let file_table = if flags & CLONE_FILES != 0 {
+            prepare_private_file_table(None)?
+        } else {
+            None
+        };
 
         let mut nsproxy = namespace_update
             .map(ProcessNamespaceUpdate::snapshot)
@@ -117,24 +113,32 @@ impl PreparedUnshare {
             nsproxy,
         } = self;
 
-        let file_table = file_table.map(crate::file::new_file_table_scope);
-        if file_table.is_some() || fs_context.is_some() {
-            let retired = thread.with_current_scope_mut(|scope| {
+        let (retired_files, retired_fs) = if file_table.is_some() || fs_context.is_some() {
+            thread.with_current_scope_mut(|scope| {
                 let files = file_table.map(|replacement| {
-                    core::mem::replace(FD_TABLE.scope_mut(scope).deref_mut(), replacement)
+                    FD_TABLE
+                        .scope_mut(scope)
+                        .replace(replacement)
+                        .expect("live task has no fd table")
                 });
                 let fs =
                     fs_context.map(|replacement| FS_CONTEXT.scope_mut(scope).replace(replacement));
                 (files, fs)
-            });
-            // Releasing files or the last filesystem reference can perform I/O.
-            drop(retired);
-        }
+            })
+        } else {
+            (None, None)
+        };
         match (nsproxy, namespace_update) {
             (Some(nsproxy), Some(update)) => update.publish(nsproxy),
             (None, None) => {}
             _ => unreachable!("namespace update token and replacement must agree"),
         }
+        // Retirement may perform I/O; neither the scope guard nor the
+        // namespace writer gate should be held while releasing these owners.
+        if let Some(files) = retired_files {
+            crate::file::release_file_table_scope(files);
+        }
+        drop(retired_fs);
     }
 }
 

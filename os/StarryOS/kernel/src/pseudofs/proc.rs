@@ -24,7 +24,7 @@ use kernel_elf_parser::{AuxEntry, AuxType};
 use zerocopy::IntoBytes;
 
 use crate::{
-    file::{FD_TABLE, FileLike, MountTableFormat, MountTableSource, NsFd, PidFd},
+    file::{FileLike, MountTableFormat, MountTableSource, NsFd, PidFd},
     mm::{MappingFileInfo, ProcessMemStats},
     pseudofs::{
         DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir,
@@ -1084,7 +1084,7 @@ impl ProcFdLink {
         if !Arc::ptr_eq(&task.as_thread().proc_data, &current.as_thread().proc_data) {
             return Ok(None);
         }
-        let table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let table = task.as_thread().fd_table().ok_or(VfsError::NotFound)?;
         let file = table.read().get(self.fd).map(|entry| entry.inner.clone());
         file.map(Some).ok_or(VfsError::NotFound)
     }
@@ -1103,7 +1103,9 @@ impl SimpleDirOps for ThreadFdDir {
             Ok(None) => return Box::new(iter::empty()),
             Err(error) => panic!("procfs fd directory has an invalid user extension: {error}"),
         };
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let Some(fd_table) = task.as_thread().fd_table() else {
+            return Box::new(iter::empty());
+        };
         let ids = fd_table
             .read()
             .ids()
@@ -1116,7 +1118,7 @@ impl SimpleDirOps for ThreadFdDir {
         let fs = self.fs.clone();
         let task = require_proc_task(&self.task)?;
         let fd = name.parse::<usize>().map_err(|_| VfsError::NotFound)?;
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let fd_table = task.as_thread().fd_table().ok_or(VfsError::NotFound)?;
         let path = fd_table
             .read()
             .get(fd)
@@ -1149,7 +1151,9 @@ impl SimpleDirOps for ThreadFdInfoDir {
             Ok(None) => return Box::new(iter::empty()),
             Err(error) => panic!("procfs fdinfo directory has an invalid user extension: {error}"),
         };
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let Some(fd_table) = task.as_thread().fd_table() else {
+            return Box::new(iter::empty());
+        };
         let ids = fd_table
             .read()
             .ids()
@@ -1162,7 +1166,7 @@ impl SimpleDirOps for ThreadFdInfoDir {
         let fs = self.fs.clone();
         let task = require_proc_task(&self.task)?;
         let fd = name.parse::<u32>().map_err(|_| VfsError::NotFound)?;
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let fd_table = task.as_thread().fd_table().ok_or(VfsError::NotFound)?;
         let pidfd = fd_table
             .read()
             .get(fd as _)
@@ -2299,7 +2303,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
             );
             fs_sys.add(
                 "nr_open",
-                SimpleFile::new_regular(fs.clone(), || Ok("1048576\n")),
+                SimpleFile::new_regular(fs.clone(), || Ok(format!("{}\n", crate::task::NR_OPEN))),
             );
             // /proc/sys/fs/mqueue/{queues_max,msg_max,msgsize_max,
             // msg_default,msgsize_default} — the writable POSIX message-queue

@@ -852,6 +852,10 @@ impl PidIdentity {
         )
     }
 
+    pub(super) fn runtime_task_is_reserved(&self) -> bool {
+        matches!(self.state.lock_irqsave().runtime, RuntimeTaskLink::Reserved)
+    }
+
     pub fn attach_task(&self, task: &UserTaskRef) {
         let mut state = self.state.lock_irqsave();
         assert_eq!(state.publication, PidIdentityPublication::Published);

@@ -2,7 +2,7 @@ use alloc::{format, sync::Arc};
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
-    ops::{ControlFlow, DerefMut},
+    ops::ControlFlow,
 };
 
 use ax_fs_ng::vfs::{OpenOptions, OpenResult};
@@ -16,12 +16,11 @@ use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
-        Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, MountTableSource,
-        NsFd, Pipe, add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs_snapshot,
+        Directory, File, FileLike, MountTableFile, MountTableSource, NsFd, Pipe, add_file_like,
+        close_file_like, get_file_like, memfd::Memfd, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
     pseudofs::{dev::tty, proc::ProcFdLink},
-    sync::RawSpinRwLock,
 };
 
 /// Convert open flags to [`OpenOptions`].
@@ -536,43 +535,51 @@ pub fn sys_close_range(
     }
     let flags = CloseRangeFlags::from_bits(flags).ok_or(StarryError::InvalidInput)?;
     debug!("sys_close_range <= fds: [{first}, {last}], flags: {flags:?}");
-    if flags.contains(CloseRangeFlags::UNSHARE) {
-        let curr = current;
-        let new_files = Arc::new(RawSpinRwLock::new(
-            crate::file::current_fd_table().read().clone(),
-        ));
-        let retired = curr.as_thread().with_current_scope_mut(|scope| {
-            core::mem::replace(
-                FD_TABLE.scope_mut(scope).deref_mut(),
-                crate::file::new_file_table_scope(new_files),
-            )
-        });
-        // Releasing the last reference to the old table can close files.
-        drop(retired);
-    }
-
     let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
-    let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-    // Collect closed fds and defer `release_locks_on_close` until after the
-    // table write lock is dropped. `release_locks_on_close()` walks every fd
-    // table through `fd_tables_contain_file()` (which acquires `FD_TABLE`),
-    // so running it under the write guard self-deadlocks on the first closed
-    // fd — every `dup2()`/`dup3()` that replaces an open fd (shell pipeline
-    // setup) hangs. Mirrors the `close_all_fds` / execve CLOEXEC pattern.
-    let mut closing = alloc::vec::Vec::new();
-    if let Some(max_index) = fd_table.last_id() {
-        for fd in first..=last.min(max_index as u32) {
-            if cloexec {
-                let _ = fd_table.set_cloexec(fd as _, true);
-            } else if let Some(f) = fd_table.remove(fd as _) {
-                closing.push(f);
-            }
+    let end = last as usize;
+    // In close mode, leave the closing range out of a replacement table.
+    let exclude = (!cloexec).then_some((first as usize, end));
+    if flags.contains(CloseRangeFlags::UNSHARE)
+        && let Some(replacement) = crate::file::prepare_private_file_table(exclude)?
+    {
+        crate::file::replace_current_file_table(current.as_thread(), replacement);
+        if !cloexec {
+            return Ok(0);
         }
     }
-    drop(fd_table);
-    for f in closing {
-        crate::file::release_locks_on_close(f);
+
+    let current_fd_table = crate::file::current_fd_table();
+    if cloexec {
+        let mut fd_table = current_fd_table.write();
+        let mut cursor = first as usize;
+        while let Some(fd) = fd_table.next_installed_in_range(cursor, end) {
+            let _ = fd_table.set_cloexec(fd, true);
+            cursor = fd + 1;
+            if cursor > end {
+                break;
+            }
+        }
+    } else {
+        // Detach one descriptor at a time under the table lock and run
+        // `release_locks_on_close` outside it so no temporary Vec allocation
+        // or lock self-deadlock occurs under the write guard.
+        let mut cursor = first as usize;
+        loop {
+            let closing = {
+                let mut fd_table = current_fd_table.write();
+                let Some(fd) = fd_table.next_installed_in_range(cursor, end) else {
+                    break;
+                };
+                cursor = fd + 1;
+                fd_table.remove(fd)
+            };
+            if let Some(f) = closing {
+                crate::file::release_locks_on_close(f);
+            }
+            if cursor > end {
+                break;
+            }
+        }
     }
 
     Ok(0)
@@ -600,22 +607,8 @@ fn dup_fd_min(
     if min_fd as u64 >= max_nofile {
         return Err(StarryError::InvalidInput);
     }
-    // The table holds at most `AX_FILE_LIMIT` slots, so clamp the iteration
-    // bound instead of letting an unbounded RLIMIT_NOFILE wrap to a negative
-    // `i32` range.
-    let max_nofile = max_nofile.min(crate::task::AX_FILE_LIMIT as u64) as i32;
-    let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-    for candidate in min_fd..max_nofile {
-        let entry = FileDescriptor {
-            inner: f.clone(),
-            cloexec,
-        };
-        if fd_table.add_at(candidate as _, entry).is_ok() {
-            return Ok(candidate as isize);
-        }
-    }
-    Err(StarryError::TooManyOpenFiles)
+    let new_fd = crate::file::add_file_like_from(f, min_fd as usize, max_nofile, cloexec)?;
+    Ok(new_fd as isize)
 }
 
 pub fn sys_dup(old_fd: c_int) -> StarryResult<isize> {
@@ -647,9 +640,6 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
         return Err(StarryError::InvalidInput);
     }
 
-    let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-
     // Linux `ksys_dup3()` rejects a target at or above the soft
     // RLIMIT_NOFILE before installing the file, while `dup2(1, 1)` keeps
     // returning success through the equal-fd branch above.
@@ -657,20 +647,32 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
         .as_thread()
         .proc_data
         .rlimit_current(RLIMIT_NOFILE);
-    if new_fd as u64 >= max_nofile {
+    if new_fd < 0 || new_fd as u64 >= max_nofile || new_fd as usize >= crate::task::NR_OPEN {
         return Err(StarryError::BadFileDescriptor);
+    }
+
+    let current_fd_table = crate::file::current_fd_table();
+    // Validate `old_fd` before expanding the table so an invalid source cannot
+    // trigger a large backing-store allocation for a high `new_fd`.
+    if current_fd_table.read().get(old_fd as _).is_none() {
+        return Err(StarryError::BadFileDescriptor);
+    }
+    crate::file::ensure_fd_capacity(&current_fd_table, new_fd as usize)?;
+
+    let mut fd_table = current_fd_table.write();
+    if fd_table.get(old_fd as _).is_none() {
+        return Err(StarryError::BadFileDescriptor);
+    }
+    // Linux returns EBUSY when dup2/dup3 races an fd allocation that has
+    // reserved this number but has not installed its file yet.
+    if fd_table.is_reserved(new_fd as _) {
+        return Err(StarryError::ResourceBusy);
     }
     let mut f = fd_table
         .get(old_fd as _)
         .cloned()
         .ok_or(StarryError::BadFileDescriptor)?;
     f.cloexec = flags.contains(Dup3Flags::O_CLOEXEC);
-
-    // Linux returns EBUSY when dup2/dup3 races an fd allocation that has
-    // reserved this number but has not installed its file yet.
-    if fd_table.is_reserved(new_fd as _) {
-        return Err(StarryError::ResourceBusy);
-    }
 
     let prev = fd_table.remove(new_fd as _);
     fd_table
