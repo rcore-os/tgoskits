@@ -462,7 +462,7 @@ fn resumed_resize_with_background_commits_waits_for_the_commit() {
 
 /// Seals and commits the running transaction, and checkpoints the journal
 /// when it asks for that, as a background worker does.
-fn drive_journal_progress(mount: &mut TestMount) {
+pub(super) fn drive_journal_progress(mount: &mut TestMount) {
     let mut receipt = mount
         .prepare_writeback_progress_for_checkpoint()
         .unwrap()
@@ -493,7 +493,7 @@ fn assert_power_loss_keeps(mount: &mut TestMount, number: InodeNumber, original:
 
 /// Mounts a copy of what has reached the device, as after a power loss: the
 /// journal replays what was committed, and nothing else survives.
-fn power_loss(mount: &mut TestMount) -> TestMount {
+pub(super) fn power_loss(mount: &mut TestMount) -> TestMount {
     let blocks = 64 * 1024 * 1024 / BLOCK;
     let mut bytes = alloc::vec![0; (blocks * BLOCK) as usize];
     mount
