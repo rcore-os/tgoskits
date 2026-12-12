@@ -1055,6 +1055,15 @@ impl NodeOps for OverlayFile {
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self)
     }
+
+    /// Every mutating entry point (`write_at`, `append`, `set_len`,
+    /// `operate_range`, and `O_TRUNC` via `set_len`) routes through
+    /// `open_write(self.ensure_upper()?)`, so the inner upper `File` clears
+    /// set-id bits atomically under the upper inode's lock. Skipping the outer
+    /// RMW avoids racing with concurrent metadata updates on the upper inode.
+    fn clear_privs_override(&self) -> VfsResult<bool> {
+        Ok(true)
+    }
 }
 
 impl XattrOps for OverlayFile {
@@ -1104,13 +1113,11 @@ impl RegularFileOps for OverlayFile {
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        open_write(self.ensure_upper()?)?.backend()?.set_len(len)
+        open_write(self.ensure_upper()?)?.set_len(len)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {
-        open_write(self.ensure_upper()?)?
-            .backend()?
-            .operate_range(offset, len, operation)
+        open_write(self.ensure_upper()?)?.operate_range(offset, len, operation)
     }
 
     fn map_extents(
@@ -1124,5 +1131,158 @@ impl RegularFileOps for OverlayFile {
             .entry()
             .as_file()?
             .map_extents(offset, len, target, extent_limit)
+    }
+}
+
+#[cfg(all(test, feature = "memory", feature = "host-test"))]
+mod tests {
+    use core::time::Duration;
+    use std::sync::mpsc;
+
+    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+    use axfs_ng_vfs::Mountpoint;
+
+    use super::*;
+
+    fn build_overlay_root() -> Location {
+        let lower_fs = crate::memory::ramfs();
+        let lower_root = Mountpoint::new_root(&lower_fs).root_location();
+        let lower_file = lower_root
+            .create(
+                "target",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o6755), 0, 0),
+            )
+            .unwrap();
+        let initial = alloc::vec![b'x'; 4096];
+        lower_file
+            .entry()
+            .as_file()
+            .unwrap()
+            .write_at(&initial, 0)
+            .unwrap();
+        lower_file
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o6755)),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let upper_fs = crate::memory::tmpfs();
+        let upper_mount = Mountpoint::new_root(&upper_fs).root_location();
+        let upper_dir = upper_mount
+            .create(
+                "upper",
+                CreateSpec::Directory,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+            )
+            .unwrap();
+        let work_dir = upper_mount
+            .create(
+                "work",
+                CreateSpec::Directory,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+            )
+            .unwrap();
+
+        let overlay_fs = new_overlayfs(
+            ax_fs_ng::filesystem_domain(),
+            OverlayOptions {
+                lower_dirs: alloc::vec![lower_root],
+                upper_dir: Some(upper_dir),
+                work_dir: Some(work_dir),
+            },
+        )
+        .unwrap();
+        Mountpoint::new_root(&overlay_fs).root_location()
+    }
+
+    #[test]
+    fn overlay_set_len_operate_range_and_o_trunc_clear_setid() {
+        with_test_page_provider(true, |_| {
+            let root = build_overlay_root();
+            let loc = root.lookup_no_follow("target").unwrap();
+            let setid = NodePermission::from_bits_truncate(0o6755);
+            let cleared = 0o0755;
+
+            assert_eq!(loc.metadata().unwrap().mode.bits(), setid.bits());
+
+            // set_len must route through upper File::set_len and clear set-id.
+            open_write(loc.clone()).unwrap().set_len(2048).unwrap();
+            assert_eq!(loc.metadata().unwrap().mode.bits(), cleared);
+
+            // Re-arm and verify operate_range(PunchHole) clears set-id.
+            loc.update_metadata(MetadataUpdate {
+                mode: Some(setid),
+                ..Default::default()
+            })
+            .unwrap();
+            open_write(loc.clone())
+                .unwrap()
+                .operate_range(0, 512, FileRangeOperation::PunchHole)
+                .unwrap();
+            assert_eq!(loc.metadata().unwrap().mode.bits(), cleared);
+
+            // Re-arm and verify O_TRUNC clears set-id.
+            loc.update_metadata(MetadataUpdate {
+                mode: Some(setid),
+                ..Default::default()
+            })
+            .unwrap();
+            OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open_loc(loc.clone())
+                .unwrap();
+            assert_eq!(loc.metadata().unwrap().mode.bits(), cleared);
+        });
+    }
+
+    #[test]
+    fn overlay_concurrent_mutations_and_independent_lookup_metadata_updates_do_not_deadlock() {
+        with_test_page_provider(true, |_| {
+            let root = build_overlay_root();
+            let loc_mut = root.lookup_no_follow("target").unwrap();
+            let loc_meta = root.lookup_no_follow("target").unwrap();
+
+            let (done_tx, done_rx) = mpsc::channel();
+            let tx1 = done_tx.clone();
+            let writer = std::thread::spawn(move || {
+                for i in 0..32u64 {
+                    let file = open_write(loc_mut.clone()).unwrap();
+                    file.write_at(&b"overlay-data"[..], 0).unwrap();
+                    file.set_len(128 + i).unwrap();
+                    file.operate_range(0, 64, FileRangeOperation::PunchHole)
+                        .unwrap();
+                    OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open_loc(loc_mut.clone())
+                        .unwrap();
+                }
+                tx1.send("writer").unwrap();
+            });
+            let metadata_updater = std::thread::spawn(move || {
+                for _ in 0..64 {
+                    loc_meta
+                        .update_metadata(MetadataUpdate {
+                            mode: Some(NodePermission::from_bits_truncate(0o6755)),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
+                done_tx.send("metadata").unwrap();
+            });
+
+            let first = done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("overlay concurrent mutation/update_metadata deadlocked");
+            let second = done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("overlay concurrent mutation/update_metadata deadlocked");
+            assert_ne!(first, second);
+            writer.join().unwrap();
+            metadata_updater.join().unwrap();
+        });
     }
 }

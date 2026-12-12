@@ -858,59 +858,64 @@ pub fn sys_fchownat(
     let loc = resolve_at(dirfd, path.as_deref(), flags)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
-    let meta = loc.metadata()?;
-
     let cred = current.as_thread().cred();
 
-    // Permission checks following Linux semantics:
-    // - Changing the file owner (uid) requires CAP_CHOWN.
-    // - Changing the file group (gid) without CAP_CHOWN is allowed only if
-    //   the caller owns the file and the target group is one the caller
-    //   belongs to.
-    let changing_owner = uid != -1 && uid as u32 != meta.uid;
-    let changing_group = gid != -1 && gid as u32 != meta.gid;
+    loc.with_inode_lock(|guard| {
+        let meta = loc.metadata()?;
 
-    if changing_owner && !cred.has_cap_chown() {
-        return Err(StarryError::OperationNotPermitted);
-    }
+        // Permission checks following Linux semantics:
+        // - Changing the file owner (uid) requires CAP_CHOWN.
+        // - Changing the file group (gid) without CAP_CHOWN is allowed only if
+        //   the caller owns the file and the target group is one the caller
+        //   belongs to.
+        let changing_owner = uid != -1 && uid as u32 != meta.uid;
+        let changing_group = gid != -1 && gid as u32 != meta.gid;
 
-    if changing_group && !cred.has_cap_chown() {
-        // Non-root: must own the file and target group must be in our groups.
-        if cred.fsuid != meta.uid {
+        if changing_owner && !cred.has_cap_chown() {
             return Err(StarryError::OperationNotPermitted);
         }
-        if !cred.in_group(gid as u32) {
-            return Err(StarryError::OperationNotPermitted);
+
+        if changing_group && !cred.has_cap_chown() {
+            // Non-root: must own the file and target group must be in our groups.
+            if cred.fsuid != meta.uid {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            if !cred.in_group(gid as u32) {
+                return Err(StarryError::OperationNotPermitted);
+            }
         }
-    }
 
-    let mut mode = meta.mode;
-    // Linux chown_common() semantics for clearing setuid/setgid on
-    // non-directory files:
-    //   - ATTR_KILL_SUID is set unconditionally for all non-dir chown,
-    //     regardless of whether uid/gid participates (i.e. even chown
-    //     with -1/-1 clears SUID).
-    //   - After SUID clearing adds ATTR_MODE to ia_valid, notify_change()
-    //     calls should_remove_sgid() which strips SGID on non-directory
-    //     files only when GROUP_EXEC (S_IXGRP) is set.
-    // Directories preserve SETGID (used for new-file group inheritance).
-    let is_dir = meta.node_type == NodeType::Directory;
+        let mut mode = meta.mode;
+        // Linux chown_common() semantics for clearing setuid/setgid on
+        // non-directory files:
+        //   - ATTR_KILL_SUID is set unconditionally for all non-dir chown,
+        //     regardless of whether uid/gid participates (i.e. even chown
+        //     with -1/-1 clears SUID).
+        //   - After SUID clearing adds ATTR_MODE to ia_valid, notify_change()
+        //     calls should_remove_sgid() which strips SGID on non-directory
+        //     files only when GROUP_EXEC (S_IXGRP) is set.
+        // Directories preserve SETGID (used for new-file group inheritance).
+        let is_dir = meta.node_type == NodeType::Directory;
 
-    if !is_dir {
-        mode.remove(NodePermission::SET_UID);
-        if mode.contains(NodePermission::GROUP_EXEC) {
-            mode.remove(NodePermission::SET_GID);
+        if !is_dir {
+            mode.remove(NodePermission::SET_UID);
+            if mode.contains(NodePermission::GROUP_EXEC) {
+                mode.remove(NodePermission::SET_GID);
+            }
         }
-    }
 
-    let uid = if uid == -1 { meta.uid } else { uid as _ };
-    let gid = if gid == -1 { meta.gid } else { gid as _ };
-    loc.update_metadata(MetadataUpdate {
-        owner: Some((uid, gid)),
-        mode: Some(mode),
-        ..Default::default()
-    })?;
-    Ok(0)
+        let uid = if uid == -1 { meta.uid } else { uid as _ };
+        let gid = if gid == -1 { meta.gid } else { gid as _ };
+        loc.update_metadata_locked(
+            guard,
+            MetadataUpdate {
+                owner: Some((uid, gid)),
+                mode: Some(mode),
+                ..Default::default()
+            },
+        )?;
+        Ok(0)
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -972,18 +977,23 @@ pub fn sys_fchmodat(
 
     // Only the file owner or a process with CAP_FOWNER may change mode bits.
     let cred = current.as_thread().cred();
-    if !cred.has_cap_fowner() {
-        let meta = loc.metadata()?;
-        if cred.fsuid != meta.uid {
-            return Err(StarryError::OperationNotPermitted);
+    loc.with_inode_lock(|guard| {
+        if !cred.has_cap_fowner() {
+            let meta = loc.metadata()?;
+            if cred.fsuid != meta.uid {
+                return Err(StarryError::OperationNotPermitted);
+            }
         }
-    }
 
-    loc.update_metadata(MetadataUpdate {
-        mode: Some(NodePermission::from_bits_truncate(mode as u16)),
-        ..Default::default()
-    })?;
-    Ok(0)
+        loc.update_metadata_locked(
+            guard,
+            MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(mode as u16)),
+                ..Default::default()
+            },
+        )?;
+        Ok(0)
+    })
 }
 
 #[cfg(target_arch = "x86_64")]

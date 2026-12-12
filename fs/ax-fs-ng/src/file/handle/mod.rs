@@ -3,8 +3,9 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
-    AtimePolicy, FileExtentMap, FileExtentTarget, FileRangeOperation, Location, MetadataUpdate,
-    NodeFlags, NodePermission, NodeType, PreallocationMode, VfsError, VfsResult, path::Path,
+    AtimePolicy, FileExtentMap, FileExtentTarget, FileRangeOperation, InodeMetadataGuard, Location,
+    MetadataUpdate, NodeFlags, NodePermission, NodeType, PreallocationMode, VfsError, VfsResult,
+    path::Path,
 };
 use axpoll::{IoEvents, Pollable};
 
@@ -27,8 +28,15 @@ pub struct File {
 
 const RELATIME_UPDATE_SECONDS: u64 = 24 * 60 * 60;
 
-/// Clears `S_ISUID` and executable `S_ISGID` before content modification on regular files.
-pub(crate) fn clear_file_privs(location: &Location) -> VfsResult<()> {
+/// Clears `S_ISUID` and executable `S_ISGID` before content modification on regular files
+/// while holding the inode lock.
+pub(crate) fn clear_file_privs_locked(
+    location: &Location,
+    guard: &InodeMetadataGuard<'_>,
+) -> VfsResult<()> {
+    if location.entry().clear_privs_override()? {
+        return Ok(());
+    }
     if location.node_type() != NodeType::RegularFile {
         return Ok(());
     }
@@ -39,23 +47,40 @@ pub(crate) fn clear_file_privs(location: &Location) -> VfsResult<()> {
         updated.remove(NodePermission::SET_GID);
     }
     if updated.bits() != meta.mode.bits() {
-        location.update_metadata(MetadataUpdate {
-            mode: Some(updated),
-            ..Default::default()
-        })?;
+        location.update_metadata_locked(
+            guard,
+            MetadataUpdate {
+                mode: Some(updated),
+                ..Default::default()
+            },
+        )?;
     }
     Ok(())
 }
 
-/// Updates `mtime` after a logical content modification.
-pub(crate) fn touch_file_modified_time(location: &Location) {
+/// Updates `mtime` after a logical content modification while holding the inode lock.
+pub(crate) fn touch_file_modified_time_locked(location: &Location, guard: &InodeMetadataGuard<'_>) {
     if location.is_readonly() {
         return;
     }
-    if let Err(err) = location.update_metadata(MetadataUpdate {
-        mtime: Some(crate::os::wall_time()),
-        ..Default::default()
-    }) {
+    if let Err(err) = location.update_metadata_locked(
+        guard,
+        MetadataUpdate {
+            mtime: Some(crate::os::wall_time()),
+            ..Default::default()
+        },
+    ) {
+        warn!("Failed to update file modification metadata: {err:?}");
+    }
+}
+
+/// Updates `mtime` without acquiring the inode lock (for non-regular files and
+/// mmap write-fault dirtying).
+pub(crate) fn touch_file_modified_time_unlocked(location: &Location) {
+    if location.is_readonly() {
+        return;
+    }
+    if let Err(err) = location.touch_mtime(crate::os::wall_time()) {
         warn!("Failed to update file modification metadata: {err:?}");
     }
 }
@@ -209,10 +234,6 @@ impl File {
         self.touch_atime_at(crate::os::wall_time());
     }
 
-    fn touch_modified(&self) {
-        touch_file_modified_time(self.inner.location());
-    }
-
     /// Reads a number of bytes starting from a given offset.
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         let requested = !dst.is_full();
@@ -226,23 +247,39 @@ impl File {
     /// Writes a number of bytes starting from a given offset.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         let file = self.access(FileFlags::WRITE)?;
-        if !src.is_empty() {
-            clear_file_privs(file.location())?;
+        if file.location().node_type() == NodeType::RegularFile && !src.is_empty() {
+            file.location().with_inode_lock(|guard| {
+                clear_file_privs_locked(file.location(), guard)?;
+                let written = file.write_at(src, offset)?;
+                if written > 0 {
+                    touch_file_modified_time_locked(file.location(), guard);
+                }
+                Ok(written)
+            })
+        } else {
+            let written = file.write_at(src, offset)?;
+            if written > 0 {
+                touch_file_modified_time_unlocked(file.location());
+            }
+            Ok(written)
         }
-        let written = file.write_at(src, offset)?;
-        if written > 0 {
-            self.touch_modified();
-        }
-        Ok(written)
     }
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         let file = self.access(FileFlags::WRITE)?;
-        clear_file_privs(file.location())?;
-        file.set_len(len)?;
-        self.touch_modified();
-        Ok(())
+        if file.location().node_type() == NodeType::RegularFile {
+            file.location().with_inode_lock(|guard| {
+                clear_file_privs_locked(file.location(), guard)?;
+                file.set_len(len)?;
+                touch_file_modified_time_locked(file.location(), guard);
+                Ok(())
+            })
+        } else {
+            file.set_len(len)?;
+            touch_file_modified_time_unlocked(file.location());
+            Ok(())
+        }
     }
 
     /// Reserves backing storage for a byte range.
@@ -258,10 +295,18 @@ impl File {
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
         let file = self.access(FileFlags::WRITE)?;
-        clear_file_privs(file.location())?;
-        file.operate_range(offset, len, operation)?;
-        self.touch_modified();
-        Ok(())
+        if file.location().node_type() == NodeType::RegularFile {
+            file.location().with_inode_lock(|guard| {
+                clear_file_privs_locked(file.location(), guard)?;
+                file.operate_range(offset, len, operation)?;
+                touch_file_modified_time_locked(file.location(), guard);
+                Ok(())
+            })
+        } else {
+            file.operate_range(offset, len, operation)?;
+            touch_file_modified_time_unlocked(file.location());
+            Ok(())
+        }
     }
 
     /// Queries allocated file-to-device mappings without changing file state.
@@ -312,15 +357,25 @@ impl File {
             if !self.location().node_type().is_device()
                 && let Ok(f) = self.access(FileFlags::APPEND)
             {
-                if !src.is_empty() {
-                    clear_file_privs(f.location()).map_err(vfs_error_to_io_error)?;
+                if f.location().node_type() == NodeType::RegularFile && !src.is_empty() {
+                    f.location().with_inode_lock(|guard| {
+                        clear_file_privs_locked(f.location(), guard)
+                            .map_err(vfs_error_to_io_error)?;
+                        let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+                        if written != 0 {
+                            *pos = new_size;
+                            touch_file_modified_time_locked(f.location(), guard);
+                        }
+                        Ok(written)
+                    })
+                } else {
+                    let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+                    if written != 0 {
+                        *pos = new_size;
+                        touch_file_modified_time_unlocked(f.location());
+                    }
+                    Ok(written)
                 }
-                let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
-                if written != 0 {
-                    *pos = new_size;
-                    self.touch_modified();
-                }
-                Ok(written)
             } else {
                 self.write_at(src, *pos)
                     .map_err(vfs_error_to_io_error)
@@ -929,6 +984,118 @@ mod tests {
         assert_eq!(actual, payload);
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RaceTrigger {
+        OnClearUpdate,
+        OnClearRead,
+    }
+
+    struct Checkpoint {
+        ready: std::sync::Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Checkpoint {
+        fn new() -> Self {
+            Self {
+                ready: std::sync::Mutex::new(false),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn signal(&self) {
+            let mut ready = self.ready.lock().unwrap();
+            *ready = true;
+            self.cv.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut ready = self.ready.lock().unwrap();
+            while !*ready {
+                ready = self.cv.wait(ready).unwrap();
+            }
+        }
+    }
+
+    struct RaceScript {
+        trigger: RaceTrigger,
+        racing_mode: NodePermission,
+        racing_event: &'static str,
+        location: Location,
+        events: std::sync::Mutex<alloc::vec::Vec<&'static str>>,
+        lock_held: std::sync::Mutex<Option<bool>>,
+        fired: core::sync::atomic::AtomicBool,
+        checkpoint: Checkpoint,
+        join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl RaceScript {
+        fn new(
+            trigger: RaceTrigger,
+            racing_mode: NodePermission,
+            racing_event: &'static str,
+            location: Location,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                trigger,
+                racing_mode,
+                racing_event,
+                location,
+                events: std::sync::Mutex::new(alloc::vec::Vec::new()),
+                lock_held: std::sync::Mutex::new(None),
+                fired: core::sync::atomic::AtomicBool::new(false),
+                checkpoint: Checkpoint::new(),
+                join: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn fire(self: &Arc<Self>) {
+            if self.fired.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let bg = Arc::clone(self);
+            let handle = std::thread::spawn(move || {
+                let held = bg.location.inode_lock().try_lock().is_none();
+                *bg.lock_held.lock().unwrap() = Some(held);
+                if held {
+                    // Thread A holds InodeLock. Signal A to proceed to the backing
+                    // write and release InodeLock while B blocks on InodeLock.
+                    bg.checkpoint.signal();
+                    bg.location
+                        .update_metadata(MetadataUpdate {
+                            mode: Some(bg.racing_mode),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    bg.events.lock().unwrap().push(bg.racing_event);
+                } else {
+                    // Without InodeLock, B applies its metadata update before A
+                    // resumes so the unfixed race reproduces deterministically.
+                    bg.location
+                        .update_metadata(MetadataUpdate {
+                            mode: Some(bg.racing_mode),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    bg.events.lock().unwrap().push(bg.racing_event);
+                    bg.checkpoint.signal();
+                }
+            });
+            *self.join.lock().unwrap() = Some(handle);
+            self.checkpoint.wait();
+        }
+
+        fn finish(&self) {
+            self.join
+                .lock()
+                .unwrap()
+                .take()
+                .expect("race script should have fired")
+                .join()
+                .unwrap();
+        }
+    }
+
     struct PrivClearingTestFile {
         filesystem: &'static dyn FilesystemOps,
         mode: std::sync::Mutex<NodePermission>,
@@ -938,6 +1105,8 @@ mod tests {
         writeback_policy: WritebackPolicy,
         backing_writes: AtomicUsize,
         mode_seen_on_backing_write: std::sync::Mutex<Option<NodePermission>>,
+        race: std::sync::Mutex<Option<Arc<RaceScript>>>,
+        lock_held_on_backing_write: std::sync::Mutex<Option<bool>>,
     }
 
     impl PrivClearingTestFile {
@@ -956,12 +1125,24 @@ mod tests {
                 writeback_policy,
                 backing_writes: AtomicUsize::new(0),
                 mode_seen_on_backing_write: std::sync::Mutex::new(None),
+                race: std::sync::Mutex::new(None),
+                lock_held_on_backing_write: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn record_backing_write(&self) {
+            self.backing_writes.fetch_add(1, Ordering::Relaxed);
+            *self.mode_seen_on_backing_write.lock().unwrap() = Some(*self.mode.lock().unwrap());
+            let race = self.race.lock().unwrap().clone();
+            if let Some(race) = race {
+                let held = race.location.inode_lock().try_lock().is_none();
+                *self.lock_held_on_backing_write.lock().unwrap() = Some(held);
+                race.events.lock().unwrap().push("backing_write");
             }
         }
 
         fn write_bytes_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-            self.backing_writes.fetch_add(1, Ordering::Relaxed);
-            *self.mode_seen_on_backing_write.lock().unwrap() = Some(*self.mode.lock().unwrap());
+            self.record_backing_write();
             let mut data = self.data.lock().unwrap();
             let offset = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
             let end = offset
@@ -984,15 +1165,24 @@ mod tests {
             if let Some(err) = *self.fail_metadata.lock().unwrap() {
                 return Err(err);
             }
+            let mode = *self.mode.lock().unwrap();
+            let size = self.data.lock().unwrap().len() as u64;
+            let race = self.race.lock().unwrap().clone();
+            if let Some(race) = race
+                && race.trigger == RaceTrigger::OnClearRead
+                && mode.intersects(NodePermission::SET_UID | NodePermission::SET_GID)
+            {
+                race.fire();
+            }
             Ok(Metadata {
                 device: 1,
                 inode: self.inode(),
                 nlink: 1,
-                mode: *self.mode.lock().unwrap(),
+                mode,
                 node_type: NodeType::RegularFile,
                 uid: 0,
                 gid: 0,
-                size: self.data.lock().unwrap().len() as u64,
+                size,
                 block_size: 4096,
                 blocks: 1,
                 rdev: DeviceId::default(),
@@ -1008,6 +1198,12 @@ mod tests {
             }
             if let Some(mode) = update.mode {
                 *self.mode.lock().unwrap() = mode;
+                let race = self.race.lock().unwrap().clone();
+                if let Some(race) = race
+                    && race.trigger == RaceTrigger::OnClearUpdate
+                {
+                    race.fire();
+                }
             }
             Ok(())
         }
@@ -1064,8 +1260,7 @@ mod tests {
         }
 
         fn set_len(&self, len: u64) -> VfsResult<()> {
-            self.backing_writes.fetch_add(1, Ordering::Relaxed);
-            *self.mode_seen_on_backing_write.lock().unwrap() = Some(*self.mode.lock().unwrap());
+            self.record_backing_write();
             let len = usize::try_from(len).map_err(|_| VfsError::FileTooLarge)?;
             self.data.lock().unwrap().resize(len, 0);
             Ok(())
@@ -1077,7 +1272,7 @@ mod tests {
             _len: u64,
             _operation: FileRangeOperation,
         ) -> VfsResult<()> {
-            self.backing_writes.fetch_add(1, Ordering::Relaxed);
+            self.record_backing_write();
             Ok(())
         }
     }
@@ -1173,5 +1368,174 @@ mod tests {
         );
         assert_eq!(node.mode.lock().unwrap().bits(), expected_mode.bits());
         assert_eq!(&*node.data.lock().unwrap(), b"Nriginal");
+    }
+
+    fn make_priv_race_fixture(
+        name: &'static str,
+    ) -> (
+        Arc<PrivClearingTestFile>,
+        Location,
+        File,
+        crate::file::CachedFile,
+    ) {
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name,
+                readonly: false,
+            }),
+        );
+        let setid_mode = NodePermission::from_bits_truncate(0o6755);
+        let node = Arc::new(PrivClearingTestFile::new(
+            &WRITABLE_TEST_FILESYSTEM,
+            setid_mode,
+            b"original",
+            WritebackPolicy::SYNCHRONOUS,
+        ));
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            DirEntry::new_file(FileNode::new(node.clone()), Reference::root()),
+        );
+        let cached = crate::file::CachedFile::get_or_create(location.clone()).unwrap();
+        let file = File::new(
+            FileBackend::Cached(cached.clone()),
+            FileFlags::READ | FileFlags::WRITE,
+        );
+        (node, location, file, cached)
+    }
+
+    fn run_window_a_race(
+        name: &'static str,
+        op: impl FnOnce(&Location, &File, &crate::file::CachedFile),
+    ) {
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let (node, location, file, cached) = make_priv_race_fixture(name);
+            let setid_mode = NodePermission::from_bits_truncate(0o6755);
+            let script = RaceScript::new(
+                RaceTrigger::OnClearUpdate,
+                setid_mode,
+                "chmod_rearm",
+                location.clone(),
+            );
+            *node.race.lock().unwrap() = Some(Arc::clone(&script));
+
+            op(&location, &file, &cached);
+            script.finish();
+
+            assert_eq!(*script.lock_held.lock().unwrap(), Some(true));
+            assert_eq!(*node.lock_held_on_backing_write.lock().unwrap(), Some(true));
+            assert_eq!(
+                node.mode_seen_on_backing_write
+                    .lock()
+                    .unwrap()
+                    .map(|m| m.bits()),
+                Some(0o0755)
+            );
+            let events = script.events.lock().unwrap().clone();
+            let write_idx = events
+                .iter()
+                .position(|&e| e == "backing_write")
+                .expect("backing_write event missing");
+            let rearm_idx = events
+                .iter()
+                .position(|&e| e == "chmod_rearm")
+                .expect("chmod_rearm event missing");
+            assert!(
+                write_idx < rearm_idx,
+                "expected backing_write before chmod_rearm, got {events:?}"
+            );
+            assert_eq!(node.mode.lock().unwrap().bits(), setid_mode.bits());
+        });
+    }
+
+    #[test]
+    fn window_a_write_at_serializes_priv_clear_against_concurrent_chmod_rearm() {
+        run_window_a_race("window-a-write-at", |_loc, file, _cached| {
+            assert_eq!(file.write_at(&b"X"[..], 0).unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn window_a_set_len_serializes_priv_clear_against_concurrent_chmod_rearm() {
+        run_window_a_race("window-a-set-len", |_loc, file, _cached| {
+            file.set_len(0).unwrap();
+        });
+    }
+
+    #[test]
+    fn window_a_operate_range_serializes_priv_clear_against_concurrent_chmod_rearm() {
+        run_window_a_race("window-a-operate-range", |_loc, file, _cached| {
+            file.operate_range(0, 4, FileRangeOperation::PunchHole)
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn window_a_append_serializes_priv_clear_against_concurrent_chmod_rearm() {
+        run_window_a_race("window-a-append", |loc, _file, _cached| {
+            let append_file = OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open_loc(loc.clone())
+                .unwrap()
+                .into_file()
+                .unwrap();
+            assert_eq!(append_file.write(&b"A"[..]).unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn window_a_o_trunc_serializes_priv_clear_against_concurrent_chmod_rearm() {
+        run_window_a_race("window-a-o-trunc", |loc, _file, _cached| {
+            OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open_loc(loc.clone())
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn window_a_cached_operate_range_clearing_privs_serializes_against_chmod_rearm() {
+        run_window_a_race("window-a-cached-punch", |_loc, _file, cached| {
+            cached
+                .operate_range_clearing_privs(0, 4, FileRangeOperation::PunchHole)
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn window_b_write_at_does_not_clobber_concurrent_chmod_with_stale_rmw() {
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let (node, location, file, _cached) = make_priv_race_fixture("window-b-write-at");
+            let mode_b = NodePermission::from_bits_truncate(0o0640);
+            let script = RaceScript::new(
+                RaceTrigger::OnClearRead,
+                mode_b,
+                "chmod_b",
+                location.clone(),
+            );
+            *node.race.lock().unwrap() = Some(Arc::clone(&script));
+
+            assert_eq!(file.write_at(&b"X"[..], 0).unwrap(), 1);
+            script.finish();
+
+            assert_eq!(*script.lock_held.lock().unwrap(), Some(true));
+            assert_eq!(*node.lock_held_on_backing_write.lock().unwrap(), Some(true));
+            let events = script.events.lock().unwrap().clone();
+            let write_idx = events
+                .iter()
+                .position(|&e| e == "backing_write")
+                .expect("backing_write event missing");
+            let chmod_idx = events
+                .iter()
+                .position(|&e| e == "chmod_b")
+                .expect("chmod_b event missing");
+            assert!(
+                write_idx < chmod_idx,
+                "expected backing_write before chmod_b, got {events:?}"
+            );
+            assert_eq!(node.mode.lock().unwrap().bits(), mode_b.bits());
+        });
     }
 }

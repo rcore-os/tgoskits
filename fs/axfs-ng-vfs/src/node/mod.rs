@@ -117,6 +117,13 @@ pub trait NodeOps: Send + Sync + 'static {
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         None
     }
+
+    /// Returns `Ok(true)` when the backend's inner write path clears set-id
+    /// privilege bits under its own inode lock so outer VFS wrappers skip
+    /// performing a separate read-modify-write privilege clear on this node.
+    fn clear_privs_override(&self) -> VfsResult<bool> {
+        Ok(false)
+    }
 }
 
 /// Persistent extended-attribute capability owned by a filesystem inode.
@@ -328,6 +335,8 @@ impl DirEntry {
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
     pub fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()>;
+
+    pub fn clear_privs_override(&self) -> VfsResult<bool>;
 
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> VfsResult<u64>;

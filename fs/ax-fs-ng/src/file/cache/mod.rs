@@ -973,15 +973,20 @@ impl CachedFile {
         &self.location
     }
 
-    /// Clears `S_ISUID` and executable `S_ISGID` on this cached location before
-    /// a logical content modification.
-    pub fn clear_privs(&self) -> VfsResult<()> {
-        super::handle::clear_file_privs(&self.location)
-    }
-
-    /// Records logical file modification timestamp on this cached location.
-    pub fn touch_modified(&self) {
-        super::handle::touch_file_modified_time(&self.location);
+    /// Clears set-id privilege bits, performs `operation` on `[offset, offset + len)`,
+    /// and updates `mtime` atomically under this inode's lock.
+    pub fn operate_range_clearing_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        self.location.with_inode_lock(|guard| {
+            super::handle::clear_file_privs_locked(&self.location, guard)?;
+            self.operate_range(offset, len, operation)?;
+            super::handle::touch_file_modified_time_locked(&self.location, guard);
+            Ok(())
+        })
     }
 
     /// Marks one cached mmap page dirty through the shared cached-I/O protocol.
@@ -1014,7 +1019,10 @@ impl CachedFile {
         }
         // Commit mtime/ctime before setting `page.dirty` so concurrent writeback
         // cannot clean the page during metadata I/O before PTE publication.
-        super::handle::touch_file_modified_time(&self.location);
+        // This must stay unlocked (no `InodeLock`) because mmap write faults
+        // hold the address-space lock while truncate/range-op eviction callbacks
+        // acquire the address-space lock while holding `InodeLock`.
+        super::handle::touch_file_modified_time_unlocked(&self.location);
         if !self.io.in_memory() {
             let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.io.file.filesystem())?;
             if self

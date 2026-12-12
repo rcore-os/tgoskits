@@ -498,6 +498,76 @@ fn cached_ext4_write_clears_setid_and_mmap_dirty_updates_timestamps() {
     });
 }
 
+#[test]
+fn hardlink_entries_share_inode_lock_and_serialize_metadata_and_writes() {
+    with_test_page_provider(true, |_| {
+        let (filesystem, _) = test_filesystem(false);
+        let (_filesystem, vfs) = publish_fixture(filesystem);
+        let mount = Mountpoint::new_root(&vfs);
+        let root = mount.root_location();
+
+        let loc_a = root
+            .create(
+                "a",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o6755), 0, 0),
+            )
+            .unwrap();
+        let loc_b = root.link("b", &loc_a).unwrap();
+
+        assert!(!loc_a.entry().ptr_eq(loc_b.entry()));
+        assert_eq!(loc_a.inode(), loc_b.inode());
+        assert!(loc_a.inode_lock().ptr_eq(&loc_b.inode_lock()));
+
+        // Holding loc_a's inode lock must block concurrent update_metadata on loc_b.
+        let lock_a = loc_a.inode_lock();
+        let guard = lock_a.lock();
+        assert!(loc_b.inode_lock().try_lock().is_none());
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let loc_b_bg = loc_b.clone();
+        let updater = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            loc_b_bg
+                .update_metadata(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(0o0640)),
+                    ..Default::default()
+                })
+                .unwrap();
+            done_tx.send(()).unwrap();
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(loc_b.inode_lock().try_lock().is_none());
+        assert!(done_rx.try_recv().is_err());
+
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("hardlink update_metadata did not unblock after inode lock release");
+        updater.join().unwrap();
+        assert_eq!(loc_a.metadata().unwrap().mode.bits(), 0o0640);
+        assert_eq!(loc_b.metadata().unwrap().mode.bits(), 0o0640);
+
+        // Re-arm set-id bits and write through /a; /b must observe cleared set-id.
+        loc_a
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o6755)),
+                ..Default::default()
+            })
+            .unwrap();
+        let file_a = OpenOptions::new()
+            .write(true)
+            .open_loc(loc_a.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(file_a.write_at(b"link-write".as_slice(), 0).unwrap(), 10);
+        assert_eq!(loc_b.metadata().unwrap().mode.bits(), 0o0755);
+    });
+}
+
 fn cached_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {
     let (filesystem, _) = test_filesystem(false);
     let (filesystem, _, file) = cache_on_filesystem(filesystem);

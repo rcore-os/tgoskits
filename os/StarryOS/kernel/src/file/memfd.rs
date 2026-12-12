@@ -345,17 +345,18 @@ pub(crate) fn punch_shared_file_backend(
         if memfd.get_seals() & F_SEAL_ANY_WRITE != 0 {
             return Err(StarryError::OperationNotPermitted);
         }
-        file_mapping.cache().clear_privs()?;
-        file_mapping
-            .cache()
-            .operate_range(file_offset, len, FileRangeOperation::PunchHole)?;
+        file_mapping.cache().operate_range_clearing_privs(
+            file_offset,
+            len,
+            FileRangeOperation::PunchHole,
+        )?;
     } else {
-        file_mapping.cache().clear_privs()?;
-        file_mapping
-            .cache()
-            .operate_range(file_offset, len, FileRangeOperation::PunchHole)?;
+        file_mapping.cache().operate_range_clearing_privs(
+            file_offset,
+            len,
+            FileRangeOperation::PunchHole,
+        )?;
     }
-    file_mapping.cache().touch_modified();
     Ok(())
 }
 

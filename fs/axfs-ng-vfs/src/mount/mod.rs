@@ -19,10 +19,10 @@ use inherit_methods_macro::inherit_methods;
 
 use crate::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, DirectoryReadState, Filesystem, FilesystemMountLease, FilesystemMountState,
-    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrSetMode,
+    DirectoryCursor, DirectoryReadState, Filesystem, FilesystemCapabilities, FilesystemMountLease,
+    FilesystemMountState, FilesystemOps, InodeId, Metadata, MetadataUpdate, NodeFlags, NodeOps,
+    NodePermission, NodeType, OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey,
+    RenameOptions, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -869,6 +869,49 @@ impl Mountpoint {
     }
 }
 
+/// Inode-scoped sleeping mutex serializing metadata and content changes.
+/// Shared by every directory entry of one inode; mirrors Linux `inode_lock`.
+#[derive(Clone)]
+pub struct InodeLock(Arc<ax_sync::Mutex<()>>);
+
+/// Proof of holding one [`InodeLock`], passed to locked metadata updates.
+pub struct InodeMetadataGuard<'a> {
+    mutex: &'a ax_sync::Mutex<()>,
+    _guard: ax_sync::MutexGuard<'a, ()>,
+}
+
+impl InodeLock {
+    fn new(mutex: Arc<ax_sync::Mutex<()>>) -> Self {
+        Self(mutex)
+    }
+
+    /// Acquires the inode lock, blocking until it becomes available.
+    pub fn lock(&self) -> InodeMetadataGuard<'_> {
+        InodeMetadataGuard {
+            mutex: &self.0,
+            _guard: self.0.lock(),
+        }
+    }
+
+    /// Attempts to acquire the inode lock without blocking.
+    pub fn try_lock(&self) -> Option<InodeMetadataGuard<'_>> {
+        Some(InodeMetadataGuard {
+            mutex: &self.0,
+            _guard: self.0.try_lock()?,
+        })
+    }
+
+    /// Returns whether two handles refer to the same underlying inode lock.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Returns whether `guard` was acquired from this inode lock.
+    pub fn ptr_eq_guard(&self, guard: &InodeMetadataGuard<'_>) -> bool {
+        core::ptr::eq(Arc::as_ptr(&self.0), guard.mutex)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Location {
     mountpoint: Arc<Mountpoint>,
@@ -928,11 +971,77 @@ impl Location {
         self.entry.ptr_eq(&self.mountpoint.root)
     }
 
-    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+    /// Returns the inode-scoped sleeping lock serializing metadata and content
+    /// changes for this location's inode.
+    ///
+    /// Filesystems advertising [`FilesystemCapabilities::SHARED_INODE_CACHE`]
+    /// share a single lock per `(filesystem, inode)` across hard links and
+    /// independent lookups. Other filesystems cache the lock in the entry's
+    /// user data (already inode-scoped for memory filesystems).
+    pub fn inode_lock(&self) -> InodeLock {
+        let cached = self.entry.user_data().get::<InodeLock>();
+        if let Some(cached) = cached {
+            return (*cached).clone();
+        }
+        if self
+            .filesystem()
+            .capabilities()
+            .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
+        {
+            // Release the superblock lock-registry spinlock before acquiring
+            // the entry user-data spinlock to avoid nested spinlock ordering.
+            let shared = InodeLock::new(
+                self.mountpoint
+                    .filesystem_state
+                    .get_or_create_inode_lock(InodeId::new(self.inode())),
+            );
+            return (*self.entry.user_data().get_or_insert_with(|| shared)).clone();
+        }
+        (*self
+            .entry
+            .user_data()
+            .get_or_insert_with(|| InodeLock::new(Arc::new(ax_sync::Mutex::new(())))))
+        .clone()
+    }
+
+    /// Executes `f` while holding this inode's [`InodeLock`].
+    pub fn with_inode_lock<R>(&self, f: impl FnOnce(&InodeMetadataGuard<'_>) -> R) -> R {
+        let lock = self.inode_lock();
+        let guard = lock.lock();
+        f(&guard)
+    }
+
+    /// Updates inode metadata while the caller already holds this inode's lock.
+    pub fn update_metadata_locked(
+        &self,
+        guard: &InodeMetadataGuard<'_>,
+        update: MetadataUpdate,
+    ) -> VfsResult<()> {
+        debug_assert!(self.inode_lock().ptr_eq_guard(guard));
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         self.entry.update_metadata(update)
+    }
+
+    /// Updates `mtime` without acquiring [`InodeLock`].
+    ///
+    /// Used by mmap write-fault dirtying (`mark_mmap_dirty_page`), which runs
+    /// while holding the address-space lock; taking `InodeLock` there would
+    /// create an ABBA deadlock with truncate/range-op mapping invalidation
+    /// callbacks that acquire the address-space lock while holding `InodeLock`.
+    pub fn touch_mtime(&self, mtime: core::time::Duration) -> VfsResult<()> {
+        if self.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        self.entry.update_metadata(MetadataUpdate {
+            mtime: Some(mtime),
+            ..Default::default()
+        })
+    }
+
+    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.with_inode_lock(|guard| self.update_metadata_locked(guard, update))
     }
 
     pub fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
