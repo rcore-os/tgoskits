@@ -1,4 +1,6 @@
+mod code_search;
 mod file_workflow;
+mod git_workflow;
 
 use std::{
     fs,
@@ -149,6 +151,11 @@ fn main() {
     }
 
     file_workflow::run().unwrap_or_else(|e| fail(&e));
+
+    if !uses_external_api() {
+        code_search::run().unwrap_or_else(|e| fail(&e));
+        git_workflow::run().unwrap_or_else(|e| fail(&e));
+    }
 
     println!("ALL_TESTS_DONE");
 }
