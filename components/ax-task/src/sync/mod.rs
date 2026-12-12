@@ -13,6 +13,11 @@ mod local_lock;
 #[cfg(feature = "lockdep")]
 pub(crate) mod lockdep;
 pub(crate) mod mutex;
+mod notification;
+pub use notification::{
+    NotifyAction, NotifyOutcome, NotifySample, NotifyStatus, NotifyWait, NotifyWake,
+    TaskNotification, TaskNotificationError, TaskNotificationSender,
+};
 mod rt_rwlock;
 mod rt_spin;
 mod rwsem;

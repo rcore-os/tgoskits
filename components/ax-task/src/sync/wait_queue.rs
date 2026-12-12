@@ -109,7 +109,7 @@ impl WaitQueueWakeToken {
             .wake
             .deliver_wait_claim_from_task(&claim_owner.claim, intent);
         match delivery {
-            WaitWakeDelivery::Delivered => {
+            WaitWakeDelivery::Delivered { .. } => {
                 debug_assert_eq!(self.waiter.deactivate(), WaiterRemoval::Delivered);
                 WaitQueueWakeOutcome::Delivered
             }
@@ -230,17 +230,30 @@ impl WaitQueue {
     where
         F: Fn() -> bool,
     {
+        self.try_wait_until_deadline(deadline, condition)
+            .unwrap_or_else(|error| {
+                panic!("timed conditional wait must satisfy scheduler invariants: {error:?}")
+            })
+    }
+
+    /// Fallible form of [`Self::wait_until_deadline`].
+    ///
+    /// Returns `true` for timeout and `false` when the condition wins. If a
+    /// park is needed, propagates context, scheduler, and timer failures.
+    pub fn try_wait_until_deadline<F>(
+        &self,
+        deadline: MonotonicDeadline,
+        condition: F,
+    ) -> Result<bool, TaskError>
+    where
+        F: Fn() -> bool,
+    {
         loop {
             if task_runtime::monotonic_now().reached(deadline) {
-                return !condition();
+                return Ok(!condition());
             }
-            let condition_met = self
-                .wait_once_if(Some(deadline), &condition)
-                .unwrap_or_else(|error| {
-                    panic!("timed conditional wait must satisfy scheduler invariants: {error:?}")
-                });
-            if condition_met {
-                return false;
+            if self.wait_once_if(Some(deadline), &condition)? {
+                return Ok(false);
             }
         }
     }
@@ -299,7 +312,7 @@ impl WaitQueue {
                 .iter()
                 .position(|waiter| waiter.owns_claim(&claim_owner));
             match delivery {
-                WaitWakeDelivery::Delivered => {
+                WaitWakeDelivery::Delivered { .. } => {
                     assert_eq!(
                         claim_owner.claim.state(),
                         WaitWakeClaimState::Delivered,

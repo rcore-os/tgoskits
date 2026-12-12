@@ -64,6 +64,9 @@ paging = ["alloc", "ax-runtime/paging"]
 # Request kernel TLS; `uspace` takes precedence and disables kernel TLS.
 tls = ["ax-runtime/tls"]
 
+# FreeRTOS application ABI, without the Rust std entrypoint.
+freertos-c-abi = ["alloc"]
+
 # Scheduler configuration
 lockdep = ["ax-posix-api/lockdep", "ax-runtime/lockdep"]
 qperf-metrics = ["ax-runtime/qperf-metrics"]
