@@ -287,10 +287,13 @@ impl DeviceModel for SerialDeviceModel {
     fn build(&self, context: &mut DeviceBuildContext<'_>) -> DeviceManagerResult<DeviceBundle> {
         let irq = context.irq(IRQ_SLOT)?;
         let irq_id = irq.input().value();
+        let work = context
+            .work_port()
+            .map(|port| (context.work_device_id(), port));
         let bundle = match (self.profile.model, self.profile.transport) {
             (GuestSerialModel::Uart16550, GuestSerialTransport::Port { .. }) => {
                 let (base, length) = context.pio(REGISTERS_SLOT)?;
-                build_16550_port(base, length, irq_id, self.backend.clone(), irq)
+                build_16550_port(base, length, irq_id, self.backend.clone(), irq, work)
             }
             (GuestSerialModel::Uart16550, GuestSerialTransport::Mmio { register_shift, .. }) => {
                 let (base, length) = context.mmio(REGISTERS_SLOT)?;
@@ -301,6 +304,7 @@ impl DeviceModel for SerialDeviceModel {
                     irq_id,
                     self.backend.clone(),
                     irq,
+                    work,
                 )
             }
             (GuestSerialModel::Pl011, GuestSerialTransport::Mmio { .. }) => {
@@ -311,6 +315,7 @@ impl DeviceModel for SerialDeviceModel {
                     irq_id,
                     self.backend.clone(),
                     irq,
+                    work,
                 )
             }
             (GuestSerialModel::Pl011, GuestSerialTransport::Port { .. }) => {

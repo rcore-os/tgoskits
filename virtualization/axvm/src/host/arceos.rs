@@ -477,6 +477,31 @@ pub(crate) fn intx_forwarding_trigger(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn enable_exclusive_cpu_virtualization(cpu_id: usize) -> AxVmResult {
+    unsafe fn enable(argument: *mut ()) {
+        // SAFETY: the caller owns this result storage until the synchronous
+        // rendezvous ends. The IPI handler is its only writer.
+        let result = unsafe { &mut *argument.cast::<Option<AxVmResult>>() };
+        let enabled =
+            crate::percpu::init_current_cpu().and_then(|()| crate::percpu::enable_current_cpu());
+        if enabled.is_ok() {
+            crate::percpu::mark_cpu_enabled(arceos_host().this_cpu_id());
+        }
+        *result = Some(enabled);
+    }
+    let mut result = None;
+    run_on_cpu_sync(
+        cpu_id,
+        enable,
+        (&mut result as *mut Option<AxVmResult>).cast(),
+    )
+    .map_err(|error| AxVmError::host("initialize exclusive CPU virtualization", error))?;
+    result.ok_or_else(|| {
+        AxVmError::resource_unavailable("virtualization CPU", "rendezvous returned no result")
+    })?
+}
+
 impl HostPlatform for ArceOsHost {
     fn has_hardware_support(&self) -> bool {
         CurrentArch::has_hardware_support()
@@ -505,10 +530,22 @@ impl HostPlatform for ArceOsHost {
         info!("Hardware virtualization support enabled on core {current_cpu}");
         CORES.store(1, Ordering::Release);
 
+        let exclusive_pool = runtime_task::sched::exclusive_cpu_pool()
+            .map_err(|error| AxVmError::host("read virtualization CPU resources", error))?;
         for cpu_id in 0..cpu_count {
             if cpu_id == current_cpu {
                 continue;
             }
+            #[cfg(target_arch = "aarch64")]
+            if 1u128
+                .checked_shl(cpu_id as u32)
+                .is_some_and(|bit| bit & exclusive_pool != 0)
+            {
+                enable_exclusive_cpu_virtualization(cpu_id)?;
+                CORES.fetch_add(1, Ordering::Release);
+                continue;
+            }
+            let _ = exclusive_pool;
             let affinity = cpu_set_one(cpu_id);
             // SAFETY: no OS extension is transferred and the affinity is
             // validated against the current runtime topology above.

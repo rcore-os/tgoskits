@@ -3,8 +3,9 @@ extern crate alloc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use irq_framework::{
-    AutoEnable, CpuId, CpuMask, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqExecution, IrqId,
-    IrqOps, IrqOrigin, IrqRequest, IrqReturn, IrqScope, Registry, ShareMode,
+    AutoEnable, CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqDomainId, IrqError,
+    IrqExecution, IrqId, IrqOps, IrqOrigin, IrqRequest, IrqReturn, IrqScope, Registry, ShareMode,
+    ThreadedRoute,
 };
 
 const TEST_DOMAIN: IrqDomainId = IrqDomainId(7);
@@ -358,4 +359,97 @@ fn irq_framework_rejects_invalid_contexts_and_requests() {
     assert!(status.line_enabled);
     assert!(!status.pending);
     assert!(!status.in_service);
+}
+
+#[test]
+fn threaded_dispatch_preserves_controller_ownership_and_message_count() {
+    static ACTIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static MESSAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HARD_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    let ops = leaked_ops();
+    let registry = Registry::new(ops);
+    let cpu = CpuId(1);
+    let active_irq = irq(14);
+    let message_irq = irq(15);
+    let active = registry
+        .request(active_irq, count_request(&ACTIVE_CALLS))
+        .unwrap();
+    let message = registry
+        .request(message_irq, count_request(&MESSAGE_CALLS))
+        .unwrap();
+    let hard_irq = irq(16);
+    let hard = registry
+        .request(hard_irq, count_request(&HARD_CALLS).hard_handler())
+        .unwrap();
+    registry.enable(hard).unwrap();
+    registry.enable(active).unwrap();
+    registry.enable(message).unwrap();
+
+    let reply = DeferredActivation::Active(37);
+    ops.set_current_cpu(cpu.0);
+    ops.set_in_irq(true);
+    assert!(matches!(
+        registry.publish_threaded(active_irq, cpu, reply),
+        Ok(ThreadedRoute::Queued(owner)) if owner == cpu
+    ));
+    assert!(matches!(
+        registry.publish_threaded(active_irq, cpu, reply),
+        Err(IrqError::Busy)
+    ));
+    assert!(matches!(
+        registry.publish_threaded(message_irq, cpu, DeferredActivation::Message),
+        Ok(ThreadedRoute::Queued(owner)) if owner == cpu
+    ));
+    ops.set_current_cpu(0);
+    assert!(matches!(
+        registry.publish_threaded(message_irq, CpuId(0), DeferredActivation::Message),
+        Ok(ThreadedRoute::Queued(owner)) if owner == cpu
+    ));
+    let Ok(ThreadedRoute::Immediate(dispatch)) =
+        registry.publish_threaded(hard_irq, CpuId(0), DeferredActivation::Active(55))
+    else {
+        panic!("hardware capture must finish before the interrupt returns");
+    };
+    assert!(
+        dispatch
+            .run(|| {
+                assert_eq!(HARD_CALLS.load(Ordering::SeqCst), 1);
+                Ok::<(), IrqError>(())
+            })
+            .is_ok()
+    );
+    assert_eq!(ACTIVE_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(MESSAGE_CALLS.load(Ordering::SeqCst), 0);
+
+    ops.set_in_irq(false);
+    assert!(registry.take_threaded(CpuId(0)).is_none());
+    ops.set_current_cpu(cpu.0);
+    let (dispatch, activation) = registry.take_threaded(cpu).unwrap();
+    assert_eq!(activation, reply);
+    let Err((dispatch, IrqError::Controller)) = dispatch.run(|| {
+        assert_eq!(ACTIVE_CALLS.load(Ordering::SeqCst), 1);
+        Err(IrqError::Controller)
+    }) else {
+        panic!("failed controller completion must retain its dispatch");
+    };
+    assert!(
+        dispatch
+            .run(|| {
+                assert_eq!(ACTIVE_CALLS.load(Ordering::SeqCst), 1);
+                Ok::<(), IrqError>(())
+            })
+            .is_ok()
+    );
+
+    for expected in 1..=2 {
+        let (dispatch, activation) = registry.take_threaded(cpu).unwrap();
+        assert_eq!(activation, DeferredActivation::Message);
+        assert!(dispatch.run(|| Ok::<(), IrqError>(())).is_ok());
+        assert_eq!(MESSAGE_CALLS.load(Ordering::SeqCst), expected);
+    }
+    assert!(registry.take_threaded(cpu).is_none());
+    registry.free(active).unwrap();
+    registry.free(message).unwrap();
+    registry.free(hard).unwrap();
 }

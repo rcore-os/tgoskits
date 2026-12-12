@@ -20,6 +20,7 @@ pub use {
     pi::PiScheduleTestProbeSnapshot, pi::begin_pi_schedule_test_probe,
     pi::end_pi_schedule_test_probe, pi::pi_schedule_test_probe_snapshot,
 };
+mod partition;
 mod placement;
 mod priority_index;
 mod registry;
@@ -49,6 +50,8 @@ pub use outcome::{
     ScheduleDecision, SchedulerOutcome, SwitchInCompletion, YieldOutcome,
 };
 pub(crate) use park_exit::CurrentExitPermit;
+use partition::CpuPartitionTable;
+pub use partition::{ExclusiveCpuLease, ExclusiveThreadPermit};
 use priority_index::RootDomainPriorityIndex;
 use registry::{
     CpuRegistration, DeadlineCallbackClaim, DetachedThreadRecord, TaskSystemState, ThreadRecord,
@@ -344,7 +347,7 @@ impl TaskSystem {
             .cloned()
             .map(|remote| CpuRegistration { remote })
             .collect();
-        let root_domain = RootDomain::new(config, cpu_remotes.clone());
+        let partitions = CpuPartitionTable::new(config, &cpu_remotes)?;
         Ok(Self {
             config,
             cpu_remotes,
@@ -359,13 +362,27 @@ impl TaskSystem {
                 address_space_reclaim_first: true,
                 exited_work: ExitedThreadWork::new(config.thread_capacity())?,
             }),
-            root_domain,
+            partitions,
             deferred_coroutine_reclaims: SchedulerInbox::new(InboxKind::Reclaim),
             deferred_thread_cancellations: SchedulerInbox::new(InboxKind::Reclaim),
             deferred_deadline_callbacks: SchedulerInbox::new(InboxKind::TaskWork),
             deferred_scheduler_ticks: SchedulerInbox::new(InboxKind::TaskWork),
             task_work,
         })
+    }
+
+    #[inline]
+    fn domain_of_cpu(&self, cpu: CpuId) -> &RootDomain {
+        self.partitions.domain(cpu)
+    }
+
+    #[inline]
+    fn domain_of_thread(&self, sched: &ThreadSchedCell) -> &RootDomain {
+        self.domain_of_cpu(sched.creation_cpu())
+    }
+
+    fn cpu_in_thread_domain(&self, cpu: CpuId, sched: &ThreadSchedCell) -> bool {
+        core::ptr::eq(self.domain_of_cpu(cpu), self.domain_of_thread(sched))
     }
 }
 
@@ -377,14 +394,20 @@ fn validate_config(config: TaskSystemConfig) -> Result<(), TaskError> {
         || config.deadline_cap_percent() > 100
         || config.rt_period_ns() == 0
         || config.rt_runtime_ns() > config.rt_period_ns()
+        || config
+            .exclusive_rt_bandwidth()
+            .is_some_and(|(period, runtime)| period == 0 || runtime > period)
         || config.balance_interval_ns() == 0
         || config.thread_capacity() == 0
         || config.thread_capacity() > u32::MAX as usize
         || config.batch_limit() == 0
         || config.batch_limit() > crate::runtime::config::DEFAULT_BATCH_LIMIT
         || config.pi_chain_limit() == 0
+        || config.housekeeping_cpus() & config.exclusive_cpu_pool() != 0
         || (config.cpu_count() < u128::BITS as usize
-            && config.nohz_full_mask() >> config.cpu_count() != 0)
+            && (config.nohz_full_mask() | config.exclusive_cpu_pool() | config.housekeeping_cpus())
+                >> config.cpu_count()
+                != 0)
     {
         return Err(TaskError::InvalidConfiguration);
     }
@@ -436,7 +459,7 @@ const fn next_generation(generation: u32) -> u32 {
 
 fn advance_thread_slot_generation(slot: &mut ThreadSlot) -> bool {
     assert_eq!(
-        slot.pending_deadline_reservation, 0,
+        slot.pending_deadline_reservation, None,
         "a reusable thread slot must not retain Deadline admission"
     );
     let next = next_generation(slot.generation);

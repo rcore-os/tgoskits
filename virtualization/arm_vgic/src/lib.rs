@@ -59,5 +59,5 @@ pub use error::*;
 pub(crate) use interrupt::InterruptRecord;
 pub use its::{GuestMemory, GuestMemoryError};
 pub(crate) use its::{ItsAction, ItsCommandProgress, ItsState};
-pub(crate) use redistributor::{QueuedDelivery, RedistributorState, RefillFailure};
+pub(crate) use redistributor::{QueuedDelivery, RefillFailure, VcpuInterruptState};
 pub use types::*;

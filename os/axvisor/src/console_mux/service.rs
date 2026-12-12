@@ -11,8 +11,6 @@ pub trait ConsoleService {
     fn reconcile(&mut self);
     /// Consumes one ordered output record or drop report, if available.
     fn try_output(&mut self) -> bool;
-    /// Publishes retries for producers whose output submissions were blocked.
-    fn flush_output_retries(&mut self);
     /// Consumes at most one input item without blocking.
     fn try_input(&mut self) -> Option<Self::Input>;
     /// Waits without a timer for input, output, or a lifecycle invalidation.
@@ -41,11 +39,6 @@ impl ConsolePump {
             }
             output_progress = true;
         }
-        if output_progress {
-            // A command can wait for a guest, so retry publication must precede
-            // handing input back to its interpreter, including newline bytes.
-            service.flush_output_retries();
-        }
         let input = service.try_input();
         if input.is_none() && !output_progress {
             service.wait_event();
@@ -65,8 +58,6 @@ mod tests {
         input: VecDeque<u8>,
         output_ready: bool,
         output_count: usize,
-        retries_pending: bool,
-        retry_batches: usize,
         reconciles: usize,
         state_changed: bool,
         waits: usize,
@@ -84,17 +75,10 @@ mod tests {
         fn try_output(&mut self) -> bool {
             if self.output_ready {
                 self.output_count += 1;
-                self.retries_pending = true;
             }
             self.output_ready
         }
-        fn flush_output_retries(&mut self) {
-            self.retry_batches += 1;
-            self.retries_pending = false;
-        }
         fn try_input(&mut self) -> Option<u8> {
-            // A returned command may block: producers must already be runnable.
-            assert!(!self.retries_pending);
             self.input.pop_front()
         }
         fn wait_event(&mut self) {
@@ -117,7 +101,6 @@ mod tests {
             assert!(service.output_count > before);
             assert!(service.output_count - before <= 128);
         }
-        assert_eq!(service.retry_batches, 5);
         assert_eq!(service.waits, 0);
     }
 

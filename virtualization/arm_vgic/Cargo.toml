@@ -21,6 +21,7 @@ targets = ["aarch64-unknown-none-softfloat"]
 default = []
 host-test = ["ax-sync/host-test"]
 vgicv3 = []
+rt-trace = []
 
 [dependencies]
 ax-sync = { workspace = true, features = ["sleep"] }
@@ -33,3 +34,25 @@ thiserror = { workspace = true }
 [dev-dependencies]
 ax-crate-interface = { workspace = true }
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+
+# The hosted model exposes fixture operations for staged LR observations.
+
+[[test]]
+name = "gicv2_delivery"
+required-features = ["host-test"]
+
+[[test]]
+name = "gicv3_delivery"
+required-features = ["host-test"]
+
+[[test]]
+name = "its_delivery"
+required-features = ["host-test"]
+
+[[test]]
+name = "physical_backing"
+required-features = ["host-test"]
+
+[[test]]
+name = "unified_core"
+required-features = ["host-test"]

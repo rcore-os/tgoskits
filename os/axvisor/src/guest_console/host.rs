@@ -9,6 +9,7 @@ use ax_std::os::arceos::modules::ax_runtime::console::{
     self, ConsoleLogDropReport, ConsoleLogRecord, ConsoleLogSubscription, TaskConsoleInput,
     TaskConsoleOutput,
 };
+use ax_std::os::arceos::task::sched::housekeeping_cpu_set;
 use std::sync::{Mutex, OnceLock};
 
 use crate::sync::MutexExt;
@@ -83,8 +84,9 @@ pub(crate) fn configure_host_console() -> Result<()> {
     };
     let output = console::output().context("failed to open host console output")?;
     let host_console = HostConsole { input, logs };
-    std::thread::Builder::new()
-        .name("axvisor-console-output".into())
+    let cpus = housekeeping_cpu_set().context("failed to read housekeeping CPUs")?;
+    ax_std::os::arceos::thread::builder("axvisor-console-output".into())
+        .affinity(cpus)
         .spawn(move || run_host_output_worker(output))
         .context("failed to start host console output worker")?;
     let Ok(()) = HOST_CONSOLE.set(host_console) else {
@@ -113,15 +115,6 @@ pub(crate) fn read_host_byte() -> Option<u8> {
 
 pub(crate) fn read_host_log() -> Option<ConsoleLogRecord> {
     host_log_subscription()?.try_read()
-}
-
-/// Returns `Ok(false)` only when this console has no ordered subscription.
-pub(crate) fn queue_guest_output(tag: u128, bytes: &[u8]) -> RuntimeResult<bool> {
-    let Some(logs) = host_log_subscription() else {
-        return Ok(false);
-    };
-    logs.write_output(tag, bytes)?;
-    Ok(true)
 }
 
 pub(crate) fn take_host_log_drops() -> ConsoleLogDropReport {
@@ -191,15 +184,9 @@ pub(crate) fn submit_host_bytes(bytes: &[u8]) {
     HOST_OUTPUT.submit(bytes);
 }
 
-/// Builds one non-interleaved host-output transaction in the fixed queue.
-///
-/// `transaction` runs while the queue mutex is held. It must not
-/// allocate, sleep, or call back into a physical console API.
-pub(crate) fn submit_host_transaction(transaction: impl FnOnce(&mut dyn FnMut(&[u8]))) {
-    if host_console().is_none() {
-        return;
-    }
-    HOST_OUTPUT.submit_transaction(transaction);
+/// Wakes the existing console worker after a UART publishes bounded work.
+pub(super) fn notify_serial_worker() {
+    HOST_OUTPUT.ready.notify();
 }
 
 fn run_host_output_worker(output: TaskConsoleOutput) {
@@ -217,15 +204,21 @@ fn run_host_output_worker(output: TaskConsoleOutput) {
         }
         loop {
             let batch = HOST_OUTPUT.take_batch();
-            if batch.is_empty() {
-                break;
-            }
-            if let Err(error) = write_host_output_batch(&output, &mut terminal, &batch) {
-                HOST_OUTPUT.failed.store(true, Ordering::Release);
-                let _ = emergency_console::write_fmt(format_args!(
-                    "\r\nAxvisor host console output stopped: {error}\r\n"
-                ));
-                return;
+            let work = write_host_output_batch(&output, &mut terminal, &batch).and_then(|()| {
+                super::mux::service_serial_output(|bytes| {
+                    terminal.write(bytes, |bytes| output.write_all(bytes).map(|_| ()))
+                })
+            });
+            match work {
+                Ok(progress) if progress || !batch.is_empty() => {}
+                Ok(_) => break,
+                Err(error) => {
+                    HOST_OUTPUT.failed.store(true, Ordering::Release);
+                    let _ = emergency_console::write_fmt(format_args!(
+                        "\r\nAxvisor host console output stopped: {error}\r\n"
+                    ));
+                    return;
+                }
             }
         }
     }

@@ -222,7 +222,11 @@ impl ArchOps for LoongArch64Arch {
         Ok(())
     }
 
-    fn prepare_vcpu(vcpu: &mut Self::VCpu, entry: &Self::Entry) -> AxVmResult {
+    fn prepare_vcpu(
+        vcpu: &mut Self::VCpu,
+        entry: &Self::Entry,
+        _exclusive_cpu: Option<usize>,
+    ) -> AxVmResult {
         // Retire any resumed IDLE callback before binding hardware on this CPU.
         // Cancellation may wait, so it belongs to this unpinned task phase.
         vcpu.backend

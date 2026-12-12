@@ -2,16 +2,16 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-/// Logical CPUs selected for adaptive scheduler ticks.
+/// A list of logical CPU IDs in a build configuration.
 ///
 /// The configuration accepts decimal CPU IDs and inclusive ranges such as
-/// `"0,4-7"`. An empty string disables the feature.
+/// `"0,4-7"`. An empty string selects no CPUs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(transparent))]
-pub struct NoHzFullCpus(#[cfg_attr(feature = "schema", schemars(with = "String"))] u128);
+pub struct LogicalCpuList(#[cfg_attr(feature = "schema", schemars(with = "String"))] u128);
 
-impl NoHzFullCpus {
+impl LogicalCpuList {
     /// Returns the bitmap of selected logical CPUs.
     pub const fn mask(self) -> u128 {
         self.0
@@ -22,7 +22,7 @@ impl NoHzFullCpus {
     }
 }
 
-impl FromStr for NoHzFullCpus {
+impl FromStr for LogicalCpuList {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -45,7 +45,7 @@ impl FromStr for NoHzFullCpus {
     }
 }
 
-impl fmt::Display for NoHzFullCpus {
+impl fmt::Display for LogicalCpuList {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut bits = self.0;
         while bits != 0 {
@@ -59,13 +59,13 @@ impl fmt::Display for NoHzFullCpus {
     }
 }
 
-impl Serialize for NoHzFullCpus {
+impl Serialize for LogicalCpuList {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
     }
 }
 
-impl<'de> Deserialize<'de> for NoHzFullCpus {
+impl<'de> Deserialize<'de> for LogicalCpuList {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         String::deserialize(deserializer)?
             .parse()

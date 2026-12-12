@@ -174,8 +174,9 @@ impl ArchOps for Riscv64Arch {
                 crate::AxVmError::device("resolve RISC-V interrupt controller", error)
             })?
             .delivery_port();
-        let topology =
-            hsm::HartTopology::new(&resources.phys_cpu_ls.get_vcpu_affinities_pcpu_ids());
+        let topology = hsm::HartTopology::new(&crate::vm::prepare::vcpus::VcpuPlacement::mappings(
+            &resources.vcpu_placements,
+        ));
         Ok(RiscvEntry { plic, topology })
     }
 
@@ -187,7 +188,11 @@ impl ArchOps for Riscv64Arch {
         vplic_runtime(vm)?.deactivate()
     }
 
-    fn prepare_vcpu(_vcpu: &mut Self::VCpu, _entry: &Self::Entry) -> AxVmResult {
+    fn prepare_vcpu(
+        _vcpu: &mut Self::VCpu,
+        _entry: &Self::Entry,
+        _exclusive_cpu: Option<usize>,
+    ) -> AxVmResult {
         Ok(())
     }
 

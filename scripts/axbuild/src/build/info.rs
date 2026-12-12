@@ -681,6 +681,14 @@ pub(crate) fn into_base_cargo_config(
         runtime.scheduler_tick_ms.to_string(),
     );
     env.insert("AX_NOHZ_FULL".into(), runtime.nohz_full.to_string());
+    env.insert(
+        "AX_EXCLUSIVE_CPU_POOL".into(),
+        runtime.exclusive_cpu_pool.to_string(),
+    );
+    env.insert(
+        "AX_HOUSEKEEPING_CPUS".into(),
+        runtime.housekeeping_cpus.to_string(),
+    );
     Cargo {
         env,
         target,

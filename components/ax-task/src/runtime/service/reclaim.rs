@@ -64,14 +64,16 @@ pub fn notify_address_space_reclaim() {
 pub fn start_deferred_task_work_service() -> Result<(), TaskError> {
     let system = runtime_task_system()?;
     system.begin_task_work_worker_install()?;
-    let worker =
-        match ThreadBuilder::new(String::from("ax-task-reaper")).spawn(task_work_service_entry) {
-            Ok(worker) => worker,
-            Err(error) => {
-                system.cancel_task_work_worker_install();
-                return Err(error);
-            }
-        };
+    let worker = match ThreadBuilder::new(String::from("ax-task-reaper"))
+        .affinity(system.housekeeping_cpu_span())
+        .spawn(task_work_service_entry)
+    {
+        Ok(worker) => worker,
+        Err(error) => {
+            system.cancel_task_work_worker_install();
+            return Err(error);
+        }
+    };
     #[cfg(feature = "fault-injection")]
     TASK_WORK_THREAD.store(worker.id().as_u64(), core::sync::atomic::Ordering::Release);
     worker.detach();

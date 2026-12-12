@@ -19,10 +19,10 @@ impl Riscv64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         _fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
         let device_plan = plan_devices(config)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = npt::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
             nested_paging_config(root_paddr, levels)
@@ -33,9 +33,9 @@ impl Riscv64Arch {
         let vm_id = vm.id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let placements = resources.vcpu_placements(config);
+            let placements = &resources.vcpu_placements;
             let dtb_addr = config.image_config().dtb_load_gpa.unwrap_or_default();
-            let mut vcpus = PreparedVcpus::create(vm_id, &placements, |placement| {
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(RiscvVcpuCreateConfig {
                     hart_id: placement.phys_cpu_id,
                     dtb_addr: dtb_addr.as_usize(),

@@ -31,7 +31,7 @@ use std::{
 
 use axvm_types::VmBackendResult;
 
-use crate::{AxVmResult, StopReason, services::RunServices, vcpu::VcpuSignals};
+use crate::{AxVmError, AxVmResult, StopReason, services::RunServices, vcpu::VcpuSignals};
 
 /// Result of one guest-entry attempt.
 pub(crate) enum EngineOutcome<E> {
@@ -51,6 +51,7 @@ pub(crate) struct WaitReason {
 /// All values used while hardware is loaded are prepared in task context.
 pub(crate) struct ExecutionEntry<A: crate::architecture::ArchOps> {
     pub(crate) root: axvm_types::NestedPagingConfig,
+    pub(crate) exclusive_cpu: Option<usize>,
     pub(crate) revision: crate::guest_memory::MemoryRevision,
     pub(crate) decode: Arc<crate::guest_memory::DecodeMemory>,
     pub(crate) architecture: Arc<A::Entry>,
@@ -132,8 +133,9 @@ impl<A: crate::architecture::ArchOps> VcpuEngine for OwnedVcpuEngine<A> {
         use crate::vcpu::VcpuRunResult;
         let attempt = (|| {
             debug_assert!(std::ptr::eq(signals, &*self.vcpu.run_state()));
-            self.vcpu
-                .with_backend(|backend| A::prepare_vcpu(backend, &entry.architecture))?;
+            self.vcpu.with_backend(|backend| {
+                A::prepare_vcpu(backend, &entry.architecture, entry.exclusive_cpu)
+            })?;
             // Draining allocates its return buffer before CPU binding. Producers
             // publish canonical pending before a lock-free final recheck.
             let pending = entry.signals.drain(
@@ -147,6 +149,15 @@ impl<A: crate::architecture::ArchOps> VcpuEngine for OwnedVcpuEngine<A> {
                 .vcpu
                 .with_engine_scope(&entry.decode, &entry.signals, |vcpu| {
                     let vcpu_id = vcpu.id();
+                    if entry
+                        .exclusive_cpu
+                        .is_some_and(|owner| owner != crate::host::task::current_cpu_id())
+                    {
+                        return Err(AxVmError::invalid_state(
+                            "enter exclusive vCPU",
+                            "running CPU does not own the vCPU lease",
+                        ));
+                    }
                     if let Some(completion) = completion {
                         vcpu.with_backend(|backend| {
                             A::complete(backend, &entry.architecture, completion)

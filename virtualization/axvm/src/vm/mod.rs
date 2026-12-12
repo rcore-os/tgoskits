@@ -14,7 +14,7 @@ use crate::{
     arch::current::{ArchNestedPageTable, ArchVCpu},
     ax_err_type,
     boot::GuestBootDescription,
-    config::{AxVMConfig, PhysCpuList},
+    config::AxVMConfig,
     guest_memory::{GuestRange, MappingLease, MemoryBacking},
     host::{HostMemory, default_host, paging::virt_to_phys},
     layout::VmAddressLayout,
@@ -69,7 +69,7 @@ pub(crate) struct AxVMResources {
     pub(crate) stage2_remap: Arc<stage2::AxStage2Remap>,
     pub(crate) nested_paging: NestedPagingConfig,
     pub(crate) memory_regions: Vec<VMMemoryRegion>,
-    pub(crate) phys_cpu_ls: PhysCpuList,
+    pub(crate) vcpu_placements: Vec<prepare::vcpus::VcpuPlacement>,
     pub(crate) vcpu_list: Option<Box<[Option<VCpu>]>>,
     pub(crate) devices: Option<Arc<DeviceRuntime>>,
     pub(crate) interrupt_controller: Option<Arc<dyn axdevice_base::VirtualInterruptController>>,
@@ -99,7 +99,7 @@ impl AxVMResources {
             stage2_remap,
             nested_paging,
             memory_regions: Vec::new(),
-            phys_cpu_ls: PhysCpuList::default(),
+            vcpu_placements: Vec::new(),
             vcpu_list: None,
             devices: None,
             interrupt_controller: None,
@@ -200,11 +200,14 @@ pub(crate) struct AxVM {
 
 impl AxVM {
     pub(crate) fn new(mut config: AxVMConfig, ports: RuntimeAccessPorts) -> AxVmResult<Self> {
+        let placements = prepare::vcpus::VcpuPlacement::plan(&config.phys_cpu_ls)?;
         let fw_cfg_payload = Arc::new(FwCfgPayloadSlot::new());
-        let resources = crate::arch::current::CurrentArch::create_vm_resources(
+        let mut resources = crate::arch::current::CurrentArch::create_vm_resources(
             &mut config,
             fw_cfg_payload.clone(),
+            &prepare::vcpus::VcpuPlacement::mappings(&placements),
         )?;
+        resources.vcpu_placements = placements;
         Ok(Self {
             id: config.id(),
             name: config.name(),
@@ -247,7 +250,7 @@ impl AxVM {
         self.ports = ports;
     }
     pub(crate) fn get_vcpu_affinities_pcpu_ids(&self) -> Vec<(usize, Option<usize>, usize)> {
-        self.config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids()
+        prepare::vcpus::VcpuPlacement::mappings(&self.resources.vcpu_placements)
     }
     pub(crate) fn get_vcpu_guest_mpidrs(&self) -> Vec<(usize, u64)> {
         self.resources

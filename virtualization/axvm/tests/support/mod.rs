@@ -173,7 +173,7 @@ impl Default for ConsoleBuffer {
 }
 
 impl SerialBackend for ConsoleBuffer {
-    fn write(&self, bytes: &[u8]) {
+    fn try_write(&self, bytes: &[u8]) -> usize {
         // UART callbacks may run with preemption/IRQs disabled. The queue is
         // allocated at graph construction and never grows in this callback.
         let mut queue = self.0.lock_irqsave();
@@ -182,9 +182,10 @@ impl SerialBackend for ConsoleBuffer {
         } else {
             queue.overflowed = true;
         }
+        bytes.len()
     }
 
-    fn read(&self, _buffer: &mut [u8]) -> usize {
+    fn try_read(&self, _buffer: &mut [u8]) -> usize {
         0
     }
 }

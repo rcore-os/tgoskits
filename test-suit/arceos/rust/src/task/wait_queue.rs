@@ -238,10 +238,30 @@ fn test_wake_before_admission() {
 fn test_deadline_wait() {
     use std::time::Instant;
 
-    use ax_std::os::arceos::task::{
-        sched::{DeadlineFlags, DeadlinePolicy, SchedulePolicy},
-        thread::ThreadState,
+    use ax_std::os::arceos::{
+        modules::ax_hal::percpu::this_cpu_id,
+        task::{
+            sched::{CpuSet, DeadlineFlags, DeadlinePolicy, SchedulePolicy, active_cpu_set},
+            thread::{
+                ThreadState,
+                current::{current_thread_handle, set_current_thread_affinity},
+            },
+        },
     };
+
+    let original_affinity = current_thread_handle().unwrap().affinity().unwrap();
+    let (first, remote_publisher) = {
+        let online = active_cpu_set().unwrap();
+        let mut cpus = online.iter();
+        (cpus.next().expect("test has an online CPU"), cpus.next())
+    };
+    let cpu_count = original_affinity.topology_len();
+    let one_cpu = |cpu| {
+        let mut affinity = CpuSet::empty(cpu_count);
+        assert!(affinity.insert(cpu));
+        affinity
+    };
+    set_current_thread_affinity(one_cpu(first)).unwrap();
 
     let queue = Arc::new(AxWaitQueueHandle::new());
     let granted = Arc::new(AtomicUsize::new(0));
@@ -256,7 +276,12 @@ fn test_deadline_wait() {
     let worker = ax_std::os::arceos::thread::builder("deadline-wait".into())
         .stack_size(ax_std::os::arceos::thread::default_task_stack_size())
         .policy(policy)
-        .spawn(move || {
+        .prepare(move || {
+            assert_eq!(
+                this_cpu_id(),
+                first.as_usize(),
+                "first Deadline dispatch ran on the wrong CPU"
+            );
             for generation in 1..=2 {
                 let timed_out = api::ax_wait_queue_wait_until(
                     worker_queue.as_ref(),
@@ -270,7 +295,17 @@ fn test_deadline_wait() {
                 worker_completed.store(generation, Ordering::Release);
             }
         })
-        .expect("Deadline waiter must start");
+        .expect("Deadline waiter must be prepared")
+        .stage()
+        .expect("Deadline waiter must have an initial runqueue reservation");
+    if let Some(publisher) = remote_publisher {
+        // Publish from a different CPU after staging reserved the first rq.
+        // The remote delivery must initialize CBS just like a local first wake.
+        set_current_thread_affinity(one_cpu(publisher)).unwrap();
+        assert_eq!(this_cpu_id(), publisher.as_usize());
+        println!("task_wait_queue: publishing a staged Deadline thread across CPUs");
+    }
+    let worker = worker.activate();
 
     for generation in 1..=2 {
         let limit = Instant::now() + Duration::from_secs(5);
@@ -298,5 +333,6 @@ fn test_deadline_wait() {
     }
     assert_eq!(worker.join().expect("Deadline waiter must be reaped"), 0);
     assert_eq!(api::ax_wait_queue_wake(queue.as_ref(), u32::MAX), 0);
-    println!("task_wait_queue: Deadline block/wake/reclaim OK");
+    set_current_thread_affinity(original_affinity).unwrap();
+    println!("task_wait_queue: Deadline admission/block/wake/reclaim OK");
 }

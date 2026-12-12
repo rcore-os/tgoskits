@@ -250,6 +250,7 @@ fn form_config(params: FormParams, rootfs_path: Option<&str>) -> Result<GuestCon
             // falling back to that CPU. Allocation remains fallible if resources
             // change after the form's availability check.
             phys_cpu_sets,
+            exclusive_vcpus: Vec::new(),
         },
         kernel: axvmconfig::VMKernelConfig {
             entry_point: params.entry_point,

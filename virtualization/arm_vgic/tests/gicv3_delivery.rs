@@ -382,8 +382,16 @@ fn failed_backend_load_spills_lrs_and_preserves_interrupt_for_retry() {
             .all(Option::is_none)
     );
 
+    assert!(backend.loaded_intids(0).is_empty());
     binding.load().unwrap();
     assert_eq!(backend.loaded_intids(0), vec![IntId::Spi(spi)]);
+
+    binding.save().unwrap();
+    backend.fail_next_load();
+    backend.fail_next_reset.store(true, Ordering::Release);
+    assert!(matches!(binding.load(), Err(VgicError::Backend { .. })));
+    assert!(binding.check_retired().is_err());
+    assert!(binding.load().is_err());
 }
 
 #[test]
@@ -464,22 +472,17 @@ fn deasserting_a_pending_ppi_withdraws_the_saved_lr_before_wfi_wait() {
             1 << timer.raw(),
         )
         .unwrap();
-    controller.set_ppi_level(vcpu, timer, true).unwrap();
-    binding.load().unwrap();
-    binding.save().unwrap();
+    binding.load_with_ppi_levels(&[(timer, true)]).unwrap();
     assert!(binding.has_pending_interrupt().unwrap());
 
-    controller.set_ppi_level(vcpu, timer, false).unwrap();
+    // The timer can be lowered while exit handling still owns the live CPU
+    // interface. Saving it must fold the withdrawal into the WFI predicate.
+    let observation = binding.save_with_ppi_levels([(timer, false)]).unwrap();
 
+    assert_eq!(observation, [InterruptState::Inactive]);
     assert!(
         !binding.has_pending_interrupt().unwrap(),
         "a lowered timer line must not keep WFI runnable through a stale pending LR"
-    );
-    assert_eq!(
-        controller
-            .interrupt_state(Some(vcpu), IntId::Ppi(timer))
-            .unwrap(),
-        InterruptState::Inactive
     );
     binding.load().unwrap();
     assert!(backend.loaded_intids(0).is_empty());
@@ -1069,7 +1072,7 @@ fn attach(
     controller: &GicV3Controller,
     raw_vcpu: usize,
     affinity: GicAffinity,
-) -> arm_vgic::GicV3VcpuBinding {
+) -> arm_vgic::VcpuInterruptBinding {
     controller
         .attach_vcpu(GicVcpuId::new(raw_vcpu), affinity, Arc::new(NoopWake))
         .unwrap()
@@ -1099,6 +1102,7 @@ struct TestBackend {
     interfaces: Mutex<BTreeMap<GicVcpuId, CpuInterfaceState>>,
     retired: Mutex<Vec<(GicVcpuId, IntId)>>,
     fail_next_load: AtomicBool,
+    fail_next_reset: AtomicBool,
     save_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -1228,13 +1232,24 @@ impl GicV3Backend for TestBackend {
         vcpu: GicVcpuId,
         state: &CpuInterfaceState,
     ) -> Result<(), GicV3BackendError> {
+        self.interfaces.lock().unwrap().insert(vcpu, state.clone());
         if self.fail_next_load.swap(false, Ordering::AcqRel) {
             return Err(GicV3BackendError::new(
                 "load CPU interface",
                 "injected restore failure",
             ));
         }
-        self.interfaces.lock().unwrap().insert(vcpu, state.clone());
+        Ok(())
+    }
+
+    fn reset_cpu_interface(&self, vcpu: GicVcpuId) -> Result<(), GicV3BackendError> {
+        if self.fail_next_reset.swap(false, Ordering::AcqRel) {
+            return Err(GicV3BackendError::new(
+                "reset CPU interface",
+                "injected reset failure",
+            ));
+        }
+        self.interfaces.lock().unwrap().remove(&vcpu);
         Ok(())
     }
 

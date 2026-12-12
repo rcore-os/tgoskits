@@ -204,6 +204,21 @@ impl GuestOutputMux {
         output
     }
 
+    /// Returns the prefix that can be emitted or retained without overflow.
+    pub fn accepted_prefix(&self, vm_id: usize, bytes: &[u8]) -> usize {
+        let Some(guest) = self.guests.get(&vm_id) else {
+            return 0;
+        };
+        match self.mode {
+            OutputMode::Interactive {
+                foreground: Some(foreground),
+            } if foreground == vm_id => bytes.len(),
+            _ => bytes
+                .len()
+                .min(PER_GUEST_LOG_CAPACITY - guest.pending.len()),
+        }
+    }
+
     /// Formats one write from a previously registered guest into `emit`.
     ///
     /// This path neither allocates nor sleeps. The callback may therefore

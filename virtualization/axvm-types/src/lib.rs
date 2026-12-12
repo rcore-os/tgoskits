@@ -445,6 +445,18 @@ pub trait VmArchVcpuOps: Sized {
     /// restores IRQs. The returned exit must not require replaying a host IRQ
     /// snapshot after the backend is unloaded.
     fn run(&mut self) -> VmBackendResult<Self::Exit>;
+
+    /// Runs a backend that may consume a local exit and enter the guest again.
+    ///
+    /// Each extra entry requires a fresh successful admission check. All
+    /// entries share the caller's pin, IRQ mask and guest-mode publication.
+    fn run_with_reentry(
+        &mut self,
+        _can_reenter: impl FnMut() -> bool,
+    ) -> VmBackendResult<Self::Exit> {
+        self.run()
+    }
+
     /// Binds the vCPU to the current physical CPU.
     fn bind(&mut self) -> VmBackendResult;
     /// Unbinds the vCPU from the current physical CPU.

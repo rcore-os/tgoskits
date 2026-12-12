@@ -86,7 +86,7 @@ impl SchedulerClass {
         if let SchedulingEntity::Fair(fair) = thread.active.entity_mut() {
             let virtual_time = run_queue.virtual_time();
             match reason {
-                EnqueueReason::Wake => {
+                EnqueueReason::Wake | EnqueueReason::InitialActivation => {
                     let (queue_weight, current_weight) =
                         run_queue.fair_placement_weights(current_fair);
                     fair.place_after_activation(
@@ -106,8 +106,7 @@ impl SchedulerClass {
                 }
                 EnqueueReason::Replenished => fair.place_at_least(virtual_time),
             }
-            if !matches!(reason, EnqueueReason::Wake | EnqueueReason::Yield)
-                && fair.request_exhausted()
+            if !reason.is_activation() && reason != EnqueueReason::Yield && fair.request_exhausted()
             {
                 fair.renew_request();
             }
@@ -132,7 +131,7 @@ impl SchedulerClass {
             Self::Realtime => {
                 // RT insertion is infallible after the common duplicate check.
                 // Policy changes, migration and requeue do not reset runtime.
-                if reason == EnqueueReason::Wake {
+                if reason.is_activation() {
                     thread.core.reset_realtime_ticks();
                 }
                 QueueMembershipClass::Realtime(run_queue.rt.enqueue(thread, reason))

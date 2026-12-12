@@ -171,7 +171,8 @@ pub(crate) fn build_axvm_config(
             cfg.base.cpu_num,
             cfg.base.phys_cpu_ids.clone(),
             cfg.base.phys_cpu_sets.clone(),
-        ),
+        )
+        .with_exclusive_vcpus(cfg.base.exclusive_vcpus.clone()),
         cpu_config: AxVCpuConfig {
             bsp_entry: GuestPhysAddr::from(cfg.kernel.entry_point),
             ap_entry: GuestPhysAddr::from(cfg.kernel.entry_point),

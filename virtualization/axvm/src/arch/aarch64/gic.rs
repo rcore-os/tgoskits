@@ -14,7 +14,7 @@ use arm_vgic::{
 use ax_std::os::arceos::sync::RawSpinLock;
 use axdevice_base::InterruptTrigger;
 
-use super::vtimer::Aarch64TimerBinding;
+use super::vtimer::VcpuTimerDelivery;
 
 mod cpu_interface;
 mod host;
@@ -23,6 +23,10 @@ mod physical;
 
 pub(crate) use host::prepare;
 pub(crate) use physical::AssignedSpiRoutes;
+
+pub(super) fn local_ppi_is_live(index: usize, _cpu: &arm_vgic::LocalCpuContext<'_>) -> bool {
+    cpu_interface::local_ppi_is_live(index)
+}
 
 pub(super) fn try_with_gic<T>(
     operation: &'static str,
@@ -67,7 +71,7 @@ enum PhysicalSpiTarget {
 pub(crate) struct AxvmVgicBackend {
     capabilities: VgicBackendCapabilities,
     physical_spis: RawSpinLock<Vec<Option<PhysicalSpiSnapshot>>>,
-    timer_ppis: RawSpinLock<Vec<Option<Weak<Aarch64TimerBinding>>>>,
+    timer_ppis: Vec<RawSpinLock<Option<Weak<VcpuTimerDelivery>>>>,
 }
 
 impl AxvmVgicBackend {
@@ -79,7 +83,7 @@ impl AxvmVgicBackend {
         Ok(Self {
             capabilities: cpu_interface::capabilities()?,
             physical_spis: RawSpinLock::new(std::vec![None; 1020]),
-            timer_ppis: RawSpinLock::new(std::vec![None; timer_slots]),
+            timer_ppis: (0..timer_slots).map(|_| RawSpinLock::new(None)).collect(),
         })
     }
 
@@ -87,17 +91,19 @@ impl AxvmVgicBackend {
         &self,
         vcpu: GicVcpuId,
         ppi: PpiId,
-        binding: Weak<Aarch64TimerBinding>,
+        binding: Weak<VcpuTimerDelivery>,
     ) -> VgicResult {
-        let key = timer_ppi_slot(vcpu, IntId::Ppi(ppi));
-        let (conflict, previous) = {
-            let mut timer_ppis = self.timer_ppis.lock_irqsave();
-            match key.and_then(|key| timer_ppis.get_mut(key)) {
-                Some(slot) if !slot.as_ref().is_some_and(|weak| weak.strong_count() != 0) => {
+        let slot = timer_ppi_slot(vcpu, IntId::Ppi(ppi)).and_then(|key| self.timer_ppis.get(key));
+        let (conflict, previous) = match slot {
+            Some(slot) => {
+                let mut slot = slot.lock_irqsave();
+                if slot.as_ref().is_some_and(|weak| weak.strong_count() != 0) {
+                    (true, Some(binding))
+                } else {
                     (false, slot.replace(binding))
                 }
-                _ => (true, Some(binding)),
             }
+            None => (true, Some(binding)),
         };
         // A displaced Weak may release the final control allocation.
         drop(previous);
@@ -118,9 +124,8 @@ impl AxvmVgicBackend {
     pub(in crate::arch::aarch64) fn unregister_timer_ppi(&self, vcpu: GicVcpuId, ppi: PpiId) {
         let previous = timer_ppi_slot(vcpu, IntId::Ppi(ppi)).and_then(|key| {
             self.timer_ppis
-                .lock_irqsave()
-                .get_mut(key)
-                .and_then(Option::take)
+                .get(key)
+                .and_then(|slot| slot.lock_irqsave().take())
         });
         drop(previous);
     }
@@ -160,6 +165,49 @@ impl GicV3Backend for AxvmVgicBackend {
         self.capabilities
     }
 
+    #[cfg(feature = "rt-trace")]
+    fn trace_counter(&self) -> u64 {
+        super::rt_trace::counter()
+    }
+
+    #[cfg(feature = "rt-trace")]
+    fn trace_vcpu_lock(&self, vcpu: GicVcpuId, wait: u64, hold: u64) {
+        super::rt_trace::record_span(
+            super::rt_trace::Event::VcpuLock,
+            vcpu.raw() as u64,
+            wait,
+            wait.saturating_add(hold),
+        );
+    }
+
+    #[cfg(feature = "rt-trace")]
+    fn trace_shared_irq_lock(&self, intid: IntId, wait: u64, hold: u64) {
+        super::rt_trace::record_span(
+            super::rt_trace::Event::SharedIrqLock,
+            u64::from(intid.raw()),
+            wait,
+            wait.saturating_add(hold),
+        );
+    }
+
+    #[cfg(feature = "rt-trace")]
+    fn trace_refill(
+        &self,
+        vcpu: GicVcpuId,
+        examined: usize,
+        loaded: usize,
+        spilled: usize,
+        elapsed: u64,
+    ) {
+        let counts = ((examined as u64) << 32) | ((loaded as u64) << 16) | spilled as u64;
+        super::rt_trace::record_span(
+            super::rt_trace::Event::Refill,
+            vcpu.raw() as u64,
+            counts,
+            elapsed,
+        );
+    }
+
     fn load_cpu_interface(
         &self,
         vcpu: GicVcpuId,
@@ -176,6 +224,10 @@ impl GicV3Backend for AxvmVgicBackend {
         cpu_interface::save(self.capabilities, vcpu, state)
     }
 
+    fn reset_cpu_interface(&self, vcpu: GicVcpuId) -> Result<(), GicV3BackendError> {
+        cpu_interface::reset(self.capabilities, vcpu)
+    }
+
     fn retire_emulated_interrupt(
         &self,
         vcpu: GicVcpuId,
@@ -186,10 +238,8 @@ impl GicV3Backend for AxvmVgicBackend {
         };
         let binding = self
             .timer_ppis
-            .lock_irqsave()
             .get(key)
-            .and_then(Option::as_ref)
-            .and_then(Weak::upgrade);
+            .and_then(|slot| slot.lock_irqsave().as_ref().and_then(Weak::upgrade));
         let Some(binding) = binding else {
             return Ok(());
         };
@@ -554,6 +604,10 @@ pub(crate) fn deactivate_host_irq(token: usize) {
     if let Err(error) = cpu_interface::deactivate_host_irq(token) {
         warn!("{error}");
     }
+}
+
+pub(super) fn complete_local_irq(token: usize) -> Result<(), GicV3BackendError> {
+    cpu_interface::deactivate_host_irq(token)
 }
 
 /// Dispatches an already acknowledged IRQ through the host dynamic framework.

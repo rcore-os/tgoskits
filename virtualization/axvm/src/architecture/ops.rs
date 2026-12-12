@@ -56,7 +56,11 @@ pub(crate) trait ArchOps {
     fn exit_runtime(vm: &mut AxVM, signals: &Arc<RunSignals>) -> AxVmResult;
 
     /// All task-side preparation finishes before CPU binding and IRQ masking.
-    fn prepare_vcpu(vcpu: &mut Self::VCpu, entry: &Self::Entry) -> AxVmResult;
+    fn prepare_vcpu(
+        vcpu: &mut Self::VCpu,
+        entry: &Self::Entry,
+        exclusive_cpu: Option<usize>,
+    ) -> AxVmResult;
     /// Quiesces per-vCPU task producers while preserving their guest state.
     fn suspend_vcpu(_vcpu: &mut Self::VCpu) -> AxVmResult {
         Ok(())

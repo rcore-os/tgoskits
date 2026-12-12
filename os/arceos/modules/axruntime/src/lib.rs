@@ -95,6 +95,8 @@ mod sync_provider;
 
 /// OS-independent scheduler capabilities.
 pub use ax_task as task;
+#[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+pub mod rt_trace;
 pub mod thread;
 
 #[cfg(all(feature = "net", feature = "fs"))]

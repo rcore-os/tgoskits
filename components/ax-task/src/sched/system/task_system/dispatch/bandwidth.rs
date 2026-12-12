@@ -9,10 +9,10 @@ impl TaskSystem {
         owner: CpuId,
         policy: SchedulePolicy,
     ) -> bool {
-        if policy.rt_priority().is_none() || !self.rt_bandwidth_enabled() {
+        if policy.rt_priority().is_none() || !self.rt_bandwidth_enabled(owner) {
             return false;
         }
-        self.root_domain
+        self.domain_of_cpu(owner)
             .activate_rt_period(owner, task_runtime::monotonic_now)
     }
 
@@ -161,7 +161,7 @@ impl TaskSystem {
             let _started = self.activate_owner_rt_period_for_policy(cpu.owner(), policy);
         }
         if let Some(class) = push_class {
-            self.root_domain
+            self.domain_of_cpu(cpu.owner())
                 .start_rt_deadline_push_from(class, cpu.owner());
         }
         if reschedule.is_none() && scheduler_deadline_refresh_required && push_class.is_none() {

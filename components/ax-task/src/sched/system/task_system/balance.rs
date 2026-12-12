@@ -58,18 +58,34 @@ impl TaskSystem {
         Ok(CpuSnapshot::capture(&cpu))
     }
 
-    /// Returns the number of CPUs currently available for placement.
+    /// Returns the number of CPUs currently available for shared placement.
     pub fn online_cpu_count(&self) -> usize {
-        self.root_domain.lock().online.count()
+        self.partitions.shared.lock().online.count()
     }
 
-    /// Returns the CPUs that currently accept runnable placement.
+    /// Returns the CPUs that currently accept shared placement.
     ///
     /// This is the scheduler's Linux-style active mask, not the fixed possible
     /// CPU topology. Callers that must start a runnable worker immediately must
     /// choose its affinity from this snapshot.
     pub fn active_cpu_set(&self) -> CpuSet {
-        self.root_domain.lock().online.clone()
+        self.partitions.shared.lock().online.clone()
+    }
+
+    /// Returns the configured span, including CPUs that may come online later.
+    pub(crate) fn housekeeping_cpu_span(&self) -> CpuSet {
+        self.partitions.housekeeping.clone()
+    }
+
+    /// Returns the currently online CPUs available for housekeeping services.
+    pub fn housekeeping_cpu_set(&self) -> CpuSet {
+        let mut online = self.active_cpu_set();
+        for remote in self.partitions.shared.runqueues() {
+            if !self.partitions.housekeeping.contains(remote.owner()) {
+                online.remove(remote.owner());
+            }
+        }
+        online
     }
 
     #[inline]
@@ -94,8 +110,11 @@ impl TaskSystem {
     ) {
         let _ = remote.publish_run_queue_load_summary(run_queue);
         if let Some((previous, publication)) = run_queue.take_domain_publication(online) {
-            self.root_domain
-                .publish_run_queue(remote.owner(), previous, publication);
+            self.domain_of_cpu(remote.owner()).publish_run_queue(
+                remote.owner(),
+                previous,
+                publication,
+            );
         }
     }
 
@@ -124,7 +143,8 @@ impl TaskSystem {
             REALTIME_CLASS_RANK => RootDomainPushClass::Realtime,
             _ => return,
         };
-        self.root_domain.request_rt_deadline_push(class, owner);
+        self.domain_of_cpu(owner)
+            .request_rt_deadline_push(class, owner);
     }
 
     fn select_owner_balance_transfer_by(
@@ -214,9 +234,8 @@ impl TaskSystem {
                     })
             };
             let deadline_covers_online = !matches!(sched.policy.base, SchedulePolicy::Deadline(_))
-                || self.cpu_remotes.iter().enumerate().all(|(index, remote)| {
-                    !remote.accepts_placement()
-                        || sched.affinity.affinity.contains(CpuId::new(index as u32))
+                || self.domain_of_cpu(source).runqueues().iter().all(|remote| {
+                    !remote.accepts_placement() || sched.affinity.affinity.contains(remote.owner())
                 });
             if target == source
                 || !target_is_allowed(target)
@@ -294,16 +313,17 @@ impl TaskSystem {
             return Ok(BalanceTransferOutcome::Retry);
         }
         let source = cpu.owner();
-        if source == target {
+        if source == target
+            || !core::ptr::eq(self.domain_of_cpu(source), self.domain_of_cpu(target))
+        {
             return Ok(BalanceTransferOutcome::NoCandidate);
         }
         let migrated_fair = matches!(candidate.policy(), SchedulePolicy::Fair { .. });
         let core = candidate.core;
         let mut sched = core.sched().lock();
         let deadline_covers_online = !matches!(sched.policy.base, SchedulePolicy::Deadline(_))
-            || self.cpu_remotes.iter().enumerate().all(|(index, remote)| {
-                !remote.accepts_placement()
-                    || sched.affinity.affinity.contains(CpuId::new(index as u32))
+            || self.domain_of_cpu(source).runqueues().iter().all(|remote| {
+                !remote.accepts_placement() || sched.affinity.affinity.contains(remote.owner())
             });
         if sched.lifecycle.state() != ThreadState::Running
             || sched.placement.queued_cpu() != Some(source)
@@ -389,20 +409,21 @@ impl TaskSystem {
         // tail, which already excludes hard IRQ entry. Linux tests the rq
         // callback pointer directly here instead of revalidating interrupt
         // context through an architecture/runtime boundary.
+        let domain = self.domain_of_cpu(cpu.owner());
         let idle = cpu.remote().idle_thread() == Some(next);
         let idle_pull_pending = idle
             && cpu.idle_pull_pending()
             // Linux `sched_balance_newidle()` skips the pass when the root
             // domain has no overloaded source. Keep the one-shot armed so a
             // later source publication can drive the real pull.
-            && self.root_domain.has_idle_pull_source();
+            && domain.has_idle_pull_source();
         if idle_pull_pending
             || cpu.fair_balance_pending()
-            || self.root_domain.fair_nohz_balancer_pending(cpu.owner())
+            || domain.fair_nohz_balancer_pending(cpu.owner())
         {
             return true;
         }
-        rt_deadline_balance_work_pending(self.root_domain.push_target_pending(cpu.owner()))
+        rt_deadline_balance_work_pending(domain.push_target_pending(cpu.owner()))
     }
 
     pub(super) fn service_owner_balance(
@@ -410,14 +431,15 @@ impl TaskSystem {
         mut cpu: Pin<&mut CpuLocal>,
         next: ThreadId,
     ) -> Result<OwnerBalanceOutcome, TaskError> {
+        let domain = self.domain_of_cpu(cpu.owner());
         let idle = cpu.remote().idle_thread() == Some(next);
         let class_pull_required = idle
-            && (self.root_domain.cpu_has_rt_deadline_overload(cpu.owner())
-                || self.root_domain.push_target_pending(cpu.owner()));
+            && (domain.cpu_has_rt_deadline_overload(cpu.owner())
+                || domain.push_target_pending(cpu.owner()));
         let idle_pull_required =
             idle && (cpu.as_mut().take_idle_pull_pending() || class_pull_required);
-        let fair_nohz_claim = self.root_domain.claim_fair_nohz_balancer(cpu.owner());
-        let push_claim = self.root_domain.claim_rt_deadline_push(cpu.owner());
+        let fair_nohz_claim = domain.claim_fair_nohz_balancer(cpu.owner());
+        let push_claim = domain.claim_rt_deadline_push(cpu.owner());
         let mut fair_nohz_serviced = false;
         let balance = (|| -> Result<(Option<ThreadId>, Option<ThreadId>), TaskError> {
             if idle {
@@ -425,7 +447,7 @@ impl TaskSystem {
                     let _requested = self.request_idle_pull(cpu.as_mut())?;
                 }
                 if fair_nohz_claim.is_some() {
-                    fair_nohz_serviced = self.request_fair_nohz_idle_pulls();
+                    fair_nohz_serviced = self.request_fair_nohz_idle_pulls(cpu.owner());
                 }
                 let fair = self.balance_fair(cpu.as_mut())?;
                 Ok((None, fair))
@@ -442,22 +464,20 @@ impl TaskSystem {
             Ok(outcome) => outcome,
             Err(error) => {
                 if let Some(claim) = fair_nohz_claim {
-                    self.root_domain.finish_fair_nohz_balancer(claim, false);
+                    domain.finish_fair_nohz_balancer(claim, false);
                 }
                 if let Some(claim) = push_claim {
-                    self.root_domain.finish_rt_deadline_push(claim, false);
+                    domain.finish_rt_deadline_push(claim, false);
                 }
                 return Err(error);
             }
         };
         if let Some(claim) = fair_nohz_claim {
-            self.root_domain
-                .finish_fair_nohz_balancer(claim, fair_nohz_serviced);
+            domain.finish_fair_nohz_balancer(claim, fair_nohz_serviced);
         }
         if let Some(claim) = push_claim {
-            self.root_domain
-                .finish_rt_deadline_push(claim, pushed.is_some());
-        } else if pushed.is_some() && self.root_domain.cpu_has_rt_deadline_overload(cpu.owner()) {
+            domain.finish_rt_deadline_push(claim, pushed.is_some());
+        } else if pushed.is_some() && domain.cpu_has_rt_deadline_overload(cpu.owner()) {
             // Linux `push_rt_tasks()`/`push_dl_tasks()` keep running the
             // callback while a migration makes progress. Preserve that loop
             // as another bounded owner safe point instead of monopolizing one
@@ -478,27 +498,27 @@ impl TaskSystem {
         }
         self.ensure_owner_cpu_online(&cpu)?;
         let source = cpu.owner();
-        self.root_domain.kick_fair_nohz_balance_if_source(source);
+        let domain = self.domain_of_cpu(source);
+        domain.kick_fair_nohz_balance_if_source(source);
         let source_demand = cpu.remote().placement_demand();
         let result = {
-            let lower_load_target_seen =
-                self.cpu_remotes.iter().enumerate().any(|(index, remote)| {
-                    let target = CpuId::new(index as u32);
-                    remote.accepts_placement()
-                        && target != source
-                        && remote.placement_demand() < source_demand
-                });
+            let lower_load_target_seen = domain.runqueues().iter().any(|remote| {
+                let target = remote.owner();
+                remote.accepts_placement()
+                    && target != source
+                    && remote.placement_demand() < source_demand
+            });
             let selection = self.select_owner_balance_transfer_by(
                 cpu.as_ref().get_ref(),
                 BalanceReason::FairPeriodic,
                 Some(SchedulingClass::Fair),
                 |candidate, sched| {
                     let candidate_demand = candidate.placement_demand();
-                    self.cpu_remotes
+                    domain
+                        .runqueues()
                         .iter()
-                        .enumerate()
-                        .filter_map(|(index, remote)| {
-                            let target = CpuId::new(index as u32);
+                        .filter_map(|remote| {
+                            let target = remote.owner();
                             if target == source
                                 || !remote.accepts_placement()
                                 || !remote.is_scheduler_ready()
