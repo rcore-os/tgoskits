@@ -293,6 +293,14 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     // Faultable user memory access inside an atomic context (preemption
                     // disabled) will call might_sleep() in handle_page_fault and panic.
                     let legacy = (arg as *const Termios).vm_read(current)?;
+                    // Linux drains TX (`tty_wait_until_sent`) before taking the
+                    // termios rwsem. A hardware serial drain sleeps in
+                    // `wait_idle`, so it must run before the three lock guards,
+                    // never while they are held (锁绝不跨睡眠); only TCSETSF and
+                    // TCSETSW drain, as before.
+                    if matches!(cmd, TCSETSF | TCSETSW) {
+                        self.writer.drain()?;
+                    }
                     // Linux's `tty_set_termios` holds `termios_rwsem` for
                     // writing while it applies the update and wakes readers.
                     // `termios_serial` is that writer lock; readers hold it
@@ -302,12 +310,8 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     let mut ldisc = self.ldisc.lock();
                     let _update = self.terminal.termios_update.lock();
                     let termios = Arc::new(self.terminal.load_termios().with_legacy(legacy));
-                    apply_termios_update(
-                        &self.writer,
-                        &self.terminal,
-                        termios,
-                        matches!(cmd, TCSETSF | TCSETSW),
-                    )?;
+                    // The TX drain already happened outside the guards above.
+                    apply_termios_update(&self.writer, &self.terminal, termios, false)?;
                     if cmd == TCSETSF {
                         ldisc.drain_input()?;
                     }
@@ -315,16 +319,16 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
+                    // Same drain-outside-locks ordering as the legacy arm.
+                    if matches!(cmd, TCSETSF2 | TCSETSW2) {
+                        self.writer.drain()?;
+                    }
                     // Same writer ordering as the legacy TCSETS arm.
                     let _serial = self.terminal.termios_serial.lock();
                     let mut ldisc = self.ldisc.lock();
                     let _update = self.terminal.termios_update.lock();
-                    apply_termios_update(
-                        &self.writer,
-                        &self.terminal,
-                        termios,
-                        matches!(cmd, TCSETSF2 | TCSETSW2),
-                    )?;
+                    // The TX drain already happened outside the guards above.
+                    apply_termios_update(&self.writer, &self.terminal, termios, false)?;
                     if cmd == TCSETSF2 {
                         ldisc.drain_input()?;
                     }
