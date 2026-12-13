@@ -699,6 +699,9 @@ pub(crate) fn into_base_cargo_config(
         "AX_TASK_STACK_SIZE".into(),
         runtime.task_stack_size.to_string(),
     );
+    if let Some(capacity) = runtime.thread_capacity {
+        env.insert("AX_TASK_THREAD_CAPACITY".into(), capacity.to_string());
+    }
     env.insert(
         "AX_SCHEDULER_TICK_MS".into(),
         runtime.scheduler_tick_ms.to_string(),

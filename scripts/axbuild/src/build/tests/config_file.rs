@@ -205,6 +205,7 @@ fn independent_cargo_environments_keep_runtime_fallback_local() {
     let env = RuntimeEnv {
         smp: Some("4".into()),
         task_stack_size: Some("0x60000".into()),
+        thread_capacity: None,
         scheduler_tick_ms: Some("7".into()),
         nohz_full: Some("1-3".into()),
         ..Default::default()
