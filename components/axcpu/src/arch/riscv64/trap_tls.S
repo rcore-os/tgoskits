@@ -6,9 +6,9 @@ trap_vector_base:
     // Preserve interrupted temporaries in the CPU-owned runtime anchor before
     // selecting a stack from sstatus.SPP.
     csrrw   t0, sscratch, t0
-    sd      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
+    REG_S   t1, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})
     csrr    t1, sscratch
-    sd      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
+    REG_S   t1, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})
     csrw    sscratch, t0
 
     csrr    t1, sstatus
@@ -18,22 +18,22 @@ trap_vector_base:
     addi    sp, sp, -{trapframe_size}
     STR     zero, sp, 0
     PUSH_GENERAL_REGS
-    ld      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
+    REG_L   t1, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})
     STR     t1, sp, 5
-    ld      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
+    REG_L   t1, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})
     STR     t1, sp, 6
     addi    t1, sp, {trapframe_size}
     STR     t1, sp, 2
     j       .Ltrap_saved
 
 .Ltrap_from_user:
-    ld      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
+    REG_L   t1, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})
     STR     sp, t1, 2
     mv      sp, t1
     PUSH_GENERAL_REGS
-    ld      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
+    REG_L   t1, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})
     STR     t1, sp, 5
-    ld      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
+    REG_L   t1, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})
     STR     t1, sp, 6
 
 .Ltrap_saved:
@@ -55,7 +55,7 @@ trap_vector_base:
 
 .Lexit_user:
     csrr    t0, sscratch
-    ld      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
+    REG_L   sp, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})
     LDR     s0, sp, 0
     LDR     s1, sp, 1
     LDR     s2, sp, 2
@@ -93,8 +93,8 @@ enter_user:
     STR     gp, sp, 13
     STR     tp, sp, 14
     csrr    t0, sscratch
-    sd      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
-    sd      a0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
+    REG_S   sp, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})
+    REG_S   a0, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})
     mv      sp, a0
 
 .Ltrap_return:

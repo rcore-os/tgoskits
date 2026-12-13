@@ -3,35 +3,19 @@
 /// Reads the 64-bit time CSR. Its frequency is supplied by the platform.
 #[inline]
 pub fn read_counter() -> u64 {
-    let ticks;
-    // SAFETY: the supervisor execution environment grants access to time.
-    // Reading this CSR does not change timer or interrupt state.
-    unsafe {
-        core::arch::asm!("csrr {ticks}, time", ticks = out(reg) ticks, options(nomem, nostack));
-    }
-    ticks
+    riscv::register::time::read64()
 }
 
 /// Reads the architectural fixed cycle counter granted by the execution environment.
 #[inline]
 pub fn read_cycle_counter() -> u64 {
-    let value;
-    // SAFETY: the supervisor execution environment grants fixed-counter access.
-    unsafe {
-        core::arch::asm!("csrr {}, cycle", out(reg) value, options(nostack));
-    }
-    value
+    riscv::register::cycle::read64()
 }
 
 /// Reads the architectural fixed retired-instruction counter granted by the execution environment.
 #[inline]
 pub fn read_instruction_counter() -> u64 {
-    let value;
-    // SAFETY: the supervisor execution environment grants fixed-counter access.
-    unsafe {
-        core::arch::asm!("csrr {}, instret", out(reg) value, options(nostack));
-    }
-    value
+    riscv::register::instret::read64()
 }
 
 /// Returns whether supervisor timer interrupt delivery is locally enabled.

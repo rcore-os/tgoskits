@@ -4,24 +4,24 @@
 .global __ax_cpu_riscv_boot_vector
 __ax_cpu_riscv_boot_vector:
     addi sp, sp, -{frame_size}
-    sd zero, 0(sp)
+    REG_S   zero, sp, 0
     PUSH_GENERAL_REGS
     addi t0, sp, {frame_size}
-    sd t0, {sp}(sp)
+    REG_S   t0, sp, {sp}
     csrr t0, sstatus
-    sd t0, {status}(sp)
+    REG_S   t0, sp, {status}
     csrr t0, sepc
-    sd t0, {pc}(sp)
+    REG_S   t0, sp, {pc}
     csrr t0, scause
-    sd t0, {cause}(sp)
+    REG_S   t0, sp, {cause}
     csrr t0, stval
-    sd t0, {value}(sp)
+    REG_S   t0, sp, {value}
     mv a0, sp
     call {dispatch}
-    ld t0, {pc}(sp)
+    REG_L   t0, sp, {pc}
     csrw sepc, t0
-    ld t0, {status}(sp)
+    REG_L   t0, sp, {status}
     csrw sstatus, t0
     RESTORE_KERNEL_CONTEXT
-    ld sp, {sp}(sp)
+    REG_L   sp, sp, {sp}
     sret

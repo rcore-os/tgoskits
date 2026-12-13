@@ -6,7 +6,13 @@ use page_table_generic::PageTableEntry;
 use crate::paging::MappingFlags;
 
 pub(crate) const PAGE_SIZE: usize = PAGE_SIZE_4K;
+#[cfg(target_arch = "riscv32")]
+pub(crate) const LEVEL_BITS: &[usize] = &[10, 10];
+#[cfg(target_arch = "riscv64")]
 pub(crate) const LEVEL_BITS: &[usize] = &[9, 9, 9];
+#[cfg(target_arch = "riscv32")]
+pub(crate) const MAX_BLOCK_LEVEL: usize = 2;
+#[cfg(target_arch = "riscv64")]
 pub(crate) const MAX_BLOCK_LEVEL: usize = 3;
 
 bitflags::bitflags! {
@@ -55,8 +61,59 @@ bitflags::bitflags! {
 #[repr(transparent)]
 pub struct Rv64Pte(u64);
 
+/// RISC-V Sv32 page-table entry.
+#[derive(Clone, Copy, Default)]
+#[repr(transparent)]
+pub struct Rv32Pte(u32);
+
 /// Native stage-one page-table descriptor.
+#[cfg(target_arch = "riscv64")]
 pub type Pte = Rv64Pte;
+/// Native stage-one page-table descriptor.
+#[cfg(target_arch = "riscv32")]
+pub type Pte = Rv32Pte;
+
+#[cfg(target_arch = "riscv32")]
+impl Rv32Pte {
+    const PHYS_ADDR_MASK: u32 = (1 << 22) - 1;
+
+    /// Returns the descriptor flags, excluding the physical page number.
+    pub fn flags(self) -> DescriptorFlags {
+        DescriptorFlags::from_bits_truncate(self.0 as u64)
+    }
+
+    fn physical_page_base(self) -> PhysAddr {
+        PhysAddr::from_usize(((self.0 & Self::PHYS_ADDR_MASK) >> 10) as usize * PAGE_SIZE)
+    }
+
+    /// Encodes a physical page base and flags without selecting mapping policy.
+    pub const fn from_parts(paddr: PhysAddr, flags: DescriptorFlags) -> Self {
+        Self(
+            (((paddr.as_usize() as u32 >> 12) & Self::PHYS_ADDR_MASK) << 10)
+                | (flags.bits() as u32),
+        )
+    }
+
+    fn leaf_flags(config: MappingFlags) -> DescriptorFlags {
+        let mut flags = DescriptorFlags::A | DescriptorFlags::D;
+        if !config.is_empty() {
+            flags |= DescriptorFlags::V;
+        }
+        if config.intersects(MappingFlags::READ | MappingFlags::WRITE) {
+            flags |= DescriptorFlags::R;
+        }
+        if config.contains(MappingFlags::WRITE) {
+            flags |= DescriptorFlags::W;
+        }
+        if config.contains(MappingFlags::EXECUTE) {
+            flags |= DescriptorFlags::X;
+        }
+        if config.contains(MappingFlags::USER) {
+            flags |= DescriptorFlags::U;
+        }
+        flags
+    }
+}
 
 impl Rv64Pte {
     const PHYS_ADDR_MASK: u64 = (1 << 54) - (1 << 10);
@@ -174,6 +231,72 @@ impl PageTableEntry for Rv64Pte {
 impl core::fmt::Debug for Rv64Pte {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Rv64Pte")
+            .field("raw", &self.0)
+            .field("config", &self.config(false))
+            .finish()
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+impl PageTableEntry for Rv32Pte {
+    type PteConfig = MappingFlags;
+
+    fn new_page(paddr: PhysAddr, config: Self::PteConfig, is_huge: bool) -> Self {
+        if config.is_empty() && paddr.as_usize() == 0 {
+            return Self(0);
+        }
+        let mut flags = Self::leaf_flags(config);
+        if config.is_empty() && is_huge {
+            flags |= DescriptorFlags::NON_PRESENT_HUGE;
+        }
+        Self::from_parts(paddr, flags)
+    }
+
+    fn new_table(paddr: PhysAddr) -> Self {
+        Self::from_parts(paddr, DescriptorFlags::V)
+    }
+
+    fn paddr(&self, _is_dir: bool) -> PhysAddr {
+        self.physical_page_base()
+    }
+
+    fn config(&self, _is_dir: bool) -> Self::PteConfig {
+        let flags = self.flags();
+        if !flags.contains(DescriptorFlags::V) {
+            return MappingFlags::empty();
+        }
+        let mut config = MappingFlags::empty();
+        config.set(MappingFlags::READ, flags.contains(DescriptorFlags::R));
+        config.set(MappingFlags::WRITE, flags.contains(DescriptorFlags::W));
+        config.set(MappingFlags::EXECUTE, flags.contains(DescriptorFlags::X));
+        config.set(MappingFlags::USER, flags.contains(DescriptorFlags::U));
+        config
+    }
+
+    fn present(&self) -> bool {
+        self.flags().contains(DescriptorFlags::V)
+    }
+
+    fn huge(&self, is_dir: bool) -> bool {
+        is_dir
+            && self.flags().intersects(
+                DescriptorFlags::R | DescriptorFlags::X | DescriptorFlags::NON_PRESENT_HUGE,
+            )
+    }
+
+    fn unused(&self) -> bool {
+        self.0 == 0
+    }
+
+    fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+impl core::fmt::Debug for Rv32Pte {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Rv32Pte")
             .field("raw", &self.0)
             .field("config", &self.config(false))
             .finish()

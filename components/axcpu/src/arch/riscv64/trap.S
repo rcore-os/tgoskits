@@ -13,17 +13,17 @@ trap_vector_base:
     // sscratch to its canonical zero state before any Rust can execute.
     csrr    tp, sscratch
     csrw    sscratch, zero
-    sd      t0, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
-    sd      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
-    ld      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
+    REG_S   t0, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})
+    REG_S   t1, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})
+    REG_L   t0, tp, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)
     addi    sp, sp, -{trapframe_size}
     // PUSH_GENERAL_REGS deliberately skips architectural x0. Initialize that
     // storage before Rust borrows RawTrapFrame as a complete typed value.
     STR     zero, sp, 0
     PUSH_GENERAL_REGS
-    ld      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
+    REG_L   t1, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})
     STR     t1, sp, 5           // tf.regs.t0
-    ld      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
+    REG_L   t1, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})
     STR     t1, sp, 6           // tf.regs.t1
     addi    t1, sp, {trapframe_size}
     STR     t1, sp, 2           // tf.regs.sp
@@ -32,19 +32,19 @@ trap_vector_base:
 .Ltrap_from_user:
     // User trap: tp is now the trusted kernel current header and sscratch
     // retains the untrusted user tp until it is copied into UserContext.
-    sd      t0, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
-    sd      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
-    ld      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
-    ld      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
+    REG_S   t0, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})
+    REG_S   t1, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})
+    REG_L   t0, tp, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)
+    REG_L   t1, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})
     STR     sp, t1, 2           // tf.regs.sp
     mv      sp, t1
     PUSH_GENERAL_REGS
     csrr    t1, sscratch
     STR     t1, sp, 4           // tf.regs.tp
     csrw    sscratch, zero
-    ld      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
+    REG_L   t1, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})
     STR     t1, sp, 5           // tf.regs.t0
-    ld      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
+    REG_L   t1, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})
     STR     t1, sp, 6           // tf.regs.t1
 
 .Ltrap_saved:
@@ -71,8 +71,8 @@ trap_vector_base:
 .Lexit_user:
     // Return from UserContext::run on the saved kernel continuation. Access
     // CPU state only through the trusted current header recovered into tp.
-    ld      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
-    ld      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
+    REG_L   t0, tp, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)
+    REG_L   sp, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})
     LDR     s0, sp, 0
     LDR     s1, sp, 1
     LDR     s2, sp, 2
@@ -112,9 +112,9 @@ enter_user:
 
     // Publish both sides of the handoff through the CPU area bound to the
     // trusted kernel current header.
-    ld      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
-    sd      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
-    sd      a0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
+    REG_L   t0, tp, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)
+    REG_S   sp, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})
+    REG_S   a0, t0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})
     mv      sp, a0
 
 .Ltrap_return:

@@ -11,8 +11,6 @@ use core::{
 
 use portable_atomic::AtomicU64;
 
-use crate::atomic_ext::AtomicTryUpdate;
-
 mod wake_batch;
 pub use wake_batch::ThreadWakeBatch;
 

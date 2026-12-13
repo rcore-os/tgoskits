@@ -2,13 +2,41 @@ macro_rules! __asm_macros {
     () => {
         r#"
         .ifndef XLENB
+        .if __riscv_xlen == 32
+        .equ XLENB, 4
+        .else
         .equ XLENB, 8
+        .endif
+        .endif
 
         .macro LDR rd, rs, off
+            .if XLENB == 4
+            lw \rd, \off*XLENB(\rs)
+            .else
             ld \rd, \off*XLENB(\rs)
+            .endif
         .endm
         .macro STR rs2, rs1, off
+            .if XLENB == 4
+            sw \rs2, \off*XLENB(\rs1)
+            .else
             sd \rs2, \off*XLENB(\rs1)
+            .endif
+        .endm
+
+        .macro REG_L rd, rs, off
+            .if XLENB == 4
+            lw \rd, \off(\rs)
+            .else
+            ld \rd, \off(\rs)
+            .endif
+        .endm
+        .macro REG_S rs2, rs1, off
+            .if XLENB == 4
+            sw \rs2, \off(\rs1)
+            .else
+            sd \rs2, \off(\rs1)
+            .endif
         .endm
 
         .macro _asm_extable, from, to
@@ -17,6 +45,14 @@ macro_rules! __asm_macros {
             .word   \from - _ex_table_start
             .word   \to - _ex_table_start
             .popsection
+        .endm
+
+        .macro CLEAR_ONE_FP reg
+            .if XLENB == 4
+            fmv.w.x \reg, x0
+            .else
+            fmv.d.x \reg, x0
+            .endif
         .endm
 
         .endif"#

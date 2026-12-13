@@ -16,7 +16,10 @@ pub fn read_satp() -> Satp {
 /// CPU anchor and handoff data. The table owner manages remote retirement.
 pub unsafe fn install_page_table(mode: SatpMode, space: crate::mmu::HardwareAddressSpace) {
     let root = space.root().as_usize();
+    #[cfg(target_arch = "riscv64")]
     assert!(root & 4095 == 0 && root >> 56 == 0, "invalid SATP root");
+    #[cfg(target_arch = "riscv32")]
+    assert!(root & 4095 == 0 && (root >> 12) < (1 << 22), "invalid SATP root");
     // SAFETY: the owner retained the selected mode and table lifetime.
     unsafe { riscv::register::satp::set(mode, space.hardware_tag() as usize, root >> 12) };
     super::asm::flush_tlb(None);

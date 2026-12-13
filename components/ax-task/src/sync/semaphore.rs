@@ -3,8 +3,6 @@
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use portable_atomic::AtomicU64;
-
 use super::RawSpinLock;
 use crate::{
     runtime::task_runtime,

@@ -23,7 +23,15 @@ pub(crate) mod timer;
 // Preserve the native local-invalidation cost threshold.
 pub(crate) const TLB_RANGE_PAGE_LIMIT: usize = 64;
 
+#[cfg(target_arch = "riscv64")]
 pub(crate) mod capability;
+#[cfg(target_arch = "riscv32")]
+pub(crate) mod capability {
+    /// RV32 端口暂不提供 H 扩展探测。
+    pub fn has_hypervisor_extension() -> bool {
+        false
+    }
+}
 
 #[cfg(feature = "virtualization")]
 pub(crate) mod virtualization;

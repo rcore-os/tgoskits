@@ -1,8 +1,6 @@
 use alloc::string::String;
 use core::pin::Pin;
 
-use portable_atomic::AtomicU64;
-
 use crate::{
     executor::CoroutineHeader,
     runtime::{

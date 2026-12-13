@@ -110,6 +110,10 @@ pub mod arch;
 #[path = "arch/riscv64/mod.rs"]
 pub mod arch;
 
+#[cfg(target_arch = "riscv32")]
+#[path = "arch/riscv64/mod.rs"]
+pub mod arch;
+
 pub fn init(kernel: &'static dyn KernelOp) {
     setup::set_kernel_op(kernel);
 }

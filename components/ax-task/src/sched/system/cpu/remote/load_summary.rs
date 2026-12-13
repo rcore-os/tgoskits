@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::atomic_ext::AtomicTryUpdate;
+
 const INCOMING_MIGRATION_OVERFLOW_INVARIANT: u32 = 0x4d49_474f;
 const INCOMING_MIGRATION_RELEASE_INVARIANT: u32 = 0x4d49_4752;
 const RT_WAKE_DONOR_PRIORITY_MASK: u16 = 0x7f;
