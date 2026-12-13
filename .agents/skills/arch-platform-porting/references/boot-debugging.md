@@ -297,6 +297,8 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
 
+排查外部初始内存文件系统归还时，先区分 `BootMap::complete_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页由 `InitramfsReclaim` 持有，分配器返回非零管理量后才提交归还凭据。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs reclaimed` 记录管理量与转移区间大小；要证明页面已经重新分配并可写，检查独立交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED`。
+
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
 ### 早期串口的资源登记与重定位

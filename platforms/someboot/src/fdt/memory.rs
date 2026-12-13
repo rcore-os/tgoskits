@@ -144,22 +144,37 @@ pub fn init_memory_map() -> Option<()> {
             PAGE_SIZE,
         );
         let reclaimable = archive_reservation_was_free(crate::mem::memory_map(), &reservation);
-        match add_memory_descriptor(reservation.clone()) {
-            Ok(()) => {}
-            Err(error) => {
-                let already_reserved = crate::mem::memory_map().iter().any(|entry| {
-                    entry.memory_type == MemoryType::Reserved
-                        && entry.physical_start <= reservation.physical_start
-                        && entry.physical_start.saturating_add(entry.size_in_bytes)
-                            >= reservation
-                                .physical_start
-                                .saturating_add(reservation.size_in_bytes)
-                });
-                assert!(
-                    already_reserved,
-                    "failed to reserve host initramfs: {error:?}"
-                );
+        if let Some(pages) = range.interior_pages().filter(|_| reclaimable) {
+            // Only complete, exclusively reserved pages can later be exported
+            // as Free. Shared boundary pages stay firmware-reserved across boots.
+            let start = pages.start as usize;
+            let end = pages.end().unwrap() as usize;
+            let limit = reservation.physical_start + reservation.size_in_bytes;
+            for (span, kind) in [
+                (reservation.physical_start..start, MemoryType::Reserved),
+                (start..end, MemoryType::BootData),
+                (end..limit, MemoryType::Reserved),
+            ] {
+                if !span.is_empty() {
+                    add_memory_descriptor(MemoryDescriptor::new_with_range(span, kind))
+                        .expect("failed to reserve host initramfs pages");
+                }
             }
+        } else if let Err(error) = add_memory_descriptor(reservation.clone()) {
+            let already_reserved = crate::mem::memory_map().iter().any(|entry| {
+                entry.memory_type == MemoryType::Reserved
+                    && entry.physical_start <= reservation.physical_start
+                    && entry
+                        .physical_start
+                        .checked_add(entry.size_in_bytes)
+                        .is_some_and(|end| {
+                            end >= reservation.physical_start + reservation.size_in_bytes
+                        })
+            });
+            assert!(
+                already_reserved,
+                "failed to reserve host initramfs: {error:?}"
+            );
         }
         crate::boot_payload::publish(range.start, range.end, reclaimable);
     }
@@ -175,14 +190,23 @@ fn archive_reservation_was_free(
     let Some(end) = start.checked_add(reservation.size_in_bytes) else {
         return false;
     };
-    memory_map.iter().any(|entry| {
-        entry.memory_type == MemoryType::Free
-            && entry.physical_start <= start
-            && entry
-                .physical_start
-                .checked_add(entry.size_in_bytes)
-                .is_some_and(|free_end| end <= free_end)
-    })
+    let mut covered = false;
+    for entry in memory_map {
+        let Some(limit) = entry.physical_start.checked_add(entry.size_in_bytes) else {
+            return false;
+        };
+        if entry.physical_start < end && start < limit {
+            if covered
+                || entry.memory_type != MemoryType::Free
+                || entry.physical_start > start
+                || limit < end
+            {
+                return false;
+            }
+            covered = true;
+        }
+    }
+    covered
 }
 
 pub fn memories() -> impl Iterator<Item = Range<usize>> {
@@ -272,6 +296,14 @@ mod tests {
             memory_type: MemoryType::Reserved,
             ..free.clone()
         };
+        assert!(!archive_reservation_was_free(
+            &[free.clone(), archive.clone()],
+            &archive
+        ));
+        assert!(!archive_reservation_was_free(
+            &[free.clone(), free.clone()],
+            &archive
+        ));
         assert!(archive_reservation_was_free(&[free], &archive));
         assert!(!archive_reservation_was_free(&[reserved], &archive));
         assert!(!archive_reservation_was_free(

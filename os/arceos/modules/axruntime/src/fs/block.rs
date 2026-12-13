@@ -407,22 +407,16 @@ fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
         return;
     };
     let range = reclaim.range();
-    let address = ax_hal::mem::phys_to_virt(ax_hal::mem::PhysAddr::from(range.start.as_usize()));
-    // SAFETY: finish consumed the unique archive owner; all byte borrows have
-    // ended and these complete pages were excluded from boot allocator regions.
-    let managed = unsafe { ax_alloc::global_add_memory_compact(address.as_usize(), range.size()) }
-        .expect("failed to reclaim host initramfs pages");
-    if managed != 0 {
-        // SAFETY: the complete range was transferred successfully above.
-        unsafe { reclaim.complete() };
+    // SAFETY: finish consumed the only archive owner. These complete pages
+    // remain mapped RAM, excluded from the seed and all retained resources.
+    match unsafe { crate::boot_memory::add_boot_memory(range.start, range.size()) } {
+        Ok(Some(managed)) => {
+            // SAFETY: compact insertion accepted this exact section above.
+            unsafe { reclaim.complete(managed) };
+        }
+        Ok(None) => warn!("host initramfs pages retained: compact allocator metadata does not fit"),
+        Err(error) => warn!("host initramfs pages retained: {error}"),
     }
-    if managed == 0 {
-        warn!("host initramfs pages retained: compact allocator metadata does not fit");
-    }
-    info!(
-        "host initramfs reclaimed {managed} of {} complete archive bytes",
-        range.size()
-    );
 }
 
 #[cfg(all(feature = "smp", feature = "ipi"))]

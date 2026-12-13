@@ -6,7 +6,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use std::{
-    alloc::{Layout, alloc, dealloc},
+    alloc::{Layout, alloc_zeroed, dealloc},
     cell::Cell,
     sync::{Mutex, MutexGuard, OnceLock},
 };
@@ -174,7 +174,10 @@ pub struct HostRegion {
 impl HostRegion {
     pub fn new(size: usize, align: usize) -> Self {
         let layout = Layout::from_size_align(size, align).unwrap();
-        let ptr = unsafe { alloc(layout) };
+        // SAFETY: a nonempty, valid layout is retained for Drop. Initialize
+        // all bytes before exposing the backing storage as a byte slice.
+        assert_ne!(layout.size(), 0);
+        let ptr = unsafe { alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "host alloc failed");
         Self { ptr, layout }
     }

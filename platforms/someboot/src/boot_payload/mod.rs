@@ -5,7 +5,10 @@ use ranges_ext::RangeError;
 
 #[cfg(efi)]
 use crate::mem::{MemoryDescriptor, MemoryType, add_memory_descriptor};
-use crate::{boot_cell::BootCell, boot_resources::PhysicalRange};
+use crate::{
+    boot_cell::BootCell,
+    boot_resources::{PAGE_SIZE, PhysicalRange},
+};
 
 static PUBLISHED: BootCell<Option<InitramfsRange>> = BootCell::new(None);
 static CLAIMED: BootCell<bool> = BootCell::new(false);
@@ -73,16 +76,26 @@ fn complete_archive_pages(
     range: InitramfsRange,
     owned: Option<PhysicalRange>,
 ) -> Option<PhysicalRange> {
-    if !range.reclaimable {
+    if !range.reclaimable || range.start >= range.end {
         return None;
     }
-    let (start, end) = match owned {
-        Some(owned) => (owned.start, owned.end()?),
-        None => (range.start as u64, range.end as u64),
-    };
-    let start = start.checked_next_multiple_of(4096)?;
-    let end = end & !4095;
-    (start < end).then(|| PhysicalRange::new(start, end - start))
+    if let Some(allocation) = owned {
+        let bytes = PhysicalRange::new(range.start as u64, (range.end - range.start) as u64);
+        return (allocation.contains(bytes)
+            && allocation.start.is_multiple_of(PAGE_SIZE)
+            && allocation.len.is_multiple_of(PAGE_SIZE))
+        .then_some(allocation);
+    }
+    range.interior_pages()
+}
+
+impl InitramfsRange {
+    /// Byte-only archives do not own the padding on either boundary page.
+    pub(crate) fn interior_pages(self) -> Option<PhysicalRange> {
+        let start = (self.start as u64).checked_next_multiple_of(PAGE_SIZE)?;
+        let end = self.end as u64 & !(PAGE_SIZE - 1);
+        (start < end).then(|| PhysicalRange::new(start, end - start))
+    }
 }
 
 /// Complete pages backed by the archive captured during this image's boot.
@@ -156,6 +169,22 @@ mod tests {
     fn archive_claim_is_unique_and_only_returns_complete_owned_pages() {
         let start = 4097;
         let end = 16383;
+        let range = InitramfsRange {
+            start,
+            end,
+            reclaimable: true,
+        };
+        let allocation = PhysicalRange::new(4096, 3 * 4096);
+        assert_eq!(
+            complete_archive_pages(range, Some(allocation)),
+            Some(allocation)
+        );
+        for invalid in [
+            PhysicalRange::new(4096, 8192),
+            PhysicalRange::new(4097, 3 * 4096),
+        ] {
+            assert_eq!(complete_archive_pages(range, Some(invalid)), None);
+        }
         publish(start, end, true);
         // SAFETY: this test is the sole initializer and consumer of the archive.
         let archive = unsafe { take_boot_initramfs() }.unwrap();

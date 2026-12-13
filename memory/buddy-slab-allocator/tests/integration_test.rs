@@ -1121,40 +1121,71 @@ fn global_add_compact_region_expands_page_and_aligned_capacity() {
     let mut tiny = HostRegion::new(PAGE_SIZE, PAGE_SIZE);
     let mut large = HostRegion::new(8 * 1024 * 1024 + PAGE_SIZE, ALIGN_2M);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
+    let offered_start = second.addr() + PAGE_SIZE;
+    let offered_len = ALIGN_2M / 2;
+    // SAFETY: the initialized slice is inside a disjoint host allocation
+    // which outlives this allocator. Rejection leaves it with the caller.
+    let offered = unsafe { second.subslice(PAGE_SIZE, offered_len) };
+    // SAFETY: no allocator has accepted this region yet.
+    assert_eq!(
+        unsafe { allocator.add_compact_region(offered) },
+        Err(AllocError::NotInitialized)
+    );
+    offered.fill(0x31);
     _ctx = init_global(&allocator, &mut first, 1);
 
     let before = allocator.managed_bytes();
-    let unaligned = unsafe { second.subslice(PAGE_SIZE, ALIGN_2M / 2) };
-    let managed = unsafe { allocator.add_compact_region(unaligned).unwrap() };
-    assert!(managed > 0 && managed < ALIGN_2M / 2);
+    let mut seed = Vec::new();
+    for _ in 0..before / PAGE_SIZE {
+        seed.push(allocator.alloc_pages(1, PAGE_SIZE).unwrap());
+    }
+    assert_eq!(
+        allocator.alloc_pages(1, PAGE_SIZE),
+        Err(AllocError::NoMemory)
+    );
+    // SAFETY: tiny is disjoint, writable and retained until teardown.
+    let skipped = unsafe { allocator.add_compact_region(tiny.as_mut_slice()).unwrap() };
+    assert_eq!(skipped, 0);
+    tiny.as_mut_slice().fill(0x52);
+    assert_eq!(allocator.managed_section_count(), 1);
+    assert_eq!(allocator.available_bytes(), 0);
+
+    // SAFETY: the rejected region remains exclusively owned, and does not
+    // overlap either the seed or the tiny fragment.
+    let managed = unsafe { allocator.add_compact_region(offered).unwrap() };
+    assert!(managed > 0 && managed < offered_len);
     assert_eq!(allocator.managed_bytes(), before + managed);
+    assert_eq!(allocator.available_bytes(), managed);
     assert_eq!(allocator.managed_section_count(), 2);
 
     let reclaimed = allocator.managed_section(1).unwrap();
-    let mut pages = Vec::new();
-    let mut reused = false;
-    while let Ok(address) = allocator.alloc_pages(1, PAGE_SIZE) {
-        pages.push(address);
-        if reclaimed.start <= address && address < reclaimed.start + reclaimed.size {
-            // SAFETY: the ordinary page allocator exclusively owns this page.
-            let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, PAGE_SIZE) };
-            page.fill(0xa5);
-            assert!(page.iter().all(|byte| *byte == 0xa5));
-            reused = true;
-            break;
+    assert_eq!(reclaimed.size, managed);
+    assert!(
+        offered_start <= reclaimed.start
+            && reclaimed.start + managed <= offered_start + offered_len
+    );
+    let page = allocator.alloc_pages(1, PAGE_SIZE).unwrap();
+    assert!(page.is_multiple_of(PAGE_SIZE));
+    assert!(reclaimed.start <= page && page + PAGE_SIZE <= reclaimed.start + managed);
+    assert_eq!(allocator.available_bytes(), managed - PAGE_SIZE);
+    let words = page as *mut usize;
+    let count = PAGE_SIZE / size_of::<usize>();
+    // SAFETY: this live allocation exclusively owns the complete aligned page
+    // inside the new heap. All words are initialized before the read pass.
+    unsafe {
+        for i in 0..count {
+            words.add(i).write_volatile(page ^ i);
+        }
+        for i in 0..count {
+            assert_eq!(words.add(i).read_volatile(), page ^ i);
         }
     }
-    assert!(reused, "compact memory must serve ordinary pages");
-    for address in pages {
+    allocator.dealloc_pages(page, 1);
+    assert_eq!(allocator.available_bytes(), managed);
+    for address in seed {
         allocator.dealloc_pages(address, 1);
     }
-    // Duplicate insertion cannot publish overlapping allocator ownership.
-    let duplicate = unsafe { second.subslice(PAGE_SIZE, ALIGN_2M / 2) };
-    assert!(unsafe { allocator.add_compact_region(duplicate) }.is_err());
-
-    let skipped = unsafe { allocator.add_compact_region(tiny.as_mut_slice()).unwrap() };
-    assert_eq!(skipped, 0);
-    assert_eq!(allocator.managed_section_count(), 2);
+    assert_eq!(allocator.available_bytes(), before + managed);
 
     // Exhaust aligned allocations from the original regions before hot-add.
     let mut held = Vec::new();

@@ -234,19 +234,10 @@ impl HandoffRecord {
         }
         let allocations = self.allocation_slice()?;
         for (i, allocation) in allocations.iter().enumerate() {
-            if allocation.resource_id == 0
-                || !allocation.range.valid()
-                || !allocation.range.start.is_multiple_of(4096)
-                || !allocation.range.len.is_multiple_of(4096)
+            if !allocation.valid_for(resources)
                 || allocations[..i]
                     .iter()
                     .any(|a| a.range.overlaps(allocation.range))
-            {
-                return Err(HandoffError::InvalidProtocol);
-            }
-            if let Some(resource) = resources.iter().find(|r| r.id == allocation.resource_id)
-                && resource.range.overlaps(allocation.range)
-                && allocation.range.start < resource.range.start + resource.initialized
             {
                 return Err(HandoffError::InvalidProtocol);
             }
@@ -270,25 +261,9 @@ impl HandoffRecord {
         if regions.is_empty() {
             return Err(HandoffError::InvalidProtocol);
         }
-        for (i, region) in regions.iter().enumerate() {
-            // Physical address zero is valid in a memory map, unlike an allocation.
-            if region.range.len == 0
-                || region.range.end().is_none()
-                || !region.range.start.is_multiple_of(4096)
-                || !region.range.len.is_multiple_of(4096)
-                || region.kind > memory_kind::RECLAIMABLE
-                || region.reserved != 0
-            {
-                return Err(HandoffError::InvalidProtocol);
-            }
-            let end = region.range.end().unwrap();
-            if regions[..i]
-                .iter()
-                .any(|v| v.range.start < end && region.range.start < v.range.end().unwrap())
-            {
-                return Err(HandoffError::InvalidProtocol);
-            }
-        }
+        // BootMap checks the source intervals before projecting any ownership
+        // changes. Check coverage against the original kinds, not the projection.
+        let receiver = self.receiver_map(&[])?;
         // Every reserved byte, including unallocated arena capacity, must stay
         // outside the inheritor's general allocator. Current code may occupy
         // part of an arena. Firmware Reserved is not stage-owned memory.
@@ -322,7 +297,6 @@ impl HandoffRecord {
         // Every receiver plan is a set of prefixes of these capacities. Each
         // prefix introduces at most two boundaries. Reserve that space before
         // publishing so a valid target plan cannot overflow during restoration.
-        let receiver = self.receiver_map(&[])?;
         if receiver.len + 2 * resources.len() > MAX_REGIONS {
             return Err(HandoffError::InvalidProtocol);
         }
@@ -429,6 +403,10 @@ mod tests {
         r.image.len = 8192;
         assert_eq!(r.validate(), Err(HandoffError::InvalidTarget));
         r.image.len = 4096;
+        let owner = r.allocations[0].resource_id;
+        r.allocations[0].resource_id = owner + 1;
+        assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
+        r.allocations[0].resource_id = owner;
         r.resources[0].initialized = 4096;
         assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
         r.image.start += 4096;
