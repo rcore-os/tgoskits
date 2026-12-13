@@ -31,14 +31,31 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
         reset_with_error("unsupported runtime handoff configuration");
     }
 
+    // ArceOS owns the mounts and must finish writeback while block I/O works.
     #[cfg(feature = "fs")]
-    {
-        if let Err(error) = ax_fs_ng::shutdown_filesystems() {
-            reset_with_error(error);
-        }
-        if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
-            reset_with_error(error);
-        }
+    if let Err(error) = ax_fs_ng::shutdown_filesystems() {
+        reset_with_error(error);
+    }
+
+    // SAFETY: the configuration check excludes other CPUs and unsupported
+    // devices. The application has stopped its producers and owns the target
+    // under the entry contract above; filesystem shutdown is complete.
+    unsafe { enter_terminal(enter) }
+}
+
+/// Quiesces devices, captures the protected execution state and transfers
+/// control once. No failure after this point can return to the caller.
+///
+/// # Safety
+/// The caller must admit only a single CPU and devices covered by this
+/// shutdown sequence. It must finish its filesystem policy and exclude new
+/// work from application or user tasks throughout shutdown. IRQs and kernel
+/// workers must remain available to drain outstanding device work. The target
+/// and callback must satisfy the execution and return requirements of [`enter`].
+unsafe fn enter_terminal(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
+    #[cfg(feature = "fs")]
+    if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
+        reset_with_error(error);
     }
     #[cfg(feature = "net")]
     if let Err(error) = ax_net::shutdown_network() {
