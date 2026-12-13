@@ -7,7 +7,7 @@ use rsext4::{Ext4Error, Ext4Result};
 pub(super) struct Admission {
     /// One exclusion boundary for the phase, active owners, and first failure.
     state: RawSpinLock<OperationCount>,
-    /// Notified after the final owner leaves or a temporary pause reopens.
+    /// Notified when a drain reaches zero or a temporary pause reopens.
     changed: TaskWaiters,
 }
 
@@ -116,7 +116,10 @@ impl Admission {
         })
     }
 
-    fn close_and_drain_with(&self, wait: impl FnMut() -> Ext4Result<()>) -> Ext4Result<()> {
+    pub(super) fn close_and_drain_with(
+        &self,
+        wait: impl FnMut() -> Ext4Result<()>,
+    ) -> Ext4Result<()> {
         self.drain_with(AdmissionPhase::Closing, wait)
     }
 
@@ -125,18 +128,20 @@ impl Admission {
         phase: AdmissionPhase,
         mut wait: impl FnMut() -> Ext4Result<()>,
     ) -> Ext4Result<()> {
-        {
-            let mut state = self.state.lock_irqsave();
-            if state.phase != AdmissionPhase::Open {
-                return Err(Ext4Error::busy().with_operation("filesystem:already_closing"));
-            }
-            state.phase = phase;
+        let mut state = self.state.lock_irqsave();
+        if state.phase != AdmissionPhase::Open {
+            return Err(Ext4Error::busy().with_operation("filesystem:already_closing"));
         }
-        while self.state.lock_irqsave().active != 0 {
+        // Publish closure and sample the count under the same lock as acquire.
+        // A release that preceded closure need not wake a future drain owner.
+        state.phase = phase;
+        while state.active != 0 {
+            drop(state);
             if let Err(error) = wait() {
                 self.reopen();
                 return Err(error);
             }
+            state = self.state.lock_irqsave();
         }
         Ok(())
     }
@@ -160,13 +165,13 @@ impl Admission {
     }
 
     fn release_operation(&self) {
-        let last = {
+        let drained = {
             let mut state = self.state.lock_irqsave();
             assert!(state.active != 0, "unbalanced filesystem operation release");
             state.active -= 1;
-            state.active == 0
+            state.active == 0 && state.phase != AdmissionPhase::Open
         };
-        if last {
+        if drained {
             self.changed.notify_all();
         }
     }
