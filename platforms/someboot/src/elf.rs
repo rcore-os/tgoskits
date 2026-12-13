@@ -15,7 +15,18 @@ pub struct Rela {
     pub r_addend: i32, // 加数值
 }
 
+#[cfg(target_pointer_width = "64")]
 impl Rela {
+    /// ELF64_R_TYPE: the type occupies the low 32 bits of `r_info`.
+    #[inline]
+    fn r_type_raw(&self) -> u32 {
+        self.r_info as u32
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+impl Rela {
+    /// ELF32_R_TYPE: the type occupies the low 8 bits of `r_info`.
     #[inline]
     fn r_type_raw(&self) -> u32 {
         (self.r_info & 0xFF) as u32
