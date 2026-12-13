@@ -260,8 +260,10 @@ int main(void) {
               "getsockname round-trip");
     CHECK(got.nl_family == AF_NETLINK, "getsockname: nl_family == AF_NETLINK");
 
-    unsigned char rejected_addr[sizeof(struct sockaddr_storage)] = {0};
-    const unsigned char untouched[sizeof(rejected_addr)] = {0};
+    unsigned char rejected_addr[sizeof(struct sockaddr_storage)];
+    unsigned char untouched[sizeof(rejected_addr)];
+    memset(rejected_addr, 0xA5, sizeof(rejected_addr));
+    memcpy(untouched, rejected_addr, sizeof(untouched));
     socklen_t rejected_len = (socklen_t)-1;
     CHECK_ERR(syscall(SYS_getsockname, fd, rejected_addr, &rejected_len), EINVAL,
               "Netlink getsockname rejects a negative output length");
