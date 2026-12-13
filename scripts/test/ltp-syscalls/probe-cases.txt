@@ -21,9 +21,11 @@ cap_bounds
 capget01
 capget02
 capset02
+chdir04
 check_keepcaps01
 chmod01
 chown05
+chroot03
 clock_getres01
 clock_gettime01
 clock_nanosleep01
@@ -53,6 +55,7 @@ close_range02
 connect01
 copy_file_range01
 creat07
+delete_module02
 dup201
 dup202
 dup203
@@ -186,6 +189,7 @@ io_setup02
 io_submit03
 io_uring03
 ioctl01
+ioctl03
 ioctl_fiemap01
 kill03
 kill05
@@ -205,6 +209,7 @@ memfd_create03
 memfd_create04
 mincore02
 mkdir03
+mknod01
 mknodat01
 mlock202
 mmap01
@@ -244,6 +249,7 @@ msgsnd02
 msync01
 msync02
 msync03
+name_to_handle_at02
 nanosleep01
 nanosleep02
 nanosleep04
@@ -253,11 +259,13 @@ open07
 open08
 open11
 open13
+open_tree01
 openat01
 openat201
 openat202
 openat203
 pause01
+pause02
 perf_event_open01
 perf_event_open02
 perf_event_open03
@@ -384,6 +392,8 @@ sendmsg01
 sendto01
 sendto02
 set_mempolicy01
+setgid01
+setgid02
 setgroups01
 setgroups02
 setns01
@@ -407,6 +417,9 @@ shmctl03
 shmctl04
 shmctl07
 shmctl08
+shmdt01
+shmdt02
+shmget04
 shutdown01
 shutdown02
 sigaction01
@@ -422,6 +435,8 @@ socket02
 socketpair01
 socketpair02
 splice01
+stat02
+statfs02
 statfs03
 statmount03
 statx12

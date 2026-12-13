@@ -57,6 +57,12 @@ pub trait KernelOp: MmioOp {
     fn current_cpu_idx(&self) -> Option<usize> {
         None
     }
+
+    /// Reports whether a secondary CPU has joined the kernel IRQ runtime.
+    /// Implementations use their existing IRQ-ready CPU publication.
+    fn irq_cpu_online(&self, _cpu_index: usize) -> bool {
+        false
+    }
 }
 
 struct EmptyKernelOp;

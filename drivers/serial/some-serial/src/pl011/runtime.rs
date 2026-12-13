@@ -41,6 +41,10 @@ impl Pl011ConfigSnapshot {
 }
 
 impl UartPort for Pl011 {
+    fn read_baudrate(&mut self) -> Result<Option<core::num::NonZeroU32>, ConfigError> {
+        Ok(self.current_baudrate())
+    }
+
     fn startup(&mut self, config: &Config) -> Result<(), ConfigError> {
         let snapshot = Pl011ConfigSnapshot::capture(self.registers());
         // `open` performs its fallible drain before touching any register, so a
@@ -55,8 +59,17 @@ impl UartPort for Pl011 {
     }
 
     fn shutdown(&mut self) {
-        self.registers().uartimsc.set(0);
-        self.registers().uartcr.modify(UARTCR::UARTEN::CLEAR);
+        let registers = self.registers();
+        registers.uartimsc.set(0);
+        // Stop receiving immediately. If TX is still busy, let the hardware
+        // finish queued bytes with interrupts masked. The next open waits for
+        // this drain to finish before reconfiguring the UART.
+        let stop = if registers.uartfr.is_set(UARTFR::BUSY) {
+            UARTCR::RXE::CLEAR
+        } else {
+            UARTCR::RXE::CLEAR + UARTCR::UARTEN::CLEAR
+        };
+        registers.uartcr.modify(stop);
     }
 
     fn set_config(&mut self, config: &Config) -> Result<(), ConfigError> {
@@ -197,7 +210,7 @@ impl SplitUart for Pl011 {
         UartInfo {
             name: "PL011 UART",
             register_base: self.base.0.as_ptr() as usize,
-            initial_baudrate: self.current_baudrate(),
+            initial_baudrate: 0,
         }
     }
 
