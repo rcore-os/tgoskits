@@ -686,6 +686,12 @@ pub fn sys_reboot_kexec(current: &crate::task::UserTaskRef) -> StarryResult<isiz
     if !runtime_supported() {
         return Err(unsupported());
     }
+    // Only the calling init task can create another user task on this profile.
+    // It stays in the syscall until rejection or the terminal transfer. Check
+    // before touching the firmware gate or consuming the ready image.
+    if !current.as_thread().active_pid_namespace().has_only_init_task() {
+        return Err(ebusy());
+    }
     FIRMWARE_ACCESS.compare_exchange(
         FIRMWARE_UNTOUCHED, FIRMWARE_CLOSED, Ordering::AcqRel, Ordering::Acquire,
     ).map_err(|_| unsupported())?;

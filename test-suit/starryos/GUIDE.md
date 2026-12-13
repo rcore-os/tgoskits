@@ -753,7 +753,8 @@ PATH 命中不等于准入。
 - `qemu/kexec-two-hop`：同一 QEMU 进程内两次真实切换，两个不同构建身份的目标 ELF 仅经 kexec 交接注入，
   首跳领取数据归档并核对 NVMe 根，第二跳零 cmdline + `KEXEC_FILE_NO_INITRAMFS` 并断言未重新领取旧归档。
   目标 ELF 由 `run.sh <arch>` 显式构建/注入，不复用上次运行或 `target/` 中的镜像；该用例标记
-  `explicit-only`，不进入默认批次，需显式运行（`run.sh` 或 `-c kexec-two-hop`）。
+  `explicit-only`，不进入默认批次。CI 在两个架构的完整任务和单项变更检查中均调用 `run.sh`，
+  本地复现也使用该脚本。每跳的 `kexec admitted` 只证明分配器接纳了非零字节，不证明旧页已再次分配。
 - `qemu/kexec-its`、`qemu/kexec-unsupported`：客体设备门禁（额外 PCIe 端点、ITS 启用等返回 `EOPNOTSUPP`）。
 
 镜像必须是带 `StarryOS` `PT_NOTE` 的私有 ELF64，不能用 Linux bzImage/Image、PE、普通 ELF 或

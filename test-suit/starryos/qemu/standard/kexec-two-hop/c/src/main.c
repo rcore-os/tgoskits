@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define KEXEC_FILE_NO_INITRAMFS 0x4
@@ -126,6 +127,27 @@ static _Noreturn void switch_kernel(const char *elf, int initrd, size_t len,
     close_file(kernel);
     if (initrd >= 0)
         close_file(initrd);
+    // Keep a second user task alive during admission, then retry the same
+    // loaded image without another kexec_file_load. EOF releases the child.
+    int gate[2];
+    if (pipe(gate) != 0)
+        fail("pipe");
+    pid_t child = fork();
+    if (child < 0)
+        fail("fork");
+    if (child == 0) {
+        char byte;
+        close(gate[1]);
+        _exit(read(gate[0], &byte, 1) == 0 ? 0 : 1);
+    }
+    close_file(gate[0]);
+    if (syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                LINUX_REBOOT_CMD_KEXEC, NULL) != -1 || errno != EBUSY)
+        fail("expected EBUSY while child is live");
+    close_file(gate[1]);
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        fail("waitpid");
     sync();
     marker(stage);
     syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_KEXEC, NULL);

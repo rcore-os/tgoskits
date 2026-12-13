@@ -306,6 +306,25 @@ impl PidNamespace {
         self.parent.is_none()
     }
 
+    /// Require a single published user task in the entire PID tree. A clone
+    /// in progress also occupies a slot in the initial namespace. Retained
+    /// identities conservatively block handoff until they are released.
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        all(test, not(axtest))
+    ))]
+    pub(crate) fn has_only_init_task(&self) -> bool {
+        let _publication = PUBLICATION_GATE.lock_irqsave();
+        let state = self.state.lock_irqsave();
+        self.is_initial()
+            && state.lifecycle == PidNamespaceLifecycle::Active
+            && state.by_number.len() == 1
+            && state.by_number.values().next().is_some_and(|slot| {
+                slot.state == PidSlotState::Published && Some(slot.identity_id) == state.init_identity
+            })
+    }
+
     /// `ns_capable(pid_ns->user_ns, CAP_SYS_BOOT)` for the calling thread.
     pub fn capable_sys_boot(&self, thread: &crate::task::Thread) -> bool {
         let namespaces = thread.proc_data.namespace_snapshot();

@@ -89,6 +89,10 @@ AArch64 和 RISC-V64 在显式启用 `kexec` 功能、单核 QEMU `virt`、NVMe 
 加 `StarryOS` `PT_NOTE` 热入口声明，不是 Linux bzImage、arm64 `Image`、PE 或普通可执行 ELF；
 `kexec-tools`、kdump、签名验证、SMP、设备热插拔和 x86_64 不在该能力范围内。
 
+提交切换前，调用者须执行 `sync()`。此实验路径要求初始 PID 命名空间仅保留 init 自身的任务槽；
+其他线程、正在创建的子进程或尚未释放的 PID 身份会使 `reboot(LINUX_REBOOT_CMD_KEXEC)` 返回
+`EBUSY`，已装载的镜像仍可重试。这是 StarryOS 的运行限制，不是 Linux 对 kexec 的要求。
+
 该能力有 `cargo xtask starry test qemu` 集成用例：`kexec-abi`（ABI 与错误顺序）、`kexec-two-hop`
 （同一 QEMU 进程内两次真实切换）、`kexec-its`/`kexec-unsupported`（客体设备门禁），均通过宿主准入的
 固定 QEMU 配置运行。手动验证需要在根盘内提供带 note ELF，并在切换后由新内核输出完成标记；仅看到旧内核

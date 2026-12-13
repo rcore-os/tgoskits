@@ -312,13 +312,9 @@ pub fn map_kernel_identity_page(paddr: PhysAddr) -> MmResult<KernelIdentityPage>
     let mut table = unsafe { PageTableRef::from_paddr(root, PagingAllocator) };
     let vaddr = VirtAddr::from_usize(paddr.as_usize());
     if let Ok((mapped, ..)) = table.query(vaddr) {
-        if mapped == paddr {
-            // A stale mapping of the same page (e.g. a leaked predecessor)
-            // becomes this owner's responsibility to remove on drop.
-            drop(guard);
-            return Ok(KernelIdentityPage { vaddr });
-        }
-        warn!("kexec trampoline identity VA {vaddr:?} already maps {mapped:?}, not {paddr:?}");
+        // Even an identical translation is owned by somebody else. This
+        // candidate must never unmap a page it did not install.
+        warn!("kexec trampoline identity VA {vaddr:?} already maps {mapped:?}");
         return Err(MmError::BadState("kexec trampoline identity conflict"));
     }
     table

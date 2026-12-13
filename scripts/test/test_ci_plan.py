@@ -837,6 +837,19 @@ command = "cargo xtask clippy --all"
                 self.assertEqual(with_impact, baseline)
                 self.assert_unique_ids(main_test_rows(with_impact))
 
+    def test_kexec_two_hop_prepares_targets_for_suite_and_case_changes(self) -> None:
+        context = self.upstream
+        full = ci_plan.build_main_plan(context)["starry_matrix"]["include"]
+        for arch in ("aarch64", "riscv64"):
+            with self.subTest(arch=arch):
+                command = f"sh test-suit/starryos/qemu/standard/kexec-two-hop/run.sh {arch}"
+                self.assertTrue(any(command in row["command"].splitlines() for row in full))
+                path = Path(f"test-suit/starryos/qemu/standard/kexec-two-hop/qemu-{arch}.toml")
+                impact = analyze_changed_paths(ci_plan.WORKSPACE_ROOT, [path], {})
+                focused = ci_plan.build_main_plan(ci_plan.replace(context, impact=impact))
+                rows = focused["starry_matrix"]["include"]
+                self.assertEqual([row["command"] for row in rows], [command])
+
     def test_pure_test_suite_change_runs_only_the_exact_registered_case(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
