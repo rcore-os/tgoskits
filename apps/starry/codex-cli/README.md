@@ -12,7 +12,7 @@
 apps/starry/codex-cli/prepare_codex_rootfs.sh
 ```
 
-在线示例需要把 host 侧的 Codex 登录文件注入 guest。常见准备方式如下，代理地址请替换成当前 host 可被 QEMU guest 访问的地址；QEMU user network 下通常可以用 `10.0.2.2` 指向 host。
+文末的在线仓库 Demo 需要把 host 侧的 Codex 登录文件注入 guest。MiMo 入口不需要这一步。常见准备方式如下，代理地址请替换成当前 host 可被 QEMU guest 访问的地址；QEMU user network 下通常可以用 `10.0.2.2` 指向 host。
 
 ```bash
 apps/starry/codex-cli/prepare_codex_rootfs.sh \
@@ -22,6 +22,69 @@ apps/starry/codex-cli/prepare_codex_rootfs.sh \
 ```
 
 `target/auth.json`、`target/codex/assets/`、`target/axbuild/rootfs/rootfs-x86_64-codex*.img` 都是本地资产，不提交到仓库。
+
+## 在 StarryOS 里使用 MiMo
+
+以下命令都从仓库根目录运行。检查转发和终端逻辑时可以先跑离线回归。`exec`、`chat` 和真实模型对照测试需要手动启动，宿主需能访问小米 MiMo 服务，按提示输入 Token Plan 密钥后会消耗额度。
+
+### MiMo 离线回归
+
+在 Linux 宿主上使用 Python 3.11 或更高版本，允许进程监听本地回环地址。测试只用 Python 标准库，无需密钥、Codex 二进制文件或 QEMU。
+
+```bash
+python3 apps/starry/codex-cli/tests/test_mimo.py -v
+```
+
+通过时命令返回 0，末尾显示 `Ran 6 tests` 和 `OK`。其中 4 项用模拟响应检查转发、用量统计、断流和上游报错，另外 2 项检查终端正文与完成通知的到达顺序，以及 `qemu-x86_64-mimo.toml` 能否从串口样本中识别内核 panic 等早期故障并避免误判正常对话。
+
+### 单次任务
+
+在 x86_64 Linux 开发容器中运行。`mimo.py` 通过 `cargo xtask starry app qemu` 准备 Codex 和临时客机。请使用干净的 Alpine 镜像，不要复用注入过登录文件或个人数据的镜像。
+
+```bash
+python3 apps/starry/codex-cli/mimo.py exec '写一个 C 程序，用循环计算 1 到 12 的和。用 gcc 编译运行，把结果保存到 sum.txt，再读出文件，只回复结果。'
+```
+
+将引号内的内容换成自己的任务即可。任务以文件传入客机，Codex 从标准输入读取提示。宿主标准输出只打印最后的回答，启动信息和工具调用次数写到标准错误。上面的示例应返回 `78`。仅凭回答无法确认程序是否正确，下面的真实模型回归还会独立编译并检查生成的源码。
+
+### 手动对话
+
+使用和单次任务相同的环境，启动容器时保留交互终端（Docker 加 `-it`）。
+
+```bash
+python3 apps/starry/codex-cli/mimo.py chat
+```
+
+进入 Codex 界面后，先让它记住 `Birch`，再让它把上轮的词和 `721` 拼起来，预期回答为 `Birch721`。根据界面提示确认工具操作，输入 `/exit` 回车退出。终端尺寸取启动时的行列数。手动会话使用专用的 QEMU 配置，由临时镜像的登录脚本启动一次 Codex。这样串口可以接收键盘输入，自动回归仍保留自己的成功标记。
+
+两个入口默认用 `mimo-v2.6-pro`。在 `exec` 或 `chat` 前可加 `--model mimo-v2.6-flash` 或 `--model mimo-v2.6-pro-ultraspeed`，具体可用模型取决于套餐。Codex 0.115.0 通过本地模型目录选择函数形式的补丁工具。宿主只向固定的 MiMo HTTPS Responses 接口发送认证信息，客机访问本轮临时的回环转发服务。模型服务会收到提示、上下文和工具输出。
+
+**使用范围** 这两个入口都会消耗额度。每次启动创建空的临时 Git 仓库，退出后关机，文件和会话不保留。客机内未启用 Codex 文件系统沙箱，单次任务自动执行命令，手动对话对不受信任的命令请求确认。仅在隔离环境中输入可信任务。单次任务最多运行 300 秒，手动会话的 QEMU 时限为一小时。本次只在 x86_64 上验证了默认的 `mimo-v2.6-pro`，终端动态缩放尚未验证。
+
+认证失败可检查套餐密钥，HTTP 429 时检查额度或稍后重试。出现连接超时或响应不完整时检查宿主网络。
+
+### 真实模型对照测试
+
+手动运行 `tests/live.py`，它会在所选平台上调用同一个 `tests/live.sh`。每个平台最多发出 24 次模型请求。两个场景按顺序执行，前一个失败就停止。
+
+- 让 Codex 读取随机参数、写出 `hello.c`，用 GCC 编译运行并保存输出。脚本检查结果文件，换一个参数再运行，最后从源码独立编译并核对输出。
+- 第一轮请模型记住随机值，第二轮只要求它把上轮的值写进 `answer.txt`。宿主用伪终端发送按键，分别检查每轮的屏幕回复和完整的 OSC 9 完成通知。退出后脚本按字节比较文件。StarryOS 还要经过与手动对话相同的 QEMU 串口输入路径。
+
+宿主需要 Python 3.11 或更高版本和 util-linux 的 `setsid`。执行任务的环境需要 Git、GCC 和 C 标准库头文件。两个场景均允许模型自动执行命令。
+
+验证 Linux 基线时，先用 `apps/starry/codex-cli/prepare_codex_assets.sh` 准备并校验固定版本的 Codex 和 `rg`。在一次性、无特权的隔离容器中，将应用目录和 `target/codex/assets` 按仓库相对路径只读挂载，提供可写的 `/work/live`。不要挂载个人目录、凭据或 Docker 套接字。
+
+```bash
+python3 apps/starry/codex-cli/tests/live.py --platform linux --output-dir /work/live
+```
+
+验证 StarryOS 时，使用和单次任务相同的开发容器及干净的 Alpine 镜像。两个场景共用一次 QEMU 启动。
+
+```bash
+python3 apps/starry/codex-cli/tests/live.py --platform starry --output-dir target/codex/live
+```
+
+每次运行都打印 `OUTPUT_DIR`。通过时命令返回 0，该目录下的 `result.json` 中 `passed` 为 `true`，`completed` 等于 `requests`，`tool_calls` 中的 `task` 和 `chat` 均大于 0。两端的请求次数可以不同。失败时查看 `error` 字段和同目录的 `run.log`，日志保留了终端控制字符。
 
 ## 离线启动检查
 
@@ -169,8 +232,7 @@ codex exec \
 
 ## 边界
 
-当前提供 x86_64 QEMU 离线 smoke、显式执行的模拟 API 非交互和 TUI 回归，以及手动在线 demo。
-默认 Linux sandbox、CI 真实模型请求和其他架构上的 Codex CLI 仍未覆盖。
+当前在 x86_64 上验证了 QEMU 离线启动、模拟 API 的非交互和 TUI 回归，以及 MiMo 的单次任务和多轮对话。真实模型测试需要手动启动。默认 Linux 沙箱和其他架构上的 Codex CLI 尚未验证。
 
 初次验证时有一次运行触发了 420 秒 QEMU 超时。第三次模型请求带回了成功的
 `apply_patch` 结果，随后没有收到执行 `sh hello.sh` 和 `git diff` 的工具结果。
