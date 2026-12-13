@@ -24,7 +24,7 @@ Linux 的完整容量计算还乘以 CPU 参考频率。someboot 当前没有统
 
 ### 2.1 初始化与读取
 
-`initialize_runtime_metadata()` 在最终高地址初始化期间创建一次 `CpuIdIter`，使用其同源克隆校验整个启动 CPU 集合，再将归一化容量写入同一 `PerCpuMeta` 的末尾。容量随已有缓存维护和 `CPU_AREA_RUNTIME_COUNT` 的 Release 发布一起生效。读取经现有 Acquire 和索引检查，只复制元数据，不访问固件、不分配、不加锁。属性写入完成后不再更新，生命周期与 CPU 元数据相同。
+`initialize_runtime_metadata()` 在最终高地址初始化期间创建一次 `CpuIdIter`，使用其同源克隆校验整个启动 CPU 集合，再将归一化容量写入同一 `PerCpuMeta` 的末尾。主核在唤醒次核前完成记录的缓存维护和发布。读取方在检查索引后复制元数据，无需访问固件、分配或加锁。容量写入后保持只读，生命周期与 CPU 元数据相同。
 
 `PerCpuMeta` 新字段位于末尾，既有跳板字段偏移不变；布局分配和缓存维护使用 `size_of::<PerCpuMeta>()`。不修改处理器启动传输、握手状态、寄存器或新的指针所有权。发布前的容量查询返回 `None`，不会把过早查询的默认结果永久缓存。
 

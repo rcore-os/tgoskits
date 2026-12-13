@@ -36,14 +36,14 @@ use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
-    general::{O_RDWR, S_IFSOCK},
+    general::{O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::AF_NETLINK,
     netlink::{NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, sockaddr_nl},
 };
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, net::in_root_net_ns},
+    file::{FileLike, IoDst, IoSrc, StatfsIdentity, net::in_root_net_ns},
     sync::Mutex,
     task::{
         current_user_task,
@@ -645,6 +645,10 @@ impl NetlinkSocket {
 }
 
 impl FileLike for NetlinkSocket {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Ok(())
     }

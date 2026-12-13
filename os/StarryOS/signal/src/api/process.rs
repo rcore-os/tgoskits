@@ -418,11 +418,24 @@ impl ProcessSignalManager {
     ) -> SignalResult<isize> {
         let new_action = if let Some(act) = act.nullable() {
             let act = unsafe { act.vm_read_uninit(vm)?.assume_init() }.into();
-            debug!("sys_rt_sigaction <= signo: {signo:?}, act: {act:?}");
             Some(act)
         } else {
             None
         };
+        self.apply_action(vm, signo, new_action, oldact)
+    }
+
+    /// Applies an already-copied action (if any) and writes the previous one.
+    pub fn apply_action<I: VmIo>(
+        &self,
+        vm: &mut I,
+        signo: Signo,
+        new_action: Option<SignalAction>,
+        oldact: *mut kernel_sigaction,
+    ) -> SignalResult<isize> {
+        if let Some(act) = new_action.as_ref() {
+            debug!("sys_rt_sigaction <= signo: {signo:?}, act: {act:?}");
+        }
 
         let old_action = {
             let actions_arc = self.actions();

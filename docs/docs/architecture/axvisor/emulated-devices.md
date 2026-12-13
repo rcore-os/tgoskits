@@ -30,7 +30,7 @@ Axvisor 的模拟设备由 Hypervisor 在软件中实现，客户机通过 MMIO�
 | `virtualization/axdevice/src/fw_cfg/*`、`serial/*`、`x86/*` | 通用和 x86 设备实现 | 设备构建与访问 |
 | `virtualization/axvmconfig/src/lib.rs` | `GuestDevices`、`VirtualDeviceRequest` 配置入口 | TOML 解析 |
 | `virtualization/axvm/src/configured*` | 空 `ConfiguredDeviceCatalog`、显式注册与 configured device 构造 | 配置请求转设备图节点 |
-| `virtualization/axvm/src/configured/devices/*` | AxVM-owned IVC、virtio-blk、virtio-net model 与 runtime glue | 配置实例化、设备构建与访问 |
+| `virtualization/axvm/src/configured/devices/*` | ivshmem PCI 端点、virtio-blk、virtio-net model 与 runtime glue | 配置实例化、设备构建与访问 |
 | `virtualization/axvm/src/vm/prepare/device_plan/*` | 设备图合成、guest RAM 保留、host passthrough 节点、资源池接入 | VM prepare |
 | `virtualization/axvm/src/arch/*` | 架构默认节点、资源池、固件 plan、VM-exit 接入 | VM prepare 与 vCPU 运行期 |
 
@@ -89,8 +89,12 @@ clock_hz = 48000000
 backend = { type = "host-console" }
 
 [[devices.virtual]]
-id = "ivc0"
-model = "ivc-channel"
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 0
+max_peers = 4
+output_size = 0x18000
 ```
 
 普通虚拟设备配置不得填写 `base_gpa`、`mmio_base`、`pio_base`、`irq_id`、`msi_device_id`、`msi_event_id`、`lpi_id` 等框架资源字段。这些值如果来自用户，会在 `VirtualDeviceRequest::validate()` 中被拒绝；固定资源通常由 machine profile、host firmware snapshot 或架构内部节点产生 `FixedDeviceBindings` 或 fixed `DeviceRequirement`；串口 model 的专有 `address` 是例外，只固定其 MMIO/PIO 基址。
@@ -102,7 +106,7 @@ AxVM 公共注册入口显式注册的用户可选 model 如下。
 | `pl011-mmio` | PL011 串口 | MMIO `registers` + wired IRQ `irq` |
 | `uart16550-mmio` | MMIO 16550 串口 | MMIO `registers` + wired IRQ `irq` |
 | `uart16550-pio` | x86 PIO 16550 串口 | PIO `registers` + wired IRQ `irq` |
-| `ivc-channel` | Axvisor IVC 共享窗口与通知端点 | MMIO `registers` + wired IRQ `notify` |
+| `ivshmem-pci` | 同组客户机的共享内存端点 | 默认 PCI 根总线，BAR0 寄存器、BAR1 MSI-X 表和 PBA、BAR2 共享内存，单向量 MSI-X |
 | `virtio-blk` | VirtIO MMIO 块设备，或现代 VirtIO PCI 同步 ramdisk | MMIO `mmio` + wired IRQ `irq`，或 PCI host/BAR0 + endpoint-owned INTA + `DmaGrant` |
 | `virtio-net` | VirtIO MMIO 网卡与 AxVM 内部交换机端口 | auto MMIO `mmio` + wired IRQ `irq` |
 
@@ -176,7 +180,7 @@ backend = { type = "null" }
 
 ### 2.3 `ConfiguredDeviceCatalog`
 
-`ConfiguredDeviceCatalog` 保存 `model -> (owner, ConfiguredModelRegistration)`。catalog 本身始终为空；每个 owning layer 通过普通 Rust 代码调用 `register(owner, registration)`。AxVM 的公共注册文件使用显式 `mod` 和 `register()` 调用装入 serial、IVC、virtio-blk 与 virtio-net。重复 model 的错误同时报告第一个 owner 和冲突 owner。
+`ConfiguredDeviceCatalog` 保存 `model -> (owner, ConfiguredModelRegistration)`。catalog 初始为空，每个 owning layer 通过普通 Rust 代码调用 `register(owner, registration)`。AxVM 的公共注册文件使用显式 `mod` 和 `register()` 调用装入 serial、ivshmem-pci、virtio-blk 与 virtio-net 等设备。重复 model 的错误同时报告第一个 owner 和冲突 owner。
 
 ```rust
 pub struct ConfiguredModelRegistration {
@@ -349,7 +353,7 @@ flowchart LR
 | 设备与 stop grant | x86 ACPI PM timer 发起 VM stop 请求 |
 | 设备与 interrupt controller | IOAPIC、VGIC、vPLIC、PCH-PIC |
 | 设备与 service | x86 PIC/PIT/IOAPIC、AArch64 VGIC runtime、PCH-PIC output port |
-| 仅 service | IVC aperture allocator 与 notify endpoint |
+| PCI function | `IvshmemPciModel::build()` 将端点加入 `DeviceBundle`，PCI 根总线分派配置空间与 BAR 访问 |
 | DMA pollable | 需要在 VM 轮询中临时访问 guest memory 的异步设备 |
 
 grant 使用 bundle-local 设备下标记录归属，直到注册成功后才换算为最终 `DeviceId`。这允许一个 model 一次性提交完整能力组合，而不暴露 `DeviceRuntime` 内部字段。
@@ -533,7 +537,7 @@ sequenceDiagram
 
 | 能力 | 现有用途 |
 | --- | --- |
-| typed service | IVC aperture/notify、x86 PIC/PIT/IOAPIC、AArch64 VGIC runtime、LoongArch PCH-PIC output |
+| typed service | x86 PIC/PIT/IOAPIC、AArch64 VGIC runtime、LoongArch PCH-PIC output |
 | lifecycle | VM reset/suspend/resume 时按注册顺序或逆序调用 |
 | pollable | 需要按单调时间推进的设备 |
 | DMA pollable | 周期推进时还需要临时 guest-memory 访问的设备 |
@@ -567,13 +571,13 @@ reset 和 resume 按注册顺序执行，suspend 按逆序执行。pollable 去�
 | `pl011-mmio` | PL011 MMIO 设备，wired IRQ，FDT/ACPI 串口元数据 | `address`、`clock_hz`、`register_shift`、`register_width`、`backend` |
 | `uart16550-mmio` | 16550 MMIO 设备，wired IRQ，串口 service/固件元数据 | 同上 |
 | `uart16550-pio` | 16550 PIO 设备，wired IRQ，x86 端口访问 | `address`、`clock_hz`、`backend` |
-| `ivc-channel` | IVC aperture allocator service + wired notify endpoint service | options 为空且拒绝未知字段 |
+| `ivshmem-pci` | `IvshmemPciFunction`，组内共享 BAR2 和端点私有寄存器 | `group_id`、`peer_id`、`max_peers`、`output_size`，可选 `common_size`、`message_lanes`、`bar2_cache` |
 | `virtio-blk` | VirtIO MMIO block runtime + DMA grant/poller；PCI transport 当前只接受同步 ramdisk | `transport`、`capacity`/`capacity_sectors`、`backend`、`path`、`read_only`、`filesystem`（file 后端必填 `ext4`） |
 | `virtio-net` | VirtIO MMIO net runtime + DMA grant/poller；连接 AxVM 内部 L2 switch | `guest_mac`（可选） |
 
 串口的 `address` 是 model 专有整数选项，仅固定该串口的 MMIO/PIO 基址，范围与冲突由设备图校验；不开放通用设备裸地址。`console0` 默认采用宿主选定串口或 machine profile 固定资源；配置 `address` 后 IRQ 自动分配，不沿用宿主节点身份。额外串口省略 `address` 时仍从自动池分配。串口 backend 目前支持 `{ type = "host-console" }` 和 `{ type = "null" }`。`host-console` 每台 VM 只能有一个 owner。
 
-`ivc-channel` 不注册可直接读写的 `Device`；它通过 service 提供共享 MMIO aperture 分配器和 notify endpoint。判断 IVC 是否生效不能只看 `device_count()`。
+同一 `group_id` 的端点须使用一致的槽位数、共享区布局和缓存策略。`IvshmemPciFunction` 根据 BAR2 地址与 PCI Memory Space 解码状态更新二阶段映射。状态页与其他槽位的输出区对本端只读，本端可写自己的输出区。[设备模型](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axvm/src/configured/devices/ivshmem_pci.rs) · [共享内存布局](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/ivshmem.md)
 
 virtio-blk/net 的 model、transport、DMA 接线、IRQ 和 backend glue 都由 AxVM 拥有；Axvisor 不再维护单独的 `virtual_devices` 模块或 model registration。virtio-blk 默认仍是 MMIO；指定 `transport = "pci"` 时必须使用 `backend = "ramdisk"`，由同一 resolved PCI topology 分配 BAR0 和 INTA，并在 endpoint bundle 中注册 `DmaGrant`。MMIO/PCI 资源均按 graph ID 确定性规划，固件节点与实例一一对应。
 
@@ -622,7 +626,7 @@ AArch64 以 host replacement 方式创建 VGIC。它保留 host FDT 中 GIC 的�
 | `vgic` | GICv2 distributor/cpu-interface，或 GICv3 distributor/redistributor/ITS MMIO | `VgicDeviceSet` frontends + wired/message interrupt controller + VGIC runtime service |
 | `shared-clock-provider@...` | host clock provider MMIO | 受保护的 shared MMIO replacement |
 | `console0` 等串口 | fixed 或 auto MMIO + SPI | PL011/16550 虚拟串口 |
-| `ivc-channel` | auto MMIO + SPI | IVC service |
+| `ivshmem-pci`（按清单启用） | PCI 根总线分配 BAR，经虚拟 ITS 投递 MSI-X | 同组客户机共享内存端点 |
 
 VGIC 的 SPI 数量、ITS、LPI 范围、assigned physical SPI 等来自 host GIC backend 和 machine profile。GIC replacement ranges 会从 host passthrough 映射中扣除。passthrough 地址空间中如果串口依赖共享 clock provider，AxVM 会创建 `SharedMmioDevice` 代理，对受保护寄存器执行 deny 或 masked-write 规则。
 
@@ -634,7 +638,6 @@ RISC-V 使用 machine profile 中的 PLIC 创建 host replacement 节点。
 | --- | --- | --- |
 | `plic` | host FDT PLIC MMIO fixed range | `VPlicGlobal` MMIO device + interrupt controller + runtime service |
 | `console0` 等串口 | fixed 或 auto MMIO + PLIC source | 虚拟串口 |
-| `ivc-channel` | auto MMIO + PLIC source | IVC service |
 
 vPLIC context 数量由 vCPU 数量推导为 `vcpu_count * 2`，并在 plan 阶段校验 MMIO 长度是否覆盖所有 context 控制和 claim/complete 区域。`passthrough_irqs` 会保留相应 PLIC source 和 host IRQ 绑定。
 
@@ -647,7 +650,6 @@ LoongArch64 默认节点包括 PCH-PIC 和 MMIO `fw_cfg`。
 | `pch-pic` | MMIO `0x1000_0000..0x1000_1000` | `LoongArchPchPic` + interrupt controller + output port service |
 | `fw-cfg` | MMIO `0x1e02_0000..0x1e02_0018` | `FwCfgDmaDevice` + DMA grant |
 | `console0` 等串口 | fixed 或 auto MMIO + PCH input | 虚拟串口 |
-| `ivc-channel` | auto MMIO + PCH input | IVC service |
 
 PCH-PIC 内部保存 mask、edge、polarity、route entry、ISR 等状态；寄存器访问通过 `DeviceRuntime`，访问产生的输出由设备包装层经 typed sink 发布，外部 IRQ 路径则通过 `PchPicOutputPortKey` service 操作控制器输入。
 

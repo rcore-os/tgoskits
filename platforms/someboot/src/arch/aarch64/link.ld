@@ -1,7 +1,3 @@
-/*
- * Max available Page Size is 64K, so we set SectionAlignment
- * field of EFI application to 64K.
- */
 PECOFF_FILE_ALIGN = 0x200;
 
 ${ld_defaults}
@@ -41,6 +37,10 @@ ${ld_debug}
     _kernel_fsize = ABSOLUTE(_edata - _head);
     _kernel_vsize = ABSOLUTE(_end   - _etext);
     _kernel_rsize = ABSOLUTE(_edata - _etext);
+    _kernel_text_size = ABSOLUTE(_etext - _stext);
+    _kernel_bss_size = ABSOLUTE(_end - _edata);
+    ASSERT(!DEFINED(__aarch64_pe_header) || (_kernel_rsize % PECOFF_FILE_ALIGN == 0),
+           "AArch64 PE data must be file-aligned")
     .gptab.sdata : {
         *(.gptab.data)
         *(.gptab.sdata)

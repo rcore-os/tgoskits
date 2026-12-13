@@ -15,7 +15,7 @@ use ax_std::os::arceos::task::{
 };
 use axpoll::{IoEvents, PollRegistration, PollSource, Pollable, RegistrationMode};
 use linux_raw_sys::{
-    general::{O_RDONLY, O_WRONLY, S_IFIFO},
+    general::{O_RDONLY, O_WRONLY, PIPEFS_MAGIC, S_IFIFO},
     ioctl::FIONREAD,
 };
 use ringbuf::{
@@ -24,7 +24,7 @@ use ringbuf::{
 };
 use starry_signal::{SignalInfo, Signo};
 
-use super::{FileLike, InodeKey, Kstat};
+use super::{FileLike, InodeKey, Kstat, StatfsIdentity};
 use crate::{
     StarryError, StarryResult,
     file::{IoDst, IoSrc},
@@ -1267,6 +1267,13 @@ fn raise_pipe() {
 }
 
 impl FileLike for Pipe {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        match self.named_file() {
+            Some(file) => file.statfs_identity(),
+            None => Some(StatfsIdentity::Pseudo(PIPEFS_MAGIC)),
+        }
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         if self.is_write() {
             Ok(())

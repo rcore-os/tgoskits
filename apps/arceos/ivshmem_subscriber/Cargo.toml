@@ -1,0 +1,28 @@
+[package]
+name = "arceos-ivshmem-subscriber"
+version = "0.1.0"
+edition.workspace = true
+authors = ["AxVisor Team"]
+publish = false
+
+[features]
+default = []
+arceos = [
+  "dep:ax-std",
+  "arceos-ivshmem-pci/arceos",
+  "ax-std/arceos",
+  "ax-std/paging",
+  "ax-std/alloc",
+]
+
+[dependencies]
+ax-std = { workspace = true, optional = true, features = ["default"] }
+arceos-ivshmem-pci = { path = "../ivshmem-pci", default-features = false }
+ivshmem-demo-protocol = { path = "../../common/ivshmem/demo-protocol" }
+
+[lib]
+name = "arceos_ivshmem_subscriber"
+path = "src/lib.rs"
+
+[package.metadata.axstd]
+features = ["log-level-info"]

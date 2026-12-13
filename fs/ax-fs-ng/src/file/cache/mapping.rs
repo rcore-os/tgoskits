@@ -35,12 +35,12 @@ impl CacheIo {
                     Some(mut page) => {
                         let paddr = page.paddr()?;
                         page.pins = page.pins.checked_add(1).ok_or(VfsError::ValueOverflow)?;
-                        Some(CachedPagePin {
-                            shared: self.shared.clone(),
-                            page_number: number,
+                        Some(CachedPagePin::new(
+                            alloc::sync::Arc::clone(&self.shared),
+                            number,
                             paddr,
-                            backing: page.backing(),
-                        })
+                            page.backing(),
+                        ))
                     }
                     None => None,
                 }

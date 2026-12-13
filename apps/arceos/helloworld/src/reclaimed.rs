@@ -6,7 +6,7 @@ pub fn exercise() {
     let report = handoff::reclaimed_memory();
     assert!(handoff::takeover_completed());
     assert!(report.iter().map(|r| r.resource_bytes).sum::<u64>() > 256 * 1024 * 1024);
-    let archive = handoff::reclaimed_initramfs().expect("archive was consumed and returned");
+    let archive = ax_hal::boot::reclaimed_initramfs().expect("archive was consumed and returned");
     let previous_image = handoff::previous_image().expect("inherited caller image");
     let mut required: Vec<PhysicalRange> = report
         .iter()

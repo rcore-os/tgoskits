@@ -1,0 +1,63 @@
+board_type = "BananaPi-K3"
+dtb_file = "${workspace}/target/axbuild/board-assets/bananapi-k3/board.dtb"
+kernel_load_addr = "0x102200000"
+fit_load_addr = "0x140000000"
+bootm_addr = "0x140000000"
+initramfs = "${workspace}/target/axbuild/board-assets/bananapi-k3/root.cpio.gz"
+cmdline = "earlycon=xscale,mmio32,0xd4017000 rdinit=/init"
+fail_regex = [
+    '(?i)\bpanic(?:ked)?\b',
+    'Unhandled RISC-V boot trap:',
+    'EARLY_UART_INIT_FAILED',
+    'EARLY_UART_RELOCATION_FAILED',
+    '(?i)segmentation fault|SIGSEGV',
+    'failed to determine root device',
+    '(?m)^STARRY_K3_BOOT_FAILED\s*$',
+]
+timeout = 180
+
+[[shell_check_steps]]
+success_regex = ['EARLY_UART_REBOUND phys=0xd4017000']
+
+[[shell_check_steps]]
+success_regex = ['RISC-V IMSIC registered:']
+
+[[shell_check_steps]]
+success_regex = ['RISC-V APLIC registered:.*base=0xe0804000']
+
+[[shell_check_steps]]
+success_regex = ['serial runtime NS16550 UART ready:.*cells: \[42, 4\].*polling=false']
+
+[[shell_check_steps]]
+success_regex = ['runtime console active: serial0, ttyS0']
+
+[[shell_check_steps]]
+shell_prefix = 'starry-bpi> '
+shell_cmd = 'test "$(/bin/busybox uname -m)" = riscv64 && test "$(/bin/busybox cat /sys/devices/system/cpu/online)" = 0-15 && echo STARRY_K3_BOOT_"OK" || echo STARRY_K3_BOOT_"FAILED"'
+success_regex = ['(?m)^STARRY_K3_BOOT_OK\s*$']
+
+# Each write includes a newline and stays below the XScale RX FIFO threshold.
+[[shell_check_steps]]
+shell_prefix = 'starry-bpi> '
+shell_cmd = '''
+irq_count() { /bin/busybox awk '$1 == "ttyS0" && $3 ~ /^[0-9]+$/ { print $3; exit }' /sys/kernel/debug/serial_irq; }; for expected in K m7 R x2; do before=$(irq_count); printf '\nSTARRY_K3_RX_READY_%s\n' "$expected"; IFS= read -r input; after=$(irq_count); if [ "$input" = "$expected" ] && [ "$after" -gt "$before" ]; then printf '\nSTARRY_K3_RX_OK_%s: %s -> %s\n' "$expected" "$before" "$after"; else echo STARRY_K3_BOOT_"FAILED"; break; fi; done'''
+
+[[shell_check_steps]]
+shell_prefix = 'STARRY_K3_RX_READY_K'
+shell_cmd = 'K'
+success_regex = ['(?m)^STARRY_K3_RX_OK_K: \d+ -> \d+\s*$']
+
+[[shell_check_steps]]
+shell_prefix = 'STARRY_K3_RX_READY_m7'
+shell_cmd = 'm7'
+success_regex = ['(?m)^STARRY_K3_RX_OK_m7: \d+ -> \d+\s*$']
+
+[[shell_check_steps]]
+shell_prefix = 'STARRY_K3_RX_READY_R'
+shell_cmd = 'R'
+success_regex = ['(?m)^STARRY_K3_RX_OK_R: \d+ -> \d+\s*$']
+
+[[shell_check_steps]]
+shell_prefix = 'STARRY_K3_RX_READY_x2'
+shell_cmd = 'x2'
+success_regex = ['(?m)^STARRY_K3_RX_OK_x2: \d+ -> \d+\s*$']

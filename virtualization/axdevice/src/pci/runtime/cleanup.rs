@@ -84,10 +84,35 @@ pub(crate) struct PciBindingLease {
 impl Drop for PciBindingLease {
     fn drop(&mut self) {
         let device = self.token.device_id();
+        let Some(config_writes) = self
+            .binding
+            .root
+            .lock_config_writes_for_binding(&self.token)
+        else {
+            warn!(
+                "PCI endpoint {} unbind was requested from its config callback; deferring IRQ \
+                 withdrawal",
+                device.as_u32()
+            );
+            self.binding.root.unbind_route_for_binding(&self.token);
+            self.token.admission.close_with_grant(&self.token.grant);
+            if let Some((function, admission)) = self.binding.router.invalidate_device(device) {
+                self.binding.queue_irq_withdrawal(PendingIrqWithdrawal {
+                    device,
+                    function,
+                    admission,
+                });
+            }
+            return;
+        };
         // Revoke the root route unconditionally before contending for the
         // lifecycle owner.  This is idempotent and matches the stable binding
         // generation across admission-epoch replacement during reset.
         self.binding.root.unbind_route_for_binding(&self.token);
+        // The root route now rejects new endpoint work. Release the writer
+        // guards before endpoint IRQ teardown so an admitted IRQ callback
+        // cannot deadlock against an unbind that is waiting for its permit.
+        drop(config_writes);
         let Some(operation) = self.binding.try_begin_withdrawal_or_defer(device) else {
             // A busy lifecycle queues the withdrawal; a terminal lifecycle is
             // cleaned by root teardown. Neither case may spin in Drop.

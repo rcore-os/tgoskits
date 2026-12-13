@@ -1,3 +1,5 @@
+mod file_workflow;
+
 use std::{
     fs,
     io::Write,
@@ -145,6 +147,8 @@ fn main() {
             ));
         }
     }
+
+    file_workflow::run().unwrap_or_else(|e| fail(&e));
 
     println!("ALL_TESTS_DONE");
 }

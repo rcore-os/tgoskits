@@ -45,12 +45,6 @@ impl InstalledLoadOptions {
     }
 
     pub(super) fn restore(mut self) -> Result<(), HandoffError> {
-        if !super::boot_services_active() {
-            if let Some(words) = self.words.take() {
-                mem::forget(words);
-            }
-            return Ok(());
-        }
         let mut image = match boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()) {
             Ok(image) => image,
             Err(error) => {
@@ -59,7 +53,7 @@ impl InstalledLoadOptions {
                 if let Some(words) = self.words.take() {
                     mem::forget(words);
                 }
-                return Err(HandoffError::Firmware(error.status().0));
+                return Err(HandoffError::RollbackFailed(error.status().0));
             }
         };
         // SAFETY: the previous pointer and size were copied from this same

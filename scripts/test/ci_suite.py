@@ -47,11 +47,12 @@ SUITE_ROOTS = {
     "starry": Path("test-suit/starryos"),
     "axvisor": Path("test-suit/axvisor"),
 }
+AXVISOR_APP_SUITE_ROOT = Path("apps/axvisor")
 EXTRA_SUITE_ROOTS = {
     # AxVisor nightly cases were migrated out of `test-suit/axvisor` into
     # `apps/axvisor`; both trees (plus the benchmark tree) are registered
     # AxVisor suites and must be discovered together.
-    "axvisor": (Path("benchmarks/axvisor"), Path("apps/axvisor")),
+    "axvisor": (Path("benchmarks/axvisor"), AXVISOR_APP_SUITE_ROOT),
 }
 # Starry board/QEMU nightly measurements live under `benchmarks/starry` and are
 # selected through `cargo xtask starry app ...`, so they need their own suite
@@ -159,12 +160,17 @@ def resolve_suite_selections(
 
     for rendered_path in sorted(set(changed_paths)):
         path = Path(rendered_path)
+        # The Starry NixOS flake has its own manual runner.
+        if _is_prefix(path, SUITE_ROOTS["starry"] / "nixos"):
+            continue
         path_selections = _selections_for_path(
             workspace_root,
             registrations,
             path,
         )
         if not path_selections:
+            if _is_manual_axvisor_app_path(workspace_root, path):
+                continue
             raise SuiteRouteError(
                 f"test suite path `{rendered_path}` is not registered in CI"
             )
@@ -205,6 +211,22 @@ def resolve_suite_selections(
             selection.command,
         ),
     )
+
+
+def _is_manual_axvisor_app_path(workspace_root: Path, path: Path) -> bool:
+    if AXVISOR_APP_SUITE_ROOT not in path.parents:
+        return False
+    for parent in path.parents:
+        if len(parent.relative_to(AXVISOR_APP_SUITE_ROOT).parts) < 2:
+            break
+        marker = workspace_root / parent / "ci.toml"
+        if marker.is_file():
+            if _toml_document(marker) != {"mode": "manual"}:
+                raise SuiteRouteError(
+                    f"`{marker.relative_to(workspace_root)}` must declare only mode = \"manual\""
+                )
+            return True
+    return False
 
 
 def validate_suite_catalog(

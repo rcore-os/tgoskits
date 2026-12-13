@@ -1,0 +1,10 @@
+features = ["ax-driver/rockchip-sdhci"]
+log = "Error"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = [
+  "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/configs/zephyr.toml",
+]
+
+[runtime]
+scheduler_tick_ms = 60000
+nohz_full = "4"

@@ -19,4 +19,4 @@ timeout = 240
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
 shell_cmd = "/usr/bin/upb2"
-success_regex = ['(?m)^Waiting for Ctrl-C\.\.\.\s*$']
+success_regex = ['(?m)^\[INFO  upb\] function called with args: /tmp/uprobe_test, 1ed\r?\n']

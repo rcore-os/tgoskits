@@ -2,16 +2,17 @@ mod capacity;
 pub(crate) use capacity::{CPU_CAPACITY_SCALE, CpuCapacities};
 mod earlycon;
 mod memory;
-
-pub use earlycon::setup_earlycon;
-use kernutil::StaticCell;
+mod resource;
+pub(crate) use earlycon::confirms_uart;
+#[cfg(not(target_arch = "riscv64"))]
+pub(crate) use earlycon::stdout_registers as stdout_console;
+pub(crate) use memory::{console_overlaps_ram, console_shares_reserved_page};
 #[allow(unused)]
 pub use memory::{init_memory_map, memories};
 
 use crate::mem::phys_to_virt;
 
 pub(crate) static mut FDT_ADDR: usize = 0;
-static FDT: StaticCell<fdt_edit::Fdt> = StaticCell::uninit();
 
 const MAX_FDT_SIZE: usize = 16 * 1024 * 1024;
 
@@ -66,21 +67,6 @@ pub(crate) fn boot_entropy() -> Option<[u8; 32]> {
 fn boot_entropy_from_fdt(fdt: fdt_raw::Fdt<'_>) -> Option<[u8; 32]> {
     let property = fdt.chosen()?.find_property("rng-seed")?;
     property.as_slice().try_into().ok()
-}
-
-pub(crate) fn init_with_alloc() -> Option<()> {
-    let fdt_addr = fdt_addr()?;
-    // SAFETY: the global FDT address points to firmware memory or the saved
-    // early RAM copy, both of which stay valid for the boot lifetime.
-    let slice = unsafe { validated_fdt_slice(fdt_addr)? };
-    let fdt = fdt_edit::Fdt::from_bytes(slice).ok()?;
-    FDT.init(fdt);
-    Some(())
-}
-#[allow(dead_code)]
-pub(crate) fn fdt() -> Option<&'static fdt_edit::Fdt> {
-    fdt_addr()?;
-    Some(&FDT)
 }
 
 pub fn set_cmdline() -> Option<()> {

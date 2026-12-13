@@ -43,6 +43,13 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReapClaim(InodeNumber);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZeroLinkTransition {
+    None,
+    MarkCacheUnlinked(InodeNumber),
+    Reap(ReapClaim),
+}
+
 #[derive(Default)]
 struct InodeLifetimeTracker {
     live_refs: BTreeMap<InodeNumber, usize>,
@@ -110,6 +117,12 @@ impl InodeLifetimeTracker {
     fn has_pending_reaps(&self) -> bool {
         !self.zero_link.is_empty()
     }
+
+    fn is_sole_zero_link(&self, inode: InodeNumber) -> bool {
+        self.zero_link.contains(&inode)
+            && !self.reaping.contains(&inode)
+            && self.live_refs.get(&inode) == Some(&1)
+    }
 }
 
 pub(crate) struct Ext4State {
@@ -127,12 +140,29 @@ impl Ext4State {
         self.ext4.unmount().map_err(into_vfs_err)
     }
 
-    pub(crate) fn release_ref(&mut self, ino: InodeNumber) -> Option<ReapClaim> {
-        self.lifetimes.release_ref(ino)
+    pub(crate) fn release_ref_transition(&mut self, ino: InodeNumber) -> ZeroLinkTransition {
+        if let Some(claim) = self.lifetimes.release_ref(ino) {
+            ZeroLinkTransition::Reap(claim)
+        } else if self.lifetimes.is_sole_zero_link(ino) {
+            ZeroLinkTransition::MarkCacheUnlinked(ino)
+        } else {
+            ZeroLinkTransition::None
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_zero_link(&mut self, ino: InodeNumber) -> Option<ReapClaim> {
         self.lifetimes.publish_zero_link(ino)
+    }
+
+    pub(crate) fn publish_zero_link_transition(&mut self, ino: InodeNumber) -> ZeroLinkTransition {
+        if let Some(claim) = self.lifetimes.publish_zero_link(ino) {
+            ZeroLinkTransition::Reap(claim)
+        } else if self.lifetimes.is_sole_zero_link(ino) {
+            ZeroLinkTransition::MarkCacheUnlinked(ino)
+        } else {
+            ZeroLinkTransition::None
+        }
     }
 
     fn finish_reap(&mut self, claim: ReapClaim, succeeded: bool) {
@@ -367,6 +397,18 @@ impl Ext4Filesystem {
         lock
     }
 
+    pub(crate) fn finish_zero_link(&self, transition: ZeroLinkTransition) -> VfsResult<()> {
+        match transition {
+            ZeroLinkTransition::None => Ok(()),
+            ZeroLinkTransition::MarkCacheUnlinked(inode) => {
+                self.cache
+                    .mark_inode_unlinked(self.id, InodeId::new(inode.as_u64()));
+                Ok(())
+            }
+            ZeroLinkTransition::Reap(claim) => self.reap(claim),
+        }
+    }
+
     pub(crate) fn reap(&self, claim: ReapClaim) -> VfsResult<()> {
         let _operation = match self.admission.enter() {
             Ok(operation) => operation,
@@ -497,6 +539,13 @@ impl FilesystemOps for Ext4Filesystem {
 
     fn is_readonly(&self) -> bool {
         self.lock().ext4.options().readonly
+    }
+
+    fn is_sole_unlinked_inode(&self, inode: InodeId) -> bool {
+        u32::try_from(inode.get())
+            .ok()
+            .and_then(|number| InodeNumber::new(number).ok())
+            .is_some_and(|number| self.lock().lifetimes.is_sole_zero_link(number))
     }
 
     fn remount_read_write(&self) -> VfsResult<()> {

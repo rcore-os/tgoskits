@@ -1,0 +1,28 @@
+[base]
+id = 2
+name = "zephyr-ivshmem-benchmark"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0x200]
+
+[kernel]
+entry_point = 0x4000_0000
+kernel_load_addr = 0x4000_0000
+kernel_path = "/guest/ivshmem/benchmark/zephyr/zephyr.bin"
+dtb_load_addr = 0x4700_0000
+dtb_path = "/guest/ivshmem/benchmark/zephyr/zephyr.dtb"
+memory_regions = [
+  [0x4000_0000, 0x0800_0000, 0x7, 0],
+]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 6
+peer_id = 0
+max_peers = 3
+output_size = 0x01406000

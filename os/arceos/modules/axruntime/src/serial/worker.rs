@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::time::Duration;
+use core::{num::NonZeroU32, time::Duration};
 
 use axpoll::IoEvents;
 #[cfg(test)]
@@ -9,7 +9,6 @@ use rdif_serial::{Config, RxErrorFlags, RxFlag, RxSample, SerialEventSet};
 use super::{
     RuntimeIrqBridge, RuntimeShared, RxItem,
     control::{CONTROL_QUEUE_CAPACITY, ControlCommand, ControlOp, ControlRequest, DrainCompletion},
-    deactivate_console,
     ingress::TxFrameCursor,
     log_mailbox::{LogReader, LogRecord, LogRecordCursor, LogRecordKind},
     spsc::{Consumer as SpscConsumer, Producer as SpscProducer},
@@ -241,7 +240,9 @@ impl SerialWorker {
                 result
             }
             ControlOp::AdoptFirmwareConsole => {
-                let result = self.start_port(PortStart::AdoptFirmwareConsole);
+                let result = self.start_port(PortStart::AdoptFirmwareConsole {
+                    sample_baudrate: self.shared.info.initial_baudrate == 0,
+                });
                 force_service |= result.is_ok();
                 result
             }
@@ -254,10 +255,7 @@ impl SerialWorker {
                 force_service |= result.is_ok();
                 result
             }
-            ControlOp::DiscardRx => {
-                self.discard_rx();
-                Ok(())
-            }
+            ControlOp::DiscardRx => self.discard_rx(),
             ControlOp::DiscardTx => self.discard_tx(),
         };
         command.complete(result);
@@ -265,10 +263,21 @@ impl SerialWorker {
     }
 
     fn start_port(&mut self, start: PortStart<'_>) -> RuntimeResult {
+        self.shared.lifecycle.ensure_available()?;
         if self.shared.started() {
             return Ok(());
         }
-        self.shared
+        // An ordinary start cannot acquire a UART still reserved by the HAL.
+        // Adoption is submitted only by the prepared console handoff.
+        if matches!(start, PortStart::Configure(_))
+            && ax_hal::console::early_serial_address() == Some(self.shared.info.address)
+            && super::ACTIVE_CONSOLE.load(core::sync::atomic::Ordering::Acquire)
+                != self.shared.index
+        {
+            return Err(RuntimeError::SerialConsoleBusy);
+        }
+        let startup_baudrate = self
+            .shared
             .with_port(|port| prepare_port_for_start(port, start))
             .ok_or(RuntimeError::SerialNotStarted)??;
         if let Err(err) = self.shared.enable_irq() {
@@ -277,6 +286,10 @@ impl SerialWorker {
                 .with_port(|port| cleanup_failed_port_start(port, start));
             return Err(err);
         }
+        self.shared.startup_baudrate.store(
+            startup_baudrate.map_or(0, NonZeroU32::get),
+            core::sync::atomic::Ordering::Release,
+        );
         self.shared.ingress.start_accepting();
         self.shared.set_started(true);
         self.pending_rearm = SerialEventSet::RX;
@@ -284,6 +297,9 @@ impl SerialWorker {
     }
 
     fn shutdown_port(&mut self) {
+        if !self.shared.started() {
+            return;
+        }
         self.shared.disable_irq();
         self.shared.set_started(false);
         self.shared.ingress.stop_and_discard();
@@ -302,9 +318,7 @@ impl SerialWorker {
     }
 
     fn set_config(&mut self, config: &Config) -> RuntimeResult {
-        if !self.shared.started() {
-            return Err(RuntimeError::SerialNotStarted);
-        }
+        self.shared.ensure_started()?;
         let result = self
             .shared
             .with_port(|port| {
@@ -325,7 +339,6 @@ impl SerialWorker {
 
     fn stop_faulted_port(&mut self) {
         self.shutdown_port();
-        deactivate_console(&self.shared);
         // SAFETY: the maintenance task is task context and publishes the
         // stopped state before waking poll waiters.
         unsafe {
@@ -336,6 +349,7 @@ impl SerialWorker {
     }
 
     fn discard_tx(&mut self) -> RuntimeResult {
+        self.shared.ensure_started()?;
         self.shared
             .with_port(|port| {
                 if !port.discard_tx() {
@@ -353,7 +367,8 @@ impl SerialWorker {
         Ok(())
     }
 
-    fn discard_rx(&mut self) {
+    fn discard_rx(&mut self) -> RuntimeResult {
+        self.shared.ensure_started()?;
         self.pending_rx = None;
         self.port_rx_ready = false;
         self.latched_rx_errors = RxErrorFlags::empty();
@@ -361,13 +376,16 @@ impl SerialWorker {
         self.immediate_events.remove(SerialEventSet::RX);
 
         let shared = self.shared.clone();
-        shared.with_port(|port| {
-            discard_rx_sources(port, &mut self.irq_rx, &self.shared.bridge);
-        });
+        shared
+            .with_port(|port| {
+                discard_rx_sources(port, &mut self.irq_rx, &self.shared.bridge);
+            })
+            .ok_or(RuntimeError::SerialNotStarted)?;
 
         if !self.shared.polling {
             self.pending_rearm.insert(SerialEventSet::RX);
         }
+        Ok(())
     }
 
     fn service_rx(&mut self, path: RxPath) -> RxServiceOutcome {
@@ -637,12 +655,14 @@ impl SerialWorker {
     }
 
     fn logs_serviceable(&self) -> bool {
-        log_extraction_allowed(
-            self.shared
-                .log_barriers
-                .load(core::sync::atomic::Ordering::Acquire),
-            self.control_transaction_pending(),
-        ) && self.shared.log_mailbox.has_pending_for(self.shared.index)
+        self.shared.started()
+            && log_extraction_allowed(
+                self.shared
+                    .log_barriers
+                    .load(core::sync::atomic::Ordering::Acquire),
+                self.control_transaction_pending(),
+            )
+            && self.shared.log_mailbox.has_pending_for(self.shared.index)
     }
 
     fn progress_tx_drain(&mut self) -> bool {
@@ -702,19 +722,29 @@ impl SerialWorker {
 #[derive(Clone, Copy)]
 enum PortStart<'a> {
     Configure(&'a Config),
-    AdoptFirmwareConsole,
+    AdoptFirmwareConsole { sample_baudrate: bool },
 }
 
 fn prepare_port_for_start(
     port: &mut dyn rdif_serial::UartPort,
     start: PortStart<'_>,
-) -> Result<(), rdif_serial::ConfigError> {
-    match start {
-        PortStart::Configure(config) => port.startup(config)?,
-        PortStart::AdoptFirmwareConsole => {}
-    }
+) -> Result<Option<NonZeroU32>, rdif_serial::ConfigError> {
+    let baudrate = match start {
+        PortStart::Configure(config) => {
+            port.startup(config)?;
+            config.baudrate.and_then(NonZeroU32::new)
+        }
+        PortStart::AdoptFirmwareConsole { sample_baudrate } => {
+            port.adopt_firmware_console()?;
+            if sample_baudrate {
+                port.read_baudrate()?
+            } else {
+                None
+            }
+        }
+    };
     port.mask_all();
-    Ok(())
+    Ok(baudrate)
 }
 
 fn cleanup_failed_port_start(port: &mut dyn rdif_serial::UartPort, start: PortStart<'_>) {
@@ -894,7 +924,7 @@ fn defer_rx_for_output_pressure(
 
 #[cfg(test)]
 mod tests {
-    use alloc::boxed::Box;
+    use alloc::{boxed::Box, vec::Vec};
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
@@ -905,19 +935,28 @@ mod tests {
 
     #[derive(Default)]
     struct FirmwareConsolePort {
-        startup_called: bool,
-        mask_all_called: bool,
-        shutdown_called: bool,
+        operations: Vec<&'static str>,
+        adoption_error: Option<ConfigError>,
     }
 
     impl rdif_serial::UartPort for FirmwareConsolePort {
+        fn adopt_firmware_console(&mut self) -> Result<(), ConfigError> {
+            self.operations.push("adopt");
+            self.adoption_error.map_or(Ok(()), Err)
+        }
+
+        fn read_baudrate(&mut self) -> Result<Option<NonZeroU32>, ConfigError> {
+            self.operations.push("read_baudrate");
+            Ok(NonZeroU32::new(115_200))
+        }
+
         fn startup(&mut self, _config: &Config) -> Result<(), ConfigError> {
-            self.startup_called = true;
+            self.operations.push("startup");
             Ok(())
         }
 
         fn shutdown(&mut self) {
-            self.shutdown_called = true;
+            self.operations.push("shutdown");
         }
 
         fn set_config(&mut self, _config: &Config) -> Result<(), ConfigError> {
@@ -945,7 +984,7 @@ mod tests {
         fn mask(&mut self, _sources: SerialEventSet) {}
 
         fn mask_all(&mut self) {
-            self.mask_all_called = true;
+            self.operations.push("mask_all");
         }
 
         fn rearm(&mut self, _sources: SerialEventSet) -> SerialEventSet {
@@ -1033,12 +1072,24 @@ mod tests {
 
     #[test]
     fn firmware_console_adoption_does_not_reinitialize_working_uart() {
-        let mut port = FirmwareConsolePort::default();
+        for (sample_baudrate, expected_baudrate, expected_operations) in [
+            (false, None, &["adopt", "mask_all"][..]),
+            (
+                true,
+                NonZeroU32::new(115_200),
+                &["adopt", "read_baudrate", "mask_all"][..],
+            ),
+        ] {
+            let mut port = FirmwareConsolePort::default();
+            let baudrate = prepare_port_for_start(
+                &mut port,
+                PortStart::AdoptFirmwareConsole { sample_baudrate },
+            )
+            .unwrap();
 
-        prepare_port_for_start(&mut port, PortStart::AdoptFirmwareConsole).unwrap();
-
-        assert!(!port.startup_called);
-        assert!(port.mask_all_called);
+            assert_eq!(baudrate, expected_baudrate);
+            assert_eq!(port.operations, expected_operations);
+        }
     }
 
     #[test]
@@ -1046,20 +1097,29 @@ mod tests {
         let mut port = FirmwareConsolePort::default();
         let config = Config::new().baudrate(230_400);
 
-        prepare_port_for_start(&mut port, PortStart::Configure(&config)).unwrap();
+        let baudrate = prepare_port_for_start(&mut port, PortStart::Configure(&config)).unwrap();
 
-        assert!(port.startup_called);
-        assert!(port.mask_all_called);
+        assert_eq!(baudrate, NonZeroU32::new(230_400));
+        assert_eq!(port.operations, ["startup", "mask_all"]);
     }
 
     #[test]
     fn failed_adoption_does_not_reset_the_firmware_uart() {
-        let mut port = FirmwareConsolePort::default();
+        let mut port = FirmwareConsolePort {
+            adoption_error: Some(ConfigError::RegisterError),
+            ..Default::default()
+        };
 
-        cleanup_failed_port_start(&mut port, PortStart::AdoptFirmwareConsole);
+        let start = PortStart::AdoptFirmwareConsole {
+            sample_baudrate: true,
+        };
+        assert_eq!(
+            prepare_port_for_start(&mut port, start),
+            Err(ConfigError::RegisterError)
+        );
+        cleanup_failed_port_start(&mut port, start);
 
-        assert!(!port.mask_all_called);
-        assert!(!port.shutdown_called);
+        assert_eq!(port.operations, ["adopt"]);
     }
 
     #[test]
@@ -1069,8 +1129,7 @@ mod tests {
 
         cleanup_failed_port_start(&mut port, PortStart::Configure(&config));
 
-        assert!(port.mask_all_called);
-        assert!(port.shutdown_called);
+        assert_eq!(port.operations, ["mask_all", "shutdown"]);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use kbpf_basic::raw_tracepoint::BpfRawTracePointArg;
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, add_file_like, get_file_like},
+    file::{FileLike, StatfsIdentity, add_file_like, get_file_like},
     perf::bpf::OwnedEbpfVm,
     tracepoint::{KernelExtTracePoint, find_ext_tracepoint_by_name},
 };
@@ -50,6 +50,12 @@ impl Pollable for RawTracepointPerfEvent {
 }
 
 impl FileLike for RawTracepointPerfEvent {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::Unsupported)
     }

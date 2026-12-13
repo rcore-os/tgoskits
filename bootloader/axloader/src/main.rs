@@ -16,6 +16,12 @@ extern crate alloc;
 #[cfg(all(target_arch = "loongarch64", feature = "arceos-efi"))]
 extern crate ax_std as std;
 
+#[cfg(any(
+    target_os = "uefi",
+    all(target_arch = "loongarch64", feature = "arceos-efi")
+))]
+mod handoff_lease;
+
 #[cfg(all(target_arch = "loongarch64", feature = "arceos-efi"))]
 mod axstd_loader;
 

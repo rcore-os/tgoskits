@@ -199,38 +199,18 @@ lpi_id
 
 这里没有 `msi_*` 通配规则；只有列表中的 `msi_device_id` 和 `msi_event_id` 会作为框架资源键被拒绝。资源如何从 Machine、host 固件和规划器产生，见 [Machine 与资源规划架构](./machine-profile.md)。
 
-### 3.6 完整示例
+### 3.6 共享内存设备示例
 
-下面的请求使用默认 catalog 已注册的 `ivc-channel`。示例没有给设备填写地址或中断：
+四端 QEMU 用例在每台客户机的清单中各声明一个 `ivshmem-pci` 端点。四端使用同一 `group_id`、`max_peers` 和 `output_size`，分别取 `peer_id` 0 至 3。以下是 ArceOS 客户机的设备条目，PCI 地址和 MSI-X 由设备图规划。[完整清单](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml)
 
 ```toml
-[base]
-id = 1
-name = "linux"
-guest_type = "passthrough"
-cpu_num = 1
-phys_cpu_sets = [1]
-
-[kernel]
-entry_point = 0x4008_0000
-kernel_path = "/guest/linux/Image"
-kernel_load_addr = 0x4008_0000
-cmdline = "console=ttyAMA0"
-memory_regions = [
-  [0x4000_0000, 0x4000_0000, 0x7, 0],
-]
-
-[devices]
-passthrough = [
-  { path = "/soc/virtio_mmio@10001000" },
-]
-disabled = [
-  { path = "/pcie@10000000" },
-]
-
 [[devices.virtual]]
-id = "ivc0"
-model = "ivc-channel"
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 0
+max_peers = 4
+output_size = 0x18000
 ```
 
 已注册 model 及其 options 见 [Axvisor 模拟设备框架](./emulated-devices.md)。未注册 model 仍能通过 TOML 解析和配置校验，但会在 `ConfiguredDeviceCatalog::instantiate_node()` 返回 `UnknownVirtualDeviceModel`。
@@ -277,8 +257,8 @@ CPU selector 与 `cpu_num` 的通用长度不一致仍不在表中作为统一�
 | 测试位置 | 覆盖内容 |
 | --- | --- |
 | `virtualization/axvmconfig/src/test.rs` | 三段顶层 schema、内存映射反序列化、用户内存区域计数、开放 options、重复 ID、精确资源键拒绝、物理 selector、旧字段拒绝、canonical 序列化不输出 `vm_type`、JSON Schema 和启动错误类型 |
-| `virtualization/test_crates/virtualization-tests/tests/configured_device_graph.rs` | 自定义注册项、`ConfiguredDeviceCatalog::instantiate_node()`、IVC 请求、未知 model、非法/未知 options，以及请求到设备图和运行时资源的一致性 |
-| `virtualization/axvm/src/configured/append.rs` 内单元测试 | `console0` 串口覆盖与额外串口的确定性资源规划；IVC 与默认串口共同装配，以及 IVC 的 MMIO、通知 IRQ 和运行时 binding |
+| `virtualization/test_crates/virtualization-tests/tests/configured_device_graph.rs` | 自定义注册项、`ConfiguredDeviceCatalog::instantiate_node()`、未知 model、非法/未知 options，以及请求到设备图和运行时资源的一致性 |
+| `virtualization/axvm/src/configured/append.rs` 内单元测试 | `console0` 串口覆盖与额外串口的确定性资源规划 |
 | `os/axvisor/src/config.rs` 内单元测试 | boot prepare 增补内存后同步回 `AxVMConfig` 的应用层边界 |
 
 修改持久化字段、兼容规则或设备请求格式后，至少运行：

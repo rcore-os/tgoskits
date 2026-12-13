@@ -89,6 +89,26 @@ impl<const N: usize> BootMap<N> {
         *self = next;
         Ok(())
     }
+    #[cfg(any(
+        test,
+        all(
+            feature = "efi-handoff",
+            efi,
+            target_arch = "loongarch64",
+            not(target_os = "uefi")
+        )
+    ))]
+    pub(crate) fn reclaim_initramfs(
+        &mut self,
+        archive: Option<PhysicalRange>,
+        returned: PhysicalRange,
+    ) -> Result<(), HandoffError> {
+        if !archive.is_some_and(|archive| archive.contains(returned)) {
+            return Err(HandoffError::InvalidProtocol);
+        }
+        self.assign(returned, FREE)
+    }
+
     pub fn coalesce(&mut self) {
         let mut out = 0;
         for i in 0..self.len {
@@ -124,6 +144,37 @@ mod tests {
     use memory_kind::{BOOT_DATA, RECLAIMABLE};
 
     use super::*;
+
+    #[test]
+    fn initramfs_reclaim_only_marks_pages_within_the_boot_archive_free() {
+        let archive = PhysicalRange::new(0x3000, 0x2000);
+        let range = PhysicalRange::new(0x2000, 0x4000);
+        let mut map = BootMap::<MAX_REGIONS>::from_regions(&[MemoryRegion {
+            range,
+            kind: BOOT_DATA,
+            reserved: 0,
+        }])
+        .unwrap();
+
+        for (source, returned) in [
+            (None, archive),
+            (Some(archive), PhysicalRange::new(0x2000, 0x2000)),
+        ] {
+            assert_eq!(
+                map.reclaim_initramfs(source, returned),
+                Err(HandoffError::InvalidProtocol)
+            );
+            assert_eq!(map.len, 1);
+            assert_eq!(map.regions[0].kind, BOOT_DATA);
+            assert_eq!(map.regions[0].range, range);
+        }
+
+        let returned = PhysicalRange::new(0x4000, 0x1000);
+        map.reclaim_initramfs(Some(archive), returned).unwrap();
+        assert_eq!(map.regions[1].kind, FREE);
+        assert_eq!(map.regions[1].range, returned);
+    }
+
     #[test]
     fn takeover_excludes_survivors_and_firmware_and_is_transactional() {
         let mut map = BootMap::<MAX_REGIONS>::from_regions(&[

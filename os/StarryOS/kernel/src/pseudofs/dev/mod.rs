@@ -2,7 +2,10 @@
 
 #[cfg(feature = "audio")]
 mod audio;
-mod axivc;
+#[cfg(feature = "ivshmem")]
+mod ivshmem;
+#[cfg(feature = "ivshmem")]
+mod ivshmem_session;
 pub(crate) mod card0;
 #[cfg(feature = "rknpu")]
 pub(crate) mod card1;
@@ -15,7 +18,6 @@ mod fb;
 #[cfg(feature = "sg2002")]
 pub mod ion;
 mod irq_service;
-mod ivc_legacy;
 mod kmsg;
 #[cfg(feature = "k230-kpu")]
 mod kpu;
@@ -701,7 +703,8 @@ fn builder(
         .into_ops(),
     );
 
-    axivc::register_devices(&mut root, fs.clone());
+    #[cfg(feature = "ivshmem")]
+    ivshmem::register_devices(&mut root, fs.clone());
 
     #[cfg(feature = "k230-kpu")]
     {

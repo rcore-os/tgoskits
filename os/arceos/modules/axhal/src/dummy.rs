@@ -44,6 +44,10 @@ impl ConsoleIf for DummyConsole {
         Err(ConsoleDeviceIdError::NotSpecified)
     }
 
+    fn early_serial_address() -> Option<ax_plat::console::SerialAddress> {
+        None
+    }
+
     fn begin_runtime_handoff() -> ConsoleHandoffResult {
         Ok(())
     }
