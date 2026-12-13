@@ -200,6 +200,11 @@ pub struct StreamTransport {
     conn_rx: RawSpinLock<Option<(async_channel::Receiver<ConnRequest>, Arc<PollSet>)>>,
     /// True after `listen` publishes the bound endpoint for connection attempts.
     listening: Arc<AtomicBool>,
+    /// Serializes the `rx_closed`/`listening` transitions of `listen` and
+    /// read-side `shutdown`. Without a shared boundary a `listen()` that sampled
+    /// `rx_closed == false` could re-publish the listener after `shutdown()`
+    /// returned (Linux orders both under `unix_state_lock`).
+    listen_gate: RawSpinLock<()>,
     /// Poll set for local stream state.
     poll_state: PollSet,
     /// Shared socket options.
@@ -228,6 +233,7 @@ impl StreamTransport {
             channel: RawSpinLock::new(channel),
             conn_rx: RawSpinLock::new(None),
             listening: Arc::new(AtomicBool::new(false)),
+            listen_gate: RawSpinLock::new(()),
             poll_state: PollSet::new(),
             general: GeneralOptions::new(1, 1, 0), // SOCK_STREAM
             receive_credentials,
@@ -333,6 +339,7 @@ impl TransportOps for StreamTransport {
         if self.conn_rx.lock().is_none() {
             return Err(NetError::InvalidInput);
         }
+        let _gate = self.listen_gate.lock();
         if !self.rx_closed.load(Ordering::Acquire) {
             self.listening.store(true, Ordering::Release);
         }
@@ -583,9 +590,12 @@ impl TransportOps for StreamTransport {
 
     fn shutdown(&self, how: Shutdown) -> NetResult<()> {
         let mut accept_poll = None;
+        let mut was_listening = false;
         if how.has_read() {
+            let _gate = self.listen_gate.lock();
             self.rx_closed.store(true, Ordering::Release);
             if self.listening.swap(false, Ordering::AcqRel) {
+                was_listening = true;
                 accept_poll = self.conn_rx.lock().as_ref().map(|(_, poll)| poll.clone());
             }
         }
@@ -610,8 +620,10 @@ impl TransportOps for StreamTransport {
             peer_poll.get_or_insert(chan.peer_poll_update);
         }
         if let Some(poll) = accept_poll {
-            // Listening teardown and rx_closed are published before waking accept/poll waiters.
-            unsafe { poll.wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
+            // The listener is terminal: every blocked accept() must observe it,
+            // not just one exclusive consumer. Teardown and rx_closed are
+            // published before waking.
+            unsafe { poll.wake_all(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
         }
         if let Some(poll) = peer_poll {
             // The peer-visible write closure is published before waking readers.
@@ -619,10 +631,13 @@ impl TransportOps for StreamTransport {
         }
         if how.has_read() || how.has_write() {
             // Local shutdown flags are visible before waking local pollers.
-            unsafe {
-                self.poll_state
-                    .wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP)
-            };
+            let events = IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP;
+            if was_listening {
+                // A terminal listener must release every local waiter.
+                unsafe { self.poll_state.wake_all(events) };
+            } else {
+                unsafe { self.poll_state.wake(events) };
+            }
         }
         Ok(())
     }
@@ -818,6 +833,42 @@ mod tests {
         let peer_hup = observe(&peer, IoEvents::IN | IoEvents::RDHUP);
         drop(closing);
         assert_eq!(peer_hup.woke(), 1);
+    }
+
+    #[test]
+    fn concurrent_listen_and_shutdown_never_resurrect_a_closed_listener() {
+        use std::sync::Barrier;
+
+        let addr = UnixSocketAddr::Abstract(b"ax-net-unit-listen-shutdown-race".to_vec().into());
+        for _ in 0..512 {
+            let slot = super::super::BindSlot::default();
+            let transport = StreamTransport::new(1);
+            transport.bind(&slot, &addr).unwrap();
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    transport.listen().unwrap();
+                });
+                start.wait();
+                transport.shutdown(Shutdown::Read).unwrap();
+            });
+            // Whatever the interleaving, once shutdown(SHUT_RD) and listen() have
+            // both completed the socket must not accept new connections.
+            assert!(!transport.is_listening());
+            let err = slot
+                .stream
+                .lock()
+                .as_ref()
+                .unwrap()
+                .connect(
+                    addr.clone(),
+                    UnixCredentials::new(2),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .err();
+            assert!(matches!(err, Some(NetError::ConnectionRefused)));
+        }
     }
 
     #[test]

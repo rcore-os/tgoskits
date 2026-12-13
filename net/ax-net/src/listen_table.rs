@@ -228,8 +228,10 @@ impl ListenTable {
         for handle in handles {
             SOCKET_SET.remove(handle);
         }
-        // Listener teardown and pending children removal are visible before waking accept waiters.
-        unsafe { accept_poll.wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
+        // Listener teardown and pending children removal are visible before waking
+        // accept waiters. The listener is terminal, so every blocked accept()
+        // (not just one exclusive consumer) must be released.
+        unsafe { accept_poll.wake_all(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
     }
 
     fn listen_entry(&self, port: u16) -> Option<ListenTableEntry> {

@@ -5,6 +5,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +19,7 @@ static int fails = 0;
 
 struct accept_ctx {
     int fd;
+    atomic_int started;
     atomic_int done;
     int rc;
     int err;
@@ -34,11 +37,27 @@ static void sleep_ms(long ms)
 static void *accept_worker(void *arg)
 {
     struct accept_ctx *ctx = (struct accept_ctx *)arg;
+    atomic_store_explicit(&ctx->started, 1, memory_order_release);
     errno = 0;
     ctx->rc = accept(ctx->fd, NULL, NULL);
     ctx->err = errno;
     atomic_store_explicit(&ctx->done, 1, memory_order_release);
     return NULL;
+}
+
+/* Worker-ready handshake: the worker publishes `started` right before it
+ * calls accept(); a short settle then lets it register as a waiter. A fixed
+ * sleep alone cannot tell whether the worker was scheduled at all. */
+static int wait_worker_blocked(struct accept_ctx *ctx)
+{
+    for (int elapsed = 0; elapsed < 2000; elapsed += 5) {
+        if (atomic_load_explicit(&ctx->started, memory_order_acquire) != 0) {
+            sleep_ms(30);
+            return 1;
+        }
+        sleep_ms(5);
+    }
+    return 0;
 }
 
 static int wait_accept_done(struct accept_ctx *ctx, int timeout_ms)
@@ -91,7 +110,10 @@ static void test_unix_shutdown_stops_listener(int how, const char *name,
         return;
     }
 
-    sleep_ms(50);
+    if (!wait_worker_blocked(&ctx)) {
+        printf("  FAIL: accept worker never started\n");
+        fails++;
+    }
     if (shutdown(s, how) != 0) {
         printf("  FAIL: AF_UNIX %s shutdown() failed (errno=%d: %s)\n",
                name, errno, strerror(errno));
@@ -225,7 +247,10 @@ static void test_unix_shut_wr_keeps_listener_alive(void)
         return;
     }
 
-    sleep_ms(50);
+    if (!wait_worker_blocked(&ctx)) {
+        printf("  FAIL: accept worker never started\n");
+        fails++;
+    }
     if (shutdown(s, SHUT_WR) != 0) {
         printf("  FAIL: AF_UNIX SHUT_WR shutdown() failed (errno=%d: %s)\n",
                errno, strerror(errno));
@@ -288,6 +313,142 @@ static void test_unix_shut_wr_keeps_listener_alive(void)
     unlink(addr.sun_path);
 }
 
+/* Linux tcp_poll reports POLLHUP for the TCP_CLOSE state a listener reaches
+ * after a receive-side shutdown, and poll/select/epoll all surface it. */
+static void check_closed_listener_readiness(int s, const char *fname, const char *hname)
+{
+    struct pollfd pfd = { .fd = s, .events = POLLIN, .revents = 0 };
+    int prc = poll(&pfd, 1, 0);
+    if (prc != 1 || (pfd.revents & POLLHUP) == 0) {
+        printf("  FAIL: %s %s poll() prc=%d revents=0x%x lacks POLLHUP\n",
+               fname, hname, prc, pfd.revents);
+        fails++;
+    } else {
+        printf("  PASS: 6. %s %s poll() reports POLLHUP (revents=0x%x)\n", fname, hname, pfd.revents);
+    }
+
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s, &rfds);
+    struct timeval tv = { 0, 0 };
+    int src = select(s + 1, &rfds, NULL, NULL, &tv);
+    if (src != 1 || !FD_ISSET(s, &rfds)) {
+        printf("  FAIL: %s %s select() rc=%d did not mark the closed listener readable\n",
+               fname, hname, src);
+        fails++;
+    } else {
+        printf("  PASS: 6. %s %s select() reports the closed listener readable\n", fname, hname);
+    }
+
+    int ep = epoll_create1(0);
+    if (ep < 0) {
+        printf("  FAIL: %s %s epoll_create1 failed (errno=%d)\n", fname, hname, errno);
+        fails++;
+        return;
+    }
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = s };
+    struct epoll_event out;
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, s, &ev) != 0) {
+        printf("  FAIL: %s %s epoll_ctl failed (errno=%d)\n", fname, hname, errno);
+        fails++;
+    } else {
+        int erc = epoll_wait(ep, &out, 1, 0);
+        if (erc != 1 || (out.events & EPOLLHUP) == 0) {
+            printf("  FAIL: %s %s epoll_wait() rc=%d events=0x%x lacks EPOLLHUP\n",
+                   fname, hname, erc, erc == 1 ? out.events : 0);
+            fails++;
+        } else {
+            printf("  PASS: 6. %s %s epoll_wait() reports EPOLLHUP\n", fname, hname);
+        }
+    }
+    close(ep);
+}
+
+#define MULTI_WAITERS 3
+
+/* Several threads blocked in accept() on one listener must all be released
+ * when the listener reaches its terminal state. */
+static void test_multi_waiter_shutdown(int family, const char *fname)
+{
+    struct sockaddr_storage sa;
+    socklen_t salen = 0;
+    struct sockaddr_un un_addr;
+    memset(&sa, 0, sizeof(sa));
+    if (family == AF_UNIX) {
+        make_unix_addr(&un_addr, "multi_waiter");
+        memcpy(&sa, &un_addr, sizeof(un_addr));
+        salen = sizeof(un_addr);
+    } else if (family == AF_INET) {
+        struct sockaddr_in *in = (struct sockaddr_in *)&sa;
+        in->sin_family = AF_INET;
+        in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        salen = sizeof(*in);
+    } else {
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&sa;
+        in6->sin6_family = AF_INET6;
+        in6->sin6_addr = in6addr_loopback;
+        salen = sizeof(*in6);
+    }
+
+    int s = socket(family, SOCK_STREAM, 0);
+    int one = 1;
+    if (s < 0) {
+        printf("  FAIL: %s multi-waiter socket() failed (errno=%d)\n", fname, errno);
+        fails++;
+        return;
+    }
+    if (family != AF_UNIX)
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(s, (struct sockaddr *)&sa, salen) != 0 || listen(s, 8) != 0) {
+        printf("  FAIL: %s multi-waiter bind/listen failed (errno=%d: %s)\n",
+               fname, errno, strerror(errno));
+        fails++;
+        close(s);
+        return;
+    }
+
+    struct accept_ctx ctxs[MULTI_WAITERS];
+    pthread_t thrs[MULTI_WAITERS];
+    for (int i = 0; i < MULTI_WAITERS; i++) {
+        ctxs[i] = (struct accept_ctx){ .fd = s, .rc = -99 };
+        if (pthread_create(&thrs[i], NULL, accept_worker, &ctxs[i]) != 0) {
+            printf("  FAIL: %s multi-waiter pthread_create failed\n", fname);
+            fails++;
+            close(s);
+            return;
+        }
+    }
+    for (int i = 0; i < MULTI_WAITERS; i++) {
+        if (!wait_worker_blocked(&ctxs[i])) {
+            printf("  FAIL: %s multi-waiter worker %d never started\n", fname, i);
+            fails++;
+        }
+    }
+
+    if (shutdown(s, SHUT_RD) != 0) {
+        printf("  FAIL: %s multi-waiter shutdown() failed (errno=%d: %s)\n",
+               fname, errno, strerror(errno));
+        fails++;
+    }
+    for (int i = 0; i < MULTI_WAITERS; i++) {
+        if (!wait_accept_done(&ctxs[i], 1500)) {
+            printf("  FAIL: %s multi-waiter accept() #%d hung after shutdown()\n", fname, i);
+            fflush(stdout);
+            _exit(1);
+        }
+        pthread_join(thrs[i], NULL);
+        if (ctxs[i].rc != -1 || ctxs[i].err != EINVAL) {
+            printf("  FAIL: %s multi-waiter accept() #%d rc=%d err=%d, expected -1/EINVAL\n",
+                   fname, i, ctxs[i].rc, ctxs[i].err);
+            fails++;
+        }
+    }
+    printf("  PASS: 7. %s released all %d blocked accept() callers\n", fname, MULTI_WAITERS);
+    close(s);
+    if (family == AF_UNIX)
+        unlink(un_addr.sun_path);
+}
+
 static void test_tcp_listener_shutdown(int family, const char *fname, int how, const char *hname,
                                        int expect_alive)
 {
@@ -334,7 +495,10 @@ static void test_tcp_listener_shutdown(int family, const char *fname, int how, c
         return;
     }
 
-    sleep_ms(50);
+    if (!wait_worker_blocked(&ctx)) {
+        printf("  FAIL: accept worker never started\n");
+        fails++;
+    }
     if (shutdown(s, how) != 0) {
         printf("  FAIL: %s %s shutdown() failed (errno=%d: %s)\n",
                fname, hname, errno, strerror(errno));
@@ -355,6 +519,7 @@ static void test_tcp_listener_shutdown(int family, const char *fname, int how, c
         } else {
             printf("  PASS: 5. %s %s woke blocked accept() with -1/EINVAL\n", fname, hname);
         }
+        check_closed_listener_readiness(s, fname, hname);
     } else {
         sleep_ms(30);
         if (atomic_load_explicit(&ctx.done, memory_order_acquire) != 0) {
@@ -416,6 +581,10 @@ int main(void)
     test_tcp_listener_shutdown(AF_INET6, "AF_INET6", SHUT_RDWR, "SHUT_RDWR", 0);
     test_tcp_listener_shutdown(AF_INET6, "AF_INET6", SHUT_RD, "SHUT_RD", 0);
     test_tcp_listener_shutdown(AF_INET6, "AF_INET6", SHUT_WR, "SHUT_WR", 1);
+
+    test_multi_waiter_shutdown(AF_UNIX, "AF_UNIX");
+    test_multi_waiter_shutdown(AF_INET, "AF_INET");
+    test_multi_waiter_shutdown(AF_INET6, "AF_INET6");
 
     printf("RESULT listener-shutdown fails=%d\n", fails);
     return fails == 0 ? 0 : 1;

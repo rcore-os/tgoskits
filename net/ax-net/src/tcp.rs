@@ -756,7 +756,7 @@ impl SocketOps for TcpSocket {
             self.rx_closed.store(true, Ordering::Release);
             // rx_closed is visible before waking RDHUP/EOF waiters.
             self.readiness_version.publish();
-            unsafe { self.poll_rx_closed.wake(IoEvents::RDHUP | IoEvents::IN) };
+            unsafe { self.poll_rx_closed.wake_all(IoEvents::RDHUP | IoEvents::IN) };
         }
 
         // A half-shutdown keeps the public socket connected. smoltcp's
@@ -812,8 +812,8 @@ impl SocketOps for TcpSocket {
             self.readiness_version.publish();
             unsafe {
                 self.poll_rx
-                    .wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP);
-                self.poll_tx.wake(IoEvents::OUT | IoEvents::HUP);
+                    .wake_all(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP);
+                self.poll_tx.wake_all(IoEvents::OUT | IoEvents::HUP);
             }
         }
 
@@ -831,7 +831,14 @@ impl Pollable for TcpSocket {
             State::Listening => self.poll_listener(),
             State::Busy => IoEvents::empty(),
         };
-        events.set(IoEvents::RDHUP, self.rx_closed.load(Ordering::Acquire));
+        let rx_closed = self.rx_closed.load(Ordering::Acquire);
+        events.set(IoEvents::RDHUP, rx_closed);
+        // Linux `tcp_poll` reports HUP for TCP_CLOSE after a receive-side
+        // shutdown, which is the terminal state of a shut-down listener.
+        events.set(
+            IoEvents::HUP,
+            rx_closed && self.state.get() == State::Closed,
+        );
         events
     }
 
