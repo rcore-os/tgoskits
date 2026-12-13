@@ -1,6 +1,5 @@
 //! Wake publication, park generation, and task-deadline binding.
 
-#[cfg(not(target_has_atomic = "64"))]
 use super::*;
 
 impl ThreadCore {

@@ -1,6 +1,5 @@
 //! RT-lock overlay on the one atomic lifecycle publication.
 
-#[cfg(not(target_has_atomic = "64"))]
 use super::*;
 
 impl ThreadLifecycle {
