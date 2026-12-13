@@ -200,7 +200,7 @@ pub fn handle_syscall(
     #[cfg(target_pointer_width = "32")]
     let raw_abi32 = dispatch_abi32_extra(current, uctx, raw_sysno);
     #[cfg(not(target_pointer_width = "32"))]
-    let raw_abi32: Option<StarryResult<isize>> = None;
+    let raw_abi32: Option<crate::StarryResult<isize>> = None;
 
     let sysno = if raw_abi32.is_some() {
         None
