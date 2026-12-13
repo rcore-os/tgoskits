@@ -1,4 +1,3 @@
-#[cfg(not(target_has_atomic = "64"))]
 use super::*;
 
 const CPU_LIFECYCLE_OFFLINE: usize = 1 << (usize::BITS - 1);

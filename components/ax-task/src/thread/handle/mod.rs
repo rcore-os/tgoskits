@@ -5,7 +5,6 @@ use alloc::sync::{Arc, Weak};
 use core::cell::UnsafeCell;
 use core::{marker::PhantomData, mem::ManuallyDrop};
 
-#[cfg(not(target_has_atomic = "64"))]
 use ax_atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod wake_batch;
