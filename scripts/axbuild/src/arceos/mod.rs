@@ -481,15 +481,33 @@ impl ArceOS {
         match build::arceos_build_mode(&request.config)? {
             build::ArceosBuildMode::Rust => {
                 let cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
-                self.app
+                let package = cargo.package.clone();
+                let output = self
+                    .app
                     .build(cargo, request.config_path().map(Path::to_path_buf))
-                    .await
-                    .map(|_| ())
+                    .await?;
+                crate::build::post_build::run(
+                    &request.config.common.env,
+                    self.app.workspace_root(),
+                    output.elf_path(),
+                    &request.target,
+                    &package,
+                    self.app.target_dir(),
+                )?;
+                Ok(())
             }
             build::ArceosBuildMode::AppC { app_dir, app_name } => {
                 let cargo = build::load_c_app_cargo_config(&request, self.app.workspace_context())?;
-                let output = self.build_c_app_request(&request, app_dir, app_name)?;
+                let output = self.build_c_app_request(&request, app_dir, app_name.clone())?;
                 println!("[axbuild] cargo build elf={}", output.elf_path.display());
+                crate::build::post_build::run(
+                    &request.config.common.env,
+                    self.app.workspace_root(),
+                    &output.elf_path,
+                    &request.target,
+                    &app_name,
+                    self.app.target_dir(),
+                )?;
                 if cargo.to_bin {
                     self.app
                         .prepare_elf_artifact(output.elf_path.clone(), true)

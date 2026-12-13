@@ -426,7 +426,16 @@ impl Starry {
     async fn run_build_request(&mut self, request: ResolvedStarryRequest) -> anyhow::Result<()> {
         self.app.set_debug_mode(request.debug)?;
         let cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
-        self.build_artifact(&request, cargo).await.map(|_| ())
+        let output = self.build_artifact(&request, cargo).await?;
+        crate::build::post_build::run(
+            &request.config.common.env,
+            self.app.workspace_root(),
+            output.elf_path(),
+            &request.target,
+            &request.package,
+            self.app.target_dir(),
+        )?;
+        Ok(())
     }
 
     async fn run_uboot_request(&mut self, request: ResolvedStarryRequest) -> anyhow::Result<()> {
