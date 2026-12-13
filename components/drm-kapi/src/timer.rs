@@ -53,6 +53,7 @@ const TIMER_WORKER_UNINITIALIZED: u8 = 0;
 const TIMER_WORKER_STARTING: u8 = 1;
 const TIMER_WORKER_READY: u8 = 2;
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); core::mem::size_of::<usize>()] = [(); core::mem::size_of::<c_ulong>()];
 
 /// Pointer/reference forms used by the source-order timer APIs.

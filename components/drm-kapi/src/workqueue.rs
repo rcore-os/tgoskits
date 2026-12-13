@@ -63,23 +63,43 @@ const WORKER_READY: u8 = 2;
 // unset and 64-bit unsigned long, the Linux 7.2.3 WORK_DATA_INIT() off-queue
 // sentinel is ((1 << 31) - 1) << 21.
 const WORK_PENDING: usize = 1 << 0;
+#[cfg(target_pointer_width = "64")]
 const WORK_DATA_INIT: usize = ((1usize << 31) - 1) << 21;
+// TODO(rv32): 按 32 位 Linux 的 work_struct 位域重新核对；ESP32 构建暂不使用 DRM。
+#[cfg(target_pointer_width = "32")]
+const WORK_DATA_INIT: usize = 0x7fff_ffff;
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); core::mem::size_of::<usize>()] = [(); core::mem::size_of::<core::ffi::c_ulong>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 32] = [(); core::mem::size_of::<WorkStruct>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::align_of::<WorkStruct>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); core::mem::offset_of!(WorkStruct, data)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::offset_of!(WorkStruct, entry)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); core::mem::offset_of!(WorkStruct, function)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 40] = [(); core::mem::size_of::<TimerList>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::align_of::<TimerList>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); core::mem::offset_of!(TimerList, entry)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); core::mem::offset_of!(TimerList, expires)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); core::mem::offset_of!(TimerList, function)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 32] = [(); core::mem::offset_of!(TimerList, flags)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 88] = [(); core::mem::size_of::<DelayedWork>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 32] = [(); core::mem::offset_of!(DelayedWork, timer)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 72] = [(); core::mem::offset_of!(DelayedWork, workqueue)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 80] = [(); core::mem::offset_of!(DelayedWork, cpu)];
 
 /// Linux `WQ_MAX_ACTIVE` and `WQ_DFL_ACTIVE` (include/linux/workqueue.h).

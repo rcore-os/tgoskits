@@ -38,6 +38,7 @@ pub struct DmaResvIter {
     is_restarted: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 48] = [(); size_of::<DmaResvIter>()];
 
 impl DmaResvIter {

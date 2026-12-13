@@ -1,4 +1,5 @@
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use portable_atomic::{ AtomicU64 };
 
 /// Cumulative blk-mq dispatch and terminal-completion counters.
 ///

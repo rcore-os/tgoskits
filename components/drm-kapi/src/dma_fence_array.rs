@@ -448,7 +448,11 @@ unsafe extern "C" fn array_set_deadline(fence: *mut DmaFence, deadline: i64) {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 32] = [(); core::mem::size_of::<DmaFenceArrayCallback>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 112] = [(); core::mem::size_of::<DmaFenceArray>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 80] = [(); core::mem::offset_of!(DmaFenceArray, work)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 112] = [(); core::mem::offset_of!(DmaFenceArray, callbacks)];

@@ -32,8 +32,9 @@ extern crate alloc;
 extern crate std;
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
+use portable_atomic::AtomicU64;
 use spin::Mutex;
 
 /// Linux `enum mmu_notifier_event` values that the hosting kernel's mm raises.

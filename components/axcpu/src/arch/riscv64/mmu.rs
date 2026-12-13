@@ -3,6 +3,7 @@
 pub use riscv::register::satp::{Mode as SatpMode, Satp};
 
 /// Reads the current supervisor translation register, including mode and ASID.
+#[allow(dead_code)]
 pub fn read_satp() -> Satp {
     riscv::register::satp::read()
 }
@@ -14,6 +15,7 @@ pub fn read_satp() -> Satp {
 /// The CPU must support `mode`, and the caller must own this hart with IRQs
 /// masked. The complete root and mappings must retain current code, stack,
 /// CPU anchor and handoff data. The table owner manages remote retirement.
+#[allow(dead_code)]
 pub unsafe fn install_page_table(mode: SatpMode, space: crate::mmu::HardwareAddressSpace) {
     let root = space.root().as_usize();
     #[cfg(target_arch = "riscv64")]

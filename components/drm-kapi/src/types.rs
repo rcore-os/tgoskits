@@ -5,12 +5,13 @@
 // the DRM translations that embed them. Each record keeps the C layout of
 // the Linux v7.2.3 x86_64 configuration; the layout assertions travel with the
 // records. These are pure kernel records with no GPU-driver dependency.
-
 use core::{
     ffi::{c_char, c_uint, c_ulong, c_void},
     mem::ManuallyDrop,
-    sync::atomic::{AtomicI32, AtomicI64},
+    sync::atomic::AtomicI32,
 };
+
+use portable_atomic::AtomicI64;
 
 // `struct mutex` (include/linux/mutex_types.h): opaque 24-byte x86_64 record.
 #[repr(C, align(8))]
@@ -108,6 +109,7 @@ pub struct AtomicT {
 pub struct AtomicT64 {
     pub counter: AtomicI64,
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::size_of::<AtomicT64>()];
 
 #[repr(C)]
@@ -127,6 +129,7 @@ pub type SeqcountMutex = Seqcount;
 pub struct Rwlock {
     _opaque: [u8; 8],
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::size_of::<Rwlock>()];
 
 /// `seqlock_t` (include/linux/seqlock_types.h): a seqcount plus a spinlock.
@@ -136,6 +139,7 @@ pub struct Seqlock {
     pub seqcount: Seqcount,
     pub lock: Spinlock,
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::size_of::<Seqlock>()];
 
 #[repr(C, align(4))]
@@ -227,7 +231,9 @@ pub struct DmaFenceChain {
     // Linux overlays the chain callback and irq_work at this exact offset.
     pub work: IrqWork,
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 120] = [(); core::mem::size_of::<DmaFenceChain>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 88] = [(); core::mem::offset_of!(DmaFenceChain, work)];
 
 /// Layout of `struct dma_fence_ops` (include/linux/dma-fence.h), first two hooks
@@ -264,6 +270,7 @@ pub struct WaitQueueHead {
 }
 
 pub use crate::xarray::XArray;
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); core::mem::size_of::<XArray>()];
 
 // Linux v7.2.3 framework records embedded by value in DRM driver
@@ -285,7 +292,9 @@ pub struct DrmMmNode {
     pub subtree_max_hole: u64,
     pub flags: c_ulong,
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 168] = [(); core::mem::size_of::<DrmMmNode>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 160] = [(); core::mem::offset_of!(DrmMmNode, flags)];
 
 #[repr(C, align(8))]
@@ -326,8 +335,11 @@ pub struct SgTable {
     pub nents: u32,
     pub orig_nents: u32,
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); core::mem::size_of::<SgTable>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); core::mem::offset_of!(SgTable, sgl)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::offset_of!(SgTable, nents)];
 
 #[repr(C)]
@@ -336,6 +348,7 @@ pub struct RadixTreeRoot {
     pub gfp_mask: u32,
     pub rnode: *mut c_void,
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); core::mem::size_of::<RadixTreeRoot>()];
 
 /// Source `struct drm_mm` from `include/drm/drm_mm.h`.
@@ -359,8 +372,11 @@ pub struct Scatterlist {
     pub dma_length: u32,
     pub _dma_flags_or_padding: u32,
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 32] = [(); size_of::<Scatterlist>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); core::mem::offset_of!(Scatterlist, dma_address)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); core::mem::offset_of!(Scatterlist, dma_length)];
 
 #[repr(C)]
@@ -396,9 +412,13 @@ pub struct File {
     pub f_flags: c_uint,
     pub _tail: [u8; 132],
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 176] = [(); core::mem::size_of::<File>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); core::mem::offset_of!(File, f_mapping)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); core::mem::offset_of!(File, private_data)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 40] = [(); core::mem::offset_of!(File, f_flags)];
 
 /// `struct ww_acquire_ctx` storage for the selected x86_64 config:

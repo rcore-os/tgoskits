@@ -57,6 +57,7 @@ bitflags::bitflags! {
 }
 
 /// RISC-V Sv39/Sv48 page-table entry.
+#[cfg(target_arch = "riscv64")]
 #[derive(Clone, Copy, Default)]
 #[repr(transparent)]
 pub struct Rv64Pte(u64);
@@ -115,6 +116,7 @@ impl Rv32Pte {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
 impl Rv64Pte {
     const PHYS_ADDR_MASK: u64 = (1 << 54) - (1 << 10);
 
@@ -165,6 +167,7 @@ impl Rv64Pte {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
 impl PageTableEntry for Rv64Pte {
     type PteConfig = MappingFlags;
 
@@ -228,6 +231,7 @@ impl PageTableEntry for Rv64Pte {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
 impl core::fmt::Debug for Rv64Pte {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Rv64Pte")

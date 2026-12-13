@@ -19,5 +19,6 @@ default = []
 
 [dependencies]
 log.workspace = true
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 printf-compat.workspace = true
 spin.workspace = true

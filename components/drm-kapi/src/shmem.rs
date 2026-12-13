@@ -17,8 +17,10 @@ use core::{
     hint::spin_loop,
     mem::{offset_of, size_of},
     ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering},
 };
+
+use portable_atomic::AtomicU64;
 
 use crate::{
     config::{GFP_KERNEL, PAGE_SHIFT, PAGE_SIZE},
@@ -274,9 +276,13 @@ pub struct FileOperations {
     pub release: Option<unsafe extern "C" fn(*mut Inode, *mut File) -> c_int>,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 120] = [(); offset_of!(FileOperations, release)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 72] = [(); offset_of!(FileOperations, poll)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 80] = [(); offset_of!(FileOperations, unlocked_ioctl)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 128] = [(); size_of::<FileOperations>()];
 
 impl FileOperations {
@@ -361,10 +367,15 @@ pub struct VfsMount {
     _opaque: [u8; 0],
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); offset_of!(File, f_op)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); offset_of!(File, f_mapping)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 40] = [(); offset_of!(File, f_flags)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 48] = [(); offset_of!(FileOperations, write_iter)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 128] = [(); size_of::<FolioBatch>()];
 
 static FILE_OPERATIONS: FileOperations = FileOperations {

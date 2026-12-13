@@ -29,7 +29,9 @@ pub struct Completion {
     _swait: [u8; 24],
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 32] = [(); core::mem::size_of::<Completion>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::offset_of!(Completion, _swait)];
 
 /// Const constructor for a completion with no credit.

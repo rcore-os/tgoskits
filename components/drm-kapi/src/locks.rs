@@ -136,7 +136,9 @@ pub fn lockdep_set_class_and_name<L, K, N>(_lock: *mut L, _key: *const K, _name:
 
 // The Linux internal lock storage is one aligned 32-bit atomic word. This is
 // not a user ABI; it is architecture-neutral across supported 64-bit targets.
+#[cfg(target_pointer_width = "64")]
 const _: [(); size_of::<AtomicU32>()] = [(); size_of::<Spinlock>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); align_of::<AtomicU32>()] = [(); align_of::<Spinlock>()];
 
 #[inline]

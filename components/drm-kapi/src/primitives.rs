@@ -6,8 +6,10 @@
 
 use core::{
     ffi::{c_char, c_int, c_long, c_ulong, c_void},
-    sync::atomic::{AtomicI32, AtomicU64, Ordering, fence},
+    sync::atomic::{AtomicI32, Ordering, fence},
 };
+
+use portable_atomic::AtomicU64;
 
 #[inline]
 pub fn min_t<T: Ord>(a: T, b: T) -> T {

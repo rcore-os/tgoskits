@@ -6,6 +6,7 @@ pub fn synchronize_page_table_writes() {
 }
 
 /// Completes ordering of ordinary loads and stores before a platform handoff.
+#[allow(dead_code)]
 pub fn data_fence() {
     // SAFETY: this fence orders memory accesses and does not change privilege.
     unsafe {

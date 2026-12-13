@@ -6,6 +6,7 @@
 //! operation (usercopy, mapping, pinning, interval notifiers) goes through the
 //! same `UserAddressSpace` that the core mm uses, so the core invalidation
 //! hooks deliver to the interval subscribers registered here.
+
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     any::Any,
@@ -13,8 +14,10 @@ use core::{
     ffi::{c_int, c_long, c_ulong, c_void},
     mem::size_of,
     ptr,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+use portable_atomic::AtomicU64;
 
 use super::{
     mm::{VM_FAULT_SIGBUS, VM_WRITE, VmAreaStruct},

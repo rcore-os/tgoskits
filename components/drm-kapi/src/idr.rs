@@ -26,7 +26,9 @@ pub struct Idr {
     pub idr_base: u32,
     pub idr_next: u32,
 }
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); core::mem::size_of::<Idr>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); core::mem::offset_of!(Idr, idr_base)];
 
 /// Linux `struct ida` embeds one `struct xarray` as its complete ABI.
@@ -35,7 +37,9 @@ pub struct Ida {
     pub xa: XArray,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); core::mem::size_of::<Ida>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); core::mem::offset_of!(Ida, xa)];
 
 pub fn ida_init(ida: &mut Ida) {

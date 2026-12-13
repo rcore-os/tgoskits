@@ -13,8 +13,10 @@ use core::{
     ffi::{c_char, c_int, c_long, c_ulong, c_void},
     mem::{ManuallyDrop, offset_of},
     ptr,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
+
+use portable_atomic::AtomicU64;
 
 use crate::{
     config::{CONFIG_HZ, EINVAL, ENOENT, ERESTARTSYS, MAX_SCHEDULE_TIMEOUT},
@@ -461,10 +463,10 @@ pub unsafe extern "C" fn dma_fence_remove_callback(
 pub unsafe extern "C" fn dma_fence_default_wait(
     fence: *mut DmaFence,
     interruptible: bool,
-    timeout: c_long,
-) -> c_long {
+    timeout: i64,
+) -> i64 {
     if fence.is_null() {
-        return -(EINVAL as c_long);
+        return -(EINVAL as i64);
     }
     // SAFETY: the fence is live per the contract.
     let done = || unsafe { is_done_flag(fence) };
@@ -475,14 +477,14 @@ pub unsafe extern "C" fn dma_fence_default_wait(
     // SAFETY: `task` is null or the current task, as produced by `current_task_ptr`.
     let interrupted = || interruptible && unsafe { interrupt_pending(task) };
     if interrupted() {
-        return -(ERESTARTSYS as c_long);
+        return -(ERESTARTSYS as i64);
     }
     if timeout == 0 {
         return 0;
     }
 
     let started = crate::clock::now_ns();
-    let timeout_ns = if timeout == MAX_SCHEDULE_TIMEOUT as c_long {
+    let timeout_ns = if timeout == MAX_SCHEDULE_TIMEOUT as i64 {
         None
     } else {
         Some(ticks_to_nanos(timeout.max(0) as u64))
@@ -493,16 +495,16 @@ pub unsafe extern "C" fn dma_fence_default_wait(
     }
     if !done() {
         return if interrupted() {
-            -(ERESTARTSYS as c_long)
+            -(ERESTARTSYS as i64)
         } else {
             0
         };
     }
-    if timeout == MAX_SCHEDULE_TIMEOUT as c_long {
+    if timeout == MAX_SCHEDULE_TIMEOUT as i64 {
         return timeout;
     }
     let spent_ticks = nanos_to_ticks(crate::clock::now_ns().saturating_sub(started));
-    timeout.saturating_sub(spent_ticks as c_long).max(1)
+    timeout.saturating_sub(spent_ticks as i64).max(1)
 }
 
 /// Wait up to `timeout` ticks for a fence to signal.

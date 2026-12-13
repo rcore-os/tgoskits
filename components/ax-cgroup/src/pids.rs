@@ -3,9 +3,10 @@
 //! The pids controller counts tasks in a cgroup and every ancestor. The
 //! membership layer serializes path updates; this module only owns one node's
 //! atomic counter and limit state.
+use portable_atomic::{ AtomicU64 };
 
 use alloc::{format, string::String};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{Ordering};
 
 use crate::{CgroupError, CgroupResult};
 

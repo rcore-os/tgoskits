@@ -340,6 +340,7 @@ mod tests {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); offset_of!(XArrayHeader, xa_lock)];
 
 #[macro_export]

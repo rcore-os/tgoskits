@@ -1,8 +1,9 @@
+use portable_atomic::{ AtomicU64 };
 use alloc::sync::Arc;
 use core::{
     any::Any,
     fmt,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{Ordering},
 };
 
 use ax_sync::{Mutex, RawSpinLock};
@@ -33,7 +34,7 @@ impl VfsDomain {
     pub fn new() -> Arc<Self> {
         static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_DOMAIN_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("VFS domain identity space exhausted");
         Arc::new(Self {
             id,

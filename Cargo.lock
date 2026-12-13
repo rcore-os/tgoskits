@@ -849,6 +849,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "irq-framework",
  "log",
+ "portable-atomic",
  "rdif-block",
  "thiserror 2.0.21",
 ]
@@ -860,6 +861,7 @@ dependencies = [
  "ax-crate-interface",
  "ax-lazyinit",
  "ax-sync",
+ "portable-atomic",
  "thiserror 2.0.21",
 ]
 
@@ -1565,6 +1567,7 @@ dependencies = [
  "bitflags 2.13.2",
  "hashbrown 0.16.1",
  "inherit-methods-macro",
+ "portable-atomic",
  "slab",
  "smallvec",
  "thiserror 2.0.21",
@@ -3305,6 +3308,7 @@ name = "drm-kapi"
 version = "0.1.0"
 dependencies = [
  "log",
+ "portable-atomic",
  "printf-compat",
  "spin",
 ]
@@ -6957,6 +6961,7 @@ dependencies = [
  "mmio-api",
  "paste",
  "pcie",
+ "portable-atomic",
  "rdif-base",
  "rdif-clk",
  "rdif-iommu",
@@ -8331,8 +8336,6 @@ dependencies = [
 [[package]]
 name = "static-keys"
 version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78a55c94bb459faf8c09d58013c631fa01e320f191cbc0bd27515ef4402ef57b"
 dependencies = [
  "clear-cache",
  "libc",

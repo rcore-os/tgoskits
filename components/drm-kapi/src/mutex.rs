@@ -11,9 +11,12 @@ use core::{
 
 use crate::{config::CONFIG_DEBUG_MUTEXES, types::Mutex};
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); size_of::<Mutex>()];
 const OWNER_OFFSET: usize = 0;
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); OWNER_OFFSET];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::align_of::<Mutex>()];
 
 /// Linux `mutex_destroy()` is compiled away when DEBUG_MUTEXES is disabled.

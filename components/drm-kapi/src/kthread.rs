@@ -12,8 +12,10 @@ use core::{
     ffi::{c_int, c_ulong},
     mem::{offset_of, size_of},
     ptr,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
+
+use portable_atomic::AtomicU64;
 
 use crate::{
     config::{EAGAIN, ENODEV, ENOMEM},
@@ -37,10 +39,15 @@ pub struct KthreadWork {
     canceling: c_int,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 40] = [(); size_of::<KthreadWork>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); offset_of!(KthreadWork, node)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 16] = [(); offset_of!(KthreadWork, func)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); offset_of!(KthreadWork, worker)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 32] = [(); offset_of!(KthreadWork, canceling)];
 
 /// Opaque worker handle. Its Rust state is private; only this module accesses

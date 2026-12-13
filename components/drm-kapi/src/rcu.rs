@@ -4,7 +4,9 @@
 //! Linux 7.2.3 `call_rcu()` sites. Reclamation callbacks run on a task
 //! after the current read-side population quiesces.
 
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+use portable_atomic::AtomicU64;
 
 use crate::types::RcuHead;
 

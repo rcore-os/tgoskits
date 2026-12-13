@@ -9,12 +9,14 @@
 //! contending task waits, wounds the current holder, or backs off with
 //! `-EDEADLK` to break potential cycles.
 
+use portable_atomic::AtomicU64;
+
 extern crate alloc;
 
 use core::{
     ffi::c_void,
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering},
 };
 
 use crate::{
@@ -30,8 +32,11 @@ pub struct WwMutex {
     pub ctx: *mut WwAcquireCtx,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 32] = [(); core::mem::size_of::<WwMutex>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); core::mem::offset_of!(WwMutex, base)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); core::mem::offset_of!(WwMutex, ctx)];
 
 /// Class definition for wait/wound locks specifying acquisition class characteristics.

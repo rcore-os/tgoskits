@@ -1,3 +1,4 @@
+use portable_atomic::{ AtomicU64 };
 use alloc::{
     borrow::{Cow, ToOwned},
     boxed::Box,
@@ -10,7 +11,7 @@ use core::{
     any::Any,
     iter,
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     time::Duration,
 };
 

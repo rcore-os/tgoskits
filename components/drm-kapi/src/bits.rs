@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Intel Corporation and TheKernel contributors.
 // Linux bitops/bitfield operations used by the v7.2.3 DRM headers.
-
 use core::{
     ffi::c_ulong,
-    sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering},
 };
+
+use portable_atomic::{AtomicI64, AtomicU64};
 
 pub trait BitWord: Copy {
     fn to_u64(self) -> u64;

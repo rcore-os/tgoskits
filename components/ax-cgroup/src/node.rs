@@ -4,7 +4,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use portable_atomic::{ AtomicU64 };
 
 use crate::{CgroupError, CgroupResult, ProcessId, pids::PidsState, sync::RawSpinLock};
 

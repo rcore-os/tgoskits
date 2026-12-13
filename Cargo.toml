@@ -386,3 +386,5 @@ kprobe = "0.6"
 lwprintf-rs = { path = "vendor/lwprintf-rs" }
 # acpi 7.0.0-pre2 的 AML 模块用 AtomicU64，RV32 下改用 portable-atomic。
 acpi = { path = "vendor/acpi" }
+# static-keys 0.8.2 只有 riscv64 后端，本地补 riscv32（4 字节跳转表）。
+static-keys = { path = "vendor/static-keys" }

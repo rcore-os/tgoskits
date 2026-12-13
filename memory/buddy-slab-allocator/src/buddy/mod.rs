@@ -22,7 +22,11 @@ use crate::{
 pub const MAX_ORDER: usize = 20;
 
 /// DMA32 zone upper bound (4 GiB physical).
+#[cfg(target_pointer_width = "64")]
 const DMA32_LIMIT: usize = 0x1_0000_0000;
+/// 32 位地址空间本身就是 DMA32 范围。
+#[cfg(target_pointer_width = "32")]
+const DMA32_LIMIT: usize = usize::MAX;
 
 fn normalize_region(
     region_start: usize,

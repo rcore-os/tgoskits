@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 ax-sync.workspace = true
 ax-lazyinit.workspace = true
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 thiserror.workspace = true
 
 [dev-dependencies]

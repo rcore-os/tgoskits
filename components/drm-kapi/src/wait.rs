@@ -942,7 +942,7 @@ static VAR_WAIT_TABLE: [VarWaitSlot; VAR_WAIT_BUCKETS] = [const {
 /// Linux `__var_waitqueue()`: the wait queue hashed from an address.
 #[unsafe(no_mangle)]
 pub extern "C" fn __var_waitqueue(addr: *mut c_void) -> *mut WaitQueueHead {
-    let hashed = (addr as usize >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
+    let hashed = ((addr as usize as u64 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
     let slot = &VAR_WAIT_TABLE[hashed % VAR_WAIT_BUCKETS];
     loop {
         match slot

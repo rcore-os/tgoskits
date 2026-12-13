@@ -109,7 +109,7 @@ impl FilesystemId {
     pub fn allocate(domain: &crate::VfsDomain) -> Self {
         let instance = domain
             .next_filesystem_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("filesystem identity space exhausted");
         Self {
             domain: domain.id,

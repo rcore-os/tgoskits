@@ -19,6 +19,7 @@ hashbrown = "0.16"
 inherit-methods-macro = "0.1"
 smallvec = "1.15"
 slab = { version = "0.4", default-features = false }
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 thiserror.workspace = true
 
 [dev-dependencies]

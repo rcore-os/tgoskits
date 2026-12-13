@@ -28,6 +28,7 @@ pub(crate) mod capability;
 #[cfg(target_arch = "riscv32")]
 pub(crate) mod capability {
     /// RV32 端口暂不提供 H 扩展探测。
+    #[allow(dead_code)]
     pub fn has_hypervisor_extension() -> bool {
         false
     }

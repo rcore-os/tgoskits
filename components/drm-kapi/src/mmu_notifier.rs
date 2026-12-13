@@ -52,14 +52,24 @@ pub use crate::{
     shmem::trylock_page,
 };
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); core::mem::size_of::<MmuIntervalNotifierOps>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 88] = [(); core::mem::size_of::<MmuIntervalNotifier>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 80] = [(); core::mem::offset_of!(MmuIntervalNotifier, invalidate_seq)];
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 48] = [(); core::mem::size_of::<IntervalTreeNode>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 88] = [(); core::mem::size_of::<MmuIntervalNotifier>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 8] = [(); core::mem::align_of::<MmuIntervalNotifier>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 48] = [(); core::mem::offset_of!(MmuIntervalNotifier, ops)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 56] = [(); core::mem::offset_of!(MmuIntervalNotifier, mm)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 64] = [(); core::mem::offset_of!(MmuIntervalNotifier, deferred_item)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 80] = [(); core::mem::offset_of!(MmuIntervalNotifier, invalidate_seq)];

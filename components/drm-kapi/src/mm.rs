@@ -135,7 +135,10 @@ pub const VM_SHARED: c_ulong = 1 << 3;
 const PTE_PRESENT: c_ulong = 1 << 0;
 const PTE_RW: c_ulong = 1 << 1;
 const PTE_USER: c_ulong = 1 << 2;
+#[cfg(target_pointer_width = "64")]
 const PTE_NX: c_ulong = 1 << 63;
+#[cfg(target_pointer_width = "32")]
+const PTE_NX: c_ulong = 1 << 31;
 
 /// Linux `vm_get_page_prot(vm_flags)` (`protection_map[]` on x86_64). A
 /// private writable mapping is copy-on-write and therefore read-only in its
@@ -247,15 +250,25 @@ pub unsafe fn vm_flags_clear(vma: *mut VmAreaStruct, flags: c_ulong) {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 192] = [(); core::mem::size_of::<VmAreaStruct>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 64] = [(); core::mem::align_of::<VmAreaStruct>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 40] = [(); core::mem::offset_of!(VmAreaStruct, vm_lock_seq)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 80] = [(); core::mem::offset_of!(VmAreaStruct, vm_pgoff)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 88] = [(); core::mem::offset_of!(VmAreaStruct, vm_file)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 96] = [(); core::mem::offset_of!(VmAreaStruct, vm_private_data)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 112] = [(); core::mem::offset_of!(VmAreaStruct, _vm_policy)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 112] = [(); core::mem::size_of::<VmFault>()];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 0] = [(); core::mem::offset_of!(VmFault, vma)];
+#[cfg(target_pointer_width = "64")]
 const _: [(); 24] = [(); core::mem::offset_of!(VmFault, address)];
 
 /// Linux 7.2.3 `vm_operations_struct` callback table for the reference target.
@@ -316,6 +329,7 @@ impl VmOperationsStruct {
     };
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: [(); 17 * core::mem::size_of::<usize>()] =
     [(); core::mem::size_of::<VmOperationsStruct>()];
 
