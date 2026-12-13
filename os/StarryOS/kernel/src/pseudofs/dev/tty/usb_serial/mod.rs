@@ -521,6 +521,10 @@ impl TtyWrite for UsbSerialWriter {
         Ok(())
     }
 
+    fn pending_output_bytes(&self) -> usize {
+        self.backend.tx_queue.lock_irqsave().len()
+    }
+
     fn termios_changed(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
         let Some(new_baud) = new.baudrate() else {
             return Ok(());

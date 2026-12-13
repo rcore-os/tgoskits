@@ -269,6 +269,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
         let operation = || -> StarryResult<usize> {
             use linux_raw_sys::ioctl::*;
+            const _: () = assert!(FIONREAD == TIOCINQ);
             match cmd {
                 TCGETS => {
                     let termios = *self.terminal.termios.lock_irqsave().as_ref().deref();
@@ -384,6 +385,16 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         .upgrade()
                         .unwrap()
                         .bind_to(&current.as_thread().proc_data.proc)?;
+                }
+                FIONREAD => {
+                    let count = { self.ldisc.lock().available_input_bytes() };
+                    let count = i32::try_from(count).unwrap_or(i32::MAX);
+                    (arg as *mut i32).vm_write(current, count)?;
+                }
+                TIOCOUTQ => {
+                    let count = { self.ldisc.lock().pending_output_bytes(&self.writer) };
+                    let count = i32::try_from(count).unwrap_or(i32::MAX);
+                    (arg as *mut i32).vm_write(current, count)?;
                 }
                 TIOCNOTTY => {
                     let proc_data = &current.as_thread().proc_data;

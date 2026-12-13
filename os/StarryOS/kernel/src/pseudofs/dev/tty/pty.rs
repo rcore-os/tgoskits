@@ -5,7 +5,7 @@ use axpoll::IoEvents;
 use axpoll_set::PollSet;
 use ringbuf::{
     Cons, HeapRb, Prod,
-    traits::{Consumer, Producer},
+    traits::{Consumer, Observer, Producer},
 };
 
 use super::{
@@ -234,6 +234,10 @@ impl TtyRead for PtyReader {
 
     fn closed(&self) -> bool {
         self.1.load(Ordering::Acquire)
+    }
+
+    fn pending_input_bytes(&self) -> usize {
+        self.0.lock().occupied_len()
     }
 }
 
