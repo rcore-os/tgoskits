@@ -28,6 +28,9 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
             "SOMEBOOT_BUILTIN_INITRAMFS",
             "scripts/esp32s31/initramfs.cpio",
         ),
+        ("AXBUILD_POST_BUILD", "scripts/esp32s31/pack.py"),
+        ("ESP32S31_PARTITION_SIZE", "0x500000"),
+        ("ESP32S31_OUT_SUBDIR", "esp32s31-starry"),
     ]),
     fit_its: None,
 };

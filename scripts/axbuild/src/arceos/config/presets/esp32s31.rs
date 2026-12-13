@@ -19,7 +19,7 @@ pub(super) static ESP32S31: ArceosPreset = ArceosPreset {
             "components/ax-config/src/boards/esp32s31.dtb",
         ),
         ("AXBUILD_POST_BUILD", "scripts/esp32s31/pack.py"),
-        ("ESP32S31_PARTITION_SIZE", "0x400000"),
+        ("ESP32S31_PARTITION_SIZE", "0x500000"),
         ("ESP32S31_OUT_SUBDIR", "esp32s31-arceos"),
     ]),
     package: "arceos-helloworld",
