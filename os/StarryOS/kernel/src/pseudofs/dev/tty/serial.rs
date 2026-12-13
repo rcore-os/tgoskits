@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_lazyinit::LazyLock;
 use ax_runtime::{
-    console::{self, TaskConsoleInput},
+    console::{self, TaskConsoleInput, TaskConsoleOutput},
     serial::{
         Config, DataBits, Parity, RxItem, SerialRuntimeHandle, SerialRxSubscription,
         SerialTaskOutput, StopBits,
@@ -48,12 +48,60 @@ struct SerialRegistry {
     console_index: Option<usize>,
 }
 
+/// Transmit path of a serial tty: a runtime UART or the platform HAL console.
+enum SerialOutput {
+    Runtime(SerialTaskOutput),
+    HalConsole(TaskConsoleOutput),
+}
+
+impl SerialOutput {
+    fn try_write(&self, buf: &[u8]) -> ax_runtime::RuntimeResult<usize> {
+        match self {
+            Self::Runtime(output) => output.try_write(buf),
+            Self::HalConsole(output) => output.try_write(buf),
+        }
+    }
+
+    fn write_all(&self, buf: &[u8]) -> ax_runtime::RuntimeResult<usize> {
+        match self {
+            Self::Runtime(output) => output.write_all(buf),
+            Self::HalConsole(output) => output.write_all(buf),
+        }
+    }
+
+    fn wait_idle(&self) -> ax_runtime::RuntimeResult {
+        match self {
+            Self::Runtime(output) => output.wait_idle(),
+            Self::HalConsole(output) => output.drain(),
+        }
+    }
+
+    fn discard_pending(&self) -> ax_runtime::RuntimeResult {
+        match self {
+            Self::Runtime(output) => output.discard_pending(),
+            Self::HalConsole(output) => output.discard_pending(),
+        }
+    }
+
+    fn reconfigure(
+        &self,
+        config: Option<Config>,
+        drain: bool,
+        publish: impl FnOnce(),
+    ) -> ax_runtime::RuntimeResult {
+        match self {
+            Self::Runtime(output) => output.reconfigure(config, drain, publish),
+            Self::HalConsole(output) => output.reconfigure(config, drain, publish),
+        }
+    }
+}
+
 struct SerialBackend {
     name: String,
     tty_name: String,
     number: usize,
-    runtime: SerialRuntimeHandle,
-    output: SerialTaskOutput,
+    runtime: Option<SerialRuntimeHandle>,
+    output: SerialOutput,
     input: SerialInput,
     is_console: bool,
     lifecycle_lock: Mutex<()>,
@@ -63,6 +111,8 @@ struct SerialBackend {
 enum SerialInput {
     Console(TaskConsoleInput),
     Port(SerialRxSubscription),
+    /// No hardware input queue exists; the HAL console is output-only.
+    None,
 }
 
 impl SerialInput {
@@ -70,6 +120,7 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.try_read(out),
             Self::Port(input) => input.drain(out),
+            Self::None => 0,
         }
     }
 
@@ -77,6 +128,7 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.discard_pending(),
             Self::Port(input) => input.discard_pending(),
+            Self::None => Ok(()),
         }
     }
 
@@ -84,6 +136,7 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.poll_source(),
             Self::Port(input) => input.poll_source(),
+            Self::None => Arc::new(axpoll_set::PollSet::new()),
         }
     }
 }
@@ -172,6 +225,18 @@ impl SerialRegistry {
         }
         entries.sort_by_key(|entry| entry.number);
 
+        if entries.is_empty() {
+            match new_hal_console_tty() {
+                Ok(entry) => {
+                    warn!(
+                        "No runtime serial device; /dev/console uses the HAL console (output only)"
+                    );
+                    entries.push(entry);
+                }
+                Err(err) => warn!("HAL console fallback unavailable: {err:?}"),
+            }
+        }
+
         let console_index = entries.iter().position(|entry| entry.backend.is_console);
         if let Some(index) = console_index {
             let number = entries[index].number;
@@ -204,26 +269,25 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
     let output = runtime.task_output();
     let input_source = input.poll_source();
     let output_source = output.poll_source();
+    let baudrate = if is_console {
+        runtime
+            .startup_baudrate()
+            .map_or(info.initial_baudrate, core::num::NonZeroU32::get)
+    } else {
+        startup_baudrate(info.initial_baudrate)
+    };
     let backend = Arc::new(SerialBackend {
         name,
         tty_name: tty_name.clone(),
         number,
-        runtime,
-        output,
+        runtime: Some(runtime),
+        output: SerialOutput::Runtime(output),
         input,
         is_console,
         lifecycle_lock: Mutex::new(()),
         started: AtomicBool::new(is_console),
     });
 
-    let baudrate = if is_console {
-        backend
-            .runtime
-            .startup_baudrate()
-            .map_or(info.initial_baudrate, core::num::NonZeroU32::get)
-    } else {
-        startup_baudrate(info.initial_baudrate)
-    };
     let terminal = Arc::new(if baudrate == 0 {
         Terminal::default()
     } else {
@@ -255,6 +319,50 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
     })
 }
 
+fn new_hal_console_tty() -> StarryResult<SerialTtyEntry> {
+    let output = console::output()?;
+    let input = SerialInput::None;
+    let input_source = input.poll_source();
+    let output_source = output.poll_source();
+    let number = 0;
+    let tty_name = String::from("ttyS0");
+    let backend = Arc::new(SerialBackend {
+        name: String::from("hal-console"),
+        tty_name: tty_name.clone(),
+        number,
+        runtime: None,
+        output: SerialOutput::HalConsole(output),
+        input,
+        is_console: true,
+        lifecycle_lock: Mutex::new(()),
+        started: AtomicBool::new(true),
+    });
+    let terminal = Arc::new(Terminal::new(Termios2::default_with_baudrate(
+        SERIAL_DEFAULT_BAUDRATE,
+    )));
+    let entry_backend = backend.clone();
+    let tty = Tty::new(
+        terminal,
+        super::TtyOrigin::Hardware,
+        TtyConfig {
+            reader: SerialReader {
+                backend: backend.clone(),
+            },
+            writer: SerialWriter { backend },
+            process_mode: ProcessMode::InterruptDriven {
+                input: input_source,
+                output: Some(output_source),
+            },
+        },
+    );
+    info!("{tty_name} registered: path=hal-console, alias=None, no input");
+    Ok(SerialTtyEntry {
+        number,
+        tty,
+        backend: entry_backend,
+    })
+}
+
 impl SerialBackend {
     fn ensure_started(&self) -> StarryResult<()> {
         if self.started.load(Ordering::Acquire) {
@@ -264,9 +372,12 @@ impl SerialBackend {
         if self.started.load(Ordering::Acquire) {
             return Ok(());
         }
-        let result = self
-            .runtime
-            .start(Config::new().baudrate(startup_baudrate(self.runtime.info().initial_baudrate)));
+        let Some(runtime) = &self.runtime else {
+            self.started.store(true, Ordering::Release);
+            return Ok(());
+        };
+        let result =
+            runtime.start(Config::new().baudrate(startup_baudrate(runtime.info().initial_baudrate)));
         if let Err(err) = result {
             warn!(
                 "{} failed to start serial port {}: {:?}",
