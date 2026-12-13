@@ -27,6 +27,7 @@ mod config_source;
 mod future_incompat;
 mod info;
 mod platform;
+pub(crate) mod post_build;
 mod std_build;
 pub(crate) mod symbol_map;
 
