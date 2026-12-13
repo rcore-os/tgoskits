@@ -42,15 +42,15 @@ STARRY_CODEX_STAGE_G_CODEX_HELP_PASSED
 
 ## 功能回归
 
-`tests/run.py` 启动一个本地模拟 Responses API，使用真实的 Codex 0.115.0 按顺序运行两个场景。每个场景使用独立的 API 路径、临时 Git 仓库和 `CODEX_HOME`。
+`tests/run.py` 启动一个本地模拟 Responses API，使用真实的 Codex 0.115.0 按顺序运行两个场景。每个场景独立创建 `HOME`、`CODEX_HOME`、临时 Git 仓库和空 hooks 目录。构建仍使用宿主工具链环境。应用从空环境启动，只传入本次测试所需的变量，不继承模型认证、在线配置、代理或 Git 配置注入。Git 忽略系统配置，使用临时全局配置文件，关闭提交签名。
 
 - 非交互场景执行读取、搜索、`apply_patch`、脚本、Git 提交和本地 HTTP 请求。模拟服务核对五次工具结果，脚本再检查文件内容、执行结果和 Git 历史。模拟服务收到六次模型请求，并验证 HTTP 资源确实被取回。
-- TUI 场景通过 `tests/tui.c` 在伪终端里检查两轮对话、上下文保留、Shell 写文件和 `/exit` 之后的终端属性。驱动核对屏幕输出，并等到 Codex 发出轮次完成通知再继续输入。模拟服务收到三次模型请求，测试脚本核对写出的文件内容。
+- TUI 场景通过 `tests/tui.c` 在伪终端里检查两轮对话、上下文保留、Shell 写文件和 `/exit` 之后的终端属性。每轮都要收到普通 PTY 输出中的回复和匹配的完整 OSC 9 轮次完成通知，两者共用 45 秒，不重用前一轮的数据。通知可以跨多次读取，以 BEL 或 ST 结束。这里验证的是 PTY 输出及轮次完成通知，不覆盖完整的终端渲染。模拟服务收到三次模型请求，核对工具退出码和输出，测试脚本再读回文件。
 
 ### Linux 基线
 
-先使用前面的资产准备脚本取得固定版本的 `codex` 和 `rg`，再运行共同测试。
-Python 3 只用于宿主机上的模拟服务。两端都需要 `git`、`rg`、`timeout` 和 `curl` 或 `wget`。
+先使用前面的资产准备脚本取得固定版本的 `codex` 和同目录的 `rg`。Linux 和 StarryOS 共用预构建脚本的 SHA-256 校验值。运行时检查实际使用的 Codex 0.115.0 和 ripgrep 15.1.0，缺失或版本不符会报错。
+宿主机用 Python 3 运行模拟服务和监督器，Linux 监督器需要 procfs 的 `/proc/thread-self/children`。两端都需要 `git`、`rg`、`timeout` 和 `curl` 或 `wget`。
 Linux 使用系统 C 编译器，StarryOS 使用开发容器中的 `x86_64-linux-musl-gcc` 构建同一个终端驱动。
 
 ```bash
@@ -59,6 +59,14 @@ python3 apps/starry/codex-cli/tests/run.py \
   --codex target/codex/assets/codex \
   --output-dir target/codex/test-results/linux
 ```
+
+单独验证驱动和 Linux 监督器时可运行以下命令，无需下载 Codex 或启动 QEMU。
+
+```bash
+python3 apps/starry/codex-cli/tests/test_driver.py -v
+```
+
+受控程序使用真实伪终端，分别发送完整回复、只有通知、只有文本和未结束的通知。它用光标查询应答强制一次通知跨两次读取。还会模拟异常退出、未恢复终端、驱动收到 TERM 和驱动被强制结束，检查不会误发下一条消息、遗留子进程或中断无关进程。
 
 ### StarryOS 对比
 
@@ -81,6 +89,12 @@ python3 apps/starry/codex-cli/tests/run.py \
 - `responses.jsonl` 按响应和工具调用 ID 记录模拟服务的写入起止、请求校验错误和 I/O 错误。`send_finished` 表示宿主写入 socket 完成，客机是否处理了响应要看 Codex 事件。
 - `run.log` 保存各场景的开始和通过标记，以及 `CODEX_SCENARIO_FAILED` 里的场景名和退出状态。非交互场景实时输出 Codex JSON，可以用 `item.started`、`item.completed` 和 `exit_code` 查看命令执行情况。
 - `result.json` 汇总整批退出状态和各场景的请求数、结果及错误。
+
+### 超时和退出
+
+终端驱动在启动 Codex 前设置子进程托管和 TERM、INT 处理。正常 `/exit` 要在 30 秒内退出，驱动检查退出码和终端属性。中断或超时时，先通知所属进程组和子进程退出，等 1 秒后强制结束，最多再用 2 秒回收。此时即使清理成功，原来的错误仍会向外传递。
+
+Linux 运行器只启动本批任务，作为子进程托管者接收异常退出后留下的后代。超时或中断时先给进程组 5 秒清理，再给强制结束留 2 秒。即使外层 shell 已退出，也会检查托管的后代，单独限时回收，直到没有子进程。发现仍在运行的后代或清理失败均会报错。若宿主监督器本身被 SIGKILL，进程内无法继续清理，需要依靠外层容器回收。StarryOS 客机仍受原 QEMU 超时限制。
 
 模拟 SSE 流空闲 30 秒时由 Codex 报错，`exec` 进程另有 120 秒总时限。
 如果客机没有发出成功或失败信号，QEMU 仍以 420 秒为上限。发生超时时，

@@ -3,14 +3,26 @@
 set -eu
 
 : "${CODEX_TEST_API_URL:?set the mock Responses API base URL}"
-codex_bin="${CODEX_BIN:-codex}"
-test_root="${CODEX_TEST_WORK_DIR:-$(mktemp -d)}"
+codex_bin="$CODEX_TEST_BIN_DIR/codex"
+# Linux supplies its output directory. In the guest, Codex refuses to
+# install PATH helpers under /tmp, so use a private directory on the overlay.
+test_root="${CODEX_TEST_WORK_DIR:-$(mktemp -d /root/codex-fixture.XXXXXX)}"
 token="${CODEX_TEST_TOKEN:?set the fixture token}"
 mkdir -p "$test_root"
 test ! -e "$test_root/repo"
-mkdir "$test_root/repo" "$test_root/home"
-export CODEX_HOME="$test_root/home"
-export PATH="${CODEX_TEST_BIN_DIR:-/usr/local/bin}:$PATH"
+export HOME="$test_root/home" CODEX_HOME="$test_root/codex"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$HOME/.gitconfig"
+export PATH="$CODEX_TEST_BIN_DIR:/usr/bin:/bin"
+mkdir "$test_root/repo" "$HOME" "$CODEX_HOME" "$test_root/hooks"
+cd "$test_root/repo"
+if [ ! -x "$codex_bin" ] || [ ! -x "$CODEX_TEST_BIN_DIR/rg" ]; then
+    echo 'Missing executable Codex or rg asset' >&2
+    exit 1
+fi
+test "$(command -v rg)" = "$CODEX_TEST_BIN_DIR/rg"
+test "$("$codex_bin" --version)" = 'codex-cli 0.115.0'
+rg --version > "$test_root/rg-version"
+grep -Eq '^ripgrep 15[.]1[.]0( |$)' "$test_root/rg-version"
 
 cat > "$CODEX_HOME/config.toml" <<EOF
 model = "gpt-5.4"
@@ -18,6 +30,11 @@ model_provider = "starry_mock"
 check_for_update_on_startup = false
 web_search = "disabled"
 disable_paste_burst = true
+cli_auth_credentials_store = "file"
+[analytics]
+enabled = false
+[feedback]
+enabled = false
 [otel]
 metrics_exporter = "none"
 [features]
@@ -33,8 +50,9 @@ stream_max_retries = 0
 stream_idle_timeout_ms = 30000
 EOF
 
-cd "$test_root/repo"
 git -c init.defaultBranch=main init -q
+git config core.hooksPath "$test_root/hooks"
+git config commit.gpgSign false
 git config user.name 'Codex Harness Test'
 git config user.email 'harness-test@example.invalid'
 printf 'CODEX_INPUT_%s\n' "$token" > input.txt
@@ -49,7 +67,6 @@ trust_level = "trusted"
 notifications = ["agent-turn-complete"]
 notification_method = "osc9"
 EOF
-    export TERM=xterm-256color
     "${CODEX_TEST_TUI_DRIVER:-/usr/libexec/codex-cli/codex-tui-drive}" "$codex_bin" || {
         status=$?
         if [ -f "$CODEX_HOME/log/codex-tui.log" ]; then
@@ -57,7 +74,8 @@ EOF
         fi
         exit "$status"
     }
-    test "$(cat tui-command.txt)" = "TUI_COMMAND_$token"
+    printf 'TUI_COMMAND_%s\n' "$token" > "$test_root/expected.txt"
+    cmp tui-command.txt "$test_root/expected.txt"
     echo CODEX_TUI_WORKSPACE_PASSED
     exit 0
 fi

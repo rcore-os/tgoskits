@@ -152,7 +152,6 @@ populate_overlay() {
             printf 'export CODEX_TEST_API_BASE=%s\n' "$(shell_quote "$CODEX_TEST_API_BASE")"
             printf 'export CODEX_TEST_TOKEN=%s\n' "$(shell_quote "$CODEX_TEST_TOKEN")"
             printf 'export CODEX_TEST_SUITE=%s\n' "$(shell_quote "$CODEX_TEST_SUITE")"
-            printf 'export CODEX_BIN=/usr/local/bin/codex\n'
             printf 'export CODEX_TEST_BIN_DIR=/usr/local/bin\n'
         } > "$overlay_dir/etc/codex-test-env"
         if [[ "$CODEX_TEST_SUITE" != noninteractive ]]; then
@@ -263,8 +262,11 @@ ENVEOF
 }
 
 main() {
-    # Keep the app directory variable available for future app-local assets.
-    : ""
+    if [[ "${1:-}" == --verify-assets ]]; then
+        verify_sha256 "$codex_sha256" "$2/codex"
+        verify_sha256 "$rg_sha256" "$2/rg"
+        return
+    fi
 
     if [[ -z "$overlay_dir" ]]; then
         echo "error: STARRY_OVERLAY_DIR is required" >&2

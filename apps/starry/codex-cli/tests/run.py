@@ -7,11 +7,12 @@ import os
 from pathlib import Path
 import re
 import shlex
-import signal
 import subprocess
 import threading
 import time
 import uuid
+
+from supervise import run_command
 
 
 def response_events(item, response_id):
@@ -45,7 +46,8 @@ class Scenario:
     def call(self, step):
         token = self.token
         commands = {
-            0: 'set -e; cat input.txt; rg -n CODEX_INPUT input.txt',
+            0: ('set -e; test "$(command -v rg)" = "$CODEX_TEST_BIN_DIR/rg"; '
+                'cat input.txt; rg -n CODEX_INPUT input.txt'),
             2: 'set -e; sh hello.sh; git diff --check; git diff -- input.txt',
             3: "set -e; git add input.txt hello.sh; git commit -m 'Codex noninteractive fixture'; git log -1 --format=%s",
             4: f"set -e; if command -v curl >/dev/null 2>&1; then curl -fsS {shlex.quote(self.base_url + '/resource')}; else wget -qO- {shlex.quote(self.base_url + '/resource')}; fi",
@@ -141,12 +143,16 @@ class InteractiveScenario(Scenario):
                     'arguments': json.dumps({'cmd': command, 'shell': '/bin/sh', 'login': False,
                                              'yield_time_ms': 10000})}
         if self.step == 2:
-            for item in items:
-                if (item.get('type') == 'function_call_output' and
-                    item.get('call_id') == 'tui-command' and
-                    f'TUI_COMMAND_{self.token}' in json.dumps(item.get('output'))):
-                    return message('FixtureReplyTwo')
-            raise ValueError('terminal command result not received')
+            outputs = [item.get('output') for item in items
+                       if item.get('type') == 'function_call_output'
+                       and item.get('call_id') == 'tui-command']
+            if len(outputs) != 1 or not isinstance(outputs[0], str):
+                raise ValueError('missing or ambiguous terminal command result')
+            status, _, output = outputs[0].partition('\nOutput:\n')
+            if (re.findall(r'^Process exited with code (.+)$', status, re.M) != ['0']
+                    or output.strip() != f'TUI_COMMAND_{self.token}'):
+                raise ValueError(f'terminal command failed or output mismatched: {outputs[0]}')
+            return message('FixtureReplyTwo')
         raise ValueError('unexpected extra model request')
 
 
@@ -206,19 +212,6 @@ def handler_for(scenarios, prefix):
     return Handler
 
 
-def stop_process(process):
-    if process.poll() is not None:
-        return
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=10)
-    except ProcessLookupError:
-        pass
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-
-
 def summarize_scenario(name, scenario, markers):
     passed = (scenario.error is None and scenario.step == scenario.expected_requests
               and f'CODEX_{name.upper()}_WORKSPACE_PASSED' in markers)
@@ -238,7 +231,7 @@ def main():
     selection.add_argument('--noninteractive', dest='suite', action='store_const',
                            const='noninteractive', help='run only the command-line scenario')
     parser.set_defaults(suite='all')
-    parser.add_argument('--codex', default='codex')
+    parser.add_argument('--codex', type=Path, default=Path('target/codex/assets/codex'))
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args()
     output = args.output_dir.resolve() / uuid.uuid4().hex
@@ -252,19 +245,25 @@ def main():
             scenarios[name] = factory(token, directory)
     app = Path(__file__).resolve().parents[1]
     repo = app.parents[2]
-    env = os.environ.copy()
-    env.update({'CODEX_TEST_TOKEN': token, 'CODEX_TEST_SUITE': args.suite,
-                'CODEX_BIN': str(Path(args.codex).resolve()) if '/' in args.codex else args.codex,
-                'CODEX_TEST_WORK_DIR': str(output / 'fixture')})
+    # Keep build tools in the host environment. Pass only fixture inputs to
+    # the Linux app. Starry receives these via prebuild's guest overlay.
+    env = {'CODEX_TEST_TOKEN': token, 'CODEX_TEST_SUITE': args.suite}
     if args.platform == 'linux':
-        env['CODEX_TEST_BIN_DIR'] = str(Path(env['CODEX_BIN']).parent)
-        command = ['sh', str(app / 'tests/suite.sh')]
+        codex = args.codex.absolute()
+        if codex.name != 'codex' or ':' in str(codex.parent):
+            parser.error('--codex must name the pinned codex beside rg')
+        env.update({'PATH': '/usr/bin:/bin', 'CODEX_TEST_BIN_DIR': str(codex.parent),
+                    'CODEX_TEST_WORK_DIR': str(output / 'fixture')})
+        subprocess.run(['/bin/bash', app / 'prebuild.sh', '--verify-assets', codex.parent],
+                       check=True, env=env, timeout=30)
+        command = ['/bin/sh', str(app / 'tests/suite.sh')]
         if 'tui' in scenarios:
             driver = output / 'codex-tui-drive'
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(app / 'tests/tui.c'),
-                            '-lutil', '-o', str(driver)], check=True)
+                            '-lutil', '-o', str(driver)], check=True, timeout=60)
             env['CODEX_TEST_TUI_DRIVER'] = str(driver)
     else:
+        env = {**os.environ, **env}
         command = ['cargo', 'xtask', 'starry', 'app', 'qemu', '-t', 'codex-cli',
                    '--arch', 'x86_64', '--qemu-config',
                    str(app / 'qemu-x86_64-regression.toml')]
@@ -275,53 +274,53 @@ def main():
     for name, scenario in scenarios.items():
         scenario.base_url = f"{env['CODEX_TEST_API_BASE']}/{name}/v1"
     print(f'OUTPUT_DIR={output}', flush=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # Bound shutdown even when a worker is still serving a failed client.
+    stopping = threading.Event()
+    server.timeout = .2
+
+    def serve():
+        while not stopping.is_set():
+            server.handle_request()
+
+    thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     try:
-        error = None
         with (output / 'run.log').open('w') as log:
-            process = subprocess.Popen(command, env=env, cwd=repo, stdout=log,
-                                       stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                exit_status = process.wait(timeout=1200)
-            except subprocess.TimeoutExpired:
-                stop_process(process)
-                error = 'test command timed out after 1200s'
-                exit_status = 124
-            except BaseException:
-                stop_process(process)
-                raise
-        log_text = (output / 'run.log').read_text(errors='replace')
-        markers = set(log_text.splitlines())
-        results = {name: summarize_scenario(name, scenario, markers)
-                   for name, scenario in scenarios.items()}
-        error = error or next((scenario.error for scenario in scenarios.values()
-                               if scenario.error is not None), None)
-        if error is None and exit_status:
-            runner_error = re.search(r'^Error: (QEMU timed out after \d+s)$', log_text, re.M)
-            error = runner_error[1] if runner_error else f'test command exited with status {exit_status}'
-        incomplete = [name for name, result in results.items() if not result['passed']]
-        if error is None and incomplete:
-            error = f"incomplete scenario(s): {', '.join(incomplete)}"
-        if error is None and 'CODEX_REGRESSION_WORKSPACE_PASSED' not in markers:
-            error = 'missing suite success marker'
-        passed = error is None
-        report = {'platform': args.platform, 'suite': args.suite, 'exit_status': exit_status,
-                  'model_requests': sum(result['model_requests'] for result in results.values()),
-                  'error': error, 'passed': passed, 'scenarios': results}
-        if 'noninteractive' in results:
-            report['resource_fetched'] = results['noninteractive']['resource_fetched']
-        (output / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
-        print(json.dumps(report), flush=True)
-        if not passed:
-            print(log_text[-16000:])
-            raise SystemExit(1)
-        suite = 'REGRESSION' if args.suite == 'all' else args.suite.upper()
-        print(f'CODEX_{suite}_SUITE_PASSED platform={args.platform}')
+            exit_status, error = run_command(command, env, repo, log, args.platform == 'linux')
     finally:
-        server.shutdown()
+        stopping.set()
+        thread.join(timeout=2)
         server.server_close()
-        thread.join()
+        if thread.is_alive():
+            raise RuntimeError('mock server did not stop')
+
+    log_text = (output / 'run.log').read_text(errors='replace')
+    markers = set(log_text.splitlines())
+    results = {name: summarize_scenario(name, scenario, markers)
+               for name, scenario in scenarios.items()}
+    error = error or next((scenario.error for scenario in scenarios.values()
+                           if scenario.error is not None), None)
+    if error is None and exit_status:
+        runner_error = re.search(r'^Error: (QEMU timed out after \d+s)$', log_text, re.M)
+        error = runner_error[1] if runner_error else f'test command exited with status {exit_status}'
+    incomplete = [name for name, result in results.items() if not result['passed']]
+    if error is None and incomplete:
+        error = f"incomplete scenario(s): {', '.join(incomplete)}"
+    if error is None and 'CODEX_REGRESSION_WORKSPACE_PASSED' not in markers:
+        error = 'missing suite success marker'
+    passed = error is None
+    report = {'platform': args.platform, 'suite': args.suite, 'exit_status': exit_status,
+              'model_requests': sum(result['model_requests'] for result in results.values()),
+              'error': error, 'passed': passed, 'scenarios': results}
+    if 'noninteractive' in results:
+        report['resource_fetched'] = results['noninteractive']['resource_fetched']
+    (output / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps(report), flush=True)
+    if not passed:
+        print(log_text[-16000:])
+        raise SystemExit(1)
+    suite = 'REGRESSION' if args.suite == 'all' else args.suite.upper()
+    print(f'CODEX_{suite}_SUITE_PASSED platform={args.platform}')
 
 
 if __name__ == '__main__':
