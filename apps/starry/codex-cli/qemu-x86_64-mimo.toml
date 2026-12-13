@@ -1,0 +1,14 @@
+# Opt-in sessions only. Keep stdin attached for the interactive TUI.
+args = [
+    "-machine", "q35",
+    "-nographic",
+    "-m", "2G",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device", "virtio-net-pci,netdev=net0",
+    "-netdev", "user,id=net0",
+]
+uefi = true
+to_bin = true
+timeout = 3600
+fail_regex = ["(?m)^CODEX_MIMO_FAILED\\s*$"]
