@@ -526,6 +526,7 @@ impl Starry {
 
         qemu_test::apply_smp_qemu_arg(&mut qemu, Some(prepared_case.requirements.smp));
         qemu_test::apply_timeout_scale(&mut qemu);
+        qemu_test::apply_riscv32_direct_boot_args(&mut qemu, &request.arch);
 
         let prepare_stage = timing::TimingStage::new(
             "qemu-case",
