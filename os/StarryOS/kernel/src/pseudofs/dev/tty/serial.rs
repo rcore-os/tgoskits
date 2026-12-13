@@ -225,19 +225,20 @@ impl SerialRegistry {
         }
         entries.sort_by_key(|entry| entry.number);
 
-        if entries.is_empty() {
-            match new_hal_console_tty() {
+        let mut console_index = entries.iter().position(|entry| entry.backend.is_console);
+        if console_index.is_none() {
+            let number = entries.iter().map(|entry| entry.number + 1).max().unwrap_or(0);
+            match new_hal_console_tty(number) {
                 Ok(entry) => {
                     warn!(
-                        "No runtime serial device; /dev/console uses the HAL console (output only)"
+                        "No active runtime console; /dev/console uses the HAL console (output only)"
                     );
                     entries.push(entry);
+                    console_index = Some(entries.len() - 1);
                 }
                 Err(err) => warn!("HAL console fallback unavailable: {err:?}"),
             }
         }
-
-        let console_index = entries.iter().position(|entry| entry.backend.is_console);
         if let Some(index) = console_index {
             let number = entries[index].number;
             info!("/dev/console bound to runtime console ttyS{number}");
@@ -319,13 +320,12 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
     })
 }
 
-fn new_hal_console_tty() -> StarryResult<SerialTtyEntry> {
+fn new_hal_console_tty(number: usize) -> StarryResult<SerialTtyEntry> {
     let output = console::output()?;
     let input = SerialInput::None;
     let input_source = input.poll_source();
     let output_source = output.poll_source();
-    let number = 0;
-    let tty_name = String::from("ttyS0");
+    let tty_name = format!("ttyS{number}");
     let backend = Arc::new(SerialBackend {
         name: String::from("hal-console"),
         tty_name: tty_name.clone(),

@@ -19,9 +19,21 @@
         };
     };
 
+    aliases {
+        serial0 = &uart0;
+    };
+
     memory@50000000 {
         device_type = "memory";
         reg = <0x50000000 0x00e78000>;
+    };
+
+    uart0: serial@2038a000 {
+        compatible = "esp,esp32s3-uart";
+        reg = <0x2038a000 0x1000>;
+        clock-frequency = <40000000>;
+        current-speed = <115200>;
+        status = "okay";
     };
 
     interrupt-controller@10a00000 {
