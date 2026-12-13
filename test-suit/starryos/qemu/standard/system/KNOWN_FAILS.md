@@ -6,7 +6,6 @@
 | --- | --- | --- |
 | fs/syscall-test-io-getevents | test-io-getevents | Linux AIO负nr参数的errno顺序 |
 | fs/syscall-test-io-submit | test-io-submit | Linux AIO负nr参数的errno顺序 |
-| devices/test-ioctl | test-ioctl | termios ioctl修改 |
 
 旧表列出的`test-mt-execve`、`test-ptrace-exec-stop`、`test-sigqueueinfo`已经安装到默认目录，现不再列为未执行。
 
