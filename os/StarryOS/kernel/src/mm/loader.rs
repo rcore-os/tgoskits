@@ -187,12 +187,39 @@ fn mapping_flags(flags: xmas_elf::program::Flags) -> MappingFlags {
     mapping_flags
 }
 
-fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usize) -> Vec<u8> {
+fn app_stack_region(
+    args: &[String],
+    envs: &[String],
+    auxv: &[AuxEntry],
+    sp: usize,
+) -> (Vec<u8>, usize) {
+    let (data, final_sp) = app_stack_image(args, envs, auxv, sp);
+    let rem = final_sp % 16;
+    let (data, final_sp) = if rem == 0 {
+        (data, final_sp)
+    } else {
+        app_stack_image(args, envs, auxv, sp - rem)
+    };
+    assert!(final_sp % 16 == 0);
+    (data, final_sp)
+}
+
+/// Lays out the initial stack image relative to `start` (the stack top).
+///
+/// Every pointer in the image is an absolute address derived from `start`, so
+/// the size is independent of `start`; the caller can rebuild with a lowered
+/// top to align the returned initial `sp`.
+fn app_stack_image(
+    args: &[String],
+    envs: &[String],
+    auxv: &[AuxEntry],
+    start: usize,
+) -> (Vec<u8>, usize) {
     let mut data = VecDeque::new();
     let mut push = |src: &[u8]| -> usize {
         data.extend(src.iter().copied());
         data.rotate_right(src.len());
-        sp - data.len()
+        start - data.len()
     };
 
     let random_str_pos = push(b"0123456789abcdef");
@@ -211,9 +238,7 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
         })
         .collect();
     let padding_null = "\0".repeat(size_of::<usize>());
-    let sp = push(padding_null.as_bytes());
-
-    push(&b"\0".repeat(sp % 16));
+    push(padding_null.as_bytes());
 
     if (envs.len() + args.len() + 3) & 1 != 0 {
         push(padding_null.as_bytes());
@@ -239,15 +264,13 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
     push(envs_slice.as_bytes());
     push(padding_null.as_bytes());
     push(argv_slice.as_bytes());
-    let sp = push(args.len().as_bytes());
-
-    assert!(sp % 16 == 0);
+    let final_sp = push(args.len().as_bytes());
 
     let mut result = Vec::with_capacity(data.len());
     let (first, second) = data.as_slices();
     result.extend_from_slice(first);
     result.extend_from_slice(second);
-    result
+    (result, final_sp)
 }
 
 /// Map the elf file to the user address space.
@@ -977,8 +1000,8 @@ fn load_user_app_with_depth(
         MappingOperation::new_alloc(ustack_start, PAGE_SIZE_4K, "[stack]"),
     )?;
 
-    let stack_data = app_stack_region(args, envs, &auxv, ustack_top.into());
-    let user_sp = ustack_top - stack_data.len();
+    let (stack_data, user_sp) = app_stack_region(args, envs, &auxv, ustack_top.into());
+    let user_sp = VirtAddr::from_usize(user_sp);
     let user_sp_aligned = user_sp.align_down_4k();
     uspace.populate_area(
         user_sp_aligned,
