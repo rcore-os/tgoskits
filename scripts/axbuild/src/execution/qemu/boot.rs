@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::*;
 
 // QEMU platform, firmware, CPU, and acceleration flags come from the selected TOML file. The
@@ -52,8 +54,13 @@ pub(crate) fn apply_smp_qemu_arg(qemu: &mut QemuConfig, smp: Option<usize>) {
 /// `ostool` 0.32.0 rejects RV32 direct host initramfs/cmdline handoff even
 /// though QEMU virt exposes the same `-initrd` and `-append` interface. Keep
 /// the fields empty and let QEMU populate `/chosen` for the boot loader.
-pub(crate) fn apply_riscv32_direct_boot_args(qemu: &mut QemuConfig, arch: &str) {
-    if arch != "riscv32" {
+pub(crate) fn apply_riscv32_direct_boot_args(qemu: &mut QemuConfig, target: &str) {
+    // `Cargo::target` may be a JSON target path; classify the file stem.
+    let target = Path::new(target)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(target);
+    if !target.starts_with("riscv32") {
         return;
     }
 

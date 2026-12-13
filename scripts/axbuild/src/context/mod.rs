@@ -249,10 +249,11 @@ impl AppContext {
     async fn run_qemu_captured(
         &mut self,
         cargo: &Cargo,
-        qemu: QemuConfig,
+        mut qemu: QemuConfig,
         success_output: Option<crate::support::qemu_success::QemuSuccessOutput>,
     ) -> anyhow::Result<()> {
         let _path_guard = self.scoped_qemu_path(cargo)?;
+        crate::execution::qemu::apply_riscv32_direct_boot_args(&mut qemu, &cargo.target);
         let output_capture = success_output
             .as_ref()
             .map(|output| {
