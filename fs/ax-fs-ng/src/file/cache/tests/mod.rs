@@ -384,6 +384,19 @@ fn cache_at_new_mount(filesystem: &Filesystem, backing: Arc<CacheTestFile>) -> C
     CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap()
 }
 
+/// A mounted location whose cache owner has not been created yet.
+fn location_without_cache(backing: Arc<CacheTestFile>) -> Location {
+    let filesystem = Filesystem::new(
+        crate::filesystem_domain(),
+        Arc::new(CacheTestFilesystem {
+            name: "cache-test",
+            capabilities: FilesystemCapabilities::empty(),
+        }),
+    );
+    let entry = DirEntry::new_file(FileNode::new(backing), Reference::root());
+    Location::new(Mountpoint::new_root(&filesystem), entry)
+}
+
 /// Fixture for the root shutdown-order regression: a disk-backed cached file
 /// with one dirty page whose mapping endpoint refuses writeback with `Busy`.
 ///

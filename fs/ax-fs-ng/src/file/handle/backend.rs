@@ -1,5 +1,5 @@
 //! Positioned data I/O and page-cache integration.
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::io::BorrowedCursor;
 
 use ax_io::prelude::*;
@@ -12,6 +12,9 @@ use crate::{file::cache::CachedFile, io_error_to_vfs_error, vfs_error_to_io_erro
 
 /// Bounds the kernel copy of one write to a packet node.
 pub const MAX_PACKET_RECORD: usize = 1 << 17;
+
+/// Bytes of a Direct write staged in kernel memory per exclusive section.
+const DIRECT_STAGE_CHUNK: usize = 1 << 20;
 
 /// I/O selected when an operating system opens a special inode.
 pub trait OpenedFileIo: Send + Sync {
@@ -89,7 +92,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
             Self::Direct(location) => {
-                let cached = CachedFile::lookup_existing(location);
+                let cached = CachedFile::for_direct_io(location)?;
                 let _direct = cached.as_ref().map(|c| c.lock_direct_io());
                 if let Some(ref c) = cached {
                     c.flush_dirty_byte_range(offset, dst.remaining_mut())?;
@@ -155,31 +158,100 @@ impl FileBackend {
                 Self::finish_cached_write(cached, written)
             }),
             Self::Direct(location) => {
-                let Some(cached) = CachedFile::lookup_existing(location) else {
+                let Some(cached) = CachedFile::for_direct_io(location)? else {
                     return Self::write_direct(location, src, offset);
                 };
-                let prep_err = {
-                    let _direct = cached.lock_direct_io();
-                    match cached.prepare_direct_write(offset, src.remaining()) {
-                        Ok(()) => match Self::write_direct(location, src, offset) {
-                            Ok(written) => {
-                                cached.finish_direct_write(offset, written);
-                                return Ok(written);
-                            }
-                            Err(err) => {
-                                cached.sync_after_direct_write_error(location, offset);
-                                return Err(err);
-                            }
-                        },
-                        Err(err) => err,
-                    }
-                };
-                if prep_err == VfsError::ResourceBusy {
-                    return Self::write_direct_fallback_cached(&cached, src, offset);
-                }
-                Err(prep_err)
+                Self::write_direct_cached(&cached, location, src, offset)
             }
             Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
+        }
+    }
+
+    /// Copies up to `limit` bytes of `src` into kernel memory.
+    ///
+    /// Direct writes hold the mapping barrier, so the (possibly faulting) user
+    /// copy must happen before the barrier is raised: a user buffer backed by a
+    /// shared mapping of the same file would otherwise wait on itself.
+    fn stage_chunk(src: &mut (impl Read + IoBuf), limit: usize) -> VfsResult<Vec<u8>> {
+        let len = src.remaining().min(limit);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| VfsError::NoMemory)?;
+        buf.resize(len, 0);
+        let mut filled = 0;
+        while filled < len {
+            match src.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(_) if filled > 0 => break,
+                Err(err) => return Err(io_error_to_vfs_error(err)),
+            }
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+
+    fn write_direct_cached(
+        cached: &CachedFile,
+        location: &Location,
+        mut src: impl Read + IoBuf,
+        mut offset: u64,
+    ) -> VfsResult<usize> {
+        let mut total = 0usize;
+        while src.remaining() > 0 {
+            let chunk = match Self::stage_chunk(&mut src, DIRECT_STAGE_CHUNK) {
+                Ok(chunk) => chunk,
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            match Self::write_direct_chunk(cached, location, &chunk, offset) {
+                Ok(written) => {
+                    total += written;
+                    offset += written as u64;
+                    if written < chunk.len() {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(total)
+    }
+
+    fn write_direct_chunk(
+        cached: &CachedFile,
+        location: &Location,
+        chunk: &[u8],
+        offset: u64,
+    ) -> VfsResult<usize> {
+        let guard = match cached.begin_direct_write() {
+            Ok(guard) => guard,
+            Err(VfsError::ResourceBusy) => {
+                return Self::write_direct_fallback_cached(cached, chunk, offset);
+            }
+            Err(err) => return Err(err),
+        };
+        match cached.prepare_direct_write(&guard, offset, chunk.len()) {
+            Ok(()) => {}
+            Err(VfsError::ResourceBusy) => {
+                // The fallback takes the same gate; release it first.
+                drop(guard);
+                return Self::write_direct_fallback_cached(cached, chunk, offset);
+            }
+            Err(err) => return Err(err),
+        }
+        match Self::write_direct(location, chunk, offset) {
+            Ok(written) => {
+                cached.finish_direct_write(&guard, offset, written);
+                Ok(written)
+            }
+            Err(err) => {
+                cached.sync_after_direct_write_error(&guard, location, offset);
+                Err(err)
+            }
         }
     }
 
@@ -254,50 +326,85 @@ impl FileBackend {
                     let record = Self::stage_record(src)?;
                     return loc.entry().as_file()?.append(&record);
                 }
-                let Some(cached) = CachedFile::lookup_existing(loc) else {
+                let Some(cached) = CachedFile::for_direct_io(loc)? else {
                     let mut end = loc.entry().as_file()?.len()?;
                     let total = Self::append_direct_body(loc, src, &mut end)?;
                     return Ok((total, end));
                 };
-                let prep_err = {
-                    let _direct = cached.lock_direct_io();
-                    let mut end = loc.entry().as_file()?.len()?;
-                    let prep = if src.remaining() > 0 {
-                        cached.prepare_direct_append(end)
-                    } else {
-                        Ok(())
-                    };
-                    match prep {
-                        Ok(()) => {
-                            let initial_end = end;
-                            match Self::append_direct_body(loc, src, &mut end) {
-                                Ok(total) => {
-                                    if total > 0 {
-                                        cached.finish_direct_write(
-                                            end.saturating_sub(total as u64),
-                                            total,
-                                        );
-                                    }
-                                    return Ok((total, end));
-                                }
-                                Err(err) => {
-                                    cached.sync_after_direct_write_error(loc, initial_end);
-                                    return Err(err);
-                                }
-                            }
-                        }
-                        Err(err) => err,
+                Self::append_direct_cached(&cached, loc, src)
+            }
+        }
+    }
+
+    fn append_direct_cached(
+        cached: &CachedFile,
+        loc: &Location,
+        mut src: impl Read + IoBuf,
+    ) -> VfsResult<(usize, u64)> {
+        let mut total = 0usize;
+        let mut end = loc.entry().as_file()?.len()?;
+        while src.remaining() > 0 {
+            let chunk = match Self::stage_chunk(&mut src, DIRECT_STAGE_CHUNK) {
+                Ok(chunk) => chunk,
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            match Self::append_direct_chunk(cached, loc, &chunk) {
+                Ok((written, new_end)) => {
+                    total += written;
+                    end = new_end;
+                    if written < chunk.len() {
+                        break;
                     }
-                };
-                if prep_err == VfsError::ResourceBusy {
-                    return cached.append_with_completion(src, |written| {
-                        if written != 0 {
-                            cached.sync(false)?;
-                        }
-                        Ok(())
-                    });
                 }
-                Err(prep_err)
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok((total, end))
+    }
+
+    fn append_direct_chunk(
+        cached: &CachedFile,
+        loc: &Location,
+        chunk: &[u8],
+    ) -> VfsResult<(usize, u64)> {
+        let fallback = |chunk: &[u8]| {
+            cached.append_with_completion(chunk, |written| {
+                if written != 0 {
+                    cached.sync(false)?;
+                }
+                Ok(())
+            })
+        };
+        let guard = match cached.begin_direct_write() {
+            Ok(guard) => guard,
+            Err(VfsError::ResourceBusy) => return fallback(chunk),
+            Err(err) => return Err(err),
+        };
+        let mut end = loc.entry().as_file()?.len()?;
+        match cached.prepare_direct_append(&guard, end) {
+            Ok(()) => {}
+            Err(VfsError::ResourceBusy) => {
+                drop(guard);
+                return fallback(chunk);
+            }
+            Err(err) => return Err(err),
+        }
+        let initial_end = end;
+        match Self::append_direct_body(loc, chunk, &mut end) {
+            Ok(total) => {
+                if total > 0 {
+                    cached.finish_direct_write(&guard, end.saturating_sub(total as u64), total);
+                }
+                Ok((total, end))
+            }
+            Err(err) => {
+                cached.sync_after_direct_write_error(&guard, loc, initial_end);
+                Err(err)
             }
         }
     }
@@ -372,7 +479,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.sync(data_only),
             Self::Direct(loc) => {
-                if let Some(cached) = CachedFile::lookup_existing(loc) {
+                if let Some(cached) = CachedFile::for_direct_io(loc)? {
                     cached.sync(data_only)
                 } else {
                     loc.entry().as_file()?.sync(data_only)
@@ -387,7 +494,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.set_len(len),
             Self::Direct(loc) => {
-                if let Some(cached) = CachedFile::lookup_existing(loc) {
+                if let Some(cached) = CachedFile::for_direct_io(loc)? {
                     cached.set_len(len)
                 } else {
                     loc.entry().as_file()?.set_len(len)
@@ -412,7 +519,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.operate_range(offset, len, operation),
             Self::Direct(loc) => {
-                if let Some(cached) = CachedFile::lookup_existing(loc) {
+                if let Some(cached) = CachedFile::for_direct_io(loc)? {
                     cached.operate_range(offset, len, operation)
                 } else {
                     loc.entry().as_file()?.operate_range(offset, len, operation)

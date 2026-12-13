@@ -433,10 +433,13 @@ fn direct_write_falls_back_to_cached_when_pre_invalidation_is_busy() {
         let pin = cached.pin_page_or_insert(0).unwrap();
 
         // Direct preparation must surface ResourceBusy when an overlapping page is pinned.
-        assert_eq!(
-            cached.prepare_direct_write(0, PAGE_SIZE),
-            Err(VfsError::ResourceBusy)
-        );
+        {
+            let guard = cached.begin_direct_write().unwrap();
+            assert_eq!(
+                cached.prepare_direct_write(&guard, 0, PAGE_SIZE),
+                Err(VfsError::ResourceBusy)
+            );
+        }
 
         let direct = FileBackend::new_direct(cached.location().clone());
         let new_page0 = vec![0xDDu8; PAGE_SIZE];
@@ -484,10 +487,126 @@ fn post_direct_write_invalidation_failure_refreshes_surviving_cache_pages() {
 
         let updated = vec![0xEEu8; PAGE_SIZE];
         assert_eq!(cached.file.write_at(&updated[..], 0), Ok(PAGE_SIZE));
-        cached.finish_direct_write(0, PAGE_SIZE);
+        {
+            let guard = cached.begin_direct_write().unwrap();
+            cached.finish_direct_write(&guard, 0, PAGE_SIZE);
+        }
 
         let mut observed = vec![0u8; PAGE_SIZE];
         assert_eq!(cached.read_at(&mut observed[..], 0), Ok(PAGE_SIZE));
         assert_eq!(observed, updated);
+    });
+}
+
+#[test]
+fn direct_write_without_existing_owner_serializes_with_new_buffered_owner() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0x11u8; PAGE_SIZE]));
+        let location = location_without_cache(backing.clone());
+        assert!(CachedFile::lookup_existing(&location).is_none());
+        let direct = FileBackend::new_direct(location.clone());
+
+        let direct_in_io = Arc::new(AtomicBool::new(false));
+        let buffered_attempting = Arc::new(AtomicBool::new(false));
+        let buffered_completed = Arc::new(AtomicBool::new(false));
+        {
+            let direct_in_io = direct_in_io.clone();
+            let buffered_attempting = buffered_attempting.clone();
+            let buffered_completed = buffered_completed.clone();
+            let probe_location = location.clone();
+            *backing.before_write.lock().unwrap() = Some(Box::new(move || {
+                // The Direct operation created (or joined) the shared owner
+                // before touching backing, and still holds its gate.
+                let owner = CachedFile::lookup_existing(&probe_location).unwrap();
+                assert!(owner.shared.direct_io_lock.try_lock().is_none());
+                direct_in_io.store(true, Ordering::Release);
+                while !buffered_attempting.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..32 {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    !buffered_completed.load(Ordering::Acquire),
+                    "a late buffered owner wrote while the Direct write was in flight"
+                );
+                Ok(())
+            }));
+        }
+
+        let direct_payload = vec![0xAAu8; PAGE_SIZE];
+        let buffered_payload = vec![0xBBu8; PAGE_SIZE];
+        std::thread::scope(|scope| {
+            let buffered = scope.spawn(|| {
+                while !direct_in_io.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                let owner = CachedFile::get_or_create(location.clone()).unwrap();
+                buffered_attempting.store(true, Ordering::Release);
+                assert_eq!(owner.write_at(&buffered_payload[..], 0), Ok(PAGE_SIZE));
+                buffered_completed.store(true, Ordering::Release);
+            });
+            assert_eq!(direct.write_at(&direct_payload[..], 0), Ok(PAGE_SIZE));
+            buffered.join().unwrap();
+        });
+
+        let owner = CachedFile::lookup_existing(&location).unwrap();
+        assert_eq!(owner.sync(false), Ok(()));
+        assert_eq!(
+            &backing.state.lock().unwrap().physical_data[..PAGE_SIZE],
+            &buffered_payload[..]
+        );
+    });
+}
+
+#[test]
+fn direct_read_without_existing_owner_sees_dirty_pages_of_a_late_owner() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0u8; PAGE_SIZE]));
+        let location = location_without_cache(backing.clone());
+        let direct = FileBackend::new_direct(location.clone());
+
+        // A buffered owner created after the Direct handle was opened must be
+        // visible to the Direct read (its dirty page is flushed first).
+        let owner = CachedFile::get_or_create(location.clone()).unwrap();
+        let payload = vec![0x5Cu8; PAGE_SIZE];
+        assert_eq!(owner.write_at(&payload[..], 0), Ok(PAGE_SIZE));
+
+        let mut bytes = vec![MaybeUninit::uninit(); PAGE_SIZE];
+        let mut dst = BorrowedBuf::from(&mut bytes[..]);
+        assert_eq!(direct.read_buf_at(dst.unfilled(), 0), Ok(PAGE_SIZE));
+        assert_eq!(dst.filled(), &payload[..]);
+    });
+}
+
+#[test]
+fn direct_write_blocks_mapping_publication_until_it_finishes() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0x11u8; PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let direct = FileBackend::new_direct(cached.location().clone());
+
+        let probe = cached.clone();
+        *backing.before_write.lock().unwrap() = Some(Box::new(move || {
+            // A MAP_SHARED fault must neither populate from the stale backing
+            // nor dirty a page while the Direct write is in flight.
+            assert_eq!(
+                probe.pin_page_or_insert(0).err(),
+                Some(VfsError::ResourceBusy)
+            );
+            assert_eq!(probe.mark_mmap_dirty_page(0), Err(VfsError::ResourceBusy));
+            Ok(())
+        }));
+
+        let payload = vec![0xDDu8; PAGE_SIZE];
+        assert_eq!(direct.write_at(&payload[..], 0), Ok(PAGE_SIZE));
+
+        // After the Direct write the fault path observes the new bytes.
+        let pin = cached.pin_page_or_insert(0).unwrap();
+        drop(pin);
+        assert_eq!(cached.mark_mmap_dirty_page(0), Ok(()));
+        let mut read_back = vec![0u8; PAGE_SIZE];
+        assert_eq!(cached.read_at(&mut read_back[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(read_back, payload);
     });
 }

@@ -323,6 +323,13 @@ struct MappingUpdateGuard<'a> {
     _layout: MutexGuard<'a, ()>,
 }
 
+/// Exclusive window of one Direct write: the per-inode Direct/buffered gate
+/// plus the mapping-update barrier (see `CacheIo::begin_direct_write`).
+pub(crate) struct DirectWriteGuard<'a> {
+    mapping: MappingUpdateGuard<'a>,
+    _direct: MutexGuard<'a, ()>,
+}
+
 #[cfg(all(test, feature = "native-block", feature = "vfs"))]
 type RetirementObserver = Arc<dyn Fn() + Send + Sync>;
 
@@ -923,12 +930,14 @@ impl CachedFile {
                 io,
             });
         }
-        if let Some(shared) = location
-            .user_data()
-            .get::<FileUserData>()
-            .as_deref()
-            .map(FileUserData::get)
-        {
+        let existing = {
+            let guard = location.user_data();
+            guard
+                .get::<FileUserData>()
+                .as_deref()
+                .map(FileUserData::get)
+        };
+        if let Some(shared) = existing {
             return Some(Self::disk(location.clone(), file, shared));
         }
         if location
@@ -940,15 +949,33 @@ impl CachedFile {
                 location.mountpoint().filesystem_id(),
                 InodeId::new(location.inode()),
             );
-            if let Some(shared) = CACHED_FILE_BY_INODE
+            let shared = CACHED_FILE_BY_INODE
                 .lock()
                 .get(&key)
                 .and_then(Weak::upgrade)
-            {
+                .map(CachedFileOwner::acquire);
+            if let Some(shared) = shared {
                 return Some(Self::disk(location.clone(), file, shared));
             }
         }
         None
+    }
+
+    /// Returns the cache owner that serializes Direct I/O on `location`.
+    ///
+    /// Cacheable regular files get their owner created on demand: a plain
+    /// lookup could miss, and a concurrent buffered open could then publish an
+    /// owner (and dirty pages) while the Direct operation is still running
+    /// without ever sharing a gate with it.
+    pub(crate) fn for_direct_io(location: &Location) -> VfsResult<Option<Self>> {
+        if location.node_type() == axfs_ng_vfs::NodeType::RegularFile
+            && !location
+                .flags()
+                .contains(axfs_ng_vfs::NodeFlags::NON_CACHEABLE)
+        {
+            return Self::get_or_create(location.clone()).map(Some);
+        }
+        Ok(Self::lookup_existing(location))
     }
 
     /// Returns the mounted location of this inode.
@@ -1097,6 +1124,27 @@ impl CacheIo {
         if start_pn > end_pn {
             return Err(VfsError::InvalidInput);
         }
+        if start_pn == end_pn || self.in_memory() {
+            return Ok(InvalidateCleanOutcome {
+                invalidated: 0,
+                busy: false,
+            });
+        }
+        let mapping_update = self.begin_mapping_update()?;
+        self.invalidate_clean_pages_locked(&mapping_update, start_pn, end_pn)
+    }
+
+    /// Same as `invalidate_clean_pages_inner` for a caller that already holds
+    /// the mapping-update barrier (for example a whole Direct write).
+    fn invalidate_clean_pages_locked(
+        &self,
+        _mapping_update: &MappingUpdateGuard<'_>,
+        start_pn: u32,
+        end_pn: u32,
+    ) -> VfsResult<InvalidateCleanOutcome> {
+        if start_pn > end_pn {
+            return Err(VfsError::InvalidInput);
+        }
         if start_pn == end_pn {
             return Ok(InvalidateCleanOutcome {
                 invalidated: 0,
@@ -1118,7 +1166,6 @@ impl CacheIo {
         // a page table owning frames this invalidation is releasing. In-flight
         // faults are drained under `io_lock`, which is released before the
         // mapping callbacks because those re-enter the page cache.
-        let _mapping_update = self.begin_mapping_update()?;
         let io = self.shared.io_lock.lock();
         let candidates = self.cached_pages_in(u64::from(start_pn), u64::from(end_pn))?;
         let mut pending = Vec::new();
@@ -1591,8 +1638,24 @@ impl CacheIo {
         }
     }
 
+    /// Serializes one Direct read against buffered writes and layout changes.
     pub(crate) fn lock_direct_io(&self) -> MutexGuard<'_, ()> {
         self.shared.direct_io_lock.lock()
+    }
+
+    /// Opens the exclusive window of one Direct write.
+    ///
+    /// Besides the per-inode Direct/buffered gate this raises the mapping
+    /// barrier, so `MAP_SHARED` faults cannot publish (or dirty) a page from
+    /// stale backing between the pre-write invalidation and the end of the
+    /// post-write reconciliation. Faults observe the barrier and retry.
+    pub(crate) fn begin_direct_write(&self) -> VfsResult<DirectWriteGuard<'_>> {
+        let direct = self.shared.direct_io_lock.lock();
+        let mapping = self.begin_mapping_update()?;
+        Ok(DirectWriteGuard {
+            mapping,
+            _direct: direct,
+        })
     }
 
     pub(crate) fn flush_dirty_byte_range(&self, offset: u64, len: usize) -> VfsResult<()> {
@@ -1628,15 +1691,40 @@ impl CacheIo {
         }
     }
 
+    /// Strictly invalidates clean pages before a Direct write; a pinned,
+    /// mapped or otherwise busy page is reported as `ResourceBusy` so the
+    /// caller can fall back to a cached write instead of bypassing it.
+    fn invalidate_clean_pages_strict(
+        &self,
+        mapping: &MappingUpdateGuard<'_>,
+        start_pn: u32,
+        end_pn: u32,
+    ) -> VfsResult<()> {
+        if self.in_memory() || start_pn >= end_pn {
+            return Ok(());
+        }
+        let outcome = self.invalidate_clean_pages_locked(mapping, start_pn, end_pn)?;
+        if outcome.busy {
+            Err(VfsError::ResourceBusy)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Invalidates cached clean pages after a committed direct write; if any
     /// page remains cached because it is pinned, mapped, or failed eviction,
     /// refreshes clean survivors in place from backing storage so subsequent
     /// buffered or mapped reads never observe stale pre-write bytes.
-    fn reconcile_cache_after_direct_write(&self, start_pn: u32, end_pn: u32) {
+    fn reconcile_cache_after_direct_write(
+        &self,
+        mapping: &MappingUpdateGuard<'_>,
+        start_pn: u32,
+        end_pn: u32,
+    ) {
         if self.in_memory() || start_pn >= end_pn || self.shared.page_cache.lock().is_empty() {
             return;
         }
-        match self.invalidate_clean_pages_inner(start_pn, end_pn) {
+        match self.invalidate_clean_pages_locked(mapping, start_pn, end_pn) {
             Ok(outcome) if !outcome.busy => return,
             Ok(_) => {
                 warn!(
@@ -1679,29 +1767,40 @@ impl CacheIo {
         }
     }
 
-    pub(crate) fn prepare_direct_write(&self, offset: u64, len: usize) -> VfsResult<()> {
+    pub(crate) fn prepare_direct_write(
+        &self,
+        guard: &DirectWriteGuard<'_>,
+        offset: u64,
+        len: usize,
+    ) -> VfsResult<()> {
         if self.in_memory() || len == 0 {
             return Ok(());
         }
         self.flush_dirty_byte_range(offset, len)?;
         let (start_pn, end_pn) = byte_range_to_pages(offset, offset.saturating_add(len as u64));
-        if start_pn < end_pn {
-            self.invalidate_clean_pages(start_pn, end_pn)?;
-        }
-        Ok(())
+        self.invalidate_clean_pages_strict(&guard.mapping, start_pn, end_pn)
     }
 
-    pub(crate) fn finish_direct_write(&self, offset: u64, written: usize) {
+    pub(crate) fn finish_direct_write(
+        &self,
+        guard: &DirectWriteGuard<'_>,
+        offset: u64,
+        written: usize,
+    ) {
         if self.in_memory() || written == 0 {
             return;
         }
         let new_end = offset.saturating_add(written as u64);
         self.update_len_after_direct_write(new_end);
         let (start_pn, end_pn) = byte_range_to_pages(offset, new_end);
-        self.reconcile_cache_after_direct_write(start_pn, end_pn);
+        self.reconcile_cache_after_direct_write(&guard.mapping, start_pn, end_pn);
     }
 
-    pub(crate) fn prepare_direct_append(&self, current_end: u64) -> VfsResult<()> {
+    pub(crate) fn prepare_direct_append(
+        &self,
+        guard: &DirectWriteGuard<'_>,
+        current_end: u64,
+    ) -> VfsResult<()> {
         if self.in_memory() {
             return Ok(());
         }
@@ -1712,13 +1811,15 @@ impl CacheIo {
                 self.shared.writeback_pages_without_sync(&dirty)?;
             }
         }
-        if tail_pn < u32::MAX {
-            self.invalidate_clean_pages(tail_pn, u32::MAX)?;
-        }
-        Ok(())
+        self.invalidate_clean_pages_strict(&guard.mapping, tail_pn, u32::MAX)
     }
 
-    pub(crate) fn sync_after_direct_write_error(&self, location: &Location, offset: u64) {
+    pub(crate) fn sync_after_direct_write_error(
+        &self,
+        guard: &DirectWriteGuard<'_>,
+        location: &Location,
+        offset: u64,
+    ) {
         if self.in_memory() {
             return;
         }
@@ -1730,7 +1831,7 @@ impl CacheIo {
         let end = backing_len.max(self.shared.len());
         self.update_len_after_direct_write(backing_len);
         let (start_pn, end_pn) = byte_range_to_pages(offset, end);
-        self.reconcile_cache_after_direct_write(start_pn, end_pn);
+        self.reconcile_cache_after_direct_write(&guard.mapping, start_pn, end_pn);
     }
 
     /// Flushes all cached pages back to disk.
