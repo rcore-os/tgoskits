@@ -60,6 +60,10 @@ impl DeviceInner {
         if let Some(thread) = thread {
             thread.join();
         }
+        // The controller worker has handed back the MMIO owner. Run driver
+        // destructors only after IRQ and queue teardown, outside the lock.
+        let controller = self.controller.stopped_controller.lock_irqsave().take();
+        drop(controller);
     }
 
     pub(super) fn controller_terminal(&self) {
@@ -511,10 +515,7 @@ impl DeviceInner {
         let detached_queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
         let queue_result = Self::shutdown_queues_after_controller_stop(&hctxs, detached_queues);
         self.controller.commands.close();
-        let thread = self.controller_thread.lock_irqsave().take();
-        if let Some(thread) = thread {
-            thread.join();
-        }
+        self.join_controller_thread();
         self.finish_terminal_teardown(queue_result.map(|()| count).map_err(BlockError::from))
     }
 

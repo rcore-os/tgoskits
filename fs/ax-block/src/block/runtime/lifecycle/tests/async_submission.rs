@@ -1191,6 +1191,88 @@ fn async_validation_error_returns_prepared_dma_to_the_caller() {
 }
 
 #[test]
+fn passthrough_requires_the_queue_to_return_accepted_reads() {
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    install_dma_op(&TEST_DMA_OP);
+    for omit_shutdown_completions in [false, true] {
+        configure_test_irq_registrar(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let (events, accepted) = mpsc::channel();
+        let counters = Arc::new(BatchingQueueCounters::default());
+        let queue_owner = Arc::downgrade(&counters);
+        let queue = BatchingReadQueue {
+            counters,
+            reported_info: batching_queue_info(),
+            next_id: 0,
+            pending: Vec::new(),
+            fail_next_drain: false,
+            probe: Some(BatchingQueueProbe {
+                events,
+                release_first_submission: None,
+                omit_shutdown_completions,
+            }),
+        };
+        let runtime = BlockRuntime::from_rdif_devices([RdifBlockDevice::new_with_irqs(
+            "passthrough-read",
+            [BlockIrqSource {
+                source_id: 0,
+                irq: IrqId::new(IrqDomainId(1), HwIrq(18)),
+            }],
+            Box::new(BatchingReadController { queue: Some(queue) }),
+        )]);
+        let handle = &runtime.devices()[0];
+        let mut submit =
+            core::pin::pin!(handle.submit_owned_async(read_request(0, batching_queue_info())));
+        let Poll::Ready(Ok(subscription)) = poll_once(submit.as_mut()) else {
+            panic!("the first read must enter the empty submission channel");
+        };
+        assert_eq!(
+            accepted.recv_timeout(Duration::from_secs(1)).unwrap(),
+            BatchingQueueEvent::Accepted {
+                count: 1,
+                pending: 1
+            }
+        );
+        let mut completion = core::pin::pin!(subscription.recv_async());
+        TEST_IRQ_FAIL_SYNCHRONIZE.store(true, Ordering::Release);
+        let first = runtime.release_irqs_for_passthrough();
+        TEST_IRQ_FAIL_SYNCHRONIZE.store(false, Ordering::Release);
+        assert_eq!(first, Err(BlockError::Io));
+        assert!(poll_once(completion.as_mut()).is_pending());
+        let mut late =
+            core::pin::pin!(handle.submit_owned_async(read_request(1, batching_queue_info())));
+        let Poll::Ready(Err(rejected)) = poll_once(late.as_mut()) else {
+            panic!("teardown must close admission even when IRQ synchronization fails");
+        };
+        assert_eq!(rejected.error, BlkError::Io);
+        drop(crate::block::runtime::dma::complete_without_submit(
+            rejected.into_request().data,
+        ));
+
+        let result = runtime.release_irqs_for_passthrough();
+        let Poll::Ready(completed) = poll_once(completion.as_mut()) else {
+            panic!("the worker exited without resolving the accepted read");
+        };
+        assert_eq!(completed.result, Err(BlkError::Io));
+        assert_eq!(handle.io_stats().inflight, 0);
+        if omit_shutdown_completions {
+            assert_eq!(result, Err(BlockError::Io));
+            assert_eq!(runtime.release_irqs_for_passthrough(), Err(BlockError::Io));
+            assert!(completed.data.is_none());
+            assert!(
+                queue_owner.upgrade().is_some(),
+                "lost DMA must remain quarantined"
+            );
+        } else {
+            assert_eq!(result, Ok(1));
+            assert_eq!(runtime.release_irqs_for_passthrough(), Ok(0));
+            assert_eq!(completed.data.unwrap().len().get(), 512);
+            assert!(queue_owner.upgrade().is_none());
+        }
+    }
+}
+
+#[test]
 fn async_reads_respect_single_hardware_inflight_slot_and_return_dma() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
@@ -1214,6 +1296,7 @@ fn async_reads_respect_single_hardware_inflight_slot_and_return_dma() {
             probe: Some(BatchingQueueProbe {
                 events: event_tx,
                 release_first_submission: Some(release_rx),
+                omit_shutdown_completions: false,
             }),
         }),
     };

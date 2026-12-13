@@ -827,7 +827,11 @@ pub fn online_smp() -> Result<(), BlkError> {
         .online_smp()
 }
 
-/// Stops host block IRQ ownership before device passthrough.
+/// Stops the installed block runtime before passthrough or kernel handoff.
+///
+/// Success requires closed submission, synchronized IRQs, confirmed controller
+/// shutdown and joined workers with every accepted request accounted for.
+/// The count reports released IRQ registrations, not proof of DMA quiescence.
 ///
 /// # Errors
 ///
@@ -1044,6 +1048,7 @@ impl DeviceRef {
             notification: controller_notification,
             irq_latches: RawSpinLock::new(Vec::new()),
             terminal_confirmed: AtomicBool::new(false),
+            stopped_controller: RawSpinLock::new(None),
         });
         let inner = Arc::new(DeviceInner {
             access: crate::access::AccessDomain::new(),

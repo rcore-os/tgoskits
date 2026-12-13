@@ -1307,6 +1307,49 @@ fn late_hctx_failure_cannot_resurrect_a_stopped_device() {
 }
 
 #[test]
+fn terminal_controller_outlives_failed_irq_synchronization() {
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    configure_test_irq_registrar(Arc::clone(&log));
+    let handle = DeviceRef::start(RdifBlockDevice::new_with_irqs(
+        "terminal-on-quiesce",
+        [BlockIrqSource {
+            source_id: 0,
+            irq: IrqId::new(IrqDomainId(1), HwIrq(13)),
+        }],
+        Box::new(TerminalBeforeShutdownController {
+            log: Arc::clone(&log),
+            terminal: true,
+        }),
+    ))
+    .unwrap();
+
+    TEST_IRQ_FAIL_SYNCHRONIZE.store(true, Ordering::Release);
+    let first = handle.inner.shutdown_result();
+    TEST_IRQ_FAIL_SYNCHRONIZE.store(false, Ordering::Release);
+    assert_eq!(first, Err(BlockError::Io));
+    // Force the controller worker to have exited before examining ownership.
+    // The still-registered handler may continue to use the controller's BAR.
+    let worker = handle
+        .inner
+        .controller_thread
+        .lock_irqsave()
+        .take()
+        .unwrap();
+    worker.join();
+    let retained = !log.lock().unwrap().contains(&"controller_drop");
+    assert_eq!(handle.inner.shutdown_result(), Ok(1));
+    assert!(
+        retained,
+        "the IRQ owner lost its controller during a failed teardown"
+    );
+    let events = log.lock().unwrap();
+    assert!(log_position(&events, "irq_free") < log_position(&events, "queue_shutdown"));
+    assert!(log_position(&events, "queue_shutdown") < log_position(&events, "controller_drop"));
+}
+
+#[test]
 fn teardown_releases_queue_when_quiesce_confirms_prior_watchdog_shutdown() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
@@ -1318,9 +1361,7 @@ fn teardown_releases_queue_when_quiesce_confirms_prior_watchdog_shutdown() {
     set_irq_registrar(&TEST_IRQ_REGISTRAR);
 
     let controller = TerminalBeforeShutdownController {
-        queue: Some(LifecycleQueue {
-            log: Arc::clone(&log),
-        }),
+        log: Arc::clone(&log),
         terminal: false,
     };
     let irq = IrqId::new(IrqDomainId(1), HwIrq(13));

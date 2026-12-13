@@ -23,6 +23,7 @@ pub(super) fn barrier_test_inner() -> Arc<DeviceInner> {
             notification: controller_notification,
             irq_latches: RawSpinLock::new(Vec::new()),
             terminal_confirmed: AtomicBool::new(false),
+            stopped_controller: RawSpinLock::new(None),
         }),
         controller_thread: RawSpinLock::new(None),
         state: AtomicU8::new(DEVICE_READY),
