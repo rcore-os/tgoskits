@@ -1,5 +1,25 @@
 use core::{arch::naked_asm, mem::offset_of};
 
+core::arch::global_asm!(
+    r#"
+    .section .kexec.note,"a",@note
+    .p2align 2
+    .word 9
+    .word 24
+    .word 0x53544B58
+    .asciz "StarryOS"
+    .p2align 2
+    .word 0x4B455843
+    .short 1
+    .short 24
+    .short 183
+    .short 1
+    .quad _kexec_entry_offset
+    .word 1
+    .word 0
+    "#
+);
+
 use aarch64_cpu::registers::{CurrentEL, Readable};
 
 use super::{switch_to_elx, switch_to_elx_secondary};
@@ -78,6 +98,72 @@ pub extern "C" fn el_entry(timer_mode_raw: usize) -> ! {
     crate::arch::paging::enable_mmu(crate::console::early_mmio())
 }
 
+/// Hot kexec entry declared by the `StarryOS` ELF note.
+///
+/// `x0` is the validated handoff window physical address. The outgoing kernel
+/// enters at non-secure EL1 with the MMU off.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".kexec.entry")]
+pub unsafe extern "C" fn _kexec_entry() -> ! {
+    naked_asm!(
+        // The contract is physical entry with MMU and caches disabled. Execute
+        // at the physical identity address and disable translation before any
+        // translated or cacheable access.
+        "msr daifset, #0xf",
+        "msr spsel, #1",
+        "mov x19, x0",
+        "mrs x9, sctlr_el1",
+        "bic x9, x9, #(1 << 0)",
+        "bic x9, x9, #(1 << 2)",
+        "bic x9, x9, #(1 << 12)",
+        "msr sctlr_el1, x9",
+        "isb",
+        "ic iallu",
+        "dsb sy",
+        // Clear BSS before establishing a stack: the boot stack lives inside
+        // BSS and must not be zeroed under an active frame. The loop uses only
+        // registers, exactly like the cold entry.
+        asm_sym_addr!(x0, "__bss_start"),
+        asm_sym_addr!(x1, "__bss_stop"),
+        "mov x2, #0",
+        "1:",
+        "cmp x0, x1",
+        "b.eq 2f",
+        "str x2, [x0], #8",
+        "b 1b",
+        "2:",
+        asm_sym_addr!(x8, "__cpu0_stack_top"),
+        "mov sp, x8",
+        // Precheck and apply only the record-owned RELA range before Rust
+        // reads any GOT-backed symbol. Return to a physical stop on failure.
+        "mov x0, x19",
+        "bl {apply_hot}",
+        "cbnz x0, 9f",
+        "mov x0, x19",
+        "b {primary}",
+        "9:",
+        "wfi",
+        "b 9b",
+        apply_hot = sym super::relocate::apply_hot,
+        primary = sym kexec_primary,
+    )
+}
+
+fn kexec_primary(boot_info_paddr: usize) -> ! {
+    // SAFETY: the outgoing kernel guarantees a readable, aligned, immutable
+    // two-page handoff window at this physical address.
+    if let Err(error) = unsafe { crate::kexec::receive(boot_info_paddr) } {
+        crate::entry::abort_boot(format_args!("invalid kexec handoff record: {error}"));
+    }
+    timer::set_aarch64_timer_mode(ArchTimerMode::El1Virt);
+    super::trap::setup();
+    crate::entry::prepare_primary(primary_info(), None);
+    crate::entry::finish_primary();
+    println!("AArch64 kexec entry.");
+    super::paging::enable_mmu(crate::console::early_mmio())
+}
+
 pub(crate) fn primary_info() -> PrimaryCpuInitInfo {
     PrimaryCpuInitInfo {
         kernel_start: ext_sym_addr!(_head).into(),
@@ -93,7 +179,8 @@ pub(crate) fn mmu_entry() -> ! {
     super::trap::setup();
 
     // crate::mem::reset_memory_map();
-    crate::arch::relocate::reset();
+    // The virtual-stage relocation already ran from the hot record before the
+    // jump (see `paging::enable_mmu`); no second reset here.
     crate::prime_entry()
 }
 

@@ -187,6 +187,9 @@ fn archive_reservation_was_free(
 
 pub fn memories() -> impl Iterator<Item = Range<usize>> {
     let mut res = Vec::<_, 128>::new();
+    if crate::kexec::active() {
+        return crate::kexec::ram_ranges().into_iter();
+    }
     if let Some(fdt) = fdt_base() {
         for memory in fdt.memory() {
             for region in memory.regions() {

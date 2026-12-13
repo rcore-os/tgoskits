@@ -32,14 +32,7 @@ pub unsafe fn apply_reloc(load_offset: i128, start: *mut u8, end: *const u8, r_t
 /// 应用 .rela.dyn 重定位
 /// # Safety
 /// 此函数操作裸指针，调用者必须确保传入的指针范围有效且指向合法的 RELA 重定位表。
-pub unsafe fn reset(r_type: u32) {
-    unsafe extern "C" {
-        fn __rela_dyn_begin();
-        fn __rela_dyn_end();
-    }
-    let start = __rela_dyn_begin as *mut u8;
-    let end = __rela_dyn_end as *const u8;
-
+pub unsafe fn reset(start: *mut u8, end: *const u8, r_type: u32) {
     let num_entries = (end as usize - start as usize) / size_of::<Rela>();
     let relocations = unsafe { core::slice::from_raw_parts_mut(start as *mut Rela, num_entries) };
     for reloc in relocations {

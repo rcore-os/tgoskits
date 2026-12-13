@@ -24,9 +24,15 @@ impl<const N: usize> BootMap<N> {
         }
     }
     pub fn from_regions(regions: &[MemoryRegion]) -> Result<Self, HandoffError> {
+        Self::from_iter(regions.iter().copied())
+    }
+
+    pub(crate) fn from_iter(
+        regions: impl IntoIterator<Item = MemoryRegion>,
+    ) -> Result<Self, HandoffError> {
         let mut map = Self::new();
         for region in regions {
-            map.push(*region)?;
+            map.push(region)?;
         }
         map.regions[..map.len].sort_unstable_by_key(|r| r.range.start);
         Ok(map)
@@ -49,6 +55,18 @@ impl<const N: usize> BootMap<N> {
     /// adds at most two boundaries, even when it spans many existing regions.
     /// Build a candidate first: overflow or a protected overlap leaves self intact.
     pub fn assign(&mut self, range: PhysicalRange, kind: u32) -> Result<(), HandoffError> {
+        self.assign_if(range, kind, |source| {
+            !matches!(source, RESERVED | MMIO | RAM)
+        })
+    }
+
+    /// Transactionally reclassifies a fully covered range with explicit ownership.
+    pub(crate) fn assign_if(
+        &mut self,
+        range: PhysicalRange,
+        kind: u32,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<(), HandoffError> {
         if !range.valid() || !range.start.is_multiple_of(4096) || !range.len.is_multiple_of(4096) {
             return Err(HandoffError::InvalidProtocol);
         }
@@ -62,7 +80,7 @@ impl<const N: usize> BootMap<N> {
                 next.push(*region)?;
                 continue;
             }
-            if matches!(region.kind, RESERVED | MMIO | RAM) {
+            if !owned(region.kind) {
                 return Err(HandoffError::InvalidProtocol);
             }
             let lo = a.max(range.start);

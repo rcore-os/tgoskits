@@ -199,7 +199,11 @@ pub(crate) fn establish_boot_memory_map() {
     #[cfg(efi)]
     crate::efi_stub::init_boot_memory_map();
     #[cfg(not(efi))]
-    crate::fdt::init_memory_map();
+    if crate::kexec::active() {
+        let _ = crate::kexec::init_memory_map();
+    } else {
+        crate::fdt::init_memory_map();
+    }
 
     let kernel_range = kimage_range();
     let result = add_memory_descriptor(MemoryDescriptor {
