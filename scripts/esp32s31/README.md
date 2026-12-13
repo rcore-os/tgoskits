@@ -15,17 +15,19 @@
 
 ```bash
 python3 - <<'PY'
-import struct
 data = open("test-suit/starryos/qemu/standard/rv32-initramfs/root/init", "rb").read()
-def hdr(name, ino, mode, size):
-    fields = [ino, mode, 0, 0, 1, 0, size, 0, 0, 0, 0, len(name)+1, 0]
-    return b"070701" + b"".join(f"{v:08x}".encode() for v in fields) + name.encode() + b"\0"
-buf = bytearray()
-buf += hdr("init", 1, 0o100755, len(data))
-buf += data
-buf += b"\0" * ((4 - len(buf) % 4) % 4)
-buf += hdr("TRAILER!!!", 0, 0, 0)
-buf += b"\0" * ((4 - len(buf) % 4) % 4)
+
+def entry(name, data, mode=0o100755, ino=1):
+    name_bytes = name.encode() + b"\0"
+    fields = [ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name_bytes), 0]
+    out = bytearray(b"070701" + b"".join(f"{v:08x}".encode() for v in fields) + name_bytes)
+    out += b"\0" * ((4 - len(out) % 4) % 4)
+    out += data
+    out += b"\0" * ((4 - len(out) % 4) % 4)
+    return out
+
+buf = entry("init", data)
+buf += entry("TRAILER!!!", b"", mode=0, ino=0)
 open("scripts/esp32s31/initramfs.cpio", "wb").write(buf)
 PY
 ```

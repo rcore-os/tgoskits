@@ -117,6 +117,9 @@ impl Build {
     fn prepare(&mut self) {
         self.builtin_dtb = env_path("SOMEBOOT_BUILTIN_DTB");
         self.builtin_initramfs = env_path("SOMEBOOT_BUILTIN_INITRAMFS");
+        if let Some(path) = &self.builtin_initramfs {
+            validate_initramfs(path);
+        }
 
         for path in source_paths() {
             println!("cargo:rerun-if-changed={path}");
@@ -276,6 +279,62 @@ fn env_path(name: &str) -> Option<PathBuf> {
         fs::canonicalize(&path).unwrap_or_else(|err| panic!("{name} {}: {err}", path.display()));
     println!("cargo:rerun-if-changed={}", path.display());
     Some(path)
+}
+
+/// Rejects malformed newc archives before they are embedded into the image.
+fn validate_initramfs(path: &Path) {
+    let data = fs::read(path)
+        .unwrap_or_else(|err| panic!("SOMEBOOT_BUILTIN_INITRAMFS {}: {err}", path.display()));
+    let mut off = 0usize;
+    loop {
+        assert!(
+            data.len() >= off + 110 && &data[off..off + 6] == b"070701",
+            "SOMEBOOT_BUILTIN_INITRAMFS {}: bad newc header at {off:#x}",
+            path.display()
+        );
+        let field = |index: usize| -> usize {
+            let start = off + 6 + 8 * index;
+            let text = std::str::from_utf8(&data[start..start + 8])
+                .unwrap_or_else(|_| panic!("{}: non-ASCII header field", path.display()));
+            usize::from_str_radix(text, 16)
+                .unwrap_or_else(|_| panic!("{}: bad header field `{text}`", path.display()))
+        };
+        let size = field(6);
+        let namesize = field(11);
+        assert!(
+            namesize > 0 && data.len() >= off + 110 + namesize,
+            "{}: truncated name",
+            path.display()
+        );
+        off += 110;
+        let name = &data[off..off + namesize - 1];
+        off += namesize;
+        let pad = (4 - off % 4) % 4;
+        assert!(
+            data.len() >= off + pad && data[off..off + pad].iter().all(|byte| *byte == 0),
+            "{}: nonzero name padding for {:?}",
+            path.display(),
+            String::from_utf8_lossy(name)
+        );
+        off += pad;
+        if name == b"TRAILER!!!" {
+            assert_eq!(off, data.len(), "{}: data after TRAILER", path.display());
+            return;
+        }
+        assert!(
+            data.len() >= off + size,
+            "{}: truncated file data",
+            path.display()
+        );
+        off += size;
+        let pad = (4 - off % 4) % 4;
+        assert!(
+            data.len() >= off + pad && data[off..off + pad].iter().all(|byte| *byte == 0),
+            "{}: nonzero data padding",
+            path.display()
+        );
+        off += pad;
+    }
 }
 
 fn env_u64(name: &str) -> Option<u64> {
