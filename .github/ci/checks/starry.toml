@@ -26,12 +26,20 @@ arch = "riscv64"
 [[check]]
 id = "test-starry-riscv64-linux-kexec"
 impact_targets = ["starry:riscv64"]
+suite_paths = [
+    "test-suit/starryos/qemu/linux-kexec/arch.sh",
+    "test-suit/starryos/qemu/linux-kexec/ci.sh",
+    "test-suit/starryos/qemu/linux-kexec/run.sh",
+    "test-suit/starryos/qemu/linux-kexec/linux-init.c",
+    "test-suit/starryos/qemu/linux-kexec/starry-init.c",
+    "test-suit/starryos/qemu/linux-kexec/linux-riscv64.config",
+]
 name = "QEMU riscv64 · Linux kexec"
 cache_key = "test-starry-riscv64-linux-kexec"
 apk_region = "us"
 download_xtask_bin_artifact = true
 command = '''
-bash test-suit/starryos/qemu/linux-kexec/ci.sh
+XTASK_BIN=target/debug/tg-xtask bash test-suit/starryos/qemu/linux-kexec/ci.sh riscv64
 '''
 
 [[check]]
@@ -54,13 +62,20 @@ arch = "aarch64"
 [[check]]
 id = "test-starry-aarch64-linux-kexec"
 impact_targets = ["starry:aarch64"]
-suite_paths = ["test-suit/starryos/qemu/linux-kexec-aarch64"]
+suite_paths = [
+    "test-suit/starryos/qemu/linux-kexec/arch.sh",
+    "test-suit/starryos/qemu/linux-kexec/ci.sh",
+    "test-suit/starryos/qemu/linux-kexec/run.sh",
+    "test-suit/starryos/qemu/linux-kexec/linux-init.c",
+    "test-suit/starryos/qemu/linux-kexec/starry-init.c",
+    "test-suit/starryos/qemu/linux-kexec/linux-arm64.config",
+]
 name = "QEMU aarch64 · Linux kexec"
 cache_key = "test-starry-aarch64-linux-kexec"
 apk_region = "us"
 download_xtask_bin_artifact = true
 command = '''
-bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh
+XTASK_BIN=target/debug/tg-xtask bash test-suit/starryos/qemu/linux-kexec/ci.sh aarch64
 '''
 
 [[check]]

@@ -837,99 +837,90 @@ command = "cargo xtask clippy --all"
                 self.assertEqual(with_impact, baseline)
                 self.assert_unique_ids(main_test_rows(with_impact))
 
-    def test_custom_kexec_suite_change_selects_its_owned_check(self) -> None:
-        path = "test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh"
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            base_ref="dev",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(path,),
-                test_suite_paths=(path,),
-                exclusive=True,
-            ),
-        )
+    def test_owned_paths_preserve_whole_checks_and_precise_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            ci_plan, "WORKSPACE_ROOT", Path(temporary)
+        ):
+            root = Path(temporary)
+            suite = SUITE_ROOTS["starry"] / "example"
+            arches = ("aarch64", "riscv64")
+            (root / suite).mkdir(parents=True)
+            for arch in arches:
+                (root / suite / f"qemu-{arch}.toml").touch()
+                target = ci_impact.ARCH_TARGETS[arch]
+                (root / suite / f"build-{target}.toml").touch()
+            static = root / "static.toml"
+            static.write_text('''
+schema_version = 3
+phase = "static"
+group = "Static"
+[[check]]
+id = "producer"
+name = "Producer"
+command = "prepare"
+upload_xtask_bin_artifact = true
+[[check]]
+id = "lint"
+name = "Lint"
+command = "lint"
+''', encoding="utf-8")
+            manifest = root / "example.toml"
+            manifest.write_text(
+                'schema_version = 3\nphase = "test"\ngroup = "Starry"\n'
+                + "".join(f'''
+[[check]]
+id = "check-{arch}"
+name = "Example {arch}"
+impact_targets = ["starry:{arch}"]
+suite_paths = ["{suite}/shared", "{suite}/{arch}.config"]
+download_xtask_bin_artifact = true
+command = "run {arch}"
+[[check.suite]]
+kind = "starry-qemu"
+arch = "{arch}"
+''' for arch in arches),
+                encoding="utf-8",
+            )
+            checks = ci_plan.load_catalog((static, manifest))
 
-        plan = ci_plan.build_main_plan(context)
+            def plan(*files: str, mixed: bool = False) -> dict:
+                paths = tuple((suite / file).as_posix() for file in files)
+                impact = ci_plan.CiImpact(
+                    full=False,
+                    reason="fixture",
+                    changed_paths=paths,
+                    test_suite_paths=paths,
+                    exclusive=not mixed,
+                    input_selections=("starry:all",) if mixed else (),
+                )
+                return ci_plan._build_main_plan(
+                    checks, ci_plan.replace(self.upstream, impact=impact)
+                )
 
-        self.assertFalse(plan["static_required"])
-        self.assertEqual(plan["static_matrix"]["include"], [])
-        self.assertTrue(plan["starry_required"])
-        self.assertEqual(
-            [row["name"] for row in plan["starry_matrix"]["include"]],
-            ["QEMU aarch64 · Linux kexec"],
-        )
-        self.assertEqual(
-            plan["starry_matrix"]["include"][0]["command"],
-            "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
-        )
+            shared = plan("shared/run.sh", "shared/init.c")
+            rows = main_test_rows(shared)
+            self.assertCountEqual(
+                [row["command"] for row in rows], [f"run {arch}" for arch in arches]
+            )
+            self.assertTrue(all(row["download_xtask_bin_artifact"] for row in rows))
+            producer, = shared["static_matrix"]["include"]
+            self.assertTrue(producer["upload_xtask_bin_artifact"])
+            for arch in arches:
+                with self.subTest(arch=arch):
+                    row, = main_test_rows(plan(f"{arch}.config"))
+                    self.assertEqual(row["command"], f"run {arch}")
 
-    def test_mixed_kexec_suite_and_os_input_runs_check_once(self) -> None:
-        paths = (
-            "test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
-            "os/StarryOS/configs/board/k230-canmv.dts",
-        )
-        impact = ci_impact.analyze_changed_paths(
-            ci_plan.WORKSPACE_ROOT,
-            [Path(path) for path in paths],
-            {},
-        )
-        self.assertFalse(impact.exclusive)
-        self.assertEqual(impact.input_selections, ("starry:all",))
-        self.assertEqual(
-            impact.test_suite_paths,
-            ("test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",),
-        )
-
-        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
-        rows = [
-            row
-            for row in main_test_rows(plan)
-            if row["id"] == "test-starry-aarch64-linux-kexec"
-            or row.get("template_id") == "test-starry-aarch64-linux-kexec"
-        ]
-
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["id"], "test-starry-aarch64-linux-kexec")
-        self.assertEqual(
-            rows[0]["command"],
-            "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
-        )
-
-    def test_mixed_os_input_keeps_precise_suite_case_rows(self) -> None:
-        paths = (
-            "test-suit/starryos/qemu/system/qemu-aarch64.toml",
-            "os/StarryOS/configs/board/k230-canmv.dts",
-        )
-        impact = ci_impact.analyze_changed_paths(
-            ci_plan.WORKSPACE_ROOT,
-            [Path(path) for path in paths],
-            {},
-        )
-        self.assertFalse(impact.exclusive)
-        self.assertEqual(impact.input_selections, ("starry:all",))
-
-        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
-        rows = [
-            row
-            for row in main_test_rows(plan)
-            if row["id"] == "test-starry-aarch64-qemu"
-            or row.get("template_id") == "test-starry-aarch64-qemu"
-        ]
-
-        self.assertEqual(len(rows), 2)
-        self.assertTrue(any(row["id"] == "test-starry-aarch64-qemu" for row in rows))
-        case_rows = [
-            row
-            for row in rows
-            if row.get("template_id") == "test-starry-aarch64-qemu"
-        ]
-        self.assertEqual(len(case_rows), 1)
-        self.assertIn("--test-case qemu/system", case_rows[0]["command"])
+            mixed = main_test_rows(plan("shared/run.sh", "qemu-aarch64.toml", mixed=True))
+            self.assertCountEqual(
+                [row["command"] for row in mixed],
+                [
+                    "run aarch64",
+                    "run riscv64",
+                    "cargo xtask starry test qemu --arch aarch64 --test-case example",
+                ],
+            )
+            precise, = [row for row in mixed if "template_id" in row]
+            self.assertFalse(precise["download_xtask_bin_artifact"])
 
     def test_pure_test_suite_change_runs_only_the_exact_registered_case(self) -> None:
         context = ci_plan.PlanContext(
@@ -2122,11 +2113,13 @@ node_version = "latest"
             ):
                 ci_plan.load_catalog((manifest,))
 
-    def test_manifest_rejects_backslash_in_suite_path(self) -> None:
+    def test_manifest_rejects_noncanonical_suite_paths(self) -> None:
         with tempfile.TemporaryDirectory(dir=ci_plan.WORKSPACE_ROOT) as temp_dir:
             manifest = Path(temp_dir) / "suite-path.toml"
-            manifest.write_text(
-                r"""
+            for path in (r"test-suit\custom", "/absolute", "a/../b", "a//b", "."):
+                with self.subTest(path=path):
+                    manifest.write_text(
+                        f"""
 schema_version = 3
 phase = "static"
 group = "Static"
@@ -2136,16 +2129,14 @@ id = "suite-path-check"
 name = "Suite path check"
 command = "true"
 upload_xtask_bin_artifact = true
-suite_paths = ['test-suit\example\custom']
+suite_paths = ['{path}']
 """,
-                encoding="utf-8",
-            )
-
-            with self.assertRaisesRegex(
-                ci_plan.PlanError,
-                "suite_paths must be normalized relative paths",
-            ):
-                ci_plan.load_catalog((manifest,))
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(
+                        ci_plan.PlanError, "suite_paths must be normalized relative paths"
+                    ):
+                        ci_plan.load_catalog((manifest,))
 
     def test_event_and_boolean_input_select_checks_independently(self) -> None:
         check = {"events": ["schedule"], "enable_boolean_input": "run_optional"}

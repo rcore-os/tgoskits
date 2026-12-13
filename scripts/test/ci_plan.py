@@ -233,6 +233,15 @@ def _build_main_plan(
     static_rows = [] if suite_only else _plan_phase(checks, "static", context)
     if suite_only:
         test_rows = _plan_suite_rows(checks, context)
+        if any(row["download_xtask_bin_artifact"] for row in test_rows):
+            # Whole checks can require the producer even without other preflight jobs.
+            static_rows = _plan_phase(
+                [check for check in checks if check.get("upload_xtask_bin_artifact")],
+                "static",
+                context,
+            )
+            if not static_rows:
+                raise PlanError("selected suite requires an unavailable xtask producer")
     else:
         impact_rows = _plan_phase(checks, "test", context)
         test_rows = impact_rows + _plan_suite_rows(
@@ -604,7 +613,8 @@ def _validate_check(
         for value in suite_paths:
             path = Path(value)
             if (
-                "\\" in value
+                not path.parts
+                or "\\" in value
                 or path.is_absolute()
                 or path.as_posix() != value
                 or ".." in path.parts
@@ -801,6 +811,8 @@ def _normalize_suite_selection(
     context: PlanContext,
 ) -> dict[str, Any]:
     row = _normalize_check(template, context)
+    if selection.from_suite_paths:
+        return row
     # Change verification runs the check's complete
     # `pull_request_command` instead of the exact suite command. Both commands
     # already contain their own prerequisites, so the normalized command is kept

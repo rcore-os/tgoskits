@@ -98,9 +98,9 @@ flowchart LR
 
 ### 3.2 exclusive 模式
 
-有效影响输入全部是套件路径时，`CiImpact.exclusive` 为真。`_build_main_plan()` 不生成 `Preflight`，也不加入 Workspace 和普通 OS 聚合检查，只执行已注册的精确用例并集。
+有效影响输入全部是套件路径时，`CiImpact.exclusive` 为真。`_build_main_plan()` 不加入普通 Workspace 和 OS 聚合检查，按路径选择精确用例和自定义完整检查。
 
-`_normalize_suite_selection()` 关闭动态行的 artifact 上传和下载，并保留精确的 `cargo xtask` 命令，因此不依赖本次没有执行的 sync-lint producer。显示名称按平台、架构或板卡、case 区分，例如 `ArceOS / QEMU riscv64 · rust/task-ipi`。
+`_normalize_suite_selection()` 对精确用例关闭 artifact 上传和下载，使用 `cargo xtask` 命令，不需要 `Preflight`。`suite_paths` 选中的完整检查保留原有命令和 artifact 依赖；若其中任一检查需要下载 `tg-xtask`，`Preflight` 只运行提供该产物的检查。若选中的套件都只在夜间运行，主 CI 仍执行常规静态检查。
 
 多个 suite 变更取稳定去重并集；共享 build wrapper 的变更展开到其覆盖的已注册用例。Starry 分组系统测试的子目录可以映射到 `qemu/<subcase>` selector，并分别选择拥有配置和注册的架构。
 

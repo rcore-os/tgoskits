@@ -59,14 +59,15 @@ arch = "x86_64"
 
 位于 `apps/axvisor/<组>/` 下、仅由人工发起的用例，可以在用例目录放置 `ci.toml`，内容为 `mode = "manual"`。该声明覆盖目录内的配置和用例文件。CI 优先按已有登记选择任务，只有未命中任何登记的路径才使用这项声明。手工运行仍使用原来的 AxVisor app 入口。
 
-无法由 `qemu-<arch>.toml`、`board-<board>.toml` 或 build wrapper 发现的独立目录，在检查上声明 `suite_paths`：
+无法由 `qemu-<arch>.toml`、`board-<board>.toml` 或 build wrapper 发现的用例，在检查上声明 `suite_paths`。每项可以是目录或文件。多个检查可共同声明共享目录，同时分别声明各自的架构配置文件：
 
 ```toml
 [[check]]
-id = "test-starry-aarch64-linux-kexec"
+id = "test-starry-example"
+name = "Starry example"
 impact_targets = ["starry:aarch64"]
-suite_paths = ["test-suit/starryos/qemu/linux-kexec-aarch64"]
-command = "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh"
+suite_paths = ["test-suit/starryos/example/shared", "test-suit/starryos/example/arm64.config"]
+command = "bash test-suit/starryos/example/shared/ci.sh aarch64"
 ```
 
 `suite_paths` 只接受规范化的仓库相对路径（拒绝绝对路径、非 POSIX 形式和 `..`）。命中路径的变更直接选中该检查，不再进入 `[[check.suite]]` 的 case discovery，因此自定义目录不需要额外注册 runtime case；生成的整条检查行使用检查的完整 `command`，但在 PR 或同仓普通分支的增量分析中，`pull_request_command` 覆盖仍会替换它。同一前缀下的多个变更文件按 `(template_id, leaf_name, command)` 去重为一行；普通影响分析已经选中同一检查时，该整行跳过。属于已受影响 OS 的 `suite_paths` 路径由 OS 级选择覆盖，不再单独展开。它不替代 `[[check.suite]]`：后者把已发现的 QEMU 或板卡 case 映射到运行能力，并允许 planner 生成 case 级命令。
