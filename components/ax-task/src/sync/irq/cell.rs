@@ -10,13 +10,14 @@
 //! `Detached` is the notifier's final action. A waiter that observes
 //! `Detached` for its generation owns the registration and its wake payload
 //! again, exactly like `irq_work_sync()` observing a cleared BUSY bit.
-
 use alloc::sync::Arc;
 use core::{
     hint::spin_loop,
     ptr,
-    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{AtomicPtr, Ordering},
 };
+
+use portable_atomic::AtomicU64;
 
 use crate::thread::ThreadWakeHandle;
 

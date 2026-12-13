@@ -2,11 +2,14 @@
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence},
+    sync::atomic::{AtomicUsize, Ordering, fence},
     time::Duration,
 };
 
+use portable_atomic::AtomicU64;
+
 use crate::{
+    atomic_ext::AtomicTryUpdate,
     runtime::{
         lock::{PreemptScope, PreemptTicketLock},
         task_runtime,

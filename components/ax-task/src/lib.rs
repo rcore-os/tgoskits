@@ -20,6 +20,8 @@ pub mod sync;
 
 pub mod thread;
 
+mod atomic_ext;
+
 pub mod diagnostics;
 pub mod sched;
 pub mod time;

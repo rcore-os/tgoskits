@@ -4,8 +4,11 @@ use core::{
     cell::UnsafeCell,
     mem::MaybeUninit,
     panic::Location,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize},
 };
+
+// RV32 没有原生 64 位原子，fallback 版本保持原有类型与语义。
+use portable_atomic::AtomicU64;
 
 /// Do not alter the current execution context.
 pub const CONTEXT_RAW: u8 = 0;

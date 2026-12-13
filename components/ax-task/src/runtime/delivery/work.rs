@@ -1,8 +1,10 @@
 //! Sticky notification and single-consumer ownership for deferred task work.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crate::{sync::irq::IrqWaitCell, thread::TaskError};
+use portable_atomic::AtomicU64;
+
+use crate::{atomic_ext::AtomicTryUpdate, sync::irq::IrqWaitCell, thread::TaskError};
 
 const WORKER_UNINSTALLED: u8 = 0;
 const WORKER_STARTING: u8 = 1;

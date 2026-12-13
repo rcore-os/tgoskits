@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+Cargo.lock
+tests/*.aml
+tests/*.lst
+tests/*.txt
+dumps/
+tools/no-alloc-check/target

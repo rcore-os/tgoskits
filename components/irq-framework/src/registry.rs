@@ -1,9 +1,8 @@
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{cell::UnsafeCell, ptr, sync::atomic::Ordering};
+
+// RV32 没有原生 64 位原子，fallback 版本保持原有类型与语义。
+use portable_atomic::AtomicU64;
 
 use crate::{
     CpuId, IrqAffinity, IrqContext, IrqError, IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin,

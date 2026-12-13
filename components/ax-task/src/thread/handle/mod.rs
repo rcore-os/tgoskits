@@ -6,8 +6,12 @@ use core::cell::UnsafeCell;
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
+
+use portable_atomic::AtomicU64;
+
+use crate::atomic_ext::AtomicTryUpdate;
 
 mod wake_batch;
 pub use wake_batch::ThreadWakeBatch;

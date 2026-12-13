@@ -1,9 +1,12 @@
 //! Scheduler-tick-gated extension work executed in ordinary task context.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
+
+use portable_atomic::AtomicU64;
 
 use super::ThreadId;
+use crate::atomic_ext::AtomicTryUpdate;
 
 /// Execution mode sampled by the periodic scheduler tick.
 ///

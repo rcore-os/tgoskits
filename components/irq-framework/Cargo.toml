@@ -11,5 +11,6 @@ categories = ["no-std", "os"]
 
 [dependencies]
 thiserror.workspace = true
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 
 [features]

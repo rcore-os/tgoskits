@@ -1,7 +1,9 @@
 //! Root-domain priority indexes for RT and Deadline placement.
 
 use alloc::{vec, vec::Vec};
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+use portable_atomic::AtomicU64;
 
 use super::*;
 use crate::sched::RtPriority;

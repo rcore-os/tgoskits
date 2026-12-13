@@ -1,14 +1,12 @@
 //! Task-context kernel callbacks sharing the scheduler clockevent owner.
-
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    fmt,
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{fmt, num::NonZeroU64, sync::atomic::Ordering};
+
+use portable_atomic::AtomicU64;
 
 use super::TaskDeadlineError;
 use crate::{
+    atomic_ext::AtomicTryUpdate,
     sched::CpuId,
     time::{MonotonicDeadline, MonotonicInstant},
 };

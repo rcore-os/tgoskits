@@ -5,8 +5,10 @@ use core::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::atomic::AtomicU64,
 };
+
+// RV32 没有原生 64 位原子，fallback 版本保持原有类型与语义。
+use portable_atomic::AtomicU64;
 
 use crate::interface::{LockMetadata, MutexStorage};
 

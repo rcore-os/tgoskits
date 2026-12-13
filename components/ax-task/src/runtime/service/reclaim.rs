@@ -1,6 +1,8 @@
 use alloc::string::String;
 use core::pin::Pin;
 
+use portable_atomic::AtomicU64;
+
 use crate::{
     executor::CoroutineHeader,
     runtime::{
@@ -15,7 +17,7 @@ use crate::{
 };
 
 #[cfg(feature = "fault-injection")]
-static TASK_WORK_THREAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TASK_WORK_THREAD: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
 /// Returns the shutdown-lifetime worker identity for isolated runtime probes.
 ///

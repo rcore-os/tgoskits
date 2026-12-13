@@ -1,6 +1,8 @@
 //! Task-deadline identity and generation state.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
+
+use portable_atomic::AtomicU64;
 
 use super::TaskDeadlineError;
 use crate::{thread::ThreadId, time::MonotonicDeadline};

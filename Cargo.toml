@@ -380,3 +380,9 @@ x86 = "0.52"
 x2apic = "0.5.1"
 kmod-tools = "0.3"
 kprobe = "0.6"
+
+[patch.crates-io]
+# ESP32-S31 基线：lwprintf-rs 0.3.3 的 build.rs 不认识 riscv32，本地分支补 RV32IMAC 参数。
+lwprintf-rs = { path = "vendor/lwprintf-rs" }
+# acpi 7.0.0-pre2 的 AML 模块用 AtomicU64，RV32 下改用 portable-atomic。
+acpi = { path = "vendor/acpi" }

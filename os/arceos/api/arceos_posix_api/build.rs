@@ -132,6 +132,10 @@ typedef struct {{
         let llvm_target = target.strip_suffix("-softfloat").unwrap_or(&target);
         let llvm_target = if let Some(suffix) = llvm_target.strip_prefix("riscv64gc-") {
             format!("riscv64-{suffix}")
+        } else if let Some(suffix) = llvm_target.strip_prefix("riscv32imac-") {
+            format!("riscv32-{suffix}")
+        } else if let Some(suffix) = llvm_target.strip_prefix("riscv32imafc-") {
+            format!("riscv32-{suffix}")
         } else {
             llvm_target.to_owned()
         };

@@ -16,8 +16,10 @@ pub use probe::ThreadAllocationProbe;
 mod probe {
     use core::{
         marker::PhantomData,
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        sync::atomic::{AtomicUsize, Ordering},
     };
+
+    use portable_atomic::AtomicU64;
 
     use super::TaskError;
     static OWNER: AtomicU64 = AtomicU64::new(0);

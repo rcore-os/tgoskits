@@ -52,8 +52,6 @@ checksum = "bd8b2abd55bf1f9cffbf00fd594566c51a9d31402553284920c1309ca8351086"
 [[package]]
 name = "acpi"
 version = "7.0.0-pre2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ea29996baf40c2ea61ac0aa2494a57366872be3316ad5bfc57fe174b320939e"
 dependencies = [
  "bit_field",
  "bitflags 2.13.2",
@@ -61,6 +59,7 @@ dependencies = [
  "lock_api",
  "log",
  "pci_types",
+ "portable-atomic",
  "smallvec",
  "spinning_top",
  "static_assertions",
@@ -1399,6 +1398,7 @@ version = "0.6.0"
 dependencies = [
  "ax-crate-interface",
  "lock_api",
+ "portable-atomic",
 ]
 
 [[package]]
@@ -1410,6 +1410,7 @@ dependencies = [
  "cfg-if",
  "lock_api",
  "loom",
+ "portable-atomic",
  "sbi-rt",
  "thiserror 2.0.21",
  "trait-ffi",
@@ -4633,6 +4634,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 name = "irq-framework"
 version = "0.5.0"
 dependencies = [
+ "portable-atomic",
  "thiserror 2.0.21",
 ]
 
@@ -5245,8 +5247,6 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "lwprintf-rs"
 version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaa1793daa377959c5d73ee413228fe8f8ebfbac58f02b14d662da7d115a0222"
 dependencies = [
  "bindgen 0.72.1",
  "cc",

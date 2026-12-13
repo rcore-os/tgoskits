@@ -1,15 +1,19 @@
 //! Lock-local state for scheduler-owned PI mutexes.
-
 use core::{
     cell::{RefCell, UnsafeCell},
     fmt,
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
+use portable_atomic::AtomicU64;
+
 use super::entry::{FastReleaseAttempt, try_release_current_owner_word};
-use crate::thread::{ParkTicket, ThreadHandle};
+use crate::{
+    atomic_ext::AtomicTryUpdate,
+    thread::{ParkTicket, ThreadHandle},
+};
 
 static NEXT_PI_MUTEX_GENERATION: AtomicU64 = AtomicU64::new(1);
 const OWNER_HAS_WAITERS: u64 = 1 << 63;

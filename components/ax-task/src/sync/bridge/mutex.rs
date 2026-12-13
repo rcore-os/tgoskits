@@ -1,12 +1,7 @@
 //! Complete external PI-mutex transactions backed by native scheduler state.
+use core::{cell::UnsafeCell, mem::MaybeUninit, panic::Location, sync::atomic::AtomicU8};
 
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    panic::Location,
-    sync::atomic::{AtomicU8, AtomicU64},
-};
-
+use portable_atomic::AtomicU64;
 #[cfg(feature = "lockdep")]
 use {
     crate::sync::lockdep::LockdepMapView, crate::sync::mutex::lockdep::LockdepAcquire,
