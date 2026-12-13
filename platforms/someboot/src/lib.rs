@@ -12,6 +12,8 @@ extern crate core;
 
 pub mod boot_resources;
 pub mod handoff;
+#[cfg(not(target_os = "uefi"))]
+pub mod kernel_image;
 
 cfg_select! {
     not(target_os = "uefi") => {
