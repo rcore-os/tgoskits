@@ -1,15 +1,16 @@
-//! Reserved image memory, payload ownership and terminal EFI entry.
-use alloc::{format, string::ToString};
+//! Reserved image memory and executable image loading.
+use alloc::string::ToString;
 use core::ptr::NonNull;
 
+use ax_std::os::arceos::api::modules::ax_hal::boot::boot_resources::{Allocation, allocate};
 use axloader::{boot_job::operation_error, efi_image, elf::ElfImage};
 use httpboot_protocol::DeviceOperationError;
-use someboot::{
-    boot_resources::{self, Allocation, PhysicalRange, ResourceId},
-    handoff::{ApplicationMetadata, HandoffSpec, PreparedHandoff},
-};
+use someboot::boot_resources::ResourceId;
 
-use super::{ARCHIVE_RESOURCE, IMAGE_RESOURCE, SLOT_RESOURCE};
+use super::{
+    IMAGE_RESOURCE, SLOT_RESOURCE,
+    handoff::{PreparedHandoff, enter_prepared},
+};
 
 #[derive(Debug)]
 pub(super) struct LoadedElf {
@@ -223,117 +224,20 @@ fn reserve_image(id: ResourceId, pages: usize) -> Result<Allocation, &'static st
         .and_then(|bytes| bytes.checked_add(0x1f_ffff))
         .map(|bytes| bytes & !0x1f_ffff)
         .ok_or("image reservation overflows")?;
-    boot_resources::allocate(id, bytes as u64, 0x20_0000).map_err(|_| "image resource unavailable")
-}
-
-/// The application has one control task and no outstanding storage operation.
-/// Keep image and payload owners on this stack until the target takes over.
-pub(super) fn enter_prepared<I>(payload: PublishedPayload, entry: u64, image: I) -> ! {
-    use ax_std::os::arceos::api::modules::ax_runtime::{emergency_console, handoff};
-
-    // SAFETY: both call sites have stopped application I/O and committed OTA
-    // state. The runtime stops its own services before this closure; the target
-    // EFI entry and reserved allocations were validated during preparation.
-    unsafe {
-        handoff::enter(move |context| {
-            let _image = image;
-            let sealed = match payload.0.seal(&context) {
-                Ok(sealed) => sealed,
-                Err(error) => {
-                    emergency_console::write_fmt(format_args!(
-                        "efi_handoff_seal_failed: {error}\n"
-                    ));
-                    return;
-                }
-            };
-            // SAFETY: the runtime has quiesced tasks, IRQs and DMA; the owned
-            // payload and caller's loaded image remain live throughout entry.
-            match sealed.enter(entry) {
-                Ok(()) => {
-                    emergency_console::write_fmt(format_args!(
-                        "efi_handoff_entry_returned: SUCCESS\n"
-                    ));
-                }
-                Err(error) => {
-                    emergency_console::write_fmt(format_args!(
-                        "efi_handoff_entry_failed: {error}\n"
-                    ));
-                }
-            }
-        })
-    }
-}
-
-pub(super) struct PublishedPayload(PreparedHandoff);
-impl PublishedPayload {
-    pub(super) fn new(
-        initramfs: Option<&[u8]>,
-        cmdline: Option<&str>,
-        target_image: Option<(usize, usize)>,
-    ) -> Result<Self, DeviceOperationError> {
-        Self::with_metadata(initramfs, cmdline, target_image, None)
-    }
-    pub(super) fn with_metadata(
-        initramfs: Option<&[u8]>,
-        cmdline: Option<&str>,
-        target_image: Option<(usize, usize)>,
-        metadata: Option<ApplicationMetadata<'_>>,
-    ) -> Result<Self, DeviceOperationError> {
-        let (start, end) = target_image.ok_or_else(|| {
-            operation_error(
-                "handoff_prepare_failed",
-                "target image range is unavailable for EFI handoff",
-            )
-        })?;
-        let archive = initramfs
-            .filter(|bytes| !bytes.is_empty())
-            .map(|bytes| {
-                boot_resources::allocate(
-                    ARCHIVE_RESOURCE,
-                    (bytes.len() as u64)
-                        .checked_next_multiple_of(4096)
-                        .ok_or_else(|| {
-                            operation_error(
-                                "handoff_prepare_failed",
-                                "initramfs archive size overflows",
-                            )
-                        })?,
-                    4096,
-                )
-                .map_err(|error| {
-                    operation_error(
-                        "handoff_prepare_failed",
-                        format!("initramfs archive reservation failed: {error:?}"),
-                    )
-                })
-            })
-            .transpose()?;
-        PreparedHandoff::prepare(
-            HandoffSpec {
-                preserve: &[],
-                image: PhysicalRange::new(start as u64, (end - start) as u64),
-                cmdline,
-                initramfs,
-                metadata,
-            },
-            archive,
-        )
-        .map(Self)
-        .map_err(|error| {
-            operation_error(
-                "handoff_prepare_failed",
-                format!("EFI handoff preparation failed: {error}"),
-            )
-        })
-    }
+    allocate(id, bytes as u64, 0x20_0000).map_err(|_| "image resource unavailable")
 }
 
 pub(super) struct BootExecution {
     pub(super) elf: LoadedElf,
-    pub(super) payload: PublishedPayload,
+    pub(super) payload: PreparedHandoff,
 }
 impl BootExecution {
-    pub(super) fn handoff(self) -> ! {
-        enter_prepared(self.payload, self.elf.entry_point, self.elf)
+    /// # Safety
+    /// The application must stop producers and requests, close its network
+    /// handles and complete persistent writes before handing off execution.
+    pub(super) unsafe fn handoff(self) -> ! {
+        // SAFETY: the caller stops application I/O. The loaded ELF owns its
+        // validated EFI entry and any returning target must keep this frame.
+        unsafe { enter_prepared(self.payload, self.elf.entry_point, self.elf) }
     }
 }

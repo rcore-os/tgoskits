@@ -35,11 +35,40 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 `coverage/starryos-<target>.profraw` 后再结束 QEMU。这个入口不参与
 `test-suit/starryos` 的用例发现或 CI case 路由。
 
+[Linux kexec 接收用例](qemu/linux-kexec/run.sh) 不走上述入口：QEMU 首次启动的是
+Linux，而 `starryos.bin` 只放入 Linux 的初始内存文件系统，由 `linux-init.c` 调用
+`kexec_file_load` 和 `reboot(KEXEC)` 装载、执行。`run.sh` 仍通过 `cargo xtask` 构建
+StarryOS 和打包归档。此用例使用一个 hart，禁用虚拟磁盘、网卡和复位后的再启动；
+仅在 Starry 的 PID 1 验证新启动参数、读出第二份归档中的文件并关机后通过。
+
+已有启用 `CONFIG_KEXEC_FILE` 的 RISC-V Linux `Image` 可直接传给脚本。也可从
+Linux v7.1 源码用 [配置片段](qemu/linux-kexec/linux-riscv64.config) 构建，不需要将 Linux 的产物提交进本仓库：
+
+```bash
+linux_src=/path/to/linux-7.1
+linux_out=$(mktemp -d)
+make -C "$linux_src" O="$linux_out" ARCH=riscv CROSS_COMPILE=riscv64-linux-musl- \
+  KCONFIG_ALLCONFIG="$PWD/test-suit/starryos/qemu/linux-kexec/linux-riscv64.config" allnoconfig
+make -C "$linux_src" O="$linux_out" ARCH=riscv CROSS_COMPILE=riscv64-linux-musl- -j"$(nproc)" Image
+bash test-suit/starryos/qemu/linux-kexec/run.sh "$linux_out/arch/riscv/boot/Image"
+```
+
+CI 的 `test-starry-riscv64-linux-kexec` 检查在 `starry:riscv64` 变更时运行
+[qemu/linux-kexec/ci.sh](qemu/linux-kexec/ci.sh)。脚本使用上面的固定 Linux v7.1
+源码和配置构建 `Image`（也可用 `TGOS_LINUX_KEXEC_IMAGE` 指向已有镜像），然后调用
+`run.sh`。
+
+这个独立用例不加入默认 `starry test qemu` 批次，因为该批次把 Starry 内核作为
+QEMU 的首个镜像；它也不验证由 StarryOS 发起的 kexec。CI 检查
+`test-starry-riscv64-linux-kexec` 单独运行它，验证 Linux 装载、Starry PID 1
+收到的启动参数和第二份 initramfs 内容。
+
 ## 发现规则与当前目录
 
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。
 
 - QEMU先发现匹配目标的`build-<target>.toml`构建包装，再发现`qemu-<arch>.toml`运行case；`qemu/`总容器不含build。
+- `nixos/` 使用独立的测试 flake。运行 `cargo xtask starry test nixos --list` 查看用例，在 x86_64 Linux 上用 `cargo xtask starry test nixos --arch x86_64 -c boot` 手动验证启动。环境要求见 [NixOS 用例说明](nixos/README.md)。
 - 构建包装可多层嵌套，例如`qemu/standard`和`qemu/x86_64/e1000`，不能让上层build遮蔽下层独立配置。
 - 板测通过`board-<selector>.toml`发现，解析最近的build配置；selector不等于真实board_type。
 - system根CMake跨功能分类收集项目，项目ID由叶目录名确定，必须唯一；CMakeLists和src一起放，不把功能分类当成独立启动。
@@ -241,8 +270,9 @@ install(TARGETS mytest RUNTIME DESTINATION usr/bin/starry-test-suit)
 ```
 
 串口/TTY 事务回归由 `qemu/system/test-tty-termios-transaction` 覆盖。它在真实
-`/dev/ttyS0` 上验证配置错误不会发布新 termios，并让普通输出与
-`TCSETSW2`/`TCSETSF2` 并发；同时通过 PTY 验证 `TCSETSF2` 在配置事务完成后清理旧输入。
+`/dev/ttyS0` 上验证配置错误不会发布新 termios，旧式 `TCSETS`、`TCSETSW` 和
+`TCSETSF` 修改回显时保留自定义波特率，并让普通输出与 `TCSETSW2`、`TCSETSF2` 并发。
+测试还通过 PTY 验证 `TCSETSF2` 在配置事务完成后清理旧输入。
 该子目录不放自己的 `qemu-*.toml`，而是由 `qemu/system/qemu-*.toml` 的统一 SMP4 guest
 承载。单独运行四个架构时使用：
 
@@ -257,6 +287,17 @@ cargo xtask starry test qemu --arch loongarch64 -c qemu/system/test-tty-termios-
 `tty-bugfix-bug-raw-terminal-polling`。前者保持 `TCIFLUSH`、`TCOFLUSH`、`TCIOFLUSH`
 以及串口 output flush 的断言，后者保持 raw mode 下 `poll()` 超时的原有成功/失败条件。
 `tty-console-input-burst` 继续作为独立 shell-injection case，不迁入 grouped runner。
+
+`qemu/riscv64-serial-irq` 包含两个独立的 SMP4 场景，分别使用
+`virt,aia=aplic-imsic` 和 `virt,aia=none`。在实际运行时串口上等待用户进程阻塞后，
+宿主逐轮发送短输入和一段超过 FIFO 容量的连续输入。客户机核对收到的字节和
+`/sys/kernel/debug/serial_irq` 的 UART RX 回调计数（串口行的第三列），并通过
+`/proc/interrupts` 确认定时器中断继续推进。
+现有 RISC-V CI 命令自动发现两种场景。可以定向运行：
+
+```bash
+cargo xtask starry test qemu --arch riscv64 -c qemu/riscv64-serial-irq
+```
 
 如果某个 C 子测例只支持部分架构，优先使用 `system/common/starry_arch_filter.cmake`
 生成 skip 二进制。skip 输出要清楚说明目标和原因，并返回 0。

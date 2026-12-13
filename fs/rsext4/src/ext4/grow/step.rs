@@ -16,11 +16,16 @@ const MAX_BATCH_BITMAP_BYTES: u64 = 2 * 1024 * 1024;
 /// Extends a published partial tail alone, otherwise bounds bitmap memory and
 /// group count, then halves the candidate until its complete journal budget
 /// fits. A one-group candidate that cannot fit is unsupported, without writes.
+/// A target that does not lie beyond `sb` is refused, so every returned
+/// geometry is larger and a caller's loop toward `target` always advances.
 pub(super) fn next_geometry(
     sb: &Ext4Superblock,
     target: u64,
     credits: usize,
 ) -> Ext4Result<Ext4Superblock> {
+    if target <= sb.blocks_count() {
+        return Err(Ext4Error::invalid_input().with_operation("grow:target_not_beyond_geometry"));
+    }
     let per_group = u64::from(sb.s_blocks_per_group);
     let group = (sb.blocks_count() - u64::from(sb.s_first_data_block)) / per_group;
     let old_gdt = sb
@@ -426,5 +431,29 @@ impl GrowthStep {
         // Allocation, dirty-descriptor tracking and journal protection remain
         // private until grow_before_publish rebuilds them once at the end.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorContext;
+
+    #[test]
+    fn a_target_that_does_not_lie_beyond_the_geometry_is_refused() {
+        const BLOCKS: u32 = 12_000;
+        let sb = Ext4Superblock {
+            s_blocks_count_lo: BLOCKS,
+            ..Ext4Superblock::default()
+        };
+        for target in [u64::from(BLOCKS), u64::from(BLOCKS) - 1] {
+            let error = next_geometry(&sb, target, 0).unwrap_err();
+            assert!(matches!(
+                error.context(),
+                Some(ErrorContext::Operation {
+                    op: "grow:target_not_beyond_geometry"
+                })
+            ));
+        }
     }
 }

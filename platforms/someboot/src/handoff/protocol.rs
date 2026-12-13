@@ -7,7 +7,18 @@ use crate::boot_resources::{
     AllocationSnapshot, MAX_ALLOCATIONS, MAX_RESOURCES, PhysicalRange, ResourceSnapshot,
 };
 
-#[cfg(any(target_os = "uefi", efi))]
+#[cfg(any(
+    target_os = "uefi",
+    efi,
+    all(
+        test,
+        any(
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "x86_64"
+        )
+    )
+))]
 pub(crate) const HANDOFF_GUID: uefi::Guid = uefi::guid!("7b9fa931-a25b-d043-b13c-63435428c473");
 const MAGIC: u64 = 0x5342_4841_4e44_4f46;
 const VERSION: u32 = 4;

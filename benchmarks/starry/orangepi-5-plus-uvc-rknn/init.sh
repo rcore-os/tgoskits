@@ -17,11 +17,9 @@
 #      directory;
 #   3. otherwise the persistent Linux rootfs directory /guest/npu_demo/ci-v2.
 #
-# The board network is not guaranteed while the retries below run: the DHCP
-# lease can arrive well after boot, later than those attempts. The session-file
-# download is therefore only a fast path that must not decide the verdict: a
-# failed download logs a fallback marker and continues with the persistent
-# directory, which has to carry the complete install tree.
+# Retry the actual session-file transfer while the board acquires its DHCP
+# lease. If the download budget expires, the persistent directory still has
+# to provide the complete install tree.
 set -u
 
 mode="${UVC_RKNN_MODE:-bench}"
@@ -34,37 +32,53 @@ persistent_image_dir="${UVC_RKNN_PERSISTENT_IMAGE_DIR:-/guest/npu_demo/ci-v2}"
 fetched_image_dir="${UVC_RKNN_FETCHED_IMAGE_DIR:-/tmp/uvc-rknn-image}"
 deploy_url="${UVC_RKNN_DEPLOY_URL:-}"
 deploy_archive="${UVC_RKNN_DEPLOY_ARCHIVE:-/tmp/uvc-rknn-deploy.tar.gz}"
-deploy_attempts="${UVC_RKNN_DEPLOY_ATTEMPTS:-3}"
+max_deploy_attempts=8
+deploy_attempts="${UVC_RKNN_DEPLOY_ATTEMPTS:-$max_deploy_attempts}"
 
 verdict_failed() {
   printf '\nUVC_RKNN_%s_FAILED reason=%s\n' "$1" "$2"
   exit 1
 }
 
-# While the network is still coming up the session endpoint is unreachable, and
-# waiting on it would consume the whole board session, so every attempt is bound
-# by short connection and total timeouts and the download is retried only a few
-# times. A transfer is accepted only once `tar` can read the archive, which also
-# rejects a truncated file.
+# Allow up to eight attempts separated by three seconds. Even if each
+# transfer uses its full timeout (including wget's kill grace period),
+# network waits take at most 197 seconds of the 420-second bench session.
 download_deploy_archive() {
   archive="$1"
+  case "$deploy_attempts" in
+    *[!0-9]*)
+      printf 'uvc-rknn: invalid deploy attempt count=%s\n' "$deploy_attempts"
+      return 1
+      ;;
+  esac
+  if [ "$deploy_attempts" -gt "$max_deploy_attempts" ]; then
+    deploy_attempts="$max_deploy_attempts"
+  fi
   attempt=1
   while [ "$attempt" -le "$deploy_attempts" ]; do
-    rm -f "$archive"
-    if command -v wget >/dev/null 2>&1; then
-      wget -T 10 -t 1 -O "$archive" "$deploy_url" || true
-    elif command -v curl >/dev/null 2>&1; then
-      curl --connect-timeout 5 --max-time 30 -fsSL "$deploy_url" -o "$archive" || true
+    rm -f "$archive" || return 1
+    transfer_status=0
+    if command -v curl >/dev/null 2>&1; then
+      curl --connect-timeout 3 --max-time 20 -fsSL "$deploy_url" -o "$archive" || transfer_status=$?
+    elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+      timeout -k 2 20 wget -T 10 -t 1 -O "$archive" "$deploy_url" || transfer_status=$?
     else
-      printf 'uvc-rknn: no wget or curl available for the deploy archive\n'
+      printf 'uvc-rknn: deploy archive requires curl or wget with timeout\n'
       return 1
     fi
-    if [ -s "$archive" ] && tar -tzf "$archive" >/dev/null 2>&1; then
+    if [ "$transfer_status" -ne 0 ]; then
+      reason="transfer_exit=$transfer_status"
+    elif [ -s "$archive" ] && tar -tzf "$archive" >/dev/null 2>&1; then
       return 0
+    else
+      reason=invalid_archive
     fi
-    printf 'uvc-rknn: deploy archive attempt=%s/%s unusable\n' \
-      "$attempt" "$deploy_attempts"
+    printf 'uvc-rknn: deploy archive attempt=%s/%s failed reason=%s\n' \
+      "$attempt" "$deploy_attempts" "$reason"
     attempt=$((attempt + 1))
+    if [ "$attempt" -le "$deploy_attempts" ]; then
+      sleep 3
+    fi
   done
   return 1
 }
@@ -119,6 +133,8 @@ elif [ -n "$deploy_url" ]; then
       extracted=1
     elif tar -xzf "$deploy_archive" -C "$image_dir" 2>/dev/null; then
       extracted=1
+    else
+      printf 'uvc-rknn: deploy archive extraction failed\n'
     fi
   fi
   rm -f "$deploy_archive"

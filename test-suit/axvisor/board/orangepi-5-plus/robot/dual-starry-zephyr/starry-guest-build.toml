@@ -12,6 +12,7 @@ features = [
   "ax-driver/rockchip-dwmmc",
   "ax-driver/rk3588-cpufreq",
   "rknpu",
+  "starry-kernel/ivshmem",
 ]
 log = "Warn"
 max_cpu_num = 1

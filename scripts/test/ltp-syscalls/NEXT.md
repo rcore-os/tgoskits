@@ -1,5 +1,59 @@
 # Starry syscall 测试续迁记录
 
+## 旧版 pilot 文件接口
+
+以 `dev 472d5f4ced` 为基准，新增 `mknod01`（7 TPASS）、`stat02`（2 TPASS）、`statfs02`（6 TPASS）。固定 LTP 20260529 在四架构达到相同的完成数量。
+原生 `syscall-test-ltp-pilot-min` 删除已迁入口的多组件长路径断言，保留对原始 `SYS_creat`、`SYS_eventfd` 的检查。
+`inotify01` 和 `inotify04` 的事件序列未通过，`inotify_add_watch` 长路径检查继续执行。
+
+完整 x86_64 system 通过 460/460，共同清单共 265 项，x86_64 连同专用清单共 268 项且全部通过。
+接管行为与退出的参数组合逐项见 [迁移账本](migration.csv)。
+
+## 信号、套接字和文件路径
+
+基于 `dev 472d5f4ced` 加入 `chdir04`、`chroot03`、`connect01`、
+`name_to_handle_at02`、`pause02`、`socket01`。固定 LTP 20260529 在 x86_64、
+AArch64、RISC-V 和 LoongArch 分别达到同一组断言门槛，依次为 3、5、7、9、1、9 TPASS。
+
+`name_to_handle_at02` 修复前 7 项通过、2 项失败，修复后 9 项通过。
+`connect01` 修复前在连接 `0.0.0.0` 的准备步骤中断，修复后 7 项通过。
+连接准备完成后，`recvfrom01`、`sendmsg01` 和 `sendto01` 仍有其他断言失败。
+`getrlimit03` 在 LoongArch 所选旧入口仍返回 `ENOSYS`，原生测试继续验证旧入口。
+
+本轮撤下 3 个原生程序，并迁出 3 个混合程序的同入口断言。
+完整 x86_64 system 通过 457/457，其中 265 个正式 LTP 均已执行并通过。
+共同清单 262 项。原测试退出的参数和组合见 [迁移账本](migration.csv)。
+
+## 剩余 C 程序续迁
+
+以 `dev 246a04a8f6` 为基准，从 200 个原生 C 程序中继续迁移。撤下 4 个程序，
+精简 5 个混合程序，复用已有 LTP 并新增 `listen01`、`open_tree01`、`setns01`。
+退出场景逐项见 [迁移账本](migration.csv)。
+
+`setns01` 在修复前有五个普通文件描述符场景错误返回 `EBADF`。修复后四种
+架构都取得 25 项 TPASS。`listen01` 在四架构各有 3 项 TPASS，`open_tree01`
+在 ext4、vfat、tmpfs 上各有 2 项 TPASS。
+
+最终 x86_64 完整 system 通过 453/453，核对所有 259 个正式 LTP 用例已执行。
+共同清单为 256 项，x86_64 专用清单为 3 项。Clippy 84 项全部通过。
+
+## 定位读写、套接字名称与共享内存
+
+基于 `dev 246a04a8f6` 继续迁移，沿用 LTP `20260529`。本轮撤下 28 个原生程序，
+精简 3 个程序中已有 LTP 覆盖的断言，退出的场景逐项见 [迁移账本](migration.csv)。
+共同清单从 239 项增至 253 项，x86_64 连同 3 个专用条目共 256 项。
+
+新增 `clone302`, `delete_module02`, `fsopen01`, `getpeername01`, `getsockname01`, `ioctl03`, `memfd_create02`, `setgid01`, `setgid02`, `setns02`, `shmctl08`, `shmdt01`, `shmdt02`, `shmget04`。
+
+`clone302`、`getpeername01`、`getsockname01` 和 `memfd_create02` 修复后分别达到
+12、7、6 和 14 项 TPASS。`shmctl08` 和 `shmget04` 修复后分别达到 6 和 3 项
+TPASS。`fsopen01` 在 ext4、vfat、tmpfs 上分别完成两种标志组合。
+共同清单生成器复核通过的用例，未通过的候选继续记录在案。
+
+最终 x86_64 `qemu/system` 通过 454/454，全部 256 个 LTP 用例和本轮涉及的
+31 个接管用例均实际运行。撤下的程序已退出运行清单，三个精简后的原生程序通过。
+LoongArch 以最终组权限校验单独复验 `shmget04`，取得 3 项 TPASS。
+
 ## 描述符、内存与命名空间
 
 本轮基于 `dev` 的 `f0f03da603`，使用固定的 LTP `20260529`。撤下 25 个原生程序，新增 7 个 LTP 用例。共同清单从 211 项增至 218 项。
@@ -316,3 +370,74 @@ x86_64 另定向补跑四个已在正式清单中的用例。共同集生成器�
 
 最终 x86_64 `qemu/system` 通过 490/490。日志确认 23 个接管用例实际执行，
 以及撤下的 24 个程序已退出运行清单。
+
+## 8. 进程组与系统查询
+
+上一批 PR #3137 已合入。本轮继续使用 LTP `20260529`，撤下 `qemu/system`
+中的七个原生程序。共同清单新增七项，复用现有 QEMU 启动。
+
+| 系统调用 | LTP 用例 | 接管的行为 |
+| --- | --- | --- |
+| `setpgid` | `setpgid01`、`setpgid02`、`setpgid03` | 自身设组及读回，拒绝非法组号或非子进程目标，拒绝跨会话及修改已 exec 的子进程 |
+| `sysinfo` | `sysinfo01`、`sysinfo02` | 将运行时间、负载、内存和交换区数据与 procfs 对照，检查非法输出地址 |
+| `uname` | `uname01`、`uname02` | 成功返回 Linux 系统名，拒绝非法输出地址 |
+| `times` | 已有 `times03` | 检查自身 CPU 时间以及回收子进程前后的时间累计 |
+| `rmdir` | 已有 `rmdir01`、`rmdir02` | 删除空目录，以 `ENOTEMPTY` 拒绝删除非空目录 |
+| `getsockopt` | 已有 `getsockopt02` | 通过 `SO_PEERCRED` 核对 Unix socket 对端 PID |
+
+撤下的边界断言包括 `setpgid` 的跨会话与 exec 错误优先级、`times(NULL)`、
+`rmdir` 失败后子文件仍存在，以及 TCP/UDP 的部分 socket 选项。完整映射见
+[`migration.csv`](migration.csv)。
+
+本轮试跑中，`getsockopt01` 的错误码不匹配。它只留在候选清单，
+实际接管用例为已通过的 `getsockopt02`。`shutdown01`、`shutdown02`、
+`inotify01` 和 `inotify02` 也未通过，相关原生程序继续执行。
+
+## 路径、文件描述符与调度参数
+
+在 `dev` 的 `be0e2a5cce` 上合并前一节的改动后，撤下 10 个原生程序。
+新增 5 个 LTP 用例，共同清单从 230 项增至 235 项，
+沿用现有 `qemu/system` 启动批次。
+
+新增用例为 `getpriority01`、`getpriority02`、`readlinkat01`、`sched_setaffinity01`、`setpriority02`。
+其他接管关系与随本轮退出的原生断言列在 [迁移账本](migration.csv)。
+
+x86_64、AArch64、RISC-V 和 LoongArch 的试跑均为 30/32，新增项达到固定上游源码的
+完成门槛。`readlinkat02` 和 `statfs03` 分别在零长度和路径权限断言上失败，
+留在候选清单。
+
+`readlinkat01` 检查绝对、相对和空路径的链接目标，
+原生用例中的零长度、短缓冲区及 procfs 专用场景随本轮退出。
+
+## 文件打开、属主与子进程等待
+
+本轮在 `dev` 的 `874a771aba` 上继续迁移，撤下 6 个原生程序。
+文件打开、属主和等待用例复用共同清单中的 LTP 测试，已核对上一提交的四架构 CI 日志。
+新增 `inotify_init1_01`、`inotify_init1_02`，共同清单从 235 项增至 237 项。
+新增项在 x86_64、AArch64、RISC-V 和 LoongArch 均达到固定上游用例的完成门槛。
+继续使用现有 `qemu/system` 批次。旧用例中随迁移退出的断言逐项记入
+[迁移账本](migration.csv)。
+
+候选试跑结果如下。
+
+- `inotify04` 文件删除后读到的事件与预期不符。
+- `renameat202` `RENAME_EXCHANGE` 返回 `EOPNOTSUPP`，相关原生测试继续执行。
+
+## 文件范围同步与信号等待
+
+本轮基于 `dev` 的 `6631ad61d0`。撤下 2 个原生程序，新增 `fstatfs01`、`sync_file_range01`。
+共同清单从 237 项增至 239 项，沿用现有 QEMU 启动批次。
+
+`sync_file_range01` 通过原始 syscall 检查五类错误。修复前 x86_64 上
+`/dev/null` 被当成支持范围同步的文件，导致调用成功。修复后根据 VFS
+节点类型返回 `ESPIPE`，定向运行在四个架构均得到 5 项 TPASS。
+Linux v7.1 的文件类型检查见 [sync_file_range](https://github.com/torvalds/linux/blob/v7.1/fs/sync.c#L211-L256)。
+按范围写回仍需单独实现。
+
+等待进程、同步等待信号及休眠复用已有 LTP 用例。原生测试特有的管道
+中断和重启时序场景随迁移退出。
+
+`fstatfs01` 复用主线的匿名描述符文件系统支持，在 ext4、vfat 和 tmpfs
+上分别验证普通文件和管道。根文件系统扩容和 `statfs` 挂载标志仍由原配置验证。
+
+各项覆盖差异见 [迁移账本](migration.csv)。

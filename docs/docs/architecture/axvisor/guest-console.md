@@ -373,7 +373,7 @@ Orange Pi 5 Plus 的 RTL8125 管理网络需要保留完整 PCIe PHY 集合。�
 | `/usbdrd3_0` | 未用于机器人摄像头的 USB0 DWC3/OTG 控制器 |
 | `/phy@fed80000` | USB0 使用的 USB3/DisplayPort Combo PHY |
 
-六个节点在 eMMC 和 SD Linux 配置中保持一致。机器人摄像头实际连接在 `/usbdrd3_1/usb@fc400000`，因此隔离 USB0 不影响摄像头、RKNPU、根存储、IVC 或 Zephyr UART6。配置采用以下固定排除集合：
+六个节点在 eMMC 和 SD Linux 配置中保持一致。机器人摄像头实际连接在 `/usbdrd3_1/usb@fc400000`，因此隔离 USB0 不影响摄像头、RKNPU、根存储或 Zephyr UART6。配置采用以下固定排除集合：
 
 ```toml
 [devices]

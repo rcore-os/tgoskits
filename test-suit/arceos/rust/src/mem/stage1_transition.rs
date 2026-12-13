@@ -30,6 +30,14 @@ const OLD_VALUE: u8 = 0x51;
 const REMOTE_WRITE_VALUE: u8 = 0x72;
 const STALE_FRAME_VALUE: u8 = 0xb4;
 const REPLACEMENT_VALUE: u8 = 0x9d;
+#[cfg(target_arch = "loongarch64")]
+const EVEN_PAGE_VALUE: u8 = 0x3c;
+#[cfg(target_arch = "loongarch64")]
+const STALE_ODD_PAGE_VALUE: u8 = 0x6e;
+#[cfg(target_arch = "loongarch64")]
+const FRESH_ODD_PAGE_VALUE: u8 = 0xa7;
+#[cfg(target_arch = "loongarch64")]
+const ODD_PAGE_VALUE: u8 = 0xd1;
 const PHASE_WAIT_YIELDS: usize = 100_000;
 const REMOTE_WRITE_FAULT_IDLE: usize = 0;
 const REMOTE_WRITE_FAULT_ARMED: usize = 1;
@@ -313,5 +321,108 @@ pub fn run() -> crate::TestResult {
     REMOTE_WRITE_FAULT_STATE.store(REMOTE_WRITE_FAULT_IDLE, Ordering::Release);
     unmap_kernel_range(mapping, PAGE_SIZE).unwrap();
     TRANSLATION_BACKING.store(0, Ordering::Release);
+    #[cfg(target_arch = "loongarch64")]
+    test_paired_tlb_odd_page_publish(remote_cpu);
     Ok(())
+}
+
+/// Publishes the odd half of a LoongArch TLB page pair from another CPU.
+///
+/// LoongArch caches both halves of an 8 KiB-aligned page pair in one TLB entry.
+/// A CPU that touched only the even page keeps a cached entry whose odd half is
+/// invalid. Publishing the odd page on a second CPU only flushes that second
+/// CPU's own TLB, so the first CPU keeps the stale half-entry unless the
+/// publisher also requests a cross-CPU shootdown.
+#[cfg(target_arch = "loongarch64")]
+fn test_paired_tlb_odd_page_publish(remote_cpu: usize) {
+    let kernel_range = virtual_address_space()
+        .expect("platform virtual-address layout must be initialized")
+        .kernel();
+    let flags = MappingFlags::READ | MappingFlags::WRITE;
+    let frames = [
+        OwnedTestFrame::allocate(),
+        OwnedTestFrame::allocate(),
+        OwnedTestFrame::allocate(),
+    ];
+    let fresh_frame = OwnedTestFrame::allocate();
+    let pages = [frames[0].paddr(), frames[1].paddr(), frames[2].paddr()];
+    let hint = if kernel_range.start.as_usize() == 0 {
+        VirtAddr::from_usize(1usize << 30)
+    } else {
+        kernel_range.start + (kernel_range.size() / 2 / PAGE_SIZE) * PAGE_SIZE
+    };
+    // Three pages always contain one 8 KiB-aligned pair, because
+    // `map_kernel_pages` only promises 4 KiB alignment.
+    let reserved = map_kernel_pages(hint, &pages, flags)
+        .expect("failed to reserve the paired-TLB test window");
+    let even_va = if reserved.as_usize() % (2 * PAGE_SIZE) == 0 {
+        reserved
+    } else {
+        reserved + PAGE_SIZE
+    };
+    let odd_va = even_va + PAGE_SIZE;
+    let even_frame = if even_va == reserved {
+        &frames[0]
+    } else {
+        &frames[1]
+    };
+    even_frame.write(EVEN_PAGE_VALUE);
+    // The odd slot is republished with an independent frame, so a stale
+    // half-entry resolves to observable wrong data instead of the same
+    // physical page.
+    let stale_frame = if even_va == reserved {
+        &frames[1]
+    } else {
+        &frames[2]
+    };
+    stale_frame.write(STALE_ODD_PAGE_VALUE);
+    fresh_frame.write(FRESH_ODD_PAGE_VALUE);
+
+    // Leave the odd half unmapped, so the remote CPU caches `(even valid,
+    // odd invalid)` when it reads the even page.
+    unmap_kernel_range(odd_va, PAGE_SIZE).expect("failed to release the odd test page");
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let remote_phase = Arc::clone(&phase);
+    let even_addr = even_va.as_usize();
+    let odd_addr = odd_va.as_usize();
+    let remote = thread::spawn(move || {
+        pin_current_to_cpu(remote_cpu);
+        let even_pointer = even_addr as *mut u8;
+        // SAFETY: the controller keeps `even_va` mapped for the whole test.
+        assert_eq!(unsafe { even_pointer.read_volatile() }, EVEN_PAGE_VALUE);
+        remote_phase.store(1, Ordering::Release);
+
+        wait_for_phase(&remote_phase, 2);
+        let odd_pointer = odd_addr as *mut u8;
+        // SAFETY: the controller published `odd_va` before phase 2 and keeps
+        // it mapped until the remote task has stopped using it.
+        assert_eq!(
+            unsafe { odd_pointer.read_volatile() },
+            FRESH_ODD_PAGE_VALUE,
+            "the remote CPU still resolves the odd page through its cached TLB pair"
+        );
+        unsafe { odd_pointer.write_volatile(ODD_PAGE_VALUE) };
+        assert_eq!(unsafe { odd_pointer.read_volatile() }, ODD_PAGE_VALUE);
+        remote_phase.store(3, Ordering::Release);
+    });
+
+    wait_for_phase(&phase, 1);
+    let published = map_kernel_pages(odd_va, &[fresh_frame.paddr()], flags)
+        .expect("failed to publish the odd test page");
+    assert_eq!(
+        published, odd_va,
+        "the odd page must be published into the cached TLB pair"
+    );
+    phase.store(2, Ordering::Release);
+
+    wait_for_phase(&phase, 3);
+    remote
+        .join()
+        .expect("remote paired-TLB observer must exit cleanly");
+    for offset in [0, PAGE_SIZE, 2 * PAGE_SIZE] {
+        unmap_kernel_range(reserved + offset, PAGE_SIZE)
+            .expect("failed to release the paired-TLB test window");
+    }
+    println!("memtest: LoongArch paired TLB odd page publish OK");
 }

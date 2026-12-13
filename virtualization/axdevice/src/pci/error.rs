@@ -38,6 +38,9 @@ pub enum PciError {
     /// A function's command snapshot revision cannot advance without wrapping.
     #[error("PCI command snapshot revision exhausted")]
     CommandRevisionExhausted,
+    /// A function's BAR relocation revision cannot advance without wrapping.
+    #[error("PCI BAR relocation revision exhausted")]
+    BarRevisionExhausted,
     /// A platform-owned config byte conflicts with core-owned state.
     #[error("invalid PCI config patch at {offset:#x}: {detail}")]
     InvalidConfigPatch {
@@ -86,6 +89,18 @@ pub enum PciError {
     #[error("PCI function {function} endpoint binding initialization is in progress")]
     BindingInProgress {
         /// Function whose binding is being initialized.
+        function: String,
+    },
+    /// A fallible root-owned config transition is awaiting endpoint approval.
+    #[error("PCI function {function} already has a configuration transition in progress")]
+    ConfigTransitionInProgress {
+        /// Function whose conflicting config access was rejected.
+        function: String,
+    },
+    /// A config transition no longer matches its root-owned reservation.
+    #[error("PCI function {function} configuration transition was invalidated")]
+    ConfigTransitionExpired {
+        /// Function whose transition could no longer be committed.
         function: String,
     },
     /// A binding reservation no longer owns a pending root publication.

@@ -32,7 +32,7 @@ use ax_runtime::hal::paging::MappingFlags;
 use axfs_ng_vfs::FileRangeOperation;
 use axpoll::{IoEvents, Pollable};
 
-use super::{File, FileLike, IoDst, IoSrc, Kstat, get_file_like};
+use super::{File, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
     mm::{
@@ -500,6 +500,10 @@ pub(crate) fn prepare_aspace_replace_deltas(
 }
 
 impl FileLike for Memfd {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.inner.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.inner.validate_write_access()
     }
@@ -622,6 +626,14 @@ impl FileLike for Memfd {
 
     fn set_nonblocking(&self, non_blocking: bool) -> StarryResult {
         self.inner.set_nonblocking(non_blocking)
+    }
+
+    fn owner(&self) -> StarryResult<i32> {
+        self.inner.owner()
+    }
+
+    fn set_owner(&self, owner: i32) -> StarryResult {
+        self.inner.set_owner(owner)
     }
 
     fn from_fd(fd: core::ffi::c_int) -> StarryResult<Arc<Self>>

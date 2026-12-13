@@ -1,83 +1,102 @@
-//! Pre-EBS setup and post-EBS transaction adapter. Contains no application policy.
-use core::{
-    ffi::c_void,
-    mem::size_of,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+//! LoongArch firmware record setup and terminal architecture operations.
+use core::{ffi::c_void, mem::size_of, ptr::NonNull};
 
-use uefi::{
-    Handle, Status,
-    boot::{self, MemoryType},
-    proto::loaded_image::LoadedImage,
-};
+use uefi::{Handle, Status, boot::MemoryType, proto::loaded_image::LoadedImage};
+use uefi_raw::table::system::SystemTable;
 
 use super::{normalize_system_table, physical_alias};
 use crate::{
     ArchTrait,
     arch::Arch,
-    boot_resources::{self, Allocation, PhysicalRange},
+    boot_cell::BootCell,
+    boot_resources::{self, PhysicalRange},
+    efi_stub::boot_services::FirmwareBootContext,
     handoff::{
-        ExecutionSnapshot, HandoffError, HandoffSpec,
-        protocol::{HandoffRecord, memory_kind::RECLAIMABLE},
+        ExecutionSnapshot, HandoffError, HandoffGuard,
+        protocol::{HANDOFF_GUID, HandoffRecord, memory_kind::RECLAIMABLE},
         received::loongarch64 as inherited,
-        transaction::Transaction,
     },
 };
 
-static TABLE: AtomicUsize = AtomicUsize::new(0);
-static SYSTEM_TABLE: AtomicUsize = AtomicUsize::new(0);
-static IMAGE_START: AtomicUsize = AtomicUsize::new(0);
-static IMAGE_END: AtomicUsize = AtomicUsize::new(0);
+struct HandoffContext {
+    table: usize,
+    system_table: usize,
+    image_handle: usize,
+    image: PhysicalRange,
+}
 
-pub(super) fn prepare_context(system_table: *const c_void, inherited_handoff: bool) {
-    SYSTEM_TABLE.store(system_table as usize, Ordering::Release);
-    let (table, start, end) = if inherited_handoff {
-        let payload = inherited::inherited_payload().expect("missing inherited handoff");
-        (
-            Arch::virt_to_phys(inherited::inherited_table().unwrap() as *const u8),
-            payload.image.start as usize,
-            payload.image.end().unwrap() as usize,
-        )
-    } else {
-        let loaded = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle())
-            .expect("missing EFI image");
-        let (base, len) = loaded.info();
-        let start = physical_alias(base as usize).expect("invalid EFI image physical alias");
-        let end = start
-            .checked_add(usize::try_from(len).expect("image size overflows"))
-            .expect("image range overflows");
-        drop(loaded);
-        let records = boot_resources::snapshots();
-        assert!(
-            !records.iter().any(|r| r
-                .range
-                .overlaps(PhysicalRange::new(start as u64, (end - start) as u64))),
-            "boot resource overlaps current image"
-        );
-        let allocation = boot::allocate_pool(
+static CONTEXT: BootCell<Option<HandoffContext>> = BootCell::new(None);
+
+pub(super) fn prepare_inherited(system: NonNull<SystemTable>, image: Handle) {
+    let payload = inherited::inherited_payload().expect("missing inherited handoff");
+    let table = Arch::virt_to_phys(inherited::inherited_table().unwrap() as *const u8);
+    retain_context(system, image, table, payload.image);
+}
+
+pub(in crate::efi_stub) fn prepare_firmware(
+    system: NonNull<SystemTable>,
+    boot: &FirmwareBootContext,
+) {
+    let loaded = boot
+        .open_protocol_exclusive::<LoadedImage>(boot.image_handle())
+        .expect("missing EFI image");
+    let (base, len) = loaded.info();
+    let start = physical_alias(base as usize).expect("invalid EFI image physical alias");
+    let end = start
+        .checked_add(usize::try_from(len).expect("image size overflows"))
+        .expect("image range overflows");
+    drop(loaded);
+    // SAFETY: the boot CPU still owns the prepared arena.
+    let records = unsafe { boot_resources::boot_snapshots() };
+    assert!(
+        !records.iter().any(|r| r
+            .range
+            .overlaps(PhysicalRange::new(start as u64, (end - start) as u64))),
+        "boot resource overlaps current image"
+    );
+    let allocation = boot
+        .allocate_pool(
             MemoryType::RUNTIME_SERVICES_DATA,
             size_of::<HandoffRecord>(),
         )
         .expect("failed to allocate EFI handoff record");
-        let table =
-            physical_alias(allocation.as_ptr() as usize).expect("invalid EFI handoff alias");
-        // SAFETY: exclusive pool allocation; configuration table stays allocated until reset.
-        unsafe {
-            map(table)
-                .cast::<HandoffRecord>()
-                .write(HandoffRecord::empty());
-            if let Err(error) =
-                boot::install_configuration_table(&inherited::HANDOFF_GUID, table as *mut c_void)
-            {
-                boot::free_pool(allocation).expect("failed to release unpublished handoff table");
-                panic!("failed to install EFI handoff table: {error:?}");
-            }
+    let table = physical_alias(allocation.as_ptr() as usize).expect("invalid EFI handoff alias");
+    // SAFETY: exclusive pool allocation; configuration table stays allocated until reset.
+    unsafe {
+        map(table)
+            .cast::<HandoffRecord>()
+            .write(HandoffRecord::empty());
+        if let Err(error) = boot.install_configuration_table(&HANDOFF_GUID, table as *mut c_void) {
+            boot.free_pool(allocation)
+                .expect("failed to release unpublished handoff table");
+            panic!("failed to install EFI handoff table: {error:?}");
         }
-        (table, start, end)
-    };
-    TABLE.store(table, Ordering::Release);
-    IMAGE_START.store(start, Ordering::Release);
-    IMAGE_END.store(end, Ordering::Release);
+    }
+    retain_context(
+        system,
+        boot.image_handle(),
+        table,
+        PhysicalRange::new(start as u64, (end - start) as u64),
+    );
+}
+
+fn retain_context(
+    system: NonNull<SystemTable>,
+    handle: Handle,
+    table: usize,
+    image: PhysicalRange,
+) {
+    // SAFETY: the boot CPU installs this context before any consumers can run.
+    unsafe {
+        CONTEXT.update(|slot| {
+            *slot = Some(HandoffContext {
+                table,
+                system_table: system.as_ptr() as usize,
+                image_handle: handle.as_ptr() as usize,
+                image,
+            });
+        });
+    }
 }
 
 fn map(physical: usize) -> *mut u8 {
@@ -87,205 +106,139 @@ fn map(physical: usize) -> *mut u8 {
         physical as *mut u8
     }
 }
+/// Physical span of the currently executing EFI image.
 pub fn current_image() -> Option<PhysicalRange> {
-    let start = IMAGE_START.load(Ordering::Acquire);
-    let end = IMAGE_END.load(Ordering::Acquire);
-    (start < end).then_some(PhysicalRange::new(start as u64, (end - start) as u64))
+    CONTEXT
+        .as_ref()
+        .map(|context| context.image)
+        .filter(|image| image.len != 0)
 }
+/// Synchronizes instruction fetch after writing executable code.
 pub fn flush_instruction_cache() {
     ax_cpu::cache::flush_icache_all();
 }
 
-/// Owns a published transaction and the optional archive reservation. The caller
-/// separately retains the target image allocation until the invocation completes.
-pub struct PreparedHandoff {
-    record: alloc::boxed::Box<HandoffRecord>,
-    published: bool,
-    _archive: Option<Allocation>,
-    _transaction: Transaction,
+// The slot was installed during EFI boot and is retained across handoffs.
+fn record_slot() -> Option<NonNull<HandoffRecord>> {
+    let table = CONTEXT.as_ref()?.table;
+    if table == 0 {
+        return None;
+    }
+    NonNull::new(map(table).cast())
 }
-impl PreparedHandoff {
-    pub fn prepare(
-        spec: HandoffSpec<'_>,
-        archive: Option<Allocation>,
+
+/// Translates a LoongArch physical address or direct-mapped alias.
+pub fn physical_address(address: usize) -> Option<usize> {
+    physical_alias(address)
+}
+
+/// The published record retained until the next EFI image takes over or returns.
+pub struct SealedHandoff<G> {
+    slot: NonNull<HandoffRecord>,
+    image: PhysicalRange,
+    _guard: HandoffGuard<G>,
+}
+
+impl<G> SealedHandoff<G> {
+    /// Completes and publishes the outgoing record without allocating.
+    ///
+    /// # Safety
+    /// Other CPUs, tasks, interrupts and devices capable of accessing the
+    /// record or changing the memory map must be stopped. The execution
+    /// snapshot must cover all backing that stays live until takeover. The
+    /// supplied guard must also retain any archive referenced by the record.
+    /// If supplied, `reclaimed_archive` must be the complete pages from this
+    /// image's boot archive already returned to its general allocator.
+    pub unsafe fn publish(
+        record: &mut HandoffRecord,
+        execution: &ExecutionSnapshot,
+        reclaimed_archive: Option<PhysicalRange>,
+        guard: HandoffGuard<G>,
     ) -> Result<Self, HandoffError> {
-        spec.validate()?;
-        let current = current_image().ok_or(HandoffError::Unavailable)?;
-        if current.overlaps(spec.image) {
-            return Err(HandoffError::InvalidTarget);
-        }
-        let table = TABLE.load(Ordering::Acquire);
-        if table == 0 {
-            return Err(HandoffError::Unavailable);
-        }
-        let transaction = Transaction::begin()?;
-        // Rebind after the transaction so error paths also release the archive
-        // before relinquishing exclusive publication ownership.
-        let archive = archive;
-        let next = Self::build_record(spec, archive.as_ref())?;
+        let slot = record_slot().ok_or(HandoffError::Unavailable)?;
+        project_memory_map(record, execution, reclaimed_archive)?;
+        record.validate()?;
+        // SAFETY: the live firmware slot is exclusively owned by the guard and
+        // the caller has stopped all concurrent access.
+        unsafe { slot.write(*record) };
         Ok(Self {
-            record: allocate_record(next)?,
-            published: false,
-            _archive: archive,
-            _transaction: transaction,
+            slot,
+            image: record.image,
+            _guard: guard,
         })
     }
 
-    /// Publishes the final snapshot after all runtime producers have stopped.
-    /// Does not allocate or call firmware services.
+    /// Invokes the next image with the saved EFI calling context.
     ///
     /// # Safety
-    /// The caller must stop all other CPUs, DMA, tasks and IRQs. `context` must
-    /// cover every table frame and stack/TLS backing still reachable by entry.
-    /// Only the target's irreversible context takeover permits their release.
-    pub unsafe fn seal(
-        mut self,
-        context: &ExecutionSnapshot,
-    ) -> Result<SealedHandoff, HandoffError> {
-        let mut map = inherited::export_map()?;
-        for range in context.ranges() {
-            map.assign(*range, RECLAIMABLE)?;
-        }
-        self.record.memory_map = map.regions;
-        self.record.memory_map_len = map.len as u32;
-        self.record.validate()?;
-        // SAFETY: the unique transaction and terminal runtime exclusion prevent
-        // concurrent access. The receiver copies this before reclaiming anything.
-        unsafe {
-            map_table().write(*self.record);
-        }
-        self.published = true;
-        Ok(SealedHandoff(self))
-    }
-    fn build_record(
-        spec: HandoffSpec<'_>,
-        archive: Option<&Allocation>,
-    ) -> Result<HandoffRecord, HandoffError> {
-        let mut next = HandoffRecord::empty();
-        next.image = spec.image;
-        next.caller_image = current_image().ok_or(HandoffError::Unavailable)?;
-        if let Some(cmdline) = spec.cmdline {
-            next.set_cmdline(cmdline)?;
-        }
-        if let Some(metadata) = spec.metadata {
-            next.set_metadata(metadata)?;
-        }
-        next.resources = boot_resources::snapshots();
-        next.resource_count = next.resources.iter().take_while(|r| r.id != 0).count() as u32;
-        if let Some(bytes) = spec.initramfs.filter(|bytes| !bytes.is_empty()) {
-            let range = archive.ok_or(HandoffError::Unavailable)?.range();
-            if range.len < bytes.len() as u64 || range.overlaps(spec.image) {
-                return Err(HandoffError::InvalidTarget);
-            }
-            let source =
-                physical_alias(bytes.as_ptr() as usize).ok_or(HandoffError::InvalidTarget)?;
-            if range.overlaps(PhysicalRange::new(source as u64, bytes.len() as u64)) {
-                return Err(HandoffError::InvalidTarget);
-            }
-            // SAFETY: archive is an exclusive live allocation, checked above, and
-            // the source is a separate borrowed upload. No firmware call occurs.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    map(range.start as usize),
-                    bytes.len(),
-                );
-            }
-            next.archive = PhysicalRange::new(range.start, bytes.len() as u64);
-        }
-        let live = boot_resources::live_snapshots();
-        for range in core::iter::once(next.image)
-            .chain((next.archive.len != 0).then_some(next.archive))
-            .chain(spec.preserve.iter().copied())
-        {
-            let allocation = *live
-                .iter()
-                .find(|a| a.resource_id != 0 && a.range.contains(range))
-                .ok_or(HandoffError::InvalidTarget)?;
-            if !next.allocations[..next.allocation_count as usize].contains(&allocation) {
-                let index = next.allocation_count as usize;
-                if index == next.allocations.len() {
-                    return Err(HandoffError::InvalidProtocol);
-                }
-                // The full allocation, including target alignment padding, stays live.
-                next.allocations[index] = allocation;
-                next.allocation_count += 1;
-            }
-        }
-        Ok(next)
-    }
-}
-
-/// A published transaction which can enter the validated target.
-pub struct SealedHandoff(PreparedHandoff);
-impl SealedHandoff {
-    /// Calls the target's EFI entry with the inherited firmware context.
-    ///
-    /// # Safety
-    /// `entry` must identify executable code with the EFI ABI in the validated
-    /// target image. Its allocation must remain live throughout this call. The
-    /// caller must quiesce other CPUs, resource allocations and network/device
-    /// services, and finish persistent writes before transferring execution.
-    /// A returning entry must preserve the caller's stack, MMU mappings,
-    /// CPU-local state and interrupt mask. A kernel which has replaced that
-    /// execution context must not return through this EFI call frame.
+    /// The entry must be live EFI ABI code in the published image, with the
+    /// execution context still quiesced. Any returning target must preserve
+    /// the caller's stack, mappings, CPU-local state and interrupt mask.
     pub unsafe fn enter(&self, entry: u64) -> Result<(), HandoffError> {
-        let address = usize::try_from(entry).map_err(|_| HandoffError::InvalidTarget)?;
-        let physical = physical_alias(address).ok_or(HandoffError::InvalidTarget)? as u64;
-        if !self
-            .0
-            .record
-            .image
-            .contains(PhysicalRange::new(physical, 1))
-        {
-            return Err(HandoffError::InvalidTarget);
-        }
-        let handle = super::super::saved_image_handle().ok_or(HandoffError::Unavailable)?;
-        let system = SYSTEM_TABLE.load(Ordering::Acquire);
-        if system == 0 {
-            return Err(HandoffError::Unavailable);
-        }
-        flush_instruction_cache();
-        // SAFETY: the caller guarantees executable EFI code and its lifetime.
-        let entry: extern "efiapi" fn(Handle, *const c_void) -> Status =
-            unsafe { core::mem::transmute(address) };
-        let status = entry(handle, normalize_system_table(system as *const c_void));
-        if status == Status::SUCCESS {
-            Ok(())
-        } else {
-            Err(HandoffError::Firmware(status.0))
-        }
+        // SAFETY: the guard retains the publication and the caller guarantees
+        // the executable entry and the validity of both execution contexts.
+        unsafe { enter_efi(self.image, entry) }
     }
 }
-impl Drop for PreparedHandoff {
+
+impl<G> Drop for SealedHandoff<G> {
     fn drop(&mut self) {
-        if self.published {
-            // SAFETY: the returning entry retained the caller's context. The
-            // transaction still owns the table and no receiver runs concurrently.
-            unsafe {
-                map_table().write(HandoffRecord::empty());
-            }
-        }
+        // SAFETY: the caller retained its execution context and the publication
+        // remains exclusive until the guard drops after this destructor.
+        unsafe { self.slot.write(HandoffRecord::empty()) };
     }
 }
 
-fn map_table() -> *mut HandoffRecord {
-    map(TABLE.load(Ordering::Acquire)).cast()
+/// Projects the frozen LoongArch map into an outgoing record without allocating.
+///
+/// The execution snapshot identifies backing that remains live until target
+/// takeover. The archive range accounts for pages already returned to the
+/// current stage's general allocator.
+fn project_memory_map(
+    record: &mut HandoffRecord,
+    execution: &ExecutionSnapshot,
+    reclaimed_archive: Option<PhysicalRange>,
+) -> Result<(), HandoffError> {
+    let mut map = inherited::export_map(reclaimed_archive)?;
+    for range in execution.ranges() {
+        map.assign(*range, RECLAIMABLE)?;
+    }
+    record.memory_map = map.regions;
+    record.memory_map_len = map.len as u32;
+    Ok(())
 }
 
-fn allocate_record(
-    record: HandoffRecord,
-) -> Result<alloc::boxed::Box<HandoffRecord>, HandoffError> {
-    let layout = core::alloc::Layout::new::<HandoffRecord>();
-    // SAFETY: nonzero layout for one record. Null is checked before writing;
-    // Box receives the same allocation/layout and owns its eventual release.
-    let pointer = unsafe { alloc::alloc::alloc(layout) }.cast::<HandoffRecord>();
-    if pointer.is_null() {
-        return Err(crate::boot_resources::ResourceError::Capacity.into());
+/// Calls a validated EFI entry using the saved firmware context.
+///
+/// # Safety
+/// The entry must identify executable code with the EFI ABI in `image`.
+/// Its allocation and the published record must stay live during the call.
+/// The caller must stop other CPUs, allocations and device services before
+/// entry. If the target returns, it must preserve the caller's stack, mappings,
+/// CPU-local state and IRQ mask. A target that replaces this context cannot
+/// return through this call frame.
+unsafe fn enter_efi(image: PhysicalRange, entry: u64) -> Result<(), HandoffError> {
+    let address = usize::try_from(entry).map_err(|_| HandoffError::InvalidTarget)?;
+    let physical = physical_alias(address).ok_or(HandoffError::InvalidTarget)? as u64;
+    if !image.contains(PhysicalRange::new(physical, 1)) {
+        return Err(HandoffError::InvalidTarget);
     }
-    // SAFETY: the allocation is exclusive, suitably aligned and large enough.
-    unsafe {
-        pointer.write(record);
-        Ok(alloc::boxed::Box::from_raw(pointer))
+    let context = CONTEXT.as_ref().ok_or(HandoffError::Unavailable)?;
+    // SAFETY: the retained handle is the opaque ABI value received by EFI.
+    let handle = unsafe { Handle::from_ptr(context.image_handle as *mut c_void) }
+        .ok_or(HandoffError::Unavailable)?;
+    let system = context.system_table;
+    if system == 0 {
+        return Err(HandoffError::Unavailable);
+    }
+    flush_instruction_cache();
+    // SAFETY: the caller guarantees executable EFI code and its lifetime.
+    let entry: extern "efiapi" fn(Handle, *const c_void) -> Status =
+        unsafe { core::mem::transmute(address) };
+    let status = entry(handle, normalize_system_table(system as *const c_void));
+    if status == Status::SUCCESS {
+        Ok(())
+    } else {
+        Err(HandoffError::Firmware(status.0))
     }
 }

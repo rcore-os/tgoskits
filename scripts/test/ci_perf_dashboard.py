@@ -32,8 +32,8 @@ CHART_JS = "https://cdn.jsdelivr.net/npm/chart.js@4.4.9/dist/chart.umd.min.js"
 CHART_DESCRIPTIONS = {
     "axvisor": {
         "vcpu-perf": "AxVisor 中 ArceOS guest 的 vCPU 工作吞吐量。",
-        "ivc-bench/send": "AxVisor IVC 通道向 guest 发送数据的带宽。",
-        "ivc-bench/receive": "AxVisor IVC 通道从 guest 接收数据的带宽。",
+        "ivshmem-bench/send": "AxVisor IVSHMEM 通道向 guest 发送数据的带宽。",
+        "ivshmem-bench/receive": "AxVisor IVSHMEM 通道从 guest 接收数据的带宽。",
         "task-switch/avg_cycles": "AxVisor 任务切换的平均 CPU cycles。",
     },
     "starry": {
@@ -140,7 +140,7 @@ def collect_groups(
     history: list[dict[str, object]],
 ) -> dict[tuple[str, str], list[str]]:
     # The last path segment of a metric name is the series label; everything
-    # before it is the chart group (e.g. "ivc-bench/send" vs "ivc-bench/receive").
+    # before it is the chart group (e.g. "ivshmem-bench/send" vs "ivshmem-bench/receive").
     groups: dict[tuple[str, str], list[str]] = {}
     for entry in history:
         for metric in entry["metrics"]:

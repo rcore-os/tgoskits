@@ -13,10 +13,11 @@ use httpboot_protocol::{
 };
 use someboot::{
     boot_resources::PhysicalRange,
-    handoff::{HandoffSpec, PreparedHandoff},
+    handoff::{HandoffError, HandoffSpec, PreparedHandoff},
 };
 
 use super::elf_loader;
+use crate::handoff_lease::HandoffLease;
 
 pub struct BootServer {
     epoch: String,
@@ -28,8 +29,30 @@ pub struct BootServer {
 }
 
 pub struct BootExecution {
-    pub elf: elf_loader::LoadedElf,
-    pub handoff: PreparedHandoff,
+    handoff: PreparedHandoff<(elf_loader::LoadedElf, HandoffLease)>,
+    pub image: PhysicalRange,
+    pub entry: u64,
+}
+
+impl BootExecution {
+    pub(super) fn cancel(self) {
+        if let Err(error) = self.handoff.finish() {
+            let status = match error {
+                HandoffError::RollbackFailed(status) => status,
+                _ => uefi::Status::ABORTED.0,
+            };
+            super::reset_failed_handoff(status);
+        }
+    }
+
+    /// # Safety
+    /// Caller-controlled services must have stopped before entering the target.
+    pub(crate) unsafe fn enter(self) -> Result<(), HandoffError> {
+        // SAFETY: the validated image and publication lease are held by this value.
+        let result = unsafe { self.handoff.enter(self.entry) };
+        self.handoff.finish()?;
+        result
+    }
 }
 
 impl BootServer {
@@ -154,21 +177,33 @@ impl BootServer {
 fn load_execution(job: &BootJob) -> Result<BootExecution, DeviceOperationError> {
     let bytes = job.kernel().expect("prepare checked kernel presence");
     let elf = elf_loader::load_elf(bytes).map_err(|error| error.device_error())?;
-    let handoff = PreparedHandoff::prepare(
-        HandoffSpec {
-            preserve: &[],
-            image: PhysicalRange::new(elf.load_addr, elf.load_end - elf.load_addr),
-            cmdline: job.manifest().cmdline.as_deref(),
-            initramfs: job.initramfs(),
-            metadata: None,
-        },
-        None,
-    )
-    .map_err(|error| {
-        operation_error(
-            "handoff_prepare_failed",
-            format!("EFI handoff preparation failed: {error}"),
-        )
-    })?;
-    Ok(BootExecution { elf, handoff })
+    let image = PhysicalRange::new(elf.load_addr, elf.load_end - elf.load_addr);
+    let entry = elf.entry_point;
+    let handoff = HandoffLease::acquire(elf)
+        .and_then(|lease| {
+            PreparedHandoff::prepare(
+                HandoffSpec {
+                    preserve: &[],
+                    image,
+                    cmdline: job.manifest().cmdline.as_deref(),
+                    initramfs: job.initramfs(),
+                    metadata: None,
+                },
+                lease,
+            )
+        })
+        .map_err(|error| {
+            if let HandoffError::RollbackFailed(status) = error {
+                super::reset_failed_handoff(status);
+            }
+            operation_error(
+                "handoff_prepare_failed",
+                format!("EFI handoff preparation failed: {error}"),
+            )
+        })?;
+    Ok(BootExecution {
+        handoff,
+        image,
+        entry,
+    })
 }

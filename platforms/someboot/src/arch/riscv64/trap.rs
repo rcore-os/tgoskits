@@ -17,6 +17,8 @@ impl ax_cpu::trap::boot::BootTrapHandler for BootTrap {
             Arch::systimer_ack();
             return;
         }
-        panic!("Unhandled RISC-V boot trap: {exception:?}");
+        crate::entry::fatal_boot_exception(format_args!(
+            "Unhandled RISC-V boot trap: {exception:?}"
+        ));
     }
 }

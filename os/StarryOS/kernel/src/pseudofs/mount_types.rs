@@ -117,6 +117,10 @@ pub(super) fn register(
     Ok(())
 }
 
+pub(crate) fn mqueue_device() -> Option<u64> {
+    MQUEUE.get().map(Filesystem::anonymous_device)
+}
+
 #[cfg(any(feature = "ext4", feature = "fat"))]
 struct BlockMountType {
     kind: ax_fs_ng::BlockFilesystemType,

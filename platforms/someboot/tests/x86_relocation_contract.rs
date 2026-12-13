@@ -1,20 +1,19 @@
 #![cfg(target_arch = "x86_64")]
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, path::Path, process::Command};
 
+#[path = "support/efi_archive.rs"]
+mod efi_archive;
 #[path = "support/elf_image.rs"]
 pub mod elf_image;
 
+use efi_archive::EfiArchive;
 use elf_image::{ElfImage, MappingPermissions};
 
 const FIXTURE_LINK_BASE: u64 = 0xffff_ffff_8000_0000;
 
 #[test]
-fn raw_x86_entry_relocates_in_naked_pic_code_before_rust() {
+fn x86_boot_entries_preserve_relocation_and_stack_alignment() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let head = fs::read_to_string(manifest_dir.join("src/arch/x86_64/head.rs"))
         .expect("x86 head source must be readable");
@@ -62,16 +61,21 @@ fn raw_x86_entry_relocates_in_naked_pic_code_before_rust() {
         "the raw loader entry must be a physical load-base-relative trampoline"
     );
 
-    let archive = find_someboot_archive();
+    let archive = EfiArchive::build("x86_64-unknown-none", "boot-resources");
     let output = Command::new("objdump")
         .args(["-dr", "--disassemble=x86_64_raw_entry"])
-        .arg(&archive)
+        .arg(archive.path())
         .output()
-        .unwrap_or_else(|error| panic!("failed to disassemble {}: {error}", archive.display()));
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to disassemble {}: {error}",
+                archive.path().display()
+            )
+        });
     assert!(
         output.status.success(),
         "objdump failed for {}: {}",
-        archive.display(),
+        archive.path().display(),
         String::from_utf8_lossy(&output.stderr)
     );
     let disassembly = String::from_utf8(output.stdout).expect("objdump output must be UTF-8");
@@ -88,7 +92,50 @@ fn raw_x86_entry_relocates_in_naked_pic_code_before_rust() {
         "compiled raw trampoline must not contain a call instruction:\n{disassembly}"
     );
 
-    verify_three_runtime_load_biases(&archive);
+    verify_secondary_entry_stack(archive.path());
+    verify_three_runtime_load_biases(archive.path());
+}
+
+fn verify_secondary_entry_stack(archive: &Path) {
+    let disassembly = run_output(
+        Command::new("objdump")
+            .args([
+                "-d",
+                "--no-show-raw-insn",
+                "--disassemble=__x86_ap_long_mode",
+            ])
+            .arg(archive),
+        "disassemble the x86 secondary trampoline",
+    );
+    let (_, body) = disassembly
+        .split_once("<__x86_ap_long_mode>:\n")
+        .expect("the compiled archive must contain the secondary trampoline");
+    let body = body.split_once("\n\n").map_or(body, |(body, _)| body);
+    let mut instructions = body.lines().map_while(|line| {
+        let (_, instruction) = line.split_once(':')?;
+        Some(instruction.split_whitespace().collect::<Vec<_>>())
+    });
+    assert!(
+        instructions.any(|instruction| {
+            matches!(instruction.as_slice(), ["mov", operands, ..] if operands.ends_with(",%rsp"))
+        }),
+        "the secondary trampoline must install its boot stack:\n{body}"
+    );
+    // A tail jump does not push the return slot that a SysV C entry expects.
+    let mut previous = Vec::new();
+    for instruction in instructions {
+        if instruction == ["jmp", "*%rax"] {
+            assert_eq!(
+                previous,
+                ["push", "$0x0"],
+                "the C entry must receive an 8-byte return slot below the aligned stack \
+                 top:\n{body}"
+            );
+            return;
+        }
+        previous = instruction;
+    }
+    panic!("the secondary trampoline must jump to the C entry:\n{body}");
 }
 
 fn verify_three_runtime_load_biases(archive: &Path) {
@@ -106,9 +153,12 @@ fn verify_three_runtime_load_biases(archive: &Path) {
     run_checked(
         Command::new("objcopy")
             .arg("--remove-relocations=.head.text.000.header")
+            // The raw entry and Rust entry may share a codegen unit. Keep
+            // the trampoline's relocation but let it resolve to the test stub.
+            .arg("--weaken-symbol=kernel_entry")
             .arg(&full_object)
             .arg(&fixture_object),
-        "remove non-executed image-header relocations from the loader fixture",
+        "prepare the loader fixture object for the test entry stub",
     );
 
     let stub_source = temp.join("fixture.S");
@@ -124,11 +174,6 @@ kernel_entry:
         cmp %rdx, %rax
         sete %al
         movzbq %al, %rax
-        ret
-
-        .globl __x86_64_efi_pe_entry
-        .type __x86_64_efi_pe_entry,@function
-__x86_64_efi_pe_entry:
         ret
 
         .section .data.fixture,"aw",@progbits
@@ -309,58 +354,6 @@ fn run_output(command: &mut Command, operation: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("tool output must be UTF-8")
-}
-
-fn find_someboot_archive() -> PathBuf {
-    let executable = std::env::current_exe().expect("test executable path must be available");
-    let deps = executable
-        .ancestors()
-        .find(|path| {
-            path.file_name()
-                .is_some_and(|name| name == "debug" || name == "release")
-        })
-        .expect("test executable must live in a Cargo profile directory");
-    // Cargo may put each crate in build/<package>/<hash>/out instead of deps.
-    let mut directories = vec![deps.to_path_buf()];
-    let mut candidates = Vec::new();
-    while let Some(directory) = directories.pop() {
-        for entry in fs::read_dir(directory).expect("read Cargo artifact directory") {
-            let entry = entry.expect("read Cargo artifact entry");
-            let path = entry.path();
-            if entry.file_type().expect("read artifact type").is_dir() {
-                directories.push(path);
-            } else if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("libsomeboot-") && name.ends_with(".rlib"))
-            {
-                candidates.push(path);
-            }
-        }
-    }
-    candidates.sort_by_key(|path| {
-        path.metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-    });
-    candidates
-        .into_iter()
-        .rev()
-        .find(|archive| {
-            Command::new("nm")
-                .arg(archive)
-                .output()
-                .is_ok_and(|output| {
-                    output.status.success()
-                        && String::from_utf8_lossy(&output.stdout).contains("x86_64_raw_entry")
-                })
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "no someboot archive with raw x86 entry found in {}",
-                deps.display()
-            )
-        })
 }
 
 fn function_body<'source>(source: &'source str, signature: &str) -> &'source str {

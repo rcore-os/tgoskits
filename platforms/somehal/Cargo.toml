@@ -21,9 +21,14 @@ features = ["uspace"]
 name = "loongarch64-runtime"
 target = "loongarch64-unknown-none-softfloat"
 
+[[package.metadata.clippy.configurations]]
+name = "riscv64-runtime"
+target = "riscv64gc-unknown-none-elf"
+features = ["uspace"]
+
 [features]
-efi = ["someboot/efi"]
-efi-handoff = ["someboot/efi-handoff"]
+efi = ["someboot/efi", "someboot/boot-resources"]
+efi-handoff = ["efi", "someboot/efi-handoff"]
 hv = ["mmu", "someboot/hv"]
 mmu = ["someboot/mmu"]
 thead-mae = ["someboot/thead-mae"]
@@ -35,6 +40,7 @@ uspace = ["mmu", "someboot/uspace"]
 
 [dependencies]
 ax-cpu.workspace = true
+ax-lazyinit.workspace = true
 anyhow = {workspace = true}
 ax-sync = { workspace = true }
 ax-percpu.workspace = true
@@ -42,6 +48,7 @@ cpu-local.workspace = true
 irq-framework = { workspace = true }
 page-table-generic = {workspace = true}
 rdif-intc.workspace = true
+rdif-serial.workspace = true
 rdif-msi.workspace = true
 rdrive = {workspace = true}
 someboot = {workspace = true}
@@ -59,6 +66,7 @@ arm-gic-driver = {workspace = true, features = ["rdif"]}
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 ax-riscv-plic = { workspace = true }
+riscv-aia-driver.workspace = true
 riscv.workspace = true
 sbi-rt = { workspace = true, features = ["legacy"] }
 
@@ -66,9 +74,14 @@ sbi-rt = { workspace = true, features = ["legacy"] }
 loongArch64 = "0.2"
 loongarch-intc-driver = { workspace = true, features = ["rdif"] }
 
+[target.'cfg(any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "x86_64"))'.dependencies]
+uefi.workspace = true
+
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-ax-lazyinit.workspace = true
+x86.workspace = true
 x86-apic-driver = { workspace = true, features = ["rdif"] }
 
 [dev-dependencies]
+riscv-aia-driver.workspace = true
+ax-crate-interface.workspace = true
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }

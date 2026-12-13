@@ -64,6 +64,29 @@ fn started_parts(uart: Pl011) -> SerialParts<Pl011, Pl011Irq, Pl011EmergencyTx> 
 }
 
 #[test]
+fn runtime_can_restart_after_stopping_with_tx_in_flight() {
+    let (mut regs, uart) = pl011_with_registers();
+    let mut parts = started_parts(uart);
+    let config = Config::new().baudrate(115_200);
+    assert_eq!(parts.control.write_tx(b"pending"), 7);
+    write_test_reg(&mut regs, 0x018, UARTFR::BUSY::SET.value);
+    regs.uartimsc.set(UARTIS::TX::SET.value);
+
+    parts.control.shutdown();
+
+    assert_eq!(regs.uartimsc.get(), 0);
+    // Model pending hardware TX completing only while both enables are set.
+    let cr = regs.uartcr.extract();
+    if cr.is_set(UARTCR::UARTEN) && cr.is_set(UARTCR::TXE) {
+        write_test_reg(&mut regs, 0x018, UARTFR::TXFE::SET.value);
+    }
+    parts.control.startup(&config).unwrap();
+    assert!(!cr.is_set(UARTCR::RXE));
+    assert!(regs.uartcr.is_set(UARTCR::RXE));
+    assert_eq!(parts.control.write_tx(b"restarted"), 9);
+}
+
+#[test]
 fn runtime_discard_tx_is_non_destructive_when_unsupported() {
     let (regs, mut uart) = pl011_with_registers();
     regs.uartcr

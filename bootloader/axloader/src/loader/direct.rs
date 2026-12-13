@@ -8,8 +8,8 @@ use core::ptr;
 use axloader::{
     boot_job::operation_error,
     http_control::{
-        MAX_HEADER_BYTES, Route, commit_after_successful_write, error_status, operation_error_json,
-        parse_head, qemu_202_write_failure, route, validate_body_length, validate_request_protocol,
+        MAX_HEADER_BYTES, Route, error_status, operation_error_json, parse_head,
+        qemu_202_write_failure, route, validate_body_length, validate_request_protocol,
     },
     integrity::decode_sha256,
     ota::OtaController,
@@ -929,14 +929,16 @@ impl<'a> Connection<'a> {
         if let Route::BootJobStart { id } = selected_route {
             match boot_server.prepare(id, head.header("x-serial-binding")) {
                 Ok(execution) => {
-                    let action = Action::Boot(Box::new(execution));
-                    let injected_error =
-                        qemu_202_write_failure(id).then_some(injected_202_write_error);
-                    return commit_after_successful_write(
-                        || self.reply("202 Accepted", br#"{"phase":"ready_to_handoff"}"#),
-                        action,
-                        injected_error,
-                    );
+                    let written = if qemu_202_write_failure(id) {
+                        Err(injected_202_write_error())
+                    } else {
+                        self.reply("202 Accepted", br#"{"phase":"ready_to_handoff"}"#)
+                    };
+                    if let Err(error) = written {
+                        execution.cancel();
+                        return Err(error);
+                    }
+                    return Ok(Action::Boot(Box::new(execution)));
                 }
                 Err(error) => {
                     self.reply_error(&error)?;

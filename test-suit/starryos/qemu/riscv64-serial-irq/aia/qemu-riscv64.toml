@@ -1,0 +1,59 @@
+args = [
+    "-machine", "virt,aia=aplic-imsic",
+    "-m", "512M",
+    "-cpu", "rv64",
+    "-smp", "4",
+    "-display", "none",
+    "-serial", "mon:stdio",
+    "-device", "virtio-blk-device,drive=uart-root",
+    "-drive", "id=uart-root,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
+]
+uefi = false
+to_bin = true
+cmdline = "earlycon=uart8250,mmio,0x10000000"
+timeout = 120
+fail_regex = [
+    '(?i)\bpanic(?:ked)?\b',
+    '(?m)^lockdep fatal violation\s*$',
+    'EARLY_UART_(INIT|RELOCATION)_FAILED',
+    '(?m)^STARRY_UART_IRQ_FAILED',
+]
+
+[[shell_check_steps]]
+success_regex = ['RISC-V IMSIC registered:.*target_by_cpu=\[\d+, \d+, \d+, \d+\]']
+
+[[shell_check_steps]]
+success_regex = ['RISC-V APLIC registered:.*usable_ids=[1-9]\d*']
+
+[[shell_check_steps]]
+success_regex = ['serial runtime NS16550 UART ready:.*cells: \[10, 4\].*polling=false']
+
+[[shell_check_steps]]
+success_regex = ['runtime console active: serial0, ttyS0']
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/check-uart-irq.sh"
+
+# ostool appends a newline to each write. The first four writes are 2–3 bytes each.
+[[shell_check_steps]]
+shell_prefix = "STARRY_UART_IRQ_READY_1"
+shell_cmd = "K"
+
+[[shell_check_steps]]
+shell_prefix = "STARRY_UART_IRQ_READY_2"
+shell_cmd = "m7"
+
+[[shell_check_steps]]
+shell_prefix = "STARRY_UART_IRQ_READY_3"
+shell_cmd = "R"
+
+[[shell_check_steps]]
+shell_prefix = "STARRY_UART_IRQ_READY_4"
+shell_cmd = "x2"
+
+# A longer stream spans several UART FIFO fills.
+[[shell_check_steps]]
+shell_prefix = "STARRY_UART_IRQ_READY_5"
+shell_cmd = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-9876543210zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA-a0b1c2d3e4f5g6h7i8j9kAlBmCnDoEpFqGrHsItJuKvLwMxNyOzPQRSTUVWXY"
+success_regex = ['(?m)^STARRY_UART_IRQ_PASSED\s*$']
