@@ -388,3 +388,9 @@ lwprintf-rs = { path = "vendor/lwprintf-rs" }
 acpi = { path = "vendor/acpi" }
 # static-keys 0.8.2 只有 riscv64 后端，本地补 riscv32（4 字节跳转表）。
 static-keys = { path = "vendor/static-keys" }
+# kprobe 0.6.0 只列了 64 位后端，且 retprobe 用 AtomicU64；本地补 riscv32 分支。
+kprobe = { path = "vendor/kprobe" }
+# kbpf-basic 0.6.0 的 ringbuf 用 AtomicU64；本地改用 portable-atomic。
+kbpf-basic = { path = "vendor/kbpf-basic" }
+# kmod-loader 0.3.1 没有 riscv32 后端；本地先复用 riscv64 定义（ELF32 支持待补）。
+kmod-loader = { path = "vendor/kmod-loader" }

@@ -14,6 +14,7 @@
 //! object with a wait-queue lifecycle. Reinterpreting those bytes as a spin
 //! lock or allocating a sidecar would not preserve Linux mutex semantics.
 
+#[allow(unused_imports)]
 use core::{
     ffi::c_ulong,
     mem::{align_of, size_of},

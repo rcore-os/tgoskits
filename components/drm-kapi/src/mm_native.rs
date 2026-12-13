@@ -634,7 +634,7 @@ impl Subscriber for IntervalSubscriber {
     fn seq(&self) -> u64 {
         // SAFETY: `self.notifier` points to an active, aligned `MmuIntervalNotifier` whose
         // `invalidate_seq` is read with volatile semantics to sample sequence updates concurrently.
-        unsafe { ptr::addr_of!((*self.notifier).invalidate_seq).read_volatile() }
+        unsafe { ptr::addr_of!((*self.notifier).invalidate_seq).read_volatile() as u64 }
     }
 
     fn set_seq(&self, seq: u64) {
@@ -738,9 +738,9 @@ pub unsafe extern "C" fn unmap_mapping_range(
                 continue;
             }
 
-            let file_start = area.vm_pgoff.saturating_mul(page_size);
-            let address_start = area.vm_start;
-            let vma_len = area.vm_end.saturating_sub(area.vm_start);
+            let file_start = (area.vm_pgoff as u64).saturating_mul(page_size);
+            let address_start = area.vm_start as u64;
+            let vma_len = area.vm_end.saturating_sub(area.vm_start) as u64;
             let file_end = file_start.saturating_add(vma_len);
             let first = core::cmp::max(file_start, hole_start);
             let last = core::cmp::min(file_end, hole_end);

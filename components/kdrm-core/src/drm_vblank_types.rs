@@ -77,53 +77,101 @@ pub struct DrmVblankCrtc {
     pub vblank_timer: DrmVblankCrtcTimer,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPendingVblankEventEvent>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPendingVblankEvent>() == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPendingEvent>() == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, pipe) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, sequence) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, event) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVblankCrtcConfig>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcConfig, offdelay_ms) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcConfig, disable_immediate) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVblankCrtcTimer>() == 104);
 const _: () = assert!(align_of::<DrmVblankCrtcTimer>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcTimer, timer) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Hrtimer>() == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcTimer, interval_lock) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Spinlock>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcTimer, interval) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcTimer, crtc) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVblankCrtc>() == 416);
 const _: () = assert!(align_of::<DrmVblankCrtc>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, dev) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, queue) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<WaitQueueHead>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, disable_timer) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<TimerList>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, seqlock) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Seqlock>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, count) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<AtomicT64>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, time) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, refcount) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<AtomicT>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, last) == 100);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, max_vblank_count) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, inmodeset) == 108);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, pipe) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, framedur_ns) == 116);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, linedur_ns) == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, hwmode) == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmDisplayMode>() == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, config) == 248);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVblankCrtcConfig>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, enabled) == 256);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, worker) == 264);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, pending_work) == 272);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, work_wait_queue) == 288);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<WaitQueueHead>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtc, vblank_timer) == 312);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVblankCrtcTimer>() == 104);

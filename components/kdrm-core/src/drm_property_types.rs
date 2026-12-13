@@ -51,37 +51,69 @@ pub struct DrmPropEnumList {
     pub name: *mut c_char,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPropertyEnum>() == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyEnum, value) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyEnum, head) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyEnum, name) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[c_char; 32]>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmProperty>() == 120);
 const _: () = assert!(align_of::<DrmProperty>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmProperty, head) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmProperty, base) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeObject>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmProperty, flags) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmProperty, name) == 52);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[c_char; 32]>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmProperty, num_values) == 84);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmProperty, values) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmProperty, dev) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmProperty, enum_list) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPropertyBlob>() == 88);
 const _: () = assert!(align_of::<DrmPropertyBlob>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyBlob, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeObject>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyBlob, dev) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyBlob, head_global) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyBlob, head_file) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyBlob, length) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropertyBlob, data) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPropEnumList>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropEnumList, r#type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPropEnumList, name) == 8);

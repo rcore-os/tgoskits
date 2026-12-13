@@ -24,7 +24,7 @@
 
 use alloc::{boxed::Box, string::String};
 use core::{
-    ffi::c_void,
+    ffi::{c_ulong, c_void},
     fmt::Write as _,
     hint::spin_loop,
     ops::{Deref, DerefMut},
@@ -52,7 +52,8 @@ pub unsafe fn work_pending(work: *const WorkStruct) -> bool {
     // SAFETY: Caller guarantees `work` points to a live, properly aligned `WorkStruct`
     // whose `data` field is initialized and remains allocated during this read.
     let data = unsafe { ptr::read_volatile(ptr::addr_of!((*work).data)) };
-    data & (1u64 << WORK_STRUCT_PENDING_BIT) != 0
+    // ESP32-S31 基线：c_ulong 在 RV32 下是 32 位，掩码跟着字宽走。
+    data & ((1 as c_ulong) << WORK_STRUCT_PENDING_BIT) != 0
 }
 
 const WORKER_UNINITIALIZED: u8 = 0;

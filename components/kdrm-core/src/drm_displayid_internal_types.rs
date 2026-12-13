@@ -88,68 +88,132 @@ pub struct DisplayidIter {
     pub quirks: u8,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidHeader>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidHeader, rev) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidHeader, bytes) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidHeader, prod_id) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidHeader, ext_count) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidBlock>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidBlock, tag) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidBlock, rev) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidBlock, num_bytes) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidTiledBlock>() == 25);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidTiledBlock, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidBlock>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidTiledBlock, tile_cap) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidTiledBlock, topo) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 3]>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidTiledBlock, tile_size) == 7);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 4]>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidTiledBlock, tile_pixel_bezel) == 11);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 5]>() == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidTiledBlock, topology_id) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 9]>() == 9);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidDetailedTimings1>() == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, pixel_clock) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 3]>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, flags) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, hactive) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, hblank) == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, hsync) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, hsw) == 10);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, vactive) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, vblank) == 14);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, vsync) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimings1, vsw) == 18);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidDetailedTimingBlock>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimingBlock, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidBlock>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidDetailedTimingBlock, timings) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[DisplayidDetailedTimings1; 0]>() == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidFormulaTimings9>() == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidFormulaTimings9, flags) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidFormulaTimings9, hactive) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidFormulaTimings9, vactive) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidFormulaTimings9, vrefresh) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidFormulaTimingBlock>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidFormulaTimingBlock, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidBlock>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidFormulaTimingBlock, timings) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[DisplayidFormulaTimings9; 0]>() == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidVesaVendorSpecificBlock>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidVesaVendorSpecificBlock, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidBlock>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidVesaVendorSpecificBlock, oui) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 3]>() == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(core::mem::offset_of!(DisplayidVesaVendorSpecificBlock, data_structure_type) == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidVesaVendorSpecificBlock, mso) == 7);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DisplayidIter>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidIter, drm_edid) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidIter, section) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidIter, length) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidIter, idx) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidIter, ext_index) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidIter, version) == 28);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidIter, primary_use) == 29);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DisplayidIter, quirks) == 30);

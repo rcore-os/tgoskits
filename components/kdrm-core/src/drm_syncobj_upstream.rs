@@ -891,8 +891,8 @@ static SOFTWARE_FENCE_OPS: DmaFenceOps = DmaFenceOps {
 };
 
 unsafe extern "C" {
-    fn dma_fence_default_wait(fence: *mut DmaFence, interruptible: bool, timeout: c_long)
-    -> c_long;
+    fn dma_fence_default_wait(fence: *mut DmaFence, interruptible: bool, timeout: i64)
+    -> i64;
 }
 
 /// Allocate a single timeline chain node over the previous head and new

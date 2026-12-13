@@ -1,0 +1,21 @@
+[package]
+name = "kprobe"
+version = "0.6.0"
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kprobe"
+readme = "README.md"
+keywords = ["kprobe", "uprobe", "kernel", "tracing", "no-std"]
+description = "A no_std Rust probe infrastructure crate for kprobe, kretprobe, and uprobe on multiple architectures."
+
+[dependencies]
+log = "0.4"
+lock_api = "0.4"
+cfg-if = "1.0"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+yaxpeax-x86 = { version = "2", default-features = false, features = ["fmt"] }
+yaxpeax-arch = { version = "0.3", default-features = false }

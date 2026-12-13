@@ -27,6 +27,8 @@ mod starfive;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod starfive_decode;
 
+// ESP32-S31 基线：RV32 的时钟路径暂不初始化 epoch 偏移。
+#[allow(dead_code)]
 fn init_epoch_offset(node_name: &str, unix_timestamp: u64) -> Result<(), OnProbeError> {
     if unix_timestamp == 0 {
         return Err(OnProbeError::other(alloc::format!(

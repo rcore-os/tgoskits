@@ -318,40 +318,76 @@ pub const FBINFO_HIDE_SMEM_START: u32 = 0x0020_0000;
 pub const FB_BLANK_POWERDOWN: c_int = 4;
 
 // Linux x86_64 ABI anchors from the configured fbdev headers.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbVarScreenInfo>() == 160);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbFixScreenInfo>() == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbCmap>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbDeferredIo>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbOps>() == 168);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbFillRect>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbCopyArea>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbImage>() == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbMonSpecs>() == 144);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbPixmap>() == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbVideoMode>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbModelist>() == 80);
 const _: () = assert!(align_of::<FbInfo>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbInfo>() == 848);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, var) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, fix) == 224);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, monspecs) == 304);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, pixmap) == 448);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, sprite) == 520);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, cmap) == 592);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, modelist) == 632);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, mode) == 648);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, blank) == 656);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, deferred_work) == 664);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, fbdefio) == 752);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, fbdefio_state) == 760);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, fbops) == 768);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, device) == 776);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, dev) == 784);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, screen_base) == 792);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, screen_size) == 800);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, pseudo_palette) == 808);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, state) == 816);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, fbcon_par) == 824);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, par) > offset_of!(FbInfo, fbcon_par));
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, skip_vt_switch) == 840);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(FbInfo, skip_panic) == 841);

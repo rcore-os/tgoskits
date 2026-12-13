@@ -29,17 +29,30 @@ pub struct DrmObjectProperties {
     pub values: [u64; 64],
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeObject>() == 32);
 const _: () = assert!(align_of::<DrmModeObject>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModeObject, id) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModeObject, r#type) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModeObject, properties) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModeObject, refcount) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Kref>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModeObject, free_cb) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmObjectProperties>() == 1032);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmObjectProperties, count) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmObjectProperties, properties) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[*mut DrmProperty; 64]>() == 512);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmObjectProperties, values) == 520);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u64; 64]>() == 512);

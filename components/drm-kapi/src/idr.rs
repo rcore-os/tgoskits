@@ -63,7 +63,7 @@ pub fn ida_alloc_range(ida: &mut Ida, min: u32, max: u32, gfp: u32) -> i32 {
     if gfp & GFP_ATOMIC != 0 && gfp & GFP_KERNEL == 0 {
         return -12;
     }
-    let mut flags = 0u64;
+    let mut flags: c_ulong = 0;
     xarray::xa_lock_irqsave(&mut ida.xa, &mut flags);
     let result = (min..=max).find(|id| xarray::xa_load::<_, u8>(&mut ida.xa, *id).is_null());
     let status = if let Some(id) = result {
@@ -305,7 +305,7 @@ pub unsafe extern "C" fn radix_tree_next_chunk(
         return core::ptr::null_mut();
     }
     // SAFETY: `iter` is non-null and valid per caller safety contract.
-    let start = unsafe { (*iter).next_index };
+    let start = unsafe { (*iter).next_index } as u64;
     // A zero next_index after the first chunk marks the end of iteration.
     // SAFETY: `iter` is non-null and valid per caller safety contract.
     if start == 0 && unsafe { (*iter).index } != 0 {
@@ -375,7 +375,7 @@ pub unsafe extern "C" fn radix_tree_iter_delete(
         return;
     }
     // SAFETY: `iter` is non-null and valid per caller contract.
-    let index = unsafe { (*iter).index };
+    let index = unsafe { (*iter).index } as u64;
     // SAFETY: `root` is valid and locked; retrieves exclusive access to the tree slots.
     let slots = unsafe { radix_slots_mut(root) };
     if let Some(mut storage) = slots.slots.remove(&index) {
@@ -597,10 +597,10 @@ pub unsafe extern "C" fn idr_find(idr: *const Idr, id: c_ulong) -> *mut c_void {
     let _guard = RADIX_SLOTS_LOCK.lock();
     // SAFETY: `idr` is verified non-null and valid per caller contract.
     let base = unsafe { (*idr).idr_base } as u64;
-    if id < base {
+    if (id as u64) < base {
         return core::ptr::null_mut();
     }
-    let key = id - base;
+    let key = id as u64 - base;
     // SAFETY: `idr` is valid and locked; queries the embedded root.
     match unsafe { radix_slots_ref(core::ptr::addr_of!((*idr).idr_rt)) } {
         Some(slots) => {

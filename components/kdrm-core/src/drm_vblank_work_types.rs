@@ -22,11 +22,19 @@ pub struct DrmVblankWork {
     pub node: ListHead,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVblankWork>() == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankWork, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<KthreadWork>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankWork, vblank) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankWork, count) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankWork, cancelling) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVblankWork, node) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);

@@ -169,10 +169,11 @@ where
 mod primitive {
     use core::{
         ptr::NonNull,
-        sync::atomic::{
-            AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-        },
+        sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering},
     };
+
+    // ESP32-S31 基线：RV32 无原生 64 位原子，u64 的 per-CPU 值改用 portable-atomic。
+    use portable_atomic::AtomicU64;
 
     pub trait Sealed: Copy {
         unsafe fn load(pointer: NonNull<Self>) -> Self;

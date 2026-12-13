@@ -49,20 +49,37 @@ pub const DRM_UT_LEASE: DrmDebugCategory = 7;
 pub const DRM_UT_DP: DrmDebugCategory = 8;
 pub const DRM_UT_DRMRES: DrmDebugCategory = 9;
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrinterLine>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinterLine, series) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinterLine, counter) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrinter>() == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinter, printfn) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinter, puts) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinter, arg) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinter, origin) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinter, prefix) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinter, line) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrinter, category) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmDebugCategory>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrintIterator>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrintIterator, data) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrintIterator, start) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrintIterator, remain) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrintIterator, offset) == 24);

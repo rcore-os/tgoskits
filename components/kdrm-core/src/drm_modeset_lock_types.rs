@@ -30,18 +30,32 @@ pub struct DrmModesetLock {
     pub head: ListHead,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModesetAcquireCtx>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModesetAcquireCtx, ww_ctx) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<WwAcquireCtx>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModesetAcquireCtx, contended) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModesetAcquireCtx, stack_depot) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModesetAcquireCtx, locked) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModesetAcquireCtx, trylock_only) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModesetAcquireCtx, interruptible) == 57);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModesetLock>() == 48);
 const _: () = assert!(align_of::<DrmModesetLock>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModesetLock, mutex) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<WwMutex>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModesetLock, head) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);

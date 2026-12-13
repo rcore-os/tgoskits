@@ -65,13 +65,23 @@ pub const DP_AS_SDP_AVT_FIXED_VTOTAL: OperationMode = 1;
 pub const DP_AS_SDP_FAVT_TRR_NOT_REACHED: OperationMode = 2;
 pub const DP_AS_SDP_FAVT_TRR_REACHED: OperationMode = 3;
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DpSdpHeader>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DpSdpHeader, hb0) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DpSdpHeader, hb1) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DpSdpHeader, hb2) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DpSdpHeader, hb3) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DpSdp>() == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DpSdp, sdp_header) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DpSdpHeader>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DpSdp, db) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 32]>() == 32);

@@ -21,7 +21,7 @@ core::arch::global_asm!(
     offset = const CPU_AREA_ARCH_STATE_OFFSET,
 );
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const _: () = {
     use ax_cpu::registers::TaskEntryState;
 
@@ -38,7 +38,7 @@ const _: () = {
     assert!(EXECUTION_CONTEXT_CPU_BASE_OFFSET + size_of::<usize>() <= 0x800);
 };
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 core::arch::global_asm!(
     ".global __AX_CPU_TASK_ARCH_STATE_OFFSET",
     ".hidden __AX_CPU_TASK_ARCH_STATE_OFFSET",

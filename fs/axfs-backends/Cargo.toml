@@ -16,6 +16,8 @@ host-test = ["fat", "ext4", "memory", "ax-fs-ng/host-test", "ax-block/host-test"
 overlay = ["dep:ax-fs-ng", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:log"]
 
 [dependencies]
+# ESP32-S31 基线：RV32 无原生 64 位原子，overlay 用 portable-atomic。
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 axfs-ramfs = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }
 ax-fs-ng = { workspace = true, optional = true }

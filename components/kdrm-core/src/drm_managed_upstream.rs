@@ -9,7 +9,7 @@
 //! on teardown.
 
 use core::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, c_char, c_void, c_ulong},
     mem::{offset_of, size_of},
     ptr::{addr_of_mut, null_mut},
 };
@@ -176,7 +176,7 @@ unsafe fn describe(verb: &str, record: *mut ManagedRecord) -> alloc::string::Str
 /// `dev` must point at a live device whose managed lock and list are
 /// initialised, and `record` must be an unlinked record from [`new_record`].
 unsafe fn insert_record(dev: *mut DrmDevice, record: *mut ManagedRecord) {
-    let mut flags: u64 = 0;
+    let mut flags: c_ulong = 0;
     // SAFETY: `dev` is live, so its lock field is a valid spinlock; it is released below with the same flags.
     unsafe {
         let lock = addr_of_mut!((*dev).managed.lock);
@@ -202,7 +202,7 @@ unsafe fn take_record(
     from_tail: bool,
     matches: impl Fn(*mut ManagedRecord) -> bool,
 ) -> *mut ManagedRecord {
-    let mut flags: u64 = 0;
+    let mut flags: c_ulong = 0;
     let mut found = null_mut();
     // SAFETY: `dev` is live; the list is only walked and modified while the managed lock is held, and every node visited is a live record linked into that list.
     unsafe {

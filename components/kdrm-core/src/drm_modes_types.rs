@@ -93,42 +93,81 @@ pub const MODE_STALE: DrmModeStatus = -3;
 pub const MODE_BAD: DrmModeStatus = -2;
 pub const MODE_ERROR: DrmModeStatus = -1;
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmDisplayMode>() == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, clock) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, hdisplay) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, hsync_start) == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, hsync_end) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, htotal) == 10);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, hskew) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, vdisplay) == 14);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, vsync_start) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, vsync_end) == 18);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, vtotal) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, vscan) == 22);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, flags) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_clock) == 28);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_hdisplay) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_hblank_start) == 34);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_hblank_end) == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_hsync_start) == 38);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_hsync_end) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_htotal) == 42);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_hskew) == 44);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_vdisplay) == 46);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_vblank_start) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_vblank_end) == 50);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_vsync_start) == 52);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_vsync_end) == 54);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, crtc_vtotal) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, width_mm) == 58);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, height_mm) == 60);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, r#type) == 62);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, expose_to_userspace) == 63);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, head) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, name) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[c_char; 32]>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, status) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeStatus>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayMode, picture_aspect_ratio) == 116);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiPictureAspect>() == 4);

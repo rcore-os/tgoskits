@@ -52,31 +52,58 @@ pub struct DrmClientBuffer {
     pub fb: *mut DrmFramebuffer,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmClientFuncs>() == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientFuncs, owner) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientFuncs, free) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientFuncs, unregister) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientFuncs, restore) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientFuncs, hotplug) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientFuncs, suspend) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientFuncs, resume) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmClientDev>() == 88);
 const _: () = assert!(align_of::<DrmClientDev>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, dev) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, name) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, list) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, funcs) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, file) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, modeset_mutex) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, modesets) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, suspended) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, hotplug_pending) == 81);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientDev, hotplug_failed) == 82);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmClientBuffer>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientBuffer, client) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientBuffer, gem) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientBuffer, map) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<IosysMap>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmClientBuffer, fb) == 32);

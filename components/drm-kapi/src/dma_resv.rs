@@ -8,6 +8,7 @@ use alloc::{
     alloc::{alloc, dealloc},
     vec::Vec,
 };
+#[allow(unused_imports)]
 use core::{
     ffi::{c_int, c_long, c_void},
     mem::size_of,

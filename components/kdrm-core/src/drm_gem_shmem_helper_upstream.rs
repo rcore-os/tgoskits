@@ -593,7 +593,7 @@ unsafe fn acquire_pages_locked(shmem: *mut DrmGemShmemObject) -> i32 {
         }
 
         for idx in 0..num_pages {
-            let retrieved = shmem_read_mapping_page_gfp(space, idx as u64, SHMEM_ALLOC_FLAGS);
+            let retrieved = shmem_read_mapping_page_gfp(space, idx as _, SHMEM_ALLOC_FLAGS);
             if retrieved.is_null() || is_err(retrieved) {
                 let err_code = if is_err(retrieved) {
                     ptr_err(retrieved)
@@ -1114,7 +1114,7 @@ pub unsafe extern "C" fn drm_gem_shmem_get_sg_table(shmem: *mut DrmGemShmemObjec
             (*shmem).pages,
             page_count_u32,
             0,
-            (*gem).size as u64,
+            (*gem).size as _,
             u32::MAX,
             GFP_KERNEL,
         );

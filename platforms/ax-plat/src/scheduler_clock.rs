@@ -7,8 +7,11 @@
 
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
+
+// ESP32-S31 基线：RV32 无原生 64 位原子，调度时钟改用 portable-atomic。
+use portable_atomic::AtomicU64;
 
 use crate::time::{SchedulerClockError, SchedulerClockStability};
 

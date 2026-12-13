@@ -14,6 +14,7 @@
 //!   compiled to their default values (5000 ms, 20 us).
 //! - Debug logging (`drm_dbg_vbl`, `drm_dbg_core`) is dropped; `drm_WARN_ONCE`
 //!   reports through the kapi warning helper without the "once" throttle.
+use portable_atomic::{ AtomicI64 };
 
 // The Linux ports state the invariant of each C-ABI call once in the module
 // header, as the GT ports do; per-block SAFETY prose is not repeated.
@@ -21,7 +22,7 @@
 use core::{
     ffi::c_void,
     mem::{offset_of, size_of},
-    sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering},
+    sync::atomic::{AtomicI32, AtomicU32, Ordering},
 };
 
 use drm_kapi::{
@@ -1354,7 +1355,7 @@ pub unsafe extern "C" fn drm_vblank_put(dev: *mut DrmDevice, pipe: u32) {
                 let delay = (vblank_offdelay as u64 * HZ as u64) / 1000;
                 drm_kapi::timer::mod_timer(
                     core::ptr::addr_of_mut!((*vblank).disable_timer),
-                    drm_kapi::primitives::jiffies() + delay,
+                    (drm_kapi::primitives::jiffies() + delay) as _,
                 );
             }
         }

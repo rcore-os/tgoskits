@@ -13,6 +13,8 @@ native-block = ["ax-block/cache", "ax-block/write-zeroes"]
 vfs = ["ax-sync/sleep", "ax-block/reclaim"]
 
 [dependencies]
+# ESP32-S31 基线：RV32 无原生 64 位原子。
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 ax-block.workspace = true
 axfs-ng-vfs = { workspace = true }
 ax-io = { workspace = true, features = ["alloc"] }

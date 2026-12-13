@@ -531,7 +531,7 @@ pub unsafe extern "C" fn dma_buf_begin_cpu_access(dmabuf: *mut DmaBuf, direction
             resv.cast(),
             usage,
             true,
-            drm_kapi::config::MAX_SCHEDULE_TIMEOUT as i64,
+            drm_kapi::config::MAX_SCHEDULE_TIMEOUT as _,
         )
     };
     if waited < 0 {

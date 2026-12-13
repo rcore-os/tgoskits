@@ -65,17 +65,23 @@ pub struct DrmSimpleDisplayPipe {
     pub funcs: *const DrmSimpleDisplayPipeFuncs,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmSimpleDisplayPipeFuncs>() == 17 * size_of::<usize>());
 const _: () = assert!(align_of::<DrmSimpleDisplayPipe>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmSimpleDisplayPipe, crtc) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmSimpleDisplayPipe, plane) == size_of::<DrmCrtc>());
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     offset_of!(DrmSimpleDisplayPipe, encoder) == size_of::<DrmCrtc>() + size_of::<DrmPlane>()
 );
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     offset_of!(DrmSimpleDisplayPipe, connector)
         == size_of::<DrmCrtc>() + size_of::<DrmPlane>() + size_of::<DrmEncoder>()
 );
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     offset_of!(DrmSimpleDisplayPipe, funcs)
         == offset_of!(DrmSimpleDisplayPipe, connector) + size_of::<*mut c_void>()

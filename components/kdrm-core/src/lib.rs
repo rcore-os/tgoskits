@@ -18,6 +18,8 @@
 //! established DRM callback tables without introducing a second object model.
 
 #![no_std]
+// ESP32-S31 基线：64 位布局断言在 32 位构建下被关闭，相关导入可能未使用。
+#![cfg_attr(target_pointer_width = "32", allow(unused_imports))]
 
 extern crate alloc;
 

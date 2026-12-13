@@ -36,17 +36,28 @@ pub const DRM_GEM_SHMEM_MAP_WC: u8 = 1 << 2;
 pub const DRM_GEM_SHMEM_PURGED: i32 = -1;
 
 const _: () = assert!(align_of::<DrmGemShmemObject>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmGemShmemObject, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmGemShmemObject, pages) == size_of::<DrmGemObject>());
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(offset_of!(DrmGemShmemObject, pages_use_count) == size_of::<DrmGemObject>() + 8);
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(offset_of!(DrmGemShmemObject, pages_pin_count) == size_of::<DrmGemObject>() + 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmGemShmemObject, madv) == size_of::<DrmGemObject>() + 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmGemShmemObject, madv_list) == size_of::<DrmGemObject>() + 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmGemShmemObject, sgt) == size_of::<DrmGemObject>() + 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmGemShmemObject, vaddr) == size_of::<DrmGemObject>() + 48);
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(offset_of!(DrmGemShmemObject, vmap_use_count) == size_of::<DrmGemObject>() + 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(offset_of!(DrmGemShmemObject, flags) == size_of::<DrmGemObject>() + 60);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmGemShmemObject>() == size_of::<DrmGemObject>() + 64);

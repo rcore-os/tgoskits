@@ -1,9 +1,19 @@
 // RELA 重定位结构 (参考 include/uapi/linux/elf.h)
+#[cfg(target_pointer_width = "64")]
 #[repr(C)]
 pub struct Rela {
     pub r_offset: u64, // 需要重定位的地址
     pub r_info: u64,   // 类型和符号索引
     pub r_addend: i64, // 加数值
+}
+
+/// ESP32-S31 基线：32 位目标的 .rela.dyn 是 ELF32_Rela（12 字节）。
+#[cfg(target_pointer_width = "32")]
+#[repr(C)]
+pub struct Rela {
+    pub r_offset: u32,
+    pub r_info: u32,
+    pub r_addend: i32,
 }
 
 impl Rela {

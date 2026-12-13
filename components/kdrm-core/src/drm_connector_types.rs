@@ -491,360 +491,709 @@ pub const DRM_CONNECTOR_INITIALIZING: DrmConnectorRegistrationState = 0;
 pub const DRM_CONNECTOR_REGISTERED: DrmConnectorRegistrationState = 1;
 pub const DRM_CONNECTOR_UNREGISTERED: DrmConnectorRegistrationState = 2;
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmScrambling>() == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmScrambling, supported) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmScrambling, low_rates) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmScdc>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmScdc, supported) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmScdc, read_request) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmScdc, scrambling) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmScrambling>() == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmHdmiDscCap>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, v_1p2) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, native_420) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, all_bpp) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, bpc_supported) == 3);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, max_slices) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, clk_per_slice) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, max_lanes) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, max_frl_rate_per_lane) == 13);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiDscCap, total_chunk_kbytes) == 14);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmHdmiInfo>() == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiInfo, scdc) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmScdc>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiInfo, y420_vdb_modes) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u64; 4]>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiInfo, y420_cmdb_modes) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u64; 4]>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiInfo, y420_dc_modes) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiInfo, max_frl_rate_per_lane) == 73);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiInfo, max_lanes) == 74);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmHdmiInfo, dsc_cap) == 76);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmHdmiDscCap>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmMonitorRangeInfo>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMonitorRangeInfo, min_vfreq) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMonitorRangeInfo, max_vfreq) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmLuminanceRangeInfo>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmLuminanceRangeInfo, min_luminance) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmLuminanceRangeInfo, max_luminance) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmAmdVsdbInfo>() == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAmdVsdbInfo, version) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAmdVsdbInfo, replay_mode) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAmdVsdbInfo, panel_type) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAmdVsdbInfo, luminance_range1) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmLuminanceRangeInfo>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAmdVsdbInfo, luminance_range2) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmLuminanceRangeInfo>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmDisplayInfo>() == 232);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, width_mm) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, height_mm) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, bpc) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, subpixel_order) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<SubpixelOrder>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, panel_orientation) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, color_formats) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, bus_formats) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, num_bus_formats) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, bus_flags) == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, max_tmds_clock) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, dvi_dual) == 44);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, is_hdmi) == 45);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, has_audio) == 46);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, has_hdmi_infoframe) == 47);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, rgb_quant_range_selectable) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, edid_hdmi_rgb444_dc_modes) == 49);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, edid_hdmi_ycbcr444_dc_modes) == 50);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, cea_rev) == 51);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, hdmi) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmHdmiInfo>() == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, hdr_sink_metadata) == 152);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdrSinkMetadata>() == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, non_desktop) == 164);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, monitor_range) == 166);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmMonitorRangeInfo>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, luminance_range) == 172);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmLuminanceRangeInfo>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, mso_stream_count) == 180);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, mso_pixel_overlap) == 181);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, max_dsc_bpp) == 184);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, vics) == 192);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, vics_len) == 200);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, quirks) == 204);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, source_physical_address) == 208);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmDisplayInfo, amd_vsdb) == 212);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmAmdVsdbInfo>() == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorTvMargins>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorTvMargins, bottom) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorTvMargins, left) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorTvMargins, right) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorTvMargins, top) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmTvConnectorState>() == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, select_subconnector) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeSubconnector>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, subconnector) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeSubconnector>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, margins) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorTvMargins>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, legacy_mode) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, mode) == 28);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, brightness) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, contrast) == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, flicker_reduction) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, overscan) == 44);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, saturation) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTvConnectorState, hue) == 52);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiInfoframe>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiInfoframe, data) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframe>() == 60);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiInfoframe, set) == 60);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiStateInfoframes>() == 256);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiStateInfoframes, avi) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiInfoframe>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiStateInfoframes, hdr_drm) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiInfoframe>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiStateInfoframes, spd) == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiInfoframe>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiStateInfoframes, hdmi) == 192);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiInfoframe>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiState>() == 280);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiState, broadcast_rgb) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmHdmiBroadcastRgb>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiState, infoframes) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiState, is_limited_range) == 260);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiState, output_bpc) == 264);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiState, output_format) == 268);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmOutputColorFormat>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiState, tmds_char_rate) == 272);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorState>() == 440);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, connector) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, crtc) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, best_encoder) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, link_status) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmLinkStatus>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, state) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, commit) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, tv) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmTvConnectorState>() == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, self_refresh_aware) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, picture_aspect_ratio) == 108);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiPictureAspect>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, content_type) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, hdcp_content_type) == 116);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, scaling_mode) == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, content_protection) == 124);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, colorspace) == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmColorspace>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, writeback_job) == 136);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, max_requested_bpc) == 144);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, max_bpc) == 145);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, privacy_screen_sw_state) == 148);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrivacyScreenStatus>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, hdr_output_metadata) == 152);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorState, hdmi) == 160);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiState>() == 280);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiAudioFuncs>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudioFuncs, startup) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudioFuncs, prepare) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudioFuncs, shutdown) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudioFuncs, mute_stream) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorCecFuncs>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorCecFuncs, phys_addr_invalidate) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorCecFuncs, phys_addr_set) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorInfoframeFuncs>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorInfoframeFuncs, clear_infoframe) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorInfoframeFuncs, write_infoframe) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiFuncs>() == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, tmds_char_rate_valid) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, read_edid) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, avi) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorInfoframeFuncs>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, hdmi) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorInfoframeFuncs>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, audio) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorInfoframeFuncs>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, hdr_drm) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorInfoframeFuncs>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, spd) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorInfoframeFuncs>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorFuncs>() == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, dpms) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, reset) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, detect) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, force) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, fill_modes) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, set_property) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, late_register) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, early_unregister) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, destroy) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_duplicate_state) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_destroy_state) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_set_property) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_get_property) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_print_state) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, oob_hotplug_event) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, debugfs_init) == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmCmdlineMode>() == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, name) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[c_char; 32]>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, specified) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, refresh_specified) == 33);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, bpp_specified) == 34);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, pixel_clock) == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, xres) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, yres) == 44);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, bpp) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, refresh) == 52);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, rb) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, interlace) == 57);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, cvt) == 58);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, margins) == 59);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, force) == 60);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorForce>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, rotation_reflection) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, panel_orientation) == 68);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPanelOrientation>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, tv_margins) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorTvMargins>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, tv_mode) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorTvMode>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, tv_mode_specified) == 92);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiAudio>() == 64);
 const _: () = assert!(align_of::<DrmConnectorHdmiAudio>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudio, funcs) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudio, codec_pdev) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudio, lock) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudio, plugged_cb) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudio, plugged_cb_dev) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudio, last_state) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiAudio, dai_port) == 60);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiInfoframes>() == 88);
 const _: () = assert!(align_of::<DrmConnectorHdmiInfoframes>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiInfoframes, lock) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiInfoframes, audio) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiInfoframe>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmi>() == 128);
 const _: () = assert!(align_of::<DrmConnectorHdmi>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmi, vendor) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 8]>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmi, product) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 16]>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmi, supported_formats) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmi, funcs) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmi, infoframes) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorCec>() == 40);
 const _: () = assert!(align_of::<DrmConnectorCec>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorCec, mutex) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorCec, funcs) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorCec, data) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnector>() == 2248);
 const _: () = assert!(align_of::<DrmConnector>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, dev) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, kdev) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, attr) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, fwnode) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, head) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, global_connector_list_entry) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, base) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeObject>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, name) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, mutex) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, index) == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, connector_type) == 132);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, connector_type_id) == 136);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, interlace_allowed) == 140);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, doublescan_allowed) == 141);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, stereo_allowed) == 142);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, ycbcr_420_allowed) == 143);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, registration_state) == 144);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorRegistrationState>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, modes) == 152);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, status) == 168);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorStatus>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, probed_modes) == 176);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, display_info) == 192);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmDisplayInfo>() == 232);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, funcs) == 424);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, edid_blob_ptr) == 432);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, properties) == 440);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmObjectProperties>() == 1032);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, scaling_mode_property) == 1472);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, vrr_capable_property) == 1480);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, colorspace_property) == 1488);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, path_blob_ptr) == 1496);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, max_bpc) == 1504);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, max_bpc_property) == 1512);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, privacy_screen) == 1520);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, privacy_screen_notifier) == 1528);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<NotifierBlock>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(core::mem::offset_of!(DrmConnector, privacy_screen_sw_state_property) == 1552);
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(core::mem::offset_of!(DrmConnector, privacy_screen_hw_state_property) == 1560);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, broadcast_rgb_property) == 1568);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, polled) == 1576);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, dpms) == 1580);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, helper_private) == 1584);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, cmdline_mode) == 1592);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmCmdlineMode>() == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, force) == 1688);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorForce>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, edid_override) == 1696);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, edid_override_mutex) == 1704);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, epoch_counter) == 1728);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, possible_encoders) == 1736);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, encoder) == 1744);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, eld) == 1752);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 128]>() == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, eld_mutex) == 1880);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, latency_present) == 1904);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[bool; 2]>() == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, video_latency) == 1908);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[i32; 2]>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, audio_latency) == 1916);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[i32; 2]>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, ddc) == 1928);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, null_edid_counter) == 1936);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, bad_edid_counter) == 1940);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, edid_corrupt) == 1944);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, real_edid_checksum) == 1945);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, debugfs_entry) == 1952);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, state) == 1960);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_blob_ptr) == 1968);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, has_tile) == 1976);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_group) == 1984);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_is_single_monitor) == 1992);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, num_h_tile) == 1993);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, num_v_tile) == 1994);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_h_loc) == 1995);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_v_loc) == 1996);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_h_size) == 1998);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_v_size) == 2000);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, free_node) == 2008);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<LlistNode>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, hdmi) == 2016);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmi>() == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, hdmi_audio) == 2144);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHdmiAudio>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnector, cec) == 2208);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorCec>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmTileGroup>() == 32);
 const _: () = assert!(align_of::<DrmTileGroup>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTileGroup, refcount) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Kref>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTileGroup, dev) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTileGroup, id) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmTileGroup, group_data) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 9]>() == 9);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorListIter>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorListIter, dev) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorListIter, conn) == 8);

@@ -284,7 +284,7 @@ pub use aarch64_impl::*;
 // RISC-V 64 实现 (手动解析 RINTC)
 // ============================================================================
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 mod riscv64_impl {
     use acpi::sdt::madt::Madt;
 
@@ -403,6 +403,7 @@ mod riscv64_impl {
     /// 获取 RISC-V CPU 信息列表
     ///
     /// 通过解析 MADT 表中的 RINTC 条目获取所有 CPU 核心信息。
+    #[cfg_attr(target_arch = "riscv32", allow(dead_code))]
     pub fn riscv64_cpu_info() -> Option<impl Iterator<Item = CpuInfo>> {
         let tables = tables().ok()?;
         let madt_mapping = tables.find_table::<Madt>()?;
@@ -419,12 +420,13 @@ mod riscv64_impl {
     }
 
     /// 获取 RISC-V CPU ID 列表（仅返回已启用的）
+    #[cfg_attr(target_arch = "riscv32", allow(dead_code))]
     pub fn riscv64_cpu_id_list() -> Option<impl Iterator<Item = usize>> {
         non_empty_enabled_cpu_id_iter(riscv64_cpu_info()?)
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub use riscv64_impl::*;
 
 // ============================================================================
@@ -573,7 +575,7 @@ pub fn cpu_info() -> Option<impl Iterator<Item = CpuInfo>> {
     aarch64_cpu_info()
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 #[allow(dead_code)]
 pub fn cpu_info() -> Option<impl Iterator<Item = CpuInfo>> {
     riscv64_cpu_info()
@@ -596,7 +598,7 @@ pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
     aarch64_cpu_id_list()
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
     riscv64_cpu_id_list()
 }

@@ -375,7 +375,11 @@ pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "riscv32"
+))]
 pub(crate) fn ram_without_mmio(
     ram: impl Iterator<Item = Range<usize>>,
     mmio: Option<&MemoryDescriptor>,

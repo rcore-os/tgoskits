@@ -37,24 +37,42 @@ pub struct DrmVmaOffsetManager {
     pub vm_addr_space_mm: DrmMm,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVmaOffsetFile>() == 40);
 const _: () = assert!(align_of::<DrmVmaOffsetFile>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetFile, vm_rb) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<RbNode>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetFile, vm_tag) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetFile, vm_count) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVmaOffsetNode>() == 192);
 const _: () = assert!(align_of::<DrmVmaOffsetNode>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetNode, vm_lock) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Rwlock>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetNode, vm_node) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmMmNode>() == 168);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetNode, vm_files) == 176);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<RbRoot>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetNode, driver_private) == 184);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVmaOffsetManager>() == 248);
 const _: () = assert!(align_of::<DrmVmaOffsetManager>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetManager, vm_lock) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Rwlock>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmVmaOffsetManager, vm_addr_space_mm) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmMm>() == 240);

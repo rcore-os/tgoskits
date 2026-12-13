@@ -156,7 +156,9 @@ impl TimerListQueue {
             };
             // SAFETY: `timer` and `earliest` are non-null valid pointers to queued `TimerList` structs.
             if earliest.is_null()
-                || time_before(unsafe { (*timer).expires }, unsafe { (*earliest).expires })
+                || time_before(unsafe { (*timer).expires as u64 }, unsafe {
+                    (*earliest).expires as u64
+                })
             {
                 earliest = timer;
             }
@@ -503,7 +505,10 @@ pub unsafe fn timer_expired<T: TimerListPtr>(timer: T) -> bool {
     let pending = unsafe { !(*timer).entry.pprev.is_null() };
     let active = TIMER_ACTIVE.load(Ordering::Acquire) == timer;
     // SAFETY: `timer` is non-null, valid, and queue lock protects reading `expires`.
-    (pending || active) && !time_before(crate::primitives::jiffies(), unsafe { (*timer).expires })
+    (pending || active)
+        && !time_before(crate::primitives::jiffies() as u64, unsafe {
+            (*timer).expires as u64
+        })
 }
 
 /// Linux 7.2.3 source spelling for non-synchronous timer deletion.
@@ -542,8 +547,8 @@ fn timer_worker() {
                 (timer, 0)
             } else {
                 // SAFETY: `timer` is non-null, obtained from `queue.earliest()` while holding the queue lock.
-                let expires = unsafe { (*timer).expires };
-                if !time_before(crate::primitives::jiffies(), expires) {
+                let expires = unsafe { (*timer).expires } as u64;
+                if !time_before(crate::primitives::jiffies() as u64, expires) {
                     // SAFETY: `timer` is a valid queued timer and the queue lock is held.
                     let _ = unsafe { queue.remove(timer) };
                     assert!(
@@ -587,7 +592,7 @@ fn timer_worker() {
             continue;
         }
 
-        let now = crate::primitives::jiffies();
+        let now = crate::primitives::jiffies() as u64;
         if time_before(now, expires) {
             let remaining_ticks = expires.wrapping_sub(now);
             let hz = crate::config::CONFIG_HZ as u64;
@@ -660,7 +665,7 @@ unsafe fn arm_hrtimer_locked(
     let target = hrtimer_target_jiffies(unsafe { (*h).expires_ns }, now_ns, now_jiffies);
     // SAFETY: `timer` points to the valid embedded `TimerList` and the queue lock is held.
     unsafe {
-        (*timer).expires = target;
+        (*timer).expires = target as c_ulong;
         queue.insert(timer);
     }
     was_pending
@@ -682,7 +687,7 @@ unsafe fn arm_hrtimer(h: *mut HrtimerImpl) -> bool {
                 h,
                 &mut queue,
                 monotonic_now_ns(),
-                crate::primitives::jiffies(),
+                crate::primitives::jiffies() as u64,
             )
         }
     };
@@ -740,7 +745,7 @@ unsafe extern "C" fn hrtimer_timer_fn(timer: *mut TimerList) {
                 result,
                 &mut queue,
                 monotonic_now_ns(),
-                crate::primitives::jiffies(),
+                crate::primitives::jiffies() as u64,
             )
         };
         drop(queue);
@@ -811,7 +816,7 @@ pub unsafe extern "C" fn hrtimer_start_range_ns(
         } else {
             now_ns.saturating_add(time)
         };
-        let _ = arm_hrtimer_locked(h, &mut queue, now_ns, crate::primitives::jiffies());
+        let _ = arm_hrtimer_locked(h, &mut queue, now_ns, crate::primitives::jiffies() as u64);
     }
     drop(queue);
     notify_timer_worker();
@@ -941,7 +946,7 @@ pub unsafe extern "C" fn timer_shutdown_sync(timer: *mut TimerList) -> i32 {
 /// `j` up to the next whole second when it is still in the future.
 fn round_jiffies_up_abs(j: u64) -> u64 {
     let hz = crate::config::CONFIG_HZ as u64;
-    let now = crate::primitives::jiffies();
+    let now = crate::primitives::jiffies() as u64;
     let rem = j % hz;
     let rounded = j - rem + hz;
     if (now.wrapping_sub(rounded) as i64) < 0 {
@@ -954,14 +959,14 @@ fn round_jiffies_up_abs(j: u64) -> u64 {
 /// Linux `round_jiffies_up()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn round_jiffies_up(j: c_ulong) -> c_ulong {
-    round_jiffies_up_abs(j) as c_ulong
+    round_jiffies_up_abs(j as u64) as c_ulong
 }
 
 /// Linux `round_jiffies_up_relative()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn round_jiffies_up_relative(j: c_ulong) -> c_ulong {
-    let now = crate::primitives::jiffies();
-    round_jiffies_up_abs(now.wrapping_add(j)).wrapping_sub(now) as c_ulong
+    let now = crate::primitives::jiffies() as u64;
+    round_jiffies_up_abs(now.wrapping_add(j as u64)).wrapping_sub(now) as c_ulong
 }
 
 #[cfg(test)]

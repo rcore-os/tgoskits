@@ -32,10 +32,17 @@ pub struct KmsgDumpDetail {
     _opaque: [u8; 0],
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<KmsgDumper>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(KmsgDumper, list) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(KmsgDumper, dump) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(KmsgDumper, max_reason) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<KmsgDumpReason>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(KmsgDumper, registered) == 28);

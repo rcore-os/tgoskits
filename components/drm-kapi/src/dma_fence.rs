@@ -546,7 +546,7 @@ pub unsafe extern "C" fn dma_fence_wait_timeout(
         .and_then(|ops| ops.wait)
         .unwrap_or(dma_fence_default_wait);
     // SAFETY: Forward the same reference, sleepability and timeout contract.
-    unsafe { wait(fence, interruptible, timeout) }
+    unsafe { wait(fence, interruptible, timeout as i64) as c_long }
 }
 
 /// Initialize a fence in caller-provided storage.

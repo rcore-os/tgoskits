@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 use core::{
     cell::UnsafeCell,
-    ffi::c_void,
+    ffi::{c_ulong, c_void},
     mem::{MaybeUninit, offset_of},
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
@@ -871,7 +871,7 @@ pub unsafe extern "C" fn finish_wait(wq: *const WaitQueueHead, entry: *mut WaitQ
     let next = unsafe { (*entry).entry.next };
     // SAFETY: entry is valid storage with an initialized ListHead.
     if !next.is_null() && !list_empty(unsafe { &(*entry).entry }) {
-        let mut flags = 0u64;
+        let mut flags: c_ulong = 0;
         let head = wq.cast_mut();
         // SAFETY: head is non-null and points to an initialized WaitQueueHead.
         unsafe { spin_lock_irqsave(&mut (*head).lock, &mut flags) };
@@ -902,7 +902,7 @@ pub unsafe extern "C" fn c_add_wait_queue(wq: *mut WaitQueueHead, entry: *mut Wa
 /// # Safety
 /// `wq` must point to an initialized `WaitQueueHead` and `entry` must point to a live `WaitQueueEntry` not linked to another list.
 unsafe fn queue_entry_locked(wq: *mut WaitQueueHead, entry: *mut WaitQueueEntry, head: bool) {
-    let mut flags = 0u64;
+    let mut flags: c_ulong = 0;
     // SAFETY: wq points to an initialized WaitQueueHead.
     unsafe { spin_lock_irqsave(&mut (*wq).lock, &mut flags) };
     // SAFETY: wq.lock is held, wq.head is the queue sentinel, and entry.entry is valid storage.
@@ -1008,7 +1008,7 @@ pub unsafe extern "C" fn prepare_to_wait_event(
     state: i32,
 ) -> i64 {
     assert!(!wq_head.is_null() && !wq_entry.is_null());
-    let mut flags = 0u64;
+    let mut flags: c_ulong = 0;
     // SAFETY: wq_head is non-null and points to an initialized WaitQueueHead.
     unsafe { spin_lock_irqsave(&mut (*wq_head).lock, &mut flags) };
     let mut ret = 0i64;

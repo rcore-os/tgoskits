@@ -142,63 +142,123 @@ pub struct DrmModeConfigHelperFuncs {
     pub atomic_commit_pre_swap: Option<unsafe extern "C" fn(*mut DrmAtomicCommit) -> i32>,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmCrtcHelperFuncs>() == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, dpms) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, prepare) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, commit) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_valid) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_fixup) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_set) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_set_nofb) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_set_base) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, disable) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_check) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_begin) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_flush) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_enable) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_disable) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, get_scanout_position) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, handle_vblank_timeout) == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmEncoderHelperFuncs>() == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, dpms) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, mode_valid) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, mode_fixup) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, prepare) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, commit) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, mode_set) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, atomic_mode_set) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, detect) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, atomic_disable) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, atomic_enable) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, disable) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, enable) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, atomic_check) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnectorHelperFuncs>() == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, get_modes) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, detect_ctx) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, mode_valid) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, mode_valid_ctx) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, best_encoder) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, atomic_best_encoder) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, atomic_check) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, atomic_commit) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, prepare_writeback_job) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, cleanup_writeback_job) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, enable_hpd) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHelperFuncs, disable_hpd) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPlaneHelperFuncs>() == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, prepare_fb) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, cleanup_fb) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, begin_fb_access) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, end_fb_access) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, atomic_check) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, atomic_update) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, atomic_enable) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, atomic_disable) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, atomic_async_check) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, atomic_async_update) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, get_scanout_buffer) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, panic_flush) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeConfigHelperFuncs>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModeConfigHelperFuncs, atomic_commit_tail) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmModeConfigHelperFuncs, atomic_commit_pre_swap) == 8);

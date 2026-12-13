@@ -108,6 +108,7 @@ pub struct DmaBufExportInfo {
 }
 
 // Linux v7.2.3 x86_64 `struct dma_buf` / `dma_buf_ops` / `dma_buf_export_info`.
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(core::mem::size_of::<DmaBufOps>() == 96);
     assert!(core::mem::offset_of!(DmaBuf, ops) == 32);

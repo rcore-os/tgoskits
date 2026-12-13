@@ -18,7 +18,7 @@
 
 use core::{
     cell::UnsafeCell,
-    ffi::{c_char, c_void},
+    ffi::{c_char, c_void, c_ulong},
     mem::{MaybeUninit, offset_of, size_of},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -350,7 +350,7 @@ pub unsafe extern "C" fn drm_connector_free_work_fn(work: *mut WorkStruct) {
             .cast::<DrmDevice>();
         let config_ptr = core::ptr::addr_of_mut!((*dev).mode_config);
 
-        let mut flags: u64 = 0;
+        let mut flags: c_ulong = 0;
         spin_lock_irqsave(&mut (*config_ptr).connector_list_lock, &mut flags);
         let freed = drm_kapi::list::llist_del_all(core::ptr::addr_of_mut!(
             (*config_ptr).connector_free_list
@@ -1293,7 +1293,7 @@ pub unsafe extern "C" fn drm_connector_list_iter_next(
     unsafe {
         let old_conn = (*iter).conn;
         let config = core::ptr::addr_of_mut!((*(*iter).dev).mode_config);
-        let mut flags: u64 = 0;
+        let mut flags: c_ulong = 0;
 
         spin_lock_irqsave(&mut (*config).connector_list_lock, &mut flags);
         let list_head_ptr = core::ptr::addr_of_mut!((*config).connector_list);
@@ -1333,7 +1333,7 @@ pub unsafe extern "C" fn drm_connector_list_iter_end(iter: *mut DrmConnectorList
     // SAFETY: `iter` is valid and `iter.dev` is still set; the reference in `iter.conn` is dropped under `connector_list_lock`, the lock the iterator took.
     unsafe {
         let config = core::ptr::addr_of_mut!((*(*iter).dev).mode_config);
-        let mut flags: u64 = 0;
+        let mut flags: c_ulong = 0;
 
         (*iter).dev = core::ptr::null_mut();
         if !(*iter).conn.is_null() {
@@ -2853,7 +2853,7 @@ unsafe fn drm_connector_update_privacy_screen_properties(
 /// `nb` must point to the embedded notifier block of a `DrmConnector`.
 unsafe extern "C" fn drm_connector_privacy_screen_notifier(
     nb: *mut drm_kapi::gem_memory::NotifierBlock,
-    _action: u64,
+    _action: c_ulong,
     _data: *mut c_void,
 ) -> i32 {
     // SAFETY: Notifier callback; update privacy screen properties from notifier event.

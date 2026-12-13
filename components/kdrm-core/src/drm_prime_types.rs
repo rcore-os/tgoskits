@@ -18,11 +18,18 @@ pub struct DrmPrimeFilePrivate {
     pub handles: RbRoot,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrimeFilePrivate>() == 40);
 const _: () = assert!(align_of::<DrmPrimeFilePrivate>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrimeFilePrivate, lock) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrimeFilePrivate, dmabufs) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<RbRoot>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrimeFilePrivate, handles) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<RbRoot>() == 8);

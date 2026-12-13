@@ -20,8 +20,11 @@ use alloc::{
 };
 use core::{
     any::Any,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::Ordering,
 };
+
+// ESP32-S31 基线：RV32 无原生 64 位原子。
+use portable_atomic::AtomicU64;
 
 use ax_fs_ng::file::{File, OpenOptions};
 use ax_sync::{Mutex, RawSpinLock};

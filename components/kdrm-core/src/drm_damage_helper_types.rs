@@ -20,10 +20,17 @@ pub struct DrmAtomicHelperDamageIter {
     pub full_update: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmAtomicHelperDamageIter>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicHelperDamageIter, plane_src) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmRect>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicHelperDamageIter, clips) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicHelperDamageIter, num_clips) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicHelperDamageIter, curr_clip) == 28);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicHelperDamageIter, full_update) == 32);

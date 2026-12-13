@@ -1,6 +1,8 @@
 //! Time-related operations.
 
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::Ordering;
+// ESP32-S31 基线：RV32 无原生 64 位原子。
+use portable_atomic::AtomicI64;
 pub use core::time::Duration;
 
 /// A measurement of the system clock.

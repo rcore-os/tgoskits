@@ -75,50 +75,95 @@ pub const DRM_GEM_OBJECT_RESIDENT: DrmGemObjectStatus = 1;
 pub const DRM_GEM_OBJECT_PURGEABLE: DrmGemObjectStatus = 2;
 pub const DRM_GEM_OBJECT_ACTIVE: DrmGemObjectStatus = 4;
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmGemObjectFuncs>() == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, free) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, open) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, close) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, print_info) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, export) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, pin) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, unpin) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, get_sg_table) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, vmap) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, vunmap) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, mmap) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, evict) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, status) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, rss) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, vm_ops) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmGemLru>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemLru, count) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemLru, list) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmGemObjectGpuva>() == 40);
 const _: () = assert!(align_of::<DrmGemObjectGpuva>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectGpuva, list) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectGpuva, lock) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmGemObject>() == 368);
 const _: () = assert!(align_of::<DrmGemObject>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, refcount) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Kref>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, handle_count) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, dev) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, filp) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, vma_node) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmVmaOffsetNode>() == 192);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, size) == 216);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, name) == 224);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, dma_buf) == 232);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, import_attach) == 240);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, resv) == 248);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, _resv) == 256);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DmaResv>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, gpuva) == 296);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, funcs) == 336);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, lru_node) == 344);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmGemObject, lru) == 360);

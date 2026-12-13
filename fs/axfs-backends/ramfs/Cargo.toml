@@ -11,4 +11,5 @@ axfs-ng-vfs.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
 hashbrown = "0.16"
 log.workspace = true
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 slab = { version = "0.4", default-features = false }

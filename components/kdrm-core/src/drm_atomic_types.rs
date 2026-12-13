@@ -227,92 +227,178 @@ pub struct DrmBridgeState {
     pub output_bus_cfg: DrmBusCfg,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmCrtcCommit>() == 144);
 const _: () = assert!(align_of::<DrmCrtcCommit>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, crtc) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, r#ref) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Kref>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, flip_done) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Completion>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, hw_done) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Completion>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, cleanup_done) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Completion>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, commit_entry) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, event) == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, abort_completion) == 136);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmColoropsState>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmColoropsState, ptr) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmColoropsState, state) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmColoropsState, old_state) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmColoropsState, new_state) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPlanesState>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlanesState, ptr) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlanesState, state_to_destroy) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlanesState, old_state) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPlanesState, new_state) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmCrtcsState>() == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, ptr) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, state_to_destroy) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, old_state) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, new_state) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, commit) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, out_fence_ptr) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, last_vblank_count) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmConnnectorsState>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, ptr) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, state_to_destroy) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, old_state) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, new_state) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, out_fence_ptr) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrivateStateFuncs>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateStateFuncs, atomic_create_state) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateStateFuncs, atomic_duplicate_state) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateStateFuncs, atomic_destroy_state) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateStateFuncs, atomic_print_state) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrivateObj>() == 88);
 const _: () = assert!(align_of::<DrmPrivateObj>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObj, dev) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObj, head) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObj, lock) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModesetLock>() == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObj, state) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObj, funcs) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrivateState>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateState, state) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateState, obj) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrivateObjsState>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, ptr) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, state_to_destroy) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, old_state) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, new_state) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmAtomicCommit>() == 128);
 const _: () = assert!(align_of::<DrmAtomicCommit>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, r#ref) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Kref>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, dev) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, _bitfields_16) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, colorops) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, planes) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, crtcs) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, num_connector) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, connectors) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, num_private_objs) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, private_objs) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, acquire_ctx) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, fake_commit) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, commit_work) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<WorkStruct>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmBusCfg>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmBusCfg, format) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmBusCfg, flags) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmBridgeState>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmBridgeState, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPrivateState>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmBridgeState, bridge) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmBridgeState, input_bus_cfg) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmBusCfg>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmBridgeState, output_bus_cfg) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmBusCfg>() == 8);

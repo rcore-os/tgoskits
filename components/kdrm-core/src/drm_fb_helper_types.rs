@@ -56,40 +56,76 @@ pub struct DrmFbHelper {
     pub fbdefio: FbDeferredIo,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFbHelperSurfaceSize>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperSurfaceSize, fb_width) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperSurfaceSize, fb_height) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperSurfaceSize, surface_width) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperSurfaceSize, surface_height) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperSurfaceSize, surface_bpp) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperSurfaceSize, surface_depth) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFbHelperFuncs>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperFuncs, fb_dirty) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperFuncs, fb_restore) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelperFuncs, fb_set_suspend) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFbHelper>() == 336);
 const _: () = assert!(align_of::<DrmFbHelper>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, client) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmClientDev>() == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, buffer) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, fb) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, dev) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, funcs) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, info) == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, pseudo_palette) == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u32; 17]>() == 68);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, damage_clip) == 196);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmClipRect>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, damage_lock) == 204);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Spinlock>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, damage_work) == 208);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<WorkStruct>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, resume_work) == 240);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<WorkStruct>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, lock) == 272);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Mutex>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, delayed_hotplug) == 296);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, deferred_setup) == 297);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, preferred_bpp) == 300);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFbHelper, fbdefio) == 304);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<FbDeferredIo>() == 32);

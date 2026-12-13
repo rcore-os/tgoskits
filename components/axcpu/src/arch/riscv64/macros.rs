@@ -4,7 +4,6 @@ macro_rules! __asm_macros {
         r#"
         .ifndef XLENB
         .equ XLENB, 4
-        .endif
 
         .macro LDR rd, rs, off
             lw \rd, \off*XLENB(\rs)
@@ -42,7 +41,6 @@ macro_rules! __asm_macros {
         r#"
         .ifndef XLENB
         .equ XLENB, 8
-        .endif
 
         .macro LDR rd, rs, off
             ld \rd, \off*XLENB(\rs)

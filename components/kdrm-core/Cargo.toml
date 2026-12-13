@@ -21,3 +21,5 @@ targets = [
 [dependencies]
 drm-kapi.workspace = true
 spin.workspace = true
+# ESP32-S31 基线：RV32 无原生 64 位原子，DRM 核心的计数器改用 portable-atomic。
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }

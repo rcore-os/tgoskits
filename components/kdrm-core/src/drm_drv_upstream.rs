@@ -333,7 +333,9 @@ pub struct DrmFsInode {
     _tail: [u8; 480],
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<DrmFsInode>() == 544);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFsInode, i_mapping) == 48);
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_fs_inode_new()
@@ -709,7 +711,7 @@ pub unsafe extern "C" fn drm_dev_register(dev: *mut DrmDevice, flags: c_ulong) -
         (*dev).registered = true;
 
         if let Some(load) = (*driver).load {
-            ret = load(dev, flags);
+            ret = load(dev, flags as _);
             if ret != 0 {
                 remove_compat_control_link(dev);
                 drm_minor_unregister(dev, DRM_MINOR_PRIMARY);

@@ -169,12 +169,10 @@ impl Build {
     }
 
     fn prepare_riscv32(&mut self) {
-        self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x8020_0000);
-        if self.uspace || self.hv {
-            self.kernel_vaddr = 0x8000_0000;
-        } else {
-            self.kernel_vaddr = self.kernel_paddr;
-        }
+        // ESP32-S31：板载加载器把镜像放到 PSRAM 0x5000_0000，内核恒等映射。
+        self.kernel_paddr =
+            env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x5000_0000);
+        self.kernel_vaddr = self.kernel_paddr;
 
         self.write_linker_script(LinkerArch::Riscv64);
     }

@@ -449,7 +449,8 @@ pub fn ktime_get_raw_fast_ns() -> u64 {
 
 #[inline]
 pub const fn ktime_set(secs: i64, nsecs: c_long) -> i64 {
-    secs.saturating_mul(1_000_000_000).saturating_add(nsecs)
+    secs.saturating_mul(1_000_000_000)
+        .saturating_add(nsecs as i64)
 }
 
 #[inline]
@@ -664,9 +665,9 @@ pub fn msecs_to_jiffies_timeout(milliseconds: u32) -> c_ulong {
 pub fn wait_remaining_ms_from_jiffies(timestamp_jiffies: u64, to_wait_ms: i32) {
     let tmp_jiffies = jiffies();
     let target_jiffies =
-        timestamp_jiffies.wrapping_add(msecs_to_jiffies_timeout(to_wait_ms.max(0) as u32));
+        timestamp_jiffies.wrapping_add(msecs_to_jiffies_timeout(to_wait_ms.max(0) as u32) as u64);
     if time_after(target_jiffies as c_ulong, tmp_jiffies as c_ulong) {
-        let mut remaining_jiffies = target_jiffies.wrapping_sub(tmp_jiffies) as i64;
+        let mut remaining_jiffies = target_jiffies.wrapping_sub(tmp_jiffies as u64) as i64;
         while remaining_jiffies > 0 {
             // SAFETY: schedule_timeout_uninterruptible puts current task to sleep for remaining_jiffies ticks without external state mutation.
             remaining_jiffies =

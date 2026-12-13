@@ -34,21 +34,38 @@ pub struct DrmCrtcCrc {
     pub wq: WaitQueueHead,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmCrtcCrcEntry>() == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrcEntry, has_frame_counter) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrcEntry, frame) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrcEntry, crcs) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u32; 10]>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmCrtcCrc>() == 72);
 const _: () = assert!(align_of::<DrmCrtcCrc>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, lock) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Spinlock>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, source) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, opened) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, overflow) == 17);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, entries) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, head) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, tail) == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, values_cnt) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCrc, wq) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<WaitQueueHead>() == 24);

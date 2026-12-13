@@ -14,8 +14,6 @@ use core::{
     sync::atomic::{AtomicPtr, Ordering},
 };
 
-use portable_atomic::AtomicU64;
-
 use crate::{
     dma_fence::{
         DMA_FENCE_FLAG_INLINE_LOCK_BIT, dma_fence_add_callback, dma_fence_default_wait,
@@ -37,6 +35,8 @@ use crate::dma_fence::dma_fence_context_alloc;
 #[cfg(test)]
 mod test_mocks {
     use core::sync::atomic::Ordering;
+
+    use portable_atomic::AtomicU64;
 
     static NEXT_CONTEXT: AtomicU64 = AtomicU64::new(100);
 

@@ -21,9 +21,13 @@ pub struct IosysMap {
     pub is_iomem: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<IosysMapAnon0>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<IosysMap>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(IosysMap, _anon_0) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(IosysMap, is_iomem) == 8);
 
 /// Linux `iosys_map_set_vaddr()` (`include/linux/iosys-map.h`): record a

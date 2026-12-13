@@ -47,10 +47,15 @@ pub struct DrmMmScan {
     color: c_ulong,
     mode: u32,
 }
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<DrmMmScan>() == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMmScan, mm) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMmScan, size) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMmScan, color) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMmScan, mode) == 72);
 
 // ---------------------------------------------------------------------------

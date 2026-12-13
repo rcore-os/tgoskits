@@ -35,23 +35,42 @@ pub struct DrmMaster {
     pub lessee_idr: Idr,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmMaster>() == 160);
 const _: () = assert!(align_of::<DrmMaster>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, refcount) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Kref>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, dev) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, unique) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, unique_len) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, magic_map) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Idr>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, driver_priv) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, lessor) == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, lessee_id) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, lessee_list) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, lessees) == 96);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, leases) == 112);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Idr>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmMaster, lessee_idr) == 136);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Idr>() == 24);

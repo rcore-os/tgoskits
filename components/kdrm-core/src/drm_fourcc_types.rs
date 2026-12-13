@@ -30,18 +30,33 @@ pub struct DrmFormatInfo {
     pub is_color_indexed: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFormatInfoAnon6>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFormatInfo>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, format) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, depth) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, num_planes) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, _anon_6) == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, block_w) == 10);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 4]>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, block_h) == 14);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u8; 4]>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, hsub) == 18);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, vsub) == 19);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, has_alpha) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, is_yuv) == 21);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, is_color_indexed) == 22);

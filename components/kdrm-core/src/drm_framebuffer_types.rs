@@ -67,41 +67,77 @@ pub struct DrmAfbcFramebuffer {
     pub afbc_size: u32,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFramebufferFuncs>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebufferFuncs, destroy) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebufferFuncs, create_handle) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebufferFuncs, dirty) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFramebuffer>() == 192);
 const _: () = assert!(align_of::<DrmFramebuffer>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, dev) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, head) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, base) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmModeObject>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, comm) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[c_char; 16]>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, format) == 72);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, funcs) == 80);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, pitches) == 88);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u32; 4]>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, offsets) == 104);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[u32; 4]>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, modifier) == 120);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, width) == 128);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, height) == 132);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, flags) == 136);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, internal_flags) == 140);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, filp_head) == 144);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ListHead>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, obj) == 160);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[*mut DrmGemObject; 4]>() == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmAfbcFramebuffer>() == 216);
 const _: () = assert!(align_of::<DrmAfbcFramebuffer>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFramebuffer>() == 192);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, block_width) == 192);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, block_height) == 196);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, aligned_width) == 200);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, aligned_height) == 204);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, offset) == 208);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, afbc_size) == 212);

@@ -313,119 +313,233 @@ pub const HDMI_3D_STRUCTURE_L_DEPTH_GFX_GFX_DEPTH: Hdmi3dStructure = 5;
 pub const HDMI_3D_STRUCTURE_TOP_AND_BOTTOM: Hdmi3dStructure = 6;
 pub const HDMI_3D_STRUCTURE_SIDE_BY_SIDE_HALF: Hdmi3dStructure = 8;
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiAnyInfoframe>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAnyInfoframe, r#type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframeType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAnyInfoframe, version) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAnyInfoframe, length) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiAviInfoframe>() == 60);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, r#type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframeType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, version) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, length) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, itc) == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, pixel_repeat) == 7);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, colorspace) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiColorspace>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, scan_mode) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiScanMode>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, colorimetry) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiColorimetry>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, picture_aspect) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiPictureAspect>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, active_aspect) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiActiveAspect>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, extended_colorimetry) == 28);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiExtendedColorimetry>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, quantization_range) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiQuantizationRange>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, nups) == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiNups>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, video_code) == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, ycc_quantization_range) == 44);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiYccQuantizationRange>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, content_type) == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiContentType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, top_bar) == 52);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, bottom_bar) == 54);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, left_bar) == 56);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAviInfoframe, right_bar) == 58);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiDrmInfoframeDisplayPrimaries>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframeDisplayPrimaries, x) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframeDisplayPrimaries, y) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiDrmInfoframeWhitePoint>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframeWhitePoint, x) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframeWhitePoint, y) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiDrmInfoframe>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, r#type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframeType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, version) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, length) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, eotf) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiEotf>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, metadata_type) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiMetadataType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, display_primaries) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, white_point) == 28);
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(core::mem::offset_of!(HdmiDrmInfoframe, max_display_mastering_luminance) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(core::mem::offset_of!(HdmiDrmInfoframe, min_display_mastering_luminance) == 34);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, max_cll) == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiDrmInfoframe, max_fall) == 38);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiSpdInfoframe>() == 36);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiSpdInfoframe, r#type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframeType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiSpdInfoframe, version) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiSpdInfoframe, length) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiSpdInfoframe, vendor) == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[c_char; 8]>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiSpdInfoframe, product) == 14);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[c_char; 16]>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiSpdInfoframe, sdi) == 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiSpdSdi>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiAudioInfoframe>() == 28);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, r#type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframeType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, version) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, length) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, channels) == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, coding_type) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiAudioCodingType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, sample_size) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiAudioSampleSize>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, sample_frequency) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiAudioSampleFrequency>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, coding_type_ext) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiAudioCodingTypeExt>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, channel_allocation) == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, level_shift_value) == 25);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiAudioInfoframe, downmix_inhibit) == 26);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiVendorInfoframe>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorInfoframe, r#type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframeType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorInfoframe, version) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorInfoframe, length) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorInfoframe, oui) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorInfoframe, vic) == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorInfoframe, s3d_struct) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Hdmi3dStructure>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorInfoframe, s3d_ext_data) == 20);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdrStaticMetadata>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdrStaticMetadata, eotf) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdrStaticMetadata, metadata_type) == 1);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdrStaticMetadata, max_cll) == 2);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdrStaticMetadata, max_fall) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdrStaticMetadata, min_cll) == 6);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdrSinkMetadataAnon4>() == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdrSinkMetadata>() == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdrSinkMetadata, metadata_type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdrSinkMetadata, _anon_4) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiVendorAnyInfoframeAny>() == 12);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorAnyInfoframeAny, r#type) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframeType>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorAnyInfoframeAny, version) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorAnyInfoframeAny, length) == 5);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(HdmiVendorAnyInfoframeAny, oui) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiVendorAnyInfoframe>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HdmiInfoframe>() == 60);

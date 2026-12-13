@@ -22,8 +22,11 @@ use core::sync::atomic::AtomicUsize;
 use core::{
     num::NonZeroUsize,
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+// ESP32-S31 基线：RV32 无原生 64 位原子，缓存统计改用 portable-atomic。
+use portable_atomic::AtomicU64;
 
 use ax_io::prelude::*;
 #[cfg(feature = "native-block")]
@@ -72,7 +75,7 @@ pub struct CachedFileIdentity(u64);
 impl CachedFileIdentity {
     fn allocate() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let Ok(identity) = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let Ok(identity) = NEXT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         }) else {
             panic!("cached-file identity space exhausted");

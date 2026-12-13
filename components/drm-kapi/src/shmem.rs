@@ -11,6 +11,7 @@ use alloc::{
     alloc::{alloc, alloc_zeroed, dealloc},
     collections::BTreeMap,
 };
+#[allow(unused_imports)]
 use core::{
     cell::UnsafeCell,
     ffi::{CStr, c_char, c_int, c_long, c_ulong, c_void},
@@ -1550,6 +1551,7 @@ pub unsafe fn shmem_read_folio_gfp(
     }
     // SAFETY: `inode` is non-null; reading atomic `size`.
     let size = unsafe { (*inode).size.load(Ordering::Acquire) };
+    let index = index as u64;
     let Some(page_start) = index.checked_mul(PAGE_SIZE as u64) else {
         return err_ptr(-EFBIG);
     };

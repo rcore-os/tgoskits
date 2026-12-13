@@ -14,12 +14,8 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    any::Any,
-    borrow::Borrow,
-    cmp::Ordering,
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
-    time::Duration,
+    any::Any, borrow::Borrow, cmp::Ordering, num::NonZeroU64,
+    sync::atomic::Ordering as AtomicOrdering, time::Duration,
 };
 
 use ax_sync::{Mutex, RawSpinLock};
@@ -31,6 +27,7 @@ use axfs_ng_vfs::{
     WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
+use portable_atomic::AtomicU64;
 use slab::Slab;
 
 const TMPFS_MAGIC: u32 = 0x0102_1994;
@@ -230,7 +227,7 @@ impl MemoryFs {
 
     fn reserve_inode(&self) -> VfsResult<()> {
         self.used_inodes
-            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |used| {
+            .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |used| {
                 used.checked_add(1)
                     .filter(|next| self.inode_limit.is_none_or(|limit| *next <= limit.get()))
             })

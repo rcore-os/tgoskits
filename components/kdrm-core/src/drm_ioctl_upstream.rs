@@ -5,6 +5,7 @@
 //! DRM core ioctl table with flags/permissions, dispatching and copy in/out
 //! sizing rules, drm_ioctl_permit, and core ioctl implementations:
 //! VERSION, GET_CAP, SET_CLIENT_CAP, GET_UNIQUE, SET_VERSION, GET_CLIENT, GET_STATS.
+use portable_atomic::{ AtomicU64 };
 
 use core::ffi::{c_char, c_uint, c_ulong, c_void};
 
@@ -1468,7 +1469,7 @@ mod tests {
         b: u64,
     }
 
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{Ordering};
     static RECEIVED_A: AtomicU64 = AtomicU64::new(0);
     static RECEIVED_B: AtomicU64 = AtomicU64::new(0);
 

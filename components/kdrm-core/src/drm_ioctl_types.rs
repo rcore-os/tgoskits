@@ -29,9 +29,15 @@ pub const DRM_RENDER_ALLOW: DrmIoctlFlags = 32;
 unsafe impl Sync for DrmIoctlDesc {}
 unsafe impl Send for DrmIoctlDesc {}
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmIoctlDesc>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmIoctlDesc, cmd) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmIoctlDesc, flags) == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmIoctlFlags>() == 4);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmIoctlDesc, func) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmIoctlDesc, name) == 16);

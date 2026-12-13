@@ -50,8 +50,8 @@ pub unsafe extern "C" fn drm_vma_offset_manager_init(
         core::ptr::write_bytes(core::ptr::addr_of_mut!((*mgr).vm_lock), 0, 1);
         drm_mm_init(
             core::ptr::addr_of_mut!((*mgr).vm_addr_space_mm),
-            page_offset,
-            size,
+            page_offset as u64,
+            size as u64,
         );
     }
 }
@@ -104,10 +104,10 @@ pub unsafe extern "C" fn drm_vma_offset_lookup_locked(
                 .wrapping_sub(core::mem::offset_of!(drm_kapi::types::DrmMmNode, rb))
                 .cast::<drm_kapi::types::DrmMmNode>();
             let offset = (*node).start;
-            if start >= offset {
+            if start as u64 >= offset {
                 iter = (*iter).right;
                 best = node;
-                if start == offset {
+                if start as u64 == offset {
                     break;
                 }
             } else {
@@ -117,7 +117,7 @@ pub unsafe extern "C" fn drm_vma_offset_lookup_locked(
 
         if !best.is_null() {
             let offset = (*best).start + (*best).size;
-            if offset < start + pages {
+            if offset < start as u64 + pages as u64 {
                 best = core::ptr::null_mut();
             }
         }
@@ -160,7 +160,7 @@ pub unsafe extern "C" fn drm_vma_offset_add(
             ret = drm_mm_insert_node_in_range(
                 core::ptr::addr_of_mut!((*mgr).vm_addr_space_mm),
                 core::ptr::addr_of_mut!((*node).vm_node),
-                pages,
+                pages as u64,
                 0,
                 0,
                 0,

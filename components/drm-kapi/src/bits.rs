@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn atomic_bitops_match_linux_flag_semantics() {
-        let mut flags = 0u64;
+        let mut flags: c_ulong = 0;
         assert!(!test_and_set_bit(35u32, &mut flags));
         assert!(test_bit(35u32, &flags));
         assert!(test_and_clear_bit(35u32, &mut flags));

@@ -22,14 +22,23 @@ pub struct DrmShadowPlaneState {
     pub data: [IosysMap; 4],
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmShadowPlaneState>() == 336);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmShadowPlaneState, base) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmPlaneState>() == 184);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmShadowPlaneState, fmtcnv_state) == 184);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFormatConvState>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmShadowPlaneState, map) == 208);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[IosysMap; 4]>() == 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmShadowPlaneState, data) == 272);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<[IosysMap; 4]>() == 64);
 
 use crate::{
@@ -46,9 +55,15 @@ pub struct DrmSimpleDisplayPipe {
     pub funcs: *const c_void,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmSimpleDisplayPipe>() == 3168);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmSimpleDisplayPipe, crtc) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmSimpleDisplayPipe, plane) == 1648);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmSimpleDisplayPipe, encoder) == 3000);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmSimpleDisplayPipe, connector) == 3152);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmSimpleDisplayPipe, funcs) == 3160);

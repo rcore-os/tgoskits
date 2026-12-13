@@ -91,7 +91,7 @@ uefi.workspace = true
 uefi-raw.workspace = true
 x86 = "0.52"
 
-[target.'cfg(all(target_arch = "riscv64", not(target_os = "uefi")))'.dependencies]
+[target.'cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), not(target_os = "uefi")))'.dependencies]
 sbi-rt = { workspace = true, features = ["legacy"] }
 
 [target.'cfg(target_os = "uefi")'.dependencies]

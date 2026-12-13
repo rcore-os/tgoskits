@@ -11,6 +11,17 @@ use core::{
 
 use crate::types::{ListHead, LlistHead};
 
+/// Linux `LIST_POISON1`/`LIST_POISON2` debug fillers, truncated to the target
+/// word size (RV32 cannot hold the 64-bit pattern).
+#[cfg(target_pointer_width = "64")]
+const LIST_POISON1: usize = 0xdead_0000_0000_0100;
+#[cfg(target_pointer_width = "64")]
+const LIST_POISON2: usize = 0xdead_0000_0000_0122;
+#[cfg(target_pointer_width = "32")]
+const LIST_POISON1: usize = 0xdead_0100;
+#[cfg(target_pointer_width = "32")]
+const LIST_POISON2: usize = 0xdead_0122;
+
 /// Initialize Linux's lock-free list head.
 #[inline]
 /// # Safety
@@ -219,8 +230,8 @@ pub unsafe fn list_del(entry: *mut ListHead) {
     // `__list_del` and writes Linux debug poison values to `next` and `prev`.
     unsafe {
         __list_del((*entry).prev, (*entry).next);
-        (*entry).next = 0xdead_0000_0000_0100usize as *mut ListHead;
-        (*entry).prev = 0xdead_0000_0000_0122usize as *mut ListHead;
+        (*entry).next = LIST_POISON1 as *mut ListHead;
+        (*entry).prev = LIST_POISON2 as *mut ListHead;
     }
 }
 
@@ -408,7 +419,7 @@ pub unsafe fn list_del_rcu(entry: *mut ListHead) {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         (*prev).next = next;
         (*next).prev = prev;
-        (*entry).prev = 0xdead_0000_0000_0122usize as *mut ListHead;
+        (*entry).prev = LIST_POISON2 as *mut ListHead;
     }
 }
 

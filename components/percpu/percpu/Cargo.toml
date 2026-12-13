@@ -18,5 +18,7 @@ cpu-local.workspace = true
 ax-percpu-macros = { workspace = true }
 ax-lazyinit.workspace = true
 thiserror.workspace = true
+# ESP32-S31 基线：RV32 无原生 64 位原子，u64 的 per-CPU 值依赖 portable-atomic。
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 
 [dev-dependencies]

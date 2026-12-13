@@ -211,7 +211,7 @@ pub unsafe extern "C" fn vmap_pfn(pfns: *mut c_ulong, count: u32, prot: PgProt) 
     for index in 0..count as usize {
         // SAFETY: `index < count` and caller guarantees `pfns` points to `count` readable PFNs.
         let pfn = unsafe { pfns.add(index).read() };
-        let Some(physical) = pfn.checked_mul(PAGE_SIZE as u64) else {
+        let Some(physical) = (pfn as u64).checked_mul(PAGE_SIZE as u64) else {
             // SAFETY: `frames` was allocated via `kvmalloc_objs` and is freed on early exit.
             unsafe { kfree(frames) };
             return ptr::null_mut();

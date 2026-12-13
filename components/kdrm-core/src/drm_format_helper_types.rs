@@ -21,9 +21,15 @@ pub struct DrmFormatConvState {
     pub tmp: DrmFormatConvStateTmp,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFormatConvStateTmp>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatConvStateTmp, mem) == 0);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatConvStateTmp, size) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatConvStateTmp, preallocated) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DrmFormatConvState>() == 24);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::offset_of!(DrmFormatConvState, tmp) == 0);

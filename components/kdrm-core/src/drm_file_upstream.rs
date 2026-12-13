@@ -4,11 +4,12 @@
 //!
 //! DRM file private data allocation, open/release lifecycle, pending event queue,
 //! event reservation, timestamped event delivery, and read/poll file operations.
+use portable_atomic::{ AtomicU64 };
 
 use alloc::boxed::Box;
 use core::{
     ffi::{c_char, c_int, c_uint, c_void},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{Ordering},
 };
 
 use drm_kapi::{
