@@ -17,8 +17,8 @@ use axdevice_base::{
 };
 use axvirtio_common::{GuestMemory, NoGuestMemoryAccessor, VirtioError};
 use axvirtio_net::{
-    DeviceEvent, NetworkBackend, NetworkBackendError, RxOutcome, VirtioMmioNetDevice,
-    VirtioNetConfig,
+    DeviceEvent, MAX_FRAME_SIZE, NetworkBackend, NetworkBackendError, RxOutcome,
+    VirtioMmioNetDevice, VirtioNetConfig,
     switch::{EgressOutcome, SwitchPort, SwitchPortId, SwitchPortRegistration, VirtualSwitch},
 };
 use axvm_types::GuestPhysAddr;
@@ -30,7 +30,11 @@ use crate::{ConfiguredDeviceError, ConfiguredModelRegistration, DeviceInstantiat
 const MMIO_SLOT: &str = "mmio";
 const IRQ_SLOT: &str = "irq";
 const MMIO_SIZE: u64 = 0x200;
-const INGRESS_CAPACITY: usize = 64;
+// Absorb a 256 KiB TCP window (about 180 full-size Ethernet frames) while the
+// guest RX queue is not polled. The byte cap preserves the old 64-frame
+// worst-case payload bound while allowing more frames during a burst.
+const INGRESS_CAPACITY: usize = 256;
+const INGRESS_MAX_BYTES: usize = 64 * MAX_FRAME_SIZE;
 
 static NEXT_PORT_ID: AtomicUsize = AtomicUsize::new(0);
 static INTERNAL_SWITCH: Mutex<Option<Arc<VirtualSwitch>>> = Mutex::new(None);
@@ -505,14 +509,11 @@ impl NetworkBackend for SwitchBackend {
     }
 
     fn rx_queue_notified(&self) {
-        // A kick means the guest published more RX buffers, so a frame that
-        // `poll_dma` retained after `RxOutcome::NoGuestBuffer` can now be
-        // delivered; wake only while such a frame is pending so an idle kick
-        // does not force a pointless vCPU exit. The ingress lock must be
-        // released before the wake: `notify` publishes a poll request whose
-        // later `poll_dma` takes the same lock, so holding it would invert the
-        // lock order.
-        if self.endpoint.has_retained_ingress() {
+        // Coalesce kicks with the frame currently being delivered. An idle
+        // kick wakes only when ingress has a frame, avoiding a poll from an
+        // empty queue. The ingress lock is released before waking because the
+        // published poll request takes the same lock.
+        if self.endpoint.note_rx_kick() {
             self.endpoint.notify_ingress();
         }
     }
@@ -521,10 +522,81 @@ impl NetworkBackend for SwitchBackend {
 struct PortEndpoint {
     id: SwitchPortId,
     mac: [u8; 6],
-    ingress: Mutex<VecDeque<Vec<u8>>>,
+    ingress: Mutex<IngressQueue>,
     active: AtomicBool,
     wake_target: Arc<dyn WakeTarget>,
     _switch: Arc<VirtualSwitch>,
+}
+
+/// One ingress slot may be in delivery while other poll attempts exit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DeliveryState {
+    #[default]
+    Idle,
+    Delivering,
+    DeliveringWithKick,
+}
+
+#[derive(Default)]
+struct IngressQueue {
+    frames: VecDeque<Vec<u8>>,
+    // These counts include the frame currently moving through `poll_dma`.
+    payload_bytes: usize,
+    delivery: DeliveryState,
+}
+
+impl IngressQueue {
+    fn has_pending_delivery(&self) -> bool {
+        self.delivery != DeliveryState::Idle || !self.frames.is_empty()
+    }
+
+    fn can_accept(&self, frame_len: usize) -> bool {
+        let pending_frames = self.frames.len() + usize::from(self.delivery != DeliveryState::Idle);
+        pending_frames < INGRESS_CAPACITY
+            && frame_len <= INGRESS_MAX_BYTES.saturating_sub(self.payload_bytes)
+    }
+
+    fn push_back(&mut self, frame: Vec<u8>) {
+        self.payload_bytes += frame.len();
+        self.frames.push_back(frame);
+    }
+
+    fn requeue_front(&mut self, frame: Vec<u8>) -> bool {
+        debug_assert_ne!(self.delivery, DeliveryState::Idle);
+        let notify = self.delivery == DeliveryState::DeliveringWithKick;
+        self.frames.push_front(frame);
+        self.delivery = DeliveryState::Idle;
+        notify
+    }
+
+    fn pop_front(&mut self) -> Option<Vec<u8>> {
+        if self.delivery != DeliveryState::Idle {
+            return None;
+        }
+        let frame = self.frames.pop_front()?;
+        self.delivery = DeliveryState::Delivering;
+        Some(frame)
+    }
+
+    fn complete_in_flight(&mut self, frame_len: usize) {
+        debug_assert!(self.delivery != DeliveryState::Idle);
+        self.payload_bytes = self
+            .payload_bytes
+            .checked_sub(frame_len)
+            .expect("virtio-net ingress byte accounting underflow");
+        self.delivery = DeliveryState::Idle;
+    }
+
+    fn note_rx_kick(&mut self) -> bool {
+        match self.delivery {
+            DeliveryState::Idle => !self.frames.is_empty(),
+            DeliveryState::Delivering => {
+                self.delivery = DeliveryState::DeliveringWithKick;
+                false
+            }
+            DeliveryState::DeliveringWithKick => false,
+        }
+    }
 }
 
 trait WakeTarget: Send + Sync {
@@ -556,7 +628,7 @@ impl PortEndpoint {
         Arc::new(Self {
             id,
             mac,
-            ingress: Mutex::new(VecDeque::new()),
+            ingress: Mutex::new(IngressQueue::default()),
             active: AtomicBool::new(false),
             wake_target,
             _switch: switch,
@@ -572,19 +644,34 @@ impl PortEndpoint {
     }
 
     fn requeue_ingress(&self, frame: Vec<u8>) {
-        self.lock_ingress().push_front(frame);
+        let notify = self.lock_ingress().requeue_front(frame);
+        if notify {
+            self.notify_ingress();
+        }
     }
 
-    fn lock_ingress(&self) -> MutexGuard<'_, VecDeque<Vec<u8>>> {
+    fn complete_ingress(&self, frame_len: usize) {
+        self.lock_ingress().complete_in_flight(frame_len);
+    }
+
+    fn note_rx_kick(&self) -> bool {
+        self.lock_ingress().note_rx_kick()
+    }
+
+    fn has_pending_ingress(&self) -> bool {
+        self.lock_ingress().has_pending_delivery()
+    }
+
+    fn notify_if_pending_ingress(&self) {
+        if self.has_pending_ingress() {
+            self.notify_ingress();
+        }
+    }
+
+    fn lock_ingress(&self) -> MutexGuard<'_, IngressQueue> {
         self.ingress
             .lock()
             .expect("virtio-net ingress mutex poisoned")
-    }
-
-    /// Reports whether a retained frame waits for a guest RX buffer. Releases
-    /// the ingress lock before returning so the caller can wake lock-free.
-    fn has_retained_ingress(&self) -> bool {
-        !self.lock_ingress().is_empty()
     }
 }
 
@@ -592,7 +679,7 @@ impl PortEndpoint {
 impl PortEndpoint {
     /// Non-blocking ingress probe used by tests to prove the wake path does not
     /// observe the endpoint's ingress lock as held.
-    fn try_lock_ingress(&self) -> Result<MutexGuard<'_, VecDeque<Vec<u8>>>, ()> {
+    fn try_lock_ingress(&self) -> Result<MutexGuard<'_, IngressQueue>, ()> {
         self.ingress.try_lock().map_err(|_| ())
     }
 }
@@ -612,7 +699,7 @@ impl SwitchPort for PortEndpoint {
 
     fn deliver_ingress(&self, frame: &[u8]) -> bool {
         let mut ingress = self.lock_ingress();
-        if !self.is_active() || ingress.len() >= INGRESS_CAPACITY {
+        if !self.is_active() || !ingress.can_accept(frame.len()) {
             return false;
         }
         ingress.push_back(frame.into());
@@ -719,16 +806,18 @@ impl DmaPollableDeviceOps for VirtioNetRuntimeDevice {
         grant: &DmaGrant,
     ) -> DeviceManagerResult {
         let mut memory = ScopedDeviceMemory { context, grant };
+
         while let Some(frame) = self.endpoint.pop_ingress() {
             match self.model.receive_frame_with_memory(&frame, &mut memory) {
                 Ok(RxOutcome::Delivered { notify, .. }) => {
-                    if notify {
-                        self.irq
-                            .pulse()
-                            .map_err(|error| DeviceManagerError::InvalidState {
-                                operation: "pulse virtio-net RX interrupt",
-                                detail: format!("{error}"),
-                            })?;
+                    let irq_result = if notify { self.irq.pulse() } else { Ok(()) };
+                    self.endpoint.complete_ingress(frame.len());
+                    if let Err(error) = irq_result {
+                        self.endpoint.notify_if_pending_ingress();
+                        return Err(DeviceManagerError::InvalidState {
+                            operation: "pulse virtio-net RX interrupt",
+                            detail: format!("{error}"),
+                        });
                     }
                 }
                 Ok(RxOutcome::NoGuestBuffer) => {
@@ -736,10 +825,12 @@ impl DmaPollableDeviceOps for VirtioNetRuntimeDevice {
                     break;
                 }
                 Err(error) => {
+                    self.endpoint.complete_ingress(frame.len());
                     warn!("virtio-net drops an ingress frame: {error:?}");
                 }
             }
         }
+
         Ok(())
     }
 }
@@ -845,10 +936,9 @@ mod tests {
         assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
         // The edge only re-publishes the poll request; `poll_dma` stays the
         // sole consumer and still sees the retained frame first.
-        assert_eq!(
-            endpoint.pop_ingress().as_deref(),
-            Some(&[0xde, 0xad, 0xbe, 0xef][..])
-        );
+        let frame = endpoint.pop_ingress().expect("frame remains queued");
+        assert_eq!(frame.as_slice(), &[0xde, 0xad, 0xbe, 0xef]);
+        endpoint.complete_ingress(frame.len());
 
         // Once the frame is consumed, the ingress is empty again and a further
         // idle kick must not wake the VM.
@@ -870,6 +960,107 @@ mod tests {
                 .load(Ordering::Acquire),
             "WakeTarget::notify re-entered the endpoint, so the ingress lock must already be free"
         );
+    }
+
+    #[test]
+    fn ingress_frame_limit_counts_in_flight_and_requeued_frame() {
+        let (endpoint, _wake_target, _backend) = backend_with_recorder();
+        for index in 0..INGRESS_CAPACITY {
+            assert!(endpoint.deliver_ingress(&[(index & 0xff) as u8]));
+        }
+        assert!(!endpoint.deliver_ingress(&[0xff]));
+
+        let first = endpoint.pop_ingress().expect("first frame is queued");
+        assert_eq!(first.as_slice(), &[0]);
+        assert!(endpoint.pop_ingress().is_none());
+        assert!(!endpoint.deliver_ingress(&[0xff]));
+        endpoint.requeue_ingress(first);
+        assert!(!endpoint.deliver_ingress(&[0xff]));
+
+        let first = endpoint.pop_ingress().expect("requeued frame is first");
+        assert_eq!(first.as_slice(), &[0]);
+        endpoint.complete_ingress(first.len());
+        assert!(endpoint.has_pending_ingress());
+        assert!(endpoint.deliver_ingress(&[0xff]));
+    }
+
+    #[test]
+    fn ingress_byte_limit_counts_in_flight_and_requeued_frame() {
+        let (endpoint, _wake_target, _backend) = backend_with_recorder();
+        let frame = std::vec![0x5a; MAX_FRAME_SIZE];
+        let frame_count = INGRESS_MAX_BYTES / MAX_FRAME_SIZE;
+        for _ in 0..frame_count {
+            assert!(endpoint.deliver_ingress(&frame));
+        }
+        assert!(!endpoint.deliver_ingress(&[0x01]));
+
+        let in_flight = endpoint.pop_ingress().expect("full frame is queued");
+        assert!(!endpoint.deliver_ingress(&[0x01]));
+        endpoint.requeue_ingress(in_flight);
+        assert!(!endpoint.deliver_ingress(&[0x01]));
+
+        let in_flight = endpoint.pop_ingress().expect("full frame is first");
+        endpoint.complete_ingress(in_flight.len());
+        assert!(endpoint.deliver_ingress(&[0x01]));
+        for _ in 1..frame_count {
+            let frame = endpoint.pop_ingress().expect("full frame remains queued");
+            assert_eq!(frame.len(), MAX_FRAME_SIZE);
+            endpoint.complete_ingress(frame.len());
+        }
+        let next = endpoint.pop_ingress().expect("released byte is reusable");
+        assert_eq!(next.as_slice(), &[0x01]);
+        endpoint.complete_ingress(next.len());
+    }
+
+    #[test]
+    fn last_frame_kick_while_in_flight_requests_retry() {
+        let (endpoint, wake_target, backend) = backend_with_recorder();
+        assert!(endpoint.deliver_ingress(&[0xaa]));
+
+        let frame = endpoint.pop_ingress().expect("last frame is queued");
+        backend.rx_queue_notified();
+        backend.rx_queue_notified();
+
+        // An in-flight kick is coalesced with the frame instead of waking an
+        // overlapping poll.
+        assert_eq!(wake_target.notifications.load(Ordering::Acquire), 0);
+        endpoint.requeue_ingress(frame);
+        assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
+        assert!(
+            wake_target
+                .ingress_lock_free_in_notify
+                .load(Ordering::Acquire)
+        );
+        let retried = endpoint
+            .pop_ingress()
+            .expect("a follow-up poll sees the requeued frame");
+        assert_eq!(retried.as_slice(), &[0xaa]);
+        endpoint.complete_ingress(retried.len());
+        backend.rx_queue_notified();
+        assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn concurrent_poll_cannot_overtake_in_flight_frame() {
+        let (endpoint, wake_target, backend) = backend_with_recorder();
+        assert!(endpoint.deliver_ingress(&[0x10]));
+        assert!(endpoint.deliver_ingress(&[0x20]));
+
+        let first = endpoint.pop_ingress().expect("first frame is queued");
+        assert_eq!(first.as_slice(), &[0x10]);
+        assert!(endpoint.pop_ingress().is_none());
+
+        backend.rx_queue_notified();
+        assert_eq!(wake_target.notifications.load(Ordering::Acquire), 0);
+        endpoint.requeue_ingress(first);
+        assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
+
+        let first = endpoint.pop_ingress().expect("first frame remains first");
+        assert_eq!(first.as_slice(), &[0x10]);
+        endpoint.complete_ingress(first.len());
+        let second = endpoint.pop_ingress().expect("second frame follows");
+        assert_eq!(second.as_slice(), &[0x20]);
+        endpoint.complete_ingress(second.len());
     }
 
     #[test]

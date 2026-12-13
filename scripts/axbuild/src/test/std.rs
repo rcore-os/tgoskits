@@ -48,6 +48,11 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "rockchip-sdhci"],
     },
+    PackageFeatureProfile {
+        name: "host-test+virtio-net",
+        no_default_features: false,
+        features: &["host-test", "virtio-net"],
+    },
 ];
 
 // Exercise the rdif implementation under its real feature profile.
