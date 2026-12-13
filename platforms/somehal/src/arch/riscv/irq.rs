@@ -15,6 +15,18 @@ use crate::{
     },
 };
 
+/// Whether local interrupt delivery goes through the CLIC window.
+fn clic_active() -> bool {
+    #[cfg(target_arch = "riscv32")]
+    {
+        super::clic::is_active()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        false
+    }
+}
+
 pub(super) enum ExternalIrqBackend {
     Plic(RiscvPlicIrqHandler),
     #[cfg(target_arch = "riscv64")]
@@ -89,10 +101,14 @@ pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
             completion: Completion::None,
         }),
         RiscvTrapIrq::Ipi => {
-            // SAFETY: acknowledge only this hart's supervisor software IRQ;
-            // the trap transaction owns this pending notification.
-            unsafe {
-                sip::clear_ssoft();
+            // CLIC pending state is acknowledged from the trap path; the
+            // CLINT-style SSIP bit is not authoritative there.
+            if !clic_active() {
+                // SAFETY: acknowledge only this hart's supervisor software IRQ;
+                // the trap transaction owns this pending notification.
+                unsafe {
+                    sip::clear_ssoft();
+                }
             }
             Some(ActiveIrq {
                 id: riscv_cpu_local_irq_from_raw(raw).expect("classified supervisor software IRQ"),
@@ -116,6 +132,19 @@ pub(super) fn systick_irq() -> IrqId {
 }
 
 pub(super) fn local_irq_set_enable(raw: usize, enable: bool) -> Result<(), IrqError> {
+    #[cfg(target_arch = "riscv32")]
+    if super::clic::is_active() {
+        let input = match raw {
+            RISCV_S_TIMER_IRQ => ax_cpu::boot::CLIC_TIMER_INPUT,
+            RISCV_S_SOFT_IRQ => ax_cpu::boot::CLIC_SOFT_INPUT,
+            other => {
+                warn!("unsupported CLIC-routed local IRQ {other:#x}");
+                return Err(IrqError::InvalidIrq);
+            }
+        };
+        ax_cpu::boot::set_clic_input_enabled(input, enable);
+        return Ok(());
+    }
     match raw {
         // SAFETY: only changes this hart's supervisor timer IRQ input.
         RISCV_S_TIMER_IRQ => unsafe {
@@ -156,11 +185,13 @@ pub(super) fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
 /// Initialize this hart's selected external controller before enabling SEIE.
 /// Called once on each hart with global supervisor interrupts still disabled.
 pub(super) fn init_cpu(cpu_idx: usize) {
-    // SAFETY: only changes local supervisor IRQ inputs during boot.
-    unsafe {
-        sie::clear_sext();
-        sie::set_ssoft();
-        sie::set_stimer();
+    if !clic_active() {
+        // SAFETY: only changes local supervisor IRQ inputs during boot.
+        unsafe {
+            sie::clear_sext();
+            sie::set_ssoft();
+            sie::set_stimer();
+        }
     }
     let ready = match external_backend() {
         Some(ExternalIrqBackend::Plic(controller)) => controller.init_context(cpu_idx),
