@@ -12,6 +12,10 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
             ..CommonDefaults::DEFAULT
         },
     )
+    // The board's linux partition holds the kernel next to the manifest; the
+    // default `opt-level=3` build does not fit, so the board recipe trades code
+    // size for speed.
+    .with_rustflags(&["-Copt-level=z"])
     .with_env(&[
         ("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR", "0x50000000"),
         ("SOMEBOOT_RISCV32_KERNEL_LOAD_VADDR", "0xC0000000"),
