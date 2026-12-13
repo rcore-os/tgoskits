@@ -117,6 +117,7 @@ fn primary_entry(fdt_addr: usize) -> ! {
 
 fn primary_init() -> ! {
     let memory = crate::entry::primary_init_early(primary_init_info());
+    publish_builtin_initramfs();
     super::initialize_timebase();
     // A CLIC-only hart has no supervisor interrupt CSRs, so every later timer
     // and trap path must avoid them even before the window is mapped.
@@ -133,6 +134,28 @@ pub(super) fn primary_init_info() -> PrimaryCpuInitInfo {
         kernel_end: ext_sym_addr!(__kernel_code_end).into(),
         kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
     }
+}
+
+/// Publishes an embedded initramfs when the firmware supplies none.
+///
+/// The blob lives in the kernel image and is therefore covered by the KImage
+/// reservation. Called before the MMU switch, so the slice pointer is the
+/// physical load address.
+fn publish_builtin_initramfs() {
+    if crate::boot_payload::boot_range().is_some() {
+        return;
+    }
+    let blob = super::addrspace::BUILTIN_INITRAMFS;
+    if blob.is_empty() {
+        return;
+    }
+    let start = blob.as_ptr() as usize;
+    let end = start + blob.len();
+    crate::boot_payload::publish(crate::boot_payload::InitramfsRange {
+        start,
+        end,
+        reclaimable: false,
+    });
 }
 
 /// Re-establishes the standard global pointer after entering the high virtual

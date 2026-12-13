@@ -1,0 +1,8 @@
+# name,   type, subtype, offset,   size,      flags
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xF000,   0x1000,
+opensbi,  data, 0x40,    0x10000,  0x40000,
+factory,  app,  factory, 0x50000,  0x1C0000,
+linux,    data, 0x40,    0x210000, 0x500000,
+rootfs,   data, 0x40,    0x710000, 0x800000,
+data,     data, 0x40,    0xF10000, 0x0F0000,

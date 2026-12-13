@@ -1,4 +1,95 @@
-# ESP32-S31 打包
+# ESP32-S31 板级资源
+
+## initramfs.cpio
+
+板级 StarryOS 的内置 initramfs（newc 格式），内容：
+
+| 路径 | 内容 |
+|---|---|
+| `init` | 静态 ELF32 init，取自 `test-suit/starryos/qemu/standard/rv32-initramfs/root/init`，模式 `0755` |
+
+由 `someboot` 的 `SOMEBOOT_BUILTIN_INITRAMFS` 嵌入镜像；板级预设引用本文件。
+`init` 为静态 `ET_EXEC`，满足 RV32 无重定位约束。
+
+重新生成：
+
+```bash
+python3 - <<'PY'
+import struct
+data = open("test-suit/starryos/qemu/standard/rv32-initramfs/root/init", "rb").read()
+def hdr(name, ino, mode, size):
+    fields = [ino, mode, 0, 0, 1, 0, size, 0, 0, 0, 0, len(name)+1, 0]
+    return b"070701" + b"".join(f"{v:08x}".encode() for v in fields) + name.encode() + b"\0"
+buf = bytearray()
+buf += hdr("init", 1, 0o100755, len(data))
+buf += data
+buf += b"\0" * ((4 - len(buf) % 4) % 4)
+buf += hdr("TRAILER!!!", 0, 0, 0)
+buf += b"\0" * ((4 - len(buf) % 4) % 4)
+open("scripts/esp32s31/initramfs.cpio", "wb").write(buf)
+PY
+```
+
+## partition-table.csv / partition-table.bin
+
+板级 `linux` 分区从厂商 4 MiB 扩展为 5 MiB，`rootfs` 与 `data` 随之后移：
+
+| 分区 | 偏移 | 大小 |
+|---|---|---|
+| nvs | `0x9000` | 24 KiB |
+| phy_init | `0xF000` | 4 KiB |
+| opensbi | `0x10000` | 256 KiB |
+| factory（loader） | `0x50000` | 1792 KiB |
+| linux | `0x210000` | 5 MiB |
+| linux manifest | `0x70F000` | 分区末 4 KiB |
+| rootfs | `0x710000` | 8 MiB |
+| data | `0xF10000` | 960 KiB |
+
+`partition-table.bin` 为 ESP-IDF 二进制格式（3072 字节，条目后 `0xEBEB` 结束标记，其余 `0xFF`），
+由 `partition-table.csv` 生成；写入偏移 `0x8000`。
+
+分区表变化后，厂商 `rootfs.squashfs` 必须移动到 `0x710000`；`data` 分区首次启动会重新格式化。
+
+重新生成：
+
+```bash
+python3 - <<'PY'
+import struct
+rows = []
+for line in open("scripts/esp32s31/partition-table.csv"):
+    line = line.split("#", 1)[0].strip()
+    if not line:
+        continue
+    name, ptype, subtype, off, size, *_ = [x.strip() for x in line.split(",")]
+    t = {"app": 0, "data": 1}[ptype]
+    sub = int(subtype, 16) if subtype.startswith("0x") else {"nvs": 2, "phy": 1, "factory": 0}[subtype]
+    rows.append((name, t, sub, int(off, 16), int(size, 16)))
+buf = bytearray()
+for name, t, sub, off, size in rows:
+    buf += struct.pack("<HBBII", 0x50AA, t, sub, off, size)
+    buf += name.encode() + b"\0" * (16 - len(name)) + struct.pack("<I", 0)
+buf += b"\xEB\xEB" + b"\xff" * 30
+buf += b"\xff" * (0xC00 - len(buf))
+open("scripts/esp32s31/partition-table.bin", "wb").write(buf)
+PY
+```
+
+## 刷写（espflash）
+
+```bash
+PORT=/dev/ttyUSB0
+FLASH=~/.cargo/bin/espflash
+
+$FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x8000   partition-table.bin
+$FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x710000 rootfs.squashfs
+$FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x210000 Image
+$FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后写入
+```
+
+仅更新内核时只写 `Image`（`0x210000`）与清单（`0x70F000`），清单最后写。
+
+## pack.py（构建后打包）
+
 
 `pack.py` 由板级预设的 `AXBUILD_POST_BUILD` 在构建后自动执行：
 

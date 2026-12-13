@@ -12,9 +12,9 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
             ..CommonDefaults::DEFAULT
         },
     )
-    // The board's linux partition holds the kernel next to the manifest; the
-    // default `opt-level=3` build does not fit, so the board recipe trades code
-    // size for speed.
+    // The board's 5 MiB linux partition holds the kernel next to the manifest;
+    // the default `opt-level=3` build does not fit, so the board recipe trades
+    // code size for speed.
     .with_rustflags(&["-Copt-level=z"])
     .with_env(&[
         ("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR", "0x50000000"),
@@ -23,6 +23,10 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
         (
             "SOMEBOOT_BUILTIN_DTB",
             "components/ax-config/src/boards/esp32s31.dtb",
+        ),
+        (
+            "SOMEBOOT_BUILTIN_INITRAMFS",
+            "scripts/esp32s31/initramfs.cpio",
         ),
     ]),
     fit_its: None,

@@ -1,7 +1,7 @@
 #[macro_use]
 mod _macros;
 
-mod addrspace;
+pub(crate) mod addrspace;
 mod boot;
 pub(crate) mod console;
 #[cfg(all(efi, target_arch = "riscv64"))]

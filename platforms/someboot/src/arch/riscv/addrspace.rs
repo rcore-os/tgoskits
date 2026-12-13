@@ -1,5 +1,6 @@
 include!(concat!(env!("OUT_DIR"), "/defines.rs"));
 include!(concat!(env!("OUT_DIR"), "/builtin_dtb.rs"));
+include!(concat!(env!("OUT_DIR"), "/builtin_initramfs.rs"));
 
 #[cfg(all(any(uspace, hv), target_arch = "riscv32"))]
 pub const PAGE_OFFSET: usize = KERNEL_PAGE_OFFSET;

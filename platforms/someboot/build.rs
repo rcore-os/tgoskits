@@ -55,6 +55,7 @@ fn main() {
         hv,
         page_size: 4096,
         builtin_dtb: None,
+        builtin_initramfs: None,
     };
 
     build.prepare();
@@ -107,13 +108,15 @@ struct Build {
     hv: bool,
     page_size: usize,
     builtin_dtb: Option<PathBuf>,
+    builtin_initramfs: Option<PathBuf>,
 }
 
 impl Build {
     const LD_NAME: &'static str = "someboot.x";
 
     fn prepare(&mut self) {
-        self.builtin_dtb = env_dtb_path();
+        self.builtin_dtb = env_path("SOMEBOOT_BUILTIN_DTB");
+        self.builtin_initramfs = env_path("SOMEBOOT_BUILTIN_INITRAMFS");
 
         for path in source_paths() {
             println!("cargo:rerun-if-changed={path}");
@@ -240,12 +243,28 @@ impl Build {
         let formatted = prettyplease::unparse(&syntax_tree);
         let mut out_file = fs::File::create(self.out_dir.join("builtin_dtb.rs")).unwrap();
         out_file.write_all(formatted.as_bytes()).unwrap();
+
+        let builtin = match &self.builtin_initramfs {
+            Some(path) => {
+                let path = path.to_string_lossy();
+                quote::quote! {
+                    pub(crate) static BUILTIN_INITRAMFS: &[u8] = include_bytes!(#path);
+                }
+            }
+            None => quote::quote! {
+                pub(crate) static BUILTIN_INITRAMFS: &[u8] = &[];
+            },
+        };
+        let syntax_tree = syn::parse2(builtin).unwrap();
+        let formatted = prettyplease::unparse(&syntax_tree);
+        let mut out_file = fs::File::create(self.out_dir.join("builtin_initramfs.rs")).unwrap();
+        out_file.write_all(formatted.as_bytes()).unwrap();
     }
 }
 
-fn env_dtb_path() -> Option<PathBuf> {
-    println!("cargo:rerun-if-env-changed=SOMEBOOT_BUILTIN_DTB");
-    let configured = PathBuf::from(std::env::var_os("SOMEBOOT_BUILTIN_DTB")?);
+fn env_path(name: &str) -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed={name}");
+    let configured = PathBuf::from(std::env::var_os(name)?);
     let path = if configured.is_absolute() {
         configured
     } else {
@@ -253,8 +272,8 @@ fn env_dtb_path() -> Option<PathBuf> {
             .join("../..")
             .join(configured)
     };
-    let path = fs::canonicalize(&path)
-        .unwrap_or_else(|err| panic!("SOMEBOOT_BUILTIN_DTB {}: {err}", path.display()));
+    let path =
+        fs::canonicalize(&path).unwrap_or_else(|err| panic!("{name} {}: {err}", path.display()));
     println!("cargo:rerun-if-changed={}", path.display());
     Some(path)
 }
