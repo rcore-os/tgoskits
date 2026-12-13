@@ -15,12 +15,13 @@ mod worker;
 use alloc::{boxed::Box, string::String, sync::Arc, task::Wake, vec::Vec};
 use core::{
     fmt::{self, Write},
+    num::NonZeroU32,
     task::Waker,
 };
 
 #[cfg(not(target_has_atomic = "64"))]
 use ax_atomic::AtomicExt;
-use ax_atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use ax_driver::serial::SerialDevice;
 pub use ax_driver::serial::SerialDeviceInfo;
 use ax_lazyinit::OnceLock;
@@ -70,6 +71,7 @@ const fn serial_worker_policy() -> SchedulePolicy {
 
 static SERIAL_RUNTIMES: OnceLock<Box<[SerialRuntimeHandle]>> = OnceLock::new();
 static LOG_MAILBOX: OnceLock<Arc<LogMailbox>> = OnceLock::new();
+// A committed owner survives an ordinary stop so the same worker may restart.
 static ACTIVE_CONSOLE: AtomicUsize = AtomicUsize::new(NO_ACTIVE_CONSOLE);
 
 const RUNTIME_DORMANT: u8 = 0;
@@ -253,6 +255,7 @@ struct RuntimeShared {
     tty_output_lock: Mutex<()>,
     log_barriers: AtomicUsize,
     lifecycle: RuntimeLifecycle,
+    startup_baudrate: AtomicU32,
     irq_handle: OnceLock<ax_hal::irq::IrqHandle>,
 }
 
@@ -401,6 +404,21 @@ pub struct SerialRuntimeHandle {
 }
 
 impl SerialRuntimeHandle {
+    /// Returns the baud rate recorded at the most recent successful start or adoption, if known.
+    pub fn startup_baudrate(&self) -> Option<NonZeroU32> {
+        NonZeroU32::new(self.shared.startup_baudrate.load(Ordering::Acquire))
+    }
+
+    /// Returns the number of hardware IRQ callbacks that serviced this UART.
+    pub fn handled_irq_count(&self) -> u64 {
+        self.shared.stats.handled_irq_count()
+    }
+
+    /// Returns the number of hardware IRQ callbacks reporting an RX source.
+    pub fn rx_irq_count(&self) -> u64 {
+        self.shared.stats.rx_irq_count()
+    }
+
     pub fn info(&self) -> &SerialDeviceInfo {
         &self.shared.info
     }
@@ -506,14 +524,9 @@ impl SerialRuntimeHandle {
     }
 
     pub fn shutdown(&self) -> RuntimeResult {
-        let result = self
-            .shared
+        self.shared
             .control
-            .submit(ControlOp::Shutdown, || self.shared.bridge.notify());
-        if result.is_ok() {
-            deactivate_console(&self.shared);
-        }
-        result
+            .submit(ControlOp::Shutdown, || self.shared.bridge.notify())
     }
 
     pub fn set_config(&self, config: Config) -> RuntimeResult {
@@ -1070,6 +1083,7 @@ fn build_runtime(
         tty_output_lock: Mutex::new(()),
         log_barriers: AtomicUsize::new(0),
         lifecycle: RuntimeLifecycle::new(),
+        startup_baudrate: AtomicU32::new(0),
         irq_handle: OnceLock::new(),
     });
 
@@ -1237,6 +1251,9 @@ fn publish_record(
 ) -> Option<ax_log::PublishStatus> {
     let index = ACTIVE_CONSOLE.load(Ordering::Acquire);
     let runtime = runtimes().get(index)?;
+    if !runtime.shared.started() {
+        return Some(ax_log::PublishStatus::Dropped);
+    }
     let guard = ax_task::sync::PreemptIrqSaveGuard::new();
     // SAFETY: `guard` prevents task migration and local IRQ re-entry for the
     // whole callback; runtime CPU-local state is installed before handoff.
@@ -1316,6 +1333,9 @@ const fn record_wake_context(
 pub(crate) fn emergency_write(args: fmt::Arguments<'_>) -> Option<usize> {
     let index = ACTIVE_CONSOLE.load(Ordering::Acquire);
     let runtime = runtimes().get(index)?;
+    if runtime.shared.ensure_started() == Err(RuntimeError::SerialNotStarted) {
+        return Some(0);
+    }
     let Some(_formatting) = EmergencyFormatting::try_enter() else {
         runtime.shared.stats.add_log_dropped_records(1);
         return Some(0);
@@ -1406,21 +1426,6 @@ impl<E: rdif_serial::UartEmergencyTx + ?Sized> Write for EmergencyWriter<'_, E> 
         self.write_all_blocking(remaining);
         self.source_written = self.source_written.saturating_add(text.len());
         Ok(())
-    }
-}
-
-fn deactivate_console(shared: &RuntimeShared) {
-    if ACTIVE_CONSOLE
-        .compare_exchange(
-            shared.index,
-            NO_ACTIVE_CONSOLE,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok()
-    {
-        shared.log_mailbox.release(shared.index);
-        shared.bridge.notify();
     }
 }
 

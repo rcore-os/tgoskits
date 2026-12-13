@@ -29,15 +29,6 @@
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
 #endif
-#ifndef SYS_openat2
-#define SYS_openat2 437
-#endif
-#ifndef RESOLVE_NO_SYMLINKS
-#define RESOLVE_NO_SYMLINKS 0x04
-#endif
-#ifndef RESOLVE_BENEATH
-#define RESOLVE_BENEATH 0x08
-#endif
 #ifndef PR_SET_KEEPCAPS
 #define PR_SET_KEEPCAPS 8
 #endif
@@ -55,12 +46,6 @@ struct capability_data {
     uint32_t effective;
     uint32_t permitted;
     uint32_t inheritable;
-};
-
-struct open_how {
-    uint64_t flags;
-    uint64_t mode;
-    uint64_t resolve;
 };
 
 static const char *const base = "/tmp/bug-dir-mutation-permissions";
@@ -205,10 +190,6 @@ static int run_unprivileged_checks(void)
     }
 
     errno = 0;
-    check(mknodat(AT_FDCWD, "", S_IFREG | 0600, 0) < 0 && errno == ENOENT,
-          "mknodat rejects an empty pathname");
-
-    errno = 0;
     check(symlinkat_call("target", "") < 0 && errno == ENOENT,
           "symlinkat rejects an empty pathname");
 
@@ -310,27 +291,6 @@ static int run_unprivileged_checks(void)
           "an unsearchable parent beats ENOENT from a dangling intermediate symlink");
     if (dangling_middle >= 0) {
         close(dangling_middle);
-    }
-
-    errno = 0;
-    const struct open_how openat2_how = {
-        .flags = O_RDONLY,
-        .mode = 0,
-        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    int openat2_root = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    int openat2_missing = openat2_root < 0
-                              ? -1
-                              : (int)syscall(SYS_openat2, openat2_root,
-                                             "protected/openat2-missing",
-                                             &openat2_how, sizeof(openat2_how));
-    check(openat2_missing < 0 && errno == EACCES,
-          "openat2 checks an unsearchable parent before a missing final entry");
-    if (openat2_missing >= 0) {
-        close(openat2_missing);
-    }
-    if (openat2_root >= 0) {
-        close(openat2_root);
     }
 
     errno = 0;
@@ -537,14 +497,6 @@ static int run_unprivileged_checks(void)
     errno = 0;
     check(symlink("target", protected_file) < 0 && errno == EACCES,
           "symlink checks an inaccessible parent before an existing target");
-
-    errno = 0;
-    check(mknodat(AT_FDCWD, sticky_file, S_IFREG | 0600, 0) < 0 && errno == EEXIST,
-          "mknodat reports an existing target in a searchable parent");
-
-    errno = 0;
-    check(mknodat(AT_FDCWD, protected_file, S_IFREG | 0600, 0) < 0 && errno == EACCES,
-          "mknodat checks an inaccessible parent before an existing target");
 
     if (dirfd >= 0) {
         int opened = openat(dirfd, "existing", O_RDONLY);

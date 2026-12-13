@@ -1293,6 +1293,7 @@ dependencies = [
  "const-str",
  "irq-framework",
  "rdif-intc",
+ "rdif-serial",
  "rdrive",
  "thiserror 2.0.21",
 ]
@@ -1937,6 +1938,21 @@ dependencies = [
  "serde_repr",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
+name = "ballpick-zephyr-task-switch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ax-driver",
+ "ax-runtime",
+ "ax-std",
+ "ax-sync",
+ "axtest",
+ "axvisor",
+ "axvm",
+ "axvmconfig",
 ]
 
 [[package]]
@@ -7164,6 +7180,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "riscv-aia-driver"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "riscv-decode"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8069,6 +8092,7 @@ dependencies = [
  "prettyplease 0.3.0",
  "quote",
  "ranges-ext",
+ "rdif-serial",
  "sbi-rt",
  "smccc",
  "some-serial",
@@ -8105,8 +8129,10 @@ dependencies = [
  "page-table-generic",
  "rdif-intc",
  "rdif-msi",
+ "rdif-serial",
  "rdrive",
  "riscv",
+ "riscv-aia-driver",
  "sbi-rt",
  "someboot",
  "somehal-macros",

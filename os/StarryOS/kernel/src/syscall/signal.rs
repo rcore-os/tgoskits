@@ -12,8 +12,9 @@ use crate::{
     Errno, StarryError, StarryResult,
     mm::{UserMemoryProvider, VmMutPtr, VmPtr},
     task::{
-        PgidNumber, PidIdentity, ProcessGroup, ROOT_PID_NS, TgidNumber, TidNumber, UserTaskRef,
-        block_next_signal, check_signals, current_pid_view,
+        PgidNumber, PidIdentity, ProcessGroup, ROOT_PID_NS, SignalCheckOutcome, TgidNumber,
+        TidNumber, UserTaskRef, block_next_signal, check_signals, check_signals_with_outcome,
+        current_pid_view,
         future::{UserWaitOutcome, block_on_user, block_on_user_timeout},
         get_user_task_by_number, process_identities, send_signal_to_process_data,
         send_signal_to_task,
@@ -581,6 +582,20 @@ pub fn sys_rt_sigtimedwait(
     Ok(sig.signo() as _)
 }
 
+fn deliver_sigsuspend_signal(
+    current: &UserTaskRef,
+    uctx: &mut UserContext,
+    old_blocked: SignalSet,
+) -> bool {
+    let thr = current.as_thread();
+    match check_signals_with_outcome(current, uctx, Some(old_blocked), None) {
+        SignalCheckOutcome::HandlerInstalled => true,
+        SignalCheckOutcome::HandledInKernel | SignalCheckOutcome::None => {
+            thr.pending_exit() || thr.signal().is_exiting()
+        }
+    }
+}
+
 pub fn sys_rt_sigsuspend(
     current: &crate::task::UserTaskRef,
     uctx: &mut UserContext,
@@ -595,19 +610,33 @@ pub fn sys_rt_sigsuspend(
     let set = unsafe { set.vm_read_uninit(current)?.assume_init() };
     let old_blocked = thr.signal().set_blocked(set);
 
-    // sigsuspend always returns -EINTR when a signal is caught
-    // We set this in uctx before check_signals so it's saved in SignalFrame
+    // sigsuspend always returns -EINTR when a signal is caught.
+    // Set this in uctx before signal delivery so it is saved in SignalFrame.
     uctx.set_retval(-Errno::EINTR.into_raw() as usize);
 
-    let _outcome = block_on_user(
-        curr,
-        poll_fn(|_cx| {
-            if check_signals(current, uctx, Some(old_blocked), None) {
-                return Poll::Ready(());
-            }
-            Poll::Pending
-        }),
-    );
+    loop {
+        if deliver_sigsuspend_signal(current, uctx, old_blocked) {
+            break;
+        }
+        let outcome = block_on_user(
+            curr,
+            poll_fn(|_cx| {
+                if deliver_sigsuspend_signal(current, uctx, old_blocked) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        );
+        if matches!(outcome, UserWaitOutcome::Ready(())) {
+            break;
+        }
+        // `UserWaitOutcome::Interrupted` can occur when a wake races between
+        // `poll_fn` returning `Pending` and `task.poll_interrupt()`, or on a
+        // stale/ignored/non-fatal kernel-handled signal (e.g. SIGSTOP/SIGCONT).
+        // Loop to re-check under `old_blocked` instead of returning early and
+        // leaking the temporary mask `set`.
+    }
 
     // sigsuspend always returns -EINTR
     Err(StarryError::Interrupted)
