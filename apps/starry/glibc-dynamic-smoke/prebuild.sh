@@ -2,6 +2,7 @@
 set -euo pipefail
 
 app_dir="${STARRY_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+common_dir="$(cd "$app_dir/../dynamic-smoke-common" && pwd)"
 overlay_dir="${STARRY_OVERLAY_DIR:-}"
 
 if [[ -z "$overlay_dir" ]]; then
@@ -66,13 +67,14 @@ ensure_host_packages
 build_dir="$(mktemp -d)"
 trap 'rm -rf "$build_dir"' EXIT
 
-"${GCC_PREFIX}-gcc" -fPIC -shared -o "$build_dir/libglibc-dynplug.so" "$app_dir/libdynplug.c"
+"${GCC_PREFIX}-gcc" -fPIC -shared -o "$build_dir/libglibc-dynplug.so" "$common_dir/libdynplug.c"
 "${GCC_PREFIX}-gcc" -o "$build_dir/glibc-dynamic-smoke" "$app_dir/glibc-dynamic-smoke.c"
 "${GCC_PREFIX}-gcc" -o "$build_dir/proc-self-exe-test" "$app_dir/proc-self-exe-test.c"
 "${GCC_PREFIX}-gcc" -o "$build_dir/pthread-test" "$app_dir/pthread-test.c" -lpthread
 "${GCC_PREFIX}-gcc" -o "$build_dir/regex-test" "$app_dir/regex-test.c"
-"${GCC_PREFIX}-gcc" -o "$build_dir/dlopen-tls-test" "$app_dir/dlopen-tls-test.c" -lpthread -ldl
-"${GCC_PREFIX}-gcc" -o "$build_dir/signal-test" "$app_dir/signal-test.c" -lpthread
+"${GCC_PREFIX}-gcc" -DEXPECT_DLCLOSE_DTOR=1 '-DDYNPLUG_PATH="/usr/lib/libglibc-dynplug.so"' \
+    -o "$build_dir/dlopen-tls-test" "$common_dir/dlopen-tls-test.c" -lpthread -ldl
+"${GCC_PREFIX}-gcc" -o "$build_dir/signal-test" "$common_dir/signal-test.c" -lpthread
 "${GCC_PREFIX}-gcc" -o "$build_dir/locale-test" "$app_dir/locale-test.c"
 
 INTERP=$(readelf -l "$build_dir/glibc-dynamic-smoke" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
