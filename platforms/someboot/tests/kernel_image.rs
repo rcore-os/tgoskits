@@ -87,7 +87,7 @@ fn valid_file(arch: Architecture) -> Vec<u8> {
     Le::write_u32(&mut file[NOTE..], 9);
     Le::write_u32(&mut file[NOTE + 4..], 24);
     Le::write_u32(&mut file[NOTE + 8..], 0x5354_4b58);
-    file[NOTE + 12..NOTE + 21].copy_from_slice(b"StarryOS\0");
+    file[NOTE + 12..NOTE + 21].copy_from_slice(b"Someboot\0");
     Le::write_u32(&mut file[DESC..], 0x4b45_5843);
     Le::write_u16(&mut file[DESC + 4..], 1);
     Le::write_u16(&mut file[DESC + 6..], 24);
@@ -141,7 +141,13 @@ fn accepts_both_architectures_and_uses_the_hot_entry_at_the_actual_base() {
         let file = valid_file(arch);
         let layout = parse(&file, arch).unwrap();
         assert_eq!(layout.span(), 0x600);
-        let image = copied_image(&layout, &file);
+        let (image, placement) = probe_layout(&file.as_slice(), arch)
+            .unwrap()
+            .prepare(|span, _| Ok((PHYS, vec![0xa5; span as usize + 16])))
+            .unwrap();
+        assert_eq!(placement.entry, PHYS + 0x10);
+        assert_eq!(&image[..0x600], copied_image(&layout, &file));
+        assert_eq!(&image[0x600..], &[0; 16]);
         assert_eq!(&image[0x10..0x14], &file[TEXT + 0x10..TEXT + 0x14]);
         assert_eq!(
             layout.validate_image_bytes(&image, PHYS),
@@ -152,6 +158,33 @@ fn accepts_both_architectures_and_uses_the_hot_entry_at_the_actual_base() {
             })
         );
     }
+}
+
+#[test]
+fn failed_copy_releases_only_the_unpublished_candidate() {
+    use std::rc::Rc;
+    struct Owner(Vec<u8>, Rc<()>);
+    impl AsMut<[u8]> for Owner {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+    let file = valid_file(Riscv64);
+    let lease = Rc::new(());
+    let prepare = |base| {
+        probe_layout(&file.as_slice(), Riscv64)
+            .unwrap()
+            .prepare(|span, _| Ok((base, Owner(vec![0; span as usize], lease.clone()))))
+    };
+    let (ready, placement) = prepare(PHYS).unwrap();
+    assert!(matches!(
+        prepare(PHYS + 0x200008),
+        Err(ImageError::Invalid(InvalidImage::Placement))
+    ));
+    assert_eq!(Rc::strong_count(&ready.1), 2);
+    assert_eq!(placement.entry, PHYS + 0x10);
+    drop(ready);
+    assert_eq!(Rc::strong_count(&lease), 1);
 }
 
 #[test]
@@ -200,6 +233,7 @@ fn requires_disjoint_loads_at_the_link_base_without_an_interpreter() {
         Err(ImageError::Invalid(InvalidImage::Segment))
     ));
     for (field, value) in [
+        (TEXT_PH + 16, 0x8020_0000),
         (TEXT_PH + 40, 0x201),
         (DATA_PH + 40, 0x100),
         (TEXT_PH + 48, 3),

@@ -1,12 +1,10 @@
 //! Decode position-independent kernels with a versioned hot-entry ELF note.
 //!
 //! Keep the source stable from [`probe_layout`] through copying. After the
-//! probe, other inputs can be checked before [`Probe::finalize`] scans the
-//! relocation metadata. Reserve and zero [`Layout::span`] bytes, then copy
-//! each segment's file bytes to its image offset. Only use the addresses from
-//! [`Layout::validate_image_bytes`] with that unmodified copy. This checks
-//! structure, not authenticity, and neither applies relocations nor publishes
-//! or allocates the destination image.
+//! probe, other inputs can be checked before [`Probe::prepare`] finalizes the
+//! layout, fills caller-owned storage and validates the copy. Keep its owner
+//! and bytes unchanged through transfer. This checks structure, not authenticity,
+//! and neither applies relocations nor publishes the destination image.
 
 use alloc::vec::Vec;
 
@@ -15,13 +13,14 @@ mod rela;
 
 pub use probe::{Probe, probe_layout};
 
-/// The link base used by this build's relocation code, not a placement hint.
-pub const LINK_BASE: u64 = crate::consts::VM_LOAD_ADDRESS as u64;
+/// Link base of a high-half AArch64 or RISC-V64 receiver, not the loader.
+/// A low-linked loader must not accept a relocated identity-mapped target.
+pub const LINK_BASE: u64 = 0xffff_ffff_8000_0000;
 
 /// Boot record ABI required by the hot-entry descriptor.
 pub const RECORD_ABI: u32 = 1;
 /// Vendor name including the terminating NUL, without alignment padding.
-pub const NOTE_NAME: &[u8] = b"StarryOS\0";
+pub const NOTE_NAME: &[u8] = b"Someboot\0";
 /// ELF note type identifying the hot-entry descriptor.
 pub const NOTE_TYPE: u32 = 0x5354_4b58;
 /// Hot-entry descriptor format version.

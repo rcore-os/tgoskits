@@ -125,6 +125,36 @@ pub fn probe_layout<R: ImageReader>(
 }
 
 impl<R: ImageReader> Probe<'_, R> {
+    /// Copy from the probed source into a new, exclusively owned allocation.
+    ///
+    /// The allocator takes the span and alignment in bytes and returns
+    /// the physical base and its contiguous storage,
+    /// including any lease needed to keep it available. All padding is cleared.
+    /// Errors drop this candidate without touching any published image.
+    pub fn prepare<D: AsMut<[u8]>>(
+        self,
+        allocate: impl FnOnce(u64, u64) -> Result<(u64, D), ImageError<R::Error>>,
+    ) -> Result<(D, super::Placement), ImageError<R::Error>> {
+        let reader = self.reader;
+        let layout = self.finalize()?;
+        let (base, mut owner) = allocate(layout.span, layout.load_alignment)?;
+        let bytes = owner.as_mut();
+        if (bytes.len() as u64) < layout.span || base.checked_add(bytes.len() as u64).is_none() {
+            return Err(InvalidImage::Placement.into());
+        }
+        bytes.fill(0);
+        for load in layout.segments().iter().filter(|load| load.filesz != 0) {
+            // Probe bounded each file range by its segment and the proven span.
+            let start = load.image_offset as usize;
+            let dest = &mut bytes[start..start + load.filesz as usize];
+            reader
+                .read_exact_at(load.file_offset, dest)
+                .map_err(ImageError::Read)?;
+        }
+        let placement = layout.validate_image_bytes(bytes, base)?;
+        Ok((owner, placement))
+    }
+
     /// Prove that `DT_RELA*` and the two linker symbols describe exactly the
     /// same file-backed table. Relocation contents are checked after copying.
     pub fn finalize(self) -> Result<Layout, ImageError<R::Error>> {
