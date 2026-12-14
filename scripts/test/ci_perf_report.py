@@ -25,13 +25,23 @@ VIRTIO_NET_RESULT_PATTERN = re.compile(
     r"AXVISOR_VIRTIO_NET_BENCH_RESULT=(?P<status>\S+)\s*(?P<fields>.*)"
 )
 IPERF3_RESULT_PATTERN = re.compile(
-    r"AXVISOR_IPERF3_RESULT=(?P<status>\S+)\s*(?P<fields>.*)"
+    r"^AXVISOR_IPERF3_RESULT=(?P<status>\S+)\s*(?P<fields>.*)"
 )
+IPERF3_MATRIX_PATTERN = re.compile(
+    r"^AXVISOR_IPERF3_MATRIX=(?P<status>\S+)\s+pairs=(?P<pairs>\S+)\s*$"
+)
+IPERF3_DEFAULT_PAIR = "linux-linux"
 VIRTIO_NET_SAMPLE_FIELDS = frozenset(
     {"direction", "index", "bits", "elapsed", "throughput"}
 )
 VIRTIO_NET_RESULT_FIELDS = frozenset({"direction", "avg", "bits"})
 RESULT_SOURCE_FIELD = "_source"
+THROUGHPUT_INPUT_UNIT_FIELD = "_throughput_input_unit"
+IPERF3_MARKER_STATUS_FIELD = "_marker_status"
+IPERF3_EXIT_STATUS_FIELD = "_exit_status"
+THROUGHPUT_UNIT_PATTERN = re.compile(
+    r"(?P<value>[\d.]+)(?P<unit>Kbps|Mbps|Gbps)"
+)
 STARRY_SYSBENCH_PATTERN = re.compile(
     r"METRIC\s+(?P<case>\S+)\s+events_per_second\s+(?P<value>[-+]?\d+(?:\.\d+)?)"
 )
@@ -77,10 +87,13 @@ STARRY_NETWORK_PATTERN = re.compile(
 STARRY_UVC_FPS_PATTERN = re.compile(r"uvc-fps:\s+done\s+(?P<fields>.*)")
 FIELD_PATTERN = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\[[^\]]*\]|\S+)")
 
-LINE_PREFIXES = ("[VM 1] ", "[test_output] ")
+VM_LINE_PREFIX_PATTERN = re.compile(r"^\[VM \d+\] ")
+LINE_PREFIXES = ("[test_output] ",)
+BOARD_ID_PATTERN = re.compile(r"^\s*board_id:\s*(?P<board_id>\S+)\s*$")
 
 COLUMN_ORDER = (
     "status",
+    "pair",
     "direction",
     "index",
     "samples_per_direction",
@@ -126,9 +139,59 @@ def normalize_iperf3_throughput(fields: dict[str, str]) -> None:
         fields["throughput_gbps"] = str(mbps / 1000.0)
 
 
+def parse_iperf3_result(match: re.Match[str]) -> dict[str, str]:
+    """Parse one result while keeping marker and process status separate."""
+    fields = parse_fields(match.group("fields"))
+    fields[IPERF3_MARKER_STATUS_FIELD] = match.group("status")
+    fields[IPERF3_EXIT_STATUS_FIELD] = fields.get("status", "")
+    # Legacy markers without an exit status retain the marker verdict. An
+    # explicit non-zero or FAIL status rejects the result here and in strict
+    # matrix validation below.
+    fields["status"] = (
+        "PASS"
+        if match.group("status") == "PASS"
+        and fields[IPERF3_EXIT_STATUS_FIELD] in ("", "0")
+        else "FAIL"
+    )
+    fields.setdefault("pair", IPERF3_DEFAULT_PAIR)
+    normalize_iperf3_throughput(fields)
+    return fields
+
+
+def parse_throughput_gbps(text: str) -> tuple[float, str]:
+    match = THROUGHPUT_UNIT_PATTERN.fullmatch(text)
+    if match is None:
+        raise ValueError(f"invalid throughput value {text!r}")
+    value = float(match.group("value"))
+    unit = match.group("unit")
+    if unit == "Gbps":
+        return value, unit
+    if unit == "Mbps":
+        return value / 1000.0, unit
+    return value / 1_000_000.0, unit
+
+
+def normalize_virtio_net_throughput(
+    fields: dict[str, str], source_field: str
+) -> None:
+    """Add a Gbps display value while retaining the source unit."""
+    try:
+        gbps, unit = parse_throughput_gbps(fields[source_field])
+    except (KeyError, ValueError):
+        return
+    fields["throughput_gbps"] = str(gbps)
+    fields[THROUGHPUT_INPUT_UNIT_FIELD] = unit
+
+
 def strip_line_prefixes(line: str) -> str:
-    for prefix in LINE_PREFIXES:
-        line = line.removeprefix(prefix)
+    while True:
+        previous = line
+        if match := VM_LINE_PREFIX_PATTERN.match(line):
+            line = line[match.end() :]
+        for prefix in LINE_PREFIXES:
+            line = line.removeprefix(prefix)
+        if line == previous:
+            break
     return line.strip()
 
 
@@ -158,39 +221,44 @@ def human_datasize(value: int) -> str:
 
 
 def virtio_net_sample_table(samples: list[dict[str, str]]) -> str:
-    headers = ["direction", "index", "bits", "elapsed", "throughput"]
+    headers = ["direction", "index", "bits", "elapsed", "throughput_gbps"]
     rows = [
         [
             sample["direction"],
             sample["index"],
             sample["bits"],
             sample["elapsed"],
-            sample["throughput"],
+            sample.get("throughput_gbps", ""),
         ]
         for sample in samples
     ]
-    return markdown_table("VirtIO-net inter-VM samples", headers, rows)
+    return markdown_table("ArceOS/ArceOS legacy TX/RX samples (Gbps)", headers, rows)
 
 
 def virtio_net_result_table(results: list[dict[str, str]]) -> str:
-    headers = ["status", "direction", "avg", "samples", "rounds", "bits"]
+    headers = ["status", "direction", "avg_gbps", "samples", "rounds", "bits"]
     rows = [
         [
             result["status"],
             result["direction"],
-            result["avg"],
+            result.get("throughput_gbps", ""),
             result.get("samples", ""),
             result.get("rounds", ""),
             result["bits"],
         ]
         for result in results
     ]
-    return markdown_table("VirtIO-net inter-VM result", headers, rows)
+    return markdown_table("ArceOS/ArceOS legacy TX/RX result (Gbps)", headers, rows)
 
 
 def virtio_net_iperf3_result_table(results: list[dict[str, str]]) -> str:
+    has_new_pair = any(
+        result.get("pair", IPERF3_DEFAULT_PAIR) != IPERF3_DEFAULT_PAIR
+        for result in results
+    )
     headers = [
         "status",
+        "pair",
         "direction",
         "duration_seconds",
         "streams",
@@ -201,6 +269,7 @@ def virtio_net_iperf3_result_table(results: list[dict[str, str]]) -> str:
     rows = [
         [
             result["status"],
+            result.get("pair", IPERF3_DEFAULT_PAIR),
             result["direction"],
             result.get("duration_seconds", ""),
             result.get("streams", ""),
@@ -210,7 +279,183 @@ def virtio_net_iperf3_result_table(results: list[dict[str, str]]) -> str:
         ]
         for result in results
     ]
-    return markdown_table("Linux iperf3 inter-VM result", headers, rows)
+    title = (
+        "iperf3 inter-VM result by guest pair"
+        if has_new_pair
+        else "Linux iperf3 inter-VM result"
+    )
+    return markdown_table(title, headers, rows)
+
+
+def iperf3_matrix_rows(
+    log_text: str,
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Build a four-pair receiver table only from one complete final result.
+
+    Board command echoes can contain the same marker text as real output, so
+    result and gate patterns are anchored after stripping known console
+    prefixes. Missing, duplicate, failed, or inconsistent directions produce
+    diagnostics instead of synthetic zero/PASS rows.
+    """
+    results: dict[str, dict[str, list[tuple[int, dict[str, str]]]]] = {}
+    gates: list[tuple[int, str, list[str]]] = []
+    result_lines: list[int] = []
+    for line_number, raw_line in enumerate(log_text.splitlines()):
+        line = strip_line_prefixes(raw_line)
+        if match := IPERF3_RESULT_PATTERN.match(line):
+            fields = parse_iperf3_result(match)
+            direction = fields.get("direction")
+            if direction not in ("forward", "reverse"):
+                continue
+            pair = fields["pair"]
+            results.setdefault(pair, {}).setdefault(direction, []).append(
+                (line_number, fields)
+            )
+            result_lines.append(line_number)
+        if match := IPERF3_MATRIX_PATTERN.match(line):
+            gates.append(
+                (
+                    line_number,
+                    match.group("status"),
+                    [pair for pair in match.group("pairs").split(",") if pair],
+                )
+            )
+
+    problems: list[str] = []
+    if len(gates) != 1:
+        problems.append(f"expected one final matrix gate, found {len(gates)}")
+        return [], problems
+    gate_line, gate_status, expected_pairs = gates[0]
+    if gate_status != "PASS":
+        problems.append(f"final matrix gate status is {gate_status}")
+    if not expected_pairs:
+        problems.append("final matrix gate has no pairs")
+    if len(expected_pairs) != len(set(expected_pairs)):
+        problems.append("final matrix gate contains duplicate pairs")
+    if result_lines and gate_line < max(result_lines):
+        problems.append("final matrix gate precedes a direction result")
+    if set(results) != set(expected_pairs):
+        missing = sorted(set(expected_pairs) - set(results))
+        extra = sorted(set(results) - set(expected_pairs))
+        if missing:
+            problems.append(f"pairs missing direction results: {','.join(missing)}")
+        if extra:
+            problems.append(f"direction results not listed by final gate: {','.join(extra)}")
+
+    rows: list[dict[str, str]] = []
+    for pair in expected_pairs:
+        directions = results.get(pair, {})
+        pair_complete = True
+        selected: dict[str, dict[str, str]] = {}
+        for direction in ("forward", "reverse"):
+            observations = directions.get(direction, [])
+            if len(observations) != 1:
+                problems.append(
+                    f"pair {pair} has {len(observations)} {direction} results"
+                )
+                pair_complete = False
+                continue
+            _, fields = observations[0]
+            selected[direction] = fields
+            marker_status = fields.get(IPERF3_MARKER_STATUS_FIELD, "")
+            exit_status = fields.get(IPERF3_EXIT_STATUS_FIELD, "")
+            if marker_status != "PASS":
+                problems.append(
+                    f"pair {pair} {direction} marker status is "
+                    f"{marker_status or '<missing>'}"
+                )
+                pair_complete = False
+            if exit_status != "0":
+                problems.append(
+                    f"pair {pair} {direction} exit status is "
+                    f"{exit_status or '<missing>'}"
+                )
+                pair_complete = False
+            try:
+                throughput = float(fields["throughput_gbps"])
+            except (KeyError, ValueError):
+                throughput = 0.0
+            if (
+                not throughput > 0
+                or throughput == float("inf")
+                or throughput == float("-inf")
+            ):
+                problems.append(
+                    f"pair {pair} {direction} has invalid receiver throughput"
+                )
+                pair_complete = False
+        if not pair_complete:
+            continue
+        forward = selected["forward"]
+        reverse = selected["reverse"]
+        client = forward.get("sender", "")
+        server = forward.get("receiver", "")
+        if (
+            not client
+            or not server
+            or reverse.get("sender") != server
+            or reverse.get("receiver") != client
+        ):
+            problems.append(
+                f"pair {pair} forward/reverse endpoints are inconsistent"
+            )
+            continue
+        rows.append(
+            {
+                "pair": pair,
+                "client": client,
+                "server": server,
+                "forward_receiver_gbps": forward["throughput_gbps"],
+                "reverse_receiver_gbps": reverse["throughput_gbps"],
+            }
+        )
+
+    if problems:
+        return [], problems
+    if len(rows) != len(expected_pairs):
+        return [], ["incomplete matrix rows"]
+    return rows, []
+
+
+def iperf3_matrix_table(log_text: str) -> str | None:
+    rows, problems = iperf3_matrix_rows(log_text)
+    if problems:
+        return None
+    return markdown_table(
+        "virtio-net iperf3 接收端吞吐量（Gbps）",
+        ["组合", "客户端", "服务端", "正向接收端 Gbps", "反向接收端 Gbps"],
+        [
+            [
+                row["pair"],
+                row["client"],
+                row["server"],
+                row["forward_receiver_gbps"],
+                row["reverse_receiver_gbps"],
+            ]
+            for row in rows
+        ],
+    )
+
+
+def require_complete_iperf3_matrix(
+    log_text: str, expected_pairs: int | None = None
+) -> list[dict[str, str]]:
+    rows, problems = iperf3_matrix_rows(log_text)
+    if expected_pairs is not None and len(rows) != expected_pairs:
+        problems.append(f"expected {expected_pairs} complete pairs, found {len(rows)}")
+    if problems or not rows:
+        detail = "; ".join(problems) or "no complete matrix rows"
+        raise ValueError(f"incomplete iperf3 matrix result: {detail}")
+    return rows
+
+
+def single_board_id(log_text: str) -> str | None:
+    board_ids = {
+        match.group("board_id")
+        for raw_line in log_text.splitlines()
+        if (match := BOARD_ID_PATTERN.match(strip_line_prefixes(raw_line)))
+    }
+    return next(iter(board_ids)) if len(board_ids) == 1 else None
 
 
 def ivshmem_case_table(cases: list[dict[str, str]], *, roundtrip: bool) -> str:
@@ -232,7 +477,13 @@ def ivshmem_case_table(cases: list[dict[str, str]], *, roundtrip: bool) -> str:
     return markdown_table(title, headers, rows)
 
 
-def render_report(check_id: str, check_name: str, log_text: str) -> str:
+def render_report(
+    check_id: str,
+    check_name: str,
+    log_text: str,
+    *,
+    compact_iperf3_matrix: bool = False,
+) -> str:
     (
         vcpu_samples,
         vcpu_results,
@@ -287,24 +538,20 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
             if legacy_virtio_net_results
             else "",
             virtio_net_iperf3_result_table(iperf3_results)
-            if iperf3_results
+            if iperf3_results and not compact_iperf3_matrix
             else "",
+            iperf3_matrix_table(log_text) or "",
         )
         if section
     ]
     if not sections:
         raise ValueError("no supported performance result lines found")
 
-    return "\n".join(
-        [
-            f"### {check_name}",
-            "",
-            f"`{check_id}`",
-            "",
-            "\n\n".join(sections),
-            "",
-        ]
-    )
+    header = [f"### {check_name}", "", f"`{check_id}`", ""]
+    if compact_iperf3_matrix and (board_id := single_board_id(log_text)):
+        header.extend([f"board_id: `{board_id}`", ""])
+    header.extend(["\n\n".join(sections), ""])
+    return "\n".join(header)
 
 
 def parse_log(log_text: str) -> tuple[
@@ -347,18 +594,18 @@ def parse_log(log_text: str) -> tuple[
         if match := VIRTIO_NET_SAMPLE_PATTERN.search(line):
             fields = parse_fields(match.group("fields"))
             if VIRTIO_NET_SAMPLE_FIELDS.issubset(fields):
+                normalize_virtio_net_throughput(fields, "throughput")
                 virtio_net_samples.append(fields)
         if match := VIRTIO_NET_RESULT_PATTERN.search(line):
             fields = {"status": match.group("status")}
             fields.update(parse_fields(match.group("fields")))
             if VIRTIO_NET_RESULT_FIELDS.issubset(fields):
+                normalize_virtio_net_throughput(fields, "avg")
                 fields[RESULT_SOURCE_FIELD] = "virtio-net-peer"
                 virtio_net_results.append(fields)
         if match := IPERF3_RESULT_PATTERN.search(line):
-            fields = parse_fields(match.group("fields"))
-            fields["status"] = match.group("status")
+            fields = parse_iperf3_result(match)
             if "direction" in fields:
-                normalize_iperf3_throughput(fields)
                 fields[RESULT_SOURCE_FIELD] = "iperf3"
                 virtio_net_results.append(fields)
     return (
@@ -376,20 +623,9 @@ def metric_datasize(datasize: str) -> str:
     return human_datasize(int(datasize)).replace(" ", "")
 
 
-THROUGHPUT_UNIT_PATTERN = re.compile(r"(?P<value>[\d.]+)(?P<unit>Kbps|Mbps|Gbps)")
-
-
 def parse_throughput_mbps(text: str) -> float:
-    match = THROUGHPUT_UNIT_PATTERN.fullmatch(text)
-    if match is None:
-        raise ValueError(f"invalid throughput value {text!r}")
-    value = float(match.group("value"))
-    unit = match.group("unit")
-    if unit == "Gbps":
-        return value * 1000.0
-    if unit == "Mbps":
-        return value
-    return value / 1000.0
+    gbps, _ = parse_throughput_gbps(text)
+    return gbps * 1000.0
 
 
 def render_benchmarks(log_text: str) -> list[dict[str, object]]:
@@ -443,19 +679,30 @@ def render_benchmarks(log_text: str) -> list[dict[str, object]]:
         if result.get(RESULT_SOURCE_FIELD) == "iperf3":
             if "throughput_gbps" not in result:
                 continue
+            pair = result.get("pair", IPERF3_DEFAULT_PAIR)
+            pair_path = "" if pair == IPERF3_DEFAULT_PAIR else f"{pair}/"
             benchmarks.append(
                 {
-                    "name": f"virtio-net-iperf3/{result['direction']}/throughput",
+                    "name": f"virtio-net-iperf3/{pair_path}{result['direction']}/throughput",
                     "unit": "Gbps",
                     "value": float(result["throughput_gbps"]),
                 }
             )
-        elif result.get(RESULT_SOURCE_FIELD) == "virtio-net-peer" and "avg" in result:
+        elif (
+            result.get(RESULT_SOURCE_FIELD) == "virtio-net-peer"
+            and "throughput_gbps" in result
+        ):
+            if result.get(THROUGHPUT_INPUT_UNIT_FIELD) == "Gbps":
+                unit = "Gbps"
+                value = float(result["throughput_gbps"])
+            else:
+                unit = "Mbps"
+                value = parse_throughput_mbps(result["avg"])
             benchmarks.append(
                 {
                     "name": f"virtio-net-peer/{result['direction']}/throughput",
-                    "unit": "Mbps",
-                    "value": parse_throughput_mbps(result["avg"]),
+                    "unit": unit,
+                    "value": value,
                 }
             )
     benchmarks.extend(render_starry_benchmarks(log_text))
@@ -601,6 +848,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
+        "--require-complete-iperf3-matrix",
+        action="store_true",
+        help="Fail unless all final iperf3 directions and the final matrix gate agree",
+    )
+    parser.add_argument(
+        "--expect-iperf3-pairs",
+        type=int,
+        help="Require this many complete pairs with --require-complete-iperf3-matrix",
+    )
+    parser.add_argument(
         "--json-output",
         type=Path,
         help="Write github-action-benchmark metrics to this JSON file",
@@ -612,7 +869,21 @@ def main() -> int:
     args = parse_args()
     try:
         log_text = args.log.read_text(encoding="utf-8", errors="replace")
-        report = render_report(args.check_id, args.check_name, log_text)
+        if (
+            args.expect_iperf3_pairs is not None
+            and not args.require_complete_iperf3_matrix
+        ):
+            raise ValueError(
+                "--expect-iperf3-pairs requires --require-complete-iperf3-matrix"
+            )
+        if args.require_complete_iperf3_matrix:
+            require_complete_iperf3_matrix(log_text, args.expect_iperf3_pairs)
+        report = render_report(
+            args.check_id,
+            args.check_name,
+            log_text,
+            compact_iperf3_matrix=args.require_complete_iperf3_matrix,
+        )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(report, encoding="utf-8")
         if args.json_output is not None:

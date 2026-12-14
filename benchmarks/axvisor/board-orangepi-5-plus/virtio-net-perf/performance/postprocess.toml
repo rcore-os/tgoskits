@@ -1,0 +1,6 @@
+[performance_report]
+parser = "ci_perf_report"
+id = "performance/orangepi-5-plus-virtio-net-peer"
+name = "Board OrangePi 5 Plus · Inter-VM virtio-net performance"
+require_complete_iperf3_matrix = true
+expected_iperf3_pairs = 4

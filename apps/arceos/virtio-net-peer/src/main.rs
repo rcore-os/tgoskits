@@ -19,6 +19,11 @@
 //! client benchmark round set. `AXVIRTIO_ROLE=auto` selects the role from the
 //! guest MAC last byte, while explicit `server` and `client` values allow
 //! independent guest images.
+//!
+//! With the `iperf3-compat` package feature enabled and `AXVIRTIO_IPERF3=1`
+//! set at build time, the binary runs the bounded iperf3-compatible TCP
+//! benchmark. Omitting this environment selector preserves the heartbeat and
+//! fixed-payload modes.
 
 #[cfg(not(feature = "arceos"))]
 use core::time::Duration;
@@ -33,6 +38,8 @@ use std::{
 
 #[cfg(feature = "arceos")]
 use ax_std as _;
+#[cfg(feature = "iperf3-compat")]
+mod iperf3;
 
 const VM_TAG: &str = match option_env!("AXVIRTIO_VM_TAG") {
     Some(value) => value,
@@ -131,6 +138,8 @@ const STATUS_EVERY_HEARTBEATS: u64 = 10;
 
 #[cfg(feature = "arceos")]
 const BENCH_MODE: bool = option_env!("AXVIRTIO_BENCH").is_some();
+#[cfg(feature = "iperf3-compat")]
+const IPERF3_ENV: Option<&str> = option_env!("AXVIRTIO_IPERF3");
 #[cfg(feature = "arceos")]
 const BENCH_PORT: u16 = 5002;
 #[cfg(feature = "arceos")]
@@ -156,6 +165,18 @@ const BENCH_CLIENT_IP: &str = "10.0.2.16";
 
 #[cfg(feature = "arceos")]
 fn main() {
+    #[cfg(feature = "iperf3-compat")]
+    if IPERF3_ENV == Some("1") {
+        if let Err(error) = run_iperf3_benchmark() {
+            println!(
+                "AXVISOR_IPERF3_RESULT=FAIL direction=setup status=1 pair=arceos-arceos \
+                 error={error}"
+            );
+        }
+        thread::sleep(Duration::from_millis(200));
+        return;
+    }
+
     if BENCH_MODE {
         if let Err(error) = run_benchmark() {
             println!("AXVISOR_VIRTIO_NET_BENCH_FAIL {error}");
@@ -166,6 +187,44 @@ fn main() {
 
     if let Err(error) = run() {
         println!("{VM_TAG}_VIRTIO_NET_FAIL {error}");
+    }
+}
+
+#[cfg(feature = "iperf3-compat")]
+fn run_iperf3_benchmark() -> std::io::Result<()> {
+    let interface = ax_net::interface_by_name("eth0")
+        .ok_or_else(|| std::io::Error::other("eth0 was not discovered"))?;
+    let mac_last_byte = interface
+        .mac
+        .map(|mac| mac.0[5])
+        .ok_or_else(|| std::io::Error::other("eth0 has no MAC address"))?;
+    let (role, local_ip) = match mac_last_byte {
+        1 => ("server", Ipv4Addr::new(10, 0, 2, 15)),
+        2 => ("client", Ipv4Addr::new(10, 0, 2, 16)),
+        _ => {
+            return Err(std::io::Error::other(
+                "iperf3 benchmark role requires MAC last byte 1 or 2",
+            ));
+        }
+    };
+    if let Some(current) = ax_net::ipv4_config("eth0") {
+        ax_net::remove_interface_ipv4(
+            interface.id,
+            Ipv4Addr::from(current.address.address().octets()),
+            current.address.prefix_len(),
+        )
+        .map_err(|error| std::io::Error::other(format!("clear eth0 address: {error}")))?;
+    }
+    ax_net::set_interface_ipv4(interface.id, local_ip, IPV4_PREFIX_LEN)
+        .map_err(|error| std::io::Error::other(format!("configure eth0: {error}")))?;
+
+    if role == "server" {
+        let listener = iperf3::create_server_listener()?;
+        println!("AXVISOR_VIRTIO_NET_BENCH_READY role=server ip={local_ip}");
+        iperf3::run_server(listener)
+    } else {
+        println!("AXVISOR_VIRTIO_NET_BENCH_READY role=client ip={local_ip}");
+        iperf3::run_client(Ipv4Addr::new(10, 0, 2, 15))
     }
 }
 
@@ -593,13 +652,7 @@ fn human_elapsed(elapsed_ns: u128) -> String {
 
 #[cfg(feature = "arceos")]
 fn human_throughput(mbps: f64) -> String {
-    if mbps >= 1000.0 {
-        trim_fraction(format!("{:.3}Gbps", mbps / 1000.0))
-    } else if mbps >= 1.0 {
-        trim_fraction(format!("{:.3}Mbps", mbps))
-    } else {
-        trim_fraction(format!("{:.3}Kbps", mbps * 1000.0))
-    }
+    trim_fraction(format!("{:.9}Gbps", mbps / 1000.0))
 }
 
 #[cfg(feature = "arceos")]

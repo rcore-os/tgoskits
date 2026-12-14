@@ -5,11 +5,37 @@ set -u
 server_ip=${AXVISOR_IPERF3_SERVER_IP:-10.0.2.15}
 duration=${AXVISOR_IPERF3_DURATION_SECONDS:-60}
 streams=${AXVISOR_IPERF3_STREAMS:-1}
+pair=${AXVISOR_IPERF3_PAIR:-${1:-linux-linux}}
 
-if [ "$#" -ne 0 ]; then
+if [ "$#" -gt 1 ]; then
     printf 'AXVISOR_IPERF3_RESULT=FAIL direction=invalid status=2 reason=unexpected_argument\n'
     exit 2
 fi
+
+case "$pair" in
+    linux-linux)
+        forward_sender=linux-client
+        forward_receiver=linux-server
+        reverse_sender=linux-server
+        reverse_receiver=linux-client
+        ;;
+    starryos-starryos)
+        forward_sender=starryos-client
+        forward_receiver=starryos-server
+        reverse_sender=starryos-server
+        reverse_receiver=starryos-client
+        ;;
+    linux-starryos)
+        forward_sender=linux-client
+        forward_receiver=starryos-server
+        reverse_sender=starryos-server
+        reverse_receiver=linux-client
+        ;;
+    *)
+        printf 'AXVISOR_IPERF3_RESULT=FAIL direction=invalid status=2 reason=invalid_pair\n'
+        exit 2
+        ;;
+esac
 
 run_direction() {
     direction=$1
@@ -19,8 +45,8 @@ run_direction() {
 
     mkdir -p /tmp
     log="/tmp/axvisor-iperf3-${direction}.log"
-    printf 'AXVISOR_IPERF3_BEGIN direction=%s duration_seconds=%s streams=%s\n' \
-        "$direction" "$duration" "$streams"
+    printf 'AXVISOR_IPERF3_BEGIN pair=%s direction=%s duration_seconds=%s streams=%s\n' \
+        "$pair" "$direction" "$duration" "$streams"
 
     iperf3 -c "$server_ip" -t "$duration" -P "$streams" --format m \
         --get-server-output "$@" >"$log" 2>&1
@@ -91,25 +117,25 @@ run_direction() {
     cat "$display_log"
 
     if [ "$status" -eq 0 ] && [ -n "$throughput_gbps" ]; then
-        printf 'AXVISOR_IPERF3_RESULT=PASS direction=%s status=0 duration_seconds=%s streams=%s throughput_gbps=%s sender=%s receiver=%s\n' \
-            "$direction" "$duration" "$streams" "$throughput_gbps" "$sender" "$receiver"
+        printf 'AXVISOR_IPERF3_RESULT=PASS pair=%s direction=%s status=0 duration_seconds=%s streams=%s throughput_gbps=%s sender=%s receiver=%s\n' \
+            "$pair" "$direction" "$duration" "$streams" "$throughput_gbps" "$sender" "$receiver"
         return 0
     fi
 
-    printf 'AXVISOR_IPERF3_RESULT=FAIL direction=%s status=%s duration_seconds=%s streams=%s sender=%s receiver=%s\n' \
-        "$direction" "$status" "$duration" "$streams" "$sender" "$receiver"
+    printf 'AXVISOR_IPERF3_RESULT=FAIL pair=%s direction=%s status=%s duration_seconds=%s streams=%s sender=%s receiver=%s\n' \
+        "$pair" "$direction" "$status" "$duration" "$streams" "$sender" "$receiver"
     return 1
 }
 
-run_direction forward VM2 VM1
+run_direction forward "$forward_sender" "$forward_receiver"
 forward_status=$?
-run_direction reverse VM1 VM2 -R
+run_direction reverse "$reverse_sender" "$reverse_receiver" -R
 reverse_status=$?
 if [ "$forward_status" -eq 0 ] && [ "$reverse_status" -eq 0 ]; then
-    printf 'AXVISOR_IPERF3_SUMMARY=PASS mode=both duration_seconds=%s streams=%s forward_status=0 reverse_status=0\n' \
-        "$duration" "$streams"
+    printf 'AXVISOR_IPERF3_SUMMARY=PASS pair=%s mode=both duration_seconds=%s streams=%s forward_status=0 reverse_status=0\n' \
+        "$pair" "$duration" "$streams"
     exit 0
 fi
-printf 'AXVISOR_IPERF3_SUMMARY=FAIL mode=both duration_seconds=%s streams=%s forward_status=%s reverse_status=%s\n' \
-    "$duration" "$streams" "$forward_status" "$reverse_status"
+printf 'AXVISOR_IPERF3_SUMMARY=FAIL pair=%s mode=both duration_seconds=%s streams=%s forward_status=%s reverse_status=%s\n' \
+    "$pair" "$duration" "$streams" "$forward_status" "$reverse_status"
 exit 1

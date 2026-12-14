@@ -1,6 +1,6 @@
 [base]
 id = 2
-name = "linux-virtio-net-bench-vm2"
+name = "linux-virtio-net-bench-client"
 guest_type = "virtualized"
 cpu_num = 1
 phys_cpu_ids = [0x600]

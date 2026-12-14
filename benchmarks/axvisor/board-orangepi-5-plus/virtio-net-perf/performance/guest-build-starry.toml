@@ -1,0 +1,15 @@
+# StarryOS guest for the initramfs-backed virtio-net benchmark.
+#
+# Build with:
+#   cargo xtask starry build \
+#     --config benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/guest-build-starry.toml \
+#     --smp 1
+#
+# The benchmark uses a memory root and virtio-net only. Block support is not
+# needed because both role images contain BusyBox, iperf3, and /init.
+target = "aarch64-unknown-none-softfloat"
+features = [
+  "ax-driver/virtio-net",
+]
+log = "Warn"
+max_cpu_num = 1

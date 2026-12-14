@@ -24,6 +24,7 @@ env_logger = { workspace = true }
 futures-util = "0.3"
 fdt-edit.workspace = true
 fatfs = "0.3.6"
+filedescriptor = "0.8"
 flate2 = { version = "1.0" }
 getrandom.workspace = true
 httpboot-protocol = { workspace = true, default-features = false, features = ["alloc"] }

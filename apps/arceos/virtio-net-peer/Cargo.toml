@@ -7,10 +7,12 @@ publish = false
 [features]
 default = ["arceos"]
 arceos = ["dep:ax-std", "ax-std/arceos", "ax-std/net"]
+iperf3-compat = ["arceos", "dep:serde_json"]
 
 [dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }
 ax-net.workspace = true
+serde_json = { version = "1", optional = true }
 
 [package.metadata.axstd]
 features = ["log-level-info"]

@@ -8,7 +8,7 @@ use anyhow::Context;
 use ostool::{board::RunBoardOptions, build::config::Cargo, run::uboot::UbootConfig};
 
 use super::{
-    BoardTestGroup,
+    BoardTestGroup, board_postprocess,
     discovery::{
         CaseSource, discover_board_test_groups, discover_test_group_names,
         discover_uboot_test_group, suite_roots_label,
@@ -163,7 +163,6 @@ impl Axvisor {
             );
             return Ok(());
         }
-
         let mut run_state = board_test::BoardTestRunState::new(source.label(), groups.len());
         let mut runnable = Vec::new();
         for (index, group) in groups.into_iter().enumerate() {
@@ -319,6 +318,13 @@ impl Axvisor {
                     continue;
                 }
             };
+            let postprocess = match board_postprocess::load(&group) {
+                Ok(postprocess) => postprocess,
+                Err(error) => {
+                    run_state.fail_group(group_label, error);
+                    continue;
+                }
+            };
 
             let mut transport_retries = 0;
             let result = loop {
@@ -343,7 +349,12 @@ impl Axvisor {
                         true,
                     )
                     .await?;
-                    self.app
+                    let capture = postprocess
+                        .as_ref()
+                        .map(board_postprocess::CasePostprocess::start_capture)
+                        .transpose()?;
+                    let result = self
+                        .app
                         .board_prepared_elf(
                             prepared.elf_path.clone(),
                             request.config_path().map(Path::to_path_buf),
@@ -363,7 +374,21 @@ impl Axvisor {
                                 group.build_config.display(),
                                 board_test_config_summary
                             )
-                        })
+                        });
+                    match result {
+                        Ok(()) => {
+                            if let (Some(postprocess), Some(capture)) =
+                                (postprocess.as_ref(), capture)
+                            {
+                                let log = capture.finish()?;
+                                postprocess
+                                    .render(self.app.workspace_root(), log.path())
+                                    .await?;
+                            }
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 .await;
                 if transport_retries == 0

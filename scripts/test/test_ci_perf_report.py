@@ -121,7 +121,7 @@ class PerformanceReportTests(unittest.TestCase):
             ],
         )
 
-    def test_performance_report_renders_virtio_net_benchmark_result(self):
+    def test_legacy_virtio_net_report_normalizes_mixed_units_to_gbps(self):
         log_text = "\n".join(
             [
                 "[VM 1] AXVISOR_VIRTIO_NET_BENCH_SAMPLE direction=rx index=0 "
@@ -129,13 +129,13 @@ class PerformanceReportTests(unittest.TestCase):
                 "[VM 1] AXVISOR_VIRTIO_NET_BENCH_SAMPLE direction=rx index=1 "
                 "bits=67.109Mb elapsed=100ms",
                 "[VM 2] AXVISOR_VIRTIO_NET_BENCH_SAMPLE direction=tx index=0 "
-                "bits=67.109Mb elapsed=120ms throughput=559.241Mbps",
+                "bits=67.109Mb elapsed=120ms throughput=0.559241Gbps",
                 "[VM 1] AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=rx "
                 "avg=640Mbps samples=5 bits=67.109Mb rounds=5",
                 "[VM 2] AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=tx "
-                "avg=600Kbps samples=5 bits=67.109Mb rounds=5",
+                "avg=0.6Gbps samples=5 bits=67.109Mb rounds=5",
                 "[VM 2] AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=tx "
-                "avg=600Kbps",
+                "avg=0.6Gbps",
             ]
         )
         report = ci_perf_report.render_report(
@@ -144,19 +144,49 @@ class PerformanceReportTests(unittest.TestCase):
             log_text,
         )
 
-        self.assertIn("#### VirtIO-net inter-VM samples", report)
+        self.assertIn("#### ArceOS/ArceOS legacy TX/RX samples (Gbps)", report)
         self.assertIn(
-            "| direction | index | bits | elapsed | throughput |", report
+            "| direction | index | bits | elapsed | throughput_gbps |", report
         )
-        self.assertIn("| rx | 0 | 67.109Mb | 100ms | 671.089Mbps |", report)
+        self.assertIn("| rx | 0 | 67.109Mb | 100ms | 0.671089 |", report)
         self.assertNotIn("| rx | 1 |", report)
-        self.assertIn("| tx | 0 | 67.109Mb | 120ms | 559.241Mbps |", report)
-        self.assertIn("#### VirtIO-net inter-VM result", report)
+        self.assertIn("| tx | 0 | 67.109Mb | 120ms | 0.559241 |", report)
+        self.assertIn("#### ArceOS/ArceOS legacy TX/RX result (Gbps)", report)
         self.assertIn(
-            "| status | direction | avg | samples | rounds | bits |", report
+            "| status | direction | avg_gbps | samples | rounds | bits |", report
         )
-        self.assertIn("| PASS | rx | 640Mbps | 5 | 5 | 67.109Mb |", report)
-        self.assertIn("| PASS | tx | 600Kbps | 5 | 5 | 67.109Mb |", report)
+        self.assertIn("| PASS | rx | 0.64 | 5 | 5 | 67.109Mb |", report)
+        self.assertIn("| PASS | tx | 0.6 | 5 | 5 | 67.109Mb |", report)
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(log_text),
+            [
+                {
+                    "name": "virtio-net-peer/rx/throughput",
+                    "unit": "Mbps",
+                    "value": 640.0,
+                },
+                {
+                    "name": "virtio-net-peer/tx/throughput",
+                    "unit": "Gbps",
+                    "value": 0.6,
+                },
+            ],
+        )
+
+    def test_historical_legacy_virtio_net_metrics_keep_mbps_unit(self):
+        log_text = "\n".join(
+            [
+                "[VM 1] AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=rx "
+                "avg=640Mbps samples=5 bits=67.109Mb rounds=5",
+                "[VM 2] AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=tx "
+                "avg=600Kbps samples=5 bits=67.109Mb rounds=5",
+            ]
+        )
+
+        report = ci_perf_report.render_report("board", "Historical", log_text)
+
+        self.assertIn("| PASS | rx | 0.64 | 5 | 5 | 67.109Mb |", report)
+        self.assertIn("| PASS | tx | 0.0006 | 5 | 5 | 67.109Mb |", report)
         self.assertEqual(
             ci_perf_report.render_benchmarks(log_text),
             [
@@ -181,13 +211,13 @@ class PerformanceReportTests(unittest.TestCase):
                 "[  5]   0.00-60.00   sec  1.00 GBytes   143 Mbits/sec  0 receiver",
                 "AXVISOR_IPERF3_RESULT=PASS direction=forward status=0 "
                 "duration_seconds=60 streams=1 throughput_gbps=0.14325 "
-                "sender=VM2 receiver=VM1",
+                "sender=client-a receiver=server-b",
                 "AXVISOR_IPERF3_RESULT=PASS direction=reverse status=0 "
                 "duration_seconds=60 streams=1 throughput_mbps=495 "
-                "sender=VM1 receiver=VM2",
+                "sender=server-b receiver=client-a",
                 "AXVISOR_IPERF3_RESULT=FAIL direction=probe status=1 "
                 "duration_seconds=60 streams=1 throughput_mbps=missing "
-                "sender=VM2 receiver=VM1",
+                "sender=client-a receiver=server-b",
                 "AXVISOR_IPERF3_SUMMARY=PASS mode=both duration_seconds=60 "
                 "streams=1 forward_status=0 reverse_status=0",
             ]
@@ -199,20 +229,21 @@ class PerformanceReportTests(unittest.TestCase):
         )
 
         self.assertIn("#### Linux iperf3 inter-VM result", report)
+        self.assertNotIn("ESnet iperf3 3.19.1", report)
         self.assertIn(
-            "| status | direction | duration_seconds | streams | throughput_gbps | sender | receiver |",
+            "| status | pair | direction | duration_seconds | streams | throughput_gbps | sender | receiver |",
             report,
         )
         self.assertIn(
-            "| PASS | forward | 60 | 1 | 0.14325 | VM2 | VM1 |",
+            "| PASS | linux-linux | forward | 60 | 1 | 0.14325 | client-a | server-b |",
             report,
         )
         self.assertIn(
-            "| PASS | reverse | 60 | 1 | 0.495 | VM1 | VM2 |",
+            "| PASS | linux-linux | reverse | 60 | 1 | 0.495 | server-b | client-a |",
             report,
         )
         self.assertIn(
-            "| FAIL | probe | 60 | 1 |  | VM2 | VM1 |",
+            "| FAIL | linux-linux | probe | 60 | 1 |  | client-a | server-b |",
             report,
         )
         self.assertEqual(
@@ -230,6 +261,208 @@ class PerformanceReportTests(unittest.TestCase):
                 },
             ],
         )
+
+    def test_historical_iperf3_guest_pairs_keep_six_distinct_measurements(self):
+        lines = []
+        expected = []
+        pairs = (
+            ("linux-linux", "0.111", "0.112", ""),
+            ("arceos-arceos", "0.221", "0.222", "arceos-arceos/"),
+            ("arceos-linux", "0.331", "0.332", "arceos-linux/"),
+        )
+        for pair, forward, reverse, metric_pair_path in pairs:
+            for direction, throughput in (("forward", forward), ("reverse", reverse)):
+                lines.append(
+                    f"AXVISOR_IPERF3_RESULT=PASS direction={direction} pair={pair} "
+                    f"status=0 duration_seconds=60 streams=1 "
+                    f"throughput_gbps={throughput} sender=peer-a receiver=peer-b"
+                )
+                expected.append(
+                    {
+                        "name": (
+                            f"virtio-net-iperf3/{metric_pair_path}"
+                            f"{direction}/throughput"
+                        ),
+                        "unit": "Gbps",
+                        "value": float(throughput),
+                    }
+                )
+
+        log_text = "\n".join(lines)
+        report = ci_perf_report.render_report("board", "Three guest pairs", log_text)
+
+        self.assertIn("#### iperf3 inter-VM result by guest pair", report)
+        self.assertNotIn("ESnet iperf3 3.19.1", report)
+        for pair in ("linux-linux", "arceos-arceos", "arceos-linux"):
+            self.assertEqual(report.count(f"| PASS | {pair} |"), 2)
+        self.assertIn("| PASS | arceos-arceos | forward |", report)
+        self.assertIn("| PASS | arceos-linux | reverse |", report)
+        self.assertEqual(ci_perf_report.render_benchmarks(log_text), expected)
+
+    def test_four_pair_strict_report_prints_one_compact_table(self):
+        lines = [
+            "  board_id: orangepi-01",
+            "[VM 2] axvisor:/$ echo AXVISOR_IPERF3_RESULT=PASS "
+            "pair=linux-linux direction=forward status=0 duration_seconds=60 "
+            "streams=1 throughput_gbps=9.999 sender=linux-client "
+            "receiver=linux-server"
+        ]
+        expected = []
+        iperf_pairs = (
+            (
+                "linux-linux",
+                "linux-client",
+                "linux-server",
+                "0.688",
+                "0.524",
+                "",
+            ),
+            (
+                "starryos-starryos",
+                "starryos-client",
+                "starryos-server",
+                "0.803",
+                "0.801",
+                "starryos-starryos/",
+            ),
+            (
+                "arceos-arceos",
+                "arceos-client",
+                "arceos-server",
+                "0.411",
+                "0.412",
+                "arceos-arceos/",
+            ),
+            (
+                "linux-starryos",
+                "linux-client",
+                "starryos-server",
+                "0.297",
+                "0.291",
+                "linux-starryos/",
+            ),
+        )
+        for pair, client, server, forward, reverse, metric_pair_path in iperf_pairs:
+            for direction, throughput, sender, receiver in (
+                ("forward", forward, client, server),
+                ("reverse", reverse, server, client),
+            ):
+                prefix = (
+                    "[VM 6] "
+                    if pair == "arceos-arceos" and direction == "forward"
+                    else ""
+                )
+                lines.append(
+                    f"{prefix}AXVISOR_IPERF3_RESULT=PASS pair={pair} direction={direction} "
+                    "status=0 duration_seconds=60 streams=1 "
+                    f"throughput_gbps={throughput} sender={sender} receiver={receiver}"
+                )
+                expected.append(
+                    {
+                        "name": (
+                            f"virtio-net-iperf3/{metric_pair_path}"
+                            f"{direction}/throughput"
+                        ),
+                        "unit": "Gbps",
+                        "value": float(throughput),
+                    }
+                )
+
+        pair_names = ",".join(pair[0] for pair in iperf_pairs)
+        lines.extend(
+            [
+                f"axvisor:/$ echo AXVISOR_IPERF3_MATRIX=PASS pairs={pair_names}",
+                f"AXVISOR_IPERF3_MATRIX=PASS pairs={pair_names}",
+            ]
+        )
+
+        log_text = "\n".join(lines)
+        report = ci_perf_report.render_report(
+            "board",
+            "Mixed matrix",
+            log_text,
+            compact_iperf3_matrix=True,
+        )
+
+        self.assertNotIn("#### iperf3 inter-VM result by guest pair", report)
+        self.assertIn("#### virtio-net iperf3 接收端吞吐量（Gbps）", report)
+        self.assertIn("board_id: `orangepi-01`", report)
+        self.assertNotIn("#### ArceOS/ArceOS legacy TX/RX result (Gbps)", report)
+        for pair in (
+            "linux-linux",
+            "starryos-starryos",
+            "arceos-arceos",
+            "linux-starryos",
+        ):
+            self.assertEqual(report.count(f"| {pair} |"), 1)
+        self.assertIn(
+            "| linux-linux | linux-client | linux-server | 0.688 | 0.524 |",
+            report,
+        )
+        self.assertIn(
+            "| arceos-arceos | arceos-client | arceos-server | 0.411 | 0.412 |",
+            report,
+        )
+        self.assertNotIn("9.999", report)
+        self.assertEqual(
+            len(ci_perf_report.require_complete_iperf3_matrix(log_text, 4)),
+            4,
+        )
+        self.assertEqual(ci_perf_report.render_benchmarks(log_text), expected)
+
+    def test_iperf3_matrix_omits_incomplete_or_duplicate_directions(self):
+        pair = "linux-linux"
+        lines = [
+            "AXVISOR_IPERF3_RESULT=PASS pair=linux-linux direction=forward "
+            "status=0 duration_seconds=60 streams=1 throughput_gbps=0.5 "
+            "sender=linux-client receiver=linux-server",
+            "AXVISOR_IPERF3_RESULT=PASS pair=linux-linux direction=forward "
+            "status=0 duration_seconds=60 streams=1 throughput_gbps=0.6 "
+            "sender=linux-client receiver=linux-server",
+            "AXVISOR_IPERF3_RESULT=PASS pair=linux-linux direction=reverse "
+            "status=0 duration_seconds=60 streams=1 throughput_gbps=0.4 "
+            "sender=linux-server receiver=linux-client",
+            f"AXVISOR_IPERF3_MATRIX=PASS pairs={pair}",
+        ]
+        log_text = "\n".join(lines)
+
+        rows, problems = ci_perf_report.iperf3_matrix_rows(log_text)
+
+        self.assertEqual(rows, [])
+        self.assertTrue(any("2 forward results" in problem for problem in problems))
+        self.assertNotIn(
+            "#### virtio-net iperf3 接收端吞吐量（Gbps）",
+            ci_perf_report.render_report("board", "Incomplete", log_text),
+        )
+        with self.assertRaisesRegex(ValueError, "2 forward results"):
+            ci_perf_report.require_complete_iperf3_matrix(log_text, 1)
+
+        missing_reverse = "\n".join([lines[0], lines[3]])
+        rows, problems = ci_perf_report.iperf3_matrix_rows(missing_reverse)
+        self.assertEqual(rows, [])
+        self.assertTrue(any("0 reverse results" in problem for problem in problems))
+
+    def test_iperf3_matrix_checks_marker_and_exit_status_independently(self):
+        gate = "AXVISOR_IPERF3_MATRIX=PASS pairs=linux-linux"
+        for marker, exit_status in (("FAIL", "0"), ("PASS", "1")):
+            lines = [
+                f"AXVISOR_IPERF3_RESULT={marker} pair=linux-linux "
+                f"direction=forward status={exit_status} duration_seconds=60 "
+                "streams=1 throughput_gbps=0.5 "
+                "sender=linux-client receiver=linux-server",
+                f"AXVISOR_IPERF3_RESULT={marker} pair=linux-linux "
+                f"direction=reverse status={exit_status} duration_seconds=60 "
+                "streams=1 throughput_gbps=0.4 "
+                "sender=linux-server receiver=linux-client",
+                gate,
+            ]
+            rows, problems = ci_perf_report.iperf3_matrix_rows("\n".join(lines))
+
+            self.assertEqual(rows, [])
+            if marker == "FAIL":
+                self.assertTrue(any("marker status is FAIL" in problem for problem in problems))
+            else:
+                self.assertTrue(any("exit status is 1" in problem for problem in problems))
 
     def test_performance_report_renders_starry_result_lines(self):
         log_text = "\n".join(

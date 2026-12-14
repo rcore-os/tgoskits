@@ -1,23 +1,27 @@
 board_type = "OrangePi-5-Plus"
-cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1,2"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_prepare=1,2"
 fail_regex = [
   "(?i)\\bpanic(?:ked)?\\b",
   "(?i)kernel panic",
   "Failed to initialize guest VM",
-  "VM\\[1\\] run VCpu\\[0\\] get error",
-  "VM\\[2\\] run VCpu\\[0\\] get error",
+  "Failed to start VM",
+  "✗ VM\\[[1-8]\\] failed to start:",
+  "✗ Failed to attach VM\\[[1-8]\\] console",
+  "VM\\[[1-8]\\] run VCpu\\[0\\] get error",
   "AXVISOR_VIRTIO_NET_BENCH_SETUP_FAIL",
+  "AXVISOR_VIRTIO_NET_BENCH_FAIL",
   "AXVISOR_IPERF3_RESULT=FAIL",
   "AXVISOR_IPERF3_SUMMARY=FAIL",
   "(?i)iperf3: error",
 ]
-timeout = 600
+timeout = 1200
 
+# Pair 1: Linux/Linux, ESnet iperf3 3.19.1.
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm console 1"
-success_regex = ["Attached VM\\[1\\] console"]
-timeout = 60
+shell_cmd = "vm start --console 1"
+success_regex = ['(?m)^✓ VM\[1\] started successfully\s*$']
+timeout = 120
 
 [[shell_check_steps]]
 shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=server ip=10.0.2.15"
@@ -27,14 +31,230 @@ timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm console 2"
-success_regex = ["Attached VM\\[2\\] console"]
-timeout = 60
+shell_cmd = "vm start --console 2"
+success_regex = ['(?m)^✓ VM\[2\] started successfully\s*$']
+timeout = 120
 
 [[shell_check_steps]]
 shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=client ip=10.0.2.16"
-shell_cmd = "/usr/local/bin/axvisor-virtio-net-bench"
+shell_cmd = "/usr/local/bin/axvisor-virtio-net-bench linux-linux\nprintf '\\nAXVISOR_IPERF3_PHASE_%s pair=%s\\n' DONE linux-linux"
 success_regex = [
-  "(?m)^(?:\\[VM 2\\] )?AXVISOR_IPERF3_SUMMARY=PASS mode=both duration_seconds=60 streams=1 forward_status=0 reverse_status=0\\s*$",
+  '(?m)^(?:\[VM 2\] )?AXVISOR_IPERF3_SUMMARY=PASS pair=linux-linux mode=both duration_seconds=60 streams=1 forward_status=0 reverse_status=0\s*$',
 ]
 timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "AXVISOR_IPERF3_PHASE_DONE pair=linux-linux"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[2\\] console"]
+timeout = 60
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop --force 1"
+success_regex = ['(?m)^(?:✓ VM\[1\] stopped successfully|✗ Failed to stop VM\[1\]: VM is already stopped)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop --force 2"
+success_regex = ['(?m)^(?:✓ VM\[2\] stopped successfully|✗ Failed to stop VM\[2\]: VM is already stopped)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 1"
+success_regex = ['(?m)^✓ VM\[1\] deleted completely\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 2"
+success_regex = ['(?m)^✓ VM\[2\] deleted completely\s*$']
+timeout = 120
+
+# Pair 2: StarryOS/StarryOS, ESnet iperf3 3.19.1.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start --console 3"
+success_regex = ['(?m)^✓ VM\[3\] started successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=server ip=10.0.2.15"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[3\\] console"]
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start --console 4"
+success_regex = ['(?m)^✓ VM\[4\] started successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=client ip=10.0.2.16"
+shell_cmd = "/usr/local/bin/axvisor-virtio-net-bench starryos-starryos\nprintf '\\nAXVISOR_IPERF3_PHASE_%s pair=%s\\n' DONE starryos-starryos"
+success_regex = [
+  '(?m)^(?:\[VM 4\] )?AXVISOR_IPERF3_SUMMARY=PASS pair=starryos-starryos mode=both duration_seconds=60 streams=1 forward_status=0 reverse_status=0\s*$',
+]
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "AXVISOR_IPERF3_PHASE_DONE pair=starryos-starryos"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[4\\] console"]
+timeout = 60
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop --force 3"
+success_regex = ['(?m)^(?:✓ VM\[3\] stopped successfully|✗ Failed to stop VM\[3\]: VM is already stopped)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop --force 4"
+success_regex = ['(?m)^(?:✓ VM\[4\] stopped successfully|✗ Failed to stop VM\[4\]: VM is already stopped)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 3"
+success_regex = ['(?m)^✓ VM\[3\] deleted completely\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 4"
+success_regex = ['(?m)^✓ VM\[4\] deleted completely\s*$']
+timeout = 120
+
+# Pair 3: ArceOS/ArceOS iperf3-compatible single-stream TCP benchmark. Keep both
+# receiver-direction results as separate mandatory gates before the two-way
+# summary can pass.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start --console 5"
+success_regex = ['(?m)^✓ VM\[5\] started successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=server ip=10.0.2.15"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[5\\] console"]
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start --console 6"
+success_regex = ['(?m)^✓ VM\[6\] started successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 6\] )?AXVISOR_VIRTIO_NET_BENCH_READY role=client ip=10\.0\.2\.16\s*$']
+
+[[shell_check_steps]]
+success_regex = [
+  '(?m)^(?:\[VM 6\] )?AXVISOR_IPERF3_RESULT=PASS direction=forward status=0 duration_seconds=60 streams=1 throughput_gbps=(?:0\.0*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?) sender=arceos-client receiver=arceos-server pair=arceos-arceos\s*$',
+]
+
+[[shell_check_steps]]
+success_regex = [
+  '(?m)^(?:\[VM 6\] )?AXVISOR_IPERF3_RESULT=PASS direction=reverse status=0 duration_seconds=60 streams=1 throughput_gbps=(?:0\.0*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?) sender=arceos-server receiver=arceos-client pair=arceos-arceos\s*$',
+]
+
+[[shell_check_steps]]
+success_regex = [
+  '(?m)^(?:\[VM 6\] )?AXVISOR_IPERF3_SUMMARY=PASS mode=both duration_seconds=60 streams=1 forward_status=0 reverse_status=0 pair=arceos-arceos\s*$',
+]
+
+[[shell_check_steps]]
+success_regex = ['(?m)^\[Axvisor\] VM\[6\] stopped; returning to the management shell\s*$']
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop --force 5"
+success_regex = ['(?m)^(?:✓ VM\[5\] stopped successfully|✗ Failed to stop VM\[5\]: VM is already stopped)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop --force 6"
+success_regex = ['(?m)^(?:✓ VM\[6\] stopped successfully|✗ Failed to stop VM\[6\]: VM is already stopped)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 5"
+success_regex = ['(?m)^✓ VM\[5\] deleted completely\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 6"
+success_regex = ['(?m)^✓ VM\[6\] deleted completely\s*$']
+timeout = 120
+
+# Pair 4: StarryOS server/Linux client, ESnet iperf3 3.19.1.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start --console 7"
+success_regex = ['(?m)^✓ VM\[7\] started successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=server ip=10.0.2.15"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[7\\] console"]
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start --console 8"
+success_regex = ['(?m)^✓ VM\[8\] started successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=client ip=10.0.2.16"
+shell_cmd = "/usr/local/bin/axvisor-virtio-net-bench linux-starryos\nprintf '\\nAXVISOR_IPERF3_PHASE_%s pair=%s\\n' DONE linux-starryos"
+success_regex = [
+  '(?m)^(?:\[VM 8\] )?AXVISOR_IPERF3_SUMMARY=PASS pair=linux-starryos mode=both duration_seconds=60 streams=1 forward_status=0 reverse_status=0\s*$',
+]
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "AXVISOR_IPERF3_PHASE_DONE pair=linux-starryos"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[8\\] console"]
+timeout = 60
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop --force 7"
+success_regex = ['(?m)^(?:✓ VM\[7\] stopped successfully|✗ Failed to stop VM\[7\]: VM is already stopped)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop --force 8"
+success_regex = ['(?m)^(?:✓ VM\[8\] stopped successfully|✗ Failed to stop VM\[8\]: VM is already stopped)\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 7"
+success_regex = ['(?m)^✓ VM\[7\] deleted completely\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 8"
+success_regex = ['(?m)^✓ VM\[8\] deleted completely\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "echo AXVISOR_IPERF3_MATRIX=PASS pairs=linux-linux,starryos-starryos,arceos-arceos,linux-starryos"
+success_regex = ['(?m)^AXVISOR_IPERF3_MATRIX=PASS pairs=linux-linux,starryos-starryos,arceos-arceos,linux-starryos\s*$']
+timeout = 30
