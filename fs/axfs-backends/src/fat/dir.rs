@@ -63,7 +63,7 @@ impl NodeOps for FatDirNode {
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let dir = self.inner.borrow(&fs);
         if let Some(file) = dir.as_file() {
             return Ok(file_metadata(&fs, file, NodeType::Directory));
@@ -90,8 +90,8 @@ impl NodeOps for FatDirNode {
     }
 
     fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
-        // TODO: update metadata on directory
-        Ok(())
+        // FAT directories currently have no mutable VFS attributes.
+        self.fs.lock_live().map(drop)
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -99,7 +99,7 @@ impl NodeOps for FatDirNode {
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        Ok(())
+        self.fs.lock_live().map(drop)
     }
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
@@ -113,7 +113,7 @@ impl NodeOps for FatDirNode {
 
 impl DirNodeOps for FatDirNode {
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        let mut fs = self.fs.lock();
+        let mut fs = self.fs.lock_live()?;
         let dir = self.inner.borrow(&fs);
         let this_entry = self.this.upgrade().unwrap();
         let dir_node = this_entry.as_dir()?;
@@ -150,7 +150,7 @@ impl DirNodeOps for FatDirNode {
 
     fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
         let name = name.as_str();
-        let mut fs = self.fs.lock();
+        let mut fs = self.fs.lock_live()?;
         let dir = self.inner.borrow(&fs);
         dir.iter()
             .find_map(|entry| entry.ok().filter(|it| it.eq_name(name)))
@@ -171,7 +171,7 @@ impl DirMutOps for FatDirNode {
         _attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         let name = name.as_str();
-        let mut fs = self.fs.lock();
+        let mut fs = self.fs.lock_live()?;
         let dir = self.inner.borrow(&fs);
         let reference = Reference::new(self.this.upgrade(), name.to_ascii_lowercase());
         match spec {
@@ -207,7 +207,7 @@ impl DirMutOps for FatDirNode {
     }
 
     fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let dir = self.inner.borrow(&fs);
         let target_is_dir = dir
             .iter()
@@ -236,7 +236,7 @@ impl DirMutOps for FatDirNode {
         if options.exchange() || options.whiteout() {
             return Err(VfsError::OperationNotSupported);
         }
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::InvalidInput)?;
 
         let dir = self.inner.borrow(&fs);

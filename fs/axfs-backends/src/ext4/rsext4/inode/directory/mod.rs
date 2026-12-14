@@ -5,7 +5,7 @@ use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
-    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, NodeType, Reference,
+    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeType, Reference,
     RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
 };
 use rsext4::{
@@ -14,7 +14,7 @@ use rsext4::{
 
 use super::{
     super::{
-        fs::{NamespaceChange, ZeroLinkTransition},
+        fs::{NamespaceChange, OperationGuard, ZeroLinkTransition},
         util::directory_entry_type_to_vfs,
     },
     Inode, LocatedInode, into_vfs_err,
@@ -53,22 +53,12 @@ impl DirNodeOps for Inode {
         cursor: VfsDirectoryCursor,
         sink: &mut dyn DirEntrySink,
     ) -> VfsResult<usize> {
-        let mut reader = self
-            .fs()
-            .lock()
-            .ext4
-            .open_directory_reader(self.number())
-            .map_err(into_vfs_err)?;
+        let mut reader = self.open_reader()?;
         self.read_dir_with_core_reader(&mut reader, cursor, sink)
     }
 
     fn open_directory_read_state(&self) -> VfsResult<Box<dyn DirectoryReadState>> {
-        let reader = self
-            .fs()
-            .lock()
-            .ext4
-            .open_directory_reader(self.number())
-            .map_err(into_vfs_err)?;
+        let reader = self.open_reader()?;
         Ok(Box::new(Ext4DirectoryReadState { reader }))
     }
 
@@ -89,6 +79,7 @@ impl DirNodeOps for Inode {
     }
 
     fn directory_end_cursor(&self) -> VfsResult<VfsDirectoryCursor> {
+        let _operation = self.fs().admit_operation()?;
         let cursor = self
             .fs()
             .lock()
@@ -135,62 +126,62 @@ impl DirMutOps for Inode {
         let permissions = FilePermissions::new(attr.permission.bits()).map_err(into_vfs_err)?;
         let context = Self::mutation_context(attr.uid, attr.gid);
         let parent = self.number();
-        let info = self
-            .lifetime
-            .mutate_namespace(NamespaceChange::Directory, |state| {
-                let fs = &mut state.ext4;
-                let info = match spec {
-                    CreateSpec::Regular => {
-                        fs.create_regular_file(context, parent, raw_name, permissions)
-                    }
-                    CreateSpec::Directory => {
-                        fs.create_directory(context, parent, raw_name, permissions)
-                    }
-                    CreateSpec::Symlink { target } => {
-                        fs.create_symlink(context, parent, raw_name, target.as_bytes())
-                    }
-                    CreateSpec::CharacterDevice(device) => fs.create_special_inode(
-                        context,
-                        parent,
-                        raw_name,
-                        permissions,
-                        SpecialInodeKind::CharacterDevice(DeviceNumber::new(
-                            device.major(),
-                            device.minor(),
-                        )?),
-                    ),
-                    CreateSpec::BlockDevice(device) => fs.create_special_inode(
-                        context,
-                        parent,
-                        raw_name,
-                        permissions,
-                        SpecialInodeKind::BlockDevice(DeviceNumber::new(
-                            device.major(),
-                            device.minor(),
-                        )?),
-                    ),
-                    CreateSpec::Fifo => fs.create_special_inode(
-                        context,
-                        parent,
-                        raw_name,
-                        permissions,
-                        SpecialInodeKind::Fifo,
-                    ),
-                    CreateSpec::Socket => fs.create_special_inode(
-                        context,
-                        parent,
-                        raw_name,
-                        permissions,
-                        SpecialInodeKind::Socket,
-                    ),
-                }?;
-                Ok(LocatedInode {
-                    lifetime: state.retain_inode(self.fs(), info.number),
-                    file_type: info.file_type(),
-                })
-            })?;
+        let (_operation, info) =
+            self.lifetime
+                .mutate_namespace(NamespaceChange::Directory, |state| {
+                    let fs = &mut state.ext4;
+                    let info = match spec {
+                        CreateSpec::Regular => {
+                            fs.create_regular_file(context, parent, raw_name, permissions)
+                        }
+                        CreateSpec::Directory => {
+                            fs.create_directory(context, parent, raw_name, permissions)
+                        }
+                        CreateSpec::Symlink { target } => {
+                            fs.create_symlink(context, parent, raw_name, target.as_bytes())
+                        }
+                        CreateSpec::CharacterDevice(device) => fs.create_special_inode(
+                            context,
+                            parent,
+                            raw_name,
+                            permissions,
+                            SpecialInodeKind::CharacterDevice(DeviceNumber::new(
+                                device.major(),
+                                device.minor(),
+                            )?),
+                        ),
+                        CreateSpec::BlockDevice(device) => fs.create_special_inode(
+                            context,
+                            parent,
+                            raw_name,
+                            permissions,
+                            SpecialInodeKind::BlockDevice(DeviceNumber::new(
+                                device.major(),
+                                device.minor(),
+                            )?),
+                        ),
+                        CreateSpec::Fifo => fs.create_special_inode(
+                            context,
+                            parent,
+                            raw_name,
+                            permissions,
+                            SpecialInodeKind::Fifo,
+                        ),
+                        CreateSpec::Socket => fs.create_special_inode(
+                            context,
+                            parent,
+                            raw_name,
+                            permissions,
+                            SpecialInodeKind::Socket,
+                        ),
+                    }?;
+                    Ok(LocatedInode {
+                        lifetime: state.retain_inode(self.fs(), info.number),
+                        file_type: info.file_type(),
+                    })
+                })?;
         let entry = self.create_entry(info, name)?;
-        self.finish_directory_change()?;
+        self.finish_directory_change(None)?;
         Ok(entry)
     }
 
@@ -200,19 +191,19 @@ impl DirMutOps for Inode {
             return Err(VfsError::CrossesDevices);
         }
         let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
-        let info = self
-            .lifetime
-            .mutate_namespace(NamespaceChange::Directory, |state| {
-                let info = state
-                    .ext4
-                    .hard_link(target.number(), self.number(), raw_name)?;
-                Ok(LocatedInode {
-                    lifetime: state.retain_inode(self.fs(), info.number),
-                    file_type: info.file_type(),
-                })
-            })?;
+        let (_operation, info) =
+            self.lifetime
+                .mutate_namespace(NamespaceChange::Directory, |state| {
+                    let info = state
+                        .ext4
+                        .hard_link(target.number(), self.number(), raw_name)?;
+                    Ok(LocatedInode {
+                        lifetime: state.retain_inode(self.fs(), info.number),
+                        file_type: info.file_type(),
+                    })
+                })?;
         let entry = self.create_entry(info, name)?;
-        self.finish_directory_change()?;
+        self.finish_directory_change(None)?;
         Ok(entry)
     }
 
@@ -233,7 +224,7 @@ impl DirMutOps for Inode {
         } else {
             NamespaceChange::Directory
         };
-        let transition = self.lifetime.mutate_namespace(scope, |state| {
+        let (operation, transition) = self.lifetime.mutate_namespace(scope, |state| {
             let info = state
                 .ext4
                 .lookup_child(self.number(), raw_name)?
@@ -255,8 +246,7 @@ impl DirMutOps for Inode {
                 ZeroLinkTransition::None
             })
         })?;
-        self.fs().finish_zero_link(transition)?;
-        self.finish_directory_change()
+        self.finish_removal(operation, transition, None)
     }
 
     fn rename(
@@ -287,36 +277,58 @@ impl DirMutOps for Inode {
             (true, false, true) => rsext4::RenameOptions::WHITEOUT_NO_REPLACE,
             _ => return Err(VfsError::InvalidInput),
         };
-        let transition = self
-            .lifetime
-            .mutate_namespace(NamespaceChange::Topology, |state| {
-                state.ensure_linked_parent(dst_dir.number())?;
-                let outcome = state.ext4.rename(
-                    self.number(),
-                    src_name,
-                    dst_dir.number(),
-                    dst_name,
-                    core_options,
-                )?;
-                Ok(
-                    match outcome.replaced.filter(|outcome| outcome.requires_reap()) {
-                        Some(outcome) => state.publish_zero_link_transition(outcome.inode),
-                        None => ZeroLinkTransition::None,
-                    },
-                )
-            })?;
-        self.fs().finish_zero_link(transition)?;
-        if !self.fs().background_writeback_enabled()
-            || self.writeback_policy()?.syncs_directory()
-            || dst_dir.writeback_policy()?.syncs_directory()
-        {
-            self.fs().sync_to_disk()?;
-        }
-        Ok(())
+        let (operation, transition) =
+            self.lifetime
+                .mutate_namespace(NamespaceChange::Topology, |state| {
+                    state.ensure_linked_parent(dst_dir.number())?;
+                    let outcome = state.ext4.rename(
+                        self.number(),
+                        src_name,
+                        dst_dir.number(),
+                        dst_name,
+                        core_options,
+                    )?;
+                    Ok(
+                        match outcome.replaced.filter(|outcome| outcome.requires_reap()) {
+                            Some(outcome) => state.publish_zero_link_transition(outcome.inode),
+                            None => ZeroLinkTransition::None,
+                        },
+                    )
+                })?;
+        self.finish_removal(operation, transition, Some(&dst_dir))
     }
 }
 
 impl Inode {
+    fn open_reader(&self) -> VfsResult<rsext4::DirectoryReader> {
+        let _operation = self.fs().admit_operation()?;
+        self.fs()
+            .lock()
+            .ext4
+            .open_directory_reader(self.number())
+            .map_err(into_vfs_err)
+    }
+
+    fn finish_removal(
+        &self,
+        operation: OperationGuard<'_>,
+        transition: ZeroLinkTransition,
+        destination: Option<&Self>,
+    ) -> VfsResult<()> {
+        if let ZeroLinkTransition::Reap(claim) = transition {
+            self.fs().reap_admitted(claim)?;
+        }
+        let result = self.finish_directory_change(destination);
+        // Cache retirement can synchronously drop the final inode and start
+        // another reap. Do not nest admission across a remount pause. Publish
+        // the zero link even if synchronous persistence failed.
+        drop(operation);
+        if let ZeroLinkTransition::MarkCacheUnlinked(_) = transition {
+            self.fs().finish_zero_link(transition)?;
+        }
+        result
+    }
+
     fn create_entry(&self, located: LocatedInode, name: &str) -> VfsResult<DirEntry> {
         let name = name.to_owned();
         let reference = Reference::new(
@@ -366,6 +378,8 @@ impl Inode {
         let mut count = 0usize;
         loop {
             let (entries, change_attribute) = {
+                // Admit each I/O batch, never a caller-provided sink callback.
+                let _operation = self.fs().admit_operation()?;
                 let mut state = self.fs().lock();
                 let inode = state.ext4.inode(self.number()).map_err(into_vfs_err)?;
                 next_cursor = normalize_directory_cursor(next_cursor, inode.change_attribute);

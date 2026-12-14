@@ -53,7 +53,6 @@ pub use error::block_error_to_vfs_error;
 pub(crate) use error::{BlockError, BlockResult, io_error_to_vfs_error, vfs_error_to_io_error};
 #[cfg(feature = "vfs")]
 pub use highlevel::*;
-pub(crate) use mounts::register_mounted_filesystem;
 #[cfg(feature = "vfs")]
 pub mod vfs {
     /// Create a filesystem from an owned file source.
@@ -65,24 +64,33 @@ pub mod vfs {
     pub use crate::highlevel::*;
 }
 
-fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location {
+fn mount_initial_filesystem(
+    domain: &Arc<VfsDomain>,
+    fs: &axfs_ng_vfs::Filesystem,
+    source: &str,
+) -> VfsResult<Location> {
     info!("  filesystem type: {:?}", fs.name());
 
     // Keep an immutable namespace anchor; the actual root mount can then be
     // pivoted and detached without invalidating the namespace itself.
     use axfs_ng_vfs::tree::{DirSchema, SimpleDir, SimpleFs};
 
-    let anchor_fs = SimpleFs::new_with(filesystem_domain(), "nullfs".into(), 0, |fs| {
+    let anchor_fs = SimpleFs::new_with(domain, "nullfs".into(), 0, |fs| {
         SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
     });
     let anchor = axfs_ng_vfs::Mountpoint::new_root_with_source(&anchor_fs, "nullfs");
     anchor.set_readonly(true);
-    let mp = anchor
-        .root_location()
-        .mount_with_source(&fs, source)
+    let mp = anchor.root_location().mount_with_source(fs, source)?;
+    Ok(mp.root_location())
+}
+
+fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location {
+    let publication = mounts::registry()
+        .begin()
+        .expect("initial filesystem admission");
+    let root = mount_initial_filesystem(filesystem_domain(), &fs, source)
         .expect("initial filesystem mount");
-    let root = mp.root_location();
-    register_mounted_filesystem(fs);
+    publication.retain(&fs);
     highlevel::ROOT_FS_CONTEXT.call_once(|| {
         highlevel::FsContext::new(root.clone())
             .expect("initial filesystem root must be live")
@@ -94,11 +102,27 @@ fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location
 /// Returns the VFS domain shared by filesystems assembled by this runtime.
 pub fn filesystem_domain() -> &'static Arc<VfsDomain> {
     static DOMAIN: OnceLock<Arc<VfsDomain>> = OnceLock::new();
-    DOMAIN.call_once(VfsDomain::new)
+    DOMAIN.call_once(|| VfsDomain::with_mount_admission(Some(mounts::registry().clone())))
 }
 
+/// Shuts down this runtime's filesystems in reverse dependency order.
+///
+/// The embedding OS must first stop external producers, including users of
+/// existing shared writable mappings (a cache guard cannot revoke writable
+/// PTEs). Keep I/O workers, interrupts and devices available until success.
+/// This is not a replacement for caller-requested sync or an OS-wide freeze.
+///
+/// A competing shutdown or pending mount publication returns ResourceBusy.
+/// Cache preparation failure restores mount admission. Once backend shutdown
+/// starts, admission stays closed even on error: retry resumes with the failed
+/// instance, without revisiting closed children. Backends may be irreversibly
+/// closed; an error is not permission to resume users or remove devices.
 pub fn shutdown_filesystems() -> axfs_ng_vfs::VfsResult {
+    mounts::registry().shutdown(prepare_shutdown)
+}
+
+fn prepare_shutdown() -> VfsResult<()> {
     #[cfg(feature = "vfs")]
     highlevel::sync_all_cached_files(false)?;
-    mounts::shutdown_registered_filesystems()
+    Ok(())
 }

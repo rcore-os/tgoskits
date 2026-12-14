@@ -245,6 +245,25 @@ fn closed_mount_admission_rejects_namespace_mutation_without_a_guard_leak() {
         VfsError::ResourceBusy
     );
 
+    assert!(matches!(
+        root.open_directory_read_state(),
+        Err(VfsError::ResourceBusy)
+    ));
+    assert!(matches!(
+        root.directory_end_cursor(),
+        Err(VfsError::ResourceBusy)
+    ));
+    let attrs = root.xattr_ops().unwrap();
+    assert_eq!(attrs.get_xattr(b"user.test"), Err(VfsError::ResourceBusy));
+    assert_eq!(attrs.list_xattrs(), Err(VfsError::ResourceBusy));
+    assert!(matches!(
+        root.map_extents(0, 4096, axfs_ng_vfs::FileExtentTarget::Data, 1),
+        Err(VfsError::ResourceBusy)
+    ));
+    assert_eq!(
+        root.update_metadata(axfs_ng_vfs::MetadataUpdate::default()),
+        Err(VfsError::ResourceBusy)
+    );
     assert!(filesystem.namespace.lookup(inode_number(&root)).is_ok());
     filesystem.admission.reopen();
     create_file(&root, "reopened");

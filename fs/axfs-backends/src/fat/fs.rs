@@ -4,10 +4,11 @@ use alloc::{
 };
 use core::marker::PhantomPinned;
 
-use ax_block::{BlockDevice, block::BlockRegion};
+use ax_block::{BlockDevice, block::BlockRegion, os::waiters::TaskWaiters};
 use ax_sync::{Mutex, MutexGuard};
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsDomain, VfsResult, WeakDirEntry,
+    CacheHost, CacheWriteback, CachedWriteAdmission, DirEntry, Filesystem, FilesystemId,
+    FilesystemOps, Reference, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry,
     path::MAX_NAME_LEN,
 };
 use slab::Slab;
@@ -22,6 +23,10 @@ use super::{
 pub struct FatFilesystemInner {
     pub inner: ff::FileSystem,
     inode_allocator: Slab<()>,
+    // Cached writers can outlive a single FAT call. The same mutex that
+    // serializes cursor users serializes their admission with closure.
+    cached_writers: usize,
+    closing: bool,
     _pinned: PhantomPinned,
 }
 
@@ -37,6 +42,9 @@ impl FatFilesystemInner {
 
 pub struct FatFilesystem {
     inner: Mutex<FatFilesystemInner>,
+    id: FilesystemId,
+    cache: Arc<dyn CacheHost>,
+    drained: TaskWaiters,
     disk_flusher: SeekableDiskFlusher,
     self_ref: Weak<Self>,
     root_dir: Mutex<Option<WeakDirEntry>>,
@@ -51,21 +59,43 @@ impl FatFilesystem {
         region: BlockRegion,
         permissions: Option<ax_block::VolumePermissions>,
     ) -> VfsResult<Filesystem> {
+        Self::mount_with_cache(
+            domain,
+            dev,
+            region,
+            permissions,
+            ax_fs_ng::block_filesystem::page_cache_host(),
+        )
+    }
+
+    pub(super) fn mount_with_cache(
+        domain: &Arc<VfsDomain>,
+        dev: Box<dyn BlockDevice>,
+        region: BlockRegion,
+        permissions: Option<ax_block::VolumePermissions>,
+        cache: Arc<dyn CacheHost>,
+    ) -> VfsResult<Filesystem> {
         let disk = SeekableDisk::new(dev, region);
         let disk_flusher = disk.flusher();
         let inner = FatFilesystemInner {
             inner: ff::FileSystem::new(disk, fatfs::FsOptions::new()).map_err(into_vfs_err)?,
             inode_allocator: Slab::new(),
+            cached_writers: 0,
+            closing: false,
             _pinned: PhantomPinned,
         };
-        let result = Arc::new_cyclic(|self_ref| Self {
-            inner: Mutex::new(inner),
-            disk_flusher,
-            self_ref: self_ref.clone(),
-            root_dir: Mutex::new(None),
-            permissions,
-        });
-        Ok(Filesystem::new(domain, result))
+        Filesystem::try_new_with(domain, |id| {
+            Ok(Arc::<Self>::new_cyclic(|self_ref| Self {
+                id,
+                cache,
+                drained: TaskWaiters::new(),
+                inner: Mutex::new(inner),
+                disk_flusher,
+                self_ref: self_ref.clone(),
+                root_dir: Mutex::new(None),
+                permissions,
+            }))
+        })
     }
 }
 
@@ -76,6 +106,57 @@ impl FatFilesystem {
     /// guard is held, so this state must never use an IRQ-disabling lock.
     pub(crate) fn lock(&self) -> MutexGuard<'_, FatFilesystemInner> {
         self.inner.lock()
+    }
+
+    /// Cursor destruction still needs mutual exclusion after shutdown.
+    /// Ordinary operations additionally require a live disk.
+    pub(super) fn lock_live(&self) -> VfsResult<MutexGuard<'_, FatFilesystemInner>> {
+        let state = self.lock();
+        if state.closing && self.disk_flusher.is_closed() {
+            return Err(VfsError::ResourceBusy);
+        }
+        Ok(state)
+    }
+
+    fn drain_and_close(&self) -> VfsResult<()> {
+        while self.lock().cached_writers != 0 {
+            self.drained
+                .wait_while(|| self.lock().cached_writers != 0)
+                .map_err(ax_fs_ng::block_error_to_vfs_error)?;
+        }
+        // Page writeback uses ordinary FAT operations, so the cursor lock
+        // must remain available until the cache has completed its last pass.
+        self.cache
+            .writeback_filesystem(self.id, CacheWriteback::Sync)?;
+        let _state = self.lock();
+        self.disk_flusher
+            .close()
+            .map_err(ax_fs_ng::block_error_to_vfs_error)
+    }
+}
+
+impl CachedWriteAdmission for FatFilesystem {
+    fn acquire(&self) -> VfsResult<()> {
+        let mut state = self.lock();
+        if state.closing {
+            return Err(VfsError::ResourceBusy);
+        }
+        state.cached_writers = state
+            .cached_writers
+            .checked_add(1)
+            .ok_or(VfsError::ValueOverflow)?;
+        Ok(())
+    }
+
+    fn release(&self) {
+        let drained = {
+            let mut state = self.lock();
+            state.cached_writers -= 1;
+            state.closing && state.cached_writers == 0
+        };
+        if drained {
+            self.drained.notify_all();
+        }
     }
 }
 
@@ -91,7 +172,7 @@ impl FilesystemOps for FatFilesystem {
     fn remount_read_write(&self) -> VfsResult<()> {
         // Every FAT operation holds this mutex. Keep permission restoration
         // serialized with disk I/O; publish VFS write access only on success.
-        let _state = self.inner.lock();
+        let _state = self.lock_live()?;
         if !self.disk_flusher.is_read_only() {
             return Ok(());
         }
@@ -138,7 +219,7 @@ impl FilesystemOps for FatFilesystem {
     }
 
     fn stat(&self) -> VfsResult<StatFs> {
-        let fs = self.inner.lock();
+        let fs = self.lock_live()?;
         let stats = fs.inner.stats().map_err(into_vfs_err)?;
         Ok(StatFs {
             fs_type: 0x65735546, // fuse
@@ -156,13 +237,25 @@ impl FilesystemOps for FatFilesystem {
     }
 
     fn flush(&self) -> VfsResult<()> {
-        let _state = self.inner.lock();
+        let _state = self.lock_live()?;
         self.disk_flusher
             .flush()
             .map_err(ax_fs_ng::block_error_to_vfs_error)
     }
 
+    fn cached_write_admission(&self) -> Option<&dyn CachedWriteAdmission> {
+        Some(self)
+    }
+
     fn shutdown(&self) -> VfsResult<()> {
-        self.flush()
+        {
+            let mut state = self.lock_live()?;
+            if state.closing {
+                return Err(VfsError::ResourceBusy);
+            }
+            state.closing = true;
+        }
+        self.drain_and_close()
+            .inspect_err(|_| self.lock().closing = false)
     }
 }

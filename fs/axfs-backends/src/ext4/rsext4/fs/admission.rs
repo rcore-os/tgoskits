@@ -32,7 +32,7 @@ struct OperationCount {
 }
 
 /// Releases one successful operation acquisition on every return path.
-pub(super) struct OperationGuard<'a>(&'a Admission);
+pub(crate) struct OperationGuard<'a>(&'a Admission);
 
 /// Reopens a temporary pause on every success or error return.
 pub(super) struct AdmissionPause<'a>(&'a Admission);

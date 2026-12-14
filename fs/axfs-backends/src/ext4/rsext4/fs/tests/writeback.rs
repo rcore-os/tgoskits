@@ -274,6 +274,9 @@ fn shutdown_flushes_cached_pages_before_closing_internal_inode_writes() {
 
         assert!(file.dirty_pages_in_range(0, 1).unwrap().is_empty());
         assert!(filesystem.lock().shutdown_attempted);
+        let direct = file.location().entry().as_file().unwrap();
+        assert_eq!(direct.append(b"wrong"), Err(VfsError::ResourceBusy));
+        assert_eq!(direct.set_len(0), Err(VfsError::ResourceBusy));
         assert_eq!(
             file.write_at(b"wrong".as_slice(), 0),
             Err(VfsError::ResourceBusy)

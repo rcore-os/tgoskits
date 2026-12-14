@@ -41,7 +41,7 @@ impl BlockFilesystemBackend for VfatBackend {
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
         readonly: bool,
-        _cache: Arc<dyn CacheHost>,
+        cache: Arc<dyn CacheHost>,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
         if readonly && let Some(permissions) = &permissions {
@@ -49,7 +49,7 @@ impl BlockFilesystemBackend for VfatBackend {
                 .restrict_read_only()
                 .map_err(block_error_to_vfs_error)?;
         }
-        FatFilesystem::mount(domain, device, region, permissions)
+        FatFilesystem::mount_with_cache(domain, device, region, permissions, cache)
     }
 }
 

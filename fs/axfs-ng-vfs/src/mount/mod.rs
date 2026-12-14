@@ -787,6 +787,7 @@ impl Mountpoint {
 
     pub fn move_to(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
+        let _publication = self.domain().admit_mount(None)?;
         let mut topology = TopologyUpdate::new(self.domain());
         if self.is_root() {
             return Err(VfsError::InvalidInput);
@@ -835,6 +836,7 @@ impl Mountpoint {
     /// movable mount handle.
     pub fn attach_detached(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
+        let _publication = self.domain().admit_mount(None)?;
         let mut topology = TopologyUpdate::new(self.domain());
         if self.active_uses.lock().normally_unmounted || self.location.lock().is_some() {
             return Err(VfsError::InvalidInput);
@@ -1307,6 +1309,7 @@ impl Location {
         if !Arc::ptr_eq(self.mountpoint.domain(), &fs.mount_state.domain) {
             return Err(VfsError::CrossesDevices);
         }
+        let _publication = self.mountpoint.domain().admit_mount(Some(fs))?;
         // Filesystem callbacks may acquire sleepable locks. Prepare the
         // unpublished mount before taking the topology lock.
         let result = Mountpoint::new_with_device_source(fs, Some(self.clone()), device, source);
@@ -1341,6 +1344,7 @@ impl Location {
 
     pub fn bind_mount(&self, source: &Self, recursive: bool) -> VfsResult<Arc<Mountpoint>> {
         self.mountpoint.check_domain(source.mountpoint())?;
+        let _publication = self.mountpoint.domain().admit_mount(None)?;
         let mut topology = TopologyUpdate::new(self.mountpoint.domain());
         if source.mountpoint().is_unbindable() {
             return Err(VfsError::InvalidInput);

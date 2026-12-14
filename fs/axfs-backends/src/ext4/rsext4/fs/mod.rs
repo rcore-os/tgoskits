@@ -20,6 +20,7 @@ mod write;
 mod writeback;
 pub(crate) use access::AccessGate;
 use admission::Admission;
+pub(crate) use admission::OperationGuard;
 use ax_block::{BlockDevice as FsBlockDevice, block::BlockRegion, os::sync::Mutex};
 use axfs_ng_vfs::{
     CacheHost, CacheWriteback, DirEntry, DirNode, Filesystem, FilesystemId, FilesystemMountLease,
@@ -397,6 +398,12 @@ impl Ext4Filesystem {
         lock
     }
 
+    /// Hold one backend permit from the first possible metadata load through
+    /// the last required sync. Admitted helpers must not re-enter a paused gate.
+    pub(crate) fn admit_operation(&self) -> VfsResult<OperationGuard<'_>> {
+        self.admission.enter().map_err(into_vfs_err)
+    }
+
     pub(crate) fn finish_zero_link(&self, transition: ZeroLinkTransition) -> VfsResult<()> {
         match transition {
             ZeroLinkTransition::None => Ok(()),
@@ -424,7 +431,7 @@ impl Ext4Filesystem {
     }
 
     /// Called with operation admission or by the exclusive shutdown owner.
-    fn reap_admitted(&self, claim: ReapClaim) -> VfsResult<()> {
+    pub(crate) fn reap_admitted(&self, claim: ReapClaim) -> VfsResult<()> {
         // Reap continues across pressure after unlink has already published
         // the orphan. The lifetime claim excludes a second reaper.
         let result = loop {
@@ -469,6 +476,10 @@ impl Ext4Filesystem {
                 && let Err(error) = self.start_mmp_worker()
             {
                 log::error!("ext4 MMP restart after failed shutdown: {error:?}");
+                self.admission
+                    .fail(rsext4::Ext4Error::unsupported_capability(
+                        "runtime:mmp_worker",
+                    ));
                 self.lock().ext4.report_mmp_runtime_failure(
                     rsext4::Ext4Error::unsupported_capability("runtime:mmp_worker"),
                 );
@@ -476,6 +487,12 @@ impl Ext4Filesystem {
             }
             if let Err(error) = self.start_writeback_worker() {
                 log::error!("ext4 writeback restart after failed shutdown: {error:?}");
+                // Cache writeback may have failed before backend closure.
+                // Do not admit direct mutations without their commit owner.
+                self.admission
+                    .fail(rsext4::Ext4Error::unsupported_capability(
+                        "runtime:writeback_worker",
+                    ));
                 return result;
             }
             // Reopen only after both required workers are live again. A

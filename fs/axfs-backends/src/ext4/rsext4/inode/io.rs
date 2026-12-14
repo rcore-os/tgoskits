@@ -30,6 +30,7 @@ impl RegularFileOps for Inode {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let _inode = self.content_access().write()?;
+        let _operation = self.fs().admit_operation()?;
         // Use inode-number-based write so open-unlinked regular files remain
         // writable after their directory entry has been removed.
         self.write_locked(buf, offset).map_err(into_vfs_err)?;
@@ -39,6 +40,7 @@ impl RegularFileOps for Inode {
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let _inode = self.content_access().write()?;
+        let _operation = self.fs().admit_operation()?;
         // The chosen append offset is stable across log-space waits. Every
         // independently opened handle for this inode shares content-write exclusion.
         let length = self
@@ -58,6 +60,7 @@ impl RegularFileOps for Inode {
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
+        let _operation = self.fs().admit_operation()?;
         // An open-unlinked regular file stays alive by inode number, not by a
         // directory entry.
         let mut resize = rsext4::InodeResize::new(self.number(), len);
@@ -81,6 +84,7 @@ impl RegularFileOps for Inode {
             VfsRangeOperation::InsertRange => RangeOperation::Insert,
         };
         let _inode = self.content_access().write()?;
+        let _operation = self.fs().admit_operation()?;
         self.mutate(|ext4| ext4.operate_inode_range(self.number(), offset, len, operation))
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()
@@ -105,9 +109,11 @@ impl Inode {
             .ext4
             .inode_has_restartable_writes(self.number())?
         {
-            self.fs().write_extent_inode(self.number(), offset, bytes)
+            self.fs()
+                .write_admitted_extent_inode(self.number(), offset, bytes)
         } else {
-            self.fs().write_legacy_inode(self.number(), offset, bytes)
+            self.fs()
+                .write_admitted_legacy_inode(self.number(), offset, bytes)
         }
     }
 }
