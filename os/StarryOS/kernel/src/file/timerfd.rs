@@ -439,11 +439,14 @@ impl FileLike for Timerfd {
                 // Linux claims the expiration count before copyout. If copyout
                 // fails with EFAULT, that claimed count remains consumed; a
                 // following non-blocking read therefore observes EAGAIN.
+                // Linux fs/timerfd.c returns copy_to_iter's non-zero count as
+                // the read result (a short copy is a short read) and reports
+                // EFAULT only when nothing was copied.
                 let copied = dst.write(&n.to_ne_bytes())?;
-                if copied != core::mem::size_of::<u64>() {
+                if copied == 0 {
                     return Err(StarryError::BadAddress);
                 }
-                Ok(core::mem::size_of::<u64>())
+                Ok(copied)
             }),
         )
         .into_result()?
