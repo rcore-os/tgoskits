@@ -182,7 +182,10 @@ impl File {
 
     /// Locks the cursor for sequential I/O. Streams have no cursor.
     pub fn lock_cursor(&self) -> Option<FileCursor<'_>> {
-        self.position.as_ref().map(|position| FileCursor {
+        let position = self.position.as_ref()?;
+        #[cfg(test)]
+        tests::before_cursor_lock(self);
+        Some(FileCursor {
             file: self,
             position: position.lock(),
         })
@@ -673,6 +676,76 @@ mod tests {
 
         assert_eq!(metadata_updates.load(Ordering::Relaxed), 1);
         assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 1);
+    }
+
+    std::thread_local! {
+        static CURSOR_LOCKS: core::cell::RefCell<Option<alloc::vec::Vec<usize>>> =
+            const { core::cell::RefCell::new(None) };
+    }
+
+    // Observe attempts before blocking so recursive locking fails immediately.
+    pub(super) fn before_cursor_lock(file: &File) {
+        CURSOR_LOCKS.with_borrow_mut(|trace| {
+            if let Some(locks) = trace {
+                let id = core::ptr::from_ref(file).addr();
+                assert!(!locks.contains(&id), "recursive cursor lock");
+                locks.push(id);
+            }
+        });
+    }
+
+    #[test]
+    fn transfer_locks_each_description_once_in_the_same_order_in_both_directions() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "transfer-lock-order-test",
+                readonly: false,
+            }),
+        );
+        let mut node =
+            MetadataTrackingTestFile::new(&WRITABLE_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdef".to_vec())));
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            test_entry(Arc::new(node)),
+        );
+        let open = || {
+            File::new(
+                FileBackend::new_direct(location.clone()),
+                FileFlags::READ | FileFlags::WRITE,
+            )
+        };
+        let (a, b) = (open(), open());
+
+        let transfer = |mut src: &File, mut dst: &File| {
+            src.seek(SeekFrom::Start(0)).unwrap();
+            dst.seek(SeekFrom::Start(0)).unwrap();
+            CURSOR_LOCKS.set(Some(alloc::vec::Vec::with_capacity(2)));
+            let progress =
+                src.transfer_chunk::<VfsError>(Some(dst), &mut [0; 3], |bytes, writer| {
+                    assert!(src.position.as_ref().unwrap().try_lock().is_none());
+                    assert!(dst.position.as_ref().unwrap().try_lock().is_none());
+                    assert_eq!(bytes, b"abc");
+                    writer.unwrap().write_at_current(bytes)
+                });
+            let locks = CURSOR_LOCKS.take().unwrap();
+            assert_eq!(progress.unwrap(), (3, 3));
+            assert_eq!(src.position(), Some(3));
+            assert_eq!(dst.position(), Some(3));
+            locks
+        };
+
+        let a_id = core::ptr::from_ref(&a).addr();
+        let b_id = core::ptr::from_ref(&b).addr();
+        let mut ordered = [a_id, b_id];
+        ordered.sort_unstable();
+        assert_eq!(transfer(&a, &b), ordered);
+        assert_eq!(transfer(&b, &a), ordered);
+        assert_eq!(transfer(&a, &a), [a_id]);
     }
 
     #[test]
