@@ -247,6 +247,122 @@ static void report(const char *name, int ok, ssize_t ret, int interrupted,
     check(name, ok, detail);
 }
 
+// Minimal io_uring ABI for the positioned-read regression.  Linux dispatches
+// IORING_OP_READ/READV through the file's read_iter with no FMODE_PREAD gate
+// (fs/io_uring/rw.c), unlike the synchronous pread64/preadv syscalls.
+#define URING_OP_READV 1
+#define URING_OP_READ 22
+#define URING_ENTER_GETEVENTS 1
+#define URING_OFF_SQ_RING 0ULL
+#define URING_OFF_CQ_RING 0x8000000ULL
+#define URING_OFF_SQES 0x10000000ULL
+
+struct uring_sqe {
+    uint8_t opcode;
+    uint8_t flags;
+    uint16_t ioprio;
+    int32_t fd;
+    uint64_t off;
+    uint64_t addr;
+    uint32_t len;
+    uint32_t rw_flags;
+    uint64_t user_data;
+    uint16_t buf_index;
+    uint16_t personality;
+    int32_t splice_fd_in;
+    uint64_t addr3;
+    uint64_t pad2;
+};
+
+struct uring_cqe {
+    uint64_t user_data;
+    int32_t res;
+    uint32_t flags;
+};
+
+struct uring_sq_off {
+    uint32_t head, tail, ring_mask, ring_entries, flags, dropped, array, resv1;
+    uint64_t user_addr;
+};
+
+struct uring_cq_off {
+    uint32_t head, tail, ring_mask, ring_entries, overflow, cqes, flags, resv1;
+    uint64_t user_addr;
+};
+
+struct uring_params {
+    uint32_t sq_entries, cq_entries, flags, sq_thread_cpu, sq_thread_idle,
+        features, wq_fd, resv[3];
+    struct uring_sq_off sq_off;
+    struct uring_cq_off cq_off;
+};
+
+struct uring {
+    int fd;
+    struct uring_params p;
+    void *sq;
+    void *cq;
+    struct uring_sqe *sqes;
+};
+
+static int uring_open(struct uring *r)
+{
+    memset(r, 0, sizeof *r);
+    r->fd = (int)syscall(SYS_io_uring_setup, 8, &r->p);
+    if (r->fd < 0)
+        return -1;
+    size_t sq_sz = r->p.sq_off.array + r->p.sq_entries * sizeof(unsigned);
+    size_t cq_sz = r->p.cq_off.cqes + r->p.cq_entries * sizeof(struct uring_cqe);
+    r->sq = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd,
+                 URING_OFF_SQ_RING);
+    r->cq = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd,
+                 URING_OFF_CQ_RING);
+    r->sqes = mmap(NULL, r->p.sq_entries * sizeof(struct uring_sqe),
+                   PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, URING_OFF_SQES);
+    if (r->sq == MAP_FAILED || r->cq == MAP_FAILED || r->sqes == MAP_FAILED)
+        return -1;
+    return 0;
+}
+
+// Submits one read SQE (buffer or single iovec) and returns the CQE result:
+// a negative errno value or the delivered byte count.
+static long uring_submit_read(struct uring *r, int opcode, int fd, off_t offset,
+                              void *addr, size_t len, struct iovec *iov)
+{
+    uint32_t mask =
+        *(volatile uint32_t *)((char *)r->sq + r->p.sq_off.ring_mask);
+    uint32_t tail = *(volatile uint32_t *)((char *)r->sq + r->p.sq_off.tail);
+    uint32_t idx = tail & mask;
+    uint32_t *array = (uint32_t *)((char *)r->sq + r->p.sq_off.array);
+    array[idx] = idx;
+    struct uring_sqe *sqe = &r->sqes[idx];
+    memset(sqe, 0, sizeof *sqe);
+    sqe->opcode = (uint8_t)opcode;
+    sqe->fd = fd;
+    sqe->off = (uint64_t)offset;
+    if (opcode == URING_OP_READV) {
+        sqe->addr = (uint64_t)(uintptr_t)iov;
+        sqe->len = 1;
+    } else {
+        sqe->addr = (uint64_t)(uintptr_t)addr;
+        sqe->len = (uint32_t)len;
+    }
+    sqe->user_data = 0x51;
+    *(volatile uint32_t *)((char *)r->sq + r->p.sq_off.tail) = tail + 1;
+    long sub = syscall(SYS_io_uring_enter, r->fd, 1, 1, URING_ENTER_GETEVENTS,
+                       NULL, 0);
+    if (sub < 0)
+        return sub;
+    uint32_t cmask =
+        *(volatile uint32_t *)((char *)r->cq + r->p.cq_off.ring_mask);
+    uint32_t chead = *(volatile uint32_t *)((char *)r->cq + r->p.cq_off.head);
+    struct uring_cqe *cqe =
+        (struct uring_cqe *)((char *)r->cq + r->p.cq_off.cqes) + (chead & cmask);
+    long res = cqe->res;
+    *(volatile uint32_t *)((char *)r->cq + r->p.cq_off.head) = chead + 1;
+    return res;
+}
+
 // Legacy AIO (io_submit) ABI. Starry executes tty requests through the same
 // line discipline as read(2), so these cases must observe VMIN/VTIME too.
 typedef unsigned long aio_context_t;
@@ -956,6 +1072,66 @@ int main(void)
                      err, b);
             check("preadv2_minus1_tty_reads_normally",
                   !follow_int && got == 3 && memcmp(b, "abc", 3) == 0, detail);
+        }
+    }
+
+    // 20. Linux do_preadv tests FMODE_PREAD before importing the iovec
+    //     (fs/read_write.c:1121-1139), so a positional read on a tty reports
+    //     ESPIPE even when the iovec array itself is unreadable.  The
+    //     capability check must not depend on the user vector address.
+    drain();
+    {
+        struct iovec *bad = (struct iovec *)(uintptr_t)0x8;
+        int err = 0;
+        errno = 0;
+        ssize_t ret = preadv(slave_fd, bad, 1, 7);
+        err = errno;
+        char detail[192];
+        snprintf(detail, sizeof detail, "ret=%zd err=%d", ret, err);
+        check("preadv_bad_iovec_tty_returns_espipe",
+              ret == -1 && err == ESPIPE, detail);
+    }
+
+    // 21. Linux io_uring dispatches reads through the file's read_iter with
+    //     no FMODE_PREAD gate (fs/io_uring/rw.c), so a positioned SQE on a
+    //     tty must still deliver line-discipline input instead of ESPIPE —
+    //     the synchronous pread rejection must not leak into this path.
+    drain();
+    {
+        struct uring ring;
+        if (set_cc(0, 0) != 0) {
+            check("io_uring_tty_offset_read_delivers_input", 0,
+                  "tcsetattr failed");
+        } else if (uring_open(&ring) != 0) {
+            check("io_uring_tty_offset_read_delivers_input", 0,
+                  "io_uring setup failed");
+        } else {
+            char ubuf[8] = {0};
+            char vbuf[8] = {0};
+            struct iovec iov = {.iov_base = vbuf, .iov_len = sizeof vbuf};
+            int ok = 1;
+            long res = -999;
+            if (write(master_fd, "z", 1) != 1) {
+                ok = 0;
+            } else {
+                usleep(100 * 1000);
+                res = uring_submit_read(&ring, URING_OP_READ, slave_fd, 5,
+                                        ubuf, sizeof ubuf, NULL);
+                ok = res == 1 && ubuf[0] == 'z';
+            }
+            if (ok && write(master_fd, "y", 1) == 1) {
+                usleep(100 * 1000);
+                res = uring_submit_read(&ring, URING_OP_READV, slave_fd, 7,
+                                        NULL, 0, &iov);
+                ok = res == 1 && vbuf[0] == 'y';
+            } else {
+                ok = 0;
+            }
+            char detail[192];
+            snprintf(detail, sizeof detail, "res=%ld ub0=%d v0=%d", res,
+                     (unsigned char)ubuf[0], (unsigned char)vbuf[0]);
+            check("io_uring_tty_offset_read_delivers_input", ok, detail);
+            close(ring.fd);
         }
     }
 
