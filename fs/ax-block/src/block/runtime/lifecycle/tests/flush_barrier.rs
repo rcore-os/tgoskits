@@ -28,6 +28,7 @@ pub(super) fn barrier_test_inner() -> Arc<DeviceInner> {
         controller_thread: RawSpinLock::new(None),
         state: AtomicU8::new(DEVICE_READY),
         accepting: AtomicBool::new(true),
+        quarantined: AtomicBool::new(false),
         data_gate_waiters: TaskWaiters::new(),
         flush_gate_waiters: TaskWaiters::new(),
         data_drain_waiters: TaskWaiters::new(),
