@@ -21,12 +21,8 @@
 /// that has replaced that execution context must not return to this caller.
 pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
     if crate::hal::cpu_num() != 1
-        || cfg!(any(
-            feature = "display",
-            feature = "input",
-            feature = "vsock",
-            feature = "uspace"
-        ))
+        || !crate::devices::supports_shutdown()
+        || cfg!(feature = "uspace")
     {
         reset_with_error("unsupported runtime handoff configuration");
     }
