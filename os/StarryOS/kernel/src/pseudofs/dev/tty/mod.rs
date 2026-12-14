@@ -18,13 +18,12 @@ use core::{
 
 use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
-use linux_raw_sys::general::{ONLCR, OPOST};
 use starry_signal::{SignalInfo, Signo};
 
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
-    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite},
+    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, output_min_write_room},
     termios::{Termios, Termios2},
 };
 pub use self::{
@@ -258,14 +257,10 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        if self.is_ptm {
-            self.writer.write_nonblock(buf).map_err(VfsError::from)
-        } else {
-            let term = self.terminal.load_termios();
-            self.writer
-                .write_output_nonblock(term.as_ref(), buf)
-                .map_err(VfsError::from)
-        }
+        let term = (!self.is_ptm).then(|| self.terminal.load_termios());
+        self.writer
+            .write_user(term.as_deref(), buf)
+            .map_err(VfsError::from)
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -448,6 +443,10 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
+
+    fn supports_stream_write_retry(&self) -> bool {
+        self.writer.tx_poll_source().is_some()
+    }
 }
 
 fn apply_termios_update<W: TtyWrite>(
@@ -465,15 +464,11 @@ fn apply_termios_update<W: TtyWrite>(
 impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
     fn poll(&self) -> IoEvents {
         let _ = self.writer.open();
-        let min_out = if !self.is_ptm {
-            let term = self.terminal.load_termios();
-            if term.has_oflag(OPOST) && term.has_oflag(ONLCR) {
-                2
-            } else {
-                1
-            }
-        } else {
+        let min_out = if self.is_ptm {
             1
+        } else {
+            let term = self.terminal.load_termios();
+            output_min_write_room(term.as_ref())
         };
         let mut events = self.terminal.job_control.poll();
         events.set(IoEvents::OUT, self.writer.poll_write(min_out));
@@ -586,7 +581,13 @@ mod tests {
     }
 
     impl TtyWrite for TermiosOrderWriter {
-        fn write(&self, _buf: &[u8]) {}
+        fn try_write(&self, buf: &[u8]) -> usize {
+            buf.len()
+        }
+
+        fn write_user(&self, _term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+            Ok(buf.len())
+        }
 
         fn drain(&self) -> StarryResult<()> {
             self.events

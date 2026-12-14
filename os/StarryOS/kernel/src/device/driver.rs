@@ -66,6 +66,18 @@ pub trait DeviceDriver: Send + Sync {
         NodeFlags::empty()
     }
 
+    /// Whether `File::write` may stage and chunk writes into this device as a
+    /// byte stream with readiness-driven retry on `WouldBlock`.
+    ///
+    /// Record-oriented and single-shot devices (such as `/dev/kmsg`,
+    /// `/dev/pinmux`, and `NodeFlags::PACKET` devices) keep `false` so a user
+    /// write is never split across multiple backend calls. Backpressured
+    /// byte-stream devices whose `write_at` returns consumed input bytes and
+    /// `WouldBlock` when full (such as PTYs) return `true`.
+    fn supports_stream_write_retry(&self) -> bool {
+        false
+    }
+
     /// Selects the open file implementation after VFS authorization.
     fn open_file(
         &self,

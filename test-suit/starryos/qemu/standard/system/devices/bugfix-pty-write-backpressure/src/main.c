@@ -3,10 +3,12 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -408,12 +410,409 @@ static void test_slave_write_eio_after_master_close(void) {
     check(ok, "case5_slave_write_eio_after_master_close", msg);
 }
 
+static int wait_child_sleeping(pid_t child, int timeout_ms) {
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed++) {
+        int st = 0;
+        if (waitpid(child, &st, WNOHANG) == child) {
+            return -1; /* exited early */
+        }
+        if (proc_pid_is_sleeping(child)) {
+            return 0;
+        }
+        sleep_ms(1);
+    }
+    return -2; /* timed out */
+}
+
+static size_t fill_fd_nonblock(int fd) {
+    int old_flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, old_flags | O_NONBLOCK);
+    unsigned char fill[512];
+    memset(fill, 'Z', sizeof(fill));
+    size_t total = 0;
+    struct pollfd pfd = {.fd = fd, .events = POLLOUT, .revents = 0};
+    for (int i = 0; i < 256; i++) {
+        ssize_t r = write(fd, fill, sizeof(fill));
+        if (r > 0) {
+            total += (size_t)r;
+            continue;
+        }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* Top up any last few bytes individually. */
+            for (int j = 0; j < 64; j++) {
+                ssize_t b = write(fd, "Z", 1);
+                if (b > 0) {
+                    total += (size_t)b;
+                } else {
+                    break;
+                }
+            }
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 20) == 0) {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    fcntl(fd, F_SETFL, old_flags);
+    return total;
+}
+
+/* -------------------------------------------------------------------------
+ * Case 6: Multiple blocked slave writers must ALL wake with EIO when the
+ *         final master fd closes (verifies PollSet::wake_all on terminal close
+ *         plus zero-length write returning EIO).
+ * ------------------------------------------------------------------------- */
+static void test_multi_blocked_writers_wake_on_master_close(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) != 0) {
+        check(0, "case6_multi_blocked_writers_wake_on_master_close", "open_raw_pty failed");
+        return;
+    }
+
+    (void)fill_fd_nonblock(s);
+
+    enum { NWRITERS = 3 };
+    pid_t kids[NWRITERS];
+    for (int i = 0; i < NWRITERS; i++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            for (int j = 0; j < i; j++) {
+                kill(kids[j], SIGKILL);
+                waitpid(kids[j], NULL, 0);
+            }
+            close(s);
+            close(m);
+            check(0, "case6_multi_blocked_writers_wake_on_master_close", "fork failed");
+            return;
+        }
+        if (pid == 0) {
+            close(m); /* only parent holds the master fd */
+            errno = 0;
+            ssize_t rc = write(s, "M", 1);
+            int err = errno;
+            close(s);
+            if (rc == -1 && err == EIO) {
+                _exit(0);
+            }
+            _exit((err > 0 && err < 100) ? err : 99);
+        }
+        kids[i] = pid;
+    }
+
+    int all_sleeping = 1;
+    for (int i = 0; i < NWRITERS; i++) {
+        if (wait_child_sleeping(kids[i], 3000) != 0) {
+            all_sleeping = 0;
+        }
+    }
+
+    /* Final close of master: permanent terminal hangup must wake ALL 3 writers. */
+    close(m);
+
+    int ok_count = 0;
+    int timed_out = 0;
+    for (int i = 0; i < NWRITERS; i++) {
+        int st = 0;
+        int reaped = 0;
+        for (int t = 0; t < 3000; t++) {
+            pid_t w = waitpid(kids[i], &st, WNOHANG);
+            if (w == kids[i]) {
+                reaped = 1;
+                if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                    ok_count++;
+                }
+                break;
+            }
+            sleep_ms(1);
+        }
+        if (!reaped) {
+            timed_out++;
+            kill(kids[i], SIGKILL);
+            waitpid(kids[i], NULL, 0);
+        }
+    }
+
+    /* Also verify zero-length write after master close returns EIO. */
+    errno = 0;
+    ssize_t z_rc = write(s, "", 0);
+    int z_err = errno;
+    close(s);
+
+    int ok = (all_sleeping && ok_count == NWRITERS && timed_out == 0 &&
+              z_rc == -1 && z_err == EIO);
+    char msg[200];
+    snprintf(msg, sizeof(msg),
+             "all_sleeping=%d woke_eio=%d/%d timed_out=%d zero=(%zd,errno=%d)",
+             all_sleeping, ok_count, NWRITERS, timed_out, z_rc, z_err);
+    check(ok, "case6_multi_blocked_writers_wake_on_master_close", msg);
+}
+
+/* -------------------------------------------------------------------------
+ * Case 7: Disabling OPOST | ONLCR via tcsetattr lowers TX readiness threshold
+ *         from 2 bytes to 1 byte and wakes both poll(POLLOUT) and a blocked
+ *         write("\n", 1) when exactly 1 byte of buffer room is free.
+ * ------------------------------------------------------------------------- */
+static void test_termios_onlcr_toggle_tx_readiness(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) != 0) {
+        check(0, "case7_termios_onlcr_toggle_tx_readiness", "open_raw_pty failed");
+        return;
+    }
+
+    struct termios raw_t, onlcr_t;
+    tcgetattr(s, &raw_t);
+    onlcr_t = raw_t;
+    onlcr_t.c_oflag |= (OPOST | ONLCR);
+    tcsetattr(s, TCSANOW, &onlcr_t);
+
+    /*
+     * Write single 'A' bytes without reading master (so master's ldisc never
+     * pumps the ring buffer) until poll(POLLOUT, 0) transitions from ready to
+     * not-ready. On a fixed-capacity ring buffer with ONLCR (min_room == 2),
+     * that transition lands on the exact room == 1 boundary.
+     */
+    fcntl(s, F_SETFL, O_NONBLOCK);
+    size_t filled = 0;
+    struct pollfd pfd = {.fd = s, .events = POLLOUT, .revents = 0};
+    for (int i = 0; i < 65536; i++) {
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 0) == 0) {
+            break;
+        }
+        ssize_t w = write(s, "A", 1);
+        if (w == 1) {
+            filled++;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        }
+        break;
+    }
+
+    errno = 0;
+    ssize_t nl_nb = write(s, "\n", 1);
+    int nl_nb_err = errno;
+    fcntl(s, F_SETFL, 0);
+
+    pfd.revents = 0;
+    int pr_before = poll(&pfd, 1, 20);
+    short rev_before = pfd.revents;
+
+    if (filled > 4096 && (nl_nb == 1 || pr_before != 0)) {
+        /* Host Linux uses multi-page async flip-buffers (~18 KiB) rather than
+         * a 2-byte ONLCR poll threshold. Verify disabling ONLCR switches
+         * output to raw '\n' cleanly. */
+        tcsetattr(m, TCSANOW, &raw_t);
+        fcntl(m, F_SETFL, O_NONBLOCK);
+        unsigned char sink[1024];
+        while (read(m, sink, sizeof(sink)) > 0) {}
+        ssize_t w2 = write(s, "\n", 1);
+        unsigned char out[4] = {0};
+        struct pollfd mp = {.fd = m, .events = POLLIN, .revents = 0};
+        (void)poll(&mp, 1, 500);
+        ssize_t r2 = read(m, out, sizeof(out));
+        close(s);
+        close(m);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "chunked_buf_host filled=%zu w2=%zd r2=%zd b0=0x%x",
+                 filled, w2, r2, out[0]);
+        check(w2 == 1 && r2 == 1 && out[0] == '\n',
+              "case7_termios_onlcr_toggle_tx_readiness", msg);
+        return;
+    }
+
+    /* Phase 7A: on fixed 4 KiB PTY (StarryOS), poll(POLLOUT) uses the exact
+     * 2->1 byte threshold so disabling ONLCR wakes a blocked poll(POLLOUT).
+     * (Host Linux's n_tty_poll uses WAKEUP_CHARS=256 rather than 1 byte.) */
+    int poll_slept = 1;
+    int poll_ok = 1;
+    if (filled <= 4096) {
+        pid_t poll_kid = fork();
+        if (poll_kid == 0) {
+            close(m);
+            struct pollfd kpfd = {.fd = s, .events = POLLOUT, .revents = 0};
+            int pr = poll(&kpfd, 1, 3000);
+            close(s);
+            _exit((pr == 1 && (kpfd.revents & POLLOUT) != 0) ? 0 : 1);
+        }
+        poll_slept = (wait_child_sleeping(poll_kid, 3000) == 0);
+        tcsetattr(m, TCSANOW, &raw_t);
+        int st_poll = 0;
+        waitpid(poll_kid, &st_poll, 0);
+        poll_ok = (poll_slept && WIFEXITED(st_poll) && WEXITSTATUS(st_poll) == 0);
+    }
+
+    /* Phase 7B: re-enable ONLCR while room is still 1; child blocks in write("\n", 1);
+     * parent disables ONLCR on master -> child wakes and writes 1 raw '\n' byte. */
+    tcsetattr(m, TCSANOW, &onlcr_t);
+    pid_t wr_kid = fork();
+    if (wr_kid == 0) {
+        close(m);
+        errno = 0;
+        ssize_t w = write(s, "\n", 1);
+        close(s);
+        _exit((w == 1) ? 0 : 1);
+    }
+    int wr_slept = (wait_child_sleeping(wr_kid, 3000) == 0);
+    tcsetattr(m, TCSANOW, &raw_t);
+    int st_wr = 0;
+    waitpid(wr_kid, &st_wr, 0);
+    int wr_ok = (wr_slept && WIFEXITED(st_wr) && WEXITSTATUS(st_wr) == 0);
+
+    /* Drain all buffered bytes and verify the final byte written was raw '\n' (not '\r\n'). */
+    size_t expect_rem = filled + 1;
+    unsigned char *drain = malloc(expect_rem + 16);
+    size_t got = 0;
+    fcntl(m, F_SETFL, O_NONBLOCK);
+    while (got < expect_rem + 16) {
+        ssize_t r = read(m, drain + got, (expect_rem + 16) - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    int tail_ok = (got == expect_rem && got >= 2 &&
+                   drain[got - 1] == '\n' && drain[got - 2] == 'A');
+    free(drain);
+    close(s);
+    close(m);
+
+    int ok = (nl_nb == -1 && (nl_nb_err == EAGAIN || nl_nb_err == EWOULDBLOCK) &&
+              pr_before == 0 && rev_before == 0 && poll_ok && wr_ok && tail_ok);
+    char msg[220];
+    snprintf(msg, sizeof(msg),
+             "filled=%zu nl_nb=(%zd,%d) pr_before=%d(0x%x) poll_ok=%d(slept=%d) wr_ok=%d(slept=%d) got=%zu/%zu tail_ok=%d",
+             filled, nl_nb, nl_nb_err, pr_before, rev_before, poll_ok, poll_slept,
+             wr_ok, wr_slept, got, expect_rem, tail_ok);
+    check(ok, "case7_termios_onlcr_toggle_tx_readiness", msg);
+}
+
+/* -------------------------------------------------------------------------
+ * Case 8: Blocking large write interrupted by a signal after partial progress
+ *         must return the committed byte count (not -1/EINTR) with exact data.
+ * ------------------------------------------------------------------------- */
+static atomic_int g_sig_hits = 0;
+
+static void usr1_interrupt_handler(int sig) {
+    (void)sig;
+    atomic_fetch_add_explicit(&g_sig_hits, 1, memory_order_acq_rel);
+}
+
+struct partial_report {
+    ssize_t written;
+    int err;
+    int sig_hits;
+};
+
+static void test_partial_write_eintr_preserves_progress(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) != 0) {
+        check(0, "case8_partial_write_eintr_preserves_progress", "open_raw_pty failed");
+        return;
+    }
+
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        close(s);
+        close(m);
+        check(0, "case8_partial_write_eintr_preserves_progress", "pipe failed");
+        return;
+    }
+
+    /* 32 KiB exceeds both StarryOS 4 KiB and Linux ~18 KiB PTY buffers so a
+     * single blocking write commits a partial prefix then blocks. */
+    const size_t total = 32768;
+    unsigned char *send_buf = malloc(total);
+    for (size_t i = 0; i < total; i++) send_buf[i] = pattern_byte(i + 13);
+
+    pid_t child = fork();
+    if (child < 0) {
+        free(send_buf);
+        close(pfd[0]);
+        close(pfd[1]);
+        close(s);
+        close(m);
+        check(0, "case8_partial_write_eintr_preserves_progress", "fork failed");
+        return;
+    }
+
+    if (child == 0) {
+        close(pfd[0]);
+        close(m);
+        atomic_store(&g_sig_hits, 0);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = usr1_interrupt_handler;
+        sa.sa_flags = 0; /* intentionally no SA_RESTART */
+        sigaction(SIGUSR1, &sa, NULL);
+
+        errno = 0;
+        ssize_t w = write(s, send_buf, total);
+        int err = (w < 0) ? errno : 0;
+        struct partial_report rep = {
+            .written = w,
+            .err = err,
+            .sig_hits = atomic_load(&g_sig_hits),
+        };
+        if (write(pfd[1], &rep, sizeof(rep)) != (ssize_t)sizeof(rep)) _exit(2);
+        close(pfd[1]);
+        close(s);
+        _exit(0);
+    }
+
+    close(pfd[1]);
+    /* Wait until child has written some bytes (master POLLIN) AND is sleeping
+     * on the remainder (/proc/<child>/status State: S). */
+    struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
+    int master_ready = (poll(&mpfd, 1, 3000) == 1 && (mpfd.revents & POLLIN) != 0);
+    int child_slept = (wait_child_sleeping(child, 3000) == 0);
+
+    kill(child, SIGUSR1);
+
+    struct partial_report rep = {.written = -2, .err = -1, .sig_hits = 0};
+    ssize_t rr = read(pfd[0], &rep, sizeof(rep));
+    close(pfd[0]);
+    int st = 0;
+    waitpid(child, &st, 0);
+
+    size_t got = 0;
+    unsigned char *recv_buf = calloc(1, total);
+    if (rep.written > 0 && (size_t)rep.written <= total) {
+        fcntl(m, F_SETFL, O_NONBLOCK);
+        while (got < (size_t)rep.written) {
+            ssize_t n = read(m, recv_buf + got, (size_t)rep.written - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+    }
+
+    int data_ok = (rep.written > 0 && (size_t)rep.written < total &&
+                   got == (size_t)rep.written &&
+                   memcmp(send_buf, recv_buf, got) == 0);
+    int ok = (master_ready && child_slept && rr == (ssize_t)sizeof(rep) &&
+              rep.sig_hits == 1 && data_ok);
+    char msg[220];
+    snprintf(msg, sizeof(msg),
+             "m_ready=%d slept=%d w=%zd err=%d sig=%d got=%zu data_ok=%d",
+             master_ready, child_slept, rep.written, rep.err, rep.sig_hits, got, data_ok);
+    check(ok, "case8_partial_write_eintr_preserves_progress", msg);
+
+    free(send_buf);
+    free(recv_buf);
+    close(s);
+    close(m);
+}
+
 int main(void) {
     test_slave_blocking_large_write();
     test_master_blocking_large_write();
     test_nonblock_eagain_and_pollout();
     test_opost_onlcr_across_boundary();
     test_slave_write_eio_after_master_close();
+    test_multi_blocked_writers_wake_on_master_close();
+    test_termios_onlcr_toggle_tx_readiness();
+    test_partial_write_eintr_preserves_progress();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);

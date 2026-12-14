@@ -85,12 +85,17 @@ pub trait TtyWrite: Send + Sync + 'static {
     /// peer reader can be woken for POLLHUP/EOF. Default: no-op.
     fn close(&self) {}
 
-    fn write(&self, buf: &[u8]);
+    /// Best-effort, non-blocking kernel-internal output (used by line
+    /// discipline echo). Returns the number of bytes accepted without
+    /// blocking; callers handle bounded echo backpressure explicitly.
+    fn try_write(&self, buf: &[u8]) -> usize;
 
-    fn try_write(&self, buf: &[u8]) -> usize {
-        self.write(buf);
-        buf.len()
-    }
+    /// Reliable user-visible write for `DeviceDriver::write_at`.
+    ///
+    /// Applies `OPOST | ONLCR` output translation when `term` is `Some`,
+    /// never silently discards bytes, and returns the exact number of consumed
+    /// input bytes (or `Err(WouldBlock)` / `Err(Io)` / backend error).
+    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize>;
 
     /// Returns whether the output path can accept at least `min_bytes` bytes,
     /// or has a peer-hangup error that must wake a blocked writer.
@@ -99,22 +104,9 @@ pub trait TtyWrite: Send + Sync + 'static {
     }
 
     /// Optional poll source woken whenever output buffer space becomes
-    /// available or the peer end closes.
+    /// available, termios relaxes the TX threshold, or the peer end closes.
     fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
         None
-    }
-
-    /// Non-blocking raw write for `DeviceDriver::write_at`.
-    fn write_nonblock(&self, buf: &[u8]) -> StarryResult<usize> {
-        self.write(buf);
-        Ok(buf.len())
-    }
-
-    /// Non-blocking output write applying `OPOST | ONLCR` translation without
-    /// discarding bytes or splitting `\r\n` across a full buffer boundary.
-    fn write_output_nonblock(&self, term: &Termios2, buf: &[u8]) -> StarryResult<usize> {
-        write_output_bytes(self, term, buf);
-        Ok(buf.len())
     }
 
     fn flush_echo_before_input(&self) -> bool {
@@ -162,31 +154,90 @@ pub trait TtyWrite: Send + Sync + 'static {
     }
 }
 
-pub fn write_output_bytes<W: TtyWrite + ?Sized>(writer: &W, term: &Termios2, buf: &[u8]) {
-    if !term.has_oflag(OPOST) || !term.has_oflag(ONLCR) {
-        writer.write(buf);
-        return;
+/// Returns whether `OPOST | ONLCR` (`\n` -> `\r\n`) output translation is active.
+pub(crate) fn onlcr_enabled(term: &Termios2) -> bool {
+    term.has_oflag(OPOST) && term.has_oflag(ONLCR)
+}
+
+/// Minimum free output-buffer room required before `poll(POLLOUT)` reports
+/// writable.
+///
+/// When `OPOST | ONLCR` is active, a single `\n` expands to two bytes
+/// (`\r\n`), so requiring 2 free bytes ensures any 1-byte write after `POLLOUT`
+/// makes forward progress without `EAGAIN`. Ordinary 1-byte characters still
+/// need only 1 output byte and succeed when 1 byte is free; `\n` waits until
+/// 2 bytes are free or `tcsetattr` disables `OPOST`/`ONLCR`.
+pub(crate) fn output_min_write_room(term: &Termios2) -> usize {
+    if onlcr_enabled(term) { 2 } else { 1 }
+}
+
+/// Translates the longest prefix of `buf` whose output fits in `max_out` bytes
+/// without splitting `\r\n`, emitting contiguous slices to `emit` and
+/// returning the exact number of consumed input bytes.
+pub(crate) fn translate_output_prefix(
+    term: Option<&Termios2>,
+    buf: &[u8],
+    max_out: usize,
+    mut emit: impl FnMut(&[u8]),
+) -> usize {
+    if buf.is_empty() || max_out == 0 {
+        return 0;
+    }
+    if !term.is_some_and(onlcr_enabled) {
+        let n = buf.len().min(max_out);
+        emit(&buf[..n]);
+        return n;
     }
 
-    // Collect output with \n -> \r\n translation into a single buffer so the
-    // underlying writer sees exactly one call per write_output_bytes() instead
-    // of one call per newline.  A TUI frame typically contains many cursor-
-    // movement newlines; the per-newline approach forced the UART driver to
-    // acquire/release its lock dozens of times for a single frame and made
-    // terminal emulators render the frame line-by-line (visible flicker).
-    let extra = buf.iter().filter(|&&b| b == b'\n').count();
-    if extra == 0 {
-        writer.write(buf);
-        return;
-    }
-    let mut out = alloc::vec::Vec::with_capacity(buf.len() + extra);
-    for &byte in buf {
-        if byte == b'\n' {
-            out.push(b'\r');
+    let mut used = 0usize;
+    let mut consumed = 0usize;
+    let mut run_start = 0usize;
+    while consumed < buf.len() {
+        if buf[consumed] == b'\n' {
+            if used + 2 > max_out {
+                break;
+            }
+            if run_start < consumed {
+                emit(&buf[run_start..consumed]);
+            }
+            emit(b"\r\n");
+            used += 2;
+            consumed += 1;
+            run_start = consumed;
+        } else {
+            if used + 1 > max_out {
+                break;
+            }
+            used += 1;
+            consumed += 1;
         }
-        out.push(byte);
     }
-    writer.write(&out);
+    if run_start < consumed {
+        emit(&buf[run_start..consumed]);
+    }
+    consumed
+}
+
+/// Translates all of `buf` into a single contiguous slice when `OPOST | ONLCR`
+/// inserts `\r` bytes, or passes `buf` through directly without allocation.
+///
+/// Hardware writers (UART, USB serial) use this to avoid per-newline lock
+/// churn and line-by-line flicker while sharing the single CRLF translation
+/// implementation with PTYs.
+pub(crate) fn with_translated_output<R>(
+    term: Option<&Termios2>,
+    buf: &[u8],
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    if !term.is_some_and(onlcr_enabled) || !buf.contains(&b'\n') {
+        return f(buf);
+    }
+    let extra = buf.iter().filter(|&&b| b == b'\n').count();
+    let mut out = alloc::vec::Vec::with_capacity(buf.len() + extra);
+    let _ = translate_output_prefix(term, buf, usize::MAX, |chunk| {
+        out.extend_from_slice(chunk);
+    });
+    f(&out)
 }
 
 struct InputReader<R, W> {
@@ -748,8 +799,8 @@ mod tests {
     use ringbuf::traits::{Observer, Split};
 
     use super::{
-        BUF_SIZE, EchoQueue, InputReader, LineDiscipline, ProcessMode, ReadBuf, TtyConfig, TtyRead,
-        TtyWrite,
+        BUF_SIZE, EchoQueue, InputReader, LineDiscipline, ProcessMode, ReadBuf, Termios2,
+        TtyConfig, TtyRead, TtyWrite,
     };
     use crate::{StarryResult, pseudofs::dev::tty::terminal::Terminal};
 
@@ -796,7 +847,13 @@ mod tests {
 
     struct MockWriter;
     impl TtyWrite for MockWriter {
-        fn write(&self, _buf: &[u8]) {}
+        fn try_write(&self, buf: &[u8]) -> usize {
+            buf.len()
+        }
+
+        fn write_user(&self, _term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+            Ok(buf.len())
+        }
     }
 
     struct CountingWriter {
@@ -805,14 +862,14 @@ mod tests {
     }
 
     impl TtyWrite for CountingWriter {
-        fn write(&self, buf: &[u8]) {
+        fn try_write(&self, buf: &[u8]) -> usize {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.bytes.fetch_add(buf.len(), Ordering::Relaxed);
+            buf.len()
         }
 
-        fn try_write(&self, buf: &[u8]) -> usize {
-            self.write(buf);
-            buf.len()
+        fn write_user(&self, _term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+            Ok(self.try_write(buf))
         }
     }
 
@@ -822,14 +879,14 @@ mod tests {
     }
 
     impl TtyWrite for OrderedEchoWriter {
-        fn write(&self, buf: &[u8]) {
+        fn try_write(&self, buf: &[u8]) -> usize {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.bytes.fetch_add(buf.len(), Ordering::Relaxed);
+            buf.len()
         }
 
-        fn try_write(&self, buf: &[u8]) -> usize {
-            self.write(buf);
-            buf.len()
+        fn write_user(&self, _term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+            Ok(self.try_write(buf))
         }
 
         fn flush_echo_before_input(&self) -> bool {
@@ -844,14 +901,14 @@ mod tests {
     }
 
     impl TtyWrite for LimitedEchoWriter {
-        fn write(&self, buf: &[u8]) {
+        fn try_write(&self, buf: &[u8]) -> usize {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.bytes.fetch_add(buf.len(), Ordering::Relaxed);
+            buf.len()
         }
 
-        fn try_write(&self, buf: &[u8]) -> usize {
-            self.write(buf);
-            buf.len()
+        fn write_user(&self, _term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+            Ok(self.try_write(buf))
         }
 
         fn max_sync_echo_bytes(&self) -> usize {
@@ -866,10 +923,6 @@ mod tests {
     }
 
     impl TtyWrite for BackpressuredWriter {
-        fn write(&self, _buf: &[u8]) {
-            panic!("echo flushing must use non-blocking try_write");
-        }
-
         fn try_write(&self, buf: &[u8]) -> usize {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let budget = self.budget.load(Ordering::Acquire);
@@ -879,6 +932,10 @@ mod tests {
             written
         }
 
+        fn write_user(&self, _term: Option<&Termios2>, _buf: &[u8]) -> StarryResult<usize> {
+            panic!("echo flushing must use non-blocking try_write");
+        }
+
         fn flush_echo_before_input(&self) -> bool {
             true
         }
@@ -886,7 +943,11 @@ mod tests {
 
     struct PanicWriter;
     impl TtyWrite for PanicWriter {
-        fn write(&self, _buf: &[u8]) {
+        fn try_write(&self, _buf: &[u8]) -> usize {
+            panic!("canonical input drain must not synchronously write echo bytes");
+        }
+
+        fn write_user(&self, _term: Option<&Termios2>, _buf: &[u8]) -> StarryResult<usize> {
             panic!("canonical input drain must not synchronously write echo bytes");
         }
     }
@@ -1386,5 +1447,42 @@ mod tests {
         unsafe { passive_reg.register(passive_ldisc.input_ready.as_ref(), axpoll::IoEvents::IN) };
         passive_ldisc.on_termios_updated();
         assert!(!passive_flag.0.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn translate_output_prefix_preserves_crlf_atomicity_and_counts_input() {
+        let onlcr = Termios2::default();
+        assert_eq!(super::output_min_write_room(&onlcr), 2);
+
+        // 1 byte free: ordinary char fits, newline does not split.
+        let mut out = Vec::new();
+        assert_eq!(
+            super::translate_output_prefix(Some(&onlcr), b"\n", 1, |c| out.extend_from_slice(c)),
+            0
+        );
+        assert!(out.is_empty());
+
+        assert_eq!(
+            super::translate_output_prefix(Some(&onlcr), b"a\n", 2, |c| out.extend_from_slice(c)),
+            1
+        );
+        assert_eq!(out, b"a");
+
+        out.clear();
+        assert_eq!(
+            super::translate_output_prefix(Some(&onlcr), b"a\nb", 3, |c| out.extend_from_slice(c)),
+            2
+        );
+        assert_eq!(out, b"a\r\n");
+
+        // Disabled ONLCR passes through 1:1.
+        let raw: Termios2 = bytemuck::Zeroable::zeroed();
+        assert_eq!(super::output_min_write_room(&raw), 1);
+        out.clear();
+        assert_eq!(
+            super::translate_output_prefix(Some(&raw), b"a\nb", 2, |c| out.extend_from_slice(c)),
+            2
+        );
+        assert_eq!(out, b"a\n");
     }
 }

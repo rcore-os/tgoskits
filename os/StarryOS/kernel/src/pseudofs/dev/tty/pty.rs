@@ -3,7 +3,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
-use linux_raw_sys::general::{ONLCR, OPOST};
 use ringbuf::{
     Cons, HeapRb, Prod,
     traits::{Consumer, Observer, Producer},
@@ -13,7 +12,10 @@ use super::{
     PtsInstance, Tty,
     terminal::{
         Terminal,
-        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite},
+        ldisc::{
+            ProcessMode, TtyConfig, TtyRead, TtyWrite, output_min_write_room,
+            translate_output_prefix,
+        },
         termios::Termios2,
     },
 };
@@ -307,18 +309,44 @@ impl TtyWrite for PtyWriter {
         self.link.closing(self.master);
     }
 
-    fn write(&self, buf: &[u8]) {
-        let read = self.try_write(buf);
-        if read < buf.len() {
-            warn!("Discarding {} bytes written to pty", buf.len() - read);
+    fn try_write(&self, buf: &[u8]) -> usize {
+        let written = write_pty_buffer(&mut self.producer.lock(), buf);
+        if written > 0 {
+            // PTY bytes are committed before waking the peer reader.
+            unsafe { self.poll_rx_peer.wake(IoEvents::IN) };
         }
+        written
     }
 
-    fn try_write(&self, buf: &[u8]) -> usize {
-        let read = write_pty_buffer(&mut self.producer.lock(), buf);
-        // PTY bytes are committed before waking the peer reader.
+    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> crate::StarryResult<usize> {
+        if self.slave_peer_gone() {
+            return Err(crate::StarryError::Io);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        let (consumed, remaining) = {
+            let mut producer = self.producer.lock();
+            let room = producer.vacant_len();
+            let consumed = translate_output_prefix(term, buf, room, |chunk| {
+                let _ = write_pty_buffer(&mut producer, chunk);
+            });
+            (consumed, producer.vacant_len())
+        };
+
+        if consumed == 0 {
+            return Err(crate::StarryError::WouldBlock);
+        }
         unsafe { self.poll_rx_peer.wake(IoEvents::IN) };
-        read
+        let min_ready = term.map_or(1, output_min_write_room);
+        if remaining >= min_ready {
+            // Relay remaining TX capacity to the next exclusive waiter so a
+            // short write cannot strand another blocked writer while space
+            // remains available.
+            unsafe { self.poll_tx_self.wake(IoEvents::OUT) };
+        }
+        Ok(consumed)
     }
 
     fn poll_write(&self, min_bytes: usize) -> bool {
@@ -332,61 +360,6 @@ impl TtyWrite for PtyWriter {
         Some(Arc::clone(&self.poll_tx_self))
     }
 
-    fn write_nonblock(&self, buf: &[u8]) -> crate::StarryResult<usize> {
-        if self.slave_peer_gone() {
-            return Err(crate::StarryError::Io);
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let written = write_pty_buffer(&mut self.producer.lock(), buf);
-        if written == 0 {
-            return Err(crate::StarryError::WouldBlock);
-        }
-        unsafe { self.poll_rx_peer.wake(IoEvents::IN) };
-        Ok(written)
-    }
-
-    fn write_output_nonblock(&self, term: &Termios2, buf: &[u8]) -> crate::StarryResult<usize> {
-        if self.slave_peer_gone() {
-            return Err(crate::StarryError::Io);
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if !term.has_oflag(OPOST) || !term.has_oflag(ONLCR) {
-            return self.write_nonblock(buf);
-        }
-
-        let consumed = {
-            let mut producer = self.producer.lock();
-            let room = producer.vacant_len();
-            let mut used = 0usize;
-            let mut consumed = 0usize;
-            for &byte in buf {
-                let need = if byte == b'\n' { 2 } else { 1 };
-                if used + need > room {
-                    break;
-                }
-                if byte == b'\n' {
-                    let _ = producer.try_push(b'\r');
-                    let _ = producer.try_push(b'\n');
-                } else {
-                    let _ = producer.try_push(byte);
-                }
-                used += need;
-                consumed += 1;
-            }
-            consumed
-        };
-
-        if consumed == 0 {
-            return Err(crate::StarryError::WouldBlock);
-        }
-        unsafe { self.poll_rx_peer.wake(IoEvents::IN) };
-        Ok(consumed)
-    }
-
     fn discard_output(&self) -> crate::StarryResult<()> {
         let _producer = self.producer.lock();
         self.consumer.lock().clear();
@@ -395,12 +368,17 @@ impl TtyWrite for PtyWriter {
     }
 
     fn close(&self) {
-        // `closing()` already published the hangup under the link lock; wake
-        // the peer so blocked readers observe EOF/POLLHUP and blocked slave
-        // writers wake immediately to report EIO.
+        // `Tty::close` invokes this only on the final close (`open_count` 1 -> 0),
+        // after `closing()` published hangup under `PtyLink`.
+        // Wake every peer reader so all blocked readers observe EOF/POLLHUP.
+        // Only the master final close is a permanent terminal transition for
+        // slave writers (EIO); slave final close keeps master writable for
+        // future slave reopen.
         unsafe {
-            self.poll_rx_peer.wake(IoEvents::IN);
-            self.poll_tx_peer.wake(IoEvents::OUT | IoEvents::HUP);
+            self.poll_rx_peer.wake_all(IoEvents::IN | IoEvents::HUP);
+            if self.master {
+                self.poll_tx_peer.wake_all(IoEvents::OUT | IoEvents::HUP);
+            }
         }
     }
 
@@ -421,6 +399,18 @@ impl TtyWrite for PtyWriter {
             // interrupt-driven line discipline; wake its input pump so a
             // canonical -> non-canonical update flushes any buffered line.
             unsafe { self.poll_rx_peer.wake(IoEvents::IN) };
+        }
+        if output_min_write_room(new) < output_min_write_room(old) {
+            // Disabling OPOST/ONLCR lowers the slave TX readiness threshold
+            // from 2 bytes to 1 byte; notify shared pollers and blocked
+            // writers on the slave TX queue regardless of which end ran
+            // tcsetattr.
+            let slave_tx = if self.master {
+                &self.poll_tx_peer
+            } else {
+                &self.poll_tx_self
+            };
+            unsafe { slave_tx.wake(IoEvents::OUT) };
         }
         Ok(())
     }
