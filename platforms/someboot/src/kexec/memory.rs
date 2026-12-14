@@ -318,7 +318,21 @@ mod tests {
             record.seal_memory_map(&[PhysicalRange::new(0x4000, 0x2000)]),
             Err(KexecError::InvalidField)
         );
-        record.seal_memory_map(&[window, trampoline]).unwrap();
+        // A fragmented task stack can exhaust the wire record even with a
+        // small page table. A failed seal must leave the ready map reusable.
+        let mut ranges: [_; MAX_RECLAIM_RANGES + 1] = core::array::from_fn(|index| {
+            PhysicalRange::new(0x100000 + index as u64 * 0x2000, 0x1000)
+        });
+        ranges[0] = window;
+        ranges[1] = trampoline;
+        let ready = record.clone();
+        assert_eq!(record.seal_memory_map(&ranges), Err(KexecError::Capacity));
+        assert_eq!(record.entries(), ready.entries());
+        assert_eq!(record.reclaim_len, 0);
+        record
+            .seal_memory_map(&ranges[..MAX_RECLAIM_RANGES])
+            .unwrap();
+        assert_eq!(record.reclaim_len as usize, MAX_RECLAIM_RANGES);
         assert!(record.validate_window(window).is_ok());
         assert!(record.covers(PhysicalRange::new(0x5000, 0x1000), RESERVED));
     }
