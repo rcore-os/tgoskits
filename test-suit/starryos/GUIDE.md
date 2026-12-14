@@ -444,6 +444,16 @@ install(TARGETS mytest RUNTIME DESTINATION usr/bin)
 如果该 C case 是 `qemu/system` 的子测例，安装目录必须改成
 `usr/bin/starry-test-suit`。
 
+QEMU 的 C 工程若依赖用例目录外的文件，可添加 `c/prepare-host.sh`。有根 CMake
+工程的 grouped 用例把脚本放在根 `CMakeLists.txt` 旁，例如 `system/prepare-host.sh`。
+axbuild 每次查询 rootfs 缓存前，都会在脚本所在目录用宿主机的 `sh` 执行它，并传入
+`AX_ARCH`、`AX_TARGET` 和本次运行独占的绝对路径 `AXBUILD_HOST_ASSETS`。
+
+脚本只向 `AXBUILD_HOST_ASSETS` 写入确定性的构建输入，CMake 通过同名变量读取这些
+副本，不再直接引用外部源文件。例如 `system` 会复制共享运行器的 C 源码和 CMake 文件，
+任一文件的相对路径或内容变化都会使缓存失效。脚本失败、未产出普通文件或包含符号链接
+等特殊文件时，准备失败，不复用或发布镜像。运行结束或准备失败时自动清理该目录。
+
 如果需要在 staging rootfs 中安装额外包，可添加 `c/prebuild.sh`：
 
 ```sh

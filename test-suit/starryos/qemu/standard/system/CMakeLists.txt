@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(starry-system-qemu C)
 
-include("${CMAKE_CURRENT_LIST_DIR}/../../../common/cmake/starry_system_test_runner.cmake")
+include("${AXBUILD_HOST_ASSETS}/cmake/starry_system_test_runner.cmake")
 
 file(GLOB_RECURSE STARRY_SYSTEM_PROJECTS
     RELATIVE "${CMAKE_CURRENT_LIST_DIR}"
