@@ -41,6 +41,7 @@ apps/starry/k230-kpu-nncase
 apps/starry/ffplay
 apps/starry/glibc-dynamic-smoke
 apps/starry/macos-selfbuild
+apps/starry/nested-qemu
 apps/starry/selfhost
 apps/starry/pip
 apps/starry/pip-uv
