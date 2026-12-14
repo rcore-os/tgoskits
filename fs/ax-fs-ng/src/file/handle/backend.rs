@@ -92,15 +92,83 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
             Self::Direct(location) => {
-                let cached = CachedFile::for_direct_io(location)?;
-                let _direct = cached.as_ref().map(|c| c.lock_direct_io());
-                if let Some(ref c) = cached {
-                    c.flush_dirty_byte_range(offset, dst.remaining_mut())?;
+                let Some(cached) = CachedFile::for_direct_io(location)? else {
+                    return Self::read_direct(location, dst, offset);
+                };
+                if cached.is_resident() {
+                    return cached.read_at(dst, offset);
                 }
-                Self::read_direct(location, dst, offset)
+                Self::read_direct_cached(&cached, location, dst, offset)
             }
             Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
         }
+    }
+
+    fn read_direct_cached(
+        cached: &CachedFile,
+        location: &Location,
+        mut dst: impl Write + IoBufMut,
+        mut offset: u64,
+    ) -> VfsResult<usize> {
+        let packet = location.flags().contains(NodeFlags::PACKET);
+        let mut stage = Vec::new();
+        let mut total = 0usize;
+        while !dst.is_full() {
+            let chunk_len = dst.remaining_mut().min(DIRECT_STAGE_CHUNK);
+            if stage.len() < chunk_len {
+                stage
+                    .try_reserve_exact(chunk_len - stage.len())
+                    .map_err(|_| VfsError::NoMemory)?;
+                stage.resize(chunk_len, 0);
+            }
+            let mut filled = 0usize;
+            {
+                let _direct = cached.lock_direct_io();
+                if let Err(err) = cached.flush_dirty_byte_range(offset, chunk_len) {
+                    return if total > 0 { Ok(total) } else { Err(err) };
+                }
+                let file = match location.entry().as_file() {
+                    Ok(file) => file,
+                    Err(err) => return if total > 0 { Ok(total) } else { Err(err) },
+                };
+                while filled < chunk_len {
+                    match file.read_at(&mut stage[filled..chunk_len], offset + filled as u64) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            filled += read;
+                            if packet {
+                                break;
+                            }
+                        }
+                        Err(_) if filled > 0 || total > 0 => break,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            let mut copied = 0usize;
+            while copied < filled {
+                match dst.write(&stage[copied..filled]) {
+                    Ok(0) => return Ok(total),
+                    Ok(n) => {
+                        copied += n;
+                        total += n;
+                        offset += n as u64;
+                        if dst.is_full() {
+                            return Ok(total);
+                        }
+                    }
+                    Err(_) if total > 0 => return Ok(total),
+                    Err(err) => return Err(io_error_to_vfs_error(err)),
+                }
+            }
+            if filled < chunk_len || packet {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     fn read_direct(
@@ -161,6 +229,11 @@ impl FileBackend {
                 let Some(cached) = CachedFile::for_direct_io(location)? else {
                     return Self::write_direct(location, src, offset);
                 };
+                if cached.is_resident() {
+                    return cached.write_at_with_completion(src, offset, |written| {
+                        Self::finish_cached_write(&cached, written)
+                    });
+                }
                 Self::write_direct_cached(&cached, location, src, offset)
             }
             Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
@@ -331,6 +404,11 @@ impl FileBackend {
                     let total = Self::append_direct_body(loc, src, &mut end)?;
                     return Ok((total, end));
                 };
+                if cached.is_resident() {
+                    return cached.append_with_completion(src, |written| {
+                        Self::finish_cached_write(&cached, written)
+                    });
+                }
                 Self::append_direct_cached(&cached, loc, src)
             }
         }

@@ -656,6 +656,11 @@ impl CachedFileShared {
         self.page_cache.try_lock().is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn direct_io_lock_is_free_for_test(&self) -> bool {
+        self.direct_io_lock.try_lock().is_some()
+    }
+
     #[cfg(all(test, feature = "native-block", feature = "vfs"))]
     fn set_retirement_observer(&self, observer: Option<RetirementObserver>) {
         *self.retirement_observer.lock() = observer;
@@ -976,6 +981,11 @@ impl CachedFile {
             return Self::get_or_create(location.clone()).map(Some);
         }
         Ok(Self::lookup_existing(location))
+    }
+
+    /// Returns whether this cached file wraps non-reclaimable resident pages.
+    pub(crate) fn is_resident(&self) -> bool {
+        self.io.resident_resize.is_some()
     }
 
     /// Returns the mounted location of this inode.

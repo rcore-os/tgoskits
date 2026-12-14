@@ -610,3 +610,142 @@ fn direct_write_blocks_mapping_publication_until_it_finishes() {
         assert_eq!(read_back, payload);
     });
 }
+
+#[test]
+fn direct_read_allows_reentrant_writer_to_write_same_cached_file() {
+    with_test_page_provider(true, |_| {
+        let initial: Vec<u8> = (0..PAGE_SIZE + 23).map(|i| (i & 0xff) as u8).collect();
+        let backing = Arc::new(CacheTestFile::new(initial.clone()));
+        let cached = reopen_cached_file(backing);
+        let direct = FileBackend::new_direct(cached.location().clone());
+
+        struct DirectReentrantWriter<'a> {
+            cached: &'a CachedFile,
+            offset: u64,
+            received: Vec<u8>,
+            capacity: usize,
+            reentered: bool,
+        }
+
+        impl Write for DirectReentrantWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> ax_io::Result<usize> {
+                assert!(self.cached.shared.direct_io_lock_is_free_for_test());
+                if !self.reentered {
+                    self.reentered = true;
+                    assert_eq!(
+                        self.cached
+                            .write_at(&b"NEW!"[..], self.offset)
+                            .map_err(|_| ()),
+                        Ok(4)
+                    );
+                }
+                let accepted = bytes.len().min(3);
+                self.received.extend_from_slice(&bytes[..accepted]);
+                Ok(accepted)
+            }
+
+            fn flush(&mut self) -> ax_io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl IoBufMut for DirectReentrantWriter<'_> {
+            fn remaining_mut(&self) -> usize {
+                self.capacity - self.received.len()
+            }
+        }
+
+        let reentrant_offset = (PAGE_SIZE + 64) as u64;
+        let mut writer = DirectReentrantWriter {
+            cached: &cached,
+            offset: reentrant_offset,
+            received: Vec::new(),
+            capacity: initial.len() + 32,
+            reentered: false,
+        };
+        assert_eq!(direct.read_at(&mut writer, 0), Ok(initial.len()));
+        assert!(writer.reentered);
+        assert_eq!(writer.received, initial);
+
+        let mut verify = [0u8; 4];
+        assert_eq!(cached.read_at(&mut verify[..], reentrant_offset), Ok(4));
+        assert_eq!(&verify, b"NEW!");
+
+        // Also check Writer error semantics: 0 bytes written -> Err, partial -> Ok(partial).
+        struct FailingWriter {
+            fail_after: usize,
+            received: Vec<u8>,
+            capacity: usize,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> ax_io::Result<usize> {
+                if self.received.len() >= self.fail_after {
+                    return Err(ax_io::Error::InvalidInput);
+                }
+                let take = bytes.len().min(self.fail_after - self.received.len());
+                self.received.extend_from_slice(&bytes[..take]);
+                Ok(take)
+            }
+
+            fn flush(&mut self) -> ax_io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl IoBufMut for FailingWriter {
+            fn remaining_mut(&self) -> usize {
+                self.capacity - self.received.len()
+            }
+        }
+
+        let mut fail_first = FailingWriter {
+            fail_after: 0,
+            received: Vec::new(),
+            capacity: 16,
+        };
+        assert_eq!(
+            direct.read_at(&mut fail_first, 0),
+            Err(VfsError::InvalidInput)
+        );
+
+        let mut fail_partial = FailingWriter {
+            fail_after: 5,
+            received: Vec::new(),
+            capacity: 16,
+        };
+        assert_eq!(direct.read_at(&mut fail_partial, 0), Ok(5));
+        assert_eq!(fail_partial.received, &initial[..5]);
+    });
+}
+
+#[test]
+fn direct_backend_write_and_append_work_on_resident_memory_files() {
+    with_test_page_provider(true, |_| {
+        for fs in [crate::test_memory::tmpfs(), crate::test_memory::ramfs()] {
+            let root = Mountpoint::new_root(&fs).root_location();
+            let loc = root
+                .create(
+                    "resident_direct.bin",
+                    axfs_ng_vfs::CreateSpec::Regular,
+                    axfs_ng_vfs::CreateAttr::new(NodePermission::default(), 0, 0),
+                )
+                .unwrap();
+            let direct = FileBackend::new_direct(loc.clone());
+            let cached = FileBackend::new_cached(loc).unwrap();
+
+            assert_eq!(direct.write_at(&b"hello-"[..], 0), Ok(6));
+            assert_eq!(direct.append(&b"resident"[..]), Ok((8, 14)));
+            assert_eq!(direct.len(), Ok(14));
+            assert_eq!(cached.len(), Ok(14));
+
+            let mut direct_buf = [0u8; 14];
+            assert_eq!(direct.read_at(&mut direct_buf[..], 0), Ok(14));
+            assert_eq!(&direct_buf, b"hello-resident");
+
+            let mut cached_buf = [0u8; 14];
+            assert_eq!(cached.read_at(&mut cached_buf[..], 0), Ok(14));
+            assert_eq!(&cached_buf, b"hello-resident");
+        }
+    });
+}
