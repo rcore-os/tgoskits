@@ -80,6 +80,18 @@ int main(void)
         "max_map_count write returns EOPNOTSUPP",
         "max_map_count write leaves readback unchanged"
     );
+    check_unsupported_limit_write(
+        "/proc/sys/kernel/overflowuid",
+        "read overflowuid baseline",
+        "overflowuid write returns EOPNOTSUPP",
+        "overflowuid write leaves readback unchanged"
+    );
+    check_unsupported_limit_write(
+        "/proc/sys/kernel/overflowgid",
+        "read overflowgid baseline",
+        "overflowgid write returns EOPNOTSUPP",
+        "overflowgid write leaves readback unchanged"
+    );
 
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);
     if (failed == 0) {
