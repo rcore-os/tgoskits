@@ -147,6 +147,12 @@ $CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
     -o "$build_dir/libmissing_sym.so"
 
 $CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
+    "$app_dir/libnodelete.c" \
+    -L"$sysroot/usr/lib" \
+    "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
+    -o "$build_dir/libnodelete.so"
+
+$CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
     "$app_dir/libpreload_hook.c" \
     -L"$sysroot/usr/lib" \
     "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
@@ -178,6 +184,7 @@ install -Dm0755 "$build_dir/loader-advanced-test" "$overlay_dir/usr/bin/loader-a
 install -Dm0755 "$build_dir/libchain_b.so" "$overlay_dir/usr/lib/musl-adv/libchain_b.so"
 install -Dm0755 "$build_dir/libchain_a.so" "$overlay_dir/usr/lib/musl-adv/libchain_a.so"
 install -Dm0755 "$build_dir/libmissing_sym.so" "$overlay_dir/usr/lib/musl-adv/libmissing_sym.so"
+install -Dm0755 "$build_dir/libnodelete.so" "$overlay_dir/usr/lib/musl-adv/libnodelete.so"
 install -Dm0755 "$build_dir/libpreload_hook.so" "$overlay_dir/usr/lib/musl-adv/libpreload_hook.so"
 install -Dm0755 "$MUSL_LD" "$overlay_dir/$INTERP"
 install -Dm0755 "$app_dir/dynamic-test.sh" "$overlay_dir/usr/bin/dynamic-test.sh"

@@ -87,6 +87,7 @@ CXX="${GCC_PREFIX}-g++"
     "$app_dir/libchain_a.c" -L"$build_dir" -lchain_b -Wl,-rpath,'$ORIGIN' -lpthread \
     -o "$build_dir/libchain_a.so"
 "$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libmissing_sym.so" "$app_dir/libmissing_sym.c"
+"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libnodelete.so" "$app_dir/libnodelete.c"
 "$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libpreload_hook.so" "$app_dir/libpreload_hook.c" -ldl
 "$CC" -Wall -Wextra -Werror -rdynamic -o "$build_dir/loader-advanced-test" "$app_dir/loader-advanced-test.c" -ldl -lpthread
 
@@ -129,6 +130,7 @@ install -Dm0755 "$app_dir/glibc-dynamic-smoke.sh" "$overlay_dir/usr/bin/glibc-dy
 install -Dm0755 "$build_dir/libchain_b.so" "$overlay_dir/usr/lib/glibc-adv/libchain_b.so"
 install -Dm0755 "$build_dir/libchain_a.so" "$overlay_dir/usr/lib/glibc-adv/libchain_a.so"
 install -Dm0755 "$build_dir/libmissing_sym.so" "$overlay_dir/usr/lib/glibc-adv/libmissing_sym.so"
+install -Dm0755 "$build_dir/libnodelete.so" "$overlay_dir/usr/lib/glibc-adv/libnodelete.so"
 install -Dm0755 "$build_dir/libpreload_hook.so" "$overlay_dir/usr/lib/glibc-adv/libpreload_hook.so"
 install -Dm0755 "$build_dir/libcxxplug.so" "$overlay_dir/usr/lib/glibc-adv/libcxxplug.so"
 

@@ -112,9 +112,11 @@ int main(int argc, char **argv)
     char path_a[512];
     char path_b[512];
     char path_missing[512];
+    char path_nodelete[512];
     snprintf(path_a, sizeof(path_a), "%s/libchain_a.so", lib_dir);
     snprintf(path_b, sizeof(path_b), "%s/libchain_b.so", lib_dir);
     snprintf(path_missing, sizeof(path_missing), "%s/libmissing_sym.so", lib_dir);
+    snprintf(path_nodelete, sizeof(path_nodelete), "%s/libnodelete.so", lib_dir);
 
     /* 1. dlopen(NULL, RTLD_NOW) + -rdynamic */
     void *self_h = dlopen(NULL, RTLD_NOW);
@@ -183,26 +185,50 @@ int main(int argc, char **argv)
     dlclose(ha_global);
     printf("PASS: RTLD_LOCAL isolation + RTLD_NOLOAD|RTLD_GLOBAL promotion\n");
 
-    /* 6. RTLD_NODELETE keeps state alive across dlclose + reopen */
-    void *hb_nodelete = dlopen(path_b, RTLD_NOW | RTLD_NODELETE);
-    if (!hb_nodelete) {
-        FAIL("dlopen(libchain_b.so, RTLD_NODELETE) failed: %s", dlerror());
+    /* 6. RTLD_NODELETE keeps a standalone library alive with zero remaining references */
+    dlerror();
+    if (dlopen(path_nodelete, RTLD_NOW | RTLD_NOLOAD) != NULL) {
+        FAIL("libnodelete.so unexpectedly loaded before RTLD_NODELETE check");
     }
-    int_int_fn bump_fn = (int_int_fn)dlsym(hb_nodelete, "chain_b_bump");
-    int_fn get_cnt_fn = (int_fn)dlsym(hb_nodelete, "chain_b_get_counter");
-    if (!bump_fn || !get_cnt_fn || bump_fn(42) != 42) {
-        FAIL("chain_b_bump(42) failed");
+#ifdef __GLIBC__
+    /* Negative control: without RTLD_NODELETE, closing the only handle unloads the library. */
+    void *h_plain = dlopen(path_nodelete, RTLD_NOW | RTLD_LOCAL);
+    if (!h_plain) {
+        FAIL("dlopen(libnodelete.so, RTLD_NOW|RTLD_LOCAL) failed: %s", dlerror());
     }
-    dlclose(hb_nodelete);
-    dlclose(hb_noload);
-    void *hb_reopen = dlopen(path_b, RTLD_NOW | RTLD_NOLOAD);
-    if (!hb_reopen) {
-        FAIL("RTLD_NODELETE library disappeared after dlclose");
+    int_int_fn plain_bump = (int_int_fn)dlsym(h_plain, "nodelete_bump");
+    if (!plain_bump || plain_bump(7) != 7) {
+        FAIL("nodelete_bump(7) on plain load failed");
     }
-    int_fn get_cnt_again = (int_fn)dlsym(hb_reopen, "chain_b_get_counter");
-    if (!get_cnt_again || get_cnt_again() != 42) {
+    if (dlclose(h_plain) != 0) {
+        FAIL("dlclose(plain libnodelete.so) failed: %s", dlerror());
+    }
+    dlerror();
+    if (dlopen(path_nodelete, RTLD_NOW | RTLD_NOLOAD) != NULL) {
+        FAIL("plain libnodelete.so stayed resident after closing its sole handle");
+    }
+#endif
+    void *h_nd = dlopen(path_nodelete, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    if (!h_nd) {
+        FAIL("dlopen(libnodelete.so, RTLD_NODELETE) failed: %s", dlerror());
+    }
+    int_int_fn nd_bump = (int_int_fn)dlsym(h_nd, "nodelete_bump");
+    int_fn nd_get = (int_fn)dlsym(h_nd, "nodelete_get");
+    if (!nd_bump || !nd_get || nd_bump(42) != 42) {
+        FAIL("nodelete_bump(42) failed");
+    }
+    if (dlclose(h_nd) != 0) {
+        FAIL("dlclose(RTLD_NODELETE libnodelete.so) failed: %s", dlerror());
+    }
+    void *h_nd_reopen = dlopen(path_nodelete, RTLD_NOW | RTLD_NOLOAD);
+    if (!h_nd_reopen) {
+        FAIL("RTLD_NODELETE library disappeared after closing its sole handle");
+    }
+    int_fn nd_get_again = (int_fn)dlsym(h_nd_reopen, "nodelete_get");
+    if (!nd_get_again || nd_get_again() != 42) {
         FAIL("RTLD_NODELETE state did not persist (expected 42)");
     }
+    dlclose(h_nd_reopen);
     printf("PASS: RTLD_NODELETE persistence across dlclose\n");
 
     /* 7. dladdr() symbol & object introspection */
@@ -228,10 +254,10 @@ int main(int argc, char **argv)
     printf("PASS: dl_iterate_phdr enumerated main + libc + libchain_a + libchain_b\n");
 
     /* 9. pthread_atfork() ordering across main + .so + post-fork dynamic calls */
-    void_fn reset_atfork = (void_fn)dlsym(hb_reopen, "chain_b_reset_atfork_log");
-    g_record_atfork = (record_fn)dlsym(hb_reopen, "chain_b_record_atfork");
-    str_fn get_atfork = (str_fn)dlsym(hb_reopen, "chain_b_get_atfork_log");
-    int_fn reg_b = (int_fn)dlsym(hb_reopen, "chain_b_register_atfork");
+    void_fn reset_atfork = (void_fn)dlsym(hb_noload, "chain_b_reset_atfork_log");
+    g_record_atfork = (record_fn)dlsym(hb_noload, "chain_b_record_atfork");
+    str_fn get_atfork = (str_fn)dlsym(hb_noload, "chain_b_get_atfork_log");
+    int_fn reg_b = (int_fn)dlsym(hb_noload, "chain_b_register_atfork");
     int_fn reg_a = (int_fn)dlsym(ha, "chain_a_register_atfork");
     if (!reset_atfork || !g_record_atfork || !get_atfork || !reg_b || !reg_a) {
         FAIL("missing atfork symbols in shared libraries");
@@ -290,7 +316,7 @@ int main(int argc, char **argv)
     }
     printf("PASS: pthread_atfork ordering + post-fork .so/dlopen calls\n");
 
-    dlclose(hb_reopen);
+    dlclose(hb_noload);
     dlclose(ha);
     printf("LOADER_ADVANCED_TEST_OK\n");
     return 0;
