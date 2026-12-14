@@ -73,15 +73,12 @@ impl KexecBootInfo {
         if map.len + 2 * MAX_RECLAIM_RANGES > MAX_MAP_ENTRIES {
             return Err(KexecError::Capacity);
         }
-        // The receiver's boot allocator only starts from the first Free region
-        // above 8 MiB (`mem::start_boot_allocation`). The sealed reclaim
-        // overlay shrinks Free regions only by the snapshot stack/table pages,
-        // so a prepare-time floor with that margin keeps the receiver bootable.
-        const BOOT_ALLOC_FLOOR: u64 = 8 * 1024 * 1024 + 2 * 1024 * 1024;
-        if !map.regions[..map.len]
-            .iter()
-            .any(|entry| entry.kind == FREE && entry.range.len > BOOT_ALLOC_FLOOR)
-        {
+        // The receiver's boot allocator needs a Free region strictly above
+        // 8 MiB (`mem::start_boot_allocation`) after the final snapshot
+        // overlay is applied. Reject an impossible map early; the seal path
+        // checks the final map again because protected ranges can consume
+        // more than a fixed margin.
+        if !has_boot_allocation_free(&map) {
             return Err(KexecError::Capacity);
         }
         self.store_map(&map);
@@ -114,6 +111,9 @@ impl KexecBootInfo {
             assign(&mut map, range, RECLAIMABLE, |kind| {
                 matches!(kind, FREE | KIMAGE | BOOT_DATA | PER_CPU | RECLAIMABLE)
             })?;
+        }
+        if !has_boot_allocation_free(&map) {
+            return Err(KexecError::Capacity);
         }
         self.reclaim_len = 0;
         for &range in ranges {
@@ -244,6 +244,13 @@ pub unsafe fn complete_boot_takeover(mut transfer: impl FnMut(PhysicalRange) -> 
     unsafe { TRANSFERRED.update(|slot| *slot = Some(transferred)) };
 }
 
+fn has_boot_allocation_free(map: &Map) -> bool {
+    const BOOT_ALLOCATION_FLOOR: u64 = 8 * 1024 * 1024;
+    map.regions[..map.len]
+        .iter()
+        .any(|entry| entry.kind == FREE && entry.range.len > BOOT_ALLOCATION_FLOOR)
+}
+
 fn boot_map(descriptors: &[MemoryDescriptor]) -> Result<Map, KexecError> {
     Map::from_iter(descriptors.iter().map(|entry| MemoryRegion {
         range: PhysicalRange::new(entry.physical_start as u64, entry.size_in_bytes as u64),
@@ -283,6 +290,38 @@ pub(super) fn page_cover(range: PhysicalRange) -> Option<PhysicalRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seal_rechecks_boot_allocation_after_reclaim_overlay() {
+        let mut record = KexecBootInfo::empty();
+        record.image = PhysicalRange::new(0x2000, 0x1000);
+        record.fdt = PhysicalRange::new(0x8000, 0x80);
+        let descriptors = [
+            MemoryDescriptor::new_with_range(0x1000..0x5000, MemoryType::Free),
+            MemoryDescriptor::new_with_range(0x5000..0x6000, MemoryType::Reserved),
+            MemoryDescriptor::new_with_range(0x6000..0x8000, MemoryType::Free),
+            MemoryDescriptor::new_with_range(0x8000..0x9000, MemoryType::BootData),
+            MemoryDescriptor::new_with_range(0x100000..0xC00000, MemoryType::Free),
+        ];
+        let window = PhysicalRange::new(0x3000, 0x2000);
+        let trampoline = PhysicalRange::new(0x6000, 0x1000);
+        record
+            .reserve_allocations(boot_map(&descriptors).unwrap(), window, trampoline)
+            .unwrap();
+        let ready = record.clone();
+        // The protected range consumes 4 MiB of the 11 MiB Free region and
+        // leaves no remaining segment above the receiver's boot floor.
+        assert_eq!(
+            record.seal_memory_map(&[PhysicalRange::new(0x180000, 0x400000)]),
+            Err(KexecError::Capacity)
+        );
+        assert_eq!(record.entries(), ready.entries());
+        assert_eq!(record.reclaim_len, 0);
+        record
+            .seal_memory_map(&[PhysicalRange::new(0x180000, 0x100000)])
+            .unwrap();
+        assert_eq!(record.reclaim_len, 1);
+    }
 
     #[test]
     fn rejects_unowned_or_overlapping_window_before_publishing_map() {
