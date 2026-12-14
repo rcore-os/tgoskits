@@ -53,7 +53,8 @@ pub struct FatFilesystem {
 }
 
 impl FatFilesystem {
-    pub fn mount(
+    #[cfg(test)]
+    pub(super) fn mount(
         domain: &Arc<VfsDomain>,
         dev: Box<dyn BlockDevice>,
         region: BlockRegion,
