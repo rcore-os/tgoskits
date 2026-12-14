@@ -91,6 +91,7 @@ echo "rawtp prebuild: installed $(basename "$bin") -> /usr/bin/rawtp"
 
 "$cc_bin" -static -O2 -Wall -Wextra "$app_dir/clone-trigger.c" \
     -o "$overlay_dir/usr/bin/rawtp-clone-trigger"
+install -Dm0755 "$app_dir/check-event.sh" "$overlay_dir/usr/bin/rawtp-check-event"
 
 if [[ "$arch" == "loongarch64" ]]; then
     install_loongarch_loader_link
