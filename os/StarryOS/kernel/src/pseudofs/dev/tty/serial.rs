@@ -5,7 +5,7 @@ use ax_lazyinit::LazyLock;
 use ax_runtime::{
     console::{self, TaskConsoleInput, TaskConsoleOutput},
     serial::{
-        Config, DataBits, Parity, RxItem, SerialRuntimeHandle, SerialRxSubscription,
+        Config, DataBits, Parity, RxFlag, RxItem, SerialRuntimeHandle, SerialRxSubscription,
         SerialTaskOutput, StopBits,
     },
 };
@@ -111,7 +111,10 @@ struct SerialBackend {
 enum SerialInput {
     Console(TaskConsoleInput),
     Port(SerialRxSubscription),
-    /// No hardware input queue exists; the HAL console is output-only.
+    /// Polled UART receive FIFO whose poll source is woken by a kernel task.
+    #[cfg(target_arch = "riscv32")]
+    Uart { source: Arc<axpoll_set::PollSet> },
+    /// No hardware input queue exists.
     None,
 }
 
@@ -120,6 +123,19 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.try_read(out),
             Self::Port(input) => input.drain(out),
+            #[cfg(target_arch = "riscv32")]
+            Self::Uart { .. } => {
+                let mut bytes = [0u8; SERIAL_RX_DRAIN_CHUNK];
+                let limit = out.len().min(bytes.len());
+                let count = ax_driver::serial::esp32_poll::read_rx(&mut bytes[..limit]);
+                for (slot, byte) in out.iter_mut().zip(&bytes[..count]) {
+                    *slot = RxItem::Byte {
+                        byte: *byte,
+                        flag: RxFlag::Normal,
+                    };
+                }
+                count
+            }
             Self::None => 0,
         }
     }
@@ -128,6 +144,11 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.discard_pending(),
             Self::Port(input) => input.discard_pending(),
+            #[cfg(target_arch = "riscv32")]
+            Self::Uart { .. } => {
+                ax_driver::serial::esp32_poll::discard_rx();
+                Ok(())
+            }
             Self::None => Ok(()),
         }
     }
@@ -136,6 +157,8 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.poll_source(),
             Self::Port(input) => input.poll_source(),
+            #[cfg(target_arch = "riscv32")]
+            Self::Uart { source } => source.clone(),
             Self::None => Arc::new(axpoll_set::PollSet::new()),
         }
     }
@@ -322,6 +345,13 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
 
 fn new_hal_console_tty(number: usize) -> StarryResult<SerialTtyEntry> {
     let output = console::output()?;
+    #[cfg(target_arch = "riscv32")]
+    let input = {
+        let source = Arc::new(axpoll_set::PollSet::new());
+        spawn_uart_rx_poll(source.clone());
+        SerialInput::Uart { source }
+    };
+    #[cfg(not(target_arch = "riscv32"))]
     let input = SerialInput::None;
     let input_source = input.poll_source();
     let output_source = output.poll_source();
@@ -355,12 +385,29 @@ fn new_hal_console_tty(number: usize) -> StarryResult<SerialTtyEntry> {
             },
         },
     );
-    info!("{tty_name} registered: path=hal-console, alias=None, no input");
+    info!("{tty_name} registered: path=hal-console, alias=None, polled UART RX input");
     Ok(SerialTtyEntry {
         number,
         tty,
         backend: entry_backend,
     })
+}
+
+#[cfg(target_arch = "riscv32")]
+fn spawn_uart_rx_poll(source: Arc<axpoll_set::PollSet>) {
+    let result = crate::task::kernel_thread_builder(String::from("uart-rx-poll")).spawn(
+        move || loop {
+            if ax_driver::serial::esp32_poll::rx_ready() {
+                // SAFETY: task-context wake after the receive FIFO is published
+                // ready; no lock that a waker may re-enter is held here.
+                unsafe { source.wake(axpoll::IoEvents::IN) };
+            }
+            crate::task::sleep(core::time::Duration::from_millis(10));
+        },
+    );
+    if let Err(error) = result {
+        warn!("failed to spawn UART RX poll task: {error:?}");
+    }
 }
 
 impl SerialBackend {
