@@ -274,6 +274,7 @@ impl PlatOp for Plat {
         #[cfg(target_arch = "riscv32")]
         if matches!(role, crate::irq::CpuBootRole::Primary) {
             clic::init();
+            install_s31_icache_sync();
         }
         #[cfg(not(target_arch = "riscv32"))]
         let _ = role;
@@ -299,5 +300,40 @@ impl PlatOp for Plat {
 
     fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
         irq::send_ipi_to_cpu(cpu_id)
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+fn install_s31_icache_sync() {
+    let board = rdrive::with_fdt(|fdt| {
+        fdt.node(fdt.root_id())
+            .is_some_and(|node| node.compatibles().any(|name| name == "espressif,esp32s31"))
+    })
+    .unwrap_or(false);
+    if board {
+        ax_cpu::cache::set_icache_sync_hook(s31_icache_sync);
+    }
+}
+
+/// Vendor SBI cache extension: write back D-cache and invalidate I-cache for a
+/// physical range (`size == 0` selects the whole cache).
+#[cfg(target_arch = "riscv32")]
+fn s31_icache_sync(address: usize, size: usize) {
+    // SAFETY: vendor extension 0x09000612 function 4 is present on the board's
+    // OpenSBI; the caller owns the reported instruction range.
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a7") 0x0900_0612usize,
+            in("a6") 4usize,
+            in("a0") address,
+            in("a1") size,
+            lateout("a0") _,
+            lateout("a1") _,
+            lateout("a2") _,
+            lateout("a3") _,
+            lateout("a4") _,
+            lateout("a5") _,
+        );
     }
 }

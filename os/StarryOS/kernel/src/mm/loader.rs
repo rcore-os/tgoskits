@@ -979,7 +979,10 @@ fn load_user_app_with_depth(
     let executable_file = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
 
     let (entry, mut auxv) = match { ELF_LOADER.lock().load(uspace, loc.clone(), cred)? } {
-        Ok((entry, auxv)) => (entry, auxv),
+        Ok((entry, auxv)) => {
+            ax_cpu::cache::flush_icache_range(0, 0);
+            (entry, auxv)
+        }
         Err(data) => {
             if data.starts_with(b"#!") {
                 if interpreter_depth >= MAX_INTERPRETER_RECURSION {

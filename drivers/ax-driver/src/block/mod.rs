@@ -8,7 +8,7 @@
 mod ahci;
 mod binding;
 #[cfg(target_arch = "riscv32")]
-mod esp32s31_flash;
+pub mod esp32s31_flash;
 mod irq_bound;
 
 #[cfg(feature = "cv181x-sdhci")]

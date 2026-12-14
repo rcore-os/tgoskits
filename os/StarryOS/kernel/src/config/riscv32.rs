@@ -1,7 +1,7 @@
 //! ESP32-S31 (Sv32, 1.5 GiB user space) user-address policy.
 
 /// The size of the kernel stack.
-pub const KERNEL_STACK_SIZE: usize = 0x4_0000;
+pub const KERNEL_STACK_SIZE: usize = 0x2_0000;
 
 /// The base address of the user space.
 pub const USER_SPACE_BASE: usize = 0x1000;

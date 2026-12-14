@@ -195,6 +195,28 @@ pub fn flush_icache_all() {
     riscv::asm::fence_i();
 }
 
+static ICACHE_SYNC_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Installs a platform instruction-cache synchronization for a physical range.
+///
+/// Platforms whose `fence.i` does not invalidate the instruction cache install
+/// their vendor sequence here; the default is `fence.i`.
+pub fn set_icache_sync_hook(hook: fn(usize, usize)) {
+    ICACHE_SYNC_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// Synchronizes instruction fetch for one physical address range.
+pub fn flush_icache_range(address: usize, size: usize) {
+    let hook = ICACHE_SYNC_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if hook == 0 {
+        riscv::asm::fence_i();
+    } else {
+        // SAFETY: only `set_icache_sync_hook` stores this function pointer.
+        let hook: fn(usize, usize) = unsafe { core::mem::transmute(hook) };
+        hook(address, size);
+    }
+}
+
 /// Flushes the TLB.
 ///
 /// If `vaddr` is [`None`], flushes the entire TLB. Otherwise, flushes the TLB

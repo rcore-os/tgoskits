@@ -22,7 +22,7 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
         ("SOMEBOOT_RISCV32_PAGE_OFFSET", "0x60000000"),
         // The board keeps its full high-half direct map in 16 MiB of SRAM; cap
         // the scheduler's per-thread storage so userspace still gets a heap.
-        ("AX_TASK_THREAD_CAPACITY", "512"),
+        ("AX_TASK_THREAD_CAPACITY", "256"),
         (
             "SOMEBOOT_BUILTIN_DTB",
             "components/ax-config/src/boards/esp32s31.dtb",

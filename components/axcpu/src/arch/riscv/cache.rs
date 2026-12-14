@@ -2,7 +2,7 @@
 // T-Head cache maintenance migrated from someboot (周睿).
 //! Local cache operations.
 
-pub use super::asm::flush_icache_all;
+pub use super::asm::{flush_icache_all, flush_icache_range, set_icache_sync_hook};
 
 /// Completes data-side preparation for subsequent local instruction synchronization.
 /// This architecture needs no separate data-cache clean for coherent CPU stores;

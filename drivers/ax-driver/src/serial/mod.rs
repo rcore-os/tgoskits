@@ -8,6 +8,7 @@ use rdif_serial::{
 };
 use rdrive::{Device, DeviceId, DriverGeneric, probe::acpi::AcpiInfo, register::FdtInfo};
 
+#[cfg(any())]
 mod esp32;
 mod ns16550;
 mod pl011;

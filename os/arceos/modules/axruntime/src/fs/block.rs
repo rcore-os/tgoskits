@@ -391,6 +391,41 @@ pub(super) fn init(bootargs: Option<&str>) {
     if let Some(range) = archive {
         release_archive_pages(range);
     }
+    // Board rootfs: mount the read-only ext2 image from the firmware's flash
+    // window before root selection. A missing or invalid window keeps the
+    // initramfs root.
+    #[cfg(all(target_arch = "riscv32", feature = "ext4fs"))]
+    let memory = match ax_driver::block::esp32s31_flash::flash_window() {
+        Some((base, size)) => {
+            let block_size = 512;
+            let blocks = (size / block_size) as u64;
+            let device = ax_fs_ng::block_filesystem::ReadOnlyBlockDevice::new(
+                "esp32s31-flash",
+                base,
+                size,
+                block_size,
+            );
+            let region = ax_block::block::BlockRegion::from_num_blocks(blocks);
+            match ax_fs_ng::block_filesystem::mount_block_filesystem_readonly(
+                ax_fs_ng::BlockFilesystemType::new("ext4"),
+                Box::new(device),
+                region,
+            ) {
+                Ok(fs) => {
+                    info!("ESP32-S31 ext2 root mounted read-only");
+                    Some(fs)
+                }
+                Err(error) => {
+                    warn!(
+                        "ESP32-S31 ext2 root mount failed: {error:?}; keeping the initramfs root"
+                    );
+                    memory
+                }
+            }
+        }
+        None => memory,
+    };
+
     #[cfg(feature = "starry-init")]
     let early_init = Some(
         ax_fs_ng::bootargs::tokens(bootargs.unwrap_or(""))

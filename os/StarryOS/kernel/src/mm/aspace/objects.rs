@@ -527,7 +527,7 @@ impl PageObject {
         unsafe { ax_cpu::cache::clean_dcache_range_to_pou(range) };
         // arm64 broadcasts invalidation; remote user exception return provides
         // context synchronization. RISC-V also executes fence.i on user return.
-        ax_cpu::cache::flush_icache_all();
+        ax_cpu::cache::flush_icache_range(paddr.as_usize(), size);
     }
 
     pub fn resident_kind(&self) -> Option<RssKind> {

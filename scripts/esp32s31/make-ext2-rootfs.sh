@@ -14,6 +14,7 @@ fi
 USERLAND="${1:?usage: make-ext2-rootfs.sh <userland-dir> [output] [size]}"
 OUT="${2:-out/rootfs.ext2}"
 SIZE="${3:-0x200000}"
+EXTRA="${4:-}"
 
 if [ -x "$USERLAND/busybox" ] && [ -f "$USERLAND/libc.so" ]; then
     BUSYBOX="$USERLAND/busybox"
@@ -61,6 +62,9 @@ cat > "$ROOT/etc/profile" <<'PROFILE'
 export HOME=/root
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 PROFILE
+if [ -n "$EXTRA" ]; then
+    cp -a "$EXTRA/." "$ROOT/"
+fi
 chmod 755 "$ROOT" "$ROOT/bin" "$ROOT/lib" "$ROOT/etc" "$ROOT/root" "$ROOT/tmp" "$ROOT/mnt"
 
 if [ -z "${FAKEROOTKEY:-}" ]; then
