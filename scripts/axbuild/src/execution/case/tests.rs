@@ -228,6 +228,87 @@ fn failed_case_preparation_removes_only_its_run_directory() {
     assert_eq!(fs::read(shared).unwrap(), b"shared rootfs");
 }
 
+#[cfg(unix)]
+#[test]
+fn host_assets_control_cache_reuse_across_isolated_runs() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let target_dir = root.path().join("target");
+    let shared = root.path().join("shared.img");
+    fs::write(&shared, b"shared rootfs")?;
+    let case = fake_case(root.path(), "compiled");
+    let config = fake_config();
+    let source = case.case_dir.join("c");
+    fs::create_dir(&source)?;
+    let sibling = case.case_dir.parent().unwrap();
+    fs::write(sibling.join("input"), b"one")?;
+    fs::write(
+        source.join("prepare-host.sh"),
+        r#"set -eu
+printf '%s:%s:' "$AX_ARCH" "$AX_TARGET" > "$AXBUILD_HOST_ASSETS/blob"
+cat ../../input >> "$AXBUILD_HOST_ASSETS/blob"
+test ! -e ../../fail
+"#,
+    )?;
+
+    // Seed a cached image, but leave out CMakeLists.txt so an unexpected
+    // miss (e.g. hashing absolute run paths) fails without any cross tools.
+    let layout = case_asset_layout(&target_dir, "test-target", &case.display_name)?;
+    fs::create_dir_all(layout.host_assets_dir())?;
+    fs::write(
+        layout.host_assets_dir().join("blob"),
+        b"x86_64:test-target:one",
+    )?;
+    let image = cache::rootfs_cache_image_path(
+        &layout,
+        "x86_64",
+        "test-target",
+        CasePipeline::C,
+        &case,
+        &shared,
+        &config,
+    )?;
+    fs::remove_dir_all(&layout.run_dir)?;
+    fs::create_dir_all(&layout.rootfs_cache_dir)?;
+    fs::File::create(image)?.set_len(1024 * 1024)?;
+    let prepare = || {
+        prepare_case_assets_sync(
+            &target_dir,
+            "x86_64",
+            "test-target",
+            &case,
+            &shared,
+            &config,
+        )
+    };
+    let hit = prepare()?;
+    assert!(hit.cache_hit);
+    let active = hit.rootfs_path.parent().unwrap();
+
+    // Same-length external edit must miss, and even an exact hit must not
+    // mask script failure. Neither failure can disturb the in-flight run.
+    fs::write(sibling.join("input"), b"two")?;
+    let miss = prepare().unwrap_err();
+    assert!(
+        miss.to_string()
+            .contains("missing case CMake project entry")
+    );
+    fs::write(sibling.join("input"), b"one")?;
+    fs::write(sibling.join("fail"), b"")?;
+    let failed = prepare().unwrap_err();
+    assert!(failed.to_string().contains("prepare-host.sh"));
+    assert_eq!(
+        fs::read(active.join("host-assets/blob"))?,
+        b"x86_64:test-target:one"
+    );
+    drop(hit);
+    assert!(
+        fs::read_dir(layout.run_dir.parent().unwrap())?
+            .next()
+            .is_none()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn prepared_case_assets_reclaim_after_successful_or_failed_setup() {
     use crate::rootfs::qemu::{

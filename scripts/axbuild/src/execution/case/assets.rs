@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
@@ -19,7 +20,10 @@ use super::{
         TestQemuCase,
     },
 };
-use crate::execution::{build as case_builder, timing};
+use crate::{
+    execution::{build as case_builder, timing},
+    support::process::ProcessExt,
+};
 
 /// Prepares any case-specific rootfs assets required by a QEMU test.
 ///
@@ -101,6 +105,43 @@ impl Drop for CaseRunDirectory {
     }
 }
 
+/// A C case can stage generated or shared inputs on the host. Unlike guest
+/// prebuild.sh, this runs even on a cache hit: only the finished output tree
+/// is an input to CMake and to the cache key. Scripts must synchronize any
+/// writers to their persistent, per-case tool cache themselves.
+fn prepare_host_assets(
+    arch: &str,
+    target: &str,
+    case: &TestQemuCase,
+    layout: &CaseAssetLayout,
+) -> anyhow::Result<()> {
+    let source = case_builder::case_c_source_dir(case);
+    let script = source.join("prepare-host.sh");
+    if !script.try_exists()? {
+        return Ok(());
+    }
+    let assets = std::path::absolute(layout.host_assets_dir())?;
+    let cache = std::path::absolute(layout.cache_dir.join("host"))?;
+    fs::create_dir(&assets).with_context(|| format!("failed to create {}", assets.display()))?;
+    fs::create_dir_all(&cache).with_context(|| format!("failed to create {}", cache.display()))?;
+    Command::new("sh")
+        .arg("./prepare-host.sh")
+        .current_dir(source)
+        .env("AX_ARCH", arch)
+        .env("AX_TARGET", target)
+        .env("AXBUILD_HOST_ASSETS", &assets)
+        .env("AXBUILD_HOST_CACHE", cache)
+        .exec()
+        .with_context(|| format!("failed to run {} for {target}", script.display()))?;
+    anyhow::ensure!(
+        fs::symlink_metadata(&assets)?.is_dir(),
+        "{} must populate {}",
+        script.display(),
+        assets.display()
+    );
+    Ok(())
+}
+
 /// Performs the synchronous part of QEMU case asset preparation.
 ///
 /// Owns the temporary run directory as soon as it is created, so every failure
@@ -146,10 +187,20 @@ pub(crate) fn prepare_case_assets_sync(
     let (case_rootfs, run_directory, cache_hit) = if needs_injection {
         let layout = layout.as_ref().expect("layout created above for injection");
 
-        // Compute the cache key once and derive the cached rootfs image path.
-        // The cached image is the post-injection rootfs -- ready for QEMU to
-        // boot from directly. On a cache hit we skip inject_overlay entirely,
-        // which is the dominant cost for Python/C pipeline cases.
+        let timing_stage = timing::TimingStage::new(
+            "qemu-asset",
+            [
+                ("case", case.display_name.clone()),
+                ("phase", "create-run-dir".to_string()),
+                ("pipeline", pipeline.as_str().to_string()),
+            ],
+        );
+        let run_directory = CaseRunDirectory::create(&layout.run_dir)?;
+        timing_stage.finish();
+
+        if pipeline == CasePipeline::C {
+            prepare_host_assets(arch, target, case, layout)?;
+        }
         let timing_stage = timing::TimingStage::new(
             "qemu-asset",
             [
@@ -160,17 +211,6 @@ pub(crate) fn prepare_case_assets_sync(
         );
         let rootfs_cache_img =
             rootfs_cache_image_path(layout, arch, target, pipeline, case, shared_rootfs, config)?;
-        timing_stage.finish();
-
-        let timing_stage = timing::TimingStage::new(
-            "qemu-asset",
-            [
-                ("case", case.display_name.clone()),
-                ("phase", "create-run-dir".to_string()),
-                ("pipeline", pipeline.as_str().to_string()),
-            ],
-        );
-        let run_directory = CaseRunDirectory::create(&layout.run_dir)?;
         timing_stage.finish();
 
         let cache_hit = if is_valid_rootfs_cache_image(&rootfs_cache_img) {

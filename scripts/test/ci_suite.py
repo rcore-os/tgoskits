@@ -757,14 +757,10 @@ def _runtime_selections(
                 f"--test-group {suite_group} --test-case {selector}")
         elif runtime_case.kind == "starry-qemu":
             platform = f"QEMU {runtime_case.arch}"
-            if runtime_case.case == "qemu/kexec-two-hop":
-                # The ordinary test command cannot prepare both target kernels.
-                command = f"sh test-suit/starryos/qemu/standard/kexec-two-hop/run.sh {runtime_case.arch}"
-            else:
-                command = (
-                    f"cargo xtask starry test qemu --arch {runtime_case.arch} "
-                    f"--test-case {selector}"
-                )
+            command = (
+                f"cargo xtask starry test qemu --arch {runtime_case.arch} "
+                f"--test-case {selector}"
+            )
         elif runtime_case.kind == "axvisor-qemu":
             variant = _case_variant(runtime_case.case)
             platform = (

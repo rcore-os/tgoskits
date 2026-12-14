@@ -16,7 +16,6 @@ download_xtask_bin_artifact = true
 command = '''
 # Discovers both qemu/riscv64-serial-irq profiles along with the standard suite.
 target/debug/tg-xtask starry test qemu --arch riscv64
-sh test-suit/starryos/qemu/standard/kexec-two-hop/run.sh riscv64
 target/debug/tg-xtask ktest qemu -p starry-kernel --arch riscv64
 '''
 
@@ -44,7 +43,6 @@ apk_region = "us"
 download_xtask_bin_artifact = true
 command = '''
 target/debug/tg-xtask starry test qemu --arch aarch64
-sh test-suit/starryos/qemu/standard/kexec-two-hop/run.sh aarch64
 target/debug/tg-xtask ktest qemu -p starry-kernel --arch aarch64 \
   --config test-suit/starryos/qemu/standard/build-aarch64-unknown-none-softfloat.toml
 '''

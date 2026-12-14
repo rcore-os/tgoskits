@@ -561,7 +561,6 @@ impl Axvisor {
             test_case::RunPreparedQemuCaseOptions {
                 prepare_elapsed: prepare_started.elapsed(),
                 qemu_timing_fields: None,
-                kexec_qemu: false,
             },
         )
         .await;

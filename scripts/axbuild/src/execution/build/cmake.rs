@@ -6,12 +6,17 @@ pub(crate) fn build_cmake_configure_command(
     build_env: &HostCrossBuildEnv,
     config: &CaseAssetConfig,
 ) -> Command {
-    build_cmake_configure_command_with_source_dir(
+    let mut command = build_cmake_configure_command_with_source_dir(
         &case_c_source_dir(case),
         layout,
         build_env,
         config,
-    )
+    );
+    let assets = layout.host_assets_dir();
+    if assets.is_dir() {
+        command.arg(format!("-DAXBUILD_HOST_ASSETS:PATH={}", assets.display()));
+    }
+    command
 }
 
 pub(super) fn build_cmake_configure_command_with_source_dir(

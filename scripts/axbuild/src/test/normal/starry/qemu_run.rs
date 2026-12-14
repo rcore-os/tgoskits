@@ -459,7 +459,6 @@ impl Starry {
         let growth =
             super::root_growth::RootGrowthFixture::prepare(&mut case, &prepared_case.rootfs_path)?;
         let case = &case;
-        let kexec_qemu = crate::context::kexec_qemu::requested(&case.qemu_config_path)?;
         let mut qemu = prepared_case.qemu.clone();
         case::apply_grouped_qemu_config(&mut qemu, case, &asset_config.grouped_execution);
 
@@ -470,7 +469,9 @@ impl Starry {
             &mut qemu,
         )?;
 
-        if !kexec_qemu {
+        // Do not erase an explicit topology (e.g. sockets or maxcpus) when the
+        // requested count already matches the profile.
+        if qemu_test::smp_from_qemu_arg(&qemu) != Some(prepared_case.requirements.smp) {
             qemu_test::apply_smp_qemu_arg(&mut qemu, Some(prepared_case.requirements.smp));
         }
         qemu_test::apply_timeout_scale(&mut qemu);
@@ -578,7 +579,6 @@ impl Starry {
             case::RunPreparedQemuCaseOptions {
                 prepare_elapsed,
                 qemu_timing_fields: Some(vec![("case", case.display_name.clone())]),
-                kexec_qemu,
             },
         )
         .await?;
@@ -586,7 +586,11 @@ impl Starry {
             for readonly in [false, true] {
                 println!("  checking initially readonly FAT root (physical_readonly={readonly})");
                 self.app
-                    .run_qemu_with_axtest_coverage(cargo, fixture.qemu(&mount_qemu, readonly))
+                    .run_qemu_with_axtest_coverage(
+                        cargo,
+                        fixture.qemu(&mount_qemu, readonly),
+                        Some(&case.qemu_config_path),
+                    )
                     .await?;
             }
         }

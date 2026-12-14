@@ -1,20 +1,19 @@
-kexec_qemu = true
+qemu_preflight = ["python3", "-I", "test-suit/starryos/qemu/verify_host.py"]
 args = [
-    "-nic",
-    "none",
-    "-nographic",
-    "-machine",
-    "virt",
-    "-m",
-    "512M",
-    "-cpu",
-    "rv64",
-    "-smp",
-    "1",
-    "-device",
-    "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
-    "-drive",
-    "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
+    "-no-user-config", "-nodefaults",
+    "-machine", "virt,aia=none,acpi=off",
+    "-accel", "tcg",
+    "-cpu", "rv64",
+    "-smp", "cpus=1,maxcpus=1",
+    "-m", "512M",
+    "-display", "none",
+    "-monitor", "none",
+    "-serial", "stdio",
+    "-nic", "none",
+    "-no-reboot",
+    "-device", "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=nvm,if=none,format=raw,snapshot=on,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
+    "-bios", "@firmware@",
 ]
 uefi = false
 to_bin = true

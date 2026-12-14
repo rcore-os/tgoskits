@@ -339,7 +339,9 @@ impl Starry {
             &output.elf_path().with_extension("axbt"),
             &request.target,
         )?;
-        self.app.run_qemu(&cargo, qemu).await
+        self.app
+            .run_qemu(&cargo, qemu, request.qemu_config.as_deref())
+            .await
     }
 
     pub(super) async fn run_uboot_artifact(

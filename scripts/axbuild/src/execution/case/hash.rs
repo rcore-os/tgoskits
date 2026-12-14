@@ -103,22 +103,42 @@ fn case_asset_cache_key_with_lookup(
 
     hash_rootfs_fingerprint(&mut hasher, shared_rootfs)?;
     hash_tree(&mut hasher, &case.case_dir)?;
-    // A case may compile sources from a sibling case tree (for example a
-    // CMakeLists referencing `../kexec-abi/c`); list those trees in the case
-    // directory's `hash-deps` so edits to them invalidate the cached overlay.
-    if let Ok(deps) = std::fs::read_to_string(case.case_dir.join("hash-deps")) {
-        for line in deps.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            hash_tree(&mut hasher, &case.case_dir.join(line))?;
-        }
-    }
     if !case.qemu_config_path.starts_with(&case.case_dir) && case.qemu_config_path.is_file() {
         hash_file(&mut hasher, &case.qemu_config_path)?;
     }
 
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Hash only staged files, never a run ID or the mutable tool cache. Include
+/// sizes so arbitrary binary data cannot be confused with another file name.
+pub(super) fn with_host_assets(base_key: &str, root: &Path) -> anyhow::Result<String> {
+    let mut hasher = Sha256::new();
+    hash_token(&mut hasher, "host-assets-v1");
+    hash_token(&mut hasher, base_key);
+    let mut populated = false;
+    for entry in WalkDir::new(root)
+        .follow_root_links(false)
+        .sort_by_file_name()
+    {
+        let entry = entry.with_context(|| format!("failed to walk {}", root.display()))?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        anyhow::ensure!(
+            entry.file_type().is_file(),
+            "expected a regular host asset: {}",
+            path.display()
+        );
+        let relative = path.strip_prefix(root)?.as_os_str().as_encoded_bytes();
+        hasher.update(relative.len().to_le_bytes());
+        hasher.update(relative);
+        hasher.update(entry.metadata()?.len().to_le_bytes());
+        hash_file(&mut hasher, path)?;
+        populated = true;
+    }
+    anyhow::ensure!(populated, "no host assets prepared in {}", root.display());
     Ok(format!("{:x}", hasher.finalize()))
 }
 

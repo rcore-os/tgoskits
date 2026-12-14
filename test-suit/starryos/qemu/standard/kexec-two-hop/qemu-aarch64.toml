@@ -1,24 +1,21 @@
+qemu_preflight = ["python3", "-I", "test-suit/starryos/qemu/verify_host.py"]
 args = [
-    "-nic",
-    "none",
-    "-nographic",
+    "-no-user-config", "-nodefaults",
+    "-machine", "virt,gic-version=2,its=off,secure=off,virtualization=off,acpi=off",
+    "-accel", "tcg",
+    "-cpu", "cortex-a53",
+    "-smp", "cpus=1,maxcpus=1",
+    "-m", "512M",
+    "-display", "none",
+    "-monitor", "none",
+    "-serial", "stdio",
+    "-nic", "none",
     "-no-reboot",
-    "-machine",
-    "virt,gic-version=2",
-    "-m",
-    "512M",
-    "-cpu",
-    "cortex-a53",
-    "-smp",
-    "1",
-    "-device",
-    "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
-    "-drive",
-    "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
+    "-device", "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=nvm,if=none,format=raw,snapshot=on,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
 ]
 uefi = false
 to_bin = true
-kexec_qemu = true
 cmdline = "root=/dev/nvme0n1 rw kexec console=ttyAMA0 starry.test.kexec=cold init=/usr/bin/kexec-two-hop"
 fail_regex = ['TWO_HOP_FAILED:', '(?i)panic', '(?m)^lockdep fatal violation\s*$']
 timeout = 300
