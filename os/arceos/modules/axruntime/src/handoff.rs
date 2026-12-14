@@ -40,42 +40,60 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
     // SAFETY: the configuration check excludes other CPUs and unsupported
     // devices. The application has stopped its producers and owns the target
     // under the entry contract above; filesystem shutdown is complete.
-    unsafe { enter_terminal(enter) }
+    unsafe { enter_terminal(|| enter(active_execution())) }
+}
+
+/// Protects the current task's actual stack/TLS backing and all frames of the
+/// private terminal root before device shutdown. The same task must enter on
+/// this root; neither worker activity nor IRQs can extend its frame set.
+#[cfg(feature = "uspace")]
+pub fn prepare_uspace(
+    table: &ax_mm::HandoffPageTable,
+) -> Result<ax_hal::boot::ExecutionSnapshot, ax_hal::boot::HandoffError> {
+    let mut context = ax_hal::boot::ExecutionSnapshot::new();
+    crate::thread::snapshot_current_execution(&mut context)?;
+    table.visit_table_frames(|frame, bytes| {
+        context.protect(ax_hal::boot::PhysicalRange::new(
+            frame.as_usize() as u64,
+            bytes as u64,
+        ))
+    })?;
+    Ok(context)
 }
 
 /// Terminal handoff for a userspace runtime (`uspace`).
 ///
 /// Unlike [`enter`], this path does not synchronize or unmount file systems:
 /// a userspace kernel owns that policy and must have committed persistent state
-/// before entering the syscall. Device admission is stopped here and the final
-/// execution mapping is snapshotted so the receiver can reclaim old pages.
+/// before entering the syscall. The receiver's record must already be sealed.
 ///
 /// # Safety
 /// The caller must hold the kernel's single kexec transaction, have verified the
 /// machine capability and image validity, and run on the boot CPU. `enter` must
 /// not sleep, allocate or use runtime services. A returning entry resets the
 /// machine; the stopped runtime is never resumed. The caller must exclude
-/// other user tasks and stop external I/O producers before entering.
+/// other user tasks and stop external I/O producers before entering. Use the
+/// same task and table as [`prepare_uspace`], retaining every mapping used by
+/// the terminal callback until it transfers control.
 #[cfg(feature = "uspace")]
-pub unsafe fn enter_uspace<E: core::fmt::Display>(
-    enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot) -> Result<(), E>,
-) -> ! {
+pub unsafe fn enter_uspace(table: ax_mm::HandoffPageTable, enter: impl FnOnce()) -> ! {
     if crate::hal::cpu_num() != 1 {
         reset_with_error("unsupported kexec runtime configuration");
     }
     // SAFETY: the caller has completed OS admission. Keep the IRQ and worker
     // paths alive until device shutdown has drained outstanding requests.
     unsafe {
-        enter_terminal(|snapshot| {
-            if let Err(error) = enter(snapshot) {
-                reset_with_error(error);
-            }
+        enter_terminal(|| {
+            // SAFETY: the terminal guard excludes IRQs and preemption; the
+            // caller retains the prepared task and its execution mappings.
+            table.install();
+            enter();
         })
     }
 }
 
-/// Quiesces devices, captures the protected execution state and transfers
-/// control once. No failure after this point can return to the caller.
+/// Quiesces devices and transfers control once. No failure after this point
+/// can return to the caller.
 ///
 /// # Safety
 /// The caller must admit only a single CPU and devices covered by this
@@ -83,7 +101,7 @@ pub unsafe fn enter_uspace<E: core::fmt::Display>(
 /// work from application or user tasks throughout shutdown. IRQs and kernel
 /// workers must remain available to drain outstanding device work. The target
 /// and callback must satisfy the execution and return requirements of [`enter`].
-unsafe fn enter_terminal(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
+unsafe fn enter_terminal(enter: impl FnOnce()) -> ! {
     #[cfg(feature = "fs")]
     if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
         reset_with_error(error);
@@ -125,13 +143,15 @@ unsafe fn enter_terminal(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) ->
         console.fail_console_closed();
     }
     crate::clock_event_runtime::take_current_clock_event_offline();
+    enter();
+    crate::hal::power::system_reset()
+}
+
+fn active_execution() -> ax_hal::boot::ExecutionSnapshot {
     let mut context = ax_hal::boot::ExecutionSnapshot::new();
     if let Err(error) = crate::thread::snapshot_current_execution(&mut context) {
         reset_with_error(error);
     }
-    // A userspace handoff must leave the syscall root before protecting frames.
-    #[cfg(feature = "uspace")]
-    ax_mm::install_kernel_page_table();
     #[cfg(feature = "paging")]
     match ax_mm::visit_active_table_frames(|frame, bytes| {
         context.protect(ax_hal::boot::PhysicalRange::new(
@@ -142,8 +162,7 @@ unsafe fn enter_terminal(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) ->
         Ok(Ok(())) => {}
         _ => reset_with_error("cannot snapshot active table frames"),
     }
-    enter(context);
-    crate::hal::power::system_reset()
+    context
 }
 
 fn reset_with_error(error: impl core::fmt::Display) -> ! {

@@ -11,10 +11,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_alloc::GlobalPage;
 use ax_fs_ng::vfs::ExecutableFile;
+use ax_io::Read;
 use ax_memory_addr::PAGE_SIZE_4K;
 use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_WRONLY};
-
-use ax_io::Read;
 
 use crate::{
     Errno, StarryError, StarryResult,
@@ -56,16 +55,27 @@ static IMAGE: RawSpinLock<Option<Arc<KexecImage>>> = RawSpinLock::new(None);
 // Once arbitrary module code starts, its MMIO and deferred callbacks cannot be
 // enumerated, even after unload. Only one side may initiate execution first.
 const FIRMWARE_UNTOUCHED: u8 = 0;
-#[cfg(all(feature = "kexec", target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(all(
+    feature = "kexec",
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 const EXTERNAL_KERNEL_CODE: u8 = 1;
 const FIRMWARE_CLOSED: u8 = 2;
 static FIRMWARE_ACCESS: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(FIRMWARE_UNTOUCHED);
 
-#[cfg(all(feature = "kexec", target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(all(
+    feature = "kexec",
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 pub(crate) fn admit_module_activation() -> StarryResult<()> {
     match FIRMWARE_ACCESS.compare_exchange(
-        FIRMWARE_UNTOUCHED, EXTERNAL_KERNEL_CODE, Ordering::AcqRel, Ordering::Acquire,
+        FIRMWARE_UNTOUCHED,
+        EXTERNAL_KERNEL_CODE,
+        Ordering::AcqRel,
+        Ordering::Acquire,
     ) {
         Ok(_) | Err(EXTERNAL_KERNEL_CODE) => Ok(()),
         Err(_) => Err(ebusy()),
@@ -101,8 +111,6 @@ struct KexecImage {
     trampoline_paddr: u64,
     #[cfg(target_arch = "aarch64")]
     identity: Option<ax_mm::KexecIdentityPage>,
-    #[cfg(target_arch = "riscv64")]
-    _identity: ax_mm::KernelIdentityPage,
     boot_info: someboot::kexec::KexecBootInfo,
 }
 
@@ -115,8 +123,10 @@ impl KexecImage {
         &mut self,
         reclaim: &[someboot::boot_resources::PhysicalRange],
     ) -> Result<u64, someboot::kexec::KexecError> {
-        self.boot_info.seal_memory_map(reclaim)?;
-        self.boot_info.encode(self.boot_window.as_slice_mut())?;
+        // Keep the load-time map pristine if final admission rejects a retry.
+        let mut record = self.boot_info.clone();
+        record.seal_memory_map(reclaim)?;
+        record.encode(self.boot_window.as_slice_mut())?;
         Ok(self.boot_window_paddr())
     }
 }
@@ -133,30 +143,6 @@ fn reclaimed_initrd() -> Option<someboot::boot_resources::PhysicalRange> {
 
 fn physical_address(page: &GlobalPage) -> u64 {
     ax_runtime::hal::mem::virt_to_phys(page.start_vaddr()).as_usize() as u64
-}
-
-/// The commit snapshot must fit the record's reclaim-range capacity: the
-/// kernel table frames plus the fixed handoff ranges (image, stack, trampoline,
-/// window, identity frames) and margin for post-load growth. Both the load
-/// path and the commit path run this while `Ready` is still restorable.
-#[cfg(all(not(test), any(target_arch = "aarch64", target_arch = "riscv64")))]
-fn check_snapshot_capacity() -> StarryResult<()> {
-    // Fixed snapshot sources: old image, stack (two spans), trampoline,
-    // window and up to four AArch64 identity table frames; plus margin for
-    // post-load growth. Coalescing can only lower the sealed count.
-    const FIXED_SNAPSHOT_RANGES: usize = 10;
-    const GROWTH_MARGIN: usize = 4;
-    if ax_mm::kernel_table_frame_runs().saturating_add(FIXED_SNAPSHOT_RANGES + GROWTH_MARGIN)
-        > someboot::kexec::MAX_RECLAIM_RANGES
-    {
-        return Err(StarryError::NoMemory);
-    }
-    Ok(())
-}
-
-#[cfg(not(all(not(test), any(target_arch = "aarch64", target_arch = "riscv64"))))]
-fn check_snapshot_capacity() -> StarryResult<()> {
-    Ok(())
 }
 
 fn unsupported() -> StarryError {
@@ -194,13 +180,13 @@ fn runtime_supported() -> bool {
         // A cold boot only opens the ABI when the host configuration asks for
         // it. A hot boot proves the same admission through its record, which
         // also covers a second switch with an explicitly empty command line.
-        let cold_admitted = ax_runtime::hal::boot::bootargs().is_some_and(|bootargs| {
-            bootargs.split_whitespace().any(|token| token == "kexec")
-        });
+        let cold_admitted = ax_runtime::hal::boot::bootargs()
+            .is_some_and(|bootargs| bootargs.split_whitespace().any(|token| token == "kexec"));
         if !cold_admitted && !someboot::kexec::active() {
             return false;
         }
-        if !ax_fs_ng::root::root_block_identity().is_some_and(|disk| disk.name.starts_with("nvme")) {
+        if !ax_fs_ng::root::root_block_identity().is_some_and(|disk| disk.name.starts_with("nvme"))
+        {
             return false;
         }
         let Some(devices) = ax_block::block::runtime::BlockRuntime::installed_devices() else {
@@ -238,11 +224,8 @@ fn observable_devices_supported() -> bool {
     if size < SCAN_BYTES {
         return false;
     }
-    let Some(mmio) = axklib::mmio::ioremap(
-        mmio_api::MmioAddr::from(ecam as u64),
-        SCAN_BYTES,
-    )
-    .ok() else {
+    let Some(mmio) = axklib::mmio::ioremap(mmio_api::MmioAddr::from(ecam as u64), SCAN_BYTES).ok()
+    else {
         return false;
     };
     let base = mmio.as_ptr() as *const u8;
@@ -257,7 +240,8 @@ fn observable_devices_supported() -> bool {
                 continue;
             }
             // SAFETY: the class dword is in the same function's ECAM page.
-            let class = unsafe { core::ptr::read_volatile(base.add(offset + 8).cast::<u32>()) } >> 8;
+            let class =
+                unsafe { core::ptr::read_volatile(base.add(offset + 8).cast::<u32>()) } >> 8;
             if class == 0x06_00_00 || class == 0x06_04_00 {
                 continue;
             }
@@ -323,9 +307,7 @@ impl image::ImageReader for VfsReader {
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> StarryResult<()> {
         let mut done = 0;
         while done < dst.len() {
-            let current = offset
-                .checked_add(done as u64)
-                .ok_or_else(image::enoexec)?;
+            let current = offset.checked_add(done as u64).ok_or_else(image::enoexec)?;
             let read = self
                 .file
                 .inner()
@@ -351,11 +333,7 @@ fn allocate_pages(bytes: u64, alignment: u64) -> StarryResult<GlobalPage> {
 
 /// Fills a page-rounded initrd allocation from exactly the file's byte
 /// length. The rounded tail must stay zero and must not be read as file data.
-fn read_initrd(
-    reader: &impl image::ImageReader,
-    size: u64,
-    page: &mut [u8],
-) -> StarryResult<()> {
+fn read_initrd(reader: &impl image::ImageReader, size: u64, page: &mut [u8]) -> StarryResult<()> {
     let len = usize::try_from(size).map_err(|_| enoexec())?;
     page.fill(0);
     let dst = page.get_mut(..len).ok_or_else(enoexec)?;
@@ -426,31 +404,21 @@ fn build_image(
     }
     let mut trampoline = allocate_pages(PAGE_SIZE_4K as u64, PAGE_SIZE_4K as u64)?;
     if trampoline_len != 0 {
-        trampoline.as_slice_mut()[..trampoline_len as usize]
-            .copy_from_slice(trampoline_bytes);
+        trampoline.as_slice_mut()[..trampoline_len as usize].copy_from_slice(trampoline_bytes);
     }
     let trampoline_paddr = physical_address(&trampoline);
     #[cfg(all(not(test), target_arch = "aarch64"))]
     let identity = Some(ax_mm::prepare_kexec_identity_page(
         ax_memory_addr::PhysAddr::from(trampoline_paddr as usize),
     )?);
-    #[cfg(target_arch = "riscv64")]
-    let identity = ax_mm::map_kernel_identity_page(ax_memory_addr::PhysAddr::from(
-        trampoline_paddr as usize,
-    ))?;
     #[cfg(all(test, target_arch = "aarch64"))]
     let identity = None;
 
-    // The commit snapshot must fit the record's reclaim capacity; checked
-    // before any allocation so a rejection preserves the existing `Ready`.
-    check_snapshot_capacity()?;
-    let image_range =
-        someboot::boot_resources::PhysicalRange::new(base, page.size() as u64);
-    let trampoline_range = someboot::boot_resources::PhysicalRange::new(
-        trampoline_paddr,
-        PAGE_SIZE_4K as u64,
-    );
-    let window_range = someboot::boot_resources::PhysicalRange::new(window_paddr, boot_window.size() as u64);
+    let image_range = someboot::boot_resources::PhysicalRange::new(base, page.size() as u64);
+    let trampoline_range =
+        someboot::boot_resources::PhysicalRange::new(trampoline_paddr, PAGE_SIZE_4K as u64);
+    let window_range =
+        someboot::boot_resources::PhysicalRange::new(window_paddr, boot_window.size() as u64);
     let mut boot_info = someboot::kexec::KexecBootInfo::empty();
     boot_info.image = image_range;
     boot_info.entry = entry;
@@ -473,8 +441,6 @@ fn build_image(
         trampoline_paddr,
         #[cfg(target_arch = "aarch64")]
         identity,
-        #[cfg(target_arch = "riscv64")]
-        _identity: identity,
         boot_info,
     })
 }
@@ -624,7 +590,14 @@ pub fn sys_kexec_file_load(
         unload_image()?;
         return Ok(0);
     }
-    if let Err(error) = load_image(current, kernel_fd, initrd_fd, cmdline_len, cmdline_ptr, flags) {
+    if let Err(error) = load_image(
+        current,
+        kernel_fd,
+        initrd_fd,
+        cmdline_len,
+        cmdline_ptr,
+        flags,
+    ) {
         warn!(
             "kexec_file_load failed at load stage {}: {error:?}",
             LOAD_STAGE.load(Ordering::Relaxed)
@@ -663,7 +636,11 @@ fn write_hex(dst: &mut [u8], value: u64) -> usize {
         if written == 2 && digit == 0 && shift != 0 {
             continue;
         }
-        dst[written] = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+        dst[written] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        };
         written += 1;
     }
     written
@@ -680,34 +657,25 @@ pub fn sys_reboot_kexec(current: &crate::task::UserTaskRef) -> StarryResult<isiz
         return Err(StarryError::InvalidInput);
     }
     let _transaction = Transaction::try_acquire().ok_or_else(ebusy)?;
-    if IMAGE.lock_irqsave().is_none() {
-        return Err(StarryError::InvalidInput);
-    }
+    let trampoline = IMAGE
+        .lock_irqsave()
+        .as_ref()
+        .ok_or(StarryError::InvalidInput)?
+        .trampoline_paddr;
     if !runtime_supported() {
         return Err(unsupported());
     }
     // Only the calling init task can create another user task on this profile.
     // It stays in the syscall until rejection or the terminal transfer. Check
     // before touching the firmware gate or consuming the ready image.
-    if !current.as_thread().active_pid_namespace().has_only_init_task() {
+    if !current
+        .as_thread()
+        .active_pid_namespace()
+        .has_only_init_task()
+    {
         return Err(ebusy());
     }
-    FIRMWARE_ACCESS.compare_exchange(
-        FIRMWARE_UNTOUCHED, FIRMWARE_CLOSED, Ordering::AcqRel, Ordering::Acquire,
-    ).map_err(|_| unsupported())?;
-    // Freeze user file writes and recheck snapshot capacity before taking the
-    // image: both failures remain recoverable and keep `Ready` intact.
-    ax_fs_ng::write_admission::freeze_write_admission();
-    if let Err(error) = check_snapshot_capacity() {
-        ax_fs_ng::write_admission::unfreeze_write_admission();
-        FIRMWARE_ACCESS.store(FIRMWARE_UNTOUCHED, Ordering::Release);
-        return Err(error);
-    }
-    let image = IMAGE
-        .lock_irqsave()
-        .take()
-        .expect("kexec image slot checked under the transaction");
-    handoff::commit(image)
+    handoff::commit(trampoline)
 }
 
 #[cfg(test)]
@@ -724,6 +692,65 @@ mod tests {
         drop(second);
     }
 
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn fragmented_snapshot_can_retry_the_same_image() {
+        use someboot::{
+            boot_resources::PhysicalRange,
+            kexec::{
+                KexecBootInfo, KexecError, MAX_RECLAIM_RANGES, MapEntry, WINDOW_SIZE, map_kind,
+            },
+        };
+
+        let mut boot_info = KexecBootInfo::empty();
+        boot_info.image = PhysicalRange::new(0x1000, 0x1000);
+        boot_info.entry = boot_info.image.start;
+        boot_info.fdt = PhysicalRange::new(0x2000, 0x1000);
+        for (start, len, kind) in [
+            (0x1000, 0x1000, map_kind::KIMAGE),
+            (0x2000, 0x1000, map_kind::RESERVED),
+            (0x3000, 0x100000, map_kind::FREE),
+        ] {
+            boot_info
+                .push_map(MapEntry {
+                    start,
+                    len,
+                    kind,
+                    reserved: 0,
+                })
+                .unwrap();
+        }
+        let trampoline = allocate_pages(4096, 4096).unwrap();
+        let mut image = KexecImage {
+            _image: allocate_pages(4096, 4096).unwrap(),
+            entry: boot_info.entry,
+            initrd: None,
+            boot_window: allocate_pages(WINDOW_SIZE as u64, 4096).unwrap(),
+            trampoline_paddr: physical_address(&trampoline),
+            trampoline,
+            #[cfg(target_arch = "aarch64")]
+            identity: None,
+            boot_info,
+        };
+        let ranges: [_; MAX_RECLAIM_RANGES + 1] = core::array::from_fn(|index| {
+            PhysicalRange::new(0x3000 + index as u64 * 0x2000, 0x1000)
+        });
+        image.boot_window.as_slice_mut().fill(0xa5);
+        assert_eq!(image.encode_boot_info(&ranges), Err(KexecError::Capacity));
+        assert!(
+            image
+                .boot_window
+                .as_slice()
+                .iter()
+                .all(|&byte| byte == 0xa5)
+        );
+        image
+            .encode_boot_info(&ranges[..MAX_RECLAIM_RANGES])
+            .unwrap();
+        let record = KexecBootInfo::decode(image.boot_window.as_slice()).unwrap();
+        assert_eq!(record.reclaim_len as usize, MAX_RECLAIM_RANGES);
+        assert_eq!(image.boot_info.reclaim_len, 0);
+    }
     #[cfg_attr(axtest, axtest::axtest)]
     #[cfg_attr(not(axtest), test)]
     fn reads_unaligned_initrd_and_zeroes_page_tail() {

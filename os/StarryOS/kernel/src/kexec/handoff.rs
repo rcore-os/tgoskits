@@ -5,43 +5,81 @@
 //! never resumed: any failure resets the machine instead of returning a
 //! half-shutdown scheduler.
 
-use alloc::sync::Arc;
-
 #[cfg(target_os = "none")]
 use someboot::boot_resources::PhysicalRange;
 
+#[cfg(target_os = "none")]
 use super::KexecImage;
 
 #[cfg(all(
     target_os = "none",
     any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
-pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
+pub(super) fn commit(trampoline: u64) -> crate::StarryResult<isize> {
+    use alloc::sync::Arc;
+    use core::sync::atomic::Ordering;
+
+    use crate::StarryError;
+
+    // The transaction pins the ready image. Copy the root and visit the
+    // calling task's backing pages without holding the image slot lock.
+    let table =
+        ax_mm::HandoffPageTable::prepare(ax_memory_addr::PhysAddr::from(trampoline as usize))?;
+    let mut snapshot =
+        ax_runtime::handoff::prepare_uspace(&table).map_err(|_| StarryError::NoMemory)?;
     let kimage = someboot::kexec::current_image_range();
-    let old_image = PhysicalRange::new(kimage.start as u64, kimage.len() as u64);
+    let mut protect = |range| snapshot.protect(range).map_err(|_| StarryError::NoMemory);
+    protect(PhysicalRange::new(kimage.start as u64, kimage.len() as u64))?;
+    let (image, boot_info) = {
+        let mut slot = super::IMAGE.lock_irqsave();
+        let image = slot
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .expect("the transaction exclusively owns the ready image");
+        protect(PhysicalRange::new(
+            trampoline,
+            image.trampoline.size() as u64,
+        ))?;
+        protect(PhysicalRange::new(
+            image.boot_window_paddr(),
+            image.boot_window.size() as u64,
+        ))?;
+        #[cfg(target_arch = "aarch64")]
+        image
+            .identity
+            .as_ref()
+            .expect("AArch64 kexec identity table")
+            .visit_table_frames(|paddr, len| {
+                protect(PhysicalRange::new(paddr.as_usize() as u64, len as u64))
+            })?;
+        let boot_info = image
+            .encode_boot_info(snapshot.ranges())
+            .map_err(|error| match error {
+                someboot::kexec::KexecError::Capacity => StarryError::NoMemory,
+                _ => StarryError::InvalidInput,
+            })?;
+        // No fallible preparation remains after closing firmware admission.
+        super::FIRMWARE_ACCESS
+            .compare_exchange(
+                super::FIRMWARE_UNTOUCHED,
+                super::FIRMWARE_CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| super::unsupported())?;
+        (
+            slot.take().expect("ready image sealed under lock"),
+            boot_info,
+        )
+    };
+    ax_fs_ng::write_admission::freeze_write_admission();
 
-    // SAFETY: the caller holds the kexec transaction, verified CAP_SYS_BOOT and
-    // magic, and the runtime admission gate is single-CPU. `enter_uspace`
-    // masks IRQs and preemption and never returns.
+    // SAFETY: the caller holds the transaction on the only CPU. The same
+    // task, image and sealed table remain live through the terminal callback;
+    // it uses only the retained stack, kernel image and direct mappings.
     unsafe {
-        use someboot::kexec::KexecError;
-        ax_runtime::handoff::enter_uspace(move |mut snapshot| -> Result<(), KexecError> {
-
-            // The runtime supplied the current stack and the terminal kernel
-            // page table; the image owns the trampoline and record allocations.
-            let mut protect = |range| snapshot.protect(range).map_err(|_| KexecError::Capacity);
-            protect(old_image)?;
-            protect(PhysicalRange::new(image.trampoline_paddr, image.trampoline.size() as u64))?;
-            protect(PhysicalRange::new(image.boot_window_paddr(), image.boot_window.size() as u64))?;
-            #[cfg(target_arch = "aarch64")]
-            image.identity.as_ref().expect("AArch64 kexec identity table")
-                .visit_table_frames(|paddr, len| protect(PhysicalRange::new(paddr.as_usize() as u64, len as u64)))?;
-
-            let boot_info = Arc::get_mut(&mut image)
-                .expect("kexec slot must be the only image owner at commit")
-                .encode_boot_info(snapshot.ranges())?;
+        ax_runtime::handoff::enter_uspace(table, move || {
             let entry = image.entry;
-            let trampoline = image.trampoline_paddr;
 
             clean_handoff_state(&image);
             crate::kexec::announce_commit(entry, boot_info);
@@ -81,7 +119,7 @@ pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
     not(target_os = "none"),
     not(any(target_arch = "aarch64", target_arch = "riscv64"))
 ))]
-pub(crate) fn commit(_image: Arc<KexecImage>) -> crate::StarryResult<isize> {
+pub(super) fn commit(_trampoline: u64) -> crate::StarryResult<isize> {
     // The host test build has no runtime handoff module; parser and ABI tests
     // never reach a real commit.
     Err(crate::StarryError::OperationNotSupported)
@@ -92,22 +130,20 @@ fn clean_handoff_state(image: &KexecImage) {
     // All payloads are consumed by the receiver through physical addresses and
     // the MMU is disabled in the new entry. Publish clean data/instruction
     // bytes before the old mappings disappear.
-    let image_range = ax_cpu::cache::CacheRange::new(image._image.start_vaddr(), image._image.size())
-        .expect("validated image range");
+    let image_range =
+        ax_cpu::cache::CacheRange::new(image._image.start_vaddr(), image._image.size())
+            .expect("validated image range");
     // SAFETY: the outgoing runtime owns these allocations exclusively.
     unsafe { ax_cpu::cache::clean_dcache_range_to_pou(image_range) };
     if let Some(initrd) = &image.initrd {
-        let range =
-            ax_cpu::cache::CacheRange::new(initrd.start_vaddr(), initrd.size())
-                .expect("validated initrd range");
+        let range = ax_cpu::cache::CacheRange::new(initrd.start_vaddr(), initrd.size())
+            .expect("validated initrd range");
         // SAFETY: the initrd allocation is exclusive to this image candidate.
         unsafe { ax_cpu::cache::clean_dcache_range_to_pou(range) };
     }
-    let window = ax_cpu::cache::CacheRange::new(
-        image.boot_window.start_vaddr(),
-        image.boot_window.size(),
-    )
-    .expect("validated handoff window");
+    let window =
+        ax_cpu::cache::CacheRange::new(image.boot_window.start_vaddr(), image.boot_window.size())
+            .expect("validated handoff window");
     // SAFETY: the handoff window is exclusive to this image candidate.
     unsafe { ax_cpu::cache::clean_dcache_range_to_pou(window) };
     let trampoline =
@@ -182,7 +218,9 @@ pub(super) fn trampoline_bytes() -> (&'static [u8], u64) {
     // SAFETY: the end marker is emitted directly after the trampoline body in
     // the same code section, and the function is never modified at runtime.
     let end = __kexec_trampoline_end as *const () as usize;
-    let len = end.checked_sub(start).expect("trampoline end precedes start");
+    let len = end
+        .checked_sub(start)
+        .expect("trampoline end precedes start");
     // SAFETY: the range is the immutable machine code of this function.
     let bytes = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
     (bytes, len as u64)
