@@ -8,9 +8,9 @@
 //!
 //! Public binds are checked through `SocketSetWrapper` so wildcard and specific
 //! address conflicts match Linux expectations. When a socket is connected or
-//! sends to a destination, the control plane selects the source address and
-//! device binding from the route table unless the socket was explicitly bound
-//! to a concrete local address/interface.
+//! sends to a new destination, the socket checks broadcast permission on the
+//! selected route. An explicit local address overrides the route's source
+//! without bypassing that check.
 //!
 //! # Datagram Semantics
 //!
@@ -143,32 +143,16 @@ impl UdpSocket {
         }
     }
 
-    /// Selects the source address used to reach `remote`.
-    fn source_for_remote(&self, remote: &IpAddress) -> NetResult<IpAddress> {
-        let control = get_control();
-        let route = control.select_route_with_binding(remote, self.general.device_binding())?;
-        if !self.general.broadcast() && control.is_broadcast_destination(remote, &route) {
-            return Err(NetError::PermissionDenied);
-        }
-        Ok(route.source)
-    }
-
     fn send_source_for_remote(&self, remote: &IpAddress) -> NetResult<IpAddress> {
-        let source = self.source_for_remote(remote)?;
-        if let Some(local_ep) = *self.local_addr.lock()
-            && !local_ep.addr.is_unspecified()
-        {
-            Ok(local_ep.addr)
-        } else {
-            Ok(source)
-        }
+        self.source_and_binding_update_for_remote(remote)
+            .map(|(source, _)| source)
     }
 
     fn source_and_binding_update_for_remote(
         &self,
         remote: &IpAddress,
     ) -> NetResult<(IpAddress, bool)> {
-        let source = self.source_for_remote(remote)?;
+        let source = self.general.select_datagram_source(remote)?;
         if let Some(local_ep) = *self.local_addr.lock()
             && !local_ep.addr.is_unspecified()
         {

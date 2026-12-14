@@ -6,9 +6,8 @@
 //! different getsockopt/setsockopt behavior in TCP, UDP, raw, Unix, and vsock
 //! transports.
 //!
-//! Blocking, timeout, and signal semantics belong to the consuming OS.  This
-//! module only stores the corresponding socket policy and registers protocol
-//! wake sources.
+//! Datagram protocols apply the same broadcast policy when selecting a route.
+//! Blocking, timeout, and signal semantics belong to the consuming OS.
 
 use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -16,10 +15,12 @@ use core::{
     time::Duration,
 };
 
+use smoltcp::wire::IpAddress;
+
 use crate::{
     NetError, NetResult,
     config::{DeviceBinding, InterfaceId},
-    get_service, interface_by_id,
+    get_control, get_service, interface_by_id,
     options::{Configurable, GetSocketOption, SetSocketOption},
 };
 
@@ -111,8 +112,19 @@ impl GeneralOptions {
     }
 
     /// Returns whether IPv4 broadcast destinations are permitted.
-    pub fn broadcast(&self) -> bool {
+    fn broadcast(&self) -> bool {
         self.broadcast.load(Ordering::Relaxed)
+    }
+
+    /// Selects a new datagram route and checks broadcast permission on its
+    /// egress interface, even when the caller already has a source address.
+    pub fn select_datagram_source(&self, remote: &IpAddress) -> NetResult<IpAddress> {
+        let control = get_control();
+        let route = control.select_route_with_binding(remote, self.device_binding())?;
+        if !self.broadcast() && control.is_broadcast_destination(remote, &route) {
+            return Err(NetError::PermissionDenied);
+        }
+        Ok(route.source)
     }
 
     /// Returns whether SO_REUSEPORT is enabled.

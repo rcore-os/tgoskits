@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -217,6 +218,71 @@ static void test_broadcast_datagrams(void)
     }
 }
 
+static void test_icmp_broadcast(int type)
+{
+    printf("ICMP broadcast permissions (%s)\n", type == SOCK_RAW ? "raw" : "ping");
+    int fd = socket(AF_INET, type, IPPROTO_ICMP);
+    CHECK(fd >= 0, "create IPv4 ICMP socket");
+    if (fd < 0)
+        return;
+
+    /* Echo request with zero identifier and sequence, including its checksum. */
+    struct icmphdr echo = {.type = ICMP_ECHO, .checksum = htons(0xf7ff)};
+    struct sockaddr_in broadcast = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7fffffff)};
+    struct sockaddr_in limited = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_BROADCAST)};
+    struct sockaddr_in loopback = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in address = {0};
+    socklen_t length = sizeof(address);
+
+    check_broadcast(fd, 0);
+    CHECK_ERR(syscall(SYS_connect, fd, &broadcast, sizeof(broadcast)), EACCES,
+              "ICMP broadcast connect requires permission");
+    CHECK_ERR(syscall(SYS_getpeername, fd, &address, &length), ENOTCONN,
+              "denied ICMP connect leaves no peer");
+    length = sizeof(address);
+    CHECK_RET(syscall(SYS_getsockname, fd, &address, &length), 0, "read ICMP local address");
+    CHECK(address.sin_addr.s_addr == htonl(INADDR_ANY), "denied ICMP connect leaves source unset");
+    CHECK_ERR(syscall(SYS_sendto, fd, &echo, sizeof(echo), 0, &broadcast, sizeof(broadcast)),
+              EACCES, "ICMP loopback broadcast requires permission");
+    CHECK_ERR(syscall(SYS_sendto, fd, &echo, sizeof(echo), 0, &limited, sizeof(limited)),
+              EACCES, "ICMP limited broadcast requires permission");
+
+    CHECK_RET(set_broadcast(fd, 1), 0, "enable ICMP broadcast");
+    check_broadcast(fd, 1);
+    CHECK_RET(syscall(SYS_sendto, fd, &echo, sizeof(echo), 0, &broadcast, sizeof(broadcast)),
+              sizeof(echo), "authorized ICMP broadcast send succeeds");
+    CHECK_RET(syscall(SYS_connect, fd, &broadcast, sizeof(broadcast)), 0,
+              "authorized ICMP broadcast connect succeeds");
+    CHECK_RET(syscall(SYS_write, fd, &echo, sizeof(echo)), sizeof(echo),
+              "connected ICMP broadcast send succeeds");
+    CHECK_RET(set_broadcast(fd, 0), 0, "disable ICMP broadcast after connect");
+    CHECK_ERR(syscall(SYS_write, fd, &echo, sizeof(echo)), EACCES,
+              "connected ICMP send rechecks broadcast permission");
+    close(fd);
+
+    fd = socket(AF_INET, type, IPPROTO_ICMP);
+    CHECK(fd >= 0, "create ICMP socket for explicit source binding");
+    if (fd < 0)
+        return;
+    CHECK_RET(syscall(SYS_bind, fd, &loopback, sizeof(loopback)), 0, "bind ICMP source");
+    CHECK_ERR(syscall(SYS_connect, fd, &broadcast, sizeof(broadcast)), EACCES,
+              "bound ICMP connect still requires broadcast permission");
+    struct iovec vector = {.iov_base = &echo, .iov_len = sizeof(echo)};
+    struct mmsghdr batch[2] = {
+        {.msg_hdr = {.msg_name = &loopback, .msg_namelen = sizeof(loopback),
+                     .msg_iov = &vector, .msg_iovlen = 1}},
+        {.msg_hdr = {.msg_name = &broadcast, .msg_namelen = sizeof(broadcast),
+                     .msg_iov = &vector, .msg_iovlen = 1}},
+    };
+    CHECK_ERR(syscall(SYS_sendmsg, fd, &batch[1].msg_hdr, 0), EACCES,
+              "bound ICMP send still requires broadcast permission");
+    CHECK_RET(syscall(SYS_sendmmsg, fd, batch, 2, 0), 1,
+              "ICMP batch sends unicast and stops at denied broadcast");
+    CHECK(batch[0].msg_len == sizeof(echo) && batch[1].msg_len == 0,
+          "only the ICMP unicast length is reported");
+    close(fd);
+}
+
 int main(void)
 {
     TEST_START("setsockopt");
@@ -371,6 +437,8 @@ int main(void)
     test_broadcast_state(AF_PACKET, SOCK_DGRAM, htons(0x0806)); /* ETH_P_ARP */
     test_broadcast_arguments();
     test_broadcast_datagrams();
+    test_icmp_broadcast(SOCK_RAW);
+    test_icmp_broadcast(SOCK_DGRAM);
 
     TEST_DONE();
 }
