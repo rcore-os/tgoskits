@@ -1,1 +1,5 @@
-arceos_build_configs = ["../guest-build.toml"]
+host_prepare = [
+  "bash",
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/prepare-linux-guest.sh",
+  "prepare",
+]

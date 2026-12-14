@@ -6,36 +6,35 @@ fail_regex = [
   "Failed to initialize guest VM",
   "VM\\[1\\] run VCpu\\[0\\] get error",
   "VM\\[2\\] run VCpu\\[0\\] get error",
-  "AXVISOR_VIRTIO_NET_BENCH_FAIL",
+  "AXVISOR_VIRTIO_NET_BENCH_SETUP_FAIL",
+  "AXVISOR_IPERF3_RESULT=FAIL",
+  "AXVISOR_IPERF3_SUMMARY=FAIL",
+  "(?i)iperf3: error",
 ]
-timeout = 300
+timeout = 600
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
 shell_cmd = "vm console 1"
 success_regex = ["Attached VM\\[1\\] console"]
+timeout = 60
 
 [[shell_check_steps]]
-shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=server"
+shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=server ip=10.0.2.15"
 shell_cmd = "\u0018h"
 success_regex = ["[Dd]etached VM\\[1\\] console"]
+timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
 shell_cmd = "vm console 2"
 success_regex = ["Attached VM\\[2\\] console"]
+timeout = 60
 
 [[shell_check_steps]]
-shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=tx"
-shell_cmd = "\u0018h"
-success_regex = ["[Dd]etached VM\\[2\\] console"]
-
-[[shell_check_steps]]
-shell_prefix = "axvisor:/$"
-shell_cmd = "vm console 1"
-success_regex = ["Attached VM\\[1\\] console"]
-
-[[shell_check_steps]]
+shell_prefix = "AXVISOR_VIRTIO_NET_BENCH_READY role=client ip=10.0.2.16"
+shell_cmd = "/usr/local/bin/axvisor-virtio-net-bench"
 success_regex = [
-  "(?m)^(?:\\[VM 1\\] )?AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=rx .*$",
+  "(?m)^(?:\\[VM 2\\] )?AXVISOR_IPERF3_SUMMARY=PASS mode=both duration_seconds=60 streams=1 forward_status=0 reverse_status=0\\s*$",
 ]
+timeout = 300

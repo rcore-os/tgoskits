@@ -173,6 +173,64 @@ class PerformanceReportTests(unittest.TestCase):
             ],
         )
 
+    def test_performance_report_renders_iperf3_guest_results(self):
+        log_text = "\n".join(
+            [
+                "AXVISOR_IPERF3_BEGIN direction=forward duration_seconds=60 streams=1",
+                "Server output:",
+                "[  5]   0.00-60.00   sec  1.00 GBytes   143 Mbits/sec  0 receiver",
+                "AXVISOR_IPERF3_RESULT=PASS direction=forward status=0 "
+                "duration_seconds=60 streams=1 throughput_gbps=0.14325 "
+                "sender=VM2 receiver=VM1",
+                "AXVISOR_IPERF3_RESULT=PASS direction=reverse status=0 "
+                "duration_seconds=60 streams=1 throughput_mbps=495 "
+                "sender=VM1 receiver=VM2",
+                "AXVISOR_IPERF3_RESULT=FAIL direction=probe status=1 "
+                "duration_seconds=60 streams=1 throughput_mbps=missing "
+                "sender=VM2 receiver=VM1",
+                "AXVISOR_IPERF3_SUMMARY=PASS mode=both duration_seconds=60 "
+                "streams=1 forward_status=0 reverse_status=0",
+            ]
+        )
+        report = ci_perf_report.render_report(
+            "test-axvisor-self-hosted-board-orangepi-5-plus-virtio-net-peer-performance",
+            "Board OrangePi 5 Plus · Inter-VM virtio-net performance",
+            log_text,
+        )
+
+        self.assertIn("#### Linux iperf3 inter-VM result", report)
+        self.assertIn(
+            "| status | direction | duration_seconds | streams | throughput_gbps | sender | receiver |",
+            report,
+        )
+        self.assertIn(
+            "| PASS | forward | 60 | 1 | 0.14325 | VM2 | VM1 |",
+            report,
+        )
+        self.assertIn(
+            "| PASS | reverse | 60 | 1 | 0.495 | VM1 | VM2 |",
+            report,
+        )
+        self.assertIn(
+            "| FAIL | probe | 60 | 1 |  | VM2 | VM1 |",
+            report,
+        )
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(log_text),
+            [
+                {
+                    "name": "virtio-net-iperf3/forward/throughput",
+                    "unit": "Gbps",
+                    "value": 0.14325,
+                },
+                {
+                    "name": "virtio-net-iperf3/reverse/throughput",
+                    "unit": "Gbps",
+                    "value": 0.495,
+                },
+            ],
+        )
+
     def test_performance_report_renders_starry_result_lines(self):
         log_text = "\n".join(
             [

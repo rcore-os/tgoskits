@@ -1,22 +1,30 @@
 [base]
 id = 1
-name = "arceos-virtio-net-bench-vm1"
+name = "linux-virtio-net-bench-vm1"
 guest_type = "virtualized"
 cpu_num = 1
-phys_cpu_ids = [0x100]
+phys_cpu_ids = [0x400]
 
 [kernel]
-entry_point = 0x8020_0000
-kernel_path = "${workspace}/target/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer.bin"
-kernel_load_addr = 0x8020_0000
-dtb_load_addr = 0x8000_0000
+entry_point = 0x4020_0000
+kernel_path = "${workspace}/target/axbuild/images/qemu-aarch64/linux/linux-qemu"
+kernel_load_addr = 0x4020_0000
+dtb_load_addr = 0x6000_0000
+ramdisk_path = "${workspace}/target/axbuild/virtio-net-perf/linux/initramfs-vm1.cpio.gz"
+ramdisk_load_addr = 0x7000_0000
+cmdline = "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x09000000 rdinit=/init devtmpfs.mount=1 net.ifnames=0 loglevel=7"
 memory_regions = [
-  [0x8000_0000, 0x2000_0000, 0x7, 0],
+  [0x4000_0000, 0x4000_0000, 0x7, 0],
 ]
 
 [devices]
 passthrough = []
 disabled = []
+
+[[devices.virtual]]
+id = "console0"
+model = "pl011-mmio"
+address = 0x09000000
 
 [[devices.virtual]]
 id = "virtnet0"

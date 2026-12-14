@@ -24,10 +24,14 @@ VIRTIO_NET_SAMPLE_PATTERN = re.compile(
 VIRTIO_NET_RESULT_PATTERN = re.compile(
     r"AXVISOR_VIRTIO_NET_BENCH_RESULT=(?P<status>\S+)\s*(?P<fields>.*)"
 )
+IPERF3_RESULT_PATTERN = re.compile(
+    r"AXVISOR_IPERF3_RESULT=(?P<status>\S+)\s*(?P<fields>.*)"
+)
 VIRTIO_NET_SAMPLE_FIELDS = frozenset(
     {"direction", "index", "bits", "elapsed", "throughput"}
 )
 VIRTIO_NET_RESULT_FIELDS = frozenset({"direction", "avg", "bits"})
+RESULT_SOURCE_FIELD = "_source"
 STARRY_SYSBENCH_PATTERN = re.compile(
     r"METRIC\s+(?P<case>\S+)\s+events_per_second\s+(?P<value>[-+]?\d+(?:\.\d+)?)"
 )
@@ -88,7 +92,7 @@ COLUMN_ORDER = (
     "timer_wakes",
     "checksum",
     "blocks_per_second",
-    "throughput_mbps",
+    "throughput_gbps",
     "median_mbps",
     "baseline",
     "threshold",
@@ -107,6 +111,19 @@ COLUMN_ORDER = (
 
 def parse_fields(text: str) -> dict[str, str]:
     return {match.group("key"): match.group("value") for match in FIELD_PATTERN.finditer(text)}
+
+
+def normalize_iperf3_throughput(fields: dict[str, str]) -> None:
+    """Normalize legacy Mbps results at the iperf3 parsing boundary."""
+    legacy_mbps = fields.pop("throughput_mbps", None)
+    if "throughput_gbps" in fields or legacy_mbps is None:
+        return
+    try:
+        mbps = float(legacy_mbps)
+    except ValueError:
+        return
+    if mbps == mbps and mbps not in (float("inf"), float("-inf")):
+        fields["throughput_gbps"] = str(mbps / 1000.0)
 
 
 def strip_line_prefixes(line: str) -> str:
@@ -171,6 +188,31 @@ def virtio_net_result_table(results: list[dict[str, str]]) -> str:
     return markdown_table("VirtIO-net inter-VM result", headers, rows)
 
 
+def virtio_net_iperf3_result_table(results: list[dict[str, str]]) -> str:
+    headers = [
+        "status",
+        "direction",
+        "duration_seconds",
+        "streams",
+        "throughput_gbps",
+        "sender",
+        "receiver",
+    ]
+    rows = [
+        [
+            result["status"],
+            result["direction"],
+            result.get("duration_seconds", ""),
+            result.get("streams", ""),
+            result.get("throughput_gbps", ""),
+            result.get("sender", ""),
+            result.get("receiver", ""),
+        ]
+        for result in results
+    ]
+    return markdown_table("Linux iperf3 inter-VM result", headers, rows)
+
+
 def ivshmem_case_table(cases: list[dict[str, str]], *, roundtrip: bool) -> str:
     if roundtrip:
         title = "IVSHMEM roundtrip per-case bandwidth"
@@ -203,6 +245,16 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
     starry_metrics = render_starry_benchmarks(log_text)
     roundtrip_cases = [case for case in ivshmem_cases if case.get("mode") == "roundtrip"]
     legacy_cases = [case for case in ivshmem_cases if "mode" not in case]
+    legacy_virtio_net_results = [
+        result
+        for result in virtio_net_results
+        if result.get(RESULT_SOURCE_FIELD) == "virtio-net-peer"
+    ]
+    iperf3_results = [
+        result
+        for result in virtio_net_results
+        if result.get(RESULT_SOURCE_FIELD) == "iperf3"
+    ]
 
     sections = [
         section
@@ -231,8 +283,11 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
             virtio_net_sample_table(virtio_net_samples)
             if virtio_net_samples
             else "",
-            virtio_net_result_table(virtio_net_results)
-            if virtio_net_results
+            virtio_net_result_table(legacy_virtio_net_results)
+            if legacy_virtio_net_results
+            else "",
+            virtio_net_iperf3_result_table(iperf3_results)
+            if iperf3_results
             else "",
         )
         if section
@@ -297,6 +352,14 @@ def parse_log(log_text: str) -> tuple[
             fields = {"status": match.group("status")}
             fields.update(parse_fields(match.group("fields")))
             if VIRTIO_NET_RESULT_FIELDS.issubset(fields):
+                fields[RESULT_SOURCE_FIELD] = "virtio-net-peer"
+                virtio_net_results.append(fields)
+        if match := IPERF3_RESULT_PATTERN.search(line):
+            fields = parse_fields(match.group("fields"))
+            fields["status"] = match.group("status")
+            if "direction" in fields:
+                normalize_iperf3_throughput(fields)
+                fields[RESULT_SOURCE_FIELD] = "iperf3"
                 virtio_net_results.append(fields)
     return (
         vcpu_samples,
@@ -375,11 +438,19 @@ def render_benchmarks(log_text: str) -> list[dict[str, object]]:
             }
         )
     for result in virtio_net_results:
-        if (
-            result.get("status") == "PASS"
-            and "direction" in result
-            and "avg" in result
-        ):
+        if result.get("status") != "PASS" or "direction" not in result:
+            continue
+        if result.get(RESULT_SOURCE_FIELD) == "iperf3":
+            if "throughput_gbps" not in result:
+                continue
+            benchmarks.append(
+                {
+                    "name": f"virtio-net-iperf3/{result['direction']}/throughput",
+                    "unit": "Gbps",
+                    "value": float(result["throughput_gbps"]),
+                }
+            )
+        elif result.get(RESULT_SOURCE_FIELD) == "virtio-net-peer" and "avg" in result:
             benchmarks.append(
                 {
                     "name": f"virtio-net-peer/{result['direction']}/throughput",
