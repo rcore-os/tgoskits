@@ -30,7 +30,9 @@
 //! segments, so its critical section grows with the requested byte count; a
 //! full buffer accepts nothing and a contended hard-IRQ send accepts nothing.
 //! The hard-IRQ send path never allocates; a task-context wait lazily
-//! allocates its wait registration on first use.
+//! allocates its fixed wait registration on first use, then reuses it across
+//! rechecks by parking directly on the scheduler without building a task
+//! wait queue.
 //!
 //! [`RawSpinLock`]: crate::sync::RawSpinLock
 
@@ -454,7 +456,8 @@ impl StreamConsumer {
             self.core.probe.publish_window_gate();
             // Park no later than the next bounded recheck point so a lost
             // cross-CPU direct wake cannot hide committed bytes; the caller's
-            // deadline is never extended.
+            // deadline is never extended. The wait parks directly on the
+            // scheduler and allocates no waiter storage per recheck.
             let park_deadline = self.core.receive_park_deadline(deadline);
             waiter
                 .irq

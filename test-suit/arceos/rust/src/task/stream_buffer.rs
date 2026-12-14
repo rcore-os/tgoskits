@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ax_alloc::alloc_audit::AllocAuditScope;
+use ax_alloc::alloc_audit::{AllocAuditScope, AllocAuditWindow};
 use ax_std::os::arceos::{
     api::time::ax_monotonic_time,
     sync::{
@@ -96,6 +96,7 @@ pub fn run() -> crate::TestResult {
     irq_busy_outcome()?;
     publish_registration_race()?;
     lost_doorbell_recovery()?;
+    idle_wait_allocates_no_waiter_storage()?;
     rewait_after_timeout()?;
     blocking_entries_reject_hard_irq_context()?;
     retire_outlives_in_flight_notifier()?;
@@ -869,6 +870,71 @@ fn lost_doorbell_recovery() -> crate::TestResult {
     );
     assert_eq!(worker.join().map_err(|_| "receiver must exit cleanly")?, 0);
     println!("task_stream_buffer: lost doorbell recovery OK");
+    Ok(())
+}
+
+/// Empty idle waits keep rechecking for lost doorbells without rebuilding
+/// waiter storage: the number of heap allocations does not grow with the
+/// duration spent waiting.
+fn idle_wait_allocates_no_waiter_storage() -> crate::TestResult {
+    const WARMUP: Duration = Duration::from_millis(30);
+    const SHORT_WAIT: Duration = Duration::from_millis(80);
+    const LONG_WAIT: Duration = Duration::from_millis(240);
+    static SHORT_ALLOCATIONS: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static LONG_ALLOCATIONS: AtomicUsize = AtomicUsize::new(usize::MAX);
+    SHORT_ALLOCATIONS.store(usize::MAX, Ordering::Release);
+    LONG_ALLOCATIONS.store(usize::MAX, Ordering::Release);
+
+    let old_affinity = pin_current_to(0);
+    let stream = StreamBuffer::new(8, 4).map_err(|_| "capacity 8 stream must construct")?;
+    // Keep the producer endpoint alive on the test task so every empty wait
+    // is an open, idle wait rather than a closed-stream completion.
+    let (_producer, consumer) = stream.into_endpoints();
+    let worker = ax_std::os::arceos::thread::builder(String::from("stream-idle-alloc-recv"))
+        .affinity(single_cpu(1))
+        .spawn(move || {
+            let mut consumer = consumer;
+            let mut out = [0u8; 8];
+            // First blocking receive lazily initializes the fixed wait
+            // registration and is excluded from the measured windows.
+            assert!(matches!(
+                consumer.recv_timeout(&mut out, WARMUP),
+                Err(StreamRecvError::Timeout)
+            ));
+            let short_window = AllocAuditWindow::enter();
+            assert!(matches!(
+                consumer.recv_timeout(&mut out, SHORT_WAIT),
+                Err(StreamRecvError::Timeout)
+            ));
+            SHORT_ALLOCATIONS.store(short_window.finish(), Ordering::Release);
+            let long_window = AllocAuditWindow::enter();
+            assert!(matches!(
+                consumer.recv_timeout(&mut out, LONG_WAIT),
+                Err(StreamRecvError::Timeout)
+            ));
+            LONG_ALLOCATIONS.store(long_window.finish(), Ordering::Release);
+        })
+        .map_err(|_| "failed to spawn the idle-wait receiver")?;
+    wait_until(
+        || {
+            SHORT_ALLOCATIONS.load(Ordering::Acquire) != usize::MAX
+                && LONG_ALLOCATIONS.load(Ordering::Acquire) != usize::MAX
+        },
+        "idle wait windows did not finish",
+    )?;
+    assert_eq!(worker.join().map_err(|_| "receiver must exit cleanly")?, 0);
+    assert_eq!(
+        SHORT_ALLOCATIONS.load(Ordering::Acquire),
+        0,
+        "idle rechecks must not allocate waiter storage"
+    );
+    assert_eq!(
+        LONG_ALLOCATIONS.load(Ordering::Acquire),
+        0,
+        "longer idle waits must not add allocation per recheck"
+    );
+    set_current_thread_affinity(old_affinity).expect("test task affinity must be restored");
+    println!("task_stream_buffer: idle wait allocation-free OK");
     Ok(())
 }
 
