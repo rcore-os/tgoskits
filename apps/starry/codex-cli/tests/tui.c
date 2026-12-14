@@ -1,0 +1,307 @@
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pty.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <utmp.h>
+
+#ifndef TURN_MS
+#define TURN_MS 45000
+#endif
+
+static volatile sig_atomic_t interrupted;
+static int master;
+static char transcript[1024 * 1024], text[sizeof(transcript) + 1];
+static size_t used, printed;
+static int64_t deadline;
+
+static void request_stop(int sig)
+{
+    interrupted = sig;
+}
+
+static int64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* All I/O in one turn shares the same deadline, including terminal replies. */
+static int ready(short events)
+{
+    struct pollfd p = {.fd = master, .events = events};
+    int64_t left = deadline - now_ms();
+    if (interrupted || left <= 0)
+        return -1;
+    int n = poll(&p, 1, left < 50 ? (int)left : 50);
+    if (n < 0 && errno == EINTR)
+        return 0;
+    if (interrupted || now_ms() >= deadline || n < 0 || (n && !(p.revents & events)))
+        return -1;
+    return n;
+}
+
+static int send_keys(const char *keys)
+{
+    size_t remaining = strlen(keys);
+    while (remaining) {
+        int r = ready(POLLOUT);
+        if (r < 0)
+            return -1;
+        if (!r)
+            continue;
+        ssize_t n = write(master, keys, remaining);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN))
+            continue;
+        if (n <= 0)
+            return -1;
+        keys += n;
+        remaining -= (size_t)n;
+    }
+    return 0;
+}
+
+/* Keep parser state across reads, but never reuse output from an earlier turn. */
+static size_t turn_start, text_start;
+static const char *expected_osc;
+static int notified;
+
+static void begin_step(const char *notification, int budget)
+{
+    deadline = now_ms() + budget;
+    turn_start = used;
+    text_start = printed;
+    expected_osc = notification;
+    notified = 0;
+}
+
+static int drain_terminal(void)
+{
+    static enum { PLAIN, ESCAPE, OSC, OSC_ESCAPE } state;
+    static size_t start;
+    int r = ready(POLLIN);
+    if (r <= 0)
+        return r;
+    ssize_t n = read(master, transcript + used, sizeof(transcript) - used);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN))
+        return 0;
+    if (n <= 0)
+        return -1;
+    size_t end = used + (size_t)n;
+    for (; used < end; ++used) {
+        char c = transcript[used];
+        if (state == OSC || state == OSC_ESCAPE) {
+            /* OSC ends at BEL or ST (ESC followed by backslash). */
+            if (c == '\a' || (state == OSC_ESCAPE && c == '\\')) {
+                size_t len = used - start - 2 - (c != '\a');
+                if (expected_osc && start >= turn_start && len == strlen(expected_osc) &&
+                    !memcmp(transcript + start + 2, expected_osc, len))
+                    notified = 1;
+                state = PLAIN;
+            } else {
+                state = c == '\033' ? OSC_ESCAPE : OSC;
+            }
+            continue;
+        }
+        if (state == ESCAPE && c == ']') {
+            start = used - 1;
+            state = OSC;
+            continue;
+        }
+        if (state == ESCAPE)
+            text[printed++] = '\033';
+        state = c == '\033' ? ESCAPE : PLAIN;
+        if (state == PLAIN)
+            text[printed++] = c;
+        /* A bare PTY needs an explicit reply to the cursor position query. */
+        if (c == 'n' && printed >= 4 && !memcmp(text + printed - 4, "\033[6n", 4)
+            && send_keys("\033[1;1R"))
+            return -1;
+    }
+    return 0;
+}
+
+static int wait_for(const char *marker)
+{
+    while (!interrupted && now_ms() < deadline) {
+        if (memmem(text + text_start, printed - text_start, marker, strlen(marker)) &&
+            (!expected_osc || notified))
+            return 0;
+        if (drain_terminal())
+            break;
+    }
+    fprintf(stderr, "PTY step failed: expected %s, notification=%d, signal=%d\n",
+            marker, notified, (int)interrupted);
+    return -1;
+}
+
+static int run_turn(const char *prompt, const char *reply, const char *notification)
+{
+    begin_step(notification, TURN_MS);
+    if (send_keys("\033[200~") || send_keys(prompt) || send_keys("\033[201~\r"))
+        return -1;
+    return wait_for(reply);
+}
+
+static int termios_equal(const struct termios *a, const struct termios *b)
+{
+    return a->c_iflag == b->c_iflag && a->c_oflag == b->c_oflag &&
+           a->c_cflag == b->c_cflag && a->c_lflag == b->c_lflag &&
+           !memcmp(a->c_cc, b->c_cc, NCCS) &&
+           cfgetispeed(a) == cfgetispeed(b) && cfgetospeed(a) == cfgetospeed(b);
+}
+
+/* After the leader exits, only our adopted children may still need a signal.
+ * A zero WNOHANG result proves parentage and pins that PID until we reap it. */
+static void signal_adopted(int sig, int64_t until)
+{
+    DIR *proc = opendir("/proc");
+    if (!proc)
+        return;
+    struct dirent *entry;
+    while (now_ms() < until && (entry = readdir(proc))) {
+        pid_t pid = atoi(entry->d_name);
+        if (pid > 0 && waitpid(pid, NULL, WNOHANG) == 0)
+            kill(pid, sig);
+    }
+    closedir(proc);
+}
+
+static int cleanup(pid_t leader)
+{
+    /* Continue cleanup even on repeated TERM/INT, within fixed phase limits. */
+    for (int phase = 0; phase < 2; ++phase) {
+        int sig = phase ? SIGKILL : SIGTERM;
+        int64_t until = now_ms() + (phase ? 2000 : 1000);
+        if (leader > 0) {
+            kill(-leader, sig);
+            kill(leader, sig); /* May still be between fork and login_tty. */
+        }
+        while (now_ms() < until) {
+            pid_t pid = waitpid(-1, NULL, WNOHANG);
+            if (pid < 0) {
+                if (errno == EINTR)
+                    continue;
+                if (errno == ECHILD)
+                    return 0;
+                perror("reap PTY session");
+                return -1;
+            }
+            if (pid > 0) {
+                if (pid == leader)
+                    leader = 0;
+                continue;
+            }
+            if (!leader)
+                signal_adopted(sig, until);
+            poll(NULL, 0, 20);
+        }
+    }
+    fputs("Timed out reaping PTY session\n", stderr);
+    return -1;
+}
+
+static int finish(pid_t *child, int slave, const struct termios *before)
+{
+    struct termios after = {0};
+    begin_step(NULL, 30000);
+    if (send_keys("/exit") || wait_for("exit Codex") || send_keys("\r"))
+        return -1;
+    while (!interrupted && now_ms() < deadline) {
+        int status;
+        pid_t done = waitpid(*child, &status, WNOHANG);
+        if (done == *child) {
+            *child = 0;
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "Codex exit failed (status=%d)\n", status);
+                return -1;
+            }
+            if (tcgetattr(slave, &after) || !termios_equal(before, &after)) {
+                fputs("Codex did not restore terminal attributes\n", stderr);
+                return -1;
+            }
+            return 0;
+        }
+        if (done < 0 && errno != EINTR) {
+            perror("wait for Codex exit");
+            return -1;
+        }
+        if (drain_terminal())
+            break;
+    }
+    fputs("Codex exit interrupted or timed out\n", stderr);
+    return -1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        fputs("Usage: codex-tui-drive CODEX_BINARY\n", stderr);
+        return 2;
+    }
+    struct winsize size = {.ws_row = 40, .ws_col = 120};
+    /* TCGETS can leave the unused tail of libc's c_cc array untouched. */
+    struct termios before = {0};
+    int slave;
+    struct sigaction action = {.sa_handler = request_stop};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL) ||
+        prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) ||
+        openpty(&master, &slave, NULL, NULL, &size) || tcgetattr(slave, &before) ||
+        fcntl(master, F_SETFL, O_NONBLOCK) < 0) {
+        perror("prepare PTY");
+        return 1;
+    }
+    pid_t child = fork();
+    if (child < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (child == 0) {
+        action.sa_handler = SIG_DFL;
+        close(master);
+        if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL) ||
+            login_tty(slave)) {
+            perror("start PTY session");
+            _exit(1);
+        }
+        execl(argv[1], argv[1], "--dangerously-bypass-approvals-and-sandbox", (char *)NULL);
+        perror("exec Codex");
+        _exit(127);
+    }
+
+    begin_step(NULL, TURN_MS);
+    /* Simulate lost focus so Codex reports completed turns via OSC 9. */
+    int failed = wait_for("OpenAI Codex") || wait_for("gpt-5.4 default") ||
+                 send_keys("\033[O") ||
+                 run_turn("Codex fixture first turn", "FixtureReplyOne", "9;FixtureReplyOne") ||
+                 run_turn("Codex fixture second turn", "FixtureReplyTwo", "9;FixtureReplyTwo") ||
+                 finish(&child, slave, &before);
+    if (cleanup(child))
+        failed = 1;
+    close(slave);
+    close(master);
+    FILE *log = fopen("../tui.log", "wb");
+    if (log) {
+        fwrite(transcript, 1, used, log);
+        fclose(log);
+    }
+    if (failed || interrupted) {
+        fprintf(stderr, "Codex PTY failed (signal=%d)\n", (int)interrupted);
+        fwrite(transcript, 1, used, stderr);
+        return 1;
+    }
+    return 0;
+}
