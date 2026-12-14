@@ -1136,6 +1136,7 @@ impl DeviceRef {
         &self.inner.access
     }
 
+    #[cfg(test)]
     fn start(device: RdifBlockDevice) -> Result<Arc<Self>, BlkError> {
         Self::start_with_retention(device).map_err(|failure| failure.error)
     }
@@ -1257,7 +1258,7 @@ impl DeviceRef {
         };
         if state == ControllerState::Ready && handle.inner.hctxs.lock_irqsave().is_empty() {
             let inner = Arc::clone(&handle.inner);
-            handle.inner.shutdown();
+            handle.shutdown();
             drop(handle);
             return Err(StartFailure {
                 error: BlkError::Other("controller reported ready without an I/O hardware queue"),
@@ -1266,7 +1267,7 @@ impl DeviceRef {
         }
         if state == ControllerState::Ready && !handle.inner.mark_ready() {
             let inner = Arc::clone(&handle.inner);
-            handle.inner.shutdown();
+            handle.shutdown();
             drop(handle);
             return Err(StartFailure {
                 error: BlkError::Io,
