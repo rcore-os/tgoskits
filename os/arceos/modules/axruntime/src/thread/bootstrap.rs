@@ -256,7 +256,11 @@ fn initialize_current_cpu(cpu_id: usize) -> Result<ThreadId, TaskError> {
     }
     #[cfg(feature = "uspace")]
     {
-        let kernel_root = if cfg!(any(target_arch = "x86_64", target_arch = "riscv64")) {
+        let kernel_root = if cfg!(any(
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "riscv32"
+        )) {
             ax_cpu::mmu::read_kernel_page_table().as_usize()
         } else {
             0

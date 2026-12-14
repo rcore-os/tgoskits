@@ -653,7 +653,11 @@ fn runtime_address_space(
 
 #[cfg(feature = "uspace")]
 fn offline_kernel_root() -> usize {
-    if cfg!(any(target_arch = "x86_64", target_arch = "riscv64")) {
+    if cfg!(any(
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "riscv32"
+    )) {
         // SAFETY: CPU offline holds IRQ exclusion, and bring-up published the
         // immutable root before the CPU became scheduler-visible.
         unsafe { with_current_cpu_pin(super::bootstrap::offline_kernel_root) }

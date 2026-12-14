@@ -11,9 +11,9 @@ use sbi_rt::HartMask;
 use super::aia::AplicController;
 use super::plic::RiscvPlicIrqHandler;
 use crate::{
-    irq::{HwIrq, IrqDomainId, IrqError, IrqId},
+    irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqDomainId, IrqError, IrqId},
     irq_routing::{
-        RISCV_S_SOFT_IRQ, RISCV_S_TIMER_IRQ, RiscvTrapIrq, classify_riscv_trap,
+        RISCV_S_SOFT_CAUSE, RISCV_S_SOFT_IRQ, RISCV_S_TIMER_IRQ, RiscvTrapIrq, classify_riscv_trap,
         publish_riscv_external_backend, riscv_cpu_local_irq_from_raw,
     },
 };
@@ -123,6 +123,22 @@ impl Drop for ActiveIrq {
     }
 }
 
+#[cfg(target_arch = "riscv32")]
+pub(super) fn clic_soft_active() -> ActiveIrq {
+    ActiveIrq {
+        id: IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(RISCV_S_SOFT_CAUSE as u32)),
+        completion: Completion::None,
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+pub(super) fn clic_external_irq(input: usize) -> ActiveIrq {
+    ActiveIrq {
+        id: IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(input as u32)),
+        completion: Completion::None,
+    }
+}
+
 pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
     match classify_riscv_trap(raw) {
         RiscvTrapIrq::Timer => Some(ActiveIrq {
@@ -173,7 +189,9 @@ pub(super) fn local_irq_set_enable(raw: usize, enable: bool) -> Result<(), IrqEr
     if super::clic::is_active() {
         let input = match raw {
             RISCV_S_TIMER_IRQ => ax_cpu::boot::CLIC_TIMER_INPUT,
-            RISCV_S_SOFT_IRQ => ax_cpu::boot::CLIC_SOFT_INPUT,
+            // Local input 1 does not arbitrate on the ESP32-S31 revision;
+            // self-IPIs use external input 16 with software-set edge pending.
+            RISCV_S_SOFT_IRQ => 16,
             other => {
                 warn!("unsupported CLIC-routed local IRQ {other:#x}");
                 return Err(IrqError::InvalidIrq);
@@ -206,6 +224,15 @@ pub(super) fn local_irq_set_enable(raw: usize, enable: bool) -> Result<(), IrqEr
 }
 
 pub(super) fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
+    #[cfg(target_arch = "riscv32")]
+    if super::clic::is_active() {
+        let current = crate::cpu::current_cpu_idx().ok_or(IrqError::InvalidCpu)?;
+        if cpu_id != current {
+            return Err(IrqError::Unsupported);
+        }
+        ax_cpu::barrier::data_fence();
+        return super::clic::raise_ipi();
+    }
     let hart_id = someboot::smp::cpu_idx_to_id(cpu_id).ok_or(IrqError::InvalidCpu)?;
     // An SBI IPI is only a doorbell. Complete the shared-memory publication
     // before entering firmware, whose later MMIO/IMSIC operation may otherwise

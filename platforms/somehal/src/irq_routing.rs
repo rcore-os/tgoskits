@@ -408,6 +408,10 @@ mod tests {
             RiscvTrapIrq::UnknownInterrupt { cause: 3 }
         );
         assert_eq!(
+            riscv_cpu_local_irq_from_raw(RISCV_INTERRUPT_BIT | (1 << 16) | 1),
+            Some(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(1)))
+        );
+        assert_eq!(
             classify_riscv_trap(RISCV_INTERRUPT_BIT | (7 << 16) | 5),
             RiscvTrapIrq::Timer
         );
