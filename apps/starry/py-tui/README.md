@@ -140,9 +140,11 @@ PYTHONPATH="$work/lib" python3 -S "$work/PostingCarpet.py"
 ```
 
 分页请求 [list-users](assets/posting-collection/users/list-users.posting.yaml) 的 `url` 为 `http://api.local/users`，`page=1` 和 `limit=20` 单独保存在 YAML 的 `params` 中。
-Posting 2.10.0 的 `load_request_model()` 分别填充地址栏和参数表。[send_loopback()](python/PostingCarpet.py) 用回环端口和原路径 `/users` 重建地址栏 URL，参数表保持不变。
-发送时，`build_request_model()` 读取参数表，`RequestModel.to_httpx()` 通过 `httpx.QueryParams` 将启用的参数交给 HTTPX。
-`send_loopback()` 的 `target` 只用于断言和诊断。把预期查询串直接写入地址栏可能掩盖参数表中的数据丢失。
+Posting 2.10.0 的 [`load_request_model()`](https://github.com/darrenburns/posting/blob/2.10.0/src/posting/app.py#L999-L1016) 分别填充地址栏和参数表。
+[`send_loopback()`](python/PostingCarpet.py) 只把地址栏的主机和端口替换为回环监听地址，保留原有路径、查询串和片段，不修改参数表。
+发送时，[`build_request_model()`](https://github.com/darrenburns/posting/blob/2.10.0/src/posting/app.py#L930-L938) 读取参数表，[`RequestModel.to_httpx()`](https://github.com/darrenburns/posting/blob/2.10.0/src/posting/collection.py#L269-L281) 将启用的参数交给 HTTPX。
+即使参数表为空，Posting 也会传入 `params`。[HTTPX 0.28.1](https://github.com/encode/httpx/blob/0.28.1/httpx/_urls.py#L107-L114) 会用它替换 URL 的查询串，因此分页参数应配置在参数表中。
+`expected_target` 只用于核对服务端收到的请求目标和输出诊断信息，不参与构造请求。
 
 要验证分页断言，可在上述命令通过后，仅从临时副本 `$work/posting-collection/users/list-users.posting.yaml` 中删除 `params` 及其两个条目，再执行最后一条命令。
 此时两次请求的目标都变为 `/users`，应出现两条 `request line` 失败记录，进程以状态码 1 退出且不输出 `POSTING_DONE`。

@@ -40,7 +40,7 @@ import socket
 import sys
 import tempfile
 from http import HTTPStatus
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 # --- isolate posting's on-disk state BEFORE importing it: a fresh empty XDG tree + a deterministic
 # --- user@host header make the run fully repeatable and identical on every build host / arch. ---
@@ -247,15 +247,20 @@ async def serve_once(listener, status, reply):
         return request, body
 
 
-async def send_loopback(app, pilot, url, method, target, status, reply, *, retry=False):
+async def send_loopback(app, pilot, url, method, expected_target, status, reply, *, retry=False):
     """Send via Posting, optionally retrying a disconnect at the same URL."""
-    label = f"{method} {target}"
+    label = f"{method} {expected_target}"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.setblocking(False)
         listener.listen(1)
         port = listener.getsockname()[1]
-        url.value = f"http://127.0.0.1:{port}{urlsplit(url.value).path}"
+        # Only redirect the authority. Posting passes the Params table to HTTPX
+        # separately, so keep the expected request target out of the URL input.
+        original = urlsplit(url.value)
+        url.value = urlunsplit(
+            (original.scheme, f"127.0.0.1:{port}", original.path, original.query, original.fragment)
+        )
         url.focus()
         await settle(pilot)
 
@@ -270,7 +275,8 @@ async def send_loopback(app, pilot, url, method, target, status, reply, *, retry
             except TimeoutError as exc:
                 raise TimeoutError(f"Posting timed out sending {label}") from exc
             request, body = exchange.result()
-            eq((request.method, request.target), (method.encode(), target.encode()), f"{label}: request line")
+            eq((request.method, request.target), (method.encode(), expected_target.encode()),
+               f"{label}: request line")
             await settle(pilot)
             return dict(request.headers), body
 
