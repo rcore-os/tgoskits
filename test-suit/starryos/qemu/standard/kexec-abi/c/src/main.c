@@ -202,6 +202,17 @@ static void exit_owned_pid_namespace(void)
     _exit(reboot_kexec() == -1 && errno == EINVAL ? 0 : 2);
 }
 
+static void exit_descendant_user_namespace(void)
+{
+    if (getpid() != 1 || effective_cap(CAP_SYS_BOOT) != 1)
+        _exit(1);
+    if (syscall(SYS_unshare, CLONE_NEWUSER) != 0)
+        _exit(2);
+    if (effective_cap(CAP_SYS_BOOT) != 1)
+        _exit(3);
+    _exit(reboot_kexec() == -1 && errno == EPERM ? 0 : 4);
+}
+
 static void check_namespace_child(long child, const char *msg)
 {
     int status;
@@ -249,6 +260,24 @@ static void check_namespace_owners(void)
         _exit(failed != 0);
     }
     check_namespace_child(child, "wait for the combined unshare checks");
+
+    child = fork();
+    if (child == 0) {
+        if (syscall(SYS_unshare, CLONE_NEWUSER) != 0 ||
+            write_file("/proc/self/uid_map", "0 0 1") != 0 ||
+            syscall(SYS_unshare, CLONE_NEWPID) != 0)
+            _exit(1);
+        pid_t pid1 = fork();
+        if (pid1 == 0)
+            exit_descendant_user_namespace();
+        int status;
+        if (pid1 <= 0 || waitpid(pid1, &status, 0) != pid1 ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            _exit(2);
+        _exit(0);
+    }
+    check_namespace_child(
+        child, "descendant user namespace cannot reboot owner PID namespace");
 }
 
 int main(int argc, char **argv)
