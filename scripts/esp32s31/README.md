@@ -109,3 +109,34 @@ $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后�
 - `linux.size`：4096 字节，末 12 字节为 `{0x455A4953, image_size, crc32}`。
 
 清单必须最后写入 `linux` 分区末扇区；写入地址打印在脚本输出中。
+
+## ext2 根文件系统（flash 窗口）
+
+板级 Starry 从 ESP-Hosted 的 flash 窗口只读挂载 `rootfs` 分区中的 ext2：
+
+- 板级 DTB 增加 `espressif,esp32s31-flash` 节点；`ax-driver` 在 FDT 探测时读取
+  `0x2f050000` 的共享块，校验 magic、窗口地址/大小与 ext2 superblock magic；
+- 块设备声明为只读，root 通过 `/chosen/bootargs = "ro"` 只读挂载；
+- 窗口或 ext2 校验失败时返回 `NotMatch`，继续使用内置 initramfs root，不会 panic。
+
+生成 rootfs：
+
+```bash
+# 从原厂 squashfs / 整片 flash 提取 busybox 与 libc
+./scripts/esp32s31/extract-userland.sh rootfs.squashfs 0 out/userland
+# 或从整片镜像的 rootfs 分区（本仓库布局为 0x710000）提取
+./scripts/esp32s31/extract-userland.sh flash.bin 0x710000 out/userland
+
+./scripts/esp32s31/make-ext2-rootfs.sh out/userland out/rootfs.ext2 0x200000
+```
+
+依赖 `unsquashfs`（squashfs-tools）、`mke2fs/e2fsck`（e2fsprogs）与 `fakeroot`。
+镜像默认 2 MiB，最大 8 MiB；文件属主在 `fakeroot` 下置为 root。
+
+烧写 rootfs 分区：
+
+```bash
+espflash write-bin -c esp32s31 -p PORT -B 921600 0x710000 out/rootfs.ext2
+```
+
+不需要重新烧写内核；`/dev/console` 仍由 UART0 `ttyS0` 提供。

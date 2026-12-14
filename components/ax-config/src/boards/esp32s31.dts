@@ -23,9 +23,17 @@
         serial0 = &uart0;
     };
 
+    chosen {
+        bootargs = "ro";
+    };
+
     memory@50000000 {
         device_type = "memory";
         reg = <0x50000000 0x00e78000>;
+    };
+
+    flash-window {
+        compatible = "espressif,esp32s31-flash";
     };
 
     uart0: serial@2038a000 {
