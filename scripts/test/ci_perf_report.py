@@ -30,6 +30,31 @@ IPERF3_RESULT_PATTERN = re.compile(
 IPERF3_MATRIX_PATTERN = re.compile(
     r"^AXVISOR_IPERF3_MATRIX=(?P<status>\S+)\s+pairs=(?P<pairs>\S+)\s*$"
 )
+CPUFREQ_FIXED_PATTERN = re.compile(
+    r"^AXVISOR_CPUFREQ_FIXED\s+(?P<fields>.+)$"
+)
+CPUFREQ_SET_PATTERN = re.compile(
+    r"^AXVISOR_CPUFREQ_SET=(?P<status>\S+)\s+(?P<fields>.+)$"
+)
+CPUFREQ_STATUS_READBACK_PATTERN = re.compile(
+    r"^AXVISOR_CPUFREQ_STATUS\s+(?P<fields>.+)$"
+)
+CPUFREQ_STATUS_PATTERN = re.compile(
+    r"^AXVISOR_CPUFREQ_STATUS=(?P<status>\S+)\s+(?P<fields>.+)$"
+)
+CPUFREQ_EVIDENCE_PATTERN = re.compile(
+    r"^AXVISOR_CPUFREQ_(?:FIXED|SET|STATUS)(?:\s|=)"
+)
+SHELL_ECHO_PATTERN = re.compile(r"^axvisor:.*(?:\$|#)\s")
+CPUFREQ_RUNTIME_WARNING_PATTERNS = (
+    re.compile(r"cpufreq: hardware limit refresh failed:"),
+    re.compile(r"cpufreq: domain \d+ policy update failed:"),
+    re.compile(
+        r"cpufreq: domain .* fixed request \d+ Hz constrained to \d+ Hz by "
+    ),
+)
+A76_CPUFREQ_DOMAINS = ("1", "2")
+CPUFREQ_READBACK_SOURCE = "runtime-current-opp"
 IPERF3_DEFAULT_PAIR = "linux-linux"
 VIRTIO_NET_SAMPLE_FIELDS = frozenset(
     {"direction", "index", "bits", "elapsed", "throughput"}
@@ -195,6 +220,109 @@ def strip_line_prefixes(line: str) -> str:
     return line.strip()
 
 
+def validate_a76_nominal(
+    events: list[dict[str, str | int]],
+    warning_lines: list[int],
+    result_lines: list[int],
+    gate_lines: list[int],
+    saw_cpufreq: bool,
+) -> tuple[str | None, list[str]]:
+    """Validate the optional A76 checkpoint from already parsed serial fields."""
+    if not saw_cpufreq:
+        return None, []
+
+    problems = []
+    if warning_lines:
+        lines = ",".join(str(line) for line in warning_lines)
+        problems.append(f"A76 cpufreq runtime warning at lines {lines}")
+
+    by_kind = {
+        kind: [event for event in events if event["kind"] == kind]
+        for kind in ("set", "status", "fixed", "status_readback")
+    }
+    for kind, expected in {
+        "set": 1,
+        "status": 1,
+        "fixed": 2,
+        "status_readback": 2,
+    }.items():
+        if len(by_kind[kind]) != expected:
+            problems.append(f"A76 cpufreq {kind} events are incomplete or duplicated")
+
+    for event in by_kind["set"] + by_kind["status"]:
+        if (
+            event.get("marker_status") != "PASS"
+            or tuple(str(event.get("domains", "")).split(","))
+            != A76_CPUFREQ_DOMAINS
+        ):
+            problems.append(
+                f"A76 cpufreq {event['kind']} marker at line {event['line']} disagrees"
+            )
+
+    for kind in ("fixed", "status_readback"):
+        domains = tuple(
+            sorted(str(event.get("domain", "")) for event in by_kind[kind])
+        )
+        if domains != A76_CPUFREQ_DOMAINS:
+            problems.append(f"A76 cpufreq {kind} domains disagree")
+
+    nominal_values = {
+        str(event["nominal_hz"]) for event in events if "nominal_hz" in event
+    }
+    if len(nominal_values) != 1:
+        problems.append("A76 cpufreq nominal values disagree or are missing")
+    nominal_hz = next(iter(nominal_values), None)
+
+    for event in events:
+        kind = event["kind"]
+        if event.get("nominal_hz") != nominal_hz:
+            problems.append(
+                f"A76 cpufreq {kind} nominal at line {event['line']} disagrees"
+            )
+        if kind in ("fixed", "status_readback") and (
+            event.get("readback_hz") != nominal_hz
+            or event.get("readback_source") != CPUFREQ_READBACK_SOURCE
+        ):
+            problems.append(
+                f"A76 cpufreq {kind} read-back at line {event['line']} disagrees"
+            )
+        if kind == "status_readback" and event.get("match") != "true":
+            problems.append(
+                f"A76 cpufreq status read-back at line {event['line']} did not match"
+            )
+
+    set_marker = by_kind["set"][0] if by_kind["set"] else None
+    status_marker = by_kind["status"][0] if by_kind["status"] else None
+    if set_marker is not None and any(
+        event["line"] >= set_marker["line"] for event in by_kind["fixed"]
+    ):
+        problems.append("A76 cpufreq fixed read-back follows its set marker")
+    if status_marker is not None and any(
+        event["line"] >= status_marker["line"]
+        for event in by_kind["status_readback"]
+    ):
+        problems.append("A76 cpufreq status read-back follows its status marker")
+    if result_lines:
+        first_result = min(result_lines)
+        last_result = max(result_lines)
+        if set_marker is not None and set_marker["line"] >= first_result:
+            problems.append("A76 cpufreq set marker is not before the first result")
+        if any(event["line"] >= first_result for event in by_kind["fixed"]):
+            problems.append("A76 cpufreq fixed read-back is not before the first result")
+        if status_marker is not None and status_marker["line"] <= last_result:
+            problems.append("A76 cpufreq status marker is not after the last result")
+        if any(event["line"] <= last_result for event in by_kind["status_readback"]):
+            problems.append("A76 cpufreq status read-back is not after the last result")
+    if gate_lines:
+        first_gate = min(gate_lines)
+        if status_marker is not None and status_marker["line"] >= first_gate:
+            problems.append("A76 cpufreq status marker is not before the final matrix")
+        if any(event["line"] >= first_gate for event in by_kind["status_readback"]):
+            problems.append("A76 cpufreq status read-back is not before the final matrix")
+
+    return nominal_hz, problems
+
+
 def markdown_table(title: str, headers: list[str], rows: list[list[str]]) -> str:
     lines = [
         f"#### {title}",
@@ -287,9 +415,9 @@ def virtio_net_iperf3_result_table(results: list[dict[str, str]]) -> str:
     return markdown_table(title, headers, rows)
 
 
-def iperf3_matrix_rows(
+def analyze_iperf3_matrix(
     log_text: str,
-) -> tuple[list[dict[str, str]], list[str]]:
+) -> tuple[list[dict[str, str]], list[str], str | None]:
     """Build a four-pair receiver table only from one complete final result.
 
     Board command echoes can contain the same marker text as real output, so
@@ -300,8 +428,43 @@ def iperf3_matrix_rows(
     results: dict[str, dict[str, list[tuple[int, dict[str, str]]]]] = {}
     gates: list[tuple[int, str, list[str]]] = []
     result_lines: list[int] = []
+    cpufreq_events: list[dict[str, str | int]] = []
+    cpufreq_warning_lines: list[int] = []
+    saw_cpufreq = False
     for line_number, raw_line in enumerate(log_text.splitlines()):
         line = strip_line_prefixes(raw_line)
+        is_shell_echo = bool(SHELL_ECHO_PATTERN.match(line))
+        saw_cpufreq |= not is_shell_echo and bool(
+            CPUFREQ_EVIDENCE_PATTERN.match(line)
+        )
+        if match := CPUFREQ_FIXED_PATTERN.match(line):
+            event = parse_fields(match.group("fields"))
+            event.update(kind="fixed", line=line_number)
+            cpufreq_events.append(event)
+        elif match := CPUFREQ_SET_PATTERN.match(line):
+            event = parse_fields(match.group("fields"))
+            event.update(
+                kind="set",
+                line=line_number,
+                marker_status=match.group("status"),
+            )
+            cpufreq_events.append(event)
+        elif match := CPUFREQ_STATUS_READBACK_PATTERN.match(line):
+            event = parse_fields(match.group("fields"))
+            event.update(kind="status_readback", line=line_number)
+            cpufreq_events.append(event)
+        elif match := CPUFREQ_STATUS_PATTERN.match(line):
+            event = parse_fields(match.group("fields"))
+            event.update(
+                kind="status",
+                line=line_number,
+                marker_status=match.group("status"),
+            )
+            cpufreq_events.append(event)
+        if not is_shell_echo and any(
+            pattern.search(line) for pattern in CPUFREQ_RUNTIME_WARNING_PATTERNS
+        ):
+            cpufreq_warning_lines.append(line_number)
         if match := IPERF3_RESULT_PATTERN.match(line):
             fields = parse_iperf3_result(match)
             direction = fields.get("direction")
@@ -321,10 +484,17 @@ def iperf3_matrix_rows(
                 )
             )
 
-    problems: list[str] = []
+    nominal_hz, cpufreq_problems = validate_a76_nominal(
+        cpufreq_events,
+        cpufreq_warning_lines,
+        result_lines,
+        [gate[0] for gate in gates],
+        saw_cpufreq,
+    )
+    problems: list[str] = list(cpufreq_problems)
     if len(gates) != 1:
         problems.append(f"expected one final matrix gate, found {len(gates)}")
-        return [], problems
+        return [], problems, None
     gate_line, gate_status, expected_pairs = gates[0]
     if gate_status != "PASS":
         problems.append(f"final matrix gate status is {gate_status}")
@@ -411,29 +581,49 @@ def iperf3_matrix_rows(
         )
 
     if problems:
-        return [], problems
+        return [], problems, None
     if len(rows) != len(expected_pairs):
-        return [], ["incomplete matrix rows"]
-    return rows, []
+        return [], ["incomplete matrix rows"], None
+    return rows, [], nominal_hz
+
+
+def iperf3_matrix_rows(
+    log_text: str,
+) -> tuple[list[dict[str, str]], list[str]]:
+    rows, problems, _ = analyze_iperf3_matrix(log_text)
+    return rows, problems
 
 
 def iperf3_matrix_table(log_text: str) -> str | None:
-    rows, problems = iperf3_matrix_rows(log_text)
+    rows, problems, nominal_hz = analyze_iperf3_matrix(log_text)
     if problems:
         return None
-    return markdown_table(
+    headers = ["组合", "客户端", "服务端", "正向接收端 Gbps", "反向接收端 Gbps"]
+    if nominal_hz is not None:
+        headers.insert(3, "A76 nominal Hz")
+    table_rows = []
+    for row in rows:
+        table_row = [
+            row["pair"],
+            row["client"],
+            row["server"],
+            row["forward_receiver_gbps"],
+            row["reverse_receiver_gbps"],
+        ]
+        if nominal_hz is not None:
+            table_row.insert(3, nominal_hz)
+        table_rows.append(table_row)
+    table = markdown_table(
         "virtio-net iperf3 接收端吞吐量（Gbps）",
-        ["组合", "客户端", "服务端", "正向接收端 Gbps", "反向接收端 Gbps"],
-        [
-            [
-                row["pair"],
-                row["client"],
-                row["server"],
-                row["forward_receiver_gbps"],
-                row["reverse_receiver_gbps"],
-            ]
-            for row in rows
-        ],
+        headers,
+        table_rows,
+    )
+    if nominal_hz is None:
+        return table
+    return (
+        f"{table}\n\n"
+        "A76 nominal 来自本次串口 `SET`/`STATUS` 前后复核一致的共同目标频率；"
+        "`readback` 不是 PMU 实测频率。"
     )
 
 

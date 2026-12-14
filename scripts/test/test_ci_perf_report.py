@@ -11,6 +11,52 @@ ci_perf_report = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci_perf_report)
 
 
+def strict_matrix_log(
+    *,
+    set_nominal: str = "1800000000",
+    status_nominal: str | None = None,
+    include_status: bool = True,
+    warning: str | None = None,
+) -> str:
+    status_nominal = status_nominal or set_nominal
+    lines = []
+    if warning is not None:
+        lines.append(warning)
+    lines.append(
+        "axvisor:/$ echo AXVISOR_CPUFREQ_SET=PASS domains=1,2 nominal_hz=1700000000"
+    )
+    lines.append(
+        "axvisor:/$ echo cpufreq: domain 1 policy update failed: echoed,not-an-event"
+    )
+    lines.extend(
+        [
+            f"AXVISOR_CPUFREQ_FIXED domain=1 nominal_hz={set_nominal} "
+            f"readback_hz={set_nominal} readback_source=runtime-current-opp",
+            f"AXVISOR_CPUFREQ_FIXED domain=2 nominal_hz={set_nominal} "
+            f"readback_hz={set_nominal} readback_source=runtime-current-opp",
+            f"AXVISOR_CPUFREQ_SET=PASS domains=1,2 nominal_hz={set_nominal}",
+            "AXVISOR_IPERF3_RESULT=PASS pair=linux-linux direction=forward "
+            "status=0 duration_seconds=60 streams=1 throughput_gbps=0.5 "
+            "sender=linux-client receiver=linux-server",
+            "AXVISOR_IPERF3_RESULT=PASS pair=linux-linux direction=reverse "
+            "status=0 duration_seconds=60 streams=1 throughput_gbps=0.4 "
+            "sender=linux-server receiver=linux-client",
+        ]
+    )
+    if include_status:
+        for domain in ("1", "2"):
+            lines.append(
+                f"AXVISOR_CPUFREQ_STATUS domain={domain} nominal_hz={status_nominal} "
+                f"readback_hz={status_nominal} readback_source=runtime-current-opp "
+                "match=true"
+            )
+        lines.append(
+            f"AXVISOR_CPUFREQ_STATUS=PASS domains=1,2 nominal_hz={status_nominal}"
+        )
+    lines.append("AXVISOR_IPERF3_MATRIX=PASS pairs=linux-linux")
+    return "\n".join(lines)
+
+
 class PerformanceReportTests(unittest.TestCase):
     def test_performance_report_renders_supported_axvisor_results(self):
         log_text = "\n".join(
@@ -302,6 +348,8 @@ class PerformanceReportTests(unittest.TestCase):
     def test_four_pair_strict_report_prints_one_compact_table(self):
         lines = [
             "  board_id: orangepi-01",
+            "axvisor:/$ echo AXVISOR_CPUFREQ_SET=PASS "
+            "domains=1,2 nominal_hz=1700000000",
             "[VM 2] axvisor:/$ echo AXVISOR_IPERF3_RESULT=PASS "
             "pair=linux-linux direction=forward status=0 duration_seconds=60 "
             "streams=1 throughput_gbps=9.999 sender=linux-client "
@@ -387,6 +435,7 @@ class PerformanceReportTests(unittest.TestCase):
         self.assertNotIn("#### iperf3 inter-VM result by guest pair", report)
         self.assertIn("#### virtio-net iperf3 接收端吞吐量（Gbps）", report)
         self.assertIn("board_id: `orangepi-01`", report)
+        self.assertNotIn("A76 nominal Hz", report)
         self.assertNotIn("#### ArceOS/ArceOS legacy TX/RX result (Gbps)", report)
         for pair in (
             "linux-linux",
@@ -409,6 +458,52 @@ class PerformanceReportTests(unittest.TestCase):
             4,
         )
         self.assertEqual(ci_perf_report.render_benchmarks(log_text), expected)
+
+    def test_strict_matrix_replays_confirmed_a76_nominal(self):
+        log_text = strict_matrix_log()
+        report = ci_perf_report.render_report(
+            "board", "Mixed matrix", log_text, compact_iperf3_matrix=True
+        )
+
+        self.assertIn(
+            "| 组合 | 客户端 | 服务端 | A76 nominal Hz | 正向接收端 Gbps | "
+            "反向接收端 Gbps |",
+            report,
+        )
+        self.assertIn(
+            "| linux-linux | linux-client | linux-server | 1800000000 | 0.5 | 0.4 |",
+            report,
+        )
+        self.assertIn("`readback` 不是 PMU 实测频率", report)
+        self.assertEqual(
+            len(ci_perf_report.require_complete_iperf3_matrix(log_text, 1)),
+            1,
+        )
+
+    def test_strict_matrix_rejects_unconfirmed_a76_nominal(self):
+        cases = (
+            strict_matrix_log(include_status=False),
+            strict_matrix_log(status_nominal="1700000000"),
+            strict_matrix_log(
+                warning="cpufreq: domain 1 policy update failed: synthetic"
+            ),
+            strict_matrix_log(
+                warning="cpufreq: hardware limit refresh failed: synthetic"
+            ),
+            strict_matrix_log(
+                warning="cpufreq: domain 1 fixed request 1800000000 Hz "
+                "constrained to 1700000000 Hz by maximum frequency limit"
+            ),
+        )
+        for log_text in cases:
+            rows, problems = ci_perf_report.iperf3_matrix_rows(log_text)
+            self.assertEqual(rows, [])
+            self.assertTrue(
+                any("A76 cpufreq" in problem for problem in problems), problems
+            )
+            self.assertIsNone(ci_perf_report.iperf3_matrix_table(log_text))
+            with self.assertRaisesRegex(ValueError, "A76 cpufreq"):
+                ci_perf_report.require_complete_iperf3_matrix(log_text, 1)
 
     def test_iperf3_matrix_omits_incomplete_or_duplicate_directions(self):
         pair = "linux-linux"

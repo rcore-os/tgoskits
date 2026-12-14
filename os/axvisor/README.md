@@ -86,6 +86,13 @@ The AxVisor management shell tokenizes command lines with `shlex` POSIX-style ru
 
 Tokenization does not provide variable expansion, globbing, pipelines, general redirection, or job control. Command lookup, option validation, and handler behavior remain AxVisor-specific.
 
+AArch64 builds register `cpufreq set --frequency-hz <HZ> --domains <ID[,ID...]>`
+and `cpufreq status [--domains <ID[,ID...]>]`. `set` accepts only an exact OPP
+currently available on every selected domain, applies it through
+`ax-runtime::cpufreq`, and immediately reads it back. `status` compares the last
+successful checkpoint. The reported `readback_hz` is `current_opp`, not a PMU
+frequency measurement. Other architectures do not register the command.
+
 ## Compilation
 
 AxVisor uses the xtask tool for build management, supporting multiple hardware platforms and configuration options. For a quick build and run of AxVisor, please refer to the [Quick Start](https://arceos-hypervisor.github.io/axvisorbook/docs/quickstart) chapter in the configuration documentation.

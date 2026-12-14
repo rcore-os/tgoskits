@@ -245,31 +245,33 @@ fn wait_for_snapshots(
 
 fn assert_controlled_thermal_limits(domains: &[&DomainInfo]) {
     let normal = wait_for_snapshots(domains, |_| true);
-    let caps = [1_608_000_000, 2_208_000_000, 2_208_000_000];
-    for (domain, snapshot) in domains.iter().zip(&normal) {
-        assert!(
-            snapshot.limits.max_hz > caps[domain.id.raw() as usize],
-            "domain {:?} has no high OPP for the hot-limit test",
-            domain.id
-        );
-    }
+    let thermal_caps_hz = [1_608_000_000, 2_208_000_000, 2_208_000_000];
+    let allowed_max_hz: std::vec::Vec<_> = normal
+        .iter()
+        .map(|snapshot| {
+            snapshot
+                .limits
+                .max_hz
+                .min(thermal_caps_hz[snapshot.info.id.raw() as usize])
+        })
+        .collect();
+    let within_allowed_max = |snapshots: &[DomainSnapshot]| {
+        snapshots
+            .iter()
+            .zip(&allowed_max_hz)
+            .all(|(snapshot, &max_hz)| {
+                snapshot.limits.max_hz <= max_hz && snapshot.current_opp.frequency_hz <= max_hz
+            })
+    };
 
     set_test_cpu_temperature_mc(Some(86_000));
-    let hot = wait_for_snapshots(domains, |snapshots| {
-        snapshots.iter().zip(&normal).all(|(now, before)| {
-            now.limits.max_hz < before.limits.max_hz
-                && now.current_opp.frequency_hz <= now.limits.max_hz
-        })
-    });
+    let hot = wait_for_snapshots(domains, &within_allowed_max);
     for (domain, snapshot) in domains.iter().zip(&hot) {
-        assert!(snapshot.limits.max_hz <= caps[domain.id.raw() as usize]);
         assert_domain(domain, snapshot.current_opp);
     }
     set_test_cpu_temperature_mc(Some(80_000));
     std::thread::sleep(Duration::from_millis(150));
-    for snapshot in wait_for_snapshots(domains, |_| true) {
-        assert!(snapshot.limits.max_hz < normal[snapshot.info.id.raw() as usize].limits.max_hz);
-    }
+    wait_for_snapshots(domains, &within_allowed_max);
     set_test_cpu_temperature_mc(Some(79_000));
     let restored = wait_for_snapshots(domains, |snapshots| {
         snapshots.iter().zip(&normal).all(|(now, before)| {

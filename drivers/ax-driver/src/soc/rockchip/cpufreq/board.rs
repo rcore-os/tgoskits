@@ -6,6 +6,7 @@ pub(super) const fn verified_maximum_hz(little: bool, grade: u8) -> Option<u64> 
     match (little, grade) {
         (true, 0 | 1) => Some(1_800_000_000),
         (false, 0) => Some(2_256_000_000),
+        (false, 1 | 2) => Some(1_800_000_000),
         (false, 3) => Some(2_352_000_000),
         _ => None,
     }
@@ -18,13 +19,19 @@ mod tests {
     use super::{super as cpufreq, verified_maximum_hz};
 
     #[test]
-    fn unmeasured_grade_rates_are_excluded() {
+    fn verified_grade_rates_match_board_measurements() {
         assert_eq!(verified_maximum_hz(true, 0), Some(1_800_000_000));
         assert_eq!(verified_maximum_hz(true, 1), Some(1_800_000_000));
         assert_eq!(verified_maximum_hz(false, 0), Some(2_256_000_000));
+        assert_eq!(verified_maximum_hz(false, 1), Some(1_800_000_000));
+        assert_eq!(verified_maximum_hz(false, 2), Some(1_800_000_000));
         assert_eq!(verified_maximum_hz(false, 3), Some(2_352_000_000));
-        assert_eq!(verified_maximum_hz(false, 1), None);
+        assert_eq!(verified_maximum_hz(true, 2), None);
+        assert_eq!(verified_maximum_hz(false, 4), None);
+    }
 
+    #[test]
+    fn unready_domains_reject_frequency_operations() {
         // Only this host test changes these boot/policy flags. The internal
         // ring remains available for DSU accounting, but is not a public OPP.
         let domain = cpufreq::FrequencyDomain::Big1;

@@ -13,8 +13,19 @@ fail_regex = [
   "AXVISOR_IPERF3_RESULT=FAIL",
   "AXVISOR_IPERF3_SUMMARY=FAIL",
   "(?i)iperf3: error",
+  "AXVISOR_CPUFREQ_SET=FAIL",
+  "AXVISOR_CPUFREQ_STATUS=FAIL",
+  "cpufreq: domain .* fixed request .* constrained to .*",
+  "cpufreq: hardware limit refresh failed:",
+  "cpufreq: domain [0-9]+ policy update failed:",
 ]
 timeout = 1200
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "cpufreq set --frequency-hz 1800000000 --domains 1,2"
+success_regex = ['(?m)^AXVISOR_CPUFREQ_SET=PASS domains=1,2 nominal_hz=[1-9][0-9]*\s*$']
+timeout = 120
 
 # Pair 1: Linux/Linux, ESnet iperf3 3.19.1.
 [[shell_check_steps]]
@@ -251,6 +262,12 @@ timeout = 120
 shell_prefix = "axvisor:/$"
 shell_cmd = "vm delete --force 8"
 success_regex = ['(?m)^✓ VM\[8\] deleted completely\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "cpufreq status"
+success_regex = ['(?m)^AXVISOR_CPUFREQ_STATUS=PASS domains=1,2 nominal_hz=[1-9][0-9]*\s*$']
 timeout = 120
 
 [[shell_check_steps]]

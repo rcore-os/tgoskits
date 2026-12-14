@@ -15,6 +15,43 @@ A76 CPU `0x600`。MAC 第五字节按组合依次为 `02`、`03`、`04`、`05`�
 相同的 1 GiB 低地址内存区间，并分别提供 PL011 console 和 virtio-net。
 每组完成后先停止并删除两台 VM，再启动下一组，避免复用 CPU 和地址时残留。
 
+## CPU 频率固定与复核
+
+板测在启动 VM1 前执行：
+
+```text
+cpufreq set --frequency-hz 1800000000 --domains 1,2
+```
+
+RK3588 驱动把 A55 集群暴露为 domain `0`，两个 A76 PCPU 对分别暴露为
+domain `1` 和 `2`。`set` 先确认两个 A76 domain 的 `available_opps` 都包含
+同一个精确频点，再通过 `ax_runtime::cpufreq::set_fixed_frequency` 应用，并用
+`snapshot` 的 `current_opp` 逐域复核。设置失败、频点当前不可用或回读不一致
+都会输出 `AXVISOR_CPUFREQ_SET=FAIL`，不会回退到其他频点继续比较吞吐。
+
+全部四组 VM 停止并删除后执行 `cpufreq status`。该命令复用本次启动中最近一次
+成功 `set` 保存的 frequency 和 domain 集合，打印每域状态并只在所有回读都精确
+等于 nominal 时输出：
+
+```text
+AXVISOR_CPUFREQ_SET=PASS domains=1,2 nominal_hz=1800000000
+AXVISOR_CPUFREQ_STATUS=PASS domains=1,2 nominal_hz=1800000000
+```
+
+逐域日志使用 `nominal_hz` 和 `readback_hz`，并标明
+`readback_source=runtime-current-opp`。这个回读是 runtime/driver 确认的策略
+OPP，不是 PMU 实测 CPU 频率；性能结论不能把两者当作同一证据。板测还把
+`AXVISOR_CPUFREQ_SET=FAIL`、`AXVISOR_CPUFREQ_STATUS=FAIL` 和现有
+fixed-policy 因温控或依赖上限而产生的
+`fixed request ... constrained to ...` warning，以及实际的
+`hardware limit refresh failed:` / `domain ... policy update failed:` 纳入
+失败条件，因此中途降档或策略刷新失败不会被静默解释为同一频点比较。
+
+首次 nominal 只在上述首个板测命令中配置；结束复核使用同一次进程内 checkpoint。
+需要更换频点时，集中修改该命令的 `--frequency-hz`，并确认新值同时存在于两个
+A76 domain 当前可用的 OPP 表中。该控制只由本 board 配置启用，不修改其他
+AxVisor workload 的 governor 或 A55 策略。
+
 其余三组运行 ESnet iperf3 3.19.1，客户端执行单流、60 秒、port 5201
 的正向和反向测试，记录 receiver 吞吐。Linux 与 StarryOS initramfs 都把
 同一个 helper 安装为 `/usr/local/bin/axvisor-virtio-net-bench`，并使用
@@ -94,18 +131,21 @@ board_id: `OrangePi-5-Plus-4`
 
 #### virtio-net iperf3 接收端吞吐量（Gbps）
 
-| 组合 | 客户端 | 服务端 | 正向接收端 Gbps | 反向接收端 Gbps |
-| --- | --- | --- | --- | --- |
-| linux-linux | linux-client | linux-server | ... | ... |
-| starryos-starryos | starryos-client | starryos-server | ... | ... |
-| arceos-arceos | arceos-client | arceos-server | ... | ... |
-| linux-starryos | linux-client | starryos-server | ... | ... |
+| 组合 | 客户端 | 服务端 | A76 nominal Hz | 正向接收端 Gbps | 反向接收端 Gbps |
+| --- | --- | --- | --- | --- | --- |
+| linux-linux | linux-client | linux-server | 1800000000 | ... | ... |
+| starryos-starryos | starryos-client | starryos-server | 1800000000 | ... | ... |
+| arceos-arceos | arceos-client | arceos-server | 1800000000 | ... | ... |
+| linux-starryos | linux-client | starryos-server | 1800000000 | ... | ... |
 ```
 
 汇总表只在四组各有一个 `AXVISOR_IPERF3_RESULT=PASS` 且 `status=0` 的正向、
 反向结果，并且最终 gate 列出的组合与结果完全一致时生成。缺失、重复、
 非零退出码、FAIL 或不一致的方向不会被补成 0 或 PASS；严格后处理会令
-命令失败并指出缺失项。
+命令失败并指出缺失项。`A76 nominal Hz` 列只在前后 `SET`/`STATUS` 成功
+marker、domain `1,2`、nominal 和逐域 readback 全部一致时出现；它是共同
+nominal 目标频率，不是 PMU 实测频率。旧日志没有这些 marker 时继续生成
+原有表结构。
 
 ## 结果
 
