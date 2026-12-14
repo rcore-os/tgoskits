@@ -1,9 +1,27 @@
+#[cfg(any(
+    not(any(test, feature = "host-test")),
+    feature = "display",
+    feature = "input",
+    feature = "vsock"
+))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 // Binding is one-way during bootstrap. These runtimes cannot yet release DMA
 // ownership, even if the device is idle when shutdown is requested.
+#[cfg(any(
+    not(any(test, feature = "host-test")),
+    feature = "display",
+    feature = "input",
+    feature = "vsock"
+))]
 static UNSUPPORTED_BINDING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(
+    not(any(test, feature = "host-test")),
+    feature = "display",
+    feature = "input",
+    feature = "vsock"
+))]
 pub(crate) fn supports_shutdown() -> bool {
     !UNSUPPORTED_BINDING.load(Ordering::Acquire)
 }
