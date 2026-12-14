@@ -312,13 +312,22 @@ void test_both_omit(void)
 	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, omit_ts, 0xDEAD), 0,
 		  "both OMIT with invalid flags");
 	int fd = open(TMPFILE, O_RDONLY);
-	CHECK(fd >= 0, "open for fd-only both OMIT");
+	if (fd < 0) {
+		int saved_errno = errno;
+		FAIL_CALL("open for fd-only both OMIT", fd, saved_errno);
+		goto cleanup;
+	}
 	CHECK_RET(syscall(SYS_utimensat, fd, NULL, omit_ts, 0xDEAD), 0,
 		  "fd-only both OMIT with invalid flags");
 	close(fd);
 
 	struct stat st;
-	CHECK_RET(stat(TMPFILE, &st), 0, "stat after both OMIT");
+	int ret = stat(TMPFILE, &st);
+	if (ret != 0) {
+		int saved_errno = errno;
+		FAIL_CALL("stat after both OMIT", ret, saved_errno);
+		goto cleanup;
+	}
 	CHECK(st.st_atim.tv_sec == 1200000000 &&
 		      st.st_atim.tv_nsec == 123456789,
 	      "both OMIT changed atime");
@@ -326,6 +335,7 @@ void test_both_omit(void)
 		      st.st_mtim.tv_nsec == 987654321,
 	      "both OMIT changed mtime");
 
+cleanup:
 	unlink(TMPFILE);
 	TEST_DONE();
 }
