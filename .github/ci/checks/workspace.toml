@@ -42,6 +42,14 @@ impact_paths = ["apps/starry/linux-perf"]
 command = "python3 apps/starry/linux-perf/test-download.py"
 
 [[check]]
+id = "test-codex-mimo"
+name = "Codex CLI MiMo relay"
+runner = "ubuntu-host"
+timeout_minutes = 5
+impact_paths = ["apps/starry/codex-cli"]
+command = "python3 apps/starry/codex-cli/tests/test_mimo.py -v"
+
+[[check]]
 id = "check-posix-bindings"
 name = "POSIX binding generator ABI"
 impact_packages = ["ax-posix-api"]
