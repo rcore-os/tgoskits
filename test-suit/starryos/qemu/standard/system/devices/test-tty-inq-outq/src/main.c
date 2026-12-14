@@ -339,6 +339,157 @@ static void check_canonical_pty(void)
     close_pty(&pty);
 }
 
+static size_t write_nonblock_best_effort(int fd, const unsigned char *buf,
+                                         size_t len)
+{
+    size_t written = 0;
+
+    while (written < len) {
+        ssize_t n = write(fd, buf + written, len - written);
+        if (n > 0) {
+            written += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && errno == EAGAIN)
+            break;
+        return written;
+    }
+    return written;
+}
+
+static void check_passive_buffer_full_fionread(void)
+{
+    struct pty_pair pty = {.master = -1, .slave = -1};
+    unsigned char batch1[4096];
+    unsigned char batch2[512];
+    unsigned char drain[4096];
+
+    if (open_pty(&pty, 0) != 0) {
+        fail("open raw PTY for full-buffer FIONREAD check");
+        close_pty(&pty);
+        return;
+    }
+
+    memset(batch1, 'A', sizeof(batch1));
+    memset(batch2, 'B', sizeof(batch2));
+
+    size_t w1 = write_nonblock_best_effort(pty.slave, batch1, sizeof(batch1));
+    if (w1 == 0) {
+        fail("write first batch to raw slave");
+        close_pty(&pty);
+        return;
+    }
+
+    int n1 = -1;
+    for (int attempt = 0; attempt < 50; attempt++) {
+        if (ioctl(pty.master, FIONREAD, &n1) != 0) {
+            fail("master FIONREAD after first batch");
+            close_pty(&pty);
+            return;
+        }
+        if (n1 >= (int)w1 || (attempt > 5 && n1 > 0))
+            break;
+        sleep_ms(1);
+    }
+    if (n1 <= 0 || n1 > 4096) {
+        fprintf(stderr,
+                "FAIL: master FIONREAD out of line-discipline bounds after first batch: %d\n",
+                n1);
+        failures++;
+        close_pty(&pty);
+        return;
+    }
+
+    size_t w2 = write_nonblock_best_effort(pty.slave, batch2, sizeof(batch2));
+    sleep_ms(10);
+
+    int n2 = -1;
+    int t2 = -1;
+    if (query_inq_both(pty.master, &n2, &t2) != 0) {
+        fail("master FIONREAD/TIOCINQ with full ReadBuf");
+        close_pty(&pty);
+        return;
+    }
+    if (n2 > 4096 || t2 > 4096) {
+        fprintf(stderr,
+                "FAIL: FIONREAD over-reported backend backlog while ReadBuf full (FIONREAD=%d TIOCINQ=%d w1=%zu w2=%zu)\n",
+                n2, t2, w1, w2);
+        failures++;
+    }
+    if (n1 == 4096 && w2 > 0 && n2 != 4096) {
+        fprintf(stderr,
+                "FAIL: master FIONREAD expected 4096 with full ReadBuf and %zu queued backend bytes, got %d\n",
+                w2, n2);
+        failures++;
+    }
+
+    if (read_exact(pty.master, drain, (size_t)n2) != 0) {
+        fail("drain first batch from master");
+        close_pty(&pty);
+        return;
+    }
+    for (int i = 0; i < n2 && i < (int)w1; i++) {
+        if (drain[i] != 'A') {
+            fail("unexpected byte in drained first batch");
+            break;
+        }
+    }
+
+    size_t remaining_expected = (w1 + w2) - (size_t)n2;
+    if (remaining_expected > 0) {
+        expect_inq_eq(pty.master, (int)remaining_expected,
+                      "master FIONREAD exposes backend backlog after draining ReadBuf");
+        if (read_exact(pty.master, drain, remaining_expected) != 0) {
+            fail("read remaining backend backlog from master");
+        }
+    }
+    expect_inq_eq(pty.master, 0, "master FIONREAD == 0 after full drain");
+
+    close_pty(&pty);
+}
+
+static void check_echo_backpressure_tiocoutq(void)
+{
+    struct pty_pair pty = {.master = -1, .slave = -1};
+    unsigned char filler[4096];
+    const char *line = "echo-backpressure\n";
+
+    if (open_pty(&pty, 1) != 0) {
+        fail("open canonical PTY for echo-backpressure TIOCOUTQ check");
+        close_pty(&pty);
+        return;
+    }
+
+    struct termios term;
+    if (tcgetattr(pty.slave, &term) != 0) {
+        fail("tcgetattr before enabling ECHO");
+        close_pty(&pty);
+        return;
+    }
+    term.c_lflag |= (tcflag_t)(ICANON | ECHO);
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0) {
+        fail("tcsetattr enable ICANON | ECHO");
+        close_pty(&pty);
+        return;
+    }
+
+    /* Saturate slave->master without reading master so line-discipline echo backpressures. */
+    memset(filler, 'Z', sizeof(filler));
+    (void)write_nonblock_best_effort(pty.slave, filler, sizeof(filler));
+
+    if (write_all(pty.master, line, strlen(line)) != 0)
+        fail("write line to master under echo backpressure");
+
+    expect_inq_eq(pty.slave, (int)strlen(line),
+                  "slave FIONREAD receives input line under echo backpressure");
+    expect_outq_eq(pty.slave, 0,
+                   "slave TIOCOUTQ == 0 on PTY even when echo backpressures");
+
+    close_pty(&pty);
+}
+
 static void check_efault_and_console(void)
 {
     struct pty_pair pty = {.master = -1, .slave = -1};
@@ -382,6 +533,8 @@ int main(void)
 {
     check_raw_pty();
     check_canonical_pty();
+    check_passive_buffer_full_fionread();
+    check_echo_backpressure_tiocoutq();
     check_efault_and_console();
 
     if (failures != 0) {

@@ -67,10 +67,6 @@ pub trait TtyRead: Send + Sync + 'static {
         false
     }
 
-    /// Returns unread bytes still buffered inside the underlying input source.
-    fn pending_input_bytes(&self) -> usize {
-        0
-    }
 }
 pub trait TtyWrite: Send + Sync + 'static {
     fn open(&self) -> StarryResult<()> {
@@ -189,11 +185,6 @@ struct InputReader<R, W> {
     eof_ready: Arc<AtomicBool>,
 }
 impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
-    fn committed_line_bytes(&self) -> usize {
-        self.line_read
-            .map_or(0, |offset| self.line_buf.len().saturating_sub(offset))
-    }
-
     fn discard_input(&mut self) -> StarryResult<()> {
         self.reader.discard_input()?;
         self.read_range = 0..0;
@@ -397,10 +388,6 @@ impl<W: TtyWrite> EchoQueue<W> {
         if written < bytes.len() {
             self.enqueue(&bytes[written..]);
         }
-    }
-
-    fn pending_bytes(&self) -> usize {
-        self.queue.lock_irqsave().len()
     }
 
     fn discard_pending(&self) {
@@ -670,33 +657,20 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         !self.buf_rx.is_empty() && (vmin == 0 || self.buf_rx.occupied_len() >= vmin)
     }
 
-    /// Returns the number of unread input bytes immediately available to `read()`.
+    /// Returns the number of unread input bytes currently buffered in the line discipline.
     pub fn available_input_bytes(&mut self) -> usize {
         match &mut self.processor {
             Processor::InterruptDriven(reader) => {
                 let reader = Arc::clone(reader);
                 let mut reader = reader.lock();
                 Self::drive_input_locked(&mut reader, self.input_ready.as_ref());
-                self.buf_rx
-                    .occupied_len()
-                    .saturating_add(reader.committed_line_bytes())
+                self.buf_rx.occupied_len()
             }
             Processor::Passive(reader, _) => {
                 reader.poll();
-                self.buf_rx
-                    .occupied_len()
-                    .saturating_add(reader.reader.pending_input_bytes())
+                self.buf_rx.occupied_len()
             }
         }
-    }
-
-    /// Returns the number of queued output bytes waiting to be transmitted.
-    pub fn pending_output_bytes(&self, writer: &W) -> usize {
-        let echo_pending = match &self.processor {
-            Processor::InterruptDriven(reader) => reader.lock().echo.pending_bytes(),
-            Processor::Passive(_, _) => 0,
-        };
-        echo_pending.saturating_add(writer.pending_output_bytes())
     }
 
     pub fn rx_poll_source(&self) -> Arc<PollSet> {
@@ -1414,16 +1388,14 @@ mod tests {
     struct PendingIoStub {
         data: Vec<u8>,
         pos: usize,
-        extra_rx: usize,
         pending_tx: usize,
     }
 
     impl PendingIoStub {
-        fn new(data: &[u8], extra_rx: usize, pending_tx: usize) -> Self {
+        fn new(data: &[u8], pending_tx: usize) -> Self {
             Self {
                 data: data.to_vec(),
                 pos: 0,
-                extra_rx,
                 pending_tx,
             }
         }
@@ -1440,12 +1412,7 @@ mod tests {
 
         fn discard_input(&mut self) -> StarryResult<()> {
             self.pos = self.data.len();
-            self.extra_rx = 0;
             Ok(())
-        }
-
-        fn pending_input_bytes(&self) -> usize {
-            (self.data.len() - self.pos) + self.extra_rx
         }
     }
 
@@ -1472,7 +1439,7 @@ mod tests {
         };
         let mut reader = InputReader {
             terminal: terminal.clone(),
-            reader: PendingIoStub::new(b"hello", 0, 0),
+            reader: PendingIoStub::new(b"hello", 0),
             echo: EchoQueue::new(echo_writer, worker_source.clone()),
             buf_tx,
             read_buf: [0; BUF_SIZE],
@@ -1489,7 +1456,7 @@ mod tests {
         let (dummy_tx, _) = ReadBuf::default().split();
         let placeholder = Arc::new(crate::sync::Mutex::new(InputReader {
             terminal: terminal.clone(),
-            reader: PendingIoStub::new(b"", 0, 0),
+            reader: PendingIoStub::new(b"", 0),
             echo: EchoQueue::new(placeholder_writer, worker_source.clone()),
             buf_tx: dummy_tx,
             read_buf: [0; BUF_SIZE],
@@ -1507,20 +1474,21 @@ mod tests {
             processor: super::Processor::InterruptDriven(placeholder),
         };
 
-        // Partial canonical line stays hidden while backpressured echo bytes are counted.
+        // Partial canonical line stays hidden from line-discipline input count,
+        // and backpressured software EchoQueue does not affect backend TIOCOUTQ.
         while reader.drain_source_into_line_buffer() {}
         assert_eq!(ldisc.buf_rx.occupied_len(), 0);
-        assert_eq!(reader.committed_line_bytes(), 0);
-        assert_eq!(reader.echo.pending_bytes(), 5);
+        assert_eq!(BackpressuredWriter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            bytes: Arc::new(AtomicUsize::new(0)),
+            budget: Arc::new(AtomicUsize::new(0)),
+        }.pending_output_bytes(), 0);
 
         // Completing the line makes only the completed line visible even with a
         // trailing partial line in the same read burst.
-        reader.reader = PendingIoStub::new(b"\nnext", 0, 0);
+        reader.reader = PendingIoStub::new(b"\nnext", 0);
         while reader.drain_source_into_line_buffer() {}
-        assert_eq!(
-            ldisc.buf_rx.occupied_len().saturating_add(reader.committed_line_bytes()),
-            6
-        );
+        assert_eq!(ldisc.buf_rx.occupied_len(), 6);
         let mut buf = [0u8; 16];
         assert_eq!(ldisc.read(&mut buf).unwrap(), 6);
         assert_eq!(&buf[..6], b"hello\n");
@@ -1529,25 +1497,25 @@ mod tests {
         // Leaving ICANON commits the trailing partial line immediately.
         *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios().with_vmin_vtime(10, 0));
         ldisc.sync_termios_update_locked(&mut reader);
-        assert_eq!(
-            ldisc.buf_rx.occupied_len().saturating_add(reader.committed_line_bytes()),
-            4
-        );
+        assert_eq!(ldisc.buf_rx.occupied_len(), 4);
 
-        // Passive mode accounts for both line-discipline and backend input,
-        // and pending_output_bytes includes backend TX queue length.
+        // Passive mode caps available_input_bytes() at the line-discipline ReadBuf
+        // capacity (BUF_SIZE) until drained, rather than over-reporting backend
+        // backlog; backend TIOCOUTQ reports only the driver's pending output queue.
+        let mut overflow = vec![b'x'; BUF_SIZE];
+        overflow.extend_from_slice(b"tail");
         let mut passive = LineDiscipline::new(
             Arc::new(Terminal::default()),
             TtyConfig {
-                reader: PendingIoStub::new(b"abc", 2, 0),
-                writer: PendingIoStub::new(b"", 0, 17),
+                reader: PendingIoStub::new(&overflow, 0),
+                writer: PendingIoStub::new(b"", 17),
                 process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
             },
         );
-        assert_eq!(passive.available_input_bytes(), 5);
-        assert_eq!(
-            passive.pending_output_bytes(&PendingIoStub::new(b"", 0, 17)),
-            17
-        );
+        assert_eq!(passive.available_input_bytes(), BUF_SIZE);
+        let mut drain = vec![0u8; BUF_SIZE];
+        assert_eq!(passive.read(&mut drain).unwrap(), BUF_SIZE);
+        assert_eq!(passive.available_input_bytes(), 4);
+        assert_eq!(PendingIoStub::new(b"", 17).pending_output_bytes(), 17);
     }
 }

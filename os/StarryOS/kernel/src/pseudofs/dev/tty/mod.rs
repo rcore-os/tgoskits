@@ -392,8 +392,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     (arg as *mut i32).vm_write(current, count)?;
                 }
                 TIOCOUTQ => {
-                    let count = { self.ldisc.lock().pending_output_bytes(&self.writer) };
-                    let count = i32::try_from(count).unwrap_or(i32::MAX);
+                    let count = i32::try_from(self.writer.pending_output_bytes()).unwrap_or(i32::MAX);
                     (arg as *mut i32).vm_write(current, count)?;
                 }
                 TIOCNOTTY => {
