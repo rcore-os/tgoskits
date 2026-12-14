@@ -7,7 +7,7 @@ core::arch::global_asm!(
     .word 9
     .word 24
     .word 0x53544B58
-    .asciz "StarryOS"
+    .asciz "Someboot"
     .p2align 2
     .word 0x4B455843
     .short 1
@@ -128,7 +128,7 @@ fn primary_head_entry(fdt_addr: usize) -> ! {
     primary_entry(fdt_addr)
 }
 
-/// Hot kexec entry declared by the `StarryOS` ELF note.
+/// Hot kexec entry declared by the `Someboot` ELF note.
 ///
 /// `a0` is the hardware hart ID and `a1` the validated handoff window. The
 /// outgoing kernel enters with `satp=0` and no warm register state borrowed

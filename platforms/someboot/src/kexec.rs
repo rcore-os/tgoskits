@@ -1,4 +1,4 @@
-//! Versioned StarryOS kexec handoff record and hot-entry declarations.
+//! Versioned Someboot kexec handoff record and hot-entry declarations.
 //!
 //! The record is a pointer-free, little-endian wire format copied into a fixed
 //! two-page window owned by the outgoing kernel. It is the only authority for a
@@ -64,7 +64,7 @@ pub const MAX_RECLAIM_RANGES: usize = 32;
 pub const MAX_CMDLINE: usize = 4095;
 
 /// Wire values shared with ELF note consumers.
-pub const NOTE_NAME: &[u8] = b"StarryOS\0";
+pub const NOTE_NAME: &[u8] = b"Someboot\0";
 /// The link-time load base; hot relocations convert `r_offset` with it.
 pub const VM_LOAD_ADDRESS: usize = crate::consts::VM_LOAD_ADDRESS;
 pub const NOTE_TYPE: u32 = 0x5354_4B58;
@@ -516,7 +516,8 @@ pub unsafe extern "C" fn precheck_hot_relocations(window_paddr: usize) -> u64 {
 /// `window_paddr` must name a two-page caller-owned window that stays readable
 /// and unmodified until the receiver finishes its early takeover. The caller
 /// must run on the boot CPU with local IRQs masked and must not have taken any
-/// borrow of the current memory map.
+/// borrow of the current memory map. Both the window and the referenced
+/// immutable FDT must be readable by physical address with the MMU off.
 pub unsafe fn receive(window_paddr: usize) -> Result<(), KexecError> {
     if window_paddr == 0 || !window_paddr.is_multiple_of(WINDOW_ALIGN) {
         return Err(KexecError::UnalignedWindow);

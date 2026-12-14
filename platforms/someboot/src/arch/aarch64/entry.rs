@@ -7,7 +7,7 @@ core::arch::global_asm!(
     .word 9
     .word 24
     .word 0x53544B58
-    .asciz "StarryOS"
+    .asciz "Someboot"
     .p2align 2
     .word 0x4B455843
     .short 1
@@ -98,7 +98,7 @@ pub extern "C" fn el_entry(timer_mode_raw: usize) -> ! {
     crate::arch::paging::enable_mmu(crate::console::early_mmio())
 }
 
-/// Hot kexec entry declared by the `StarryOS` ELF note.
+/// Hot kexec entry declared by the `Someboot` ELF note.
 ///
 /// `x0` is the validated handoff window physical address. The outgoing kernel
 /// enters at non-secure EL1 with the MMU off.

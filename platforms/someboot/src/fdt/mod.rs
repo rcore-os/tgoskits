@@ -54,16 +54,17 @@ pub(crate) fn set_fdt_addr_phys_if_valid(fdt_addr: usize) -> bool {
 /// Installs the FDT without letting its header extend the supplied bounds.
 ///
 /// # Safety
-/// `range` must cover immutable, readable bytes under the current boot mapping
+/// `range` must cover immutable, identity-addressable bytes before MMU setup
 /// and remain reserved until the primary CPU makes its private copy.
 pub(crate) unsafe fn install_hot_fdt(range: crate::boot_resources::PhysicalRange) -> bool {
     let size = range.len as usize;
     if !(core::mem::size_of::<fdt_raw::Header>()..=MAX_FDT_SIZE).contains(&size) {
         return false;
     }
-    let ptr = phys_to_virt(range.start as usize);
-    // SAFETY: the caller proved this entire range readable, not just its header.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr.cast_const(), size) };
+    // The MMU is off and image bounds for phys_to_virt are not published yet.
+    let ptr = range.start as *const u8;
+    // SAFETY: the caller proved this entire identity range readable.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, size) };
     let Ok(fdt) = fdt_raw::Fdt::from_bytes(bytes) else {
         return false;
     };
