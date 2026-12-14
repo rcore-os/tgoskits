@@ -42,7 +42,8 @@ impl PowerIf for PowerImpl {
 fn start_secondary_cpu(cpu_id: usize) -> Result<(), CpuOnError> {
     let startup = somehal::power::start_secondary_cpu(cpu_id)?;
     let start = somehal::timer::ticks();
-    let timeout_ticks = somehal::timer::freq().saturating_mul(CPU_ALIVE_TIMEOUT_SECONDS);
+    let timeout_ticks =
+        (somehal::timer::freq() as u64).saturating_mul(CPU_ALIVE_TIMEOUT_SECONDS as u64);
 
     loop {
         match startup.status() {

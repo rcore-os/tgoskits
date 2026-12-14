@@ -65,12 +65,10 @@ impl ArchTrait for Arch {
         trap::setup();
     }
 
-    fn systimer_tick() -> usize {
+    fn systimer_tick() -> u64 {
         match timer::aarch64_timer_mode() {
-            ArchTimerMode::El1Virt => ax_cpu::timer::virtual_counter() as _,
-            ArchTimerMode::El1Phys | ArchTimerMode::El2HypPhys => {
-                ax_cpu::timer::physical_counter() as _
-            }
+            ArchTimerMode::El1Virt => ax_cpu::timer::virtual_counter(),
+            ArchTimerMode::El1Phys | ArchTimerMode::El2HypPhys => ax_cpu::timer::physical_counter(),
         }
     }
 

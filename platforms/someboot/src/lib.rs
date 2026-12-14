@@ -274,7 +274,7 @@ cfg_select! {
             ) -> Result<(), CpuOnError>;
 
             /// Get the current timer tick count
-            fn systimer_tick() -> usize;
+            fn systimer_tick() -> u64;
 
             /// Applies a data-cache maintenance operation to a mapped range.
             ///
@@ -372,7 +372,7 @@ cfg_select! {
                 const NANOS_PER_SEC: u128 = 1_000_000_000;
                 let ticks =
                     (interval.as_nanos() * Self::systimer_freq() as u128 / NANOS_PER_SEC) as u64;
-                let deadline = (Self::systimer_tick() as u64).saturating_add(ticks.max(1));
+                let deadline = Self::systimer_tick().saturating_add(ticks.max(1));
                 Self::systimer_set_deadline(deadline);
             }
         }

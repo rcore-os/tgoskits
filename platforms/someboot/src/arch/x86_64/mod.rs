@@ -138,8 +138,8 @@ impl ArchTrait for Arch {
         power::kick_secondary_cpu(hartid, entry, arg, tsc_hz)
     }
 
-    fn systimer_tick() -> usize {
-        ax_cpu::timer::read_counter() as usize
+    fn systimer_tick() -> u64 {
+        ax_cpu::timer::read_counter()
     }
 
     fn dcache_range(_op: DCacheOp, _addr: usize, _size: usize) {

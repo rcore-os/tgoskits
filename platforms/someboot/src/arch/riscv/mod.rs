@@ -189,8 +189,8 @@ impl ArchTrait for Arch {
         }
     }
 
-    fn systimer_tick() -> usize {
-        ax_cpu::timer::read_counter() as usize
+    fn systimer_tick() -> u64 {
+        ax_cpu::timer::read_counter()
     }
 
     fn dcache_range(op: DCacheOp, addr: usize, size: usize) {
@@ -241,7 +241,7 @@ impl SystimerArch for Arch {
     }
 
     fn systimer_set_deadline(deadline_ticks: u64) {
-        let now = Self::systimer_tick() as u64;
+        let now = Self::systimer_tick();
         let next = crate::timer::next_cpu_timer_deadline(now, deadline_ticks);
         let _ = sbi::set_timer(next);
     }

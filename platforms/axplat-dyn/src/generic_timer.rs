@@ -62,7 +62,7 @@ impl ClockScale {
 
 #[inline(always)]
 pub(crate) fn current_ticks() -> u64 {
-    somehal::timer::ticks() as _
+    somehal::timer::ticks()
 }
 
 #[inline(always)]
