@@ -182,10 +182,12 @@ static ssize_t timed_readv(const struct iovec *iov, int iovcnt, long *elapsed,
     return ret;
 }
 
-// pread twin of timed_read: same watchdog, positioned read with an offset
-// that a tty must ignore.
+// pread twin of timed_read: same watchdog, positioned read.  Linux clears
+// FMODE_PREAD in nonseekable_open, which tty_open calls, so a tty must reject
+// the call with ESPIPE without consuming input; the helper reports the call's
+// errno for that assertion.
 static ssize_t timed_pread(char *out, size_t len, off_t offset, long *elapsed,
-                           int *interrupted)
+                           int *interrupted, int *err)
 {
     struct sigaction sa;
     struct timespec t0, t1;
@@ -198,6 +200,36 @@ static ssize_t timed_pread(char *out, size_t len, off_t offset, long *elapsed,
 
     clock_gettime(CLOCK_MONOTONIC, &t0);
     ssize_t ret = pread(slave_fd, out, len, offset);
+    *err = errno;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    alarm(0);
+
+    *elapsed = elapsed_ms(&t0, &t1);
+    *interrupted = alarm_fired;
+    return ret;
+}
+
+// preadv2 twin of timed_pread, for vector reads with an explicit offset.
+// offset -1 reads at the current file position like readv; any other offset
+// is a positioned read.  Invoked through syscall so the guest libc does not
+// have to export preadv2.
+static ssize_t timed_preadv(const struct iovec *iov, int iovcnt, off_t offset,
+                            long *elapsed, int *interrupted, int *err)
+{
+    struct sigaction sa;
+    struct timespec t0, t1;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL); // no SA_RESTART: read must return EINTR
+    alarm_fired = 0;
+    alarm(3);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    // The raw preadv2 ABI takes the offset as a lo/hi pair plus flags,
+    // matching the alsa-pcm suite's call shape.
+    ssize_t ret = syscall(SYS_preadv2, slave_fd, iov, iovcnt, offset, 0L, 0U);
+    *err = errno;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     alarm(0);
 
@@ -854,96 +886,76 @@ int main(void)
             munmap(area, (size_t)page * 2);
     }
 
-    // 18. Linux routes pread64 through read_iter into n_tty_read
-    //     (fs/read_write.c:753-766, tty_io.c:459-470), so a positional read
-    //     on a tty ignores the offset and honors VMIN/VTIME: the one pending
-    //     byte must return only after the inter-byte timer expires, not
-    //     immediately from a raw ldisc pop.
+    // 18. Linux rejects positioned reads on a tty: tty_open calls
+    //     nonseekable_open, which clears FMODE_PREAD, and ksys_pread64 then
+    //     reports ESPIPE without touching the terminal queue
+    //     (fs/open.c:1560-1563, fs/read_write.c:753-766).  The pending byte
+    //     must survive the failed call for a later plain read.
     drain();
     {
         if (set_cc(3, 2) != 0) {
-            check("pread64_vmin3_vtime2_interbyte_timeout", 0,
-                  "tcsetattr failed");
+            check("pread64_tty_returns_espipe", 0, "tcsetattr failed");
         } else if (write(master_fd, "x", 1) != 1) {
-            check("pread64_vmin3_vtime2_interbyte_timeout", 0,
-                  "master write failed");
+            check("pread64_tty_returns_espipe", 0, "master write failed");
         } else {
             char pbuf[8] = {0};
+            int err = 0;
             // Let the pty reader queue the byte before the positioned read.
             usleep(100 * 1000);
             ssize_t ret = timed_pread(pbuf, sizeof pbuf, 42, &elapsed,
-                                      &interrupted);
-            report("pread64_vmin3_vtime2_interbyte_timeout",
-                   !interrupted && ret == 1 && pbuf[0] == 'x' &&
-                       elapsed >= 150 && elapsed <= 900,
-                   ret, interrupted, elapsed);
+                                      &interrupted, &err);
+            // The rejected call must leave the queued byte to read(2).
+            char follow = 0;
+            long follow_ms = 0;
+            int follow_int = 0;
+            ssize_t got = timed_read(1, &follow, &follow_ms, &follow_int);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "ret=%zd err=%d got=%zd follow=%d elapsed=%ldms", ret,
+                     err, got, got > 0 ? (unsigned char)follow : -1, elapsed);
+            check("pread64_tty_returns_espipe",
+                  !interrupted && ret == -1 && err == ESPIPE && got == 1 &&
+                      follow == 'x',
+                  detail);
         }
     }
 
-    // 19. The same rule for preadv: the offset is ignored and the read waits
-    //     for min(VMIN, count) bytes, so one pending byte must not complete
-    //     it.  Watch the child for two seconds so a lost wakeup fails the
-    //     case instead of hanging the suite.
+    // 19. preadv with a non-negative offset is the same positioned read and
+    //     must report ESPIPE on a tty.  preadv2 with offset -1 is not
+    //     positioned and keeps the plain readv semantics (it reads at the
+    //     current file position like readv).
     drain();
     {
-        int pipefd[2];
         if (set_cc(3, 0) != 0) {
-            check("preadv_vmin3_vtime0_waits_for_vmin", 0, "tcsetattr failed");
-        } else if (pipe(pipefd) != 0) {
-            check("preadv_vmin3_vtime0_waits_for_vmin", 0, "pipe failed");
+            check("preadv_tty_returns_espipe", 0, "tcsetattr failed");
+        } else if (write(master_fd, "abc", 3) != 3) {
+            check("preadv_tty_returns_espipe", 0, "master write failed");
         } else {
-            pid_t pid = fork();
-            if (pid == 0) {
-                char b[8] = {0};
-                struct iovec iov = {.iov_base = b, .iov_len = sizeof b};
-                struct {
-                    ssize_t ret;
-                    char buf[8];
-                } out;
-                close(pipefd[0]);
-                out.ret = preadv(slave_fd, &iov, 1, 7);
-                memcpy(out.buf, b, sizeof out.buf);
-                ssize_t w = write(pipefd[1], &out, sizeof out);
-                (void)w;
-                _exit(0);
-            }
-            close(pipefd[1]);
-            // Give the child time to block in preadv before input arrives.
-            usleep(200 * 1000);
-            int wrote = write(master_fd, "a", 1) == 1;
-            usleep(300 * 1000);
-            wrote = write(master_fd, "bc", 2) == 2 && wrote;
-            struct timespec w0, w1;
-            clock_gettime(CLOCK_MONOTONIC, &w0);
-            int status = 0;
-            pid_t done;
-            do {
-                done = waitpid(pid, &status, WNOHANG);
-                if (done != 0)
-                    break;
-                clock_gettime(CLOCK_MONOTONIC, &w1);
-                if (elapsed_ms(&w0, &w1) >= 2000)
-                    break;
-                usleep(50 * 1000);
-            } while (1);
-            if (done == 0) {
-                kill(pid, SIGKILL);
-                waitpid(pid, NULL, 0);
-            }
-            struct {
-                ssize_t ret;
-                char buf[8];
-            } out = {-99, {0}};
-            ssize_t got = read(pipefd[0], &out, sizeof out);
-            close(pipefd[0]);
+            char b[8] = {0};
+            struct iovec iov = {.iov_base = b, .iov_len = sizeof b};
+            int err = 0;
+            usleep(100 * 1000);
+            ssize_t ret = timed_preadv(&iov, 1, 7, &elapsed, &interrupted,
+                                       &err);
             char detail[192];
-            snprintf(detail, sizeof detail, "ret=%zd got=%zd buf0=%d wrote=%d",
-                     out.ret, got,
-                     out.ret > 0 ? (unsigned char)out.buf[0] : -1, wrote);
-            check("preadv_vmin3_vtime0_waits_for_vmin",
-                  wrote && done == pid && got == (ssize_t)sizeof out &&
-                      out.ret == 3 && memcmp(out.buf, "abc", 3) == 0,
-                  detail);
+            snprintf(detail, sizeof detail, "ret=%zd err=%d elapsed=%ldms",
+                     ret, err, elapsed);
+            check("preadv_tty_returns_espipe",
+                  !interrupted && ret == -1 && err == ESPIPE, detail);
+
+            // offset -1 is not a positioned read: it must consume like
+            // readv, so the bytes the rejected call left behind appear here.
+            memset(b, 0, sizeof b);
+            iov.iov_base = b;
+            iov.iov_len = sizeof b;
+            long follow_ms = 0;
+            int follow_int = 0;
+            ssize_t got = timed_preadv(&iov, 1, -1, &follow_ms, &follow_int,
+                                       &err);
+            snprintf(detail, sizeof detail, "ret=%zd err=%d buf=%.3s", got,
+                     err, b);
+            check("preadv2_minus1_tty_reads_normally",
+                  !follow_int && got == 3 && memcmp(b, "abc", 3) == 0, detail);
         }
     }
 

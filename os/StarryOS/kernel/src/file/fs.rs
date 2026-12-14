@@ -396,16 +396,15 @@ impl File {
 
     /// Reads from this file at `offset` without moving the file cursor.
     ///
-    /// A positional read on a tty ignores `offset` and runs through the same
-    /// `VMIN`/`VTIME` wait as `read(2)`: Linux routes `pread64` and `preadv`
-    /// through `read_iter` into `n_tty_read`, so the offset never reaches the
-    /// line discipline (fs/read_write.c:753-766, tty_io.c:459-470).
-    pub fn read_at<W: Write + IoBufMut>(&self, mut dst: W, offset: u64) -> StarryResult<usize> {
+    /// A positional read requires the `FMODE_PREAD` capability in Linux.
+    /// `tty_open` calls `nonseekable_open`, which clears it, so `ksys_pread64`
+    /// and `do_preadv` report `ESPIPE` on a tty instead of consuming terminal
+    /// input (fs/open.c:1560-1563, fs/read_write.c:753-766).
+    pub fn read_at<W: Write + IoBufMut>(&self, dst: W, offset: u64) -> StarryResult<usize> {
         if self.is_tty() {
-            FileLike::read(self, &mut dst)
-        } else {
-            Ok(self.inner().read_at(dst, offset)?)
+            return Err(StarryError::from(crate::Errno::ESPIPE));
         }
+        Ok(self.inner().read_at(dst, offset)?)
     }
 
     /// Returns the tty read policy when this file's device owns a line
