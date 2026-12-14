@@ -127,16 +127,21 @@ impl RdifBlockGroup {
 pub struct BlockRuntime {
     devices: Vec<Arc<DeviceRef>>,
     groups: Vec<Arc<BlockGroupHandle>>,
+    // Failed startup can leave quarantined DMA or unsynchronized IRQ owners
+    // which are not represented by the installed handles.
+    startup_failed: bool,
 }
 
 impl BlockRuntime {
     pub fn from_rdif_devices(devices: impl IntoIterator<Item = RdifBlockDevice>) -> Self {
         let mut registered = Vec::new();
+        let mut startup_failed = false;
         for device in devices {
             let name = device.name.clone();
             match DeviceRef::start(device) {
                 Ok(handle) => registered.push(handle),
                 Err(error) => {
+                    startup_failed = true;
                     warn!("failed to start IRQ-driven block controller {name}: {error:?}");
                 }
             }
@@ -144,6 +149,7 @@ impl BlockRuntime {
         Self {
             devices: registered,
             groups: Vec::new(),
+            startup_failed,
         }
     }
 
@@ -159,6 +165,7 @@ impl BlockRuntime {
                     runtime.groups.push(group);
                 }
                 Err(error) => {
+                    runtime.startup_failed = true;
                     warn!("failed to start IRQ-shared block controller group: {error:?}");
                 }
             }
@@ -200,13 +207,39 @@ impl BlockRuntime {
     }
 
     fn release_irqs_for_passthrough(&self) -> BlockResult<usize> {
+        if (!self.devices.is_empty() || !self.groups.is_empty()) && request_cannot_block() {
+            return Err(BlockError::WouldBlock);
+        }
+        // Close every gate (including group members) before waiting on any
+        // device. QuiesceIrqs can start a hardware reset, so not even that
+        // transition is safe while admitted work still needs completion IRQs.
+        for device in &self.devices {
+            device.inner.close_admission();
+        }
+        // Wake blocked producers even on devices after a stalled queue. Wakers
+        // may reenter submission, so no device may still admit work here.
+        for device in &self.devices {
+            device.inner.notify_all_barrier_waiters();
+        }
+        let deadline = crate::os::monotonic_time().saturating_add(super::hctx::REQUEST_TIMEOUT);
+        for device in &self.devices {
+            if let Err(error) = device.inner.drain_submissions(deadline) {
+                warn!(
+                    "{}: block submission drain failed: {error:?}",
+                    device.name()
+                );
+                return Err(error);
+            }
+        }
         let mut released = 0;
         let mut first_error = None;
         for group in &self.groups {
             match group.shutdown_result() {
                 Ok(count) => released += count,
-                Err(error) if first_error.is_none() => first_error = Some(error),
-                Err(_) => {}
+                Err(error) => {
+                    warn!("{}: block group teardown failed: {error:?}", group.name);
+                    first_error.get_or_insert(error);
+                }
             }
         }
         for device in &self.devices {
@@ -215,9 +248,15 @@ impl BlockRuntime {
             }
             match device.inner.shutdown_result() {
                 Ok(count) => released += count,
-                Err(error) if first_error.is_none() => first_error = Some(error),
-                Err(_) => {}
+                Err(error) => {
+                    warn!("{}: block device teardown failed: {error:?}", device.name());
+                    first_error.get_or_insert(error);
+                }
             }
+        }
+        if self.startup_failed {
+            warn!("cannot confirm shutdown of block sources that failed to start");
+            first_error.get_or_insert(BlockError::Unsupported);
         }
         first_error.map_or(Ok(released), Err)
     }
@@ -545,6 +584,7 @@ impl BlockGroupHandle {
         }
         for member in &self.members {
             if let Err(error) = quiesce_group_member(member) {
+                warn!("{}: member IRQ quiesce failed: {error:?}", member.name());
                 *self.controller.lock_irqsave() = Some(controller);
                 return self.finish_shutdown(Err(error.into()));
             }
@@ -556,6 +596,7 @@ impl BlockGroupHandle {
         ) {
             Ok(state) => state,
             Err(error) => {
+                warn!("{}: group IRQ quiesce failed: {error:?}", self.name);
                 *self.controller.lock_irqsave() = Some(controller);
                 return self.finish_shutdown(Err(error.into()));
             }
@@ -563,6 +604,7 @@ impl BlockGroupHandle {
         let registrations = core::mem::take(&mut *self.registrations.lock_irqsave());
         let count = registrations.len();
         if let Err(error) = disable_registrations(&registrations) {
+            warn!("{}: group IRQ synchronization failed: {error:?}", self.name);
             *self.registrations.lock_irqsave() = registrations;
             for member in &self.members {
                 member.inner.quiesce_hctxs_for_group();
@@ -576,6 +618,7 @@ impl BlockGroupHandle {
         }
         for member in &self.members {
             if let Err(error) = shutdown_group_member(member) {
+                warn!("{}: member shutdown failed: {error:?}", member.name());
                 *self.controller.lock_irqsave() = Some(controller);
                 return self.finish_shutdown(Err(error.into()));
             }
@@ -599,7 +642,6 @@ impl BlockGroupHandle {
                 }
             }
         }
-        drop(controller);
         let mut first_error = None;
         for member in &self.members {
             if let Err(error) = member.inner.finish_group_member_shutdown()
@@ -608,6 +650,8 @@ impl BlockGroupHandle {
                 first_error = Some(error);
             }
         }
+        // Member queues can borrow the shared controller's MMIO until shutdown.
+        drop(controller);
         let result = self.finish_terminal_shutdown(first_error.map_or(Ok(count), Err));
         for member in &self.members {
             if member.inner.member_id != origin_member {
@@ -721,11 +765,11 @@ fn abort_group_start(
         core::mem::forget(controller);
         return;
     }
-    drop(controller);
     for (_, member) in &members {
         let _ = member.inner.finish_group_member_shutdown();
         member.inner.join_controller_thread();
     }
+    drop(controller);
 }
 
 impl Drop for BlockGroupHandle {
@@ -829,15 +873,20 @@ pub fn online_smp() -> Result<(), BlkError> {
 
 /// Stops the installed block runtime before passthrough or kernel handoff.
 ///
+/// Call from a sleepable task, before disabling IRQs or stopping workers.
+/// Admission closes across the runtime before existing requests drain. A drain
+/// timeout leaves admission closed and the completion paths available for retry.
+/// Devices not supplied to this runtime remain the platform's responsibility.
+///
 /// Success requires closed submission, synchronized IRQs, confirmed controller
 /// shutdown and joined workers with every accepted request accounted for.
 /// The count reports released IRQ registrations, not proof of DMA quiescence.
 ///
 /// # Errors
 ///
-/// Returns an error if any IRQ registration cannot be disabled and
-/// synchronized, the owning controller cannot confirm shutdown, or a hardware
-/// queue cannot be quiesced completely.
+/// Returns an error if the caller cannot wait, a supplied source failed to
+/// start, requests fail to drain, an IRQ cannot be synchronized, a controller
+/// cannot confirm shutdown, or a queue cannot be quiesced completely.
 pub fn release_block_irqs_for_passthrough() -> BlockResult<usize> {
     BLOCK_RUNTIME
         .get()
@@ -919,9 +968,20 @@ impl InstalledIrqRegistration {
 enum DevicePhase {
     Starting,
     Ready,
+    Draining,
     Failed,
     Stopping,
     Stopped,
+}
+
+impl DevicePhase {
+    fn can_finish_submission(self) -> bool {
+        matches!(self, Self::Ready | Self::Draining)
+    }
+
+    fn teardown_started(self) -> bool {
+        matches!(self, Self::Draining | Self::Stopping | Self::Stopped)
+    }
 }
 
 struct LifecycleGateState {
@@ -1432,7 +1492,7 @@ impl DeviceRef {
 
         let mut submissions = VecDeque::new();
         if submissions.try_reserve_exact(count).is_err() {
-            self.inner.undo_submission_admission(
+            self.inner.release_submission_admission(
                 if is_flush {
                     RequestOp::Flush
                 } else {
@@ -1460,7 +1520,7 @@ impl DeviceRef {
             .channel
             .send_many(submissions, admission.is_nowait());
         if let Err(send_error) = send_result {
-            self.inner.undo_submission_admission(
+            self.inner.release_submission_admission(
                 if is_flush {
                     RequestOp::Flush
                 } else {

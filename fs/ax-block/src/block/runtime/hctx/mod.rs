@@ -28,9 +28,9 @@ use super::{
 use crate::os::{BlockNotification, BlockThread, runtime_ops, sync::RawSpinLock, wall_time};
 
 #[cfg(not(test))]
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
 const QUEUE_REGISTER_TRANSITION_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) trait HctxObserver: Send + Sync {

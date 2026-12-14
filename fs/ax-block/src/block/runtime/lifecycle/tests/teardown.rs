@@ -853,6 +853,10 @@ fn partial_group_irq_enable_with_failed_synchronize_quarantines_all_owners() {
         .store(usize::MAX, Ordering::Release);
 
     assert!(runtime.devices().is_empty());
+    assert_eq!(
+        runtime.release_irqs_for_passthrough(),
+        Err(BlockError::Unsupported)
+    );
     let log = log.lock().unwrap();
     assert!(log.contains(&"irq_enable_failed"));
     assert!(!log.contains(&"irq_free"));
@@ -1061,6 +1065,14 @@ fn controller_group_enables_shared_irq_before_unmasking_sources_and_tears_down_o
     );
     assert!(log_position(&log, "irq_disable_sync") < log_position(&log, "member_shutdown"));
     assert!(log_position(&log, "member_shutdown") < log_position(&log, "group_shutdown"));
+    let controller_drop = log_position(&log, "group_controller_drop");
+    assert_eq!(
+        log[..controller_drop]
+            .iter()
+            .filter(|entry| **entry == "queue_shutdown")
+            .count(),
+        2
+    );
 }
 
 #[test]

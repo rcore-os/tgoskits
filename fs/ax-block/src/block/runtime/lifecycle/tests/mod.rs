@@ -742,6 +742,12 @@ struct TwoIrqControllerGroup {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
+impl Drop for TestControllerGroup {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push("group_controller_drop");
+    }
+}
+
 impl DriverGeneric for TestControllerGroup {
     fn name(&self) -> &str {
         "test-controller-group"
