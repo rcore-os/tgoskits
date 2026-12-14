@@ -34,7 +34,7 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
     // ArceOS owns the mounts and must finish writeback while block I/O works.
     #[cfg(feature = "fs")]
     if let Err(error) = ax_fs_ng::shutdown_filesystems() {
-        reset_with_error(error);
+        reset_with_error(format_args!("filesystem: {error}"));
     }
 
     // SAFETY: the configuration check excludes other CPUs and unsupported
@@ -55,22 +55,11 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
 unsafe fn enter_terminal(enter: impl FnOnce()) -> ! {
     #[cfg(feature = "fs")]
     if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
-        reset_with_error(error);
+        reset_with_error(format_args!("block: {error}"));
     }
     #[cfg(feature = "net")]
     if let Err(error) = ax_net::shutdown_network() {
-        reset_with_error(error);
-    }
-
-    // Use the output transaction rather than enqueueing a log record which
-    // could still be awaiting extraction when serial ownership is stopped.
-    if let Ok(output) = crate::console::output() {
-        if let Err(error) = output.write_text_all(b"runtime_handoff_devices_stopped\n") {
-            reset_with_error(error);
-        }
-        if let Err(error) = output.drain() {
-            reset_with_error(error);
-        }
+        reset_with_error(format_args!("network: {error}"));
     }
     let console = crate::serial::active_console();
     for runtime in crate::serial::runtimes() {
@@ -78,7 +67,18 @@ unsafe fn enter_terminal(enter: impl FnOnce()) -> ! {
             continue;
         }
         if let Err(error) = runtime.shutdown() {
-            reset_with_error(error);
+            reset_with_error(format_args!("serial: {error}"));
+        }
+    }
+
+    // Report success only after every non-console serial worker has stopped.
+    // The console still needs its worker and IRQs to flush the final output.
+    if let Ok(output) = crate::console::output() {
+        if let Err(error) = output.write_text_all(b"runtime_handoff_devices_stopped\n") {
+            reset_with_error(format_args!("console write: {error}"));
+        }
+        if let Err(error) = output.drain() {
+            reset_with_error(format_args!("console drain: {error}"));
         }
     }
 
