@@ -403,6 +403,14 @@ impl<T: VirtIoTransport, const RING_SIZE: usize> NetInner<T, RING_SIZE> {
         Ok(())
     }
 
+    fn begin_rx_refill(&mut self) {
+        self.transport.begin_rx_refill();
+    }
+
+    fn flush_rx(&mut self) {
+        self.transport.flush_deferred_rx();
+    }
+
     fn reclaim_rx(&mut self) -> Option<RxCompletion> {
         let token = self.raw.poll_receive()?;
         let inflight = self.rx_inflight.remove(&token)?;
@@ -485,6 +493,14 @@ impl<T: VirtIoTransport, const RING_SIZE: usize> IRxQueue for NetRxQueue<T, RING
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
         self.inner.with_task(|inner| inner.submit_rx(buffer))
+    }
+
+    fn begin_refill(&mut self) {
+        self.inner.with_task(NetInner::begin_rx_refill);
+    }
+
+    fn flush(&mut self) {
+        self.inner.with_task(NetInner::flush_rx);
     }
 
     fn reclaim(&mut self) -> Option<RxCompletion> {

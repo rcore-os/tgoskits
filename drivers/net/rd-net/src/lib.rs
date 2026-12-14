@@ -129,18 +129,27 @@ impl RxQueue {
 
     /// Posts fresh buffers up to `budget` or until the queue reaches capacity.
     pub fn initial_refill(&mut self, budget: usize) -> Result<usize, NetError> {
-        let mut submitted = 0;
-        while submitted < budget && self.posted < self.capacity() {
-            let buffer = self.pool.allocate(self.config.buf_size)?;
-            match self.submit(buffer) {
-                Ok(()) => submitted += 1,
-                Err(error) => {
-                    let (_, reason) = error.into_parts();
-                    return Err(reason);
-                }
-            }
+        if budget == 0 || self.posted >= self.capacity() {
+            return Ok(0);
         }
-        Ok(submitted)
+        self.begin_refill();
+        let mut submitted = 0;
+        let result = loop {
+            if submitted >= budget || self.posted >= self.capacity() {
+                break Ok(submitted);
+            }
+            let buffer = match self.pool.allocate(self.config.buf_size) {
+                Ok(buffer) => buffer,
+                Err(error) => break Err(error),
+            };
+            if let Err(error) = self.submit(buffer) {
+                let (_, reason) = error.into_parts();
+                break Err(reason);
+            }
+            submitted += 1;
+        };
+        self.flush();
+        result
     }
 
     /// Returns one completed packet and synchronizes its payload for the CPU.
@@ -168,6 +177,17 @@ impl RxQueue {
             return Err(SubmitError::new(buffer, error));
         }
         self.submit(buffer)
+    }
+
+    /// Starts one bounded receive-refill batch whose notifications are merged
+    /// until [`flush`](Self::flush).
+    pub fn begin_refill(&mut self) {
+        self.queue.begin_refill();
+    }
+
+    /// Emits the merged receive notification for the current refill batch.
+    pub fn flush(&mut self) {
+        self.queue.flush();
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
@@ -323,11 +343,14 @@ fn queue_dma(device_dma: &DeviceDma, config: QueueConfig) -> DeviceDma {
 mod tests {
     // DMA pool locks use the same provider as the kernel integration.
     extern crate ax_runtime as _;
+    extern crate std;
     use alloc::{
         alloc::{alloc_zeroed, dealloc},
         collections::VecDeque,
+        vec::Vec,
     };
     use core::{num::NonZeroUsize, ptr::NonNull};
+    use std::sync::{Arc, Mutex};
 
     use dma_api::{DmaAllocHandle, DmaConstraints, DmaError, DmaMapHandle};
 
@@ -390,7 +413,20 @@ mod tests {
         unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
     }
 
-    struct RetryRxQueue;
+    #[derive(Debug, Default, Eq, PartialEq)]
+    struct RxNotifyTrace {
+        batches: usize,
+        batch_submissions: usize,
+        immediate_submissions: usize,
+        flushes: usize,
+    }
+
+    struct NotifyRxQueue {
+        trace: Arc<Mutex<RxNotifyTrace>>,
+        refuse_after: Option<usize>,
+        buffers: Vec<DmaBuffer>,
+        in_batch: bool,
+    }
 
     struct PlainTxQueue;
 
@@ -417,7 +453,7 @@ mod tests {
         }
     }
 
-    impl IRxQueue for RetryRxQueue {
+    impl IRxQueue for NotifyRxQueue {
         fn id(&self) -> NetQueueId {
             NetQueueId::new(0)
         }
@@ -427,16 +463,40 @@ mod tests {
                 dma_mask: u64::MAX,
                 align: 64,
                 buf_size: 256,
-                ring_size: 2,
+                ring_size: 4,
             }
         }
 
         fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-            Err(SubmitError::new(buffer, NetError::Retry))
+            let mut trace = self.trace.lock().unwrap();
+            let submission = trace.batch_submissions + trace.immediate_submissions + 1;
+            if self.in_batch {
+                trace.batch_submissions += 1;
+            } else {
+                trace.immediate_submissions += 1;
+            }
+            if self.refuse_after.is_some_and(|limit| submission > limit) {
+                return Err(SubmitError::new(buffer, NetError::Retry));
+            }
+            self.buffers.push(buffer);
+            Ok(())
+        }
+
+        fn begin_refill(&mut self) {
+            self.in_batch = true;
+            self.trace.lock().unwrap().batches += 1;
+        }
+
+        fn flush(&mut self) {
+            self.in_batch = false;
+            self.trace.lock().unwrap().flushes += 1;
         }
 
         fn reclaim(&mut self) -> Option<RxCompletion> {
-            None
+            Some(RxCompletion {
+                buffer: self.buffers.pop()?,
+                packet_len: 0,
+            })
         }
     }
 
@@ -509,16 +569,54 @@ mod tests {
         assert_eq!(buffer.len(), 128);
     }
 
-    #[test]
-    fn initial_refill_propagates_retry_instead_of_publishing_an_empty_queue() {
-        let config = RetryRxQueue.config();
-        let pool = make_pool(&test_device_dma(), config, DmaDirection::FromDevice).unwrap();
-        let mut rx = RxQueue::new(Box::new(RetryRxQueue), pool);
+    fn notify_rx_queue(refuse_after: Option<usize>) -> (RxQueue, Arc<Mutex<RxNotifyTrace>>) {
+        let trace = Arc::new(Mutex::new(RxNotifyTrace::default()));
+        let queue = NotifyRxQueue {
+            trace: Arc::clone(&trace),
+            refuse_after,
+            buffers: Vec::new(),
+            in_batch: false,
+        };
+        let pool = make_pool(&test_device_dma(), queue.config(), DmaDirection::FromDevice).unwrap();
+        (RxQueue::new(Box::new(queue), pool), trace)
+    }
 
-        let error = rx.initial_refill(1).unwrap_err();
+    #[test]
+    fn initial_refill_flushes_a_partial_batch_before_returning() {
+        let (mut rx, trace) = notify_rx_queue(Some(1));
+
+        let error = rx.initial_refill(2).unwrap_err();
 
         assert!(matches!(error, NetError::Retry));
-        assert_eq!(rx.posted(), 0);
+        assert_eq!(rx.posted(), 1);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            RxNotifyTrace {
+                batches: 1,
+                batch_submissions: 2,
+                immediate_submissions: 0,
+                flushes: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn initial_refill_flushes_its_tail_and_single_recycle_stays_immediate() {
+        let (mut rx, trace) = notify_rx_queue(None);
+
+        assert_eq!(rx.initial_refill(2).unwrap(), 2);
+        let buffer = rx.allocate_replacement().unwrap();
+        rx.recycle(buffer).unwrap();
+
+        assert_eq!(
+            *trace.lock().unwrap(),
+            RxNotifyTrace {
+                batches: 1,
+                batch_submissions: 2,
+                immediate_submissions: 1,
+                flushes: 1,
+            }
+        );
     }
 
     #[test]

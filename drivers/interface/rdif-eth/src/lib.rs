@@ -1019,12 +1019,22 @@ pub trait IRxQueue: Send + 'static {
     /// DMA buffer configuration for this queue.
     fn config(&self) -> QueueConfig;
 
+    /// Marks subsequent submissions as one bounded refill batch.
+    ///
+    /// A driver may merge transport notifications until [`IRxQueue::flush`].
+    /// Descriptor publication is unchanged; the default notifies immediately.
+    fn begin_refill(&mut self) {}
+
     /// Submit an empty DMA buffer to hardware.
     ///
     /// `bus_addr` must point to a DMA-capable buffer whose total size is `len`.
     /// A [`NetError::Retry`] failure must have a future queue or task-side
     /// device event that can wake the fixed-CPU poll owner after it rearms IRQs.
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError>;
+
+    /// Ends the current refill batch after emitting at most one merged device
+    /// notification if requested. This does not wait for completion.
+    fn flush(&mut self) {}
 
     /// Reclaim the next completed receive buffer.
     ///

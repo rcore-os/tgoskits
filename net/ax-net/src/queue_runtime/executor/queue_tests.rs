@@ -102,7 +102,10 @@ fn rx_allocation_failure_recovers_without_disabling_tx() {
         &DMA,
     );
     let mut device = rd_net::prepare_device(
-        Box::new(TestDevice(Arc::clone(&trace), TestTx(Arc::clone(&trace)))),
+        Box::new(TestDevice::new(
+            Arc::clone(&trace),
+            TestTx(Arc::clone(&trace)),
+        )),
         dma,
     )
     .unwrap();
@@ -243,6 +246,44 @@ struct TestRx {
     initial: usize,
     reclaimed: usize,
     replacements: Vec<DmaBuffer>,
+    refill: TestRxRefill,
+    refill_attempts: usize,
+    trace_batches: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TestRxRefill {
+    CompletionGate,
+    Accept,
+    FailAfter(usize),
+}
+
+impl TestRx {
+    fn new(trace: Trace, initial: usize) -> Self {
+        Self {
+            trace,
+            completions: VecDeque::new(),
+            initial,
+            reclaimed: 0,
+            replacements: Vec::new(),
+            refill: TestRxRefill::CompletionGate,
+            refill_attempts: 0,
+            trace_batches: false,
+        }
+    }
+
+    fn tracked_refill(trace: Trace, initial: usize, refill: TestRxRefill) -> Self {
+        Self {
+            trace,
+            completions: VecDeque::new(),
+            initial,
+            reclaimed: 0,
+            replacements: Vec::new(),
+            refill,
+            refill_attempts: 0,
+            trace_batches: true,
+        }
+    }
 }
 
 impl IRxQueue for TestRx {
@@ -262,15 +303,40 @@ impl IRxQueue for TestRx {
             });
             return Ok(());
         }
-        // Model a software queue whose owner cannot accept more buffers
-        // until both completion slots have been consumed.
-        if self.reclaimed < 2 {
-            self.trace.lock().unwrap().push("retry");
-            return Err(SubmitError::new(buffer, NetError::Retry));
+        match self.refill {
+            // Model a software queue whose owner cannot accept more buffers
+            // until both completion slots have been consumed.
+            TestRxRefill::CompletionGate if self.reclaimed < 2 => {
+                self.trace.lock().unwrap().push("retry");
+                Err(SubmitError::new(buffer, NetError::Retry))
+            }
+            TestRxRefill::CompletionGate | TestRxRefill::Accept => {
+                self.trace.lock().unwrap().push("refill");
+                self.replacements.push(buffer);
+                Ok(())
+            }
+            TestRxRefill::FailAfter(limit) => {
+                self.refill_attempts += 1;
+                if self.refill_attempts <= limit {
+                    self.trace.lock().unwrap().push("refill");
+                    self.replacements.push(buffer);
+                    Ok(())
+                } else {
+                    self.trace.lock().unwrap().push("refill-error");
+                    Err(SubmitError::new(buffer, NetError::LinkDown))
+                }
+            }
         }
-        self.trace.lock().unwrap().push("refill");
-        self.replacements.push(buffer);
-        Ok(())
+    }
+    fn begin_refill(&mut self) {
+        if self.trace_batches {
+            self.trace.lock().unwrap().push("rx-begin");
+        }
+    }
+    fn flush(&mut self) {
+        if self.trace_batches {
+            self.trace.lock().unwrap().push("rx-flush");
+        }
     }
     fn reclaim(&mut self) -> Option<RxCompletion> {
         let completion = self.completions.pop_front()?;
@@ -322,7 +388,22 @@ impl NetPollIrqControl for TestIrq {
     }
 }
 
-struct TestDevice<T>(Trace, T);
+struct TestDevice<T> {
+    tx: T,
+    rx: TestRx,
+}
+
+impl<T> TestDevice<T> {
+    fn new(trace: Trace, tx: T) -> Self {
+        let rx = TestRx::new(Arc::clone(&trace), 2);
+        Self { tx, rx }
+    }
+
+    fn with_rx(tx: T, rx: TestRx) -> Self {
+        Self { tx, rx }
+    }
+}
+
 impl<T: ITxQueue> rd_net::DriverGeneric for TestDevice<T> {
     fn name(&self) -> &str {
         "test"
@@ -337,14 +418,8 @@ impl<T: ITxQueue + 'static> NetDevice for TestDevice<T> {
             poll_groups: vec![NetPollGroupParts {
                 id: NetPollGroupId::new(0),
                 queues: NetQueuePairParts {
-                    tx: Box::new(self.1),
-                    rx: Box::new(TestRx {
-                        trace: self.0,
-                        completions: VecDeque::new(),
-                        initial: 2,
-                        reclaimed: 0,
-                        replacements: Vec::new(),
-                    }),
+                    tx: Box::new(self.tx),
+                    rx: Box::new(self.rx),
                 },
                 irq_control: Box::new(TestIrq),
                 owner_startup: None,
@@ -369,9 +444,11 @@ fn missing_device_startup_is_cancelled_without_publishing_queues() {
             ),
             &TEST_DMA,
         );
-        let mut device =
-            rd_net::prepare_device(Box::new(TestDevice(Arc::clone(&trace), TestTx(trace))), dma)
-                .unwrap();
+        let mut device = rd_net::prepare_device(
+            Box::new(TestDevice::new(Arc::clone(&trace), TestTx(trace))),
+            dma,
+        )
+        .unwrap();
         let mut group = device.poll_groups.pop().unwrap();
         let cancel_attempted = Arc::new(AtomicBool::new(false));
         group.owner_startup = Some(Box::new(MissingDeviceStartup {
@@ -458,9 +535,11 @@ fn startup_executor(absent: bool, trace: Trace) -> QueueGroupExecutor {
         ),
         &TEST_DMA,
     );
-    let mut device =
-        rd_net::prepare_device(Box::new(TestDevice(Arc::clone(&trace), TestTx(trace))), dma)
-            .unwrap();
+    let mut device = rd_net::prepare_device(
+        Box::new(TestDevice::new(Arc::clone(&trace), TestTx(trace))),
+        dma,
+    )
+    .unwrap();
     let group = device.poll_groups.pop().unwrap();
     let (rx_ready, _protocol_rx) = spsc_ring(2);
     let (rx_recycle, recycle) = spsc_ring(2);
@@ -713,7 +792,10 @@ fn rx_refill_retry_drains_completions_and_preserves_tx_flush() {
         &TEST_DMA,
     );
     let mut device = rd_net::prepare_device(
-        Box::new(TestDevice(Arc::clone(&trace), TestTx(Arc::clone(&trace)))),
+        Box::new(TestDevice::new(
+            Arc::clone(&trace),
+            TestTx(Arc::clone(&trace)),
+        )),
         dma,
     )
     .unwrap();
@@ -794,6 +876,148 @@ fn rx_refill_retry_drains_completions_and_preserves_tx_flush() {
     );
 }
 
+struct RearmTraceIrq(Trace);
+
+impl NetHardIrqHandler for RearmTraceIrq {
+    fn handle_irq(&mut self) -> NetHardIrqResult {
+        NetHardIrqResult::Spurious
+    }
+}
+
+impl NetPollIrqControl for RearmTraceIrq {
+    fn quiesce(&mut self) -> Result<(), NetError> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Result<(), NetError> {
+        Ok(())
+    }
+
+    fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {
+        self.0.lock().unwrap().push("rearm");
+        Ok(NetRearmResult::Idle)
+    }
+}
+
+fn rx_refill_executor(
+    trace: Trace,
+    initial: usize,
+    refill: TestRxRefill,
+    protocol_rx_capacity: usize,
+) -> QueueGroupExecutor {
+    let rx = TestRx::tracked_refill(Arc::clone(&trace), initial, refill);
+    let dma = DeviceDma::new(
+        DmaDeviceInfo::new(
+            DmaDomainId::Direct,
+            DmaCoherency::Coherent,
+            DmaConstraints::new(u64::MAX),
+        ),
+        &TEST_DMA,
+    );
+    let mut device = rd_net::prepare_device(
+        Box::new(TestDevice::with_rx(TestTx(Arc::clone(&trace)), rx)),
+        dma,
+    )
+    .unwrap();
+    let mut group = device.poll_groups.pop().unwrap();
+    group.rx.initial_refill(initial).unwrap();
+    group.irq_control = Box::new(RearmTraceIrq(Arc::clone(&trace)));
+    trace.lock().unwrap().clear();
+
+    let (rx_ready, _protocol_rx) = spsc_ring(protocol_rx_capacity);
+    let (rx_recycle, recycle) = spsc_ring(2);
+    let (tx_free, _protocol_tx_free) = spsc_ring(2);
+    let (_protocol_tx, tx_ready) = spsc_ring(2);
+    let shared = Arc::new(PollGroupState::new(
+        test_identity(),
+        Arc::new(QueueNotification::new()),
+    ));
+    shared.activate(false);
+    QueueGroupExecutor {
+        group,
+        wifi_startup_group: None,
+        rx_ready,
+        rx_recycle: recycle,
+        rx_recycler: Arc::new(RxRecycler::new(rx_recycle, Arc::clone(&shared), 2)),
+        rx_spares: Vec::new(),
+        rx_extra_buffers: 0,
+        tx_ready,
+        tx_free,
+        pending_rx: None,
+        pending_rx_refill: VecDeque::with_capacity(2),
+        pending_tx: None,
+        pending_tx_free: None,
+        retry_at: None,
+        shared,
+    }
+}
+
+#[test]
+fn rx_refill_flushes_a_single_packet_before_irq_rearm() {
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let mut executor = rx_refill_executor(Arc::clone(&trace), 1, TestRxRefill::Accept, 2);
+
+    assert_eq!(executor.poll(2), GroupPollOutcome::More(2));
+    executor
+        .shared
+        .state
+        .store(STATE_POLLING, Ordering::Release);
+    executor.finish_idle();
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["rx", "rx-begin", "refill", "rx-flush", "rearm"]
+    );
+}
+
+#[test]
+fn rx_refill_coalesces_a_real_batch_into_one_flush() {
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let mut executor = rx_refill_executor(Arc::clone(&trace), 2, TestRxRefill::Accept, 2);
+
+    assert_eq!(executor.poll(256), GroupPollOutcome::Idle(4));
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["rx", "rx-begin", "refill", "rx", "refill", "rx-flush"]
+    );
+}
+
+#[test]
+fn rx_refill_flushes_before_a_partial_failure_returns() {
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let mut executor = rx_refill_executor(Arc::clone(&trace), 2, TestRxRefill::FailAfter(1), 2);
+
+    assert!(matches!(executor.poll(256), GroupPollOutcome::Failed(3)));
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["rx", "rx-begin", "refill", "rx", "refill-error", "rx-flush",]
+    );
+    assert!(executor.shared.is_disabled());
+}
+
+#[test]
+fn rx_refill_flushes_before_a_blocked_publish_return() {
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let mut executor = rx_refill_executor(Arc::clone(&trace), 1, TestRxRefill::Accept, 1);
+    let buffer = executor.group.rx.allocate_replacement().unwrap();
+    executor
+        .rx_ready
+        .push(RxCompletion {
+            buffer,
+            packet_len: 0,
+        })
+        .unwrap();
+
+    assert_eq!(executor.poll(256), GroupPollOutcome::Blocked(2));
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["rx", "rx-begin", "refill", "rx-flush"]
+    );
+}
+
 struct GatedTx {
     blocked: Arc<AtomicBool>,
     packets: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -837,7 +1061,7 @@ fn tx_backpressure_allows_rx_delivery_before_tx_resumes() {
         &TEST_DMA,
     );
     let mut device = rd_net::prepare_device(
-        Box::new(TestDevice(
+        Box::new(TestDevice::new(
             trace,
             GatedTx {
                 blocked: Arc::clone(&blocked),
@@ -1004,13 +1228,7 @@ impl NetDevice for RxRetryDevice {
                 id: NetPollGroupId::new(0),
                 queues: NetQueuePairParts {
                     tx: Box::new(TestTx(Arc::clone(&self.0))),
-                    rx: Box::new(TestRx {
-                        trace: self.0,
-                        completions: VecDeque::new(),
-                        initial: 0,
-                        reclaimed: 0,
-                        replacements: Vec::new(),
-                    }),
+                    rx: Box::new(TestRx::new(self.0, 0)),
                 },
                 irq_control: Box::new(TestIrq),
                 owner_startup: None,
@@ -1103,13 +1321,7 @@ impl NetDevice for ScriptedTxDevice {
                         trace: Arc::clone(&self.trace),
                         refusal: Some(self.refusal),
                     }),
-                    rx: Box::new(TestRx {
-                        trace: self.trace,
-                        completions: VecDeque::new(),
-                        initial: 0,
-                        reclaimed: 0,
-                        replacements: Vec::new(),
-                    }),
+                    rx: Box::new(TestRx::new(self.trace, 0)),
                 },
                 irq_control: Box::new(ScriptedIrq {
                     rearm: None,

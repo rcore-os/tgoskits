@@ -10,26 +10,57 @@ use virtio_drivers::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 // VirtIONetRaw uses queue 0 for receive and queue 1 for transmit.
+const RX_QUEUE: u16 = 0;
 const TX_QUEUE: u16 = 1;
 
 /// All accesses remain inside the enclosing NetInner task/IRQ gate. The lock
 /// also serializes the reset handle with the transport owned by VirtIONetRaw.
 pub(super) struct ResettableTransport<T>(Arc<RawSpinLock<TransportState<T>>>);
 
+#[derive(Default)]
+struct NotificationState {
+    // Set while a scope asks the raw driver to merge transport notifications.
+    defer: bool,
+    // Set only after the raw driver's should_notify check requests a kick.
+    pending: bool,
+}
+
+impl NotificationState {
+    fn notify(&mut self, transport: &mut impl Transport, queue: u16) {
+        if self.defer {
+            self.pending = true;
+        } else {
+            transport.notify(queue);
+            self.pending = false;
+        }
+    }
+
+    fn flush(&mut self, transport: &mut impl Transport, queue: u16) {
+        self.defer = false;
+        if self.pending {
+            transport.notify(queue);
+            self.pending = false;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.defer = false;
+        self.pending = false;
+    }
+}
+
 struct TransportState<T> {
     transport: T,
-    // Set only while one raw submission is deciding whether to notify TX.
-    defer_tx_notify: bool,
-    // Coalesces deferred TX notifications until an Immediate path or flush.
-    tx_notify_pending: bool,
+    tx: NotificationState,
+    rx: NotificationState,
 }
 
 impl<T> TransportState<T> {
     fn new(transport: T) -> Self {
         Self {
             transport,
-            defer_tx_notify: false,
-            tx_notify_pending: false,
+            tx: NotificationState::default(),
+            rx: NotificationState::default(),
         }
     }
 }
@@ -47,7 +78,7 @@ impl<T: Transport> ResettableTransport<T> {
 
     pub(super) fn begin_tx_notify(&self, notify: TxNotify) -> TxNotifyGuard<'_, T> {
         let mut state = self.0.lock_irqsave();
-        state.defer_tx_notify = notify == TxNotify::Deferred;
+        state.tx.defer = notify == TxNotify::Deferred;
         drop(state);
         TxNotifyGuard {
             transport: self,
@@ -55,12 +86,21 @@ impl<T: Transport> ResettableTransport<T> {
         }
     }
 
+    pub(super) fn begin_rx_refill(&self) {
+        let mut state = self.0.lock_irqsave();
+        state.rx.defer = true;
+    }
+
     pub(super) fn flush_deferred_tx(&self) {
         let mut state = self.0.lock_irqsave();
-        if state.tx_notify_pending {
-            state.transport.notify(TX_QUEUE);
-            state.tx_notify_pending = false;
-        }
+        let TransportState { transport, tx, .. } = &mut *state;
+        tx.flush(transport, TX_QUEUE);
+    }
+
+    pub(super) fn flush_deferred_rx(&self) {
+        let mut state = self.0.lock_irqsave();
+        let TransportState { transport, rx, .. } = &mut *state;
+        rx.flush(transport, RX_QUEUE);
     }
 
     pub(super) fn reset(&self) -> bool {
@@ -75,7 +115,8 @@ impl<T: Transport> ResettableTransport<T> {
         let started = monotonic_nanos();
         loop {
             if state.transport.get_status().is_empty() {
-                state.tx_notify_pending = false;
+                state.tx.reset();
+                state.rx.reset();
                 return true;
             }
             if monotonic_nanos().wrapping_sub(started) >= 100_000_000 {
@@ -89,10 +130,11 @@ impl<T: Transport> ResettableTransport<T> {
 impl<T: Transport> Drop for TxNotifyGuard<'_, T> {
     fn drop(&mut self) {
         let mut state = self.transport.0.lock_irqsave();
-        state.defer_tx_notify = false;
-        if self.notify == TxNotify::Immediate && state.tx_notify_pending {
-            state.transport.notify(TX_QUEUE);
-            state.tx_notify_pending = false;
+        if self.notify == TxNotify::Immediate {
+            let TransportState { transport, tx, .. } = &mut *state;
+            tx.flush(transport, TX_QUEUE);
+        } else {
+            state.tx.defer = false;
         }
     }
 }
@@ -121,13 +163,11 @@ impl<T: Transport> Transport for ResettableTransport<T> {
     }
     fn notify(&mut self, queue: u16) {
         let mut state = self.0.lock_irqsave();
-        if queue == TX_QUEUE && state.defer_tx_notify {
-            state.tx_notify_pending = true;
-        } else {
-            state.transport.notify(queue);
-            if queue == TX_QUEUE {
-                state.tx_notify_pending = false;
-            }
+        let TransportState { transport, tx, rx } = &mut *state;
+        match queue {
+            RX_QUEUE => rx.notify(transport, RX_QUEUE),
+            TX_QUEUE => tx.notify(transport, TX_QUEUE),
+            _ => transport.notify(queue),
         }
     }
     fn get_status(&self) -> DeviceStatus {
@@ -193,8 +233,6 @@ mod tests {
     use virtio_drivers::Error as VirtIoError;
 
     use super::*;
-
-    const RX_QUEUE: u16 = 0;
 
     #[derive(Default)]
     struct Observer {
@@ -369,14 +407,43 @@ mod tests {
     }
 
     #[test]
-    fn reset_discards_tx_pending_only_after_confirmation() {
+    fn deferred_rx_flushes_only_an_actual_kick_and_single_submit_stays_immediate() {
+        let observer = Arc::new(Observer::default());
+        let transport = ResettableTransport::new(TestTransport::new(Arc::clone(&observer), true));
+        let mut notifier = transport.clone();
+
+        transport.flush_deferred_rx();
+        assert_eq!(observer.rx_notifies.load(Ordering::Relaxed), 0);
+
+        transport.begin_rx_refill();
+        notifier.notify(RX_QUEUE);
+        notifier.notify(RX_QUEUE);
+        assert_eq!(observer.rx_notifies.load(Ordering::Relaxed), 0);
+
+        transport.flush_deferred_rx();
+        transport.flush_deferred_rx();
+        assert_eq!(observer.rx_notifies.load(Ordering::Relaxed), 1);
+
+        transport.begin_rx_refill();
+        notifier.notify(RX_QUEUE);
+        transport.flush_deferred_rx();
+        assert_eq!(observer.rx_notifies.load(Ordering::Relaxed), 2);
+
+        notifier.notify(RX_QUEUE);
+        assert_eq!(observer.rx_notifies.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn reset_discards_pending_notifications_only_after_confirmation() {
         let observer = Arc::new(Observer::default());
         let transport = ResettableTransport::new(TestTransport::new(Arc::clone(&observer), false));
         let mut notifier = transport.clone();
 
         {
-            let _deferred = transport.begin_tx_notify(TxNotify::Deferred);
+            let _tx_deferred = transport.begin_tx_notify(TxNotify::Deferred);
+            transport.begin_rx_refill();
             notifier.notify(TX_QUEUE);
+            notifier.notify(RX_QUEUE);
         }
 
         let mut timeout_clock = 0;
@@ -386,16 +453,22 @@ mod tests {
             now
         }));
         transport.flush_deferred_tx();
+        transport.flush_deferred_rx();
         assert_eq!(observer.tx_notifies.load(Ordering::Relaxed), 1);
+        assert_eq!(observer.rx_notifies.load(Ordering::Relaxed), 1);
 
         {
-            let _deferred = transport.begin_tx_notify(TxNotify::Deferred);
+            let _tx_deferred = transport.begin_tx_notify(TxNotify::Deferred);
+            transport.begin_rx_refill();
             notifier.notify(TX_QUEUE);
+            notifier.notify(RX_QUEUE);
         }
         observer.acknowledge_reset.store(true, Ordering::Release);
 
         assert!(transport.reset_with_clock(|| 0));
         transport.flush_deferred_tx();
+        transport.flush_deferred_rx();
         assert_eq!(observer.tx_notifies.load(Ordering::Relaxed), 1);
+        assert_eq!(observer.rx_notifies.load(Ordering::Relaxed), 1);
     }
 }
