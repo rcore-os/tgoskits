@@ -83,6 +83,7 @@ RUN set -eux; \
     wget -O /tmp/qemu.tar.xz "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz"; \
     tar -xf /tmp/qemu.tar.xz -C /tmp; \
     cd "/tmp/qemu-${QEMU_VERSION}"; \
+    echo 'd22718b1c56d4697130febe5d39e0f8b5748e94e21f4126ab8e70f8274dbf720  hw/nvram/fw_cfg.c' | sha256sum -c -; \
     ./configure \
       --prefix="/opt/qemu-${QEMU_VERSION}" \
       --target-list=loongarch64-softmmu,loongarch64-linux-user,riscv64-softmmu,riscv64-linux-user,aarch64-softmmu,aarch64-linux-user,x86_64-softmmu,x86_64-linux-user \
@@ -94,6 +95,10 @@ RUN set -eux; \
       --disable-werror; \
     make -j"${BUILD_JOBS}"; \
     make install; \
+    cd "/opt/qemu-${QEMU_VERSION}"; \
+    mkdir -p /usr/local/lib/tgoskits; \
+    printf '%s\n' "$QEMU_VERSION" > /usr/local/lib/tgoskits/qemu.version; \
+    sha256sum bin/qemu-system-aarch64 bin/qemu-system-riscv64 > /usr/local/lib/tgoskits/qemu.sha256; \
     rm -rf "/tmp/qemu-${QEMU_VERSION}" /tmp/qemu.tar.xz
 
 RUN set -eux; \
@@ -147,7 +152,7 @@ ENV RUSTUP_AUTO_INSTALL=0 \
     GOTOOLCHAIN=local \
     PATH=/opt/go/bin:${PATH}
 
-COPY container/check-env.sh /usr/local/lib/tgoskits/check-env.sh
+COPY container/check-env.sh container/check-qemu.sh /usr/local/lib/tgoskits/
 RUN bash /usr/local/lib/tgoskits/check-env.sh
 
 WORKDIR /workspace
