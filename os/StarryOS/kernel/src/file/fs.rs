@@ -408,15 +408,31 @@ impl File {
 
     /// Reads from this file at `offset` without moving the file cursor.
     ///
-    /// A positional read requires the `FMODE_PREAD` capability in Linux.
-    /// `tty_open` calls `nonseekable_open`, which clears it, so `ksys_pread64`
-    /// and `do_preadv` report `ESPIPE` on a tty instead of consuming terminal
-    /// input (fs/open.c:1560-1563, fs/read_write.c:753-766).
-    pub fn read_at<W: Write + IoBufMut>(&self, dst: W, offset: u64) -> StarryResult<usize> {
+    /// This is the `read_iter`-equivalent entry shared by io_uring and legacy
+    /// AIO: a tty has no seekable position, so the offset is ignored and the
+    /// read follows the line-discipline `VMIN`/`VTIME` rules. Synchronous
+    /// `pread64`/`preadv` apply the `FMODE_PREAD` capability gate separately
+    /// through [`File::check_positional_read`] before importing user buffers.
+    pub fn read_at<W: Write + IoBufMut>(&self, mut dst: W, offset: u64) -> StarryResult<usize> {
+        if self.is_tty() {
+            FileLike::read(self, &mut dst)
+        } else {
+            Ok(self.inner().read_at(dst, offset)?)
+        }
+    }
+
+    /// Rejects positioned reads on files without the `FMODE_PREAD` capability.
+    ///
+    /// `tty_open` calls `nonseekable_open`, which clears `FMODE_PREAD`, so
+    /// `ksys_pread64`/`do_preadv` report `ESPIPE` on a tty instead of consuming
+    /// terminal input (fs/open.c:1560-1563, fs/read_write.c:753-766). The
+    /// check runs before any user-buffer import because Linux tests the
+    /// capability before the iovec: an unreadable iovec still reports `ESPIPE`.
+    pub fn check_positional_read(&self) -> StarryResult<()> {
         if self.is_tty() {
             return Err(StarryError::from(crate::Errno::ESPIPE));
         }
-        Ok(self.inner().read_at(dst, offset)?)
+        Ok(())
     }
 
     /// Returns the tty read policy when this file's device owns a line

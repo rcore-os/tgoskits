@@ -9,8 +9,8 @@ use linux_raw_sys::io_uring::{
 };
 
 use super::io::{
-    sys_fdatasync, sys_fsync, sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read,
-    sys_write,
+    pread64_read_iter, preadv2_impl, sys_fdatasync, sys_fsync, sys_pwrite64, sys_pwritev2,
+    sys_read, sys_write,
 };
 use crate::{
     StarryError, StarryResult,
@@ -156,7 +156,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
     let offset = sqe.off as i64;
     let result = match sqe.opcode {
         IORING_OP_NOP => Ok(0),
-        IORING_OP_READV => sys_preadv2(
+        IORING_OP_READV => preadv2_impl(
             current,
             sqe.fd,
             sqe.addr as *const IoVec,
@@ -164,6 +164,10 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             offset,
             offset_hi(offset),
             sqe.rw_flags,
+            // Linux io_uring dispatches through the file's read_iter with no
+            // FMODE_PREAD gate (fs/io_uring/rw.c), so a tty still delivers
+            // line-discipline input for a positioned SQE.
+            false,
         ),
         IORING_OP_WRITEV => sys_pwritev2(
             current,
@@ -186,7 +190,8 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             } else if offset == -1 {
                 sys_read(current, sqe.fd, sqe.addr as *mut u8, sqe.len as usize)
             } else {
-                sys_pread64(
+                // read_iter dispatch: no FMODE_PREAD gate (see IORING_OP_READV).
+                pread64_read_iter(
                     current,
                     sqe.fd,
                     sqe.addr as *mut u8,

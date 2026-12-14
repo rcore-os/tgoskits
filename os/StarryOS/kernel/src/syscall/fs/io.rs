@@ -502,6 +502,30 @@ pub fn sys_pread64(
         return Err(StarryError::InvalidInput);
     }
     let f = file_or_espipe(fd)?;
+    // Linux ksys_pread64 tests FMODE_PREAD before touching the user buffer,
+    // so a tty reports ESPIPE even for an unreadable buffer address.
+    f.check_positional_read()?;
+    f.wait_device_readable(current)?;
+    let read = f.read_at(VmBytesMut::new(current, buf, len), offset as _)?;
+    Ok(read as _)
+}
+
+/// The `read_iter`-equivalent positioned read used by io_uring.
+///
+/// Linux dispatches io_uring reads through the file's `read_iter` without the
+/// `FMODE_PREAD` gate (fs/io_uring/rw.c), so a tty still delivers
+/// line-discipline input here while regular files read at `offset`.
+pub(crate) fn pread64_read_iter(
+    current: &UserTaskRef,
+    fd: c_int,
+    buf: *mut u8,
+    len: usize,
+    offset: __kernel_off_t,
+) -> StarryResult<isize> {
+    if offset < 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let f = file_or_espipe(fd)?;
     f.wait_device_readable(current)?;
     let read = f.read_at(VmBytesMut::new(current, buf, len), offset as _)?;
     Ok(read as _)
@@ -597,22 +621,42 @@ pub fn sys_preadv2(
 ) -> StarryResult<isize> {
     let offset = offset_from_hilo(pos_l, pos_h);
     debug!("sys_preadv2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
+    preadv2_impl(current, fd, iov, iovcnt, offset, flags, true)
+}
+
+/// Vector read at an explicit offset, shared by `preadv`/`preadv2` and
+/// io_uring. `gate_fmode_pread` reproduces the synchronous `pread*` contract:
+/// Linux's `do_preadv` tests `FMODE_PREAD` before importing the iovec, so a
+/// tty reports `ESPIPE` even when the iovec array itself is unreadable.
+/// io_uring's `read_iter` dispatch has no such gate and passes `false`.
+pub(crate) fn preadv2_impl(
+    current: &UserTaskRef,
+    fd: c_int,
+    iov: *const IoVec,
+    iovcnt: usize,
+    offset: __kernel_off_t,
+    flags: u32,
+    gate_fmode_pread: bool,
+) -> StarryResult<isize> {
     validate_rwf_flags(flags)?;
     if offset < -1 {
         return Err(StarryError::InvalidInput);
     }
-    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
     if offset == -1 {
         // offset == -1: use current file position (like readv)
+        let destination = IoVectorBuf::new(current, iov, iovcnt)?;
         let f = get_file_like(fd)?;
         f.validate_vectored_io(destination.byte_len())?;
-        f.read(&mut destination.into_io()).map(|n| n as _)
-    } else {
-        let f = file_or_espipe(fd)?;
-        f.wait_device_readable(current)?;
-        Ok(f.read_at(destination.into_io(), offset as _)
-            .map(|n| n as _)?)
+        return f.read(&mut destination.into_io()).map(|n| n as _);
     }
+    let f = file_or_espipe(fd)?;
+    if gate_fmode_pread {
+        f.check_positional_read()?;
+    }
+    f.wait_device_readable(current)?;
+    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
+    Ok(f.read_at(destination.into_io(), offset as _)
+        .map(|n| n as _)?)
 }
 
 pub fn sys_pwritev2(
