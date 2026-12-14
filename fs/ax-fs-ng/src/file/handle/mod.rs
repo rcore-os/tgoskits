@@ -14,7 +14,11 @@ use super::{
     access::WriteAccess,
     open::{FileFlags, OpenOptions, OpenResult},
 };
-use crate::{fs_core::FsContext, os::sync::Mutex, vfs_error_to_io_error};
+use crate::{
+    fs_core::FsContext,
+    os::sync::{Mutex, MutexGuard},
+    vfs_error_to_io_error,
+};
 
 mod backend;
 pub use backend::{FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
@@ -26,6 +30,45 @@ pub struct File {
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
     access_flags: AtomicU8,
+}
+
+/// A scoped cursor holding this open file description's position mutex.
+/// Only completed writes can move the cursor. Do not re-enter position-based
+/// operations on this file while the guard is live.
+pub struct FileCursor<'a> {
+    file: &'a File,
+    position: MutexGuard<'a, u64>,
+}
+
+impl FileCursor<'_> {
+    /// Returns the current offset while the position mutex is held.
+    pub fn position(&self) -> u64 {
+        *self.position
+    }
+
+    /// Writes with the same access, append and accounting rules as [File::write].
+    pub fn write(&mut self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
+        self.file.check_write()?;
+        if !self.file.location().node_type().is_device()
+            && let Ok(f) = self.file.access(FileFlags::APPEND)
+        {
+            let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+            if written != 0 {
+                *self.position = new_size;
+            }
+            Ok(written)
+        } else {
+            self.write_at_current(src).map_err(vfs_error_to_io_error)
+        }
+    }
+
+    /// Writes at the locked offset, ignoring append like [File::write_at].
+    /// Used when the caller has already bounded the write at this position.
+    pub fn write_at_current(&mut self, src: impl Read + IoBuf) -> VfsResult<usize> {
+        let written = self.file.write_at(src, *self.position)?;
+        *self.position += written as u64;
+        Ok(written)
+    }
 }
 
 impl File {
@@ -132,12 +175,64 @@ impl File {
         self.position.as_ref().map(|m| *m.lock())
     }
 
-    /// Records read access when a caller manages its own I/O cursor.
+    /// Whether this description has a cursor, without acquiring it.
+    pub fn has_position(&self) -> bool {
+        self.position.is_some()
+    }
+
+    /// Locks the cursor for sequential I/O. Streams have no cursor.
+    pub fn lock_cursor(&self) -> Option<FileCursor<'_>> {
+        self.position.as_ref().map(|position| FileCursor {
+            file: self,
+            position: position.lock(),
+        })
+    }
+
+    /// Stages one read and commits only the prefix accepted by the destination.
+    /// Returns (bytes read, bytes written). Other cursor users can run between
+    /// chunks, never between staging and committing a single chunk.
     ///
-    /// In-kernel transfers use this after attempting positioned reads
-    /// so that they retain the same metadata bookkeeping as [`Self::read`].
-    pub fn record_read_access(&self) {
-        self.access_flags.fetch_or(1, Ordering::AcqRel);
+    /// Pass the destination description for a positioned output. The callback
+    /// must use the supplied writer without reacquiring either cursor. Return
+    /// exactly the number of bytes accepted, or an error if none were written.
+    pub fn transfer_chunk<E: From<VfsError>>(
+        &self,
+        output: Option<&File>,
+        buf: &mut [u8],
+        write: impl FnOnce(&[u8], Option<&mut FileCursor<'_>>) -> Result<usize, E>,
+    ) -> Result<(usize, usize), E> {
+        if buf.is_empty() {
+            return Ok((0, 0));
+        }
+        // The borrowed descriptions stay live and immovable for this call.
+        // Order their sleepable mutexes by identity, independent of fd or inode.
+        let shared = output.is_some_and(|out| core::ptr::eq(self, out));
+        let distinct = output.filter(|_| !shared);
+        let (input, mut dest) = if let Some(out) = distinct
+            && core::ptr::from_ref(out) < core::ptr::from_ref(self)
+        {
+            let dest = out.lock_cursor();
+            (self.lock_cursor(), dest)
+        } else {
+            (self.lock_cursor(), distinct.and_then(File::lock_cursor))
+        };
+        let mut input = input.ok_or(VfsError::InvalidInput)?;
+        let read = self.read_for_io(&mut *buf, input.position())?;
+        if read == 0 {
+            return Ok((0, 0));
+        }
+        let written = if shared {
+            // The destination write advances the one shared cursor.
+            write(&buf[..read], Some(&mut input))?
+        } else {
+            let written = write(&buf[..read], dest.as_mut())?;
+            if written > read {
+                return Err(VfsError::InvalidInput.into());
+            }
+            *input.position += written as u64;
+            written
+        };
+        Ok((read, written))
     }
 
     /// Returns a reference to the underlying [`FileBackend`].
@@ -203,48 +298,40 @@ impl File {
         self.inner.sync(data_only)
     }
 
+    /// Reads at an explicit offset with the access accounting of [Self::read].
+    pub fn read_for_io(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
+        self.access_flags.fetch_or(1, Ordering::AcqRel);
+        self.read_at(dst, offset)
+    }
+
     /// Reads data from the current position, advancing the cursor.
     pub fn read(&self, dst: impl Write + IoBufMut) -> ax_io::Result<usize> {
-        self.access_flags.fetch_or(1, Ordering::AcqRel);
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
-            self.read_at(dst, *pos)
+            self.read_for_io(dst, *pos)
                 .map_err(vfs_error_to_io_error)
                 .inspect(|n| {
                     *pos += *n as u64;
                 })
         } else {
-            self.read_at(dst, 0).map_err(vfs_error_to_io_error)
+            self.read_for_io(dst, 0).map_err(vfs_error_to_io_error)
         }
+    }
+
+    fn check_write(&self) -> ax_io::Result<()> {
+        self.access_flags.fetch_or(3, Ordering::AcqRel);
+        // O_RDONLY|O_APPEND must not grant write access.
+        self.access(FileFlags::WRITE)
+            .map_err(vfs_error_to_io_error)?;
+        Ok(())
     }
 
     /// Writes data at the current position (or appends), advancing the cursor.
     pub fn write(&self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
-        self.access_flags.fetch_or(3, Ordering::AcqRel);
-        // WRITE bit is mandatory for any write path, regardless of whether
-        // APPEND is set. Otherwise O_RDONLY|O_APPEND fd would silently
-        // succeed writes (since access(APPEND) only checks the APPEND bit).
-        // Fixes bug-open-rdonly-append-promotes-rw (the part inside axfs).
-        self.access(FileFlags::WRITE)
-            .map_err(vfs_error_to_io_error)?;
-        if let Some(pos) = self.position.as_ref() {
-            let mut pos = pos.lock();
-            if !self.location().node_type().is_device()
-                && let Ok(f) = self.access(FileFlags::APPEND)
-            {
-                let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
-                if written != 0 {
-                    *pos = new_size;
-                }
-                Ok(written)
-            } else {
-                self.write_at(src, *pos)
-                    .map_err(vfs_error_to_io_error)
-                    .inspect(|n| {
-                        *pos += *n as u64;
-                    })
-            }
+        if let Some(mut writer) = self.lock_cursor() {
+            writer.write(src)
         } else {
+            self.check_write()?;
             self.write_at(src, 0).map_err(vfs_error_to_io_error)
         }
     }
@@ -586,6 +673,48 @@ mod tests {
 
         assert_eq!(metadata_updates.load(Ordering::Relaxed), 1);
         assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn short_transfer_reserves_the_cursor_until_the_consumer_accepts_a_prefix() {
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "short-transfer-test",
+                readonly: true,
+            }),
+        );
+        let mut node =
+            MetadataTrackingTestFile::new(&READONLY_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdefgh".to_vec())));
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            test_entry(Arc::new(node)),
+        );
+        let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
+
+        // Rendezvous inside the write, while six bytes are staged but no
+        // progress is committed. A racing read must start at the accepted prefix.
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let mut accepted = [0; 3];
+            let progress = file.transfer_chunk::<VfsError>(None, &mut [0; 6], |bytes, _| {
+                let shared = &file;
+                scope.spawn(move || {
+                    let locked = shared.position.as_ref().unwrap().try_lock().is_none();
+                    tx.send(locked).unwrap();
+                    let mut next = [0; 2];
+                    assert_eq!(shared.read(&mut next[..]).unwrap(), 2);
+                    assert_eq!(&next, b"de");
+                });
+                assert!(rx.recv().unwrap());
+                accepted.copy_from_slice(&bytes[..3]);
+                Ok(accepted.len())
+            });
+            assert_eq!(progress.unwrap(), (6, 3));
+            assert_eq!(&accepted, b"abc");
+        });
+        assert_eq!(file.position(), Some(5));
     }
 
     #[test]
