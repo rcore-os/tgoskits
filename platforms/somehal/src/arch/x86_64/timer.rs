@@ -183,7 +183,7 @@ fn resume_oneshot_with(
 }
 
 fn calibrate_apic_timer_ratio(lapic: &X86LocalApic) -> u64 {
-    let wait_tsc = (freq() / 100).max(1); // target ~=10ms in TSC domain
+    let wait_tsc = (freq() as u64 / 100).max(1); // target ~=10ms in TSC domain
 
     lapic.timer_set_initial_count(u32::MAX);
     let start_tsc = ticks();

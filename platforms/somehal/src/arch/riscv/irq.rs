@@ -11,9 +11,9 @@ use sbi_rt::HartMask;
 use super::aia::AplicController;
 use super::plic::RiscvPlicIrqHandler;
 use crate::{
-    irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqDomainId, IrqError, IrqId},
+    irq::{HwIrq, IrqDomainId, IrqError, IrqId},
     irq_routing::{
-        RISCV_S_SOFT_CAUSE, RISCV_S_SOFT_IRQ, RISCV_S_TIMER_IRQ, RiscvTrapIrq, classify_riscv_trap,
+        RISCV_S_SOFT_IRQ, RISCV_S_TIMER_IRQ, RiscvTrapIrq, classify_riscv_trap,
         publish_riscv_external_backend, riscv_cpu_local_irq_from_raw,
     },
 };
@@ -126,7 +126,10 @@ impl Drop for ActiveIrq {
 #[cfg(target_arch = "riscv32")]
 pub(super) fn clic_soft_active() -> ActiveIrq {
     ActiveIrq {
-        id: IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(RISCV_S_SOFT_CAUSE as u32)),
+        id: IrqId::new(
+            crate::irq::CPU_LOCAL_IRQ_DOMAIN,
+            HwIrq(crate::irq_routing::RISCV_S_SOFT_CAUSE as u32),
+        ),
         completion: Completion::None,
     }
 }
@@ -134,7 +137,7 @@ pub(super) fn clic_soft_active() -> ActiveIrq {
 #[cfg(target_arch = "riscv32")]
 pub(super) fn clic_external_irq(input: usize) -> ActiveIrq {
     ActiveIrq {
-        id: IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(input as u32)),
+        id: IrqId::new(crate::irq::CPU_LOCAL_IRQ_DOMAIN, HwIrq(input as u32)),
         completion: Completion::None,
     }
 }
