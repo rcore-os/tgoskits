@@ -332,6 +332,18 @@ fn wake_robust_futex(proc_data: &ProcessData, address: usize) {
     resolve_futex_for_process_teardown(proc_data, address).wake(1, u32::MAX);
 }
 
+#[inline]
+fn futex_offset_i64(offset: core::ffi::c_long) -> i64 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        i64::from(offset)
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        offset
+    }
+}
+
 fn handle_futex_death(
     current: &UserTaskRef,
     thr: &Thread,
@@ -474,7 +486,7 @@ fn exit_robust_list(
         };
         let next_entry = node.next;
         if entry != pending {
-            handle_futex_death(current, thr, entry, offset as i64, false).unwrap_or_else(|err| {
+            handle_futex_death(current, thr, entry, futex_offset_i64(offset), false).unwrap_or_else(|err| {
                 debug!("robust list: failed to clean entry {entry:?}: {err:?}");
             });
         }
@@ -490,7 +502,7 @@ fn exit_robust_list(
 
     // Process the pending entry that was skipped in the loop
     if !pending.is_null() && !core::ptr::eq(pending, end_ptr) {
-        handle_futex_death(current, thr, pending, offset as i64, true).unwrap_or_else(|err| {
+        handle_futex_death(current, thr, pending, futex_offset_i64(offset), true).unwrap_or_else(|err| {
             debug!("robust list: failed to clean pending entry {pending:?}: {err:?}");
         });
     }
