@@ -119,7 +119,6 @@ CHECK_FIELDS = {
     "impact_packages",
     "pull_request_command",
     "suite",
-    "suite_paths",
 }
 REQUIRED_CHECK_FIELDS = {"id", "name", "command"}
 BOOLEAN_CHECK_FIELDS = {
@@ -230,19 +229,11 @@ def _build_main_plan(
         and context.impact.exclusive
         and context.impact.test_suite_paths
     )
-    static_rows = [] if suite_only else _plan_phase(checks, "static", context)
     if suite_only:
         test_rows = _plan_suite_rows(checks, context)
-        if any(row["download_xtask_bin_artifact"] for row in test_rows):
-            # Whole checks can require the producer even without other preflight jobs.
-            static_rows = _plan_phase(
-                [check for check in checks if check.get("upload_xtask_bin_artifact")],
-                "static",
-                context,
-            )
-            if not static_rows:
-                raise PlanError("selected suite requires an unavailable xtask producer")
+        static_rows = _plan_artifact_producers(checks, test_rows, context)
     else:
+        static_rows = _plan_phase(checks, "static", context)
         impact_rows = _plan_phase(checks, "test", context)
         test_rows = impact_rows + _plan_suite_rows(
             checks, context, {row["id"] for row in impact_rows}
@@ -260,6 +251,39 @@ def _build_main_plan(
     }
     outputs.update(_build_test_group_outputs(test_rows))
     return outputs
+
+
+def _plan_artifact_producers(
+    checks: list[dict[str, Any]],
+    test_rows: list[dict[str, Any]],
+    context: PlanContext,
+) -> list[dict[str, Any]]:
+    """Add only the static producers required by selected whole-check rows."""
+    artifact_names = {
+        row.get("xtask_bin_artifact_name", "tg-xtask-bin")
+        for row in test_rows
+        if row.get("download_xtask_bin_artifact", False)
+    }
+    if not artifact_names:
+        return []
+    producers = [
+        check
+        for check in checks
+        if check["phase"] == "static"
+        and check.get("upload_xtask_bin_artifact", False)
+        and check.get("xtask_bin_artifact_name", "tg-xtask-bin") in artifact_names
+    ]
+    rows = _plan_phase(producers, "static", context)
+    produced = {
+        row.get("xtask_bin_artifact_name", "tg-xtask-bin") for row in rows
+    }
+    missing = sorted(artifact_names - produced)
+    if missing:
+        raise PlanError(
+            "selected suite requires unavailable xtask artifact: "
+            + ", ".join(missing)
+        )
+    return rows
 
 
 def _build_test_group_outputs(
@@ -607,22 +631,6 @@ def _validate_check(
     if suite is not None:
         _validate_suite_registrations(suite, location)
 
-    suite_paths = check.get("suite_paths")
-    if suite_paths is not None:
-        _validate_string_array(suite_paths, "suite_paths", location)
-        for value in suite_paths:
-            path = Path(value)
-            if (
-                not path.parts
-                or "\\" in value
-                or path.is_absolute()
-                or path.as_posix() != value
-                or ".." in path.parts
-            ):
-                raise PlanError(
-                    f"{location} suite_paths must be normalized relative paths"
-                )
-
     return check
 
 
@@ -666,9 +674,10 @@ def _validate_suite_registrations(suite: Any, location: str) -> None:
             raise PlanError(f"{suite_location} qemu registration cannot declare board")
         if not is_qemu and arch is not None:
             raise PlanError(f"{suite_location} board registration cannot declare arch")
-        cases = registration.get("cases")
-        if cases is not None:
-            _validate_string_array(cases, "cases", suite_location)
+        for field in ("cases", "paths"):
+            value = registration.get(field)
+            if value is not None:
+                _validate_string_array(value, field, suite_location)
 
 
 def _validate_string_array(value: Any, field: str, location: str) -> None:
@@ -789,7 +798,7 @@ def _plan_suite_rows(
     checks_by_id = {check["id"]: check for check in checks}
     rows = []
     for selection in selections:
-        if selection.from_suite_paths and selection.template_id in selected:
+        if selection.whole_check and selection.template_id in selected:
             continue
         template = checks_by_id[selection.template_id]
         if template.get("nightly_only", False) and not context.include_nightly:
@@ -811,7 +820,7 @@ def _normalize_suite_selection(
     context: PlanContext,
 ) -> dict[str, Any]:
     row = _normalize_check(template, context)
-    if selection.from_suite_paths:
+    if selection.whole_check:
         return row
     # Change verification runs the check's complete
     # `pull_request_command` instead of the exact suite command. Both commands

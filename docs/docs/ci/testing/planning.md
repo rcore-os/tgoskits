@@ -7,7 +7,7 @@ sidebar_label: "检查规划"
 
 `scripts/test/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。`PlanContext.uses_change_verification` 让 PR 与同仓普通分支 push 共用影响分析；同一 head 的 PR 事件复用 push 时，由 push 真正执行这份增量矩阵。`dev`、`main` 的 push、tag 和手动运行保留完整矩阵。
 
-规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增 suite case 应只更新运行目录和对应 `[[check.suite]]` 注册；自定义目录无法被常规发现时，在检查上声明 `suite_paths`。通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
+规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增 suite case 应只更新运行目录和对应 `[[check.suite]]` 注册；通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
 
 ## 1. 基线与输入
 
@@ -82,7 +82,7 @@ sidebar_label: "检查规划"
 
 ### 3.1 模板和运行行
 
-`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。`suite_paths` 是另一条来源：检查声明自己的路径前缀，命中后跳过 `[[check.suite]]` discovery，生成模板为该检查、命令为其完整 `command` 的整条检查行；同一前缀的多个文件按 `(template_id, leaf_name, command)` 去重，增量 `pull_request_command` 覆盖优先。
+`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。同一注册中的 `paths` 声明外部套件根或架构专属路径：命中后跳过 runtime discovery，选择所属检查的完整命令；多个注册同时命中时由最深路径前缀决定归属。
 
 ```mermaid
 flowchart LR
@@ -98,15 +98,15 @@ flowchart LR
 
 ### 3.2 exclusive 模式
 
-有效影响输入全部是套件路径时，`CiImpact.exclusive` 为真。`_build_main_plan()` 不加入普通 Workspace 和 OS 聚合检查，按路径选择精确用例和自定义完整检查。
+有效影响输入全部是套件路径时，`CiImpact.exclusive` 为真。`_build_main_plan()` 不加入 Workspace 和普通 OS 聚合检查，只执行已注册的精确用例和外部完整检查并集。
 
-`_normalize_suite_selection()` 对精确用例关闭 artifact 上传和下载，使用 `cargo xtask` 命令，不需要 `Preflight`。`suite_paths` 选中的完整检查保留原有命令和 artifact 依赖；若其中任一检查需要下载 `tg-xtask`，`Preflight` 只运行提供该产物的检查。若选中的套件都只在夜间运行，主 CI 仍执行常规静态检查。
+`_normalize_suite_selection()` 对普通精确用例关闭 artifact 上传和下载，并保留精确的 `cargo xtask` 命令，因此不依赖本次没有执行的 sync-lint producer。通过 `[[check.suite]] paths` 选中的外部套件保留所属检查的完整命令、环境和 artifact 契约；如果任一选中行需要下载 `tg-xtask`，`_plan_artifact_producers()` 只补入对应 artifact 的静态 producer，缺少可用 producer 时规划失败。显示名称按平台、架构或板卡、case 区分，例如 `ArceOS / QEMU riscv64 · rust/task-ipi`。
 
 多个 suite 变更取稳定去重并集；共享 build wrapper 的变更展开到其覆盖的已注册用例。Starry 分组系统测试的子目录可以映射到 `qemu/<subcase>` selector，并分别选择拥有配置和注册的架构。
 
 ### 3.3 混合变更
 
-suite 与普通软件包同时变化时，不自动进入 exclusive。若软件包影响已经扩大到整个 OS，`_plan_suite_rows()` 不再为这个 OS 重复生成精确行；其他 OS 的独立 suite 仍可精确追加。`suite_paths` 行在普通影响分析已经选中同一检查时也会去重，避免整条命令执行两次；`[[check.suite]]` 发现的精确实例行仍保留，因为它们运行不同的 case 级命令。
+suite 与普通软件包同时变化时，不自动进入 exclusive。若软件包影响已经扩大到整个 OS，`_plan_suite_rows()` 不再为这个 OS 重复生成精确行；其他 OS 的独立 suite 仍可精确追加。外部路径选中的完整检查如果已经由普通影响分析选中，会跳过重复整行；同一检查的精确 case 行仍会保留，因为它执行不同的 case 级命令。
 
 可以用以下典型输入理解选择结果。实际是否在主仓运行，仍先受[事件来源与去重](events.md)控制。
 
@@ -116,7 +116,7 @@ suite 与普通软件包同时变化时，不自动进入 exclusive。若软件�
 | 仅修改已注册的 ArceOS task-ipi 用例 | exclusive 精确行，不运行普通 Preflight |
 | 仅修改 Starry 的一个具名板卡配置 | 对应板卡检查，加公共检查 |
 | suite 与同一 OS 的核心软件包一起改动 | 以 OS 范围检查为主，不再重复精确 suite 行 |
-| `suite_paths` 目录与选中同一检查的 OS 输入同时变化 | 只保留普通完整检查行；整条 suite 行去重，不生成精确实例行 |
+| 外部 `paths` 根目录与选中同一检查的 OS 输入一起改动 | 只保留普通完整检查行，跳过重复的外部整行 |
 | 仅修改 `Cargo.lock` | 完整矩阵 |
 | 修改 `ci_plan.py` 或检查清单 | 完整矩阵并运行 CI 配置回归 |
 
