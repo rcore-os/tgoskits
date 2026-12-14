@@ -837,6 +837,145 @@ command = "cargo xtask clippy --all"
                 self.assertEqual(with_impact, baseline)
                 self.assert_unique_ids(main_test_rows(with_impact))
 
+    def test_external_suite_paths_preserve_whole_checks_and_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            ci_plan, "WORKSPACE_ROOT", Path(temporary)
+        ):
+            root = Path(temporary)
+            suite = SUITE_ROOTS["starry"] / "example"
+            runtime = SUITE_ROOTS["starry"] / "runtime"
+            (root / suite / "shared").mkdir(parents=True)
+            (root / suite / "shared/run.sh").touch()
+            (root / runtime).mkdir(parents=True)
+            target = ci_impact.ARCH_TARGETS["aarch64"]
+            (root / runtime / "qemu-aarch64.toml").touch()
+            (root / runtime / f"build-{target}.toml").touch()
+            for arch in ("aarch64", "riscv64"):
+                (root / suite / f"{arch}.config").touch()
+            static = root / "static.toml"
+            static.write_text(
+                '''schema_version = 3
+phase = "static"
+group = "Static"
+
+[[check]]
+id = "producer"
+name = "Producer"
+command = "prepare"
+upload_xtask_bin_artifact = true
+
+[[check]]
+id = "lint"
+name = "Lint"
+command = "lint"
+''',
+                encoding="utf-8",
+            )
+            manifest = root / "example.toml"
+            manifest.write_text(
+                f'''schema_version = 3
+phase = "test"
+group = "Starry"
+
+[[check]]
+id = "check-aarch64"
+name = "Example aarch64"
+impact_targets = ["starry:aarch64"]
+download_xtask_bin_artifact = true
+command = "run aarch64"
+
+[[check.suite]]
+kind = "starry-qemu"
+arch = "aarch64"
+paths = ["{suite.as_posix()}", "{suite.as_posix()}/aarch64.config"]
+
+[[check.suite]]
+kind = "starry-qemu"
+arch = "aarch64"
+
+[[check]]
+id = "check-riscv64"
+name = "Example riscv64"
+impact_targets = ["starry:riscv64"]
+download_xtask_bin_artifact = true
+command = "run riscv64"
+
+[[check.suite]]
+kind = "starry-qemu"
+arch = "riscv64"
+paths = ["{suite.as_posix()}", "{suite.as_posix()}/riscv64.config"]
+''',
+                encoding="utf-8",
+            )
+            checks = ci_plan.load_catalog((static, manifest))
+
+            def impact_for(paths: tuple[str, ...], *, mixed: bool) -> Any:
+                return ci_plan.CiImpact(
+                    full=False,
+                    reason="fixture",
+                    changed_paths=paths,
+                    test_suite_paths=paths,
+                    exclusive=not mixed,
+                    input_selections=("starry:qemu:aarch64",) if mixed else (),
+                )
+
+            def plan(
+                paths: tuple[str, ...],
+                *,
+                mixed: bool = False,
+                catalog: list[dict[str, Any]] | None = None,
+            ) -> dict:
+                return ci_plan._build_main_plan(
+                    checks if catalog is None else catalog,
+                    ci_plan.replace(
+                        self.upstream,
+                        impact=impact_for(paths, mixed=mixed),
+                    ),
+                )
+
+            shared_path = (suite / "shared/run.sh").as_posix()
+            shared = plan((shared_path,))
+            rows = main_test_rows(shared)
+            self.assertCountEqual(
+                [row["command"] for row in rows],
+                ["run aarch64", "run riscv64"],
+            )
+            self.assertTrue(all(row["download_xtask_bin_artifact"] for row in rows))
+            producer, = shared["static_matrix"]["include"]
+            self.assertEqual(producer["id"], "producer")
+            self.assertTrue(producer["upload_xtask_bin_artifact"])
+
+            arch_only = main_test_rows(plan(((suite / "aarch64.config").as_posix(),)))
+            self.assertEqual([row["command"] for row in arch_only], ["run aarch64"])
+
+            mixed_rows = main_test_rows(
+                plan(
+                    (shared_path, (runtime / "qemu-aarch64.toml").as_posix()),
+                    mixed=True,
+                )
+            )
+            self.assertCountEqual(
+                [row["command"] for row in mixed_rows],
+                [
+                    "run aarch64",
+                    "run riscv64",
+                    "cargo xtask starry test qemu --arch aarch64 --test-case runtime",
+                ],
+            )
+            precise, = [row for row in mixed_rows if "template_id" in row]
+            self.assertFalse(precise["download_xtask_bin_artifact"])
+
+            unavailable = [
+                {**check, "events": ["schedule"]}
+                if check["id"] == "producer"
+                else check
+                for check in checks
+            ]
+            with self.assertRaisesRegex(
+                ci_plan.PlanError, "requires unavailable xtask artifact"
+            ):
+                plan((shared_path,), catalog=unavailable)
+
     def test_pure_test_suite_change_runs_only_the_exact_registered_case(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
