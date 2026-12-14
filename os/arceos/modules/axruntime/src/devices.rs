@@ -16,12 +16,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 ))]
 static UNSUPPORTED_BINDING: AtomicBool = AtomicBool::new(false);
 
-#[cfg(any(
-    not(any(test, feature = "host-test")),
-    feature = "display",
-    feature = "input",
-    feature = "vsock"
-))]
+#[cfg(not(any(test, feature = "host-test")))]
 pub(crate) fn supports_shutdown() -> bool {
     !UNSUPPORTED_BINDING.load(Ordering::Acquire)
 }
