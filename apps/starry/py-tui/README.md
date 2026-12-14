@@ -192,7 +192,9 @@ cargo xtask starry app qemu -t py-tui --arch loongarch64
 - aarch64：`-cpu cortex-a72`（64 位 ARMv8 核心；virt 默认可能以 AArch32 启动导致 64 位内核不引导）。
 - riscv64：`-cpu rv64`。
 - loongarch64 使用 `-machine virt -cpu la464` 和动态平台的 `ax-driver/serial`。
-  [QEMU 配置](qemu-loongarch64.toml) 使用 `uefi=true` 和 `to_bin=true`，由固件交接内核及 initramfs。
+  即使 Alpine 根文件系统位于 NVMe 磁盘上，运行器仍会通过 `initramfs` 传递内核回溯符号。
+  因此该应用的 [QEMU 配置](qemu-loongarch64.toml) 使用 `uefi = true` 和 `to_bin = true`。
+  交接过程及故障排查见[平台移植指南](../../../.agents/skills/arch-platform-porting/references/boot-debugging.md#starryos-loongarch64-应用启动)。
 
 四个 `qemu-<arch>.toml` 都用 `-m 2048M`。八组测试复用一次客户机启动，依次在独立进程中运行，最后执行 Posting。
 
