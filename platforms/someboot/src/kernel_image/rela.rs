@@ -55,7 +55,14 @@ fn dynamic_table(bytes: &[u8]) -> Result<(u64, u64), InvalidImage> {
     // before DT_NULL belong to the dynamic table.
     for entry in bytes.as_chunks::<16>().0 {
         let field = match Le::read_u64(entry) {
-            0 => break,
+            0 => {
+                return match (address, len, entry_size) {
+                    (Some(address), Some(len), Some(size)) if size == RELA_SIZE as u64 => {
+                        Ok((address, len))
+                    }
+                    _ => Err(InvalidImage::Dynamic),
+                };
+            }
             7 => &mut address,    // DT_RELA
             8 => &mut len,        // DT_RELASZ
             9 => &mut entry_size, // DT_RELAENT
@@ -65,10 +72,7 @@ fn dynamic_table(bytes: &[u8]) -> Result<(u64, u64), InvalidImage> {
             return Err(InvalidImage::Dynamic);
         }
     }
-    match (address, len, entry_size) {
-        (Some(address), Some(len), Some(size)) if size == RELA_SIZE as u64 => Ok((address, len)),
-        _ => Err(InvalidImage::Dynamic),
-    }
+    Err(InvalidImage::Dynamic) // No complete DT_NULL terminator.
 }
 
 impl Layout {
@@ -180,7 +184,12 @@ fn symbol_range<R: ImageReader>(
             } else {
                 continue;
             };
-            if slot.replace(Le::read_u64(&entry[8..])).is_some() {
+            let section = Le::read_u16(&entry[6..]);
+            // Accept section-defined and absolute linker symbols, not imports.
+            if section == 0
+                || (section != 0xfff1 && section as usize >= sections.len())
+                || slot.replace(Le::read_u64(&entry[8..])).is_some()
+            {
                 return Err(InvalidImage::Symbols.into());
             }
         }
@@ -206,10 +215,8 @@ fn find_names<R: ImageReader>(
     let mut begin = Names::new();
     let mut end = Names::new();
     let mut base = 0;
-    let mut at_start = true;
     while base < strings.len {
-        // Overlap only for lookahead. A boundary inside another string must
-        // not masquerade as a new name, or be counted twice.
+        // Look ahead across chunk boundaries, but count each offset once.
         let take = ((strings.len - base) as usize).min(scratch.len());
         let bytes = &mut scratch[..take];
         reader
@@ -217,7 +224,8 @@ fn find_names<R: ImageReader>(
             .map_err(ImageError::Read)?;
         let step = take.min(CHUNK);
         for i in 0..step {
-            if at_start && bytes[i] == b'_' {
+            // ELF string offsets may refer to a suffix of another name.
+            if bytes[i] == b'_' {
                 let name = &bytes[i..];
                 let offset = (base + i as u64) as u32;
                 if name.starts_with(BEGIN) {
@@ -226,7 +234,6 @@ fn find_names<R: ImageReader>(
                     end.try_push(offset).map_err(|_| InvalidImage::Symbols)?;
                 }
             }
-            at_start = bytes[i] == 0;
         }
         base += step as u64;
     }

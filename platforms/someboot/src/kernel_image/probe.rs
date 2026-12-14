@@ -29,7 +29,8 @@ pub struct Probe<'a, R> {
     segments: Vec<Segment>,
     entry_offset: u64,
     instruction_len: usize,
-    dynamic: Option<(u64, u64)>,
+    dynamic: Option<Segment>,
+    load_alignment: u64,
     header: [u8; ELF_HEADER_SIZE],
 }
 
@@ -65,6 +66,7 @@ pub fn probe_layout<R: ImageReader>(
     let phdrs = read_table(reader, phoff, phdr_bytes)?;
     let mut segments = Vec::new();
     let mut dynamic = None;
+    let mut load_alignment = 1;
     let mut note_budget = MAX_NOTE_BYTES;
     let mut entry = None;
     for ph in phdrs.as_chunks::<PROGRAM_HEADER_SIZE>().0 {
@@ -79,6 +81,7 @@ pub fn probe_layout<R: ImageReader>(
         match Le::read_u32(ph) {
             PT_LOAD => {
                 let segment = load_segment(ph, offset, filesz)?;
+                load_alignment = load_alignment.max(Le::read_u64(&ph[48..]));
                 segments.try_reserve(1).map_err(|_| ImageError::NoMemory)?;
                 segments.push(segment);
             }
@@ -89,7 +92,9 @@ pub fn probe_layout<R: ImageReader>(
                 parse_notes(&notes, arch.machine(), &mut entry)?;
             }
             PT_DYNAMIC => {
-                if filesz == 0 || dynamic.replace((offset, filesz)).is_some() {
+                let segment =
+                    load_segment(ph, offset, filesz).map_err(|_| InvalidImage::Dynamic)?;
+                if filesz == 0 || dynamic.replace(segment).is_some() {
                     return Err(InvalidImage::Dynamic.into());
                 }
             }
@@ -114,6 +119,7 @@ pub fn probe_layout<R: ImageReader>(
         entry_offset,
         instruction_len,
         dynamic,
+        load_alignment,
         header,
     })
 }
@@ -123,12 +129,26 @@ impl<R: ImageReader> Probe<'_, R> {
     /// same file-backed table. Relocation contents are checked after copying.
     pub fn finalize(self) -> Result<Layout, ImageError<R::Error>> {
         let dynamic = self.dynamic.ok_or(InvalidImage::Dynamic)?;
-        let (rela_offset, rela_len) =
-            rela::table(self.reader, &self.header, dynamic, &self.segments)?;
+        // The dynamic tags must describe the bytes actually mapped by PT_LOAD.
+        if !self.segments.iter().any(|load| {
+            load.contains_file(dynamic.image_offset, dynamic.filesz)
+                && load.file_offset + (dynamic.image_offset - load.image_offset)
+                    == dynamic.file_offset
+                && dynamic.image_offset + dynamic.memsz <= load.image_offset + load.memsz
+        }) {
+            return Err(InvalidImage::Dynamic.into());
+        }
+        let (rela_offset, rela_len) = rela::table(
+            self.reader,
+            &self.header,
+            (dynamic.file_offset, dynamic.filesz),
+            &self.segments,
+        )?;
         let last = self.segments.last().ok_or(InvalidImage::Segment)?;
         Ok(Layout {
             arch: self.arch,
             span: last.image_offset + last.memsz,
+            load_alignment: self.load_alignment,
             segments: self.segments,
             entry_offset: self.entry_offset,
             instruction_len: self.instruction_len,

@@ -165,6 +165,7 @@ pub struct Layout {
     arch: Architecture,
     segments: Vec<Segment>,
     span: u64,
+    load_alignment: u64,
     entry_offset: u64,
     instruction_len: usize,
     rela_offset: u64,
@@ -218,7 +219,11 @@ impl Layout {
             return Err(InvalidImage::Entry);
         }
         let rela_start = image_base + self.rela_offset;
-        if !rela_start.is_multiple_of(8) {
+        // All nontrivial PT_LOAD alignments are powers of two, so preserving
+        // the largest congruence preserves every segment's alignment.
+        if image_base % self.load_alignment != LINK_BASE % self.load_alignment
+            || !rela_start.is_multiple_of(8)
+        {
             return Err(InvalidImage::Placement);
         }
         self.validate_relocations(image, image_base)?;

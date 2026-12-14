@@ -104,6 +104,8 @@ fn valid_file(arch: Architecture) -> Vec<u8> {
     Le::write_u64(&mut file[DATA + 0x108..], relative);
     file[STRTAB..STRTAB + 33].copy_from_slice(b"\0__rela_dyn_begin\0__rela_dyn_end\0");
     Le::write_u32(&mut file[SYMTAB + 24..], 1);
+    Le::write_u16(&mut file[SYMTAB + 30..], 0xfff1); // SHN_ABS
+    Le::write_u16(&mut file[SYMTAB + 54..], 0xfff1);
     Le::write_u64(&mut file[SYMTAB + 32..], RELA_VADDR);
     Le::write_u32(&mut file[SYMTAB + 48..], 18);
     Le::write_u64(&mut file[SYMTAB + 56..], RELA_VADDR + 48);
@@ -342,6 +344,7 @@ fn defers_dynamic_checks_and_accepts_trailing_bytes() {
         (8, LINK_BASE + 0x3f8),
         (24, 25),
         (40, 16),
+        (48, 1), // Missing DT_NULL, despite complete RELA tags.
     ] {
         let mut bad = file.clone();
         Le::write_u64(&mut bad[DATA + field..], value);
@@ -355,11 +358,25 @@ fn defers_dynamic_checks_and_accepts_trailing_bytes() {
 }
 
 #[test]
+fn dynamic_tags_must_come_from_the_declared_load_mapping() {
+    let mut file = valid_file(Riscv64);
+    file.copy_within(DATA..DATA + 64, DATA + 0x80);
+    Le::write_u64(&mut file[DYNAMIC_PH + 8..], (DATA + 0x80) as u64);
+    let source = file.as_slice();
+    let probe = probe_layout(&source, Riscv64).unwrap();
+    assert!(matches!(
+        probe.finalize(),
+        Err(ImageError::Invalid(InvalidImage::Dynamic))
+    ));
+}
+
+#[test]
 fn requires_unique_linker_symbols_agreeing_with_dynamic_range() {
     for (field, value) in [
+        (SYMTAB + 24, 1), // Correct name and value, but SHN_UNDEF.
         (SYMTAB + 56, RELA_VADDR + 32),
         (SYMTAB + 32, RELA_VADDR + 8),
-        (SYMTAB, 1),
+        (SYMTAB, 1 | (0xfff1_u64 << 48)), // Duplicate defined begin symbol.
         (SYMTAB + 48, 0),
         (SHDRS + 64 + 40, 3),
     ] {
@@ -385,6 +402,7 @@ fn resolves_a_name_spanning_two_string_table_reads() {
     let padding = 65536 - 8;
     file.resize(offset + padding, 0);
     file.extend_from_slice(&names);
+    file[offset + padding] = b'x'; // The begin symbol uses a shared suffix.
     Le::write_u64(&mut file[SHDRS + 128 + 24..], offset as u64);
     Le::write_u64(
         &mut file[SHDRS + 128 + 32..],
@@ -410,6 +428,10 @@ fn rejects_invalid_physical_placement_and_short_copies() {
     assert_eq!(
         layout.validate_image_bytes(&image, PHYS + 1),
         Err(InvalidImage::Entry)
+    );
+    assert_eq!(
+        layout.validate_image_bytes(&image, PHYS + 8),
+        Err(InvalidImage::Placement)
     );
     assert_eq!(
         layout.validate_image_bytes(&image, PHYS + 2),
