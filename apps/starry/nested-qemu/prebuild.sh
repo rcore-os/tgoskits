@@ -19,13 +19,7 @@ for lib in "${libs[@]}"; do
 done
 test -x "$dst/lib/ld-linux-x86-64.so.2"
 install -m644 "$bios" "$dst/opensbi.bin"
-install -m644 "$assets"/{inner.bin,boot-id} "$dst/"
-if [[ ${NESTED_HANDOFF:-} == 1 ]]; then
-    install -m644 "$assets/guest.img" "$dst/"
-    python3 -I "$app/kexec/profile.py" "$NESTED_KEXEC_TREE/test-suit/starryos/qemu" "$dst"
-else
-    install -m644 "$assets/init.cpio" "$dst/"
-fi
+install -m644 "$assets"/{inner.bin,boot-id,init.cpio} "$dst/"
 install -m755 "$app"/{start.sh,boot.sh} "$dst/"
 if [[ ${NESTED_CODEX:-} == 1 ]]; then
     cli="$STARRY_WORKSPACE/apps/starry/codex-cli"
