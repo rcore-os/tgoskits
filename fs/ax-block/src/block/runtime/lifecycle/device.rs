@@ -4,6 +4,7 @@ use super::*;
 
 impl DeviceInner {
     pub(super) fn quarantine_resources(&self) {
+        self.quarantined.store(true, Ordering::Release);
         let registrations = core::mem::take(&mut *self.irq_registrations.lock_irqsave());
         let hctxs = core::mem::take(&mut *self.hctxs.lock_irqsave());
         let queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
@@ -76,6 +77,9 @@ impl DeviceInner {
         quiesce_hctxs(&hctxs);
         let result = Self::shutdown_queues_after_controller_stop(&hctxs, detached_queues)
             .map_err(BlockError::from);
+        if result.is_err() {
+            self.quarantined.store(true, Ordering::Release);
+        }
         self.finish_terminal_teardown(result)
     }
 
@@ -538,6 +542,9 @@ impl DeviceInner {
 
         let detached_queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
         let queue_result = Self::shutdown_queues_after_controller_stop(&hctxs, detached_queues);
+        if queue_result.is_err() {
+            self.quarantined.store(true, Ordering::Release);
+        }
         self.controller.commands.close();
         self.join_controller_thread();
         self.finish_terminal_teardown(queue_result.map(|()| count).map_err(BlockError::from))
@@ -588,6 +595,9 @@ impl DeviceInner {
         quiesce_hctxs(&hctxs);
         let detached_queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
         let queue_result = Self::shutdown_queues_after_controller_stop(&hctxs, detached_queues);
+        if queue_result.is_err() {
+            self.quarantined.store(true, Ordering::Release);
+        }
         drop(registrations);
         let _ =
             self.finish_terminal_teardown(queue_result.map(|()| count).map_err(BlockError::from));

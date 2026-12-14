@@ -107,6 +107,34 @@ impl BlockController for LateRollbackController {
     }
 }
 
+struct UnsupportedStartController;
+
+impl DriverGeneric for UnsupportedStartController {
+    fn name(&self) -> &str {
+        "unsupported-start-controller"
+    }
+}
+
+impl BlockController for UnsupportedStartController {
+    fn device_info(&self) -> DeviceInfo {
+        test_queue_info().device
+    }
+
+    fn max_io_queues(&self) -> usize {
+        1
+    }
+
+    fn advance(&mut self, event: ControllerEvent) -> Result<ControllerUpdate, BlkError> {
+        match event {
+            ControllerEvent::Start { .. } => Err(BlkError::NotSupported),
+            ControllerEvent::Shutdown | ControllerEvent::Watchdog { .. } => {
+                Ok(ControllerUpdate::state(ControllerState::Shutdown))
+            }
+            _ => Ok(ControllerUpdate::state(ControllerState::Ready)),
+        }
+    }
+}
+
 struct QueueTeardownController {
     start_queue: Option<Box<dyn HardwareQueue>>,
     shutdown_queue: Option<Box<dyn HardwareQueue>>,
@@ -435,6 +463,17 @@ fn teardown_shutdowns_queue_rolled_back_while_shutdown_is_queued() {
     assert!(!late_irq_registered);
     assert!(!late_queue_dropped);
     assert!(!log.lock().unwrap().contains(&"late_queue_drop"));
+}
+
+#[test]
+fn clean_device_start_failure_does_not_block_passthrough() {
+    crate::os::task::install_test_runtime_ops();
+    let runtime = BlockRuntime::from_rdif_devices([RdifBlockDevice::new_with_irqs(
+        "unsupported-start",
+        [],
+        Box::new(UnsupportedStartController),
+    )]);
+    assert_eq!(runtime.release_irqs_for_passthrough(), Ok(0));
 }
 
 #[test]
