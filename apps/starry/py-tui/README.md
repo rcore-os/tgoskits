@@ -98,7 +98,8 @@ spark-tudu 在导入时记住当前目录，且忽略路径中含 `target` 的�
 - [Posting](python/PostingCarpet.py) 通过 `ctrl+j` 向 `127.0.0.1` 临时端口发送 `GET /health`、`GET /users/42` 和 `POST /users`。
   查询返回 404 后，在编辑器内添加 `extra` 字段并直接提交。界面依次显示 200、404、201，每次响应正文都应替换上一次的内容。
   随后按 `ctrl+s` 将修改保存到临时集合，再切换到[分页查询](assets/posting-collection/users/list-users.posting.yaml)。
-  回环服务读完请求后主动断开，界面应标记 URL 错误。在同一地址重试，核对 `page=1&limit=20`、`X-Trace-Id`、空请求体和 200 响应，并确认错误标记消失。
+  回环服务读完首次请求后主动断开，界面应标记 URL 错误。首次发送和原址重试时，测试都逐字节核对服务端收到的请求方法和目标是否为 `GET /users?page=1&limit=20`。
+  重试时还核对 `X-Trace-Id`、空请求体和 200 响应，并确认错误标记消失。
   最后通过 `load_request_from_yaml()` 从磁盘重新读取保存的请求，恢复到编辑器后再次发送，核对 URL、方法、请求头和完整 JSON。运行时无需外部 HTTP 服务。
 - tetris 是天然随机+实时的游戏，地毯**冻结重力
   定时器 + 注入已知方块 + 固定 RNG 种子**把随机与时钟都消除，并**绝不**触发 game-over/重启（`r`→`os.execl` 会
@@ -137,6 +138,15 @@ python3 -m pip install --target "$work/lib" --only-binary=:all: --no-deps -r "$w
     pydantic==2.12.3 pydantic-core==2.41.4 watchfiles==1.0.3 Brotli==1.2.0 PyYAML==6.0.3
 PYTHONPATH="$work/lib" python3 -S "$work/PostingCarpet.py"
 ```
+
+分页请求 [list-users](assets/posting-collection/users/list-users.posting.yaml) 的 `url` 为 `http://api.local/users`，`page=1` 和 `limit=20` 单独保存在 YAML 的 `params` 中。
+Posting 2.10.0 的 `load_request_model()` 分别填充地址栏和参数表。[send_loopback()](python/PostingCarpet.py) 用回环端口和原路径 `/users` 重建地址栏 URL，参数表保持不变。
+发送时，`build_request_model()` 读取参数表，`RequestModel.to_httpx()` 通过 `httpx.QueryParams` 将启用的参数交给 HTTPX。
+`send_loopback()` 的 `target` 只用于断言和诊断。把预期查询串直接写入地址栏可能掩盖参数表中的数据丢失。
+
+要验证分页断言，可在上述命令通过后，仅从临时副本 `$work/posting-collection/users/list-users.posting.yaml` 中删除 `params` 及其两个条目，再执行最后一条命令。
+此时两次请求的目标都变为 `/users`，应出现两条 `request line` 失败记录，进程以状态码 1 退出且不输出 `POSTING_DONE`。
+[八组运行器](python/run_pytui.py) 只在子进程退出码为 0、输出包含对应完成标记且无失败记录时计入通过。若仅此场景失败，总结果为 `PY_TUI_OK=7/8`。
 
 在 Linux 上单独验证新增的两个应用时，使用同一份依赖清单。两个脚本各自成功退出并输出对应的 `*_DONE` 标记。
 
