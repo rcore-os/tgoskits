@@ -162,7 +162,6 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.addr as *const IoVec,
             sqe.len as usize,
             offset,
-            offset_hi(offset),
             sqe.rw_flags,
             // Linux io_uring dispatches through the file's read_iter with no
             // FMODE_PREAD gate (fs/io_uring/rw.c), so a tty still delivers
