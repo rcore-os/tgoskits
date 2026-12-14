@@ -250,6 +250,14 @@ static void report(const char *name, int ok, ssize_t ret, int interrupted,
 // Minimal io_uring ABI for the positioned-read regression.  Linux dispatches
 // IORING_OP_READ/READV through the file's read_iter with no FMODE_PREAD gate
 // (fs/io_uring/rw.c), unlike the synchronous pread64/preadv syscalls.
+// <sys/syscall.h> is expected to define SYS_io_uring_*; the fallback numbers
+// are identical on x86_64 and asm-generic (aarch64, riscv64, loongarch64).
+#ifndef SYS_io_uring_setup
+#define SYS_io_uring_setup 425
+#endif
+#ifndef SYS_io_uring_enter
+#define SYS_io_uring_enter 426
+#endif
 #define URING_OP_READV 1
 #define URING_OP_READ 22
 #define URING_ENTER_GETEVENTS 1
