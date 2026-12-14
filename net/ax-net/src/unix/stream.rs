@@ -377,8 +377,14 @@ impl TransportOps for StreamTransport {
             // returns EINVAL for accept on a non-listening socket.
             return Err(NetError::InvalidInput);
         };
-        let listening = self.is_listening();
-        if !listening && !self.rx_closed.load(Ordering::Acquire) {
+        let (listening, rx_closed) = {
+            let _gate = self.listen_gate.lock();
+            (
+                self.listening.load(Ordering::Acquire),
+                self.rx_closed.load(Ordering::Acquire),
+            )
+        };
+        if !listening && !rx_closed {
             return Err(NetError::InvalidInput);
         }
         match rx.try_recv() {
@@ -596,7 +602,10 @@ impl TransportOps for StreamTransport {
             self.rx_closed.store(true, Ordering::Release);
             if self.listening.swap(false, Ordering::AcqRel) {
                 was_listening = true;
-                accept_poll = self.conn_rx.lock().as_ref().map(|(_, poll)| poll.clone());
+                if let Some((rx, poll)) = self.conn_rx.lock().as_ref() {
+                    rx.close();
+                    accept_poll = Some(poll.clone());
+                }
             }
         }
         let mut peer_poll = None;
@@ -709,8 +718,14 @@ impl StreamTransport {
 
 impl Drop for StreamTransport {
     fn drop(&mut self) {
-        self.listening.store(false, Ordering::Release);
-        let accept_poll = self.conn_rx.lock().as_ref().map(|(_, poll)| poll.clone());
+        let was_listening = {
+            let _gate = self.listen_gate.lock();
+            self.listening.swap(false, Ordering::AcqRel)
+        };
+        let accept_poll = self.conn_rx.lock().as_ref().map(|(rx, poll)| {
+            rx.close();
+            poll.clone()
+        });
         let peer_poll = if let Some(chan) = self.channel.lock().as_ref() {
             // Set the flag BEFORE waking the peer so poll() sees peer_eof=true
             // when it runs in the wake handler — even though our HeapProd hasn't
@@ -724,17 +739,20 @@ impl Drop for StreamTransport {
         };
         if let Some(poll) = accept_poll {
             // Listening teardown is published before waking accept/poll waiters.
-            unsafe { poll.wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
+            // Release every registered waiter on a dying listener.
+            unsafe { poll.wake_all(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) };
         }
         if let Some(poll) = peer_poll {
             // Peer close flag is published before waking readers.
             unsafe { poll.wake(IoEvents::IN | IoEvents::RDHUP) };
         }
         // Local state changed because this endpoint is being dropped.
-        unsafe {
-            self.poll_state
-                .wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP)
-        };
+        let events = IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP;
+        if was_listening {
+            unsafe { self.poll_state.wake_all(events) };
+        } else {
+            unsafe { self.poll_state.wake(events) };
+        }
     }
 }
 
@@ -855,20 +873,166 @@ mod tests {
             });
             // Whatever the interleaving, once shutdown(SHUT_RD) and listen() have
             // both completed the socket must not accept new connections.
-            assert!(!transport.is_listening());
-            let err = slot
-                .stream
-                .lock()
-                .as_ref()
-                .unwrap()
-                .connect(
-                    addr.clone(),
-                    UnixCredentials::new(2),
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .err();
-            assert!(matches!(err, Some(NetError::ConnectionRefused)));
+            assert_listener_closed(&slot, &transport, &addr);
         }
+    }
+
+    fn assert_listener_closed(
+        slot: &super::super::BindSlot,
+        transport: &StreamTransport,
+        addr: &UnixSocketAddr,
+    ) {
+        assert!(!transport.is_listening());
+        let err = slot
+            .stream
+            .lock()
+            .as_ref()
+            .unwrap()
+            .connect(
+                addr.clone(),
+                UnixCredentials::new(2),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .err();
+        assert!(matches!(err, Some(NetError::ConnectionRefused)));
+    }
+
+    #[test]
+    fn listen_after_read_shutdown_never_resurrects_listener() {
+        let addr = UnixSocketAddr::Abstract(b"ax-net-unit-listen-after-shut-rd".to_vec().into());
+        let slot = super::super::BindSlot::default();
+        let transport = StreamTransport::new(1);
+        transport.bind(&slot, &addr).unwrap();
+
+        transport.shutdown(Shutdown::Read).unwrap();
+        transport.listen().unwrap();
+
+        assert_listener_closed(&slot, &transport, &addr);
+    }
+
+    #[test]
+    fn listen_gate_serializes_listen_and_read_shutdown() {
+        use std::time::Duration;
+
+        let addr = UnixSocketAddr::Abstract(b"ax-net-unit-listen-gate-lock".to_vec().into());
+        let slot = super::super::BindSlot::default();
+        let transport = StreamTransport::new(1);
+        transport.bind(&slot, &addr).unwrap();
+
+        let listen_done = AtomicBool::new(false);
+        let shutdown_done = AtomicBool::new(false);
+        let transport_ref = &transport;
+        let listen_done_ref = &listen_done;
+        let shutdown_done_ref = &shutdown_done;
+
+        let gate = transport.listen_gate.lock();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                transport_ref.listen().unwrap();
+                listen_done_ref.store(true, Ordering::Release);
+            });
+            scope.spawn(move || {
+                transport_ref.shutdown(Shutdown::Read).unwrap();
+                shutdown_done_ref.store(true, Ordering::Release);
+            });
+
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!listen_done.load(Ordering::Acquire));
+            assert!(!shutdown_done.load(Ordering::Acquire));
+
+            drop(gate);
+        });
+
+        assert!(listen_done.load(Ordering::Acquire));
+        assert!(shutdown_done.load(Ordering::Acquire));
+        assert_listener_closed(&slot, &transport, &addr);
+    }
+
+    #[test]
+    fn listener_shutdown_wakes_all_registered_exclusive_and_shared_observers() {
+        use axpoll::ExclusiveConsumer;
+
+        let addr = UnixSocketAddr::Abstract(b"ax-net-unit-listen-wake-all".to_vec().into());
+        let slot = super::super::BindSlot::default();
+        let transport = StreamTransport::new(1);
+        transport.bind(&slot, &addr).unwrap();
+        transport.listen().unwrap();
+
+        let mut exclusives = Vec::new();
+        for _ in 0..3 {
+            let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(count.clone());
+            let mut reg = PollRegistrar::<ExclusiveConsumer>::new(&waker);
+            unsafe { transport.register_exclusive(&mut reg, IoEvents::IN | IoEvents::RDHUP) };
+            exclusives.push((count, reg));
+        }
+
+        let shared = [
+            observe(&transport, IoEvents::IN | IoEvents::RDHUP),
+            observe(&transport, IoEvents::IN | IoEvents::RDHUP),
+        ];
+
+        assert!(
+            exclusives
+                .iter()
+                .all(|(c, _)| c.0.load(Ordering::Acquire) == 0)
+        );
+        assert!(shared.iter().all(|obs| obs.woke() == 0));
+
+        transport.shutdown(Shutdown::Read).unwrap();
+
+        assert!(
+            exclusives
+                .iter()
+                .all(|(c, _)| c.0.load(Ordering::Acquire) >= 1)
+        );
+        assert!(shared.iter().all(|obs| obs.woke() >= 1));
+
+        drop(exclusives);
+        drop(shared);
+    }
+
+    #[test]
+    fn listener_drop_wakes_all_registered_exclusive_observers() {
+        use axpoll::ExclusiveConsumer;
+
+        let addr = UnixSocketAddr::Abstract(b"ax-net-unit-listen-drop-wake".to_vec().into());
+        let slot = super::super::BindSlot::default();
+        let transport = StreamTransport::new(1);
+        transport.bind(&slot, &addr).unwrap();
+        transport.listen().unwrap();
+
+        let accept_poll = transport.conn_rx.lock().as_ref().unwrap().1.clone();
+        let mut exclusives = Vec::new();
+        for _ in 0..3 {
+            let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(count.clone());
+            let mut reg = PollRegistrar::<ExclusiveConsumer>::new(&waker);
+            unsafe { reg.register_exclusive(&*accept_poll, IoEvents::IN) };
+            exclusives.push((count, reg));
+        }
+
+        assert!(
+            exclusives
+                .iter()
+                .all(|(c, _)| c.0.load(Ordering::Acquire) == 0)
+        );
+
+        drop(transport);
+
+        assert!(
+            exclusives
+                .iter()
+                .all(|(c, _)| c.0.load(Ordering::Acquire) >= 1)
+        );
+        assert!(
+            exclusives
+                .iter()
+                .all(|(_, reg)| reg.was_exclusively_notified())
+        );
+
+        drop(exclusives);
+        drop(accept_poll);
     }
 
     #[test]

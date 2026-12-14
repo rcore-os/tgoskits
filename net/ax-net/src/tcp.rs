@@ -825,7 +825,8 @@ impl SocketOps for TcpSocket {
 impl Pollable for TcpSocket {
     fn poll(&self) -> IoEvents {
         request_poll();
-        let mut events = match self.state.get() {
+        let state = self.state.get();
+        let mut events = match state {
             State::Connecting => self.poll_connect(),
             State::Connected | State::Idle | State::Closed => self.poll_stream(),
             State::Listening => self.poll_listener(),
@@ -835,10 +836,11 @@ impl Pollable for TcpSocket {
         events.set(IoEvents::RDHUP, rx_closed);
         // Linux `tcp_poll` reports HUP for TCP_CLOSE after a receive-side
         // shutdown, which is the terminal state of a shut-down listener.
-        events.set(
-            IoEvents::HUP,
-            rx_closed && self.state.get() == State::Closed,
-        );
+        // Only supplement HUP from this single state snapshot without
+        // overwriting events generated on non-listener or failed-connect paths.
+        if rx_closed && state == State::Closed {
+            events.insert(IoEvents::HUP);
+        }
         events
     }
 
@@ -1222,5 +1224,133 @@ mod tests {
         socket.shutdown(Shutdown::Write).unwrap();
 
         assert_eq!(socket.state.get(), State::Listening);
+    }
+
+    #[test]
+    fn failed_connect_poll_preserves_hup_event() {
+        let socket = TcpSocket::new();
+        socket.state.set(State::Connecting);
+
+        let events = socket.poll();
+
+        assert_eq!(socket.state.get(), State::Closed);
+        assert!(events.contains(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP));
+        assert!(!events.contains(IoEvents::RDHUP));
+    }
+
+    #[test]
+    fn closed_rx_shutdown_poll_reports_hup_and_connected_does_not() {
+        let closed = TcpSocket::new();
+        closed.state.set(State::Closed);
+        closed.rx_closed.store(true, Ordering::Release);
+        let closed_events = closed.poll();
+        assert!(closed_events.contains(IoEvents::RDHUP | IoEvents::HUP));
+
+        let connected = TcpSocket::new();
+        connected.state.set(State::Connected);
+        connected.rx_closed.store(true, Ordering::Release);
+        let connected_events = connected.poll();
+        assert!(connected_events.contains(IoEvents::RDHUP));
+        assert!(!connected_events.contains(IoEvents::HUP));
+    }
+
+    #[test]
+    fn tcp_listener_read_shutdown_wakes_all_exclusive_and_shared_observers() {
+        use alloc::task::Wake;
+        use core::sync::atomic::AtomicUsize;
+
+        use axpoll::{ExclusiveConsumer, PollRegistrar, SharedObserver};
+        use smoltcp::wire::IpAddress;
+
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let endpoint = IpListenEndpoint {
+            addr: Some(IpAddress::v4(127, 0, 0, 1)),
+            port: 49_223,
+        };
+        LISTEN_TABLE
+            .listen(endpoint, 4, false, Arc::new(TcpIpOptions::default()))
+            .unwrap();
+        let accept_poll = LISTEN_TABLE.accept_poll(endpoint).unwrap();
+
+        let socket = TcpSocket::new();
+        *socket.bound_endpoint.lock() = endpoint;
+        socket.state.set(State::Listening);
+
+        let mut accept_exclusives = Vec::new();
+        let mut rx_exclusives = Vec::new();
+        for _ in 0..3 {
+            let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(count.clone());
+            let mut reg = PollRegistrar::<ExclusiveConsumer>::new(&waker);
+            unsafe { reg.register_exclusive(&*accept_poll, IoEvents::IN) };
+            accept_exclusives.push((count, reg));
+
+            let rx_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let rx_waker = Waker::from(rx_count.clone());
+            let mut rx_reg = PollRegistrar::<ExclusiveConsumer>::new(&rx_waker);
+            unsafe { rx_reg.register_exclusive(&*socket.poll_rx, IoEvents::IN | IoEvents::RDHUP) };
+            rx_exclusives.push((rx_count, rx_reg));
+        }
+
+        let mut shared = Vec::new();
+        for _ in 0..2 {
+            let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(count.clone());
+            let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
+            unsafe {
+                reg.register(&*socket.poll_rx, IoEvents::IN | IoEvents::RDHUP);
+                reg.register(&*socket.poll_tx, IoEvents::OUT);
+            }
+            shared.push((count, reg));
+        }
+
+        assert!(
+            accept_exclusives
+                .iter()
+                .all(|(c, _)| c.0.load(Ordering::Acquire) == 0)
+        );
+        assert!(
+            rx_exclusives
+                .iter()
+                .all(|(c, _)| c.0.load(Ordering::Acquire) == 0)
+        );
+        assert!(shared.iter().all(|(c, _)| c.0.load(Ordering::Acquire) == 0));
+
+        socket.shutdown(Shutdown::Read).unwrap();
+
+        assert_eq!(socket.state.get(), State::Closed);
+        assert!(
+            accept_exclusives
+                .iter()
+                .all(|(c, _)| c.0.load(Ordering::Acquire) >= 1)
+        );
+        assert!(
+            accept_exclusives
+                .iter()
+                .all(|(_, reg)| reg.was_exclusively_notified())
+        );
+        assert!(
+            rx_exclusives
+                .iter()
+                .all(|(c, _)| c.0.load(Ordering::Acquire) >= 1)
+        );
+        assert!(
+            rx_exclusives
+                .iter()
+                .all(|(_, reg)| reg.was_exclusively_notified())
+        );
+        assert!(shared.iter().all(|(c, _)| c.0.load(Ordering::Acquire) >= 1));
+
+        drop(accept_exclusives);
+        drop(rx_exclusives);
+        drop(shared);
+        drop(socket);
+        drop(accept_poll);
     }
 }

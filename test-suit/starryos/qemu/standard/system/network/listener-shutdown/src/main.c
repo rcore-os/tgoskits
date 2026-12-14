@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -19,6 +20,7 @@ static int fails = 0;
 
 struct accept_ctx {
     int fd;
+    pid_t tid;
     atomic_int started;
     atomic_int done;
     int rc;
@@ -37,6 +39,7 @@ static void sleep_ms(long ms)
 static void *accept_worker(void *arg)
 {
     struct accept_ctx *ctx = (struct accept_ctx *)arg;
+    ctx->tid = (pid_t)syscall(SYS_gettid);
     atomic_store_explicit(&ctx->started, 1, memory_order_release);
     errno = 0;
     ctx->rc = accept(ctx->fd, NULL, NULL);
@@ -45,16 +48,52 @@ static void *accept_worker(void *arg)
     return NULL;
 }
 
-/* Worker-ready handshake: the worker publishes `started` right before it
- * calls accept(); a short settle then lets it register as a waiter. A fixed
- * sleep alone cannot tell whether the worker was scheduled at all. */
+static int read_proc_status_state(pid_t tid, char *state_out)
+{
+    char paths[2][64];
+    snprintf(paths[0], sizeof(paths[0]), "/proc/self/task/%ld/status", (long)tid);
+    snprintf(paths[1], sizeof(paths[1]), "/proc/%ld/status", (long)tid);
+    for (int i = 0; i < 2; i++) {
+        FILE *fp = fopen(paths[i], "r");
+        if (!fp)
+            continue;
+        char line[256];
+        int found = 0;
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (strncmp(line, "State:", 6) == 0) {
+                const char *p = line + 6;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                *state_out = *p;
+                found = 1;
+                break;
+            }
+        }
+        fclose(fp);
+        if (found)
+            return 1;
+    }
+    return 0;
+}
+
+/* Wait until the worker thread has entered accept() and is observable as
+ * sleeping ('S') in /proc task status before invoking shutdown(). */
 static int wait_worker_blocked(struct accept_ctx *ctx)
 {
     for (int elapsed = 0; elapsed < 2000; elapsed += 5) {
-        if (atomic_load_explicit(&ctx->started, memory_order_acquire) != 0) {
-            sleep_ms(30);
+        if (atomic_load_explicit(&ctx->started, memory_order_acquire) != 0)
+            break;
+        sleep_ms(5);
+    }
+    if (atomic_load_explicit(&ctx->started, memory_order_acquire) == 0 || ctx->tid <= 0)
+        return 0;
+
+    for (int elapsed = 0; elapsed < 2000; elapsed += 5) {
+        if (atomic_load_explicit(&ctx->done, memory_order_acquire) != 0)
+            return 0;
+        char state = '\0';
+        if (read_proc_status_state(ctx->tid, &state) && state == 'S')
             return 1;
-        }
         sleep_ms(5);
     }
     return 0;
@@ -565,6 +604,72 @@ static void test_tcp_listener_shutdown(int family, const char *fname, int how, c
     close(s);
 }
 
+static void test_tcp_failed_connect_reports_hup(void)
+{
+    int probe = socket(AF_INET, SOCK_STREAM, 0);
+    if (probe < 0) {
+        printf("  FAIL: failed_connect probe socket() failed (errno=%d)\n", errno);
+        fails++;
+        return;
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    socklen_t salen = sizeof(sa);
+    if (bind(probe, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        getsockname(probe, (struct sockaddr *)&sa, &salen) != 0) {
+        printf("  FAIL: failed_connect probe bind/getsockname failed (errno=%d)\n", errno);
+        fails++;
+        close(probe);
+        return;
+    }
+    close(probe);
+
+    const char *label = "8. TCP failed connect poll";
+    int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (c < 0) {
+        printf("  FAIL: %s socket() failed (errno=%d)\n", label, errno);
+        fails++;
+        return;
+    }
+
+    int rc = connect(c, (const struct sockaddr *)&sa, sizeof(sa));
+    if (rc == 0) {
+        printf("  FAIL: %s connect() unexpectedly succeeded to closed port\n", label);
+        fails++;
+        close(c);
+        return;
+    }
+    if (errno == EINPROGRESS) {
+        struct pollfd pfd = { .fd = c, .events = POLLIN | POLLOUT, .revents = 0 };
+        int prc = poll(&pfd, 1, 2000);
+        if (prc != 1 || (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) !=
+                             (POLLOUT | POLLERR | POLLHUP)) {
+            printf("  FAIL: %s poll() prc=%d revents=0x%x (expected POLLOUT|POLLERR|POLLHUP)\n",
+                   label, prc, pfd.revents);
+            fails++;
+        } else {
+            printf("  PASS: %s poll() reported revents=0x%x (POLLOUT|POLLERR|POLLHUP)\n",
+                   label, pfd.revents);
+        }
+
+        int soerr = 0;
+        socklen_t len = sizeof(soerr);
+        if (getsockopt(c, SOL_SOCKET, SO_ERROR, &soerr, &len) != 0 || soerr != ECONNREFUSED) {
+            printf("  FAIL: %s SO_ERROR=%d (%s), expected ECONNREFUSED\n",
+                   label, soerr, strerror(soerr));
+            fails++;
+        } else {
+            printf("  PASS: %s SO_ERROR=ECONNREFUSED\n", label);
+        }
+    } else {
+        printf("  PASS: %s connect() failed synchronously (errno=%d)\n", label, errno);
+    }
+    close(c);
+}
+
 int main(void)
 {
     printf("TEST listener-shutdown\n");
@@ -585,6 +690,8 @@ int main(void)
     test_multi_waiter_shutdown(AF_UNIX, "AF_UNIX");
     test_multi_waiter_shutdown(AF_INET, "AF_INET");
     test_multi_waiter_shutdown(AF_INET6, "AF_INET6");
+
+    test_tcp_failed_connect_reports_hup();
 
     printf("RESULT listener-shutdown fails=%d\n", fails);
     return fails == 0 ? 0 : 1;
