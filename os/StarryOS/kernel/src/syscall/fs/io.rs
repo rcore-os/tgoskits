@@ -157,8 +157,18 @@ pub fn sys_writev(
     file_like.write(&mut data.as_slice()).map(|n| n as _)
 }
 
+#[cfg(target_pointer_width = "32")]
+fn offset_i64(offset: __kernel_off_t) -> i64 {
+    i64::from(offset)
+}
+
+#[cfg(target_pointer_width = "64")]
+fn offset_i64(offset: __kernel_off_t) -> i64 {
+    offset
+}
+
 pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResult<isize> {
-    lseek_i64(fd, offset as i64, whence).map(|offset| offset as isize)
+    lseek_i64(fd, offset_i64(offset), whence).map(|offset| offset as isize)
 }
 
 fn lseek_i64(fd: c_int, offset: i64, whence: c_int) -> StarryResult<i64> {

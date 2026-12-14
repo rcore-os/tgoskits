@@ -162,7 +162,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.addr as *const IoVec,
             sqe.len as usize,
             offset as _,
-            offset_hi(offset) as usize,
+            offset_hi(offset),
             sqe.rw_flags,
         ),
         IORING_OP_WRITEV => sys_pwritev2(
@@ -171,7 +171,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.addr as *const IoVec,
             sqe.len as usize,
             offset as _,
-            offset_hi(offset) as usize,
+            offset_hi(offset),
             sqe.rw_flags,
         ),
         IORING_OP_FSYNC => match sqe.rw_flags {
