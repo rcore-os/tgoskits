@@ -1,0 +1,50 @@
+diff --git a/src/efiboot.c b/src/efiboot.c
+index d2dc7bb..f0c62b7 100644
+--- a/src/efiboot.c
++++ b/src/efiboot.c
+@@ -39,0 +40 @@
++#include "vga-gop.h"
+@@ -191,0 +193 @@ void efi_boot ( EFI_HANDLE device ) {
++	install_vga_gop();
+diff --git a/src/efifile.c b/src/efifile.c
+index 9beb82c..d36185e 100644
+--- a/src/efifile.c
++++ b/src/efifile.c
+@@ -38,0 +39 @@
++#include "cpio.h"
+@@ -123,0 +125,20 @@ static void efi_patch_bcd ( struct vdisk_file *vfile __unused, void *data,
++/* OVMF exposes the complete newc archive as one fw_cfg file.  The
++ * virtual disk retains pointers into it until Windows takes over.
++ */
++static struct vdisk_file *initrd_wim;
++
++static void initrd_read ( struct vdisk_file *vfile, void *data,
++			  size_t offset, size_t len ) {
++	memcpy ( data, vfile->opaque + offset, len );
++}
++
++static int initrd_add ( const char *name, void *data, size_t len ) {
++	struct vdisk_file *item = vdisk_add_file ( name, data, len, initrd_read );
++
++	if ( ! strcasecmp ( name, "bootmgfw.efi" ) )
++		bootmgfw = item;
++	if ( ! strcasecmp ( name, "boot.wim" ) )
++		initrd_wim = item;
++	return 0;
++}
++
+@@ -193,0 +215,14 @@ void efi_extract ( EFI_HANDLE handle ) {
++		if ( ! strcasecmp ( name, "initrd" ) ) {
++			void *archive;
++
++			size = info.file.FileSize;
++			if ( bs->AllocatePool ( EfiBootServicesData, size, &archive ) ||
++			     file->Read ( file, &size, archive ) ||
++			     size != info.file.FileSize ||
++			     cpio_extract ( archive, size, initrd_add ) ||
++			     ! initrd_wim )
++				die ( "Invalid WinPE initrd" );
++			file->Close ( file );
++			wim = initrd_wim;
++			break;
++		}

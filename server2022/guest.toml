@@ -1,0 +1,38 @@
+[base]
+id = 3
+name = "server2022"
+guest_type = "passthrough"
+cpu_num = 1
+phys_cpu_ids = [1]
+
+[kernel]
+entry_point = 0xffff_fff0
+kernel_path = "${workspace}/tmp/server2022/server.efi"
+kernel_load_addr = 0x20_0000
+enable_bios = true
+boot_protocol = "uefi"
+uefi_firmware_path = "${workspace}/tmp/winpe/OVMF.fd"
+bios_load_addr = 0xffc0_0000
+cmdline = "gui"
+memory_regions = [
+  [0x0000_0000, 0x8000_0000, 0x7, 0],
+  # Reserved, read/write only. The first 3 MiB of the QEMU VGA BAR0.
+  [0x8000_0000, 0x0030_0000, 0x3, 2],
+  [0xffc0_0000, 0x0040_0000, 0x7, 0],
+]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "usb"
+model = "qemu-xhci"
+
+[[devices.virtual]]
+id = "ethernet"
+model = "qemu-e1000"
+
+[[devices.virtual]]
+id = "sata"
+model = "qemu-ahci"

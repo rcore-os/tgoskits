@@ -100,6 +100,11 @@ impl<H: host::X86VlapicHostOps> EmulatedLocalApic<H> {
         self.vlapic_regs.virtual_apic_page_addr()
     }
 
+    /// Priority class currently held in the virtual task priority register.
+    pub fn task_priority_class(&self) -> u32 {
+        self.vlapic_regs.task_priority_class()
+    }
+
     /// Returns the current IA32_APIC_BASE MSR value.
     pub fn apic_base(&self) -> u64 {
         self.vlapic_regs.apic_base()

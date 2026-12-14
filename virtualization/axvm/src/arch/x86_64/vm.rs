@@ -55,7 +55,19 @@ impl X86_64Arch {
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
             let placements = resources.vcpu_placements(config);
+            let claim = qemu_io::requested(config)
+                .then(qemu_io::Claim::acquire)
+                .transpose()?;
             let devices = PreparedDevices::build_planned(resources, ports)?;
+            if let Some(claim) = claim {
+                let domain = devices.devices().services().require::<qemu_io::DmaKey>()?;
+                qemu_io::install(
+                    claim,
+                    qemu_io::has_sata(config),
+                    &domain,
+                    &resources.memory_leases,
+                )?;
+            }
             let interrupt_controller = devices
                 .devices()
                 .interrupt_controller(axdevice_base::InterruptControllerId::new(0))?;
@@ -124,6 +136,21 @@ fn plan_devices(
     fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
 ) -> AxVmResult<X86VmPlan> {
     let low_memory_size = super::cmos::guest_low_memory_size(config)?;
+    if qemu_io::requested(config)
+        && (config.phys_cpu_ls().cpu_num() != 1
+            || low_memory_size != 0x80000000
+            || !config.uses_passthrough_address_space()
+            || !["qemu-xhci", "qemu-e1000"].iter().all(|model| {
+                config
+                    .virtual_device_requests()
+                    .iter()
+                    .any(|d| d.model == *model)
+            }))
+    {
+        return Err(AxVmError::invalid_config(
+            "Q35 I/O requires one vCPU, xHCI, E1000, passthrough address space and 2 GiB RAM",
+        ));
+    }
     let controller_id = DeviceNodeId::new("ioapic")?;
     // One run binding is shared by the IOAPIC interrupt domain, the PIT and
     // every vCPU-owned interrupt device, so each device resolves this run's
@@ -164,7 +191,8 @@ fn plan_devices(
         DeviceNodeSpec::virtual_device(
             DeviceNodeId::new("cmos")?,
             std::sync::Arc::new(super::cmos::X86CmosModel::new(low_memory_size)),
-        ),
+        )
+        .with_dependency(controller_id.clone()),
         DeviceNodeSpec::virtual_device(
             DeviceNodeId::new("acpi-pm-timer")?,
             std::sync::Arc::new(super::acpi_pm_timer::X86AcpiPmTimerModel),

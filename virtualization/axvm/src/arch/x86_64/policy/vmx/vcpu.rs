@@ -984,48 +984,44 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
         .expect("Failed to write guest control register")
     }
 
-    #[allow(dead_code)]
-    fn cr(&self, cr_idx: usize) -> usize {
-        (|| -> X86VcpuResult<usize> {
-            Ok(match cr_idx {
-                0 => self
+    fn cr(&self, cr_idx: usize) -> X86VcpuResult<usize> {
+        Ok(match cr_idx {
+            0 => self
+                .cpu
+                .vmx_controls()
+                .expect("VMX policy CPU")
+                .read(VmcsGuestNW::CR0)
+                .map_err(X86VcpuError::from)?,
+            3 => self
+                .cpu
+                .vmx_controls()
+                .expect("VMX policy CPU")
+                .read(VmcsGuestNW::CR3)
+                .map_err(X86VcpuError::from)?,
+            4 => {
+                let host_mask = self
                     .cpu
                     .vmx_controls()
                     .expect("VMX policy CPU")
-                    .read(VmcsGuestNW::CR0)
-                    .map_err(X86VcpuError::from)?,
-                3 => self
+                    .read(VmcsControlNW::CR4_GUEST_HOST_MASK)
+                    .map_err(X86VcpuError::from)?;
+                (self
                     .cpu
                     .vmx_controls()
                     .expect("VMX policy CPU")
-                    .read(VmcsGuestNW::CR3)
-                    .map_err(X86VcpuError::from)?,
-                4 => {
-                    let host_mask = self
+                    .read(VmcsControlNW::CR4_READ_SHADOW)
+                    .map_err(X86VcpuError::from)?
+                    & host_mask)
+                    | (self
                         .cpu
                         .vmx_controls()
                         .expect("VMX policy CPU")
-                        .read(VmcsControlNW::CR4_GUEST_HOST_MASK)
-                        .map_err(X86VcpuError::from)?;
-                    (self
-                        .cpu
-                        .vmx_controls()
-                        .expect("VMX policy CPU")
-                        .read(VmcsControlNW::CR4_READ_SHADOW)
+                        .read(VmcsGuestNW::CR4)
                         .map_err(X86VcpuError::from)?
-                        & host_mask)
-                        | (self
-                            .cpu
-                            .vmx_controls()
-                            .expect("VMX policy CPU")
-                            .read(VmcsGuestNW::CR4)
-                            .map_err(X86VcpuError::from)?
-                            & !host_mask)
-                }
-                _ => unreachable!(),
-            })
-        })()
-        .expect("Failed to read guest control register")
+                        & !host_mask)
+            }
+            _ => unreachable!(),
+        })
     }
 }
 
@@ -1081,6 +1077,21 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
             return Ok(());
         }
 
+        // A CR8 store updates the TPR shadow without an exit. Ask VMX to
+        // re-evaluate waiting vectors as soon as the guest lowers its priority.
+        let threshold = self
+            .pending_events
+            .iter()
+            .filter(|event| event.requires_vlapic_accept())
+            .map(|event| u32::from(event.vector >> 4))
+            .filter(|&priority| priority <= self.vlapic.task_priority_class())
+            .max()
+            .unwrap_or(0);
+        self.cpu
+            .vmx_controls_mut()
+            .expect("VMX policy CPU")
+            .write(VmcsControl32::TPR_THRESHOLD, threshold)
+            .map_err(X86VcpuError::from)?;
         if self.pending_events.is_empty() {
             return Ok(());
         }
@@ -1135,9 +1146,10 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
         // - xsetbv: set guest xcr;
         // - cr access: just panic;
         match exit_info.exit_reason.ok()? {
+            VmxExitReason::TprBelowThreshold => Some(Ok(())),
             VmxExitReason::InterruptWindow => Some(self.handle_interrupt_window()),
             VmxExitReason::Xsetbv => Some(self.handle_xsetbv()),
-            VmxExitReason::CrAccess => Some(self.handle_cr()),
+            VmxExitReason::CrAccess => Some(self.handle_cr(exit_info.exit_instruction_length as _)),
             VmxExitReason::Cpuid => Some(self.handle_cpuid()),
             msr_rw @ (VmxExitReason::MsrRead | VmxExitReason::MsrWrite)
                 if self.regs().rcx as u32 == APIC_BASE_MSR =>
@@ -1183,6 +1195,21 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
         }
     }
 
+    // A software-injected interrupt stays in the vCPU queue until acceptance.
+    // APIC IRR reads must expose that same state, including masked self-IPIs.
+    fn pending_irr(&self, offset: usize) -> usize {
+        if !(0x200..0x280).contains(&offset) || !offset.is_multiple_of(16) {
+            return 0;
+        }
+        let bank = (offset - 0x200) / 16;
+        self.pending_events
+            .iter()
+            .filter(|event| {
+                event.requires_vlapic_accept() && usize::from(event.vector) / 32 == bank
+            })
+            .fold(0, |bits, event| bits | (1usize << (event.vector % 32)))
+    }
+
     fn handle_apic_msr_access(&mut self, write: bool, msr: u32) -> X86VcpuResult<X86VmExit> {
         const VMEXIT_INSTR_LEN_RDMSR_WRMSR: u8 = 2;
 
@@ -1217,6 +1244,8 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
                 )
                 .map_err(|_| X86VcpuError::BadState)? as u64;
 
+            let offset = (msr - X2APIC_MSR_BASE) as usize * 16;
+            let value = value | self.pending_irr(offset) as u64;
             trace!("handle_vlapic_msr_read: msr={msr:#x}, value={value:#x}");
 
             self.write_edx_eax(value);
@@ -1268,14 +1297,11 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
                     .map_err(|_| X86VcpuError::BadState)?;
             }
         } else {
-            let value = self
-                .vlapic
-                .handle_mmio_read(
-                    x86_vlapic::X86GuestPhysAddr::from_usize(addr.as_usize()),
-                    x86_vlapic::X86AccessWidth::Dword,
-                )
-                .map_err(|_| X86VcpuError::BadState)?;
-            self.regs_mut().rax = value as u64;
+            // The ModR/M and REX.R fields select the destination, including R8-R15.
+            let (exit, _) = self
+                .decode_ept_mmio_access(exit_info, addr, false)
+                .ok_or(X86VcpuError::Unsupported)?;
+            exit_reason = exit;
         }
 
         self.advance_rip(exit_info.exit_instruction_length as _)?;
@@ -1511,6 +1537,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
                             x86_vlapic::X86AccessWidth::Dword,
                         )
                         .ok()?;
+                    let val = val | self.pending_irr(addr.as_usize() - X86_LOCAL_APIC_GPA);
                     self.regs_mut()
                         .set_reg_of_index(reg as u8, val as u32 as u64);
                     X86VmExit::Nothing
@@ -1852,9 +1879,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
     }
 
     #[allow(clippy::single_match)]
-    fn handle_cr(&mut self) -> X86VcpuResult {
-        const VM_EXIT_INSTR_LEN_MV_TO_CR: u8 = 3;
-
+    fn handle_cr(&mut self, instruction_len: u8) -> X86VcpuResult {
         let cr_access_info =
             vmcs::cr_access_info(self.cpu.vmx_controls().expect("VMX policy CPU"))?;
 
@@ -1870,7 +1895,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
                     self.cpu.registers().get_reg_of_index(reg)
                 };
                 if cr == 0 || cr == 4 {
-                    self.advance_rip(VM_EXIT_INSTR_LEN_MV_TO_CR)?;
+                    self.advance_rip(instruction_len)?;
                     // TODO: check for #GP reasons
                     self.set_cr(cr as usize, val);
 
@@ -1919,7 +1944,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
             LEAF_FEATURE_INFO => {
                 const FEATURE_VMX: u32 = 1 << 5;
                 const FEATURE_HYPERVISOR: u32 = 1 << 31;
-                const FEATURE_MCE: u32 = 1 << 7;
+                const FEATURE_OSXSAVE: u32 = 1 << 27;
                 const FEATURE_X2APIC: u32 = 1 << 21;
                 const FEATURE_TSC_DEADLINE: u32 = 1 << 24;
                 const FEATURE_APIC: u32 = 1 << 9;
@@ -1930,7 +1955,10 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
                 res.ecx |= FEATURE_X2APIC;
                 res.ecx &= !FEATURE_TSC_DEADLINE;
                 res.ecx |= FEATURE_HYPERVISOR;
-                res.edx &= !FEATURE_MCE;
+                // OSXSAVE reflects the guest's CR4, independent of the VMX host.
+                if self.cr(4)? & (1 << 18) == 0 {
+                    res.ecx &= !FEATURE_OSXSAVE;
+                }
                 res.edx |= FEATURE_APIC;
                 res.ebx &= !(MAX_LOGICAL_PROCESSORS_MASK | INITIAL_APIC_ID_MASK);
                 res.ebx |= 1 << 16;

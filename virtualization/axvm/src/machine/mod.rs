@@ -51,6 +51,8 @@ pub fn register_devices(
 ) -> Result<(), crate::ConfiguredDeviceError> {
     catalog.register_transaction(|staged| {
         factory::register_devices(staged)?;
+        #[cfg(target_arch = "x86_64")]
+        CurrentArch::register_qemu_io(staged)?;
         crate::configured::register_devices(staged)
     })
 }

@@ -24,6 +24,7 @@ const PIT_TIMER_GSI: usize = 0;
 // the ACPI table used by the same machine routes it directly to GSI0.
 const MPS_PIT_TIMER_GSI: usize = 2;
 const COM1_GSI: usize = 4;
+pub(super) const RTC_GSI: usize = 8;
 type IoApicForwardingActivator = fn();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,7 +99,11 @@ fn host_irq_forwarding_leases() -> MutexGuard<'static, Vec<HostIrqLease>> {
 }
 
 fn should_register_ioapic_gsi_hook(gsi: usize) -> bool {
-    gsi < IOAPIC_GSI_COUNT && gsi != PIT_TIMER_GSI && gsi != MPS_PIT_TIMER_GSI && gsi != COM1_GSI
+    gsi < IOAPIC_GSI_COUNT
+        && gsi != PIT_TIMER_GSI
+        && gsi != MPS_PIT_TIMER_GSI
+        && gsi != COM1_GSI
+        && gsi != RTC_GSI
 }
 
 fn host_irq_is_guest_assignable(
@@ -455,7 +460,7 @@ pub fn enter_runtime(vm: &mut crate::AxVM, _signals: &Arc<RunSignals>) -> AxVmRe
     let Some(domain) = interrupt_domain_for_vm(vm) else {
         return Ok(());
     };
-    if passthrough {
+    if passthrough && !super::qemu_io::requested(vm.config()) {
         #[cfg(feature = "host-fs")]
         register_qemu_block_passthrough_forwarding(&domain)?;
         enable_ioapic_irq_forwarding(&domain, domain.vm_id(), 0);

@@ -25,6 +25,7 @@ use super::{
 pub(crate) struct PowerOnConfig {
     bytes: [u8; CONFIG_SPACE_SIZE],
     write_mask: [u8; CONFIG_SPACE_SIZE],
+    fixed_io: Option<(usize, u32)>,
     capabilities: Vec<PciCapabilityLayout>,
 }
 
@@ -57,6 +58,18 @@ impl PowerOnConfig {
         }
         write_mask[CONFIG_COMMAND_OFFSET] = COMMAND_MEMORY_SPACE_ENABLE | COMMAND_BUS_MASTER_ENABLE;
         write_mask[CONFIG_COMMAND_OFFSET + 1] = COMMAND_INTERRUPT_DISABLE;
+        let mut fixed_io = None;
+        if let Some((index, base, size)) = identity.fixed_io {
+            if bars.iter().any(|bar| bar.index == index) {
+                return Err(super::PciError::InvalidEndpointIdentity {
+                    detail: "memory and I/O BAR indices overlap",
+                });
+            }
+            let pos = index.config_offset();
+            bytes[pos..pos + 4].copy_from_slice(&(u32::from(base) | 1).to_le_bytes());
+            fixed_io = Some((pos, (!(u32::from(size) - 1)) | 1));
+            write_mask[CONFIG_COMMAND_OFFSET] |= 1;
+        }
         let class = identity.class();
         bytes[CONFIG_REVISION_OFFSET] = identity.revision();
         bytes[CONFIG_PROGRAMMING_INTERFACE_OFFSET] = class.programming_interface();
@@ -93,6 +106,7 @@ impl PowerOnConfig {
         Ok(Self {
             bytes,
             write_mask,
+            fixed_io,
             capabilities: capabilities.to_vec(),
         })
     }
@@ -250,6 +264,16 @@ impl FunctionState {
     }
 
     pub(crate) fn write_non_bar(&mut self, offset: usize, size: usize, value: u64) {
+        if let Some((pos, mask)) = self.power_on.fixed_io
+            && (pos..pos + 4).contains(&offset)
+        {
+            if offset == pos && size == 4 && value as u32 == u32::MAX {
+                self.config[pos..pos + 4].copy_from_slice(&mask.to_le_bytes());
+            } else {
+                self.config[pos..pos + 4].copy_from_slice(&self.power_on.bytes[pos..pos + 4]);
+            }
+            return;
+        }
         merge_bytes(
             &mut self.config,
             offset,

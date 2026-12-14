@@ -101,6 +101,14 @@ AArch64 宿主替换中，把不可变固件计划中的每个 GICR 区域和步
 
 替换显式 `dtb_path` 的 UART 节点时，保留客户机 DTB 中的中断类型、编号及三单元或四单元宽度，但把 GIC trigger flags 统一写成 level-high（`4`），使输出描述与虚拟 UART 的电平线行为一致。宿主只用中断类型和编号建立虚拟设备资源，不根据输入 DTB 的 trigger flags 改变虚拟线语义。最终 GIC 保留客户机已有的 `#interrupt-cells`；四单元 binding 的末单元继续使用客户机已有的优先级，输入只有三单元而目标要求四单元时填默认值 `0`。
 
+## Axvisor x86 WinPE 图形启动
+
+在支持嵌套 VMX 的 Intel KVM 主机上，先从可独立启动的 x64 UEFI WinPE 介质准备同一套 `BCD`、`boot.sdi`、`bootmgfw.efi` 和 `boot.wim`。在仓库根目录运行 `./winpe/prepare.sh /绝对路径/介质目录`，脚本默认读取 `tmp/winpe/pe-vga/`，从 wimboot v2.9.0 构建引导程序，并将固件和启动文件保存在 `tmp/winpe/`。不要提交微软介质。后续直接运行 `./run-winpe.sh`，由 `cargo xtask axvisor qemu` 启动 Axvisor 和单处理器客户机 3。
+
+外层 OVMF 设置标准 VGA，`winpe/guest.toml` 将 `0x80000000` 起的 3 MiB 显存映射给客户机，`winpe/vga-gop.h` 的 `install_vga_gop()` 向 Windows 发布独立的显示设备路径和 1024×768 图形输出协议。此映射只适用于 `winpe/qemu.toml` 指定的 Q35 布局。更改内存、PCI 设备或分辨率后，先核对 VGA BAR0、像素格式、行宽和映射长度。
+
+桌面环境使用 GTK。无桌面时连接本机 VNC 套接字 `tmp/winpe/vga.vnc`，或通过 `tmp/winpe/vga.sock` 的 QMP `screendump` 检查画面。以出现 WinPE 命令提示符为成功依据，外层串口的 `axvisor:/$` 仅说明宿主已启动。此配置通过 QEMU 的 xHCI 控制器接入 USB 键盘和指针设备，通过 E1000 网卡接入用户模式网络。虚拟 RTC 的周期中断最短间隔为 5 毫秒，不能用此环境验证高频时钟精度。
+
 ## Axvisor x86 默认网页流程
 
 在 Intel/VMX Linux 构建机上确认 `/dev/kvm` 可访问，Node ≥ 24、npm ≥ 11 与仓库 Rust 工具链位于 `PATH`，然后在无旧 Axvisor 配置的检出执行 `cargo axvisor defconfig qemu-x86_64`、`cargo axvisor qemu`。默认 build 开启 `web-ui`、NVMe 和 `ax-driver/intel-net`，自动构建并打包网页；QEMU 使用 2 CPU、2 GiB、e1000，并把宿主 `127.0.0.1:8080` 转发到 Axvisor 8080。浏览器入口为 `http://localhost:8080/`，初始 VM 列表为空。

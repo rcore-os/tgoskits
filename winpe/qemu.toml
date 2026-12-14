@@ -1,0 +1,19 @@
+# The outer OVMF assigns VGA BAR0 at the end of low RAM and sets the mode.
+# Keep this geometry in sync with guest.toml and the guest GOP.
+cmdline = "axvisor.vm_start=3"
+uefi = true
+to_bin = true
+fail_regex = []
+args = [
+  "-no-user-config", "-no-reboot",
+  "-cpu", "host,-la57,-pcid,-invpcid,-xsave,-avx,-avx2,+vmx-ept,+vmx-unrestricted-guest,+vmx-flexpriority",
+  "-machine", "q35,smbus=off,usb=off,max-ram-below-4g=2G",
+  "-smp", "2", "-m", "8G", "-accel", "kvm",
+  "-device", "intel-iommu,intremap=off,aw-bits=39",
+  "-device", "nec-usb-xhci,id=usb,addr=0x4,msi=off,msix=off",
+  "-device", "usb-kbd,bus=usb.0,port=1", "-device", "usb-tablet,bus=usb.0,port=2",
+  "-netdev", "user,id=uplink", "-device", "e1000,netdev=uplink,addr=0x5,romfile=",
+  "-serial", "mon:stdio",
+  "-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768",
+  "-display", "gtk",
+]

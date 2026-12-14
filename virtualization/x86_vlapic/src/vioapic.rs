@@ -24,6 +24,13 @@ const REDIRECTION_ENTRY_TRIGGER_MODE: u64 = 1 << 15;
 const REDIRECTION_ENTRY_REMOTE_IRR: u64 = 1 << 14;
 const REDIRECTION_ENTRY_DELIVERY_MODE_MASK: u64 = 0b111 << 8;
 
+// The wired delivery path targets vCPU 0. A lowest-priority logical
+// request for that CPU alone needs no arbitration.
+fn supports_delivery(entry: u64) -> bool {
+    let mode = (entry & REDIRECTION_ENTRY_DELIVERY_MODE_MASK) >> 8;
+    mode == 0 || (mode == 1 && entry & (1 << 11) != 0 && entry >> 56 == 1)
+}
+
 #[derive(Debug)]
 /// Mutable IO APIC model owned by the interrupt-controller task.
 ///
@@ -52,7 +59,7 @@ impl IoApicCore {
             return None;
         }
 
-        if *entry & REDIRECTION_ENTRY_DELIVERY_MODE_MASK != 0 {
+        if !supports_delivery(*entry) {
             debug!("vIOAPIC GSI {gsi} uses unsupported delivery mode entry {entry:#x}");
             return None;
         }
@@ -159,7 +166,7 @@ impl EmulatedIoApic {
             return None;
         }
 
-        if entry & REDIRECTION_ENTRY_DELIVERY_MODE_MASK != 0 {
+        if !supports_delivery(entry) {
             debug!("vIOAPIC GSI {gsi} uses unsupported delivery mode entry {entry:#x}");
             return None;
         }

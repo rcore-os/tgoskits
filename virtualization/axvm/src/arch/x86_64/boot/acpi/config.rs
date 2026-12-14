@@ -32,7 +32,7 @@ pub(super) struct X86InterruptPlan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct X86PciPlan {
     pub(super) ecam: X86PciEcamPlan,
-    pub(super) io_windows: [(u16, u16); 2],
+    pub(super) io_window: (u16, u16),
     pub(super) memory_windows: [X86PciMemoryWindow; 2],
     pub(super) intx_routes: Vec<X86PciIntxRoute>,
 }
@@ -261,7 +261,9 @@ impl X86FirmwarePlan {
             },
             pci: X86PciPlan {
                 ecam,
-                io_windows: [(0, 0x0cf7), (0x0d00, u16::MAX)],
+                // Keep legacy devices and PCI configuration ports out of the
+                // host bridge window to avoid overlapping ACPI resources.
+                io_window: (0x1000, u16::MAX),
                 memory_windows: [
                     X86PciMemoryWindow {
                         start: 0x000a_0000,
@@ -726,7 +728,7 @@ pub(super) fn test_plan(cpu_count: u8) -> X86FirmwarePlan {
                 start_bus: 0,
                 end_bus: 0xff,
             },
-            io_windows: [(0, 0x0cf7), (0x0d00, u16::MAX)],
+            io_window: (0x1000, u16::MAX),
             memory_windows: [
                 X86PciMemoryWindow {
                     start: 0x000a_0000,

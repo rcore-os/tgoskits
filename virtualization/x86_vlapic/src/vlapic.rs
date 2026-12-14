@@ -387,9 +387,16 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
             .inject_interrupt(vcpu_id as usize, vector as u8);
     }
 
+    pub(crate) fn task_priority_class(&self) -> u32 {
+        (self.regs().TPR.get() >> 4) & 15
+    }
+
     /// Returns whether the local APIC priority permits accepting `vector`.
     pub fn can_accept_interrupt(&self, vector: u8) -> bool {
-        interrupt_priority_above_ppr(vector, self.regs().PPR.get() as u8)
+        // A guest CR8 write updates the VMX TPR shadow without a VM exit.
+        // Recompute the priority class even when no EOI updated PPR.
+        let priority = self.regs().TPR.get().max(self.isrv);
+        interrupt_priority_above_ppr(vector, priority as u8)
     }
 
     /// Record interrupt acceptance in the virtual APIC page.

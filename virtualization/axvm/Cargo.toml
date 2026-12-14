@@ -98,6 +98,8 @@ fdt-edit = { workspace = true }
 fdt-raw = { workspace = true }
 toml = { workspace = true }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+axklib.workspace = true
+mmio-api.workspace = true
 ax-driver = { workspace = true, optional = true, features = ["pci"] }
 x86 = "0.52"
 paste = "1.0.15"

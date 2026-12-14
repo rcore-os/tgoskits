@@ -57,6 +57,7 @@ pub struct PciEndpointIdentity {
     subsystem_device_id: u16,
     class: PciClass,
     revision: u8,
+    pub(crate) fixed_io: Option<(super::PciBarIndex, u16, u16)>,
 }
 
 impl PciEndpointIdentity {
@@ -69,7 +70,29 @@ impl PciEndpointIdentity {
             subsystem_device_id: 0,
             class,
             revision: 0,
+            fixed_io: None,
         }
+    }
+
+    /// Exposes a fixed port BAR. The device must separately reserve the port
+    /// range in its resource requirements and provide the PIO decoder.
+    pub fn with_fixed_io_bar(
+        mut self,
+        index: super::PciBarIndex,
+        base: u16,
+        size: u16,
+    ) -> PciResult<Self> {
+        if size < 4
+            || !size.is_power_of_two()
+            || !base.is_multiple_of(size)
+            || self.fixed_io.is_some()
+        {
+            return Err(PciError::InvalidEndpointIdentity {
+                detail: "expected a single aligned PCI I/O BAR",
+            });
+        }
+        self.fixed_io = Some((index, base, size));
+        Ok(self)
     }
 
     /// Sets the revision ID.

@@ -53,8 +53,7 @@ fn build_pci_device(plan: &X86FirmwarePlan, aml: &mut Vec<u8>) -> Result<(), Acp
                 u16::from(plan.pci.ecam.start_bus),
                 u16::from(plan.pci.ecam.end_bus),
             ),
-            &AddressSpace::new_io(plan.pci.io_windows[0].0, plan.pci.io_windows[0].1, None,),
-            &AddressSpace::new_io(plan.pci.io_windows[1].0, plan.pci.io_windows[1].1, None,),
+            &AddressSpace::new_io(plan.pci.io_window.0, plan.pci.io_window.1, None,),
             &AddressSpace::new_memory(
                 cacheability(plan.pci.memory_windows[0].cacheable),
                 true,

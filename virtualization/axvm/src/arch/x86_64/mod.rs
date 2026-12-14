@@ -53,6 +53,7 @@ mod nested_paging;
 mod pci_config;
 mod pic;
 pub(crate) mod port;
+mod qemu_io;
 mod resource_pools;
 mod runtime_port;
 mod vm;
