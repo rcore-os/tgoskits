@@ -122,10 +122,10 @@ pub(crate) fn ns_capable(
             return false;
         }
         let parent = guard.parent();
-        if let Some(parent) = &parent {
-            if Arc::ptr_eq(parent, caller) {
-                return guard.owner_uid() == cred.euid;
-            }
+        if let Some(parent) = &parent
+            && Arc::ptr_eq(parent, caller)
+        {
+            return guard.owner_uid() == cred.euid;
         }
         current = parent;
     }
