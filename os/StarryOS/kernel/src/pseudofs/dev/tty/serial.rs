@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ax_lazyinit::LazyLock;
 use ax_runtime::{
     console::{self, TaskConsoleInput, TaskConsoleOutput},
+    irq::FixedIrqWorkerSignal,
     serial::{
         Config, DataBits, Parity, RxFlag, RxItem, SerialRuntimeHandle, SerialRxSubscription,
         SerialTaskOutput, StopBits,
@@ -134,6 +135,7 @@ impl SerialInput {
                         flag: RxFlag::Normal,
                     };
                 }
+                ax_driver::serial::esp32_poll::enable_rx_irq();
                 count
             }
             Self::None => 0,
@@ -146,7 +148,9 @@ impl SerialInput {
             Self::Port(input) => input.discard_pending(),
             #[cfg(target_arch = "riscv32")]
             Self::Uart { .. } => {
+                ax_driver::serial::esp32_poll::disable_rx_irq();
                 ax_driver::serial::esp32_poll::discard_rx();
+                ax_driver::serial::esp32_poll::enable_rx_irq();
                 Ok(())
             }
             Self::None => Ok(()),
@@ -346,11 +350,7 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
 fn new_hal_console_tty(number: usize) -> StarryResult<SerialTtyEntry> {
     let output = console::output()?;
     #[cfg(target_arch = "riscv32")]
-    let input = {
-        let source = Arc::new(axpoll_set::PollSet::new());
-        spawn_uart_rx_poll(source.clone());
-        SerialInput::Uart { source }
-    };
+    let input = new_uart_irq_input();
     #[cfg(not(target_arch = "riscv32"))]
     let input = SerialInput::None;
     let input_source = input.poll_source();
@@ -385,7 +385,7 @@ fn new_hal_console_tty(number: usize) -> StarryResult<SerialTtyEntry> {
             },
         },
     );
-    info!("{tty_name} registered: path=hal-console, alias=None, polled UART RX input");
+    info!("{tty_name} registered: path=hal-console, alias=None, UART RX IRQ input");
     Ok(SerialTtyEntry {
         number,
         tty,
@@ -394,20 +394,43 @@ fn new_hal_console_tty(number: usize) -> StarryResult<SerialTtyEntry> {
 }
 
 #[cfg(target_arch = "riscv32")]
-fn spawn_uart_rx_poll(source: Arc<axpoll_set::PollSet>) {
-    let result = crate::task::kernel_thread_builder(String::from("uart-rx-poll")).spawn(
+fn new_uart_irq_input() -> SerialInput {
+    use ax_runtime::hal::irq::{
+        CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqId, IrqRequest, IrqReturn, request_irq,
+    };
+
+    let source = Arc::new(axpoll_set::PollSet::new());
+    let signal = Arc::new(FixedIrqWorkerSignal::new());
+    let irq_signal = signal.clone();
+    let request = IrqRequest::new(move |_context| {
+        // Mask the UART source before notifying so the level-triggered CLIC
+        // input deasserts; the tty reader drains the FIFO and re-enables it.
+        ax_driver::serial::esp32_poll::disable_rx_irq();
+        irq_signal.notify();
+        IrqReturn::Handled
+    });
+    let irq = IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(32));
+    if let Err(error) = request_irq(irq, request) {
+        warn!("failed to request UART RX IRQ: {error:?}");
+        return SerialInput::None;
+    }
+
+    let worker_source = source.clone();
+    let result = crate::task::kernel_thread_builder(String::from("uart-rx-worker")).spawn(
         move || loop {
-            if ax_driver::serial::esp32_poll::rx_ready() {
-                // SAFETY: task-context wake after the receive FIFO is published
-                // ready; no lock that a waker may re-enter is held here.
-                unsafe { source.wake(axpoll::IoEvents::IN) };
+            if signal.wait().is_err() {
+                continue;
             }
-            crate::task::sleep(core::time::Duration::from_millis(10));
+            // SAFETY: task-context wake after the IRQ published RX readiness.
+            unsafe { worker_source.wake(axpoll::IoEvents::IN) };
         },
     );
     if let Err(error) = result {
-        warn!("failed to spawn UART RX poll task: {error:?}");
+        warn!("failed to spawn UART RX worker: {error:?}");
+        return SerialInput::None;
     }
+    ax_driver::serial::esp32_poll::enable_rx_irq();
+    SerialInput::Uart { source }
 }
 
 impl SerialBackend {

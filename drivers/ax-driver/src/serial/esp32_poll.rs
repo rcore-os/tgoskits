@@ -18,6 +18,7 @@ const REG_CLK_CONF: usize = 0x88;
 const REG_UPDATE: usize = 0x98;
 const TX_SCLK_EN: u32 = 1 << 24;
 const RX_SCLK_EN: u32 = 1 << 25;
+const RX_IRQ_ENA: u32 = (1 << 0) | (1 << 8); // RXFIFO_FULL | RXFIFO_TOUT
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -86,6 +87,22 @@ pub fn read_rx(out: &mut [u8]) -> usize {
         count += 1;
     }
     count
+}
+
+/// Masks the UART receive interrupt source; called from hard IRQ context.
+pub fn disable_rx_irq() {
+    let base = BASE.load(Ordering::Acquire);
+    if base != 0 {
+        write32(base, REG_INT_ENA, 0);
+    }
+}
+
+/// Clears stale receive status and unmasks the UART receive interrupt.
+pub fn enable_rx_irq() {
+    if let Some(base) = base() {
+        write32(base, REG_INT_CLR, u32::MAX);
+        write32(base, REG_INT_ENA, RX_IRQ_ENA);
+    }
 }
 
 /// Discards every byte currently held in the receive FIFO.
