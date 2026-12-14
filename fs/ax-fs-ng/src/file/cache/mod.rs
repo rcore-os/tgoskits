@@ -987,23 +987,18 @@ impl CachedFile {
         &self.location
     }
 
-    /// Clears set-id privilege bits (unless exempt via `CAP_FSETID` or pure
-    /// preallocation), performs `operation` on `[offset, offset + len)`, and
-    /// updates `mtime` atomically under this inode's lock.
+    /// Clears set-id privilege bits (unless exempt via `CAP_FSETID`), performs
+    /// `operation` on `[offset, offset + len)`, and updates `mtime` atomically
+    /// under this inode's lock.
     pub fn operate_range_clearing_privs(
         &self,
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
-        let is_allocate = matches!(operation, FileRangeOperation::Allocate(_));
-        let preserve_privs = crate::os::current_has_setid_exemption() || is_allocate;
+        super::handle::validate_range_operation(offset, len, operation, self.in_memory())?;
+        let preserve_privs = crate::os::current_has_setid_exemption();
         self.location.with_inode_lock(|guard| {
-            let old_len = if is_allocate {
-                Some(self.location.len()?)
-            } else {
-                None
-            };
             if !preserve_privs {
                 super::handle::clear_file_privs_locked(&self.location, guard)?;
             }
@@ -1012,16 +1007,7 @@ impl CachedFile {
             } else {
                 self.operate_range(offset, len, operation)?;
             }
-            let should_touch_mtime = match operation {
-                FileRangeOperation::Allocate(axfs_ng_vfs::PreallocationMode::ExtendSize) => {
-                    offset.saturating_add(len) > old_len.unwrap_or(0)
-                }
-                FileRangeOperation::Allocate(axfs_ng_vfs::PreallocationMode::KeepSize) => false,
-                _ => true,
-            };
-            if should_touch_mtime {
-                super::handle::touch_file_modified_time_locked(&self.location, guard);
-            }
+            super::handle::touch_file_modified_time_locked(&self.location, guard);
             Ok(())
         })
     }

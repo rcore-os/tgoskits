@@ -1418,6 +1418,52 @@ void test_cap_fsetid_exemption(void)
 	TEST_DONE();
 }
 
+static void run_unprivileged_fallocate_check(const char *path, int mode, off_t offset,
+					     off_t len, off_t expected_size)
+{
+	CHECK_RET(chmod(path, 04757), 0, "re-arm 04757 before unprivileged fallocate");
+
+	struct timespec old_ts[2];
+	time_t old_sec = time(NULL) - 60;
+	old_ts[0].tv_sec = old_sec;
+	old_ts[0].tv_nsec = 0;
+	old_ts[1].tv_sec = old_sec;
+	old_ts[1].tv_nsec = 0;
+	CHECK_RET(utimensat(AT_FDCWD, path, old_ts, 0), 0,
+		  "reset baseline times before unprivileged fallocate");
+
+	struct stat st_before;
+	CHECK_RET(stat(path, &st_before), 0, "stat before unprivileged fallocate");
+	sleep(1);
+
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork unprivileged fallocate allocate child");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+		int wfd = open(path, O_RDWR);
+		if (wfd < 0)
+			_exit(11);
+		int rc = fallocate(wfd, mode, offset, len) == 0 ? 0 : 12;
+		close(wfd);
+		_exit(rc);
+	}
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged fallocate child");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged fallocate allocate succeeded");
+
+	struct stat st_after;
+	CHECK_RET(stat(path, &st_after), 0, "stat after unprivileged fallocate");
+	CHECK(st_after.st_size == expected_size, "unprivileged fallocate size mismatch");
+	CHECK((st_after.st_mode & S_ISUID) == 0,
+	      "unprivileged fallocate did not clear S_ISUID");
+	CHECK(st_after.st_mtim.tv_sec > st_before.st_mtim.tv_sec,
+	      "unprivileged fallocate did not advance mtime");
+	CHECK(st_after.st_ctim.tv_sec > st_before.st_ctim.tv_sec,
+	      "unprivileged fallocate did not advance ctime");
+}
+
 void test_fallocate_allocate_semantics(void)
 {
 	TEST_START("fallocate_allocate_semantics");
@@ -1442,69 +1488,103 @@ void test_fallocate_allocate_semantics(void)
 	CHECK_RET(fstat(fd, &st0), 0, "fstat baseline before fallocate");
 	sleep(1);
 
-	/* 1. FALLOC_FL_KEEP_SIZE preserves mtime and S_ISUID while advancing ctime. */
+	/* 1. Root (CAP_FSETID) FALLOC_FL_KEEP_SIZE preserves S_ISUID and updates mtime and ctime. */
 	CHECK_RET(fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 4096), 0,
-		  "fallocate FALLOC_FL_KEEP_SIZE");
+		  "root fallocate FALLOC_FL_KEEP_SIZE");
 	struct stat st1;
-	CHECK_RET(fstat(fd, &st1), 0, "fstat after FALLOC_FL_KEEP_SIZE");
+	CHECK_RET(fstat(fd, &st1), 0, "fstat after root FALLOC_FL_KEEP_SIZE");
 	CHECK(st1.st_size == 8192, "FALLOC_FL_KEEP_SIZE changed file size");
-	CHECK((st1.st_mode & S_ISUID) != 0, "FALLOC_FL_KEEP_SIZE cleared S_ISUID");
-	CHECK(st1.st_mtim.tv_sec == st0.st_mtim.tv_sec &&
-	      st1.st_mtim.tv_nsec == st0.st_mtim.tv_nsec,
-	      "FALLOC_FL_KEEP_SIZE modified mtime");
+	CHECK((st1.st_mode & S_ISUID) != 0,
+	      "root FALLOC_FL_KEEP_SIZE cleared S_ISUID despite CAP_FSETID");
+	CHECK(st1.st_mtim.tv_sec > st0.st_mtim.tv_sec,
+	      "root FALLOC_FL_KEEP_SIZE did not advance mtime");
 	CHECK(st1.st_ctim.tv_sec > st0.st_ctim.tv_sec,
-	      "FALLOC_FL_KEEP_SIZE did not advance ctime");
+	      "root FALLOC_FL_KEEP_SIZE did not advance ctime");
 
 	sleep(1);
 
-	/* 2. Non-extending mode=0 preserves mtime and S_ISUID while advancing ctime. */
-	CHECK_RET(fallocate(fd, 0, 0, 4096), 0, "non-extending fallocate mode=0");
+	/* 2. Root (CAP_FSETID) non-extending mode=0 preserves S_ISUID and updates mtime and ctime. */
+	CHECK_RET(fallocate(fd, 0, 0, 4096), 0, "root non-extending fallocate mode=0");
 	struct stat st2;
-	CHECK_RET(fstat(fd, &st2), 0, "fstat after non-extending fallocate mode=0");
+	CHECK_RET(fstat(fd, &st2), 0, "fstat after root non-extending fallocate mode=0");
 	CHECK(st2.st_size == 8192, "non-extending fallocate mode=0 changed file size");
-	CHECK((st2.st_mode & S_ISUID) != 0, "non-extending fallocate mode=0 cleared S_ISUID");
-	CHECK(st2.st_mtim.tv_sec == st0.st_mtim.tv_sec &&
-	      st2.st_mtim.tv_nsec == st0.st_mtim.tv_nsec,
-	      "non-extending fallocate mode=0 modified mtime");
+	CHECK((st2.st_mode & S_ISUID) != 0,
+	      "root non-extending fallocate mode=0 cleared S_ISUID despite CAP_FSETID");
+	CHECK(st2.st_mtim.tv_sec > st1.st_mtim.tv_sec,
+	      "root non-extending fallocate mode=0 did not advance mtime");
 	CHECK(st2.st_ctim.tv_sec > st1.st_ctim.tv_sec,
-	      "non-extending fallocate mode=0 did not advance ctime");
+	      "root non-extending fallocate mode=0 did not advance ctime");
 
 	sleep(1);
 
-	/* 3. Extending mode=0 advances both mtime and ctime while preserving S_ISUID. */
-	CHECK_RET(fallocate(fd, 0, 8192, 8192), 0, "extending fallocate mode=0");
+	/* 3. Root (CAP_FSETID) extending mode=0 preserves S_ISUID and updates mtime and ctime. */
+	CHECK_RET(fallocate(fd, 0, 8192, 8192), 0, "root extending fallocate mode=0");
 	struct stat st3;
-	CHECK_RET(fstat(fd, &st3), 0, "fstat after extending fallocate mode=0");
+	CHECK_RET(fstat(fd, &st3), 0, "fstat after root extending fallocate mode=0");
 	CHECK(st3.st_size == 16384, "extending fallocate mode=0 did not update size");
-	CHECK((st3.st_mode & S_ISUID) != 0, "extending fallocate mode=0 cleared S_ISUID");
+	CHECK((st3.st_mode & S_ISUID) != 0,
+	      "root extending fallocate mode=0 cleared S_ISUID despite CAP_FSETID");
 	CHECK(st3.st_mtim.tv_sec > st2.st_mtim.tv_sec,
-	      "extending fallocate mode=0 did not advance mtime");
+	      "root extending fallocate mode=0 did not advance mtime");
 	CHECK(st3.st_ctim.tv_sec > st2.st_ctim.tv_sec,
-	      "extending fallocate mode=0 did not advance ctime");
+	      "root extending fallocate mode=0 did not advance ctime");
 	CHECK_RET(close(fd), 0, "close ext4 fallocate allocate fd");
 
-	/* 4. Even an unprivileged caller preserves S_ISUID on pure fallocate(0). */
+	/* 4. Unprivileged uid=1000 clears S_ISUID and updates mtime and ctime for all allocate modes. */
+	run_unprivileged_fallocate_check(EXT4FILE, FALLOC_FL_KEEP_SIZE, 16384, 4096, 16384);
+	run_unprivileged_fallocate_check(EXT4FILE, 0, 0, 4096, 16384);
+	run_unprivileged_fallocate_check(EXT4FILE, 0, 16384, 4096, 20480);
+
+	/* 5. Invalid flags and invalid ranges fail without clearing S_ISUID or updating mtime/ctime. */
+	CHECK_RET(chmod(EXT4FILE, 04757), 0, "re-arm 04757 before invalid fallocate checks");
+	old_sec = time(NULL) - 60;
+	old_ts[0].tv_sec = old_sec;
+	old_ts[0].tv_nsec = 0;
+	old_ts[1].tv_sec = old_sec;
+	old_ts[1].tv_nsec = 0;
+	CHECK_RET(utimensat(AT_FDCWD, EXT4FILE, old_ts, 0), 0,
+		  "reset baseline times before invalid fallocate checks");
+	struct stat st_inv_before;
+	CHECK_RET(stat(EXT4FILE, &st_inv_before), 0, "stat before invalid fallocate checks");
+	sleep(1);
+
 	pid_t pid = fork();
-	CHECK(pid >= 0, "fork unprivileged fallocate allocate child");
+	CHECK(pid >= 0, "fork unprivileged invalid fallocate child");
 	if (pid == 0) {
 		if (setgid(1000) != 0 || setuid(1000) != 0)
 			_exit(10);
 		int wfd = open(EXT4FILE, O_RDWR);
 		if (wfd < 0)
 			_exit(11);
-		int rc = fallocate(wfd, 0, 16384, 4096) == 0 ? 0 : 12;
+		int rc = 0;
+		if (fallocate(wfd, FALLOC_FL_PUNCH_HOLE, 0, 4096) != -1 || errno != EOPNOTSUPP)
+			rc = 21;
+		else if (fallocate(wfd, 0x1000, 0, 4096) != -1 || errno != EOPNOTSUPP)
+			rc = 22;
+		else if (fallocate(wfd, 0, 0, 0) != -1 || errno != EINVAL)
+			rc = 23;
+		else if (fallocate(wfd, 0, 0, -4096) != -1 || errno != EINVAL)
+			rc = 24;
+		else if (fallocate(wfd, 0, -4096, 4096) != -1 || errno != EINVAL)
+			rc = 25;
 		close(wfd);
 		_exit(rc);
 	}
 	int status = 0;
-	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged fallocate child");
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid invalid fallocate child");
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-	      "unprivileged extending fallocate mode=0 succeeded");
-	struct stat st4;
-	CHECK_RET(stat(EXT4FILE, &st4), 0, "stat after unprivileged fallocate mode=0");
-	CHECK(st4.st_size == 20480, "unprivileged extending fallocate size mismatch");
-	CHECK((st4.st_mode & S_ISUID) != 0,
-	      "unprivileged extending fallocate mode=0 cleared S_ISUID");
+	      "invalid fallocate calls returned expected errors");
+
+	struct stat st_inv_after;
+	CHECK_RET(stat(EXT4FILE, &st_inv_after), 0, "stat after invalid fallocate checks");
+	CHECK((st_inv_after.st_mode & S_ISUID) != 0,
+	      "invalid fallocate cleared S_ISUID");
+	CHECK(st_inv_after.st_mtim.tv_sec == st_inv_before.st_mtim.tv_sec &&
+	      st_inv_after.st_mtim.tv_nsec == st_inv_before.st_mtim.tv_nsec,
+	      "invalid fallocate modified mtime");
+	CHECK(st_inv_after.st_ctim.tv_sec == st_inv_before.st_ctim.tv_sec &&
+	      st_inv_after.st_ctim.tv_nsec == st_inv_before.st_ctim.tv_nsec,
+	      "invalid fallocate modified ctime");
 
 	unlink(EXT4FILE);
 	TEST_DONE();

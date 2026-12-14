@@ -42,6 +42,31 @@ pub fn touch_location_atime(location: &Location) {
     touch_location_atime_at(location, crate::os::wall_time());
 }
 
+/// Validates common byte-range bounds and in-memory backend support before
+/// clearing set-id privilege bits.
+pub(crate) fn validate_range_operation(
+    offset: u64,
+    len: u64,
+    operation: FileRangeOperation,
+    in_memory: bool,
+) -> VfsResult<()> {
+    if len == 0 {
+        return Err(VfsError::InvalidInput);
+    }
+    offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+    if in_memory
+        && matches!(
+            operation,
+            FileRangeOperation::Allocate(PreallocationMode::KeepSize)
+                | FileRangeOperation::CollapseRange
+                | FileRangeOperation::InsertRange
+        )
+    {
+        return Err(VfsError::OperationNotSupported);
+    }
+    Ok(())
+}
+
 /// Clears `S_ISUID` and executable `S_ISGID` before content modification on regular files
 /// while holding the inode lock.
 pub(crate) fn clear_file_privs_locked(
@@ -381,17 +406,14 @@ impl File {
         preserve_privs: bool,
     ) -> VfsResult<()> {
         let file = self.access(FileFlags::WRITE)?;
-        let is_allocate = matches!(operation, FileRangeOperation::Allocate(_));
-        // Aligned with Linux 7.2.10 `ext4_fallocate`: pure preallocation never
-        // clears set-id bits and only advances `mtime` when extending `i_size`.
-        let preserve_privs = preserve_privs || is_allocate;
+        let in_memory = match file {
+            FileBackend::Cached(cached) => cached.in_memory(),
+            FileBackend::Direct(_) => false,
+            FileBackend::Opened { .. } => return Err(VfsError::OperationNotSupported),
+        };
+        validate_range_operation(offset, len, operation, in_memory)?;
         if file.location().node_type() == NodeType::RegularFile {
             file.location().with_inode_lock(|guard| {
-                let old_len = if is_allocate {
-                    Some(file.location().len()?)
-                } else {
-                    None
-                };
                 if !preserve_privs {
                     clear_file_privs_locked(file.location(), guard)?;
                 }
@@ -400,39 +422,16 @@ impl File {
                 } else {
                     file.operate_range(offset, len, operation)?;
                 }
-                let should_touch_mtime = match operation {
-                    FileRangeOperation::Allocate(PreallocationMode::ExtendSize) => {
-                        offset.saturating_add(len) > old_len.unwrap_or(0)
-                    }
-                    FileRangeOperation::Allocate(PreallocationMode::KeepSize) => false,
-                    _ => true,
-                };
-                if should_touch_mtime {
-                    touch_file_modified_time_locked(file.location(), guard);
-                }
+                touch_file_modified_time_locked(file.location(), guard);
                 Ok(())
             })
         } else {
-            let old_len = if is_allocate {
-                Some(file.location().len()?)
-            } else {
-                None
-            };
             if preserve_privs {
                 file.operate_range_preserving_privs(offset, len, operation)?;
             } else {
                 file.operate_range(offset, len, operation)?;
             }
-            let should_touch_mtime = match operation {
-                FileRangeOperation::Allocate(PreallocationMode::ExtendSize) => {
-                    offset.saturating_add(len) > old_len.unwrap_or(0)
-                }
-                FileRangeOperation::Allocate(PreallocationMode::KeepSize) => false,
-                _ => true,
-            };
-            if should_touch_mtime {
-                touch_file_modified_time_unlocked(file.location());
-            }
+            touch_file_modified_time_unlocked(file.location());
             Ok(())
         }
     }

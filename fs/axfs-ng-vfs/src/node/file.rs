@@ -113,7 +113,7 @@ pub trait RegularFileOps: NodeOps {
 
     /// Applies one storage or mapping operation to a byte range while
     /// preserving set-id (`S_ISUID` / executable `S_ISGID`) bits (used for
-    /// `CAP_FSETID` and pure preallocation).
+    /// `CAP_FSETID`).
     fn operate_range_preserving_privs(
         &self,
         offset: u64,

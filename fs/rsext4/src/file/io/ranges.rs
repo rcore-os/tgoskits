@@ -59,9 +59,15 @@ pub(crate) fn operate_inode_range_with_privs<B: BlockIo>(
     clear_setid: bool,
 ) -> Ext4Result<()> {
     match operation {
-        RangeOperation::Allocate(options) => {
-            preallocate_inode(device, fs, inode_num, offset, len, options)
-        }
+        RangeOperation::Allocate(options) => preallocate_inode_with_policy(
+            device,
+            fs,
+            inode_num,
+            offset,
+            len,
+            options,
+            crate::file::WriteTimestampPolicy::write_access(clear_setid),
+        ),
         RangeOperation::PunchHole => {
             punch_hole_inode_with_privs(device, fs, inode_num, offset, len, clear_setid)
         }
@@ -203,7 +209,7 @@ fn zero_range_inode_with_privs<B: BlockIo>(
         return Err(Ext4Error::unsupported().with_operation("fallocate:zero_legacy_indirect"));
     }
 
-    preallocate_inode(
+    preallocate_inode_with_policy(
         device,
         fs,
         inode_num,
@@ -212,6 +218,7 @@ fn zero_range_inode_with_privs<B: BlockIo>(
         PreallocationOptions {
             keep_size: options.keep_size,
         },
+        crate::file::WriteTimestampPolicy::write_access(clear_setid),
     )?;
     let block_bytes = fs.block_size() as u64;
     let full_start = offset.div_ceil(block_bytes);

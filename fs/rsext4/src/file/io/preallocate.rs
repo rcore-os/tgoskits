@@ -33,7 +33,7 @@ pub fn preallocate_inode<B: BlockIo>(
         offset,
         len,
         options,
-        crate::file::WriteTimestampPolicy::UpdateWriteAccessPreservingPrivs,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
     )
 }
 
@@ -77,15 +77,11 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
     let transaction_credits = preallocation_transaction_credits(fs)?;
     let old_size = inode.size();
     let preserve_timestamps = timestamps == crate::file::WriteTimestampPolicy::Preserve;
-    // Aligned with Linux 7.2.10 `ext4_fallocate`: pure preallocation never
-    // strips set-id bits, updates `ctime` only when reserving blocks without
-    // growing `i_size`, and updates both `mtime` and `ctime` only when
-    // extending `i_size`.
-    let chunk_metadata_update = if preserve_timestamps {
-        Ext4InodeMetadataUpdate::preserve_timestamps()
-    } else {
-        Ext4InodeMetadataUpdate::ctime_only()
-    };
+    // Aligned with Linux 7.2.10 `ext4_fallocate` (`file_modified`): every
+    // successful preallocation updates both `mtime` and `ctime` and clears
+    // set-id bits according to `timestamps`, regardless of `keep_size` or
+    // whether `i_size` grows.
+    let metadata_update = timestamps.into_metadata_update();
     let mut logical = start_lbn;
     let mut allocated_any = false;
     let mut allocation_error = None;
@@ -123,7 +119,7 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
                     requested,
                     huge_file_feature,
                     counters_before: &counters_before,
-                    metadata_update: chunk_metadata_update,
+                    metadata_update,
                 },
             )
         });
@@ -145,22 +141,12 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
         let allocated_end = core::cmp::min(logical.saturating_mul(block_size), end);
         if allocated_end > old_size {
             size_extended = true;
-            let size_metadata_update = if preserve_timestamps {
-                Ext4InodeMetadataUpdate::preserve_timestamps()
-            } else {
-                Ext4InodeMetadataUpdate::write_access().with_clear_privs(false)
-            };
             let current_inode = inode;
             let size_result = fs.with_metadata_transaction(device, 1, |fs, device| {
                 let mut updated_inode = current_inode;
                 updated_inode.i_size_lo = allocated_end as u32;
                 updated_inode.i_size_high = (allocated_end >> 32) as u32;
-                fs.finalize_inode_update(
-                    device,
-                    inode_num,
-                    &mut updated_inode,
-                    size_metadata_update,
-                )?;
+                fs.finalize_inode_update(device, inode_num, &mut updated_inode, metadata_update)?;
                 fs.inodetable_cache.flush(device, inode_num)
             });
             if allocation_error.is_none() {
@@ -173,12 +159,7 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
         let current_inode = inode;
         fs.with_metadata_transaction(device, 1, |fs, device| {
             let mut updated_inode = current_inode;
-            fs.finalize_inode_update(
-                device,
-                inode_num,
-                &mut updated_inode,
-                Ext4InodeMetadataUpdate::ctime_only(),
-            )?;
+            fs.finalize_inode_update(device, inode_num, &mut updated_inode, metadata_update)?;
             fs.inodetable_cache.flush(device, inode_num)
         })?;
     }

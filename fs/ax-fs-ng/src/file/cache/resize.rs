@@ -112,7 +112,7 @@ impl RetiredPageBatch {
 impl CacheIo {
     /// Reserves backing storage and keeps the cached length coherent.
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
-        self.preallocate_with_privs(offset, len, mode, true)
+        self.preallocate_with_privs(offset, len, mode, false)
     }
 
     fn preallocate_with_privs(
@@ -123,6 +123,9 @@ impl CacheIo {
         preserve_privs: bool,
     ) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        if len == 0 {
+            return Err(VfsError::InvalidInput);
+        }
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         let _layout = self.shared.mapping_layout_lock.lock();
         let _writeback = self.shared.writeback_lock.lock();
@@ -172,7 +175,7 @@ impl CacheIo {
         preserve_privs: bool,
     ) -> VfsResult<()> {
         if let FileRangeOperation::Allocate(mode) = operation {
-            return self.preallocate_with_privs(offset, len, mode, true);
+            return self.preallocate_with_privs(offset, len, mode, preserve_privs);
         }
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         if matches!(

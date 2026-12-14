@@ -100,14 +100,6 @@ impl Ext4InodeMetadataUpdate {
         }
     }
 
-    pub(crate) fn ctime_only() -> Self {
-        Self {
-            reason: Ext4MetadataReason::Write,
-            ctime: Some(Ext4TimeSpec::Now),
-            ..Default::default()
-        }
-    }
-
     pub(crate) fn preserve_timestamps() -> Self {
         Self {
             reason: Ext4MetadataReason::Write,

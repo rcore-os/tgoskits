@@ -686,6 +686,7 @@ fn ext4_preserving_privs_ops_retain_setid_while_ordinary_ops_clear_it() {
 
 #[test]
 fn ext4_preallocate_timestamp_and_setid_semantics() {
+    ax_block::os::task::install_test_runtime_ops();
     with_test_page_provider(true, |_| {
         let (filesystem, _) = test_filesystem(false);
         let (_filesystem, vfs) = publish_fixture(filesystem);
@@ -709,57 +710,93 @@ fn ext4_preallocate_timestamp_and_setid_semantics() {
 
         // Set a known old mtime and sleep briefly so wall-clock ctime progression is observable.
         let baseline_mtime = Duration::from_secs(1_111_000_000);
-        location
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o4755)),
-                mtime: Some(baseline_mtime),
-                ..Default::default()
-            })
-            .unwrap();
-        let ctime_before_keep = location.metadata().unwrap().ctime;
-        std::thread::sleep(Duration::from_millis(5));
+        let reset_baseline = || {
+            location
+                .update_metadata(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(0o4755)),
+                    mtime: Some(baseline_mtime),
+                    ..Default::default()
+                })
+                .unwrap();
+            let ctime = location.metadata().unwrap().ctime;
+            std::thread::sleep(Duration::from_millis(5));
+            ctime
+        };
 
-        // 1. KeepSize preallocation preserves S_ISUID, size, and mtime, while advancing ctime.
+        // 0. Invalid ranges fail before clearing S_ISUID or modifying timestamps.
+        let ctime_before_invalid = reset_baseline();
+        assert_eq!(
+            file.preallocate(0, 0, PreallocationMode::KeepSize),
+            Err(VfsError::InvalidInput)
+        );
+        assert_eq!(
+            file.preallocate(u64::MAX, 4096, PreallocationMode::ExtendSize),
+            Err(VfsError::FileTooLarge)
+        );
+        let after_invalid = location.metadata().unwrap();
+        assert_eq!(after_invalid.mode.bits(), 0o4755);
+        assert_eq!(after_invalid.size, 0);
+        assert_eq!(after_invalid.mtime, baseline_mtime);
+        assert_eq!(after_invalid.ctime, ctime_before_invalid);
+
+        // 1. KeepSize preallocation clears S_ISUID and updates both mtime and ctime while keeping size.
+        let ctime_before_keep = reset_baseline();
         file.preallocate(0, 4096, PreallocationMode::KeepSize)
             .unwrap();
         let after_keep = location.metadata().unwrap();
-        assert_eq!(after_keep.mode.bits(), 0o4755);
+        assert_eq!(after_keep.mode.bits(), 0o0755);
         assert_eq!(after_keep.size, 0);
-        assert_eq!(after_keep.mtime, baseline_mtime);
+        assert_ne!(after_keep.mtime, baseline_mtime);
         assert!(after_keep.ctime > ctime_before_keep);
 
-        // Grow file to 8192 bytes, re-arm 0o4755 and reset baseline mtime.
+        // 2. Non-extending ExtendSize preallocation clears S_ISUID and updates both mtime and ctime.
         file.set_len(8192).unwrap();
-        location
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o4755)),
-                mtime: Some(baseline_mtime),
-                ..Default::default()
-            })
-            .unwrap();
-        let ctime_before_non_extend = location.metadata().unwrap().ctime;
-        std::thread::sleep(Duration::from_millis(5));
-
-        // 2. Non-extending ExtendSize preallocation preserves S_ISUID and mtime, while advancing ctime.
+        let ctime_before_non_extend = reset_baseline();
         file.preallocate(0, 4096, PreallocationMode::ExtendSize)
             .unwrap();
         let after_non_extend = location.metadata().unwrap();
-        assert_eq!(after_non_extend.mode.bits(), 0o4755);
+        assert_eq!(after_non_extend.mode.bits(), 0o0755);
         assert_eq!(after_non_extend.size, 8192);
-        assert_eq!(after_non_extend.mtime, baseline_mtime);
+        assert_ne!(after_non_extend.mtime, baseline_mtime);
         assert!(after_non_extend.ctime > ctime_before_non_extend);
 
-        // 3. Extending ExtendSize preallocation updates mtime and ctime while preserving S_ISUID.
+        // 3. Extending ExtendSize preallocation clears S_ISUID and updates both mtime and ctime.
         let old_len = after_non_extend.size;
-        let ctime_before_extend = after_non_extend.ctime;
-        std::thread::sleep(Duration::from_millis(5));
+        let ctime_before_extend = reset_baseline();
         file.preallocate(old_len, 4096, PreallocationMode::ExtendSize)
             .unwrap();
         let after_extend = location.metadata().unwrap();
-        assert_eq!(after_extend.mode.bits(), 0o4755);
+        assert_eq!(after_extend.mode.bits(), 0o0755);
         assert_eq!(after_extend.size, old_len + 4096);
         assert_ne!(after_extend.mtime, baseline_mtime);
         assert!(after_extend.ctime > ctime_before_extend);
+
+        // 4. operate_range_preserving_privs(..., Allocate(..)) retains S_ISUID while updating mtime and ctime.
+        let ctime_before_priv_keep = reset_baseline();
+        file.operate_range_preserving_privs(
+            after_extend.size,
+            4096,
+            FileRangeOperation::Allocate(PreallocationMode::KeepSize),
+        )
+        .unwrap();
+        let after_priv_keep = location.metadata().unwrap();
+        assert_eq!(after_priv_keep.mode.bits(), 0o4755);
+        assert_eq!(after_priv_keep.size, after_extend.size);
+        assert_ne!(after_priv_keep.mtime, baseline_mtime);
+        assert!(after_priv_keep.ctime > ctime_before_priv_keep);
+
+        let ctime_before_priv_extend = reset_baseline();
+        file.operate_range_preserving_privs(
+            after_priv_keep.size,
+            4096,
+            FileRangeOperation::Allocate(PreallocationMode::ExtendSize),
+        )
+        .unwrap();
+        let after_priv_extend = location.metadata().unwrap();
+        assert_eq!(after_priv_extend.mode.bits(), 0o4755);
+        assert_eq!(after_priv_extend.size, after_priv_keep.size + 4096);
+        assert_ne!(after_priv_extend.mtime, baseline_mtime);
+        assert!(after_priv_extend.ctime > ctime_before_priv_extend);
     });
 }
 
