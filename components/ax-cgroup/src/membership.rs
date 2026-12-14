@@ -105,7 +105,7 @@ impl ProcessMembership {
     ///
     /// The caller must hold the process transaction lock through this method.
     pub fn migrate(&mut self, process_id: ProcessId, target: Arc<CgroupNode>) -> CgroupResult<()> {
-        self.migrate_scoped(process_id, target, None)
+        self.migrate_scoped(process_id, target, &[], |_| Ok(()))
     }
 
     /// Move a process only if both endpoints are at or below `root`.
@@ -118,19 +118,42 @@ impl ProcessMembership {
         target: Arc<CgroupNode>,
         root: &CgroupNode,
     ) -> CgroupResult<()> {
-        self.migrate_scoped(process_id, target, Some(root))
+        self.migrate_scoped(process_id, target, &[root], |_| Ok(()))
+    }
+
+    /// Move a process only if both endpoints are within every supplied scope
+    /// and the caller can write the lowest common ancestor's `cgroup.procs`.
+    ///
+    /// The caller must hold the process transaction lock. `may_write` runs
+    /// with the ledger's IRQ-saving lock held; it must not sleep, resolve
+    /// VFS paths, or call back into membership operations.
+    pub fn migrate_authorized(
+        &mut self,
+        process_id: ProcessId,
+        target: Arc<CgroupNode>,
+        scopes: &[&CgroupNode],
+        may_write: impl FnOnce(&CgroupNode) -> bool,
+    ) -> CgroupResult<()> {
+        self.migrate_scoped(process_id, target, scopes, |ancestor| {
+            let ancestor = ancestor.ok_or(CgroupError::NotFound)?;
+            if !may_write(ancestor) {
+                return Err(CgroupError::PermissionDenied);
+            }
+            Ok(())
+        })
     }
 
     fn migrate_scoped(
         &mut self,
         process_id: ProcessId,
         target: Arc<CgroupNode>,
-        root: Option<&CgroupNode>,
+        scopes: &[&CgroupNode],
+        authorize: impl FnOnce(Option<&CgroupNode>) -> CgroupResult<()>,
     ) -> CgroupResult<()> {
         let ProcessMembershipState::Active(old) = &self.state else {
             return Err(CgroupError::NoSuchProcess);
         };
-        migrate_process(process_id, old, &target, root)?;
+        migrate_process(process_id, old, &target, scopes, authorize)?;
         self.state = ProcessMembershipState::Active(target);
         Ok(())
     }
@@ -340,14 +363,21 @@ fn migrate_process(
     process_id: ProcessId,
     old: &Arc<CgroupNode>,
     target: &Arc<CgroupNode>,
-    root: Option<&CgroupNode>,
+    scopes: &[&CgroupNode],
+    authorize: impl FnOnce(Option<&CgroupNode>) -> CgroupResult<()>,
 ) -> CgroupResult<()> {
     let mut state = state()?.lock_irqsave();
-    if let Some(root) = root
-        && !(at_or_below(old, root) && at_or_below(target, root))
+    if scopes
+        .iter()
+        .any(|root| !(at_or_below(old, root) && at_or_below(target, root)))
     {
         return Err(CgroupError::NotFound);
     }
+    let old_path = ancestry(old);
+    let target_path = ancestry(target);
+    let (old_unique, target_unique) = unique_paths(&old_path, &target_path);
+    authorize(old_path.get(old_unique.len()).map(Arc::as_ref))?;
+
     if state.has_pending_task(process_id) {
         return Err(CgroupError::ResourceBusy);
     }
@@ -376,9 +406,6 @@ fn migrate_process(
         return Err(CgroupError::NoSuchProcess);
     }
 
-    let old_path = ancestry(old);
-    let target_path = ancestry(target);
-    let (old_unique, target_unique) = unique_paths(&old_path, &target_path);
     let task_count = task_ids.len() as u64;
     charge_path_unchecked(target_unique, task_count);
 
@@ -692,6 +719,59 @@ mod tests {
         assert!(outside.members().is_empty());
         assert_eq!(scope.pids_current_text().unwrap(), "0\n");
         assert_eq!(outside.pids_current_text().unwrap(), "0\n");
+    }
+
+    #[test]
+    fn authorized_migration_uses_current_common_permissions_and_every_scope() {
+        let _test = setup();
+        let root = crate::root();
+        root.write_subtree_control("+pids").unwrap();
+        let common = root.create_child("owned-authorized-common").unwrap();
+        common.write_subtree_control("+pids").unwrap();
+        let src = common.create_child("source").unwrap();
+        let dst = common.create_child("target").unwrap();
+        let pid = process_id(4036);
+        let mut membership = commit_process(&src, pid);
+
+        // A synthetic permission policy; only the true common ancestor will
+        // grant permission after its metadata changes.
+        let may_write = |node: &CgroupNode| {
+            let permissions = node.procs_permissions();
+            permissions.gid == 42 && permissions.mode & 0o020 != 0
+        };
+        assert_eq!(
+            membership.migrate_authorized(pid, dst.clone(), &[], may_write),
+            Err(CgroupError::PermissionDenied),
+        );
+        assert_eq!(
+            membership.migrate_authorized(pid, src.clone(), &[], |_| false),
+            Err(CgroupError::PermissionDenied),
+        );
+        common.update_procs_permissions(Some(0o664), Some((0, 42)));
+        for scopes in [
+            [src.as_ref(), common.as_ref()],
+            [common.as_ref(), dst.as_ref()],
+        ] {
+            assert_eq!(
+                membership.migrate_authorized(pid, dst.clone(), &scopes, may_write),
+                Err(CgroupError::NotFound),
+            );
+        }
+        assert!(Arc::ptr_eq(&membership.current(), &src));
+        assert_eq!(src.members(), [pid]);
+        assert!(dst.members().is_empty());
+        assert_eq!(src.pids_current_text().unwrap(), "1\n");
+        assert_eq!(dst.pids_peak_text().unwrap(), "0\n");
+
+        membership
+            .migrate_authorized(pid, dst.clone(), &[&root, &common], may_write)
+            .unwrap();
+        assert!(src.members().is_empty());
+        assert_eq!(dst.members(), [pid]);
+        assert_eq!(common.pids_current_text().unwrap(), "1\n");
+        membership
+            .exit_task(pid, pid, CgroupTaskExit::LastProcessTask)
+            .unwrap();
     }
 
     #[test]

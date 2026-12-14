@@ -278,9 +278,10 @@ impl ProcessData {
     pub(crate) fn migrate_cgroup(
         &self,
         target: Arc<ax_cgroup::CgroupNode>,
-        delegation_root: Option<&ax_cgroup::CgroupNode>,
+        scopes: &[&ax_cgroup::CgroupNode],
+        may_write: impl FnOnce(&ax_cgroup::CgroupNode) -> bool,
     ) -> ax_cgroup::CgroupResult<()> {
-        self.cgroup.migrate(target, delegation_root)
+        self.cgroup.migrate(target, scopes, may_write)
     }
 
     /// Reserve one child task charge under this process transaction.

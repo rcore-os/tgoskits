@@ -32,13 +32,12 @@ impl ProcessCgroupState {
     pub(super) fn migrate(
         &self,
         target: Arc<CgroupNode>,
-        delegation_root: Option<&CgroupNode>,
+        scopes: &[&CgroupNode],
+        may_write: impl FnOnce(&CgroupNode) -> bool,
     ) -> CgroupResult<()> {
-        let mut membership = self.membership.lock();
-        match delegation_root {
-            Some(root) => membership.migrate_within(self.process, target, root),
-            None => membership.migrate(self.process, target),
-        }
+        self.membership
+            .lock()
+            .migrate_authorized(self.process, target, scopes, may_write)
     }
 
     pub(super) fn begin_task(

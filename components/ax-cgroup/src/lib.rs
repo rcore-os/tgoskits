@@ -18,7 +18,7 @@ use core::{fmt, num::NonZeroU64};
 use ax_lazyinit::LazyInit;
 pub use membership::{CgroupChildKind, CgroupForkGuard, CgroupTaskExit, ProcessMembership};
 pub use namespace::CgroupNamespace;
-pub use node::{CgroupNode, CgroupPin};
+pub use node::{CgroupNode, CgroupPin, ProcsPermissions};
 
 /// Stable, non-reusable process generation used by cgroup membership.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -55,6 +55,9 @@ pub enum CgroupError {
     /// The requested cgroup does not exist.
     #[error("cgroup was not found")]
     NotFound,
+    /// The caller may not write the common ancestor's `cgroup.procs`.
+    #[error("cgroup migration permission denied")]
+    PermissionDenied,
     /// A child cgroup with the requested name already exists.
     #[error("cgroup already exists")]
     AlreadyExists,
