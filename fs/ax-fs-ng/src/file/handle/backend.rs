@@ -333,10 +333,26 @@ impl FileBackend {
         src: impl Read + IoBuf,
         offset: u64,
     ) -> VfsResult<usize> {
+        // Once bytes are committed into the shared cache/mappings, returning an
+        // error from post-commit writeback would invite caller retries (especially
+        // on append) even though the data is already visible in cache. Best-effort
+        // flush here and leave dirty pages for subsequent sync/readback to report
+        // any writeback error.
         cached.write_at_with_completion(src, offset, |written| {
+            if written != 0 && cached.flush_dirty_byte_range(offset, written).is_ok() {
+                let _ = Self::finish_cached_write(cached, written);
+            }
+            Ok(())
+        })
+    }
+
+    fn append_direct_fallback_cached(
+        cached: &CachedFile,
+        src: impl Read + IoBuf,
+    ) -> VfsResult<(usize, u64)> {
+        cached.append_with_completion(src, |written| {
             if written != 0 {
-                cached.flush_dirty_byte_range(offset, written)?;
-                Self::finish_cached_write(cached, written)?;
+                let _ = cached.sync(false);
             }
             Ok(())
         })
@@ -450,17 +466,11 @@ impl FileBackend {
         loc: &Location,
         chunk: &[u8],
     ) -> VfsResult<(usize, u64)> {
-        let fallback = |chunk: &[u8]| {
-            cached.append_with_completion(chunk, |written| {
-                if written != 0 {
-                    cached.sync(false)?;
-                }
-                Ok(())
-            })
-        };
         let guard = match cached.begin_direct_write() {
             Ok(guard) => guard,
-            Err(VfsError::ResourceBusy) => return fallback(chunk),
+            Err(VfsError::ResourceBusy) => {
+                return Self::append_direct_fallback_cached(cached, chunk);
+            }
             Err(err) => return Err(err),
         };
         let mut end = loc.entry().as_file()?.len()?;
@@ -468,7 +478,7 @@ impl FileBackend {
             Ok(()) => {}
             Err(VfsError::ResourceBusy) => {
                 drop(guard);
-                return fallback(chunk);
+                return Self::append_direct_fallback_cached(cached, chunk);
             }
             Err(err) => return Err(err),
         }

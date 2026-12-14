@@ -749,3 +749,48 @@ fn direct_backend_write_and_append_work_on_resident_memory_files() {
         }
     });
 }
+
+#[test]
+fn direct_write_and_append_busy_fallback_commit_once_when_flush_fails() {
+    with_test_page_provider(true, |_| {
+        let initial_len = PAGE_SIZE - 16;
+        let backing = Arc::new(CacheTestFile::new(vec![0x11u8; initial_len]));
+        let cached = reopen_cached_file(backing.clone());
+        let direct = FileBackend::new_direct(cached.location().clone());
+
+        // Pin page 0 so both offset-0 overwrite and tail append inside page 0
+        // take the busy fallback path.
+        let pin = cached.pin_page_or_insert(0).unwrap();
+        backing.fail_next_write();
+
+        assert_eq!(direct.write_at(&b"fallback"[..], 0), Ok(8));
+        let mut buf = [0u8; 8];
+        assert_eq!(cached.read_at(&mut buf[..], 0), Ok(8));
+        assert_eq!(&buf, b"fallback");
+        assert!(!cached.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        backing.fail_next_write();
+        assert_eq!(cached.sync(false), Err(VfsError::Io));
+        // Clean page 0 while still pinned so prepare_direct_append reaches the
+        // busy fallback instead of failing pre-write flush of the earlier dirty page.
+        assert_eq!(cached.sync(false), Ok(()));
+
+        let expected_end = (initial_len + 5) as u64;
+        backing.fail_next_write();
+        assert_eq!(direct.append(&b"-tail"[..]), Ok((5, expected_end)));
+        assert_eq!(cached.len(), expected_end);
+        let mut tail = [0u8; 5];
+        assert_eq!(cached.read_at(&mut tail[..], initial_len as u64), Ok(5));
+        assert_eq!(&tail, b"-tail");
+        backing.fail_next_write();
+        assert_eq!(cached.sync(false), Err(VfsError::Io));
+
+        // Explicit sync flushes both fallback writes once without fault injection.
+        drop(pin);
+        assert_eq!(cached.sync(false), Ok(()));
+
+        let physical = &backing.state.lock().unwrap().physical_data;
+        assert_eq!(physical.len(), expected_end as usize);
+        assert_eq!(&physical[..8], b"fallback");
+        assert_eq!(&physical[initial_len..expected_end as usize], b"-tail");
+    });
+}
