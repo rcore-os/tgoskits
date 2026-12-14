@@ -1,3 +1,10 @@
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86_64",
+    test
+))]
+use uefi::Status;
 use uefi::{guid, table::cfg::ConfigTableEntry};
 
 use crate::handoff::{
@@ -7,9 +14,12 @@ use crate::handoff::{
 
 const RETIRED_HANDOFF_GUID: uefi::Guid = guid!("5d34b5d2-9a5b-4d0f-8e3c-6bb3dfc6a1fe");
 
-pub(crate) enum BootSource<'a> {
+pub(crate) enum HandoffRecordSource<'a> {
     Firmware(Option<&'a HandoffRecord>),
-    Inherited(&'a HandoffRecord),
+    Inherited {
+        #[cfg(any(target_arch = "loongarch64", test))]
+        record: &'a HandoffRecord,
+    },
 }
 
 /// # Safety
@@ -20,7 +30,7 @@ pub(crate) unsafe fn read<'a>(
     firmware_services_present: bool,
     inherited_entry_paddr: Option<u64>,
     translate: impl Fn(*const HandoffRecord) -> Option<*const HandoffRecord>,
-) -> Result<BootSource<'a>, HandoffError> {
+) -> Result<HandoffRecordSource<'a>, HandoffError> {
     let mut record = None;
     for entry in tables {
         if entry.guid == RETIRED_HANDOFF_GUID {
@@ -46,12 +56,43 @@ pub(crate) unsafe fn read<'a>(
         {
             return Err(HandoffError::InvalidTarget);
         }
-        return Ok(BootSource::Inherited(record));
+        return Ok(HandoffRecordSource::Inherited {
+            #[cfg(any(target_arch = "loongarch64", test))]
+            record,
+        });
     }
     if !firmware_services_present {
         return Err(HandoffError::Unavailable);
     }
-    Ok(BootSource::Firmware(record))
+    Ok(HandoffRecordSource::Firmware(record))
+}
+
+/// Reads a handoff record from a native EFI entry with live Boot Services.
+///
+/// # Safety
+/// A matching table must satisfy the allocation and lifetime requirements of
+/// `HandoffRecord::from_ptr` at its firmware address.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86_64",
+    test
+))]
+pub(crate) unsafe fn read_native_firmware(
+    tables: &[ConfigTableEntry],
+    firmware_services_present: bool,
+) -> Result<Option<&HandoffRecord>, Status> {
+    // SAFETY: the caller keeps the matching record readable for the lifetime
+    // of the table borrow. Native EFI uses the published pointer directly.
+    match unsafe { read(tables, firmware_services_present, None, Some) }.map_err(|error| {
+        match error {
+            HandoffError::Unavailable | HandoffError::UnsupportedVersion => Status::UNSUPPORTED,
+            _ => Status::COMPROMISED_DATA,
+        }
+    })? {
+        HandoffRecordSource::Firmware(record) => Ok(record),
+        HandoffRecordSource::Inherited { .. } => Err(Status::UNSUPPORTED),
+    }
 }
 
 #[cfg(test)]
@@ -66,7 +107,7 @@ mod tests {
         tables: &'a [ConfigTableEntry],
         services: bool,
         inherited_entry: Option<u64>,
-    ) -> Result<BootSource<'a>, HandoffError> {
+    ) -> Result<HandoffRecordSource<'a>, HandoffError> {
         // SAFETY: each entry points to a live aligned test allocation or is
         // null, which from_ptr rejects without reading.
         unsafe { read(tables, services, inherited_entry, Some) }
@@ -76,7 +117,7 @@ mod tests {
     fn selects_firmware_or_inherited_context_from_the_validated_record() {
         assert!(matches!(
             classify(&[], true, None),
-            Ok(BootSource::Firmware(None))
+            Ok(HandoffRecordSource::Firmware(None))
         ));
         assert!(matches!(
             classify(&[], false, None),
@@ -103,7 +144,7 @@ mod tests {
         }];
         assert!(matches!(
             classify(&tables, true, Some(image.start)),
-            Ok(BootSource::Firmware(Some(record))) if record.metadata().unwrap().bytes == metadata.bytes
+            Ok(HandoffRecordSource::Firmware(Some(record))) if record.metadata().unwrap().bytes == metadata.bytes
         ));
 
         let mut inherited = HandoffRecord::empty();
@@ -131,7 +172,7 @@ mod tests {
         }];
         assert!(matches!(
             classify(&tables, true, Some(image.start)),
-            Ok(BootSource::Inherited(record)) if record.image == image
+            Ok(HandoffRecordSource::Inherited { record }) if record.image == image
         ));
         assert!(matches!(
             classify(&tables, true, None),
@@ -150,16 +191,26 @@ mod tests {
             address: core::ptr::null(),
         };
         assert!(matches!(
-            classify(&[entry], true, None),
+            classify(core::slice::from_ref(&entry), true, None),
             Err(HandoffError::InvalidProtocol)
         ));
+        // SAFETY: the null native table is rejected before reading a record.
+        assert_eq!(
+            unsafe { read_native_firmware(core::slice::from_ref(&entry), true) }.err(),
+            Some(Status::COMPROMISED_DATA)
+        );
         let entry = ConfigTableEntry {
             guid: RETIRED_HANDOFF_GUID,
             address: core::ptr::null(),
         };
         assert!(matches!(
-            classify(&[entry], true, None),
+            classify(core::slice::from_ref(&entry), true, None),
             Err(HandoffError::UnsupportedVersion)
         ));
+        // SAFETY: the retired GUID is rejected before accessing its pointer.
+        assert_eq!(
+            unsafe { read_native_firmware(core::slice::from_ref(&entry), true) }.err(),
+            Some(Status::UNSUPPORTED)
+        );
     }
 }
