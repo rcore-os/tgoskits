@@ -350,26 +350,23 @@ pub fn device() -> Option<Arc<DeviceOwner>> {
     DEVICE.get().cloned()
 }
 
-/// Initialize and register the common DRM device around the existing RDIF GPU.
-pub(crate) fn init() -> Result<(), i32> {
-    if DEVICE.is_inited() || !ax_graphics::has_gpu() || !ax_graphics::has_display_controller() {
+/// Register the DRM device only when the selected renderer owns a usable
+/// display. A firmware framebuffer may belong to a different registration.
+pub(crate) fn init_device() -> Result<(), i32> {
+    if DEVICE.is_inited() || ax_graphics::identity().is_none_or(|id| id.driver_name != "virtio_gpu")
+    {
         return Ok(());
     }
-    let identity = ax_graphics::identity().ok_or(-drm_kapi::config::ENODEV)?;
-    if identity.driver_name != "virtio_gpu" {
-        return Ok(());
-    }
-    // The KMS device describes one display generation: the native session the
-    // runtime selected at registration. Without it there is nothing to drive.
-    let Some(session) = kms::open_session() else {
+    let Some(id) = ax_graphics::default_render_id() else {
         return Ok(());
     };
-    if Some(session.device_id()) != ax_graphics::default_render_id() {
-        return Err(-drm_kapi::config::ENODEV);
-    }
+    let Ok(session) = DisplaySession::open(id) else {
+        return Ok(());
+    };
     let Some(output) = first_connected_output(&session) else {
         return Ok(());
     };
+    super::runtime::init()?;
     // The KAPI map/unmap provider is device-scoped by this opaque token; it
     // never infers a DMA device from a null parent pointer.
     install_dma_ops(&DMA_OPS).map_err(|_| -drm_kapi::config::EINVAL)?;

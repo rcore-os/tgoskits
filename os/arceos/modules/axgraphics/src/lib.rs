@@ -281,23 +281,6 @@ pub fn boot_display_id() -> Option<DeviceId> {
     GRAPHICS.get().map(|graphics| graphics.boot)
 }
 
-/// Whether the active GPU exposes a display controller with output slots.
-/// A boot framebuffer is optional and does not determine KMS capability.
-pub fn has_display_controller() -> bool {
-    let Some(owner) = default_display() else {
-        return false;
-    };
-    let mut runtime = owner.control.lock();
-    if let BootPath::Native { events, .. } = &runtime.boot_path {
-        return !events.lost
-            && runtime
-                .device
-                .native_display()
-                .is_some_and(|display| !display.topology().outputs.is_empty());
-    }
-    false
-}
-
 /// Enumerates actual registered owners without holding any device lock
 /// while taking another device's lock.
 pub fn device_identities() -> Vec<GpuIdentity> {

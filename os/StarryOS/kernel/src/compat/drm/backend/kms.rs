@@ -82,19 +82,6 @@ const CHECK_IMAGE: tx::DisplayImageId = tx::DisplayImageId::new(0);
 /// still in flight is explicitly *not accepted* and may be retried.
 const ADMISSION_BUSY_RETRIES: usize = 50;
 
-/// Open the boot display owner this KMS device describes. The runtime selected
-/// the display generation at registration; this never switches it.
-pub(crate) fn open_session() -> Option<DisplaySession> {
-    let id = ax_graphics::boot_display_id()?;
-    match DisplaySession::open(id) {
-        Ok(session) => Some(session),
-        Err(error) => {
-            log::warn!("virtio-gpu: native display session unavailable: {error}");
-            None
-        }
-    }
-}
-
 /// # Safety
 ///
 /// `connector` may be null (in which case this function does nothing). If non-null,
