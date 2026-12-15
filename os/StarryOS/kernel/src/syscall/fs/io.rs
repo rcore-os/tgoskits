@@ -655,8 +655,8 @@ pub(crate) fn preadv2_impl(
     }
     f.wait_device_readable(current)?;
     let destination = IoVectorBuf::new(current, iov, iovcnt)?;
-    Ok(f.read_at(destination.into_io(), offset as _)
-        .map(|n| n as _)?)
+    f.read_at(destination.into_io(), offset as _)
+        .map(|n| n as _)
 }
 
 pub fn sys_pwritev2(
