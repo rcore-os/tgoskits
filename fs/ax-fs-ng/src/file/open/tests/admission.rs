@@ -176,23 +176,43 @@ fn policy_and_resolver_can_reenter_namespace_outside_the_gate() {
             Ok(())
         }
     }
-    struct Resolver;
+    struct Resolver {
+        calls: usize,
+    }
     impl LinkResolver for Resolver {
         fn resolve_link(
             &mut self,
             loc: &Location,
         ) -> VfsResult<crate::fs_core::walk::FollowTarget> {
-            let _read = loc.mountpoint().domain().read_namespace();
+            self.calls += 1;
+            // Force a publication between the link and its target lookup.
+            if self.calls == 1 {
+                drop(loc.mountpoint().domain().write_namespace());
+            }
             Ok(crate::fs_core::walk::FollowTarget::Path("file".into()))
         }
     }
     let fs = FsContext::new(root).unwrap();
     let mut options = OpenOptions::new();
     options.read(true).direct(true);
+    let mut resolver = Resolver { calls: 0 };
+    assert!(matches!(
+        options.open_with_options(&fs, "link", &Policy, ResolveFlags::BENEATH, &mut resolver),
+        Err(VfsError::WouldBlock)
+    ));
+    assert_eq!(resolver.calls, 1);
+    resolver.calls = 0;
     let ControlFlow::Continue(opened) = options
-        .open_with_options(&fs, "link", &Policy, ResolveFlags::empty(), &mut Resolver)
+        .open_with_options(&fs, "link", &Policy, ResolveFlags::empty(), &mut resolver)
         .unwrap();
+    assert_eq!(resolver.calls, 2);
     assert!(opened.into_file().unwrap().location().ptr_eq(&file));
+    resolver.calls = 0;
+    let found = fs
+        .resolve_with_options("link", ResolveFlags::empty(), &mut resolver)
+        .unwrap();
+    assert_eq!(resolver.calls, 2);
+    assert!(found.ptr_eq(&file));
 }
 #[cfg(feature = "vfs")]
 #[test]
