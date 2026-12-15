@@ -1,5 +1,6 @@
 use alloc::format;
 use core::{
+    num::NonZeroU32,
     ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -16,7 +17,7 @@ use riscv_aia_driver::{Aplic, AplicSource};
 
 use super::imsic;
 use crate::{
-    arch::irq::{ExternalIrqBackend, install_backend},
+    arch::irq::{ExternalIrqBackend, external_backend, install_backend},
     common::ioremap,
     irq::{HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId},
     riscv_aia::{AplicMsiRoutes, AplicState},
@@ -43,7 +44,7 @@ pub(in crate::arch) fn irq_set_affinity(irq: IrqId, affinity: IrqAffinity) -> Re
     controller
         .state
         .lock_irqsave()
-        .set_affinity(&controller.routes, source, affinity)
+        .set_host_affinity(&controller.routes, source, affinity)
 }
 
 fn probe_aplic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
@@ -159,6 +160,14 @@ impl AplicClaim {
         self.controller.routes.irq_id(self.source)
     }
 
+    pub(in crate::arch) fn defer(&self) -> Option<NonZeroU32> {
+        self.controller
+            .state
+            .lock_irqsave()
+            .defer_guest(self.source)
+            .then(|| NonZeroU32::new(self.source.get()).expect("nonzero APLIC source"))
+    }
+
     pub(in crate::arch) fn complete(self) {
         self.controller.state.lock_irqsave().complete(self.source);
     }
@@ -204,6 +213,68 @@ impl AplicController {
     }
 }
 
+fn guest_controller() -> Result<&'static AplicController, IrqError> {
+    match external_backend() {
+        Some(ExternalIrqBackend::AplicImsic(controller)) => Ok(*controller),
+        _ => Err(IrqError::Unsupported),
+    }
+}
+
+pub(in crate::arch) fn claim_host_line(hwirq: HwIrq) -> Result<(), IrqError> {
+    let controller = guest_controller()?;
+    let source = controller.routes.checked_source(hwirq)?;
+    controller.state.lock_irqsave().claim_host(source)
+}
+
+pub(in crate::arch) fn release_host_line(hwirq: HwIrq) {
+    let controller = guest_controller().expect("host APLIC reservation has a controller");
+    let source = controller
+        .routes
+        .checked_source(hwirq)
+        .expect("reserved host APLIC source");
+    controller.state.lock_irqsave().release_host(source);
+}
+
+pub(in crate::arch) fn activate_guest_sources(
+    sources: &[(u32, Option<Trigger>)],
+    target_cpu: usize,
+) -> Result<(), IrqError> {
+    let controller = guest_controller()?;
+    if controller
+        .routes
+        .topology
+        .target_by_cpu
+        .get(target_cpu)
+        .is_none()
+    {
+        return Err(IrqError::InvalidCpu);
+    }
+    let local_boot_cpu_ready = target_cpu == 0
+        && crate::cpu::current_cpu_idx() == Some(0)
+        && riscv::register::sie::read().sext();
+    if !local_boot_cpu_ready && !crate::setup::kernel().irq_cpu_online(target_cpu) {
+        return Err(IrqError::CpuOffline);
+    }
+    let plan = controller.routes.plan_guest(sources, target_cpu)?;
+    controller.state.lock_irqsave().activate_guest(&plan)
+}
+
+pub(in crate::arch) fn finish_deferred(source: NonZeroU32) -> bool {
+    let Ok(controller) = guest_controller() else {
+        return false;
+    };
+    let Ok(source) = controller.routes.checked_source(HwIrq(source.get())) else {
+        return false;
+    };
+    controller.state.lock_irqsave().finish_guest(source)
+}
+
+pub(in crate::arch) fn retire_guest_source(source: NonZeroU32) -> Result<(), IrqError> {
+    let controller = guest_controller()?;
+    let source = controller.routes.checked_source(HwIrq(source.get()))?;
+    controller.state.lock_irqsave().retire_guest(source)
+}
+
 struct RiscvAplic(&'static AplicController);
 
 impl DriverGeneric for RiscvAplic {
@@ -240,19 +311,22 @@ impl Interface for RiscvAplic {
         self.0
             .state
             .lock_irqsave()
-            .configure(&self.0.routes, source, translation.trigger)
+            .configure_host(&self.0.routes, source, translation.trigger)
     }
 
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
         let controller = self.0;
         let source = controller.routes.checked_source(hwirq)?;
         if !enabled {
-            controller.state.lock_irqsave().disable(source);
-            return Ok(());
+            return controller.state.lock_irqsave().disable_host(source);
         }
         // Intc serializes control operations across both lock acquisitions.
         // Completion cannot change the configuration or source lifecycle.
-        let Some(cpu) = controller.state.lock_irqsave().enable_target_cpu(source) else {
+        let Some(cpu) = controller
+            .state
+            .lock_irqsave()
+            .enable_host_target_cpu(source)?
+        else {
             return Ok(());
         };
         let local_boot_cpu_ready = cpu == 0
@@ -264,6 +338,6 @@ impl Interface for RiscvAplic {
         controller
             .state
             .lock_irqsave()
-            .enable(&controller.routes, source)
+            .enable_host(&controller.routes, source)
     }
 }

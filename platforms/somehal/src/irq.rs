@@ -13,6 +13,15 @@ use rdrive::{Device, DeviceId};
 
 use crate::{arch::Plat, common::PlatOp};
 
+#[cfg(target_arch = "riscv64")]
+mod riscv64;
+#[cfg(target_arch = "riscv64")]
+pub use riscv64::{
+    RiscvExternalIrqClaim, RiscvExternalIrqClaimSlot, activate_guest_aplic_sources,
+    activate_guest_plic_sources, claim_host_external_line, deactivate_guest_plic_source,
+    release_host_external_line, retire_guest_aplic_source,
+};
+
 /// CPU-local interrupt domain for architecture trap causes such as timers/IPIs.
 pub const CPU_LOCAL_IRQ_DOMAIN: IrqDomainId = IrqDomainId(u16::MAX);
 
@@ -334,47 +343,13 @@ impl ActiveIrq {
         Plat::acknowledge_ipi(&mut self.inner);
     }
 
-    /// Detaches one RISC-V PLIC completion from this trap transaction.
-    ///
-    /// The returned claim captures the PLIC context that performed the claim;
-    /// callers must eventually pass its parts to
-    /// [`complete_deferred_riscv_plic_claim`].
+    /// Transfers this external interrupt's completion to the hypervisor.
+    /// A PLIC claim can be deferred only for an activated guest source.
+    /// APLIC is masked until the returned claim is completed. A duplicate MSI
+    /// cannot acquire the already outstanding completion responsibility.
     #[cfg(target_arch = "riscv64")]
-    pub fn defer_riscv_plic_completion(&mut self) -> Option<RiscvPlicClaim> {
-        crate::arch::take_plic_claim(&mut self.inner)
-            .map(|(context, source)| RiscvPlicClaim { context, source })
-    }
-}
-
-/// A detached RISC-V PLIC claim whose completion may run on another CPU.
-#[cfg(target_arch = "riscv64")]
-#[derive(Debug, Eq, PartialEq)]
-pub struct RiscvPlicClaim {
-    context: usize,
-    source: core::num::NonZeroU32,
-}
-
-#[cfg(target_arch = "riscv64")]
-impl RiscvPlicClaim {
-    /// Returns the claimed physical PLIC source.
-    pub const fn source(&self) -> u32 {
-        self.source.get()
-    }
-
-    /// Consumes the claim into the captured PLIC context and source.
-    pub const fn into_parts(self) -> (usize, u32) {
-        (self.context, self.source.get())
-    }
-}
-
-/// Completes a detached RISC-V PLIC claim in its original context.
-#[cfg(target_arch = "riscv64")]
-pub fn complete_deferred_riscv_plic_claim(context: usize, source: u32) -> Result<(), IrqError> {
-    let source = core::num::NonZeroU32::new(source).ok_or(IrqError::InvalidIrq)?;
-    if crate::arch::complete_deferred_plic_claim(context, source) {
-        Ok(())
-    } else {
-        Err(IrqError::Controller)
+    pub fn defer_riscv_external_completion(&mut self) -> Option<RiscvExternalIrqClaim> {
+        crate::arch::take_external_claim(&mut self.inner)
     }
 }
 

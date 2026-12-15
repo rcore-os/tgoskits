@@ -60,7 +60,8 @@ impl LoongArch64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
             let placements = resources.vcpu_placements(config);
@@ -86,7 +87,7 @@ impl LoongArch64Arch {
                 .devices()
                 .interrupt_controller(axdevice_base::InterruptControllerId::new(0))?;
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &[],
                 &devices
@@ -96,6 +97,7 @@ impl LoongArch64Arch {
                     .map(|(_, mapping)| *mapping)
                     .collect::<std::vec::Vec<_>>(),
             )?;
+            resources.install_host_mappings()?;
             vcpus.setup(resources, config, build_vcpu_setup_config)?;
 
             Ok(PreparedVm::new(vcpus, devices, interrupt_controller))
