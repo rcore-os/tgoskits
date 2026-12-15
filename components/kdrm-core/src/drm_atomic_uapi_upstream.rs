@@ -20,9 +20,11 @@ use crate::{
     drm_crtc_types::{DrmCrtc, DrmCrtcState},
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
+    drm_file_upstream::{drm_event_cancel_free, drm_event_reserve_init},
     drm_framebuffer_types::DrmFramebuffer,
+    drm_framebuffer_upstream::drm_framebuffer_lookup,
     drm_mode_object_types::DrmModeObject,
-    drm_mode_object_upstream::DRIVER_ATOMIC,
+    drm_mode_object_upstream::{DRIVER_ATOMIC, drm_mode_object_find},
     drm_modes_types::DrmDisplayMode,
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_modeset_lock_upstream::drm_modeset_lock,
@@ -73,25 +75,7 @@ unsafe extern "C" {
         out: *mut DrmDisplayMode,
         in_: *const DrmModeModeinfo,
     ) -> i32;
-    fn drm_mode_object_find(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        id: u32,
-        obj_type: u32,
-    ) -> *mut DrmModeObject;
     fn drm_mode_object_put(obj: *mut DrmModeObject);
-    fn drm_framebuffer_lookup(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        id: u32,
-    ) -> *mut DrmFramebuffer;
-    fn drm_event_reserve_init(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        p: *mut crate::drm_file_types::DrmPendingEvent,
-        e: *mut DrmEvent,
-    ) -> i32;
-    fn drm_event_cancel_free(dev: *mut DrmDevice, p: *mut crate::drm_file_types::DrmPendingEvent);
     fn dma_fence_put(fence: *mut DmaFence);
     fn get_unused_fd_flags(flags: c_int) -> c_int;
     fn put_unused_fd(fd: c_int);

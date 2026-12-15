@@ -43,6 +43,7 @@ use crate::{
     drm_encoder_upstream::{drm_encoder_register_all, drm_encoder_unregister_all},
     drm_file_types::DrmFile,
     drm_framebuffer_types::DrmFramebuffer,
+    drm_lease_upstream::drm_lease_held,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, idr_destroy, idr_init_base, mutex_lock,
         mutex_unlock,
@@ -71,7 +72,6 @@ unsafe extern "C" {
     fn drm_crtc_register_all(dev: *mut DrmDevice) -> i32;
     fn drm_crtc_unregister_all(dev: *mut DrmDevice);
     fn drm_modeset_lock_init(lock: *mut DrmModesetLock);
-    fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bool;
     fn drm_framebuffer_free(kref: *mut Kref);
     fn __drmm_add_action_or_reset(
         dev: *mut DrmDevice,

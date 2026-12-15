@@ -26,6 +26,12 @@ use drm_kapi::{
     wait_event_interruptible,
 };
 
+use crate::{
+    drm_framebuffer_upstream::drm_fb_release,
+    drm_property_upstream::drm_property_destroy_user_blobs,
+    drm_syncobj_upstream::{drm_syncobj_open, drm_syncobj_release},
+};
+
 const O_NONBLOCK: u32 = 0x800;
 
 use crate::{
@@ -59,10 +65,6 @@ unsafe extern "C" {
     fn drm_minor_acquire(minor_xa: *mut XArray, minor_id: c_uint) -> *mut DrmMinor;
     fn drm_minor_release(minor: *mut DrmMinor);
     fn drm_client_dev_restore(dev: *mut DrmDevice, restore: bool);
-    fn drm_fb_release(file_priv: *mut DrmFile);
-    fn drm_property_destroy_user_blobs(dev: *mut DrmDevice, file_priv: *mut DrmFile);
-    fn drm_syncobj_open(file_priv: *mut DrmFile);
-    fn drm_syncobj_release(file_priv: *mut DrmFile);
     static mut drm_minors_xa: XArray;
 }
 

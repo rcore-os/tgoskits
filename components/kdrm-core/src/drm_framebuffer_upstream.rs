@@ -30,6 +30,12 @@ use drm_kapi::{
     },
 };
 
+use crate::{
+    drm_auth_upstream::drm_is_current_master,
+    drm_gem_upstream::{drm_gem_handle_create, drm_gem_handle_delete},
+    drm_mode_object_upstream::__drm_mode_object_find,
+};
+
 // upstream: include/uapi/asm-generic/errno-base.h (not exported by tk-linux-kapi config)
 const ENOSYS: i32 = 38;
 use drm_kapi::{
@@ -192,18 +198,9 @@ unsafe extern "C" {
     ) -> i32;
     fn drm_mode_object_register(dev: *mut DrmDevice, obj: *mut DrmModeObject);
     fn drm_mode_object_unregister(dev: *mut DrmDevice, obj: *mut DrmModeObject);
-    fn __drm_mode_object_find(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        id: u32,
-        obj_type: u32,
-    ) -> *mut DrmModeObject;
-    fn drm_gem_handle_create(file_priv: *mut DrmFile, obj: *mut c_void, handlep: *mut u32) -> i32;
-    fn drm_gem_handle_delete(file_priv: *mut DrmFile, handle: u32) -> i32;
     fn drm_gem_object_handle_get_if_exists_unlocked(obj: *mut c_void) -> bool;
     fn drm_gem_object_handle_put_unlocked(obj: *mut c_void);
     fn drm_gem_print_info(p: *mut DrmPrinter, indent: u32, obj: *const c_void);
-    fn drm_is_current_master(file_priv: *mut DrmFile) -> bool;
     fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut DrmAtomicCommit;
     fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit);
     fn drm_atomic_add_affected_connectors(state: *mut DrmAtomicCommit, crtc: *mut DrmCrtc) -> i32;
@@ -994,9 +991,7 @@ pub unsafe extern "C" fn drm_mode_getfb2_ioctl(
             let obj = unsafe { (*fb).obj[i] };
             if !obj.is_null() {
                 // SAFETY: Create handle in `file_priv` for backing GEM object.
-                ret = unsafe {
-                    drm_gem_handle_create(file_priv, obj as *mut c_void, &mut (*r).handles[i])
-                };
+                ret = unsafe { drm_gem_handle_create(file_priv, obj, &mut (*r).handles[i]) };
             } else {
                 warn_on(i > 0);
                 // SAFETY: Driver provides `create_handle` callback; get function pointer.

@@ -30,10 +30,12 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
+    drm_atomic_uapi_upstream::drm_atomic_set_property,
     drm_connector_types::{DRM_CONNECTOR_REGISTERED, DrmConnector},
     drm_connector_upstream::drm_connector_set_obj_prop,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
+    drm_lease_upstream::_drm_lease_held,
     drm_mode_object_types::{DrmModeObject, DrmObjectProperties},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::DrmPlane,
@@ -105,16 +107,7 @@ unsafe extern "C" {
         connector: *mut DrmConnector,
         mode: i32,
     ) -> i32;
-    fn drm_atomic_set_property(
-        state: *mut DrmAtomicCommit,
-        file_priv: *mut DrmFile,
-        obj: *mut DrmModeObject,
-        prop: *mut DrmProperty,
-        prop_value: u64,
-        async_update: bool,
-    ) -> i32;
     fn __drm_atomic_commit_free(kref: *mut Kref);
-    fn _drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bool;
 }
 
 /// Logs a DRM KMS debug message (`drm_dbg_kms()`), via the kapi DRM logger.

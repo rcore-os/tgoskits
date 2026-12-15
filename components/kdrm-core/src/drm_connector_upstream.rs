@@ -37,6 +37,7 @@ use drm_kapi::{
 };
 
 use crate::{
+    drm_auth_upstream::drm_is_current_master,
     drm_connector_types::*,
     drm_device_types::DrmDevice,
     drm_encoder_types::DrmEncoder,
@@ -94,7 +95,6 @@ unsafe extern "C" {
     ) -> i32;
     fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAcquireCtx) -> i32;
     fn drm_modeset_unlock(lock: *mut DrmModesetLock);
-    fn drm_is_current_master(file_priv: *mut DrmFile) -> bool;
     fn drm_mode_destroy(dev: *mut DrmDevice, mode: *mut DrmDisplayMode);
     fn drm_mode_match(
         mode1: *const DrmDisplayMode,

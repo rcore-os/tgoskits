@@ -28,6 +28,11 @@ use drm_kapi::{
     },
 };
 
+use crate::{
+    drm_connector_upstream::drm_connector_lookup, drm_framebuffer_upstream::drm_framebuffer_lookup,
+    drm_lease_upstream::drm_lease_held, drm_mode_object_upstream::drm_mode_object_find,
+};
+
 /// `EACCES` (errno 13; not present in the kapi errno table).
 const EACCES: i32 = 13;
 use drm_kapi::{
@@ -72,12 +77,6 @@ unsafe extern "C" {
     // upstream: drm_mode_object.c
     fn drm_mode_object_add(dev: *mut DrmDevice, obj: *mut DrmModeObject, obj_type: u32) -> i32;
     fn drm_mode_object_unregister(dev: *mut DrmDevice, obj: *mut DrmModeObject);
-    fn drm_mode_object_find(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        id: u32,
-        obj_type: u32,
-    ) -> *mut DrmModeObject;
     fn drm_mode_object_get(obj: *mut DrmModeObject);
     fn drm_mode_object_put(obj: *mut DrmModeObject);
     fn drm_object_attach_property(
@@ -103,11 +102,6 @@ unsafe extern "C" {
     fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAcquireCtx) -> i32;
     fn drm_modeset_unlock(lock: *mut DrmModesetLock);
     // upstream: drm_framebuffer.c
-    fn drm_framebuffer_lookup(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        id: u32,
-    ) -> *mut DrmFramebuffer;
     fn drm_framebuffer_check_src_coords(
         src_x: u32,
         src_y: u32,
@@ -126,13 +120,7 @@ unsafe extern "C" {
     fn drm_mode_convert_to_umode(out: *mut DrmModeModeinfo, in_: *const DrmDisplayMode);
     fn drm_mode_get_hv_timing(mode: *const DrmDisplayMode, hdisplay: *mut i32, vdisplay: *mut i32);
     // upstream: drm_connector.c
-    fn drm_connector_lookup(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        id: u32,
-    ) -> *mut DrmConnector;
     // upstream: drm_lease.c
-    fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bool;
     // upstream: kernel/locking/ww_mutex.c ww_mutex_destroy() not used; drm_modeset_lock_fini() only warns
     // upstream: drivers/dma-buf/dma-fence.c
     fn dma_fence_init(

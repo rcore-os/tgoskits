@@ -38,6 +38,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_encoder_types::{DrmEncoder, DrmEncoderFuncs},
     drm_file_types::DrmFile,
+    drm_lease_upstream::{drm_lease_filter_crtcs, drm_lease_held},
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, drm_mode_object_add, drm_mode_object_find,
@@ -62,8 +63,6 @@ unsafe extern "C" {
     ) -> i32;
     fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAcquireCtx) -> i32;
     fn drm_modeset_unlock(lock: *mut DrmModesetLock);
-    fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bool;
-    fn drm_lease_filter_crtcs(file_priv: *mut DrmFile, crtcs: u32) -> u32;
 }
 
 /// Linux `DRM_MODE_OBJECT_*` string names for the default encoder name.

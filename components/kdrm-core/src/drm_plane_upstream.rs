@@ -28,6 +28,13 @@ use drm_kapi::{
     },
 };
 
+use crate::{
+    drm_file_upstream::{drm_event_cancel_free, drm_event_reserve_init},
+    drm_framebuffer_upstream::{drm_framebuffer_lookup, drm_internal_framebuffer_create},
+    drm_lease_upstream::{drm_lease_filter_crtcs, drm_lease_held},
+    drm_mode_object_upstream::drm_mode_object_find,
+};
+
 /// `EACCES` (errno 13; not present in the kapi errno table).
 const EACCES: i32 = 13;
 use drm_kapi::{
@@ -39,7 +46,7 @@ use crate::{
     drm_color_mgmt_upstream::{drm_core_check_feature, drm_drv_uses_atomic_modeset},
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
-    drm_file_types::{DrmFile, DrmPendingEvent},
+    drm_file_types::DrmFile,
     drm_framebuffer_types::DrmFramebuffer,
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET},
@@ -70,11 +77,6 @@ unsafe extern "C" {
     fn drm_mode_object_get(obj: *mut DrmModeObject);
     fn drm_mode_object_put(obj: *mut DrmModeObject);
     // upstream: drm_framebuffer.c
-    fn drm_framebuffer_lookup(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        id: u32,
-    ) -> *mut DrmFramebuffer;
     fn drm_framebuffer_check_src_coords(
         src_x: u32,
         src_y: u32,
@@ -82,27 +84,13 @@ unsafe extern "C" {
         src_h: u32,
         fb: *const DrmFramebuffer,
     ) -> i32;
-    fn drm_internal_framebuffer_create(
-        dev: *mut DrmDevice,
-        mode_cmd: *const DrmModeFbCmd2,
-        file_priv: *mut DrmFile,
-    ) -> *mut DrmFramebuffer;
     // upstream: drm_modeset_lock.c
     fn drm_modeset_acquire_init(ctx: *mut DrmModesetAcquireCtx, flags: u32);
     fn drm_modeset_acquire_fini(ctx: *mut DrmModesetAcquireCtx);
     fn drm_modeset_drop_locks(ctx: *mut DrmModesetAcquireCtx);
     fn drm_modeset_backoff(ctx: *mut DrmModesetAcquireCtx) -> i32;
     // upstream: drm_lease.c
-    fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bool;
-    fn drm_lease_filter_crtcs(file_priv: *mut DrmFile, crtcs: u32) -> u32;
     // upstream: drm_file.c
-    fn drm_event_reserve_init(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        p: *mut DrmPendingEvent,
-        e: *mut DrmEvent,
-    ) -> i32;
-    fn drm_event_cancel_free(dev: *mut DrmDevice, p: *mut DrmPendingEvent);
     // upstream: drm_property.c
     fn drm_property_create(
         dev: *mut DrmDevice,
@@ -138,12 +126,6 @@ unsafe extern "C" {
     // upstream: drm_mode_object.c
     fn drm_mode_object_add(dev: *mut DrmDevice, obj: *mut DrmModeObject, obj_type: u32) -> i32;
     fn drm_mode_object_unregister(dev: *mut DrmDevice, obj: *mut DrmModeObject);
-    fn drm_mode_object_find(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        id: u32,
-        obj_type: u32,
-    ) -> *mut DrmModeObject;
     fn drm_object_attach_property(
         obj: *mut DrmModeObject,
         property: *mut DrmProperty,

@@ -38,6 +38,8 @@ use crate::{
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_file_types::{DrmFile, DrmPendingEvent},
+    drm_file_upstream::{drm_event_reserve_init_locked, drm_send_event_timestamp_locked},
+    drm_lease_upstream::drm_lease_held,
     drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
     drm_modes_types::DrmDisplayMode,
     drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
@@ -83,15 +85,7 @@ static DRM_TIMESTAMP_PRECISION: AtomicI32 = AtomicI32::new(20);
 
 unsafe extern "C" {
     // upstream: drm_file.c
-    fn drm_send_event_timestamp_locked(dev: *mut DrmDevice, e: *mut DrmPendingEvent, now: i64);
-    fn drm_event_reserve_init_locked(
-        dev: *mut DrmDevice,
-        file_priv: *mut DrmFile,
-        p: *mut DrmPendingEvent,
-        e: *mut DrmEvent,
-    ) -> i32;
     // upstream: drm_lease.c
-    fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bool;
     // upstream: drm_modeset_lock.c
     fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAcquireCtx) -> i32;
     fn drm_modeset_unlock(lock: *mut DrmModesetLock);

@@ -5,21 +5,15 @@
 use drm_kapi::locks::{spin_lock_irq, spin_unlock_irq};
 
 use crate::{
-    drm_atomic_types::DrmAtomicCommit, drm_atomic_upstream::drm_atomic_get_new_crtc_state,
+    drm_atomic_types::DrmAtomicCommit,
+    drm_atomic_upstream::drm_atomic_get_new_crtc_state,
     drm_crtc_types::DrmCrtc,
+    drm_vblank_upstream::{drm_crtc_arm_vblank_event, drm_crtc_send_vblank_event},
 };
 
 // upstream: drivers/gpu/drm/drm_vblank.c
 unsafe extern "C" {
     fn drm_crtc_vblank_get(crtc: *mut DrmCrtc) -> i32;
-    fn drm_crtc_arm_vblank_event(
-        crtc: *mut DrmCrtc,
-        event: *mut crate::drm_vblank_types::DrmPendingVblankEvent,
-    );
-    fn drm_crtc_send_vblank_event(
-        crtc: *mut DrmCrtc,
-        event: *mut crate::drm_vblank_types::DrmPendingVblankEvent,
-    );
     fn drm_crtc_vblank_on(crtc: *mut DrmCrtc);
     fn drm_crtc_vblank_off(crtc: *mut DrmCrtc);
     fn drm_crtc_vblank_start_timer(crtc: *mut DrmCrtc) -> i32;
