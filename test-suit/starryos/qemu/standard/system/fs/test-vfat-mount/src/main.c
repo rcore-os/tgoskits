@@ -180,7 +180,32 @@ int main(void)
     } how = {O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600, RESOLVE_BENEATH};
     int file = syscall(SYS_openat2, dir, "value.txt", &how, sizeof how);
     require(file >= 0 && write(file, "vfat", 4) == 4, "write file through scoped VFAT open");
+    struct stat before, after;
+    require(fstat(file, &before) == 0 &&
+                fstatat(dir, "VALUE.TXT", &after, 0) == 0 && before.st_ino == after.st_ino,
+            "case aliases share the same VFAT object");
+    require(renameat(dir, "VALUE.TXT", dir, "long filename.txt") == 0,
+            "rename an open VFAT file");
+    int replacement = openat(dir, "value.txt", O_CREAT | O_EXCL | O_RDWR, 0600);
+    require(replacement >= 0 && write(replacement, "new", 3) == 3 &&
+                write(file, "!", 1) == 1 && fsync(file) == 0,
+            "write both the moved file and its replacement");
+    require(fstatat(dir, "LONGFI~1.TXT", &after, 0) == 0 &&
+                before.st_ino == after.st_ino && after.st_size == 5 &&
+                fstat(replacement, &after) == 0 && after.st_size == 3,
+            "short alias follows the moved cursor without changing its replacement");
+    char fresh[3];
+    require(pread(replacement, fresh, sizeof fresh, 0) == sizeof fresh &&
+                memcmp(fresh, "new", sizeof fresh) == 0,
+            "old cursor cannot overwrite replacement data");
+    errno = 0;
+    require(unlinkat(dir, "value.txt", 0) == -1 && errno == EBUSY,
+            "refuse to free clusters belonging to an open VFAT file");
+    close(replacement);
     close(file);
+    require(unlinkat(dir, "value.txt", 0) == 0 &&
+                renameat(dir, "long filename.txt", dir, "value.txt") == 0,
+            "restore the moved VFAT file before remount");
     require(close(dir) == 0, "release the VFAT directory before unmount");
     require(umount(MOUNTPOINT) == 0, "unmount after writing FAT data");
 
@@ -196,10 +221,10 @@ int main(void)
                     MOVE_MOUNT_F_EMPTY_PATH) == 0,
             "attach detached VFAT mount");
     close(mountfd);
-    char buf[4];
+    char buf[5];
     file = open(DATA_FILE, O_RDONLY | O_CLOEXEC);
     require(file >= 0 && read(file, buf, sizeof buf) == sizeof buf &&
-                memcmp(buf, "vfat", sizeof buf) == 0,
+                memcmp(buf, "vfat!", sizeof buf) == 0,
             "read bytes persisted by the legacy VFAT mount");
     close(file);
     require(umount(MOUNTPOINT) == 0 && ioctl(loop, LOOP_CLR_FD, 0) == 0,
