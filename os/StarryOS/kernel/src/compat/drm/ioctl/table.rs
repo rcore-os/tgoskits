@@ -24,8 +24,7 @@ use kdrm_core::{
     drm_ioctl_types::{DRM_AUTH, DRM_MASTER, DRM_RENDER_ALLOW, DRM_ROOT_ONLY},
     drm_ioctl_upstream::{drm_getcap, drm_getunique, drm_setclientcap, drm_setversion},
     drm_lease_upstream::{
-        drm_mode_create_lease_ioctl, drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl,
-        drm_mode_revoke_lease_ioctl,
+        drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl, drm_mode_revoke_lease_ioctl,
     },
     drm_mode_config_upstream::drm_mode_getresources,
     drm_mode_object_upstream::{
@@ -58,6 +57,7 @@ type Callback = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) 
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
+    CreateLease,
     Version,
     Client,
     SetClientName,
@@ -294,9 +294,9 @@ const REQUESTS: &[Request] = &[
         drm_crtc_queue_sequence_ioctl,
         0,
     ),
-    registered(
+    request(
         DRM_IOCTL_MODE_CREATE_LEASE,
-        drm_mode_create_lease_ioctl,
+        Handler::CreateLease,
         DRM_MASTER,
     ),
     registered(

@@ -63,8 +63,6 @@ pub struct DrmFile {
     pub minor: *mut DrmMinor,
     pub(crate) gem_handles: crate::handles::Handles<crate::drm_gem_upstream::GemHandle>,
     pub(crate) syncobj_handles: Option<crate::drm_syncobj_upstream::SyncobjHandles>,
-    /// Borrowed only during a lease ioctl on the owning VFS file.
-    pub host_file: *const c_void,
     pub driver_priv: *mut c_void,
     pub fbs: ListHead,
     pub fbs_lock: Mutex,

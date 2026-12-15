@@ -74,7 +74,6 @@ pub(crate) fn init() {
     usercopy::install(&USER_COPY).expect("DRM user copy provider already installed");
     drm_kapi::signal::install_signal_pending_state(starry_signal_pending_state)
         .expect("DRM signal provider already belongs to another kernel");
-    super::card0::init();
 }
 
 /// # Safety

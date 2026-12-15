@@ -10,8 +10,12 @@ use drm_kapi::config::{EFAULT, EINVAL, ENODEV, ENOTTY};
 use kdrm_core::{
     drm_file_types::{ClientName, DrmFile},
     drm_ioctl_upstream::drm_ioctl_permit,
+    drm_lease_upstream::{PendingLease, prepare_lease},
 };
-use linux_drm_uapi::uapi_drm_types::{DrmClient, DrmSetClientName};
+use linux_drm_uapi::{
+    uapi_drm_mode_types::DrmModeCreateLease,
+    uapi_drm_types::{DrmClient, DrmSetClientName},
+};
 
 use self::table::Handler;
 use super::{errno_from_linux, user_memory};
@@ -29,6 +33,7 @@ pub(crate) unsafe fn ioctl(
     session: *mut DrmFile,
     cmd: u32,
     arg: usize,
+    open_lessee: impl FnOnce(u32, PendingLease) -> StarryResult<i32>,
 ) -> StarryResult<usize> {
     let process = &current.as_thread().proc_data;
     // Each copy pins the actual MM only for that copy; no MM guard crosses dispatch.
@@ -43,7 +48,7 @@ pub(crate) unsafe fn ioctl(
             .is_ok_and(|mm| user_memory::write(&mm, arg, data))
     };
     // SAFETY: The caller retains the open file, minor and device.
-    let result = unsafe { dispatch(current, session, cmd, read, write) };
+    let result = unsafe { dispatch(current, session, cmd, read, write, open_lessee) };
     if result < 0 {
         Err(errno_from_linux(result))
     } else {
@@ -60,6 +65,7 @@ unsafe fn dispatch(
     cmd: u32,
     read: impl FnOnce(&mut [u8]) -> bool,
     write: impl FnOnce(&[u8]) -> bool,
+    open_lessee: impl FnOnce(u32, PendingLease) -> StarryResult<i32>,
 ) -> i32 {
     if session.is_null() {
         return -EINVAL;
@@ -90,6 +96,25 @@ unsafe fn dispatch(
             Handler::Version => super::device::VERSION
                 .query(current, payload)
                 .map_or_else(|err| -err.into_raw(), |()| 0),
+            Handler::CreateLease => {
+                // SAFETY: The envelope supplies aligned, initialized integer
+                // fields. The ioctl retains the lessor and its device.
+                let args = unsafe { &mut *payload.as_mut_ptr().cast::<DrmModeCreateLease>() };
+                // SAFETY: Nested object IDs are copied from the current task.
+                let lease = match unsafe { prepare_lease(dev, session, args) } {
+                    Ok(lease) => lease,
+                    Err(error) => return error,
+                };
+                let id = lease.id();
+                match open_lessee(args.flags, lease) {
+                    Ok(fd) => {
+                        args.fd = fd as u32;
+                        args.lessee_id = id;
+                        0
+                    }
+                    Err(error) => -error.linux_errno().into_raw(),
+                }
+            }
             Handler::Client => {
                 // SAFETY: The canonical payload is aligned and initialized for
                 // DrmClient (integer fields only). Borrow only the live atomic

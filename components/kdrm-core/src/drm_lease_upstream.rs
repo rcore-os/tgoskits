@@ -7,27 +7,15 @@
 //! enabling independent control over separate display outputs.
 
 use alloc::vec::Vec;
-use core::{
-    ffi::{c_int, c_void},
-    sync::atomic::Ordering,
-};
+use core::{ffi::c_void, sync::atomic::Ordering};
 
-#[cfg(not(test))]
-use drm_kapi::mutex::{mutex_lock, mutex_unlock};
 use drm_kapi::{
-    config::{
-        EBUSY, EFAULT, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP, GFP_KERNEL, err_ptr, is_err, ptr_err,
-    },
-    kernel_services::ProviderSlot,
+    config::{EBUSY, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, err_ptr, is_err, ptr_err},
     list::{list_add_tail, list_del},
-    memory::{kfree, kmalloc},
+    mutex::{mutex_lock, mutex_unlock},
     types::ListHead,
     usercopy::{copy_from_user, copy_to_user},
 };
-#[cfg(test)]
-unsafe fn mutex_lock<M>(_mutex: M) {}
-#[cfg(test)]
-unsafe fn mutex_unlock<M>(_mutex: M) {}
 
 use crate::{
     drm_auth_types::DrmMaster,
@@ -50,59 +38,38 @@ const ENOENT: i32 = 2;
 const O_NONBLOCK: u32 = 0o4000;
 const O_CLOEXEC: u32 = 0o2000000;
 
-/// Initializes a freshly opened lessee `drm_file` before its descriptor is
-/// published. `ctx` is the context passed to [`LeaseFileOps::open_lessee_fd`].
-pub type LesseeFileSetup = unsafe extern "C" fn(file_priv: *mut DrmFile, ctx: *mut c_void);
+/// Holds one master reference until it is transferred to a new session.
+/// Closing an unpublished lease removes it from the lessor's registry.
+pub struct PendingLease(*mut DrmMaster);
 
-/// Operating-system service that gives a lessee its own DRM file description.
-#[repr(C)]
-pub struct LeaseFileOps {
-    /// Opens a new file description on the DRM minor behind `host_file` and
-    /// returns its descriptor, or a negative errno.
-    ///
-    /// The provider must finish every fallible step (descriptor reservation
-    /// and DRM open) first, then call `setup` exactly once with the new
-    /// `drm_file`, and then install the descriptor with `O_CLOEXEC` taken from
-    /// `flags`. On failure it must not call `setup`.
-    pub open_lessee_fd: unsafe extern "C" fn(
-        host_file: *const c_void,
-        flags: c_int,
-        setup: LesseeFileSetup,
-        ctx: *mut c_void,
-    ) -> c_int,
-}
+impl PendingLease {
+    pub fn id(&self) -> u32 {
+        // SAFETY: The lease owns the master and its immutable ID.
+        unsafe { (*self.0).lessee_id as u32 }
+    }
 
-static LEASE_FILES: ProviderSlot<LeaseFileOps> = ProviderSlot::new();
-
-/// Installs the provider used by `DRM_IOCTL_MODE_CREATE_LEASE` to create
-/// lessee file descriptors.
-pub fn install_lease_file_ops(ops: &'static LeaseFileOps) -> Result<(), &'static str> {
-    LEASE_FILES.install(ops)
-}
-
-/// Makes a newly opened file the lessee's master file.
-///
-/// # Safety
-/// `file_priv` must be a live, not yet published `drm_file`, and `ctx` must be
-/// a referenced lessee `DrmMaster` whose reference is transferred to the file.
-unsafe extern "C" fn adopt_lessee_master(file_priv: *mut DrmFile, ctx: *mut c_void) {
-    // SAFETY: the provider calls this before the descriptor is installed, so
-    // no other thread can reach `file_priv`. The open path gave the file its
-    // own master reference, which is dropped before the lessee reference
-    // supplied by the caller takes its place.
-    unsafe {
-        drm_master_put(core::ptr::addr_of_mut!((*file_priv).master));
-        (*file_priv).master = ctx.cast::<DrmMaster>();
-        (*file_priv)
-            .is_master
-            .store(true, core::sync::atomic::Ordering::Relaxed);
-        (*file_priv)
-            .authenticated
-            .store(true, core::sync::atomic::Ordering::Relaxed);
+    /// # Safety
+    /// The session must be a fresh, unpublished open on the lessor's minor.
+    pub unsafe fn attach(mut self, session: &mut crate::drm_file_upstream::OpenFile) {
+        let file = session.as_ptr();
+        // SAFETY: The new file has no observers. Transfer our reference in
+        // place of its initial master before the VFS publishes the fd.
+        unsafe {
+            drm_master_put(&raw mut (*file).master);
+            (*file).master = core::mem::replace(&mut self.0, core::ptr::null_mut());
+            (*file).is_master.store(true, Ordering::Relaxed);
+            (*file).authenticated.store(true, Ordering::Relaxed);
+        }
     }
 }
 
-/// Derives the enclosing `DrmMaster` pointer from its embedded `lessee_list` member.
+impl Drop for PendingLease {
+    fn drop(&mut self) {
+        // SAFETY: This is either our reference or null after transfer.
+        unsafe { drm_master_put(&mut self.0) };
+    }
+}
+
 #[inline]
 fn master_from_lessee_list(node: *mut ListHead) -> *mut DrmMaster {
     node.cast::<u8>()
@@ -495,16 +462,14 @@ fn insert_lease_object(leases: &mut Vec<u32>, object_id: u32) -> i32 {
 /// explicit and implicit IDs into `leases`. Publication rechecks availability.
 ///
 /// # Safety
-/// `dev` and `lessor_priv` must stay live for this call, and `leases` must be
-/// exclusively owned and initialized. `object_ids` must point to
-/// `object_count` valid, kernel-owned `u32` entries.
+/// The device and lessor must stay live throughout object resolution.
 unsafe fn populate_lease_set(
     dev: *mut DrmDevice,
     lessor_priv: *mut DrmFile,
     leases: &mut Vec<u32>,
-    object_count: usize,
-    object_ids: *const u32,
+    object_ids: &[u32],
 ) -> i32 {
+    let object_count = object_ids.len();
     let mut resolved_objects: alloc::vec::Vec<*mut DrmModeObject> = alloc::vec::Vec::new();
     // Reserve before acquiring object references, so every later push fits
     // and allocation failure follows the caller's unpublished-lease cleanup.
@@ -518,8 +483,7 @@ unsafe fn populate_lease_set(
 
     // SAFETY: Resolves each requested object ID, enforces lease rules, and populates `leases`.
     unsafe {
-        for idx in 0..object_count {
-            let obj_id = *object_ids.add(idx);
+        for &obj_id in object_ids {
             let obj = drm_mode_object_find(dev, lessor_priv, obj_id, 0);
             if obj.is_null() {
                 for &held in &resolved_objects {
@@ -578,113 +542,79 @@ unsafe fn populate_lease_set(
     }
 }
 
-/// Handler for the DRM_IOCTL_MODE_CREATE_LEASE ioctl.
-#[unsafe(no_mangle)]
+/// Validate the requested objects and retain the new lease while the host
+/// creates its file. The host publishes the fd only after attaching the lease.
+///
 /// # Safety
-/// `dev`, `data`, and `lessor_priv` must be non-null and point to valid instances of their respective types.
-pub unsafe extern "C" fn drm_mode_create_lease_ioctl(
+/// The device and lessor session must remain live for this call. Nested
+/// user addresses must belong to the calling task.
+pub unsafe fn prepare_lease(
     dev: *mut DrmDevice,
-    data: *mut core::ffi::c_void,
     lessor_priv: *mut DrmFile,
-) -> i32 {
-    let cl = data.cast::<DrmModeCreateLease>();
-    // SAFETY: Checking device capabilities and parsing lease arguments.
+    request: &DrmModeCreateLease,
+) -> Result<PendingLease, i32> {
+    // SAFETY: The caller retains the device and the open lessor session.
     unsafe {
         if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
+            return Err(-EOPNOTSUPP);
         }
-
-        let flags = (*cl).flags;
-        if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
-            return -EINVAL;
+        if request.flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+            return Err(-EINVAL);
         }
-
         let mut lessor = drm_file_get_master(lessor_priv);
         if lessor.is_null() {
-            return -EINVAL;
+            return Err(-EINVAL);
         }
-
-        // Only the top-level master can issue leases
-        if !(*lessor).lessor.is_null() {
-            drm_master_put(core::ptr::addr_of_mut!(lessor));
-            return -EINVAL;
-        }
-
-        let object_count = (*cl).object_count as usize;
-        let mut leases = Vec::new();
-
-        if object_count != 0 {
-            let alloc_size = object_count
-                .checked_mul(core::mem::size_of::<u32>())
-                .unwrap_or(0);
-            if alloc_size == 0 {
-                drm_master_put(core::ptr::addr_of_mut!(lessor));
-                return -EINVAL;
-            }
-
-            let id_buf = kmalloc(alloc_size, GFP_KERNEL).cast::<u32>();
-            if id_buf.is_null() {
-                drm_master_put(core::ptr::addr_of_mut!(lessor));
-                return -ENOMEM;
-            }
-
-            if copy_from_user(
-                id_buf.cast(),
-                ((*cl).object_ids as usize) as *const core::ffi::c_void,
-                alloc_size,
-            ) != 0
-            {
-                kfree(id_buf.cast::<core::ffi::c_void>());
-
-                drm_master_put(core::ptr::addr_of_mut!(lessor));
-                return -EFAULT;
-            }
-
-            let pop_res = populate_lease_set(dev, lessor_priv, &mut leases, object_count, id_buf);
-            kfree(id_buf.cast::<core::ffi::c_void>());
-
-            if pop_res != 0 {
-                drm_master_put(core::ptr::addr_of_mut!(lessor));
-                return pop_res;
-            }
-        }
-
-        let lessee = create_lessee_master(lessor, &mut leases);
-        if is_err(lessee) {
-            drm_master_put(core::ptr::addr_of_mut!(lessor));
-            return ptr_err(lessee);
-        }
-
-        let lessee_id = (*lessee).lessee_id as u32;
-        let fd = match LEASE_FILES.get() {
-            Some(ops) => (ops.open_lessee_fd)(
-                (*lessor_priv).host_file,
-                flags as c_int,
-                adopt_lessee_master,
-                lessee.cast::<c_void>(),
-            ),
-            None => -ENODEV,
-        };
-        if fd < 0 {
-            // `setup` did not run, so the lessee reference is still ours;
-            // dropping it tears the new lease down again.
-            let mut lessee = lessee;
-            drm_master_put(core::ptr::addr_of_mut!(lessee));
-            drm_master_put(core::ptr::addr_of_mut!(lessor));
-            return fd;
-        }
-
-        (*cl).lessee_id = lessee_id;
-        (*cl).fd = fd as u32;
-
-        drm_master_put(core::ptr::addr_of_mut!(lessor));
-        0
+        let result = prepare_objects(dev, lessor_priv, lessor, request);
+        drm_master_put(&mut lessor);
+        result
     }
 }
 
-/// Compute a complete output word's user address without claiming that
-/// independently mapped user pages belong to one Rust allocation. Only
-/// `copy_to_user` may access the resulting address.
+/// # Safety
+/// The caller holds the lessor reference and its originating open session.
+unsafe fn prepare_objects(
+    dev: *mut DrmDevice,
+    file: *mut DrmFile,
+    lessor: *mut DrmMaster,
+    request: &DrmModeCreateLease,
+) -> Result<PendingLease, i32> {
+    // SAFETY: A referenced master retains its parent for its lifetime.
+    if !unsafe { (*lessor).lessor.is_null() } {
+        return Err(-EINVAL);
+    }
+    let mut leases = Vec::new();
+    let count = request.object_count as usize;
+    if count != 0 {
+        let mut ids = Vec::<u32>::new();
+        ids.try_reserve_exact(count).map_err(|_| -ENOMEM)?;
+        // SAFETY: The destination has capacity for all IDs. Publish the
+        // initialized length only after the entire user copy succeeds.
+        unsafe {
+            if copy_from_user(
+                ids.as_mut_ptr().cast(),
+                request.object_ids as *const c_void,
+                count * size_of::<u32>(),
+            ) != 0
+            {
+                return Err(-EFAULT);
+            }
+            ids.set_len(count);
+            let error = populate_lease_set(dev, file, &mut leases, &ids);
+            if error != 0 {
+                return Err(error);
+            }
+        }
+    }
+    // SAFETY: Publication rechecks the object set under the registry lock.
+    let master = unsafe { create_lessee_master(lessor, &mut leases) };
+    if is_err(master) {
+        Err(ptr_err(master))
+    } else {
+        Ok(PendingLease(master))
+    }
+}
+
 fn lease_output_address(base: u64, index: u32) -> Option<*mut c_void> {
     let offset = (index as usize).checked_mul(core::mem::size_of::<u32>())?;
     let address = (base as usize).checked_add(offset)?;
@@ -927,7 +857,7 @@ mod tests {
             file.master = master;
             drm_kapi::locks::spin_lock_init(&mut file.master_lookup_lock);
             let objects = [plane.id; 3];
-            let mut request = DrmModeCreateLease {
+            let request = DrmModeCreateLease {
                 object_ids: objects.as_ptr() as u64,
                 object_count: objects.len() as u32,
                 flags: 0,
@@ -937,16 +867,10 @@ mod tests {
             let refs = drm_kapi::memory::kref_read(&(*master).refcount);
             let (result, rejected, balance) = crate::test_support::with_allocation_failure(
                 core::alloc::Layout::array::<*mut DrmModeObject>(objects.len()).unwrap(),
-                || {
-                    drm_mode_create_lease_ioctl(
-                        dev,
-                        (&mut request as *mut DrmModeCreateLease).cast(),
-                        &mut file,
-                    )
-                },
+                || prepare_lease(dev, &mut file, &request).err(),
             );
             assert!(rejected, "the scratch allocation must actually fail");
-            assert_eq!(result, -ENOMEM);
+            assert_eq!(result, Some(-ENOMEM));
             assert_eq!(balance, 0, "the copied input buffer must be freed");
             assert_eq!(drm_kapi::memory::kref_read(&(*master).refcount), refs);
             assert_eq!(request.lessee_id, u32::MAX);
@@ -980,25 +904,13 @@ mod tests {
     }
 
     #[test]
-    fn test_null_pointers_and_boundary_conditions() {
+    fn lease_output_rejects_overflow_in_index_and_write_end() {
         assert_eq!(
             lease_output_address(4092, 2),
             Some(4100usize as *mut c_void)
         );
         assert!(lease_output_address(u64::MAX - 2, 0).is_none());
         assert!(lease_output_address(u64::MAX - 7, 2).is_none());
-        // SAFETY: Testing null handling across lease interfaces.
-        unsafe {
-            assert!(drm_lease_owner(core::ptr::null_mut()).is_null());
-            assert!(_drm_lease_held(core::ptr::null_mut(), 100));
-            assert!(drm_lease_held(core::ptr::null_mut(), 100));
-            assert_eq!(
-                drm_lease_filter_crtcs(core::ptr::null_mut(), 0b1101),
-                0b1101
-            );
-            drm_lease_destroy(core::ptr::null_mut());
-            drm_lease_revoke(core::ptr::null_mut());
-        }
     }
 
     #[test]

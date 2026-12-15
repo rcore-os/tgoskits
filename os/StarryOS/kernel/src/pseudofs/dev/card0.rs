@@ -24,7 +24,7 @@ use drm_kapi::{
 };
 use kdrm_core::{
     drm_file_upstream::{OpenFile, drm_poll, drm_read_kernel_to},
-    drm_lease_upstream::{LeaseFileOps, LesseeFileSetup, install_lease_file_ops},
+    drm_lease_upstream::PendingLease,
 };
 use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
 
@@ -84,33 +84,6 @@ fn open_card0_file(
         minor_index,
     )?;
     Ok(opened)
-}
-
-static LEASE_FILE_OPS: LeaseFileOps = LeaseFileOps { open_lessee_fd };
-
-/// Let `DRM_IOCTL_MODE_CREATE_LEASE` hand lessees their own DRM descriptors.
-pub(crate) fn init() {
-    install_lease_file_ops(&LEASE_FILE_OPS)
-        .expect("DRM lease provider already belongs to another kernel");
-}
-
-/// # Safety
-/// `host_file` must point to a live [`Card0File`]
-/// whose ioctl is running; `setup` and `ctx` follow the [`LeaseFileOps`]
-/// contract.
-unsafe extern "C" fn open_lessee_fd(
-    host_file: *const c_void,
-    flags: c_int,
-    setup: LesseeFileSetup,
-    ctx: *mut c_void,
-) -> c_int {
-    // SAFETY: The ioctl borrows the same pinned owner supplied at open.
-    let lessor = unsafe { &*host_file.cast::<Card0File>() };
-    // SAFETY: forwarded caller contract for `setup` and `ctx`.
-    match unsafe { lessor.open_lessee(flags as u32, setup, ctx) } {
-        Ok(fd) => fd,
-        Err(error) => -error.linux_errno().into_raw(),
-    }
 }
 
 impl DeviceDriver for Card0 {
@@ -179,14 +152,11 @@ impl Card0File {
             flags_lock: Mutex::new(()),
         })
         .map_err(|_| StarryError::NoMemory)?;
-        let host = Arc::as_ptr(&opened).cast();
         let owner = Arc::get_mut(&mut opened).expect("unpublished DRM file");
         let client = owner.session.as_ptr();
-        // SAFETY: The Arc pins the owner before the first ioctl. Only a
-        // synchronous lease ioctl borrows host_file. Drop removes the
-        // waiter while the session still owns its queue.
+        // SAFETY: The Arc pins the waiter until detach, and the session
+        // retains the queue throughout the lifetime of the file.
         unsafe {
-            (*client).host_file = host;
             owner.wait.attach(&raw mut (*client).event_wait);
         }
         Ok(opened)
@@ -194,15 +164,7 @@ impl Card0File {
 
     /// Linux `file_clone_open()` for a lessee: a new open file description of
     /// the same DRM minor that inherits this file's access and status flags.
-    ///
-    /// # Safety
-    /// `setup` and `ctx` must satisfy the [`LeaseFileOps`] contract.
-    unsafe fn open_lessee(
-        &self,
-        flags: u32,
-        setup: LesseeFileSetup,
-        ctx: *mut c_void,
-    ) -> StarryResult<c_int> {
+    fn open_lessee(&self, flags: u32, lease: PendingLease) -> StarryResult<c_int> {
         let reservation = FileDescriptorReservation::new()?;
         // SAFETY: this file's `drm_file` and its minor stay live while its
         // ioctl, which called us, is running.
@@ -215,7 +177,7 @@ impl Card0File {
             return Err(StarryError::NoSuchDevice);
         };
 
-        let opened = Self::open(
+        let mut opened = Self::open(
             KernelFile::open_device(file, open_flags)?,
             self.device.clone(),
             open_flags,
@@ -225,11 +187,10 @@ impl Card0File {
             opened.set_nonblocking(true)?;
         }
 
-        // Every fallible step is done: hand the unpublished drm_file to the
-        // DRM core, then publish the descriptor.
-        // SAFETY: The new session is still private. The caller guarantees
-        // the setup callback and its context remain valid.
-        unsafe { setup(opened.session.as_ptr(), ctx) };
+        let owner = Arc::get_mut(&mut opened).expect("unpublished lessee");
+        // SAFETY: This fresh session belongs to the lessor's minor and
+        // cannot be observed through the descriptor table until install.
+        unsafe { lease.attach(&mut owner.session) };
         let fd = reservation.fd();
         reservation.install(FileDescriptor {
             inner: opened,
@@ -435,7 +396,11 @@ impl FileLike for Card0File {
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
         // SAFETY: The open file owns its DRM session until Drop, and the VFS
         // supplies the currently executing user task for this syscall.
-        unsafe { drm::ioctl(current, self.session.as_ptr(), cmd, arg) }
+        unsafe {
+            drm::ioctl(current, self.session.as_ptr(), cmd, arg, |flags, lease| {
+                self.open_lessee(flags, lease)
+            })
+        }
     }
 
     fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
