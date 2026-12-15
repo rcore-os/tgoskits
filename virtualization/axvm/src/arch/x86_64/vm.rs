@@ -316,15 +316,7 @@ mod tests {
             id: 1,
             name: "x86-amd-fch-mmio-test".into(),
             phys_cpu_ls: PhysCpuList::new(1, None, None),
-            memory_regions: std::vec![
-                VmMemConfig {
-                    gpa: 0,
-                    size: 0x2000_0000,
-                    flags: 0x7,
-                    map_type: VmMemMappingType::MapAlloc,
-                }
-                .into()
-            ],
+            memory_regions: std::vec![axvm_types::GuestRamRequest::fixed(0, 0x2000_0000).unwrap()],
             virtual_device_catalog: std::sync::Arc::new(catalog),
             ..Default::default()
         });

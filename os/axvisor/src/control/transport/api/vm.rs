@@ -13,12 +13,10 @@ use axum::{
 };
 use axvisor::builtin::BuiltinCatalog;
 use axvm::{AxVmError, VmSnapshot};
-use axvmconfig::{GuestConfig, GuestProfile, VmMemConfig, VmMemMappingType};
+use axvmconfig::{GuestConfig, GuestProfile, GuestRamRequest};
 use serde_json::{Value, json};
 
 use crate::manager::{VmCandidateNotFound, manager};
-
-const GUEST_RAM_FLAGS: usize = 0x7;
 
 struct FormParams {
     id: Option<usize>,
@@ -257,13 +255,8 @@ fn form_config(params: FormParams, rootfs_path: Option<&str>) -> Result<GuestCon
             kernel_load_addr: params.kernel_load_addr,
             cmdline: params.cmdline,
             memory_regions: vec![
-                VmMemConfig {
-                    gpa: params.memory_base,
-                    size: params.memory_bytes,
-                    flags: GUEST_RAM_FLAGS,
-                    map_type: VmMemMappingType::MapAlloc,
-                }
-                .into(),
+                GuestRamRequest::fixed(params.memory_base, params.memory_bytes)
+                    .map_err(|error| error.to_string())?,
             ],
             configured_memory_region_count: 1,
             ..Default::default()

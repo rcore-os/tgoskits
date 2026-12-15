@@ -208,8 +208,6 @@ impl ArchitectureVmPlan for SimpleVmPlan {
 mod tests {
     use std::sync::Arc;
 
-    use axvm_types::{VmMemConfig, VmMemMappingType};
-
     use super::*;
     use crate::{
         AxVmError,
@@ -245,15 +243,7 @@ mod tests {
         let config = AxVMConfig::new(AxVMConfigParams {
             id: 1,
             phys_cpu_ls: PhysCpuList::new(1, None, None),
-            memory_regions: vec![
-                VmMemConfig {
-                    gpa: 0x8000_0000,
-                    size: 0x2000,
-                    flags: 0x7,
-                    map_type: VmMemMappingType::MapIdentical,
-                }
-                .into(),
-            ],
+            memory_regions: vec![axvm_types::GuestRamRequest::fixed(0x8000_0000, 0x2000).unwrap()],
             ..Default::default()
         });
         let nodes = vec![DeviceNodeSpec::virtual_device(

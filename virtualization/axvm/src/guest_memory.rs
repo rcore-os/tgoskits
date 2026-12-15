@@ -64,24 +64,7 @@ impl MemoryRevision {
 }
 
 /// Published guest RAM and the host owner that keeps those bytes valid.
-///
-/// The allocated variant keeps the provider's [`HostRam`] as the only record of
-/// the placement and the owner, so no value is copied into a second one.
-pub(crate) enum RamBacking {
-    /// RAM the host provider allocated for this lease chain.
-    Allocated(HostRam),
-    /// Legacy reserved-mapping claim pinned by the caller of the unsafe
-    /// constructor. It is not authorization evidence for guest RAM and proves
-    /// nothing about the configured range; the named RAM schema and platform
-    /// grant removes this variant.
-    LegacyReserved {
-        physical_start: HostPhysAddr,
-        virtual_start: HostVirtAddr,
-        length: usize,
-        /// Lifetime pin supplied by that caller; retained only for its release.
-        _owner: Box<dyn Send + Sync>,
-    },
-}
+pub(crate) struct RamBacking(HostRam);
 
 impl RamBacking {
     /// Allocates guest RAM through the host provider.
@@ -96,57 +79,17 @@ impl RamBacking {
                 operation: "allocate guest RAM",
             })?;
         crate::arch::current::make_guest_memory_visible(ram.virtual_start(), ram.length());
-        Ok(Arc::new(Self::Allocated(ram)))
+        Ok(Arc::new(Self(ram)))
     }
 
-    /// Retains the legacy reserved-mapping claim of one configured range.
-    ///
-    /// This branch is kept only until the named RAM schema and platform grant
-    /// replaces it. It records what the configuration claimed; it does not make
-    /// that claim trustworthy and never widens the claimed range.
-    ///
-    /// # Safety
-    ///
-    /// `owner` must keep both host starts reachable with CPU access permission
-    /// for `length` bytes until its final strong reference ends, and `length`
-    /// must be exactly the claimed range. This constructor must not be used for
-    /// MMIO or an unreserved host page.
-    pub(crate) unsafe fn legacy_reserved(
-        physical_start: HostPhysAddr,
-        virtual_start: HostVirtAddr,
-        length: usize,
-        owner: Arc<dyn Send + Sync>,
-    ) -> Arc<Self> {
-        Arc::new(Self::LegacyReserved {
-            physical_start,
-            virtual_start,
-            length,
-            _owner: Box::new(owner),
-        })
-    }
-
-    /// Host physical start of the published bytes.
     pub(crate) fn physical_start(&self) -> HostPhysAddr {
-        match self {
-            Self::Allocated(ram) => ram.physical_start(),
-            Self::LegacyReserved { physical_start, .. } => *physical_start,
-        }
+        self.0.physical_start()
     }
-
-    /// Host virtual start of the published bytes.
     pub(crate) fn address(&self) -> HostVirtAddr {
-        match self {
-            Self::Allocated(ram) => ram.virtual_start(),
-            Self::LegacyReserved { virtual_start, .. } => *virtual_start,
-        }
+        self.0.virtual_start()
     }
-
-    /// Published byte length; allocator rounding is not included.
     pub(crate) fn length(&self) -> usize {
-        match self {
-            Self::Allocated(ram) => ram.length(),
-            Self::LegacyReserved { length, .. } => *length,
-        }
+        self.0.length()
     }
 
     /// Physical start of `length` bytes at `offset` inside the published extent.
@@ -314,16 +257,10 @@ impl OwnedRamGrant {
     ///
     /// # Errors
     ///
-    /// Returns an error for a reserved-mapping claim, an empty or misaligned
+    /// Returns an error for an empty or misaligned
     /// guest range, a misaligned host base, or attributes outside readable
     /// writable write-back RAM.
     pub(crate) fn from_lease(lease: MappingLease) -> AxVmResult<Self> {
-        if !matches!(lease.backing.as_ref(), RamBacking::Allocated(_)) {
-            return Err(AxVmError::unsupported(
-                "commit owned guest RAM",
-                "a reserved-mapping claim is not owned RAM",
-            ));
-        }
         let page_size = ax_memory_addr::PAGE_SIZE_4K;
         if lease.range.length == 0
             || !lease.range.start.as_usize().is_multiple_of(page_size)
@@ -737,7 +674,7 @@ impl OwnedDmaRoot {
 
 /// Device DMA authority of one run, minted once from its boot mappings.
 enum DeviceDmaScope {
-    /// The boot RAM is not fully proven owned (for example reserved mappings), so
+    /// The boot RAM is not fully proven owned, so
     /// no per-backing authority can be minted. This profile keeps the behaviour it
     /// had before device authorization existed instead of treating an unowned
     /// claim as a grant, and it is the only shape that skips the check.

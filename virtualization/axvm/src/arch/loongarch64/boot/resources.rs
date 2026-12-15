@@ -76,30 +76,11 @@ fn passthrough_range_is_occupied(
     vm_create_config: &GuestConfig,
 ) -> AxVmResult<bool> {
     for region in &vm_create_config.kernel.memory_regions {
-        let (base, size) = match region.legacy() {
-            // Positional records keep their declared base, including the
-            // informational one of an identity allocation.
-            Some(legacy) => (legacy.gpa, legacy.size),
-            None => {
-                let range = region.allocated_fixed_range().map_err(|overflow| {
-                    ax_err_type!(
-                        InvalidData,
-                        std::format!("LoongArch guest RAM range overflows: {overflow}")
-                    )
-                })?;
-                // An identity placement has no statically known GPA; the target
-                // rejects that shape before this plan runs.
-                let Some((base, end)) = range else {
-                    continue;
-                };
-                (
-                    base as usize,
-                    usize::try_from(end - base).map_err(|_| {
-                        ax_err_type!(InvalidData, "LoongArch guest RAM region exceeds usize")
-                    })?,
-                )
-            }
+        let Some(gpa) = region.fixed_gpa() else {
+            continue;
         };
+        let base = gpa.as_usize();
+        let size = region.size_bytes();
         if ranges_overlap(range.base, range.size, base, size) {
             return Ok(true);
         }

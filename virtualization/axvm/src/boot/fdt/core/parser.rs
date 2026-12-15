@@ -21,10 +21,7 @@ use std::{
     vec::Vec,
 };
 
-use axvmconfig::{
-    GuestConfig, GuestProfile, HostDeviceAssignment, ReservedAddressConfig, VmMemConfig,
-    VmMemMappingType,
-};
+use axvmconfig::{GuestConfig, GuestProfile, HostDeviceAssignment, ReservedAddressConfig};
 use fdt_edit::{Fdt, Node, NodeType, PciRange, PciSpace};
 
 use super::policy::DecodedInterrupt;
@@ -162,12 +159,6 @@ fn is_reserved_memory_path(node_path: &str) -> bool {
     node_path == "/reserved-memory" || node_path.starts_with("/reserved-memory/")
 }
 
-fn overlaps_memory_region(lhs_gpa: usize, lhs_size: usize, rhs: &VmMemConfig) -> bool {
-    let lhs_end = lhs_gpa.saturating_add(lhs_size);
-    let rhs_end = rhs.gpa.saturating_add(rhs.size);
-    lhs_gpa < rhs_end && rhs.gpa < lhs_end
-}
-
 fn align_down_4k(value: usize) -> usize {
     value & !(PAGE_SIZE_4K - 1)
 }
@@ -191,13 +182,6 @@ fn align_reserved_region_4k(gpa: usize, size: usize) -> Option<(usize, usize)> {
     let aligned_size = aligned_end.saturating_sub(aligned_gpa);
 
     (aligned_size > 0).then_some((aligned_gpa, aligned_size))
-}
-
-fn reserved_memory_regions(crate_cfg: &GuestConfig) -> impl Iterator<Item = &VmMemConfig> {
-    crate_cfg
-        .kernel
-        .legacy_memory_regions()
-        .filter(|region| region.map_type == VmMemMappingType::MapReserved)
 }
 
 fn excluded_device_paths(vm_cfg: &AxVMConfig, crate_cfg: &GuestConfig) -> Vec<String> {
@@ -425,38 +409,20 @@ fn should_skip_passthrough_node(
     fdt: &Fdt,
     node_id: usize,
     node: &Node,
-    node_path: &str,
-    reserved_regions: &[VmMemConfig],
+    config: &GuestConfig,
 ) -> bool {
-    if !is_memory_like_compatible(node) {
-        return false;
-    }
-
-    for reg in node_regs(fdt, node_id) {
-        let gpa = reg.address as usize;
-        let size = reg.size.unwrap_or(0) as usize;
-        if size == 0 {
-            continue;
-        }
-
-        if let Some(region) = reserved_regions
-            .iter()
-            .find(|region| overlaps_memory_region(gpa, size, region))
-        {
-            debug!(
-                "Skipping passthrough node {} [{:#x}~{:#x}] because memory-like compatible \
-                 overlaps reserved region [{:#x}~{:#x}]",
-                node_path,
-                gpa,
-                gpa + size,
-                region.gpa,
-                region.gpa + region.size
-            );
-            return true;
-        }
-    }
-
-    false
+    is_memory_like_compatible(node)
+        && node_regs(fdt, node_id).iter().any(|reg| {
+            let start = reg.address as u64;
+            let size = reg.size.unwrap_or(0) as u64;
+            size != 0
+                && config
+                    .kernel
+                    .memory_regions
+                    .iter()
+                    .filter_map(|region| region.fixed_range())
+                    .any(|(base, end)| start < end && base < start.saturating_add(size))
+        })
 }
 
 pub fn parse_reserved_memory_regions(crate_cfg: &GuestConfig, dtb: &[u8]) -> AxVmResult {
@@ -710,7 +676,6 @@ pub fn parse_passthrough_devices_address(
         .into_iter()
         .collect::<BTreeSet<_>>();
     vm_cfg.clear_pass_through_devices();
-    let reserved_regions: Vec<VmMemConfig> = reserved_memory_regions(crate_cfg).cloned().collect();
 
     for node_id in fdt.iter_node_ids() {
         let Some(node) = fdt.node(node_id) else {
@@ -728,7 +693,7 @@ pub fn parse_passthrough_devices_address(
         }
 
         if is_partition_like_node(node, &node_path)
-            || should_skip_passthrough_node(&fdt, node_id, node, &node_path, &reserved_regions)
+            || should_skip_passthrough_node(&fdt, node_id, node, crate_cfg)
         {
             continue;
         }

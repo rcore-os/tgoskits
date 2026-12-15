@@ -306,9 +306,7 @@ fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> AxVmResult<Arc<[FwCfgRamR
     // range that overflows the address width is reported instead of dropped.
     let mut regions = Vec::new();
     for region in &loader.config.kernel.memory_regions {
-        let range = region.allocated_fixed_range().map_err(|overflow| {
-            AxVmError::invalid_config(std::format!("x86 guest RAM range overflows: {overflow}"))
-        })?;
+        let range = region.fixed_range();
         if let Some((base, end)) = range
             && end > base
         {
@@ -411,18 +409,13 @@ fn build_boot_params(
         firmware.direct_acpi.load_gpa() as usize,
         firmware.direct_acpi.bytes().len(),
     ));
-    let ram_ranges = loader
+    for (base, end) in loader
         .config
         .kernel
         .memory_regions
         .iter()
-        .map(|region| {
-            region.allocated_fixed_range().map_err(|overflow| {
-                AxVmError::invalid_config(std::format!("x86 guest RAM range overflows: {overflow}"))
-            })
-        })
-        .collect::<AxVmResult<Vec<_>>>()?;
-    for (base, end) in ram_ranges.into_iter().flatten() {
+        .filter_map(|region| region.fixed_range())
+    {
         builder.add_ram_range(linux::X86LinuxRange::new(
             base as usize,
             usize::try_from(end - base)

@@ -19,10 +19,9 @@ use std::{string::String, sync::Arc, vec::Vec};
 use axdevice::{NullSerialBackendFactory, SerialBackendFactory};
 use axvm_types::InterruptTriggerMode;
 pub use axvm_types::{
-    AddressSpacePolicy, GuestPhysAddr, HostAddressAssignment, HostDeviceAssignment,
-    HostPortAssignment, ReservedAddressConfig, VMBootProtocol, VmMemConfig, VmMemMappingType,
+    AddressSpacePolicy, GuestPhysAddr, GuestRamRequest, HostAddressAssignment,
+    HostDeviceAssignment, HostPortAssignment, ReservedAddressConfig, VMBootProtocol,
 };
-pub use axvmconfig::MemoryRegionConfig;
 use axvmconfig::VirtualDeviceRequest;
 
 use crate::{arch::current::CurrentArch, architecture::MachinePlatform, machine::*};
@@ -96,7 +95,7 @@ pub struct AxVMConfig {
     reserved_address_ranges: Vec<ReservedAddressConfig>,
     pass_through_ports: Vec<HostPortAssignment>,
     address_space_policy: AddressSpacePolicy,
-    memory_regions: Vec<MemoryRegionConfig>,
+    memory_regions: Vec<GuestRamRequest>,
     boot_policy: GuestBootPolicy,
     // Physical interrupt sources forwarded to the guest in passthrough mode.
     passthrough_irq_list: Vec<PassthroughInterrupt>,
@@ -126,7 +125,7 @@ pub struct AxVMConfigParams {
     pub reserved_address_ranges: Vec<ReservedAddressConfig>,
     pub pass_through_ports: Vec<HostPortAssignment>,
     pub address_space_policy: AddressSpacePolicy,
-    pub memory_regions: Vec<MemoryRegionConfig>,
+    pub memory_regions: Vec<GuestRamRequest>,
     pub boot_policy: GuestBootPolicy,
     /// Machine-owned virtual serial resources.
     pub serial_profile: Option<GuestSerialProfile>,
@@ -289,12 +288,12 @@ impl AxVMConfig {
     }
 
     /// Returns configurations related to VM memory regions.
-    pub fn memory_regions(&self) -> &[MemoryRegionConfig] {
+    pub fn memory_regions(&self) -> &[GuestRamRequest] {
         &self.memory_regions
     }
 
     /// Replaces configurations related to VM memory regions.
-    pub fn set_memory_regions(&mut self, memory_regions: Vec<MemoryRegionConfig>) {
+    pub fn set_memory_regions(&mut self, memory_regions: Vec<GuestRamRequest>) {
         self.memory_regions = memory_regions;
     }
 
@@ -560,34 +559,6 @@ mod tests {
     use std::vec;
 
     use super::*;
-
-    fn memory_region(gpa: usize, size: usize, map_type: VmMemMappingType) -> VmMemConfig {
-        VmMemConfig {
-            gpa,
-            size,
-            flags: 0x7,
-            map_type,
-        }
-    }
-
-    #[test]
-    fn set_memory_regions_replaces_stale_snapshot_after_config_enrichment() {
-        let main_memory = memory_region(0x8000_0000, 0x200000, VmMemMappingType::MapIdentical);
-        let reserved_memory = memory_region(0x110000, 0x10000, VmMemMappingType::MapReserved);
-        let mut config = AxVMConfig::default_for_test(1, "linux");
-
-        config.set_memory_regions(vec![main_memory.clone().into()]);
-        assert_eq!(config.memory_regions().len(), 1);
-
-        config.set_memory_regions(vec![main_memory.into(), reserved_memory.into()]);
-
-        let regions = config.memory_regions();
-        assert_eq!(regions.len(), 2);
-        let reserved = regions[1].legacy().expect("reserved stays a legacy record");
-        assert_eq!(reserved.gpa, 0x110000);
-        assert_eq!(reserved.size, 0x10000);
-        assert_eq!(reserved.map_type, VmMemMappingType::MapReserved);
-    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

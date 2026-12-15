@@ -276,24 +276,13 @@ fn boot_file_error(operation: &'static str, file_name: &str, error: anyhow::Erro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axvmconfig::{VmMemConfig, VmMemMappingType};
-
-    fn memory_region(gpa: usize, size: usize, map_type: VmMemMappingType) -> VmMemConfig {
-        VmMemConfig {
-            gpa,
-            size,
-            flags: 0x7,
-            map_type,
-        }
-    }
-
     #[test]
-    fn sync_axvm_config_keeps_fdt_reserved_memory_regions() {
+    fn sync_axvm_config_preserves_all_ram_requests() {
         let mut crate_config = GuestConfig::default();
         crate_config
             .kernel
             .memory_regions
-            .push(memory_region(0x8000_0000, 0x200000, VmMemMappingType::MapIdentical).into());
+            .push(GuestRamRequest::fixed(0x8000_0000, 0x200000).unwrap());
         let mut vm_config = build_axvm_config(
             &crate_config,
             &alloc::sync::Arc::new(axvm::IvshmemLinkRegistry::new(
@@ -305,16 +294,13 @@ mod tests {
         crate_config
             .kernel
             .memory_regions
-            .push(memory_region(0x110000, 0x10000, VmMemMappingType::MapReserved).into());
+            .push(GuestRamRequest::fixed(0x110000, 0x10000).unwrap());
         assert_eq!(vm_config.memory_regions().len(), 1);
 
         sync_axvm_config_from_crate_config(&mut vm_config, &crate_config);
 
         let regions = vm_config.memory_regions();
         assert_eq!(regions.len(), 2);
-        let reserved = regions[1].legacy().expect("reserved stays a legacy record");
-        assert_eq!(reserved.gpa, 0x110000);
-        assert_eq!(reserved.size, 0x10000);
-        assert_eq!(reserved.map_type, VmMemMappingType::MapReserved);
+        assert_eq!(regions, crate_config.kernel.memory_regions);
     }
 }

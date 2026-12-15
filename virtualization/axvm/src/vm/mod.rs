@@ -17,7 +17,7 @@ use crate::{
     boot::GuestBootDescription,
     config::{AxVMConfig, PhysCpuList},
     guest_memory::{GuestRange, MappingLease, RamBacking},
-    host::{HostMemory, default_host, traits::HostRamRequest},
+    host::traits::HostRamRequest,
     layout::VmAddressLayout,
     vcpu::AxVCpu,
 };
@@ -332,45 +332,6 @@ impl AxVM {
         drop(self.fw_cfg_payload.clear());
     }
 
-    pub(crate) fn alloc_memory_region(
-        &mut self,
-        layout: Layout,
-        guest: Option<GuestPhysAddr>,
-    ) -> AxVmResult {
-        let pages = NonZeroUsize::new(layout.size() / PAGE_SIZE_4K)
-            .filter(|_| layout.size().is_multiple_of(PAGE_SIZE_4K))
-            .ok_or_else(|| ax_err_type!(InvalidInput, "guest RAM size must be a page multiple"))?;
-        // The provider places and owns the block; this request only states the
-        // size and the alignment the configured region needs.
-        let alignment = layout.align().max(PAGE_SIZE_4K);
-        let request = HostRamRequest::new(pages, alignment, alignment, None)?;
-        let backing = RamBacking::allocate(request)?;
-        let host = backing.physical_start();
-        let guest = guest.unwrap_or_else(|| host.as_usize().into());
-        let flags =
-            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE | MappingFlags::USER;
-        let lease = MappingLease::new(
-            GuestRange::new(guest, layout.size())?,
-            flags,
-            backing.clone(),
-            0,
-        )?;
-        self.resources
-            .address_space
-            .lock_irqsave()
-            .map_linear(guest, lease.host, layout.size(), flags)
-            .map_err(|error| AxVmError::from_addrspace("map allocated guest RAM", error))?;
-        self.resources.memory_regions.push(VMMemoryRegion {
-            gpa: guest,
-            hva: backing.address(),
-            hpa: lease.host,
-            layout,
-            needs_dealloc: true,
-        });
-        self.resources.memory_leases.push(lease);
-        Ok(())
-    }
-
     /// Allocates and maps one named guest RAM region.
     ///
     /// The named schema separates where the bytes come from from where the
@@ -400,7 +361,9 @@ impl AxVM {
         let alignment = constraints.alignment().max(PAGE_SIZE_4K);
         let host_request =
             HostRamRequest::new(pages, alignment, alignment, constraints.physical_range())?;
-        let backing = RamBacking::allocate(host_request)?;
+        let backing = RamBacking::allocate(host_request).inspect_err(|error| {
+            error!("guest RAM allocation failed: {host_request:?}: {error}");
+        })?;
         let host = backing.physical_start();
         let guest = match request.placement() {
             GuestPlacement::Fixed(gpa) => gpa,
@@ -440,50 +403,13 @@ impl AxVM {
         Ok(())
     }
 
-    pub(crate) fn map_reserved_memory_region(
-        &mut self,
-        layout: Layout,
-        guest: Option<GuestPhysAddr>,
-        flags: MappingFlags,
-    ) -> AxVmResult {
-        let guest =
-            guest.ok_or_else(|| ax_err_type!(InvalidInput, "reserved memory GPA is required"))?;
-        let host = HostPhysAddr::from(guest.as_usize());
-        crate::host::arceos::exclude_allocator_ram(host.as_usize(), layout.size())?;
-        let virtual_address = default_host().phys_to_virt(host);
-        // SAFETY: both starts describe the same configured range, which this
-        // legacy branch still takes from the MapReserved configuration contract
-        // for RAM excluded from the host allocator: `host` is the configured
-        // guest address and `virtual_address` its host direct view, `size` is the
-        // configured region length, and `ReservedRam` pins that claim as the
-        // caller's lifetime owner. This proves neither ownership nor
-        // authorization for guest RAM, does not widen the claimed range, and
-        // updates of passthrough resources still require a separate DMA quiet
-        // proof; the named RAM schema and platform grant removes this branch.
-        let backing = unsafe {
-            RamBacking::legacy_reserved(host, virtual_address, layout.size(), Arc::new(ReservedRam))
-        };
-        let flags = flags | MappingFlags::USER;
-        let lease = MappingLease::new(GuestRange::new(guest, layout.size())?, flags, backing, 0)?;
-        self.resources
-            .address_space
-            .lock_irqsave()
-            .map_linear(guest, host, layout.size(), flags)
-            .map_err(|error| AxVmError::from_addrspace("map reserved guest RAM", error))?;
-        self.resources.memory_regions.push(VMMemoryRegion {
-            gpa: guest,
-            hva: virtual_address,
-            hpa: host,
-            layout,
-            needs_dealloc: false,
-        });
-        self.resources.memory_leases.push(lease);
-        Ok(())
-    }
-
     pub(crate) fn prepare_memory_layout(&mut self) -> AxVmResult<PreparedMemoryLayout> {
-        let configs = self.config.memory_regions().to_vec();
-        let layout = memory::MemoryLayoutBuilder::new(self, &configs).prepare()?;
+        if self.resources.memory_regions.is_empty() {
+            for request in self.config.memory_regions().to_vec() {
+                self.allocate_ram_request(&request)?;
+            }
+        }
+        let layout = PreparedMemoryLayout::new(self.memory_regions())?;
         let main = layout.main_memory();
         boot::BootImagePlan::new(main.gpa, main.is_identical()).apply_to_config(&mut self.config);
         Ok(layout)
@@ -574,12 +500,6 @@ struct RamExtent {
     source: usize,
     count: usize,
 }
-
-/// Placeholder lifetime owner of the legacy reserved-memory branch.
-///
-/// It carries no allocation and proves nothing about the configured range. The
-/// named RAM schema and platform grant replaces this branch.
-struct ReservedRam;
 
 // The copy preflight needs real host-provided RAM leases, which only the same
 // boundary that serves `HostRam` can allocate.
@@ -714,27 +634,5 @@ mod tests {
             .expect("fully covered removal");
         assert!(next.grants().is_empty());
         assert_eq!(next.revision(), memory_revision(2));
-    }
-
-    #[test]
-    fn committed_ram_rejects_a_lease_that_owns_no_pages() {
-        // A reserved-mapping claim keeps a configured range alive but owns nothing,
-        // so it can never become an installable grant.
-        let reserved = unsafe {
-            let backing = RamBacking::legacy_reserved(
-                HostPhysAddr::from(BASE),
-                default_host().phys_to_virt(HostPhysAddr::from(BASE)),
-                PAGE,
-                std::sync::Arc::new(ReservedRam),
-            );
-            MappingLease::new(
-                GuestRange::new(GuestPhysAddr::from(BASE), PAGE).expect("range"),
-                writable(),
-                backing,
-                0,
-            )
-            .expect("reserved claim lease")
-        };
-        assert!(CommittedRam::from_leases(memory_revision(1), &[reserved]).is_err());
     }
 }

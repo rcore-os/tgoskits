@@ -10,11 +10,7 @@ pub(super) fn guest_low_memory_size(config: &AxVMConfig) -> AxVmResult<u64> {
     // identity regions are not low RAM, and identity is rejected for this target
     // before the plan runs.
     for region in config.memory_regions() {
-        let range = region.allocated_fixed_range().map_err(|overflow| {
-            crate::AxVmError::invalid_config(std::format!(
-                "x86 guest RAM range overflows: {overflow}"
-            ))
-        })?;
+        let range = region.fixed_range();
         if let Some((0, end)) = range {
             return Ok(end);
         }

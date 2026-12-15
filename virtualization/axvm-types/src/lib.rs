@@ -586,32 +586,6 @@ pub enum AddressSpacePolicy {
     Passthrough,
 }
 
-/// The type of memory mapping used for VM memory regions.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[repr(u8)]
-pub enum VmMemMappingType {
-    /// The memory region is allocated by the VM monitor.
-    #[default]
-    MapAlloc     = 0,
-    /// The memory region is identical to the host physical memory region.
-    MapIdentical = 1,
-    /// The memory region is reserved memory for the guest OS.
-    MapReserved  = 2,
-}
-
-/// Configuration for a virtual machine memory region.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct VmMemConfig {
-    /// The start address of the memory region in GPA (Guest Physical Address).
-    pub gpa: usize,
-    /// The size of the memory region in bytes.
-    pub size: usize,
-    /// The mappings flags of the memory region.
-    pub flags: usize,
-    /// The type of memory mapping.
-    pub map_type: VmMemMappingType,
-}
-
 /// Identifier of one named RAM region a platform owner can assign.
 ///
 /// The name carries no address and proves nothing by itself: a platform
@@ -759,6 +733,24 @@ pub struct GuestRamRequest {
 }
 
 impl GuestRamRequest {
+    /// Requests ordinary read/write/execute RAM at a fixed guest address.
+    pub fn fixed(gpa: usize, size: usize) -> Result<Self, GuestRamRequestError> {
+        Self::try_new(
+            NonZeroUsize::new(size).ok_or(GuestRamRequestError::EmptyRegion)?,
+            RamSource::Allocate {
+                constraints: PageConstraints::new(0x20_0000, None),
+            },
+            GuestPlacement::Fixed(gpa.into()),
+            GuestPermissions::default(),
+        )
+    }
+
+    /// Returns a fixed guest interval. Construction already checked its end.
+    pub fn fixed_range(&self) -> Option<(u64, u64)> {
+        let start = self.fixed_gpa()?.as_usize();
+        Some((start as u64, (start + self.size_bytes()) as u64))
+    }
+
     /// Validates and builds one guest RAM request.
     ///
     /// An allocation must name a page alignment and a non-empty half-open range
@@ -861,6 +853,8 @@ impl GuestRamRequest {
 /// Rejection reason of one guest RAM request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestRamRequestError {
+    /// The region contains no bytes.
+    EmptyRegion,
     /// Allocation alignment is zero.
     ZeroAlignment,
     /// Allocation alignment is not a power of two.
@@ -884,6 +878,7 @@ pub enum GuestRamRequestError {
 impl core::fmt::Display for GuestRamRequestError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
         let text = match self {
+            Self::EmptyRegion => "guest RAM size must be non-zero",
             Self::ZeroAlignment => "guest RAM alignment must not be zero",
             Self::AlignmentNotPowerOfTwo => "guest RAM alignment must be a power of two",
             Self::AlignmentBelowPage => "guest RAM alignment must cover at least one base page",

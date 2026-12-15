@@ -28,7 +28,7 @@ entry_point = 0xdeadbeef
 kernel_path = "guest.bin"
 kernel_load_addr = 0xdeadbeef
 memory_regions = [
-    [0x8000_0000, 0x8000_0000, 0x7, 1],
+    { size = 0x8000_0000, placement = "identity" },
 ]
 
 [devices]
@@ -54,11 +54,8 @@ fn parses_structured_guest_config() {
     assert_eq!(config.kernel.entry_point, 0xdeadbeef);
     assert_eq!(config.kernel.configured_memory_region_count, 1);
     assert_eq!(
-        config.kernel.memory_regions[0]
-            .legacy()
-            .expect("positional record")
-            .map_type,
-        VmMemMappingType::MapIdentical
+        config.kernel.memory_regions[0].placement(),
+        GuestPlacement::Identity
     );
 
     assert_eq!(
@@ -430,9 +427,9 @@ memory_regions = [
 }
 
 #[test]
-fn named_and_positional_records_share_one_ordered_list() {
+fn ram_requests_preserve_declaration_order_and_placement() {
     let text = config_with_memory_regions(
-        r#"    [0xb000_0000, 0x1000_0000, 0x7, 2],
+        r#"    { gpa = 0xb000_0000, size = 0x1000_0000 },
     { gpa = 0x4000_0000, size = 0x20_0000, physical_range = [0x4000_0000, 0x4020_0000] },
     { size = 0x2000_0000, placement = "identity" },"#,
     );
@@ -441,15 +438,11 @@ fn named_and_positional_records_share_one_ordered_list() {
     assert_eq!(config.kernel.memory_regions.len(), 3);
     assert_eq!(config.kernel.configured_memory_region_count, 3);
 
-    let legacy = config.kernel.memory_regions[0]
-        .legacy()
-        .expect("first entry stays positional");
-    assert_eq!(legacy.gpa, 0xb000_0000);
-    assert_eq!(legacy.map_type, VmMemMappingType::MapReserved);
-
-    let named = config.kernel.memory_regions[1]
-        .named()
-        .expect("second entry is named");
+    assert_eq!(
+        config.kernel.memory_regions[0].fixed_range(),
+        Some((0xb000_0000, 0xc000_0000))
+    );
+    let named = &config.kernel.memory_regions[1];
     assert_eq!(
         named.fixed_gpa().map(|gpa| gpa.as_usize()),
         Some(0x4000_0000)
@@ -470,9 +463,7 @@ fn named_and_positional_records_share_one_ordered_list() {
         named.permissions().read() && named.permissions().write() && named.permissions().execute()
     );
 
-    let identity = config.kernel.memory_regions[2]
-        .named()
-        .expect("third entry is named");
+    let identity = &config.kernel.memory_regions[2];
     assert_eq!(identity.placement(), GuestPlacement::Identity);
     assert!(identity.fixed_gpa().is_none());
     match identity.source() {
@@ -543,89 +534,15 @@ fn named_record_round_trips_through_serialization() {
 }
 
 #[test]
-fn classic_and_named_records_describe_the_same_allocated_region() {
-    let classic = config_with_memory_regions("    [0x8000_0000, 0x4000_0000, 0x7, 0],");
-    let named = config_with_memory_regions("    { gpa = 0x8000_0000, size = 0x4000_0000 },");
-
-    let classic = GuestConfig::from_toml(&classic).unwrap();
-    let named = GuestConfig::from_toml(&named).unwrap();
-
-    let classic_region = &classic.kernel.memory_regions[0];
-    let named_region = &named.kernel.memory_regions[0];
+fn rejects_invalid_ram_layouts_before_device_planning() {
+    for record in [
+        "[0x8000_0000, 0x1000, 7, 0]",
+        "{ gpa = 0x8000_0000, size = 0 }",
+    ] {
+        assert!(GuestConfig::from_toml(&config_with_memory_regions(record)).is_err());
+    }
     assert_eq!(
-        classic_region.ram_kind(),
-        Some(GuestRamKind::AllocatedFixed)
-    );
-    assert_eq!(named_region.ram_kind(), classic_region.ram_kind());
-    assert_eq!(
-        named_region.allocated_fixed_range(),
-        classic_region.allocated_fixed_range()
-    );
-    assert_eq!(
-        named_region.allocated_fixed_range(),
-        Ok(Some((0x8000_0000, 0xc000_0000)))
-    );
-}
-
-#[test]
-fn ram_kind_distinguishes_reserved_and_identity_records() {
-    let text = config_with_memory_regions(
-        r#"    [0xb000_0000, 0x1000_0000, 0x7, 2],
-    [0x0, 0x2000_0000, 0x7, 1],
-    { size = 0x2000_0000, placement = "identity" },"#,
-    );
-    let config = GuestConfig::from_toml(&text).unwrap();
-    let kinds = config
-        .kernel
-        .memory_regions
-        .iter()
-        .map(MemoryRegionConfig::ram_kind)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        kinds,
-        vec![
-            Some(GuestRamKind::Reserved),
-            Some(GuestRamKind::AllocatedIdentity),
-            Some(GuestRamKind::AllocatedIdentity),
-        ]
-    );
-    assert_eq!(
-        config.kernel.memory_regions[0].allocated_fixed_range(),
-        Ok(None)
-    );
-}
-
-#[test]
-fn overflowing_configured_range_is_reported_instead_of_wrapping() {
-    let mut config = GuestConfig::default();
-    config.kernel.memory_regions.push(
-        VmMemConfig {
-            gpa: usize::MAX - 0x1000,
-            size: 0x2000,
-            flags: 0x7,
-            map_type: VmMemMappingType::MapAlloc,
-        }
-        .into(),
-    );
-    let region = &config.kernel.memory_regions[0];
-    assert!(
-        matches!(region.configured_range(), Err(GuestRamRangeOverflow { .. })),
-        "a wrapped configured range must be a typed error"
-    );
-    assert!(matches!(
-        region.allocated_fixed_range(),
-        Err(GuestRamRangeOverflow { .. })
-    ));
-
-    // An identity entry has no statically known range, which is not an error.
-    let identity = config_with_memory_regions("    { size = 0x2000, placement = \"identity\" },");
-    let identity = GuestConfig::from_toml(&identity).unwrap();
-    assert_eq!(
-        identity.kernel.memory_regions[0].configured_range(),
-        Ok(None)
-    );
-    assert_eq!(
-        identity.kernel.memory_regions[0].allocated_fixed_range(),
-        Ok(None)
+        GuestRamRequest::fixed(usize::MAX - 0x1000, 0x2000),
+        Err(GuestRamRequestError::FixedAddressOverflow)
     );
 }
