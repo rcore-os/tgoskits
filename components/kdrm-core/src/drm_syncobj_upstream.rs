@@ -32,11 +32,6 @@ use drm_kapi::{
     usercopy::{copy_from_user, copy_to_user},
     wait::{add_wait_queue, init_waitqueue_head, remove_wait_queue, wake_up_all},
 };
-#[cfg(test)]
-use linux_drm_uapi::{
-    uapi_drm_consts::DRM_SYNCOBJ_CREATE_SIGNALED,
-    uapi_drm_types::{DrmSyncobjCreate, DrmSyncobjDestroy},
-};
 
 use crate::{
     drm_crtc_upstream::DmaFenceOps,
@@ -1495,69 +1490,6 @@ unsafe fn feature(dev: *mut DrmDevice, flag: u32) -> bool {
     !dev.is_null() && unsafe { (*dev).driver_features & flag != 0 }
 }
 
-/// Hosted lifecycle tests exercise the same handle-table operation as Starry.
-#[cfg(test)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned, readable and writable `DrmSyncobjCreate` structure.
-/// - `file` must point to a live `DrmFile` associated with the calling process.
-unsafe fn drm_syncobj_create_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjCreate buffer.
-    let args = unsafe { &mut *data.cast::<DrmSyncobjCreate>() };
-    if args.flags & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
-        return -EINVAL;
-    }
-    // SAFETY: The test retains the live session throughout this operation.
-    match unsafe { create_syncobj_handle(file, args.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0) } {
-        Ok(handle) => {
-            args.handle = handle;
-            0
-        }
-        Err(error) => error,
-    }
-}
-
-/// Hosted lifecycle tests exercise the same handle-table operation as Starry.
-#[cfg(test)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned `DrmSyncobjDestroy` structure.
-/// - `file` must point to a live `DrmFile`.
-unsafe fn drm_syncobj_destroy_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjDestroy buffer.
-    let args = unsafe { &*data.cast::<DrmSyncobjDestroy>() };
-    if args.pad != 0 {
-        return -EINVAL;
-    }
-    // SAFETY: The test retains the live session throughout this operation.
-    match unsafe { destroy_syncobj_handle(file, args.handle) } {
-        Ok(()) => 0,
-        Err(error) => error,
-    }
-}
-
 /// Linux `drm_syncobj_handle_to_fd_ioctl()`.
 #[unsafe(no_mangle)]
 /// # Safety
@@ -2211,16 +2143,8 @@ mod tests {
             let file = drm_file_alloc((*dev).primary);
             assert!(!file.is_null());
 
-            let mut create = DrmSyncobjCreate {
-                handle: 0,
-                flags: 0,
-            };
-            assert_eq!(
-                drm_syncobj_create_ioctl(dev, (&mut create as *mut DrmSyncobjCreate).cast(), file,),
-                0
-            );
+            let handle = create_syncobj_handle(file, false).unwrap();
 
-            let handle = create.handle;
             let point = 17u64;
             let mut wait = DrmSyncobjTimelineWait {
                 handles: (&handle as *const u32) as u64,
@@ -2289,15 +2213,7 @@ mod tests {
             );
             assert_eq!(queried_point, point);
 
-            let mut destroy = DrmSyncobjDestroy { handle, pad: 0 };
-            assert_eq!(
-                drm_syncobj_destroy_ioctl(
-                    dev,
-                    (&mut destroy as *mut DrmSyncobjDestroy).cast(),
-                    file,
-                ),
-                0
-            );
+            destroy_syncobj_handle(file, handle).unwrap();
             drm_file_free(file);
             drm_dev_put(dev);
         }
@@ -2317,18 +2233,11 @@ mod tests {
             let file3 = drm_file_alloc((*dev).primary);
             assert!(!file1.is_null() && !file2.is_null() && !file3.is_null());
 
-            let mut create = DrmSyncobjCreate {
-                handle: 0,
-                flags: 0,
-            };
-            assert_eq!(
-                drm_syncobj_create_ioctl(dev, (&mut create as *mut DrmSyncobjCreate).cast(), file1),
-                0
-            );
-            let original = lookup_syncobj(file1, create.handle).unwrap();
+            let handle = create_syncobj_handle(file1, false).unwrap();
+            let original = lookup_syncobj(file1, handle).unwrap();
 
             let mut export = DrmSyncobjHandle {
-                handle: create.handle,
+                handle,
                 flags: 0,
                 fd: -1,
                 pad: 0,
@@ -2351,18 +2260,7 @@ mod tests {
 
             // Destroying the source handle must not invalidate the exported
             // descriptor: it retains an independent syncobj reference.
-            let mut destroy = DrmSyncobjDestroy {
-                handle: create.handle,
-                pad: 0,
-            };
-            assert_eq!(
-                drm_syncobj_destroy_ioctl(
-                    dev,
-                    (&mut destroy as *mut DrmSyncobjDestroy).cast(),
-                    file1,
-                ),
-                0
-            );
+            destroy_syncobj_handle(file1, handle).unwrap();
             let mut import_again = DrmSyncobjHandle {
                 handle: 0,
                 flags: 0,
@@ -2395,15 +2293,7 @@ mod tests {
             drop(original);
 
             for (file, handle) in [(file2, import.handle), (file3, import_again.handle)] {
-                let mut destroy = DrmSyncobjDestroy { handle, pad: 0 };
-                assert_eq!(
-                    drm_syncobj_destroy_ioctl(
-                        dev,
-                        (&mut destroy as *mut DrmSyncobjDestroy).cast(),
-                        file,
-                    ),
-                    0
-                );
+                destroy_syncobj_handle(file, handle).unwrap();
             }
             drm_file_free(file3);
             drm_file_free(file2);
@@ -2423,17 +2313,10 @@ mod tests {
         unsafe {
             let file = drm_file_alloc((*dev).primary);
             assert!(!file.is_null());
-            let mut create = DrmSyncobjCreate {
-                handle: 0,
-                flags: 0,
-            };
-            assert_eq!(
-                drm_syncobj_create_ioctl(dev, (&mut create as *mut DrmSyncobjCreate).cast(), file),
-                0
-            );
+            let handle = create_syncobj_handle(file, false).unwrap();
 
             let mut invalid_handle = DrmSyncobjHandle {
-                handle: create.handle + 10,
+                handle: handle + 10,
                 flags: 0,
                 fd: -1,
                 pad: 0,
@@ -2445,7 +2328,7 @@ mod tests {
             );
 
             let mut bad_flags = DrmSyncobjHandle {
-                handle: create.handle,
+                handle,
                 flags: 1 << 31,
                 fd: -1,
                 pad: 0,
@@ -2453,7 +2336,7 @@ mod tests {
             };
             assert_eq!(syncobj_handle_ioctl(dev, file, &mut bad_flags), -EINVAL);
             let mut bad_pad = DrmSyncobjHandle {
-                handle: create.handle,
+                handle,
                 flags: 0,
                 fd: -1,
                 pad: 1,
@@ -2482,7 +2365,7 @@ mod tests {
             test_file_ops::close_fd(plain_fd);
 
             let mut point_without_timeline = DrmSyncobjHandle {
-                handle: create.handle,
+                handle,
                 flags: 0,
                 fd: -1,
                 pad: 0,
@@ -2496,7 +2379,7 @@ mod tests {
             let put_count = test_file_ops::put_unused_count();
             test_file_ops::fail_next_fd(-ENODEV);
             let mut no_descriptor = DrmSyncobjHandle {
-                handle: create.handle,
+                handle,
                 flags: 0,
                 fd: -1,
                 pad: 0,
@@ -2507,7 +2390,7 @@ mod tests {
 
             test_file_ops::fail_next_anon_inode(-ENOMEM);
             let mut no_file = DrmSyncobjHandle {
-                handle: create.handle,
+                handle,
                 flags: 0,
                 fd: -1,
                 pad: 0,
@@ -2516,18 +2399,7 @@ mod tests {
             assert_eq!(syncobj_handle_ioctl(dev, file, &mut no_file), -ENOMEM);
             assert_eq!(test_file_ops::put_unused_count(), put_count + 1);
 
-            let mut destroy = DrmSyncobjDestroy {
-                handle: create.handle,
-                pad: 0,
-            };
-            assert_eq!(
-                drm_syncobj_destroy_ioctl(
-                    dev,
-                    (&mut destroy as *mut DrmSyncobjDestroy).cast(),
-                    file,
-                ),
-                0
-            );
+            destroy_syncobj_handle(file, handle).unwrap();
             drm_file_free(file);
             drm_dev_put(dev);
         }
