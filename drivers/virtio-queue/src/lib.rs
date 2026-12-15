@@ -478,7 +478,9 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         let mut head = Buffer::new(table_addr, buffers.len() * DESCRIPTOR_SIZE, false)?;
         head.flags = 4; // VIRTQ_DESC_F_INDIRECT
         for (i, (entry, buffer)) in table
-            .chunks_exact_mut(DESCRIPTOR_SIZE)
+            .as_chunks_mut::<DESCRIPTOR_SIZE>()
+            .0
+            .iter_mut()
             .zip(buffers)
             .enumerate()
         {
