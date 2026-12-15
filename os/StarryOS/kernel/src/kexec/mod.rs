@@ -706,10 +706,13 @@ mod tests {
         boot_info.image = PhysicalRange::new(0x1000, 0x1000);
         boot_info.entry = boot_info.image.start;
         boot_info.fdt = PhysicalRange::new(0x2000, 0x1000);
+        // The lower Free region fragments under the reclaim overlays; the
+        // second region stays above the receiver's 8 MiB boot-allocation floor.
         for (start, len, kind) in [
             (0x1000, 0x1000, map_kind::KIMAGE),
             (0x2000, 0x1000, map_kind::RESERVED),
             (0x3000, 0x100000, map_kind::FREE),
+            (0x200000, 0x1000000, map_kind::FREE),
         ] {
             boot_info
                 .push_map(MapEntry {
