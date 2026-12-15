@@ -114,11 +114,15 @@ static void test_native_resident_ext4(void)
     if (child == 0) {
         execl("/sbin/mkfs.ext4", "mkfs.ext4", "-q", "-F", "-b", "4096",
               "-I", "256", "-O", "none,filetype,extent", image_path, (char *)NULL);
+        perror("exec /sbin/mkfs.ext4");
         _exit(127);
     }
     int status;
-    require(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-                WEXITSTATUS(status) == 0, "format native tmpfs ext4 image");
+    require(waitpid(child, &status, 0) == child, "wait for mkfs.ext4");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: mkfs.ext4 wait status %#x\n", status);
+        exit(EXIT_FAILURE);
+    }
     require(mknod(block_path, S_IFBLK | 0600, makedev(7, 14)) == 0,
             "create ext4 loop block inode");
     int loop = open(block_path, O_RDWR | O_CLOEXEC);
