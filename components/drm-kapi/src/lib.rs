@@ -34,4 +34,3 @@ pub mod types;
 pub mod usercopy;
 pub mod wait;
 pub mod workqueue;
-pub mod ww_mutex;

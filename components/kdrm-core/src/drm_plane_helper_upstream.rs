@@ -14,7 +14,7 @@ use core::mem::{size_of, zeroed};
 use drm_kapi::{
     assert::warn_on,
     config::{EINVAL, ENOMEM, GFP_KERNEL},
-    ww_mutex::ww_mutex_is_locked,
+    mutex::mutex_is_locked,
 };
 
 use crate::{
@@ -56,8 +56,8 @@ fn drm_rect_height(r: &DrmRect) -> i32 {
 unsafe fn drm_modeset_is_locked(lock: *mut crate::drm_modeset_lock_types::DrmModesetLock) -> bool {
     // SAFETY: `lock` is non-null, aligned, and points to an initialized `DrmModesetLock`.
     // Computing `core::ptr::addr_of_mut!((*lock).mutex)` yields a valid pointer to the embedded
-    // `WwMutex`, which `ww_mutex_is_locked` inspects without modifying or moving it.
-    unsafe { ww_mutex_is_locked(core::ptr::addr_of_mut!((*lock).mutex)) }
+    // `Mutex`, which `mutex_is_locked` inspects without modifying or moving it.
+    unsafe { mutex_is_locked(core::ptr::addr_of_mut!((*lock).mutex)) }
 }
 
 /// Counts the connectors that currently feed `crtc`, copying up to

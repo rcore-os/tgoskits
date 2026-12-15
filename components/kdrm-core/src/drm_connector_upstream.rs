@@ -17,7 +17,7 @@ use drm_kapi::{
     locks::{spin_lock_irq, spin_lock_irqsave, spin_unlock_irq, spin_unlock_irqrestore},
     memory::kfree,
     mutex::mutex_init,
-    types::{ListHead, Mutex},
+    types::ListHead,
     usercopy::copy_to_user,
     workqueue::WorkItem,
 };
@@ -495,22 +495,9 @@ pub unsafe extern "C" fn drm_connector_cleanup(connector: *mut DrmConnector) {
             atomic_destroy_state(connector, (*connector).state);
         }
 
-        mutex_destroy_c(core::ptr::addr_of_mut!((*connector).mutex));
-
         core::ptr::write_bytes(connector.cast::<u8>(), 0, size_of::<DrmConnector>());
 
         // drm_sysfs_hotplug_event(dev) when registered: sysfs is not built.
-    }
-}
-
-/// `mutex_destroy()` on a raw mutex pointer.
-/// # Safety
-///
-/// `lock` must point to an initialized `Mutex` being destroyed.
-unsafe fn mutex_destroy_c(lock: *mut Mutex) {
-    // SAFETY: `lock` points to an initialized `Mutex`; finalize it.
-    unsafe {
-        drm_kapi::mutex::mutex_destroy(&mut *lock);
     }
 }
 

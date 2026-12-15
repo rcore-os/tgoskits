@@ -74,8 +74,7 @@ use crate::{
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_modeset_lock_upstream::{
         drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
-        drm_modeset_drop_locks, drm_modeset_lock_all, drm_modeset_lock_all_ctx,
-        drm_modeset_unlock_all,
+        drm_modeset_drop_locks, drm_modeset_lock_all_ctx, with_modeset_lock_all,
     },
     drm_plane_types::DrmPlane,
     uapi_drm_consts::*,
@@ -1458,9 +1457,20 @@ unsafe fn legacy_remove_fb(fb: *mut DrmFramebuffer) {
     // SAFETY: `fb` is valid; read its device pointer.
     let dev = unsafe { (*fb).dev };
 
-    // SAFETY: Acquire legacy modeset lock across all CRTCs and planes.
-    unsafe { drm_modeset_lock_all(dev) };
+    // SAFETY: The retained framebuffer keeps its device alive for the
+    // entire transaction. No display state changes before acquisition.
+    let result = unsafe {
+        with_modeset_lock_all(dev, 0, |_| {
+            legacy_remove_locked(dev, fb);
+            0
+        })
+    };
+    warn_on(result != 0);
+}
 
+/// # Safety
+/// The caller holds every modeset lock on this framebuffer's device.
+unsafe fn legacy_remove_locked(dev: *mut DrmDevice, fb: *mut DrmFramebuffer) {
     // SAFETY: `dev` is valid; get pointer to `crtc_list`.
     let head = unsafe { core::ptr::addr_of_mut!((*dev).mode_config.crtc_list) };
     // SAFETY: Read first link in `crtc_list`.
@@ -1511,9 +1521,6 @@ unsafe fn legacy_remove_fb(fb: *mut DrmFramebuffer) {
             unsafe { drm_plane_force_disable(plane) };
         }
     }
-
-    // SAFETY: Unlock legacy modeset lock.
-    unsafe { drm_modeset_unlock_all(dev) };
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_remove()

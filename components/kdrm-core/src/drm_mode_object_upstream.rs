@@ -9,12 +9,6 @@ use core::{
     mem::{MaybeUninit, offset_of, size_of},
 };
 
-/// Mutex entry points for the B1a batch.
-///
-/// Production builds use the kapi mutexes unchanged. Host tests run without a
-/// blocking task context (kapi asserts one in `mutex_lock`), so under
-/// `cfg(test)` these are no-op shims; the test binary runs single-threaded.
-#[cfg(not(test))]
 pub(crate) use drm_kapi::mutex::{mutex_lock, mutex_unlock};
 use drm_kapi::{
     assert::warn_on,
@@ -51,22 +45,6 @@ use crate::{
     },
     uapi_drm_mode_types::{DrmModeObjGetProperties, DrmModeObjSetProperty},
 };
-
-/// `mutex_lock()`: host-test shim (see the module comment above).
-///
-/// # Safety
-///
-/// In test shims this is a no-op; caller must ensure lock ownership rules are respected in non-test configurations.
-#[cfg(test)]
-pub(crate) unsafe fn mutex_lock<M: drm_kapi::mutex::MutexPointer>(_mutex: M) {}
-
-/// `mutex_unlock()`: host-test shim (see the module comment above).
-///
-/// # Safety
-///
-/// In test shims this is a no-op; caller must ensure lock ownership rules are respected in non-test configurations.
-#[cfg(test)]
-pub(crate) unsafe fn mutex_unlock<M: drm_kapi::mutex::MutexPointer>(_mutex: M) {}
 
 /// `DRM_OBJECT_MAX_PROPERTY` (include/drm/drm_mode_object.h).
 pub const DRM_OBJECT_MAX_PROPERTY: i32 = 64;
@@ -889,6 +867,7 @@ mod tests {
 
     #[test]
     fn object_ids_allocate_lookup_and_unregister() {
+        crate::test_support::init_runtime();
         let mut t = TestDrm::new(DRIVER_MODESET);
         t.init_registry();
         let dev = t.ptr();
@@ -919,6 +898,7 @@ mod tests {
 
     #[test]
     fn two_objects_get_distinct_ids() {
+        crate::test_support::init_runtime();
         let mut t = TestDrm::new(DRIVER_MODESET);
         t.init_registry();
         let dev = t.ptr();
@@ -944,6 +924,7 @@ mod tests {
 
     #[test]
     fn refcounted_object_runs_free_callback_on_last_put() {
+        crate::test_support::init_runtime();
         let mut t = TestDrm::new(DRIVER_MODESET);
         t.init_registry();
         let dev = t.ptr();
@@ -969,6 +950,7 @@ mod tests {
 
     #[test]
     fn attached_property_values_get_and_set() {
+        crate::test_support::init_runtime();
         let mut t = TestDrm::new(DRIVER_MODESET);
         t.init_registry();
         let dev = t.ptr();
@@ -1006,6 +988,7 @@ mod tests {
 
     #[test]
     fn lease_required_only_for_crtc_connector_plane() {
+        crate::test_support::init_runtime();
         assert!(drm_mode_object_lease_required(DRM_MODE_OBJECT_CRTC));
         assert!(!drm_mode_object_lease_required(DRM_MODE_OBJECT_FB));
     }

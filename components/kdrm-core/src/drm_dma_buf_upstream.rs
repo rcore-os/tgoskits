@@ -16,19 +16,16 @@ use core::{
 use drm_kapi::{
     anon_file::{File as AnonFile, FileOperations, fput_file, get_file_file},
     config::{EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL, err_ptr, is_err, ptr_err},
-    dma_resv::{dma_resv_fini, dma_resv_init, dma_resv_wait_timeout},
+    dma_resv::DmaResv,
     kernel_services::{anon_inode_getfile, fget},
     list::{init_list_head, list_add_tail, list_del_init, list_empty},
     locks::{spin_lock_init, spin_lock_raw, spin_unlock_raw},
     memory::{kfree, kmalloc},
-    types::DmaResv,
-    ww_mutex::{ww_mutex_lock, ww_mutex_unlock},
 };
 
 use crate::drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, MappedSegments};
 
 const EOVERFLOW: i32 = 75;
-const ETIME: i32 = 62;
 const EBADF: i32 = 9;
 const DMA_BIDIRECTIONAL: c_int = 0;
 const DMA_TO_DEVICE: c_int = 1;
@@ -197,7 +194,7 @@ unsafe extern "C" fn dma_buf_file_release(file: *mut AnonFile) -> c_int {
             release(dmabuf);
         }
         if (*dmabuf).resv == dmabuf.add(1).cast::<DmaResv>() {
-            dma_resv_fini((*dmabuf).resv);
+            ptr::drop_in_place((*dmabuf).resv);
         }
         kfree(dmabuf);
     }
@@ -260,7 +257,7 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
         (*dmabuf).r#priv = info.r#priv;
         (*dmabuf).resv = if info.resv.is_null() {
             let resv = dmabuf.add(1).cast::<DmaResv>();
-            dma_resv_init(resv);
+            resv.write(DmaResv::default());
             resv
         } else {
             info.resv
@@ -286,7 +283,12 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
     if is_err(file) {
         let error = ptr_err(file);
         // SAFETY: `file` creation failed, clean up the allocated `dmabuf`.
-        unsafe { kfree(dmabuf) };
+        unsafe {
+            if info.resv.is_null() {
+                ptr::drop_in_place((*dmabuf).resv);
+            }
+            kfree(dmabuf)
+        };
         return err_ptr(error);
     }
     // SAFETY: `dmabuf` points to the newly allocated DmaBuf and `file` is the valid AnonFile
@@ -401,31 +403,6 @@ pub unsafe extern "C" fn dma_buf_detach(dmabuf: *mut DmaBuf, attach: *mut DmaBuf
     }
 }
 
-/// Internal reservation-lock wrapper used by the unlocked map/unmap exports.
-///
-/// # Safety
-///
-/// `dmabuf` must be null, err_ptr, or a valid `DmaBuf` pointer whose `resv` points to an initialized `DmaResv`.
-unsafe fn lock_reservation(dmabuf: *mut DmaBuf) -> Result<(), c_int> {
-    // SAFETY: `dmabuf` is checked for null/err_ptr before reading its `resv` field.
-    if dmabuf.is_null() || is_err(dmabuf) || unsafe { (*dmabuf).resv.is_null() } {
-        return Err(-EINVAL);
-    }
-    // SAFETY: `dmabuf` has a non-null `resv` containing an initialized ww_mutex lock.
-    let ret = unsafe { ww_mutex_lock(ptr::addr_of_mut!((*(*dmabuf).resv).lock), ptr::null_mut()) };
-    if ret != 0 { Err(ret) } else { Ok(()) }
-}
-
-/// # Safety
-///
-/// `dmabuf` must point to a valid `DmaBuf` with a non-null reservation object whose ww_mutex lock
-/// was locked by the calling thread.
-unsafe fn unlock_reservation(dmabuf: *mut DmaBuf) {
-    // SAFETY: `dmabuf` and its `resv` are valid, and the reservation ww_mutex was acquired by
-    // the calling context and is now unlocked.
-    unsafe { ww_mutex_unlock(ptr::addr_of_mut!((*(*dmabuf).resv).lock)) };
-}
-
 /// Map exporter storage in the importing device's domain under the reservation lock.
 ///
 /// # Safety
@@ -446,11 +423,10 @@ pub unsafe fn dma_buf_map_attachment_unlocked(
     // SAFETY: The caller retains the attachment. Serialize exporter callbacks,
     // rolling back a successful pin exactly once if mapping fails.
     unsafe {
-        lock_reservation(dmabuf)?;
+        let _guard = (*dmabuf).resv.as_ref().ok_or(-EINVAL)?.lock();
         if let Some(pin) = ops.pin {
             let error = pin(attach);
             if error != 0 {
-                unlock_reservation(dmabuf);
                 return Err(error);
             }
         }
@@ -461,7 +437,6 @@ pub unsafe fn dma_buf_map_attachment_unlocked(
         {
             unpin(attach);
         }
-        unlock_reservation(dmabuf);
         result
     }
 }
@@ -479,7 +454,7 @@ pub unsafe fn dma_buf_unmap_attachment_unlocked(
     unsafe {
         let dmabuf = (*attach).dmabuf;
         let ops = &*(*dmabuf).ops;
-        lock_reservation(dmabuf).expect("cannot retire DMA mapping without its reservation");
+        let _guard = (*(*dmabuf).resv).lock();
         ops.unmap_dma_buf
             .expect("mapped exporter has an unmap callback")(attach, mapping, direction);
         if ops.pin.is_some()
@@ -487,7 +462,6 @@ pub unsafe fn dma_buf_unmap_attachment_unlocked(
         {
             unpin(attach);
         }
-        unlock_reservation(dmabuf);
     }
 }
 
@@ -527,21 +501,7 @@ pub unsafe extern "C" fn dma_buf_begin_cpu_access(dmabuf: *mut DmaBuf, direction
         return -EINVAL;
     }
     // SAFETY: `resv` is a non-null, initialized reservation object outliving the caller-retained buffer.
-    let waited = unsafe {
-        dma_resv_wait_timeout(
-            resv.cast(),
-            usage,
-            true,
-            drm_kapi::config::MAX_SCHEDULE_TIMEOUT as i64,
-        )
-    };
-    if waited < 0 {
-        waited as c_int
-    } else if waited == 0 {
-        -ETIME
-    } else {
-        0
-    }
+    unsafe { (*resv).wait(usage as u32) }.err().unwrap_or(0)
 }
 
 /// Linux `dma_buf_end_cpu_access()`. An absent callback is permitted by the

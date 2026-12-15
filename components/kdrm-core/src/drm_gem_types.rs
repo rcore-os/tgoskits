@@ -3,9 +3,9 @@
 //! Internal GEM objects and driver callbacks.
 use core::ffi::c_void;
 
-use drm_kapi::types::Kref;
+use drm_kapi::{dma_resv::DmaResv, types::Kref};
 
-use crate::{dma_resv_types::DmaResv, drm_device_types::DrmDevice, drm_file_types::DrmFile};
+use crate::{drm_device_types::DrmDevice, drm_file_types::DrmFile};
 
 /// Translate an exported GEM backing into the importing device's domain.
 pub type MapGem = unsafe fn(
@@ -34,6 +34,6 @@ pub struct DrmGemObject {
     pub dma_buf: *mut c_void,
     pub import_attach: *mut c_void,
     pub resv: *mut DmaResv,
-    pub _resv: DmaResv,
+    pub(crate) reservation: DmaResv,
     pub funcs: *mut DrmGemObjectFuncs,
 }

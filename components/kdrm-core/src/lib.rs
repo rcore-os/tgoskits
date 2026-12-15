@@ -26,7 +26,6 @@ extern crate alloc;
 extern crate std;
 
 pub mod commit;
-pub mod dma_resv_types;
 pub mod drm_atomic_types;
 pub mod drm_auth_types;
 pub mod drm_color_mgmt_types;

@@ -7,7 +7,6 @@ use core::{ffi::c_void, ptr::NonNull};
 
 use drm_kapi::{
     config::EINVAL,
-    dma_resv::{dma_resv_fini, dma_resv_init},
     memory::{kfree, kref_init, kref_put},
     mutex::{mutex_lock, mutex_unlock},
     types::Kref,
@@ -41,8 +40,7 @@ pub unsafe fn drm_gem_object_init(dev: *mut DrmDevice, obj: *mut DrmGemObject, s
         (*obj).handle_count = 0;
         (*obj).size = size;
         (*obj).mmap_page = core::sync::atomic::AtomicU64::new(0);
-        (*obj).resv = core::ptr::addr_of_mut!((*obj)._resv);
-        dma_resv_init((*obj).resv);
+        (*obj).resv = core::ptr::addr_of_mut!((*obj).reservation);
     }
 }
 
@@ -425,12 +423,11 @@ pub unsafe extern "C" fn drm_gem_object_release(obj: *mut DrmGemObject) {
     if obj.is_null() {
         return;
     }
-    // SAFETY: `obj` is checked non-null; free mmap offset if dev is non-null and finalize reservation lock.
+    // SAFETY: `obj` is checked non-null; free the mmap offset if the device is still present.
     unsafe {
         if !(*obj).dev.is_null() {
             drm_gem_free_mmap_offset(obj);
         }
-        dma_resv_fini(core::ptr::addr_of_mut!((*obj)._resv));
     }
 }
 
@@ -453,6 +450,7 @@ pub unsafe extern "C" fn drm_gem_object_free(kref: *mut Kref) {
             return;
         }
         drm_gem_object_release(obj);
+        core::ptr::drop_in_place(obj);
         kfree(obj.cast::<c_void>());
     }
 }

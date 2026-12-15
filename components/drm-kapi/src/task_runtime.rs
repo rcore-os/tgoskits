@@ -45,7 +45,11 @@ static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 fn test_current_task_id() -> Option<u64> {
-    None
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    std::thread_local! {
+        static ID: u64 = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    Some(ID.with(|id| *id))
 }
 
 #[cfg(test)]

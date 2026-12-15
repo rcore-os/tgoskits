@@ -7,12 +7,6 @@
 //! preemption and local interrupt state are supplied by a narrow runtime
 //! provider. The algorithm itself only uses Rust atomics and contains no
 //! architecture-specific instructions.
-//!
-//! This module deliberately does not bind Linux `struct mutex`: the current
-//! translation models it as an opaque 24-byte C-layout object, while the
-//! kernel's sleepable mutex runtime (`tk-axsync`) is a larger task-aware Rust
-//! object with a wait-queue lifecycle. Reinterpreting those bytes as a spin
-//! lock or allocating a sidecar would not preserve Linux mutex semantics.
 
 use core::{
     ffi::c_ulong,

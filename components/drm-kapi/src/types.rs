@@ -12,11 +12,10 @@ use core::{
     sync::atomic::{AtomicI32, AtomicI64},
 };
 
-// `struct mutex` (include/linux/mutex_types.h): opaque 24-byte x86_64 record.
-#[repr(C, align(8))]
-#[derive(Clone, Copy, Default)]
+/// Zero denotes an unlocked task mutex.
+#[derive(Default)]
 pub struct Mutex {
-    _opaque: [u8; 24],
+    pub(crate) owner: core::sync::atomic::AtomicUsize,
 }
 
 #[repr(C)]
@@ -159,21 +158,6 @@ pub struct DmaFenceOps {
     pub set_deadline: Option<unsafe extern "C" fn(*mut DmaFence, i64)>,
 }
 
-// Linux v7.2.3 include/linux/dma-resv.h `struct dma_resv`: the embedded WW mutex
-// and the native reservation-sidecar pointer.
-#[repr(C, align(8))]
-#[derive(Default)]
-pub struct DmaResv {
-    pub lock: crate::ww_mutex::WwMutex,
-    pub fences: *mut c_void,
-}
-
-const _: () = assert!(core::mem::size_of::<DmaResv>() == 40);
-const _: () = assert!(core::mem::align_of::<DmaResv>() == 8);
-const _: () = assert!(core::mem::offset_of!(DmaResv, lock) == 0);
-const _: () = assert!(core::mem::size_of::<crate::ww_mutex::WwMutex>() == 32);
-const _: () = assert!(core::mem::offset_of!(DmaResv, fences) == 32);
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PinCookie;
@@ -194,15 +178,4 @@ pub struct TaskletStruct {
     pub use_callback: bool,
     pub callbacks: TaskletCallbacks,
     pub data: c_ulong,
-}
-
-/// `struct ww_acquire_ctx` storage for the selected x86_64 config:
-/// RT/debug WW/lockdep disabled.
-#[repr(C, align(8))]
-pub struct WwAcquireCtx {
-    pub task: *mut c_void,
-    pub stamp: u64,
-    pub acquired: u32,
-    pub wounded: u16,
-    pub is_wait_die: u16,
 }

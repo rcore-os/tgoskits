@@ -19,7 +19,7 @@ use crate::{
     drm_framebuffer_types::DrmFramebuffer,
     drm_modes_types::{DrmDisplayMode, DrmModeStatus},
     drm_modeset_helper_vtables_types::DrmModeConfigHelperFuncs,
-    drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
+    drm_modeset_lock_types::DrmModesetLock,
     drm_property_types::DrmProperty,
     uapi_drm_mode_types::DrmModeFbCmd2,
 };
@@ -44,7 +44,6 @@ pub struct DrmModeConfigFuncs {
 pub struct DrmModeConfig {
     pub mutex: Mutex,
     pub connection_mutex: DrmModesetLock,
-    pub acquire_ctx: *mut DrmModesetAcquireCtx,
     pub registry_mutex: Mutex,
     pub(crate) objects: crate::registry::Registry<crate::drm_mode_object_types::DrmModeObject>,
     pub fb_lock: Mutex,
@@ -135,7 +134,5 @@ pub struct DrmModeConfig {
 const _: () = assert!(size_of::<DrmModesetLock>() == 48);
 
 const _: () = assert!(size_of::<Spinlock>() == 4);
-
-const _: () = assert!(size_of::<Mutex>() == 24);
 
 const _: () = assert!(size_of::<ListHead>() == 16);

@@ -23,7 +23,6 @@ use drm_kapi::{
         dma_fence_context_alloc, dma_fence_get, dma_fence_init, dma_fence_put, dma_fence_set_error,
         dma_fence_signal,
     },
-    dma_resv::{dma_resv_add_fence, dma_resv_reserve_fences},
     memory::{kfree, kmalloc},
     task_runtime,
     types::{DmaFence, DmaFenceOps, Spinlock},
@@ -549,27 +548,9 @@ fn reserve_owners(
 /// attach cannot allocate. Failure is reported to the caller, who is still
 /// before admission.
 fn attach_read_fence(obj: *mut DrmGemObject, fence: *mut DmaFence) -> Result<(), i32> {
-    if obj.is_null() || fence.is_null() {
-        return Err(-drm_kapi::config::EINVAL);
-    }
-    // SAFETY: the caller holds a live reference on 'obj' and owns 'fence'.
-    unsafe {
-        let resv = (*obj).resv;
-        if resv.is_null() {
-            return Err(-drm_kapi::config::EINVAL);
-        }
-        let lock = ptr::addr_of_mut!((*resv).lock);
-        let ret = drm_kapi::ww_mutex::ww_mutex_lock(lock, ptr::null_mut());
-        if ret != 0 {
-            return Err(ret);
-        }
-        let reserved = dma_resv_reserve_fences(resv, 1);
-        if reserved == 0 {
-            dma_resv_add_fence(resv, fence, 2);
-        }
-        drm_kapi::ww_mutex::ww_mutex_unlock(lock);
-        if reserved == 0 { Ok(()) } else { Err(reserved) }
-    }
+    // SAFETY: The active scanout retains both the GEM object and its fence.
+    let status = unsafe { add_to_object_resv(obj, fence, 2) };
+    if status == 0 { Ok(()) } else { Err(status) }
 }
 
 /// Resolve a read fence this owner attached for a request that was never
@@ -605,22 +586,8 @@ pub(crate) unsafe fn add_to_object_resv(
     if resv.is_null() {
         return -drm_kapi::config::EINVAL;
     }
-    // SAFETY: The caller's GEM reference retains the reservation and lock.
-    // Serialize reserve+insert: another submit must not consume the capacity
-    // reserved here and turn a successful reservation into an allocation panic.
-    unsafe {
-        let lock = ptr::addr_of_mut!((*resv).lock);
-        let ret = drm_kapi::ww_mutex::ww_mutex_lock(lock, ptr::null_mut());
-        if ret != 0 {
-            return ret;
-        }
-        let ret = dma_resv_reserve_fences(resv, 1);
-        if ret == 0 {
-            dma_resv_add_fence(resv, fence, usage);
-        }
-        drm_kapi::ww_mutex::ww_mutex_unlock(lock);
-        ret
-    }
+    // SAFETY: The GEM object and the input fence remain live throughout publication.
+    unsafe { (*resv).add(fence, usage) }.err().unwrap_or(0)
 }
 
 fn schedule_completion_worker() {
@@ -976,7 +943,7 @@ mod tests {
         // SAFETY: Stack GEM shells retain their original references throughout
         // the test; the production queue takes and releases only extra pins.
         unsafe {
-            let mut objects: [DrmGemObject; 3] = core::mem::zeroed();
+            let mut objects: [DrmGemObject; 3] = core::array::from_fn(|_| DrmGemObject::default());
             let mut fences = [ptr::null_mut(); 3];
             for (index, object) in objects.iter_mut().enumerate() {
                 drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
@@ -1032,7 +999,7 @@ mod tests {
         // SAFETY: the object and node are owned by this test; the zeroed GEM
         // record is only used for its reference count.
         unsafe {
-            let mut object: DrmGemObject = core::mem::zeroed();
+            let mut object = DrmGemObject::default();
             drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
             let held = drm_kapi::memory::kref_read(&object.refcount);
             let reservation = reserve_owners(ptr::addr_of_mut!(object), ptr::null_mut(), false)
@@ -1062,7 +1029,7 @@ mod tests {
         // SAFETY: the zeroed GEM record has no reservation, which is the case
         // this test exercises; no fence is attached.
         unsafe {
-            let mut object: DrmGemObject = core::mem::zeroed();
+            let mut object = DrmGemObject::default();
             drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
             let errno = reserve_owners(ptr::addr_of_mut!(object), ptr::null_mut(), true)
                 .err()

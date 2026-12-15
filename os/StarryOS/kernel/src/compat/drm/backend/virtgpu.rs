@@ -1123,7 +1123,7 @@ mod tests {
         // SAFETY: These C-shaped records start zeroed; all refcount and
         // per-file private state is initialized before the hooks use it.
         unsafe {
-            let mut object: DrmGemObject = core::mem::zeroed();
+            let mut object = DrmGemObject::default();
             drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
             let mut first = DrmFile::default();
             let mut second = DrmFile::default();

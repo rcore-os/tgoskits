@@ -1,56 +1,225 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//! Port of Linux `drivers/gpu/drm/drm_modeset_lock.c`.
-//!
-//! Source-faithful transcription of Linux 7.2.3. The modeset locks are
-//! wound/wait `ww_mutex`s on the `crtc_ww_class` reservation class; the
-//! -EDEADLK backoff protocol is implemented by `drm_kapi::ww_mutex`.
-//!
-//! Configuration: CONFIG_DRM_DEBUG_MODESET_LOCK is disabled on this target,
-//! so the stack-depot helpers are the no-op variants.
+//! Wound-wait acquisition for modeset transactions.
 
 use core::{
-    ffi::c_void,
-    mem::{offset_of, size_of},
+    mem::offset_of,
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use drm_kapi::{
     assert::warn_on,
-    config::{EALREADY, EBUSY, EDEADLK},
-    list::{list_add, list_del_init, list_empty},
-    memory::{kfree, kzalloc_obj},
-    mutex::{mutex_init, mutex_is_locked, mutex_lock, mutex_unlock},
+    config::{EDEADLK, EINTR},
+    list::{init_list_head, list_add, list_del_init, list_empty},
+    locks::NoPreempt,
+    mutex::{mutex_is_locked, mutex_lock, mutex_trylock, mutex_unlock},
     types::ListHead,
-    ww_mutex::{
-        CRTC_WW_CLASS, ww_acquire_done, ww_acquire_fini, ww_acquire_init, ww_mutex_lock,
-        ww_mutex_lock_interruptible, ww_mutex_lock_slow, ww_mutex_trylock, ww_mutex_unlock,
-    },
+    wait,
 };
 
 use crate::{
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_mode_object_upstream::drm_drv_uses_atomic_modeset,
-    drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
+    drm_modeset_lock_types::{Contention, DrmModesetAcquireCtx, DrmModesetLock},
     drm_plane_types::DrmPlane,
 };
 
-// upstream: include/drm/drm_modeset_lock.h
-const DRM_MODESET_ACQUIRE_INTERRUPTIBLE: u32 = 0x1;
+const DRM_MODESET_ACQUIRE_INTERRUPTIBLE: u32 = 1;
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 
-// upstream: drm_modeset_lock.c __drm_stack_depot_save() (CONFIG_DRM_DEBUG_MODESET_LOCK=n)
-#[inline]
-fn drm_stack_depot_save() -> u32 {
+impl Contention {
+    /// # Safety
+    /// Both contexts are retained by the caller or by this lock's metadata.
+    unsafe fn wound_if_older(request: *mut DrmModesetAcquireCtx, owner: *mut DrmModesetAcquireCtx) {
+        // SAFETY: Stamps are immutable until all acquisitions have ended.
+        unsafe {
+            if !owner.is_null() && ((*owner).stamp.wrapping_sub((*request).stamp) as i64) > 0 {
+                (*owner).wounded.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// # Safety
+    /// Only a transaction already holding locks registers. It must remain
+    /// stationary until the matching removal from this same list.
+    unsafe fn enqueue(&mut self, ctx: *mut DrmModesetAcquireCtx) {
+        // SAFETY: One task drives each context, so it waits on at most one lock.
+        unsafe {
+            Self::wound_if_older(ctx, self.owner);
+            (*ctx).next = self.waiters;
+            self.waiters = ctx;
+        }
+    }
+
+    /// # Safety
+    /// This list contains the live context exactly once.
+    unsafe fn remove(&mut self, ctx: *mut DrmModesetAcquireCtx) {
+        let mut link = &raw mut self.waiters;
+        // SAFETY: The contention guard keeps the entire list stable.
+        unsafe {
+            while *link != ctx {
+                assert!(!(*link).is_null());
+                link = &raw mut (**link).next;
+            }
+            *link = core::mem::take(&mut (*ctx).next);
+        }
+    }
+
+    /// # Safety
+    /// The new owner holds the underlying mutex until it clears this slot.
+    unsafe fn publish(&mut self, ctx: *mut DrmModesetAcquireCtx) {
+        self.owner = ctx;
+        // A younger task may have acquired the mutex before an older waiter
+        // got to run. Account for those waiters on every ownership change.
+        let mut waiter = self.waiters;
+        while !waiter.is_null() {
+            // SAFETY: Registration and removal use this same guard.
+            unsafe {
+                Self::wound_if_older(waiter, ctx);
+                waiter = (*waiter).next;
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The caller retains the initialized lock. No blocking or callbacks are
+/// permitted while accessing contention metadata.
+unsafe fn inspect<T>(lock: *mut DrmModesetLock, f: impl FnOnce(&mut Contention) -> T) -> T {
+    let _guard = NoPreempt::new();
+    // SAFETY: The modeset object stays live during the operation.
+    let mut state = unsafe { (*lock).state.lock() };
+    f(&mut state)
+}
+
+/// # Safety
+/// The context remains stationary and exclusively driven by this task until
+/// all acquired locks have been released and the context finalized.
+pub unsafe fn drm_modeset_acquire_init(ctx: *mut DrmModesetAcquireCtx, flags: u32) {
+    // SAFETY: The caller supplied exclusive, unlinked storage.
+    unsafe {
+        ctx.write(DrmModesetAcquireCtx {
+            stamp: NEXT_STAMP.fetch_add(1, Ordering::Relaxed),
+            interruptible: flags & DRM_MODESET_ACQUIRE_INTERRUPTIBLE != 0,
+            ..Default::default()
+        });
+        init_list_head(&raw mut (*ctx).locked);
+    }
+}
+
+/// # Safety
+/// The context is initialized and no longer acquiring locks.
+pub unsafe fn drm_modeset_acquire_fini(ctx: *mut DrmModesetAcquireCtx) {
+    // SAFETY: Only this task mutates its held-lock list.
+    assert!(
+        unsafe { list_empty(&(*ctx).locked) },
+        "modeset context still owns locks"
+    );
+}
+
+/// # Safety
+/// The caller owns the context and all locks in its held list.
+pub unsafe fn drm_modeset_drop_locks(ctx: *mut DrmModesetAcquireCtx) {
+    // SAFETY: Each entry is the head of a lock retained by this transaction.
+    unsafe {
+        let head = &raw mut (*ctx).locked;
+        while !list_empty(&*head) {
+            drm_modeset_unlock(entry_of((*head).next, offset_of!(DrmModesetLock, head)));
+        }
+    }
+}
+
+/// # Safety
+/// The caller owns unshared lock storage at its permanent address.
+pub unsafe fn drm_modeset_lock_init(lock: *mut DrmModesetLock) {
+    // SAFETY: No task can reach this lock until initialization finishes.
+    unsafe {
+        lock.write(DrmModesetLock::default());
+        init_list_head(&raw mut (*lock).head);
+    }
+}
+
+/// # Safety
+/// The lock remains live throughout acquisition and ownership. A non-null
+/// context is driven by this task only and remains stationary until release.
+pub unsafe fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAcquireCtx) -> i32 {
+    // SAFETY: The caller pins both objects. Cross-task accesses to owner and
+    // wait links are protected by the per-lock guard, wounds are atomic.
+    unsafe {
+        let mutex = &raw const (*lock).mutex;
+        if ctx.is_null() {
+            mutex_lock(mutex);
+            return 0;
+        }
+        if inspect(lock, |state| state.owner == ctx) {
+            return 0;
+        }
+        let holding = !list_empty(&(*ctx).locked);
+        if !holding {
+            (*ctx).wounded.store(false, Ordering::Release);
+        }
+        if !mutex_trylock(mutex) {
+            if holding {
+                inspect(lock, |state| state.enqueue(ctx));
+                wait::wake_all();
+            }
+            let interruptible = (*ctx).interruptible;
+            let abort = || holding && (*ctx).wounded.load(Ordering::Acquire);
+            let interrupted = || interruptible && drm_kapi::signal::signal_pending_current();
+            let status = loop {
+                if mutex_trylock(mutex) {
+                    break 0;
+                }
+                if abort() {
+                    (*ctx).contended = lock;
+                    break -EDEADLK;
+                }
+                if interrupted() {
+                    break -EINTR;
+                }
+                wait::wait_timeout_until(interruptible.then_some(10_000_000), &|| {
+                    !mutex_is_locked(mutex) || abort() || interrupted()
+                });
+            };
+            if holding {
+                inspect(lock, |state| state.remove(ctx));
+            }
+            if status != 0 {
+                return status;
+            }
+        }
+        inspect(lock, |state| state.publish(ctx));
+        list_add(&raw mut (*lock).head, &raw mut (*ctx).locked);
+    }
     0
 }
 
-// upstream: drm_modeset_lock.c __drm_stack_depot_print() (CONFIG_DRM_DEBUG_MODESET_LOCK=n)
-#[inline]
-fn drm_stack_depot_print(_stack_depot: u32) {}
+/// # Safety
+/// The context and its contended lock remain live throughout the retry.
+pub unsafe fn drm_modeset_backoff(ctx: *mut DrmModesetAcquireCtx) -> i32 {
+    // SAFETY: Only this task records contention and walks its own lock list.
+    unsafe {
+        let lock = core::mem::take(&mut (*ctx).contended);
+        if warn_on(lock.is_null()) {
+            return 0;
+        }
+        drm_modeset_drop_locks(ctx);
+        drm_modeset_lock(lock, ctx)
+    }
+}
 
-// upstream: drm_modeset_lock.c __drm_stack_depot_init() (CONFIG_DRM_DEBUG_MODESET_LOCK=n)
-#[inline]
-fn drm_stack_depot_init() {}
+/// # Safety
+/// The current task owns the lock and the associated context, if any.
+pub unsafe fn drm_modeset_unlock(lock: *mut DrmModesetLock) {
+    // SAFETY: Unlink before allowing another task to acquire the same object.
+    unsafe {
+        list_del_init(&raw mut (*lock).head);
+        inspect(lock, |state| state.owner = ptr::null_mut());
+        mutex_unlock(&raw const (*lock).mutex);
+    }
+}
 
 /// `DRM_MODESET_LOCK_ALL_BEGIN()` / `DRM_MODESET_LOCK_ALL_END()` (drm_modeset_lock.h).
 /// The C macros bracket a `goto`-based retry loop; `body` runs the code between
@@ -98,116 +267,6 @@ pub(crate) unsafe fn with_modeset_lock_all(
     }
 }
 
-/// Converts a u64 S31.32 fixed-point value to a signed Q(m).(n) value.
-// upstream: drm_modeset_lock.c drm_modeset_lock_all()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` must be a valid, properly aligned, non-null pointer to an initialized `DrmDevice`.
-/// The caller must not hold `dev.mode_config.mutex` and must preserve device lifetime.
-pub unsafe extern "C" fn drm_modeset_lock_all(dev: *mut DrmDevice) {
-    // SAFETY: 'dev' is a valid, aligned, non-null pointer to DrmDevice; accessing 'mode_config' is within bounds.
-    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
-
-    let ctx = kzalloc_obj::<DrmModesetAcquireCtx>();
-    if warn_on(ctx.is_null()) {
-        return;
-    }
-
-    // SAFETY: 'config' points to initialized DrmModeConfig embedded in 'dev'; locking its mutex serializes full modeset locking.
-    unsafe { mutex_lock(core::ptr::addr_of_mut!((*config).mutex)) };
-    // SAFETY: 'ctx' is non-null, aligned, freshly allocated via kzalloc_obj, and initialized here before use.
-    unsafe { drm_modeset_acquire_init(ctx, 0) };
-
-    loop {
-        // SAFETY: 'dev' is live and initialized; 'ctx' is initialized on the heap and remains valid through the loop.
-        let ret = unsafe { drm_modeset_lock_all_ctx(dev, ctx) };
-        if ret < 0 {
-            if ret == -EDEADLK {
-                // SAFETY: -EDEADLK backoff requires 'ctx' to be initialized and to have recorded a contended lock.
-                unsafe { drm_modeset_backoff(ctx) };
-                continue;
-            }
-            // SAFETY: Error unwinding tears down the acquire context initialized above.
-            unsafe { drm_modeset_acquire_fini(ctx) };
-            // SAFETY: 'ctx' was allocated with kzalloc_obj above; freeing it here on error prevents memory leaks.
-            unsafe { kfree(ctx) };
-            return;
-        }
-        break;
-    }
-
-    // SAFETY: 'ctx' is initialized and all locks were successfully acquired; marks WW acquisition phase complete.
-    unsafe { ww_acquire_done(core::ptr::addr_of_mut!((*ctx).ww_ctx)) };
-    // SAFETY: 'config' points to live DrmModeConfig; reading acquire_ctx under mode_config.mutex.
-    warn_on(!unsafe { (*config).acquire_ctx }.is_null());
-    // SAFETY: 'config' points to live DrmModeConfig; storing 'ctx' transfers ownership to the device until unlock_all.
-    unsafe { (*config).acquire_ctx = ctx };
-    // SAFETY: 'dev' is valid and all modeset locks have been acquired under 'ctx'.
-    unsafe { drm_warn_on_modeset_not_all_locked(dev) };
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_unlock_all()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` must be a valid, properly aligned, non-null pointer to an initialized `DrmDevice`
-/// previously locked by `drm_modeset_lock_all`.
-pub unsafe extern "C" fn drm_modeset_unlock_all(dev: *mut DrmDevice) {
-    // SAFETY: 'dev' is a valid, aligned, non-null pointer to DrmDevice; accessing 'mode_config' is within bounds.
-    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
-    // SAFETY: Reading 'acquire_ctx' previously stored by drm_modeset_lock_all.
-    let ctx = unsafe { (*config).acquire_ctx };
-    if warn_on(ctx.is_null()) {
-        return;
-    }
-
-    // SAFETY: Clearing 'acquire_ctx' takes ownership of 'ctx' for deallocation and avoids double release.
-    unsafe { (*config).acquire_ctx = core::ptr::null_mut() };
-    // SAFETY: 'ctx' is non-null and points to the active DrmModesetAcquireCtx containing all locked objects.
-    unsafe { drm_modeset_drop_locks(ctx) };
-    // SAFETY: Finalizing the WW acquire context before deallocating it.
-    unsafe { drm_modeset_acquire_fini(ctx) };
-    // SAFETY: 'ctx' was allocated with kzalloc_obj in drm_modeset_lock_all; freeing it returns heap memory.
-    unsafe { kfree(ctx) };
-    // SAFETY: Unlocking mode_config.mutex which was held since drm_modeset_lock_all.
-    unsafe { mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.mutex)) };
-}
-
-// upstream: drm_modeset_lock.c drm_warn_on_modeset_not_all_locked()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` must be a valid, properly aligned, non-null pointer to an initialized `DrmDevice`.
-pub unsafe extern "C" fn drm_warn_on_modeset_not_all_locked(dev: *mut DrmDevice) {
-    // oops_in_progress is 0 on the running system.
-    // SAFETY: 'dev' is a valid, aligned pointer to DrmDevice; taking crtc_list address within mode_config.
-    let head = unsafe { core::ptr::addr_of_mut!((*dev).mode_config.crtc_list) };
-    // SAFETY: 'head' points to the initialized circular crtc_list in dev.mode_config.
-    let mut link = unsafe { (*head).next };
-    while link != head {
-        // SAFETY: 'link' is an entry node in crtc_list embedded in a valid DrmCrtc at offset_of!(DrmCrtc, head).
-        let crtc = unsafe { entry_of::<DrmCrtc>(link, offset_of!(DrmCrtc, head)) };
-        // SAFETY: 'crtc' points to a live DrmCrtc whose 'mutex' field is an initialized DrmModesetLock.
-        warn_on(!unsafe { drm_modeset_is_locked(core::ptr::addr_of_mut!((*crtc).mutex)) });
-        // SAFETY: 'link' is a valid node in the circular crtc_list; advancing to the next link.
-        link = unsafe { (*link).next };
-    }
-
-    // SAFETY: 'dev' points to a valid DrmDevice whose connection_mutex is an initialized DrmModesetLock.
-    warn_on(!unsafe {
-        drm_modeset_is_locked(core::ptr::addr_of_mut!((*dev).mode_config.connection_mutex))
-    });
-    // SAFETY: 'dev' points to a valid DrmDevice whose mode_config.mutex is an initialized Mutex.
-    warn_on(!unsafe { mutex_is_locked(core::ptr::addr_of_mut!((*dev).mode_config.mutex)) });
-}
-
-// upstream: include/drm/drm_modeset_lock.h drm_modeset_is_locked()
-#[inline]
-/// # Safety
-/// `lock` must be a valid, properly aligned, non-null pointer to an initialized `DrmModesetLock`.
-unsafe fn drm_modeset_is_locked(lock: *mut DrmModesetLock) -> bool {
-    // SAFETY: 'lock' is non-null and properly aligned; accessing mutex.base checks lock state.
-    unsafe { mutex_is_locked(core::ptr::addr_of_mut!((*lock).mutex.base)) }
-}
-
 // Recover the containing object from an embedded list link (container_of).
 #[inline]
 /// # Safety
@@ -215,228 +274,6 @@ unsafe fn drm_modeset_is_locked(lock: *mut DrmModesetLock) -> bool {
 unsafe fn entry_of<T>(link: *mut ListHead, offset: usize) -> *mut T {
     // SAFETY: Pointer arithmetic subtracts the member offset from 'link' to recover the containing structure pointer.
     unsafe { link.cast::<u8>().sub(offset) as *mut T }
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_acquire_init()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `ctx` must point to valid, properly aligned, writable memory of size `DrmModesetAcquireCtx`.
-pub unsafe extern "C" fn drm_modeset_acquire_init(ctx: *mut DrmModesetAcquireCtx, flags: u32) {
-    // SAFETY: 'ctx' points to writable memory for DrmModesetAcquireCtx; zeroing ensures clean initial state.
-    unsafe { core::ptr::write_bytes(ctx as *mut u8, 0, size_of::<DrmModesetAcquireCtx>()) };
-    // SAFETY: 'ctx' was zeroed above; initializing ww_ctx with CRTC_WW_CLASS.
-    unsafe { ww_acquire_init(core::ptr::addr_of_mut!((*ctx).ww_ctx), &CRTC_WW_CLASS) };
-    // SAFETY: Initializing the 'locked' list head within 'ctx'.
-    unsafe { init_list_head(core::ptr::addr_of_mut!((*ctx).locked)) };
-
-    if flags & DRM_MODESET_ACQUIRE_INTERRUPTIBLE != 0 {
-        // SAFETY: Setting interruptible flag on initialized 'ctx'.
-        unsafe { (*ctx).interruptible = true };
-    }
-}
-
-// init_list_head()
-#[inline]
-/// # Safety
-/// `head` must point to valid, aligned, writable `ListHead` storage.
-unsafe fn init_list_head(head: *mut ListHead) {
-    // SAFETY: 'head' is non-null and writable; pointing next and prev to itself forms an empty circular list.
-    unsafe {
-        (*head).next = head;
-        (*head).prev = head;
-    }
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_acquire_fini()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `ctx` must be a valid, properly aligned, non-null pointer to an initialized `DrmModesetAcquireCtx`.
-pub unsafe extern "C" fn drm_modeset_acquire_fini(ctx: *mut DrmModesetAcquireCtx) {
-    // SAFETY: 'ctx' points to an initialized DrmModesetAcquireCtx with a valid ww_ctx.
-    unsafe { ww_acquire_fini(core::ptr::addr_of_mut!((*ctx).ww_ctx)) };
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_drop_locks()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `ctx` must be a valid, properly aligned, non-null pointer to an initialized `DrmModesetAcquireCtx`.
-pub unsafe extern "C" fn drm_modeset_drop_locks(ctx: *mut DrmModesetAcquireCtx) {
-    // SAFETY: Reading 'contended' field from valid 'ctx'.
-    if warn_on(!unsafe { (*ctx).contended }.is_null()) {
-        // SAFETY: Reading 'stack_depot' field from valid 'ctx'.
-        drm_stack_depot_print(unsafe { (*ctx).stack_depot });
-    }
-
-    // SAFETY: 'ctx' points to an initialized DrmModesetAcquireCtx; taking address of 'locked' list head.
-    let locked = unsafe { core::ptr::addr_of_mut!((*ctx).locked) };
-    // SAFETY: 'locked' is a valid ListHead within 'ctx'.
-    while !list_empty(unsafe { &*locked }) {
-        // list_first_entry(&ctx->locked, struct drm_modeset_lock, head)
-        // SAFETY: (*locked).next is an entry in the list embedded at offset_of!(DrmModesetLock, head) in a valid DrmModesetLock.
-        let lock =
-            unsafe { entry_of::<DrmModesetLock>((*locked).next, offset_of!(DrmModesetLock, head)) };
-        // SAFETY: 'lock' was acquired on this context and is unlocked and unlinked by drm_modeset_unlock.
-        unsafe { drm_modeset_unlock(lock) };
-    }
-}
-
-// upstream: drm_modeset_lock.c modeset_lock()
-/// # Safety
-/// `lock` and `ctx` must be valid, properly aligned, live pointers to initialized `DrmModesetLock` and `DrmModesetAcquireCtx`.
-unsafe fn modeset_lock(
-    lock: *mut DrmModesetLock,
-    ctx: *mut DrmModesetAcquireCtx,
-    interruptible: bool,
-    slow: bool,
-) -> i32 {
-    // SAFETY: 'lock' is non-null and points to an initialized DrmModesetLock; taking address of embedded mutex.
-    let ww_lock = unsafe { core::ptr::addr_of_mut!((*lock).mutex) };
-    // SAFETY: 'ctx' is non-null and points to an initialized DrmModesetAcquireCtx; taking address of embedded ww_ctx.
-    let ww_ctx = unsafe { core::ptr::addr_of_mut!((*ctx).ww_ctx) };
-
-    // SAFETY: Reading 'contended' field from valid 'ctx'.
-    if warn_on(!unsafe { (*ctx).contended }.is_null()) {
-        // SAFETY: Reading 'stack_depot' field from valid 'ctx'.
-        drm_stack_depot_print(unsafe { (*ctx).stack_depot });
-    }
-
-    let mut ret: i32;
-    // SAFETY: Reading 'trylock_only' from valid 'ctx'.
-    if unsafe { (*ctx).trylock_only } {
-        // lockdep_assert_held(&ctx->ww_ctx)
-        // SAFETY: 'ww_lock' is a valid WwMutex; trylock attempts non-blocking lock without acquisition context.
-        if !unsafe { ww_mutex_trylock(ww_lock, core::ptr::null_mut()) } {
-            return -EBUSY;
-        } else {
-            return 0;
-        }
-    } else if interruptible && slow {
-        // ww_mutex_lock_slow_interruptible(): acquired == 0, so only the
-        // interruptible wait can fail.
-        // SAFETY: 'ww_lock' and 'ww_ctx' are valid pointers; ww_mutex_lock_interruptible acquires lock with interruptible wait.
-        ret = unsafe { ww_mutex_lock_interruptible(ww_lock as *mut c_void, ww_ctx as *mut c_void) };
-    } else if interruptible {
-        // SAFETY: 'ww_lock' and 'ww_ctx' are valid pointers; ww_mutex_lock_interruptible acquires lock with interruptible wait.
-        ret = unsafe { ww_mutex_lock_interruptible(ww_lock as *mut c_void, ww_ctx as *mut c_void) };
-    } else if slow {
-        // SAFETY: 'ww_lock' and 'ww_ctx' are valid pointers; ww_mutex_lock_slow acquires contended lock in slow path.
-        unsafe { ww_mutex_lock_slow(ww_lock, ww_ctx) };
-        ret = 0;
-    } else {
-        // SAFETY: 'ww_lock' and 'ww_ctx' are valid pointers; ww_mutex_lock acquires lock normally.
-        ret = unsafe { ww_mutex_lock(ww_lock, ww_ctx) };
-    }
-
-    if ret == 0 {
-        // SAFETY: (*lock).head is checked empty to verify lock is not already on an acquire list.
-        warn_on(!list_empty(unsafe { &(*lock).head }));
-        // SAFETY: Adding (*lock).head to (*ctx).locked list tracking held locks.
-        unsafe {
-            list_add(
-                core::ptr::addr_of_mut!((*lock).head),
-                core::ptr::addr_of_mut!((*ctx).locked),
-            )
-        };
-    } else if ret == -EALREADY {
-        ret = 0;
-    } else if ret == -EDEADLK {
-        // SAFETY: On -EDEADLK, recording contended lock and stack depot on 'ctx' for subsequent backoff.
-        unsafe {
-            (*ctx).contended = lock;
-            (*ctx).stack_depot = drm_stack_depot_save();
-        }
-    }
-
-    ret
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_backoff()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `ctx` must be a valid, properly aligned, non-null pointer to an initialized `DrmModesetAcquireCtx`.
-pub unsafe extern "C" fn drm_modeset_backoff(ctx: *mut DrmModesetAcquireCtx) -> i32 {
-    // SAFETY: Reading 'contended' lock pointer from valid 'ctx'.
-    let contended = unsafe { (*ctx).contended };
-    // SAFETY: Clearing 'contended' and 'stack_depot' fields on 'ctx'.
-    unsafe {
-        (*ctx).contended = core::ptr::null_mut();
-        (*ctx).stack_depot = 0;
-    }
-    if warn_on(contended.is_null()) {
-        return 0;
-    }
-
-    // SAFETY: 'ctx' is valid; dropping all currently held locks before acquiring contended lock.
-    unsafe { drm_modeset_drop_locks(ctx) };
-    // SAFETY: Reading 'interruptible' flag from 'ctx'.
-    let interruptible = unsafe { (*ctx).interruptible };
-    // SAFETY: 'contended' was checked non-null above; acquiring contended lock in slow mode.
-    unsafe { modeset_lock(contended, ctx, interruptible, true) }
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_lock_init()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `lock` must point to valid, properly aligned, writable `DrmModesetLock` storage.
-pub unsafe extern "C" fn drm_modeset_lock_init(lock: *mut DrmModesetLock) {
-    // ww_mutex_init(&lock->mutex, &crtc_ww_class): mutex_init() plus ctx = NULL.
-    // SAFETY: 'lock' points to valid, aligned, writable DrmModesetLock storage; initializing embedded ww_mutex base and list head.
-    unsafe {
-        mutex_init(core::ptr::addr_of_mut!((*lock).mutex.base));
-        (*lock).mutex.ctx = core::ptr::null_mut();
-        init_list_head(core::ptr::addr_of_mut!((*lock).head));
-    }
-    drm_stack_depot_init();
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_lock()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `lock` must be a valid, properly aligned, live pointer to an initialized `DrmModesetLock`.
-/// If non-null, `ctx` must be a valid, properly aligned, live pointer to an initialized `DrmModesetAcquireCtx`.
-pub unsafe extern "C" fn drm_modeset_lock(
-    lock: *mut DrmModesetLock,
-    ctx: *mut DrmModesetAcquireCtx,
-) -> i32 {
-    if !ctx.is_null() {
-        // SAFETY: 'ctx' is non-null and valid as checked above; reading 'interruptible' flag.
-        let interruptible = unsafe { (*ctx).interruptible };
-        // SAFETY: 'lock' and 'ctx' are valid; delegating to modeset_lock.
-        return unsafe { modeset_lock(lock, ctx, interruptible, false) };
-    }
-    // SAFETY: 'lock' is valid; ctx is null so acquiring WW mutex without an acquire context.
-    unsafe {
-        ww_mutex_lock(
-            core::ptr::addr_of_mut!((*lock).mutex),
-            core::ptr::null_mut(),
-        )
-    };
-    0
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_lock_single_interruptible()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `lock` must be a valid, properly aligned, live pointer to an initialized `DrmModesetLock`.
-pub unsafe extern "C" fn drm_modeset_lock_single_interruptible(lock: *mut DrmModesetLock) -> i32 {
-    // SAFETY: 'lock' points to a valid, initialized DrmModesetLock; locking with null acquire ctx via C API.
-    unsafe {
-        ww_mutex_lock_interruptible(
-            core::ptr::addr_of_mut!((*lock).mutex) as *mut c_void,
-            core::ptr::null_mut(),
-        )
-    }
-}
-
-// upstream: drm_modeset_lock.c drm_modeset_unlock()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `lock` must be a valid, properly aligned, live pointer to an initialized `DrmModesetLock` that is currently held.
-pub unsafe extern "C" fn drm_modeset_unlock(lock: *mut DrmModesetLock) {
-    // SAFETY: 'lock' points to an initialized DrmModesetLock; del_init removes lock.head from its acquire ctx list if linked.
-    unsafe { list_del_init(core::ptr::addr_of_mut!((*lock).head)) };
-    // SAFETY: Unlocking the ww_mutex embedded in 'lock'.
-    unsafe { ww_mutex_unlock(core::ptr::addr_of_mut!((*lock).mutex)) };
 }
 
 // upstream: drm_modeset_lock.c drm_modeset_lock_all_ctx()
@@ -494,4 +331,39 @@ pub unsafe extern "C" fn drm_modeset_lock_all_ctx(
     }
 
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_waiter_wounds_a_younger_owner_even_after_handoff() {
+        let mut state = Contention::default();
+        let mut old = DrmModesetAcquireCtx {
+            stamp: u64::MAX,
+            ..Default::default()
+        };
+        let mut young = DrmModesetAcquireCtx {
+            stamp: 1,
+            ..Default::default()
+        };
+        let mut next = DrmModesetAcquireCtx {
+            stamp: 2,
+            ..Default::default()
+        };
+        // SAFETY: The fixture holds all three contexts at stable addresses
+        // and exclusively drives the metadata through two ownership changes.
+        unsafe {
+            state.publish(&raw mut young);
+            state.enqueue(&raw mut old);
+            assert!(young.wounded.load(Ordering::Acquire));
+            state.publish(&raw mut next);
+            assert!(next.wounded.load(Ordering::Acquire));
+            state.remove(&raw mut old);
+            state.publish(&raw mut old);
+            assert!(!old.wounded.load(Ordering::Acquire));
+            assert!(state.waiters.is_null());
+        }
+    }
 }

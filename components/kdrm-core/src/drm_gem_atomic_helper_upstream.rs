@@ -10,7 +10,6 @@ use drm_kapi::{
     config::{EINVAL, ENOMEM},
     dma_fence::{dma_fence_get, dma_fence_put},
     dma_fence_chain::{dma_fence_chain_alloc, dma_fence_chain_init},
-    dma_resv::dma_resv_get_singleton,
     types::DmaFence,
 };
 
@@ -64,12 +63,18 @@ unsafe fn merge_implicit_fences(
                 return Err(-EINVAL);
             }
 
-            let mut incoming: *mut DmaFence = null_mut();
-            let ret = dma_resv_get_singleton((*obj).resv.cast(), usage, &mut incoming);
-            if ret != 0 {
-                dma_fence_put_if_set(acc);
-                return Err(ret);
-            }
+            let incoming = match (*obj)
+                .resv
+                .as_ref()
+                .ok_or(-EINVAL)
+                .and_then(|reservation| reservation.singleton(usage as u32))
+            {
+                Ok(fence) => fence,
+                Err(error) => {
+                    dma_fence_put_if_set(acc);
+                    return Err(error);
+                }
+            };
             if incoming.is_null() {
                 continue;
             }

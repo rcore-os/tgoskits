@@ -13,13 +13,13 @@ use core::{
 use drm_kapi::{
     anon_file::File,
     config::{EINVAL, ENOMEM, err_ptr, is_err},
+    dma_resv::DmaResv,
     kernel_services::reserve_fd,
     mutex::{mutex_lock, mutex_unlock},
     types::{ListHead, Spinlock},
 };
 
 use crate::{
-    dma_resv_types::DmaResv,
     drm_device_types::DrmDevice,
     drm_dma_buf_upstream::{
         BufferRef, dma_buf_attach, dma_buf_detach, dma_buf_export, dma_buf_map_attachment_unlocked,
@@ -507,6 +507,7 @@ mod tests {
             let obj = drm_kapi::memory::kzalloc(core::mem::size_of::<DrmGemObject>(), GFP_KERNEL)
                 .cast::<DrmGemObject>();
             assert!(!obj.is_null());
+            obj.write(DrmGemObject::default());
             drm_gem_object_init(dev, obj, 4096);
             let mut orig_handle: u32 = 0;
             assert_eq!(drm_gem_handle_create(file_priv, obj, &mut orig_handle), 0);
