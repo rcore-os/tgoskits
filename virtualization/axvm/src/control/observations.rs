@@ -56,7 +56,7 @@ impl Owner {
             }
         }
         vcpu.sort_by_key(|cpu| cpu.id);
-        let regions = match self.run.as_ref().and_then(|run| run.committed.as_ref()) {
+        let regions = match self.run.as_ref().map(|run| &run.committed) {
             Some(ram) => ram.grants().iter().map(|grant| grant.region()).collect(),
             None => self.vm.memory_regions(),
         };

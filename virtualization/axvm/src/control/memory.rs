@@ -62,12 +62,7 @@ impl Owner {
                 AxVmError::resource_unavailable("memory revision", "revision generation exhausted")
             })?,
         };
-        let Some(committed) = run.committed.as_ref() else {
-            return Err(AxVmError::unsupported(
-                "update guest memory",
-                "this run's RAM is not fully owned by its lease ledger",
-            ));
-        };
+        let committed = &run.committed;
         if committed.revision() != run.revision {
             return Err(AxVmError::StaleRevision {
                 expected: committed.revision(),
@@ -111,19 +106,12 @@ impl Owner {
             ));
         }
         let old = self.vm.resources.nested_paging;
-        let table = ArchNestedPageTable::new(old.levels)?;
-        let address_space = self.vm.resources.address_space.lock_irqsave();
-        let mut space = AddrSpace::new_empty(table, address_space.base(), address_space.size())
-            .map_err(|error| AxVmError::from_addrspace("prepare translation root", error))?;
-        drop(address_space);
-        for mapping in devices
-            .into_iter()
-            .chain(owner.grants().iter().map(ram_translation))
-        {
-            space
-                .map_linear(mapping.guest, mapping.host, mapping.size, mapping.flags)
-                .map_err(|error| AxVmError::from_addrspace("prepare guest mapping", error))?;
-        }
+        let space = resources.stage2_remap.prepare_root(
+            old.levels,
+            devices
+                .into_iter()
+                .chain(owner.grants().iter().map(ram_translation)),
+        )?;
         let root = NestedPagingConfig {
             root_paddr: space.page_table_root(),
             ..old
@@ -353,7 +341,7 @@ impl Owner {
             };
             self.vm.resources.nested_paging = prepared.root;
             run.revision = prepared.revision;
-            let old_owner = run.committed.replace(prepared.owner);
+            let old_owner = std::mem::replace(&mut run.committed, prepared.owner);
             let old_decode = std::mem::replace(&mut run.decode, prepared.decode);
             // All owners use the new root and every enabled host CPU retired its
             // old translations. The old decode views retired with owner acks.

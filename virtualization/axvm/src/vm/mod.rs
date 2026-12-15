@@ -132,7 +132,20 @@ impl AxVMResources {
         self.vcpu_list = None;
         self.interrupt_controller = None;
         self.address_layout = None;
-        self.stage2_remap.reset(&self.boot_leases)?;
+        let root = self.stage2_remap.prepare_root(
+            self.nested_paging.levels,
+            self.boot_leases
+                .iter()
+                .map(|lease| axaddrspace::LinearMapping {
+                    guest: lease.range.start,
+                    host: lease.host,
+                    size: lease.range.length,
+                    flags: lease.flags,
+                }),
+        )?;
+        let root_paddr = root.page_table_root();
+        self.stage2_remap.install_boot_root(root)?;
+        self.nested_paging.root_paddr = root_paddr;
         Ok(self.devices.take())
     }
 }

@@ -151,31 +151,59 @@ impl AxStage2Remap {
         Ok(())
     }
 
-    /// Reset after device stop, taking locks in the same order as relocation.
-    /// Retire the old backing only after the root has been cleared and both
-    /// locks have been released, including on failure to restore RAM.
-    pub(crate) fn reset(&self, leases: &[crate::guest_memory::MappingLease]) -> AxVmResult {
-        let _retired;
-        let mut registry = self.committed.lock_irqsave();
-        if registry.frozen || !registry.pins.is_empty() {
-            return Err(AxVmError::invalid_state(
-                "clear translation root",
-                "BAR registry frozen",
-            ));
-        }
-        let mut space = self.address_space.lock_irqsave();
-        space.clear();
-        _retired = core::mem::take(&mut *registry);
-        for lease in leases {
+    /// Build an unpublished root without holding the live translation lock
+    /// during page allocation. Failed construction leaves the old root intact.
+    pub(crate) fn prepare_root(
+        &self,
+        levels: usize,
+        mappings: impl IntoIterator<Item = LinearMapping>,
+    ) -> AxVmResult<GuestSpace> {
+        let (base, size) = {
+            let space = self.address_space.lock_irqsave();
+            (space.base(), space.size())
+        };
+        let table = crate::arch::current::ArchNestedPageTable::new(levels)?;
+        let mut space = GuestSpace::new_empty(table, base, size)
+            .map_err(|error| AxVmError::from_addrspace("prepare translation root", error))?;
+        for mapping in mappings {
             space
-                .map_linear(
-                    lease.range.start,
-                    lease.host,
-                    lease.range.length,
-                    lease.flags,
-                )
-                .map_err(|error| AxVmError::from_addrspace("restore guest RAM mappings", error))?;
+                .map_linear(mapping.guest, mapping.host, mapping.size, mapping.flags)
+                .map_err(|error| AxVmError::from_addrspace("prepare guest mapping", error))?;
         }
+        Ok(space)
+    }
+
+    /// Only the control owner can reset a stopped root. Stop must not depend
+    /// on allocating a replacement, even under memory pressure.
+    pub(crate) fn clear_stopped(&self) -> AxVmResult {
+        self.reset_stopped(None)
+    }
+
+    pub(super) fn install_boot_root(&self, root: GuestSpace) -> AxVmResult {
+        self.reset_stopped(Some(root))
+    }
+
+    fn reset_stopped(&self, replacement: Option<GuestSpace>) -> AxVmResult {
+        let retired_space;
+        let retired_registry;
+        {
+            let mut registry = self.committed.lock_irqsave();
+            if registry.frozen || !registry.pins.is_empty() {
+                return Err(AxVmError::invalid_state(
+                    "reset translation root",
+                    "BAR registry is frozen or still pinned",
+                ));
+            }
+            let mut space = self.address_space.lock_irqsave();
+            if let Some(root) = replacement {
+                retired_space = Some(std::mem::replace(&mut *space, root));
+            } else {
+                space.clear();
+                retired_space = None;
+            }
+            retired_registry = std::mem::take(&mut *registry);
+        }
+        drop((retired_space, retired_registry));
         Ok(())
     }
 

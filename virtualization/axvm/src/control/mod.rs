@@ -66,7 +66,7 @@ struct RunState {
     admission: Arc<AtomicBool>,
     revision: MemoryRevision,
     /// Owned-RAM snapshot of this run, absent while any lease is not owned RAM.
-    committed: Option<CommittedRam>,
+    committed: CommittedRam,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
     cancelled_startups: Vec<(usize, Box<crate::runtime::vcpus::PreparedVcpuThread>)>,

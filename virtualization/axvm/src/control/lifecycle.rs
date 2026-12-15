@@ -33,6 +33,13 @@ impl Owner {
         self.vm.replace_access_ports(ports.access_ports());
         self.vm.clear_boot_payload();
         let memory = self.vm.prepare_memory_layout()?;
+        let revision = MemoryRevision {
+            run: id,
+            sequence: 1,
+        };
+        // Only fully owned RAM can be replayed. Static device windows and
+        // active shared BAR plans are retained separately by this run.
+        let committed = CommittedRam::from_leases(revision, &self.vm.resources.boot_leases)?;
         self.boot
             .clone()
             .load_images(memory.main_memory().clone(), &mut self.vm, &*self.images)?;
@@ -44,13 +51,6 @@ impl Owner {
         for region in memory.regions() {
             current::make_guest_memory_visible(region.hva, region.size());
         }
-        let revision = MemoryRevision {
-            run: id,
-            sequence: 1,
-        };
-        // Only fully owned RAM can be replayed. Static device windows and
-        // active shared BAR plans are retained separately by this run.
-        let committed = CommittedRam::from_leases(revision, &self.vm.resources.boot_leases).ok();
         let weak = Arc::downgrade(&self.shared);
         let memory =
             GuestMemoryPort::new(revision, self.vm.resources.boot_leases.clone(), move || {
@@ -354,7 +354,7 @@ impl Owner {
             .retire()?;
         // Dynamic grants belong to this run. Clear their translations
         // while the run still retains every backing, before dropping it.
-        self.vm.resources.stage2_remap.reset(&[])?;
+        self.vm.resources.stage2_remap.clear_stopped()?;
         self.shared.publish_run_services(None);
         // Device routes, decode views and workers are now quiet. New starts
         // prepare fresh controllers and fresh ports for another RunId.
