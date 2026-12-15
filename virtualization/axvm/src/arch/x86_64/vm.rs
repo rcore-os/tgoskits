@@ -23,6 +23,11 @@ const ARCH_OWNED_REGIONS: [GuestOwnedRegion; 1] = [GuestOwnedRegion::new(
     crate::layout::VmRegionKind::Reserved,
 )];
 
+/// PC firmware probes the five 4 KiB TIS localities even without a TPM.
+/// Trap these accesses without publishing a TPM or mapping host registers.
+const TPM_TIS_MMIO_BASE: usize = 0xfed4_0000;
+const TPM_TIS_MMIO_SIZE: usize = 0x5000;
+
 /// AMD FCH fixed system-management register aperture.
 const AMD_FCH_MMIO_BASE: usize = 0xfed8_0000;
 const AMD_FCH_MMIO_SIZE: usize = 0x1_0000;
@@ -133,6 +138,10 @@ fn plan_devices(
     // signal target instead of looking up a VM identity by number.
     let interrupt_binding = std::sync::Arc::new(super::X86RunBinding::new());
     let mut nodes = std::vec![
+        DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("tpm-tis-mmio")?,
+            super::unassigned_mmio_model(TPM_TIS_MMIO_BASE, TPM_TIS_MMIO_SIZE),
+        ),
         DeviceNodeSpec::virtual_device(
             DeviceNodeId::new("amd-fch-mmio")?,
             super::unassigned_mmio_model(AMD_FCH_MMIO_BASE, AMD_FCH_MMIO_SIZE),

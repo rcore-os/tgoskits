@@ -214,6 +214,8 @@ cargo xtask clippy --package someboot
 
 ## 调试流程
 
+Axvisor x86 固件即使没有 TPM 也会探测 TIS 寄存器。核对 `plan_devices` 只为五个 4 KiB 的 TIS 页和独立的 AMD FCH 窗口注册 `X86UnassignedMmioDevice`，读取返回全一，写入忽略。不得把探测地址直通给客户机或在 ACPI 中声明实际不存在的 TPM。分别用 VMX 和 SVM 的 `ovmf-acpi` 验证固件进入客户机。
+
 Axvisor x86 默认 Linux 客户机由 `os/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml` 和 Web API 的 `FORM_CMDLINE_DEFAULT` 提供启动参数。不要预设 `tsc=unstable`：Linux v7.1 的 `arch/x86/kernel/tsc.c::tsc_setup()` 会因此主动停用 TSC，退到 `drivers/clocksource/acpi_pm.c::read_pmtmr()` 的 PIO 读时钟；嵌套虚拟化中每次读取都会进入设备模拟，可能导致启动阶段超时。保留 Linux 自身的校准和不稳定检测，不用 `tsc=reliable` 强行跳过检测。修改两处默认值时，复用 `web-ui-vmx` 的真实 Linux 时钟源、命令交互、删除与重建检查，并在可用的 AMD 运行器上核验共享客户机基线；不能通过增加 `GUEST_BOOT_DEADLINE` 掩盖时钟开销。
 
 Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项时，使用根级 `CommonConfig.rustflags` 数组，不通过 `[env] RUSTFLAGS` 整体替换来源；后者会遮蔽自动栈保护及 `DWARF`/`BACKTRACE` 参数。核对真实 rustc argv 与 ELF，而不只检查导出的 TOML。提取 ELF section 时为 `llvm-objcopy --dump-section` 显式指定独立输出 ELF，并核对输入摘要不变，避免取证过程重写原产物。
