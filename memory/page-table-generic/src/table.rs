@@ -2787,7 +2787,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     ) -> Result<(), LeafReplacementError> {
         // Reuse the metadata's own width rule instead of inventing one: strict
         // metadata rejects an address the hardware could not form.
-        self.validate_address_width(range.start_vaddr, range.size, operation)
+        Self::validate_address_width(range.start_vaddr, range.size, operation)
             .map_err(LeafReplacementError::NotStarted)?;
 
         let mut cursor = range.start_vaddr;
