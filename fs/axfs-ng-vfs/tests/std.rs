@@ -1053,10 +1053,13 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         root.lookup_cached_at("created", domain.namespace_epoch())
             .is_some()
     );
-    assert!(
-        root.lookup_cached_at("mnt", domain.namespace_epoch())
-            .is_none()
-    );
+    let covered = root
+        .lookup_cached_at("mnt", domain.namespace_epoch())
+        .unwrap();
+    assert!(covered.ptr_eq(&child_mount.root_location()));
+    assert!(covered.has_stable_origin(&domain, domain.namespace_epoch()));
+    assert!(!covered.has_stable_origin(&domain, before_mount));
+    assert!(!covered.has_stable_origin(&axfs_ng_vfs::VfsDomain::new(), domain.namespace_epoch()));
     assert!(
         root.lookup_cached_at("transient", domain.namespace_epoch())
             .is_none()

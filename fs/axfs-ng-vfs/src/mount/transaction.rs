@@ -1,10 +1,10 @@
-//! Mount-aware entry points for callers that already own the domain gate.
+//! Mount-aware lookups and mutations in a single namespace version.
 
 use super::{DOT, DOTDOT, Location};
 use crate::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, InstallEffect, NamespaceAccess,
     NamespaceOutcome, NamespaceWrite, NodePermission, RemoveEffect, RenameEffect, RenameOptions,
-    VfsError, VfsResult,
+    VfsError, VfsResult, namespace::BindingCheck,
 };
 
 impl Location {
@@ -19,7 +19,7 @@ impl Location {
             )
         {
             access.check_domain(self.mountpoint.domain())?;
-            return self.validate_namespace_attachments_in(access);
+            return self.check_attachments(BindingCheck::Guarded(access));
         }
         self.validate_namespace_origin_in(access)
     }
@@ -32,21 +32,35 @@ impl Location {
     /// This checks object relations only: containment in a caller-selected
     /// root, mount crossing restrictions and access policy remain separate.
     pub fn validate_namespace_origin_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
-        access.check_domain(self.mountpoint.domain())?;
-        self.entry
-            .validate_binding_chain(access, Some(&self.mountpoint.root))?;
-        self.validate_namespace_attachments_in(access)
+        self.check_origin(BindingCheck::Guarded(access))
     }
 
-    fn validate_namespace_attachments_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+    /// Checks a held origin using local locks only. A false result requires
+    /// a guarded proof, including for dynamic ancestors and detached objects.
+    pub fn has_stable_origin(&self, domain: &crate::VfsDomain, epoch: u64) -> bool {
+        epoch & 1 == 0
+            && self
+                .check_origin(BindingCheck::Sampled(domain, epoch))
+                .is_ok()
+            && domain.confirms_epoch(epoch)
+    }
+
+    fn check_origin(&self, check: BindingCheck<'_>) -> VfsResult<()> {
+        check.check_domain(self.mountpoint.domain())?;
+        self.entry
+            .check_binding_chain(check, Some(&self.mountpoint.root))?;
+        self.check_attachments(check)
+    }
+
+    fn check_attachments(&self, check: BindingCheck<'_>) -> VfsResult<()> {
         let mut mount = self.mountpoint.clone();
         while let Some((parent, anchor)) = mount.binding() {
-            access.check_domain(parent.domain())?;
+            check.check_domain(parent.domain())?;
             // Location::parent skips the covered object. Validate that
             // object as well as its containing mount's ancestor segment.
             anchor
                 .covered
-                .validate_binding_chain(access, Some(&parent.root))?;
+                .check_binding_chain(check, Some(&parent.root))?;
             mount = parent;
         }
         Ok(())
@@ -78,17 +92,19 @@ impl Location {
             return None;
         }
         self.entry.validate_binding().ok()?;
-        // Local locks protect the data itself. Clone the strong reference
-        // before releasing the cache lock, and leave mount traversal to the
-        // guarded path. No backend lookup or cache publication happens here.
-        let child = self.wrap(dir.lookup_cache(name)?);
-        if child.is_mountpoint() {
-            return None;
+        // Hold the dentry and each covering mount before dropping its
+        // local lock. Never walk a mixed chain during a concurrent move.
+        let mut child = self.wrap(dir.lookup_cache(name)?);
+        loop {
+            let key = child.mount_key();
+            let next = child.mountpoint.children.lock().get(&key).cloned();
+            let Some(mount) = next else { break };
+            if domain.namespace_epoch() != epoch {
+                return None;
+            }
+            child = mount.root_location();
         }
-        // Order the binding, cache and mount observations before the final
-        // sequence sample. A concurrent publication invalidates the hit.
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        (domain.namespace_epoch() == epoch).then_some(child)
+        domain.confirms_epoch(epoch).then_some(child)
     }
 
     /// Resolves a child without following symlinks or reacquiring the namespace.

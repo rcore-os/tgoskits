@@ -21,7 +21,7 @@ fn with_writer<S, T>(
     commit: impl FnOnce(&mut NamespaceWrite<'_>, &S) -> VfsResult<T>,
 ) -> VfsResult<T> {
     let (selected, mut writer) = retry_walk(ResolveFlags::empty(), || {
-        let epoch = domain.read_namespace().epoch();
+        let epoch = domain.stable_epoch();
         let selected = select()?;
         let writer = domain.write_if_epoch(epoch).map_err(WalkError::epoch)?;
         Ok((selected, writer))

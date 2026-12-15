@@ -23,7 +23,7 @@ use smallvec::SmallVec;
 
 use crate::{
     FilesystemOps, Metadata, MetadataUpdate, NamespaceAccess, NodeType, RawSpinLock,
-    RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, path::PathBuf,
+    RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck, path::PathBuf,
 };
 
 bitflags! {
@@ -693,9 +693,18 @@ impl DirEntry {
         access: NamespaceAccess<'_>,
         mount_root: Option<&Self>,
     ) -> VfsResult<()> {
+        self.check_binding_chain(BindingCheck::Guarded(access), mount_root)
+    }
+
+    pub(crate) fn check_binding_chain(
+        &self,
+        check: BindingCheck<'_>,
+        mount_root: Option<&Self>,
+    ) -> VfsResult<()> {
         let mut current = self.clone();
         let mut dynamic = Vec::new();
         loop {
+            check.check_epoch()?;
             let position = current.position();
             position.validate_binding()?;
             if mount_root.is_some_and(|root| current.ptr_eq(root)) {
@@ -707,7 +716,10 @@ impl DirEntry {
                         current.0.slot_binding,
                         SlotBinding::DynamicBacking | SlotBinding::Ephemeral
                     ) {
-                        dynamic.push((parent.clone(), name, current));
+                        let BindingCheck::Guarded(access) = check else {
+                            return Err(VfsError::WouldBlock);
+                        };
+                        dynamic.push((access, parent.clone(), name, current));
                     }
                     current = parent;
                 }
@@ -717,7 +729,7 @@ impl DirEntry {
         }
         // Check a dynamic edge only after its parent has proven reachability
         // from the mount root. Never search above a bind mount's root.
-        for (parent, name, child) in dynamic.into_iter().rev() {
+        for (access, parent, name, child) in dynamic.into_iter().rev() {
             parent
                 .as_dir()?
                 .validate_held_child_in(access, &name, &child)?;

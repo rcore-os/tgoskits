@@ -298,6 +298,21 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         let prepared = retry_walk(self.flags, || {
             self.followed = followed;
             let prepared = self.prepare(path, WalkIntent::lookup(follow_final))?;
+            // Only ordinary positive lookups can finish optimistically.
+            // Open, scoped walks and typed jumps keep their full admission.
+            let domain = prepared.start.mountpoint().domain();
+            if prepared.flags.is_empty()
+                && self.followed == followed
+                && let WalkTarget::Existing(location) = &prepared.target
+                && location.has_stable_origin(domain, prepared.epoch)
+                && prepared.start.has_stable_origin(domain, prepared.epoch)
+                && (prepared.start.ptr_eq(&prepared.effective_root)
+                    || prepared
+                        .effective_root
+                        .has_stable_origin(domain, prepared.epoch))
+            {
+                return Ok(prepared);
+            }
             let read = prepared
                 .start
                 .mountpoint()
@@ -334,7 +349,12 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             self.context.current_dir().clone()
         };
         let domain = start.mountpoint().domain().clone();
-        let epoch = {
+        let sampled = domain.stable_epoch();
+        let epoch = if start.has_stable_origin(&domain, sampled)
+            && (start.ptr_eq(self.root()) || self.root().has_stable_origin(&domain, sampled))
+        {
+            sampled
+        } else {
             let read = domain.read_namespace();
             start.validate_namespace_origin_in(read.access())?;
             if !start.ptr_eq(self.root()) {

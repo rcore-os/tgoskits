@@ -18,6 +18,35 @@ impl Drop for DeferredOwners {
     }
 }
 
+/// An optimistic check can inspect only locally synchronized bindings.
+/// It cannot call a backend, retire entries or authorize a mutation.
+#[derive(Clone, Copy)]
+pub(crate) enum BindingCheck<'a> {
+    Guarded(NamespaceAccess<'a>),
+    Sampled(&'a VfsDomain, u64),
+}
+
+impl BindingCheck<'_> {
+    pub(crate) fn check_domain(self, domain: &VfsDomain) -> VfsResult<()> {
+        match self {
+            Self::Guarded(access) => access.check_domain(domain),
+            Self::Sampled(expected, _) if ptr::eq(expected, domain) => self.check_epoch(),
+            Self::Sampled(..) => Err(VfsError::CrossesDevices),
+        }
+    }
+
+    // A racing move can change the parent chain while it is being read.
+    // Stop at the first changed edge instead of traversing a mixed chain.
+    pub(crate) fn check_epoch(self) -> VfsResult<()> {
+        if let Self::Sampled(domain, epoch) = self
+            && domain.namespace_epoch() != epoch
+        {
+            return Err(VfsError::WouldBlock);
+        }
+        Ok(())
+    }
+}
+
 /// A borrowed capability for namespace queries in one VFS domain.
 ///
 /// Nested lookups must use this capability rather than opening another
@@ -123,6 +152,23 @@ impl VfsDomain {
     /// writer is active; a sampled value is not a capability.
     pub fn namespace_epoch(&self) -> u64 {
         self.namespace_epoch.load(Ordering::Acquire)
+    }
+
+    /// Samples the version before path selection. Only wait for a writer
+    /// if it is already publishing. This grants no access to backend state.
+    pub fn stable_epoch(&self) -> u64 {
+        let epoch = self.namespace_epoch();
+        if epoch & 1 == 0 {
+            epoch
+        } else {
+            self.read_namespace().epoch()
+        }
+    }
+
+    pub(crate) fn confirms_epoch(&self, epoch: u64) -> bool {
+        // Complete all locally locked observations before the closing sample.
+        core::sync::atomic::fence(Ordering::Acquire);
+        self.namespace_epoch() == epoch
     }
 
     /// Opens a read transaction. May sleep; must not be called recursively.
