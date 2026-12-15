@@ -39,6 +39,7 @@ use kdrm_core::{
     drm_managed_upstream::drm_managed_release,
     drm_mode_config_types::DrmModeConfigFuncs,
     drm_mode_config_upstream::{drm_mode_config_reset, drmm_mode_config_init},
+    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
     drm_modes_upstream::{drm_cvt_mode, drm_mode_destroy},
     drm_modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
@@ -142,7 +143,7 @@ impl Scene {
         // Every intrusive list/lock is initialized at its final boxed address.
         unsafe {
             let mut driver: Box<DrmDriver> = Box::new(core::mem::zeroed());
-            driver.driver_features = (1 << 1) | (1 << 4);
+            driver.driver_features = DRIVER_MODESET | DRIVER_ATOMIC;
             let dev: Box<UnsafeCell<DrmDevice>> = Box::new(UnsafeCell::new(core::mem::zeroed()));
             (*dev.get()).driver = &mut *driver;
             (*dev.get()).driver_features = driver.driver_features;

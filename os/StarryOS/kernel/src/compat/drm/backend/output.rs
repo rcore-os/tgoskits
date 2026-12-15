@@ -147,7 +147,7 @@ static CRTC_HELPER_FUNCS: DrmCrtcHelperFuncs = DrmCrtcHelperFuncs {
     dpms: None,
     prepare: None,
     commit: None,
-    mode_valid: Some(kms::crtc_mode_valid),
+    mode_valid: Some(kms::mode_valid),
     mode_fixup: None,
     mode_set: None,
     mode_set_nofb: None,

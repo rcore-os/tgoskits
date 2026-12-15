@@ -23,6 +23,9 @@ use kdrm_core::{
     drm_drv_upstream::{drm_dev_alloc, drm_dev_put, drm_dev_register, drm_dev_unregister},
     drm_mode_config_types::DrmModeConfigFuncs,
     drm_mode_config_upstream::drmm_mode_config_init,
+    drm_mode_object_upstream::{
+        DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_GEM, DRIVER_MODESET, DRIVER_RENDER,
+    },
     drm_modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
     drm_vblank_upstream::drm_vblank_init,
 };
@@ -36,12 +39,6 @@ pub(super) const VERSION: super::DriverVersion = super::DriverVersion {
     date: c"0",
     description: c"VirtIO GPU",
 };
-const MIN_MODE: u32 = 32;
-const MAX_MODE: u32 = 8192;
-const DRIVER_GEM: u32 = 1 << 0;
-const DRIVER_MODESET: u32 = 1 << 1;
-const DRIVER_RENDER: u32 = 1 << 3;
-const DRIVER_ATOMIC: u32 = 1 << 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DirectMapping {
@@ -195,7 +192,7 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
         | DRIVER_MODESET
         | DRIVER_RENDER
         | DRIVER_ATOMIC
-        | kdrm_core::drm_mode_object_upstream::DRIVER_CURSOR_HOTSPOT
+        | DRIVER_CURSOR_HOTSPOT
         | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ
         | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ_TIMELINE,
 });
@@ -237,7 +234,7 @@ static CONNECTOR_FUNCS: DrmConnectorFuncs = DrmConnectorFuncs {
 static CONNECTOR_HELPER_FUNCS: DrmConnectorHelperFuncs = DrmConnectorHelperFuncs {
     get_modes: Some(kms::connector_get_modes),
     detect_ctx: None,
-    mode_valid: Some(kms::connector_mode_valid),
+    mode_valid: Some(kms::mode_valid),
     mode_valid_ctx: None,
     best_encoder: Some(kms::best_encoder),
     atomic_best_encoder: None,
@@ -368,7 +365,7 @@ pub(crate) fn init_device() -> Result<(), i32> {
     // SAFETY: `drm` is non-null from `drm_dev_alloc` above. `Arc::into_raw` creates a raw pointer transferring ownership of one strong reference to `dev_private`.
     unsafe {
         if private.cursor.is_none() {
-            (*drm).driver_features &= !kdrm_core::drm_mode_object_upstream::DRIVER_CURSOR_HOTSPOT;
+            (*drm).driver_features &= !DRIVER_CURSOR_HOTSPOT;
         }
         (*drm).dev_private = Arc::into_raw(private.clone()) as *mut DriverPrivate as *mut c_void;
     }
@@ -462,10 +459,10 @@ unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
         if ret != 0 {
             return ret;
         }
-        (*drm).mode_config.min_width = MIN_MODE;
-        (*drm).mode_config.min_height = MIN_MODE;
-        (*drm).mode_config.max_width = MAX_MODE;
-        (*drm).mode_config.max_height = MAX_MODE;
+        (*drm).mode_config.min_width = kms::MIN_MODE;
+        (*drm).mode_config.min_height = kms::MIN_MODE;
+        (*drm).mode_config.max_width = kms::MAX_MODE;
+        (*drm).mode_config.max_height = kms::MAX_MODE;
         (*drm).mode_config.preferred_depth = 24;
         (*drm).mode_config.fb_modifiers_not_supported = true;
         (*drm).mode_config.funcs = ptr::addr_of!(MODE_FUNCS) as *mut _;

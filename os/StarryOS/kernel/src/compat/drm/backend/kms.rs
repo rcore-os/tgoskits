@@ -67,8 +67,8 @@ const NEG_ENODEV: i32 = -drm_kapi::config::ENODEV;
 const NEG_EIO: i32 = -drm_kapi::config::EIO;
 const NEG_ENOMEM: i32 = -drm_kapi::config::ENOMEM;
 const NEG_EOPNOTSUPP: i32 = -drm_kapi::config::EOPNOTSUPP;
-const MIN_MODE: u32 = 32;
-const MAX_MODE: u32 = 8192;
+pub(crate) const MIN_MODE: u32 = 32;
+pub(crate) const MAX_MODE: u32 = 8192;
 /// Placeholder image identity used by the pure planner path; the driver
 /// substitutes the unpublished candidate before validating the layer.
 const CHECK_IMAGE: tx::DisplayImageId = tx::DisplayImageId::new(0);
@@ -335,18 +335,6 @@ pub(crate) unsafe extern "C" fn connector_get_modes(connector: *mut DrmConnector
 
 /// # Safety
 ///
-/// `mode` may be null (returns `MODE_VIRTUAL_X`). If non-null, it must point to
-/// a readable `DrmDisplayMode`. `_connector` is unused and may be null.
-pub(crate) unsafe extern "C" fn connector_mode_valid(
-    _connector: *mut DrmConnector,
-    mode: *mut DrmDisplayMode,
-) -> DrmModeStatus {
-    // SAFETY: the same validation handles null and uses only bounded mode fields.
-    unsafe { crtc_mode_valid(ptr::null_mut(), mode) }
-}
-
-/// # Safety
-///
 /// `connector` may be null (returns null). If non-null, it must point to an initialized
 /// `DrmConnector` whose `dev` points to this driver's `DrmDevice`. Returns a pointer
 /// to the encoder embedded in the registered output.
@@ -366,24 +354,13 @@ pub(crate) unsafe extern "C" fn best_encoder(
     unsafe { ptr::addr_of_mut!((*private.pipe.get()).encoder) }
 }
 
-/// # Safety
+/// The device, connector and CRTC all expose the same native mode limits.
 ///
-/// `mode` may be null (returns `MODE_VIRTUAL_X`). If non-null, it must point to
-/// a readable `DrmDisplayMode`. `_dev` is unused and may be null.
-pub(crate) unsafe extern "C" fn mode_valid(
-    _dev: *mut DrmDevice,
-    mode: *mut DrmDisplayMode,
-) -> DrmModeStatus {
-    // SAFETY: mode validation is shared with the CRTC callback.
-    unsafe { crtc_mode_valid(ptr::null_mut(), mode) }
-}
-
 /// # Safety
-///
-/// `mode` may be null (returns `MODE_VIRTUAL_X`). If non-null, it must point to
-/// an aligned, readable `DrmDisplayMode`. `_crtc` is unused and may be null.
-pub(crate) unsafe extern "C" fn crtc_mode_valid(
-    _crtc: *mut DrmCrtc,
+/// A non-null mode must remain readable for the duration of the callback.
+/// The owning DRM object is never dereferenced.
+pub(crate) unsafe extern "C" fn mode_valid<T>(
+    _object: *mut T,
     mode: *mut DrmDisplayMode,
 ) -> DrmModeStatus {
     if mode.is_null() {
