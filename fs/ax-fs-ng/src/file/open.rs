@@ -871,7 +871,7 @@ mod tests {
     fn open_with_create_only_requires_parent_write_for_a_missing_name() {
         use axfs_ng_vfs::{CreateAttr, CreateSpec};
 
-        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let root = crate::test_memory::isolated_root();
         let fs = FsContext::new(root.clone()).unwrap();
         root.create(
             "existing",
@@ -904,7 +904,7 @@ mod tests {
         use crate::os::memory::test_support::with_test_page_provider;
 
         with_test_page_provider(true, |_| {
-            let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+            let root = crate::test_memory::isolated_root();
             let fs = FsContext::new(root.clone()).unwrap();
             let mut options = OpenOptions::new();
             options.read(true).write(true).create(true);
@@ -973,7 +973,7 @@ mod tests {
     fn preparing_create_observes_the_final_symlink_target_slot() {
         use axfs_ng_vfs::{CreateAttr, CreateSpec};
 
-        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let root = crate::test_memory::isolated_root();
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
         let scope = root.create("scope", CreateSpec::Directory, attr).unwrap();
         let links = scope.create("links", CreateSpec::Directory, attr).unwrap();
@@ -1085,7 +1085,7 @@ mod tests {
             }
         }
 
-        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let root = crate::test_memory::isolated_root();
         root.create(
             "link",
             CreateSpec::Symlink { target: "unused" },

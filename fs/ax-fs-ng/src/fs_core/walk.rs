@@ -643,7 +643,7 @@ mod tests {
     use super::*;
 
     fn context() -> FsContext {
-        let fs = crate::test_memory::ramfs();
+        let fs = crate::test_memory::tmpfs_in(&axfs_ng_vfs::VfsDomain::new());
         FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap()
     }
 
@@ -819,7 +819,7 @@ mod tests {
         let inside = create(&start, "file", CreateSpec::Regular);
         let mount_at = create(&start, "mount", CreateSpec::Directory);
         let mounted = mount_at
-            .mount_with_source(&crate::test_memory::ramfs(), "test")
+            .mount_with_source(&crate::test_memory::tmpfs_in(root.mountpoint().domain()), "test")
             .unwrap()
             .root_location();
         link(&start, "plain", "/file");

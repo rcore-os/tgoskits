@@ -42,7 +42,7 @@ fn prepare(fs: &FsContext, options: &OpenOptions, path: &str) -> PreparedPath {
 
 #[test]
 fn prepare_is_read_only_and_admission_selects_the_exact_binding() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let parent = root
         .create(
             "dir",
@@ -112,7 +112,7 @@ fn prepare_is_read_only_and_admission_selects_the_exact_binding() {
 
 #[test]
 fn epoch_changes_are_rejected_before_mutation_and_admitted_io_does_not_rewalk() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let fs = FsContext::new(root.clone()).unwrap();
     let options = regular_create();
     let missing = prepare(&fs, &options, "missing");
@@ -159,7 +159,7 @@ fn epoch_changes_are_rejected_before_mutation_and_admitted_io_does_not_rewalk() 
 
 #[test]
 fn policy_and_resolver_can_reenter_namespace_outside_the_gate() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
     let file = root.create("file", CreateSpec::Regular, attr).unwrap();
     root.create("link", CreateSpec::Symlink { target: "file" }, attr)
@@ -198,7 +198,7 @@ fn policy_and_resolver_can_reenter_namespace_outside_the_gate() {
 #[cfg(feature = "vfs")]
 #[test]
 fn scoped_create_admits_relative_links_and_recorded_parent_steps() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
     let start = root.create("start", CreateSpec::Directory, attr).unwrap();
     let first = start.create("first", CreateSpec::Directory, attr).unwrap();
@@ -277,7 +277,7 @@ fn scoped_create_admits_relative_links_and_recorded_parent_steps() {
 #[cfg(feature = "vfs")]
 #[test]
 fn scoped_create_follows_the_original_terminal_link() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
     let start = root.create("start", CreateSpec::Directory, attr).unwrap();
     let dir = start.create("dir", CreateSpec::Directory, attr).unwrap();
@@ -353,15 +353,15 @@ fn scoped_create_follows_the_original_terminal_link() {
 #[cfg(feature = "vfs")]
 #[test]
 fn scoped_create_admits_mount_crossing_and_return() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
     let mount_at = root.create("mounted", CreateSpec::Directory, attr).unwrap();
     let mounted = mount_at
-        .mount(&crate::test_memory::tmpfs())
+        .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
         .unwrap()
         .root_location();
     let mounted = mounted
-        .mount(&crate::test_memory::tmpfs())
+        .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
         .unwrap()
         .root_location();
     let dir = mounted.create("dir", CreateSpec::Directory, attr).unwrap();
@@ -489,12 +489,12 @@ fn scoped_create_admits_mount_crossing_and_return() {
 #[test]
 fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
     for mount_root in [false, true] {
-        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let root = crate::test_memory::isolated_root();
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
         let start = root.create("start", CreateSpec::Directory, attr).unwrap();
         let start = if mount_root {
             start
-                .mount(&crate::test_memory::tmpfs())
+                .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
                 .unwrap()
                 .root_location()
         } else {
@@ -504,7 +504,7 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
         let mount_at = start
             .create("mounted", CreateSpec::Directory, attr)
             .unwrap();
-        mount_at.mount(&crate::test_memory::tmpfs()).unwrap();
+        mount_at.mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain())).unwrap();
         start
             .create("link", CreateSpec::Symlink { target: "//inner/" }, attr)
             .unwrap();
@@ -513,11 +513,11 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
         let cwd = fs.with_current_dir(start.clone()).unwrap();
         let dirfd = fs.with_dirfd(start.clone()).unwrap();
         let cover = start
-            .mount(&crate::test_memory::tmpfs())
+            .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
             .unwrap()
             .root_location();
         let cover = cover
-            .mount(&crate::test_memory::tmpfs())
+            .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
             .unwrap()
             .root_location();
         let upper = cover.create("file", CreateSpec::Regular, attr).unwrap();
@@ -589,7 +589,7 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
 #[cfg(feature = "vfs")]
 #[test]
 fn scoped_create_preserves_link_segment_directory_requirements() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
     let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
     root.create("plain", CreateSpec::Regular, attr).unwrap();
@@ -638,7 +638,7 @@ fn scoped_create_preserves_link_segment_directory_requirements() {
 #[cfg(feature = "vfs")]
 #[test]
 fn in_root_create_replays_the_absolute_link_and_root_clamp() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
     let logical_root = root.create("logical", CreateSpec::Directory, attr).unwrap();
     let process_destination = root.create("dest", CreateSpec::Directory, attr).unwrap();
@@ -797,7 +797,7 @@ struct CompletionFaultDir {
 
 fn completion_fault_filesystem() -> Filesystem {
     SimpleFs::new_with(
-        crate::filesystem_domain(),
+        &VfsDomain::new(),
         String::from("completion-test"),
         0,
         |fs| {
@@ -843,7 +843,7 @@ impl DirNodeOps for CompletionFaultDir {
         Err(VfsError::OperationNotSupported)
     }
     fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(crate::filesystem_domain())
+        Some(self.fs.domain())
     }
     fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         self.lookup(ValidatedName::parse(key.as_str())?)
@@ -959,7 +959,7 @@ fn unsupported_backend_does_not_fall_back_to_legacy_creation() {
     // SimpleDir has no namespace mutation implementation. The transaction
     // rejects it before any legacy operation could run.
     use axfs_ng_vfs::tree::{DirSchema, SimpleDir};
-    let fs = SimpleFs::new_with(crate::filesystem_domain(), "unsupported".into(), 0, |fs| {
+    let fs = SimpleFs::new_with(&VfsDomain::new(), "unsupported".into(), 0, |fs| {
         SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
     });
     let root = Mountpoint::new_root(&fs).root_location();
@@ -983,7 +983,7 @@ fn unsupported_backend_does_not_fall_back_to_legacy_creation() {
 #[cfg(feature = "vfs")]
 #[test]
 fn relative_start_searches_actual_directories_not_unvisited_ancestors() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
     let enclosing = root
         .create("enclosing", CreateSpec::Directory, attr)
@@ -1049,7 +1049,7 @@ fn relative_start_searches_actual_directories_not_unvisited_ancestors() {
 
 #[test]
 fn path_only_ignores_creation_and_io_flags_without_mutating() {
-    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let root = crate::test_memory::isolated_root();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0);
     let existing = root.create("existing", CreateSpec::Regular, attr).unwrap();
     existing.entry().as_file().unwrap().set_len(17).unwrap();
@@ -1094,12 +1094,12 @@ fn returned_descriptions_retain_admission_until_the_last_consumer() {
 
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
     for directory in [false, true] {
-        let anchor = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let anchor = crate::test_memory::isolated_root();
         let at = anchor.create("mnt", CreateSpec::Directory, attr).unwrap();
         // Exercise the qualified native data owner, not test_memory's
         // intentionally opaque FileStorage adapter.
         let (filesystem, _) = MemoryFs::create_transactional(
-            crate::filesystem_domain(),
+            anchor.mountpoint().domain(),
             MemoryKind::Tmpfs {
                 bytes: None,
                 inodes: None,
@@ -1142,10 +1142,10 @@ fn returned_descriptions_retain_admission_until_the_last_consumer() {
 #[test]
 fn failed_open_releases_the_admitted_mount_lease() {
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
-    let anchor = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let anchor = crate::test_memory::isolated_root();
     let at = anchor.create("mnt", CreateSpec::Directory, attr).unwrap();
     let root = at
-        .mount(&crate::test_memory::tmpfs())
+        .mount(&crate::test_memory::tmpfs_in(anchor.mountpoint().domain()))
         .unwrap()
         .root_location();
     let file = root.create("file", CreateSpec::Regular, attr).unwrap();
@@ -1193,10 +1193,10 @@ fn mount_lease_outlives_backend_close_callbacks() {
         }
     }
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
-    let anchor = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let anchor = crate::test_memory::isolated_root();
     let at = anchor.create("mnt", CreateSpec::Directory, attr).unwrap();
     let root = at
-        .mount(&crate::test_memory::tmpfs())
+        .mount(&crate::test_memory::tmpfs_in(anchor.mountpoint().domain()))
         .unwrap()
         .root_location();
     root.create("file", CreateSpec::Regular, attr).unwrap();

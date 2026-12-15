@@ -7,6 +7,16 @@ use axfs_ramfs::{FileStorage, MemoryKind, QuotaCharge};
 
 use crate::{file::ResidentPages, filesystem_domain};
 
+/// Give each walk fixture its own epoch. Additional mounts in the same
+/// fixture must join the domain of the mount they cover.
+pub fn isolated_root() -> axfs_ng_vfs::Location {
+    axfs_ng_vfs::Mountpoint::new_root(&tmpfs_in(&axfs_ng_vfs::VfsDomain::new())).root_location()
+}
+
+pub fn tmpfs_in(domain: &Arc<axfs_ng_vfs::VfsDomain>) -> Filesystem {
+    MemoryFs::create(domain, MemoryKind::Tmpfs { bytes: None, inodes: None }, resident_file).0
+}
+
 /// Creates a tmpfs instance with its default limits.
 pub fn tmpfs() -> Filesystem {
     tmpfs_with_handle().0
