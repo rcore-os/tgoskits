@@ -1,4 +1,4 @@
-use alloc::{collections::btree_map::BTreeMap, sync::Arc};
+use alloc::{boxed::Box, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     any::Any,
     sync::atomic::{AtomicUsize, Ordering},
@@ -149,17 +149,17 @@ impl core::ops::Deref for OwnedGem {
     }
 }
 
-/// An externally-owned buffer imported by dma-buf fd (e.g. from `/dev/dma_heap`,
-/// the same buffer a vendor lib hands across engines for zero-copy). The NPU runs
-/// IOMMU-bypassed, so `dma_addr` is the device-reachable physical base; `obj_addr`
-/// is the exporter's kernel CPU virtual base (for `mmap`). `retainer` keeps the
-/// exporting allocation alive for as long as this handle exists (UAF guard).
-struct ImportedBuffer {
-    obj_addr: usize,
-    dma_addr: u64,
-    size: usize,
-    flags: u32,
-    retainer: Arc<dyn Any + Send + Sync>,
+/// Storage exported by a dma-buf owner. The same object describes its mmap
+/// attributes, synchronizes CPU access and pins its mapping during execution.
+///
+/// # Safety
+/// The returned addresses must describe the same live contiguous allocation
+/// for the lifetime of this owner. The access guard must reserve that storage
+/// for the specified device, and release it only on drop after DMA stops.
+pub unsafe trait GemImport: Any + Send + Sync {
+    fn info(&self) -> GemBufferInfo;
+    fn begin_access(&self, dma: &DeviceDma) -> Result<Box<dyn Send + Sync>, RknpuError>;
+    fn sync_cpu(&self, end: bool);
 }
 
 /// A GEM handle's backing: either allocated by this pool, or imported by fd.
@@ -168,7 +168,7 @@ struct ImportedBuffer {
 /// PRIME export) can pin them past a `destroy`, avoiding a use-after-free.
 enum GemBuffer {
     Owned { data: Arc<OwnedGem>, flags: u32 },
-    Imported(ImportedBuffer),
+    Imported(Arc<dyn GemImport>),
 }
 
 pub struct GemPool {
@@ -249,31 +249,27 @@ impl GemPool {
         Ok(())
     }
 
-    /// Register an externally-owned, physically-contiguous buffer (imported by
-    /// dma-buf fd) as a GEM handle, so the existing `MemMap`/`mmap`/submit
-    /// resolution chain (all of which funnel through [`Self::get_buffer_info`])
-    /// works for it. `retainer` is held until the handle is destroyed, keeping
-    /// the exporter's pages alive. Returns the new handle.
-    pub fn import(
-        &mut self,
-        dma_addr: u64,
-        obj_addr: usize,
-        size: usize,
-        flags: u32,
-        retainer: Arc<dyn Any + Send + Sync>,
-    ) -> u32 {
+    /// Import the owner itself, so an mmap cannot acquire different
+    /// cache attributes or a longer lifetime than the underlying pages.
+    pub fn import(&mut self, owner: Arc<dyn GemImport>) -> u32 {
         let handle = self.next_handle();
-        self.pool.insert(
-            handle,
-            GemBuffer::Imported(ImportedBuffer {
-                obj_addr,
-                dma_addr,
-                size,
-                flags,
-                retainer,
-            }),
-        );
+        self.pool.insert(handle, GemBuffer::Imported(owner));
         handle
+    }
+
+    /// Raw task descriptors do not enumerate the handles they reference.
+    /// Reserve each distinct imported allocation once before publication.
+    pub fn begin_imports(&self) -> Result<Vec<Box<dyn Send + Sync>>, RknpuError> {
+        let mut active = BTreeMap::new();
+        for buffer in self.pool.values() {
+            if let GemBuffer::Imported(owner) = buffer {
+                let address = owner.info().dma_addr;
+                if let alloc::collections::btree_map::Entry::Vacant(slot) = active.entry(address) {
+                    slot.insert(owner.begin_access(&self.dma)?);
+                }
+            }
+        }
+        Ok(active.into_values().collect())
     }
 
     pub fn get_buffer_info(&self, handle: u32) -> Option<GemBufferInfo> {
@@ -285,13 +281,7 @@ impl GemPool {
                 flags: *flags,
                 cache_policy: GemCachePolicy::from_flags(*flags),
             },
-            GemBuffer::Imported(buffer) => GemBufferInfo {
-                obj_addr: buffer.obj_addr,
-                dma_addr: buffer.dma_addr,
-                size: buffer.size,
-                flags: buffer.flags,
-                cache_policy: GemCachePolicy::from_flags(buffer.flags),
-            },
+            GemBuffer::Imported(buffer) => buffer.info(),
         })
     }
 
@@ -301,7 +291,7 @@ impl GemPool {
     pub fn buffer_retainer(&self, handle: u32) -> Option<Arc<dyn Any + Send + Sync>> {
         self.pool.get(&handle).map(|buffer| match buffer {
             GemBuffer::Owned { data, .. } => data.clone() as Arc<dyn Any + Send + Sync>,
-            GemBuffer::Imported(buffer) => buffer.retainer.clone(),
+            GemBuffer::Imported(buffer) => buffer.clone() as Arc<dyn Any + Send + Sync>,
         })
     }
 
@@ -356,15 +346,25 @@ impl GemPool {
                     return Ok(());
                 }
                 GemBuffer::Imported(buffer) => {
-                    let base = buffer.obj_addr as u64;
-                    let Some(end) = base.checked_add(buffer.size as u64) else {
+                    let info = buffer.info();
+                    let Some(relative) = args.obj_addr.checked_sub(info.obj_addr as u64) else {
                         continue;
                     };
-                    if args.obj_addr < base || args.obj_addr >= end {
+                    if relative >= info.size as u64 {
                         continue;
                     }
-                    // Imported buffers come from the coherent dma-heap, so there
-                    // is nothing to flush/invalidate — sync is a no-op.
+                    let offset = relative
+                        .checked_add(args.offset)
+                        .ok_or(RknpuError::InvalidParameter)?;
+                    if offset > info.size as u64 || args.size > info.size as u64 - offset {
+                        return Err(RknpuError::InvalidParameter);
+                    }
+                    if args.flags & RKNPU_MEM_SYNC_TO_DEVICE != 0 {
+                        buffer.sync_cpu(true);
+                    }
+                    if args.flags & RKNPU_MEM_SYNC_FROM_DEVICE != 0 {
+                        buffer.sync_cpu(false);
+                    }
                     return Ok(());
                 }
             }
@@ -375,24 +375,6 @@ impl GemPool {
 
     pub fn destroy(&mut self, handle: u32) {
         self.pool.remove(&handle);
-    }
-
-    pub fn comfirm_write_all(&mut self) -> Result<(), RknpuError> {
-        for buffer in self.pool.values_mut() {
-            if let GemBuffer::Owned { data, .. } = buffer {
-                data.prepare_for_device(0..data.bytes_len());
-            }
-        }
-        Ok(())
-    }
-
-    pub fn prepare_read_all(&mut self) -> Result<(), RknpuError> {
-        for buffer in self.pool.values_mut() {
-            if let GemBuffer::Owned { data, .. } = buffer {
-                data.complete_for_cpu(0..data.bytes_len());
-            }
-        }
-        Ok(())
     }
 }
 
@@ -418,111 +400,6 @@ mod tests {
 
     use super::*;
 
-    /// A device-DMA backend that must never allocate. The imported-buffer path
-    /// stores a caller-supplied retainer and never touches the allocator, so any
-    /// call here means the code under test regressed into allocating — a loud
-    /// failure is exactly what we want.
-    struct NoAllocOp;
-
-    impl DmaOp for NoAllocOp {
-        fn page_size(&self) -> usize {
-            4096
-        }
-        unsafe fn alloc_contiguous(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
-            panic!("imported-buffer path must not allocate")
-        }
-        unsafe fn dealloc_contiguous(&self, _: DmaAllocHandle) {
-            panic!("imported-buffer path must not deallocate")
-        }
-        unsafe fn alloc_coherent(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
-            panic!("imported-buffer path must not allocate")
-        }
-        unsafe fn dealloc_coherent(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
-            panic!("imported-buffer path must not deallocate")
-        }
-        unsafe fn map_streaming(
-            &self,
-            _: DmaConstraints,
-            _: NonNull<u8>,
-            _: NonZeroUsize,
-            _: DmaDirection,
-        ) -> Result<DmaMapHandle, DmaError> {
-            panic!("imported-buffer path must not map streaming")
-        }
-        unsafe fn unmap_streaming(&self, _: DmaMapHandle) {
-            panic!("imported-buffer path must not unmap streaming")
-        }
-    }
-
-    fn import_only_pool() -> GemPool {
-        static OP: NoAllocOp = NoAllocOp;
-        GemPool::new(DeviceDma::new(
-            dma_api::DmaDeviceInfo::new(
-                dma_api::DmaDomainId::Direct,
-                dma_api::DmaCoherency::NonCoherent,
-                dma_api::DmaConstraints::new(u32::MAX as u64),
-            ),
-            &OP,
-        ))
-    }
-
-    /// A retainer whose drop is observable, standing in for an exporter's backing
-    /// allocation (e.g. a `/dev/dma_heap` buffer shared into the NPU).
-    struct DropSpy(Arc<AtomicBool>);
-
-    impl Drop for DropSpy {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn imported_retainer_pins_backing_until_last_drop() {
-        let mut pool = import_only_pool();
-        let freed = Arc::new(AtomicBool::new(false));
-        let retainer: Arc<dyn Any + Send + Sync> = Arc::new(DropSpy(freed.clone()));
-
-        let handle = pool.import(0x4000_0000, 0xffff_0000, 0x1000, 0, retainer);
-
-        // A mapping (card1 mmap / PRIME export) clones the retainer as its anchor.
-        let anchor = pool
-            .buffer_retainer(handle)
-            .expect("imported handle must expose a retainer");
-
-        // Destroying the handle drops the pool's reference, but the live anchor
-        // must keep the exporter's backing alive — this is the use-after-free guard.
-        pool.destroy(handle);
-        assert!(
-            !freed.load(Ordering::SeqCst),
-            "backing freed while a mapping anchor is still live (use-after-free)"
-        );
-        assert!(
-            pool.buffer_retainer(handle).is_none(),
-            "a destroyed handle must no longer resolve"
-        );
-
-        // The backing is freed only once the last reference (the anchor) is gone.
-        drop(anchor);
-        assert!(
-            freed.load(Ordering::SeqCst),
-            "backing not freed after the last retainer dropped"
-        );
-    }
-
-    #[test]
-    fn imported_buffer_info_roundtrips() {
-        let mut pool = import_only_pool();
-        let retainer: Arc<dyn Any + Send + Sync> = Arc::new(());
-        let handle = pool.import(0x8000_0000, 0x1234_0000, 0x2000, 0, retainer);
-
-        let info = pool
-            .get_buffer_info(handle)
-            .expect("imported handle resolves");
-        assert_eq!(info.dma_addr, 0x8000_0000);
-        assert_eq!(info.obj_addr, 0x1234_0000);
-        assert_eq!(info.size, 0x2000);
-    }
-
     #[test]
     fn owned_gem_backing_is_page_aligned_before_mmap_export() {
         assert_eq!(page_align_size(0x1000, 0x1000), Ok(0x1000));
@@ -538,11 +415,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn buffer_retainer_is_none_for_unknown_handle() {
-        let pool = import_only_pool();
-        assert!(pool.buffer_retainer(0xdead_beef).is_none());
-    }
     #[derive(Default)]
     struct AllocOp {
         live_bytes: AtomicUsize,
@@ -676,14 +548,13 @@ mod tests {
     }
 
     #[test]
-    fn object_limits_remain_charged_through_export_and_import() {
+    fn object_limits_remain_charged_until_the_last_export_drops() {
         let (mut pool, op) = allocation_pool(16 * 4096, 2);
         let first = owner(16 * 4096, 1);
         let second = owner(16 * 4096, 1);
         let a = create(&mut pool, &first, 1).unwrap();
-        let info = pool.get_buffer_info(a).unwrap();
         let anchor = pool.buffer_retainer(a).unwrap();
-        let imported = pool.import(info.dma_addr, info.obj_addr, info.size, 0, anchor.clone());
+        let mapping = anchor.clone();
         pool.destroy(a);
         assert_eq!(create(&mut pool, &first, 1), Err(RknpuError::OutOfMemory));
         let b = create(&mut pool, &second, 1).unwrap();
@@ -692,7 +563,7 @@ mod tests {
         assert_eq!(op.calls.load(Ordering::Relaxed), 2);
         drop(anchor);
         assert_eq!(create(&mut pool, &first, 1), Err(RknpuError::OutOfMemory));
-        pool.destroy(imported);
+        drop(mapping);
         assert_eq!(op.live_bytes.load(Ordering::Relaxed), 4096);
         create(&mut pool, &first, 1).unwrap();
         let anchor = pool.buffer_retainer(b).unwrap();

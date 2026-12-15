@@ -1,8 +1,6 @@
 //! Contiguous dma-buf storage shared by heap fds, VMA anchors and importers.
 
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
-#[cfg(feature = "rknpu")]
-use core::any::Any;
 #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
 use core::ffi::c_int;
 use core::{
@@ -175,10 +173,10 @@ impl DmaBufFile {
     }
 }
 
-#[cfg(any(feature = "jpeg", feature = "rga"))]
+#[cfg(any(feature = "jpeg", feature = "rga", feature = "rknpu"))]
 pub(crate) use access::DmaBufAccess;
 
-#[cfg(any(feature = "jpeg", feature = "rga"))]
+#[cfg(any(feature = "jpeg", feature = "rga", feature = "rknpu"))]
 mod access {
     use alloc::vec::Vec;
 
@@ -387,43 +385,43 @@ impl Drop for DmaBufFile {
     }
 }
 
-/// A physically-contiguous, device-reachable DMA buffer that the accelerator
-/// dev-nodes (JPU / RGA / NPU) can share by fd for zero-copy. The RK3588 engines
-/// run IOMMU-bypassed, so the physical base is exactly what they program into
-/// their address registers.
-///
-/// Consumed by the NPU import path (card1 `PRIME_FD_TO_HANDLE`), which needs the
-/// CPU base and a lifetime retainer; the jpeg-only `/dev/mpp_service` path uses
-/// the inherent [`DmaBufFile::phys_base`] instead, so this is gated on `rknpu`.
 #[cfg(feature = "rknpu")]
-pub trait ContiguousDmaBuf {
-    /// Device-reachable physical/bus base address.
-    fn dma_phys_base(&self) -> usize;
-    /// Allocation length in bytes.
-    fn dma_size(&self) -> usize;
-    /// Kernel CPU virtual base, if the buffer is CPU-mapped (the coherent heap is).
-    fn dma_cpu_base(&self) -> Option<usize>;
-    /// A type-erased owner whose lifetime keeps the pages alive; an importer
-    /// stores it so the buffer cannot be freed while another engine references it.
-    fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync>;
-}
-
-#[cfg(feature = "rknpu")]
-impl ContiguousDmaBuf for DmaBufFile {
-    fn dma_phys_base(&self) -> usize {
-        self.phys_base()
+// SAFETY: both addresses and the mapping policy come from the retained
+// shared owner. Access revalidates the actual NPU scope and bypass address.
+unsafe impl ax_driver::rknpu::GemImport for DmaBufFile {
+    fn info(&self) -> ax_driver::rknpu::GemBufferInfo {
+        use ax_driver::rknpu::{GemBufferInfo, GemCachePolicy};
+        let cache_policy = match self.memory_type() {
+            CpuMemoryType::WriteBack => GemCachePolicy::Cacheable,
+            CpuMemoryType::NonCacheable => GemCachePolicy::NonCacheable,
+        };
+        GemBufferInfo {
+            obj_addr: self.alloc.segment.virtual_start.as_usize(),
+            dma_addr: self.phys_base() as u64,
+            size: self.size(),
+            flags: cache_policy.flags(),
+            cache_policy,
+        }
     }
 
-    fn dma_size(&self) -> usize {
-        self.size()
+    fn begin_access(
+        &self,
+        dma: &dma_api::DeviceDma,
+    ) -> Result<Box<dyn Send + Sync>, ax_driver::rknpu::RknpuError> {
+        use ax_driver::rknpu::RknpuError;
+        let mut access = DmaBufAccess::new(dma, 1).map_err(|_| RknpuError::OutOfMemory)?;
+        let address = access.attach(self).map_err(|error| match error {
+            StarryError::ResourceBusy => RknpuError::DeviceBusy,
+            _ => RknpuError::DmaError,
+        })?;
+        if address != self.phys_base() as u64 {
+            return Err(RknpuError::IommuError);
+        }
+        Ok(Box::try_new(access).map_err(|_| RknpuError::OutOfMemory)?)
     }
 
-    fn dma_cpu_base(&self) -> Option<usize> {
-        Some(self.alloc.segment.virtual_start.as_usize())
-    }
-
-    fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync> {
-        self.alloc.clone()
+    fn sync_cpu(&self, end: bool) {
+        self.alloc.buffer.sync_cpu_mapping(end);
     }
 }
 

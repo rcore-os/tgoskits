@@ -11,8 +11,8 @@ use rdrive::{
     register::ProbeFdt,
 };
 pub use rockchip_npu::{
-    GemBufferInfo, GemCachePolicy, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
-    RknpuAction, RknpuTask,
+    GemBufferInfo, GemCachePolicy, GemImport, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK,
+    RKNPU_CORE2_MASK, RknpuAction, RknpuError, RknpuTask,
     ioctrl::{RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
 use rockchip_npu::{Rknpu, RknpuConfig, RknpuType};
@@ -59,6 +59,7 @@ struct RknpuDevice {
     core: Rknpu,
     resets: Vec<ResetLine>,
     state: DeviceState,
+    quarantined_imports: Option<core::mem::ManuallyDrop<Vec<alloc::boxed::Box<dyn Send + Sync>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +190,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         core,
         resets,
         state: DeviceState::Operational,
+        quarantined_imports: None,
     };
     plat_dev.register(npu);
     info!("NPU registered successfully");
@@ -286,13 +288,22 @@ pub unsafe fn submit_rawio(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> R
         .try_lock()
         .map_err(|_| Error::Busy)?;
     npu.ensure_available()?;
+    let imports = npu.core.begin_imports().map_err(|error| match error {
+        RknpuError::DeviceBusy => Error::Busy,
+        RknpuError::OutOfMemory => Error::NoMemory,
+        _ => Error::InvalidData,
+    })?;
     let mut clock = axklib::time::monotonic_nanos;
     // SAFETY: authorization and buffer lifetime are the caller's documented
     // contract; this lock serializes the entire submission and recovery.
     match unsafe { npu.core.submit_rawio(args, tasks, &mut clock) } {
         Ok(()) => Ok(()),
         Err(rockchip_npu::RknpuError::Timeout) => {
-            npu.recover_timeout()?;
+            if let Err(error) = npu.recover_timeout() {
+                // Retain the same leases as the quarantined GEM handles.
+                npu.quarantined_imports = Some(core::mem::ManuallyDrop::new(imports));
+                return Err(error);
+            }
             Err(Error::TimedOut)
         }
         Err(_) => Err(Error::InvalidData),
@@ -329,18 +340,9 @@ pub fn mem_create(owner: &GemOwner, args: &mut RknpuMemCreate) -> Result<(), Err
     })
 }
 
-/// Import an externally-owned, physically-contiguous buffer (resolved from a
-/// dma-buf fd) into the GEM pool, returning a handle the rest of the NPU ABI
-/// (`MemMap`/`mmap`/submit) resolves like any other. `retainer` keeps the
-/// exporter's allocation alive for the handle's lifetime.
-pub fn mem_import(
-    dma_addr: u64,
-    obj_addr: usize,
-    size: usize,
-    flags: u32,
-    retainer: Arc<dyn Any + Send + Sync>,
-) -> Result<u32, Error> {
-    with_npu(|npu| Ok(npu.import(dma_addr, obj_addr, size, flags, retainer)))
+/// Retain the same dma-buf owner through GEM import, mappings and submission.
+pub fn mem_import(owner: Arc<dyn GemImport>) -> Result<u32, Error> {
+    with_npu(|npu| Ok(npu.import(owner)))
 }
 
 pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {

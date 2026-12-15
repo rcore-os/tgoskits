@@ -18,9 +18,7 @@ use crate::{
     device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, add_file_like,
-        current_fd_table, dma_buf_seek,
-        dmabuf::{ContiguousDmaBuf, resolve_contiguous_dmabuf},
-        release_locks_on_close,
+        current_fd_table, dma_buf_seek, dmabuf::resolve_contiguous_dmabuf, release_locks_on_close,
     },
     mm::{SharedMapping, vm_load, vm_write_slice},
     pseudofs::dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
@@ -713,18 +711,7 @@ impl Card1File {
     fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
-        let global_handle = rknpu::mem_import(
-            buf.dma_phys_base() as u64,
-            buf.dma_cpu_base().ok_or(VfsError::InvalidInput)?,
-            buf.dma_size(),
-            match buf.memory_type() {
-                dma_api::CpuMemoryType::WriteBack => GemCachePolicy::Cacheable,
-                dma_api::CpuMemoryType::NonCacheable => GemCachePolicy::NonCacheable,
-            }
-            .flags(),
-            buf.dma_retainer(),
-        )
-        .map_err(map_rknpu_err)?;
+        let global_handle = rknpu::mem_import(buf).map_err(map_rknpu_err)?;
         req.handle = match self.add_handle(global_handle) {
             Ok(handle) => handle,
             Err(error) => {
