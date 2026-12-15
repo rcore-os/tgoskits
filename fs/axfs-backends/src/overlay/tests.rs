@@ -11,6 +11,52 @@ use super::{
 
 const ATTR: CreateAttr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
 
+fn tmpfs_in(domain: &Arc<VfsDomain>, inodes: Option<core::num::NonZeroU64>) -> Filesystem {
+    crate::memory::MemoryFs::create(
+        domain,
+        axfs_ramfs::MemoryKind::Tmpfs {
+            bytes: None,
+            inodes,
+        },
+        ax_fs_ng::file::resident_file,
+    )
+    .0
+}
+
+fn isolated_root() -> Location {
+    Mountpoint::new_root(&tmpfs_in(&VfsDomain::new(), None)).root_location()
+}
+
+fn seeded_overlay(
+    lower_files: &[(&str, &[u8])],
+    upper_files: &[(&str, &[u8])],
+    opaque: bool,
+) -> VfsResult<Filesystem> {
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+    let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR)?;
+    let work = root.create("work", CreateSpec::Directory, ATTR)?;
+    for (dir, files) in [(&lower, lower_files), (&upper, upper_files)] {
+        for &(name, bytes) in files {
+            let file = open_write(dir.create(name, CreateSpec::Regular, ATTR)?)?;
+            assert_eq!(file.write_at(bytes, 0)?, bytes.len());
+        }
+    }
+    lower.mountpoint().set_readonly(true)?;
+    if opaque {
+        mark_opaque(&upper)?;
+    }
+    new_overlayfs(
+        domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper),
+            work_dir: Some(work),
+        },
+    )
+}
+
 pub(super) type RenameHook = Box<
     dyn FnOnce(
             &mut NamespaceWrite<'_>,
@@ -49,7 +95,7 @@ fn mark_opaque(dir: &Location) -> VfsResult<Location> {
 
 #[test]
 fn copy_up_cleanup_only_unlinks_its_work_binding() {
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let temporary = work.create("copy", CreateSpec::Regular, ATTR).unwrap();
@@ -87,7 +133,7 @@ fn copy_up_cleanup_only_unlinks_its_work_binding() {
 
 #[test]
 fn copy_up_retains_the_published_upper_even_when_the_name_moves_again() {
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     lower.create("payload", CreateSpec::Regular, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -132,7 +178,7 @@ fn copy_up_retains_the_published_upper_even_when_the_name_moves_again() {
 
 #[test]
 fn open_regular_file_keeps_its_upper_after_rename_and_unlink() {
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
@@ -190,7 +236,7 @@ fn open_regular_file_keeps_its_upper_after_rename_and_unlink() {
 #[test]
 fn borrowed_upper_replacement_does_not_retarget_open_file() {
     let (filesystem, _) = crate::memory::MemoryFs::create(
-        ax_fs_ng::filesystem_domain(),
+        &VfsDomain::new(),
         axfs_ramfs::MemoryKind::Ramfs,
         ax_fs_ng::file::resident_file,
     );
@@ -257,7 +303,7 @@ fn borrowed_upper_replacement_does_not_retarget_open_file() {
 
 #[test]
 fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
@@ -394,7 +440,7 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
 
 #[test]
 fn lower_directory_copy_up_does_not_mutate_replacement_at_old_name() {
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
@@ -457,7 +503,7 @@ fn lower_directory_copy_up_does_not_mutate_replacement_at_old_name() {
 #[test]
 fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
     for completion in [Ok(()), Err(VfsError::Io)] {
-        let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+        let root = isolated_root();
         let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
         let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
         let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
@@ -536,8 +582,8 @@ fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
 
 #[test]
 fn rejected_borrowed_mutations_keep_the_visible_lower_backing_shared() {
-    let lower = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
-    let upper_fs = crate::memory::tmpfs_with_limits(None, core::num::NonZeroU64::new(4));
+    let lower = isolated_root();
+    let upper_fs = tmpfs_in(lower.mountpoint().domain(), core::num::NonZeroU64::new(4));
     let root = Mountpoint::new_root(&upper_fs).root_location();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
@@ -584,7 +630,7 @@ fn rejected_borrowed_mutations_keep_the_visible_lower_backing_shared() {
 
 #[test]
 fn unlinked_lower_handles_copy_into_one_private_object() {
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
@@ -627,10 +673,11 @@ fn unlinked_lower_handles_copy_into_one_private_object() {
 }
 
 #[test]
-fn private_opaque_overlay_publishes_merged_replace_even_after_completion_error() {
-    let filesystem = private_opaque_tmpfs(
+fn opaque_overlay_publishes_merged_replace_even_after_completion_error() {
+    let filesystem = seeded_overlay(
         &[("source", b"hidden"), ("lower-only", b"hidden")],
         &[("source", b"live"), ("target", b"old")],
+        true,
     )
     .unwrap();
     let root = Mountpoint::new_root(&filesystem).root_location();
@@ -638,7 +685,7 @@ fn private_opaque_overlay_publishes_merged_replace_even_after_completion_error()
     let replaced = root.lookup_no_follow("target").unwrap();
     let old_target = open_read(replaced.clone()).unwrap();
     let source_writer = open_write(source.clone()).unwrap();
-    assert!(backing_entry(source.entry()).is_none());
+    let original = backing_entry(source.entry()).unwrap();
 
     let overlay = root.entry().downcast::<OverlayDir>().unwrap();
     *overlay.fs.fault.lock() = Some(Box::new(fail_after_rename));
@@ -654,6 +701,7 @@ fn private_opaque_overlay_publishes_merged_replace_even_after_completion_error()
     assert!(!replaced.entry().is_linked());
     let target = root.lookup_no_follow("target").unwrap();
     assert!(target.ptr_eq(&source));
+    assert!(backing_entry(target.entry()).unwrap().ptr_eq(&original));
     for hidden in ["source", "lower-only", OPAQUE_MARKER_NAME] {
         assert!(matches!(
             root.lookup_no_follow(hidden),
@@ -676,7 +724,7 @@ fn private_opaque_overlay_publishes_merged_replace_even_after_completion_error()
 }
 
 #[test]
-fn private_unlink_atomically_hides_lower_even_when_marker_completion_fails() {
+fn unlink_atomically_hides_lower_even_when_marker_completion_fails() {
     for upper_visible in [false, true] {
         let upper: &[(&str, &[u8])] = if upper_visible {
             &[("victim", b"upper")]
@@ -684,7 +732,7 @@ fn private_unlink_atomically_hides_lower_even_when_marker_completion_fails() {
             &[]
         };
         let filesystem =
-            private_tmpfs(&[("victim", b"lower"), ("other", b"lower")], upper).unwrap();
+            seeded_overlay(&[("victim", b"lower"), ("other", b"lower")], upper, false).unwrap();
         let root = Mountpoint::new_root(&filesystem).root_location();
         let old = root.lookup_no_follow("victim").unwrap();
         let reader = open_read(old.clone()).unwrap();
@@ -735,7 +783,7 @@ fn private_unlink_atomically_hides_lower_even_when_marker_completion_fails() {
 
 #[test]
 fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
@@ -920,12 +968,9 @@ fn scoped_open_publishes_a_missing_merged_name_and_reads_it_back() {
     use ax_fs_ng::{FsContext, ResolveFlags};
     use axfs_ng_vfs::AllowAllPolicy;
 
-    let filesystem = private_tmpfs(&[("lower", b"seed")], &[]).unwrap();
+    let filesystem = seeded_overlay(&[("lower", b"seed")], &[], false).unwrap();
     let root = Mountpoint::new_root(&filesystem).root_location();
-    let context = FsContext::new(root.clone())
-        .unwrap()
-        .with_current_dir(root.clone())
-        .unwrap();
+    let context = FsContext::new(root.clone()).unwrap();
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).direct(true);
     let open = |name| match options
@@ -995,7 +1040,7 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
     }
 
     // Native root + four directories + lower seed + spare fill the quota.
-    let native = crate::memory::tmpfs_with_limits(None, NonZeroU64::new(7));
+    let native = tmpfs_in(&VfsDomain::new(), NonZeroU64::new(7));
     let root = Mountpoint::new_root(&native).root_location();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -1105,7 +1150,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         })
     }
 
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     root.create("work", CreateSpec::Directory, ATTR).unwrap();
@@ -1432,7 +1477,9 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
     assert!(dirfd.current_dir().ptr_eq(&held));
     // A real cover leaves the held backing object selected, rather than
     // replacing it with the covering filesystem's root or a synthetic descent.
-    let cover = held.mount(&crate::memory::tmpfs()).unwrap();
+    let cover = held
+        .mount(&tmpfs_in(held.mountpoint().domain(), None))
+        .unwrap();
     let ControlFlow::Continue((backing, created)) =
         held_open(&dirfd, "backing", ResolveFlags::BENEATH).unwrap();
     assert!(created);
@@ -1473,7 +1520,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
 
 #[test]
 fn lower_hard_links_in_distinct_directories_share_copy_up_but_not_bindings() {
-    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();

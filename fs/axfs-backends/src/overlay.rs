@@ -24,8 +24,6 @@ use axfs_ng_vfs::{
 mod backing;
 mod copy_up;
 mod directory;
-#[cfg(feature = "memory")]
-mod layers;
 mod mutation;
 
 use backing::{InodeOwners, OverlayFile};
@@ -165,17 +163,6 @@ fn unescape_layer(value: &str) -> VfsResult<String> {
 
 /// Build an overlay filesystem from resolved lower, upper, and work dirs.
 fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<Filesystem> {
-    build_overlayfs(domain, options, false)
-}
-
-#[cfg(feature = "memory")]
-pub use layers::{private_opaque_tmpfs, private_tmpfs};
-
-fn build_overlayfs(
-    domain: &Arc<VfsDomain>,
-    options: OverlayOptions,
-    private: bool,
-) -> VfsResult<Filesystem> {
     if options.lower_dirs.is_empty() {
         return Err(VfsError::InvalidInput);
     }
@@ -200,7 +187,6 @@ fn build_overlayfs(
         domain: domain.clone(),
         work_dir: options.work_dir,
         root: RawSpinLock::new(None),
-        private,
         next_inode: AtomicU64::new(1),
         owners: InodeOwners::default(),
         #[cfg(all(test, feature = "host-test"))]
@@ -227,9 +213,6 @@ impl FilesystemMountLease for OverlayMountLease {}
 /// Returns the backing entry for a caller that needs an OS-specific open capability.
 pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
     let overlay = entry.downcast::<OverlayFile>().ok()?;
-    if overlay.fs.private {
-        return None;
-    }
     let backing = overlay.current();
     Some(backing.entry().clone())
 }
@@ -310,7 +293,6 @@ struct OverlayFs {
     work_dir: Option<Location>,
     // Mount topology readers can request the root with preemption disabled.
     root: RawSpinLock<Option<WeakDirEntry>>,
-    private: bool,
     next_inode: AtomicU64,
     owners: InodeOwners,
     #[cfg(all(test, feature = "host-test"))]

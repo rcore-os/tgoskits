@@ -297,13 +297,8 @@ impl XattrOps for OverlayDir {
 
 impl DirNodeOps for OverlayDir {
     fn namespace_lookup_policy(&self, _: &str) -> NamespaceLookupPolicy {
-        // Private layers have no external writers. Borrowed layer writers
-        // change their own index and share our domain, but not this index.
-        if self.fs.private {
-            NamespaceLookupPolicy::Permanent
-        } else {
-            NamespaceLookupPolicy::Revalidate
-        }
+        // Native layer mutations update their own directory index.
+        NamespaceLookupPolicy::Revalidate
     }
 
     fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
