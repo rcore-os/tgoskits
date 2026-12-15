@@ -33,7 +33,10 @@ use drm_kapi::{
     wait::{add_wait_queue, init_waitqueue_head, remove_wait_queue, wake_up_all},
 };
 #[cfg(test)]
-use linux_drm_uapi::uapi_drm_types::{DrmSyncobjCreate, DrmSyncobjDestroy};
+use linux_drm_uapi::{
+    uapi_drm_consts::DRM_SYNCOBJ_CREATE_SIGNALED,
+    uapi_drm_types::{DrmSyncobjCreate, DrmSyncobjDestroy},
+};
 
 use crate::{
     drm_crtc_upstream::DmaFenceOps,
@@ -41,11 +44,11 @@ use crate::{
     drm_file_types::DrmFile,
     drm_ioctl_upstream::{DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE},
     uapi_drm_consts::{
-        DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
-        DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE, DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
-        DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+        DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
+        DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE,
+        DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     },
     uapi_drm_types::{
         DrmSyncobjArray, DrmSyncobjHandle, DrmSyncobjTimelineArray, DrmSyncobjTimelineWait,
@@ -400,7 +403,7 @@ unsafe extern "C" fn syncobj_submit_waiter_callback(
 
 #[repr(C)]
 struct SyncobjFenceWaiter {
-    callback: DmaFenceCb,
+    callback: UnsafeCell<DmaFenceCb>,
     woken: AtomicBool,
     task: usize,
 }
@@ -432,21 +435,20 @@ impl FenceCallbackRegistrations {
             if unsafe { drm_kapi::dma_fence::dma_fence_is_signaled(fence.0) } {
                 continue;
             }
-            let waiter = Arc::new(SyncobjFenceWaiter {
-                callback: DmaFenceCb {
+            let waiter = Arc::try_new(SyncobjFenceWaiter {
+                callback: UnsafeCell::new(DmaFenceCb {
                     node: ListHead {
                         next: ptr::null_mut(),
                         prev: ptr::null_mut(),
                     },
                     func: None,
-                },
+                }),
                 woken: AtomicBool::new(false),
                 task,
-            });
+            })
+            .map_err(|_| -ENOMEM)?;
             let callback_owner = Arc::into_raw(Arc::clone(&waiter));
-            // SAFETY: the callback is the first repr(C) field. The callback's
-            // retained Arc owns the record until signal or successful removal.
-            let callback = unsafe { ptr::addr_of_mut!((*callback_owner.cast_mut()).callback) };
+            let callback = waiter.callback.get();
             // SAFETY: `fence.0` is a valid DmaFence; `callback` is a valid pointer to waiter.callback;
             // `syncobj_fence_waiter_callback` is an extern C callback expecting a SyncobjFenceWaiter.
             let result = unsafe {
@@ -483,11 +485,7 @@ impl FenceCallbackRegistrations {
 impl Drop for FenceCallbackRegistrations {
     fn drop(&mut self) {
         for registration in &self.0 {
-            // SAFETY: the local Arc keeps the callback record live while it is
-            // removed. A false result means the callback owns its retained Arc.
-            let callback = unsafe {
-                ptr::addr_of_mut!((*Arc::as_ptr(&registration.waiter).cast_mut()).callback)
-            };
+            let callback = registration.waiter.callback.get();
             // SAFETY: `registration.fence.0` is a valid DmaFence; `callback` is the registered callback record.
             if unsafe {
                 drm_kapi::dma_fence::dma_fence_remove_callback(registration.fence.0, callback)
@@ -985,7 +983,7 @@ pub static DRM_SYNCOBJ_FILE_FOPS: FileOperations = FileOperations {
 /// Linux `drm_syncobj_file_release()`.
 ///
 /// # Safety
-/// `file` must be null or point to a live `File` whose `_private_data` holds an owned reference to a `DrmSyncobj`.
+/// `file` must point to a live `File` whose `_private_data` holds an owned reference to a `DrmSyncobj`.
 unsafe extern "C" fn drm_syncobj_file_release(file: *mut File) -> c_int {
     // SAFETY: The descriptor owns exactly one Arc transferred on export.
     let raw = unsafe { (*file)._private_data }.cast::<DrmSyncobj>();
@@ -1699,7 +1697,6 @@ pub unsafe extern "C" fn drm_syncobj_fd_to_handle_ioctl(
     if fence.is_null() {
         return -EINVAL;
     }
-    // SAFETY: `file` is a valid DrmFile pointer.
     let fence = FenceRef(fence);
     // SAFETY: The ioctl retains the session while the handle is resolved.
     let syncobj = match unsafe { lookup_syncobj(file, args.handle) } {
@@ -1711,7 +1708,7 @@ pub unsafe extern "C" fn drm_syncobj_fd_to_handle_ioctl(
     } else {
         0
     };
-    // SAFETY: `syncobj` and `fence` are confirmed valid, non-null pointers.
+    // SAFETY: The local reference pins the imported fence through publication.
     unsafe { syncobj.submit_point(fence.0, point) }
 }
 
