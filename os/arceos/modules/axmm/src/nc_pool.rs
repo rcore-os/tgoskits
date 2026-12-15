@@ -450,7 +450,7 @@ fn dedicated(pages: OwnedPages, segment: PageSegment) -> MmResult<NonCacheableAl
 /// Allocates a run of at least one leaf with an owner of its own.
 ///
 /// The switch replaces whole leaves, so the owner is a power-of-two page count that
-/// is a whole number of leaves, placed on a grid that carries both its own size and
+/// is a whole number of leaves, placed on a grid that carries both the leaf size and
 /// the request's alignment. The run the caller asked for is then a sub-run of that
 /// owner, and the offset search is what keeps the request's alignment remainder,
 /// virtual grid and periodic boundary: the owner's own start is only leaf aligned,
@@ -505,18 +505,16 @@ fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
 
 /// The request that obtains one whole leaf or one whole owner block.
 ///
-/// `count` is a power of two and `alignment` carries both the block's own byte length
-/// and the request's physical alignment, so the block is a whole number of leaves on a
-/// grid the request asked for. The usage stays the request's own: these pages are
-/// accounted and returned under it, and an extent of them serves only that usage.
+/// Buddy sections start at different physical offsets. Even when an owner
+/// spans several leaves, only the leaf and device grids constrain its start.
+/// The owner size already guarantees that the last leaf is complete.
 fn whole_request(request: &PageRequest, count: NonZeroUsize) -> PageRequest {
-    let alignment = owner_alignment(count, request);
     PageRequest {
         count,
         // The padding the leaf rounding adds is never published, so it has to stay
         // inside the request's window as well: the window is not widened for it.
         placement: request.placement,
-        physical_alignment: alignment,
+        physical_alignment: LEAF_BYTES.max(request.physical_alignment),
         physical_alignment_offset: 0,
         // The block only has to be page aligned: the run inside it carries the
         // request's virtual grid through the claim or the offset search.
@@ -527,20 +525,6 @@ fn whole_request(request: &PageRequest, count: NonZeroUsize) -> PageRequest {
         usage: request.usage,
         reclaim: request.reclaim,
     }
-}
-
-/// Alignment the owner block has to carry.
-///
-/// It is a power of two of at least the owner's own byte length, which is what
-/// keeps every converted leaf whole, and of at least the request's physical
-/// alignment, which is what lets the offset carry only the requested remainder. A
-/// request so wide that its length saturates is refused by the page backend rather
-/// than placed here.
-fn owner_alignment(owner_pages: NonZeroUsize, request: &PageRequest) -> usize {
-    owner_pages
-        .get()
-        .saturating_mul(PAGE_SIZE_4K)
-        .max(request.physical_alignment)
 }
 
 /// Smallest power-of-two page count that covers `pages` and at least one leaf.
