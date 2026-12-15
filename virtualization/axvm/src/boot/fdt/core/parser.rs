@@ -1039,6 +1039,15 @@ mod tests {
             .unwrap()
             .set_property(super::super::tree::prop_string("compatible", "riscv,plic0"));
         let soc = fdt.add_node(root, Node::new("soc"));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 2));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 2));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32_list("ranges", &[]));
         let pci = fdt.add_node(soc, Node::new("pci@30000000"));
         fdt.node_mut(pci)
             .unwrap()
@@ -1207,6 +1216,28 @@ mod tests {
                 .unwrap()
                 .set_property(prop_u32("#size-cells", 2));
         }
+
+        fdt.node_mut(console_bus)
+            .unwrap()
+            .set_property(prop_u32_list("ranges", &[]));
+        fdt.node_mut(peripheral_bus)
+            .unwrap()
+            .set_property(prop_u32_list(
+                "ranges",
+                &[0, 0x1000_0000, 0, 0x2000_0000, 0, 0x10000],
+            ));
+        // A child register without a bus mapping is a local offset.
+        let local = fdt.add_node(peripheral_bus, Node::new("syscon"));
+        fdt.node_mut(local)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 1));
+        fdt.node_mut(local)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 1));
+        let phy = fdt.add_node(local, Node::new("phy@4000"));
+        fdt.view_typed_mut(phy)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x4000, Some(0x10))]);
 
         for (parent, name, base, irq) in [
             (console_bus, "serial@10000000", 0x1000_0000, 10),
@@ -1858,8 +1889,8 @@ mod tests {
         assert_eq!(vm_cfg.pass_through_devices().len(), 1);
         let uart = &vm_cfg.pass_through_devices()[0];
         assert_eq!(uart.name, "/peripherals/serial@10001000");
-        assert_eq!(uart.base_gpa, 0x1000_1000);
-        assert_eq!(uart.base_hpa, 0x1000_1000);
+        assert_eq!(uart.base_gpa, 0x2000_1000);
+        assert_eq!(uart.base_hpa, 0x2000_1000);
         assert_eq!(uart.length, 0x100);
         assert_eq!(
             vm_cfg
