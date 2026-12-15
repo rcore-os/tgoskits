@@ -12,6 +12,7 @@ use core::{
 
 use drm_kapi::{
     config::{EINVAL, ENOMEM, EOVERFLOW, GFP_KERNEL, PAGE_SHIFT, PAGE_SIZE, is_err},
+    frame::{pfn_to_page, try_page_to_phys},
     kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
     memory::{kfree, kmalloc},
     mutex::{mutex_lock, mutex_unlock},
@@ -19,7 +20,6 @@ use drm_kapi::{
         sg_alloc_table_from_pages_segment, sg_dma_address, sg_dma_len, sg_free_table, sg_next,
         sg_page,
     },
-    shmem::{pfn_to_page, try_page_to_phys},
     types::{File, ListHead, Page, SgTable, Spinlock},
 };
 

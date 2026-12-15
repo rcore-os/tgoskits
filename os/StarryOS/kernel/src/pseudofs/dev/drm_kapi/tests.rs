@@ -3,6 +3,7 @@
 use core::{sync::atomic::AtomicUsize, task::Poll};
 
 use ax_std::os::arceos::task::thread::ThreadState;
+use drm_kapi::anon_file::FileOperations;
 use kdrm_core::{
     drm_drv_types::DrmDriver,
     drm_drv_upstream::{drm_dev_alloc, drm_dev_get, drm_dev_put, drm_dev_register, drm_dev_unplug, drm_dev_unregister},
@@ -101,7 +102,7 @@ fn pending_input_fence_is_interrupted_by_a_real_starry_signal() {
 // actual readiness, queue registration, unplug and release remain in DRM core.
 unsafe extern "C" fn poll_drm(file: *mut LinuxKpiFile, table: *mut PollTable) -> u32 {
     // SAFETY: The anon inode owns a full-sized core File allocation as its
-    // opaque payload; it is distinct from the smaller shmem File wrapper.
+    // opaque payload; it is distinct from the smaller anonymous File wrapper.
     unsafe {
         let core = (*file)._private_data.cast::<drm_kapi::types::File>();
         let private = (*core).private_data.cast::<kdrm_core::drm_file_types::DrmFile>();
@@ -110,11 +111,11 @@ unsafe extern "C" fn poll_drm(file: *mut LinuxKpiFile, table: *mut PollTable) ->
     }
 }
 
-unsafe extern "C" fn release_drm(inode: *mut shmem::Inode, file: *mut LinuxKpiFile) -> c_int {
+unsafe extern "C" fn release_drm(file: *mut LinuxKpiFile) -> c_int {
     // SAFETY: Final fput owns the separately allocated DRM core file payload.
     unsafe {
         let core = (*file)._private_data.cast::<drm_kapi::types::File>();
-        let result = drm_release(inode.cast(), core);
+        let result = drm_release(ptr::null_mut(), core);
         drop(Box::from_raw(core));
         result
     }

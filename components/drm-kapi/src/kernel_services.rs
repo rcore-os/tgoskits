@@ -14,8 +14,8 @@ use core::{
 };
 
 use crate::{
+    anon_file::File,
     config::{ENODEV, err_ptr},
-    shmem::File,
 };
 
 /// Install-once slot for one cross-thread provider table.
@@ -87,10 +87,10 @@ pub struct TaskOps {
 /// Linux file-descriptor operations needed by DRM and LinuxKPI.
 #[repr(C)]
 pub struct FileOps {
-    /// Linux `anon_inode_getfile()`: a new LinuxKPI shmem file, or an
+    /// Linux `anon_inode_getfile()`: a new anonymous file, or an
     /// `err_ptr` on failure. Ownership of the returned file belongs to the
     /// caller until it is transferred to `fd_install` or released with
-    /// `shmem::fput_file`.
+    /// `anon_file::fput_file`.
     pub anon_inode_getfile: unsafe extern "C" fn(
         name: *const c_char,
         fops: *const c_void,
@@ -100,11 +100,11 @@ pub struct FileOps {
     /// Linux `get_unused_fd_flags()`: a descriptor, or a negative errno.
     pub get_unused_fd_flags: unsafe extern "C" fn(flags: c_int) -> c_int,
     pub put_unused_fd: unsafe extern "C" fn(fd: c_int),
-    /// Transfer the caller's owned LinuxKPI shmem-file reference into `fd`.
+    /// Transfer the caller's owned anonymous file reference into `fd`.
     pub fd_install: unsafe extern "C" fn(fd: c_int, file: *mut File),
-    /// Linux `fget()`: a new reference to the LinuxKPI shmem file behind `fd`,
+    /// Linux `fget()`: a new reference to the anonymous file behind `fd`,
     /// or null when `fd` is not open or is not backed by such a file. The
-    /// caller must release the returned reference with `shmem::fput_file`.
+    /// caller must release the returned reference with `anon_file::fput_file`.
     pub fget: unsafe extern "C" fn(fd: c_int) -> *mut File,
 }
 
@@ -230,7 +230,7 @@ pub unsafe extern "C" fn put_unused_fd(fd: c_int) {
 /// Linux `fget(fd)`. Without a file table no descriptor resolves: null.
 ///
 /// # Safety
-/// A returned reference must be dropped with `shmem::fput_file`.
+/// A returned reference must be dropped with `anon_file::fput_file`.
 #[unsafe(export_name = "fget")]
 pub unsafe extern "C" fn fget(fd: c_int) -> *mut File {
     match FILES.get() {

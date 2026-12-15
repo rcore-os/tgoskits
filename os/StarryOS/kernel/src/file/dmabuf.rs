@@ -17,9 +17,9 @@ use ax_mm::{MmError, SharedBuffer};
 use axpoll::{IoEvents, Pollable};
 use dma_api::CpuMemoryType;
 use drm_kapi::{
+    anon_file::{self, File as LinuxKpiFile},
     config::{GFP_KERNEL, err_ptr, is_err},
     memory::{kfree, kmalloc},
-    shmem::{self, File as LinuxKpiFile},
     types::{Scatterlist, SgTable},
 };
 use kdrm_core::{
@@ -180,7 +180,7 @@ impl DmaBufFile {
             *cached = file as usize;
         }
         // SAFETY: `cached` stores a valid, non-null pointer to a live `LinuxKpiFile`; increments file reference count.
-        unsafe { shmem::get_file_file(*cached as *mut LinuxKpiFile) }
+        unsafe { anon_file::get_file_file(*cached as *mut LinuxKpiFile) }
     }
 
     /// Import into the same device pool that will validate and execute the blit.
@@ -435,7 +435,7 @@ impl Drop for DmaBufFile {
         let raw = core::mem::replace(self.drm_file.get_mut(), 0);
         if raw != 0 {
             // SAFETY: `raw` was stored from a valid `LinuxKpiFile` reference and is dropped here.
-            unsafe { shmem::fput_file(raw as *mut LinuxKpiFile) };
+            unsafe { anon_file::fput_file(raw as *mut LinuxKpiFile) };
         }
     }
 }
@@ -545,7 +545,7 @@ impl FileLike for DmaBufFile {
                     dma_buf_begin_cpu_access(buffer, direction)
                 }
             });
-            shmem::fput_file(file);
+            anon_file::fput_file(file);
             result
         }
         .ok_or(StarryError::BadState)?;

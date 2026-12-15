@@ -11,7 +11,6 @@ use drm_kapi::clock::{ClockOps, install_clock_ops};
 mod locks;
 mod memory;
 mod task;
-mod vmap;
 mod wait;
 
 static CLOCK_OPS: ClockOps = ClockOps {
@@ -48,9 +47,8 @@ pub fn init() -> Result<(), i32> {
     install_clock_ops(&CLOCK_OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
     drm_kapi::locks::install_lock_context_ops(&locks::OPS)
         .map_err(|_| -drm_kapi::config::EINVAL)?;
-    drm_kapi::shmem::install_memory_address_ops(&memory::OPS)
+    drm_kapi::frame::install_memory_address_ops(&memory::OPS)
         .map_err(|_| -drm_kapi::config::EINVAL)?;
-    drm_kapi::vm::install_vmap_ops(&vmap::OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
     drm_kapi::task_runtime::install_task_runtime_ops(&task::OPS)
         .map_err(|_| -drm_kapi::config::EINVAL)?;
     drm_kapi::wait::install_wait_ops(&wait::OPS).map_err(|_| -drm_kapi::config::EINVAL)?;

@@ -11,9 +11,9 @@ use core::ffi::{c_int, c_void};
 
 use crate::{
     config::{EINVAL, EIO, EOPNOTSUPP},
+    frame::try_page_to_phys,
     kernel_services::ProviderSlot,
     scatterlist::{sg_next, sg_page},
-    shmem::try_page_to_phys,
     types::{Scatterlist, SgTable},
 };
 

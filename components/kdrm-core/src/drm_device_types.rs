@@ -46,7 +46,6 @@ pub struct DrmDevice {
     pub huge_mnt: *mut c_void,
     pub driver_features: u32,
     pub unplugged: AtomicBool,
-    pub anon_inode: *mut c_void,
     pub unique: *mut c_char,
     pub master_mutex: Mutex,
     pub filelist_mutex: Mutex,

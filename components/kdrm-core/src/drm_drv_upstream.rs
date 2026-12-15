@@ -237,70 +237,6 @@ pub unsafe extern "C" fn drm_dev_wedged_event(
     0
 }
 
-/// The anonymous `struct inode` of `drm_fs_inode_new()`. Only the members DRM
-/// consumers read are named: `i_mapping` at byte 48 (x86_64, Linux 7.2.3).
-/// `mapping_file` is the
-/// LinuxKPI shmem file that owns the address_space `i_mapping` points at, the
-/// stand-in for `inode->i_data`; it is released by `drm_fs_inode_free()`.
-#[repr(C, align(8))]
-pub struct DrmFsInode {
-    _before_i_mapping: [u8; 48],
-    pub i_mapping: *mut c_void,
-    mapping_file: *mut drm_kapi::shmem::File,
-    _tail: [u8; 480],
-}
-
-const _: () = assert!(core::mem::size_of::<DrmFsInode>() == 544);
-const _: () = assert!(core::mem::offset_of!(DrmFsInode, i_mapping) == 48);
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_fs_inode_new()
-// Returns the inode, or an err_ptr when the page-cache owner cannot be created.
-/// # Safety
-///
-/// Caller assumes ownership of the returned inode pointer, which must eventually be released with `drm_fs_inode_free`.
-unsafe fn drm_fs_inode_new() -> *mut c_void {
-    let inode = kmalloc(core::mem::size_of::<DrmFsInode>(), GFP_KERNEL).cast::<DrmFsInode>();
-    if inode.is_null() {
-        return (-ENOMEM as isize) as *mut c_void;
-    }
-    // SAFETY: `kmalloc` returned an allocation large enough for one inode.
-    unsafe { core::ptr::write_bytes(inode, 0, 1) };
-    // alloc_anon_inode(): the inode's mapping is a real address_space, which
-    // the shmem file owns; the empty file grows on later page faults.
-    // SAFETY: `c"drm"` is NUL-terminated and the shmem API consumes the name
-    // during setup, retaining its own file state on success.
-    let file = unsafe { drm_kapi::shmem::shmem_file_setup(c"drm".as_ptr(), 0, 0) };
-    if drm_kapi::config::is_err(file) {
-        // SAFETY: inode is the still-owned allocation from the earlier kmalloc.
-        unsafe { kfree(inode) };
-        return file.cast();
-    }
-    // SAFETY: both objects are live, and inode's mapping_file retains the
-    // shmem file until drm_fs_inode_free releases it.
-    unsafe {
-        (*inode).i_mapping = (*file).f_mapping.cast();
-        (*inode).mapping_file = file;
-    }
-    inode.cast()
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_fs_inode_free()
-/// # Safety
-///
-/// `inode` must be null or a valid pointer previously returned by `drm_fs_inode_new`.
-unsafe fn drm_fs_inode_free(inode: *mut c_void) {
-    if inode.is_null() {
-        return;
-    }
-    let inode = inode.cast::<DrmFsInode>();
-    // SAFETY: this is the matching release for a live inode created above;
-    // its owned shmem file and inode allocation are each released once.
-    unsafe {
-        drm_kapi::shmem::fput_file((*inode).mapping_file);
-        kfree(inode);
-    }
-}
-
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_init()
 /// # Safety
 ///
@@ -337,15 +273,9 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
 
         mutex_init(core::ptr::addr_of_mut!((*dev).gem_lru_mutex));
 
-        let inode = drm_fs_inode_new();
-        if drm_kapi::config::is_err(inode) {
-            return drm_kapi::config::ptr_err(inode);
-        }
         if let Err(error) = reserve_minors(dev) {
-            drm_fs_inode_free(inode);
             return error;
         }
-        (*dev).anon_inode = inode;
         (*dev).offsets = Some(alloc::boxed::Box::default());
         if ((*dev).driver_features & (1 << 0)) != 0 {
             crate::drm_gem_upstream::drm_gem_init(dev);
@@ -468,9 +398,6 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
         release_minors(dev);
         if !(*dev).unique.is_null() {
             kfree((*dev).unique.cast::<c_void>());
-        }
-        if !(*dev).anon_inode.is_null() {
-            drm_fs_inode_free((*dev).anon_inode.cast());
         }
         let final_kfree = (*dev).managed.final_kfree;
         if !final_kfree.is_null() {

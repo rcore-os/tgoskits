@@ -1,12 +1,11 @@
-//! Direct-RAM address translation for DRM's owned page-cache allocations.
+//! Direct-RAM address translation for DRM scatter-gather frames.
 
-use ax_hal::mem::{self, MemRegionFlags, PhysAddr};
-use drm_kapi::shmem::MemoryAddressOps;
+use ax_hal::mem::{self, PhysAddr};
+use drm_kapi::frame::MemoryAddressOps;
 
 pub(super) static OPS: MemoryAddressOps = MemoryAddressOps {
     virt_to_phys,
     phys_to_virt,
-    totalram_pages,
 };
 
 fn is_ram(address: usize) -> bool {
@@ -40,13 +39,4 @@ fn virt_to_phys(pointer: *const u8) -> Option<u64> {
 fn phys_to_virt(address: u64) -> Option<*mut u8> {
     let address = usize::try_from(address).ok()?;
     is_ram(address).then(|| mem::phys_to_virt(PhysAddr::from(address)).as_usize() as *mut u8)
-}
-
-fn totalram_pages() -> usize {
-    // Linux totalram_pages is managed RAM, not the current free-page count.
-    // ArceOS FREE identifies allocator-managed regions even after allocation.
-    mem::memory_regions()
-        .filter(|region| region.flags.contains(MemRegionFlags::FREE))
-        .map(|region| region.size / drm_kapi::config::PAGE_SIZE)
-        .sum()
 }

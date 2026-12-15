@@ -8,11 +8,11 @@ use core::{
 };
 
 use drm_kapi::{
+    anon_file::fput,
     config::{EDEADLK, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL, is_err, ptr_err},
     dma_fence::dma_fence_put,
     kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
     memory::{kfree, krealloc, kzalloc},
-    shmem::fput,
     sync_file::{SyncFile, sync_file_create, sync_file_get_fence},
     types::DmaFence,
 };

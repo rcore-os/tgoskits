@@ -14,13 +14,13 @@ use core::{
 };
 
 use drm_kapi::{
+    anon_file::{File as AnonFile, FileOperations, fput_file, get_file_file},
     config::{EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL, err_ptr, is_err, ptr_err},
     dma_resv::{dma_resv_fini, dma_resv_init, dma_resv_wait_timeout},
     kernel_services::{anon_inode_getfile, fget},
     list::{init_list_head, list_add_tail, list_del_init, list_empty},
     locks::{spin_lock_init, spin_lock_raw, spin_unlock_raw},
     memory::{kfree, kmalloc},
-    shmem::{File as ShmemFile, FileOperations, Inode, fput_file, get_file_file},
     types::{DmaResv, SgTable},
     ww_mutex::{ww_mutex_lock, ww_mutex_unlock},
 };
@@ -47,16 +47,16 @@ static DMA_BUF_FOPS: FileOperations = FileOperations {
 /// sync_file) store unrelated data in `private_data` and must not be cast.
 ///
 /// # Safety
-/// `file` must be null, an error pointer, or a live `shmem::File` reference.
+/// `file` must be null, an error pointer, or a live `anon_file::File` reference.
 /// The caller must retain that reference for as long as it uses the returned
 /// DMA-BUF pointer; this helper does not acquire an additional reference.
-pub unsafe fn drm_dma_buf_from_file(file: *mut ShmemFile) -> Option<*mut DmaBuf> {
+pub unsafe fn drm_dma_buf_from_file(file: *mut AnonFile) -> Option<*mut DmaBuf> {
     if file.is_null() || is_err(file) {
         return None;
     }
 
     // SAFETY: `file` is confirmed non-null and not an error pointer; the caller holds an open
-    // reference to the ShmemFile across this call, making immutable shared dereference sound.
+    // reference to the AnonFile across this call, making immutable shared dereference sound.
     let file_ref = unsafe { file.as_ref() }?;
     if file_ref.f_op != ptr::addr_of!(DMA_BUF_FOPS) {
         return None;
@@ -69,7 +69,7 @@ pub unsafe fn drm_dma_buf_from_file(file: *mut ShmemFile) -> Option<*mut DmaBuf>
     // SAFETY: `file.f_op` matched `DMA_BUF_FOPS`, so `_private_data` points to the `DmaBuf`
     // allocated during export whose lifetime is tied to `file`.
     let dmabuf_ref = unsafe { &*dmabuf };
-    if dmabuf_ref.file.cast::<ShmemFile>() != file {
+    if dmabuf_ref.file.cast::<AnonFile>() != file {
         return None;
     }
 
@@ -88,7 +88,7 @@ pub unsafe fn get_dma_buf(dmabuf: *mut DmaBuf) {
     }
     // SAFETY: `dmabuf` is verified non-null and not err_ptr; the caller holds an active
     // reference to the DMA-BUF, so `(*dmabuf).file` is valid and safely readable.
-    let file = unsafe { (*dmabuf).file.cast::<ShmemFile>() };
+    let file = unsafe { (*dmabuf).file.cast::<AnonFile>() };
     if !file.is_null() && !is_err(file) {
         // SAFETY: `file` was read from the live DMA-BUF; incrementing its reference count via get_file_file.
         unsafe { get_file_file(file) };
@@ -100,9 +100,9 @@ pub unsafe fn get_dma_buf(dmabuf: *mut DmaBuf) {
 ///
 /// # Safety
 ///
-/// `file` must be null or point to a live `ShmemFile` entering release whose reference count
+/// `file` must be null or point to a live `AnonFile` entering release whose reference count
 /// has dropped to zero.
-unsafe extern "C" fn dma_buf_file_release(_inode: *mut Inode, file: *mut ShmemFile) -> c_int {
+unsafe extern "C" fn dma_buf_file_release(file: *mut AnonFile) -> c_int {
     // SAFETY: `file` is checked for null before dereferencing `(*file).f_op`.
     if file.is_null() || unsafe { (*file).f_op } != ptr::addr_of!(DMA_BUF_FOPS) {
         return -EINVAL;
@@ -217,7 +217,7 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
         unsafe { kfree(dmabuf) };
         return err_ptr(error);
     }
-    // SAFETY: `dmabuf` points to the newly allocated DmaBuf and `file` is the valid ShmemFile
+    // SAFETY: `dmabuf` points to the newly allocated DmaBuf and `file` is the valid AnonFile
     // returned by anon_inode_getfile; no other thread has access to `dmabuf` yet.
     unsafe { (*dmabuf).file = file.cast() };
     dmabuf
@@ -237,7 +237,7 @@ pub unsafe extern "C" fn dma_buf_get(fd: c_int) -> *mut DmaBuf {
     }
     // SAFETY: `file` was acquired via `fget`; reading `(*file).f_op` is safe while holding that reference.
     if unsafe { (*file).f_op } != ptr::addr_of!(DMA_BUF_FOPS) {
-        // SAFETY: `file` is a non-null ShmemFile reference acquired above; releasing it upon type mismatch.
+        // SAFETY: `file` is a non-null AnonFile reference acquired above; releasing it upon type mismatch.
         unsafe { fput_file(file) };
         return err_ptr(-EINVAL);
     }
@@ -265,7 +265,7 @@ pub unsafe extern "C" fn dma_buf_put(dmabuf: *mut DmaBuf) {
     }
     // SAFETY: `dmabuf` is verified non-null and not err_ptr; the caller holds an active
     // reference to the buffer, ensuring `(*dmabuf).file` can be safely read.
-    let file = unsafe { (*dmabuf).file.cast::<ShmemFile>() };
+    let file = unsafe { (*dmabuf).file.cast::<AnonFile>() };
     if !file.is_null() && !is_err(file) {
         // SAFETY: `file` is the backing anon file of `dmabuf`; dropping one acquired reference.
         unsafe { fput_file(file) };
@@ -715,8 +715,8 @@ mod tests {
         let dmabuf = unsafe { dma_buf_export(&info) };
         assert!(!is_err(dmabuf));
         // SAFETY: `dmabuf` is non-null and holds a valid backing file.
-        let file = unsafe { (*dmabuf).file.cast::<ShmemFile>() };
-        // SAFETY: `file` is valid ShmemFile for `dmabuf`.
+        let file = unsafe { (*dmabuf).file.cast::<AnonFile>() };
+        // SAFETY: `file` is valid AnonFile for `dmabuf`.
         assert_eq!(unsafe { drm_dma_buf_from_file(file) }, Some(dmabuf));
 
         // SAFETY: obtaining unused file descriptor in test harness.

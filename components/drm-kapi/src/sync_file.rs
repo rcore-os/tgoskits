@@ -18,6 +18,7 @@ use core::{
 };
 
 use crate::{
+    anon_file::{File, FileOperations, fput_file},
     config::{ENOTTY, is_err},
     dma_fence::{
         dma_fence_add_callback, dma_fence_driver_name, dma_fence_get, dma_fence_get_status,
@@ -30,7 +31,6 @@ use crate::{
     kernel_services::{anon_inode_getfile, fd_install, fget, get_unused_fd_flags, put_unused_fd},
     list::init_list_head,
     memory::{kfree, kzalloc_obj},
-    shmem::{File, FileOperations, Inode, fput_file},
     types::{DmaFence, DmaFenceCb, WaitQueueHead},
     usercopy::{copy_from_user, copy_to_user},
     wait::{PollTable, init_waitqueue_head, poll_wait, wake_up_all},
@@ -66,7 +66,6 @@ pub static SYNC_FILE_FOPS: FileOperations = FileOperations {
     poll: Some(sync_file_poll),
     unlocked_ioctl: Some(sync_file_ioctl),
     release: Some(sync_file_fop_release),
-    ..FileOperations::empty()
 };
 
 /// Argument of `SYNC_IOC_MERGE`. The caller supplies the second descriptor and
@@ -391,7 +390,7 @@ pub unsafe fn sync_file_release(file: *mut File) {
 /// `release` entry of [`SYNC_FILE_FOPS`].
 /// # Safety
 /// `file` must be a sync_file file whose last reference is being dropped.
-unsafe extern "C" fn sync_file_fop_release(_inode: *mut Inode, file: *mut File) -> c_int {
+unsafe extern "C" fn sync_file_fop_release(file: *mut File) -> c_int {
     // SAFETY: the VFS calls this only on the last reference to a sync_file.
     unsafe { sync_file_release(file) };
     0
@@ -731,10 +730,10 @@ mod tests {
 
     use super::*;
     use crate::{
+        anon_file::{get_file_file, new_file},
         dma_fence::{dma_fence_init, dma_fence_signal},
         dma_fence_unwrap::dma_fence_dedup_array,
         kernel_services::{FileOps, install_file_ops},
-        shmem::{fget_file, shmem_file_setup},
         types::{DmaFenceOps, Spinlock},
     };
 
@@ -752,13 +751,8 @@ mod tests {
         private_data: *mut c_void,
         flags: c_int,
     ) -> *mut File {
-        let file = unsafe { shmem_file_setup(name, 0, 0) };
-        unsafe {
-            (*file).f_op = fops.cast();
-            (*file)._private_data = private_data;
-            (*file).f_flags = flags as u32;
-        }
-        file
+        // SAFETY: The test provider receives the same lifetime contract as the driver.
+        unsafe { new_file(name, fops, private_data, flags) }
     }
 
     /// # Safety
@@ -783,7 +777,7 @@ mod tests {
         let table = FD_TABLE.lock();
         match table.iter().find(|(entry, _)| *entry == fd) {
             // Take the reference the caller will drop with `fput_file`.
-            Some((_, file)) => unsafe { fget_file(*file as *mut File) },
+            Some((_, file)) => unsafe { get_file_file(*file as *mut File) },
             None => ptr::null_mut(),
         }
     }

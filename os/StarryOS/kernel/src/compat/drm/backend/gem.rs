@@ -176,7 +176,7 @@ impl Drop for PinnedPages {
         for page in self.pages.drain(..) {
             // SAFETY: `pin_physical_frame` returned one owned metadata ref for
             // every entry and the backing GEM object is reaching final release.
-            unsafe { drm_kapi::shmem::put_page(page) };
+            unsafe { drm_kapi::frame::put_page(page) };
         }
     }
 }
@@ -900,7 +900,7 @@ unsafe extern "C" fn gem_get_sg_table(obj: *mut DrmGemObject) -> *mut SgTable {
         for offset in (0..size).step_by(PAGE_SIZE) {
             // SAFETY: The retained, page-aligned CPU mapping owns each
             // complete frame in this physical range until GEM release.
-            let page = unsafe { drm_kapi::shmem::pin_physical_frame(start + offset) };
+            let page = unsafe { drm_kapi::frame::pin_physical_frame(start + offset) };
             if page.is_null() {
                 return err_ptr(NEG_EOPNOTSUPP);
             }

@@ -11,8 +11,8 @@ use core::{
 
 use crate::{
     config::{EINVAL, ENOMEM, PAGE_SHIFT, PAGE_SIZE},
+    frame::try_page_to_phys,
     memory::{kfree, kmalloc},
-    shmem::try_page_to_phys,
     types::{Page, Scatterlist, SgTable},
 };
 
@@ -234,7 +234,7 @@ mod tests {
     use super::*;
     use crate::{
         config::GFP_KERNEL,
-        shmem::{alloc_pages, free_pages, pfn_to_page, try_page_to_phys},
+        frame::{alloc_pages, free_pages, pfn_to_page, try_page_to_phys},
     };
 
     fn empty_table() -> SgTable {

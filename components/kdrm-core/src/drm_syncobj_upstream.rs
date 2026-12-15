@@ -16,6 +16,7 @@ use core::{
 };
 
 use drm_kapi::{
+    anon_file::{File, FileOperations, fput, fput_file},
     config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
     dma_fence::{
         dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
@@ -29,7 +30,6 @@ use drm_kapi::{
         get_unused_fd_flags, put_unused_fd,
     },
     memory::{kfree, kmalloc},
-    shmem::{File, FileOperations, Inode, fput, fput_file},
     sync_file::{sync_file_create, sync_file_get_fence},
     types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead, WaitQueueEntry, WaitQueueHead},
     usercopy::{copy_from_user, copy_to_user},
@@ -74,9 +74,9 @@ pub(crate) mod test_file_ops {
     };
 
     use drm_kapi::{
+        anon_file::{File, FileOperations, fput_file, get_file_file, new_file},
         config::{err_ptr, is_err},
         kernel_services::{FileOps, install_file_ops},
-        shmem::{File, FileOperations, fget_file, fput_file, shmem_file_setup},
     };
     use spin::{Mutex, MutexGuard};
 
@@ -105,18 +105,8 @@ pub(crate) mod test_file_ops {
         if error != 0 {
             return err_ptr::<File>(error);
         }
-        // SAFETY: `name` is null or points to a valid null-terminated string; shmem_file_setup initializes and returns a File or error pointer.
-        let file = unsafe { shmem_file_setup(name, 0, 0) };
-        if file.is_null() || is_err(file) {
-            return file.cast();
-        }
-        // SAFETY: `file` is confirmed non-null and not an error pointer; we have exclusive initialization access to this newly created File.
-        unsafe {
-            (*file).f_op = fops.cast();
-            (*file)._private_data = private_data;
-            (*file).f_flags = flags as u32;
-        }
-        file
+        // SAFETY: The test provider receives the same lifetime contract as the driver.
+        unsafe { new_file(name, fops, private_data, flags) }
     }
 
     /// # Safety
@@ -137,7 +127,7 @@ pub(crate) mod test_file_ops {
     }
 
     /// # Safety
-    /// `file` must be null or point to a valid `File` structure allocated by shmem or the test harness.
+    /// `file` must be null or point to a valid `File` structure returned by the anonymous file provider.
     unsafe extern "C" fn fd_install(fd: c_int, file: *mut File) {
         FD_TABLE.lock().push((fd, file as usize));
     }
@@ -147,8 +137,8 @@ pub(crate) mod test_file_ops {
     unsafe extern "C" fn fget(fd: c_int) -> *mut File {
         let table = FD_TABLE.lock();
         match table.iter().find(|(entry, _)| *entry == fd) {
-            // SAFETY: `*file` was installed into FD_TABLE as a live `File` pointer; fget_file increments its reference count.
-            Some((_, file)) => unsafe { fget_file(*file as *mut File) },
+            // SAFETY: `*file` was installed into FD_TABLE as a live `File` pointer; get_file_file increments its reference count.
+            Some((_, file)) => unsafe { get_file_file(*file as *mut File) },
             None => ptr::null_mut(),
         }
     }
@@ -186,14 +176,18 @@ pub(crate) mod test_file_ops {
         // SAFETY: get_unused_fd_flags takes an integer flag by value and allocates a test descriptor.
         let fd = unsafe { get_unused_fd_flags(0) };
         assert!(fd >= 0);
-        // SAFETY: The literal c-string pointer is null-terminated, aligned, and valid for reads.
-        let file = unsafe { shmem_file_setup(c"plain-test-file".as_ptr(), 0, 0) };
+        // SAFETY: The operations table is static and needs no payload.
+        let file = unsafe {
+            new_file(
+                c"plain-test-file".as_ptr(),
+                ptr::addr_of!(PLAIN_FILE_OPS).cast(),
+                ptr::null_mut(),
+                0,
+            )
+        };
         assert!(!file.is_null() && !is_err(file));
-        // SAFETY: `file` is confirmed non-null and not an error pointer; PLAIN_FILE_OPS is static and lives for the entire test process.
-        unsafe {
-            (*file).f_op = ptr::addr_of!(PLAIN_FILE_OPS);
-            fd_install(fd, file.cast());
-        }
+        // SAFETY: Transfer the newly allocated file into the reserved slot.
+        unsafe { fd_install(fd, file.cast()) };
         fd
     }
 
@@ -1050,7 +1044,7 @@ pub static DRM_SYNCOBJ_FILE_FOPS: FileOperations = FileOperations {
 ///
 /// # Safety
 /// `file` must be null or point to a live `File` whose `_private_data` holds an owned reference to a `DrmSyncobj`.
-unsafe extern "C" fn drm_syncobj_file_release(_inode: *mut Inode, file: *mut File) -> c_int {
+unsafe extern "C" fn drm_syncobj_file_release(file: *mut File) -> c_int {
     // SAFETY: the file's private data is the syncobj reference `drm_syncobj_get_fd`
     // took for this descriptor; the final fput releases exactly that reference.
     let syncobj = unsafe { (*file)._private_data }.cast::<DrmSyncobj>();

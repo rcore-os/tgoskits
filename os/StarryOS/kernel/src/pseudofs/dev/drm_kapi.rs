@@ -1,7 +1,7 @@
 //! StarryOS providers for the shared LinuxKPI DRM core.
 //!
 //! LinuxKPI files use the Starry descriptor table as their only fd namespace.
-//! The wrapper owns exactly the shmem::File reference transferred by fd_install;
+//! The wrapper owns exactly the anon_file::File reference transferred by fd_install;
 //! fget returns a separate LinuxKPI reference.
 
 #[cfg(all(test, axtest))]
@@ -25,11 +25,11 @@ use axfs_ng_vfs::DeviceId;
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use drm_kapi::{
+    anon_file::{self, File as LinuxKpiFile},
     config::{EINVAL, EIO, ENOMEM, err_ptr, is_err},
     kernel_services::{
         EventfdOps, FileOps, TaskOps, install_eventfd_ops, install_file_ops, install_task_ops,
     },
-    shmem::{self, File as LinuxKpiFile, FileOperations},
     types::{WaitQueueEntry, WaitQueueHead},
     usercopy::{self, UserCopy},
     wait::{PollTable, add_wait_queue, remove_wait_queue},
@@ -236,22 +236,8 @@ unsafe extern "C" fn anon_inode_getfile(
     private_data: *mut c_void,
     flags: c_int,
 ) -> *mut LinuxKpiFile {
-    if name.is_null() || fops.is_null() {
-        return err_ptr(-EINVAL);
-    }
-    // SAFETY: `name` is verified non-null and valid per caller contract. Allocates a shmem anon file.
-    let raw = unsafe { shmem::shmem_file_setup(name, 0, 0) };
-    if raw.is_null() || is_err(raw) {
-        return raw;
-    }
-    // SAFETY: `raw` is non-null and verified not an error pointer; initializes its file operations,
-    // private data, and flags before publishing to the caller.
-    unsafe {
-        (*raw).f_op = fops.cast::<FileOperations>();
-        (*raw)._private_data = private_data;
-        (*raw).f_flags = flags as u32;
-    }
-    raw
+    // SAFETY: The caller retains the operations and payload through final release.
+    unsafe { anon_file::new_file(name, fops, private_data, flags) }
 }
 
 /// # Safety
@@ -288,7 +274,7 @@ unsafe extern "C" fn fget(fd: c_int) -> *mut LinuxKpiFile {
             return ptr::null_mut();
         }
         // SAFETY: `raw` is verified non-null and points to a live `LinuxKpiFile` owned by `kapi`.
-        return unsafe { shmem::get_file_file(raw) };
+        return unsafe { anon_file::get_file_file(raw) };
     }
     if let Some(dma_buf) = file.downcast_ref::<crate::file::dmabuf::DmaBufFile>() {
         return dma_buf.get_drm_file();
@@ -397,7 +383,7 @@ impl Drop for KapiFile {
             unsafe { remove_wait_queue(entry.head_as_ptr(), entry.entry.get()) };
         }
         // SAFETY: Ownership of `raw` is transferred to `fput_file` to release the LinuxKPI file reference.
-        unsafe { shmem::fput_file(raw) };
+        unsafe { anon_file::fput_file(raw) };
     }
 }
 

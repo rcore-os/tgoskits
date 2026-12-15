@@ -161,17 +161,10 @@ fn host_phys_to_virt(physical: u64) -> Option<*mut u8> {
         .map(|address| address as *mut u8)
 }
 
-fn host_totalram_pages() -> usize {
-    // This synthetic capacity is only used by host-side allocator logic; it
-    // does not describe the machine's installed RAM.
-    1 << 20
-}
-
-static HOST_MEMORY_ADDRESS_OPS: drm_kapi::shmem::MemoryAddressOps =
-    drm_kapi::shmem::MemoryAddressOps {
+static HOST_MEMORY_ADDRESS_OPS: drm_kapi::frame::MemoryAddressOps =
+    drm_kapi::frame::MemoryAddressOps {
         virt_to_phys: host_virt_to_phys,
         phys_to_virt: host_phys_to_virt,
-        totalram_pages: host_totalram_pages,
     };
 
 fn host_current_task_id() -> Option<u64> {
@@ -409,7 +402,7 @@ pub fn ensure_test_runtime_providers() {
 /// Install the real monotonic clock, task identity, scheduler and wait
 /// providers required by host DRM tests.
 pub fn init_runtime() {
-    drm_kapi::shmem::install_memory_address_ops(&HOST_MEMORY_ADDRESS_OPS)
+    drm_kapi::frame::install_memory_address_ops(&HOST_MEMORY_ADDRESS_OPS)
         .expect("DRM host memory-address provider was already replaced");
     ensure_test_clock_provider();
     ensure_test_runtime_providers();
