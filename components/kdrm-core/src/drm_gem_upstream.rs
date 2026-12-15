@@ -6,13 +6,15 @@
 //! handles, names/flink, mmap offset allocation through `drm_vma_manager`,
 //! LRU management, and dma-resv locking helpers.
 
-use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use core::{
+    ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void},
+    ptr::NonNull,
+};
 
 use drm_kapi::{
     config::{EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
     dma_resv::{dma_resv_fini, dma_resv_init},
     list::{init_list_head, list_add_tail, list_del_init, list_empty},
-    locks::{spin_lock_raw, spin_unlock_raw},
     memory::{kfree, kmalloc, kref_init, kref_put},
     mutex::{mutex_init, mutex_lock, mutex_unlock},
     types::{Kref, WwAcquireCtx},
@@ -25,7 +27,7 @@ use crate::{
     drm_dma_buf_upstream::dma_buf_put,
     drm_file_types::DrmFile,
     drm_gem_types::{DrmGemLru, DrmGemObject},
-    drm_mode_object_upstream::{idr_alloc, idr_destroy, idr_find, idr_remove, idr_replace},
+    drm_mode_object_upstream::{idr_alloc, idr_find, idr_remove},
     drm_print_types::DrmPrinter,
     drm_vma_manager_upstream::{
         drm_vma_node_allow, drm_vma_node_revoke, drm_vma_offset_add, drm_vma_offset_remove,
@@ -256,19 +258,19 @@ pub unsafe extern "C" fn drm_gem_object_handle_put_unlocked(obj: *mut DrmGemObje
     }
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_release_handle()
+/// A number stays reserved across driver open and close. Only a live slot
+/// owns a handle reference and can be looked up by another ioctl.
+pub(crate) enum GemHandle {
+    Reserved,
+    Live(NonNull<DrmGemObject>),
+}
+
 /// # Safety
-///
-/// `ptr` must point to a live `DrmGemObject`, and `data` must point to a live `DrmFile`.
-unsafe fn drm_gem_object_release_handle(id: c_int, ptr: *mut c_void, data: *mut c_void) -> i32 {
-    let file_priv = data.cast::<DrmFile>();
-    let obj = ptr.cast::<DrmGemObject>();
-
-    if obj.is_null() || file_priv.is_null() {
-        return 0;
-    }
-
-    // SAFETY: `obj` is the IDR entry passed in by the handle walk; its handle reference keeps it live, so reading its `funcs` table is valid.
+/// The caller transfers one live handle reference and pins its file until
+/// the driver, PRIME and VMA bookkeeping have all been unwound.
+unsafe fn release_handle(id: u32, object: NonNull<DrmGemObject>, file_priv: *mut DrmFile) {
+    let obj = object.as_ptr();
+    // SAFETY: The transferred reference keeps the object and its functions live.
     if let Some(funcs) = unsafe { (*obj).funcs.as_ref() }
         && let Some(close) = funcs.close
     {
@@ -276,13 +278,13 @@ unsafe fn drm_gem_object_release_handle(id: c_int, ptr: *mut c_void, data: *mut 
         unsafe { close(obj, file_priv) };
     }
 
-    // SAFETY: `file_priv` is non-null (checked above) and owns `prime`; `prime.lock` is taken before the PRIME handle table is edited.
+    // SAFETY: `file_priv` owns `prime`; `prime.lock` is taken before the PRIME handle table is edited.
     unsafe { mutex_lock(core::ptr::addr_of_mut!((*file_priv).prime.lock)) };
-    // SAFETY: `prime.lock` on `file_priv` is held from the call above, which the PRIME table requires; `id` is the handle key from the IDR walk.
+    // SAFETY: `prime.lock` on `file_priv` is held from the call above, which the PRIME table requires; `id` is the detached handle number.
     unsafe {
         crate::drm_prime_upstream::drm_prime_remove_buf_handle(
             core::ptr::addr_of_mut!((*file_priv).prime),
-            id as u32,
+            id,
         )
     };
     // SAFETY: Releases the `prime.lock` taken above on the same `file_priv`, so the lock is not leaked on this path.
@@ -293,7 +295,6 @@ unsafe fn drm_gem_object_release_handle(id: c_int, ptr: *mut c_void, data: *mut 
 
     // SAFETY: Drops the handle's reference on `obj`; this is the last use of `obj` in the release path.
     unsafe { drm_gem_object_handle_put_unlocked(obj) };
-    0
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_handle_delete()
@@ -305,28 +306,17 @@ pub unsafe extern "C" fn drm_gem_handle_delete(filp: *mut DrmFile, handle: u32) 
     if filp.is_null() || handle == 0 {
         return -EINVAL;
     }
-    // SAFETY: `filp` is checked non-null; remove handle from IDR under `table_lock`.
-    unsafe {
-        spin_lock_raw(core::ptr::addr_of_mut!((*filp).table_lock));
-        let obj = idr_replace(
-            core::ptr::addr_of_mut!((*filp).object_idr),
-            core::ptr::null_mut(),
-            handle as i32,
-        )
-        .cast::<DrmGemObject>();
-        spin_unlock_raw(core::ptr::addr_of_mut!((*filp).table_lock));
-        if obj.is_null() {
-            return -EINVAL;
-        }
-
-        drm_gem_object_release_handle(handle as i32, obj.cast(), filp.cast());
-
-        spin_lock_raw(core::ptr::addr_of_mut!((*filp).table_lock));
-        idr_remove(core::ptr::addr_of_mut!((*filp).object_idr), handle as i32);
-        spin_unlock_raw(core::ptr::addr_of_mut!((*filp).table_lock));
-
-        0
-    }
+    // SAFETY: The caller pins the file, including its synchronized table.
+    let table = unsafe { &(*filp).gem_handles };
+    let Some(GemHandle::Live(object)) =
+        table.update(handle, |slot| core::mem::replace(slot, GemHandle::Reserved))
+    else {
+        return -EINVAL;
+    };
+    // SAFETY: Replacing a live slot transfers its reference to this close.
+    unsafe { release_handle(handle, object, filp) };
+    table.remove(handle);
+    0
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_dumb_map_offset()
@@ -367,6 +357,7 @@ pub unsafe extern "C" fn drm_gem_dumb_map_offset(
 /// - `file_priv` must point to an open `DrmFile`.
 /// - `obj` must point to a valid, live `DrmGemObject`.
 /// - `handlep` must point to a writable `u32` to receive the allocated handle ID.
+/// - The caller transfers the device object name lock to this function.
 pub unsafe extern "C" fn drm_gem_handle_create_tail(
     file_priv: *mut DrmFile,
     obj: *mut DrmGemObject,
@@ -375,74 +366,47 @@ pub unsafe extern "C" fn drm_gem_handle_create_tail(
     if file_priv.is_null() || obj.is_null() || handlep.is_null() {
         return -EINVAL;
     }
-    // SAFETY: Retain GEM object reference, allocate IDR slot under `table_lock`, grant VMA access, and invoke open callback.
+    // SAFETY: The caller pins both objects and transfers object_name_lock.
+    // The handle reference spans the unlocked driver and VMA operations.
     unsafe {
-        // Retain the object before reserving an ID, so every error path can
-        // unwind the handle reference consistently.
         drm_gem_object_handle_get(obj);
-        spin_lock_raw(core::ptr::addr_of_mut!((*file_priv).table_lock));
-        let ret = idr_alloc(
-            core::ptr::addr_of_mut!((*file_priv).object_idr),
-            core::ptr::null_mut(),
-            1,
-            0,
-        );
-        spin_unlock_raw(core::ptr::addr_of_mut!((*file_priv).table_lock));
-
         mutex_unlock(core::ptr::addr_of_mut!((*(*obj).dev).object_name_lock));
+        let table = &(*file_priv).gem_handles;
+        let handle = match table.insert(GemHandle::Reserved) {
+            Ok(id) if id <= i32::MAX as u32 => id,
+            Ok(id) => {
+                table.remove(id);
+                drm_gem_object_handle_put_unlocked(obj);
+                return -drm_kapi::config::ENOSPC;
+            }
+            Err(err) => {
+                drm_gem_object_handle_put_unlocked(obj);
+                return err;
+            }
+        };
 
-        if ret < 0 {
+        let node = core::ptr::addr_of_mut!((*obj).vma_node);
+        let mut ret = drm_vma_node_allow(node, file_priv);
+        if ret == 0
+            && let Some(open) = (*obj).funcs.as_ref().and_then(|funcs| funcs.open)
+        {
+            ret = open(obj, file_priv);
+            if ret != 0 {
+                drm_vma_node_revoke(node, file_priv);
+            }
+        }
+        if ret != 0 {
+            table.remove(handle);
             drm_gem_object_handle_put_unlocked(obj);
             return ret;
         }
 
-        let handle = ret as u32;
-
-        // A GEM handle is also the authority to mmap its object's VMA offset.
-        // Grant that permission before publishing the handle to the caller.
-        let allow_ret = drm_vma_node_allow(core::ptr::addr_of_mut!((*obj).vma_node), file_priv);
-        if allow_ret != 0 {
-            spin_lock_raw(core::ptr::addr_of_mut!((*file_priv).table_lock));
-            idr_remove(
-                core::ptr::addr_of_mut!((*file_priv).object_idr),
-                handle as i32,
-            );
-            spin_unlock_raw(core::ptr::addr_of_mut!((*file_priv).table_lock));
-            drm_gem_object_handle_put_unlocked(obj);
-            return allow_ret;
-        }
-
-        if let Some(funcs) = (*obj).funcs.as_ref()
-            && let Some(open) = funcs.open
-        {
-            let open_ret = open(obj, file_priv);
-            if open_ret != 0 {
-                drm_vma_node_revoke(core::ptr::addr_of_mut!((*obj).vma_node), file_priv);
-                spin_lock_raw(core::ptr::addr_of_mut!((*file_priv).table_lock));
-                idr_remove(
-                    core::ptr::addr_of_mut!((*file_priv).object_idr),
-                    handle as i32,
-                );
-                spin_unlock_raw(core::ptr::addr_of_mut!((*file_priv).table_lock));
-                drm_gem_object_handle_put_unlocked(obj);
-                return open_ret;
-            }
-        }
-
-        // Keep the reserved ID invisible to lookup until VMA permission and
-        // the driver's per-file open hook are both fully established.
-        spin_lock_raw(core::ptr::addr_of_mut!((*file_priv).table_lock));
-        let replaced = idr_replace(
-            core::ptr::addr_of_mut!((*file_priv).object_idr),
-            obj.cast(),
-            handle as i32,
-        );
-        spin_unlock_raw(core::ptr::addr_of_mut!((*file_priv).table_lock));
-        debug_assert!(
-            replaced.is_null(),
-            "reserved GEM handle was unexpectedly occupied"
-        );
-
+        // Only this opener can publish or remove its reservation.
+        table
+            .update(handle, |slot| {
+                *slot = GemHandle::Live(NonNull::new_unchecked(obj))
+            })
+            .expect("the file is pinned throughout handle creation");
         *handlep = handle;
         0
     }
@@ -595,38 +559,35 @@ unsafe fn objects_lookup(
     count: c_int,
     objs: *mut *mut DrmGemObject,
 ) -> i32 {
-    // SAFETY: `filp` is live per this function's `# Safety`; `table_lock` guards `object_idr`, and it stays held until the lookup loop finishes.
-    unsafe { spin_lock_raw(core::ptr::addr_of_mut!((*filp).table_lock)) };
-    for i in 0..count as usize {
-        // SAFETY: `handles` holds `count` entries per this function's `# Safety`, and the loop index `i` is below `count`, so `add(i)` is in bounds.
-        let handle = unsafe { *handles.add(i) };
-        // SAFETY: `object_idr` is a field of the live `filp`, and the `table_lock` held above stops the IDR from changing during this lookup.
-        let obj = unsafe {
-            idr_find(
-                core::ptr::addr_of_mut!((*filp).object_idr),
-                handle as c_ulong,
-            )
-            .cast::<DrmGemObject>()
-        };
-        if obj.is_null() {
-            // SAFETY: Drops the `table_lock` acquired at the top of this function before returning the error path.
-            unsafe { spin_unlock_raw(core::ptr::addr_of_mut!((*filp).table_lock)) };
-            for j in 0..i {
-                // SAFETY: Entries `0..i` were filled by earlier iterations, each holding a reference taken by `drm_gem_object_get`, so each one is released here.
-                unsafe { drm_gem_object_put(*objs.add(j)) };
+    // SAFETY: Both arrays have count slots. Acquire all references under one
+    // table lock, then release any partial result outside that lock.
+    let found = unsafe {
+        (*filp).gem_handles.read(|slots| {
+            for i in 0..count as usize {
+                let Some(object) = lookup(slots, *handles.add(i)) else {
+                    return i;
+                };
+                drm_gem_object_get(object.as_ptr());
+                *objs.add(i) = object.as_ptr();
             }
-            return -ENOENT;
+            count as usize
+        })
+    };
+    if found != count as usize {
+        for i in 0..found {
+            // SAFETY: Only the initialized prefix owns references.
+            unsafe { drm_gem_object_put(*objs.add(i)) };
         }
-        // SAFETY: `obj` was found in the IDR under the lock held above, so it is non-null and live; the reference is taken before the lock is released.
-        unsafe { drm_gem_object_get(obj) };
-        // SAFETY: `objs` has room for `count` entries per this function's `# Safety`, and `i` is below `count`; the reference taken above is stored for the caller.
-        unsafe {
-            *objs.add(i) = obj;
-        }
+        return -ENOENT;
     }
-    // SAFETY: Releases the `table_lock` taken at the top of this function, after every handle has been looked up and referenced.
-    unsafe { spin_unlock_raw(core::ptr::addr_of_mut!((*filp).table_lock)) };
     0
+}
+
+fn lookup(slots: &[Option<GemHandle>], handle: u32) -> Option<NonNull<DrmGemObject>> {
+    match slots.get(handle.checked_sub(1)? as usize)?.as_ref()? {
+        GemHandle::Live(object) => Some(*object),
+        GemHandle::Reserved => None,
+    }
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_objects_lookup()
@@ -689,19 +650,16 @@ pub unsafe extern "C" fn drm_gem_object_lookup(
     if filp.is_null() || handle == 0 {
         return core::ptr::null_mut();
     }
-    // SAFETY: `filp` is checked non-null; acquire `table_lock` and look up object in IDR.
+    // SAFETY: The file is live and the slot retains the object until the
+    // lookup takes an independent reference under the same lock.
     unsafe {
-        spin_lock_raw(core::ptr::addr_of_mut!((*filp).table_lock));
-        let obj = idr_find(
-            core::ptr::addr_of_mut!((*filp).object_idr),
-            handle as c_ulong,
-        )
-        .cast::<DrmGemObject>();
-        if !obj.is_null() {
-            drm_gem_object_get(obj);
-        }
-        spin_unlock_raw(core::ptr::addr_of_mut!((*filp).table_lock));
-        obj
+        (*filp).gem_handles.read(|slots| {
+            let Some(object) = lookup(slots, handle) else {
+                return core::ptr::null_mut();
+            };
+            drm_gem_object_get(object.as_ptr());
+            object.as_ptr()
+        })
     }
 }
 
@@ -850,41 +808,17 @@ pub unsafe extern "C" fn drm_gem_change_handle_ioctl(
     -EOPNOTSUPP
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_open()
-#[unsafe(no_mangle)]
 /// # Safety
-///
-/// `file_private` must point to a newly allocated `DrmFile` initializing its handle IDR.
-pub unsafe extern "C" fn drm_gem_open(_dev: *mut DrmDevice, file_private: *mut DrmFile) {
-    if !file_private.is_null() {
-        // SAFETY: `file_private` is checked non-null; initialize its `object_idr`.
-        unsafe {
-            crate::drm_mode_object_upstream::idr_init(core::ptr::addr_of_mut!(
-                (*file_private).object_idr
-            ))
-        };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_release()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `file_private` must point to an open `DrmFile` being closed; caller must guarantee
-/// no concurrent handle operations are in progress on this file.
-pub unsafe extern "C" fn drm_gem_release(_dev: *mut DrmDevice, file_private: *mut DrmFile) {
-    if !file_private.is_null() {
-        // SAFETY: `file_private` is checked non-null; release all handles in `object_idr`.
-        unsafe {
-            crate::drm_mode_object_upstream::idr_for_each(
-                core::ptr::addr_of_mut!((*file_private).object_idr),
-                |id, ptr| {
-                    drm_gem_object_release_handle(id, ptr, file_private.cast());
-                },
-            )
-        };
-        // SAFETY: `file_private` is non-null (checked above), and its handle IDR was emptied by the `idr_for_each` call above; `idr_destroy` frees only the IDR storage.
-        unsafe { idr_destroy(core::ptr::addr_of_mut!((*file_private).object_idr)) };
+/// The file is exclusively owned by failed open or final close. No ioctl
+/// may still be creating or deleting a handle.
+pub(crate) unsafe fn release_handles(file: *mut DrmFile) {
+    // SAFETY: The caller retains the file until all callbacks have returned.
+    let handles = unsafe { (*file).gem_handles.drain() };
+    for (id, slot) in handles {
+        if let GemHandle::Live(object) = slot {
+            // SAFETY: Each detached live slot transfers one handle reference.
+            unsafe { release_handle(id, object, file) };
+        }
     }
 }
 
@@ -1619,7 +1553,7 @@ mod tests {
             mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock));
             assert_eq!(found, dmabuf,);
 
-            // Delete handle: triggers drm_gem_object_release_handle -> drm_prime_remove_buf_handle -> dma_buf_put
+            // Delete handle: triggers release_handle -> drm_prime_remove_buf_handle -> dma_buf_put
             assert_eq!(drm_gem_handle_delete(file_priv, handle), 0);
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 2);
 

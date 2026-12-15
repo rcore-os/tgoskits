@@ -14,10 +14,7 @@ use core::{
 use drm_kapi::{
     config::{EAGAIN, EFAULT, EINVAL, ENODEV, ENOMEM},
     list::{init_list_head, list_add, list_add_tail, list_del, list_del_init, list_empty},
-    locks::{
-        spin_lock_init, spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irqrestore_raw,
-        spin_unlock_raw,
-    },
+    locks::{spin_lock_init, spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
     memory::{atomic_dec, atomic_dec_and_test, atomic_inc, kfree},
     mm_native::copy_to_user,
     mutex::{mutex_init, mutex_lock, mutex_lock_interruptible, mutex_unlock},
@@ -40,10 +37,8 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_drv_upstream::{drm_dev_enter, drm_dev_exit},
     drm_file_types::{DrmFile, DrmMemoryStats, DrmMinor, DrmPendingEvent},
-    drm_gem_types::{
-        DRM_GEM_OBJECT_ACTIVE, DRM_GEM_OBJECT_PURGEABLE, DRM_GEM_OBJECT_RESIDENT, DrmGemObject,
-    },
-    drm_mode_object_upstream::{DRIVER_GEM, DRIVER_MODESET, idr_destroy},
+    drm_gem_types::{DRM_GEM_OBJECT_ACTIVE, DRM_GEM_OBJECT_PURGEABLE, DRM_GEM_OBJECT_RESIDENT},
+    drm_mode_object_upstream::DRIVER_MODESET,
     drm_prime_upstream::{drm_prime_destroy_file_private, drm_prime_init_file_private},
     drm_print_types::DrmPrinter,
     uapi_drm_types::DrmEvent,
@@ -99,8 +94,6 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
             Ordering::Relaxed,
         );
         spin_lock_init(&mut (*file_priv).master_lookup_lock);
-        crate::drm_mode_object_upstream::idr_init(core::ptr::addr_of_mut!((*file_priv).object_idr));
-        spin_lock_init(&mut (*file_priv).table_lock);
 
         init_list_head(core::ptr::addr_of_mut!((*file_priv).fbs));
         mutex_init(core::ptr::addr_of_mut!((*file_priv).fbs_lock));
@@ -111,9 +104,6 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
         (*file_priv).event_space = 4096;
         mutex_init(core::ptr::addr_of_mut!((*file_priv).event_read_lock));
 
-        if ((*dev).driver_features & DRIVER_GEM) != 0 {
-            crate::drm_gem_upstream::drm_gem_open(dev, file_priv);
-        }
         if ((*dev).driver_features & DRIVER_SYNCOBJ) != 0 {
             (*file_priv).syncobj_handles = Some(Default::default());
         }
@@ -125,11 +115,9 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
         {
             let ret = open_cb(dev, file_priv);
             if ret < 0 {
-                drm_prime_destroy_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
                 drop((*file_priv).syncobj_handles.take());
-                if ((*dev).driver_features & DRIVER_GEM) != 0 {
-                    crate::drm_gem_upstream::drm_gem_release(dev, file_priv);
-                }
+                crate::drm_gem_upstream::release_handles(file_priv);
+                drm_prime_destroy_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
                 drop(Box::from_raw(file_priv));
                 return core::ptr::null_mut();
             }
@@ -200,9 +188,7 @@ pub unsafe extern "C" fn drm_file_free(file_priv: *mut DrmFile) {
         // Detach before dropping references: final fence callbacks may run here.
         drop((*file_priv).syncobj_handles.take());
 
-        if ((*dev).driver_features & DRIVER_GEM) != 0 {
-            crate::drm_gem_upstream::drm_gem_release(dev, file_priv);
-        }
+        crate::drm_gem_upstream::release_handles(file_priv);
 
         if (*(*file_priv).minor).r#type == 0 {
             drm_master_release(file_priv);
@@ -215,7 +201,6 @@ pub unsafe extern "C" fn drm_file_free(file_priv: *mut DrmFile) {
         }
 
         drm_prime_destroy_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
-        idr_destroy(core::ptr::addr_of_mut!((*file_priv).object_idr));
 
         drop(Box::from_raw(file_priv));
     }
@@ -438,23 +423,6 @@ pub unsafe extern "C" fn drm_open_minor_index(minor_index: u32, filp: *mut File)
         unsafe { mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex)) };
     }
     0
-}
-
-// upstream: drivers/gpu/drm/drm_file.c drm_file_update_pid()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// If non-null, `filp` must point to a live `DrmFile`. Serialized internally via `filp->table_lock`.
-pub unsafe extern "C" fn drm_file_update_pid(filp: *mut DrmFile) {
-    if filp.is_null() {
-        return;
-    }
-    // SAFETY: filp is non-null and points to a valid DrmFile object.
-    if unsafe {
-        (*filp)
-            .was_master
-            .load(core::sync::atomic::Ordering::Relaxed)
-    } {}
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_release_noglobal()
@@ -1033,7 +1001,7 @@ pub unsafe extern "C" fn drm_show_memory_stats(p: *mut DrmPrinter, file: *mut Dr
     if p.is_null() || file.is_null() {
         return;
     }
-    // SAFETY: p and file are non-null and valid; iterates GEM objects in file.object_idr under table_lock and prints stats.
+    // SAFETY: p and file are non-null and valid; the table pins each published handle during accounting.
     unsafe {
         let mut stats = DrmMemoryStats {
             shared: 0,
@@ -1044,12 +1012,10 @@ pub unsafe extern "C" fn drm_show_memory_stats(p: *mut DrmPrinter, file: *mut Dr
         };
         let mut supported_status: u32 = 0;
 
-        spin_lock_raw(core::ptr::addr_of_mut!((*file).table_lock));
-        crate::drm_mode_object_upstream::idr_for_each(
-            core::ptr::addr_of_mut!((*file).object_idr),
-            |_id, ptr| {
-                let obj = ptr as *mut DrmGemObject;
-                if !obj.is_null() {
+        (*file).gem_handles.read(|slots| {
+            for handle in slots.iter().flatten() {
+                if let crate::drm_gem_upstream::GemHandle::Live(object) = handle {
+                    let obj = object.as_ptr();
                     let mut s: u32 = 0;
                     let add_size = if !(*obj).funcs.is_null() && (*(*obj).funcs).rss.is_some() {
                         ((*(*obj).funcs).rss.unwrap())(obj)
@@ -1074,9 +1040,8 @@ pub unsafe extern "C" fn drm_show_memory_stats(p: *mut DrmPrinter, file: *mut Dr
                         stats.purgeable += add_size as u64;
                     }
                 }
-            },
-        );
-        spin_unlock_raw(core::ptr::addr_of_mut!((*file).table_lock));
+            }
+        });
 
         drm_print_memory_stats(p, &stats, supported_status, c"memory".as_ptr());
     }

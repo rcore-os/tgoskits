@@ -16,7 +16,7 @@ use core::{
 };
 
 use drm_kapi::{
-    config::{EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
+    config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
     dma_fence::{
         dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
         dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
@@ -782,53 +782,7 @@ fn schedule_eventfd(waiter: *mut SyncobjEventfdWaiter, ready: EventfdReady) {
     }
 }
 
-/// Per-session ownership of the references published as userspace handles.
-#[derive(Default)]
-pub(crate) struct SyncobjHandles(spin::Mutex<HandleSlots>);
-
-#[derive(Default)]
-struct HandleSlots {
-    objects: Vec<Option<Arc<DrmSyncobj>>>,
-    first_free: usize,
-}
-
-impl SyncobjHandles {
-    fn insert(&self, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
-        let mut slots = self.0.lock();
-        let index = slots.first_free;
-        // Handle zero is reserved; all other u32 values are available.
-        let handle = u32::try_from(index + 1).map_err(|_| -EBUSY)?;
-        if index == slots.objects.len() {
-            slots.objects.try_reserve(1).map_err(|_| -ENOMEM)?;
-            slots.objects.push(Some(object));
-        } else {
-            slots.objects[index] = Some(object);
-        }
-        slots.first_free = index + 1;
-        while slots
-            .objects
-            .get(slots.first_free)
-            .is_some_and(Option::is_some)
-        {
-            slots.first_free += 1;
-        }
-        Ok(handle)
-    }
-
-    fn get(&self, handle: u32) -> Option<Arc<DrmSyncobj>> {
-        let index = handle.checked_sub(1)? as usize;
-        self.0.lock().objects.get(index)?.clone()
-    }
-
-    fn remove(&self, handle: u32) -> Option<Arc<DrmSyncobj>> {
-        let index = handle.checked_sub(1)? as usize;
-        let mut slots = self.0.lock();
-        let object = slots.objects.get_mut(index)?.take()?;
-        slots.first_free = slots.first_free.min(index);
-        // The caller drops the transferred reference outside this lock.
-        Some(object)
-    }
-}
+pub(crate) type SyncobjHandles = crate::handles::Handles<Arc<DrmSyncobj>>;
 
 fn create_software_fence(signaled: bool) -> Option<*mut DmaFence> {
     let fence = kmalloc(size_of::<DmaFence>(), GFP_KERNEL).cast::<DmaFence>();

@@ -10,7 +10,6 @@ use core::{ffi::c_void, mem::size_of, sync::atomic::AtomicBool};
 
 use drm_kapi::{
     completion::Completion,
-    idr::Idr,
     types::{DmaFence, File, ListHead, Mutex, Spinlock, WaitQueueHead},
 };
 
@@ -62,8 +61,7 @@ pub struct DrmFile {
     pub magic: u32,
     pub lhead: ListHead,
     pub minor: *mut DrmMinor,
-    pub object_idr: Idr,
-    pub table_lock: Spinlock,
+    pub(crate) gem_handles: crate::handles::Handles<crate::drm_gem_upstream::GemHandle>,
     pub(crate) syncobj_handles: Option<crate::drm_syncobj_upstream::SyncobjHandles>,
     pub filp: *mut File,
     pub driver_priv: *mut c_void,
