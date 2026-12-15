@@ -145,6 +145,19 @@ machine replacement snapshot 进入 config 前必须形成能实现的客户机�
 
 `disabled` 从候选中排除资源，`HostReplacement` 保留所需固件身份但使用模拟实现；局部 mediation 只从已授权的资源切分，不授予相邻页。PCI bridge 的默认排除与显式申请规则不变，选中 endpoint 不授予其他 endpoint。Stage-2 与 DTB、ACPI、PCI 资源视图消费同一份最终 graph 和布局。见 [Stage-2 资源授权与退休](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axvisor-stage2-ownership.md)。
 
+### 4.1 客户机内存的访问方式
+
+每条 `kernel.memory_regions` 记录通过 `access` 选择运行期间的 CPU 访问方式。物理放置由 `placement` 和 `physical_range` 决定。同一客户机可以为不同内存区域分别选择访问方式。
+
+| `access` | 适用条件 | 宿主可用的访问方式 |
+| --- | --- | --- |
+| `host-shared`（默认） | 可信客户机和宿主遵守同一写回缓存约定 | `GuestMemoryPort` 可以按授权读写，软件设备可以访问已授权的队列 |
+| `guest-exclusive` | AArch64 客户机需要自行管理缓存属性，分配范围覆盖完整的宿主直映页表项 | 装载镜像后撤销宿主映射，运行时的内存端口和指令解码器都看不到这段内存 |
+
+`Owner::prepare_run` 在启动 vCPU 前检查软件设备的 DMA 授权和虚拟 ITS。它们可能读取任意客户机内存，因此当前不能和独占区域共用一个客户机。Orange Pi 5 Plus 的 Starry 配置禁用了全部 PCIe 控制器及两个 ITS。保留依赖这些 ITS 的设备时，不能直接照用这份配置。
+
+`LoanablePages` 在移交前清理宿主缓存，撤销整段直映并等待地址转换失效。对于没有物理设备映射的客户机，`Owner::stop_run` 等待 vCPU 和软件设备退出，在相关 CPU 上使旧页表失效，然后恢复直映并同步缓存。存在直通映射时，当前没有通用的硬件 DMA 停止证明。此时停止操作会返回错误，宿主继续保留这些页，不能重新加载镜像或释放内存。
+
 ## 5. 平台固件
 
 平台 composer 读取 machine/host identity 和 resolved graph，生成客户机最终看到的描述。通用 `DeviceFirmwareSpec`、register/interrupt slot 的解析规则和常规设备固件生成不在本篇重复，见[模拟设备框架：固件生成](./emulated-devices.md#7-固件生成)。
