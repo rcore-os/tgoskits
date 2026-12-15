@@ -130,11 +130,21 @@ impl<M: JpuMmio> JpuCore<M> {
         clock: &mut C,
         timeout: u64,
     ) -> Result<(), JpuError> {
+        let control = offset(registers::REG_INT);
+        let status = self.mmio.read32(control);
+        // An idle decoder ignores the reset pulse unless SWREG2 forces it
+        // valid. Preserve the live control word when resetting an active job.
+        if status & registers::INT_DEC_E == 0 {
+            self.mmio.write32(
+                offset(registers::REG_SYS),
+                registers::SYS_FORCE_SOFTRESET_VALID,
+            );
+        }
         self.mmio
-            .write32(offset(registers::REG_INT), registers::INT_SOFTRESET);
+            .write32(control, status | registers::INT_SOFTRESET);
         let start = clock();
         loop {
-            if self.mmio.read32(offset(registers::REG_INT)) & registers::INT_SOFTRESET_RDY != 0 {
+            if self.mmio.read32(control) & registers::INT_SOFTRESET_RDY != 0 {
                 return Ok(());
             }
             if clock().wrapping_sub(start) >= timeout {
