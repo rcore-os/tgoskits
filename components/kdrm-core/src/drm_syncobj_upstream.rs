@@ -1352,5 +1352,14 @@ mod tests {
         signal_points(&objects, &points).unwrap();
         assert_eq!(wait_syncobjs(&objects, &points, 0, 0, 0), Ok(0));
         assert_eq!(objects[0].query_point(false), points[0]);
+
+        // WAIT_ANY validates every requested point before returning a ready index.
+        let pair = [objects[0].clone(), create_syncobj(false).unwrap()];
+        let points = [17, 19];
+        assert_eq!(wait_syncobjs(&pair, &points, 0, 0, 0), Err(-EINVAL));
+        assert_eq!(
+            wait_syncobjs(&pair, &points, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, 0, 0),
+            Ok(0)
+        );
     }
 }
