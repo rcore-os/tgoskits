@@ -191,7 +191,7 @@ pub(crate) fn build_axvm_config(
         pass_through_addresses: Vec::new(),
         reserved_address_ranges: Vec::new(),
         pass_through_ports: Vec::new(),
-        address_space_policy: cfg.base.guest_type.address_space_policy(),
+        guest_profile: cfg.base.guest_type,
         memory_regions: cfg.kernel.memory_regions.clone(),
         boot_policy: GuestBootPolicy::KeepConfigured,
         serial_profile: Some(serial_profile),

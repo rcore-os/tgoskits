@@ -810,7 +810,7 @@ pub fn update_provided_fdt(
 mod tests {
     use std::{string::ToString, vec, vec::Vec};
 
-    use axvm_types::{AddressSpacePolicy, HostDeviceAssignment};
+    use axvm_types::HostDeviceAssignment;
     use axvmconfig::{GuestConfig, GuestDevices, GuestProfile, PhysicalDeviceRef};
     use fdt_edit::{Fdt, Node};
     use fdt_raw::RegInfo;
@@ -1902,7 +1902,7 @@ mod tests {
                 name: "/ethernet@10001000".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Virtualized,
+            guest_profile: GuestProfile::Virtualized,
             ..Default::default()
         });
         let crate_cfg = GuestConfig {
@@ -1933,7 +1933,7 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut crate_cfg = GuestConfig::default();
@@ -1967,7 +1967,7 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut crate_cfg = GuestConfig::default();
@@ -2058,7 +2058,7 @@ mod tests {
                 ..Default::default()
             }],
             excluded_devices: vec![vec!["/virtio_mmio@10001000".to_string()]],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let crate_cfg = GuestConfig::default();
@@ -2127,7 +2127,7 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut root_vm = AxVMConfig::new(AxVMConfigParams {
@@ -2138,7 +2138,7 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
 

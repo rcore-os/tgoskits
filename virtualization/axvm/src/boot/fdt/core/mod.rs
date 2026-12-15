@@ -371,11 +371,8 @@ fn select_guest_machine_resources(
     provided_dtb: Option<&[u8]>,
 ) -> AxVmResult {
     if let Some(current) = vm_config.gic_profile() {
-        let gic = interrupt::select_guest_gic(
-            current,
-            provided_dtb,
-            vm_config.uses_passthrough_address_space(),
-        )?;
+        let gic =
+            interrupt::select_guest_gic(current, provided_dtb, vm_config.uses_host_profile())?;
         vm_config.replace_machine_gic(gic)?;
     }
     Ok(())
@@ -452,7 +449,7 @@ mod tests {
         resolve_machine_resources_from_host,
     };
     use crate::{
-        config::{AddressSpacePolicy, AxVMConfig, AxVMConfigParams},
+        config::{AxVMConfig, AxVMConfigParams, GuestProfile},
         machine::{
             GuestGicCpuRegion, GuestGicProfile, GuestGicRedistributorProfile, GuestMmioRegion,
         },
@@ -481,7 +478,7 @@ mod tests {
     #[test]
     fn virtualized_guest_without_host_debug_uart_keeps_machine_profile() {
         let mut config = AxVMConfig::new(AxVMConfigParams {
-            address_space_policy: AddressSpacePolicy::Virtualized,
+            guest_profile: GuestProfile::Virtualized,
             ..Default::default()
         });
         let original = config.serial_profile();
@@ -564,7 +561,7 @@ mod tests {
         };
         let config_with = |requests: Vec<VirtualDeviceRequest>| {
             AxVMConfig::new(AxVMConfigParams {
-                address_space_policy: AddressSpacePolicy::Virtualized,
+                guest_profile: GuestProfile::Virtualized,
                 virtual_device_requests: requests,
                 ..Default::default()
             })

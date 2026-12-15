@@ -13,7 +13,7 @@ impl Owner {
             bsp_entry: self.vm.config().bsp_entry(),
             ap_entry: self.vm.config().ap_entry(),
             image: self.vm.config().image_config().clone(),
-            address_space_policy: self.vm.config().address_space_policy(),
+            guest_profile: self.vm.config().guest_profile(),
             vcpu_schedule_policy: self.vcpu_schedule_policy,
             vcpu_affinities: self.vm.get_vcpu_affinities_pcpu_ids(),
             passthrough_devices: self.vm.config().pass_through_devices().to_vec(),

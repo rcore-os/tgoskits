@@ -219,8 +219,8 @@ impl AxVM {
         &mut self.config
     }
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn uses_passthrough_address_space(&self) -> bool {
-        self.config.uses_passthrough_address_space()
+    pub(crate) fn uses_host_profile(&self) -> bool {
+        self.config.uses_host_profile()
     }
     pub(crate) fn memory_regions(&self) -> Vec<VMMemoryRegion> {
         self.resources.memory_regions.clone()

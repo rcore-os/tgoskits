@@ -19,9 +19,10 @@ use std::{string::String, sync::Arc, vec::Vec};
 use axdevice::{NullSerialBackendFactory, SerialBackendFactory};
 use axvm_types::InterruptTriggerMode;
 pub use axvm_types::{
-    AddressSpacePolicy, GuestPhysAddr, GuestRamRequest, HostAddressAssignment,
-    HostDeviceAssignment, HostPortAssignment, ReservedAddressConfig, VMBootProtocol,
+    GuestPhysAddr, GuestRamRequest, HostAddressAssignment, HostDeviceAssignment,
+    HostPortAssignment, ReservedAddressConfig, VMBootProtocol,
 };
+pub use axvmconfig::GuestProfile;
 use axvmconfig::VirtualDeviceRequest;
 
 use crate::{arch::current::CurrentArch, architecture::MachinePlatform, machine::*};
@@ -94,7 +95,7 @@ pub struct AxVMConfig {
     pass_through_addresses: Vec<HostAddressAssignment>,
     reserved_address_ranges: Vec<ReservedAddressConfig>,
     pass_through_ports: Vec<HostPortAssignment>,
-    address_space_policy: AddressSpacePolicy,
+    guest_profile: GuestProfile,
     memory_regions: Vec<GuestRamRequest>,
     boot_policy: GuestBootPolicy,
     // Physical interrupt sources forwarded to the guest in passthrough mode.
@@ -124,7 +125,7 @@ pub struct AxVMConfigParams {
     pub pass_through_addresses: Vec<HostAddressAssignment>,
     pub reserved_address_ranges: Vec<ReservedAddressConfig>,
     pub pass_through_ports: Vec<HostPortAssignment>,
-    pub address_space_policy: AddressSpacePolicy,
+    pub guest_profile: GuestProfile,
     pub memory_regions: Vec<GuestRamRequest>,
     pub boot_policy: GuestBootPolicy,
     /// Machine-owned virtual serial resources.
@@ -154,7 +155,7 @@ impl AxVMConfig {
             pass_through_addresses: params.pass_through_addresses,
             reserved_address_ranges: params.reserved_address_ranges,
             pass_through_ports: params.pass_through_ports,
-            address_space_policy: params.address_space_policy,
+            guest_profile: params.guest_profile,
             memory_regions: params.memory_regions,
             boot_policy: params.boot_policy,
             passthrough_irq_list: Vec::new(),
@@ -282,9 +283,9 @@ impl AxVMConfig {
         &self.pass_through_ports
     }
 
-    /// Returns the guest physical address space population policy.
-    pub fn address_space_policy(&self) -> AddressSpacePolicy {
-        self.address_space_policy
+    /// Returns the discovery profile used to select the guest machine and devices.
+    pub fn guest_profile(&self) -> GuestProfile {
+        self.guest_profile
     }
 
     /// Returns configurations related to VM memory regions.
@@ -363,9 +364,9 @@ impl AxVMConfig {
         &self.excluded_passthrough_irq_sources
     }
 
-    /// Returns whether the guest address space starts from host identity mappings.
-    pub fn uses_passthrough_address_space(&self) -> bool {
-        self.address_space_policy == AddressSpacePolicy::Passthrough
+    /// Returns whether device selection starts from the host machine.
+    pub fn uses_host_profile(&self) -> bool {
+        self.guest_profile == GuestProfile::Passthrough
     }
 
     /// Returns the machine-owned virtual serial resources.

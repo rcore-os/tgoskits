@@ -4,7 +4,6 @@ use core::ops::Range;
 use std::{format, sync::Arc, vec, vec::Vec};
 
 use axdevice::*;
-use axvm_types::AddressSpacePolicy;
 use rdif_clk::{ClockMmioGrant, SharedWindowGrant};
 
 use crate::{
@@ -15,7 +14,7 @@ use crate::{
 };
 
 fn clock_references_for_plan(config: &AxVMConfig) -> Vec<GuestClockReference> {
-    if config.address_space_policy() != AddressSpacePolicy::Passthrough {
+    if config.guest_profile() != GuestProfile::Passthrough {
         return Vec::new();
     }
     config

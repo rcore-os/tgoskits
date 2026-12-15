@@ -572,20 +572,6 @@ impl From<VMType> for usize {
     }
 }
 
-/// Guest physical address space population policy.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum AddressSpacePolicy {
-    /// Start from an empty guest physical address space and map only explicit
-    /// guest memory, boot-description regions, and explicitly configured
-    /// passthrough resources.
-    #[default]
-    Virtualized,
-    /// Start from a host-physical identity passthrough address space, then
-    /// punch holes for guest memory, boot-description regions, emulated
-    /// devices, and reserved ranges.
-    Passthrough,
-}
-
 /// Identifier of one named RAM region a platform owner can assign.
 ///
 /// The name carries no address and proves nothing by itself: a platform

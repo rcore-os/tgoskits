@@ -138,16 +138,7 @@ irq_id = 32
 }
 
 #[test]
-fn guest_profile_owns_address_space_policy() {
-    assert_eq!(
-        GuestProfile::Virtualized.address_space_policy(),
-        AddressSpacePolicy::Virtualized
-    );
-    assert_eq!(
-        GuestProfile::Passthrough.address_space_policy(),
-        AddressSpacePolicy::Passthrough
-    );
-
+fn explicit_device_selection_keeps_the_requested_path() {
     let devices = GuestDevices {
         passthrough: vec![PhysicalDeviceRef {
             path: "/soc/net@1000".into(),

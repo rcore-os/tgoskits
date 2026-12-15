@@ -145,7 +145,7 @@ use crate::{
     ThreadHandle, VmKey, VmOperation, VmStatus,
     boot::{BootImageProvider, PreparedGuestBoot},
     config::{
-        AddressSpacePolicy, AxVMConfig, HostAddressAssignment, HostDeviceAssignment,
+        AxVMConfig, GuestProfile, HostAddressAssignment, HostDeviceAssignment,
         PassthroughInterrupt, VMImageConfig,
     },
     guest_memory::{GuestMemoryPort, MemoryRevision, OwnedRamUpdate},
@@ -195,8 +195,8 @@ pub struct VmConfigSnapshot {
     pub ap_entry: GuestPhysAddr,
     /// Guest image load configuration.
     pub image: VMImageConfig,
-    /// Guest physical address-space population policy.
-    pub address_space_policy: AddressSpacePolicy,
+    /// Default machine and device selection for the guest.
+    pub guest_profile: GuestProfile,
     /// Requested base policy applied to each vCPU host task, including CPU_ON and reset.
     pub vcpu_schedule_policy: crate::SchedulePolicy,
     /// Per-vCPU physical-placement tuples `(vcpu_id, affinity_mask, phys_id)`.
@@ -1559,7 +1559,7 @@ mod tests {
                 bsp_entry: GuestPhysAddr::from(0),
                 ap_entry: GuestPhysAddr::from(0),
                 image: VMImageConfig::default(),
-                address_space_policy: AddressSpacePolicy::default(),
+                guest_profile: GuestProfile::default(),
                 vcpu_schedule_policy: crate::SchedulePolicy::default(),
                 vcpu_affinities: vec![],
                 passthrough_devices: vec![],

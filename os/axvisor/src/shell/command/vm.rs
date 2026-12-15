@@ -864,10 +864,7 @@ fn show_vm_basic_details(vm_id: usize, show_config: bool, show_stats: bool) {
             "  AP Entry:       {:#x}",
             snapshot.description.ap_entry.as_usize()
         );
-        println!(
-            "  Address Space:  {:?}",
-            snapshot.description.address_space_policy
-        );
+        println!("  Guest Profile:  {:?}", snapshot.description.guest_profile);
         if let Some(dtb_addr) = snapshot.description.image.dtb_load_gpa {
             println!("  DTB Address:    {:#x}", dtb_addr.as_usize());
         }
@@ -1011,7 +1008,7 @@ fn show_vm_full_details(vm_id: usize) {
     println!("Configuration:");
     println!("  BSP Entry:      {:#x}", description.bsp_entry.as_usize());
     println!("  AP Entry:       {:#x}", description.ap_entry.as_usize());
-    println!("  Address Space:  {:?}", description.address_space_policy);
+    println!("  Guest Profile:  {:?}", description.guest_profile);
 
     if let Some(dtb_addr) = description.image.dtb_load_gpa {
         println!("  DTB Address:    {:#x}", dtb_addr.as_usize());

@@ -31,9 +31,9 @@ use alloc::{
 };
 
 pub use axvm_types::{
-    AddressSpacePolicy, GuestPermissions, GuestPlacement, GuestRamRequest, GuestRamRequestError,
-    HostAddressAssignment, HostDeviceAssignment, HostPortAssignment, PageConstraints, RamRegionId,
-    RamSource, ReservedAddressConfig, VMBootProtocol,
+    GuestPermissions, GuestPlacement, GuestRamRequest, GuestRamRequestError, HostAddressAssignment,
+    HostDeviceAssignment, HostPortAssignment, PageConstraints, RamRegionId, RamSource,
+    ReservedAddressConfig, VMBootProtocol,
 };
 
 mod error;
@@ -615,20 +615,6 @@ pub enum GuestProfile {
     Virtualized,
     /// All guest-assignable physical devices are mapped unless disabled.
     Passthrough,
-}
-
-impl GuestProfile {
-    /// Returns the address-space population policy the interim layout planner
-    /// reads.
-    ///
-    /// Mapping width stays a layout decision, so this conversion only serves
-    /// callers that still build that planner input.
-    pub const fn address_space_policy(self) -> AddressSpacePolicy {
-        match self {
-            Self::Virtualized => AddressSpacePolicy::Virtualized,
-            Self::Passthrough => AddressSpacePolicy::Passthrough,
-        }
-    }
 }
 
 /// A structured reference to a host physical device.
