@@ -202,7 +202,11 @@ impl Owner {
                 .prepare_pci_write(write)
                 .map_err(|error| AxVmError::device("prepare PCI configuration", error))?;
             let mut bars = self.vm.resources.stage2_remap.freeze()?;
-            bars.stage(pending)?;
+            if !bars.stage(pending)? {
+                // A BAR write with decoding disabled changes only the recorded
+                // address. The live root and RAM revision remain valid.
+                return bars.publish();
+            }
             let prepared = self.prepare_memory_update(None, run.revision, &bars)?;
             self.install_memory_update(operation, prepared, bars)?;
             Ok(())

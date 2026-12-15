@@ -27,6 +27,12 @@ use crate::{
     },
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigConsumer {
+    Synchronous,
+    Control,
+}
+
 impl PciRootBinding {
     /// Runs one runtime-owned endpoint poll while its current IRQ admission is held.
     pub(crate) fn with_endpoint_irq_permit(
@@ -667,68 +673,19 @@ impl PciRootBinding {
         value: u64,
         context: &mut dyn DeviceContext,
     ) -> DeviceResult {
-        let mut config_write = self.acquire_config_write_lock(bdf)?;
-        let prepared = self.prepare_config_write(bdf, offset, width, value)?;
-        if !config_write_delays_publication(&prepared) {
-            drop(config_write.take());
-        }
-        match prepared {
-            PciConfigWriteOutcome::Complete => Ok(()),
-            PciConfigWriteOutcome::Effect {
-                token,
-                command,
-                effect,
-            } => self.dispatch_with_context(
-                &token,
-                command.bus_master_enable(),
-                context,
-                |endpoint, context| endpoint.write_config_effect(*effect, context),
-            ),
-            PciConfigWriteOutcome::CommandChanged { token, command } => self.dispatch_with_context(
-                &token,
-                command.bus_master_enable(),
-                context,
-                |endpoint, context| endpoint.command_changed(command, context),
-            ),
-            PciConfigWriteOutcome::BarRelocated {
-                token,
-                bar,
-                gpa,
-                revision,
-            } => self.dispatch_with_context(&token, false, context, |endpoint, _context| {
-                endpoint.notify_bar_relocated(bar, gpa, revision)
-            }),
-            PciConfigWriteOutcome::Delayed(intent) => {
-                self.publish_delayed_config_write(intent, |route, dma_enabled, notify| {
-                    self.dispatch_with_context(route, dma_enabled, context, notify)
-                })
-            }
-        }
+        self.dispatch_config_write(
+            bdf,
+            offset,
+            width,
+            value,
+            context,
+            ConfigConsumer::Synchronous,
+        )
+        .map(|_| ())
     }
 
-    /// Dispatches one authenticated config write and returns an endpoint-owned
-    /// transition instead of publishing it.
-    ///
-    /// Only a transition the endpoint delayed
-    /// ([`PciFunction::requires_delayed_config_commit`]) and handed to its VM
-    /// control owner ([`PciFunction::defers_config_commit_to_control`]) comes
-    /// back as an owned value. Nothing is published for it: the root keeps the
-    /// committed config, the decode route and every stage-2 effect of the
-    /// previous state, and the endpoint has not been notified. The per-BDF
-    /// writer lock is released before this function returns; the owned value
-    /// keeps only the root reservation, which the control owner revalidates
-    /// before it publishes and which dropping cancels.
-    ///
-    /// The owned branch is authenticated against the exact route the root
-    /// prepared: it leases that route and requires the caller's own concrete
-    /// [`DeviceContext`] to enter its grant, the same admission steps the
-    /// synchronous dispatcher performs, without notifying the endpoint. A
-    /// caller that cannot enter the grant receives an error instead of the
-    /// transition.
-    ///
-    /// Every other shape is dispatched here exactly as
-    /// [`Self::write_config_with_context`] dispatches it, because a shape whose
-    /// root commit already happened cannot be refused or deferred afterwards.
+    /// Returns the exact unpublished reservation to the VM owner. An immediate
+    /// write has already notified its endpoint and returns no reservation.
     pub(crate) fn write_config_with_context_owned(
         &self,
         bdf: PciBdf,
@@ -736,6 +693,18 @@ impl PciRootBinding {
         width: AccessWidth,
         value: u64,
         context: &mut dyn DeviceContext,
+    ) -> DeviceResult<Option<PciOwnedConfigWrite>> {
+        self.dispatch_config_write(bdf, offset, width, value, context, ConfigConsumer::Control)
+    }
+
+    fn dispatch_config_write(
+        &self,
+        bdf: PciBdf,
+        offset: crate::ConfigOffset,
+        width: AccessWidth,
+        value: u64,
+        context: &mut dyn DeviceContext,
+        consumer: ConfigConsumer,
     ) -> DeviceResult<Option<PciOwnedConfigWrite>> {
         let mut config_write = self.acquire_config_write_lock(bdf)?;
         let prepared = self.prepare_config_write(bdf, offset, width, value)?;
@@ -778,10 +747,9 @@ impl PciRootBinding {
                 Ok(None)
             }
             PciConfigWriteOutcome::Delayed(intent) => {
-                if !intent.route().defers_commit_to_control() {
-                    // This route publishes through the synchronous consumer,
-                    // so the authenticated dispatcher delivers the transition
-                    // itself and no owned value leaves this call.
+                if consumer == ConfigConsumer::Synchronous
+                    || !intent.route().defers_commit_to_control()
+                {
                     self.publish_delayed_config_write(intent, |route, dma_enabled, notify| {
                         self.dispatch_with_context(route, dma_enabled, context, notify)
                     })?;
@@ -841,21 +809,8 @@ impl PciRootBinding {
         }
     }
 
-    /// Prepares one config-space write for the caller's control owner.
-    ///
-    /// Preparation runs entirely inside the root and returns no per-BDF writer
-    /// guard, route admission, or `DeviceContext`. A write that needs no
-    /// endpoint approval is already complete here, exactly as before. A
-    /// transition that needs delayed publication is the only case that comes
-    /// back unpublished, as [`PciConfigWriteOutcome::Delayed`]: the intent
-    /// keeps the committed config and decode route in place, can be moved to
-    /// another execution context, and cancels its reservation when dropped.
-    ///
-    /// The caller must already hold this function's config writer lock
-    /// ([`Self::acquire_config_write_lock`]); the returned intent never retains
-    /// it. Publishing that intent on behalf of the VM control owner still needs
-    /// a controller identity and an endpoint quiescence handshake this layer
-    /// cannot express yet, so only the current synchronous consumer publishes.
+    /// Reserve the change under the root lock. The reservation can outlive
+    /// the per-function writer guard without publishing any endpoint state.
     pub(crate) fn prepare_config_write(
         &self,
         bdf: PciBdf,
@@ -868,17 +823,8 @@ impl PciRootBinding {
             .map_err(pci_config_error)
     }
 
-    /// Delivers one delayed config transition to its endpoint and publishes it.
-    ///
-    /// This is the synchronous consumer kept until the VM control plane takes
-    /// over publication. `dispatch` selects the dispatcher its caller already
-    /// uses, so the plain config path keeps [`Self::dispatch_legacy`] and the
-    /// authenticated guest path keeps [`Self::dispatch_with_context`] and its
-    /// routed `DeviceContext`. The endpoint is notified through the recorded
-    /// route identity, and the root-owned config or decode route is published
-    /// only after the endpoint accepts the transition, still inside the routed
-    /// callback boundary so publication happens before the endpoint's route
-    /// claim is released. A dropped intent cancels the reservation instead.
+    /// Synchronous endpoints accept their candidate before the root commits
+    /// it. Control-owned routes must leave through the vCPU reply channel.
     fn publish_delayed_config_write(
         &self,
         intent: PciConfigWriteTransaction,
@@ -889,13 +835,6 @@ impl PciRootBinding {
         ) -> DeviceResult,
     ) -> DeviceResult {
         if intent.route().defers_commit_to_control() {
-            // This route hands its delayed transitions to the VM control owner.
-            // No synchronous consumer can stand in for that owner: it holds no
-            // scoped endpoint lease, has not drained endpoint access and DMA,
-            // and cannot prove joint publication. Refuse before the endpoint is
-            // notified; the dropped intent cancels the root reservation, and
-            // [`PciConfigWriteTransaction::commit`] refuses the same route
-            // again at the root.
             return Err(DeviceError::InvalidState {
                 operation: "publish PCI config transition",
                 detail: alloc::format!(

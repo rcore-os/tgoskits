@@ -46,8 +46,13 @@ pub(crate) struct FrozenBars {
 
 impl FrozenBars {
     /// Stage an endpoint change without touching the live table or route.
-    pub(crate) fn stage(&mut self, pending: axdevice::PausedPciWrite) -> AxVmResult {
+    pub(crate) fn stage(&mut self, pending: axdevice::PausedPciWrite) -> AxVmResult<bool> {
         let (owner, plan) = pending.mapping();
+        let changed = match (self.plans.get(owner), plan) {
+            (Some(previous), Some(next)) => previous.mappings() != next.mappings(),
+            (None, None) => false,
+            _ => true,
+        };
         if let Some(plan) = plan {
             let registry = self.service.committed.lock_irqsave();
             if registry
@@ -66,7 +71,7 @@ impl FrozenBars {
             self.candidate.remove(owner);
         }
         self.pending = Some(pending);
-        Ok(())
+        Ok(changed)
     }
 
     /// Called after every vCPU accepted the root and old translations retired.
