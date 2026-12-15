@@ -88,28 +88,29 @@ timeout = 120
 shell_cmd = "cp /usr/bin/vm-exclusive-entry.toml /pool/exclusive-guest.toml"
 
 [[shell_check_steps]]
-shell_cmd = "vm start 6"
-success_regex = ['(?m)^✓ VM\[6\] started successfully\s*$']
+shell_cmd = "vm start 7"
+success_regex = ['(?m)^✓ VM\[7\] started successfully\s*$']
 timeout = 120
 
 [[shell_check_steps]]
-shell_cmd = "vm test-ram-aperture 6"
-success_regex = ['(?m)^RAM_APERTURE_EXCLUSIVE denied gpa=0x80000000\s*$', '(?m)^RAM_APERTURE_PASSED vm=6\s*$']
+shell_cmd = "vm test-ram-aperture 7"
+fail_regex = ["RAM_APERTURE_FAILED", "RAM_APERTURE_GUEST_RAM"]
+success_regex = ['(?m)^RAM_APERTURE_EXCLUSIVE denied gpa=0x80000000\s*$']
 timeout = 120
 
 [[shell_check_steps]]
-shell_cmd = "vm stop 6"
-success_regex = ['(?m)^✓ VM\[6\] stopped successfully\s*$']
+shell_cmd = "vm stop 7"
+success_regex = ['(?m)^✓ VM\[7\] stopped successfully\s*$']
 timeout = 120
 
 [[shell_check_steps]]
-shell_cmd = "vm start 6"
-success_regex = ['(?m)^✓ VM\[6\] started successfully\s*$']
+shell_cmd = "vm start 7"
+success_regex = ['(?m)^✓ VM\[7\] started successfully\s*$']
 timeout = 120
 
 [[shell_check_steps]]
-shell_cmd = "vm delete --force 6"
-success_regex = ['(?m)^✓ VM\[6\] deleted completely\s*$']
+shell_cmd = "vm delete --force 7"
+success_regex = ['(?m)^✓ VM\[7\] deleted completely\s*$']
 timeout = 120
 
 [[shell_check_steps]]

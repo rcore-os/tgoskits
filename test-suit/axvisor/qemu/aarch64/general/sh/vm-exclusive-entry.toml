@@ -1,7 +1,7 @@
 # CPU-only Linux guest. Wait for a root device so that the kernel stays
 # active while the host replaces its stage-two root and tests retirement.
 [base]
-id = 6
+id = 7
 name = "exclusive-guest"
 guest_type = "virtualized"
 cpu_num = 2
