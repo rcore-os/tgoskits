@@ -369,7 +369,7 @@ impl Plan {
     pub(super) fn reserve_upload(
         &self,
         resources: &BTreeMap<u64, Resource>,
-        pool: Option<&mut DmaAccessPool>,
+        pool: &mut DmaAccessPool,
     ) -> Result<Option<UploadLease>, DisplayError> {
         let Some(image) = self.commands.iter().find_map(|step| match step {
             Step::AttachImport { image, .. } => Some(image),
@@ -387,7 +387,7 @@ impl Plan {
         let ImageSource::Imported2d { byte_len } = image.source else {
             return Err(DisplayError::InvalidImage);
         };
-        UploadLease::begin(pool.ok_or(DisplayError::Unsupported)?, mapping, byte_len).map(Some)
+        UploadLease::begin(pool, mapping, byte_len).map(Some)
     }
 }
 

@@ -77,8 +77,6 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             return Err(DisplayError::DeviceLost);
         }
         self.display_dma
-            .as_ref()
-            .ok_or(DisplayError::Unsupported)?
             .allocate_mapping(len, align, DmaDirection::ToDevice)
             .map_err(map_access_error)
     }
@@ -94,7 +92,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         backing: Box<dyn DmaSharedMappingBacking>,
     ) -> Result<DmaMapping, DisplayError> {
         self.display_ready()?;
-        let pool = self.display_dma.as_ref().ok_or(DisplayError::Unsupported)?;
+        let pool = &self.display_dma;
         // SAFETY: the caller supplied the device and cache proof, and the
         // pool checks direction, address ranges and its own lifetime.
         unsafe { pool.import_shared_mapping(backing) }.map_err(map_access_error)
@@ -205,7 +203,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
 
     fn validate_import(&self, request: &ImageMapping) -> Result<ImportLayout, DisplayError> {
         self.display_ready()?;
-        let pool = self.display_dma.as_ref().ok_or(DisplayError::Unsupported)?;
+        let pool = &self.display_dma;
         let [mapping] = request.memories.as_slice() else {
             return Err(DisplayError::InvalidImage);
         };
@@ -489,10 +487,8 @@ impl UploadLease {
 
 impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
     pub(in crate::render::device) fn retire_display_dma_after_reset(&mut self) {
-        if let Some(pool) = self.display_dma.as_mut() {
-            pool.close();
-            retire_stopped_pool(&self.raw, pool);
-        }
+        self.display_dma.close();
+        retire_stopped_pool(&self.raw, &mut self.display_dma);
     }
 }
 

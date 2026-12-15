@@ -12,12 +12,12 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use dma_api::{DeviceDma, DmaAccessPool, DmaMapping};
+use dma_api::{DmaAccessPool, DmaMapping};
 use virtio_drivers::{Hal, transport::Transport};
 
 use super::{
     Backing, BlobDescriptor, BufferDescriptor, BufferHandle, BusIdentity, ContextHandle,
-    DmaDomainId, DriverVersion, GpuError, GpuIdentity, GpuIrqEndpoint, PixelFormat, Resource3d,
+    DriverVersion, GpuError, GpuIdentity, GpuIrqEndpoint, PixelFormat, Resource3d,
 };
 use crate::{BlobMemory, Error, Resource2dFormat, VirtIoGpu};
 
@@ -95,7 +95,6 @@ fn new_token() -> Result<NonZeroU64, GpuError> {
 pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
     raw: VirtIoGpu<H, T>,
     identity: GpuIdentity,
-    dma_domain: DmaDomainId,
     next_resource: u32,
     next_context: u32,
     resources: BTreeMap<u64, Resource>,
@@ -106,7 +105,7 @@ pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
     lost: bool,
     cursor_copy_completion: bool,
     transactions: Option<transaction::Engine>,
-    display_dma: Option<DmaAccessPool>,
+    display_dma: DmaAccessPool,
     teardowns: Vec<teardown::Teardown>,
 }
 
@@ -118,11 +117,7 @@ unsafe impl<H: Hal, T: Transport + Send> Send for VirtIoGpuDevice<H, T> {}
 
 impl<H: Hal, T: Transport> Drop for VirtIoGpuDevice<H, T> {
     fn drop(&mut self) {
-        if self
-            .display_dma
-            .as_ref()
-            .is_some_and(|pool| pool.records().len() != 0)
-        {
+        if self.display_dma.records().len() != 0 {
             // Preserve the raw owner's blocking-reset contract on drop.
             // The task-context stop path can instead retain and retry.
             self.raw.reset();
@@ -132,15 +127,14 @@ impl<H: Hal, T: Transport> Drop for VirtIoGpuDevice<H, T> {
 }
 
 impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
-    /// Builds the managed GPU without DMA image import support.
-    ///
-    /// Use [`Self::new_with_dma`] to enable DMA mapping allocation and import.
+    /// Uses the transport's DMA capability for all display imports and uploads.
     pub fn new(
         mut raw: VirtIoGpu<H, T>,
-        dma_domain: DmaDomainId,
         mut identity: GpuIdentity,
         irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     ) -> Result<Self, Error> {
+        let display_dma = DmaAccessPool::new(raw.dma().clone(), transaction::DISPLAY_LEASE_LIMIT)
+            .map_err(|_| Error::DmaError)?;
         let mut outputs = Vec::new();
         for index in 0..raw.output_count() {
             outputs.push(read_output(&mut raw, index)?);
@@ -155,7 +149,6 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         Ok(Self {
             raw,
             identity,
-            dma_domain,
             next_resource: 1,
             next_context: 1,
             resources: BTreeMap::new(),
@@ -166,31 +159,9 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
             lost: false,
             cursor_copy_completion: false,
             transactions: None,
-            display_dma: None,
+            display_dma,
             teardowns: Vec::new(),
         })
-    }
-
-    /// Builds a single owner for the initialized transport and its display DMA.
-    ///
-    /// Supply the DMA capability for this transport's device, including its
-    /// cache policy and constraints. Only direct domains are supported because
-    /// this transport does not negotiate `VIRTIO_F_ACCESS_PLATFORM`.
-    pub fn new_with_dma(
-        raw: VirtIoGpu<H, T>,
-        dma: DeviceDma,
-        identity: GpuIdentity,
-        irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
-    ) -> Result<Self, Error> {
-        let domain = dma.info().domain();
-        if domain != DmaDomainId::Direct {
-            return Err(Error::Unsupported);
-        }
-        let pool = DmaAccessPool::new(dma, transaction::DISPLAY_LEASE_LIMIT)
-            .map_err(|_| Error::DmaError)?;
-        let mut owner = Self::new(raw, domain, identity, irq_endpoint)?;
-        owner.display_dma = Some(pool);
-        Ok(owner)
     }
 
     /// Creates an identity for a transport with no discoverable bus metadata.
@@ -254,7 +225,10 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         backing: &dyn Backing,
         size: usize,
     ) -> Result<Vec<BlobMemory>, GpuError> {
-        if size == 0 || backing.len() < size || backing.domain_id() != self.dma_domain {
+        if size == 0
+            || backing.len() < size
+            || backing.domain_id() != self.display_dma.info().domain()
+        {
             return Err(GpuError::InvalidArgument);
         }
         let mut remaining = size;

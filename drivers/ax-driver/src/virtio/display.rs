@@ -288,19 +288,22 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // IRQ acknowledges it once and defers drainage to the task owner.
     // Leave PCI INTx masked until the runtime installs its shared handler.
     // These checks establish transport availability, not backend semantics.
-    let init = if cursor.doorbell && info.irq().is_some() {
-        VirtIoGpu::<VirtIoHalImpl, _>::new_with_cursor
-    } else {
-        VirtIoGpu::<VirtIoHalImpl, _>::new
-    };
-    let mut raw = init(transport, axklib::time::monotonic_nanos)
-        .map_err(|error| OnProbeError::other(format!("virtio-gpu init: {error:?}")))?;
-    // SAFETY: the initialized transport refused ACCESS_PLATFORM before
-    // publishing queues, so VirtIO 1.2 section 6.1 guarantees untranslated
-    // physical addresses. The platform limits the mapping to guest RAM and
-    // the probe confirmed coherency. Only this owner receives the capability.
-    let dma = unsafe { axklib::dma::bind_direct(windows, coherency, constraints) }
-        .map_err(|error| OnProbeError::other(format!("virtio-gpu DMA: {error}")))?;
+    let mut raw = VirtIoGpu::<VirtIoHalImpl, _>::new(
+        transport,
+        axklib::time::monotonic_nanos,
+        cursor.doorbell && info.irq().is_some(),
+        || {
+            // SAFETY: the driver rejected ACCESS_PLATFORM before calling us.
+            // VirtIO 1.2 section 6.1 guarantees untranslated guest RAM access,
+            // and this probe checked coherency for this specific transport.
+            unsafe { axklib::dma::bind_direct(windows, coherency, constraints) }.map_err(|error| {
+                log::error!("virtio-gpu DMA: {error}");
+                virtio_gpu::Error::DmaError
+            })
+        },
+    )
+    .map_err(|error| OnProbeError::other(format!("virtio-gpu init: {error:?}")))?;
+    let dma = raw.dma().clone();
     if let Some(region) = shm {
         log::info!(
             "virtio-gpu: hostmem region phys={:#x} len={:#x}",
@@ -316,7 +319,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     identity.bus = bus;
     identity.modalias = Some("platform:virtio-gpu".to_string());
     let count = raw.output_count();
-    let mut device = VirtIoGpuDevice::new_with_dma(raw, dma.clone(), identity, Some(irq_endpoint))
+    let mut device = VirtIoGpuDevice::new(raw, identity, Some(irq_endpoint))
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
     if let Some(address) = cursor.cursor_copy_instance {
         // SAFETY: only PCI probe can supply this match. The deployment owner

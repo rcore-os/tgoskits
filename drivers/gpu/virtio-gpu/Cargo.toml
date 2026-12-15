@@ -11,7 +11,7 @@ categories = ["hardware-support", "no-std"]
 
 [dependencies]
 bitflags.workspace = true
-dma-api = { workspace = true, optional = true }
+dma-api.workspace = true
 rdif-display = { workspace = true, optional = true }
 rdif-base = { workspace = true, optional = true }
 rdif-image = { workspace = true, optional = true }
@@ -22,4 +22,4 @@ zerocopy = { workspace = true, features = ["derive"] }
 
 [features]
 default = []
-render = ["dep:dma-api", "dep:rdif-base", "dep:rdif-display", "dep:rdif-image"]
+render = ["dep:rdif-base", "dep:rdif-display", "dep:rdif-image"]

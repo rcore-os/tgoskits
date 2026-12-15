@@ -4,7 +4,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{hint::spin_loop, mem::size_of};
 
 use virtio_drivers::{
-    BufferDirection, Hal, PAGE_SIZE, read_config,
+    Hal, PAGE_SIZE, read_config,
     transport::{DeviceStatus, InterruptStatus, Transport},
     write_config,
 };
@@ -17,7 +17,6 @@ use crate::{
     ResourceCreateBlob, Transfer3d,
     ctrl::ControlQueue,
     cursor::{CURSOR_QUEUE, CursorQueue},
-    dma::Dma,
     wire::{
         CmdCtxCreate, CmdCtxResource, CmdGetCapset, CmdGetCapsetInfo, CmdResourceCreate3D,
         CmdResourceCreateBlob, CmdResourceMapBlob, CmdResourceUnmapBlob, CmdSubmit3D,
@@ -46,12 +45,6 @@ const RECV_BUF_SIZE: usize = PAGE_SIZE;
 
 /// Transmit buffer for control requests of blocking commands.
 const SEND_BUF_SIZE: usize = PAGE_SIZE;
-
-/// Scanout driven by this driver.
-const SCANOUT_ID: u32 = 0;
-
-/// Resource backing the default framebuffer.
-const FRAMEBUFFER_RESOURCE_ID: u32 = 0xbabe;
 
 /// A device shared-memory region backing mappable blob resources.
 ///
@@ -137,13 +130,10 @@ pub enum DisplayControl {
 /// FIFO, so ordering is preserved end to end).
 pub struct VirtIoGpu<H: Hal, T: Transport> {
     transport: T,
-    /// Rectangle of the current framebuffer, if one was set up.
-    rect: Option<Rect>,
-    /// DMA region backing the default framebuffer.
-    frame_buffer_dma: Option<Dma<H>>,
+    dma: dma_api::DeviceDma,
     /// Queue carrying control commands, with the async submission state.
     pub(crate) ctrl: ControlQueue<H>,
-    cursor: Option<CursorQueue<H>>,
+    cursor: Option<CursorQueue>,
     /// Transmit buffer for control requests of blocking commands.
     ///
     /// Blocking requests are copied here before they are submitted: the
@@ -186,21 +176,17 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// waits — `wait_fence` and the teardown drains — so a stalled or dead
     /// host unwedges the caller with [`Error::TimedOut`] after a fixed time
     /// instead of spinning forever under the consumer's global lock.
-    pub fn new(transport: T, clock: fn() -> u64) -> Result<Self, Error> {
-        Self::initialize(transport, clock, false)
-    }
-
-    /// Requests cursorq setup in addition to the control queue.
     ///
-    /// The adapter must supply coherent DMA and a transport with a queue-1
-    /// doorbell and completion route (a shared IRQ is sufficient). A missing
-    /// queue, legacy transport or zero scanouts leaves cursorq unavailable.
-    /// This does not advertise a display cursor plane.
-    pub fn new_with_cursor(transport: T, clock: fn() -> u64) -> Result<Self, Error> {
-        Self::initialize(transport, clock, true)
-    }
-
-    fn initialize(mut transport: T, clock: fn() -> u64, setup_cursor: bool) -> Result<Self, Error> {
+    /// `bind_dma` runs only after the device has proved that it uses guest
+    /// physical addresses. It must bind this transport's coherent RAM windows.
+    /// Request cursorq only when the adapter routes queue 1 notifications and
+    /// completions. Queue support alone does not guarantee cursor image retirement.
+    pub fn new(
+        mut transport: T,
+        clock: fn() -> u64,
+        setup_cursor: bool,
+        bind_dma: impl FnOnce() -> Result<dma_api::DeviceDma, Error>,
+    ) -> Result<Self, Error> {
         // Unlike Transport::begin_init, wait for reset to be acknowledged
         // before setting ACKNOWLEDGE and starting a new ring lifetime.
         transport.set_status(DeviceStatus::empty());
@@ -221,6 +207,17 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         transport.set_status(initial | DeviceStatus::FEATURES_OK);
         transport.set_guest_page_size(PAGE_SIZE as u32);
 
+        if negotiated.contains(Features::VERSION_1)
+            && !transport.get_status().contains(DeviceStatus::FEATURES_OK)
+        {
+            return Err(Error::NotReady);
+        }
+        let dma = bind_dma()?;
+        if dma.info().domain() != dma_api::DmaDomainId::Direct
+            || dma.info().coherency() != dma_api::DmaCoherency::Coherent
+        {
+            return Err(Error::Unsupported);
+        }
         let events_read = read_config!(transport, Config, events_read)?;
         let num_scanouts = read_config!(transport, Config, num_scanouts)?;
         log::debug!(
@@ -242,16 +239,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             && negotiated.contains(Features::VERSION_1)
             && !transport.requires_legacy_layout()
         {
-            if !transport.get_status().contains(DeviceStatus::FEATURES_OK) {
-                return Err(Error::NotReady);
-            }
             let size = transport.max_queue_size(CURSOR_QUEUE);
             if size == 0 {
                 None
             } else if transport.queue_used(CURSOR_QUEUE) {
                 return Err(Error::NotReady);
             } else {
-                Some(CursorQueue::allocate(size, event_idx)?)
+                Some(CursorQueue::allocate(&dma, size, event_idx)?)
             }
         } else {
             None
@@ -273,8 +267,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
 
         let mut gpu = Self {
             transport,
-            rect: None,
-            frame_buffer_dma: None,
+            dma,
             ctrl,
             cursor,
             queue_buf_send,
@@ -303,6 +296,11 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             return Err(Error::NotReady);
         }
         Ok(gpu)
+    }
+
+    /// DMA capability bound to this device before either queue was published.
+    pub fn dma(&self) -> &dma_api::DeviceDma {
+        &self.dma
     }
 
     /// Publishes the shared-memory region backing mappable blob resources.
@@ -512,157 +510,6 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     pub fn resolution(&mut self) -> Result<(u32, u32), Error> {
         let info = self.output_info(0)?;
         Ok((info.rect.width, info.rect.height))
-    }
-
-    /// Sets up a framebuffer at the device's preferred resolution.
-    ///
-    /// See [`VirtIoGpu::change_resolution`] for the validity of the returned
-    /// slice.
-    pub fn setup_framebuffer(&mut self) -> Result<&mut [u8], Error> {
-        let info = self.output_info(0)?;
-        self.change_resolution(info.rect.width, info.rect.height)
-    }
-
-    /// Recreates the framebuffer resource with the given size and binds it to
-    /// the scanout.
-    ///
-    /// An existing framebuffer is torn down first, telling the device to stop
-    /// using its backing before that backing is released. The returned slice
-    /// borrows `self`, so the device's backing stays allocated and exclusively
-    /// reachable for as long as the slice is alive.
-    ///
-    /// The framebuffer is only published (as `rect` and `frame_buffer_dma`)
-    /// after the resource is created, its backing is attached and the scanout
-    /// is bound, so a failure part-way leaves no state claiming a framebuffer
-    /// that the device is not actually scanning out.
-    pub fn change_resolution(&mut self, width: u32, height: u32) -> Result<&mut [u8], Error> {
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
-        let size = framebuffer_size(width, height)?;
-
-        // Stop any existing framebuffer before touching the device again. The
-        // teardown keeps the old DMA in `self.frame_buffer_dma` on failure so
-        // the device never keeps a pointer to memory that has been freed.
-        if self.frame_buffer_dma.is_some() {
-            self.teardown_framebuffer()?;
-        }
-
-        // Allocate the backing before creating the host resource. A DMA
-        // allocation failure must not leave a resource behind that nothing
-        // references, and creating the resource only after the allocation
-        // succeeds makes the opposite order impossible.
-        let frame_buffer_dma = Dma::new(size as usize, BufferDirection::DriverToDevice)?;
-        let paddr = frame_buffer_dma.paddr();
-        let mut raw = frame_buffer_dma.raw_slice();
-
-        // Create the resource. If this fails the DMA drops here (the device has
-        // never seen it) and there is nothing to roll back.
-        self.resource_create_2d(
-            FRAMEBUFFER_RESOURCE_ID,
-            width,
-            height,
-            Resource2dFormat::B8G8R8X8Unorm,
-        )?;
-
-        // SAFETY: `frame_buffer_dma` owns a live, zeroed, at least `size` byte
-        // DMA region (the allocation is rounded up to whole pages). On the
-        // success path the value is moved into `self.frame_buffer_dma`, and it
-        // is only released by the teardown path after `resource_detach_backing`
-        // and `resource_unref`, so the device stops using the range before it
-        // is freed. Nothing else in this driver hands the same range to the
-        // device or aliases it.
-        if let Err(err) =
-            unsafe { self.resource_attach_backing(FRAMEBUFFER_RESOURCE_ID, paddr, size) }
-        {
-            // The resource exists but has no backing; release it so a failed
-            // attach does not leak a host resource. No completion observation
-            // is needed before the DMA drops here: the attach failed, so the
-            // device never received the range and cannot DMA into it — the
-            // unref only frees the empty host-side resource object.
-            let _ = self.resource_unref(FRAMEBUFFER_RESOURCE_ID);
-            return Err(err);
-        }
-
-        // Bind the resource to the scanout. If that fails we must stop the
-        // device from using the backing before freeing it: detach first, then
-        // unref. `detached` must mean the host has actually finished the
-        // teardown: `resource_unref` only enqueues the unref (fire-and-forget
-        // with a driver-local completion token), so this cold rollback path
-        // drains explicitly — the FIFO pop covers the detach and the unref
-        // alike. On TimedOut/QueueBroken the DMA is kept alive here and
-        // released by a later retry or the device reset in `Drop`.
-        if let Err(err) = self.set_scanout(rect, SCANOUT_ID, FRAMEBUFFER_RESOURCE_ID) {
-            let detached = self
-                .resource_detach_backing(FRAMEBUFFER_RESOURCE_ID)
-                .and_then(|()| self.resource_unref(FRAMEBUFFER_RESOURCE_ID))
-                .and_then(|_fence| self.wait_idle())
-                .is_ok();
-            if !detached {
-                // Keep the DMA alive: the device may still be writing into it.
-                self.frame_buffer_dma = Some(frame_buffer_dma);
-            }
-            return Err(err);
-        }
-
-        // SAFETY: `raw` points at the allocation owned by `frame_buffer_dma`,
-        // which is moved into `self` below and kept until the teardown path
-        // detaches and unreferences the resource, so the memory outlives the
-        // returned slice. The slice borrows `self` mutably, so no other
-        // reference to the framebuffer can exist while it is alive.
-        let buffer: &mut [u8] = unsafe { raw.as_mut() };
-
-        self.frame_buffer_dma = Some(frame_buffer_dma);
-        self.rect = Some(rect);
-        Ok(buffer)
-    }
-
-    /// Stops the device from using the current framebuffer and releases its
-    /// backing.
-    ///
-    /// The scanout is stopped first, then the backing is detached and the
-    /// resource released, and only then is the DMA freed (dropping the value
-    /// stored in `self.frame_buffer_dma`). On any failure the DMA stays owned
-    /// by `self.frame_buffer_dma`, so the device never keeps a pointer to freed
-    /// memory and a later retry can finish the teardown.
-    fn teardown_framebuffer(&mut self) -> Result<(), Error> {
-        self.set_scanout(Rect::default(), SCANOUT_ID, 0)?;
-        // The scanout is stopped, so any previously published framebuffer is
-        // no longer live.
-        self.rect = None;
-        self.resource_detach_backing(FRAMEBUFFER_RESOURCE_ID)?;
-        self.resource_unref(FRAMEBUFFER_RESOURCE_ID)?;
-        // The device must be provably done with the backing before it is
-        // handed back to the allocator: `resource_unref` only enqueues the
-        // unref (fire-and-forget with a driver-local completion token), so
-        // this cold teardown path drains explicitly — the FIFO pop covers
-        // the stop-scanout, the detach and the unref alike. On failure the
-        // `?` keeps the DMA in `self.frame_buffer_dma` for a later retry or
-        // the reset in `Drop`.
-        self.wait_idle()?;
-        self.frame_buffer_dma = None;
-        Ok(())
-    }
-
-    /// Bind the driver's own 2D framebuffer after another scanout was in use.
-    pub fn restore_framebuffer_scanout(&mut self) -> Result<(), Error> {
-        let rect = self.rect.ok_or(Error::NotReady)?;
-        self.set_scanout(rect, SCANOUT_ID, FRAMEBUFFER_RESOURCE_ID)
-    }
-
-    /// Transfers the framebuffer to the host and flushes it to the scanout.
-    ///
-    /// Fire-and-forget: both commands are enqueued and delivered with one
-    /// boundary notify; the console refresh path does not need completion.
-    pub fn flush(&mut self) -> Result<(), Error> {
-        let rect = self.rect.ok_or(Error::NotReady)?;
-        self.transfer_to_host_2d(rect, 0, FRAMEBUFFER_RESOURCE_ID)?;
-        self.resource_flush(rect, FRAMEBUFFER_RESOURCE_ID)?;
-        self.ctrl_notify();
-        Ok(())
     }
 
     // --- 2D resource and scanout commands ---
@@ -1974,14 +1821,6 @@ fn read_reset(transport: &impl Transport) -> DeviceStatus {
         spin_loop();
     }
     transport.get_status()
-}
-
-/// Size in bytes of a `width * height` `B8G8R8A8_UNORM` framebuffer.
-fn framebuffer_size(width: u32, height: u32) -> Result<u32, Error> {
-    width
-        .checked_mul(height)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or(Error::Overflow)
 }
 
 /// Copies `req` into `buf` and returns the length of the request, which is the

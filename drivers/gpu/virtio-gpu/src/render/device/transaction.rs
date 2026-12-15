@@ -410,9 +410,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             return Err(DisplayError::Unsupported);
         }
         self.lost = true;
-        if let Some(pool) = self.display_dma.as_mut() {
-            pool.close();
-        }
+
+        self.display_dma.close();
+
         Ok(())
     }
 
@@ -547,7 +547,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             };
             *usage = ImageUseId::new(id.get());
         }
-        let upload = match plan.reserve_upload(&self.resources, self.display_dma.as_mut()) {
+        let upload = match plan.reserve_upload(&self.resources, &mut self.display_dma) {
             Ok(upload) => upload,
             Err(DisplayError::Busy) => return Err(SubmitError::Busy(request)),
             Err(error) => return Err(SubmitError::Rejected { request, error }),
@@ -563,7 +563,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
         if let Err(error) = advance(
             &mut pending,
             &self.resources,
-            self.display_dma.as_mut(),
+            &mut self.display_dma,
             &mut self.raw,
         ) {
             log::warn!("virtio-gpu: starting display commit {operation:?}: {error}");
@@ -606,12 +606,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             let mut index = 0;
             while !self.lost && index < engine.pending.len() {
                 let job = &mut engine.pending[index];
-                match advance(
-                    job,
-                    &self.resources,
-                    self.display_dma.as_mut(),
-                    &mut self.raw,
-                ) {
+                match advance(job, &self.resources, &mut self.display_dma, &mut self.raw) {
                     Ok(false) => index += 1,
                     Ok(true) => {
                         let job = engine.pending.swap_remove(index);
@@ -653,9 +648,8 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             }
         }
         if self.lost {
-            if let Some(pool) = self.display_dma.as_mut() {
-                pool.quarantine();
-            }
+            self.display_dma.quarantine();
+
             if !engine.reported_lost {
                 engine.reported_lost = true;
                 sink.publish(DisplayEvent::DeviceLost);
@@ -665,12 +659,11 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             let stop = self.raw.poll_stop().err();
             if let Some(error) = stop
                 && engine.unconfirmed_stop.is_none()
-                && let Some(pool) = self.display_dma.as_ref()
-                && pool.records().len() != 0
+                && self.display_dma.records().len() != 0
             {
                 log::warn!(
                     "virtio-gpu: {error}; retaining {} quarantined display DMA lease(s)",
-                    pool.records().len()
+                    self.display_dma.records().len()
                 );
             }
             engine.unconfirmed_stop = stop;
@@ -685,9 +678,8 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                 }));
             }
             if engine.unconfirmed_stop.is_none() {
-                if let Some(pool) = self.display_dma.as_mut() {
-                    image::retire_stopped_pool(&self.raw, pool);
-                }
+                image::retire_stopped_pool(&self.raw, &mut self.display_dma);
+
                 for index in 0..engine.confirmed.outputs.len() {
                     let mut scanout = engine.scanout(index);
                     if let Some(usage) = scanout.usage() {
@@ -732,7 +724,7 @@ fn drain_cursor<H: Hal, T: Transport>(
 fn advance<H: Hal, T: Transport>(
     job: &mut Pending,
     resources: &BTreeMap<u64, Resource>,
-    pool: Option<&mut DmaAccessPool>,
+    pool: &mut DmaAccessPool,
     raw: &mut VirtIoGpu<H, T>,
 ) -> Result<bool, Error> {
     let ready = match job.waiting {
@@ -742,7 +734,7 @@ fn advance<H: Hal, T: Transport>(
                 false
             } else {
                 let lease = job.upload.take().ok_or(Error::InvalidParam)?;
-                lease.retire_after_detach(pool.ok_or(Error::InvalidParam)?)?;
+                lease.retire_after_detach(pool)?;
                 true
             }
         }

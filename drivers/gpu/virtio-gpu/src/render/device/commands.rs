@@ -29,7 +29,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> RenderDevice for VirtIoGpu
 
     fn capabilities(&self) -> GpuCapabilities {
         GpuCapabilities {
-            dma_domain: self.dma_domain,
+            dma_domain: self.display_dma.info().domain(),
             supports_image_2d: true,
             supports_3d: self.raw.has_virgl(),
             supports_blob: self.raw.has_resource_blob(),

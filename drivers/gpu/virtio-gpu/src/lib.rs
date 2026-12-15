@@ -63,7 +63,6 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 mod ctrl;
 mod cursor;
 mod device;
-mod dma;
 mod error;
 #[cfg(feature = "render")]
 pub mod render;

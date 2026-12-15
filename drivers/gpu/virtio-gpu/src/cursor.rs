@@ -6,13 +6,13 @@ use core::{
     sync::atomic::{AtomicU64, Ordering, fence},
 };
 
-use virtio_drivers::{BufferDirection, Hal, PAGE_SIZE, transport::Transport};
+use virtio_drivers::{PAGE_SIZE, transport::Transport};
 use zerocopy::{
     Immutable, IntoBytes,
     byteorder::little_endian::{I32, U32, U64},
 };
 
-use crate::{Error, dma::Dma};
+use crate::Error;
 
 pub(crate) const CURSOR_QUEUE: u16 = 1;
 const MAX_SLOTS: usize = 16;
@@ -142,8 +142,8 @@ const _: () = {
     assert!(COMMANDS + MAX_SLOTS * size_of::<CursorRequest>() <= PAGE_SIZE);
 };
 
-pub(crate) struct CursorQueue<H: Hal> {
-    dma: Dma<H>,
+pub(crate) struct CursorQueue {
+    dma: dma_api::ContiguousArray<u8>,
     slots: u16,
     pending: [Option<CursorSubmission>; MAX_SLOTS],
     avail_idx: u16,
@@ -152,12 +152,30 @@ pub(crate) struct CursorQueue<H: Hal> {
     broken: bool,
 }
 
-impl<H: Hal> CursorQueue<H> {
+impl CursorQueue {
     /// Allocates without publishing any DMA addresses to the device.
-    pub(crate) fn allocate(max: u32, event_idx: bool) -> Result<Self, Error> {
+    pub(crate) fn allocate(
+        device: &dma_api::DeviceDma,
+        max: u32,
+        event_idx: bool,
+    ) -> Result<Self, Error> {
         debug_assert!(max > 0);
         let slots = 1 << max.min(MAX_SLOTS as u32).ilog2();
-        let dma = Dma::new(PAGE_SIZE, BufferDirection::Both)?;
+        let dma = device
+            .contiguous_array_zero_with_align::<u8>(
+                PAGE_SIZE,
+                PAGE_SIZE,
+                dma_api::DmaDirection::Bidirectional,
+            )
+            .map_err(|_| Error::DmaError)?;
+        // The descriptor table needs 16-byte alignment, and the CPU performs
+        // aligned volatile accesses to the ring indices and used entries.
+        if dma.bytes_len() < PAGE_SIZE
+            || !dma.dma_addr().as_u64().is_multiple_of(16)
+            || !dma.as_ptr().as_ptr().cast::<u32>().is_aligned()
+        {
+            return Err(Error::DmaError);
+        }
         let queue = Self {
             dma,
             slots,
@@ -251,7 +269,7 @@ impl<H: Hal> CursorQueue<H> {
             return Err(self.break_queue("invalid used index advance"));
         }
         let index = usize::from(self.used_idx & (self.slots - 1));
-        let ptr = self.dma.raw_slice().as_ptr().cast::<u8>();
+        let ptr = self.dma.as_ptr().as_ptr();
         // SAFETY: the used area contains slots * 8 bytes after its 4-byte
         // header; index is masked to that range. The producer index and
         // acquire fence order this volatile read after device publication.
@@ -282,14 +300,15 @@ impl<H: Hal> CursorQueue<H> {
 
     fn address(&self, offset: usize) -> Result<u64, Error> {
         self.dma
-            .paddr()
+            .dma_addr()
+            .as_u64()
             .checked_add(offset as u64)
             .ok_or(Error::Overflow)
     }
 
     fn write_bytes(&self, offset: usize, data: &[u8]) {
         assert!(offset <= PAGE_SIZE && data.len() <= PAGE_SIZE - offset);
-        let ptr = self.dma.raw_slice().as_ptr().cast::<u8>();
+        let ptr = self.dma.as_ptr().as_ptr();
         // SAFETY: bounds checked above; callers write only driver-owned
         // bytes (unpublished descriptors or a command without a live token).
         unsafe {
@@ -300,14 +319,14 @@ impl<H: Hal> CursorQueue<H> {
 
     fn write_ring_u16(&self, offset: usize, value: u16) {
         debug_assert!(offset >= AVAILABLE && offset + 2 <= USED && offset.is_multiple_of(2));
-        let ptr = self.dma.raw_slice().as_ptr().cast::<u8>();
+        let ptr = self.dma.as_ptr().as_ptr();
         // SAFETY: callers use checked split-ring offsets in the aligned
         // driver area; the device reads but does not write these fields.
         unsafe { ptr.add(offset).cast::<u16>().write_volatile(value.to_le()) };
     }
 
     fn read_used_idx(&self) -> u16 {
-        let ptr = self.dma.raw_slice().as_ptr().cast::<u8>();
+        let ptr = self.dma.as_ptr().as_ptr();
         // SAFETY: offset USED + 2 names the aligned u16 producer index in
         // the allocated used area; volatility is required for device writes.
         u16::from_le(unsafe { ptr.add(USED + 2).cast::<u16>().read_volatile() })

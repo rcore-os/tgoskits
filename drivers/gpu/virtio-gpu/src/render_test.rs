@@ -89,6 +89,72 @@ unsafe impl Hal for TestHal {
     unsafe fn unshare(_paddr: PhysAddr, _buffer: NonNull<[u8]>, _direction: BufferDirection) {}
 }
 
+fn test_dma() -> Result<dma_api::DeviceDma, crate::Error> {
+    Ok(dma_api::DeviceDma::new(
+        dma_api::DmaDeviceInfo::new(
+            DmaDomainId::Direct,
+            dma_api::DmaCoherency::Coherent,
+            dma_api::DmaConstraints::new(u64::MAX),
+        ),
+        &TestHal,
+    ))
+}
+
+impl dma_api::DmaOp for TestHal {
+    fn page_size(&self) -> usize {
+        PAGE_SIZE
+    }
+
+    unsafe fn alloc_contiguous(
+        &self,
+        _: dma_api::DmaConstraints,
+        layout: Layout,
+    ) -> Option<dma_api::DmaAllocHandle> {
+        // SAFETY: DMA allocations have a nonzero layout. The test host reads
+        // the same address as the driver until dealloc_contiguous.
+        unsafe {
+            let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout))?;
+            Some(dma_api::DmaAllocHandle::new(
+                ptr,
+                ptr,
+                (ptr.as_ptr() as u64).into(),
+                layout,
+            ))
+        }
+    }
+
+    unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
+        // SAFETY: this is the original allocation, released after queue reset.
+        unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) }
+    }
+
+    unsafe fn alloc_coherent(
+        &self,
+        _: dma_api::DmaConstraints,
+        _: Layout,
+    ) -> Option<dma_api::DmaAllocHandle> {
+        unreachable!("test host is coherent")
+    }
+
+    unsafe fn dealloc_coherent(&self, _: dma_api::DmaAllocHandle) -> Result<(), dma_api::DmaError> {
+        unreachable!("test host is coherent")
+    }
+
+    unsafe fn map_streaming(
+        &self,
+        _: dma_api::DmaConstraints,
+        _: NonNull<u8>,
+        _: NonZeroUsize,
+        _: dma_api::DmaDirection,
+    ) -> Result<dma_api::DmaMapHandle, dma_api::DmaError> {
+        Err(dma_api::DmaError::MappingFailed)
+    }
+
+    unsafe fn unmap_streaming(&self, _: dma_api::DmaMapHandle) {
+        unreachable!()
+    }
+}
+
 struct TestBacking {
     bytes: Box<[u8]>,
     segments: [DmaSegment; 1],
@@ -143,6 +209,8 @@ struct QueueAddresses {
 #[derive(Default)]
 struct Host {
     queue: QueueAddresses,
+    cursor: QueueAddresses,
+    cursor_kicks: usize,
     status: DeviceStatus,
     device_features: u64,
     reset_readback: bool,
@@ -280,8 +348,12 @@ impl Transport for TestTransport {
         QUEUE_SIZE as u32
     }
     fn notify(&mut self, queue: u16) {
-        assert_eq!(queue, 0);
-        self.0.lock().unwrap().process_queue();
+        let mut host = self.0.lock().unwrap();
+        match queue {
+            0 => host.process_queue(),
+            1 => host.cursor_kicks += 1,
+            _ => panic!("unexpected queue"),
+        }
     }
     fn get_status(&self) -> DeviceStatus {
         let mut host = self.0.lock().unwrap();
@@ -309,20 +381,30 @@ impl Transport for TestTransport {
         driver_area: PhysAddr,
         device_area: PhysAddr,
     ) {
-        assert_eq!((queue, size), (0, QUEUE_SIZE as u32));
-        self.0.lock().unwrap().queue = QueueAddresses {
+        let mut host = self.0.lock().unwrap();
+        let addresses = match (queue, size as usize) {
+            (0, QUEUE_SIZE) => &mut host.queue,
+            (1, 16) => &mut host.cursor,
+            _ => panic!("unexpected queue layout"),
+        };
+        *addresses = QueueAddresses {
             descriptors: descriptors as usize,
             available: driver_area as usize,
             used: device_area as usize,
         };
     }
-    fn queue_unset(&mut self, _queue: u16) {
+    fn queue_unset(&mut self, queue: u16) {
         let mut host = self.0.lock().unwrap();
         assert!(host.reset_readback, "queue unset before reset confirmation");
-        host.queue = QueueAddresses::default();
+        if queue == 1 {
+            host.cursor = QueueAddresses::default();
+        } else {
+            host.queue = QueueAddresses::default();
+        }
     }
-    fn queue_used(&mut self, _queue: u16) -> bool {
-        self.0.lock().unwrap().queue.descriptors != 0
+    fn queue_used(&mut self, queue: u16) -> bool {
+        let host = self.0.lock().unwrap();
+        (if queue == 1 { host.cursor } else { host.queue }).descriptors != 0
     }
     fn ack_interrupt(&mut self) -> InterruptStatus {
         let mut host = self.0.lock().unwrap();
@@ -355,10 +437,10 @@ fn make_device(
     host: &Arc<Mutex<Host>>,
     clock: fn() -> u64,
 ) -> VirtIoGpuDevice<TestHal, TestTransport> {
-    let raw = VirtIoGpu::<TestHal, _>::new(TestTransport(Arc::clone(host)), clock).unwrap();
+    let raw = VirtIoGpu::<TestHal, _>::new(TestTransport(Arc::clone(host)), clock, false, test_dma)
+        .unwrap();
     VirtIoGpuDevice::new(
         raw,
-        DmaDomainId::Direct,
         VirtIoGpuDevice::<TestHal, TestTransport>::virtual_identity(),
         None,
     )
@@ -383,7 +465,13 @@ fn resource_3d(format: u32) -> Resource3d {
 #[test]
 fn normal_drop_confirms_reset_before_releasing_queue() {
     let host = Arc::new(Mutex::new(Host::default()));
-    let raw = VirtIoGpu::<TestHal, _>::new(TestTransport(Arc::clone(&host)), frozen_clock).unwrap();
+    let raw = VirtIoGpu::<TestHal, _>::new(
+        TestTransport(Arc::clone(&host)),
+        frozen_clock,
+        false,
+        test_dma,
+    )
+    .unwrap();
     assert_ne!(host.lock().unwrap().queue.descriptors, 0);
     drop(raw);
     let host = host.lock().unwrap();
@@ -400,11 +488,16 @@ fn sync_response_with_wrong_fence_resets_the_device() {
         strip_sync_fence: true,
         ..Host::default()
     }));
-    let raw = VirtIoGpu::<TestHal, _>::new(TestTransport(Arc::clone(&host)), frozen_clock).unwrap();
+    let raw = VirtIoGpu::<TestHal, _>::new(
+        TestTransport(Arc::clone(&host)),
+        frozen_clock,
+        false,
+        test_dma,
+    )
+    .unwrap();
     // The first output read issues the stripped-fence `GET_DISPLAY_INFO`.
     let result = VirtIoGpuDevice::<TestHal, TestTransport>::new(
         raw,
-        DmaDomainId::Direct,
         VirtIoGpuDevice::<TestHal, TestTransport>::virtual_identity(),
         None,
     );
@@ -722,4 +815,56 @@ fn stale_context_handle_is_rejected() {
         device.submit(context, &[0u8; 8]),
         Err(GpuError::InvalidHandle)
     );
+}
+
+#[test]
+fn cursor_moves_reuse_the_ring_without_control_traffic() {
+    let host = Arc::new(Mutex::new(Host {
+        device_features: crate::wire::Features::VERSION_1.bits(),
+        ..Host::default()
+    }));
+    let mut gpu =
+        VirtIoGpu::<TestHal, _>::new(TestTransport(host.clone()), frozen_clock, true, test_dma)
+            .unwrap();
+    let ring = host.lock().unwrap().cursor;
+    let mut previous = None;
+    for index in 0..32u16 {
+        let token = gpu
+            .cursor_submit(crate::CursorCommand::Move {
+                scanout: 0,
+                resource: 7.try_into().unwrap(),
+                position: [index.into(), -1],
+            })
+            .unwrap();
+        assert_ne!(previous, Some(token));
+        previous = Some(token);
+        assert_eq!(gpu.cursor_reclaim().unwrap(), None);
+        // SAFETY: this synchronous host owns the published descriptor until
+        // it advances used.idx. The queue remains live until the reset below.
+        unsafe {
+            let slot = usize::from(index % 16);
+            let avail = ring.available as *const u16;
+            assert_eq!(avail.add(1).read_volatile(), index + 1);
+            let head = avail.add(2 + slot).read_volatile();
+            assert!(head < 16);
+            let desc = (ring.descriptors + usize::from(head) * 16) as *const u64;
+            let addr = desc.read() as usize;
+            assert!((ring.descriptors..=ring.descriptors + PAGE_SIZE - 56).contains(&addr));
+            let command = core::slice::from_raw_parts(addr as *const u8, 56);
+            assert_eq!(word(command, 0), 0x301);
+            assert_eq!(word(command, 28), u32::from(index));
+            assert_eq!(word(command, 32), u32::MAX);
+            assert_eq!(word(command, 40), 7);
+            let used = (ring.used + 4 + slot * 8) as *mut u32;
+            used.write(u32::from(head));
+            used.add(1).write(0);
+            ((ring.used + 2) as *mut u16).write_volatile(index + 1);
+        }
+        assert_eq!(gpu.cursor_reclaim().unwrap(), Some(token));
+    }
+    gpu.try_stop().unwrap();
+    let host = host.lock().unwrap();
+    assert_eq!(host.cursor_kicks, 32);
+    assert_eq!(host.cursor.descriptors, 0);
+    assert!(host.commands.is_empty());
 }

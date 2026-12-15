@@ -82,7 +82,7 @@ CREATE 结果，并以匹配清理或确认 reset 收回。不要用旧同步 re
 
 ## 事务光标（`render`，#3170）
 
-- `VirtIoGpu::new_with_cursor(transport, monotonic_ns)` 只建立队列。PCI 接线需要现代 VirtIO、
+- `VirtIoGpu::new(transport, monotonic_ns, true, bind_dma)` 只建立队列。PCI 接线需要现代 VirtIO、
   非空 queue 1、有效的 queue 1 doorbell、coherent DMA、至少一个 scanout 和可用完成中断；任务侧
   在接受工作后以及共享 IRQ/截止时间触发时调用事务显示 `service`。
 - 只有探测层能把经核实的后端语义绑定到当前 transport 实例时，才在 `enable_transaction_display`
