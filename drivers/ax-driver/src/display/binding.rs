@@ -98,17 +98,19 @@ pub trait GraphicsOwner: DriverGeneric {
 pub struct PlatformGpuDevice {
     name: String,
     info: BindingInfo,
-    device: Option<Box<dyn GraphicsOwner>>,
-    dma: Option<DeviceDma>,
+    registration: Option<TakenGpuDevice>,
 }
 
 impl PlatformGpuDevice {
     fn new(device: Box<dyn GraphicsOwner>, dma: DeviceDma, info: BindingInfo) -> Self {
         Self {
             name: device.name().into(),
+            registration: Some(TakenGpuDevice {
+                device,
+                dma,
+                irq: info.irq_cloned(),
+            }),
             info,
-            device: Some(device),
-            dma: Some(dma),
         }
     }
 
@@ -147,11 +149,7 @@ impl TakeRegistered for PlatformGpuDevice {
     type Output = TakenGpuDevice;
 
     fn take_registered(&mut self) -> Option<Self::Output> {
-        Some(TakenGpuDevice {
-            device: self.device.take()?,
-            dma: self.dma.take()?,
-            irq: self.info.irq_cloned(),
-        })
+        self.registration.take()
     }
 }
 

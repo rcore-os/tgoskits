@@ -9,7 +9,6 @@ mod types;
 
 pub use error::DisplayError;
 use rdif_base::DriverGeneric;
-pub use rdif_base::io;
 use rdif_display::OutputId;
 pub use types::{DisplayEvent, DisplayState, Framebuffer, Mode, OutputInfo, Rect, ScanoutBuffer};
 
