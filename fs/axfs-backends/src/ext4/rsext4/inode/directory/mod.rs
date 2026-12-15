@@ -1,12 +1,12 @@
 //! Directory mutation, lookup, and per-open directory-reader adaptation.
 
-use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
+use alloc::{borrow::ToOwned, boxed::Box};
 
 use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor as VfsDirectoryCursor,
     DirectoryReadState, FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
-    FileNode, FilesystemOps, NameKey, NamespaceAccess, NamespaceDirMutOps, NodeOps, NodeType,
-    Reference, RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
+    FileNode, NameKey, NamespaceAccess, NamespaceDirMutOps, NodeOps, NodeType, Reference,
+    RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
 };
 use rsext4::{FileName, InodeFlags, MutationContext};
 

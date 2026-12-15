@@ -1200,6 +1200,17 @@ impl FsContext {
                 Err(VfsError::WouldBlock) if domain.namespace_epoch() != epoch => continue,
                 result => result?,
             };
+            // Creation and hard-link destinations need a normal final name.
+            // Never turn an existing "." or ".." into a new lookup above a
+            // held dirfd. Removal handles its own special-name errors earlier.
+            let text = path.as_str();
+            let last = text.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            if !text.is_empty() && matches!(last, "" | "." | "..") {
+                self.resolve_checked(path, |dir| {
+                    policy.check_access(dir, NodePermission::OTHER_EXEC)
+                })?;
+                return Err(VfsError::AlreadyExists);
+            }
             let parent = self.resolve_parent_with_options(
                 path,
                 ResolveFlags::empty(),

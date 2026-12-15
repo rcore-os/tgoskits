@@ -11,7 +11,6 @@ use crate::{
 };
 
 mod cache;
-
 mod transaction;
 use cache::DirectoryCache;
 pub use transaction::{

@@ -1,5 +1,4 @@
-//! Production prepare/admit tests. Legacy reservation-specific assertions
-//! have been replaced by epoch, held-object, and actual-search assertions.
+//! Path admission through the production walk, epoch and held-object APIs.
 #[cfg(feature = "vfs")]
 use alloc::vec::Vec;
 use alloc::{string::String, sync::Arc};

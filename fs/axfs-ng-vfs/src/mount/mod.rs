@@ -1455,7 +1455,7 @@ mod tests {
 
     #[cfg(feature = "host-test")]
     std::thread_local! {
-        static NEXT_MOUNT_TARGET: core::cell::RefCell<Option<Box<dyn FnOnce() -> DirEntry>>> =
+        static NEXT_MOUNT_TARGET: core::cell::RefCell<Option<(DirEntry, Arc<Mountpoint>)>> =
             const { core::cell::RefCell::new(None) };
     }
 
@@ -1556,12 +1556,15 @@ mod tests {
         }
         fn lookup_in(
             &self,
-            _: crate::NamespaceAccess<'_>,
+            _access: crate::NamespaceAccess<'_>,
             _name: &crate::NameKey,
         ) -> VfsResult<DirEntry> {
             #[cfg(feature = "host-test")]
-            if let Some(resolve) = NEXT_MOUNT_TARGET.with_borrow_mut(Option::take) {
-                return Ok(resolve());
+            if let Some((entry, peer)) = NEXT_MOUNT_TARGET.with_borrow_mut(Option::take) {
+                assert!(!peer.domain().topology.is_owned_by_current());
+                // Change the graph after selection, before propagation commits.
+                _access.defer_owned(move || peer.set_private());
+                return Ok(entry);
             }
             Err(VfsError::NotFound)
         }
@@ -1900,17 +1903,7 @@ mod tests {
         let source_target = Location::new(source.clone(), source_entry);
         let peer_target = Location::new(peer.clone(), peer_entry.clone());
 
-        let changing_peer = peer.clone();
-        NEXT_MOUNT_TARGET.with_borrow_mut(|next| {
-            *next = Some(Box::new(move || {
-                assert!(
-                    !changing_peer.domain().topology.is_owned_by_current(),
-                    "propagation lookup must run outside the topology guard"
-                );
-                changing_peer.set_private();
-                peer_entry
-            }));
-        });
+        NEXT_MOUNT_TARGET.with_borrow_mut(|next| *next = Some((peer_entry, peer.clone())));
 
         assert!(matches!(
             source_target.mount(&fs),

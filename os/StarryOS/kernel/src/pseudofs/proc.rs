@@ -30,8 +30,7 @@ use ax_std::os::arceos::task::{
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNodeOps, DirectoryCursor, DirectoryReadState, Filesystem,
     FilesystemOps, Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeFlags, NodeOps,
-    NodePermission, NodeType, Reference, RegularFileOps, VfsDomain, VfsError, VfsResult,
-    WeakDirEntry,
+    NodePermission, NodeType, Reference, RegularFileOps, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
@@ -3551,7 +3550,7 @@ mod host_tests {
 
     #[test]
     fn proc_sysctl_paths_reuse_static_dentries_under_namespace_access() {
-        let domain = VfsDomain::new();
+        let domain = axfs_ng_vfs::VfsDomain::new();
         let observer = ROOT_PID_NS.clone();
         let fs = SimpleFs::new_with(&domain, "proc-sysctl".into(), 0x9fa0, move |fs| {
             let mut static_nodes = DirSchema::new();

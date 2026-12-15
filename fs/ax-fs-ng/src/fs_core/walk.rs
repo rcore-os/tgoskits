@@ -105,9 +105,8 @@ pub enum WalkTarget<T = Infallible> {
 
 /// Read-only observations to be validated before pathname admission.
 ///
-/// The epoch covers writers participating in this domain's namespace protocol.
-/// During backend migration it does not certify legacy namespace mutations or
-/// dynamic business-owner lifetimes. This value is not itself a capability.
+/// The epoch covers directory mutations in this domain. Dynamic owners must
+/// also validate their live bindings before use.
 #[derive(Debug)]
 pub struct PreparedPath<T = Infallible> {
     pub start: Location,
