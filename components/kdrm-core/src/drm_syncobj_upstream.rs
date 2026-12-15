@@ -25,7 +25,7 @@ use drm_kapi::{
     },
     dma_fence_array::dma_fence_array_create_owned,
     dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
-    kernel_services::{EventSignal, anon_inode_getfile, eventfd, fget, reserve_fd},
+    kernel_services::{anon_inode_getfile, fget, reserve_fd},
     memory::{kfree, kmalloc},
     sync_file::{sync_file_create, sync_file_get_fence},
     types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead, WaitQueueEntry, WaitQueueHead},
@@ -39,6 +39,7 @@ use crate::{
     drm_crtc_upstream::DmaFenceOps,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
+    drm_ioctl_upstream::{DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE},
     uapi_drm_consts::{
         DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
         DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE, DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
@@ -47,13 +48,10 @@ use crate::{
         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     },
     uapi_drm_types::{
-        DrmSyncobjArray, DrmSyncobjEventfd, DrmSyncobjHandle, DrmSyncobjTimelineArray,
-        DrmSyncobjTimelineWait, DrmSyncobjTransfer, DrmSyncobjWait,
+        DrmSyncobjArray, DrmSyncobjHandle, DrmSyncobjTimelineArray, DrmSyncobjTimelineWait,
+        DrmSyncobjTransfer, DrmSyncobjWait,
     },
 };
-
-const DRIVER_SYNCOBJ: u32 = 1 << 5;
-const DRIVER_SYNCOBJ_TIMELINE: u32 = 1 << 6;
 const MAX_SYNCOBJ_COUNT: usize = 1 << 16;
 const WAIT_FOR_SUBMIT_TIMEOUT_JIFFIES: u64 = 5000;
 const O_CLOEXEC: c_int = 0x80000;
@@ -139,7 +137,6 @@ pub(crate) mod test_file_ops {
     }
 
     static TEST_FILE_OPS: FileOps = FileOps {
-        eventfd: |_| Err(-drm_kapi::config::EINVAL),
         anon_inode_getfile,
         reserve: |_| {
             let error = NEXT_FD_ERROR.swap(0, Ordering::SeqCst);
@@ -243,6 +240,12 @@ impl Drop for FenceRef {
         // SAFETY: `self.0` is an owned, valid `DmaFence` pointer; dma_fence_put decrements its reference count and frees it if zero.
         unsafe { dma_fence_put(self.0) };
     }
+}
+
+/// A retained notification target independent of the original descriptor.
+pub trait EventSignal: Send + Sync {
+    /// Deliver one notification. This may run in a fence callback.
+    fn signal(&self);
 }
 
 struct SyncobjState {
@@ -615,7 +618,14 @@ impl DrmSyncobj {
         Ok(Some(FenceRef(raw)))
     }
 
-    fn register_eventfd(&self, mut waiter: Box<EventWaiter>) {
+    /// Notify once when the point is submitted (available) or completed.
+    pub fn register_eventfd(
+        &self,
+        target: Arc<dyn EventSignal>,
+        point: u64,
+        available: bool,
+    ) -> Result<(), i32> {
+        let mut waiter = EventWaiter::new(target, point, available)?;
         let mut state = self.state.lock();
         if waiter.bind(state.fence.clone()) {
             drop(state);
@@ -624,6 +634,7 @@ impl DrmSyncobj {
             waiter.next = state.pending_eventfds.take();
             state.pending_eventfds = Some(waiter);
         }
+        Ok(())
     }
 
     fn add_point(&self, chain: *mut DmaFenceChain, fence: *mut DmaFence, point: u64) -> i32 {
@@ -950,17 +961,27 @@ pub unsafe fn drm_syncobj_sync_file_fput(file: *mut c_void) {
     unsafe { fput(file) };
 }
 
+/// Retain the object independently of subsequent handle removal.
+///
+/// # Safety
+/// The session must be null or remain live throughout lookup.
+pub unsafe fn lookup_syncobj(file: *mut DrmFile, handle: u32) -> Result<Arc<DrmSyncobj>, i32> {
+    if file.is_null() {
+        return Err(-ENOENT);
+    }
+    // SAFETY: The caller holds the session while its handle table is borrowed.
+    unsafe { (*file).syncobj_handles.as_ref() }
+        .and_then(|table| table.get(handle))
+        .ok_or(-ENOENT)
+}
+
 /// Linux `drm_syncobj_find()`: one owned reference, or NULL for a missing handle.
 #[unsafe(no_mangle)]
 /// # Safety
 /// `file` must be null or point to a live `DrmFile`.
 pub unsafe extern "C" fn drm_syncobj_find(file: *mut DrmFile, handle: u32) -> *mut DrmSyncobj {
-    if file.is_null() || handle == 0 {
-        return ptr::null_mut();
-    }
-    // SAFETY: The caller retains the live session throughout the lookup.
-    unsafe { (*file).syncobj_handles.as_ref() }
-        .and_then(|handles| handles.get(handle))
+    // SAFETY: The caller retains the session throughout lookup.
+    unsafe { lookup_syncobj(file, handle) }
         .map_or(ptr::null_mut(), |object| Arc::into_raw(object).cast_mut())
 }
 
@@ -1392,12 +1413,7 @@ fn find_syncobjs(file: *mut DrmFile, handles: &[u32]) -> Result<Vec<Arc<DrmSynco
         .map_err(|_| -ENOMEM)?;
     for handle in handles {
         // SAFETY: `file` is a valid DrmFile pointer.
-        let raw = unsafe { drm_syncobj_find(file, *handle) };
-        if raw.is_null() {
-            return Err(-ENOENT);
-        }
-        // SAFETY: `raw` is a non-null pointer returned by `drm_syncobj_find` with an incremented strong count.
-        objects.push(unsafe { Arc::from_raw(raw) });
+        objects.push(unsafe { lookup_syncobj(file, *handle)? });
     }
     Ok(objects)
 }
@@ -2066,50 +2082,6 @@ pub unsafe extern "C" fn drm_syncobj_timeline_wait_ioctl(
     }
 }
 
-/// Linux `drm_syncobj_eventfd_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned `DrmSyncobjEventfd` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_eventfd_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ_TIMELINE) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjEventfd buffer.
-    let args = unsafe { &*data.cast::<DrmSyncobjEventfd>() };
-    if args.flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0 || args.pad != 0 {
-        return -EINVAL;
-    }
-    // SAFETY: The caller retains the live DRM session throughout lookup.
-    let handles = unsafe { (*file).syncobj_handles.as_ref() };
-    let Some(syncobj) = handles.and_then(|table| table.get(args.handle)) else {
-        return -ENOENT;
-    };
-    let target = match eventfd(args.fd) {
-        Ok(target) => target,
-        Err(error) => return error,
-    };
-    let waiter = match EventWaiter::new(
-        target,
-        args.point,
-        args.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0,
-    ) {
-        Ok(waiter) => waiter,
-        Err(error) => return error,
-    };
-    syncobj.register_eventfd(waiter);
-    0
-}
-
 /// Linux `drm_syncobj_reset_ioctl()`.
 #[unsafe(no_mangle)]
 /// # Safety
@@ -2435,7 +2407,7 @@ mod tests {
             count: AtomicU32::new(0),
         });
         for _ in 0..2 {
-            object.register_eventfd(EventWaiter::new(reader.clone(), 0, false).unwrap());
+            object.register_eventfd(reader.clone(), 0, false).unwrap();
         }
         object.replace_fence(Some(FenceRef(create_software_fence(true).unwrap())));
         assert_eq!(reader.count.load(Ordering::Relaxed), 2);

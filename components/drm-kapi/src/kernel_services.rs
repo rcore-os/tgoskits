@@ -3,11 +3,11 @@
 //! Narrow OS-owned services used by the portable LinuxKPI DRM core.
 //!
 //! The provider tables contain process credentials/queries, LinuxKPI file
-//! descriptors, and eventfd operations. Scheduler services live in
+//! descriptors. Scheduler services live in
 //! `task_runtime`; hardware, memory mapping, and other kernel policy stay
 //! outside this component.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::boxed::Box;
 use core::{
     ffi::{c_char, c_int, c_void},
     ptr,
@@ -109,19 +109,11 @@ pub struct FileOps {
         private_data: *mut c_void,
         flags: c_int,
     ) -> *mut File,
-    /// Resolve an eventfd once, retaining the object across descriptor reuse.
-    pub eventfd: fn(c_int) -> Result<Arc<dyn EventSignal>, c_int>,
     pub reserve: fn(c_int) -> Result<Box<dyn ReservedFd>, c_int>,
     /// Linux `fget()`: a new reference to the anonymous file behind `fd`,
     /// or null when `fd` is not open or is not backed by such a file. The
     /// caller must release the returned reference with `anon_file::fput_file`.
     pub fget: unsafe extern "C" fn(fd: c_int) -> *mut File,
-}
-
-/// A retained eventfd target for one-shot syncobj notifications.
-pub trait EventSignal: Send + Sync {
-    /// Increment the counter once and wake its readers.
-    fn signal(&self);
 }
 
 pub static TASK: ProviderSlot<TaskOps> = ProviderSlot::new();
@@ -221,14 +213,6 @@ pub unsafe extern "C" fn fget(fd: c_int) -> *mut File {
         }
         None => ptr::null_mut(),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Eventfd lookup
-// ---------------------------------------------------------------------------
-
-pub fn eventfd(fd: c_int) -> Result<Arc<dyn EventSignal>, c_int> {
-    (FILES.get().ok_or(-ENODEV)?.eventfd)(fd)
 }
 
 // ---------------------------------------------------------------------------

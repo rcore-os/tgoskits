@@ -40,10 +40,9 @@ use kdrm_core::{
         drm_mode_getproperty_ioctl,
     },
     drm_syncobj_upstream::{
-        drm_syncobj_eventfd_ioctl, drm_syncobj_fd_to_handle_ioctl, drm_syncobj_handle_to_fd_ioctl,
-        drm_syncobj_query_ioctl, drm_syncobj_reset_ioctl, drm_syncobj_signal_ioctl,
-        drm_syncobj_timeline_signal_ioctl, drm_syncobj_timeline_wait_ioctl,
-        drm_syncobj_transfer_ioctl, drm_syncobj_wait_ioctl,
+        drm_syncobj_fd_to_handle_ioctl, drm_syncobj_handle_to_fd_ioctl, drm_syncobj_query_ioctl,
+        drm_syncobj_reset_ioctl, drm_syncobj_signal_ioctl, drm_syncobj_timeline_signal_ioctl,
+        drm_syncobj_timeline_wait_ioctl, drm_syncobj_transfer_ioctl, drm_syncobj_wait_ioctl,
     },
     drm_vblank_upstream::{
         drm_crtc_get_sequence_ioctl, drm_crtc_queue_sequence_ioctl, drm_wait_vblank_ioctl,
@@ -263,11 +262,7 @@ const REQUESTS: &[Request] = &[
         drm_syncobj_timeline_wait_ioctl,
         DRM_RENDER_ALLOW,
     ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_EVENTFD,
-        drm_syncobj_eventfd_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
+    syncobj(DRM_IOCTL_SYNCOBJ_EVENTFD),
     registered(
         DRM_IOCTL_SYNCOBJ_RESET,
         drm_syncobj_reset_ioctl,

@@ -769,7 +769,6 @@ mod tests {
     }
 
     static TEST_FILE_OPS: FileOps = FileOps {
-        eventfd: |_| Err(-crate::config::EINVAL),
         anon_inode_getfile: test_anon_inode_getfile,
         reserve: |_| {
             Ok(alloc::boxed::Box::new(TestFd(

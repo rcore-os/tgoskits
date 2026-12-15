@@ -18,10 +18,8 @@ use axfs_ng_vfs::DeviceId;
 use axpoll::{IoEvents, Pollable};
 use drm_kapi::{
     anon_file::{self, File as LinuxKpiFile},
-    config::{EINVAL, EIO, ENOMEM},
-    kernel_services::{
-        EventSignal, FileOps, ReservedFd, TaskOps, install_file_ops, install_task_ops,
-    },
+    config::{EIO, ENOMEM},
+    kernel_services::{FileOps, ReservedFd, TaskOps, install_file_ops, install_task_ops},
     usercopy::{self, UserCopy},
 };
 use linux_raw_sys::general::{
@@ -48,7 +46,6 @@ static TASK_OPS: TaskOps = TaskOps {
 
 static FILE_OPS: FileOps = FileOps {
     anon_inode_getfile,
-    eventfd,
     reserve: reserve_fd,
     fget,
 };
@@ -225,20 +222,6 @@ unsafe extern "C" fn fget(fd: c_int) -> *mut LinuxKpiFile {
         return dma_buf.get_drm_file();
     }
     ptr::null_mut()
-}
-
-fn eventfd(fd: c_int) -> Result<Arc<dyn EventSignal>, c_int> {
-    let file = get_file_like(fd).map_err(|_| -crate::Errno::EBADF.into_raw())?;
-    let target = file
-        .downcast_arc::<crate::file::event::EventFd>()
-        .map_err(|_| -EINVAL)?;
-    Ok(target)
-}
-
-impl EventSignal for crate::file::event::EventFd {
-    fn signal(&self) {
-        self.signal_kernel_saturating(1);
-    }
 }
 
 struct KapiFile {
