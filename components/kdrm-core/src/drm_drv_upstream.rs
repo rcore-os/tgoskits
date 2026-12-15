@@ -27,11 +27,6 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_drv_types::DrmDriver,
     drm_file_types::{DrmFile, DrmMinor},
-    drm_vma_manager_types::DrmVmaOffsetManager,
-    drm_vma_manager_upstream::{
-        DRM_FILE_PAGE_OFFSET_SIZE, DRM_FILE_PAGE_OFFSET_START, drm_vma_offset_manager_destroy,
-        drm_vma_offset_manager_init,
-    },
 };
 
 pub const DRM_MINOR_PRIMARY: c_int = 0;
@@ -430,17 +425,6 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
         }
         (*dev).anon_inode = inode;
 
-        // allocate vma_offset_manager
-        let vma_mgr = kmalloc(core::mem::size_of::<DrmVmaOffsetManager>(), GFP_KERNEL)
-            .cast::<DrmVmaOffsetManager>();
-        core::ptr::write_bytes(vma_mgr, 0, 1);
-        drm_vma_offset_manager_init(
-            vma_mgr,
-            DRM_FILE_PAGE_OFFSET_START,
-            DRM_FILE_PAGE_OFFSET_SIZE,
-        );
-        (*dev).vma_offset_manager = vma_mgr;
-
         let ret = drm_minor_alloc(dev, DRM_MINOR_PRIMARY);
         if ret != 0 {
             return ret;
@@ -450,6 +434,7 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
             return ret;
         }
 
+        (*dev).offsets = Some(alloc::boxed::Box::default());
         if ((*dev).driver_features & (1 << 0)) != 0 {
             crate::drm_gem_upstream::drm_gem_init(dev);
         }
@@ -566,11 +551,7 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
         {
             release(dev);
         }
-        if !(*dev).vma_offset_manager.is_null() {
-            drm_vma_offset_manager_destroy((*dev).vma_offset_manager);
-            kfree((*dev).vma_offset_manager.cast::<c_void>());
-            (*dev).vma_offset_manager = core::ptr::null_mut();
-        }
+        drop((*dev).offsets.take());
         if !(*dev).primary.is_null() {
             kfree((*dev).primary.cast::<c_void>());
             (*dev).primary = core::ptr::null_mut();
@@ -819,7 +800,7 @@ mod tests {
             assert!(!dev.is_null());
             assert!(!(*dev).primary.is_null());
             assert!(!(*dev).render.is_null());
-            assert!(!(*dev).vma_offset_manager.is_null());
+            assert!((*dev).offsets.is_some());
 
             let mut cleaned = 0u32;
             assert_eq!(

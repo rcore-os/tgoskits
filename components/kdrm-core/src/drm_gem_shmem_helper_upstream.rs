@@ -441,8 +441,7 @@ unsafe fn setup_shmem_object(
             (*gem).filp = backing.cast();
         }
 
-        let offset_res = crate::drm_gem_upstream::drm_gem_create_mmap_offset(gem);
-        if offset_res != 0 {
+        if let Err(offset_res) = crate::gem_mapping::mmap_offset(gem) {
             if !(*gem).filp.is_null() {
                 fput_file((*gem).filp.cast());
                 (*gem).filp = ptr::null_mut();
@@ -934,7 +933,7 @@ pub unsafe extern "C" fn drm_gem_shmem_purge_locked(shmem: *mut DrmGemShmemObjec
             drm_gem_shmem_put_pages_locked(shmem);
         }
         (*shmem).madv = DRM_GEM_SHMEM_PURGED;
-        crate::drm_gem_upstream::drm_gem_free_mmap_offset(gem);
+        crate::gem_mapping::drm_gem_free_mmap_offset(gem);
         if !(*gem).filp.is_null() {
             let inode = (*(*gem).filp).f_inode.cast::<drm_kapi::shmem::Inode>();
             shmem_truncate_range(inode, 0, -1);
@@ -1472,22 +1471,13 @@ mod tests {
     use drm_kapi::config::PAGE_SIZE;
 
     use super::*;
-    use crate::drm_vma_manager_types::DrmVmaOffsetManager;
 
     #[test]
     fn pin_pages_and_scatterlist_keep_independent_lifetimes() {
         // SAFETY: Test harness setup and teardown for GEM shmem lifecycle.
-        // Initializes zeroed `DrmVmaOffsetManager` and manages test device lifecycle.
         unsafe {
             let mut test_dev = crate::test_support::TestDrm::new(0);
-            let mut vma_mgr: Box<DrmVmaOffsetManager> = Box::new(core::mem::zeroed());
-            crate::drm_vma_manager_upstream::drm_vma_offset_manager_init(
-                &mut *vma_mgr,
-                0x1000,
-                0x10000,
-            );
-            test_dev.dev.vma_offset_manager = &mut *vma_mgr;
-
+            test_dev.dev.offsets = Some(Box::default());
             let shmem = drm_gem_shmem_create(test_dev.ptr(), 2 * PAGE_SIZE);
             assert!(!is_err(shmem));
             assert_eq!(drm_gem_shmem_pin_locked(shmem), 0);
@@ -1513,24 +1503,15 @@ mod tests {
             assert!((*shmem).pages.is_null());
 
             drm_gem_shmem_free(shmem);
-            crate::drm_vma_manager_upstream::drm_vma_offset_manager_destroy(&mut *vma_mgr);
         }
     }
 
     #[test]
     fn failed_dma_mapping_releases_the_temporary_sgt_and_page_pin() {
         // SAFETY: Tests failure unwinding when DMA mapping is not available.
-        // Initializes zeroed `DrmVmaOffsetManager` and manages test device lifecycle.
         unsafe {
             let mut test_dev = crate::test_support::TestDrm::new(0);
-            let mut vma_mgr: Box<DrmVmaOffsetManager> = Box::new(core::mem::zeroed());
-            crate::drm_vma_manager_upstream::drm_vma_offset_manager_init(
-                &mut *vma_mgr,
-                0x1000,
-                0x10000,
-            );
-            test_dev.dev.vma_offset_manager = &mut *vma_mgr;
-
+            test_dev.dev.offsets = Some(Box::default());
             let shmem = drm_gem_shmem_create(test_dev.ptr(), 2 * PAGE_SIZE);
             assert!(!is_err(shmem));
             let sgt = drm_gem_shmem_get_pages_sgt(shmem);
@@ -1540,7 +1521,6 @@ mod tests {
             assert!((*shmem).sgt.is_null());
 
             drm_gem_shmem_free(shmem);
-            crate::drm_vma_manager_upstream::drm_vma_offset_manager_destroy(&mut *vma_mgr);
         }
     }
 }

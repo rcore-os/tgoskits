@@ -3,30 +3,14 @@
 //
 // Generic Linux memory-region-independent records: `struct notifier_block`,
 // `struct shrinker` storage, x86_64 `pgprot_t`, `struct io_mapping`,
-// `struct resource`, and `drm_mm_node_allocated()`.
+// and `struct resource`.
 
 use core::ffi::{c_char, c_int, c_ulong, c_void};
-
-use crate::types::DrmMmNode;
 
 // `cachemode2protval()` is an exported x86 helper. `pgprot_noncached()` is
 // the x86 header macro selecting UC-minus (cache mode 2) on supported CPUs.
 unsafe extern "C" {
     fn cachemode2protval(cache_mode: i32) -> c_ulong;
-}
-
-const DRM_MM_NODE_ALLOCATED_BIT: u32 = 0;
-
-/// Source `drm_mm_node_allocated()` from include/drm/drm_mm.h.
-///
-/// # Safety
-/// `node` must be non-null, properly aligned, and point to a valid, initialized `DrmMmNode`
-/// that remains valid for reading throughout this function call.
-#[inline]
-pub unsafe fn drm_mm_node_allocated(node: *const DrmMmNode) -> bool {
-    // SAFETY: The caller ensures `node` is non-null, aligned, points to an initialized `DrmMmNode`,
-    // and is valid for read for the duration of this call.
-    unsafe { (*node).flags & (1 << DRM_MM_NODE_ALLOCATED_BIT) != 0 }
 }
 
 /// `struct notifier_block` from `include/linux/notifier.h`.

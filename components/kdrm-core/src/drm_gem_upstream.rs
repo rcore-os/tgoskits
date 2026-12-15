@@ -3,7 +3,7 @@
 //! Port of Linux `drivers/gpu/drm/drm_gem.c`.
 //!
 //! Graphics Execution Manager (GEM): object lifecycle (init/release/free),
-//! handles, names/flink, mmap offset allocation through `drm_vma_manager`,
+//! handles, names/flink, mmap offset allocation through `gem_mapping`,
 //! LRU management, and dma-resv locking helpers.
 
 use core::{
@@ -29,13 +29,12 @@ use crate::{
     drm_gem_types::{DrmGemLru, DrmGemObject},
     drm_mode_object_upstream::{idr_alloc, idr_find, idr_remove},
     drm_print_types::DrmPrinter,
-    drm_vma_manager_upstream::{drm_vma_offset_add, drm_vma_offset_remove},
+    gem_mapping::{drm_gem_free_mmap_offset, mmap_offset},
     uapi_drm_types::{DrmGemClose, DrmGemFlink, DrmGemOpen},
 };
 
 const ENOENT: i32 = 2;
 const PAGE_SIZE: usize = 4096;
-const PAGE_SHIFT: usize = 12;
 
 /// # Safety
 ///
@@ -97,7 +96,8 @@ pub unsafe extern "C" fn drm_gem_private_object_init(
         kref_init(core::ptr::addr_of_mut!((*obj).refcount));
         (*obj).handle_count = 0;
         (*obj).size = size;
-        (*obj).vma_node.driver_private = core::ptr::null_mut();
+        (*obj).mmap_page = core::sync::atomic::AtomicU64::new(0);
+        (*obj).driver_private = core::ptr::null_mut();
         init_list_head(core::ptr::addr_of_mut!((*obj).gpuva.list));
         mutex_init(core::ptr::addr_of_mut!((*obj).gpuva.lock));
         init_list_head(core::ptr::addr_of_mut!((*obj).lru_node));
@@ -301,13 +301,14 @@ pub unsafe extern "C" fn drm_gem_dumb_map_offset(
         return -ENOENT;
     }
     // SAFETY: `obj` was returned by the lookup above with a reference held, and it is checked non-null, so it is live for offset creation.
-    let ret = unsafe { drm_gem_create_mmap_offset(obj) };
-    if ret == 0 && !offset.is_null() {
-        // SAFETY: `offset` is non-null and writable; store the page-shifted VM start address.
-        unsafe {
-            *offset = (*obj).vma_node.vm_node.start << PAGE_SHIFT;
+    let ret = match unsafe { mmap_offset(obj) } {
+        Ok(start) => {
+            // SAFETY: The caller provides a writable result slot.
+            unsafe { *offset = start };
+            0
         }
-    }
+        Err(error) => error,
+    };
     // SAFETY: Releases the reference taken by `drm_gem_object_lookup` above; `obj` is non-null (checked) and is not used afterwards.
     unsafe { drm_gem_object_put(obj) };
     ret
@@ -388,78 +389,6 @@ pub unsafe extern "C" fn drm_gem_handle_create(
         mutex_lock(core::ptr::addr_of_mut!((*(*obj).dev).object_name_lock));
         drm_gem_handle_create_tail(file_priv, obj, handlep)
     }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_free_mmap_offset()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `obj` must point to a valid `DrmGemObject` whose `dev` field points to a live `DrmDevice`
-/// with initialized `vma_offset_manager`.
-pub unsafe extern "C" fn drm_gem_free_mmap_offset(obj: *mut DrmGemObject) {
-    if obj.is_null()
-        // SAFETY: Inspect `dev` field of `obj`.
-        || unsafe {
-            (*obj).dev.is_null()
-        }
-    {
-        return;
-    }
-
-    // SAFETY: `obj` is live per this function's `# Safety`, and `dev` was checked non-null by the guard above, so the manager field can be read.
-    let vma_mgr = unsafe { (*(*obj).dev).vma_offset_manager };
-    if !vma_mgr.is_null() {
-        // SAFETY: `vma_mgr` is non-null (checked above), and `vma_node` is the node that was added to that manager.
-        unsafe { drm_vma_offset_remove(vma_mgr, core::ptr::addr_of_mut!((*obj).vma_node)) };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_create_mmap_offset_size()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `obj` must point to a valid `DrmGemObject` whose `dev` points to a live `DrmDevice`
-/// with initialized `vma_offset_manager`.
-pub unsafe extern "C" fn drm_gem_create_mmap_offset_size(
-    obj: *mut DrmGemObject,
-    size: usize,
-) -> i32 {
-    if obj.is_null()
-        // SAFETY: Inspect `dev` field of `obj`.
-        || unsafe {
-            (*obj).dev.is_null()
-        }
-    {
-        return -EINVAL;
-    }
-
-    // SAFETY: `obj` is live per this function's `# Safety`, and `dev` was checked non-null by the guard above, so the manager field can be read.
-    let vma_mgr = unsafe { (*(*obj).dev).vma_offset_manager };
-    if vma_mgr.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `vma_mgr` and `obj->vma_node` are valid; add range to offset manager.
-    unsafe {
-        drm_vma_offset_add(
-            vma_mgr,
-            core::ptr::addr_of_mut!((*obj).vma_node),
-            (size / PAGE_SIZE) as c_ulong,
-        )
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_create_mmap_offset()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `obj` must point to a valid `DrmGemObject` whose `dev` points to a live `DrmDevice`
-/// with initialized `vma_offset_manager`.
-pub unsafe extern "C" fn drm_gem_create_mmap_offset(obj: *mut DrmGemObject) -> i32 {
-    if obj.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `obj` is checked non-null; read `size` and allocate mmap offset.
-    unsafe { drm_gem_create_mmap_offset_size(obj, (*obj).size) }
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_get_pages()
@@ -544,7 +473,7 @@ unsafe fn objects_lookup(
 ///
 /// # Safety
 /// The caller pins the open file and the GEM object throughout the check.
-pub unsafe fn has_gem_handle(file: *const DrmFile, object: *const DrmGemObject) -> bool {
+pub(crate) unsafe fn has_gem_handle(file: *const DrmFile, object: *const DrmGemObject) -> bool {
     // SAFETY: The file is pinned. The table lock excludes removal while
     // comparing pointers, and each live slot holds a reference to its object.
     unsafe { &(*file).gem_handles }.read(|slots| {
@@ -1182,7 +1111,7 @@ unsafe fn drm_gem_lru_remove_locked(obj: *mut DrmGemObject) {
         let lru = unsafe { (*obj).lru };
         // SAFETY: `lru` came from a linked object and is non-null; subtracting the object's page count undoes the earlier add under the same mutex.
         unsafe {
-            (*lru).count -= ((*obj).size >> PAGE_SHIFT) as i64;
+            (*lru).count -= ((*obj).size / PAGE_SIZE) as i64;
         }
         // SAFETY: `lru_node` is linked on the list that `lru` points to, and the caller holds the LRU lock, so unlinking it here is valid.
         unsafe { list_del_init(core::ptr::addr_of_mut!((*obj).lru_node)) };
@@ -1232,7 +1161,7 @@ pub unsafe extern "C" fn drm_gem_lru_move_tail_locked(lru: *mut DrmGemLru, obj: 
         if !(*obj).lru.is_null() {
             drm_gem_lru_remove_locked(obj);
         }
-        (*lru).count += ((*obj).size >> PAGE_SHIFT) as i64;
+        (*lru).count += ((*obj).size / PAGE_SIZE) as i64;
         list_add_tail(
             core::ptr::addr_of_mut!((*obj).lru_node),
             core::ptr::addr_of_mut!((*lru).list),
@@ -1300,11 +1229,11 @@ pub unsafe extern "C" fn drm_gem_lru_scan(
             // SAFETY: `s` is the caller-supplied shrink callback named in this function's `# Safety`; it is called with `obj`, which is no longer on the LRU list.
             if unsafe { s(obj, ticket) } {
                 // SAFETY: `obj` is the entry unlinked above and is still live, since the LRU lock is held and the shrink callback has not freed it.
-                freed += (unsafe { (*obj).size } >> PAGE_SHIFT) as c_ulong;
+                freed += (unsafe { (*obj).size } / PAGE_SIZE) as c_ulong;
             } else if !remaining.is_null() {
                 // SAFETY: `remaining` is non-null and writable; accumulate un-shrunk page count.
                 unsafe {
-                    *remaining += ((*obj).size >> PAGE_SHIFT) as c_ulong;
+                    *remaining += ((*obj).size / PAGE_SIZE) as c_ulong;
                 }
             }
         }
@@ -1432,9 +1361,18 @@ mod tests {
             assert!(has_gem_handle(file_priv2, obj));
 
             // 3. Mmap offset creation
-            assert_eq!(drm_gem_create_mmap_offset(obj), 0);
-            assert_ne!((*obj).vma_node.vm_node.start, 0);
+            let offset = mmap_offset(obj).unwrap();
+            assert_ne!(offset, 0);
+            assert_eq!(mmap_offset(obj), Ok(offset));
+            let pages = offset / PAGE_SIZE as u64;
+            let offsets = (*dev).offsets.as_ref().unwrap();
+            assert!(offsets.lookup(pages, 2).is_none());
+            let (pin, relative) = offsets.lookup(pages, 1).unwrap();
+            assert_eq!(pin.as_ptr(), obj);
+            assert_eq!(relative, 0);
             drm_gem_free_mmap_offset(obj);
+            assert!(offsets.lookup(pages, 1).is_none());
+            drop(pin);
 
             // 4. LRU management
             let mut lru: DrmGemLru = core::mem::zeroed();

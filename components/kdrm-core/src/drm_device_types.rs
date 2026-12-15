@@ -21,7 +21,7 @@ use drm_kapi::{
 use crate::{
     drm_auth_types::DrmMaster, drm_drv_types::DrmDriver, drm_fb_helper_types::DrmFbHelper,
     drm_file_types::DrmMinor, drm_mode_config_types::DrmModeConfig,
-    drm_vblank_types::DrmVblankCrtc, drm_vma_manager_types::DrmVmaOffsetManager,
+    drm_vblank_types::DrmVblankCrtc, gem_mapping::Offsets,
 };
 
 #[repr(C)]
@@ -75,7 +75,7 @@ pub struct DrmDevice {
     pub mode_config: DrmModeConfig,
     pub object_name_lock: Mutex,
     pub object_name_idr: Idr,
-    pub vma_offset_manager: *mut DrmVmaOffsetManager,
+    pub(crate) offsets: Option<alloc::boxed::Box<Offsets>>,
     pub vram_mm: *mut c_void,
     pub switch_power_state: SwitchPowerState,
     pub fb_helper: *mut DrmFbHelper,
@@ -154,7 +154,7 @@ const _: () = assert!(core::mem::offset_of!(DrmDevice, object_name_lock) == 1448
 const _: () = assert!(size_of::<Mutex>() == 24);
 const _: () = assert!(core::mem::offset_of!(DrmDevice, object_name_idr) == 1472);
 const _: () = assert!(size_of::<Idr>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmDevice, vma_offset_manager) == 1496);
+const _: () = assert!(core::mem::offset_of!(DrmDevice, offsets) == 1496);
 const _: () = assert!(core::mem::offset_of!(DrmDevice, vram_mm) == 1504);
 const _: () = assert!(core::mem::offset_of!(DrmDevice, switch_power_state) == 1512);
 const _: () = assert!(size_of::<SwitchPowerState>() == 4);

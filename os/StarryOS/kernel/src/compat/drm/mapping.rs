@@ -3,25 +3,20 @@
 //! Starry VMA lookup for GEM offsets owned by kdrm-core.
 
 use alloc::sync::Arc;
-use core::{mem::offset_of, ptr, sync::atomic::AtomicU32};
+use core::ptr::NonNull;
 
 use ax_memory_addr::{MemoryAddr, PhysAddrRange};
-use drm_kapi::{
-    config::PAGE_SIZE,
-    locks::{read_lock, read_unlock},
-};
+use drm_kapi::config::PAGE_SIZE;
 use kdrm_core::{
     drm_file_types::DrmFile,
     drm_gem_types::DrmGemObject,
-    drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put, has_gem_handle},
-    drm_vma_manager_upstream::drm_vma_offset_lookup_locked,
+    gem_mapping::{self, GemPin},
 };
 
 use super::{backend::gem, device};
 
 const NEG_EINVAL: i32 = -drm_kapi::config::EINVAL;
 const NEG_ENODEV: i32 = -drm_kapi::config::ENODEV;
-const NEG_EACCES: i32 = -drm_kapi::config::EACCES;
 
 /// A VMA pin for the exact GEM object and RDIF allocation backing a mapping.
 ///
@@ -31,7 +26,8 @@ const NEG_EACCES: i32 = -drm_kapi::config::EACCES;
 pub struct MmapLease {
     physical: PhysAddrRange,
     cached: bool,
-    gem: usize,
+    // Drop the pin while the device is still live.
+    _gem: GemPin,
     _device: Arc<device::DeviceOwner>,
 }
 
@@ -56,14 +52,6 @@ impl MmapLease {
     }
 }
 
-impl Drop for MmapLease {
-    fn drop(&mut self) {
-        // SAFETY: construction takes exactly one GEM reference and stores its
-        // address as usize; the reference remains live until this final put.
-        unsafe { drm_gem_object_put(self.gem as *mut DrmGemObject) };
-    }
-}
-
 /// Resolve a DRM-node mmap offset through kdrm-core's VMA offset manager.
 ///
 /// The returned range is offset-adjusted. The caller must retain the lease
@@ -75,111 +63,10 @@ impl Drop for MmapLease {
 /// `file` must be null or point to a live, properly aligned `DrmFile` that remains open
 /// and valid for the duration of this call.
 pub unsafe fn mmap(file: *mut DrmFile, offset: u64, length: u64) -> Result<MmapLease, i32> {
-    if file.is_null()
-        || length == 0
-        || !offset.is_multiple_of(PAGE_SIZE as u64)
-        || !length.is_multiple_of(PAGE_SIZE as u64)
-    {
-        return Err(NEG_EINVAL);
-    }
-    // SAFETY: `file` is verified non-null above and points to a live `DrmFile` per caller contract.
-    // `minor` and `dev` are checked for null before dereferencing, ensuring safe pointer traversal to `vma_offset_manager`.
-    let vma_manager = unsafe {
-        let minor = (*file).minor;
-        if minor.is_null() {
-            return Err(NEG_EINVAL);
-        }
-        let dev = (*minor).dev;
-        if dev.is_null() {
-            return Err(NEG_ENODEV);
-        }
-        (*dev).vma_offset_manager
-    };
-    if vma_manager.is_null() {
-        return Err(NEG_ENODEV);
-    }
-    let pages = usize::try_from(length / PAGE_SIZE as u64).map_err(|_| NEG_EINVAL)?;
-    let start_page = offset / PAGE_SIZE as u64;
-    start_page.checked_add(pages as u64).ok_or(NEG_EINVAL)?;
-
-    // SAFETY:
-    // - `vma_manager` is verified non-null and points to the live `DrmVmaOffsetManager` owned by `dev`.
-    // - `vm_lock` is acquired as a reader and released on all exit paths.
-    // - `drm_vma_offset_lookup_locked` searches nodes within `vma_manager` under `vm_lock`.
-    // - If found, `node` is embedded within `DrmGemObject` at `offset_of!(DrmGemObject, vma_node)`.
-    // - `kref_get_unless_zero` safely attempts to increment the refcount only if the object is still alive.
-    let (obj, node_start) = unsafe {
-        read_lock(ptr::addr_of_mut!((*vma_manager).vm_lock).cast::<AtomicU32>());
-        let node = drm_vma_offset_lookup_locked(vma_manager, start_page as _, pages as _);
-        if node.is_null() {
-            read_unlock(ptr::addr_of_mut!((*vma_manager).vm_lock).cast::<AtomicU32>());
-            return Err(NEG_EINVAL);
-        }
-        let obj = node
-            .cast::<u8>()
-            .wrapping_sub(offset_of!(DrmGemObject, vma_node))
-            .cast::<DrmGemObject>();
-        // The destructor may already have decremented the refcount to zero
-        // and be waiting to remove this node under the VMA write lock. Do not
-        // resurrect that object while holding the read lock.
-        if !drm_kapi::memory::kref_get_unless_zero(&(*obj).refcount) {
-            read_unlock(ptr::addr_of_mut!((*vma_manager).vm_lock).cast::<AtomicU32>());
-            return Err(NEG_EINVAL);
-        }
-        let start = (*node).vm_node.start;
-        read_unlock(ptr::addr_of_mut!((*vma_manager).vm_lock).cast::<AtomicU32>());
-        (obj, start)
-    };
-    // SAFETY: The open file and the lookup reference pin both objects.
-    if !unsafe { has_gem_handle(file, obj) } {
-        // SAFETY: `obj` holds the GEM reference acquired during lookup; release it on error.
-        unsafe { drm_gem_object_put(obj) };
-        return Err(NEG_EACCES);
-    }
-    // Imported DMA-BUFs are not map-offset objects in this driver; userspace
-    // maps the exporting DMA-BUF fd, whose owner can provide the right lease.
-    if gem::is_imported(obj) {
-        // SAFETY: `obj` holds the GEM reference acquired during lookup; release it on error.
-        unsafe { drm_gem_object_put(obj) };
-        return Err(NEG_EINVAL);
-    }
-    // SAFETY: `obj` is non-null and holds a live GEM reference acquired during lookup; `(*obj).size` is valid to read.
-    let (object_size, mapping) = unsafe { ((*obj).size, gem::cpu_mapping(obj)) };
-    let Some(mapping) = mapping else {
-        // SAFETY: `obj` holds the GEM reference acquired during lookup; release it on error.
-        unsafe { drm_gem_object_put(obj) };
-        return Err(NEG_ENODEV);
-    };
-    let relative_pages = start_page.checked_sub(node_start).ok_or_else(|| {
-        // SAFETY: Releases the GEM reference acquired during lookup on this error path.
-        unsafe { drm_gem_object_put(obj) };
-        NEG_EINVAL
-    })?;
-    let object_offset = usize::try_from(relative_pages)
-        .ok()
-        .and_then(|pages| pages.checked_mul(PAGE_SIZE))
-        .ok_or_else(|| {
-            // SAFETY: Releases the GEM reference acquired during lookup on this error path.
-            unsafe { drm_gem_object_put(obj) };
-            NEG_EINVAL
-        })?;
-    let request_len = usize::try_from(length).map_err(|_| {
-        // SAFETY: Releases the GEM reference acquired during lookup on this error path.
-        unsafe { drm_gem_object_put(obj) };
-        NEG_EINVAL
-    })?;
-    if object_offset
-        .checked_add(request_len)
-        .is_none_or(|end| end > object_size)
-        || object_offset
-            .checked_add(request_len)
-            .is_none_or(|end| end > mapping.physical.size())
-    {
-        // SAFETY: Releases the GEM reference acquired during lookup on this error path.
-        unsafe { drm_gem_object_put(obj) };
-        return Err(NEG_EINVAL);
-    }
-    lease_for_object(obj, mapping, object_offset, request_len)
+    let file = NonNull::new(file).ok_or(NEG_EINVAL)?;
+    // SAFETY: The caller holds the open DRM file for this lookup.
+    let (pin, relative) = unsafe { gem_mapping::lookup(file, offset, length) }?;
+    lease_for_object(pin, relative, length)
 }
 
 /// Resolve an exported DRM DMA-BUF mapping without a second synthetic GEM
@@ -195,65 +82,38 @@ pub unsafe fn mmap_gem_object(
     offset: u64,
     length: u64,
 ) -> Result<MmapLease, i32> {
-    if obj.is_null()
-        || length == 0
-        || !offset.is_multiple_of(PAGE_SIZE as u64)
-        || !length.is_multiple_of(PAGE_SIZE as u64)
-    {
+    let object = NonNull::new(obj).ok_or(NEG_EINVAL)?;
+    if !offset.is_multiple_of(PAGE_SIZE as u64) || !length.is_multiple_of(PAGE_SIZE as u64) {
         return Err(NEG_EINVAL);
     }
-    let relative = usize::try_from(offset).map_err(|_| NEG_EINVAL)?;
-    let length = usize::try_from(length).map_err(|_| NEG_EINVAL)?;
-    // SAFETY: The DMA-BUF file owns a GEM reference for the lifetime of this
-    // callback. Take our own pin before returning an independent VMA lease.
-    unsafe { drm_gem_object_get(obj) };
-    if gem::is_imported(obj) {
-        // SAFETY: Releases the newly acquired GEM reference on error.
-        unsafe { drm_gem_object_put(obj) };
-        return Err(NEG_EINVAL);
-    }
-    // SAFETY: `obj` has a live GEM reference acquired above.
-    let mapping = gem::cpu_mapping(obj);
-    let Some(mapping) = mapping else {
-        // SAFETY: Releases the newly acquired GEM reference on error.
-        unsafe { drm_gem_object_put(obj) };
-        return Err(NEG_ENODEV);
-    };
-    // SAFETY: `obj` remains pinned by the held GEM reference.
-    let size = unsafe { (*obj).size };
-    if relative
-        .checked_add(length)
-        .is_none_or(|end| end > size || end > mapping.physical.size())
-    {
-        // SAFETY: Releases the newly acquired GEM reference on error.
-        unsafe { drm_gem_object_put(obj) };
-        return Err(NEG_EINVAL);
-    }
-    lease_for_object(obj, mapping, relative, length)
+    // SAFETY: The exporting DMA-BUF file pins its object for this callback.
+    let pin = unsafe { GemPin::acquire(object) };
+    lease_for_object(pin, offset, length)
 }
 
-fn lease_for_object(
-    obj: *mut DrmGemObject,
-    mapping: gem::CpuMapping,
-    offset: usize,
-    length: usize,
-) -> Result<MmapLease, i32> {
-    let physical = mapping.physical;
-    let start = physical.start.checked_add(offset).ok_or_else(|| {
-        // SAFETY: Releases the held GEM reference on error.
-        unsafe { drm_gem_object_put(obj) };
-        NEG_EINVAL
-    })?;
-    let range = PhysAddrRange::from_start_size(start, length);
-    let Some(owner) = device::device() else {
-        // SAFETY: Releases the held GEM reference on error.
-        unsafe { drm_gem_object_put(obj) };
-        return Err(NEG_ENODEV);
-    };
+fn lease_for_object(pin: GemPin, offset: u64, length: u64) -> Result<MmapLease, i32> {
+    let obj = pin.as_ptr();
+    if length == 0 || gem::is_imported(obj) {
+        return Err(NEG_EINVAL);
+    }
+    let mapping = gem::cpu_mapping(obj).ok_or(NEG_ENODEV)?;
+    let offset = usize::try_from(offset).map_err(|_| NEG_EINVAL)?;
+    let length = usize::try_from(length).map_err(|_| NEG_EINVAL)?;
+    // SAFETY: The pin keeps the object's immutable size available.
+    let size = unsafe { (*obj).size };
+    let end = offset.checked_add(length).ok_or(NEG_EINVAL)?;
+    if end > size || end > mapping.physical.size() {
+        return Err(NEG_EINVAL);
+    }
+    let start = mapping
+        .physical
+        .start
+        .checked_add(offset)
+        .ok_or(NEG_EINVAL)?;
     Ok(MmapLease {
-        physical: range,
+        physical: PhysAddrRange::from_start_size(start, length),
         cached: mapping.cached,
-        gem: obj as usize,
-        _device: owner,
+        _gem: pin,
+        _device: device::device().ok_or(NEG_ENODEV)?,
     })
 }

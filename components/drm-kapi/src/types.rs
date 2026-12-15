@@ -267,28 +267,6 @@ pub struct WaitQueueHead {
 pub use crate::xarray::XArray;
 const _: [(); 16] = [(); core::mem::size_of::<XArray>()];
 
-// Linux v7.2.3 framework records embedded by value in DRM driver
-// objects. Their storage is kernel-owned; only their ABI size/alignment
-// is needed by this source file.
-#[repr(C, align(8))]
-pub struct DrmMmNode {
-    pub color: c_ulong,
-    pub start: u64,
-    pub size: u64,
-    pub mm: *mut DrmMm,
-    pub node_list: ListHead,
-    pub hole_stack: ListHead,
-    pub rb: RbNode,
-    pub rb_hole_size: RbNode,
-    pub rb_hole_addr: RbNode,
-    pub subtree_last: u64,
-    pub hole_size: u64,
-    pub subtree_max_hole: u64,
-    pub flags: c_ulong,
-}
-const _: [(); 168] = [(); core::mem::size_of::<DrmMmNode>()];
-const _: [(); 160] = [(); core::mem::offset_of!(DrmMmNode, flags)];
-
 #[repr(C, align(8))]
 pub struct IrqWork {
     pub node: IrqWorkNode,
@@ -339,18 +317,6 @@ pub struct RadixTreeRoot {
     pub rnode: *mut c_void,
 }
 const _: [(); 16] = [(); core::mem::size_of::<RadixTreeRoot>()];
-
-/// Source `struct drm_mm` from `include/drm/drm_mm.h`.
-#[repr(C)]
-pub struct DrmMm {
-    pub color_adjust: Option<unsafe extern "C" fn(*const DrmMmNode, c_ulong, *mut u64, *mut u64)>,
-    pub hole_stack: ListHead,
-    pub head_node: DrmMmNode,
-    pub interval_tree: RbRootCached,
-    pub holes_size: RbRootCached,
-    pub holes_addr: RbRoot,
-    pub scan_active: c_ulong,
-}
 
 #[repr(C)]
 pub struct Scatterlist {

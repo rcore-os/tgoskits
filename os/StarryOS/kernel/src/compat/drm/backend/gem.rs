@@ -205,13 +205,7 @@ unsafe fn private_from_object<'a>(obj: *mut DrmGemObject) -> Option<&'a ObjectPr
     }
     // SAFETY: Every caller must hold a live GEM object reference. The private
     // pointer is assigned before publication and cleared at final release.
-    unsafe {
-        (*obj)
-            .vma_node
-            .driver_private
-            .cast::<ObjectPrivate>()
-            .as_ref()
-    }
+    unsafe { (*obj).driver_private.cast::<ObjectPrivate>().as_ref() }
 }
 
 /// Driver hook for Linux shmem helper allocations. Those allocations are
@@ -276,7 +270,7 @@ unsafe fn allocate_gem_object(
     unsafe {
         (*private).state = spin::Mutex::new(state);
         (*obj).funcs = ptr::addr_of!(GEM_FUNCS.0) as *mut _;
-        (*obj).vma_node.driver_private = private.cast();
+        (*obj).driver_private = private.cast();
     }
     Ok(obj)
 }
@@ -842,7 +836,7 @@ pub(crate) unsafe extern "C" fn prime_import_sg_table(
             is_blob: false,
         });
         (*obj).funcs = ptr::addr_of!(GEM_FUNCS.0) as *mut _;
-        (*obj).vma_node.driver_private = private.cast();
+        (*obj).driver_private = private.cast();
     }
     obj
 }
@@ -1021,9 +1015,9 @@ unsafe extern "C" fn gem_free(obj: *mut DrmGemObject) {
         return;
     }
     // SAFETY: `obj` is non-null and being freed; reads `driver_private` pointer.
-    let private_ptr = unsafe { (*obj).vma_node.driver_private.cast::<ObjectPrivate>() };
+    let private_ptr = unsafe { (*obj).driver_private.cast::<ObjectPrivate>() };
     // SAFETY: Clear `driver_private` before teardown to avoid dangling references.
-    unsafe { (*obj).vma_node.driver_private = ptr::null_mut() };
+    unsafe { (*obj).driver_private = ptr::null_mut() };
     if !private_ptr.is_null() {
         // SAFETY: Metadata has a unique owner in `driver_private` and final
         // GEM release guarantees no callback still holds it.

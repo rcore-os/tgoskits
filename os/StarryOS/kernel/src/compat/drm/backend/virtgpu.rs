@@ -27,8 +27,8 @@ use kdrm_core::{
     drm_file_types::DrmFile,
     drm_gem_types::DrmGemObject,
     drm_gem_upstream::{
-        drm_gem_create_mmap_offset, drm_gem_handle_create, drm_gem_handle_delete,
-        drm_gem_object_get, drm_gem_object_lookup, drm_gem_object_put,
+        drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_get, drm_gem_object_lookup,
+        drm_gem_object_put,
     },
     drm_syncobj_upstream::{
         DrmSyncobj, drm_syncobj_find, drm_syncobj_find_fence, drm_syncobj_put,
@@ -871,18 +871,13 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_map(
         return NEG_EOPNOTSUPP;
     }
     // SAFETY: `obj` was validated non-null and points to a valid GEM object.
-    let ret = unsafe { drm_gem_create_mmap_offset(obj) };
-    if ret == 0 {
-        // SAFETY: On success, `obj->vma_node.vm_node` contains initialized offset fields.
-        request.offset = unsafe { (*obj).vma_node.vm_node.start as u64 }
-            .checked_shl(PAGE_SIZE.trailing_zeros())
-            .unwrap_or(0);
-    }
-    // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
+    let result = unsafe { kdrm_core::gem_mapping::mmap_offset(obj) };
+    // SAFETY: Balance the reference acquired via `drm_gem_object_lookup`.
     unsafe { drm_gem_object_put(obj) };
-    if ret != 0 {
-        return ret;
-    }
+    request.offset = match result {
+        Ok(offset) => offset,
+        Err(error) => return error,
+    };
     // SAFETY: `data` was validated non-null and points to a writable `DrmVirtgpuMap` buffer.
     unsafe { *data.cast::<DrmVirtgpuMap>() = request };
     0

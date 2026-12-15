@@ -10,8 +10,7 @@ use drm_kapi::types::{File, Kref, ListHead, Mutex, SgTable};
 
 use crate::{
     dma_resv_types::DmaResv, drm_device_types::DrmDevice, drm_file_types::DrmFile,
-    drm_print_types::DrmPrinter, drm_vma_manager_types::DrmVmaOffsetNode,
-    iosys_map_types::IosysMap,
+    drm_print_types::DrmPrinter, iosys_map_types::IosysMap,
 };
 
 #[repr(C)]
@@ -51,7 +50,8 @@ pub struct DrmGemObject {
     pub handle_count: u32,
     pub dev: *mut DrmDevice,
     pub filp: *mut File,
-    pub vma_node: DrmVmaOffsetNode,
+    pub(crate) mmap_page: core::sync::atomic::AtomicU64,
+    pub driver_private: *mut c_void,
     pub size: usize,
     pub name: i32,
     pub dma_buf: *mut c_void,

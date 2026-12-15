@@ -23,7 +23,6 @@ pub mod dma_fence_array;
 pub mod dma_fence_chain;
 pub mod dma_fence_unwrap;
 pub mod dma_resv;
-pub mod drm_mm;
 pub mod fields;
 pub mod gem_memory;
 pub mod i2c;

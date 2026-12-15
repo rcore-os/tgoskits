@@ -58,8 +58,8 @@ pub mod drm_property_types;
 pub mod drm_rect_types;
 pub mod drm_vblank_types;
 pub mod drm_vblank_work_types;
-pub mod drm_vma_manager_types;
 pub mod fb_types;
+pub mod gem_mapping;
 mod handles;
 pub mod hdmi_types;
 pub mod iosys_map_types;
@@ -114,7 +114,6 @@ pub mod drm_syncobj_upstream;
 pub mod drm_vblank_helper_upstream;
 pub mod drm_vblank_upstream;
 pub mod drm_vblank_work_upstream;
-pub mod drm_vma_manager_upstream;
 
 /// Linux 7.2.3 renamed drm_atomic_state to drm_atomic_commit.
 pub use drm_atomic_types::DrmAtomicCommit as DrmAtomicState;
