@@ -23,10 +23,6 @@ pub struct DrmDriver {
     pub master_set: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile, bool)>,
     pub master_drop: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile)>,
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmMinor)>,
-    pub prime_handle_to_fd:
-        Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile, u32, u32, *mut i32) -> i32>,
-    pub prime_fd_to_handle:
-        Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile, i32, *mut u32) -> i32>,
     pub gem_prime_import:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut c_void) -> *mut DrmGemObject>,
     pub gem_prime_import_segments: Option<

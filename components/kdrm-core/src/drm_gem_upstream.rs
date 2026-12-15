@@ -26,10 +26,10 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_dma_buf_upstream::dma_buf_put,
     drm_file_types::DrmFile,
+    drm_file_upstream::OpenFile,
     drm_gem_types::{DrmGemLru, DrmGemObject},
     drm_print_types::DrmPrinter,
-    gem_mapping::{drm_gem_free_mmap_offset, mmap_offset},
-    uapi_drm_types::{DrmGemClose, DrmGemFlink, DrmGemOpen},
+    gem_mapping::{GemPin, drm_gem_free_mmap_offset, mmap_offset},
 };
 
 const ENOENT: i32 = 2;
@@ -579,58 +579,25 @@ pub unsafe extern "C" fn drm_gem_dma_resv_wait(
     0
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_close_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must point to a valid, live `DrmDevice`.
-/// - `data` must point to a valid, readable `DrmGemClose` ioctl payload.
-/// - `file_priv` must point to an open `DrmFile`.
-pub unsafe extern "C" fn drm_gem_close_ioctl(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    let args = data.cast::<DrmGemClose>();
-    if args.is_null() || file_priv.is_null() {
-        return -EINVAL;
+impl OpenFile {
+    /// Remove this file's handle, leaving other handles and VMAs intact.
+    pub fn close_handle(&self, handle: u32) -> Result<(), i32> {
+        // SAFETY: The file stays alive through the final driver callback.
+        let status = unsafe { drm_gem_handle_delete(self.as_ptr(), handle) };
+        if status == 0 { Ok(()) } else { Err(status) }
     }
-    // SAFETY: `args` and `file_priv` are checked non-null; delete the GEM handle.
-    unsafe { drm_gem_handle_delete(file_priv, (*args).handle) }
-}
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_flink_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must point to a valid, live `DrmDevice`.
-/// - `data` must point to a valid, readable and writable `DrmGemFlink` ioctl payload.
-/// - `file_priv` must point to an open `DrmFile`.
-pub unsafe extern "C" fn drm_gem_flink_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    let args = data.cast::<DrmGemFlink>();
-    if dev.is_null() || data.is_null() || file_priv.is_null() {
-        return -EINVAL;
+    /// Publish a shareable name while at least one handle still exists.
+    pub fn flink(&self, handle: u32) -> Result<u32, i32> {
+        let pin = GemPin::lookup(self, handle).ok_or(-ENOENT)?;
+        // SAFETY: The file retains the device and pin retains the object.
+        unsafe { flink_name(pin.as_ptr()) }
     }
-    // SAFETY: Look up GEM object by handle, assign or read flink name under `object_name_lock`, and drop reference.
-    unsafe {
-        let obj = drm_gem_object_lookup(file_priv, (*args).handle);
-        if obj.is_null() {
-            return -ENOENT;
-        }
 
-        let ret = flink_name(obj);
-        drm_gem_object_put(obj);
-        match ret {
-            Ok(name) => {
-                (*args).name = name;
-                0
-            }
-            Err(error) => error,
-        }
+    /// Import a device-local name into this file's handle table.
+    pub fn open_name(&self, name: u32) -> Result<(u32, u64), i32> {
+        // SAFETY: The session pins both the file and its device.
+        unsafe { open_name(self.as_ptr(), name) }
     }
 }
 
@@ -659,55 +626,27 @@ unsafe fn flink_name(obj: *mut DrmGemObject) -> Result<u32, i32> {
     }
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_open_ioctl()
-#[unsafe(no_mangle)]
 /// # Safety
-///
-/// - `dev` must point to a valid, live `DrmDevice`.
-/// - `data` must point to a valid, readable and writable `DrmGemOpen` ioctl payload.
-/// - `file_priv` must point to an open `DrmFile`.
-pub unsafe extern "C" fn drm_gem_open_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    let args = data.cast::<DrmGemOpen>();
-    if dev.is_null() || data.is_null() || file_priv.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: Look up GEM object by global name under `object_name_lock`, create handle for `file_priv`, and drop reference.
+/// The caller must keep the file, minor and device alive.
+unsafe fn open_name(file: *mut DrmFile, name: u32) -> Result<(u32, u64), i32> {
+    // SAFETY: The registry lock protects lookup until handle creation takes
+    // its own reference and releases the lock. The pin covers driver callbacks.
     unsafe {
-        mutex_lock(core::ptr::addr_of_mut!((*dev).object_name_lock));
-        let obj = (*dev).object_names.get((*args).name);
-        if obj.is_null() {
-            mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock));
-            return -ENOENT;
+        let dev = (*(*file).minor).dev;
+        let lock = &raw mut (*dev).object_name_lock;
+        mutex_lock(lock);
+        let Some(object) = NonNull::new((*dev).object_names.get(name)) else {
+            mutex_unlock(lock);
+            return Err(-ENOENT);
+        };
+        let pin = GemPin::acquire(object);
+        let mut handle = 0;
+        let status = drm_gem_handle_create_tail(file, pin.as_ptr(), &mut handle);
+        if status != 0 {
+            return Err(status);
         }
-        drm_gem_object_get(obj);
-        // Transfer the name lock into handle creation so the last CLOSE
-        // cannot retire the name before this handle takes its reference.
-        let ret = drm_gem_handle_create_tail(file_priv, obj, &raw mut (*args).handle);
-        if ret == 0 {
-            (*args).size = (*obj).size as u64;
-        }
-        drm_gem_object_put(obj);
-        ret
+        Ok((handle, (*pin.as_ptr()).size as u64))
     }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_change_handle_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must point to a valid, live `DrmDevice`.
-/// - `data` must point to a valid, readable `DrmGemChangeHandle` ioctl payload.
-/// - `file_priv` must point to an open `DrmFile`.
-pub unsafe extern "C" fn drm_gem_change_handle_ioctl(
-    _dev: *mut DrmDevice,
-    _data: *mut c_void,
-    _file_priv: *mut DrmFile,
-) -> i32 {
-    -EOPNOTSUPP
 }
 
 /// # Safety
@@ -1342,25 +1281,12 @@ mod tests {
             drm_gem_object_put(looked_up);
 
             // 2. Flink and open by name
-            let mut flink_args = DrmGemFlink { handle, name: 0 };
-            assert_eq!(
-                drm_gem_flink_ioctl(dev, &mut flink_args as *mut _ as *mut _, file_priv),
-                0
-            );
-            assert_ne!(flink_args.name, 0);
-
+            let name = flink_name(obj).unwrap();
+            assert_ne!(name, 0);
             let file_priv2 = drm_file_alloc((*dev).primary);
-            let mut open_args = DrmGemOpen {
-                name: flink_args.name,
-                handle: 0,
-                size: 0,
-            };
-            assert_eq!(
-                drm_gem_open_ioctl(dev, &mut open_args as *mut _ as *mut _, file_priv2),
-                0
-            );
-            assert_ne!(open_args.handle, 0);
-            assert_eq!(open_args.size, 4096);
+            let (opened, size) = open_name(file_priv2, name).unwrap();
+            assert_ne!(opened, 0);
+            assert_eq!(size, 4096);
             assert_eq!((*obj).handle_count, 2);
             assert!(has_gem_handle(file_priv2, obj));
 
@@ -1386,13 +1312,13 @@ mod tests {
             // Closing one alias leaves the other handle's mapping permission intact.
             let mut alias = 0;
             assert_eq!(drm_gem_handle_create(file_priv2, obj, &mut alias), 0);
-            assert_ne!(alias, open_args.handle);
+            assert_ne!(alias, opened);
             assert_eq!(drm_gem_handle_delete(file_priv2, alias), 0);
             let (pin, relative) = crate::gem_mapping::lookup(file, offset, page).unwrap();
             assert_eq!(relative, 0);
 
             // Losing the last handle blocks new mappings but preserves old pins.
-            assert_eq!(drm_gem_handle_delete(file_priv2, open_args.handle), 0);
+            assert_eq!(drm_gem_handle_delete(file_priv2, opened), 0);
             assert!(matches!(
                 crate::gem_mapping::lookup(file, offset, page),
                 Err(err) if err == -drm_kapi::config::EACCES
@@ -1407,6 +1333,7 @@ mod tests {
             // FLINK looked up the object before the last CLOSE. The pin
             // retains storage but no longer confers the right to publish it.
             assert_eq!(flink_name(pin.as_ptr()), Err(-ENOENT));
+            assert_eq!(open_name(file_priv2, name), Err(-ENOENT));
             assert_eq!((*obj).name, 0);
             assert_eq!((*obj).handle_count, 0);
             assert_eq!(pin.as_ptr(), obj);

@@ -20,7 +20,6 @@ use kdrm_core::{
         drm_mode_addfb_ioctl, drm_mode_addfb2_ioctl, drm_mode_closefb_ioctl,
         drm_mode_dirtyfb_ioctl, drm_mode_getfb, drm_mode_getfb2_ioctl, drm_mode_rmfb_ioctl,
     },
-    drm_gem_upstream::{drm_gem_close_ioctl, drm_gem_flink_ioctl, drm_gem_open_ioctl},
     drm_lease_upstream::{
         drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl, drm_mode_revoke_lease_ioctl,
     },
@@ -32,7 +31,6 @@ use kdrm_core::{
         drm_mode_cursor_ioctl, drm_mode_cursor2_ioctl, drm_mode_getplane, drm_mode_getplane_res,
         drm_mode_page_flip_ioctl, drm_mode_setplane,
     },
-    drm_prime_upstream::{drm_prime_fd_to_handle_ioctl, drm_prime_handle_to_fd_ioctl},
     drm_property_upstream::{
         drm_mode_createblob_ioctl, drm_mode_destroyblob_ioctl, drm_mode_getblob_ioctl,
         drm_mode_getproperty_ioctl,
@@ -67,6 +65,7 @@ pub(super) enum Handler {
     Invalid,
     Syncobj,
     VirtGpu,
+    Gem,
     Registered(Callback),
 }
 
@@ -196,25 +195,17 @@ const REQUESTS: &[Request] = &[
         Handler::Noop,
         DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY,
     ),
-    registered(DRM_IOCTL_GEM_CLOSE, drm_gem_close_ioctl, DRM_RENDER_ALLOW),
-    registered(DRM_IOCTL_GEM_FLINK, drm_gem_flink_ioctl, DRM_AUTH),
-    registered(DRM_IOCTL_GEM_OPEN, drm_gem_open_ioctl, DRM_AUTH),
+    request(DRM_IOCTL_GEM_CLOSE, Handler::Gem, DRM_RENDER_ALLOW),
+    request(DRM_IOCTL_GEM_FLINK, Handler::Gem, DRM_AUTH),
+    request(DRM_IOCTL_GEM_OPEN, Handler::Gem, DRM_AUTH),
     request(
         DRM_IOCTL_GEM_CHANGE_HANDLE,
         Handler::Invalid,
         DRM_RENDER_ALLOW,
     ),
     registered(DRM_IOCTL_MODE_GETRESOURCES, drm_mode_getresources, 0),
-    registered(
-        DRM_IOCTL_PRIME_HANDLE_TO_FD,
-        drm_prime_handle_to_fd_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_PRIME_FD_TO_HANDLE,
-        drm_prime_fd_to_handle_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
+    request(DRM_IOCTL_PRIME_HANDLE_TO_FD, Handler::Gem, DRM_RENDER_ALLOW),
+    request(DRM_IOCTL_PRIME_FD_TO_HANDLE, Handler::Gem, DRM_RENDER_ALLOW),
     request(
         DRM_IOCTL_SET_CLIENT_NAME,
         Handler::SetClientName,

@@ -22,19 +22,17 @@ use crate::{
     dma_resv_types::DmaResv,
     drm_device_types::DrmDevice,
     drm_dma_buf_upstream::{
-        dma_buf_attach, dma_buf_detach, dma_buf_export, dma_buf_get,
-        dma_buf_map_attachment_unlocked, dma_buf_put, dma_buf_unmap_attachment_unlocked,
-        get_dma_buf,
+        BufferRef, dma_buf_attach, dma_buf_detach, dma_buf_export, dma_buf_map_attachment_unlocked,
+        dma_buf_put, dma_buf_unmap_attachment_unlocked, get_dma_buf,
     },
     drm_file_types::DrmFile,
+    drm_file_upstream::OpenFile,
     drm_gem_types::DrmGemObject,
+    gem_mapping::GemPin,
     iosys_map_types::IosysMap,
-    uapi_drm_types::DrmPrimeHandle,
 };
 
 const ENOENT: i32 = 2;
-const DRM_CLOEXEC: u32 = 0x80000;
-const DRM_RDWR: u32 = 0x2;
 
 /// Immutable bus addresses in the importing device's DMA domain. The exporter
 /// retains the backing while the attachment owns the mapping.
@@ -186,28 +184,29 @@ pub unsafe extern "C" fn drm_gem_dmabuf_release(dma_buf: *mut DmaBuf) {
     };
 }
 
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_fd_to_handle()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` and `file_priv` must be live and associated. `handle` must be non-null and point to writable
-/// `u32` memory. Must be called from task context without holding `file_priv.prime.lock` or `dev.object_name_lock`.
-pub unsafe extern "C" fn drm_gem_prime_fd_to_handle(
-    dev: *mut DrmDevice,
-    file_priv: *mut DrmFile,
-    prime_fd: i32,
-    handle: *mut u32,
-) -> i32 {
-    // SAFETY: The fd lookup acquires a file reference, released after unlocking.
-    let buffer = unsafe { dma_buf_get(prime_fd) };
-    if is_err(buffer) {
-        return buffer as isize as i32;
+impl OpenFile {
+    /// Return the per-file handle for a DMA-BUF descriptor.
+    pub fn import_prime(&self, fd: i32) -> Result<u32, i32> {
+        let owner = BufferRef::from_fd(fd)?;
+        // SAFETY: The session pins the file and the descriptor lookup pins the buffer.
+        unsafe { import_buffer(self.as_ptr(), &owner) }
     }
-    let Some(buffer) = NonNull::new(buffer) else {
-        return -EINVAL;
-    };
+
+    /// Export one GEM handle to a fresh descriptor in the current process.
+    pub fn export_prime(&self, handle: u32, flags: u32) -> Result<i32, i32> {
+        // SAFETY: The session retains its device until descriptor publication.
+        unsafe { export_fd(self.as_ptr(), handle, flags) }
+    }
+}
+
+/// # Safety
+/// The file must be open for the duration of the import.
+unsafe fn import_buffer(file_priv: *mut DrmFile, owner: &BufferRef) -> Result<u32, i32> {
+    let buffer = owner.buffer();
     // SAFETY: The caller pins the file and its device. The PRIME mutex
     // serializes imports of the same buffer until the new handle is visible.
-    let result = unsafe {
+    unsafe {
+        let dev = (*(*file_priv).minor).dev;
         (*file_priv).prime.with_locked(|entries| {
             if let Some(id) = entries.handle(buffer) {
                 return Ok(id);
@@ -246,250 +245,77 @@ pub unsafe extern "C" fn drm_gem_prime_fd_to_handle(
             entries.insert(id, buffer);
             Ok(id)
         })
-    };
-    // SAFETY: This balances the fd lookup, independently of the cache entry.
-    unsafe { dma_buf_put(buffer.as_ptr()) };
-    match result {
-        Ok(id) => {
-            // SAFETY: The caller provided writable output storage.
-            unsafe { *handle = id };
-            0
-        }
-        Err(err) => err,
     }
 }
 
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_fd_to_handle_ioctl()
-#[unsafe(no_mangle)]
 /// # Safety
-/// If `dev`, `file_priv`, or `data` is null, returns `-EINVAL`. Otherwise, `dev` and `file_priv`
-/// must be live and associated, and `data` must point to an initialized, kernel-owned `DrmPrimeHandle`.
-pub unsafe extern "C" fn drm_prime_fd_to_handle_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    let args = data.cast::<DrmPrimeHandle>();
-    if dev.is_null() || file_priv.is_null() || args.is_null() {
-        return -EINVAL;
+/// The file must be open through publication of the new descriptor.
+unsafe fn export_fd(file: *mut DrmFile, handle: u32, flags: u32) -> Result<i32, i32> {
+    use crate::uapi_drm_consts::{DRM_CLOEXEC, DRM_RDWR};
+    if flags & !(DRM_CLOEXEC | DRM_RDWR) != 0 {
+        return Err(-EINVAL);
     }
-    if let Some(driver) = unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        (*dev).driver.as_ref()
-    } && let Some(fd2p) = driver.prime_fd_to_handle
-    {
-        // SAFETY: Invoking driver-specific `fd2p` hook with validated pointers and in-kernel `args.handle`.
-        return unsafe {
-            fd2p(
-                dev,
-                file_priv,
-                (*args).fd,
-                core::ptr::addr_of_mut!((*args).handle),
-            )
-        };
-    }
-    // SAFETY: Forwarding to standard `drm_gem_prime_fd_to_handle` with validated pointers and `args.handle`.
-    unsafe {
-        drm_gem_prime_fd_to_handle(
-            dev,
-            file_priv,
-            (*args).fd,
-            core::ptr::addr_of_mut!((*args).handle),
-        )
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c export_and_register_object()
-/// Export a GEM object to a DMA-BUF and register it in the file's prime tables.
-///
-/// # Safety
-/// `_dev` and `obj` must be live, properly aligned pointers. `obj` must have a non-zero
-/// handle count and initialized funcs. `flags` must contain valid export flags.
-unsafe fn export_and_register_object(
-    _dev: *mut DrmDevice,
-    obj: *mut DrmGemObject,
-    flags: u32,
-) -> *mut DmaBuf {
-    if unsafe {
-        // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-        (*obj).handle_count
-    } == 0
-    {
-        return (-ENOENT as isize) as *mut DmaBuf;
-    }
-    let dmabuf = if let Some(funcs) = unsafe {
-        // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-        (*obj).funcs.as_ref()
-    } {
-        if let Some(export) = funcs.export {
-            unsafe {
-                // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-                export(obj, flags as i32)
-            }
-            .cast::<DmaBuf>()
-        } else {
-            unsafe {
-                // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-                drm_gem_prime_export(obj, flags as i32)
-            }
-        }
-    } else {
-        unsafe {
-            // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-            drm_gem_prime_export(obj, flags as i32)
-        }
-    };
-    if dmabuf.is_null() || is_err(dmabuf) {
-        return dmabuf;
-    }
-    // SAFETY: Caching the exported `dmabuf` on `obj.dma_buf`.
-    unsafe {
-        (*obj).dma_buf = dmabuf.cast();
-    }
-    unsafe {
-        // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-        get_dma_buf((*obj).dma_buf.cast())
-    };
-    dmabuf
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_handle_to_dmabuf()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` and `file_priv` must be live and associated. Call from blockable task context
-/// without holding `file_priv.prime.lock` or `dev.object_name_lock`. A successful result
-/// returns a referenced `DmaBuf`.
-pub unsafe extern "C" fn drm_gem_prime_handle_to_dmabuf(
-    dev: *mut DrmDevice,
-    file_priv: *mut DrmFile,
-    handle: u32,
-    flags: u32,
-) -> *mut DmaBuf {
-    // SAFETY: The caller retains the file and device. Lookup takes an
-    // independent object reference before releasing the GEM slot lock.
-    unsafe {
-        (*file_priv).prime.with_locked(|entries| {
-            let obj = crate::drm_gem_upstream::drm_gem_object_lookup(file_priv, handle);
-            if obj.is_null() {
-                return drm_kapi::config::err_ptr(-ENOENT);
-            }
-            let result = if let Some(cached) = entries.buffer(handle) {
-                get_dma_buf(cached.as_ptr());
-                cached.as_ptr()
-            } else if let Err(err) = entries.reserve() {
-                drm_kapi::config::err_ptr(err)
-            } else {
-                let name_lock = &raw mut (*dev).object_name_lock;
-                mutex_lock(name_lock);
-                let buffer = if let Some(attachment) =
-                    (*obj).import_attach.cast::<DmaBufAttachment>().as_ref()
-                {
-                    get_dma_buf(attachment.dmabuf);
-                    attachment.dmabuf
-                } else if !(*obj).dma_buf.is_null() {
-                    get_dma_buf((*obj).dma_buf.cast());
-                    (*obj).dma_buf.cast()
-                } else {
-                    export_and_register_object(dev, obj, flags)
-                };
-                mutex_unlock(name_lock);
-                if buffer.is_null() {
-                    drm_kapi::config::err_ptr(-ENOMEM)
-                } else {
-                    if !is_err(buffer) {
-                        entries.insert(handle, NonNull::new_unchecked(buffer));
-                    }
-                    buffer
-                }
-            };
-            crate::drm_gem_upstream::drm_gem_object_put(obj);
-            result
-        })
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_handle_to_fd()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` and `file_priv` must be live and associated. If non-null, `prime_fd` must point to writable
-/// `i32` memory. Must be called from task context with a valid file descriptor table.
-pub unsafe extern "C" fn drm_gem_prime_handle_to_fd(
-    dev: *mut DrmDevice,
-    file_priv: *mut DrmFile,
-    handle: u32,
-    flags: u32,
-    prime_fd: *mut i32,
-) -> i32 {
-    let slot = match reserve_fd(flags as i32) {
-        Ok(slot) => slot,
-        Err(error) => return error,
-    };
-    let dmabuf = unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        drm_gem_prime_handle_to_dmabuf(dev, file_priv, handle, flags)
-    };
-    if is_err(dmabuf) {
-        return dmabuf as isize as i32;
-    }
+    let slot = reserve_fd(flags as i32)?;
+    // SAFETY: The file retains its device and protects the identity cache.
+    let buffer = unsafe { export_buffer(file, handle, flags) }?;
     let fd = slot.fd();
-    // SAFETY: A successful export transfers one live DMA-BUF file reference.
-    unsafe { slot.install((*dmabuf).file) };
-    if !prime_fd.is_null() {
-        // SAFETY: `prime_fd` is non-null and caller guarantees writable `i32`; writing `fd`.
-        unsafe {
-            *prime_fd = fd;
-        }
-    }
-    0
+    // SAFETY: The reserved descriptor takes the owned file reference.
+    unsafe { slot.install(buffer.into_file()) };
+    Ok(fd)
 }
 
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_handle_to_fd_ioctl()
-#[unsafe(no_mangle)]
 /// # Safety
-/// If `dev`, `file_priv`, or `data` is null, returns `-EINVAL`. Otherwise `dev` and `file_priv`
-/// must be live and associated, and `data` must point to a kernel-copied, writable `DrmPrimeHandle`.
-pub unsafe extern "C" fn drm_prime_handle_to_fd_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    let args = data.cast::<DrmPrimeHandle>();
-    if dev.is_null() || file_priv.is_null() || args.is_null() {
-        return -EINVAL;
-    }
-    if (unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        (*args).flags
-    } & !(DRM_CLOEXEC | DRM_RDWR))
-        != 0
-    {
-        return -EINVAL;
-    }
-    if let Some(driver) = unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        (*dev).driver.as_ref()
-    } && let Some(p2fd) = driver.prime_handle_to_fd
-    {
-        // SAFETY: Calling driver-specific `p2fd` hook with validated pointers and in-kernel `args.fd` out-pointer.
-        return unsafe {
-            p2fd(
-                dev,
-                file_priv,
-                (*args).handle,
-                (*args).flags,
-                core::ptr::addr_of_mut!((*args).fd),
-            )
-        };
-    }
-    // SAFETY: Calling default `drm_gem_prime_handle_to_fd` with validated pointers and in-kernel `args.fd`.
+/// The caller pins the object and holds its device's object name lock.
+unsafe fn share_object(obj: *mut DrmGemObject, flags: u32) -> Result<BufferRef, i32> {
+    // SAFETY: The name lock serializes export with removal of the last
+    // handle. Existing imports and exports already hold a buffer reference.
     unsafe {
-        drm_gem_prime_handle_to_fd(
-            dev,
-            file_priv,
-            (*args).handle,
-            (*args).flags,
-            core::ptr::addr_of_mut!((*args).fd),
-        )
+        if (*obj).handle_count == 0 {
+            return Err(-ENOENT);
+        }
+        let buffer =
+            if let Some(attachment) = (*obj).import_attach.cast::<DmaBufAttachment>().as_ref() {
+                attachment.dmabuf
+            } else if !(*obj).dma_buf.is_null() {
+                (*obj).dma_buf.cast()
+            } else {
+                let raw = match (*obj).funcs.as_ref().and_then(|ops| ops.export) {
+                    Some(export) => export(obj, flags as i32).cast::<DmaBuf>(),
+                    None => drm_gem_prime_export(obj, flags as i32),
+                };
+                if is_err(raw) {
+                    return Err(drm_kapi::config::ptr_err(raw));
+                }
+                // The object keeps the export's initial file reference.
+                (*obj).dma_buf = raw.cast();
+                raw
+            };
+        Ok(BufferRef::retain(NonNull::new(buffer).ok_or(-ENOMEM)?))
+    }
+}
+
+/// # Safety
+/// The caller must keep the file and its parent device live.
+unsafe fn export_buffer(file: *mut DrmFile, handle: u32, flags: u32) -> Result<BufferRef, i32> {
+    // SAFETY: Lookup returns an owned reference. The cache lock serializes
+    // handle deletion and keeps cache hits live while the file is retained.
+    unsafe {
+        (*file).prime.with_locked(|entries| {
+            let obj = NonNull::new(crate::drm_gem_upstream::drm_gem_object_lookup(file, handle))
+                .ok_or(-ENOENT)?;
+            let pin = GemPin::from_owned(obj);
+            if let Some(buffer) = entries.buffer(handle) {
+                return Ok(BufferRef::retain(buffer));
+            }
+            entries.reserve()?;
+            let lock = &raw mut (*(*pin.as_ptr()).dev).object_name_lock;
+            mutex_lock(lock);
+            let result = share_object(pin.as_ptr(), flags);
+            mutex_unlock(lock);
+            let owner = result?;
+            entries.insert(handle, owner.buffer());
+            Ok(owner)
+        })
     }
 }
 
@@ -787,64 +613,23 @@ mod tests {
             assert_eq!(drm_gem_handle_create(file_priv, obj, &mut orig_handle), 0);
             assert_ne!(orig_handle, 0);
 
-            let mut args = DrmPrimeHandle {
-                handle: orig_handle,
-                flags: 0,
-                fd: -1,
-            };
-            assert_eq!(
-                drm_prime_handle_to_fd_ioctl(dev, &mut args as *mut _ as *mut _, file_priv),
-                0
-            );
-            assert!(args.fd >= 0);
-
-            // Second export returns the same cached dma-buf
-            let mut args_cached = DrmPrimeHandle {
-                handle: orig_handle,
-                flags: 0,
-                fd: -1,
-            };
-            assert_eq!(
-                drm_prime_handle_to_fd_ioctl(dev, &mut args_cached as *mut _ as *mut _, file_priv),
-                0
-            );
-            assert!(args_cached.fd >= 0);
-            assert_ne!(args.fd, args_cached.fd);
-
-            // Import fd in second file
+            let fd = export_fd(file_priv, orig_handle, 0).unwrap();
+            let cached = export_fd(file_priv, orig_handle, 0).unwrap();
+            assert!(fd >= 0 && cached >= 0);
+            assert_ne!(fd, cached);
             let file_priv2 = drm_file_alloc((*dev).primary);
-            let mut args2 = DrmPrimeHandle {
-                handle: 0,
-                flags: 0,
-                fd: args.fd,
-            };
+            let imported = import_buffer(file_priv2, &BufferRef::from_fd(fd).unwrap()).unwrap();
+            assert_ne!(imported, 0);
             assert_eq!(
-                drm_prime_fd_to_handle_ioctl(dev, &mut args2 as *mut _ as *mut _, file_priv2),
-                0
+                import_buffer(file_priv2, &BufferRef::from_fd(cached).unwrap()),
+                Ok(imported)
             );
-            assert_ne!(args2.handle, 0);
-
-            // A second fd for the same buffer must resolve to the existing handle.
-            let mut alias = DrmPrimeHandle {
-                handle: 0,
-                flags: 0,
-                fd: args_cached.fd,
-            };
-            assert_eq!(
-                drm_prime_fd_to_handle_ioctl(dev, &mut alias as *mut _ as *mut _, file_priv2),
-                0
-            );
-            assert_eq!(alias.handle, args2.handle);
-
             // Closing the original handle must leave the importer and both fds live.
             assert_eq!(drm_gem_handle_delete(file_priv, orig_handle), 0);
             assert!(!crate::drm_gem_upstream::has_gem_handle(file_priv, obj));
-            assert_eq!(
-                drm_prime_handle_to_fd_ioctl(dev, &mut args as *mut _ as *mut _, file_priv),
-                -ENOENT
-            );
+            assert_eq!(export_fd(file_priv, orig_handle, 0), Err(-ENOENT));
 
-            let imported_obj = drm_gem_object_lookup(file_priv2, args2.handle);
+            let imported_obj = drm_gem_object_lookup(file_priv2, imported);
             assert_eq!(imported_obj, obj);
             drm_gem_object_put(imported_obj);
 
@@ -853,9 +638,9 @@ mod tests {
             // The two exported fd references retain the GEM object after all
             // handles are gone. Close both, then consume the original object pin.
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 2);
-            test_file_ops::close_fd(args.fd);
+            test_file_ops::close_fd(fd);
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 2);
-            test_file_ops::close_fd(args_cached.fd);
+            test_file_ops::close_fd(cached);
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 1);
             drm_gem_object_put(obj);
             drm_dev_put(dev);

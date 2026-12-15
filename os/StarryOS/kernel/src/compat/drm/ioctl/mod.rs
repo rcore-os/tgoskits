@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod envelope;
+mod gem;
 mod syncobj;
 mod table;
 
@@ -175,6 +176,9 @@ unsafe fn dispatch(
             Handler::Invalid => -EINVAL,
             Handler::Syncobj => syncobj::handle(current, open, request.cmd, payload)
                 .map_or_else(|error| error, |()| 0),
+            Handler::Gem => {
+                gem::handle(&open.core, request.cmd, payload).map_or_else(|error| error, |()| 0)
+            }
             Handler::VirtGpu => {
                 super::backend::virtgpu::handle(current, open, request.cmd, payload)
                     .map_or_else(|error| error, |()| 0)

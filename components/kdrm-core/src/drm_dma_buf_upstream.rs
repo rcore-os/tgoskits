@@ -43,6 +43,23 @@ pub struct BufferRef(NonNull<DmaBuf>);
 unsafe impl Send for BufferRef {}
 
 impl BufferRef {
+    /// Keep the file reference acquired from the calling process. Closing
+    /// or reusing the descriptor cannot change the object behind this pin.
+    pub fn from_fd(fd: i32) -> Result<Self, i32> {
+        // SAFETY: fget bounds-checks the descriptor and returns an owned file.
+        let file = unsafe { fget(fd) };
+        if file.is_null() {
+            return Err(-EBADF);
+        }
+        // SAFETY: The retained file pins both the operations and private data.
+        if let Some(buffer) = unsafe { drm_dma_buf_from_file(file) }.and_then(NonNull::new) {
+            return Ok(Self(buffer));
+        }
+        // SAFETY: No buffer took ownership of the reference.
+        unsafe { fput_file(file) };
+        Err(-EINVAL)
+    }
+
     /// Export a backing and take ownership of the initial file reference.
     ///
     /// # Safety
@@ -91,7 +108,7 @@ impl Drop for BufferRef {
     }
 }
 
-/// File identity used by `dma_buf_get()`; unlike an fd registry this survives
+/// File identity used by [`BufferRef::from_fd`]; unlike an fd registry this survives
 /// dup/close semantics through the actual LinuxKPI file reference count.
 static DMA_BUF_FOPS: FileOperations = FileOperations {
     release: Some(dma_buf_file_release),
@@ -279,40 +296,12 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
     dmabuf
 }
 
-/// Linux `dma_buf_get()`: returns an owned file reference or an `err_ptr`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `fd` must be an integer file descriptor within the current process table.
-/// - On success, returns the `DmaBuf` pointer stored in the file's private data. The caller
-///   acquires an owned file reference and must eventually call [`dma_buf_put`] to release it.
-pub unsafe extern "C" fn dma_buf_get(fd: c_int) -> *mut DmaBuf {
-    // SAFETY: `fget` safely performs table bounds-checking and reference acquisition on `fd`.
-    let file = unsafe { fget(fd) };
-    if file.is_null() {
-        return err_ptr(-EBADF);
-    }
-    // SAFETY: `file` was acquired via `fget`; reading `(*file).f_op` is safe while holding that reference.
-    if unsafe { (*file).f_op } != ptr::addr_of!(DMA_BUF_FOPS) {
-        // SAFETY: `file` is a non-null AnonFile reference acquired above; releasing it upon type mismatch.
-        unsafe { fput_file(file) };
-        return err_ptr(-EINVAL);
-    }
-    // SAFETY: `file.f_op` matched `DMA_BUF_FOPS`, so `_private_data` contains the DmaBuf pointer set during export.
-    let dmabuf = unsafe { (*file)._private_data.cast::<DmaBuf>() };
-    if dmabuf.is_null() {
-        // SAFETY: `file` is an owned reference acquired above; releasing it before returning error.
-        unsafe { fput_file(file) };
-        return err_ptr(-EINVAL);
-    }
-    dmabuf
-}
-
 /// Linux `dma_buf_put()`: drop the file reference returned by export/get.
 #[unsafe(no_mangle)]
 /// # Safety
 /// - `dmabuf` can be null or an `err_ptr` (in which case this function is a no-op).
 /// - If non-null and non-error, `dmabuf` must point to a live `DmaBuf` previously obtained from
-///   [`dma_buf_export`] or [`dma_buf_get`].
+///   [`dma_buf_export`] or [`BufferRef::from_fd`].
 /// - The caller relinquishes one file reference count corresponding to `dmabuf`. If this drops
 ///   the refcount to zero, the buffer is freed and `dmabuf` must not be dereferenced again.
 pub unsafe extern "C" fn dma_buf_put(dmabuf: *mut DmaBuf) {
@@ -705,11 +694,9 @@ mod tests {
         // SAFETY: The exported DMA-BUF transfers its file reference.
         unsafe { slot.install(file) };
 
-        // SAFETY: retrieving DMA-BUF from installed fd.
-        let got = unsafe { dma_buf_get(fd) };
-        assert_eq!(got, dmabuf);
-        // SAFETY: dropping acquired reference.
-        unsafe { dma_buf_put(got) };
+        let got = BufferRef::from_fd(fd).unwrap();
+        assert_eq!(got.buffer().as_ptr(), dmabuf);
+        drop(got);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
 
         // SAFETY: attaching mock device to `dmabuf`.
@@ -731,12 +718,10 @@ mod tests {
         unsafe { dma_buf_detach(dmabuf, attach) };
         assert_eq!(DETACHES.load(Ordering::SeqCst), 1);
 
-        // SAFETY: getting second reference to test fd cleanup.
-        let outstanding = unsafe { dma_buf_get(fd) };
+        let outstanding = BufferRef::from_fd(fd).unwrap();
         crate::test_file_ops::close_fd(fd);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
-        // SAFETY: final put triggers release.
-        unsafe { dma_buf_put(outstanding) };
+        drop(outstanding);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
     }
 
@@ -773,10 +758,7 @@ mod tests {
         assert_eq!(drm_kapi::config::ptr_err(err), -EINVAL);
 
         let fd = crate::test_file_ops::install_plain_file();
-        // SAFETY: testing get on non-DMA-BUF file.
-        let err = unsafe { dma_buf_get(fd) };
-        assert!(is_err(err));
-        assert_eq!(drm_kapi::config::ptr_err(err), -EINVAL);
+        assert!(matches!(BufferRef::from_fd(fd),Err(error) if error == -EINVAL));
 
         // SAFETY: testing fget on plain file.
         let file = unsafe { drm_kapi::kernel_services::fget(fd) };

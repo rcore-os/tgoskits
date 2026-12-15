@@ -287,18 +287,21 @@ pub struct DrmSetVersion {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmGemClose {
     pub handle: u32,
     pub pad: u32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmGemFlink {
     pub handle: u32,
     pub name: u32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmGemOpen {
     pub name: u32,
     pub handle: u32,
@@ -326,6 +329,7 @@ pub struct DrmSetClientCap {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmPrimeHandle {
     pub handle: u32,
     pub flags: u32,
