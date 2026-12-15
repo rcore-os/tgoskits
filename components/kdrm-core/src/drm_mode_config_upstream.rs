@@ -662,7 +662,7 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
 
         mutex_init(core::ptr::addr_of_mut!((*mc).mutex));
         drm_modeset_lock_init(core::ptr::addr_of_mut!((*mc).connection_mutex));
-        mutex_init(core::ptr::addr_of_mut!((*mc).idr_mutex));
+        mutex_init(core::ptr::addr_of_mut!((*mc).registry_mutex));
         mutex_init(core::ptr::addr_of_mut!((*mc).fb_lock));
         mutex_init(core::ptr::addr_of_mut!((*mc).blob_lock));
 
@@ -836,8 +836,8 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
             cur = next;
         }
 
-        (*mc).tile_idr.clear();
-        (*mc).object_idr.clear();
+        (*mc).tile_groups.clear();
+        (*mc).objects.clear();
 
         // drm_modeset_lock_fini(): WARN_ON(!list_empty(&lock->head)).
         warn_on(!list_empty(&(*mc).connection_mutex.head));

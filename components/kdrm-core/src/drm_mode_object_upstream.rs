@@ -172,8 +172,8 @@ pub(crate) unsafe fn put_user<T: Copy>(dst: *mut T, value: T) -> i32 {
 #[unsafe(no_mangle)]
 /// # Safety
 ///
-/// - `dev` must point to an active, valid `DrmDevice` with initialized `mode_config.object_idr`.
-/// - `obj` must point to a writable `DrmModeObject` whose lifetime covers its presence in the IDR.
+/// - `dev` must point to an active, valid `DrmDevice` with initialized `mode_config.objects`.
+/// - `obj` must point to a writable `DrmModeObject` whose lifetime covers its presence in the registry.
 pub unsafe extern "C" fn __drm_mode_object_add(
     dev: *mut DrmDevice,
     obj: *mut DrmModeObject,
@@ -181,35 +181,29 @@ pub unsafe extern "C" fn __drm_mode_object_add(
     register_obj: bool,
     obj_free_cb: Option<unsafe extern "C" fn(*mut Kref)>,
 ) -> i32 {
-    // SAFETY: `dev` and `obj` are valid; allocating ID from `mode_config.object_idr`
-    // under `idr_mutex` sets up the object ID and initializes kref if refcounted.
+    // SAFETY: `dev` and `obj` are valid; allocating ID from `mode_config.objects`
+    // under `registry_mutex` sets up the object ID and initializes kref if refcounted.
     unsafe {
         WARN_ON_C!((*(*dev).driver).load.is_none() && (*dev).registered && obj_free_cb.is_none());
 
-        let idr_mutex = &mut (*dev).mode_config.idr_mutex as *mut Mutex;
-        mutex_lock(idr_mutex);
+        let registry_mutex = &mut (*dev).mode_config.registry_mutex as *mut Mutex;
+        mutex_lock(registry_mutex);
         let ptr = if register_obj {
             obj
         } else {
             core::ptr::null_mut()
         };
-        let ret = (*dev)
-            .mode_config
-            .object_idr
-            .insert(ptr)
-            .unwrap_or_else(|error| error);
-        if ret >= 0 {
-            // Set up the object linking under the protection of the idr lock
-            // so that other users can't see inconsistent state.
-            (*obj).id = ret as u32;
+        let result = (*dev).mode_config.objects.insert(ptr);
+        if let Ok(id) = result {
+            (*obj).id = id as u32;
             (*obj).r#type = obj_type;
             if let Some(free_cb) = obj_free_cb {
                 (*obj).free_cb = Some(free_cb);
                 drm_kapi::memory::kref_init(core::ptr::addr_of_mut!((*obj).refcount));
             }
         }
-        mutex_unlock(idr_mutex);
-        if ret < 0 { ret } else { 0 }
+        mutex_unlock(registry_mutex);
+        result.err().unwrap_or(0)
     }
 }
 
@@ -233,12 +227,12 @@ pub unsafe extern "C" fn drm_mode_object_add(
 ///
 /// `dev` must point to an active `DrmDevice`, and `obj` must point to a previously allocated `DrmModeObject`.
 pub unsafe extern "C" fn drm_mode_object_register(dev: *mut DrmDevice, obj: *mut DrmModeObject) {
-    // SAFETY: `dev` and `obj` are valid; replacing IDR slot under `idr_mutex` publishes the object pointer.
+    // SAFETY: `dev` and `obj` are valid; replacing IDR slot under `registry_mutex` publishes the object pointer.
     unsafe {
-        let idr_mutex = &mut (*dev).mode_config.idr_mutex as *mut Mutex;
-        mutex_lock(idr_mutex);
-        (*dev).mode_config.object_idr.replace((*obj).id, obj);
-        mutex_unlock(idr_mutex);
+        let registry_mutex = &mut (*dev).mode_config.registry_mutex as *mut Mutex;
+        mutex_lock(registry_mutex);
+        (*dev).mode_config.objects.replace((*obj).id, obj);
+        mutex_unlock(registry_mutex);
     }
 }
 
@@ -251,19 +245,19 @@ pub unsafe extern "C" fn drm_mode_object_unregister(
     dev: *mut DrmDevice,
     object: *mut DrmModeObject,
 ) {
-    // SAFETY: `dev` and `object` are valid; removing ID from `object_idr` under `idr_mutex` unregisters the object.
+    // SAFETY: `dev` and `object` are valid; removing ID from `objects` under `registry_mutex` unregisters the object.
     unsafe {
         WARN_ON_C!(
             (*(*dev).driver).load.is_none() && (*dev).registered && (*object).free_cb.is_none()
         );
 
-        let idr_mutex = &mut (*dev).mode_config.idr_mutex as *mut Mutex;
-        mutex_lock(idr_mutex);
+        let registry_mutex = &mut (*dev).mode_config.registry_mutex as *mut Mutex;
+        mutex_lock(registry_mutex);
         if (*object).id != 0 {
-            (*dev).mode_config.object_idr.remove((*object).id);
+            (*dev).mode_config.objects.remove((*object).id);
             (*object).id = 0;
         }
-        mutex_unlock(idr_mutex);
+        mutex_unlock(registry_mutex);
     }
 }
 
@@ -287,12 +281,12 @@ pub unsafe extern "C" fn __drm_mode_object_find(
     id: u32,
     r#type: u32,
 ) -> *mut DrmModeObject {
-    // SAFETY: `dev` is valid; looking up object by ID in `object_idr` under `idr_mutex`
+    // SAFETY: `dev` is valid; looking up object by ID in `objects` under `registry_mutex`
     // checks lease permissions and acquires a kref reference if refcounted.
     unsafe {
-        let idr_mutex = &mut (*dev).mode_config.idr_mutex as *mut Mutex;
-        mutex_lock(idr_mutex);
-        let mut obj = (*dev).mode_config.object_idr.get(id);
+        let registry_mutex = &mut (*dev).mode_config.registry_mutex as *mut Mutex;
+        mutex_lock(registry_mutex);
+        let mut obj = (*dev).mode_config.objects.get(id);
         if !obj.is_null() && r#type != DRM_MODE_OBJECT_ANY && (*obj).r#type != r#type {
             obj = core::ptr::null_mut();
         }
@@ -309,7 +303,7 @@ pub unsafe extern "C" fn __drm_mode_object_find(
         if !obj.is_null() && (*obj).free_cb.is_some() && !kref_get_unless_zero(&(*obj).refcount) {
             obj = core::ptr::null_mut();
         }
-        mutex_unlock(idr_mutex);
+        mutex_unlock(registry_mutex);
         obj
     }
 }

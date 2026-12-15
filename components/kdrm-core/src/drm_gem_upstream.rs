@@ -187,8 +187,8 @@ unsafe fn drm_gem_object_handle_free(obj: *mut DrmGemObject) {
         // SAFETY: `obj` is non-null (checked above) and live per this function's `# Safety`, so reading its `dev` field is valid.
         let dev = unsafe { (*obj).dev };
         if !dev.is_null() {
-            // SAFETY: `dev` is non-null (checked above) and owns `object_name_idr`; the caller holds `dev->object_name_lock`, which serializes this IDR removal.
-            unsafe { (*dev).object_name_idr.remove((*obj).name as u32) };
+            // SAFETY: `dev` is non-null (checked above) and owns `object_names`; the caller holds `dev->object_name_lock`, which serializes this IDR removal.
+            unsafe { (*dev).object_names.remove((*obj).name as u32) };
         }
         // SAFETY: `obj` is valid; clear the assigned flink name.
         unsafe {
@@ -628,7 +628,7 @@ pub unsafe extern "C" fn drm_gem_flink_ioctl(
             (*args).name = (*obj).name as u32;
             0
         } else {
-            match (*dev).object_name_idr.insert(obj) {
+            match (*dev).object_names.insert(obj) {
                 Ok(name) => {
                     (*obj).name = name;
                     (*args).name = name as u32;
@@ -663,7 +663,7 @@ pub unsafe extern "C" fn drm_gem_open_ioctl(
     // SAFETY: Look up GEM object by global name under `object_name_lock`, create handle for `file_priv`, and drop reference.
     unsafe {
         mutex_lock(core::ptr::addr_of_mut!((*dev).object_name_lock));
-        let obj = (*dev).object_name_idr.get((*args).name);
+        let obj = (*dev).object_names.get((*args).name);
         if obj.is_null() {
             mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock));
             return -ENOENT;

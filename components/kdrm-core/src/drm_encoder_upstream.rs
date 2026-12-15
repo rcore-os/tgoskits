@@ -261,7 +261,7 @@ unsafe fn __drm_encoder_init(
 ) -> i32 {
     // SAFETY:
     // - `dev` and `encoder` point to valid memory per caller contract.
-    // - `drm_mode_object_add` registers `(*encoder).base` in the IDR of `dev`.
+    // - `drm_mode_object_add` registers `(*encoder).base` in the registry of `dev`.
     // - `(*encoder).name` is allocated via `kstrdup_c` or `kasprintf_name_id`; on allocation failure,
     //   `drm_mode_object_unregister` cleans up the registered mode object before returning `-ENOMEM`.
     // - `mutex_init` initializes `bridge_chain_mutex` in-place on `encoder`.
@@ -351,7 +351,7 @@ pub unsafe extern "C" fn drm_encoder_cleanup(encoder: *mut DrmEncoder) {
     // SAFETY:
     // - `encoder` points to a live `DrmEncoder` and `(*encoder).dev` points to the owning `DrmDevice`.
     // - `mutex_lock` / `mutex_unlock` synchronize checking `(*encoder).bridge_chain`.
-    // - `drm_mode_object_unregister` removes the mode object ID from the device IDR.
+    // - `drm_mode_object_unregister` removes the mode object ID from the device registry.
     // - `kfree((*encoder).name)` frees the duplicated name string allocated during initialization.
     // - `list_del` unlinks `(*encoder).head` from `mode_config.encoder_list`.
     // - `mutex_destroy` tears down `bridge_chain_mutex`.
@@ -562,7 +562,7 @@ pub unsafe extern "C" fn drm_mode_getencoder(
     // SAFETY:
     // - `enc_resp` is cast from `data`, which caller guarantees is an aligned, writable `DrmModeGetEncoder`.
     // - `drm_core_check_feature` is safely called on the live `dev`.
-    // - `drm_encoder_find` looks up the encoder by `encoder_id` under object idr locks.
+    // - `drm_encoder_find` looks up the encoder by `encoder_id` under the registry lock.
     // - `drm_modeset_lock` acquires `connection_mutex` to protect `drm_encoder_get_crtc`.
     // - `drm_lease_held` and `drm_lease_filter_crtcs` safely check lease permissions on `file_priv`.
     // - `drm_modeset_unlock` releases `connection_mutex`.

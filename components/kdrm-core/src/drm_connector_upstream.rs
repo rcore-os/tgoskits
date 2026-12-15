@@ -2954,9 +2954,9 @@ unsafe extern "C" fn drm_tile_group_free(kref: *mut drm_kapi::types::Kref) {
         let tg = kref.cast::<DrmTileGroup>();
         let dev = (*tg).dev;
 
-        mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
-        (*dev).mode_config.tile_idr.remove((*tg).id as u32);
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
+        mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex));
+        (*dev).mode_config.tile_groups.remove((*tg).id as u32);
+        mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex));
 
         kfree(tg);
     }
@@ -2985,13 +2985,13 @@ pub unsafe extern "C" fn drm_mode_get_tile_group(
     dev: *mut DrmDevice,
     topology_id: *const u8,
 ) -> *mut DrmTileGroup {
-    // SAFETY: `dev` is live; the tile IDR is walked under `idr_mutex`, which is locked before the walk and protects the `found_tg` result.
+    // SAFETY: `dev` is live; the tile IDR is walked under `registry_mutex`, which is locked before the walk and protects the `found_tg` result.
     unsafe {
-        mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
+        mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex));
         let topology = core::slice::from_raw_parts(topology_id, 9);
         let found_tg = (*dev)
             .mode_config
-            .tile_idr
+            .tile_groups
             .published()
             .map(|(_, group)| group)
             .find(|&group| {
@@ -2999,7 +2999,7 @@ pub unsafe extern "C" fn drm_mode_get_tile_group(
                     && drm_kapi::memory::kref_get_unless_zero(&(*group).refcount)
             })
             .unwrap_or(core::ptr::null_mut());
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
+        mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex));
         found_tg
     }
 }
@@ -3010,7 +3010,7 @@ pub unsafe extern "C" fn drm_mode_get_tile_group(
 /// `dev` must be a live `DrmDevice`. `topology_id` must point to at least 9 readable bytes
 /// which are copied into the new group; the caller keeps ownership of its buffer. The
 /// returned group starts with refcount 1 and is owned by the caller; NULL signals an
-/// allocation or IDR failure.
+/// allocation or registration failure.
 pub unsafe extern "C" fn drm_mode_create_tile_group(
     dev: *mut DrmDevice,
     topology_id: *const u8,
@@ -3026,15 +3026,15 @@ pub unsafe extern "C" fn drm_mode_create_tile_group(
         core::ptr::copy_nonoverlapping(topology_id, (*tg).group_data.as_mut_ptr(), 9);
         (*tg).dev = dev;
 
-        mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
-        match (*dev).mode_config.tile_idr.insert(tg) {
+        mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex));
+        match (*dev).mode_config.tile_groups.insert(tg) {
             Ok(id) => (*tg).id = id,
             Err(_) => {
                 kfree(tg);
                 tg = core::ptr::null_mut();
             }
         }
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
+        mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex));
 
         tg
     }

@@ -472,7 +472,7 @@ impl TestDrm {
         // initialises one field of the device's mode_config in place.
         unsafe {
             let mc = core::ptr::addr_of_mut!((*ptr).mode_config);
-            drm_kapi::mutex::mutex_init(core::ptr::addr_of_mut!((*mc).idr_mutex));
+            drm_kapi::mutex::mutex_init(core::ptr::addr_of_mut!((*mc).registry_mutex));
             drm_kapi::mutex::mutex_init(core::ptr::addr_of_mut!((*mc).blob_lock));
 
             init_list_head(core::ptr::addr_of_mut!((*mc).property_list));

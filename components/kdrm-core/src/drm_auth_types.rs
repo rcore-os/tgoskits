@@ -20,7 +20,7 @@ pub struct DrmMaster {
     pub lessee_list: ListHead,
     pub lessees: ListHead,
     pub(crate) leases: Option<alloc::boxed::Box<[u32]>>,
-    pub(crate) lessee_idr: crate::registry::Registry<crate::drm_auth_types::DrmMaster>,
+    pub(crate) lessee_ids: crate::registry::Registry<crate::drm_auth_types::DrmMaster>,
 }
 
 const _: () = assert!(core::mem::offset_of!(DrmMaster, refcount) == 0);

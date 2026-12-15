@@ -121,13 +121,13 @@ fn crtc_from_head(node: *mut ListHead) -> *mut DrmCrtc {
 /// Traverses direct child lessees attached to `lessor`.
 ///
 /// # Safety
-/// `lessor` must point to a live `DrmMaster`. Caller must hold `mode_config.idr_mutex`
+/// `lessor` must point to a live `DrmMaster`. Caller must hold `mode_config.registry_mutex`
 /// to protect list iteration against concurrent modification.
 unsafe fn for_each_lessee<F>(lessor: *mut DrmMaster, mut f: F)
 where
     F: FnMut(*mut DrmMaster) -> bool,
 {
-    // SAFETY: `lessor` is live and callers synchronize list traversal with `idr_mutex`.
+    // SAFETY: `lessor` is live and callers synchronize list traversal with `registry_mutex`.
     unsafe {
         let head = core::ptr::addr_of_mut!((*lessor).lessees);
         let mut curr = (*head).next;
@@ -163,15 +163,15 @@ pub unsafe extern "C" fn drm_lease_owner(mut master: *mut DrmMaster) -> *mut Drm
 /// Looks up a lessee master by its ID within the lease tree of `master`.
 ///
 /// # Safety
-/// `master` must be a valid pointer and caller must hold `mode_config.idr_mutex`.
+/// `master` must be a valid pointer and caller must hold `mode_config.registry_mutex`.
 unsafe fn find_lessee_master(master: *mut DrmMaster, lessee_id: i32) -> *mut DrmMaster {
-    // SAFETY: `master` is valid and caller holds `idr_mutex`.
+    // SAFETY: `master` is valid and caller holds `registry_mutex`.
     unsafe {
         let owner = drm_lease_owner(master);
         if owner.is_null() {
             return core::ptr::null_mut();
         }
-        (*owner).lessee_idr.get(lessee_id as u32)
+        (*owner).lessee_ids.get(lessee_id as u32)
     }
 }
 
@@ -181,7 +181,7 @@ unsafe fn find_lessee_master(master: *mut DrmMaster, lessee_id: i32) -> *mut Drm
 /// `master` must point to a live `DrmMaster`.
 unsafe fn master_holds_object(master: *mut DrmMaster, id: i32) -> bool {
     // SAFETY: `master` is live. If it is a root master (lessor is null), it owns all objects.
-    // Otherwise, membership is determined by searching its `leases` IDR.
+    // Otherwise, membership is determined by searching its sorted lease IDs.
     unsafe {
         if (*master).lessor.is_null() {
             return true;
@@ -196,10 +196,10 @@ unsafe fn master_holds_object(master: *mut DrmMaster, id: i32) -> bool {
 /// Determines whether mode object `id` has already been leased out to an active child lessee.
 ///
 /// # Safety
-/// `master` must be valid and caller must hold `mode_config.idr_mutex`.
+/// `master` must be valid and caller must hold `mode_config.registry_mutex`.
 unsafe fn is_object_already_leased(master: *mut DrmMaster, id: i32) -> bool {
     let mut leased = false;
-    // SAFETY: `master` is valid and traversal is protected by `idr_mutex`.
+    // SAFETY: `master` is valid and traversal is protected by `registry_mutex`.
     unsafe {
         for_each_lessee(master, |lessee| {
             if master_holds_object(lessee, id) {
@@ -217,7 +217,7 @@ unsafe fn is_object_already_leased(master: *mut DrmMaster, id: i32) -> bool {
 #[unsafe(no_mangle)]
 /// # Safety
 /// If `file_priv` is non-null, it must point to an initialized `DrmFile`.
-/// Caller must ensure appropriate synchronization for IDR lookups (e.g. `idr_mutex` already held).
+/// Caller must ensure appropriate synchronization for registry lookups (e.g. `registry_mutex` already held).
 pub unsafe extern "C" fn _drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bool {
     if file_priv.is_null() {
         return true;
@@ -243,8 +243,8 @@ pub unsafe extern "C" fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> boo
     if file_priv.is_null() {
         return true;
     }
-    // SAFETY: `file_priv` is non-null. If the master is a lessee, we protect the IDR search
-    // with the device `idr_mutex`.
+    // SAFETY: `file_priv` is non-null. If the master is a lessee, we protect the lease lookup
+    // with the device `registry_mutex`.
     unsafe {
         let mut master = drm_file_get_master(file_priv);
         if master.is_null() {
@@ -255,7 +255,7 @@ pub unsafe extern "C" fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> boo
             return true;
         }
 
-        let mutex_ptr = core::ptr::addr_of_mut!((*(*master).dev).mode_config.idr_mutex);
+        let mutex_ptr = core::ptr::addr_of_mut!((*(*master).dev).mode_config.registry_mutex);
         mutex_lock(mutex_ptr);
         let held = master_holds_object(master, id);
         mutex_unlock(mutex_ptr);
@@ -288,7 +288,7 @@ pub unsafe extern "C" fn drm_lease_filter_crtcs(file_priv: *mut DrmFile, crtcs_i
         }
 
         let dev = (*master).dev;
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex);
+        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
         mutex_lock(mutex_ptr);
 
         let mut crtcs_out = 0u32;
@@ -323,11 +323,11 @@ pub unsafe extern "C" fn drm_lease_filter_crtcs(file_priv: *mut DrmFile, crtcs_i
 /// # Safety
 /// `lessor` must be a referenced root master on a live device. `leases` must
 /// be an ordered set of mode object IDs. The caller
-/// must not hold `idr_mutex`. Success transfers the set; failure leaves it owned
+/// must not hold `registry_mutex`. Success transfers the set; failure leaves it owned
 /// by the caller.
 unsafe fn create_lessee_master(lessor: *mut DrmMaster, leases: &mut Vec<u32>) -> *mut DrmMaster {
     // SAFETY: The caller owns the unpublished set and retains `lessor` and its
-    // device. `idr_mutex` protects all published object/lease lookups through
+    // device. `registry_mutex` protects all published object/lease lookups through
     // publication, excluding concurrent creation, destruction and revocation.
     unsafe {
         let dev = (*lessor).dev;
@@ -336,12 +336,12 @@ unsafe fn create_lessee_master(lessor: *mut DrmMaster, leases: &mut Vec<u32>) ->
             return err_ptr(-ENOMEM);
         }
 
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex);
+        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
         mutex_lock(mutex_ptr);
 
         let result = (|| {
             for &object in leases.iter() {
-                if (*dev).mode_config.object_idr.get(object).is_null() {
+                if (*dev).mode_config.objects.get(object).is_null() {
                     return Err(-ENOENT);
                 }
                 if is_object_already_leased(lessor, object as i32) {
@@ -350,7 +350,7 @@ unsafe fn create_lessee_master(lessor: *mut DrmMaster, leases: &mut Vec<u32>) ->
             }
 
             let owner = drm_lease_owner(lessor);
-            let id_alloc = (*owner).lessee_idr.insert(lessee)?;
+            let id_alloc = (*owner).lessee_ids.insert(lessee)?;
             (*lessee).lessee_id = id_alloc;
             (*lessee).lessor = drm_master_get(lessor);
             (*lessee).leases = Some(core::mem::take(leases).into_boxed_slice());
@@ -363,7 +363,7 @@ unsafe fn create_lessee_master(lessor: *mut DrmMaster, leases: &mut Vec<u32>) ->
 
         mutex_unlock(mutex_ptr);
         if let Err(error) = result {
-            // Destruction can acquire `idr_mutex`, so drop the unpublished
+            // Destruction can acquire `registry_mutex`, so drop the unpublished
             // master only after unlocking. The caller still owns `leases`.
             let mut lessee = lessee;
             drm_master_put(core::ptr::addr_of_mut!(lessee));
@@ -390,12 +390,12 @@ pub unsafe extern "C" fn drm_lease_destroy(master: *mut DrmMaster) {
         }
 
         let dev = (*master).dev;
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex);
+        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
         mutex_lock(mutex_ptr);
 
         let owner = drm_lease_owner(lessor);
         if !owner.is_null() {
-            (*owner).lessee_idr.remove((*master).lessee_id as u32);
+            (*owner).lessee_ids.remove((*master).lessee_id as u32);
         }
         list_del(core::ptr::addr_of_mut!((*master).lessee_list));
 
@@ -409,9 +409,9 @@ pub unsafe extern "C" fn drm_lease_destroy(master: *mut DrmMaster) {
 /// Recursively empties the lease maps of `top` and all of its descendant lessees.
 ///
 /// # Safety
-/// `top` must point to a live `DrmMaster`. Caller must hold `mode_config.idr_mutex`.
+/// `top` must point to a live `DrmMaster`. Caller must hold `mode_config.registry_mutex`.
 unsafe fn revoke_lease_hierarchy(top: *mut DrmMaster) {
-    // SAFETY: Recursive traversal of active lessees protected by caller's lock on `idr_mutex`.
+    // SAFETY: Recursive traversal of active lessees protected by caller's lock on `registry_mutex`.
     unsafe {
         for_each_lessee(top, |sub_lessee| {
             revoke_lease_hierarchy(sub_lessee);
@@ -430,10 +430,10 @@ pub unsafe extern "C" fn drm_lease_revoke(top: *mut DrmMaster) {
     if top.is_null() {
         return;
     }
-    // SAFETY: `top` is non-null. We acquire `idr_mutex` to wipe the lease hierarchy.
+    // SAFETY: `top` is non-null. We acquire `registry_mutex` to wipe the lease hierarchy.
     unsafe {
         let dev = (*top).dev;
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex);
+        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
         mutex_lock(mutex_ptr);
         revoke_lease_hierarchy(top);
         mutex_unlock(mutex_ptr);
@@ -716,7 +716,7 @@ pub unsafe extern "C" fn drm_mode_list_lessees_ioctl(
             return -EINVAL;
         }
 
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex);
+        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
         mutex_lock(mutex_ptr);
 
         let max_entries = (*arg).count_lessees;
@@ -783,7 +783,7 @@ pub unsafe extern "C" fn drm_mode_get_lease_ioctl(
             return -EINVAL;
         }
 
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex);
+        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
         mutex_lock(mutex_ptr);
 
         let max_objects = (*arg).count_objects;
@@ -809,7 +809,7 @@ pub unsafe extern "C" fn drm_mode_get_lease_ioctl(
         let result = if (*lessee).lessor.is_null() {
             (*dev)
                 .mode_config
-                .object_idr
+                .objects
                 .published()
                 .try_for_each(|(id, _)| emit(id))
         } else {
@@ -852,7 +852,7 @@ pub unsafe extern "C" fn drm_mode_revoke_lease_ioctl(
             return -EINVAL;
         }
 
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex);
+        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
         mutex_lock(mutex_ptr);
 
         let target_lessee = find_lessee_master(lessor, (*arg).lessee_id as i32);
@@ -951,7 +951,7 @@ mod tests {
             assert_eq!(drm_kapi::memory::kref_read(&(*master).refcount), refs);
             assert_eq!(request.lessee_id, u32::MAX);
             assert_eq!(request.fd, u32::MAX);
-            assert!((*master).lessee_idr.published().next().is_none());
+            assert!((*master).lessee_ids.published().next().is_none());
 
             let mut first = Vec::new();
             let mut pending = Vec::new();

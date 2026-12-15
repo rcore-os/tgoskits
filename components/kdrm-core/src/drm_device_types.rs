@@ -67,7 +67,7 @@ pub struct DrmDevice {
     pub num_crtcs: u32,
     pub mode_config: DrmModeConfig,
     pub object_name_lock: Mutex,
-    pub(crate) object_name_idr: crate::registry::Registry<crate::drm_gem_types::DrmGemObject>,
+    pub(crate) object_names: crate::registry::Registry<crate::drm_gem_types::DrmGemObject>,
     pub(crate) offsets: Option<alloc::boxed::Box<Offsets>>,
     pub vram_mm: *mut c_void,
     pub switch_power_state: SwitchPowerState,

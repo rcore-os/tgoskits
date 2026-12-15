@@ -1346,7 +1346,7 @@ pub unsafe extern "C" fn drm_framebuffer_unregister_private(fb: *mut DrmFramebuf
     }
     // SAFETY: `fb` is valid; read its device pointer.
     let dev = unsafe { (*fb).dev };
-    // SAFETY: Unregister framebuffer mode object from IDR.
+    // SAFETY: Unregister framebuffer mode object from the registry.
     unsafe { drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*fb).base)) };
 }
 

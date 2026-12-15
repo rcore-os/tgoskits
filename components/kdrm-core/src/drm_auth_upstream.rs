@@ -87,19 +87,16 @@ pub unsafe extern "C" fn drm_getmagic(
     unsafe {
         mutex_lock(core::ptr::addr_of_mut!((*dev).master_mutex));
         if (*file_priv).magic == 0 {
-            ret = (*(*file_priv).master)
-                .magic_map
-                .insert(file_priv)
-                .unwrap_or_else(|error| error);
-            if ret >= 0 {
-                (*file_priv).magic = ret as u32;
+            match (*(*file_priv).master).magic_map.insert(file_priv) {
+                Ok(magic) => (*file_priv).magic = magic as u32,
+                Err(error) => ret = error,
             }
         }
         (*auth).magic = (*file_priv).magic;
         mutex_unlock(core::ptr::addr_of_mut!((*dev).master_mutex));
     }
 
-    if ret < 0 { ret } else { 0 }
+    ret
 }
 
 // upstream: drivers/gpu/drm/drm_auth.c drm_authmagic()

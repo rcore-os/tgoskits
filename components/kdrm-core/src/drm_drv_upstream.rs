@@ -467,7 +467,7 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
         {
             release(dev);
         }
-        (*dev).object_name_idr.clear();
+        (*dev).object_names.clear();
         drop((*dev).offsets.take());
         release_minors(dev);
         if !(*dev).unique.is_null() {
