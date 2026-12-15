@@ -160,18 +160,14 @@ impl<M: JpuMmio> JpuCore<M> {
         clock: &mut C,
         timeout: u64,
     ) -> Result<DecodeStatus, JpuError> {
-        let start = clock();
-        loop {
-            let status = DecodeStatus::from_int(self.mmio.read32(offset(registers::REG_INT)));
-            if let Some(err) = status.error() {
-                return Err(JpuError::Decode(err));
-            }
-            if status.is_done() {
-                return Ok(status);
-            }
-            if clock().wrapping_sub(start) >= timeout {
-                return Err(JpuError::DecodeTimeout);
-            }
+        self.poll_terminal(clock, timeout)
+            .and_then(Self::check_status)
+    }
+
+    fn check_status(status: DecodeStatus) -> Result<DecodeStatus, JpuError> {
+        match status.error() {
+            Some(err) => Err(JpuError::Decode(err)),
+            None => Ok(status),
         }
     }
 
@@ -189,7 +185,8 @@ impl<M: JpuMmio> JpuCore<M> {
     }
 
     /// Build the register array for `info`, patch in the buffer addresses, start
-    /// the decode and wait for completion.
+    /// the decode and wait for completion. A failed recovery returns
+    /// [`JpuError::ResetTimeout`] even if the decode itself timed out.
     pub fn decode<C: FnMut() -> u64>(
         &mut self,
         info: &JpegInfo,
@@ -204,17 +201,8 @@ impl<M: JpuMmio> JpuCore<M> {
         regs[registers::REG_HUFFVAL_BASE] = addrs.table_phys + command::VALUE_TBL_OFFSET as u32;
         regs[registers::REG_STRM_BASE] = addrs.stream_phys + hw_strm_offset;
         regs[registers::REG_DEC_OUT_BASE] = addrs.output_phys;
-        self.program_and_start(&regs);
-        // Always clear the status bits (W1C) — even on error/timeout — so stale
-        // done/error bits can't be observed by the next decode.
-        let result = self.poll_complete(clock, timeout);
-        self.clear_status();
-        // On error or timeout the engine may be wedged mid-transaction; soft-reset
-        // it (best-effort) so the next decode starts from a clean state.
-        if result.is_err() {
-            let _ = self.soft_reset(clock, timeout);
-        }
-        result
+        self.run(&regs, None, clock, timeout)
+            .and_then(Self::check_status)
     }
 
     /// Run a pre-built register array (as supplied over the MPP ABI, with the
@@ -228,9 +216,21 @@ impl<M: JpuMmio> JpuCore<M> {
         clock: &mut C,
         timeout: u64,
     ) -> Result<DecodeStatus, JpuError> {
+        self.run(regs, Some(readback), clock, timeout)
+    }
+
+    fn run<C: FnMut() -> u64>(
+        &mut self,
+        regs: &[u32; registers::REG_COUNT],
+        readback: Option<&mut [u32; registers::REG_COUNT]>,
+        clock: &mut C,
+        timeout: u64,
+    ) -> Result<DecodeStatus, JpuError> {
         self.program_and_start(regs);
         let result = self.poll_terminal(clock, timeout);
-        self.read_regs(readback);
+        if let Some(readback) = readback {
+            self.read_regs(readback);
+        }
         // Always clear status (even on timeout) so stale bits don't leak.
         self.clear_status();
         // Recover a possibly-wedged engine after a timeout or a hardware error
