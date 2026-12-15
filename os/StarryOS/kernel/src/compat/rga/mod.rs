@@ -432,6 +432,35 @@ pub struct RgaReq {
 const _: () = assert!(core::mem::size_of::<RgaImgInfo>() == 56);
 const _: () = assert!(core::mem::size_of::<RgaReq>() == 504);
 
+const _: () = assert!(core::mem::offset_of!(RgaReq, render_mode) == 0);
+const _: () = assert!(core::mem::offset_of!(RgaReq, src) == 8);
+const _: () = assert!(core::mem::offset_of!(RgaReq, dst) == 64);
+const _: () = assert!(core::mem::offset_of!(RgaReq, pat) == 120);
+const _: () = assert!(core::mem::offset_of!(RgaReq, fg_color) == 220);
+const _: () = assert!(core::mem::offset_of!(RgaReq, bg_color) == 224);
+const _: () = assert!(core::mem::offset_of!(RgaReq, gr_color) == 228);
+const _: () = assert!(core::mem::offset_of!(RgaReq, color_fill_mode) == 277);
+const _: () = assert!(core::mem::offset_of!(RgaReq, alpha_rop_flag) == 208);
+const _: () = assert!(core::mem::offset_of!(RgaReq, scale_mode) == 210);
+const _: () = assert!(core::mem::offset_of!(RgaReq, yuv2rgb_mode) == 274);
+const _: () = assert!(core::mem::offset_of!(RgaReq, rotate_mode) == 276);
+const _: () = assert!(core::mem::offset_of!(RgaReq, full_csc) == 308);
+const _: () = assert!(core::mem::offset_of!(RgaReq, in_fence_fd) == 348);
+const _: () = assert!(core::mem::offset_of!(RgaReq, core) == 352);
+const _: () = assert!(core::mem::offset_of!(RgaReq, out_fence_fd) == 356);
+const _: () = assert!(core::mem::offset_of!(RgaReq, handle_flag) == 360);
+const _: () = assert!(core::mem::size_of::<RectT>() == 8);
+const _: () = assert!(core::mem::size_of::<ColorFill>() == 16);
+const _: () = assert!(core::mem::size_of::<LineDraw>() == 20);
+const _: () = assert!(core::mem::size_of::<Fading>() == 4);
+const _: () = assert!(core::mem::size_of::<MmuInfo>() == 24);
+const _: () = assert!(core::mem::size_of::<FullCsc>() == 40);
+const _: () = assert!(core::mem::size_of::<CscClip>() == 8);
+const _: () = assert!(core::mem::size_of::<MosaicInfo>() == 2);
+const _: () = assert!(core::mem::size_of::<OsdInfo>() == 56);
+const _: () = assert!(core::mem::size_of::<PreIntrInfo>() == 16);
+const _: () = assert!(core::mem::size_of::<RgaFeature>() == 4);
+
 impl Default for RgaReq {
     fn default() -> Self {
         bytemuck::Zeroable::zeroed()
@@ -684,43 +713,10 @@ pub fn rk_format_to_pixel(format_field: u32) -> Result<PixelFormat> {
 
 #[cfg(test)]
 mod tests {
-    use rockchip_rga::operation::CscStandard;
-
     use super::*;
 
-    #[test]
-    fn rga_req_is_504_bytes() {
-        assert_eq!(core::mem::size_of::<RgaReq>(), 504);
-    }
-
-    #[test]
-    fn key_field_offsets() {
-        // Confirmed via C probe against the real kernel struct
-        assert_eq!(core::mem::offset_of!(RgaReq, render_mode), 0);
-        assert_eq!(core::mem::offset_of!(RgaReq, src), 8);
-        assert_eq!(core::mem::offset_of!(RgaReq, dst), 64);
-        assert_eq!(core::mem::offset_of!(RgaReq, pat), 120);
-        assert_eq!(core::mem::offset_of!(RgaReq, fg_color), 220);
-        assert_eq!(core::mem::offset_of!(RgaReq, bg_color), 224);
-        assert_eq!(core::mem::offset_of!(RgaReq, gr_color), 228);
-        assert_eq!(core::mem::offset_of!(RgaReq, color_fill_mode), 277);
-        assert_eq!(core::mem::offset_of!(RgaReq, alpha_rop_flag), 208);
-        assert_eq!(core::mem::offset_of!(RgaReq, scale_mode), 210);
-        assert_eq!(core::mem::offset_of!(RgaReq, yuv2rgb_mode), 274);
-        assert_eq!(core::mem::offset_of!(RgaReq, rotate_mode), 276);
-        // Tail offsets, verified against the librga userspace header (csc_coe_t is 12 bytes
-        // and full_csc_t is 40, so everything after full_csc sits 8 bytes later than a naive
-        // 32-byte full_csc would place it). handle_flag@360 is the field the kernel reads to
-        // decide whether src/dst addresses are import handles or raw fds; a wrong offset here
-        // silently flips that decision and breaks every handle-based blit.
-        assert_eq!(core::mem::offset_of!(RgaReq, full_csc), 308);
-        assert_eq!(core::mem::offset_of!(RgaReq, in_fence_fd), 348);
-        assert_eq!(core::mem::offset_of!(RgaReq, core), 352);
-        assert_eq!(core::mem::offset_of!(RgaReq, out_fence_fd), 356);
-        assert_eq!(core::mem::offset_of!(RgaReq, handle_flag), 360);
-    }
-
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn format_mapping() {
         // Un-shifted kernel RGA_FORMAT values
         assert_eq!(rk_format_to_pixel(0x2), Ok(PixelFormat::Rgb888));
@@ -732,11 +728,6 @@ mod tests {
         assert_eq!(rk_format_to_pixel(0x99 << 8), Err(RgaError::Unsupported));
     }
 
-    // -----------------------------------------------------------------------
-    // E2 tests
-    // -----------------------------------------------------------------------
-
-    /// Helper: build an RgaImgInfo with the given RGA_FORMAT code, dimensions and base address.
     fn img(fmt_code: u32, w: u16, h: u16, vir: u16, addr: u64) -> RgaImgInfo {
         RgaImgInfo {
             yrgb_addr: addr,
@@ -749,7 +740,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn parse_resize_nv12_to_rgb888_is_blit_with_csc() {
         let req = RgaReq {
             render_mode: RENDER_BITBLT,
@@ -762,7 +754,8 @@ mod tests {
         assert_eq!(p.csc, Some(CscStandard::Bt601Limited));
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn parse_color_fill_is_fill() {
         let req = RgaReq {
             render_mode: RENDER_COLOR_FILL,
@@ -775,7 +768,8 @@ mod tests {
         assert_eq!(p.fill_color, 0x727272);
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn parse_same_rgb_is_copy() {
         let req = RgaReq {
             render_mode: RENDER_BITBLT,
@@ -788,80 +782,52 @@ mod tests {
         assert_eq!(p.csc, None);
     }
 
-    #[test]
-    fn parse_rejects_rotation() {
-        let req = RgaReq {
-            render_mode: RENDER_BITBLT,
-            // Modern librga uses bit 0 for the identity transform. Values
-            // above it describe an actual rotation and remain unsupported.
-            rotate_mode: 2,
-            src: img(0x2, 64, 64, 64, 0x1000),
-            dst: img(0x2, 64, 64, 64, 0x2000),
-            ..Default::default()
-        };
-        assert!(matches!(parse(&req), Err(RgaError::Unsupported)));
-    }
-
-    #[test]
-    fn parse_rejects_blend() {
-        let req = RgaReq {
-            render_mode: RENDER_BITBLT,
-            alpha_rop_flag: 1,
-            src: img(0x2, 64, 64, 64, 0x1000),
-            dst: img(0x2, 64, 64, 64, 0x2000),
-            ..Default::default()
-        };
-        assert!(matches!(parse(&req), Err(RgaError::Unsupported)));
-    }
-
-    #[test]
-    fn parse_rejects_unhonourable_features() {
-        // Each correctness-changing feature must be rejected, not silently ignored.
-        let base = || RgaReq {
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn copy_rejects_unsupported_transforms_but_accepts_filter_hints() {
+        let base = RgaReq {
             render_mode: RENDER_BITBLT,
             src: img(0x2, 64, 64, 64, 0x1000),
             dst: img(0x2, 64, 64, 64, 0x2000),
             ..Default::default()
         };
-        assert!(matches!(
-            parse(&RgaReq {
+        // Modern librga uses bit zero for identity. Bit one requests rotation.
+        for request in [
+            RgaReq {
+                rotate_mode: 2,
+                ..base
+            },
+            RgaReq {
+                alpha_rop_flag: 1,
+                ..base
+            },
+            RgaReq {
                 color_key_min: 1,
-                ..base()
-            }),
-            Err(RgaError::Unsupported)
-        ));
-        assert!(matches!(
-            parse(&RgaReq {
+                ..base
+            },
+            RgaReq {
                 color_key_max: 1,
-                ..base()
-            }),
-            Err(RgaError::Unsupported)
-        ));
-        assert!(matches!(
-            parse(&RgaReq {
+                ..base
+            },
+            RgaReq {
                 palette_mode: 1,
-                ..base()
-            }),
-            Err(RgaError::Unsupported)
-        ));
-        assert!(matches!(
-            parse(&RgaReq {
-                pd_mode: 1,
-                ..base()
-            }),
-            Err(RgaError::Unsupported)
-        ));
-        // A scaling-filter hint is NOT a correctness change: a plain copy still parses.
+                ..base
+            },
+            RgaReq { pd_mode: 1, ..base },
+        ] {
+            assert!(matches!(parse(&request), Err(RgaError::Unsupported)));
+        }
         assert!(
             parse(&RgaReq {
                 scale_mode: 1,
-                ..base()
+                ..base
             })
             .is_ok()
         );
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn semiplanar_layout_tracks_shared_and_distinct_handles() {
         let mut image = img_ref(&img(0xa, 640, 480, 672, 3)).unwrap();
         for uv in [0, 3, 4] {
@@ -872,21 +838,4 @@ mod tests {
             assert_eq!(chroma.offset, if uv == 4 { 0 } else { 672 * 480 });
         }
     }
-}
-
-#[test]
-fn sub_struct_sizes() {
-    // Cross-check against C probe on LP64 (2026-06-24)
-    assert_eq!(core::mem::size_of::<RgaImgInfo>(), 56);
-    assert_eq!(core::mem::size_of::<RectT>(), 8);
-    assert_eq!(core::mem::size_of::<ColorFill>(), 16);
-    assert_eq!(core::mem::size_of::<LineDraw>(), 20);
-    assert_eq!(core::mem::size_of::<Fading>(), 4);
-    assert_eq!(core::mem::size_of::<MmuInfo>(), 24);
-    assert_eq!(core::mem::size_of::<FullCsc>(), 40);
-    assert_eq!(core::mem::size_of::<CscClip>(), 8);
-    assert_eq!(core::mem::size_of::<MosaicInfo>(), 2);
-    assert_eq!(core::mem::size_of::<OsdInfo>(), 56);
-    assert_eq!(core::mem::size_of::<PreIntrInfo>(), 16);
-    assert_eq!(core::mem::size_of::<RgaFeature>(), 4);
 }
