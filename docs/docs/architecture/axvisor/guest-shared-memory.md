@@ -127,7 +127,7 @@ flowchart LR
 
 图中箭头表示地址排列顺序，不表示数据传输方向。A 在 `Output(0)` 中写入 A→B 的数据，并记录本端对 B→A 的消费进度；B 在 `Output(1)` 中执行对应操作。因此，两个方向可同时收发（全双工），无需写入对端输出区。
 
-布局由 `IvshmemMemoryLayout` 计算，映射由 `IvshmemDirectPlan` 按访问者槽位生成。每台客户机使用本端的 BAR2 地址访问相同的宿主物理页，不能将对端的 BAR2 地址用作本端地址。`Bar2Section::allows_write()` 根据访问者确定区段是否可写。精确偏移见第 8 章。
+布局由 `IvshmemMemoryLayout` 计算，映射由 `IvshmemDirectPlan` 按访问者槽位生成。每台客户机使用本端的 BAR2 地址访问相同的宿主物理页，不能将对端的 BAR2 地址用作本端地址。`Bar2Section::allows_write()` 根据访问者确定区段是否可写。精确偏移见第 7.7 节。
 
 记 `N = max_peers`（槽位数）、`C = common_size`（Common 大小）、`S = output_size`（每端输出区大小）。宿主仅为有效区 `sections_size = 0x1000 + C + N * S` 分配后备内存；PCI 窗口取覆盖有效区的最小二次幂，且不小于 `0x10000`。若访问 Reserved 尾区进入 PCI 仿真回退路径，读取返回零，写入被忽略；无直映不意味着客户机必然收到某种异常。
 
@@ -388,7 +388,7 @@ output_size = 0x18000
 
 上述六项分别定义 VM 内设备标识 `id`、设备模型 `model`、所属组 `group_id`、本端槽位 `peer_id`、槽位容量 `max_peers` 和每个输出区的大小 `output_size`。可通过 `common_size` 指定公共读写区大小，通过 `message_lanes` 选择是否按远端划分 lane，通过 `bar2_cache` 指定 BAR2 缓存属性。示例中这三项未显式配置，分别采用默认值 `0`、`true` 和 `"write-back"`。
 
-[`IvshmemLinkRegistry::reserve_with_profile()`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axdevice/src/ivshmem/link.rs#L1578) 在首次预约时确立 `LinkProfile`；后续预约若几何、模式或缓存值不同会被拒绝。通用配置不要求填满槽位；上方四端示例的另外三台 VM 使用同一个 profile，分别配置不同的槽位号。字段的类型和全部约束见第 8 章。
+[`IvshmemLinkRegistry::reserve_with_profile()`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axdevice/src/ivshmem/link.rs#L1578) 在首次预约时确立 `LinkProfile`；后续预约若几何、模式或缓存值不同会被拒绝。通用配置不要求填满槽位；上方四端示例的另外三台 VM 使用同一个 profile，分别配置不同的槽位号。字段的类型和全部约束见第 7.5 节。
 
 ### 6.2 缓存属性与内存映射
 
