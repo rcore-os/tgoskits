@@ -240,7 +240,7 @@ impl<M: JpuMmio> JpuCore<M> {
             Ok(status) => status.error().is_some(),
         };
         if needs_reset {
-            let _ = self.soft_reset(clock, timeout);
+            self.soft_reset(clock, timeout)?;
         }
         result
     }
