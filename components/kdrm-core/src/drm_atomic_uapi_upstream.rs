@@ -1624,7 +1624,7 @@ impl OutFence {
     /// # Safety
     /// The current task owns the output address and holds a live fence.
     unsafe fn prepare(output: *mut i32, fence: *mut DmaFence) -> Result<Self, i32> {
-        let slot = reserve_fd(O_CLOEXEC as i32)?;
+        let slot = reserve_fd(O_CLOEXEC)?;
         // SAFETY: put_user checks the user address in the invoking task.
         if !unsafe { put_user(slot.fd(), output) } {
             return Err(-EFAULT);

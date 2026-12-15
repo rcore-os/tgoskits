@@ -6,7 +6,7 @@
 // SYNC_IOC_FILE_INFO; SYNC_IOC_SET_DEADLINE forwards a deadline hint.
 //
 // Descriptor and file-table work (anon inode creation, descriptor reservation,
-// fd_install, fget) goes through the `kernel_services` provider. Poll and ioctl
+// publication, fget) goes through the `kernel_services` provider. Poll and ioctl
 // are typed callbacks in the file's FileOperations table.
 
 use alloc::{format, vec::Vec};
@@ -729,7 +729,7 @@ mod tests {
 
     const FD_BASE: c_int = 300;
 
-    /// Fake descriptor table: `fd_install` takes the file's reference.
+    /// Test descriptor table. Installation takes the file's reference.
     static FD_TABLE: spin::Mutex<Vec<(c_int, usize)>> = spin::Mutex::new(Vec::new());
     static NEXT_FD: AtomicUsize = AtomicUsize::new(0);
 
