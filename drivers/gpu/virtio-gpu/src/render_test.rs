@@ -134,7 +134,7 @@ impl Host {
     fn response(&self, request: &[u8], command: u32, len: usize) -> Vec<u8> {
         let mut reply = vec![0; len];
         set_word(&mut reply, 0, command);
-        set_word(&mut reply, 4, word(request, 4));
+        set_word(&mut reply, 4, word(request, 4) & 1);
         if word(request, 4) & 1 != 0 {
             // QEMU echoes the fence ID and context on fenced responses.
             reply[8..20].copy_from_slice(&request[8..20]);
@@ -749,7 +749,7 @@ fn completion_status_delivers_and_pumps_before_reporting() {
     assert!(device.fence_completed(fence.get()).unwrap());
 
     // A second submit waits on its own fence, which forces delivery.
-    let second = device.submit(context, &[0u8; 8]).unwrap();
+    let second = device.submit_ring(context, &[0u8; 8], 2).unwrap();
     device
         .wait_fence(match second {
             Completion::Pending(fence) => fence.get(),
