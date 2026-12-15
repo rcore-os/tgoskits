@@ -1344,13 +1344,13 @@ unsafe fn create_vblank_event(crtc: *mut DrmCrtc, user_data: u64) -> *mut DrmPen
 ///
 /// If non-null, `state` must point to an initialized, mutable `DrmAtomicCommit` with valid `dev` and `acquire_ctx`.
 /// `connector` must point to an initialized, live `DrmConnector` with a valid `dev`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_connector_commit_dpms(
-    state: *mut DrmAtomicCommit,
+pub(crate) unsafe fn drm_atomic_connector_commit_dpms(
+    owner: &crate::commit::Commit,
     connector: *mut DrmConnector,
     mode: i32,
 ) -> i32 {
-    if state.is_null() || connector.is_null() {
+    let state = owner.as_ptr();
+    if connector.is_null() {
         return -EINVAL;
     }
 
@@ -1435,7 +1435,7 @@ pub unsafe extern "C" fn drm_atomic_connector_commit_dpms(
     }
 
     // SAFETY: `state` points to active `DrmAtomicCommit` ready for atomic commit.
-    let ret = unsafe { crate::drm_atomic_upstream::drm_atomic_commit(state) };
+    let ret = unsafe { owner.submit(false) };
     if ret != 0 {
         // SAFETY: `connector` points to caller-supplied mutable atomic state; `dpms` write is aligned and within bounds.
         unsafe { (*connector).dpms = old_mode };
@@ -1850,10 +1850,10 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
     }
 
     // SAFETY: `dev` points to live `DrmDevice`; allocates a new `DrmAtomicCommit`.
-    let state = unsafe { crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev) };
-    if state.is_null() {
+    let Some(owner) = (unsafe { crate::commit::Commit::new(dev) }) else {
         return -ENOMEM;
-    }
+    };
+    let state = owner.as_ptr();
 
     let mut ctx = core::mem::MaybeUninit::<DrmModesetAcquireCtx>::uninit();
     // SAFETY: `ctx` is uninitialized stack storage initialized by `drm_modeset_acquire_init`; `state` was verified non-null above.
@@ -1992,10 +1992,10 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
             // SAFETY: `arg` points to caller-supplied `DrmModeAtomic`.
             } else if (unsafe { (*arg).flags } & DRM_MODE_ATOMIC_NONBLOCK) != 0 {
                 // SAFETY: `state` points to initialized `DrmAtomicCommit` for nonblocking commit.
-                ret = unsafe { crate::drm_atomic_upstream::drm_atomic_nonblocking_commit(state) };
+                ret = unsafe { owner.submit(true) };
             } else {
                 // SAFETY: `state` points to initialized `DrmAtomicCommit` for blocking commit.
-                ret = unsafe { crate::drm_atomic_upstream::drm_atomic_commit(state) };
+                ret = unsafe { owner.submit(false) };
             }
         }
 
@@ -2020,7 +2020,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
 
     // SAFETY: drops reference on `state`; drops locks and finalizes modeset context initialized on stack.
     unsafe {
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drop(owner);
         crate::drm_modeset_lock_upstream::drm_modeset_drop_locks(ctx.as_mut_ptr());
         crate::drm_modeset_lock_upstream::drm_modeset_acquire_fini(ctx.as_mut_ptr());
     }

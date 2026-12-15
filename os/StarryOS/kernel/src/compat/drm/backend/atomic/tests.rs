@@ -11,6 +11,7 @@ use drm_kapi::{
     memory::{kfree, kref_init, kzalloc},
 };
 use kdrm_core::{
+    commit::Commit,
     drm_atomic_helper_upstream::{
         drm_atomic_helper_check, drm_atomic_helper_commit, drm_atomic_helper_commit_tail,
     },
@@ -24,9 +25,8 @@ use kdrm_core::{
         drm_atomic_set_fb_for_plane, drm_atomic_set_mode_for_crtc, drm_atomic_set_property,
     },
     drm_atomic_upstream::{
-        drm_atomic_check_only, drm_atomic_commit, drm_atomic_commit_alloc, drm_atomic_commit_clear,
-        drm_atomic_commit_put, drm_atomic_get_connector_state, drm_atomic_get_crtc_state,
-        drm_atomic_get_plane_state,
+        drm_atomic_check_only, drm_atomic_commit_clear, drm_atomic_get_connector_state,
+        drm_atomic_get_crtc_state, drm_atomic_get_plane_state,
     },
     drm_connector_types::{DrmConnector, DrmConnectorFuncs},
     drm_connector_upstream::{drm_connector_cleanup, drm_connector_init},
@@ -74,14 +74,10 @@ struct Scene {
     framebuffer: *mut DrmFramebuffer,
 }
 
-unsafe extern "C" fn commit(
-    dev: *mut DrmDevice,
-    state: *mut DrmAtomicCommit,
-    nonblock: bool,
-) -> i32 {
+unsafe fn commit(state: &Commit, nonblock: bool) -> i32 {
     // SAFETY: The fixture owns the checked state and retains all registered objects.
     unsafe {
-        drm_atomic_helper_commit(dev, state, nonblock, pre_swap, |state, ()| {
+        drm_atomic_helper_commit(state, nonblock, pre_swap, |state, ()| {
             drm_atomic_helper_commit_tail(state)
         })
     }
@@ -232,12 +228,12 @@ impl Scene {
         unsafe {
             let mut ctx: DrmModesetAcquireCtx = core::mem::zeroed();
             drm_modeset_acquire_init(&mut ctx, 0);
-            let state = drm_atomic_commit_alloc(self.dev.get());
-            assert!(!state.is_null());
+            let owner = Commit::new(self.dev.get()).unwrap();
+            let state = owner.as_ptr();
             (*state).acquire_ctx = &mut ctx;
             prepare(state, self);
-            let result = drm_atomic_commit(state);
-            drm_atomic_commit_put(state);
+            let result = owner.submit(false);
+            drop(owner);
             drm_modeset_drop_locks(&mut ctx);
             drm_modeset_acquire_fini(&mut ctx);
             assert_eq!(result, 0, "real atomic commit failed");

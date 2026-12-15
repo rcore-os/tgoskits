@@ -796,15 +796,10 @@ pub(crate) unsafe extern "C" fn crtc_atomic_check(
 
 /// # Safety
 /// Core retains the checked state and device under modeset serialization.
-pub(crate) unsafe extern "C" fn atomic_commit(
-    dev: *mut DrmDevice,
-    atomic: *mut DrmAtomicCommit,
-    nonblock: bool,
-) -> i32 {
+pub(crate) unsafe fn atomic_commit(atomic: &kdrm_core::commit::Commit, nonblock: bool) -> i32 {
     // SAFETY: Admission and completion both operate on this checked state.
     unsafe {
         kdrm_core::drm_atomic_helper_upstream::drm_atomic_helper_commit(
-            dev,
             atomic,
             nonblock,
             stage_display_commit,

@@ -36,8 +36,7 @@ pub struct DrmModeConfigFuncs {
     pub mode_valid:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmDisplayMode) -> DrmModeStatus>,
     pub atomic_check: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmAtomicCommit) -> i32>,
-    pub atomic_commit:
-        Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmAtomicCommit, bool) -> i32>,
+    pub atomic_commit: Option<unsafe fn(&crate::commit::Commit, bool) -> i32>,
 }
 
 #[repr(C, align(8))]

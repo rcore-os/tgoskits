@@ -10,16 +10,15 @@ use core::mem::offset_of;
 
 use drm_kapi::{
     completion::Completion,
-    config::{EBUSY, EINVAL, ENOMEM, EOPNOTSUPP, ERANGE, GFP_KERNEL, HZ, err_ptr, is_err, ptr_err},
+    config::{EBUSY, EINVAL, ENOMEM, EOPNOTSUPP, ERANGE, GFP_KERNEL, HZ, is_err, ptr_err},
     dma_fence::{dma_fence_put, dma_fence_set_deadline, dma_fence_wait},
     locks::{spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irqrestore_raw, spin_unlock_raw},
     memory::{kref_get, kref_init, kref_put},
-    workqueue::WorkItem,
 };
 
 use crate::{
+    commit::Commit,
     drm_atomic_types::{DrmAtomicCommit, DrmCrtcCommit},
-    drm_atomic_upstream::{drm_atomic_commit_get, drm_atomic_commit_put},
     drm_connector_types::{DrmConnector, DrmConnectorListIter, DrmConnectorState},
     drm_crtc_types::{DrmCrtc, DrmCrtcState, DrmModeSet},
     drm_device_types::DrmDevice,
@@ -436,12 +435,7 @@ unsafe fn update_connector_routing(
 
         let is_unregistered = (*connector).registration_state
             == crate::drm_connector_types::DRM_CONNECTOR_UNREGISTERED;
-        if !(*state).duplicated
-            && is_unregistered
-            && added_by_user
-            && !crtc_state.is_null()
-            && (*crtc_state).active
-        {
+        if is_unregistered && added_by_user && !crtc_state.is_null() && (*crtc_state).active {
             return -EINVAL;
         }
 
@@ -1250,11 +1244,9 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_disable(
     // SAFETY: `state.connectors` contains `num_connector` valid old connector state entries.
     // Invoking `disable` and DPMS callbacks on detached encoders is serialized under modeset locks.
     unsafe {
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let old_conn_state = (*conn_entry).old_state;
-            let new_conn_state = (*conn_entry).new_state;
+        for conn_entry in &(*state).connectors {
+            let old_conn_state = conn_entry.old_state;
+            let new_conn_state = conn_entry.new_state;
 
             if old_conn_state.is_null() || (*old_conn_state).crtc.is_null() {
                 continue;
@@ -1320,12 +1312,10 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_disable(
     // on CRTCs transitioning to inactive is serialized under caller-held modeset locks.
     // callbacks on CRTCs requiring shutdown under the caller's commit synchronization.
     unsafe {
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let old_crtc_state = (*entry).old_state;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let old_crtc_state = entry.old_state;
+            let new_crtc_state = entry.new_state;
 
             if crtc.is_null() || old_crtc_state.is_null() || new_crtc_state.is_null() {
                 continue;
@@ -1468,12 +1458,9 @@ pub unsafe extern "C" fn drm_atomic_helper_calc_timestamping_constants(
     // SAFETY: `state` is a live committed atomic state. Calculates vblank timestamping parameters
     // on CRTCs undergoing modeset under commit synchronization.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let new_crtc_state = entry.new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
                 continue;
             }
@@ -1502,12 +1489,9 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_set_mode(
     // requiring a modeset programs timing registers without touching framebuffers under modeset locks.
     // callbacks on CRTCs undergoing modeset under commit synchronization.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let new_crtc_state = entry.new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
                 continue;
             }
@@ -1522,10 +1506,8 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_set_mode(
             }
         }
 
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let new_conn_state = (*conn_entry).new_state;
+        for conn_entry in &(*state).connectors {
+            let new_conn_state = conn_entry.new_state;
             if new_conn_state.is_null() || (*new_conn_state).best_encoder.is_null() {
                 continue;
             }
@@ -1588,10 +1570,8 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_writebacks(
     // to writeback connectors with active framebuffers is serialized under modeset locks.
     // Iterating over connectors array to assert no writeback jobs are queued under commit synchronization.
     unsafe {
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let new_conn_state = (*conn_entry).new_state;
+        for conn_entry in &(*state).connectors {
+            let new_conn_state = conn_entry.new_state;
             if !new_conn_state.is_null() {
                 assert!(
                     (*new_conn_state).writeback_job.is_null(),
@@ -1609,18 +1589,16 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_writebacks(
 /// - Caller must hold modeset locks for CRTCs transitioning to active.
 /// - For each enabling CRTC, `crtc.helper_private` must contain valid `atomic_enable` or `enable` function pointers.
 pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_enable(
-    dev: *mut DrmDevice,
+    _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
-    // SAFETY: `dev.mode_config.num_crtc` bounds `state.crtcs`. Calling `atomic_enable` or `enable` on
+    // SAFETY: The commit retains the CRTC slots. Calling `atomic_enable` or `enable` on
     // CRTCs transitioning to active is serialized under caller-held modeset locks.
     // on newly activated CRTCs under commit synchronization.
     unsafe {
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let new_crtc_state = entry.new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
                 continue;
             }
@@ -1658,10 +1636,8 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_enable(
     // hooks on active encoders is serialized under modeset locks.
     // for active outputs in display pipeline order under commit synchronization.
     unsafe {
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let new_conn_state = (*conn_entry).new_state;
+        for conn_entry in &(*state).connectors {
+            let new_conn_state = conn_entry.new_state;
             if new_conn_state.is_null() || (*new_conn_state).best_encoder.is_null() {
                 continue;
             }
@@ -1721,14 +1697,11 @@ unsafe fn set_fence_deadline(_dev: *mut DrmDevice, state: *mut DrmAtomicCommit) 
     // SAFETY: `state` is a live atomic commit; queries the next vblank start time on active CRTCs
     // and calls `dma_fence_set_deadline` on incoming plane fences under commit synchronization.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
         let mut vbltime: i64 = 0;
 
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let new_crtc_state = entry.new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
                 continue;
             }
@@ -1754,10 +1727,8 @@ unsafe fn set_fence_deadline(_dev: *mut DrmDevice, state: *mut DrmAtomicCommit) 
             return;
         }
 
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let new_plane_state = (*entry).new_state;
+        for entry in &(*state).planes {
+            let new_plane_state = entry.new_state;
             if new_plane_state.is_null() || (*new_plane_state).fence.is_null() {
                 continue;
             }
@@ -1780,16 +1751,14 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_fences(
     state: *mut DrmAtomicCommit,
     pre_swap: bool,
 ) -> i32 {
-    // SAFETY: `dev.mode_config.num_total_plane` bounds `state.planes`. Waiting on input fences
+    // SAFETY: The commit retains the plane slots. Waiting on input fences
     // in sleepable context does not hold spinlocks and cannot deadlock fence completion.
     // and waits on attached input DMA fences before hardware programming begins.
     unsafe {
         set_fence_deadline(dev, state);
 
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let new_plane_state = (*entry).new_state;
+        for entry in &(*state).planes {
+            let new_plane_state = entry.new_state;
             if new_plane_state.is_null() || (*new_plane_state).fence.is_null() {
                 continue;
             }
@@ -1814,10 +1783,10 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_fences(
 /// - Must be called from sleepable task context after `drm_atomic_helper_commit_tail` has submitted hardware state.
 /// - For each CRTC with active modeset changes, waits for one vblank interval via `drm_crtc_wait_one_vblank`.
 pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
-    dev: *mut DrmDevice,
+    _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
-    // SAFETY: `dev.mode_config.num_crtc` bounds `state.crtcs`. Waiting for one vblank interval on
+    // SAFETY: The commit retains the CRTC slots. Waiting for one vblank interval on
     // active CRTCs occurs in sleepable task context after hardware state programming.
     // on CRTCs with active commit states using driver vblank APIs.
     unsafe {
@@ -1825,13 +1794,11 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
             return;
         }
 
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
         let mut crtc_mask = 0u32;
 
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &mut (*state).crtcs {
+            let crtc = entry.ptr;
+            let new_crtc_state = entry.new_state;
             if crtc.is_null() || new_crtc_state.is_null() || !(*new_crtc_state).active {
                 continue;
             }
@@ -1842,12 +1809,11 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
             }
 
             crtc_mask |= 1u32 << (*crtc).index;
-            (*entry).last_vblank_count = crate::drm_vblank_upstream::drm_crtc_vblank_count(crtc);
+            entry.last_vblank_count = crate::drm_vblank_upstream::drm_crtc_vblank_count(crtc);
         }
 
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
             if crtc.is_null() {
                 continue;
             }
@@ -1856,7 +1822,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
                 continue;
             }
 
-            crate::drm_vblank_upstream::wait_for_next_vblank(crtc, (*entry).last_vblank_count);
+            crate::drm_vblank_upstream::wait_for_next_vblank(crtc, entry.last_vblank_count);
             crate::drm_vblank_upstream::drm_crtc_vblank_put(crtc);
         }
     }
@@ -1869,17 +1835,15 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
 /// - Must be called from sleepable task context without holding locks required by vblank interrupt handlers.
 /// - Waits for the `flip_done` completion token on all CRTC commits associated with `state`.
 pub unsafe extern "C" fn drm_atomic_helper_wait_for_flip_done(
-    dev: *mut DrmDevice,
+    _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
-    // SAFETY: `dev.mode_config.num_crtc` bounds `state.crtcs`. Calling `wait_for_completion_timeout`
+    // SAFETY: The commit retains the CRTC slots. Calling `wait_for_completion_timeout`
     // on each CRTC commit token occurs in sleepable context without holding vblank interrupt locks.
     unsafe {
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let commit = (*entry).commit;
-            let crtc = (*entry).ptr;
+        for entry in &(*state).crtcs {
+            let commit = entry.commit;
+            let crtc = entry.ptr;
             if crtc.is_null() || commit.is_null() {
                 continue;
             }
@@ -1897,7 +1861,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_flip_done(
 #[unsafe(no_mangle)]
 /// # Safety
 /// - `state` must point to a valid, committed `DrmAtomicCommit` whose fences have already completed.
-/// - Caller transfers ownership of this state reference to `drm_atomic_helper_commit_tail`.
+/// - The caller retains the commit throughout hardware completion.
 /// - Driver modeset and plane helper function tables must remain valid throughout commit tail execution.
 /// - Sequentially applies disables, updates planes, applies enables, and signals hardware completion.
 pub unsafe extern "C" fn drm_atomic_helper_commit_tail(state: *mut DrmAtomicCommit) {
@@ -1941,10 +1905,10 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_tail_rpm(state: *mut DrmAtomic
 // upstream: drm_atomic_helper.c commit_tail()
 /// # Safety
 /// `state` must point to a valid, committed `DrmAtomicCommit` whose hardware execution has been prepared.
-/// The caller transfers ownership of this state reference to `commit_tail`.
-unsafe fn commit_tail(state: *mut DrmAtomicCommit) {
+/// The completion worker retains the commit until this function returns.
+pub(crate) unsafe fn commit_tail(state: *mut DrmAtomicCommit) {
     // SAFETY: `state` is a valid committed atomic state. Coordinates fence waiting, dependency waiting,
-    // tail execution, cleanup signaling, and final release of the commit reference.
+    // tail execution and cleanup signaling.
     unsafe {
         let dev = (*state).dev;
         let ret = drm_atomic_helper_wait_for_fences(dev, state, false);
@@ -1962,22 +1926,6 @@ unsafe fn commit_tail(state: *mut DrmAtomicCommit) {
         }
 
         drm_atomic_helper_commit_cleanup_done(state);
-        drm_atomic_commit_put(state);
-    }
-}
-
-// upstream: drm_atomic_helper.c commit_work()
-/// # Safety
-/// `work` must point to the `commit_work` field of a live `DrmAtomicCommit`.
-pub(crate) unsafe fn commit_work(work: *mut WorkItem) {
-    // SAFETY: `work` is the `commit_work` field of a live `DrmAtomicCommit` (function contract),
-    // so stepping back by its offset recovers the state passed to `commit_tail`.
-    unsafe {
-        let state = work
-            .cast::<u8>()
-            .sub(offset_of!(DrmAtomicCommit, commit_work))
-            .cast::<DrmAtomicCommit>();
-        commit_tail(state);
     }
 }
 
@@ -1994,27 +1942,22 @@ pub unsafe extern "C" fn drm_atomic_helper_async_check(
     // SAFETY: `dev.mode_config.num_crtc` and `num_total_plane` bound state arrays in `state`.
     // Verifying that exactly one plane is modified without modeset changes is a read-only pass under modeset locks.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc_state = entry.new_state;
             if !crtc_state.is_null() && drm_atomic_crtc_needs_modeset(crtc_state) {
                 return -EINVAL;
             }
         }
 
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
         let mut n_planes = 0;
         let mut target_plane: *mut DrmPlane = core::ptr::null_mut();
         let mut target_old_plane_state: *mut DrmPlaneState = core::ptr::null_mut();
         let mut target_new_plane_state: *mut DrmPlaneState = core::ptr::null_mut();
 
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            let old_plane_state = (*entry).old_state;
-            let new_plane_state = (*entry).new_state;
+        for entry in &(*state).planes {
+            let plane = entry.ptr;
+            let old_plane_state = entry.old_state;
+            let new_plane_state = entry.new_state;
             if !plane.is_null() && !old_plane_state.is_null() && !new_plane_state.is_null() {
                 n_planes += 1;
                 target_plane = plane;
@@ -2066,15 +2009,12 @@ pub unsafe extern "C" fn drm_atomic_helper_async_commit(
     _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
-    // SAFETY: `dev.mode_config.num_total_plane` bounds `state.planes`. Swapping plane state and calling
+    // SAFETY: The commit retains the plane slots. Swapping plane state and calling
     // `atomic_async_update` applies the single-plane update without full modeset stalling.
     unsafe {
-        let dev = (*state).dev;
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            let plane_state = (*entry).new_state;
+        for entry in &(*state).planes {
+            let plane = entry.ptr;
+            let plane_state = entry.new_state;
             if plane.is_null() || plane_state.is_null() {
                 continue;
             }
@@ -2097,15 +2037,16 @@ pub unsafe extern "C" fn drm_atomic_helper_async_commit(
 /// unchanged on error. The tail must complete the accepted work and signal
 /// hardware completion before returning.
 pub unsafe fn drm_atomic_helper_commit<T>(
-    dev: *mut DrmDevice,
-    state: *mut DrmAtomicCommit,
+    owner: &Commit,
     nonblock: bool,
     admit: unsafe fn(*mut DrmAtomicCommit) -> Result<T, i32>,
     finish: unsafe fn(*mut DrmAtomicCommit, T),
 ) -> i32 {
+    let state = owner.as_ptr();
     // SAFETY: In `drm_atomic_helper_commit`, `state` is a validated atomic commit.
-    // For nonblocking commits, queuing `commit_work` transfers state ownership to the worker thread.
+    // The owner pins the device while the commit is active.
     unsafe {
+        let dev = (*state).dev;
         if (*state).async_update {
             let ret = drm_atomic_helper_prepare_planes(dev, state);
             if ret != 0 {
@@ -2158,14 +2099,12 @@ pub unsafe fn drm_atomic_helper_commit<T>(
         };
 
         swap_state(state);
-        drm_atomic_commit_get(state);
         if let Some(accepted) = accepted {
             drm_atomic_helper_wait_for_dependencies(state);
             finish(state, accepted);
             drm_atomic_helper_commit_cleanup_done(state);
-            drm_atomic_commit_put(state);
         } else {
-            drm_kapi::workqueue::queue_work(core::ptr::addr_of_mut!((*state).commit_work));
+            owner.queue();
         }
 
         0
@@ -2266,17 +2205,13 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
     state: *mut DrmAtomicCommit,
     nonblock: bool,
 ) -> i32 {
-    // SAFETY: `dev.mode_config.num_crtc` bounds `state.crtcs`. Allocating and linking `DrmCrtcCommit`
+    // SAFETY: The commit retains the CRTC slots. Allocating and linking `DrmCrtcCommit`
     // structures wires up completion tracking between successive commits under caller-held modeset locks.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let old_crtc_state = (*entry).old_state;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &mut (*state).crtcs {
+            let crtc = entry.ptr;
+            let old_crtc_state = entry.old_state;
+            let new_crtc_state = entry.new_state;
 
             if crtc.is_null() || old_crtc_state.is_null() || new_crtc_state.is_null() {
                 continue;
@@ -2325,15 +2260,13 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
 
             (*commit).abort_completion = true;
 
-            (*entry).commit = commit;
+            entry.commit = commit;
             drm_crtc_commit_get(commit);
         }
 
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let old_conn_state = (*conn_entry).old_state;
-            let new_conn_state = (*conn_entry).new_state;
+        for conn_entry in &(*state).connectors {
+            let old_conn_state = conn_entry.old_state;
+            let new_conn_state = conn_entry.new_state;
             if old_conn_state.is_null() || new_conn_state.is_null() {
                 continue;
             }
@@ -2357,11 +2290,9 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
             (*new_conn_state).commit = drm_crtc_commit_get(commit);
         }
 
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let old_plane_state = (*entry).old_state;
-            let new_plane_state = (*entry).new_state;
+        for entry in &(*state).planes {
+            let old_plane_state = entry.old_state;
+            let new_plane_state = entry.new_state;
             if old_plane_state.is_null() || new_plane_state.is_null() {
                 continue;
             }
@@ -2396,33 +2327,26 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
 /// - Must be called from sleepable task context without holding locks required by preceding commit completion paths.
 /// - Waits for previous commits on the same CRTCs to complete hardware submission (`hw_done`).
 pub unsafe extern "C" fn drm_atomic_helper_wait_for_dependencies(state: *mut DrmAtomicCommit) {
-    // SAFETY: `dev.mode_config.num_crtc` bounds `state.crtcs`. Waiting on `hw_done` completion tokens
+    // SAFETY: The commit retains the CRTC slots. Waiting on `hw_done` completion tokens
     // of previous commits occurs in sleepable task context before submitting new hardware commands.
     // on affected CRTCs and planes before beginning hardware programming.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let old_crtc_state = (*entry).old_state;
+        for entry in &(*state).crtcs {
+            let old_crtc_state = entry.old_state;
             if !old_crtc_state.is_null() && !(*old_crtc_state).commit.is_null() {
                 let _ = crate::drm_atomic_upstream::drm_crtc_commit_wait((*old_crtc_state).commit);
             }
         }
 
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let old_conn_state = (*conn_entry).old_state;
+        for conn_entry in &(*state).connectors {
+            let old_conn_state = conn_entry.old_state;
             if !old_conn_state.is_null() && !(*old_conn_state).commit.is_null() {
                 let _ = crate::drm_atomic_upstream::drm_crtc_commit_wait((*old_conn_state).commit);
             }
         }
 
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let old_plane_state = (*entry).old_state;
+        for entry in &(*state).planes {
+            let old_plane_state = entry.old_state;
             if !old_plane_state.is_null() && !(*old_plane_state).commit.is_null() {
                 let _ = crate::drm_atomic_upstream::drm_crtc_commit_wait((*old_plane_state).commit);
             }
@@ -2437,16 +2361,14 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_dependencies(state: *mut Drm
 /// - Delivers pending vblank events for drivers lacking hardware vblank interrupts.
 /// - Acquires and releases `dev.event_lock` spinlock internally.
 pub unsafe extern "C" fn drm_atomic_helper_fake_vblank(state: *mut DrmAtomicCommit) {
-    // SAFETY: `dev.mode_config.num_crtc` bounds `state.crtcs`. Sending vblank events under
+    // SAFETY: The commit retains the CRTC slots. Sending vblank events under
     // `dev.event_lock` simulates hardware vblanks for virtual display drivers.
     // events for drivers lacking hardware vblank support.
     unsafe {
         let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let new_crtc_state = entry.new_state;
 
             if crtc.is_null() || new_crtc_state.is_null() || !(*new_crtc_state).no_vblank {
                 continue;
@@ -2472,15 +2394,12 @@ pub unsafe extern "C" fn drm_atomic_helper_fake_vblank(state: *mut DrmAtomicComm
 /// - `state` must point to a live `DrmAtomicCommit` with initialized per-CRTC commit tokens.
 /// - Signals the `hw_done` completion event on each CRTC commit, releasing subsequent commits waiting for hardware registers.
 pub unsafe extern "C" fn drm_atomic_helper_commit_hw_done(state: *mut DrmAtomicCommit) {
-    // SAFETY: `dev.mode_config.num_crtc` bounds `state.crtcs`. Signaling `hw_done` on each CRTC commit
+    // SAFETY: The commit retains the CRTC slots. Signaling `hw_done` on each CRTC commit
     // unblocks dependent commits waiting for hardware registers to become free.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let old_crtc_state = (*entry).old_state;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let old_crtc_state = entry.old_state;
+            let new_crtc_state = entry.new_state;
 
             if new_crtc_state.is_null() || (*new_crtc_state).commit.is_null() {
                 continue;
@@ -2550,10 +2469,8 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_error(state: *mut DrmAtomicCom
     unsafe {
         drm_atomic_helper_commit_hw_done(state);
 
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let new_crtc_state = entry.new_state;
             if new_crtc_state.is_null() {
                 continue;
             }
@@ -2608,16 +2525,13 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_error(state: *mut DrmAtomicCom
 /// - Must be called after plane framebuffers have been cleaned up via `drm_atomic_helper_cleanup_planes`.
 /// - Signals `cleanup_done` completion tokens and drops references to `DrmCrtcCommit` tokens.
 pub unsafe extern "C" fn drm_atomic_helper_commit_cleanup_done(state: *mut DrmAtomicCommit) {
-    // SAFETY: `dev.mode_config.num_crtc` bounds `state.crtcs`. Signaling `cleanup_done` indicates that
+    // SAFETY: The commit retains the CRTC slots. Signaling `cleanup_done` indicates that
     // plane framebuffers have been cleaned up and drops references to `DrmCrtcCommit`.
     // dependent commits waiting on resource cleanup.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let old_crtc_state = (*entry).old_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let old_crtc_state = entry.old_state;
 
             if crtc.is_null() || old_crtc_state.is_null() || (*old_crtc_state).commit.is_null() {
                 continue;
@@ -2884,18 +2798,16 @@ pub unsafe extern "C" fn drm_atomic_helper_prepare_planes(
 /// - Planes modified in `state` must have previously been prepared via `drm_atomic_helper_prepare_planes`.
 /// - Calls `cleanup_fb` on plane helper tables to unpin or unmap framebuffers.
 pub unsafe extern "C" fn drm_atomic_helper_unprepare_planes(
-    dev: *mut DrmDevice,
+    _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
-    // SAFETY: `dev.mode_config.num_total_plane` bounds `state.planes`. Calling `cleanup_fb`
+    // SAFETY: The commit retains the plane slots. Calling `cleanup_fb`
     // on prepared planes unpins framebuffers on the commit error or unprepare path.
     // on all planes that were previously prepared in `state`.
     unsafe {
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            let new_plane_state = (*entry).new_state;
+        for entry in &(*state).planes {
+            let plane = entry.ptr;
+            let new_plane_state = entry.new_state;
             if plane.is_null() || new_plane_state.is_null() {
                 continue;
             }
@@ -2906,10 +2818,9 @@ pub unsafe extern "C" fn drm_atomic_helper_unprepare_planes(
             }
         }
 
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            let new_plane_state = (*entry).new_state;
+        for entry in &(*state).planes {
+            let plane = entry.ptr;
+            let new_plane_state = entry.new_state;
             if plane.is_null() || new_plane_state.is_null() {
                 continue;
             }
@@ -2944,7 +2855,7 @@ unsafe fn plane_crtc_active(state: *const DrmPlaneState) -> bool {
 /// - Driver callbacks (`atomic_begin`, `atomic_update`, `atomic_flush`) must remain valid during execution.
 /// - `flags` specifies plane update filtering (e.g., active, disabled, or all planes).
 pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
-    dev: *mut DrmDevice,
+    _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
     flags: u32,
 ) {
@@ -2954,17 +2865,15 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
         let active_only = (flags & DRM_PLANE_COMMIT_ACTIVE_ONLY) != 0;
         let no_disable = (flags & DRM_PLANE_COMMIT_NO_DISABLE_AFTER_MODESET) != 0;
 
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let old_crtc_state = (*entry).old_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let old_crtc_state = entry.old_state;
             if crtc.is_null() || old_crtc_state.is_null() {
                 continue;
             }
 
             let funcs = (*crtc).helper_private as *const DrmCrtcHelperFuncs;
-            let new_crtc_state = (*entry).new_state;
+            let new_crtc_state = entry.new_state;
 
             if !funcs.is_null() && (*funcs).atomic_begin.is_some() {
                 if active_only && (new_crtc_state.is_null() || !(*new_crtc_state).active) {
@@ -2974,12 +2883,10 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
             }
         }
 
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            let old_plane_state = (*entry).old_state;
-            let new_plane_state = (*entry).new_state;
+        for entry in &(*state).planes {
+            let plane = entry.ptr;
+            let old_plane_state = entry.old_state;
+            let new_plane_state = entry.new_state;
             if plane.is_null() || old_plane_state.is_null() || new_plane_state.is_null() {
                 continue;
             }
@@ -3024,10 +2931,9 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
             }
         }
 
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let new_crtc_state = entry.new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
                 continue;
             }
@@ -3041,10 +2947,9 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
             }
         }
 
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            let old_plane_state = (*entry).old_state;
+        for entry in &(*state).planes {
+            let plane = entry.ptr;
+            let old_plane_state = entry.old_state;
             if plane.is_null() || old_plane_state.is_null() {
                 continue;
             }
@@ -3057,116 +2962,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
     }
 }
 
-// upstream: drm_atomic_helper.c drm_atomic_helper_commit_planes_on_crtc()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `old_crtc_state` must point to a valid, initialized `DrmCrtcState` with a valid `state` (`DrmAtomicCommit`) pointer.
-/// - Caller must hold modeset locks covering the CRTC and its attached planes.
-/// - Executes `atomic_begin`, `atomic_update`, and `atomic_flush` for all planes assigned to this CRTC.
-pub unsafe extern "C" fn drm_atomic_helper_commit_planes_on_crtc(
-    old_crtc_state: *mut DrmCrtcState,
-) {
-    // SAFETY: `old_crtc_state` is a live state tracking `crtc`. Invoking plane helper updates for planes
-    // attached to this CRTC is serialized under modeset locks.
-    unsafe {
-        let crtc = (*old_crtc_state).crtc;
-        let old_state = (*old_crtc_state).state;
-        let new_crtc_state =
-            crate::drm_atomic_upstream::drm_atomic_get_new_crtc_state(old_state, crtc);
-
-        let mut plane_mask = (*old_crtc_state).plane_mask;
-        if !new_crtc_state.is_null() {
-            plane_mask |= (*new_crtc_state).plane_mask;
-        }
-
-        let crtc_funcs = (*crtc).helper_private as *const DrmCrtcHelperFuncs;
-        if !crtc_funcs.is_null() && (*crtc_funcs).atomic_begin.is_some() {
-            ((*crtc_funcs).atomic_begin.unwrap())(crtc, old_state);
-        }
-
-        let dev = (*crtc).dev;
-        let head = core::ptr::addr_of_mut!((*dev).mode_config.plane_list);
-        let mut cur = (*head).next;
-        while cur != head {
-            let plane = (cur as *mut u8).sub(8) as *mut DrmPlane;
-            let mask = 1u32 << (*plane).index;
-            if (plane_mask & mask) != 0 {
-                let old_plane_state =
-                    crate::drm_atomic_upstream::drm_atomic_get_old_plane_state(old_state, plane);
-                let new_plane_state =
-                    crate::drm_atomic_upstream::drm_atomic_get_new_plane_state(old_state, plane);
-                let plane_funcs = (*plane).helper_private as *const DrmPlaneHelperFuncs;
-
-                if !old_plane_state.is_null() && !plane_funcs.is_null() {
-                    let disabling = drm_atomic_plane_disabling(old_plane_state, new_plane_state);
-                    if disabling && (*plane_funcs).atomic_disable.is_some() {
-                        ((*plane_funcs).atomic_disable.unwrap())(plane, old_state);
-                    } else if !new_plane_state.is_null()
-                        && (!(*new_plane_state).crtc.is_null() || disabling)
-                    {
-                        if (*plane_funcs).atomic_update.is_some() {
-                            ((*plane_funcs).atomic_update.unwrap())(plane, old_state);
-                        }
-                        if !disabling
-                            && (*plane_funcs).atomic_enable.is_some()
-                            && drm_atomic_plane_enabling(old_plane_state, new_plane_state)
-                        {
-                            ((*plane_funcs).atomic_enable.unwrap())(plane, old_state);
-                        }
-                    }
-                }
-            }
-            cur = (*cur).next;
-        }
-
-        if !crtc_funcs.is_null() && (*crtc_funcs).atomic_flush.is_some() {
-            ((*crtc_funcs).atomic_flush.unwrap())(crtc, old_state);
-        }
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_disable_planes_on_crtc()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `old_crtc_state` must point to a valid `DrmCrtcState` with an initialized `crtc` pointer.
-/// - Caller must hold the modeset lock covering this CRTC.
-/// - If `atomic` is true, calls `atomic_disable`; otherwise invokes legacy disable functions on plane helpers.
-pub unsafe extern "C" fn drm_atomic_helper_disable_planes_on_crtc(
-    old_crtc_state: *mut DrmCrtcState,
-    atomic: bool,
-) {
-    // SAFETY: `old_crtc_state.crtc` is non-null. Calling plane helper disable callbacks
-    // for planes associated with this CRTC is serialized under modeset locks.
-    unsafe {
-        let crtc = (*old_crtc_state).crtc;
-        let crtc_funcs = (*crtc).helper_private as *const DrmCrtcHelperFuncs;
-
-        if atomic && !crtc_funcs.is_null() && (*crtc_funcs).atomic_begin.is_some() {
-            ((*crtc_funcs).atomic_begin.unwrap())(crtc, core::ptr::null_mut());
-        }
-
-        let dev = (*crtc).dev;
-        let plane_mask = (*old_crtc_state).plane_mask;
-        let head = core::ptr::addr_of_mut!((*dev).mode_config.plane_list);
-        let mut cur = (*head).next;
-        while cur != head {
-            let plane = (cur as *mut u8).sub(8) as *mut DrmPlane;
-            let mask = 1u32 << (*plane).index;
-            if (plane_mask & mask) != 0 {
-                let plane_funcs = (*plane).helper_private as *const DrmPlaneHelperFuncs;
-                if !plane_funcs.is_null() && (*plane_funcs).atomic_disable.is_some() {
-                    ((*plane_funcs).atomic_disable.unwrap())(plane, core::ptr::null_mut());
-                }
-            }
-            cur = (*cur).next;
-        }
-
-        if atomic && !crtc_funcs.is_null() && (*crtc_funcs).atomic_flush.is_some() {
-            ((*crtc_funcs).atomic_flush.unwrap())(crtc, core::ptr::null_mut());
-        }
-    }
-}
-
 // upstream: drm_atomic_helper.c drm_atomic_helper_cleanup_planes()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -3174,17 +2969,15 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_planes_on_crtc(
 /// - Planes modified in `state` must have previously been prepared and had hardware access initiated.
 /// - Sequentially calls `end_fb_access` and `cleanup_fb` on plane helper tables; callback tables must remain valid.
 pub unsafe extern "C" fn drm_atomic_helper_cleanup_planes(
-    dev: *mut DrmDevice,
+    _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
-    // SAFETY: `dev.mode_config.num_total_plane` bounds `state.planes`. Calling `end_fb_access`
+    // SAFETY: The commit retains the plane slots. Calling `end_fb_access`
     // and `cleanup_fb` on modified planes releases hardware access and unpins framebuffers.
     unsafe {
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            let old_plane_state = (*entry).old_state;
+        for entry in &(*state).planes {
+            let plane = entry.ptr;
+            let old_plane_state = entry.old_state;
             if plane.is_null() || old_plane_state.is_null() {
                 continue;
             }
@@ -3249,16 +3042,10 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
     // SAFETY: Caller holds modeset locks covering all objects in `state`. Swapping `new_state`
     // into `obj.state` pointers and recording `old_state` in `state` transfers active ownership.
     unsafe {
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        let num_connectors = (*state).connectors.len();
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let connector = (*conn_entry).ptr;
-            let old_conn_state = (*conn_entry).old_state;
-            let new_conn_state = (*conn_entry).new_state;
+        for conn_entry in &mut (*state).connectors {
+            let connector = conn_entry.ptr;
+            let old_conn_state = conn_entry.old_state;
+            let new_conn_state = conn_entry.new_state;
             if connector.is_null() || old_conn_state.is_null() || new_conn_state.is_null() {
                 continue;
             }
@@ -3266,15 +3053,14 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
             (*old_conn_state).state = state;
             (*new_conn_state).state = core::ptr::null_mut();
 
-            (*conn_entry).state_to_destroy = old_conn_state;
+            conn_entry.state_to_destroy = old_conn_state;
             (*connector).state = new_conn_state;
         }
 
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let old_crtc_state = (*entry).old_state;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &mut (*state).crtcs {
+            let crtc = entry.ptr;
+            let old_crtc_state = entry.old_state;
+            let new_crtc_state = entry.new_state;
             if crtc.is_null() || old_crtc_state.is_null() || new_crtc_state.is_null() {
                 continue;
             }
@@ -3282,7 +3068,7 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
             (*old_crtc_state).state = state;
             (*new_crtc_state).state = core::ptr::null_mut();
 
-            (*entry).state_to_destroy = old_crtc_state;
+            entry.state_to_destroy = old_crtc_state;
             (*crtc).state = new_crtc_state;
 
             if !(*new_crtc_state).commit.is_null() {
@@ -3297,11 +3083,10 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
             }
         }
 
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            let old_plane_state = (*entry).old_state;
-            let new_plane_state = (*entry).new_state;
+        for entry in &mut (*state).planes {
+            let plane = entry.ptr;
+            let old_plane_state = entry.old_state;
+            let new_plane_state = entry.new_state;
             if plane.is_null() || old_plane_state.is_null() || new_plane_state.is_null() {
                 continue;
             }
@@ -3309,7 +3094,7 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
             (*old_plane_state).state = state;
             (*new_plane_state).state = core::ptr::null_mut();
 
-            (*entry).state_to_destroy = old_plane_state;
+            entry.state_to_destroy = old_plane_state;
             (*plane).state = new_plane_state;
         }
     }
@@ -3344,23 +3129,21 @@ pub unsafe extern "C" fn drm_atomic_helper_update_plane(
     // and committing the update is serialized under caller-held `ctx` modeset locks.
     unsafe {
         let dev = (*plane).dev;
-        let state = crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev);
-        if state.is_null() {
+        let Some(owner) = crate::commit::Commit::new(dev) else {
             return -ENOMEM;
-        }
+        };
+        let state = owner.as_ptr();
 
         (*state).acquire_ctx = ctx;
         let plane_state = crate::drm_atomic_upstream::drm_atomic_get_plane_state(state, plane);
         if is_err(plane_state) {
             let ret = ptr_err(plane_state);
-            drm_atomic_commit_put(state);
             return ret;
         }
 
         let mut ret =
             crate::drm_atomic_uapi_upstream::drm_atomic_set_crtc_for_plane(plane_state, crtc);
         if ret != 0 {
-            drm_atomic_commit_put(state);
             return ret;
         }
 
@@ -3378,8 +3161,7 @@ pub unsafe extern "C" fn drm_atomic_helper_update_plane(
             (*state).legacy_cursor_update = true;
         }
 
-        ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        drm_atomic_commit_put(state);
+        ret = owner.submit(false);
         ret
     }
 }
@@ -3398,16 +3180,15 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_plane(
     // committing the update is serialized under caller-held `ctx` modeset locks.
     unsafe {
         let dev = (*plane).dev;
-        let state = crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev);
-        if state.is_null() {
+        let Some(owner) = crate::commit::Commit::new(dev) else {
             return -ENOMEM;
-        }
+        };
+        let state = owner.as_ptr();
 
         (*state).acquire_ctx = ctx;
         let plane_state = crate::drm_atomic_upstream::drm_atomic_get_plane_state(state, plane);
         if is_err(plane_state) {
             let ret = ptr_err(plane_state);
-            drm_atomic_commit_put(state);
             return ret;
         }
 
@@ -3418,12 +3199,10 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_plane(
         let mut ret =
             crate::drm_atomic_upstream::__drm_atomic_helper_disable_plane(plane, plane_state);
         if ret != 0 {
-            drm_atomic_commit_put(state);
             return ret;
         }
 
-        ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        drm_atomic_commit_put(state);
+        ret = owner.submit(false);
         ret
     }
 }
@@ -3445,419 +3224,24 @@ pub unsafe extern "C" fn drm_atomic_helper_set_config(
     unsafe {
         let crtc = (*set).crtc;
         let dev = (*crtc).dev;
-        let state = crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev);
-        if state.is_null() {
+        let Some(owner) = crate::commit::Commit::new(dev) else {
             return -ENOMEM;
-        }
+        };
+        let state = owner.as_ptr();
 
         (*state).acquire_ctx = ctx;
         let mut ret = crate::drm_atomic_upstream::__drm_atomic_helper_set_config(set, state);
         if ret != 0 {
-            drm_atomic_commit_put(state);
             return ret;
         }
 
         ret = handle_conflicting_encoders(state, true);
         if ret != 0 {
-            drm_atomic_commit_put(state);
             return ret;
         }
 
-        ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        drm_atomic_commit_put(state);
+        ret = owner.submit(false);
         ret
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_disable_all()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must point to a live `DrmDevice`.
-/// - `ctx` must point to an initialized `DrmModesetAcquireCtx` holding locks for all CRTCs, planes, and connectors on `dev`.
-/// - Creates an atomic state disabling all display pipelines and commits it; returns 0 on success or a negative errno.
-pub unsafe extern "C" fn drm_atomic_helper_disable_all(
-    dev: *mut DrmDevice,
-    ctx: *mut DrmModesetAcquireCtx,
-) -> i32 {
-    // SAFETY: `dev` is non-null. Allocating an atomic commit, configuring all CRTCs, planes, and
-    // connectors to disabled, and committing the change is serialized under `ctx`.
-    unsafe {
-        let state = crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev);
-        if state.is_null() {
-            return -ENOMEM;
-        }
-
-        (*state).acquire_ctx = ctx;
-
-        let head = core::ptr::addr_of_mut!((*dev).mode_config.crtc_list);
-        let mut cur = (*head).next;
-        let mut ret: i32;
-        while cur != head {
-            let crtc = cur
-                .cast::<u8>()
-                .sub(offset_of!(DrmCrtc, head))
-                .cast::<DrmCrtc>();
-            let crtc_state = crate::drm_atomic_upstream::drm_atomic_get_crtc_state(state, crtc);
-            if is_err(crtc_state) {
-                ret = ptr_err(crtc_state);
-                drm_atomic_commit_put(state);
-                return ret;
-            }
-
-            (*crtc_state).active = false;
-
-            ret = crate::drm_atomic_uapi_upstream::drm_atomic_set_mode_prop_for_crtc(
-                crtc_state,
-                core::ptr::null_mut(),
-            );
-            if ret < 0 {
-                drm_atomic_commit_put(state);
-                return ret;
-            }
-
-            ret = crate::drm_atomic_upstream::drm_atomic_add_affected_planes(state, crtc);
-            if ret < 0 {
-                drm_atomic_commit_put(state);
-                return ret;
-            }
-
-            ret = crate::drm_atomic_upstream::drm_atomic_add_affected_connectors(state, crtc);
-            if ret < 0 {
-                drm_atomic_commit_put(state);
-                return ret;
-            }
-
-            cur = (*cur).next;
-        }
-
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let conn_state = (*conn_entry).new_state;
-            if conn_state.is_null() {
-                continue;
-            }
-            ret = crate::drm_atomic_uapi_upstream::drm_atomic_set_crtc_for_connector(
-                conn_state,
-                core::ptr::null_mut(),
-            );
-            if ret < 0 {
-                drm_atomic_commit_put(state);
-                return ret;
-            }
-        }
-
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane_state = (*entry).new_state;
-            if plane_state.is_null() {
-                continue;
-            }
-
-            ret = crate::drm_atomic_uapi_upstream::drm_atomic_set_crtc_for_plane(
-                plane_state,
-                core::ptr::null_mut(),
-            );
-            if ret < 0 {
-                drm_atomic_commit_put(state);
-                return ret;
-            }
-
-            crate::drm_atomic_uapi_upstream::drm_atomic_set_fb_for_plane(
-                plane_state,
-                core::ptr::null_mut(),
-            );
-        }
-
-        ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        drm_atomic_commit_put(state);
-        ret
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_reset_crtc()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `crtc` must point to a live `DrmCrtc`.
-/// - `ctx` must point to an initialized `DrmModesetAcquireCtx` with the CRTC modeset lock held.
-/// - Resets routing and disables planes on `crtc`; returns 0 on success or a negative errno.
-pub unsafe extern "C" fn drm_atomic_helper_reset_crtc(
-    crtc: *mut DrmCrtc,
-    ctx: *mut DrmModesetAcquireCtx,
-) -> i32 {
-    // SAFETY: `crtc.dev` is valid. Allocating an atomic commit to reset CRTC state
-    // and committing the update runs under caller-held `ctx` modeset locks.
-    unsafe {
-        let dev = (*crtc).dev;
-        let state = crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev);
-        if state.is_null() {
-            return -ENOMEM;
-        }
-
-        (*state).acquire_ctx = ctx;
-        let crtc_state = crate::drm_atomic_upstream::drm_atomic_get_crtc_state(state, crtc);
-        if is_err(crtc_state) {
-            let ret = ptr_err(crtc_state);
-            drm_atomic_commit_put(state);
-            return ret;
-        }
-
-        (*crtc_state).set_connectors_changed(true);
-        let ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        drm_atomic_commit_put(state);
-        ret
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_shutdown()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must point to a live `DrmDevice` undergoing system shutdown or driver unbind.
-/// - Must be called in sleepable task context without holding modeset locks (the function initializes its own acquire context).
-/// - Disables all display pipelines across `dev`.
-pub unsafe extern "C" fn drm_atomic_helper_shutdown(dev: *mut DrmDevice) {
-    // SAFETY: `dev` is checked non-null. Initializing a local acquire context and calling
-    // `drm_atomic_helper_disable_all` cleanly turns off all display hardware for shutdown.
-    unsafe {
-        if dev.is_null() {
-            return;
-        }
-
-        let mut ctx: DrmModesetAcquireCtx = core::mem::zeroed();
-        let mut ret: i32;
-
-        crate::drm_modeset_lock_upstream::drm_modeset_acquire_init(&mut ctx, 0);
-        loop {
-            ret = crate::drm_modeset_lock_upstream::drm_modeset_lock_all_ctx(dev, &mut ctx);
-            if ret == 0 {
-                ret = drm_atomic_helper_disable_all(dev, &mut ctx);
-            }
-            if ret == -drm_kapi::config::EDEADLK {
-                ret = crate::drm_modeset_lock_upstream::drm_modeset_backoff(&mut ctx);
-                if ret == 0 {
-                    continue;
-                }
-            }
-            break;
-        }
-        crate::drm_modeset_lock_upstream::drm_modeset_drop_locks(&mut ctx);
-        crate::drm_modeset_lock_upstream::drm_modeset_acquire_fini(&mut ctx);
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_duplicate_state()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must point to a live `DrmDevice`.
-/// - `ctx` must point to an initialized `DrmModesetAcquireCtx` holding locks for all modeset objects on `dev`.
-/// - Returns a newly allocated `DrmAtomicCommit` containing duplicated state for all CRTCs, planes, and connectors, or a null pointer on allocation failure.
-/// - Caller assumes ownership of the returned state reference (refcount 1).
-pub unsafe extern "C" fn drm_atomic_helper_duplicate_state(
-    dev: *mut DrmDevice,
-    ctx: *mut DrmModesetAcquireCtx,
-) -> *mut DrmAtomicCommit {
-    // SAFETY: `dev` is non-null. Duplicating current CRTC, connector, and plane states into
-    // a freshly allocated `DrmAtomicCommit` runs under caller-held `ctx` modeset locks.
-    unsafe {
-        let state = crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev);
-        if state.is_null() {
-            return err_ptr(-ENOMEM);
-        }
-
-        (*state).acquire_ctx = ctx;
-        (*state).duplicated = true;
-
-        let head = core::ptr::addr_of_mut!((*dev).mode_config.crtc_list);
-        let mut cur = (*head).next;
-        while cur != head {
-            let crtc = cur
-                .cast::<u8>()
-                .sub(offset_of!(DrmCrtc, head))
-                .cast::<DrmCrtc>();
-            let crtc_state = crate::drm_atomic_upstream::drm_atomic_get_crtc_state(state, crtc);
-            if is_err(crtc_state) {
-                let err = ptr_err(crtc_state);
-                drm_atomic_commit_put(state);
-                return err_ptr(err);
-            }
-            cur = (*cur).next;
-        }
-
-        let plane_head = core::ptr::addr_of_mut!((*dev).mode_config.plane_list);
-        let mut plane_cur = (*plane_head).next;
-        while plane_cur != plane_head {
-            let plane = (plane_cur as *mut u8).sub(8) as *mut DrmPlane;
-            let plane_state = crate::drm_atomic_upstream::drm_atomic_get_plane_state(state, plane);
-            if is_err(plane_state) {
-                let err = ptr_err(plane_state);
-                drm_atomic_commit_put(state);
-                return err_ptr(err);
-            }
-
-            plane_cur = (*plane_cur).next;
-        }
-
-        let mut conn_iter: DrmConnectorListIter = core::mem::zeroed();
-        crate::drm_connector_upstream::drm_connector_list_iter_begin(dev, &mut conn_iter);
-        loop {
-            let conn = crate::drm_connector_upstream::drm_connector_list_iter_next(&mut conn_iter);
-            if conn.is_null() {
-                break;
-            }
-
-            let conn_state =
-                crate::drm_atomic_upstream::drm_atomic_get_connector_state(state, conn);
-            if is_err(conn_state) {
-                let err = ptr_err(conn_state);
-                crate::drm_connector_upstream::drm_connector_list_iter_end(&mut conn_iter);
-                drm_atomic_commit_put(state);
-                return err_ptr(err);
-            }
-        }
-        crate::drm_connector_upstream::drm_connector_list_iter_end(&mut conn_iter);
-
-        (*state).acquire_ctx = core::ptr::null_mut();
-        state
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_suspend()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must point to an active `DrmDevice` entering system suspend.
-/// - Must be called in sleepable task context without holding modeset locks (initializes its own acquire context).
-/// - On success, returns an owned `*mut DrmAtomicCommit` storing pre-suspend state to be restored by `drm_atomic_helper_resume`.
-/// - On failure, returns an error pointer (`err_ptr(-errno)`).
-pub unsafe extern "C" fn drm_atomic_helper_suspend(dev: *mut DrmDevice) -> *mut DrmAtomicCommit {
-    // SAFETY: `dev` is non-null. `drm_atomic_helper_suspend` initializes its own modeset context,
-    // saves active state via `duplicate_state`, and disables all outputs via `disable_all`.
-    unsafe {
-        let mut ctx: DrmModesetAcquireCtx = core::mem::zeroed();
-        let mut state: *mut DrmAtomicCommit = err_ptr(-EINVAL);
-        let mut ret: i32;
-
-        crate::drm_modeset_lock_upstream::drm_modeset_acquire_init(&mut ctx, 0);
-        loop {
-            ret = crate::drm_modeset_lock_upstream::drm_modeset_lock_all_ctx(dev, &mut ctx);
-            if ret == 0 {
-                state = drm_atomic_helper_duplicate_state(dev, &mut ctx);
-                if !is_err(state) {
-                    ret = drm_atomic_helper_disable_all(dev, &mut ctx);
-                    if ret < 0 {
-                        drm_atomic_commit_put(state);
-                        state = err_ptr(ret);
-                    }
-                } else {
-                    ret = ptr_err(state);
-                }
-            }
-            if ret == -drm_kapi::config::EDEADLK {
-                ret = crate::drm_modeset_lock_upstream::drm_modeset_backoff(&mut ctx);
-                if ret == 0 {
-                    continue;
-                }
-            }
-            break;
-        }
-        crate::drm_modeset_lock_upstream::drm_modeset_drop_locks(&mut ctx);
-        crate::drm_modeset_lock_upstream::drm_modeset_acquire_fini(&mut ctx);
-
-        if ret != 0 && !is_err(state) {
-            return err_ptr(ret);
-        }
-        state
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_commit_duplicated_state()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `state` must point to a live `DrmAtomicCommit` created by `drm_atomic_helper_duplicate_state`.
-/// - `ctx` must point to an initialized `DrmModesetAcquireCtx` with modeset locks acquired for all objects in `state`.
-/// - Returns 0 on successful commit, or a negative errno on failure.
-pub unsafe extern "C" fn drm_atomic_helper_commit_duplicated_state(
-    state: *mut DrmAtomicCommit,
-    ctx: *mut DrmModesetAcquireCtx,
-) -> i32 {
-    // SAFETY: `state` is a duplicated state and `ctx` is an acquire context. Locks all objects
-    // in `state` and commits the duplicated state under modeset serialization.
-    unsafe {
-        (*state).acquire_ctx = ctx;
-
-        let dev = (*state).dev;
-        let num_planes = (*dev).mode_config.num_total_plane as usize;
-        for i in 0..num_planes {
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            let plane = (*entry).ptr;
-            if !plane.is_null() {
-                (*entry).old_state = (*plane).state;
-            }
-        }
-
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            if !crtc.is_null() {
-                (*entry).old_state = (*crtc).state;
-            }
-        }
-
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let connector = (*conn_entry).ptr;
-            if !connector.is_null() {
-                (*conn_entry).old_state = (*connector).state;
-            }
-        }
-
-        let ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        (*state).acquire_ctx = core::ptr::null_mut();
-        ret
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_resume()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must point to the resuming `DrmDevice`.
-/// - If `state` is null or an error pointer (`is_err(state)`), returns 0 without action.
-/// - Otherwise, `state` must be the valid `DrmAtomicCommit` returned by `drm_atomic_helper_suspend`.
-/// - Must be called in sleepable task context without modeset locks held.
-/// - Automatically releases the `state` reference upon completion.
-pub unsafe extern "C" fn drm_atomic_helper_resume(
-    dev: *mut DrmDevice,
-    state: *mut DrmAtomicCommit,
-) -> i32 {
-    // SAFETY: `dev` is non-null and `state` is the commit returned by suspend.
-    // Initializing a local acquire context and committing `state` restores display configuration.
-    unsafe {
-        crate::drm_mode_config_upstream::drm_mode_config_reset(dev);
-
-        let mut ctx: DrmModesetAcquireCtx = core::mem::zeroed();
-        let mut err: i32;
-
-        crate::drm_modeset_lock_upstream::drm_modeset_acquire_init(&mut ctx, 0);
-        loop {
-            err = crate::drm_modeset_lock_upstream::drm_modeset_lock_all_ctx(dev, &mut ctx);
-            if err == 0 {
-                err = drm_atomic_helper_commit_duplicated_state(state, &mut ctx);
-            }
-            if err == -drm_kapi::config::EDEADLK {
-                err = crate::drm_modeset_lock_upstream::drm_modeset_backoff(&mut ctx);
-                if err == 0 {
-                    continue;
-                }
-            }
-            break;
-        }
-        crate::drm_modeset_lock_upstream::drm_modeset_drop_locks(&mut ctx);
-        crate::drm_modeset_lock_upstream::drm_modeset_acquire_fini(&mut ctx);
-
-        drm_atomic_commit_put(state);
-        err
     }
 }
 
@@ -3925,68 +3309,18 @@ pub unsafe extern "C" fn drm_atomic_helper_page_flip(
     unsafe {
         let plane = (*crtc).primary;
         let dev = (*plane).dev;
-        let state = crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev);
-        if state.is_null() {
+        let Some(owner) = crate::commit::Commit::new(dev) else {
             return -ENOMEM;
-        }
+        };
+        let state = owner.as_ptr();
 
         (*state).acquire_ctx = ctx;
         let mut ret = page_flip_common(state, crtc, fb, event, flags);
         if ret != 0 {
-            drm_atomic_commit_put(state);
             return ret;
         }
 
-        ret = crate::drm_atomic_upstream::drm_atomic_nonblocking_commit(state);
-        drm_atomic_commit_put(state);
-        ret
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_page_flip_target()
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `crtc` must point to a live `DrmCrtc` with an active primary plane.
-/// - `fb` must point to a valid, live `DrmFramebuffer` compatible with the primary plane.
-/// - If non-null, `event` must point to an initialized `DrmPendingVblankEvent`.
-/// - `flags` specifies page flip flags (`DRM_MODE_PAGE_FLIP_*`).
-/// - `target` specifies the target vblank sequence number for the flip.
-/// - `ctx` must point to an initialized `DrmModesetAcquireCtx` holding modeset locks.
-/// - Returns 0 on success, or a negative errno on failure.
-pub unsafe extern "C" fn drm_atomic_helper_page_flip_target(
-    crtc: *mut DrmCrtc,
-    fb: *mut DrmFramebuffer,
-    event: *mut DrmPendingVblankEvent,
-    flags: u32,
-    target: u32,
-    ctx: *mut DrmModesetAcquireCtx,
-) -> i32 {
-    // SAFETY: `crtc.primary.dev` is valid. Allocating an atomic commit, setting target vblank sequence,
-    // and committing asynchronously runs under caller-held `ctx` modeset locks.
-    unsafe {
-        let plane = (*crtc).primary;
-        let dev = (*plane).dev;
-        let state = crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev);
-        if state.is_null() {
-            return -ENOMEM;
-        }
-
-        (*state).acquire_ctx = ctx;
-        let mut ret = page_flip_common(state, crtc, fb, event, flags);
-        if ret != 0 {
-            drm_atomic_commit_put(state);
-            return ret;
-        }
-
-        let crtc_state = crate::drm_atomic_upstream::drm_atomic_get_new_crtc_state(state, crtc);
-        if crtc_state.is_null() {
-            drm_atomic_commit_put(state);
-            return -EINVAL;
-        }
-        (*crtc_state).target_vblank = target;
-
-        ret = crate::drm_atomic_upstream::drm_atomic_nonblocking_commit(state);
-        drm_atomic_commit_put(state);
+        ret = owner.submit(true);
         ret
     }
 }
@@ -4085,11 +3419,9 @@ mod pre_swap_tests {
         // SAFETY: `state.dev` is an active `DrmDevice` configured with `CommitCounters` in `dev_private`.
         let counters = unsafe { &*counters_from_dev((*state).dev) };
         counters.tails.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: In this test fixture, `state.planes` points to a valid `PlaneSlot` array.
-        let entry = unsafe { (*state).planes.as_mut_ptr() };
-        if !entry.is_null() {
-            // SAFETY: `entry` is non-null and points to a valid `PlaneSlot` in this test fixture.
-            let plane_state = unsafe { (*entry).new_state };
+        // SAFETY: The worker retains the published plane slots.
+        if let Some(entry) = unsafe { &(*state).planes }.first() {
+            let plane_state = entry.new_state;
             // SAFETY: `plane_state` is non-null and points to the mock `DrmPlaneState`.
             if !plane_state.is_null() && unsafe { (*plane_state).fence.is_null() } {
                 counters.fence_consumed.fetch_add(1, Ordering::SeqCst);
@@ -4148,32 +3480,27 @@ mod pre_swap_tests {
         let mut new_state: DrmPlaneState = unsafe { zeroed() };
         // SAFETY: PlaneSlot POD struct mock initialized with all-zeroes pattern for unit test.
         let mut plane_entry: PlaneSlot = unsafe { zeroed() };
-        // SAFETY: DrmAtomicCommit POD struct mock initialized with all-zeroes pattern for unit test.
-        let mut state = DrmAtomicCommit::new(core::ptr::null_mut());
+        // SAFETY: TestDrm retains the registered device until after the transaction.
+        let owner = unsafe { Commit::new(dev) }.unwrap();
+        let state = owner.as_ptr();
         plane.dev = dev;
         plane.helper_private = core::ptr::addr_of!(PLANE_HELPERS).cast_mut().cast();
         plane.state = &mut old_state;
 
         old_state.plane = &mut plane;
         new_state.plane = &mut plane;
-        new_state.state = &mut state;
+        new_state.state = state;
 
         plane_entry.ptr = &mut plane;
         plane_entry.old_state = &mut old_state;
         plane_entry.new_state = &mut new_state;
 
-        state.dev = dev;
-        state.planes.push(plane_entry);
+        // SAFETY: The fixture allocated one plane slot and owns it exclusively.
+        unsafe { *(*state).planes.as_mut_ptr() = plane_entry };
 
         // SAFETY: `dev` and `state` are initialized mock structures wired up for synchronous commit failure testing.
         let result = unsafe {
-            drm_atomic_helper_commit(
-                dev,
-                &mut state,
-                false,
-                fail_pre_swap,
-                |_, ()| unreachable!(),
-            )
+            drm_atomic_helper_commit(&owner, false, fail_pre_swap, |_, ()| unreachable!())
         };
 
         assert_eq!(result, -drm_kapi::config::EIO);
@@ -4185,8 +3512,9 @@ mod pre_swap_tests {
         // failing pre-swap hook must prevent the tail from being scheduled.
         assert_eq!(counters.tails.load(Ordering::SeqCst), 0);
         assert!(core::ptr::eq(plane.state, &old_state));
-        assert!(state.planes[0].state_to_destroy.is_null());
-        assert!(core::ptr::eq(new_state.state, &state));
+        // SAFETY: The failed submission did not publish or release this slot.
+        assert!(unsafe { (*(*state).planes.as_ptr()).state_to_destroy.is_null() });
+        assert!(core::ptr::eq(new_state.state, state));
 
         // setup_commit gave the plane and the atomic state one reference each
         // to its fake CRTC commit; release both because this fixture is stack-owned.
@@ -4229,8 +3557,8 @@ mod pre_swap_tests {
         TEST_FENCE_SIGNALED.store(false, Ordering::Release);
         TEST_FENCE_PROBES.store(0, Ordering::Release);
         // SAFETY: `dev` is a valid mock `DrmDevice` allocated by `TestDrm` test fixture.
-        let state = unsafe { crate::drm_atomic_upstream::drm_atomic_commit_alloc(dev) };
-        assert!(!state.is_null());
+        let owner = unsafe { Commit::new(dev) }.unwrap();
+        let state = owner.as_ptr();
         // SAFETY: Initializing mock DMA fence and wiring up plane and state pointers for nonblocking commit.
         unsafe {
             drm_kapi::dma_fence::dma_fence_init(
@@ -4258,7 +3586,7 @@ mod pre_swap_tests {
 
         // SAFETY: `dev` and `state` are valid initialized DRM objects submitted for nonblocking commit.
         let result = unsafe {
-            drm_atomic_helper_commit(dev, state, true, fail_pre_swap, |_, ()| unreachable!())
+            drm_atomic_helper_commit(&owner, true, fail_pre_swap, |_, ()| unreachable!())
         };
         assert_eq!(result, 0);
         assert!(core::ptr::eq(plane.state, &mut *new_state));
@@ -4302,7 +3630,7 @@ mod pre_swap_tests {
 
         // SAFETY: Dropping references to the committed state and plane commit allocated during the test.
         unsafe {
-            drm_atomic_commit_put(state);
+            drop(owner);
             drm_crtc_commit_put(new_state.commit);
         }
     }
@@ -4357,7 +3685,6 @@ mod pre_swap_tests {
         let mut new_crtc_state: DrmCrtcState = unsafe { zeroed() };
         // SAFETY: CrtcSlot mock initialized with all-zeroes pattern for unit test.
         let mut crtc_entry: CrtcSlot = unsafe { zeroed() };
-        // SAFETY: DrmAtomicCommit mock initialized with all-zeroes pattern for unit test.
         let mut state = DrmAtomicCommit::new(core::ptr::null_mut());
         let event_header = crate::uapi_drm_types::DrmEvent {
             r#type: 0x8000_0000,

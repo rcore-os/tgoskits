@@ -28,9 +28,7 @@ use crate::{
     drm_atomic_uapi_upstream::{
         drm_atomic_connector_commit_dpms, drm_atomic_get_property, drm_atomic_set_property,
     },
-    drm_atomic_upstream::{
-        drm_atomic_commit, drm_atomic_commit_alloc, drm_atomic_commit_clear, drm_atomic_commit_put,
-    },
+    drm_atomic_upstream::drm_atomic_commit_clear,
     drm_connector_types::{DRM_CONNECTOR_REGISTERED, DrmConnector},
     drm_connector_upstream::drm_connector_set_obj_prop,
     drm_crtc_upstream::drm_mode_crtc_set_obj_prop,
@@ -775,10 +773,10 @@ unsafe fn set_property_atomic(
     // modeset acquire context is safely initialized on stack and cleaned up before return.
     unsafe {
         let dev = (*prop).dev;
-        let state = drm_atomic_commit_alloc(dev);
-        if state.is_null() {
+        let Some(owner) = crate::commit::Commit::new(dev) else {
             return -ENOMEM;
-        }
+        };
+        let state = owner.as_ptr();
 
         let mut ctx_storage = MaybeUninit::<DrmModesetAcquireCtx>::zeroed();
         let ctx = ctx_storage.as_mut_ptr();
@@ -793,7 +791,7 @@ unsafe fn set_property_atomic(
                     ret = -EINVAL;
                 } else {
                     ret = drm_atomic_connector_commit_dpms(
-                        state,
+                        &owner,
                         obj_to_connector(obj),
                         prop_value as i32,
                     );
@@ -801,7 +799,7 @@ unsafe fn set_property_atomic(
             } else {
                 ret = drm_atomic_set_property(state, file_priv, obj, prop, prop_value, false);
                 if ret == 0 {
-                    ret = drm_atomic_commit(state);
+                    ret = owner.submit(false);
                 }
             }
 
@@ -814,7 +812,7 @@ unsafe fn set_property_atomic(
             break;
         }
 
-        drm_atomic_commit_put(state);
+        drop(owner);
         drm_modeset_drop_locks(ctx);
         drm_modeset_acquire_fini(ctx);
         ret

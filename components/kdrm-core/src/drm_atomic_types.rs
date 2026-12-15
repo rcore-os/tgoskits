@@ -7,8 +7,7 @@ use core::mem::{align_of, size_of};
 
 use drm_kapi::{
     completion::Completion,
-    types::{AtomicT, Kref, ListHead, RefcountT},
-    workqueue::WorkItem,
+    types::{Kref, ListHead},
 };
 
 use crate::{
@@ -60,41 +59,31 @@ pub(crate) struct ConnectorSlot {
 }
 
 pub struct DrmAtomicCommit {
-    pub r#ref: Kref,
     pub dev: *mut DrmDevice,
     pub(crate) allow_modeset: bool,
     pub(crate) legacy_cursor_update: bool,
     pub(crate) async_update: bool,
-    pub(crate) duplicated: bool,
     pub(crate) requested_planes: Option<u32>,
     pub(crate) planes: Vec<PlaneSlot>,
     pub(crate) crtcs: Vec<CrtcSlot>,
     pub(crate) connectors: Vec<ConnectorSlot>,
     pub acquire_ctx: *mut DrmModesetAcquireCtx,
     pub fake_commit: *mut DrmCrtcCommit,
-    pub commit_work: WorkItem,
 }
 
 impl DrmAtomicCommit {
     pub(crate) fn new(dev: *mut DrmDevice) -> Self {
         Self {
-            r#ref: Kref {
-                refcount: RefcountT {
-                    refs: AtomicT { counter: 1.into() },
-                },
-            },
             dev,
             allow_modeset: true,
             legacy_cursor_update: false,
             async_update: false,
-            duplicated: false,
             requested_planes: None,
             planes: Vec::new(),
             crtcs: Vec::new(),
             connectors: Vec::new(),
             acquire_ctx: core::ptr::null_mut(),
             fake_commit: core::ptr::null_mut(),
-            commit_work: WorkItem::new(crate::drm_atomic_helper_upstream::commit_work),
         }
     }
 

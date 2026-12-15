@@ -35,8 +35,7 @@ use crate::{
         drm_atomic_set_fb_for_plane, drm_atomic_set_mode_for_crtc,
     },
     drm_atomic_upstream::{
-        drm_atomic_add_affected_connectors, drm_atomic_commit, drm_atomic_commit_alloc,
-        drm_atomic_commit_clear, drm_atomic_get_plane_state,
+        drm_atomic_add_affected_connectors, drm_atomic_commit_clear, drm_atomic_get_plane_state,
     },
     drm_auth_upstream::drm_is_current_master,
     drm_crtc_upstream::drm_crtc_force_disable,
@@ -62,7 +61,6 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
-    drm_atomic_upstream::drm_atomic_commit_put,
     drm_crtc_types::{DrmCrtc, DrmCrtcState},
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
@@ -1293,15 +1291,15 @@ unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer) -> i32 {
         // SAFETY: Initialize modeset acquire context on stack.
         unsafe { drm_modeset_acquire_init(ctx, 0) };
         // SAFETY: Allocate atomic commit state for device.
-        let state = unsafe { drm_atomic_commit_alloc(dev) };
-        if state.is_null() {
+        let Some(owner) = (unsafe { crate::commit::Commit::new(dev) }) else {
             ret = -ENOMEM;
             // SAFETY: Drop acquired modeset locks on error.
             unsafe { drm_modeset_drop_locks(ctx) };
             // SAFETY: Finalize modeset acquire context on error.
             unsafe { drm_modeset_acquire_fini(ctx) };
             return ret;
-        }
+        };
+        let state = owner.as_ptr();
         // SAFETY: Associate acquire context with atomic commit state.
         unsafe { (*state).acquire_ctx = ctx };
 
@@ -1409,7 +1407,7 @@ unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer) -> i32 {
                 }
                 if ret == 0 && plane_mask != 0 {
                     // SAFETY: Commit atomic state changes to hardware.
-                    ret = unsafe { drm_atomic_commit(state) };
+                    ret = unsafe { owner.submit(false) };
                 }
             }
 
@@ -1425,7 +1423,7 @@ unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer) -> i32 {
         }
 
         // SAFETY: Free allocated atomic commit state.
-        unsafe { drm_atomic_commit_put(state) };
+        drop(owner);
         // out:
         // SAFETY: Drop acquired modeset locks.
         unsafe { drm_modeset_drop_locks(ctx) };

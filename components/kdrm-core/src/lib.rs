@@ -25,6 +25,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod commit;
 pub mod dma_resv_types;
 pub mod drm_atomic_types;
 pub mod drm_auth_types;
@@ -93,8 +94,6 @@ pub use handles::Handles;
 pub mod drm_vblank_helper_upstream;
 pub mod drm_vblank_upstream;
 
-/// Linux 7.2.3 renamed drm_atomic_state to drm_atomic_commit.
-pub use drm_atomic_types::DrmAtomicCommit as DrmAtomicState;
 pub use drm_device_types::DrmDevice;
 pub use drm_drv_types::DrmDriver;
 pub use drm_file_types::DrmFile;

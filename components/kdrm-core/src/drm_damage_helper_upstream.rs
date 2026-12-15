@@ -22,8 +22,8 @@ use drm_kapi::{
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
     drm_atomic_upstream::{
-        drm_atomic_commit, drm_atomic_commit_alloc, drm_atomic_commit_clear, drm_atomic_commit_put,
-        drm_atomic_crtc_needs_modeset, drm_atomic_get_new_crtc_state, drm_atomic_get_plane_state,
+        drm_atomic_commit_clear, drm_atomic_crtc_needs_modeset, drm_atomic_get_new_crtc_state,
+        drm_atomic_get_plane_state,
     },
     drm_damage_helper_types::DrmAtomicHelperDamageIter,
     drm_device_types::DrmDevice,
@@ -187,14 +187,14 @@ pub unsafe fn drm_atomic_helper_dirtyfb(
             },
         );
 
-        let state = drm_atomic_commit_alloc((*fb).dev);
-        if state.is_null() {
+        let Some(owner) = crate::commit::Commit::new((*fb).dev) else {
             ret = -ENOMEM;
             // goto out_drop_locks
             drm_modeset_drop_locks(ctx_ptr);
             drm_modeset_acquire_fini(ctx_ptr);
             return ret;
-        }
+        };
+        let state = owner.as_ptr();
 
         (*state).acquire_ctx = ctx_ptr;
 
@@ -267,7 +267,7 @@ pub unsafe fn drm_atomic_helper_dirtyfb(
                 ret = if lock_failed {
                     loop_ret
                 } else {
-                    drm_atomic_commit(state)
+                    owner.submit(false)
                 };
 
                 // out:
@@ -285,7 +285,7 @@ pub unsafe fn drm_atomic_helper_dirtyfb(
         // out:
         drm_property_blob_put(damage);
         drm_kapi::memory::kfree(rects);
-        drm_atomic_commit_put(state);
+        drop(owner);
 
         // out_drop_locks:
         drm_modeset_drop_locks(ctx_ptr);

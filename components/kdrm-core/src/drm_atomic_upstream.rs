@@ -2,8 +2,6 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Port of Linux `drivers/gpu/drm/drm_atomic.c`.
 
-use alloc::boxed::Box;
-
 use drm_kapi::{
     config::{EINVAL, ENOMEM, ENOSPC, EOPNOTSUPP, ERANGE, ETIMEDOUT, HZ, is_err, ptr_err},
     memory::kfree,
@@ -19,8 +17,6 @@ use crate::{
         drm_connector_list_iter_begin, drm_connector_list_iter_end, drm_connector_list_iter_next,
     },
     drm_crtc_types::{DrmCrtc, DrmCrtcState, DrmModeSet},
-    drm_device_types::DrmDevice,
-    drm_drv_upstream::{drm_dev_get, drm_dev_put},
     drm_encoder_types::DrmEncoder,
     drm_mode_object_upstream::{DRIVER_ATOMIC, drm_core_check_feature},
     drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock},
@@ -174,41 +170,6 @@ unsafe fn drm_crtc_commit_put(commit: *mut DrmCrtcCommit) {
             drm_kapi::memory::kref_put(
                 core::ptr::addr_of_mut!((*commit).r#ref),
                 __drm_crtc_commit_free,
-            )
-        };
-    }
-}
-
-/// Acquires a reference to the atomic commit / state object if non-null.
-///
-/// # Safety
-///
-/// If non-null, `state` must point to an initialized `DrmAtomicCommit` with an active refcount.
-#[inline]
-pub unsafe fn drm_atomic_commit_get(state: *mut DrmAtomicCommit) {
-    if !state.is_null() {
-        unsafe {
-            // SAFETY: `state` was verified non-null above and per caller preconditions points
-            // to a live `DrmAtomicCommit` with an initialized `r#ref` field.
-            drm_kapi::memory::kref_get(core::ptr::addr_of_mut!((*state).r#ref));
-        }
-    }
-}
-
-/// Drops a reference to the atomic commit / state object if non-null.
-///
-/// # Safety
-///
-/// If non-null, `state` must point to an initialized `DrmAtomicCommit` with an active refcount.
-#[inline]
-pub unsafe fn drm_atomic_commit_put(state: *mut DrmAtomicCommit) {
-    if !state.is_null() {
-        unsafe {
-            // SAFETY: `state` was verified non-null above; its embedded `r#ref` is a valid `Kref`,
-            // and `__drm_atomic_commit_free` will clean up and free `state` when refcount drops to 0.
-            drm_kapi::memory::kref_put(
-                core::ptr::addr_of_mut!((*state).r#ref),
-                __drm_atomic_commit_free,
             )
         };
     }
@@ -421,38 +382,6 @@ pub unsafe extern "C" fn drm_crtc_commit_wait(commit: *mut DrmCrtcCommit) -> i32
     0
 }
 
-/// Allocate the fixed plane and CRTC slots before taking a device reference.
-/// Connector indices can increase on hotplug, so their slots grow on demand.
-///
-/// # Safety
-/// The caller holds a live device with a stable plane and CRTC topology.
-pub unsafe fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut DrmAtomicCommit {
-    if dev.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: The device and its registered mode objects are live.
-    let (crtcs, planes) = unsafe {
-        (
-            (*dev).mode_config.num_crtc as usize,
-            (*dev).mode_config.num_total_plane as usize,
-        )
-    };
-    let mut state = DrmAtomicCommit::new(dev);
-    if state.crtcs.try_reserve_exact(crtcs).is_err()
-        || state.planes.try_reserve_exact(planes).is_err()
-    {
-        return core::ptr::null_mut();
-    }
-    state.crtcs.resize_with(crtcs, Default::default);
-    state.planes.resize_with(planes, Default::default);
-    let Ok(state) = Box::try_new(state) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: The final put releases this reference after destroying all slots.
-    unsafe { drm_dev_get(dev) };
-    Box::into_raw(state)
-}
-
 // upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_clear()
 /// Clears all tracked object states and destroys duplicated states in an atomic commit.
 ///
@@ -517,22 +446,6 @@ pub unsafe extern "C" fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit) {
             drm_crtc_commit_put((*state).fake_commit);
             (*state).fake_commit = core::ptr::null_mut();
         }
-    }
-}
-
-/// # Safety
-/// The final reference belongs to an allocated, initialized commit.
-unsafe extern "C" fn __drm_atomic_commit_free(reference: *mut Kref) {
-    // SAFETY: The final put owns the enclosing commit. Keep the device alive
-    // until all per-object destructors have finished.
-    unsafe {
-        let state = reference
-            .byte_sub(core::mem::offset_of!(DrmAtomicCommit, r#ref))
-            .cast::<DrmAtomicCommit>();
-        let dev = (*state).dev;
-        drm_atomic_commit_clear(state);
-        drop(Box::from_raw(state));
-        drm_dev_put(dev);
     }
 }
 
@@ -1376,80 +1289,6 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
     }
 
     0
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit()
-/// Commits the atomic state change to hardware (blocking).
-///
-/// # Safety
-///
-/// `state` must point to an initialized `DrmAtomicCommit` whose objects and locks
-/// are held according to atomic modesetting rules.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_commit(state: *mut DrmAtomicCommit) -> i32 {
-    if state.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `state` was checked non-null above.
-    let dev = unsafe { (*state).dev };
-    if dev.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `dev` was verified non-null above.
-    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
-
-    // SAFETY: `state` is a valid `DrmAtomicCommit` pointer.
-    let ret = unsafe { drm_atomic_check_only(state) };
-    if ret != 0 {
-        return ret;
-    }
-
-    // SAFETY: `config` is a valid pointer to `dev.mode_config`.
-    let funcs = unsafe { (*config).funcs };
-    // SAFETY: `funcs` was checked non-null.
-    if funcs.is_null() || unsafe { (*funcs).atomic_commit.is_none() } {
-        return -EOPNOTSUPP;
-    }
-
-    // SAFETY: `atomic_commit` hook is non-null and valid.
-    unsafe { ((*funcs).atomic_commit.unwrap())(dev, state, false) }
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_nonblocking_commit()
-/// Commits the atomic state change to hardware asynchronously (non-blocking).
-///
-/// # Safety
-///
-/// `state` must point to an initialized `DrmAtomicCommit` whose objects and locks
-/// are held according to atomic modesetting rules.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_nonblocking_commit(state: *mut DrmAtomicCommit) -> i32 {
-    if state.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `state` was checked non-null above.
-    let dev = unsafe { (*state).dev };
-    if dev.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `dev` was verified non-null above.
-    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
-
-    // SAFETY: `state` is a valid `DrmAtomicCommit` pointer.
-    let ret = unsafe { drm_atomic_check_only(state) };
-    if ret != 0 {
-        return ret;
-    }
-
-    // SAFETY: `config` is a valid pointer to `dev.mode_config`.
-    let funcs = unsafe { (*config).funcs };
-    // SAFETY: `funcs` was checked non-null.
-    if funcs.is_null() || unsafe { (*funcs).atomic_commit.is_none() } {
-        return -EOPNOTSUPP;
-    }
-
-    // SAFETY: `atomic_commit` hook is non-null and valid.
-    unsafe { ((*funcs).atomic_commit.unwrap())(dev, state, true) }
 }
 
 // upstream: drivers/gpu/drm/drm_atomic.c __drm_atomic_helper_disable_plane()

@@ -11,10 +11,7 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_atomic_upstream::{
-        drm_atomic_commit, drm_atomic_commit_alloc, drm_atomic_commit_put,
-        drm_atomic_get_crtc_state,
-    },
+    drm_atomic_upstream::drm_atomic_get_crtc_state,
     drm_mode_object_upstream::{drm_mode_obj_find_prop_id, drm_object_attach_property},
     drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock, with_modeset_lock_all},
     drm_property_upstream::{
@@ -211,8 +208,8 @@ unsafe fn drm_crtc_legacy_gamma_set(
     // SAFETY: `crtc` is valid and live. If `gamma_set` hook is defined, delegating to it passes valid buffers.
     // Otherwise, `build_blob` allocates a new blob of `size * size_of::<DrmColorLut>()` bytes;
     // indexing `lut` up to `size` matches the allocated capacity and caller buffers `red`, `green`, `blue`.
-    // Updating CRTC state and committing via `drm_atomic_commit` follows the atomic state API; allocated
-    // commit state and property blobs are cleaned up via `drm_atomic_commit_put` and `drm_property_blob_put`.
+    // Updating CRTC state and committing via `Commit::submit` follows the atomic state API; allocated
+    // commit state and property blobs are cleaned up via the commit owner and `drm_property_blob_put`.
     unsafe {
         let dev = (*crtc).dev;
         let gamma_id = (*(*dev).mode_config.gamma_lut_property).base.id;
@@ -238,10 +235,10 @@ unsafe fn drm_crtc_legacy_gamma_set(
             return -ENODEV;
         };
 
-        let state = drm_atomic_commit_alloc(dev);
-        if state.is_null() {
+        let Some(owner) = crate::commit::Commit::new(dev) else {
             return -ENOMEM;
-        }
+        };
+        let state = owner.as_ptr();
 
         let blob = match build_blob(dev, size_of::<DrmColorLut>() * size as usize, |bytes| {
             let lut = bytes.as_mut_ptr().cast::<DrmColorLut>();
@@ -254,7 +251,7 @@ unsafe fn drm_crtc_legacy_gamma_set(
         }) {
             Ok(blob) => blob,
             Err(error) => {
-                drm_atomic_commit_put(state);
+                drop(owner);
                 return error;
             }
         };
@@ -263,7 +260,7 @@ unsafe fn drm_crtc_legacy_gamma_set(
         let crtc_state = drm_atomic_get_crtc_state(state, crtc);
         if drm_kapi::config::is_err(crtc_state) {
             ret = drm_kapi::config::ptr_err(crtc_state);
-            drm_atomic_commit_put(state);
+            drop(owner);
             drm_property_blob_put(blob);
             return ret;
         }
@@ -292,10 +289,10 @@ unsafe fn drm_crtc_legacy_gamma_set(
         if replaced {
             (*crtc_state)._bitfields_10[0] |= 1 << 5; // color_mgmt_changed
         }
-        ret = drm_atomic_commit(state);
+        ret = owner.submit(false);
 
         // fail:
-        drm_atomic_commit_put(state);
+        drop(owner);
         drm_property_blob_put(blob);
         ret
     }
