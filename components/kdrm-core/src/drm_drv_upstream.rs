@@ -6,7 +6,7 @@
 //! lifetime, unplug semantics, minors, and drm_dev_enter/exit.
 
 use core::{
-    ffi::{c_char, c_int, c_uint, c_ulong, c_void},
+    ffi::{c_char, c_int, c_ulong, c_void},
     sync::atomic::Ordering,
 };
 
@@ -18,9 +18,8 @@ use drm_kapi::{
     locks::spin_lock_init,
     memory::{kfree, kmalloc, kref_init, kref_put},
     mutex::{mutex_init, mutex_lock, mutex_unlock},
-    types::{Kref, XArray},
+    types::Kref,
     wait::wake_up_interruptible_poll,
-    xarray::XA_FLAGS_ALLOC,
 };
 
 use crate::{
@@ -40,176 +39,100 @@ pub struct DrmWedgeTaskInfo {
     pub comm: [u8; 16],
 }
 
-// upstream: drivers/gpu/drm/drm_drv.c drm_minors_xa
-#[unsafe(no_mangle)]
-pub static mut drm_minors_xa: XArray = XArray::new(XA_FLAGS_ALLOC);
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_minor_get_xa()
-/// # Safety
-///
-/// Caller must ensure concurrent access to the returned global `drm_minors_xa` pointer is properly synchronized.
-unsafe fn drm_minor_get_xa(r#type: c_int) -> *mut XArray {
-    if r#type == DRM_MINOR_PRIMARY || r#type == DRM_MINOR_RENDER {
-        core::ptr::addr_of_mut!(drm_minors_xa)
-    } else {
-        core::ptr::null_mut()
-    }
+// Each device owns a primary (0..64) and render (128..192) minor. Reserve
+// both at probe, publish together after registration and keep their numbers
+// until the last open file has released the device.
+const RENDER_BASE: u32 = 128;
+enum Slot {
+    Free,
+    Reserved,
+    Published(core::ptr::NonNull<DrmDevice>),
 }
 
-// upstream: drivers/gpu/drm/drm_drv.c drm_minor_get_slot()
+// SAFETY: The registry only exposes a device after acquiring a live reference
+// under the same lock that excludes removal during final release.
+unsafe impl Send for Slot {}
+
+static MINORS: spin::Mutex<[Slot; 64]> = spin::Mutex::new([const { Slot::Free }; 64]);
+
 /// # Safety
-///
-/// If `dev` is non-null, it must point to an initialized, dereferenceable `DrmDevice`.
-unsafe fn drm_minor_get_slot(dev: *mut DrmDevice, r#type: c_int) -> *mut *mut DrmMinor {
-    if dev.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: callers provide a live `DrmDevice`; the null check handles the
-    // only optional-pointer case, and each returned slot is embedded in it.
-    unsafe {
-        match r#type {
-            DRM_MINOR_PRIMARY => core::ptr::addr_of_mut!((*dev).primary),
-            DRM_MINOR_RENDER => core::ptr::addr_of_mut!((*dev).render),
-            DRM_MINOR_ACCEL => core::ptr::addr_of_mut!((*dev).accel),
-            _ => core::ptr::null_mut(),
-        }
-    }
-}
-
-/// `ACCEL_MAX_MINORS` (include/drm/drm_accel.h).
-const ACCEL_MAX_MINORS: u32 = 256;
-
-// upstream: drivers/gpu/drm/drm_drv.c DRM_MINOR_LIMIT()
-fn drm_minor_limit(r#type: c_int) -> (u32, u32) {
-    if r#type == DRM_MINOR_ACCEL {
-        (0, ACCEL_MAX_MINORS - 1)
-    } else {
-        let base = 64 * r#type as u32;
-        (base, base + 63)
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_minor_alloc() (xa_alloc over
-// DRM_MINOR_LIMIT). The index is chosen here and published by drm_minor_register().
-/// # Safety
-///
-/// Access to the global `drm_minors_xa` registry must be synchronized by caller.
-unsafe fn drm_minor_alloc_index(r#type: c_int) -> Option<u32> {
-    // SAFETY: caller synchronizes access to the global minor registry.
-    let xa = unsafe { drm_minor_get_xa(r#type) };
-    let (first, last) = drm_minor_limit(r#type);
-    if xa.is_null() {
-        return Some(first);
-    }
-    // SAFETY: `xa` is non-null in this branch and names the global DRM
-    // minor XArray; lookup borrows it only for this predicate.
-    (first..=last).find(|&index| unsafe {
-        drm_kapi::xarray::xa_load::<XArray, DrmMinor>(&mut *xa, index).is_null()
-    })
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_minor_alloc()
-/// # Safety
-///
-/// `dev` must point to an initialized, writable `DrmDevice`.
-unsafe fn drm_minor_alloc(dev: *mut DrmDevice, r#type: c_int) -> i32 {
-    // SAFETY: caller synchronizes access to minor registry for index allocation.
-    let Some(index) = (unsafe { drm_minor_alloc_index(r#type) }) else {
-        return -EBUSY;
+/// The device must be exclusively owned and have no minors yet.
+unsafe fn reserve_minors(dev: *mut DrmDevice) -> Result<(), i32> {
+    let minor = |kind| DrmMinor {
+        index: 0,
+        r#type: kind,
+        dev,
+        kdev: core::ptr::null_mut(),
+        debugfs_symlink: core::ptr::null_mut(),
+        debugfs_root: core::ptr::null_mut(),
     };
-    let minor = kmalloc(core::mem::size_of::<DrmMinor>(), GFP_KERNEL).cast::<DrmMinor>();
-    if minor.is_null() {
-        return -ENOMEM;
-    }
-    // SAFETY: `kmalloc` returned a live allocation large enough for one minor.
+    let mut pair = alloc::boxed::Box::new([minor(DRM_MINOR_PRIMARY), minor(DRM_MINOR_RENDER)]);
+    let mut slots = MINORS.lock();
+    let index = slots
+        .iter()
+        .position(|slot| matches!(slot, Slot::Free))
+        .ok_or(-EBUSY)?;
+    slots[index] = Slot::Reserved;
+    drop(slots);
+    pair[0].index = index as i32;
+    pair[1].index = (index as u32 + RENDER_BASE) as i32;
+    let primary = alloc::boxed::Box::into_raw(pair).cast::<DrmMinor>();
+    // SAFETY: The device owns the adjacent pair until release_minors.
     unsafe {
-        core::ptr::write_bytes(minor, 0, 1);
-        (*minor).r#type = r#type;
-        (*minor).dev = dev;
-        (*minor).index = index as _;
+        (*dev).primary = primary;
+        (*dev).render = primary.add(1);
     }
-
-    // SAFETY: dev is a valid initialized DrmDevice pointer.
-    let slot = unsafe { drm_minor_get_slot(dev, r#type) };
-    if !slot.is_null() {
-        // SAFETY: `slot` points to the selected pointer field in the live dev.
-        unsafe { *slot = minor };
-    }
-    0
+    Ok(())
 }
 
-// upstream: drivers/gpu/drm/drm_drv.c drm_minor_register()
 /// # Safety
-///
-/// `dev` must point to an initialized `DrmDevice` with allocated minor slots.
-unsafe fn drm_minor_register(dev: *mut DrmDevice, r#type: c_int) -> i32 {
-    // SAFETY: dev points to an initialized DrmDevice per caller contract.
-    let slot = unsafe { drm_minor_get_slot(dev, r#type) };
-    // SAFETY: slot is checked non-null before dereferencing *slot.
-    if slot.is_null() || unsafe { (*slot).is_null() } {
-        return 0;
+/// The device owns an initialized minor pair and registration is serialized.
+unsafe fn set_visible(dev: *mut DrmDevice, visible: bool) {
+    // SAFETY: The device's primary index is immutable after probe.
+    let index = unsafe { (*(*dev).primary).index as usize };
+    MINORS.lock()[index] = if visible {
+        Slot::Published(core::ptr::NonNull::new(dev).expect("registered device"))
+    } else {
+        Slot::Reserved
+    };
+}
+
+/// # Safety
+/// Called exactly once on final release, after the last use of either minor.
+unsafe fn release_minors(dev: *mut DrmDevice) {
+    // SAFETY: reserve_minors transferred this pair to the device. Removal
+    // excludes concurrent lookup before the storage is freed.
+    unsafe {
+        let primary = (*dev).primary;
+        MINORS.lock()[(*primary).index as usize] = Slot::Free;
+        drop(alloc::boxed::Box::from_raw(primary.cast::<[DrmMinor; 2]>()));
     }
-    // SAFETY: the non-null slot contains the live minor allocated for `dev`.
-    let minor = unsafe { *slot };
-    // SAFETY: caller synchronizes access to the minor registry.
-    let xa = unsafe { drm_minor_get_xa(r#type) };
-    if !xa.is_null() {
-        // SAFETY: xa is the global minor registry and the minor remains live
-        // for the duration of the publication.
-        unsafe {
-            drm_kapi::xarray::xa_store(xa, (*minor).index as c_ulong, minor.cast(), GFP_KERNEL);
+}
+
+/// Acquire one device reference, transferred to the file on successful open.
+pub(crate) fn drm_minor_acquire(id: u32) -> Option<core::ptr::NonNull<DrmMinor>> {
+    let render = id >= RENDER_BASE;
+    let index = if render { id - RENDER_BASE } else { id };
+    let slots = MINORS.lock();
+    let Slot::Published(device) = slots.get(index as usize)? else {
+        return None;
+    };
+    let dev = device.as_ptr();
+    // SAFETY: Final release must take the registry lock before freeing either
+    // minor. An already zero reference count cannot be raised again.
+    unsafe {
+        let minor = core::ptr::NonNull::new(if render {
+            (*dev).render
+        } else {
+            (*dev).primary
+        })?;
+        if (*dev).unplugged.load(Ordering::Acquire)
+            || !drm_kapi::memory::kref_get_unless_zero(&(*dev).r#ref)
+        {
+            return None;
         }
+        Some(minor)
     }
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_minor_unregister()
-/// # Safety
-///
-/// `dev` must point to an initialized `DrmDevice`.
-unsafe fn drm_minor_unregister(dev: *mut DrmDevice, r#type: c_int) {
-    // SAFETY: dev points to an initialized DrmDevice per caller contract.
-    let slot = unsafe { drm_minor_get_slot(dev, r#type) };
-    // SAFETY: slot is checked non-null before dereferencing *slot.
-    if slot.is_null() || unsafe { (*slot).is_null() } {
-        return;
-    }
-    // SAFETY: the non-null slot contains the live minor allocated for `dev`.
-    let minor = unsafe { *slot };
-    // SAFETY: caller synchronizes access to the minor registry.
-    let xa = unsafe { drm_minor_get_xa(r#type) };
-    if !xa.is_null() {
-        // SAFETY: xa is the global minor registry and the minor remains live
-        // until its dev-managed allocation cleanup runs.
-        unsafe { drm_kapi::xarray::xa_erase(xa, (*minor).index as c_ulong) };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_minor_acquire()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `minor_xa` must be null or point to an active `XArray` tracking DRM minors.
-pub unsafe extern "C" fn drm_minor_acquire(
-    minor_xa: *mut XArray,
-    minor_id: c_uint,
-) -> *mut DrmMinor {
-    if minor_xa.is_null() {
-        return (-ENODEV as isize) as *mut DrmMinor;
-    }
-    // SAFETY: the caller supplies the live minor XArray selected by the DRM
-    // minor-acquire interface; this lookup borrows it only for the call.
-    let minor = unsafe { drm_kapi::xarray::xa_load::<XArray, DrmMinor>(&mut *minor_xa, minor_id) };
-    if minor.is_null() {
-        return (-ENODEV as isize) as *mut DrmMinor;
-    }
-    // SAFETY: a published minor owns a reference to its live device.
-    if unsafe { (*(*minor).dev).unplugged.load(Ordering::Acquire) } {
-        return (-ENODEV as isize) as *mut DrmMinor;
-    }
-    // SAFETY: the minor's device remains live while its registry entry is held.
-    unsafe { drm_dev_get((*minor).dev) };
-    minor
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_minor_release()
@@ -423,17 +346,11 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
         if drm_kapi::config::is_err(inode) {
             return drm_kapi::config::ptr_err(inode);
         }
+        if let Err(error) = reserve_minors(dev) {
+            drm_fs_inode_free(inode);
+            return error;
+        }
         (*dev).anon_inode = inode;
-
-        let ret = drm_minor_alloc(dev, DRM_MINOR_PRIMARY);
-        if ret != 0 {
-            return ret;
-        }
-        let ret = drm_minor_alloc(dev, DRM_MINOR_RENDER);
-        if ret != 0 {
-            return ret;
-        }
-
         (*dev).offsets = Some(alloc::boxed::Box::default());
         if ((*dev).driver_features & (1 << 0)) != 0 {
             crate::drm_gem_upstream::drm_gem_init(dev);
@@ -552,14 +469,7 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
             release(dev);
         }
         drop((*dev).offsets.take());
-        if !(*dev).primary.is_null() {
-            kfree((*dev).primary.cast::<c_void>());
-            (*dev).primary = core::ptr::null_mut();
-        }
-        if !(*dev).render.is_null() {
-            kfree((*dev).render.cast::<c_void>());
-            (*dev).render = core::ptr::null_mut();
-        }
+        release_minors(dev);
         if !(*dev).unique.is_null() {
             kfree((*dev).unique.cast::<c_void>());
         }
@@ -629,20 +539,6 @@ pub unsafe extern "C" fn drmm_cgroup_register_region(
     core::ptr::null_mut()
 }
 
-// upstream: drivers/gpu/drm/drm_drv.c create_compat_control_link()
-/// # Safety
-///
-/// `_dev` must point to an initialized `DrmDevice`.
-unsafe fn create_compat_control_link(_dev: *mut DrmDevice) -> i32 {
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c remove_compat_control_link()
-/// # Safety
-///
-/// `_dev` must point to an initialized `DrmDevice`.
-unsafe fn remove_compat_control_link(_dev: *mut DrmDevice) {}
-
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_register()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -669,68 +565,34 @@ pub unsafe extern "C" fn drm_dev_register(dev: *mut DrmDevice, flags: c_ulong) -
             ));
         }
 
-        let mut ret = drm_minor_register(dev, DRM_MINOR_RENDER);
-        if ret != 0 {
-            if need_global {
-                mutex_unlock(core::ptr::addr_of_mut!(
-                    crate::drm_file_upstream::drm_global_mutex
-                ));
-            }
-            return ret;
-        }
-        ret = drm_minor_register(dev, DRM_MINOR_PRIMARY);
-        if ret != 0 {
-            drm_minor_unregister(dev, DRM_MINOR_RENDER);
-            if need_global {
-                mutex_unlock(core::ptr::addr_of_mut!(
-                    crate::drm_file_upstream::drm_global_mutex
-                ));
-            }
-            return ret;
-        }
-
-        create_compat_control_link(dev);
-        (*dev).registered = true;
-
-        if let Some(load) = (*driver).load {
-            ret = load(dev, flags);
-            if ret != 0 {
-                remove_compat_control_link(dev);
-                drm_minor_unregister(dev, DRM_MINOR_PRIMARY);
-                drm_minor_unregister(dev, DRM_MINOR_RENDER);
-                if need_global {
-                    mutex_unlock(core::ptr::addr_of_mut!(
-                        crate::drm_file_upstream::drm_global_mutex
-                    ));
-                }
-                return ret;
-            }
-        }
-
-        if ((*dev).driver_features & (1 << 1)) != 0 {
-            ret = crate::drm_mode_config_upstream::drm_modeset_register_all(dev);
-            if ret != 0 {
-                if let Some(unload) = (*driver).unload {
+        let result = if (*dev).registered {
+            -EBUSY
+        } else {
+            // Driver setup may inspect registered, but file opens must wait
+            // until both the driver and all modeset objects are ready.
+            (*dev).registered = true;
+            let mut result = (*driver).load.map_or(0, |load| load(dev, flags));
+            if result == 0 && ((*dev).driver_features & (1 << 1)) != 0 {
+                result = crate::drm_mode_config_upstream::drm_modeset_register_all(dev);
+                if result != 0
+                    && let Some(unload) = (*driver).unload
+                {
                     unload(dev);
                 }
-                remove_compat_control_link(dev);
-                drm_minor_unregister(dev, DRM_MINOR_PRIMARY);
-                drm_minor_unregister(dev, DRM_MINOR_RENDER);
-                if need_global {
-                    mutex_unlock(core::ptr::addr_of_mut!(
-                        crate::drm_file_upstream::drm_global_mutex
-                    ));
-                }
-                return ret;
             }
-        }
-
+            if result == 0 {
+                set_visible(dev, true);
+            } else {
+                (*dev).registered = false;
+            }
+            result
+        };
         if need_global {
             mutex_unlock(core::ptr::addr_of_mut!(
                 crate::drm_file_upstream::drm_global_mutex
             ));
         }
-        0
+        result
     }
 }
 
@@ -745,6 +607,10 @@ pub unsafe extern "C" fn drm_dev_unregister(dev: *mut DrmDevice) {
     }
     // SAFETY: `dev` is non-null; unregisters minors and unloads driver safely.
     unsafe {
+        if !(*dev).registered {
+            return;
+        }
+        set_visible(dev, false);
         (*dev).registered = false;
         crate::drm_client_event_upstream::drm_client_dev_unregister(dev);
 
@@ -757,11 +623,6 @@ pub unsafe extern "C" fn drm_dev_unregister(dev: *mut DrmDevice) {
         {
             unload(dev);
         }
-
-        remove_compat_control_link(dev);
-        drm_minor_unregister(dev, DRM_MINOR_ACCEL);
-        drm_minor_unregister(dev, DRM_MINOR_PRIMARY);
-        drm_minor_unregister(dev, DRM_MINOR_RENDER);
     }
 }
 
@@ -820,6 +681,8 @@ mod tests {
             let render = (*(*dev).render).index;
             assert_ne!(primary, (*(*other).primary).index);
             assert_ne!(render, (*(*other).render).index);
+            assert!(drm_minor_acquire(primary as u32).is_none());
+            assert!(drm_minor_acquire(render as u32).is_none());
             drm_dev_put(other);
 
             // Test register
@@ -833,10 +696,12 @@ mod tests {
             drm_dev_exit(idx);
 
             // Test minor acquire/release
-            let minor = drm_minor_acquire(core::ptr::addr_of_mut!(drm_minors_xa), primary as u32);
-            assert!(!minor.is_null());
-            assert_eq!((*minor).dev, dev);
-            drm_minor_release(minor);
+            for id in [primary, render] {
+                let minor = drm_minor_acquire(id as u32).unwrap().as_ptr();
+                assert_eq!((*minor).dev, dev);
+                assert_eq!((*minor).index, id);
+                drm_minor_release(minor);
+            }
 
             // Test unplug
             drm_dev_unplug(dev);
@@ -846,6 +711,8 @@ mod tests {
             // Test unregister
             drm_dev_unregister(dev);
             assert!(!(*dev).registered);
+            assert!(drm_minor_acquire(primary as u32).is_none());
+            assert!(drm_minor_acquire(render as u32).is_none());
 
             // Test refcounting & release
             drm_dev_get(dev);

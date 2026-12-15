@@ -25,7 +25,7 @@ use drm_kapi::{
 
 use crate::{
     drm_client_event_upstream::drm_client_dev_restore,
-    drm_drv_upstream::{drm_minor_acquire, drm_minor_release, drm_minors_xa},
+    drm_drv_upstream::{drm_minor_acquire, drm_minor_release},
     drm_framebuffer_upstream::drm_fb_release,
     drm_property_upstream::drm_property_destroy_user_blobs,
 };
@@ -384,11 +384,10 @@ pub unsafe extern "C" fn drm_open_minor_index(minor_index: u32, filp: *mut File)
     if filp.is_null() {
         return -EINVAL;
     }
-    // SAFETY: acquires minor from global minors XArray.
-    let minor = unsafe { drm_minor_acquire(core::ptr::addr_of_mut!(drm_minors_xa), minor_index) };
-    if minor.is_null() {
+    let Some(minor) = drm_minor_acquire(minor_index) else {
         return -crate::drm_drv_upstream::ENODEV;
-    }
+    };
+    let minor = minor.as_ptr();
     // SAFETY: minor is non-null and valid.
     let dev = unsafe { (*minor).dev };
     // SAFETY: dev is a valid DrmDevice.
