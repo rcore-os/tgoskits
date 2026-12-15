@@ -1595,6 +1595,7 @@ version = "0.9.1"
 dependencies = [
  "ax-alloc",
  "ax-memory-addr",
+ "ax-sync",
  "dma-api",
  "irq-framework",
  "mbarrier",
