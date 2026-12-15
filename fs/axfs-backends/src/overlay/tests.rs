@@ -1,3 +1,4 @@
+use ax_fs_ng::os::memory::test_support::lock_test_page_provider;
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirectoryCursor, MetadataUpdate, Mountpoint, NamespaceOutcome,
     NamespaceWrite, NodePermission, RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
@@ -95,6 +96,7 @@ fn mark_opaque(dir: &Location) -> VfsResult<Location> {
 
 #[test]
 fn copy_up_cleanup_only_unlinks_its_work_binding() {
+    let _pages = lock_test_page_provider();
     let root = isolated_root();
     let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -133,6 +135,7 @@ fn copy_up_cleanup_only_unlinks_its_work_binding() {
 
 #[test]
 fn copy_up_retains_the_published_upper_even_when_the_name_moves_again() {
+    let _pages = lock_test_page_provider();
     let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     lower.create("payload", CreateSpec::Regular, ATTR).unwrap();
@@ -178,6 +181,7 @@ fn copy_up_retains_the_published_upper_even_when_the_name_moves_again() {
 
 #[test]
 fn open_regular_file_keeps_its_upper_after_rename_and_unlink() {
+    let _pages = lock_test_page_provider();
     let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -235,6 +239,7 @@ fn open_regular_file_keeps_its_upper_after_rename_and_unlink() {
 
 #[test]
 fn borrowed_upper_replacement_does_not_retarget_open_file() {
+    let _pages = lock_test_page_provider();
     let (filesystem, _) = crate::memory::MemoryFs::create(
         &VfsDomain::new(),
         axfs_ramfs::MemoryKind::Ramfs,
@@ -303,6 +308,7 @@ fn borrowed_upper_replacement_does_not_retarget_open_file() {
 
 #[test]
 fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
+    let _pages = lock_test_page_provider();
     let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -440,6 +446,7 @@ fn prepared_file_data_keeps_selected_backing_through_copy_up_and_name_reuse() {
 
 #[test]
 fn lower_directory_copy_up_does_not_mutate_replacement_at_old_name() {
+    let _pages = lock_test_page_provider();
     let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -502,6 +509,7 @@ fn lower_directory_copy_up_does_not_mutate_replacement_at_old_name() {
 
 #[test]
 fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
+    let _pages = lock_test_page_provider();
     for completion in [Ok(()), Err(VfsError::Io)] {
         let root = isolated_root();
         let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
@@ -582,6 +590,7 @@ fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
 
 #[test]
 fn rejected_borrowed_mutations_keep_the_visible_lower_backing_shared() {
+    let _pages = lock_test_page_provider();
     let lower = isolated_root();
     let upper_fs = tmpfs_in(lower.mountpoint().domain(), core::num::NonZeroU64::new(4));
     let root = Mountpoint::new_root(&upper_fs).root_location();
@@ -630,6 +639,7 @@ fn rejected_borrowed_mutations_keep_the_visible_lower_backing_shared() {
 
 #[test]
 fn unlinked_lower_handles_copy_into_one_private_object() {
+    let _pages = lock_test_page_provider();
     let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -674,6 +684,7 @@ fn unlinked_lower_handles_copy_into_one_private_object() {
 
 #[test]
 fn opaque_overlay_publishes_merged_replace_even_after_completion_error() {
+    let _pages = lock_test_page_provider();
     let filesystem = seeded_overlay(
         &[("source", b"hidden"), ("lower-only", b"hidden")],
         &[("source", b"live"), ("target", b"old")],
@@ -725,6 +736,7 @@ fn opaque_overlay_publishes_merged_replace_even_after_completion_error() {
 
 #[test]
 fn unlink_atomically_hides_lower_even_when_marker_completion_fails() {
+    let _pages = lock_test_page_provider();
     for upper_visible in [false, true] {
         let upper: &[(&str, &[u8])] = if upper_visible {
             &[("victim", b"upper")]
@@ -783,6 +795,7 @@ fn unlink_atomically_hides_lower_even_when_marker_completion_fails() {
 
 #[test]
 fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
+    let _pages = lock_test_page_provider();
     let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -963,6 +976,7 @@ pub(crate) fn assert_copy_up_after_publish_failure(
 #[cfg(feature = "vfs")]
 #[test]
 fn scoped_open_publishes_a_missing_merged_name_and_reads_it_back() {
+    let _pages = lock_test_page_provider();
     use core::ops::ControlFlow;
 
     use ax_fs_ng::{FsContext, ResolveFlags};
@@ -1020,6 +1034,7 @@ fn scoped_open_publishes_a_missing_merged_name_and_reads_it_back() {
 #[cfg(feature = "vfs")]
 #[test]
 fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
+    let _pages = lock_test_page_provider();
     use core::{num::NonZeroU64, ops::ControlFlow};
     use std::cell::RefCell;
 
@@ -1132,6 +1147,7 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
 #[cfg(feature = "vfs")]
 #[test]
 fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement() {
+    let _pages = lock_test_page_provider();
     use core::ops::ControlFlow;
     use std::cell::RefCell;
 
@@ -1520,6 +1536,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
 
 #[test]
 fn lower_hard_links_in_distinct_directories_share_copy_up_but_not_bindings() {
+    let _pages = lock_test_page_provider();
     let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
