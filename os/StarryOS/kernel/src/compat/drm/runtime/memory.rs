@@ -21,7 +21,7 @@ use core::{
 
 use crate::compat::drm::runtime::{
     config::{GFP_ATOMIC, GFP_KERNEL},
-    types::{AtomicT, Kref, RefcountT, Spinlock},
+    types::{AtomicT, Kref, RefcountT},
 };
 
 // Linux 7.2.3 include/linux/gfp_types.h: ___GFP_DIRECT_RECLAIM_BIT follows

@@ -23,7 +23,7 @@ use crate::compat::drm::{
             DrmModeConfigHelperFuncs, DrmPlaneHelperFuncs,
         },
         modeset_lock_types::DrmModesetAcquireCtx,
-        plane_types::{DRM_PLANE_TYPE_PRIMARY, DrmPlane, DrmPlaneState},
+        plane_types::{DrmPlane, DrmPlaneState},
         probe_helper::drm_connector_get_single_encoder,
         rect_types::DrmRect,
         vblank_types::DrmPendingVblankEvent,

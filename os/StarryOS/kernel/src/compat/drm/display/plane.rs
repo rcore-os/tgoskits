@@ -26,18 +26,14 @@ use crate::compat::drm::{
     },
     display::{
         mode_object::{
-            drm_mode_obj_find_prop_id, drm_mode_object_add, drm_mode_object_find,
-            drm_mode_object_get, drm_mode_object_put, drm_mode_object_unregister,
-            drm_object_attach_property, drm_object_property_set_value,
+            drm_mode_object_add, drm_mode_object_find, drm_mode_object_get, drm_mode_object_put,
+            drm_mode_object_unregister, drm_object_attach_property, drm_object_property_set_value,
         },
         modeset_lock::{
             drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
             drm_modeset_drop_locks, drm_modeset_lock, drm_modeset_lock_init, drm_modeset_unlock,
         },
-        property::{
-            build_blob, drm_property_add_enum, drm_property_create, drm_property_create_blob,
-            drm_property_create_enum, drm_property_create_signed_range, drm_property_destroy,
-        },
+        property::{build_blob, drm_property_create_signed_range, drm_property_destroy},
     },
     runtime::{
         assert::warn_on,
@@ -61,12 +57,12 @@ use linux_drm_uapi::{
         DRM_FORMAT_MOD_LINEAR, DRM_MODE_CURSOR_BO, DRM_MODE_CURSOR_FLAGS, DRM_MODE_CURSOR_MOVE,
         DRM_MODE_OBJECT_PLANE, DRM_MODE_PAGE_FLIP_ASYNC, DRM_MODE_PAGE_FLIP_EVENT,
         DRM_MODE_PAGE_FLIP_FLAGS, DRM_MODE_PAGE_FLIP_TARGET, DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE,
-        DRM_MODE_PAGE_FLIP_TARGET_RELATIVE, DRM_MODE_PROP_ATOMIC, DRM_MODE_PROP_ENUM,
+        DRM_MODE_PAGE_FLIP_TARGET_RELATIVE,
     },
     uapi_drm_mode_types::{
         DrmFormatModifier, DrmFormatModifierBlob, DrmModeCrtcPageFlipTarget, DrmModeCursor,
         DrmModeCursor2, DrmModeFbCmd2, DrmModeGetPlane, DrmModeGetPlaneRes, DrmModeRect,
-        DrmModeSetPlane, DrmPlaneSizeHint,
+        DrmModeSetPlane,
     },
     uapi_drm_types::{DrmEvent, DrmEventVblank},
 };
@@ -81,10 +77,9 @@ use crate::compat::drm::{
         },
         modeset_lock_types::DrmModesetAcquireCtx,
         plane_types::{
-            DRM_PLANE_TYPE_CURSOR, DRM_PLANE_TYPE_OVERLAY, DRM_SCALING_FILTER_DEFAULT,
-            DRM_SCALING_FILTER_NEAREST_NEIGHBOR, DrmPlane, DrmPlaneFuncs, DrmPlaneState,
+            DRM_PLANE_TYPE_CURSOR, DRM_PLANE_TYPE_OVERLAY, DrmPlane, DrmPlaneFuncs, DrmPlaneState,
         },
-        property_types::{DrmPropEnumList, DrmProperty, DrmPropertyBlob},
+        property_types::{DrmProperty, DrmPropertyBlob},
         vblank_types::DrmPendingVblankEvent,
     },
     runtime::{
@@ -577,70 +572,6 @@ pub unsafe extern "C" fn drm_universal_plane_init(
             plane_type,
             name,
         )
-    }
-}
-
-/// Allocates a managed container with the plane at `offset` and initializes it.
-// upstream: drm_plane.c __drmm_universal_plane_alloc()
-/// # Safety
-/// - `dev` must point to a live `DrmDevice` that manages drmm resources.
-/// - `size` must be at least `offset + size_of::<DrmPlane>()`.
-/// - `funcs` must point to a valid `DrmPlaneFuncs` table whose `destroy` hook is `None` (cleanup is managed by drmm).
-/// - `formats` must point to an array of at least `format_count` format codes (`format_count <= 64`).
-/// - `format_modifiers`, if non-null, must point to an array of valid format modifiers.
-/// - `name`, if non-null, must point to a null-terminated C string.
-pub unsafe extern "C" fn __drmm_universal_plane_alloc(
-    dev: *mut DrmDevice,
-    size: usize,
-    offset: usize,
-    possible_crtcs: u32,
-    funcs: *const DrmPlaneFuncs,
-    formats: *const u32,
-    format_count: u32,
-    format_modifiers: *const u64,
-    plane_type: u32,
-    name: *const c_char,
-) -> *mut c_void {
-    // SAFETY: allocating container memory via `drmm_kzalloc_c`, calculating embedded `plane`
-    // address at `offset`, initializing it via `__drm_universal_plane_init`, and registering the cleanup action.
-    unsafe {
-        if warn_on(funcs.is_null() || (*funcs).destroy.is_some()) {
-            return crate::compat::drm::runtime::config::err_ptr::<c_void>(-EINVAL);
-        }
-
-        let container = crate::compat::drm::session::managed::drmm_kzalloc(dev, size);
-        if container.is_null() {
-            return crate::compat::drm::runtime::config::err_ptr::<c_void>(-ENOMEM);
-        }
-
-        let plane = (container as *mut u8).add(offset) as *mut DrmPlane;
-        let ret = __drm_universal_plane_init(
-            dev,
-            plane,
-            possible_crtcs,
-            funcs,
-            PlaneFormats {
-                formats,
-                format_count,
-                format_modifiers,
-            },
-            plane_type,
-            name,
-        );
-        if ret != 0 {
-            return crate::compat::drm::runtime::config::err_ptr::<c_void>(ret);
-        }
-
-        let ret = crate::compat::drm::session::managed::drmm_add_action_or_reset(
-            dev,
-            drmm_universal_plane_alloc_release,
-            plane as *mut c_void,
-        );
-        if ret != 0 {
-            return crate::compat::drm::runtime::config::err_ptr::<c_void>(ret);
-        }
-
-        container
     }
 }
 

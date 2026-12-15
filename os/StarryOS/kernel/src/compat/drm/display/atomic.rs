@@ -15,9 +15,8 @@ use crate::compat::drm::{
             DRM_LINK_STATUS_GOOD, DrmConnector, DrmConnectorListIter, DrmConnectorState,
         },
         crtc_types::{DrmCrtc, DrmCrtcState, DrmModeSet},
-        encoder_types::DrmEncoder,
         mode_object::{DRIVER_ATOMIC, drm_core_check_feature},
-        modeset_lock::{drm_modeset_lock, drm_modeset_unlock},
+        modeset_lock::drm_modeset_lock,
         plane_types::{DrmPlane, DrmPlaneState},
     },
     runtime::{

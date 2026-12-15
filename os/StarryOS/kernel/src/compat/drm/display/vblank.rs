@@ -45,7 +45,7 @@ use crate::compat::drm::{
     },
     runtime::{
         assert::warn_on,
-        config::{EBUSY, EINTR, EINVAL, ENOMEM, EOPNOTSUPP, ETIMEDOUT, GFP_KERNEL},
+        config::{EBUSY, EINTR, EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
         list::{list_add_tail, list_del, list_empty},
         locks::{
             spin_lock_irq, spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irq,

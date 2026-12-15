@@ -51,7 +51,6 @@ use crate::compat::drm::{
         device_types::DrmDevice,
         file_types::DrmFile,
         lease::{drm_lease_filter_crtcs, drm_lease_held},
-        managed::{drmm_add_action_or_reset, drmm_kzalloc},
     },
 };
 
@@ -370,85 +369,9 @@ pub unsafe extern "C" fn drm_encoder_cleanup(encoder: *mut DrmEncoder) {
     }
 }
 
-// upstream: drm_encoder.c __drmm_encoder_init()
-/// # Safety
-///
-/// - `dev` must point to an initialized, live `DrmDevice`.
-/// - `encoder` must point to allocated, properly aligned, writable `DrmEncoder` storage.
-/// - `funcs` must point to a valid `DrmEncoderFuncs` vtable whose `destroy` hook is `None` (cleanup
-///   is managed automatically).
-/// - If `name` is non-null, it must point to a valid NUL-terminated C string.
-unsafe fn __drmm_encoder_init(
-    dev: *mut DrmDevice,
-    encoder: *mut DrmEncoder,
-    funcs: *const DrmEncoderFuncs,
-    encoder_type: i32,
-    name: *const c_char,
-) -> i32 {
-    // SAFETY:
-    // - `funcs.destroy` is verified to be `None` before delegating to `__drm_encoder_init`.
-    // - `drmm_add_action_or_reset` registers `drmm_encoder_alloc_release` on `dev` with `encoder` as context,
-    //   ensuring cleanup is called when `dev` is destroyed or if action registration fails.
-    unsafe {
-        if !funcs.is_null() && (*funcs).destroy.is_some() {
-            // drm_WARN_ON(dev, funcs && funcs->destroy)
-            warn_on(true);
-            return -EINVAL;
-        }
-
-        let ret = __drm_encoder_init(dev, encoder, funcs, encoder_type, name);
-        if ret != 0 {
-            return ret;
-        }
-
-        let ret = drmm_add_action_or_reset(dev, drmm_encoder_alloc_release, encoder.cast());
-        if ret != 0 {
-            return ret;
-        }
-
-        0
-    }
-}
-
 // upstream: drm_encoder.c __drmm_encoder_alloc()
 //
 // The C variadic `name` format is not expanded; see the module comment.
-
-/// # Safety
-///
-/// - `dev` must point to an initialized, live `DrmDevice`.
-/// - `size` must be at least `offset + size_of::<DrmEncoder>()`.
-/// - `offset` must ensure that `container + offset` is properly aligned for `DrmEncoder` (8-byte aligned).
-/// - `funcs` must point to a valid `DrmEncoderFuncs` table where `destroy` is `None`.
-/// - If `name` is non-null, it must point to a valid NUL-terminated C string.
-pub unsafe extern "C" fn __drmm_encoder_alloc(
-    dev: *mut DrmDevice,
-    size: usize,
-    offset: usize,
-    funcs: *const DrmEncoderFuncs,
-    encoder_type: i32,
-    name: *const c_char,
-) -> *mut c_void {
-    // SAFETY:
-    // - `drmm_kzalloc` allocates `size` bytes zeroed and tracks them under `dev`.
-    // - If allocation succeeds, `container.add(offset)` is in-bounds and aligned for `DrmEncoder` per caller contract.
-    // - `__drmm_encoder_init` initializes the encoder and registers managed destruction.
-    unsafe {
-        let container = drmm_kzalloc(dev, size);
-        if container.is_null() {
-            return crate::compat::drm::runtime::config::err_ptr::<c_void>(-ENOMEM);
-        }
-
-        let encoder = container.cast::<u8>().add(offset).cast::<DrmEncoder>();
-
-        let ret = __drmm_encoder_init(dev, encoder, funcs, encoder_type, name);
-        if ret != 0 {
-            return crate::compat::drm::runtime::config::err_ptr::<c_void>(ret);
-        }
-
-        container
-    }
-}
 
 // upstream: drm_encoder.c drmm_encoder_init()
 //

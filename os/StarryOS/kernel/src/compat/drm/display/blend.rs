@@ -8,26 +8,14 @@
 
 use core::ffi::c_char;
 
-use linux_drm_uapi::uapi_drm_consts::*;
-
 use crate::compat::drm::{
     display::{
         atomic::drm_atomic_get_plane_state,
         atomic_types::DrmAtomicCommit,
         crtc_types::{DrmCrtc, DrmCrtcState},
-        mode_object::drm_object_attach_property,
-        mode_object_types::DrmModeObject,
         plane_types::{DrmPlane, DrmPlaneState},
-        property::{
-            drm_property_add_enum, drm_property_create, drm_property_create_bitmask,
-            drm_property_create_range, drm_property_destroy,
-        },
-        property_types::DrmPropEnumList,
     },
-    runtime::{
-        assert::warn_on,
-        config::{EINVAL, ENOMEM, is_err, ptr_err},
-    },
+    runtime::config::{ENOMEM, is_err, ptr_err},
     session::device_types::DrmDevice,
 };
 

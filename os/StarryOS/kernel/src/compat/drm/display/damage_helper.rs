@@ -35,8 +35,6 @@ use crate::compat::drm::{
         plane_types::{DrmPlane, DrmPlaneState},
         property::{drm_property_blob_put, drm_property_create_blob, drm_property_replace_blob},
         property_types::DrmPropertyBlob,
-        rect::drm_rect_intersect,
-        rect_types::DrmRect,
     },
     runtime::{
         config::{EDEADLK, ENOMEM, GFP_KERNEL, is_err, ptr_err},

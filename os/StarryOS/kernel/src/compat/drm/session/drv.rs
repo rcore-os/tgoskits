@@ -6,7 +6,7 @@
 //! lifetime, unplug semantics, minors, and drm_dev_enter/exit.
 
 use core::{
-    ffi::{c_char, c_int, c_ulong, c_void},
+    ffi::{c_int, c_ulong, c_void},
     sync::atomic::Ordering,
 };
 

@@ -5,7 +5,7 @@
 use alloc::sync::Arc;
 use core::ptr::NonNull;
 
-use ax_memory_addr::{MemoryAddr, PhysAddrRange};
+use ax_memory_addr::PhysAddrRange;
 
 use super::{backend::gem, device};
 use crate::compat::drm::{

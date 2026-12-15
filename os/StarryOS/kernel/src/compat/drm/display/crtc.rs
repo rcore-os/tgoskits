@@ -34,14 +34,10 @@ use crate::compat::drm::{
             drm_mode_get_hv_timing,
         },
         modeset_lock::{drm_modeset_lock, drm_modeset_lock_init, drm_modeset_unlock},
-        property::drm_property_create_range,
     },
     runtime::{
         assert::warn_on,
-        config::{
-            EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERANGE, GFP_KERNEL, err_ptr, is_err,
-            ptr_err,
-        },
+        config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERANGE, GFP_KERNEL},
     },
     session::{file_types::ClientCapability, lease::drm_lease_held},
     sync::dma_fence::{dma_fence_context_alloc, dma_fence_init},
@@ -61,7 +57,7 @@ use crate::compat::drm::{
     buffer::framebuffer_types::DrmFramebuffer,
     display::{
         connector_types::DrmConnector,
-        crtc_types::{DrmCrtc, DrmCrtcFuncs, DrmCrtcState, DrmModeSet},
+        crtc_types::{DrmCrtc, DrmCrtcFuncs, DrmModeSet},
         mode_object::{
             DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature, drm_drv_uses_atomic_modeset,
         },
@@ -607,76 +603,6 @@ pub unsafe extern "C" fn drm_crtc_init_with_planes(
     unsafe {
         warn_on((*funcs).destroy.is_none());
         __drm_crtc_init_with_planes(dev, crtc, primary, cursor, funcs, name)
-    }
-}
-
-// upstream: drm_crtc.c __drmm_crtc_init_with_planes()
-/// # Safety
-/// Preconditions match `__drm_crtc_init_with_planes`, with `(*funcs).destroy` set to None.
-unsafe fn __drmm_crtc_init_with_planes(
-    dev: *mut DrmDevice,
-    crtc: *mut DrmCrtc,
-    primary: *mut DrmPlane,
-    cursor: *mut DrmPlane,
-    funcs: *const DrmCrtcFuncs,
-    name: *const c_char,
-) -> i32 {
-    // SAFETY: Initializing CRTC via `__drm_crtc_init_with_planes` and binding `drmm_crtc_init_with_planes_cleanup`
-    // to device lifetime via `drmm_add_action_or_reset` ensures automatic teardown.
-    unsafe {
-        warn_on(!funcs.is_null() && (*funcs).destroy.is_some());
-
-        let ret = __drm_crtc_init_with_planes(dev, crtc, primary, cursor, funcs, name);
-        if ret != 0 {
-            return ret;
-        }
-
-        let ret = crate::compat::drm::session::managed::drmm_add_action_or_reset(
-            dev,
-            drmm_crtc_init_with_planes_cleanup,
-            crtc as *mut c_void,
-        );
-        if ret != 0 {
-            return ret;
-        }
-        0
-    }
-}
-
-/// Allocates a managed container of `size` bytes with the CRTC at `offset`.
-/// Returns an error pointer on failure.
-// upstream: drm_crtc.c __drmm_crtc_alloc_with_planes()
-/// # Safety
-/// `dev` must point to an initialized `DrmDevice`.
-/// `size` must be at least `offset + size_of::<DrmCrtc>()`.
-/// `funcs` must point to a valid `DrmCrtcFuncs` table with `destroy` set to None.
-pub unsafe extern "C" fn __drmm_crtc_alloc_with_planes(
-    dev: *mut DrmDevice,
-    size: usize,
-    offset: usize,
-    primary: *mut DrmPlane,
-    cursor: *mut DrmPlane,
-    funcs: *const DrmCrtcFuncs,
-    name: *const c_char,
-) -> *mut c_void {
-    // SAFETY: Allocating `size` bytes managed by `dev`. Offsetting by `offset` yields a valid, properly
-    // aligned `DrmCrtc` pointer within the allocated block. Initializing via `__drmm_crtc_init_with_planes`.
-    unsafe {
-        if warn_on(funcs.is_null() || (*funcs).destroy.is_some()) {
-            return err_ptr::<c_void>(-EINVAL);
-        }
-
-        let container = crate::compat::drm::session::managed::drmm_kzalloc(dev, size);
-        if container.is_null() {
-            return err_ptr::<c_void>(-ENOMEM);
-        }
-
-        let crtc = (container as *mut u8).add(offset) as *mut DrmCrtc;
-        let ret = __drmm_crtc_init_with_planes(dev, crtc, primary, cursor, funcs, name);
-        if ret != 0 {
-            return err_ptr::<c_void>(ret);
-        }
-        container
     }
 }
 

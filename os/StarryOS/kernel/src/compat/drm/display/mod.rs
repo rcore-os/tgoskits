@@ -4,6 +4,7 @@ pub(crate) mod atomic_state_helper;
 pub(crate) mod atomic_types;
 pub(crate) mod atomic_uapi;
 pub(crate) mod blend;
+pub(crate) mod color_mgmt;
 pub(crate) mod color_mgmt_types;
 pub(crate) mod commit;
 pub(crate) mod connector;
