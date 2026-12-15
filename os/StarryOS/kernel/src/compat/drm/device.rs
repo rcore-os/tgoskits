@@ -131,8 +131,8 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
         | DRIVER_RENDER
         | DRIVER_ATOMIC
         | DRIVER_CURSOR_HOTSPOT
-        | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ
-        | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ_TIMELINE,
+        | super::DRIVER_SYNCOBJ
+        | super::DRIVER_SYNCOBJ_TIMELINE,
 });
 
 static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {

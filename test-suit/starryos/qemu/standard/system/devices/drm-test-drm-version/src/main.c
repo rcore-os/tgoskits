@@ -30,6 +30,10 @@ struct drm_version {
     size_t desc_len;
     char *desc;
 };
+struct drm_set_version {
+    int drm_di_major, drm_di_minor;
+    int drm_dd_major, drm_dd_minor;
+};
 struct drm_virtgpu_getparam {
     uint64_t param;
     uint64_t value;
@@ -54,6 +58,7 @@ struct drm_set_client_name { uint64_t name_len, name; };
 struct drm_mode_get_plane_res { uint64_t plane_id_ptr; uint32_t count_planes; };
 
 #define DRM_IOCTL_VERSION         _IOWR('d', 0x00, struct drm_version)
+#define DRM_IOCTL_SET_VERSION     _IOWR('d', 0x07, struct drm_set_version)
 #define DRM_IOCTL_SET_MASTER      _IO('d', 0x1e)
 #define DRM_IOCTL_DROP_MASTER     _IO('d', 0x1f)
 #define DRM_IOCTL_VIRTGPU_GETPARAM _IOWR('d', 0x43, struct drm_virtgpu_getparam)
@@ -132,6 +137,15 @@ int main(void)
     CHECK(strcmp(name, "virtio_gpu") == 0, "driver name == virtio_gpu");
     CHECK(v.version_major == 0 && v.version_minor == 1, "driver version 0.1");
 
+    struct drm_set_version negotiated = { -1, -1, v.version_major, v.version_minor + 1 };
+    CHECK_ERR(syscall(SYS_ioctl, fd, DRM_IOCTL_SET_VERSION, &negotiated), EINVAL,
+              "SET_VERSION rejects a newer driver minor");
+    CHECK(negotiated.drm_di_major == 1 && negotiated.drm_di_minor == 4 &&
+          negotiated.drm_dd_major == v.version_major && negotiated.drm_dd_minor == v.version_minor,
+          "SET_VERSION reports supported versions even when negotiation fails");
+    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_SET_VERSION, &negotiated), 0,
+              "SET_VERSION accepts the reported versions");
+
     /* DRM_IOCTL_GET_CLIENT reports the calling task's virtual PID and the
      * Linux overflowuid used by this kernel when UIDs are not mapped. */
     struct drm_client client = { .idx = 0 };
@@ -148,6 +162,8 @@ int main(void)
     CHECK_RET(syscall(SYS_ioctl, second, DRM_IOCTL_GET_CLIENT, &second_client), 0,
               "GET_CLIENT on second privileged open");
     CHECK(second_client.auth == 1, "CAP_SYS_ADMIN open is authenticated without becoming master");
+    CHECK_ERR(syscall(SYS_ioctl, second, DRM_IOCTL_SET_VERSION, &negotiated), EACCES,
+              "SET_VERSION requires master even on an authenticated open");
     CHECK_ERR(syscall(SYS_ioctl, fd, _IO('x', 0x1f), 0), ENOTTY,
               "wrong ioctl namespace cannot DROP_MASTER");
     CHECK_ERR(syscall(SYS_ioctl, second, DRM_IOCTL_SET_MASTER, 0), EBUSY,

@@ -21,8 +21,6 @@ use kdrm_core::{
         drm_mode_dirtyfb_ioctl, drm_mode_getfb, drm_mode_getfb2_ioctl, drm_mode_rmfb_ioctl,
     },
     drm_gem_upstream::{drm_gem_close_ioctl, drm_gem_flink_ioctl, drm_gem_open_ioctl},
-    drm_ioctl_types::{DRM_AUTH, DRM_MASTER, DRM_RENDER_ALLOW, DRM_ROOT_ONLY},
-    drm_ioctl_upstream::{drm_getunique, drm_setversion},
     drm_lease_upstream::{
         drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl, drm_mode_revoke_lease_ioctl,
     },
@@ -45,12 +43,22 @@ use kdrm_core::{
 };
 use linux_drm_uapi::{uapi_drm_consts::*, virtgpu::*};
 
+use super::Client;
+use crate::task::UserTaskRef;
+
+const DRM_AUTH: u32 = 1;
+const DRM_MASTER: u32 = 2;
+const DRM_ROOT_ONLY: u32 = 4;
+const DRM_RENDER_ALLOW: u32 = 32;
+
 type Callback = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) -> i32;
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
     CreateLease,
     Version,
+    SetVersion,
+    Unique,
     Client,
     Capabilities,
     SetClientName,
@@ -65,8 +73,40 @@ pub(super) enum Handler {
 #[derive(Clone, Copy)]
 pub(super) struct Request {
     pub cmd: u32,
-    pub flags: u32,
+    flags: u32,
     pub handler: Handler,
+}
+
+impl Request {
+    pub(super) fn permits(self, current: &UserTaskRef, open: &Client) -> bool {
+        if self.flags & DRM_ROOT_ONLY != 0
+            && !current
+                .as_thread()
+                .cred()
+                .has_cap(linux_raw_sys::general::CAP_SYS_ADMIN)
+        {
+            return false;
+        }
+        let file = open.core.as_ptr();
+        // SAFETY: The session retains its minor. Authentication is atomic
+        // and the master check takes the device's master mutex.
+        unsafe {
+            let render = (*(*file).minor).r#type == 2;
+            if render && self.flags & DRM_RENDER_ALLOW == 0 {
+                return false;
+            }
+            if !render
+                && self.flags & DRM_AUTH != 0
+                && !(*file)
+                    .authenticated
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            {
+                return false;
+            }
+            self.flags & DRM_MASTER == 0
+                || kdrm_core::drm_auth_upstream::drm_is_current_master(file)
+        }
+    }
 }
 
 const fn registered(cmd: u32, callback: Callback, flags: u32) -> Request {
@@ -114,13 +154,13 @@ pub(super) fn lookup(cmd: u32) -> Option<Request> {
 
 const REQUESTS: &[Request] = &[
     request(DRM_IOCTL_VERSION, Handler::Version, DRM_RENDER_ALLOW),
-    registered(DRM_IOCTL_GET_UNIQUE, drm_getunique, 0),
+    request(DRM_IOCTL_GET_UNIQUE, Handler::Unique, 0),
     registered(DRM_IOCTL_GET_MAGIC, drm_getmagic, 0),
     request(DRM_IOCTL_GET_CLIENT, Handler::Client, 0),
     request(DRM_IOCTL_GET_STATS, Handler::Stats, 0),
     request(DRM_IOCTL_GET_CAP, Handler::Capabilities, DRM_RENDER_ALLOW),
     request(DRM_IOCTL_SET_CLIENT_CAP, Handler::Capabilities, 0),
-    registered(DRM_IOCTL_SET_VERSION, drm_setversion, DRM_MASTER),
+    request(DRM_IOCTL_SET_VERSION, Handler::SetVersion, DRM_MASTER),
     request(
         DRM_IOCTL_SET_UNIQUE,
         Handler::Invalid,

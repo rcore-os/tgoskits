@@ -396,9 +396,6 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
         (*dev).object_names.clear();
         drop((*dev).offsets.take());
         release_minors(dev);
-        if !(*dev).unique.is_null() {
-            kfree((*dev).unique.cast::<c_void>());
-        }
         let final_kfree = (*dev).managed.final_kfree;
         if !final_kfree.is_null() {
             kfree(final_kfree);

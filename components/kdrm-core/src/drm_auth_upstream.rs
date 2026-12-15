@@ -14,7 +14,7 @@ use drm_kapi::{
     kernel_services::capable,
     list::init_list_head,
     locks::{spin_lock_raw, spin_unlock_raw},
-    memory::{kfree, kref_init, kref_put},
+    memory::{kref_init, kref_put},
     mutex::{mutex_lock, mutex_unlock},
     types::Kref,
 };
@@ -444,16 +444,13 @@ pub unsafe extern "C" fn drm_file_get_master(file_priv: *mut DrmFile) -> *mut Dr
 unsafe extern "C" fn drm_master_destroy(kref: *mut Kref) {
     let master = kref.cast::<DrmMaster>();
     // SAFETY: The kref count reached zero with no remaining references. Destroys leases and registries,
-    // frees `unique` string if allocated, and reclaims memory via `Box::from_raw(master)`.
+    // then reclaims the allocation via `Box::from_raw(master)`.
     unsafe {
         let dev = (*master).dev;
         if drm_core_check_feature(dev, DRIVER_MODESET) {
             drm_lease_destroy(master);
         }
 
-        if !(*master).unique.is_null() {
-            kfree((*master).unique);
-        }
         drop(Box::from_raw(master));
     }
 }

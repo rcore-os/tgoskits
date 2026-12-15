@@ -2,7 +2,7 @@
 
 use core::ffi::CStr;
 
-use linux_drm_uapi::uapi_drm_types::DrmVersion;
+use linux_drm_uapi::uapi_drm_types::{DrmSetVersion, DrmVersion};
 
 use crate::{Errno, mm::vm_write_slice, task::UserTaskRef};
 
@@ -14,6 +14,33 @@ pub(crate) struct DriverVersion {
 }
 
 impl DriverVersion {
+    /// SET_VERSION reports both supported pairs on success and on EINVAL.
+    /// A major of -1 skips negotiation for that pair alone.
+    pub(super) fn negotiate(&self, request: &mut DrmSetVersion) -> Result<(), Errno> {
+        let requested = *request;
+        let [major, minor, _] = self.numbers;
+        *request = DrmSetVersion {
+            drm_di_major: 1,
+            drm_di_minor: 4,
+            drm_dd_major: major,
+            drm_dd_minor: minor,
+        };
+        let supported = |want_major: i32, want_minor: i32, major: i32, minor: i32| {
+            want_major == -1 || (want_major == major && (0..=minor).contains(&want_minor))
+        };
+        if supported(
+            requested.drm_di_major,
+            requested.drm_di_minor,
+            request.drm_di_major,
+            request.drm_di_minor,
+        ) && supported(requested.drm_dd_major, requested.drm_dd_minor, major, minor)
+        {
+            Ok(())
+        } else {
+            Err(Errno::EINVAL)
+        }
+    }
+
     /// Report the full byte lengths even for probes and truncated buffers.
     /// Each nested user copy excludes the terminating NUL.
     pub(crate) fn query(&self, current: &UserTaskRef, payload: &mut [u8]) -> Result<(), Errno> {

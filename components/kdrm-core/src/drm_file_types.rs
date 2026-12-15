@@ -173,3 +173,26 @@ const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, link) == 40);
 const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, pending_link) == 56);
 const _: () = assert!(size_of::<ListHead>() == 16);
+
+#[cfg(test)]
+mod tests {
+    use super::ClientName;
+
+    #[test]
+    fn client_name_replacement_validates_before_publishing() {
+        let name = ClientName::default();
+        let full = [b'a'; ClientName::CAPACITY];
+        assert!(name.replace(&full));
+        for bad in [
+            &b"bad name"[..],
+            b"bad\nname",
+            b"bad\0name",
+            &[b'a'; ClientName::CAPACITY + 1],
+        ] {
+            assert!(!name.replace(bad));
+            assert_eq!(name.snapshot(), full);
+        }
+        assert!(name.replace(b""));
+        assert_eq!(name.snapshot(), [0; ClientName::CAPACITY]);
+    }
+}

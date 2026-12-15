@@ -723,4 +723,33 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn pending_signal_interrupts_input_fence_wait_without_signaling_it() {
+        crate::test_support::init_runtime();
+        let owner = crate::fence::FenceRef::software().unwrap();
+        let fence = owner.as_ptr();
+        crate::test_support::with_task_policy(false, true, || {
+            // SAFETY: The test holds the fence reference until after both waits.
+            unsafe {
+                assert_eq!(
+                    drm_kapi::dma_fence::dma_fence_wait_timeout(fence, true, 1),
+                    -(drm_kapi::config::ERESTARTSYS as i64)
+                );
+                assert!(!drm_kapi::dma_fence::dma_fence_is_signaled(fence));
+            }
+        });
+        // SAFETY: The test still retains its software fence; completion must
+        // win over a zero timeout in both the wrapper and direct default op.
+        unsafe {
+            drm_kapi::dma_fence::dma_fence_signal(fence);
+            assert_eq!(
+                drm_kapi::dma_fence::dma_fence_wait_timeout(fence, false, 0),
+                1
+            );
+            assert_eq!(
+                drm_kapi::dma_fence::dma_fence_default_wait(fence, false, 0),
+                1
+            );
+        }
+    }
 }

@@ -4,10 +4,7 @@ mod file;
 use alloc::{sync::Arc, vec::Vec};
 
 use drm_kapi::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
-use kdrm_core::{
-    drm_ioctl_upstream::{DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE},
-    fence::EventSignal,
-};
+use kdrm_core::fence::EventSignal;
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
@@ -26,7 +23,7 @@ use linux_drm_uapi::{
 
 use super::{
     super::{
-        Client,
+        Client, DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE,
         syncobj::{DrmSyncobj, SyncobjHandles, set_binary_state, signal_points, wait_syncobjs},
     },
     record, user_memory,

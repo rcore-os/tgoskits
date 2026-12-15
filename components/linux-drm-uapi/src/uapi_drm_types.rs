@@ -55,9 +55,10 @@ pub struct DrmVersion {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmUnique {
     pub unique_len: usize,
-    pub unique: *mut c_char,
+    pub unique: usize,
 }
 
 #[repr(C)]
@@ -94,6 +95,7 @@ pub struct DrmMap {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmClient {
     pub idx: i32,
     pub auth: i32,
@@ -276,6 +278,7 @@ pub struct DrmScatterGather {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSetVersion {
     pub drm_di_major: i32,
     pub drm_di_minor: i32,
@@ -433,6 +436,7 @@ pub struct DrmCrtcQueueSequence {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSetClientName {
     pub name_len: u64,
     pub name: u64,

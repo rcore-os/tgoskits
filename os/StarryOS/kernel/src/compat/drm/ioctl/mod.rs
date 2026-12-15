@@ -7,15 +7,14 @@ mod table;
 
 use core::sync::atomic::Ordering;
 
-use drm_kapi::config::{EFAULT, EINVAL, ENODEV, ENOTTY};
+use drm_kapi::config::{EACCES, EFAULT, EINVAL, ENODEV, ENOTTY};
 use kdrm_core::{
     drm_file_types::ClientName,
-    drm_ioctl_upstream::drm_ioctl_permit,
     drm_lease_upstream::{PendingLease, prepare_lease},
 };
 use linux_drm_uapi::{
     uapi_drm_mode_types::DrmModeCreateLease,
-    uapi_drm_types::{DrmClient, DrmSetClientName},
+    uapi_drm_types::{DrmClient, DrmSetClientName, DrmUnique},
 };
 
 use self::table::Handler;
@@ -83,19 +82,34 @@ unsafe fn dispatch(
         if unplugged.load(Ordering::Acquire) {
             return -ENODEV;
         }
-        // SAFETY: The file is live through the permission check.
-        let error = unsafe { drm_ioctl_permit(request.flags, session) };
-        if error != 0 {
-            return error;
+        if !request.permits(current, open) {
+            return -EACCES;
         }
         match request.handler {
             Handler::Version => super::device::VERSION
                 .query(current, payload)
                 .map_or_else(|err| -err.into_raw(), |()| 0),
+            Handler::Unique => {
+                // Starry exposes no bus ID for this virtual display. An empty
+                // ID is a length-only reply and never touches the user pointer.
+                let Ok(args) = record::<DrmUnique>(payload) else {
+                    return -EINVAL;
+                };
+                args.unique_len = 0;
+                0
+            }
+            Handler::SetVersion => {
+                let Ok(args) = record(payload) else {
+                    return -EINVAL;
+                };
+                super::device::VERSION
+                    .negotiate(args)
+                    .map_or_else(|err| -err.into_raw(), |()| 0)
+            }
             Handler::CreateLease => {
-                // SAFETY: The envelope supplies aligned, initialized integer
-                // fields. The ioctl retains the lessor and its device.
-                let args = unsafe { &mut *payload.as_mut_ptr().cast::<DrmModeCreateLease>() };
+                let Ok(args) = record::<DrmModeCreateLease>(payload) else {
+                    return -EINVAL;
+                };
                 // SAFETY: Nested object IDs are copied from the current task.
                 let lease = match unsafe { prepare_lease(dev, session, args) } {
                     Ok(lease) => lease,
@@ -112,15 +126,11 @@ unsafe fn dispatch(
                 }
             }
             Handler::Client => {
-                // SAFETY: The canonical payload is aligned and initialized for
-                // DrmClient (integer fields only). Borrow only the live atomic
-                // authentication flag from the shared file.
-                let (client, authenticated) = unsafe {
-                    (
-                        &mut *payload.as_mut_ptr().cast::<DrmClient>(),
-                        &(*session).authenticated,
-                    )
+                let Ok(client) = record::<DrmClient>(payload) else {
+                    return -EINVAL;
                 };
+                // SAFETY: The open file retains the authentication flag.
+                let authenticated = unsafe { &(*session).authenticated };
                 if client.idx != 0 {
                     return -EINVAL;
                 }
@@ -135,8 +145,10 @@ unsafe fn dispatch(
                 capabilities::handle(open, request.cmd, payload).map_or_else(|error| error, |()| 0)
             }
             Handler::SetClientName => {
-                let [len, address]: [u64; 2] =
-                    bytemuck::pod_read_unaligned(&payload[..size_of::<DrmSetClientName>()]);
+                let Ok(args) = record::<DrmSetClientName>(payload) else {
+                    return -EINVAL;
+                };
+                let (len, address) = (args.name_len, args.name);
                 let mut bytes = [0; ClientName::CAPACITY];
                 let Some(bytes) = bytes.get_mut(..len as usize) else {
                     return -EINVAL;

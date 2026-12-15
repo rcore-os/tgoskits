@@ -18,6 +18,9 @@ pub(crate) use version::DriverVersion;
 
 use crate::{Errno, StarryError};
 
+const DRIVER_SYNCOBJ: u32 = 1 << 5;
+const DRIVER_SYNCOBJ_TIMELINE: u32 = 1 << 6;
+
 /// One VFS open description owns its handles until final close. Release
 /// references that can deliver callbacks before closing the device client.
 pub(crate) struct Client {

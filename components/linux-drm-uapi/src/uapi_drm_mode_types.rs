@@ -393,6 +393,7 @@ pub struct DrmModeDestroyBlob {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeCreateLease {
     pub object_ids: u64,
     pub object_count: u32,

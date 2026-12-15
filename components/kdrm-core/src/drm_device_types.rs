@@ -31,7 +31,6 @@ pub struct DrmDeviceManaged {
 
 #[repr(C, align(8))]
 pub struct DrmDevice {
-    pub if_version: i32,
     pub r#ref: Kref,
     pub dev: *mut c_void,
     pub dma_dev: *mut c_void,
@@ -46,7 +45,6 @@ pub struct DrmDevice {
     pub huge_mnt: *mut c_void,
     pub driver_features: u32,
     pub unplugged: AtomicBool,
-    pub unique: *mut c_char,
     pub master_mutex: Mutex,
     pub filelist_mutex: Mutex,
     pub filelist: ListHead,
