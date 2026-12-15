@@ -146,37 +146,37 @@ pub unsafe extern "C" fn drm_gem_object_init(
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_handle_get()
 /// # Safety
 ///
-/// `obj` must point to a live `DrmGemObject` with caller-provided synchronization.
+/// The caller pins the object and holds its device's object name lock.
 unsafe fn drm_gem_object_handle_get(obj: *mut DrmGemObject) {
-    if !obj.is_null() {
-        // SAFETY: `obj` is checked non-null and caller guarantees serialized access to `handle_count`.
-        unsafe {
-            (*obj).handle_count += 1;
+    // SAFETY: The lock serializes the first and last handle transitions.
+    // All handles together retain one object reference.
+    unsafe {
+        if (*obj).handle_count == 0 {
+            drm_gem_object_get(obj);
         }
-        // SAFETY: `obj` is non-null (checked above) and live per this function's `# Safety`; `refcount` is an embedded field, so the `kref_get` pointer is valid.
-        unsafe { drm_kapi::memory::kref_get(core::ptr::addr_of_mut!((*obj).refcount)) };
+        (*obj).handle_count += 1;
     }
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_handle_get_if_exists_unlocked()
-#[unsafe(no_mangle)]
-/// # Safety
+/// Retain the handle group for a framebuffer, without reviving a closed group.
 ///
-/// `obj` must point to an initialized `DrmGemObject` whose reference count memory is valid to inspect.
-pub unsafe extern "C" fn drm_gem_object_handle_get_if_exists_unlocked(
-    obj: *mut DrmGemObject,
-) -> bool {
-    if obj.is_null() {
-        return false;
-    }
-    // SAFETY: `obj` is checked non-null and points to a live GEM object.
+/// # Safety
+/// The caller pins the initialized object and does not hold its name lock.
+pub unsafe fn drm_gem_object_handle_get_if_exists_unlocked(obj: *mut DrmGemObject) -> bool {
+    // SAFETY: The caller pins the object and device. Internal framebuffers
+    // may have no device-backed user handle.
     unsafe {
-        if (*obj).handle_count == 0 {
+        if obj.is_null() || (*obj).dev.is_null() {
             return false;
         }
-        (*obj).handle_count += 1;
-        drm_kapi::memory::kref_get(core::ptr::addr_of_mut!((*obj).refcount));
-        true
+        let lock = &raw mut (*(*obj).dev).object_name_lock;
+        mutex_lock(lock);
+        let exists = (*obj).handle_count != 0;
+        if exists {
+            drm_gem_object_handle_get(obj);
+        }
+        mutex_unlock(lock);
+        exists
     }
 }
 
@@ -204,57 +204,36 @@ unsafe fn drm_gem_object_handle_free(obj: *mut DrmGemObject) {
     }
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_exported_dma_buf_free()
-/// # Safety
+/// Release the group reference after its last handle and framebuffer retire.
 ///
-/// `obj` must point to a live `DrmGemObject` whose exported DMA-BUF is being released.
-unsafe fn drm_gem_object_exported_dma_buf_free(obj: *mut DrmGemObject) {
-    if !obj.is_null()
-        // SAFETY: `obj` is checked non-null; check if exported `dma_buf` is non-null.
-        && !unsafe {
-            (*obj).dma_buf.is_null()
-        }
-    {
-        // SAFETY: `obj` is live per this function's `# Safety`; `dma_buf` was checked non-null above, and this drops the export reference it holds.
-        unsafe { dma_buf_put((*obj).dma_buf.cast()) };
-        // SAFETY: `obj` is live per this function's `# Safety`; clearing `dma_buf` right after `dma_buf_put` prevents a second release of that reference.
-        unsafe {
-            (*obj).dma_buf = core::ptr::null_mut();
-        }
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_handle_put_unlocked()
-#[unsafe(no_mangle)]
 /// # Safety
-///
-/// `obj` must point to a live `DrmGemObject` with at least one active reference held by caller.
-pub unsafe extern "C" fn drm_gem_object_handle_put_unlocked(obj: *mut DrmGemObject) {
-    if obj.is_null() {
-        return;
-    }
-    // SAFETY: `obj` is checked non-null; decrement handle count under `object_name_lock` and drop object reference if last handle.
+/// The caller transfers one live handle count and does not hold the name lock.
+pub unsafe fn drm_gem_object_handle_put_unlocked(obj: *mut DrmGemObject) {
+    // SAFETY: Each live handle pins its device through the group reference.
+    // Detach the name and export under the lock. Both final puts may invoke
+    // driver callbacks and must run after unlocking.
     unsafe {
-        let dev = (*obj).dev;
-        let mut final_put = false;
-        if (*obj).handle_count == 0 {
+        if obj.is_null() || (*obj).dev.is_null() {
             return;
         }
-        if !dev.is_null() {
-            mutex_lock(core::ptr::addr_of_mut!((*dev).object_name_lock));
+        let lock = &raw mut (*(*obj).dev).object_name_lock;
+        mutex_lock(lock);
+        let Some(count) = (*obj).handle_count.checked_sub(1) else {
+            mutex_unlock(lock);
+            return;
+        };
+        (*obj).handle_count = count;
+        if count != 0 {
+            mutex_unlock(lock);
+            return;
         }
-        (*obj).handle_count -= 1;
-        if (*obj).handle_count == 0 {
-            drm_gem_object_handle_free(obj);
-            drm_gem_object_exported_dma_buf_free(obj);
-            final_put = true;
+        drm_gem_object_handle_free(obj);
+        let export = core::ptr::replace(&raw mut (*obj).dma_buf, core::ptr::null_mut());
+        mutex_unlock(lock);
+        if !export.is_null() {
+            dma_buf_put(export.cast());
         }
-        if !dev.is_null() {
-            mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock));
-        }
-        if final_put {
-            drm_gem_object_put(obj);
-        }
+        drm_gem_object_put(obj);
     }
 }
 
