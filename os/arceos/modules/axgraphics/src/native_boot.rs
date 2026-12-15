@@ -28,7 +28,7 @@ struct Route {
 }
 
 pub(super) enum BootPath {
-    Compatibility,
+    Compatibility(super::CompatibilityDisplay),
     Native {
         boot: Option<Box<NativeBoot>>,
         events: super::session::SessionEvents,

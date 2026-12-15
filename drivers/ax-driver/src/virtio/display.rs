@@ -4,13 +4,11 @@ extern crate alloc;
 
 use alloc::{boxed::Box, format, string::ToString, sync::Arc};
 use core::{
-    cell::UnsafeCell,
-    hint::spin_loop,
     num::NonZeroUsize,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-use ax_sync::PreemptIrqSaveGuard;
+use ax_sync::RawSpinLock;
 use dma_api::{
     DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping, DmaSharedMappingBacking,
 };
@@ -42,7 +40,6 @@ struct VirtioGraphics<H: virtio_drivers::Hal, T: Transport> {
     // Drop the interrupt mask owner before tearing down the transport.
     intx: Option<crate::pci::VirtioPciIntxControl>,
     device: VirtIoGpuDevice<H, T>,
-    native_display: bool,
 }
 
 impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> rdrive::DriverGeneric
@@ -65,7 +62,7 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
     }
 
     fn display(&mut self) -> Option<&mut dyn DisplayController> {
-        if self.native_display {
+        if self.device.transaction_display_selected() {
             None
         } else {
             Some(&mut self.device)
@@ -73,13 +70,11 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
     }
 
     fn select_native_display(&mut self) -> Result<(), transaction::DisplayError> {
-        self.device.enable_transaction_display()?;
-        self.native_display = true;
-        Ok(())
+        self.device.enable_transaction_display().map(|_| ())
     }
 
     fn native_display(&mut self) -> Option<&mut dyn transaction::DisplayController> {
-        if self.native_display {
+        if self.device.transaction_display_selected() {
             Some(&mut self.device)
         } else {
             None
@@ -115,7 +110,7 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
     }
 
     fn request_native_display_stop(&mut self) {
-        if self.native_display {
+        if self.device.transaction_display_selected() {
             drop(self.intx.take());
             // Native selection cannot be undone on this owner.
             let _ = self.device.request_display_stop();
@@ -334,7 +329,6 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
         VirtioGraphics {
             device,
             intx: cursor.intx,
-            native_display: false,
         },
         dma,
         info,
@@ -366,24 +360,16 @@ impl<T: Transport + Send + 'static> Drop for SharedGpuTransport<T> {
 }
 
 struct GpuTransportCell<T: Transport + Send + 'static> {
-    transport: UnsafeCell<T>,
-    access_active: AtomicBool,
+    transport: RawSpinLock<T>,
     ack_deferred: AtomicBool,
     pending_status: AtomicU32,
     shutting_down: AtomicBool,
 }
 
-// SAFETY: every mutable transport access is guarded by access_active. Task
-// access disables local IRQs; the hard IRQ only try-acquires and never waits.
-unsafe impl<T: Transport + Send + 'static> Send for GpuTransportCell<T> {}
-// SAFETY: shared references can reach transport only under the same gate.
-unsafe impl<T: Transport + Send + 'static> Sync for GpuTransportCell<T> {}
-
 impl<T: Transport + Send + 'static> GpuTransportCell<T> {
     fn new(transport: T) -> Self {
         Self {
-            transport: UnsafeCell::new(transport),
-            access_active: AtomicBool::new(false),
+            transport: RawSpinLock::new(transport),
             ack_deferred: AtomicBool::new(false),
             pending_status: AtomicU32::new(0),
             shutting_down: AtomicBool::new(false),
@@ -391,20 +377,10 @@ impl<T: Transport + Send + 'static> GpuTransportCell<T> {
     }
 
     fn with_task<R>(&self, operation: impl FnOnce(&mut T) -> R) -> R {
-        let _irq_guard = PreemptIrqSaveGuard::new();
-        while self
-            .access_active
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spin_loop();
-        }
-        // SAFETY: the gate excludes all task and IRQ transport borrows.
-        let transport = unsafe { &mut *self.transport.get() };
-        self.ack_deferred(transport);
-        let result = operation(transport);
-        self.ack_deferred(transport);
-        self.access_active.store(false, Ordering::Release);
+        let mut transport = self.transport.lock_irqsave();
+        self.ack_deferred(&mut transport);
+        let result = operation(&mut transport);
+        self.ack_deferred(&mut transport);
         result
     }
 
@@ -423,23 +399,17 @@ impl<T: Transport + Send + 'static> GpuTransportCell<T> {
                 work_pending: false,
             };
         }
-        if self
-            .access_active
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        // A shared IRQ cannot wait for a task or another CPU to finish.
+        let Some(mut transport) = self.transport.try_lock_irqsave() else {
             self.ack_deferred.store(true, Ordering::Release);
             return GpuIrqEvent {
                 handled: false,
                 work_pending: true,
             };
-        }
-        // SAFETY: this hard IRQ owns the non-blocking gate and only performs
-        // the transport's bounded ISR read/ack. No queue or resource is touched.
-        let status = unsafe { &mut *self.transport.get() }.ack_interrupt();
+        };
+        let status = transport.ack_interrupt();
         self.pending_status
             .fetch_or(status.bits(), Ordering::Release);
-        self.access_active.store(false, Ordering::Release);
         GpuIrqEvent {
             handled: !status.is_empty(),
             work_pending: !status.is_empty(),

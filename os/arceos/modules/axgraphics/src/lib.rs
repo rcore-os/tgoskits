@@ -62,23 +62,35 @@ pub struct GpuRegistration {
 struct GpuRuntime {
     device: Box<dyn GraphicsOwner>,
     dma: DeviceDma,
-    default_scanout: Option<DisplayState>,
-    default_mapping: Option<Arc<MappableBacking>>,
-    boot_dma: BootDma,
     boot_path: BootPath,
 }
 
-enum BootDma {
-    Running,
+enum CompatibilityDisplay {
+    Idle,
+    Active(DisplayState, Arc<MappableBacking>),
     Stopping(Arc<MappableBacking>),
     Stopped,
 }
 
 impl GpuRuntime {
     fn ensure_running(&self) -> Result<(), GpuError> {
-        match self.boot_dma {
-            BootDma::Running => Ok(()),
-            BootDma::Stopping(_) | BootDma::Stopped => Err(GpuError::DeviceLost),
+        match self.boot_path {
+            BootPath::Compatibility(
+                CompatibilityDisplay::Stopping(_) | CompatibilityDisplay::Stopped,
+            ) => Err(GpuError::DeviceLost),
+            _ => Ok(()),
+        }
+    }
+
+    fn compatibility_scanout(
+        &self,
+    ) -> Result<(&DisplayState, &Arc<MappableBacking>), DisplayError> {
+        self.ensure_running()?;
+        match &self.boot_path {
+            BootPath::Compatibility(CompatibilityDisplay::Active(state, mapping)) => {
+                Ok((state, mapping))
+            }
+            _ => Err(DisplayError::NotAvailable),
         }
     }
 }
@@ -185,80 +197,17 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
         "Use graphics device for startup: {}",
         registration.device.name()
     );
-    let mut boot_dma = BootDma::Running;
-    let mut boot_path = BootPath::Compatibility;
-    let default_scanout = if !matches!(boot_display, BootDisplay::Compatibility) {
-        match registration.device.select_native_display() {
-            Ok(()) if matches!(boot_display, BootDisplay::NativeSession) => {
-                boot_path = BootPath::Native {
-                    boot: None,
-                    events: session::SessionEvents::default(),
-                };
-            }
-            Ok(()) => {
-                let shared = matches!(boot_display, BootDisplay::NativeMappable)
-                    .then_some(&registration.dma);
-                boot_path =
-                    match native_boot::NativeBoot::create(registration.device.as_mut(), shared) {
-                        Ok(boot) => BootPath::Native {
-                            boot: Some(Box::new(boot)),
-                            events: session::SessionEvents::default(),
-                        },
-                        Err(DisplayError::NotAvailable) => BootPath::Native {
-                            boot: None,
-                            events: session::SessionEvents::default(),
-                        },
-                        Err(error) => {
-                            log::warn!("native boot display initialization failed: {error}");
-                            registration.device.request_native_display_stop();
-                            BootPath::Stopping
-                        }
-                    };
-            }
-            Err(error) => {
-                log::warn!("native boot display unavailable: {error}");
-                boot_path = BootPath::NoOutput;
-            }
-        }
-        None
-    } else if registration.device.display().is_some() {
-        match create_default_scanout(
-            registration.device.as_mut(),
-            &registration.dma,
-            &mut boot_dma,
-        ) {
-            Ok(state) => state,
-            Err(error) => {
-                log::warn!("GPU display initialization failed: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let path = select_boot_path(&mut registration, boot_display);
     let mut registry = Registry::new();
-    let boot = register_gpu(
-        &mut registry,
-        registration,
-        default_scanout,
-        boot_dma,
-        boot_path,
-    );
+    let boot = register_gpu(&mut registry, registration, path);
     let mut default_render = boot_can_render.then_some(boot);
     for mut registration in devices {
         let can_render = registration.device.gpu().is_some();
-        let path = if matches!(boot_display, BootDisplay::Compatibility) {
-            BootPath::Compatibility
-        } else {
-            match registration.device.select_native_display() {
-                Ok(()) => BootPath::Native {
-                    boot: None,
-                    events: session::SessionEvents::default(),
-                },
-                Err(_) => BootPath::NoOutput,
-            }
+        let path = match boot_display {
+            BootDisplay::Compatibility => BootPath::Compatibility(CompatibilityDisplay::Idle),
+            _ => select_boot_path(&mut registration, BootDisplay::NativeSession),
         };
-        let id = register_gpu(&mut registry, registration, None, BootDma::Running, path);
+        let id = register_gpu(&mut registry, registration, path);
         if can_render && default_render.is_none() {
             default_render = Some(id);
         }
@@ -270,23 +219,52 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
     });
 }
 
+fn select_boot_path(registration: &mut GpuRegistration, mode: BootDisplay) -> BootPath {
+    let owner = registration.device.as_mut();
+    if matches!(mode, BootDisplay::Compatibility) {
+        let mut display = CompatibilityDisplay::Idle;
+        if owner.display().is_some()
+            && let Err(error) = create_default_scanout(owner, &registration.dma, &mut display)
+        {
+            log::warn!("GPU display initialization failed: {error}");
+        }
+        return BootPath::Compatibility(display);
+    }
+    if let Err(error) = owner.select_native_display() {
+        log::warn!("native display unavailable: {error}");
+        return BootPath::NoOutput;
+    }
+    let boot = if matches!(mode, BootDisplay::NativeSession) {
+        None
+    } else {
+        let shared = matches!(mode, BootDisplay::NativeMappable).then_some(&registration.dma);
+        match native_boot::NativeBoot::create(owner, shared) {
+            Ok(boot) => Some(Box::new(boot)),
+            Err(DisplayError::NotAvailable) => None,
+            Err(error) => {
+                log::warn!("native boot display initialization failed: {error}");
+                owner.request_native_display_stop();
+                return BootPath::Stopping;
+            }
+        }
+    };
+    BootPath::Native {
+        boot,
+        events: session::SessionEvents::default(),
+    }
+}
+
 fn register_gpu(
     registry: &mut Registry<RegisteredGpu>,
     mut registration: GpuRegistration,
-    boot_scanout: Option<(DisplayState, Arc<MappableBacking>)>,
-    boot_dma: BootDma,
     boot_path: BootPath,
 ) -> DeviceId {
-    let (default_scanout, default_mapping) = boot_scanout.unzip();
     let endpoint = registration.device.take_irq_endpoint();
     registry
         .register(RegisteredGpu {
             control: Mutex::new(GpuRuntime {
                 device: registration.device,
                 dma: registration.dma,
-                default_scanout,
-                default_mapping,
-                boot_dma,
                 boot_path,
             }),
             irq: registration.irq,
@@ -299,8 +277,8 @@ fn register_gpu(
 fn create_default_scanout(
     owner: &mut dyn GraphicsOwner,
     dma: &DeviceDma,
-    boot_dma: &mut BootDma,
-) -> Result<Option<(DisplayState, Arc<MappableBacking>)>, DisplayError> {
+    display: &mut CompatibilityDisplay,
+) -> Result<(), DisplayError> {
     let device = owner.display().ok_or(DisplayError::NotAvailable)?;
     let output = (0..device.output_count())
         .map(OutputId::new)
@@ -310,7 +288,7 @@ fn create_default_scanout(
         .preferred_mode
         .or_else(|| output.modes.first().copied())
     else {
-        return Ok(None);
+        return Ok(());
     };
     let mut formats = output.formats;
     formats.sort_by_key(|format| u8::from(*format != PixelFormat::Xrgb8888));
@@ -342,7 +320,7 @@ fn create_default_scanout(
             Err(GpuError::Unsupported) => ScanoutBuffer::Backing(mapping.backing()),
             Err(error) => {
                 // A failed create can have reached the host.
-                *boot_dma = BootDma::Stopping(mapping);
+                *display = CompatibilityDisplay::Stopping(mapping);
                 return Err(error.into());
             }
         };
@@ -372,7 +350,7 @@ fn create_default_scanout(
             if matches!(buffer, ScanoutBuffer::Gpu(_)) {
                 // The resource already owns an attachment. A legacy unref
                 // ticket cannot prove that failed rollback stopped its DMA.
-                *boot_dma = BootDma::Stopping(mapping);
+                *display = CompatibilityDisplay::Stopping(mapping);
                 return Err(error);
             }
             if matches!(
@@ -388,10 +366,11 @@ fn create_default_scanout(
             .ok_or(DisplayError::NotAvailable)
             .and_then(|display| display.commit(&state));
         if let Err(error) = committed {
-            *boot_dma = BootDma::Stopping(mapping);
+            *display = CompatibilityDisplay::Stopping(mapping);
             return Err(error);
         }
-        return Ok(Some((state, mapping)));
+        *display = CompatibilityDisplay::Active(state, mapping);
+        return Ok(());
     }
     Err(DisplayError::Unsupported)
 }
@@ -520,16 +499,8 @@ pub fn allocate_mappable_backing(len: NonZeroUsize) -> Result<Arc<MappableBackin
 pub fn default_framebuffer_mapping() -> Result<(DisplayState, Arc<MappableBacking>), DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let runtime = owner.control.lock();
-    runtime.ensure_running()?;
-    let state = runtime
-        .default_scanout
-        .clone()
-        .ok_or(DisplayError::NotAvailable)?;
-    let mapping = runtime
-        .default_mapping
-        .clone()
-        .ok_or(DisplayError::NotAvailable)?;
-    Ok((state, mapping))
+    let (state, mapping) = runtime.compatibility_scanout()?;
+    Ok((state.clone(), mapping.clone()))
 }
 
 /// Accesses GPU resources under the default rendering device lock.
@@ -872,15 +843,18 @@ pub fn retry_boot_scanout_stop() -> bool {
     };
     let retained = {
         let mut runtime = owner.control.lock();
-        if !matches!(runtime.boot_dma, BootDma::Stopping(_)) {
+        let GpuRuntime {
+            device, boot_path, ..
+        } = &mut *runtime;
+        let BootPath::Compatibility(display @ CompatibilityDisplay::Stopping(_)) = boot_path else {
             return false;
-        }
-        if !runtime.device.try_stop_dma() {
+        };
+        if !device.try_stop_dma() {
             return true;
         }
-        core::mem::replace(&mut runtime.boot_dma, BootDma::Stopped)
+        core::mem::replace(display, CompatibilityDisplay::Stopped)
     };
-    if let BootDma::Stopping(backing) = retained {
+    if let CompatibilityDisplay::Stopping(backing) = retained {
         drop(backing);
         log::info!("ax-graphics: stopped failed boot scanout and released its backing");
     }
@@ -899,7 +873,7 @@ fn update_native_boot_scanout(restore: bool) -> Option<Result<(), DisplayError>>
         let mut runtime = owner.control.lock();
         match &mut *runtime {
             GpuRuntime {
-                boot_path: BootPath::Compatibility,
+                boot_path: BootPath::Compatibility(_),
                 ..
             } => return None,
             GpuRuntime {

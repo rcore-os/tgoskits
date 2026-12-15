@@ -25,15 +25,10 @@ impl DisplayInfo {
 }
 
 fn boot_framebuffer(runtime: &GpuRuntime) -> Result<(DisplayInfo, &MappableBacking), DisplayError> {
-    runtime.ensure_running()?;
-    let framebuffer = runtime
-        .default_scanout
+    let (state, mapping) = runtime.compatibility_scanout()?;
+    let framebuffer = state
+        .framebuffer
         .as_ref()
-        .and_then(|state| state.framebuffer.as_ref())
-        .ok_or(DisplayError::NotAvailable)?;
-    let mapping = runtime
-        .default_mapping
-        .as_deref()
         .ok_or(DisplayError::NotAvailable)?;
     let stride = framebuffer.stride as usize;
     let fb_size = stride
@@ -121,11 +116,8 @@ pub unsafe fn with_boot_framebuffer(
 pub fn boot_framebuffer_mapping() -> Result<Arc<MappableBacking>, DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let runtime = owner.control.lock();
-    runtime.ensure_running()?;
-    runtime
-        .default_mapping
-        .clone()
-        .ok_or(DisplayError::NotAvailable)
+    let (_, mapping) = runtime.compatibility_scanout()?;
+    Ok(mapping.clone())
 }
 
 /// The mappable framebuffer selected by a native display owner.

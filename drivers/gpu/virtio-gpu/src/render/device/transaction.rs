@@ -345,6 +345,12 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         Ok(())
     }
 
+    /// Whether this owner permanently selected transactional display, even
+    /// if the device has since been stopped or lost.
+    pub fn transaction_display_selected(&self) -> bool {
+        self.transactions.is_some()
+    }
+
     /// Selects the transactional display face before any legacy display commit
     /// or resource creation. This selection is permanent for this device owner.
     /// Schedule display service after acceptance and thereafter on queue
