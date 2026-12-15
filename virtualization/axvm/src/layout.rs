@@ -680,32 +680,26 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_identity_device_does_not_refill_emulated_mmio_hole() {
+    fn device_translation_preserves_the_host_offset_around_a_trap() {
         let provider = HostDeviceAssignment {
             name: std::string::String::from("shared-clock-provider"),
-            base_gpa: 0x8000,
-            base_hpa: 0x8000,
-            length: 0x1000,
+            base_gpa: 0x7000,
+            base_hpa: 0x17000,
+            length: 0x3000,
         };
-        let emulated = [Resource::MmioRange {
-            base: 0x8000,
-            size: 0x1000,
-        }];
-
+        let emulated = [Resource::MmioRange { base: 0x8000, size: 0x1000 }];
         let layout = build_address_layout(
-            AddressSpacePolicy::Passthrough,
+            AddressSpacePolicy::Virtualized,
             GUEST_BASE,
             GUEST_SIZE,
             &[provider],
             &[],
             &[],
             &emulated,
-        )
-        .unwrap();
-
-        assert!(layout.mappings().iter().all(|mapping| {
-            !ranges_overlap(mapping.gpa.as_usize(), mapping.size, 0x8000, 0x1000)
-        }));
+        ).unwrap();
+        let spans: Vec<_> = layout.mappings().iter()
+            .map(|m| (m.gpa.as_usize(), m.hpa.as_usize(), m.size)).collect();
+        assert_eq!(spans, [(0x7000, 0x17000, 0x1000), (0x9000, 0x19000, 0x1000)]);
     }
 
     #[test]
