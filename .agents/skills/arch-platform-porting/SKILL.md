@@ -28,6 +28,8 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 
 ## Axvisor 客户机设备树身份
 
+AArch64 客户机请求固件服务时，PSCI 生命周期由虚拟机处理。除了 PSCI 和 SMCCC 版本查询，仅允许宿主设备树声明、且对应单通道共享内存已按原地址完整分配给该客户机的 SCMI 调用。检查 `arm,smc-id`、`shmem` 和实际设备授权，禁止依据客户机提供的调用号直接转发。遇到固件返回未授权的物理地址时，检查调用来源和服务归属，不能扩大二阶段映射。
+
 修改 DTB 继承或设备替换时遵循[设备树身份设计](../../../docs/design/axvisor-fdt-identity.md)。宿主 profile 中的 phandle 仅是来源树身份，不能覆盖已有客户机节点编号；新设备的引用必须从最终客户机树取得。跨树复制通过 `FdtTree::copy_subtree_from()` 的来源节点到目标节点对应表转换已知绑定，子树外依赖、未知属性绑定或歧义对应必须报错。显式 AArch64 客户机的 CPU 投影只继承执行属性，保留按硬件身份或唯一单 CPU 角色对应的客户机编号，不复制宿主调频、供电、idle-state 依赖或整机 `cpu-map`。ITS 多实例按 profile 路径或唯一寄存器区间对应，不按遍历顺序配对。 显式 CPU 投影后，`prune_cpu_references()` 按替换前客户机树的绑定布局删除失去 CPU cooling 能力的引用，保留非 CPU 条目与参数，删除空 cooling-map；保留 phandle 不代表保留调频能力。显式禁用检查通过 `is_architectural_timer_node()` 按完整 compatible 保护 ARM 架构定时器，不能用普通 `timer@...` 节点名扩大禁止范围；原有机器定时器安装与物理资源保护策略保持独立。
 
 `/reserved-memory` 只描述客户机内存，不能据 DTB 自动追加宿主身份映射。预检只检查格式，最终输出时以实际分配的 GPA 区间并集为准。静态节点的任意一段未被完整覆盖就移除整个节点，仍有启用设备引用时拒绝启动。动态保留区由客户机自行分配。格式错误和地址溢出继续报错。引用导入、依赖发现和禁用检查共用 `references::reference_offsets()`；specifier 参数不参与设备匹配，有 MMIO 的依赖需要显式选择。`devices.disabled` 同时约束提供与派生 DTB、物理资源和最终输出，启用消费者引用显式禁用 provider 或设备模型重建禁用路径时应失败。固件已有的 inactive graph endpoint 可保留身份，但不分配其 MMIO/IRQ。 机器中断 provider 由 `interrupt::is_machine_interrupt_provider()` 按受支持的完整 compatible 判断，不能按节点名前缀或子串扩大机器豁免。依赖闭包按绑定保留 regulator 状态和 OPP 条目，并解析 `required-opps`；不能盲目保留所有后代，描述性子节点涉及 MMIO/IRQ 时仍需显式授权。

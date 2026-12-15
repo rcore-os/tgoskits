@@ -46,6 +46,50 @@ pub fn try_get_host_fdt() -> Option<&'static [u8]> {
     })
 }
 
+/// Resolve the single-channel SCMI doorbell from host firmware only. The
+/// matching identity-mapped mailbox must be part of this VM's assignments.
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn assigned_scmi_smc(host: &Fdt, devices: &[HostDeviceAssignment]) -> Option<u32> {
+    let mut calls = host.iter_node_ids().filter_map(|id| {
+        let node = host.node(id)?;
+        if !super::device::node_enabled(host, id)
+            || !node.compatibles().any(|name| name == "arm,scmi-smc")
+        {
+            return None;
+        }
+        let function = node.get_property("arm,smc-id")?.get_u32()?;
+        let mut channels = node.get_property("shmem")?.get_u32_iter();
+        let mailbox = host.get_by_phandle(channels.next()?.into())?;
+        let path = mailbox.path();
+        let mailbox_id = host.get_by_path_id(&path)?;
+        if channels.next().is_some()
+            || !super::device::node_enabled(host, mailbox_id)
+            || !mailbox
+                .as_node()
+                .compatibles()
+                .any(|name| name == "arm,scmi-shmem")
+        {
+            return None;
+        }
+        let registers = cpu_registers(host, mailbox_id).ok()?;
+        let [range] = registers.as_slice() else {
+            return None;
+        };
+        devices
+            .iter()
+            .any(|device| {
+                device.name == path
+                    && device.base_gpa == device.base_hpa
+                    && device.base_hpa as u64 == range.start
+                    && device.length as u64 == range.end - range.start
+                    && device.length != 0
+            })
+            .then_some(function)
+    });
+    let function = calls.next()?;
+    calls.next().is_none().then_some(function)
+}
+
 pub fn setup_guest_fdt_from_vmm(
     fdt_bytes: &[u8],
     vm_cfg: &mut AxVMConfig,
@@ -795,6 +839,37 @@ mod tests {
         setup_guest_fdt_from_vmm,
     };
     use crate::config::{AxVMConfig, AxVMConfigParams, PhysCpuList};
+
+    #[test]
+    fn scmi_doorbell_requires_the_assigned_host_mailbox() {
+        use super::{super::tree::prop_string, assigned_scmi_smc};
+
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let mailbox = fdt.add_node(root, Node::new("mailbox@4000"));
+        fdt.view_typed_mut(mailbox)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x4000, Some(0x100))]);
+        let node = fdt.node_mut(mailbox).unwrap();
+        node.set_property(prop_string("compatible", "arm,scmi-shmem"));
+        node.set_property(prop_u32("phandle", 3));
+        let service = fdt.add_node(root, Node::new("scmi"));
+        let node = fdt.node_mut(service).unwrap();
+        node.set_property(prop_string("compatible", "arm,scmi-smc"));
+        node.set_property(prop_u32("arm,smc-id", 0x8200_0042));
+        node.set_property(prop_u32("shmem", 3));
+
+        let mut assignments = [HostDeviceAssignment {
+            name: "/mailbox@4000".into(),
+            base_gpa: 0x4000,
+            base_hpa: 0x4000,
+            length: 0x100,
+        }];
+        assert_eq!(assigned_scmi_smc(&fdt, &[]), None);
+        assert_eq!(assigned_scmi_smc(&fdt, &assignments), Some(0x8200_0042));
+        assignments[0].base_hpa = 0x8000;
+        assert_eq!(assigned_scmi_smc(&fdt, &assignments), None);
+    }
 
     #[test]
     fn unbacked_reservations_are_removed_without_adding_mappings() {
