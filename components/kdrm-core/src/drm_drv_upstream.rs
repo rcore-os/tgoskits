@@ -796,6 +796,11 @@ mod tests {
         RELEASE_CALLED.store(true, Ordering::SeqCst);
     }
 
+    unsafe extern "C" fn record_cleanup(_dev: *mut DrmDevice, data: *mut c_void) {
+        // SAFETY: The test retains this counter through the last device put.
+        unsafe { *data.cast::<u32>() += 1 };
+    }
+
     #[test]
     fn test_device_lifecycle_and_enter_exit() {
         crate::test_support::init_runtime();
@@ -812,6 +817,17 @@ mod tests {
             assert!(!(*dev).primary.is_null());
             assert!(!(*dev).render.is_null());
             assert!(!(*dev).vma_offset_manager.is_null());
+
+            let mut cleaned = 0u32;
+            assert_eq!(
+                crate::drm_managed_upstream::__drmm_add_action_or_reset(
+                    dev,
+                    Some(record_cleanup),
+                    (&raw mut cleaned).cast(),
+                    c"test_cleanup".as_ptr(),
+                ),
+                0
+            );
 
             // Test register
             assert_eq!(drm_dev_register(dev, 0), 0);
@@ -842,9 +858,11 @@ mod tests {
             drm_dev_get(dev);
             drm_dev_put(dev);
             assert!(!RELEASE_CALLED.load(Ordering::SeqCst));
+            assert_eq!(cleaned, 0);
 
             drm_dev_put(dev);
             assert!(RELEASE_CALLED.load(Ordering::SeqCst));
+            assert_eq!(cleaned, 1);
         }
     }
 }
