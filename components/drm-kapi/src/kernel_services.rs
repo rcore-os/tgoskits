@@ -78,8 +78,6 @@ pub struct TaskOps {
     /// Copy the fixed-size Linux `TASK_COMM_LEN` name of the calling task.
     /// The provider must NUL-pad the 16-byte destination.
     pub copy_current_comm: unsafe extern "C" fn(buf: *mut c_char),
-    /// `task_pid_vnr(current)`: PID of the calling task in its virtual PID namespace.
-    pub current_pid_vnr: unsafe extern "C" fn() -> c_int,
     /// `capable(cap)` for the calling task.
     pub capable: unsafe extern "C" fn(capability: c_int) -> bool,
     /// `perfmon_capable()` for the calling task.
@@ -140,17 +138,6 @@ pub unsafe extern "C" fn copy_current_comm(buf: *mut c_char) {
     // SAFETY: `buf` satisfies the caller precondition (at least 16 writable bytes).
     // The installed `TaskOps` provider is `'static` and its `copy_current_comm` function pointer is valid.
     unsafe { (TASK.require("task").copy_current_comm)(buf) };
-}
-
-/// Linux `task_pid_vnr(current)` for the calling task.
-///
-/// # Safety
-/// The installed task provider must remain live and obey the `TaskOps`
-/// callback contract.
-#[unsafe(export_name = "current_pid_vnr")]
-pub unsafe extern "C" fn current_pid_vnr() -> c_int {
-    // SAFETY: The installed `TaskOps` table is `'static` and `current_pid_vnr` is a valid C function pointer.
-    unsafe { (TASK.require("task").current_pid_vnr)() }
 }
 
 /// Linux `capable(cap)`. Denies when no credential provider is installed.

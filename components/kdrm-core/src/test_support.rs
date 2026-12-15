@@ -264,13 +264,6 @@ unsafe extern "C" fn host_copy_current_comm(buf: *mut core::ffi::c_char) {
 /// # Safety
 ///
 /// No caller-side invariants required; safe to call in any context.
-unsafe extern "C" fn host_current_pid_vnr() -> core::ffi::c_int {
-    std::process::id().try_into().unwrap_or(i32::MAX)
-}
-
-/// # Safety
-///
-/// No caller-side invariants required; safe to call in any context.
 unsafe extern "C" fn host_capable(capability: core::ffi::c_int) -> bool {
     capability == drm_kapi::config::CAP_SYS_ADMIN && HOST_ADMIN.get()
 }
@@ -284,7 +277,6 @@ unsafe extern "C" fn host_perfmon_capable() -> bool {
 
 static HOST_TASK_OPS: drm_kapi::kernel_services::TaskOps = drm_kapi::kernel_services::TaskOps {
     copy_current_comm: host_copy_current_comm,
-    current_pid_vnr: host_current_pid_vnr,
     capable: host_capable,
     perfmon_capable: host_perfmon_capable,
 };

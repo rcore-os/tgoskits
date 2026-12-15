@@ -364,11 +364,6 @@ unsafe extern "C" fn no_pending_signal(_state: i32, _task: *mut core::ffi::c_voi
 }
 /// # Safety
 /// No caller-side invariants are required.
-unsafe extern "C" fn host_pid() -> i32 {
-    std::process::id() as i32
-}
-/// # Safety
-/// No caller-side invariants are required.
 unsafe extern "C" fn no_capability(_capability: i32) -> bool {
     false
 }
@@ -392,7 +387,6 @@ fn install_runtime() {
     drm_kapi::task_runtime::install_task_runtime_ops(&TASKS).unwrap();
     static TASK_INFO: drm_kapi::kernel_services::TaskOps = drm_kapi::kernel_services::TaskOps {
         copy_current_comm: copy_comm,
-        current_pid_vnr: host_pid,
         capable: no_capability,
         perfmon_capable: no_perfmon,
     };

@@ -6,8 +6,12 @@ mod table;
 
 use core::sync::atomic::Ordering;
 
-use drm_kapi::config::{EINVAL, ENODEV, ENOTTY};
-use kdrm_core::{drm_file_types::DrmFile, drm_ioctl_upstream::drm_ioctl_permit};
+use drm_kapi::config::{EFAULT, EINVAL, ENODEV, ENOTTY};
+use kdrm_core::{
+    drm_file_types::{ClientName, DrmFile},
+    drm_ioctl_upstream::drm_ioctl_permit,
+};
+use linux_drm_uapi::uapi_drm_types::{DrmClient, DrmSetClientName};
 
 use self::table::Handler;
 use super::{errno_from_linux, user_memory};
@@ -86,6 +90,47 @@ unsafe fn dispatch(
             Handler::Version => super::device::VERSION
                 .query(current, payload)
                 .map_or_else(|err| -err.into_raw(), |()| 0),
+            Handler::Client => {
+                // SAFETY: The canonical payload is aligned and initialized for
+                // DrmClient (integer fields only). Borrow only the live atomic
+                // authentication flag from the shared file.
+                let (client, authenticated) = unsafe {
+                    (
+                        &mut *payload.as_mut_ptr().cast::<DrmClient>(),
+                        &(*session).authenticated,
+                    )
+                };
+                if client.idx != 0 {
+                    return -EINVAL;
+                }
+                client.auth = i32::from(authenticated.load(Ordering::Relaxed));
+                client.pid = u64::from(current.as_thread().user_tid().get());
+                client.uid = 65_534; // Linux GET_CLIENT reports overflowuid.
+                client.magic = 0;
+                client.iocs = 0;
+                0
+            }
+            Handler::SetClientName => {
+                let [len, address]: [u64; 2] =
+                    bytemuck::pod_read_unaligned(&payload[..size_of::<DrmSetClientName>()]);
+                let mut bytes = [0; ClientName::CAPACITY];
+                let Some(bytes) = bytes.get_mut(..len as usize) else {
+                    return -EINVAL;
+                };
+                if !bytes.is_empty()
+                    && !current
+                        .as_thread()
+                        .proc_data
+                        .pin_aspace()
+                        .is_ok_and(|mm| user_memory::read(&mm, address as usize, bytes))
+                {
+                    return -EFAULT;
+                }
+                // SAFETY: The ioctl retains the session. The user copy and
+                // all possible faults precede publication under the name lock.
+                let name = unsafe { &(*session).client_name };
+                if name.replace(bytes) { 0 } else { -EINVAL }
+            }
             Handler::Stats => {
                 payload[..size_of::<linux_drm_uapi::uapi_drm_types::DrmStats>()].fill(0);
                 0

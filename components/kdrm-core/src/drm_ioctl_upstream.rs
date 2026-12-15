@@ -4,17 +4,14 @@
 //!
 //! Permission checks and device capabilities.
 
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 
 use drm_kapi::{
-    config::{CAP_SYS_ADMIN, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
-    kernel_services::{capable, current_pid_vnr},
-    memory::{kfree, kmalloc},
-    mm_native::{copy_from_user, copy_to_user},
+    config::{CAP_SYS_ADMIN, EFAULT, EINVAL, EOPNOTSUPP},
+    kernel_services::capable,
+    mm_native::copy_to_user,
     mutex::{mutex_lock, mutex_unlock},
 };
-
-const OVERFLOW_UID: u64 = 65_534;
 
 use crate::{
     drm_auth_upstream::drm_is_current_master,
@@ -25,7 +22,7 @@ use crate::{
         DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET, drm_core_check_feature,
     },
     uapi_drm_consts::*,
-    uapi_drm_types::{DrmClient, DrmGetCap, DrmSetClientCap, DrmSetVersion, DrmUnique},
+    uapi_drm_types::{DrmGetCap, DrmSetClientCap, DrmSetVersion, DrmUnique},
 };
 
 const EACCES: i32 = 13;
@@ -75,49 +72,6 @@ pub unsafe extern "C" fn drm_getunique(
         (*u).unique_len = master_len;
         mutex_unlock(core::ptr::addr_of_mut!((*dev).master_mutex));
         0
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_getclient()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - If `data` or `file_priv` is null, returns `-EINVAL`.
-/// - If non-null, `data` must point to an aligned, writable `DrmClient` struct.
-/// - If non-null, `file_priv` must point to a live `DrmFile` whose `authenticated` field is valid to read.
-/// - `_dev` is unused and may be any pointer or null.
-pub unsafe extern "C" fn drm_getclient(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    let client = data.cast::<DrmClient>();
-    if data.is_null() || file_priv.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` and `file_priv` are verified non-null above.
-    // - `client` points to properly aligned, writable `DrmClient` memory.
-    // - Reading `(*file_priv).authenticated.load(core::sync::atomic::Ordering::Relaxed)` is safe as `file_priv` is live per caller contract.
-    unsafe {
-        if (*client).idx == 0 {
-            (*client).auth = if (*file_priv)
-                .authenticated
-                .load(core::sync::atomic::Ordering::Relaxed)
-            {
-                1
-            } else {
-                0
-            };
-            // SAFETY: Queries the calling task PID from the active LinuxKPI task context without dereferencing raw pointers.
-            let pid = current_pid_vnr();
-            (*client).pid = u64::try_from(pid).unwrap_or_default();
-            (*client).uid = OVERFLOW_UID;
-            (*client).magic = 0;
-            (*client).iocs = 0;
-            0
-        } else {
-            -EINVAL
-        }
     }
 }
 
@@ -407,57 +361,6 @@ pub unsafe extern "C" fn drm_setversion(
     }
 }
 
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_set_client_name()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `data` must point to a kernel `DrmSetClientName` buffer, and `file_priv`
-/// must remain live throughout the call. Embedded user addresses are copied
-/// through the installed user-memory provider, outside the name lock.
-pub unsafe extern "C" fn drm_set_client_name(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    if data.is_null() || file_priv.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: The caller supplies a live kernel request and per-open file.
-    unsafe {
-        let name = &*data.cast::<crate::uapi_drm_types::DrmSetClientName>();
-        if name.name_len > u64::from(DRM_CLIENT_NAME_MAX_LEN) {
-            return -EINVAL;
-        }
-        let len = name.name_len as usize;
-        let new_name = if len == 0 {
-            core::ptr::null_mut::<c_char>()
-        } else {
-            let buffer = kmalloc(len + 1, GFP_KERNEL).cast::<u8>();
-            if buffer.is_null() {
-                return -ENOMEM;
-            }
-            if copy_from_user(buffer.cast(), name.name as usize as *const c_void, len) != 0 {
-                kfree(buffer);
-                return -EFAULT;
-            }
-            if !core::slice::from_raw_parts(buffer, len)
-                .iter()
-                .all(|byte| (0x21..=0x7e).contains(byte))
-            {
-                kfree(buffer);
-                return -EINVAL;
-            }
-            *buffer.add(len) = 0;
-            buffer.cast()
-        };
-        mutex_lock(core::ptr::addr_of_mut!((*file_priv).client_name_lock));
-        let old_name = core::mem::replace(&mut (*file_priv).client_name, new_name);
-        mutex_unlock(core::ptr::addr_of_mut!((*file_priv).client_name_lock));
-        kfree(old_name);
-    }
-    0
-}
-
 // upstream: drivers/gpu/drm/drm_ioctl.c drm_ioctl_permit()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -593,52 +496,27 @@ mod tests {
 
     #[test]
     fn client_name_replacement_validates_before_publishing() {
+        use crate::drm_file_types::ClientName;
         crate::test_support::init_runtime();
-        // SAFETY: All pointers refer to initialized, uniquely owned test objects.
+        // SAFETY: The test owns the allocated file until the final release.
         unsafe {
             let driver: DrmDriver = core::mem::zeroed();
             let dev = drm_dev_alloc(&driver, core::ptr::null_mut());
             let file = drm_file_alloc((*dev).primary);
-            let mut name = crate::uapi_drm_types::DrmSetClientName {
-                name_len: 6,
-                name: c"client".as_ptr() as u64,
-            };
-            assert_eq!(
-                drm_set_client_name(dev, core::ptr::addr_of_mut!(name).cast(), file),
-                0
-            );
-            assert!(!(*file).client_name.is_null());
-            assert_eq!(core::ffi::CStr::from_ptr((*file).client_name), c"client");
+            let name = &(*file).client_name;
+            let full = [b'a'; ClientName::CAPACITY];
+            assert!(name.replace(&full));
             for bad in [
-                c"bad name".as_ptr(),
-                c"bad\nname".as_ptr(),
-                b"bad\0name\0".as_ptr().cast(),
+                &b"bad name"[..],
+                b"bad\nname",
+                b"bad\0name",
+                &[b'a'; ClientName::CAPACITY + 1],
             ] {
-                name.name_len = 8;
-                name.name = bad as u64;
-                assert_eq!(
-                    drm_set_client_name(dev, core::ptr::addr_of_mut!(name).cast(), file),
-                    -EINVAL
-                );
-                assert_eq!(core::ffi::CStr::from_ptr((*file).client_name), c"client");
+                assert!(!name.replace(bad));
+                assert_eq!(name.snapshot(), full);
             }
-            name.name_len = 1;
-            name.name = 0;
-            assert_eq!(
-                drm_set_client_name(dev, core::ptr::addr_of_mut!(name).cast(), file),
-                -EFAULT
-            );
-            name.name_len = 65;
-            assert_eq!(
-                drm_set_client_name(dev, core::ptr::addr_of_mut!(name).cast(), file),
-                -EINVAL
-            );
-            name.name_len = 0;
-            assert_eq!(
-                drm_set_client_name(dev, core::ptr::addr_of_mut!(name).cast(), file),
-                0
-            );
-            assert!((*file).client_name.is_null());
+            assert!(name.replace(b""));
+            assert_eq!(name.snapshot(), [0; ClientName::CAPACITY]);
             drm_file_free(file);
             drm_dev_put(dev);
         }

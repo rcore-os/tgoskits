@@ -22,10 +22,7 @@ use kdrm_core::{
     },
     drm_gem_upstream::{drm_gem_close_ioctl, drm_gem_flink_ioctl, drm_gem_open_ioctl},
     drm_ioctl_types::{DRM_AUTH, DRM_MASTER, DRM_RENDER_ALLOW, DRM_ROOT_ONLY},
-    drm_ioctl_upstream::{
-        drm_getcap, drm_getclient, drm_getunique, drm_set_client_name, drm_setclientcap,
-        drm_setversion,
-    },
+    drm_ioctl_upstream::{drm_getcap, drm_getunique, drm_setclientcap, drm_setversion},
     drm_lease_upstream::{
         drm_mode_create_lease_ioctl, drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl,
         drm_mode_revoke_lease_ioctl,
@@ -62,6 +59,8 @@ type Callback = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
     Version,
+    Client,
+    SetClientName,
     Stats,
     Noop,
     Invalid,
@@ -119,7 +118,7 @@ const REQUESTS: &[Request] = &[
     request(DRM_IOCTL_VERSION, Handler::Version, DRM_RENDER_ALLOW),
     registered(DRM_IOCTL_GET_UNIQUE, drm_getunique, 0),
     registered(DRM_IOCTL_GET_MAGIC, drm_getmagic, 0),
-    registered(DRM_IOCTL_GET_CLIENT, drm_getclient, 0),
+    request(DRM_IOCTL_GET_CLIENT, Handler::Client, 0),
     request(DRM_IOCTL_GET_STATS, Handler::Stats, 0),
     registered(DRM_IOCTL_GET_CAP, drm_getcap, DRM_RENDER_ALLOW),
     registered(DRM_IOCTL_SET_CLIENT_CAP, drm_setclientcap, 0),
@@ -178,9 +177,9 @@ const REQUESTS: &[Request] = &[
         drm_prime_fd_to_handle_ioctl,
         DRM_RENDER_ALLOW,
     ),
-    registered(
+    request(
         DRM_IOCTL_SET_CLIENT_NAME,
-        drm_set_client_name,
+        Handler::SetClientName,
         DRM_RENDER_ALLOW,
     ),
     registered(DRM_IOCTL_MODE_GETPLANERESOURCES, drm_mode_getplane_res, 0),

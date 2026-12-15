@@ -6,11 +6,7 @@
 //! Linux DRM type definitions. Source headers:
 //! `include/drm/drm_file.h`
 
-use core::{
-    ffi::{c_char, c_void},
-    mem::size_of,
-    sync::atomic::AtomicBool,
-};
+use core::{ffi::c_void, mem::size_of, sync::atomic::AtomicBool};
 
 use drm_kapi::{
     completion::Completion,
@@ -81,9 +77,32 @@ pub struct DrmFile {
     pub event_space: i32,
     pub event_read_lock: Mutex,
     pub prime: DrmPrimeFilePrivate,
-    pub client_name: *mut c_char,
-    pub client_name_lock: Mutex,
+    pub client_name: ClientName,
     pub debugfs_client: *mut c_void,
+}
+
+/// A file owns its bounded, printable client label. Zero bytes represent
+/// the empty suffix, including the initial all-zero file state.
+pub struct ClientName(spin::Mutex<[u8; Self::CAPACITY]>);
+
+impl ClientName {
+    /// Linux counts the printable bytes, excluding any terminator.
+    pub const CAPACITY: usize = crate::uapi_drm_consts::DRM_CLIENT_NAME_MAX_LEN as usize;
+
+    /// Publish a complete name only after validating the entire input.
+    pub fn replace(&self, name: &[u8]) -> bool {
+        if name.len() > Self::CAPACITY || !name.iter().all(u8::is_ascii_graphic) {
+            return false;
+        }
+        let mut next = [0; Self::CAPACITY];
+        next[..name.len()].copy_from_slice(name);
+        *self.0.lock() = next;
+        true
+    }
+
+    pub(crate) fn snapshot(&self) -> [u8; Self::CAPACITY] {
+        *self.0.lock()
+    }
 }
 
 #[repr(C)]

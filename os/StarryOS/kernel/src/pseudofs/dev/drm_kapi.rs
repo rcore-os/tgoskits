@@ -60,7 +60,6 @@ const EPOLLWRNORM: u32 = 0x0100;
 
 static TASK_OPS: TaskOps = TaskOps {
     copy_current_comm,
-    current_pid_vnr,
     capable,
     perfmon_capable,
 };
@@ -135,17 +134,6 @@ unsafe extern "C" fn copy_current_comm(buf: *mut c_char) {
         // is bounded to the first TASK_COMM_LEN - 1 entries.
         unsafe { ptr::write(destination.add(index), *byte) };
     }
-}
-
-/// # Safety
-/// Must be called in a context where task querying is valid.
-unsafe extern "C" fn current_pid_vnr() -> c_int {
-    // DRM_GETCLIENT is a userspace ioctl. Kernel workers have no Starry user
-    // PID context, so return 0 rather than substituting their scheduler ID.
-    let Ok(Some(task)) = try_current_user_task() else {
-        return 0;
-    };
-    c_int::try_from(task.as_thread().user_tid().get()).unwrap_or_default()
 }
 
 /// LinuxKPI passes an opaque scheduler identity token, not an axhal task

@@ -127,8 +127,6 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
 
         drm_prime_init_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
 
-        mutex_init(core::ptr::addr_of_mut!((*file_priv).client_name_lock));
-
         if let Some(driver) = (*dev).driver.as_ref()
             && let Some(open_cb) = driver.open
         {
@@ -228,11 +226,6 @@ pub unsafe extern "C" fn drm_file_free(file_priv: *mut DrmFile) {
 
         drm_prime_destroy_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
         idr_destroy(core::ptr::addr_of_mut!((*file_priv).object_idr));
-
-        if !(*file_priv).client_name.is_null() {
-            kfree((*file_priv).client_name);
-            (*file_priv).client_name = core::ptr::null_mut();
-        }
 
         drop(Box::from_raw(file_priv));
     }
@@ -1150,15 +1143,15 @@ pub unsafe extern "C" fn drm_show_fdinfo(m: *mut c_void, f: *mut File) {
             &mut printer,
             &alloc::format!("drm-client-id:\t{}\n", (*file).client_id),
         );
-        mutex_lock(core::ptr::addr_of_mut!((*file).client_name_lock));
-        if !(*file).client_name.is_null() {
-            let cname = core::ffi::CStr::from_ptr((*file).client_name).to_string_lossy();
+        let name = (*file).client_name.snapshot();
+        if name[0] != 0 {
+            let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            let cname = core::str::from_utf8(&name[..len]).expect("validated client name");
             crate::drm_print_upstream::drm_printf(
                 &mut printer,
-                &alloc::format!("drm-client-name:\t{}\n", cname),
+                &alloc::format!("drm-client-name:\t{cname}\n"),
             );
         }
-        mutex_unlock(core::ptr::addr_of_mut!((*file).client_name_lock));
 
         if !(*dev).driver.is_null()
             && let Some(show_fdinfo) = (*(*dev).driver).show_fdinfo
