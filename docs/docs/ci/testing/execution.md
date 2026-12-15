@@ -87,7 +87,7 @@ flowchart TD
 
 `Run command` 将 `matrix.command` 写入 runner 临时目录的脚本，用 `bash -e -o pipefail` 执行。脚本失败后打印展开后的命令并返回相同退出码，不把错误转换成绿色步骤。
 
-`SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。`CLAW_API_KEY` 由调用者按工作流配置传入。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
+`SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
 
 ### 2.3 artifact 与缓存
 

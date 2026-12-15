@@ -594,7 +594,16 @@ fn dup_fd_min(
         return Err(StarryError::InvalidInput);
     }
     let f = get_file_like(old_fd)?;
-    let max_nofile = current.as_thread().proc_data.rlimit_current(RLIMIT_NOFILE) as i32;
+    let max_nofile = current.as_thread().proc_data.rlimit_current(RLIMIT_NOFILE);
+    // Linux `f_dupfd()` distinguishes a start at or beyond RLIMIT_NOFILE
+    // (EINVAL) from a full [start, limit) range (EMFILE).
+    if min_fd as u64 >= max_nofile {
+        return Err(StarryError::InvalidInput);
+    }
+    // The table holds at most `AX_FILE_LIMIT` slots, so clamp the iteration
+    // bound instead of letting an unbounded RLIMIT_NOFILE wrap to a negative
+    // `i32` range.
+    let max_nofile = max_nofile.min(crate::task::AX_FILE_LIMIT as u64) as i32;
     let current_fd_table = crate::file::current_fd_table();
     let mut fd_table = current_fd_table.write();
     for candidate in min_fd..max_nofile {
@@ -640,6 +649,17 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
 
     let current_fd_table = crate::file::current_fd_table();
     let mut fd_table = current_fd_table.write();
+
+    // Linux `ksys_dup3()` rejects a target at or above the soft
+    // RLIMIT_NOFILE before installing the file, while `dup2(1, 1)` keeps
+    // returning success through the equal-fd branch above.
+    let max_nofile = crate::task::current_user_task()
+        .as_thread()
+        .proc_data
+        .rlimit_current(RLIMIT_NOFILE);
+    if new_fd as u64 >= max_nofile {
+        return Err(StarryError::BadFileDescriptor);
+    }
     let mut f = fd_table
         .get(old_fd as _)
         .cloned()

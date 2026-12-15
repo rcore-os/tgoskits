@@ -453,8 +453,6 @@ jobs:
         ${{ github.event_name == 'push' &&
             (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
 
   workspace_checks:
     name: Workspace
@@ -476,8 +474,6 @@ jobs:
         ${{ github.event_name == 'push' &&
             (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
 
   arceos_checks:
     name: ArceOS
@@ -499,8 +495,6 @@ jobs:
         ${{ github.event_name == 'push' &&
             (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
 
   starry_checks:
     name: Starry
@@ -524,7 +518,6 @@ jobs:
             (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
     secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
       STARRY_WIFI_SSID: ${{ secrets.STARRY_WIFI_SSID }}
       STARRY_WIFI_PASSWORD: ${{ secrets.STARRY_WIFI_PASSWORD }}
 
@@ -550,4 +543,3 @@ jobs:
             (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
     secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}

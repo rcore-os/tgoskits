@@ -207,21 +207,10 @@ macro_rules! declare_boot_resources {
 
 #[cfg(feature = "boot-resources")]
 mod allocation;
-#[cfg(all(feature = "boot-resources", not(target_os = "uefi")))]
+#[cfg(not(target_os = "uefi"))]
 mod intervals;
-#[cfg(feature = "boot-resources")]
-pub use allocation::Allocation;
-#[cfg(all(feature = "boot-resources", not(target_os = "uefi")))]
-pub use allocation::allocate;
-#[cfg(all(feature = "boot-resources", not(target_os = "uefi")))]
-pub use allocation::initial_contents;
-#[cfg(all(
-    feature = "efi-handoff",
-    efi,
-    target_arch = "loongarch64",
-    not(target_os = "uefi")
-))]
-pub(crate) use allocation::live_snapshots;
+#[cfg(all(feature = "boot-resources", target_os = "uefi"))]
+pub(crate) use allocation::firmware::boot_services_active;
 #[cfg(all(
     feature = "boot-resources",
     efi,
@@ -229,10 +218,6 @@ pub(crate) use allocation::live_snapshots;
     not(target_os = "uefi")
 ))]
 pub(crate) use allocation::prepare_inherited_plan;
-#[cfg(all(feature = "boot-resources", efi, not(target_os = "uefi")))]
-pub(crate) use allocation::prepare_static_plan;
-#[cfg(all(feature = "boot-resources", target_os = "uefi"))]
-pub use allocation::reserve;
 #[cfg(all(
     feature = "boot-resources",
     efi,
@@ -240,8 +225,29 @@ pub use allocation::reserve;
     not(target_os = "uefi")
 ))]
 pub(crate) use allocation::retained_resources;
-#[cfg(all(feature = "boot-resources", not(target_os = "uefi")))]
-pub(crate) use allocation::{retire_transferred, snapshots};
+#[cfg(all(feature = "boot-resources", target_os = "uefi"))]
+pub use allocation::{Allocation, reserve};
+#[cfg(all(feature = "boot-resources", efi, not(target_os = "uefi")))]
+pub(crate) use allocation::{boot_snapshots, prepare_static_plan};
+#[cfg(not(target_os = "uefi"))]
+pub use intervals::BootResourceArena;
+
+/// Transfers the optional boot arena to the platform. Returns `None` when
+/// this image was built without boot resource support.
+///
+/// # Safety
+/// Call once on the boot CPU with IRQs masked, after firmware initialization
+/// and before any other context can access the resource pool.
+#[cfg(not(target_os = "uefi"))]
+pub unsafe fn take_boot_arena() -> Option<BootResourceArena> {
+    #[cfg(feature = "boot-resources")]
+    {
+        // SAFETY: the caller holds exclusive boot ownership through transfer.
+        Some(unsafe { allocation::take_boot_arena() })
+    }
+    #[cfg(not(feature = "boot-resources"))]
+    None
+}
 
 /// A live object transferred into the next stage; addresses are physical.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

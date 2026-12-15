@@ -33,8 +33,6 @@ on:
         type: string
         default: ""
     secrets:
-      CLAW_API_KEY:
-        required: false
       STARRY_WIFI_SSID:
         required: false
       STARRY_WIFI_PASSWORD:
@@ -239,7 +237,6 @@ jobs:
           MATRIX_APK_MIRROR: ${{ matrix.apk_mirror }}
           SINCE_REF: ${{ inputs.since_ref }}
           CI_INCREMENTAL_FETCH_DEPTH: ${{ matrix.fetch_depth }}
-          CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
           STARRY_WIFI_SSID: ${{ matrix.wifi_secrets && secrets.STARRY_WIFI_SSID || '' }}
           STARRY_WIFI_PASSWORD: ${{ matrix.wifi_secrets && secrets.STARRY_WIFI_PASSWORD || '' }}
           WIFI_SECRETS: ${{ matrix.wifi_secrets }}

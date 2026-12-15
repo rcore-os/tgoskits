@@ -215,6 +215,10 @@ impl Device for ReentrantLifecycleFunction {
 }
 
 impl PciFunction for ReentrantLifecycleFunction {
+    fn requires_delayed_config_commit(&self) -> bool {
+        true
+    }
+
     fn read_bar(
         &self,
         _access: PciBarAccess,

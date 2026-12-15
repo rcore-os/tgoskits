@@ -17,7 +17,7 @@ use kbpf_basic::{
 use crate::{
     StarryError, StarryResult,
     ebpf::transform::{EbpfKernelAuxiliary, PerCpuImpl},
-    file::{FileLike, Kstat},
+    file::{FileLike, Kstat, StatfsIdentity},
     mm::SharedMapping,
     sync::RawSpinLockIrqSaveBackend,
 };
@@ -89,6 +89,12 @@ impl Pollable for BpfMap {
 }
 
 impl FileLike for BpfMap {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::Unsupported)
     }

@@ -229,12 +229,15 @@ def _build_main_plan(
         and context.impact.exclusive
         and context.impact.test_suite_paths
     )
-    static_rows = [] if suite_only else _plan_phase(checks, "static", context)
-    test_rows = (
-        _plan_suite_rows(checks, context)
-        if suite_only
-        else _plan_phase(checks, "test", context) + _plan_suite_rows(checks, context)
-    )
+    if suite_only:
+        test_rows = _plan_suite_rows(checks, context)
+        static_rows = _plan_artifact_producers(checks, test_rows, context)
+    else:
+        static_rows = _plan_phase(checks, "static", context)
+        impact_rows = _plan_phase(checks, "test", context)
+        test_rows = impact_rows + _plan_suite_rows(
+            checks, context, {row["id"] for row in impact_rows}
+        )
     if suite_only and not test_rows:
         # A PR changing only nightly scenarios still receives static checks.
         static_rows = _plan_phase(checks, "static", context)
@@ -248,6 +251,39 @@ def _build_main_plan(
     }
     outputs.update(_build_test_group_outputs(test_rows))
     return outputs
+
+
+def _plan_artifact_producers(
+    checks: list[dict[str, Any]],
+    test_rows: list[dict[str, Any]],
+    context: PlanContext,
+) -> list[dict[str, Any]]:
+    """Add only the static producers required by selected whole-check rows."""
+    artifact_names = {
+        row.get("xtask_bin_artifact_name", "tg-xtask-bin")
+        for row in test_rows
+        if row.get("download_xtask_bin_artifact", False)
+    }
+    if not artifact_names:
+        return []
+    producers = [
+        check
+        for check in checks
+        if check["phase"] == "static"
+        and check.get("upload_xtask_bin_artifact", False)
+        and check.get("xtask_bin_artifact_name", "tg-xtask-bin") in artifact_names
+    ]
+    rows = _plan_phase(producers, "static", context)
+    produced = {
+        row.get("xtask_bin_artifact_name", "tg-xtask-bin") for row in rows
+    }
+    missing = sorted(artifact_names - produced)
+    if missing:
+        raise PlanError(
+            "selected suite requires unavailable xtask artifact: "
+            + ", ".join(missing)
+        )
+    return rows
 
 
 def _build_test_group_outputs(
@@ -638,9 +674,10 @@ def _validate_suite_registrations(suite: Any, location: str) -> None:
             raise PlanError(f"{suite_location} qemu registration cannot declare board")
         if not is_qemu and arch is not None:
             raise PlanError(f"{suite_location} board registration cannot declare arch")
-        cases = registration.get("cases")
-        if cases is not None:
-            _validate_string_array(cases, "cases", suite_location)
+        for field in ("cases", "paths"):
+            value = registration.get(field)
+            if value is not None:
+                _validate_string_array(value, field, suite_location)
 
 
 def _validate_string_array(value: Any, field: str, location: str) -> None:
@@ -732,7 +769,9 @@ def _resolve_input_fallbacks(
 
 
 def _plan_suite_rows(
-    checks: list[dict[str, Any]], context: PlanContext
+    checks: list[dict[str, Any]],
+    context: PlanContext,
+    selected_check_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     impact = context.impact
     if (
@@ -755,9 +794,12 @@ def _plan_suite_rows(
     except SuiteRouteError as error:
         raise PlanError(str(error)) from error
 
+    selected = selected_check_ids or set()
     checks_by_id = {check["id"]: check for check in checks}
     rows = []
     for selection in selections:
+        if selection.whole_check and selection.template_id in selected:
+            continue
         template = checks_by_id[selection.template_id]
         if template.get("nightly_only", False) and not context.include_nightly:
             continue
@@ -778,6 +820,8 @@ def _normalize_suite_selection(
     context: PlanContext,
 ) -> dict[str, Any]:
     row = _normalize_check(template, context)
+    if selection.whole_check:
+        return row
     # Change verification runs the check's complete
     # `pull_request_command` instead of the exact suite command. Both commands
     # already contain their own prerequisites, so the normalized command is kept
@@ -861,6 +905,17 @@ def _allows_self_hosted(check: dict[str, Any], context: PlanContext) -> bool:
     )
 
 
+def _matches_impact_os_fallback(check: dict[str, Any], selection: str) -> bool:
+    """Match an OS-wide input fallback to a check with impact targets only."""
+    os_name, separator, remainder = selection.partition(":")
+    if not separator or remainder != "all":
+        return False
+    return any(
+        target.partition(":")[0] == os_name
+        for target in check.get("impact_targets", ())
+    )
+
+
 def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     impact = context.impact
     if not context.uses_change_verification or impact is None or impact.full:
@@ -881,6 +936,11 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     if input_matches:
         return True
     if impact.input_selections:
+        if any(
+            _matches_impact_os_fallback(check, selection)
+            for selection in impact.input_selections
+        ):
+            return True
         return bool(impact_packages.intersection(impact.affected_packages))
 
     return bool(

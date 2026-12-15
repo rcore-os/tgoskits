@@ -1,4 +1,4 @@
-use core::{arch::global_asm, hint::spin_loop, sync::atomic::Ordering};
+use core::{arch::global_asm, hint::spin_loop, num::NonZeroU64};
 
 use x86::msr::{
     IA32_APIC_BASE, IA32_X2APIC_APICID, IA32_X2APIC_ESR, IA32_X2APIC_ICR, rdmsr, wrmsr,
@@ -88,6 +88,8 @@ __x86_ap_long_mode:
     movq __x86_ap_trampoline_stack(%rip), %rsp
     movq __x86_ap_trampoline_arg(%rip), %rdi
     movq __x86_ap_trampoline_entry(%rip), %rax
+    # Match the SysV C entry stack alignment without returning to the trampoline.
+    pushq $0
     jmp *%rax
 
     .balign 8
@@ -150,6 +152,7 @@ pub(crate) fn kick_secondary_cpu(
     apic_id: usize,
     entry: usize,
     arg: usize,
+    tsc_hz: NonZeroU64,
 ) -> Result<(), CpuOnError> {
     if apic_id == current_apic_id() {
         return Err(CpuOnError::AlreadyOn);
@@ -172,24 +175,18 @@ pub(crate) fn kick_secondary_cpu(
     );
 
     send_ipi(apic_id, ICR_INIT_ASSERT)?;
-    delay_us(10_000);
+    delay_us(10_000, tsc_hz);
     send_ipi(apic_id, ICR_INIT_DEASSERT)?;
-    delay_us(200);
+    delay_us(200, tsc_hz);
     send_ipi(apic_id, ICR_STARTUP_BASE | AP_TRAMPOLINE_VECTOR as u32)?;
-    delay_us(200);
+    delay_us(200, tsc_hz);
     send_ipi(apic_id, ICR_STARTUP_BASE | AP_TRAMPOLINE_VECTOR as u32)?;
     Ok(())
 }
 
-fn us_to_tsc_ticks(us: u64) -> u64 {
-    let freq = super::trap::tsc_freq() as u128;
-    let ticks = (freq * us as u128) / 1_000_000;
-    ticks.max(1) as u64
-}
-
-fn delay_us(us: u64) {
+fn delay_us(us: u64, tsc_hz: NonZeroU64) {
     let start = ax_cpu::timer::read_counter();
-    let target = us_to_tsc_ticks(us);
+    let target = ((tsc_hz.get() as u128 * us as u128) / 1_000_000).max(1) as u64;
     while ax_cpu::timer::read_counter().wrapping_sub(start) < target {
         spin_loop();
     }
@@ -242,7 +239,7 @@ fn prepare_trampoline(cr3: u64, stack: u64, arg: u64, entry: u64) {
         );
     }
 
-    core::sync::atomic::fence(Ordering::SeqCst);
+    ax_cpu::barrier::data_fence();
 }
 
 fn sym_offset(sym: *const u8) -> usize {

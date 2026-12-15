@@ -55,7 +55,7 @@ target/loongarch64-unknown-uefi/release/axloader.efi
 target/loongarch64-unknown-uefi/release/axloader-launcher.efi
 ```
 
-装载器保持 Boot Services 存活，通过 `someboot::handoff::PreparedHandoff` 安装 LoadOptions 和 Linux EFI initramfs provider。目标以 `efi_pe_entry` 完成自身重定位并建立执行环境，随后自行调用 `ExitBootServices`。原生路径不依赖 ArceOS loader 或旧 inherited handoff。
+装载器保持 Boot Services 存活，通过 `someboot::handoff::PreparedHandoff` 安装 LoadOptions 和 Linux EFI initramfs provider。目标以 `efi_pe_entry` 完成自身重定位并建立执行环境，随后自行调用 `ExitBootServices`。
 
 启动器和装载器都在 UEFI helpers 初始化成功后、任何 OTA/网络/SerialIO 等待之前，通过标准 Boot Services 关闭固件 watchdog。BDS 通常在 `StartImage` 前启用五分钟计时器；长期驻留的无人值守 loader 必须显式取消，timeout 设为 0 且 `WatchdogCode` 使用应用区合法值 `>= 0x10000`。`SetWatchdogTimer` 失败必须输出诊断并按初始化失败返回，不能静默继续。该操作不调用 `ExitBootServices`，目标仍负责退出 Boot Services。龙芯固件报告的 `V00011003`/`WatchdogTimerDxe` 是 watchdog 到期事件，不是 LoongArch CPU fault。
 
@@ -66,10 +66,10 @@ LoongArch 目标使用 `loongarch64-unknown-none-softfloat` 和 `arceos-efi`，�
 axstd、FAT/NVMe 和 `efi-handoff` 能力，再由
 `bootloader/axloader/qemu-loongarch64.toml` 配置 `virt`、virtio-net、NVMe/FAT
 磁盘、`uefi = true` 和 `to_bin = true`。`axstd_loader::run()` 负责单任务轮询
-发现和 HTTP 路由；`TargetSpec::LOONGARCH64_EFI` 固定 ELF machine
-`EM_LOONGARCH` 与 `efi_pe_entry`。someboot 公共 `boot_resources` 管理类型化资源，
-`handoff::HandoffSpec` 和 `PreparedHandoff` 管理两条平台路径的交接事务；x86_64
-继续使用 EFI LoadOptions 与 Linux EFI LoadFile2。
+发现和 HTTP 路由。`TargetSpec::LOONGARCH64_EFI` 固定 ELF machine 为
+`EM_LOONGARCH`，入口为 `efi_pe_entry`。someboot 准备类型化资源并定义共享的
+`HandoffSpec`，somehal 接管资源池，`axstd_loader::handoff::PreparedHandoff`
+持有归档分配和待发布记录。ArceOS 停稳后，someboot 发布记录，在目标返回时撤销。
 
 `boot-resources` 可以独立使用；`efi-handoff = ["efi", "boot-resources"]` 开启生产端，
 普通 EFI 消费始终跟随构建脚本的 `cfg(efi)`。原生 UEFI target 只编译 someboot
@@ -77,6 +77,8 @@ axstd、FAT/NVMe 和 `efi-handoff` 能力，再由
 快照、镜像、cmdline/initramfs 和应用元数据，不包含固定三池或 OTA 槽位字段；
 GUID 为 `7b9fa931-a25b-d043-b13c-63435428c473`。v2/v3 已拒绝，迁移须同时重建
 生产者、目标与 A/B 槽。完整边界见[设计文档](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/someboot-boot-resources.md)。
+
+axloader 是可选加载应用。直接启动时，固件从 ESP 启动内核自己的 EFI 文件。原生 axloader 的标准交接由目标内核退出 Boot Services。LoongArch legacy 交接由已经启动的内核发布 post-EBS 快照，目标接收后沿用已退出服务的上下文。原生目标返回后，`PreparedHandoff::finish()` 完成撤销再释放镜像和租约。收到 `RollbackFailed` 时加载器复位。
 
 `axstd_loader::run()` 在启动及每次连接处理后发送 UDP 公告，阻塞等待连接期间
 不周期重发。依赖公告发现的服务端须先就绪；服务端后启动或启动广播丢失时，
@@ -181,7 +183,7 @@ sequenceDiagram
 | `DELETE /api/v1/boot/jobs/{id}` | 释放当前事务；failed 事务同样可通过 DELETE 释放 |
 | `POST /api/v1/boot/jobs/{id}/start` | 在本机唯一解析实际 ELF，核对 `X-Serial-Binding`，成功写完 `202 ready_to_handoff` 后才交接 |
 
-x86_64 的本地目标使用 machine `62` 和 `__x86_64_efi_pe_entry`，原生 LoongArch64 使用 machine `258` 和 `efi_pe_entry`。这些值由设备 `TargetSpec` 持有，状态 `arch` 只用于显示和诊断；主机不据此做准入。当前 backend 是 x86_64 UEFI 和 LoongArch64 `arceos-efi`/原生 UEFI，不能把未验证的目标描述成已有 RISC-V axloader backend。`someboot::handoff::PreparedHandoff` 将 cmdline 编码为带 NUL 的 UCS-2 EFI LoadOptions，并为可选 initramfs 注册 Linux EFI `EFI_LOAD_FILE2_PROTOCOL` 提供者。启动文件单个上限 256 MiB，请求头上限 4 KiB，只接受定长 body。上传、GET 状态和 OTA 状态不受串口门禁限制；没有隧道需求的调用方必须显式使用 `direct` continue。
+x86_64 的本地目标使用 machine `62` 和 `__x86_64_efi_pe_entry`，原生 LoongArch64 使用 machine `258` 和 `efi_pe_entry`。这些值由设备 `TargetSpec` 持有，状态 `arch` 只用于显示和诊断；主机不据此做准入。当前 backend 是 x86_64 UEFI 和 LoongArch64 `arceos-efi`/原生 UEFI，不能把未验证的目标描述成已有 RISC-V axloader backend。原生加载器通过 `someboot::handoff::PreparedHandoff` 安装带 NUL 的 UCS-2 EFI LoadOptions，并为可选 initramfs 注册 Linux EFI `EFI_LOAD_FILE2_PROTOCOL` 提供者。启动文件单个上限 256 MiB，请求头上限 4 KiB，只接受定长 body。上传、GET 状态和 OTA 状态不受串口门禁限制；没有隧道需求的调用方必须显式使用 `direct` continue。
 
 LoongArch 原生请求只传文件字节。`target::LOONGARCH64_UEFI` 提供本机 machine、
 `efi_pe_entry`、装载/链接地址与允许的 `R_LARCH_RELATIVE` 策略。
@@ -392,7 +394,8 @@ HTTP `CloseToken` 只进行有界轮询；超时后必须调用 TCP4 `Configure(
 LoongArch 交接的资源容量与存活对象分开管理。等待下载的 axloader 继续保有声明容量；
 普通目标没有资源计划时，只保留当前镜像、未消费归档及显式存活分配。旧镜像、栈、
 页表和逐核区在目标安装自身执行环境并绑定 CPU-local 后才回收，随后才初始化普通分配器。
-`PreparedHandoff::seal` 在运行时停稳后的无分配窗口发布最终快照，生成可进入的 `SealedHandoff`。
+`someboot::handoff::SealedHandoff::publish()` 在运行时停稳后的无分配窗口发布最终快照，
+持有交接守卫，直到目标接管或返回。
 initramfs 解包借用结束后通过唯一所有者归还完整页；冻结的平台 map 不再修改。
 机制、内存分类与失败边界见[启动内存回收设计](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/someboot-boot-resources.md#4-启动内存回收)。
 

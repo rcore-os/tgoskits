@@ -130,12 +130,11 @@ fn efi_main() -> Status {
                     uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
                 }
                 direct::Action::Boot(execution) => {
-                    let boot_server::BootExecution { elf, handoff } = *execution;
                     logln!(
                         "elf_loaded: load={:#x} end={:#x} entry={:#x}",
-                        elf.load_addr,
-                        elf.load_end,
-                        elf.entry_point
+                        execution.image.start,
+                        execution.image.end().expect("validated image extent"),
+                        execution.entry
                     );
                     logln!("ready_to_handoff");
                     drop(listener);
@@ -147,15 +146,20 @@ fn efi_main() -> Status {
                     // SAFETY: ELF validation found the EFI entry in the live image;
                     // networking has been closed and the guard retains payloads.
                     logln!("handoff_stage: target_enter");
-                    let result = unsafe { handoff.enter(elf.entry_point) };
-                    drop(handoff);
-                    drop(elf);
+                    let result = unsafe { execution.enter() };
+                    if let Err(someboot::handoff::HandoffError::RollbackFailed(status)) = result {
+                        reset_failed_handoff(status);
+                    }
                     logln!("jump_error: {result:?}");
                     return Status::LOAD_ERROR;
                 }
             }
         }
     }
+}
+
+fn reset_failed_handoff(status: usize) -> ! {
+    uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status(status), None);
 }
 
 fn new_boot_identity(nic: network::NetworkInterface, domain: &[u8]) -> uefi::Result<String> {

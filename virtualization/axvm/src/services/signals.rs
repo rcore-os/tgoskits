@@ -270,6 +270,7 @@ impl RunSignals {
         self.vcpu_count
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     pub(crate) fn active_mask(&self) -> usize {
         self.active_mask.load(Ordering::Acquire)
     }

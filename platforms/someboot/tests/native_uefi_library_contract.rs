@@ -7,6 +7,56 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[test]
+fn standard_efi_kernel_dependencies_do_not_require_a_handoff_producer() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for target in [
+        "x86_64-unknown-linux-musl",
+        "loongarch64-unknown-linux-musl",
+    ] {
+        let output = Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into()))
+            .current_dir(&root)
+            .args([
+                "tree",
+                "--package",
+                "arceos-helloworld",
+                "--target",
+                target,
+                "--features",
+                "boot-resources-smoke",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}|{f}",
+            ])
+            .output()
+            .expect("resolve the EFI resource smoke application's dependency graph");
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dependency_graph = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !dependency_graph
+                .lines()
+                .any(|line| line.starts_with("axloader v")),
+            "{target}: firmware-booted kernels must build independently of axloader"
+        );
+        let someboot = dependency_graph
+            .lines()
+            .find(|line| line.starts_with("someboot v"))
+            .expect("the application must use the someboot EFI stub");
+        let (_, features) = someboot.rsplit_once('|').expect("resolved Cargo features");
+        let mut features = features.split(',');
+        assert!(
+            features.clone().any(|feature| feature == "efi")
+                && !features.any(|feature| feature == "efi-handoff"),
+            "{target}: expected the receiver-only EFI profile, got {someboot}"
+        );
+    }
+}
+
 /// This is an artifact contract, not a simulated firmware test. xtask's std
 /// runner owns this test; no xtask command builds an isolated someboot library.
 #[test]
@@ -80,15 +130,30 @@ fn native_uefi_capabilities_do_not_compile_kernel_startup() {
     );
     let symbols = String::from_utf8(output.stdout).unwrap();
     assert!(
-        symbols.contains("someboot::handoff::firmware::PreparedHandoff"),
-        "artifact must contain the actual EFI capability"
+        symbols
+            .lines()
+            .any(|symbol| symbol.ends_with("someboot::boot_resources::allocation::reserve")),
+        "artifact must retain native EFI page reservations"
+    );
+    assert!(
+        symbols.lines().any(|symbol| {
+            symbol.contains("someboot::handoff::protocol::HandoffRecord")
+                && symbol.ends_with("::for_firmware")
+        }),
+        "artifact must contain the firmware handoff record encoder"
+    );
+    assert!(
+        symbols.lines().any(|symbol| {
+            symbol.ends_with("someboot::handoff::firmware::payload::prepare_uploaded")
+        }),
+        "artifact must contain the reusable firmware handoff publisher"
     );
     for forbidden in [
         "someboot::arch::",
         "someboot::smp::",
         "someboot::prime_entry",
         "someboot::boot_resources::allocation::allocate",
-        "someboot::boot_resources::allocation::ARENAS",
+        "someboot::boot_resources::allocation::BOOT_ARENA",
         "efi_pe_entry",
         "kernel_entry",
         "__someboot_main",

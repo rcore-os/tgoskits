@@ -18,8 +18,7 @@ const ARCH: &str = "x86_64";
 const TARGET: &str = "x86_64-unknown-none";
 const BUILD_CONFIG: &str = "apps/starry/nixos/build-x86_64-unknown-none.toml";
 const APP_FLAKE_DIR: &str = "apps/starry/nixos";
-const TEST_FLAKE_DIR: &str = "nixos-tests/starryos";
-const CASES_DIR: &str = "nixos-tests/starryos/cases";
+const TEST_FLAKE_DIR: &str = "test-suit/starryos/nixos";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NixosCase {
@@ -76,7 +75,7 @@ pub(crate) async fn run(starry: &mut Starry, args: ArgsTestNixos) -> anyhow::Res
 }
 
 pub(crate) fn supported_cases(workspace: &Path) -> anyhow::Result<Vec<NixosCase>> {
-    discover_cases(&workspace.join(CASES_DIR))
+    discover_cases(&workspace.join(TEST_FLAKE_DIR).join("cases"))
 }
 
 pub(crate) fn plan_nixos_action(

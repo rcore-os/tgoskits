@@ -10,10 +10,17 @@ args = [
   "-netdev", "user,id=net0",
   "-serial", "mon:stdio",
 ]
+cmdline = "earlycon=pl011,mmio,0x09000000"
 uefi = false
 to_bin = true
 fail_regex = ["(?i)\\bpanic(?:ked)?\\b"]
 timeout = 60
+
+[[shell_check_steps]]
+success_regex = ['(?m)^earlycon=pl011,mmio,0x09000000\s*$']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Trap vector at ']
 
 [[shell_check_steps]]
 success_regex = ["(?m)^Hello, world!\\s*$"]

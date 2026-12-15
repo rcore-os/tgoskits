@@ -60,6 +60,7 @@ fn unpack(packed: u32) -> Option<SerialIrqEvent> {
 
 pub(super) struct SerialStatsAtomic {
     handled_irq: AtomicU64,
+    rx_irq: AtomicU64,
     spurious_irq: AtomicU64,
     fault_irq: AtomicU64,
     rx_bytes: AtomicU64,
@@ -81,6 +82,7 @@ impl SerialStatsAtomic {
     pub(super) const fn new() -> Self {
         Self {
             handled_irq: AtomicU64::new(0),
+            rx_irq: AtomicU64::new(0),
             spurious_irq: AtomicU64::new(0),
             fault_irq: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
@@ -101,9 +103,20 @@ impl SerialStatsAtomic {
 
     pub(super) fn handled_irq(&self, event: SerialIrqEvent) {
         self.handled_irq.fetch_add(1, Ordering::Relaxed);
+        if event.events.has_rx() {
+            self.rx_irq.fetch_add(1, Ordering::Relaxed);
+        }
         if event.events.contains(SerialEventSet::FAULT) {
             self.fault_irq.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn handled_irq_count(&self) -> u64 {
+        self.handled_irq.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn rx_irq_count(&self) -> u64 {
+        self.rx_irq.load(Ordering::Relaxed)
     }
 
     pub(super) fn spurious_irq(&self) {
@@ -294,5 +307,21 @@ mod tests {
         assert_eq!(event.events, SerialEventSet::TX_SPACE);
         assert!(event.rx_errors.is_empty());
         assert_eq!(event.rearm, SerialEventSet::TX_SPACE);
+    }
+
+    #[test]
+    fn uart_rx_irq_count_excludes_tx_only_callbacks() {
+        let stats = SerialStatsAtomic::new();
+        stats.handled_irq(SerialIrqEvent {
+            events: SerialEventSet::TX_SPACE,
+            ..SerialIrqEvent::default()
+        });
+        assert_eq!(stats.rx_irq_count(), 0);
+        stats.handled_irq(SerialIrqEvent {
+            events: SerialEventSet::RX_TIMEOUT | SerialEventSet::TX_SPACE,
+            ..SerialIrqEvent::default()
+        });
+        assert_eq!(stats.rx_irq_count(), 1);
+        assert_eq!(stats.handled_irq_count(), 2);
     }
 }

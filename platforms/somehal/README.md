@@ -51,7 +51,7 @@
 
 ### 2.1 KernelOp 回调
 
-`KernelOp` 继承 `MmioOp`，并只增加 CPU-local 绑定和当前 CPU 查询。两个方法都有默认“不支持”行为；启用 SMP 的运行时必须覆盖 `bind_current_cpu()`，需要在内核初始化后查询当前 CPU 时还应覆盖 `current_cpu_idx()`。
+`KernelOp` 继承 `MmioOp`，并增加 CPU-local 绑定和当前 CPU 查询。启用 SMP 的平台实现 `bind_current_cpu()`，供 somehal 绑定次核。调用 `somehal::post_paging()` 的平台实现 `current_cpu_idx()`，在已绑定的主核上返回 `Some(0)`。
 
 ```rust
 pub trait KernelOp: MmioOp {
@@ -69,13 +69,24 @@ pub trait KernelOp: MmioOp {
 
 ### 2.2 主核与次核入口
 
-主核入口使用 `#[somehal::entry(Kernel)]`。宏会在函数体前插入 `somehal::init(&Kernel)`，因此集成代码只定义类型并声明入口，不应再次手工安装 `KernelOp`。完整示例见 `platforms/axplat-dyn/src/boot.rs`。
+主核入口使用 `#[somehal::entry(Kernel)]`。宏先调用 `initialize_primary_runtime()` 构造逐核数据并接收早期控制台，然后调用 `somehal::init(&Kernel)` 安装平台回调。
+
+进入函数体后，平台先绑定主核 CPU-local 区域，再在本地 IRQ 屏蔽时调用一次
+`unsafe { somehal::initialize_boot_resources() }`。这个调用接收资源池和 initramfs，
+须在内存接管及任何资源消费者启动前完成。启用 lockdep 时，接收资源所用的锁
+依赖主核的 CPU-local 绑定。[动态平台主核入口](../axplat-dyn/src/boot.rs)
+
+`somehal::boot_resources` 在内核构建中始终可访问。主核接收 `someboot/boot-resources`
+准备的资源池，资源池缺席时 `allocate()` 返回 `ResourceError::Unavailable`。
 
 启用 SMP 时，内核侧通过 `#[somehal::secondary_entry]` 声明次核继续执行点。`somehal` 自身的 `secondary_entry()` 负责绑定已发布的 CPU-local 区域、切换内核页表并初始化次核中断，然后调用该继续执行点；平台适配层无需复制这些步骤。
 
 ### 2.3 分页后初始化
 
-页表可用后调用 `somehal::post_paging()`。该入口执行 `someboot::post_allocator()`，再根据已有 FDT 或 ACPI RSDP 初始化 `rdrive`；没有固件描述时只记录警告并跳过设备探测。
+主核安装运行时页表后，在本地 IRQ 仍屏蔽时调用 `somehal::post_paging()`。
+该入口确认 `KernelOp::current_cpu_idx()` 返回 `Some(0)`，通过
+`someboot::post_allocator()` 补齐次核启动记录，并根据已有 FDT 或 ACPI RSDP 初始化
+`rdrive`。没有固件描述时，设备探测会记录警告后跳过。
 
 `axplat-dyn` 已在 `InitIfImpl::init_later()` 中调用 `somehal::post_paging()`。设备驱动和运行时适配应依赖这一统一时机，避免在平台入口或单核早期路径提前探测运行期控制器。
 
@@ -85,7 +96,7 @@ pub trait KernelOp: MmioOp {
 
 | 功能 | 行为 |
 | --- | --- |
-| `efi` | 启用 `someboot/efi` 的 UEFI 启动支持 |
+| `efi` | 启用 `someboot/efi` 及 `someboot/boot-resources` |
 | `mmu` | 启用 `someboot/mmu` 的分页能力 |
 | `uspace` | 启用用户空间支持，并隐含 `mmu` |
 | `hv` | 启用虚拟化支持，并隐含 `mmu` |

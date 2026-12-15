@@ -1,0 +1,285 @@
+use core::sync::atomic::AtomicU64;
+
+use crate::{
+    IVSHMEM_MESSAGE_HEADER_SIZE, IVSHMEM_RING_CAPACITY, IVSHMEM_SLOT_FRAGMENT_CAPACITY,
+    IVSHMEM_SLOT_SIZE, IvshmemMessageTransferError, IvshmemPeerEventWaiter,
+    ivshmem::tests::TestOutputs, record_peer_event,
+};
+
+#[test]
+fn message_boundaries_cover_empty_single_and_multi_slot_payloads() {
+    let fragment = IVSHMEM_SLOT_FRAGMENT_CAPACITY;
+    let ring_payload = fragment * IVSHMEM_RING_CAPACITY;
+    for length in [
+        0,
+        1,
+        fragment - 1,
+        fragment,
+        fragment + 1,
+        ring_payload,
+        ring_payload + 1,
+    ] {
+        let payload: std::vec::Vec<u8> = (0..length).map(|index| index as u8).collect();
+        let received = transfer_one_message(&payload);
+        assert_eq!(received, payload, "length {length}");
+    }
+}
+
+#[test]
+fn a_message_larger_than_the_ring_streams_across_many_wraps() {
+    let payload: std::vec::Vec<u8> = (0..1024 * 1024)
+        .map(|index| (index as u8).wrapping_mul(31))
+        .collect();
+
+    let received = transfer_one_message(&payload);
+
+    assert_eq!(received, payload);
+}
+
+#[test]
+fn exact_fragment_multiples_publish_last_without_an_extra_slot() {
+    let mut outputs = TestOutputs::new();
+    let link = outputs.connect();
+    let (mut sender, _) = link.left.into_parts();
+    let (_, mut receiver) = link.right.into_parts();
+    let payload = [0x5a; IVSHMEM_SLOT_FRAGMENT_CAPACITY * 2];
+
+    sender.start_message(payload.len() as u64).unwrap();
+    let sent = sender.try_write(&payload).unwrap();
+    assert_eq!(sent.published_slots(), 2);
+    assert!(sent.is_complete());
+
+    let mut output = [0u8; IVSHMEM_SLOT_FRAGMENT_CAPACITY * 2];
+    let received = receiver.try_read(&mut output).unwrap();
+    assert_eq!(received.consumed_slots(), 2);
+    assert!(received.is_complete());
+    assert_eq!(output, payload);
+}
+
+#[test]
+fn receive_does_not_consume_fragment_when_output_is_too_small() {
+    let mut outputs = TestOutputs::new();
+    let link = outputs.connect();
+    let (mut sender, _) = link.left.into_parts();
+    let (_, mut receiver) = link.right.into_parts();
+    let expected = [0x5a; IVSHMEM_SLOT_FRAGMENT_CAPACITY + 8];
+
+    sender.start_message(expected.len() as u64).unwrap();
+    assert!(sender.try_write(&expected).unwrap().is_complete());
+
+    let mut undersized = [0u8; 8];
+    assert_eq!(
+        receiver.try_read(&mut undersized),
+        Err(IvshmemMessageTransferError::BufferTooSmall {
+            required: IVSHMEM_SLOT_FRAGMENT_CAPACITY,
+            provided: undersized.len(),
+        })
+    );
+
+    let meta = receiver.peek_message_meta().unwrap().unwrap();
+    assert_eq!(meta.len(), expected.len() as u64);
+    let mut output = [0u8; IVSHMEM_SLOT_FRAGMENT_CAPACITY];
+    let first = receiver.try_read(&mut output).unwrap();
+    assert_eq!(first.written(), IVSHMEM_SLOT_FRAGMENT_CAPACITY);
+    assert!(!first.is_complete());
+    assert_eq!(output, expected[..IVSHMEM_SLOT_FRAGMENT_CAPACITY]);
+
+    let last = receiver.try_read(&mut output).unwrap();
+    assert_eq!(last.written(), 8);
+    assert!(last.is_complete());
+    assert_eq!(&output[..8], &expected[IVSHMEM_SLOT_FRAGMENT_CAPACITY..]);
+}
+
+#[test]
+fn sender_accepts_input_in_multiple_calls_and_rejects_excess_input() {
+    let mut outputs = TestOutputs::new();
+    let link = outputs.connect();
+    let (mut sender, _) = link.left.into_parts();
+    let (_, mut receiver) = link.right.into_parts();
+
+    sender.start_message(5).unwrap();
+    assert_eq!(
+        sender.try_write(b"abcdef"),
+        Err(IvshmemMessageTransferError::InputExceedsRemaining {
+            remaining: 5,
+            provided: 6,
+        })
+    );
+    assert_eq!(sender.try_write(b"ab").unwrap().consumed(), 2);
+    assert!(sender.try_write(b"cde").unwrap().is_complete());
+
+    let mut output = [0u8; IVSHMEM_SLOT_FRAGMENT_CAPACITY];
+    let received = receiver.try_read(&mut output).unwrap();
+    assert!(received.is_complete());
+    assert_eq!(&output[..received.written()], b"abcde");
+}
+
+#[test]
+fn abort_terminates_a_partial_message_and_allows_the_next_message() {
+    let mut outputs = TestOutputs::new();
+    let link = outputs.connect();
+    let (mut sender, _) = link.left.into_parts();
+    let (_, mut receiver) = link.right.into_parts();
+
+    sender.start_message(80).unwrap();
+    sender.try_write(&[0x11; 40]).unwrap();
+    sender.try_abort().unwrap();
+
+    let mut output = [0u8; 80];
+    let partial = receiver.try_read(&mut output).unwrap();
+    assert_eq!(partial.written(), 40);
+    assert!(!partial.is_complete());
+    assert!(receiver.complete_message_available().unwrap());
+    assert_eq!(
+        receiver.try_read(&mut output),
+        Err(IvshmemMessageTransferError::TransferAborted)
+    );
+
+    sender.start_message(2).unwrap();
+    assert!(sender.try_write(b"ok").unwrap().is_complete());
+    let received = receiver.try_read(&mut output).unwrap();
+    assert!(received.is_complete());
+    assert_eq!(&output[..received.written()], b"ok");
+}
+
+#[test]
+fn malformed_frame_is_reported_and_not_silently_consumed() {
+    let mut outputs = TestOutputs::new();
+    let link = outputs.connect();
+    let mut raw_producer = link.left.into_parts().0.into_slot_producer();
+    let (_, mut receiver) = link.right.into_parts();
+    let slot = [0u8; IVSHMEM_SLOT_SIZE];
+    raw_producer.try_push_slot(&slot).unwrap();
+
+    let expected = IvshmemMessageTransferError::UnsupportedVersion { version: 0 };
+    assert!(receiver.can_receive());
+    assert_eq!(receiver.complete_message_available(), Err(expected));
+    assert_eq!(receiver.try_discard(), Err(expected));
+    assert_eq!(
+        raw_producer.available_slots(),
+        Ok(IVSHMEM_RING_CAPACITY - 1)
+    );
+    assert_eq!(receiver.peek_message_meta(), Err(expected));
+    assert!(receiver.can_receive());
+}
+
+#[test]
+fn oversized_fragment_header_is_rejected_without_advancing_the_ring_head() {
+    let mut outputs = TestOutputs::new();
+    let link = outputs.connect();
+    let mut raw_producer = link.left.into_parts().0.into_slot_producer();
+    let (_, mut receiver) = link.right.into_parts();
+    let mut slot = [0u8; IVSHMEM_SLOT_SIZE];
+    slot[0] = 1;
+    slot[1] = 0b11;
+    slot[2..4].copy_from_slice(&(IVSHMEM_MESSAGE_HEADER_SIZE as u16).to_le_bytes());
+    slot[4..8].copy_from_slice(&((IVSHMEM_SLOT_FRAGMENT_CAPACITY + 1) as u32).to_le_bytes());
+    slot[8..16].copy_from_slice(&1u64.to_le_bytes());
+    slot[16..24].copy_from_slice(&1u64.to_le_bytes());
+    raw_producer.try_push_slot(&slot).unwrap();
+
+    let expected = IvshmemMessageTransferError::FragmentTooLarge {
+        length: IVSHMEM_SLOT_FRAGMENT_CAPACITY + 1,
+        capacity: IVSHMEM_SLOT_FRAGMENT_CAPACITY,
+    };
+    assert_eq!(receiver.complete_message_available(), Err(expected));
+    assert_eq!(receiver.try_discard(), Err(expected));
+    assert_eq!(
+        raw_producer.available_slots(),
+        Ok(IVSHMEM_RING_CAPACITY - 1)
+    );
+    assert_eq!(receiver.peek_message_meta(), Err(expected));
+}
+
+#[test]
+fn peer_event_waiter_observes_recorded_irq_events_once() {
+    let counter = AtomicU64::new(0);
+    let waiter = IvshmemPeerEventWaiter::new(true, &counter);
+
+    assert!(!waiter.observe_peer_event());
+    record_peer_event(&counter);
+    assert!(waiter.observe_peer_event());
+    assert!(!waiter.observe_peer_event());
+}
+
+#[test]
+fn spsc_message_endpoints_deliver_all_messages_across_threads() {
+    use std::thread;
+
+    const MESSAGES: u64 = 100_000;
+
+    let mut outputs = TestOutputs::new();
+    let link = outputs.connect();
+    let (mut sender, _) = link.left.into_parts();
+    let (_, mut receiver) = link.right.into_parts();
+
+    thread::scope(|scope| {
+        let sender_thread = scope.spawn(move || {
+            for value in 0..MESSAGES {
+                sender.start_message(8).unwrap();
+                let payload = value.to_le_bytes();
+                while !sender.try_write(&payload).unwrap().is_complete() {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut expected = 0u64;
+        let mut output = [0u8; IVSHMEM_SLOT_FRAGMENT_CAPACITY];
+        while expected < MESSAGES {
+            match receiver.try_read(&mut output) {
+                Ok(progress) if progress.is_complete() => {
+                    let value = u64::from_le_bytes(output[..8].try_into().unwrap());
+                    assert_eq!(value, expected);
+                    expected += 1;
+                }
+                Ok(_) => thread::yield_now(),
+                Err(error) => panic!("receive failed: {error:?}"),
+            }
+        }
+        sender_thread.join().expect("sender thread panicked");
+    });
+}
+
+fn transfer_one_message(payload: &[u8]) -> std::vec::Vec<u8> {
+    let mut outputs = TestOutputs::new();
+    let link = outputs.connect();
+    let (mut sender, _) = link.left.into_parts();
+    let (_, mut receiver) = link.right.into_parts();
+    assert_eq!(sender.available_slots(), IVSHMEM_RING_CAPACITY);
+    assert!(!receiver.can_receive());
+    assert!(!receiver.complete_message_available().unwrap());
+    sender.start_message(payload.len() as u64).unwrap();
+
+    let mut sent = 0;
+    let mut send_complete = false;
+    let mut receive_complete = false;
+    let mut received = std::vec::Vec::with_capacity(payload.len());
+    let mut output = [0u8; IVSHMEM_SLOT_FRAGMENT_CAPACITY * 4];
+    while !send_complete || !receive_complete {
+        if !send_complete {
+            let progress = sender.try_write(&payload[sent..]).unwrap();
+            sent += progress.consumed();
+            send_complete = progress.is_complete();
+            assert!(receiver.can_receive());
+            assert_eq!(
+                receiver.complete_message_available(),
+                if send_complete {
+                    Ok(true)
+                } else {
+                    Err(IvshmemMessageTransferError::StreamingRequired)
+                }
+            );
+        }
+        if !receive_complete {
+            let progress = receiver.try_read(&mut output).unwrap();
+            received.extend_from_slice(&output[..progress.written()]);
+            receive_complete = progress.is_complete();
+        }
+    }
+    assert_eq!(sent, payload.len());
+    assert_eq!(sender.available_slots(), IVSHMEM_RING_CAPACITY);
+    assert!(!receiver.can_receive());
+    assert!(!receiver.complete_message_available().unwrap());
+    received
+}

@@ -1200,6 +1200,23 @@ fn wait_for_dhcp_bootstrap() {
 }
 
 #[cfg(test)]
+pub(crate) fn ensure_loopback_service_for_test() {
+    SERVICE.call_once(|| {
+        let routes = Arc::new(ax_sync::RawSpinRwLock::new(RouteTable::new()));
+        let mut router = Router::new(routes.clone());
+        let mut interfaces = Vec::new();
+        let lo_ip = register_loopback(&mut router, &mut interfaces);
+        let control = Arc::new(NetControl::new(interfaces, routes, Vec::new()));
+        let mut service = Service::new(router, control.clone());
+        service.iface.update_ip_addrs(|ip_addrs| {
+            ip_addrs.push(lo_ip.into()).unwrap();
+        });
+        NET_CONTROL.call_once(|| control);
+        Mutex::new(service)
+    });
+}
+
+#[cfg(test)]
 mod readiness_version_tests {
     use super::{ReadinessVersion, receive_starts_next_edge};
 

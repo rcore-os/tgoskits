@@ -82,7 +82,6 @@ jobs:
       fail_fast: false
       save_cache: ${{ github.event_name == 'schedule' }}
     secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
       STARRY_WIFI_SSID: ${{ secrets.STARRY_WIFI_SSID }}
       STARRY_WIFI_PASSWORD: ${{ secrets.STARRY_WIFI_PASSWORD }}
 
@@ -100,7 +99,6 @@ jobs:
       fail_fast: false
       save_cache: ${{ github.event_name == 'schedule' }}
     secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
       STARRY_WIFI_SSID: ${{ secrets.STARRY_WIFI_SSID }}
       STARRY_WIFI_PASSWORD: ${{ secrets.STARRY_WIFI_PASSWORD }}
 

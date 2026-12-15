@@ -234,17 +234,22 @@ impl RawSocket {
         }
     }
 
-    /// Selects the local source address used for an outgoing raw packet.
+    /// IPv4 raw and ping sockets check each new destination and every send,
+    /// including sends to a connected peer after SO_BROADCAST changes.
     fn local_address_for(&self, remote: IpAddress) -> NetResult<IpAddress> {
-        if let Some(local) = *self.local_addr.read() {
-            return Ok(local);
+        let local = *self.local_addr.read();
+        if let IpAddress::Ipv6(addr) = remote {
+            if let Some(local) = local {
+                return Ok(local);
+            }
+            if addr.is_loopback() {
+                return Ok(remote);
+            }
         }
-        if is_loopback_address(remote) {
-            return Ok(remote);
-        }
-        Ok(get_control()
-            .select_route_with_binding(&remote, self.general.device_binding())?
-            .source)
+        let source = self.general.select_datagram_source(&remote)?;
+        Ok(local
+            .filter(|addr| !addr.is_unspecified())
+            .unwrap_or(source))
     }
 
     /// Splits a complete IP packet into source and bytes returned to userspace.
@@ -308,13 +313,6 @@ impl RawSocket {
         } else {
             written
         })
-    }
-}
-
-fn is_loopback_address(addr: IpAddress) -> bool {
-    match addr {
-        IpAddress::Ipv4(addr) => addr.is_loopback(),
-        IpAddress::Ipv6(addr) => addr.is_loopback(),
     }
 }
 
@@ -416,20 +414,16 @@ impl SocketOps for RawSocket {
     fn start_connect(&self, remote_addr: SocketAddrEx) -> NetResult<ConnectStatus> {
         let remote_addr = remote_addr.into_ip()?;
         let remote = self.check_ip_version(remote_addr.ip().into())?;
-        if self.local_addr.read().is_none() {
-            *self.local_addr.write() = Some(
-                get_control()
-                    .select_route_with_binding(&remote, self.general.device_binding())?
-                    .source,
-            );
-        }
+        let local = self.local_address_for(remote)?;
+        let binding = get_control().local_binding_for(&IpListenEndpoint {
+            addr: Some(local),
+            port: 0,
+        })?;
+
+        // A failed reconnect must leave both endpoints and the binding intact.
+        *self.local_addr.write() = Some(local);
+        self.general.set_device_binding(binding);
         *self.peer_addr.write() = Some(remote);
-        let local = (*self.local_addr.read()).expect("raw socket local address");
-        self.general
-            .set_device_binding(get_control().local_binding_for(&IpListenEndpoint {
-                addr: Some(local),
-                port: 0,
-            })?);
         Ok(ConnectStatus::Connected)
     }
 
@@ -445,7 +439,7 @@ impl SocketOps for RawSocket {
         let remote = self.remote_address(options)?;
         let local = self.local_address_for(remote)?;
         let payload_len = src.remaining();
-        let loopback_ipv4 = self.ip_version == IpVersion::Ipv4 && is_loopback_address(remote);
+        let loopback_ipv4 = matches!(remote, IpAddress::Ipv4(addr) if addr.is_loopback());
 
         request_poll();
         let written = self.with_smol_socket(|socket| {
@@ -480,7 +474,8 @@ impl SocketOps for RawSocket {
                 .then(|| build_loopback_icmp_reply(&buf[header_len..header_len + written]))
                 .flatten()
             {
-                *self.loopback_rx.lock_irqsave() = Some((local, reply));
+                // The echo peer can differ from the route's local source on 127/8.
+                *self.loopback_rx.lock_irqsave() = Some((remote, reply));
             }
             Ok(written)
         })?;

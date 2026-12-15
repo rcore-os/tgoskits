@@ -36,6 +36,7 @@ jpeg = ["ax-driver/jpeg"]
 audio = ["ax-driver/audio", "dep:alsa-pcm-uapi", "dep:rdif-audio"]
 sg2002-audio = ["audio", "sg2002", "ax-driver/sg200x-audio"]
 rga = ["ax-driver/rga", "dep:rockchip-rga"]
+ivshmem = ["ax-driver/ivshmem-pci", "dep:axivshmem"]
 k230-kpu = ["ax-hal/riscv-thead-mae", "dep:k230-kpu"]
 dynamic_debug = []
 sg2002 = [
@@ -119,7 +120,7 @@ rdif-gpu.workspace = true
 rdif-pinctrl = { workspace = true, optional = true }
 rdif-pwm.workspace = true
 ax-io = { workspace = true }
-axhvc = { workspace = true }
+axivshmem = { workspace = true, optional = true }
 axpoll = { workspace = true }
 axpoll-set.workspace = true
 bitflags = "2.10"

@@ -11,7 +11,7 @@ use linux_raw_sys::io_uring::{
     IORING_OFF_SQES, io_uring_params,
 };
 
-use super::FileLike;
+use super::{FileLike, StatfsIdentity};
 use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
 
 const SQ_HEAD_OFFSET: usize = 0;
@@ -300,6 +300,12 @@ impl IoUring {
 }
 
 impl FileLike for IoUring {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::InvalidInput)
     }

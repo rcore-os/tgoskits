@@ -11,7 +11,7 @@
 
 ### 1.1 管理所有者
 
-`src/manager.rs` 的 `VmManager` 拥有注册表与 IVC 服务；`src/control/mod.rs` 的
+`src/manager.rs` 的 `VmManager` 拥有虚拟机注册表。`src/control/mod.rs` 的
 `Owner` 拥有实例资源、当前操作与 `RunState`。普通命令串行，内部事件在确认等待期间继续处理。
 
 | 对象 | 权威写入者 | 对外能力 |
@@ -88,8 +88,7 @@ resume 恢复设备和端口，等待参与者恢复确认，再打开准入并�
 ### 3.2 停止与销毁
 
 stop 先关闭进入与新 IRQ 发布准入，给全部参与者发布 Stop 并 kick，再注销外部 producer，
-停止设备与后台工作。owner 泵送事件、join 精确激活，等待 IRQ 回调及内存访问结束，退休 worker、
-IVC 与翻译根后丢弃运行对象，发布 `Stopped`。
+停止设备与后台工作。owner 泵送事件、join 精确激活，等待 IRQ 回调及内存访问结束，退休 worker 与翻译根后丢弃运行对象，发布 `Stopped`。
 
 ```mermaid
 sequenceDiagram
@@ -103,7 +102,7 @@ sequenceDiagram
     Owner->>Devices: 注销与静默
     Vcpu-->>Owner: Exited 与宿主退休确认
     Devices-->>Owner: 静默结果
-    Owner->>Owner: join、IRQ / 内存 / IVC / 根退休
+    Owner->>Owner: join、IRQ / 内存 / 根退休
     Owner-->>Caller: completion
 ```
 
@@ -111,12 +110,10 @@ sequenceDiagram
 失败运行保留全部必要资源供重试。destroy 完成停止后交给 `ControlExit`，宿主任务退出链在 owner
 及其栈退休后完成资源释放与实例注销，owner 不自行 join；重复 destroy 共享原实例退休结果。
 
-## 4. 内存与跨 VM 服务
+## 4. 客户机内存
 
 `src/control/memory.rs` 在任务上下文准备完整新根，`GuestMemoryPort` 用访问租约固定
 revision 与 backing。普通服务只提供受控复制与 scoped DMA，不返回客户机内存的 Rust 引用。
-
-### 4.1 翻译根切换
 
 内存操作准备新映射、页表与 backing，关闭 vCPU 准入并收齐静默确认，暂停 producer，关闭
 新内存访问并等待在途租约，然后向 owner 安装新根。所有可能缓存旧翻译的 pCPU 失效确认完成后，
@@ -125,18 +122,9 @@ revision 与 backing。普通服务只提供受控复制与 scoped DMA，不返�
 准备失败不改变原运行；安装或失效失败保留新旧根和资源、保持入口关闭。直通设备缺少 DMA
 撤销能力时明确拒绝更新，不能以 guest CPU 静默代替 DMA 静默。
 
-### 4.2 IVC 退休
-
-`src/runtime/ivc.rs` 的通道表归 manager 所有，发布者使用 `VmKey`，通知端口绑定目标
-`RunId`，guest ABI 保持原 VM ID 与 channel key。
-
-端点先关闭新操作，owner 撤销自身映射并确认翻译失效，释放 aperture 后提交通道绑定移除。
-共享页由最后一个 backing owner 释放；一个 VM 退出不能释放另一 VM 仍持有的共享页。
-跨 VM 通知在通道表锁外使用已绑定端口发送。
-
 ## 5. 验证证据边界
 
-组件测试保护受控交错中的确认、取消、回滚、操作等待、内存租约和 IVC backing 所有权。
+组件测试保护受控交错中的确认、取消、回滚、操作等待、内存租约。
 系统测试保护实际 scheduler、硬件进入、IRQ、timer、文件 worker 与控制面装配。
 
 ### 5.1 组件协议

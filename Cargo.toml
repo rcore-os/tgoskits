@@ -130,7 +130,11 @@ members = [
     "test-suit/arceos/rust",
     "test-suit/arceos/drivers",
     "apps/arceos/*",
+    "apps/common/ivshmem/demo-protocol",
+    "apps/linux/ivshmem/message-peer",
+    "apps/zephyr/ivshmem/rust",
     "apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/guest",
+    "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
     "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
     "apps/starry/qemu/rust-hello/rust",
     "tools/qperf",
@@ -212,7 +216,7 @@ axdevice = { version = "0.8", path = "virtualization/axdevice" }
 axdevice_base = { version = "0.7", path = "virtualization/axdevice_base" }
 axfs-ng-vfs = { version = "0.8", path = "fs/axfs-ng-vfs" }
 axhvc = { version = "0.5", path = "virtualization/axhvc" }
-axivc = { version = "0.1", path = "virtualization/axivc" }
+axivshmem = { version = "0.1", path = "virtualization/axivshmem" }
 axklib = { version = "0.9", path = "components/axklib" }
 axplat-dyn = { version = "0.10.4", path = "platforms/axplat-dyn", default-features = false }
 axpoll = { version = "0.7", path = "components/axpoll" }
@@ -232,6 +236,7 @@ impl-simple-traits = { version = "0.3", path = "components/crate_interface/test_
 impl-weak-partial = { version = "0.3", path = "components/crate_interface/test_crates/impl-weak-partial" }
 impl-weak-traits = { version = "0.3", path = "components/crate_interface/test_crates/impl-weak-traits" }
 arm-gic-driver = { version = "0.18.1", path = "drivers/intc/arm-gic-driver" }
+riscv-aia-driver = { version = "0.1.0", path = "drivers/intc/riscv-aia-driver" }
 loongarch-intc-driver = { version = "0.1", path = "drivers/intc/loongarch-intc-driver" }
 x86-apic-driver = { version = "0.2", path = "drivers/intc/x86-apic-driver" }
 eth-intel = { version = "0.2", path = "drivers/net/eth-intel" }
