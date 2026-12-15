@@ -494,6 +494,50 @@ fn resource_creation_passes_the_format_through() {
 }
 
 #[test]
+fn blank_modeset_and_disable_publish_the_confirmed_route() {
+    use rdif_display::transaction::{
+        CommitPolicy, DisplayController, DisplayTransaction, OutputChange, PipelineChange,
+        PipelineConfig,
+    };
+
+    let host = Arc::new(Mutex::new(Host::default()));
+    let mut device = make_device(&host, frozen_clock);
+    device.enable_transaction_display().unwrap();
+    let topology = device.topology();
+    let output = topology.outputs[0].id;
+    let pipeline = topology.pipelines[0].id;
+    let mode = topology.pipelines[0].modes[0];
+    let request = DisplayTransaction {
+        outputs: vec![OutputChange::Bind { output, pipeline }],
+        pipelines: vec![PipelineChange::SetMode { pipeline, mode }],
+        layers: vec![],
+        policy: CommitPolicy::Ordered,
+    };
+    assert!(matches!(
+        DisplayController::submit(&mut device, request),
+        Ok(Submission::Complete(_))
+    ));
+    assert_eq!(device.state().outputs[0].pipeline, Some(pipeline));
+    assert_eq!(
+        device.state().pipelines[0].config,
+        PipelineConfig::Active { mode }
+    );
+
+    let disable = DisplayTransaction {
+        outputs: vec![],
+        pipelines: vec![PipelineChange::Disable(pipeline)],
+        layers: vec![],
+        policy: CommitPolicy::Ordered,
+    };
+    assert!(matches!(
+        DisplayController::submit(&mut device, disable),
+        Ok(Submission::Complete(_))
+    ));
+    assert_eq!(device.state().outputs[0].pipeline, None);
+    assert_eq!(device.state().pipelines[0].config, PipelineConfig::Disabled);
+}
+
+#[test]
 fn scanout_view_checks_texture_layout_and_holds_the_resource_until_release() {
     let host = Arc::new(Mutex::new(Host {
         device_features: 1, // VIRTIO_GPU_F_VIRGL
