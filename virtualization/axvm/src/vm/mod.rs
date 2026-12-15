@@ -163,10 +163,12 @@ pub struct FwCfgDeviceConfig {
 /// Represents a memory region in a virtual machine.
 #[derive(Debug, Clone)]
 pub struct VMMemoryRegion {
+    /// CPU access policy while the guest owns this region.
+    pub access: GuestRamAccess,
     /// Guest physical address.
     pub gpa: GuestPhysAddr,
     /// Host virtual address.
-    pub hva: HostVirtAddr,
+    pub(crate) hva: HostVirtAddr,
     /// Host physical address the provider really served for this region.
     ///
     /// This is recorded from the mapping lease and never derived from the guest
@@ -344,6 +346,12 @@ impl AxVM {
 
     /// Allocate the backing before the boot loader or stage two can see it.
     fn allocate_ram_request(request: &GuestRamRequest) -> AxVmResult<MappingLease> {
+        if request.access() == GuestRamAccess::GuestExclusive && !cfg!(target_arch = "aarch64") {
+            return Err(AxVmError::unsupported(
+                "allocate exclusive RAM",
+                "host needs AArch64 direct-map retirement",
+            ));
+        }
         let constraints = match request.source() {
             RamSource::Allocate { constraints } => *constraints,
             RamSource::Assigned { region } => {
@@ -363,7 +371,7 @@ impl AxVM {
         let alignment = constraints.alignment().max(PAGE_SIZE_4K);
         let host_request =
             HostRamRequest::new(pages, alignment, alignment, constraints.physical_range())?;
-        let backing = RamBacking::allocate(host_request)?;
+        let backing = RamBacking::allocate(host_request, request.access())?;
         let host = backing.physical_start();
         let guest = match request.placement() {
             GuestPlacement::Fixed(gpa) => gpa,
@@ -403,6 +411,17 @@ impl AxVM {
             }
             self.resources.memory_regions = leases.iter().map(MappingLease::region).collect();
             self.resources.boot_leases = leases;
+        }
+        if self
+            .resources
+            .boot_leases
+            .iter()
+            .any(|lease| !lease.host_accessible())
+        {
+            return Err(AxVmError::unsupported(
+                "reload guest RAM",
+                "previous handoff is still active",
+            ));
         }
         let layout = PreparedMemoryLayout::new(self.memory_regions())?;
         let main = layout.main_memory();
@@ -593,7 +612,7 @@ mod tests {
         assert_eq!(snapshot.grants()[0].flags(), low.flags);
         assert_eq!(snapshot.grants()[1].range().start, high.range.start);
         assert_eq!(snapshot.grants()[1].host(), high.host);
-        assert_eq!(snapshot.leases().len(), 2);
+        assert_eq!(snapshot.host_leases().len(), 2);
         assert_eq!(snapshot.revision(), memory_revision(1));
 
         // A range that overlaps committed guest pages is rejected, and the

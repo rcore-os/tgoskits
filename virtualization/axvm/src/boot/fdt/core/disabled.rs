@@ -34,7 +34,8 @@ pub(super) fn apply(tree: &mut FdtTree, config: &GuestConfig) -> AxVmResult {
         if path == "/"
             || path == "/cpus"
             || path.starts_with("/cpus/")
-            || super::interrupt::is_machine_interrupt_provider(node)
+            || (super::interrupt::is_machine_interrupt_provider(node)
+                && !node.compatibles().any(|name| name == "arm,gic-v3-its"))
             || super::timer::is_architectural_timer_node(node)
         {
             return Err(ax_err_type!(

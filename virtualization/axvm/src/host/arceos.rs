@@ -14,7 +14,7 @@ use ax_memory_addr::PAGE_SIZE_4K;
 #[cfg(all(feature = "host-test", not(target_os = "none")))]
 use ax_memory_addr::PhysAddrRange;
 use ax_std::os::arceos::{api, modules, task as runtime_task};
-use axvm_types::{HostPhysAddr, HostVirtAddr};
+use axvm_types::{GuestRamAccess, HostPhysAddr, HostVirtAddr};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use crate::host::HostHardTimerAction;
@@ -26,7 +26,7 @@ use crate::{
     architecture::ArchOps,
     host::{
         HostCpu, HostMemory, HostPlatform, HostTime, HostTimer,
-        traits::{HostRam, HostRamRequest},
+        traits::{HostRam, HostRamRequest, RamOwner},
     },
 };
 
@@ -65,17 +65,18 @@ pub(crate) fn exclude_allocator_ram(base: usize, size: usize) -> AxVmResult<()> 
 }
 
 impl HostMemory for ArceOsHost {
-    fn allocate_ram(&self, request: HostRamRequest) -> Option<HostRam> {
+    fn allocate_ram(&self, request: HostRamRequest, access: GuestRamAccess) -> Option<HostRam> {
         // Desktop component tests own real std allocations in an identity
         // address domain; every other build serves guest RAM from the kernel
         // page allocator. There is no production fallback.
         #[cfg(all(feature = "host-test", not(target_os = "none")))]
         {
+            let _ = access;
             allocate_host_test_ram(request)
         }
         #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
         {
-            allocate_arceos_ram(request)
+            allocate_arceos_ram(request, access)
         }
     }
 
@@ -187,6 +188,33 @@ impl HostMemory for ArceOsHost {
     }
 }
 
+impl RamOwner for modules::ax_alloc::OwnedPages {}
+
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+impl RamOwner for StdRamOwner {}
+
+#[cfg(target_arch = "aarch64")]
+impl RamOwner for std::sync::Mutex<modules::ax_mm::LoanablePages> {
+    fn host_accessible(&self) -> bool {
+        use crate::sync::MutexExt;
+        self.lock_unpoisoned().host_accessible()
+    }
+
+    unsafe fn withdraw(&self) -> AxVmResult {
+        use crate::sync::MutexExt;
+        // SAFETY: the lifecycle owner has closed every host access path.
+        unsafe { self.lock_unpoisoned().withdraw() }
+            .map_err(|error| AxVmError::unsupported("withdraw guest RAM", error))
+    }
+
+    unsafe fn restore(&self) -> AxVmResult {
+        use crate::sync::MutexExt;
+        // SAFETY: the caller has retired all external translations and users.
+        unsafe { self.lock_unpoisoned().restore() }
+            .map_err(|error| AxVmError::unsupported("restore guest RAM", error))
+    }
+}
+
 /// Serves ordinary guest RAM from the kernel page allocator.
 ///
 /// A window exactly as large as the request fixes every physical page.
@@ -194,7 +222,7 @@ impl HostMemory for ArceOsHost {
 /// even an aligned window can span several blocks. Keep them under one
 /// owner and verify both address sequences before publishing one extent.
 #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
-fn allocate_arceos_ram(request: HostRamRequest) -> Option<HostRam> {
+fn allocate_arceos_ram(request: HostRamRequest, access: GuestRamAccess) -> Option<HostRam> {
     let mut page_request = modules::ax_alloc::PageRequest::contiguous(
         request.pages(),
         // Guest RAM is ordinary memory owned by a guest, not a DMA buffer.
@@ -229,17 +257,19 @@ fn allocate_arceos_ram(request: HostRamRequest) -> Option<HostRam> {
         return None;
     }
     pages.zero();
+    let owner: Box<dyn RamOwner> = match access {
+        GuestRamAccess::HostShared => Box::new(pages),
+        #[cfg(target_arch = "aarch64")]
+        GuestRamAccess::GuestExclusive => Box::new(std::sync::Mutex::new(
+            modules::ax_mm::LoanablePages::new(pages).ok()?,
+        )),
+        #[cfg(not(target_arch = "aarch64"))]
+        GuestRamAccess::GuestExclusive => return None,
+    };
     // SAFETY: the owned segments cover exactly the checked linear physical
     // and virtual extents. Zeroing precedes publication and the owner keeps
     // all blocks, including any unpublished rounding, until retirement.
-    Some(unsafe {
-        HostRam::new(
-            segment.physical_start,
-            segment.virtual_start,
-            length,
-            Box::new(pages),
-        )
-    })
+    Some(unsafe { HostRam::new(segment.physical_start, segment.virtual_start, length, owner) })
 }
 
 /// Serves guest RAM from a real desktop allocation for host component tests.

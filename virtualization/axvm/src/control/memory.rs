@@ -108,7 +108,7 @@ impl Owner {
         };
         Ok(PreparedMemoryUpdate {
             space,
-            decode: Arc::new(DecodeMemory::new(owner.leases())),
+            decode: Arc::new(DecodeMemory::new(owner.host_leases())),
             root,
             owner,
             _bars: bars.candidate.values().cloned().collect(),
@@ -317,7 +317,7 @@ impl Owner {
                 .expect("translation installation confirmed");
             run.services
                 .memory()
-                .publish(prepared.owner.revision(), prepared.owner.leases())?;
+                .publish(prepared.owner.revision(), prepared.owner.host_leases())?;
             let prepared = run
                 .pending_memory
                 .take()

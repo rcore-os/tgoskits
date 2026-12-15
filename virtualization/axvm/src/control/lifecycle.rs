@@ -48,8 +48,26 @@ impl Owner {
         // including BSS and early stacks. Retire those aliases before the next
         // guest writes with caches off. The old run and all RAM access ports
         // are retired; reserved/shared RAM is outside this ownership boundary.
-        for region in memory.regions() {
-            current::make_guest_memory_visible(region.hva, region.size());
+        for lease in &self.vm.resources.boot_leases {
+            // Exclusive pages are cleaned by the direct-map transaction.
+            if !lease.exclusive() {
+                let region = lease.region();
+                current::make_guest_memory_visible(region.hva, region.size());
+            }
+        }
+        let devices = self.vm.get_devices()?;
+        if committed.has_exclusive_ram()
+            && (devices.requires_guest_ram()
+                || self
+                    .vm
+                    .config()
+                    .gic_profile()
+                    .is_some_and(|gic| !gic.its.is_empty()))
+        {
+            return Err(AxVmError::unsupported(
+                "prepare exclusive guest RAM",
+                "software DMA or a virtual ITS requires access to arbitrary guest RAM",
+            ));
         }
         let weak = Arc::downgrade(&self.shared);
         let memory = GuestMemoryPort::new(&committed, move || {
@@ -64,12 +82,12 @@ impl Owner {
         )?);
         let topology = self.vm.get_vcpu_guest_mpidrs();
         let count = self.vm.config().phys_cpu_ls.cpu_num();
-        let services = Arc::new(RunServices::new(
-            id,
-            self.vm.get_devices()?,
-            memory,
-            signals.clone(),
-        ));
+        let services = Arc::new(RunServices::new(id, devices, memory, signals.clone()));
+        let decode = Arc::new(DecodeMemory::new(committed.host_leases()));
+        // SAFETY: the sole lifecycle owner finished all image copies. The new
+        // root is inactive, no vCPU has started, and every host port excludes
+        // exclusive allocations. Each boot request has a distinct owner.
+        unsafe { committed.withdraw_boot_ram()? };
         self.run = Some(RunState {
             id,
             signals,
@@ -79,7 +97,7 @@ impl Owner {
             architecture,
             admission: Arc::new(AtomicBool::new(false)),
             committed,
-            decode: Arc::new(DecodeMemory::new(self.vm.resources.boot_leases.clone())),
+            decode,
             participants: BTreeMap::new(),
             cancelled_startups: Vec::new(),
             startup_replies: BTreeMap::new(),
@@ -353,6 +371,30 @@ impl Owner {
         // Dynamic grants belong to this run. Clear their translations
         // while the run still retains every backing, before dropping it.
         self.vm.resources.stage2_remap.clear_stopped()?;
+        let resources = &self.vm.resources;
+        if resources.boot_leases.iter().any(|lease| lease.exclusive()) {
+            // A physical assignment may still be bus mastering after vCPU
+            // exit. Keep its run and owner until the platform proves idle.
+            if resources
+                .planned_devices()
+                .graph()
+                .host_mappings()
+                .next()
+                .is_some()
+            {
+                return Err(AxVmError::unsupported(
+                    "return exclusive guest RAM",
+                    "passthrough DMA quiescence is unconfirmed",
+                ));
+            }
+            for lease in &resources.boot_leases {
+                // SAFETY: the actual graph has no assigned hardware. All
+                // vCPUs and software devices retired, the old root was
+                // invalidated on every execution CPU and is now empty.
+                // The host owner drains coherent lines before reopening WB.
+                unsafe { lease.restore_host_access()? };
+            }
+        }
         self.shared.publish_run_services(None);
         // Device routes, decode views and workers are now quiet. New starts
         // prepare fresh controllers and fresh ports for another RunId.

@@ -68,6 +68,18 @@ pub fn prepare_dtb_guest(
     if !uefi {
         select_guest_machine_resources(vm_config, provided_dtb.as_deref())?;
     }
+    // An optional ITS consumes guest command queues. Suppress its runtime
+    // binding together with its firmware node, after selecting the final DTB.
+    if !uefi && let Some(mut gic) = vm_config.gic_profile().cloned() {
+        gic.its.retain(|its| {
+            !vm_create_config
+                .devices
+                .disabled
+                .iter()
+                .any(|device| device::selector_includes_path(&device.path, &its.node_path))
+        });
+        vm_config.replace_machine_gic(gic)?;
+    }
     resolve_console_profile(
         vm_config,
         host_fdt_bytes,

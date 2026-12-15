@@ -707,11 +707,22 @@ impl Default for GuestPermissions {
     }
 }
 
+/// CPU access contract for a guest RAM allocation while the guest runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuestRamAccess {
+    /// A trusted guest shares write-back RAM with host software devices.
+    #[default]
+    HostShared,
+    /// The guest controls cache attributes after the host withdraws its mapping.
+    GuestExclusive,
+}
+
 /// One guest RAM region described by source and placement, which stay
 /// orthogonal: an allocation may be placed at a configured GPA, and an assigned
 /// region may be identity placed, without either choice implying the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestRamRequest {
+    access: GuestRamAccess,
     size: NonZeroUsize,
     source: RamSource,
     placement: GuestPlacement,
@@ -799,7 +810,20 @@ impl GuestRamRequest {
             source,
             placement,
             permissions,
+            access: GuestRamAccess::HostShared,
         })
+    }
+
+    /// Selects the required access contract independently of physical placement.
+    #[must_use]
+    pub const fn with_access(mut self, access: GuestRamAccess) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// Contract the host must establish before admitting a vCPU.
+    pub const fn access(&self) -> GuestRamAccess {
+        self.access
     }
 
     /// Bytes the guest sees for this region.

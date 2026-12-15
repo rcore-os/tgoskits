@@ -633,6 +633,12 @@ impl DeviceContext for RuntimeDeviceContext<'_, '_> {
 }
 
 impl DeviceRuntime {
+    /// Whether a software device can initiate guest RAM accesses. A routed
+    /// device can enable bus mastering later, so check the binding itself.
+    pub fn requires_guest_ram(&self) -> bool {
+        !self.dma_grants.is_empty() || !self.routed_grants.is_empty()
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             devices: Vec::new(),

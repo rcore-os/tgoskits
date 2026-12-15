@@ -7,7 +7,7 @@ use std::{
 };
 
 use axdevice_base::{DeviceError, DeviceResult, GuestMemoryAccess};
-use axvm_types::{GuestPhysAddr, HostPhysAddr, HostVirtAddr, MappingFlags};
+use axvm_types::{GuestPhysAddr, GuestRamAccess, HostPhysAddr, HostVirtAddr, MappingFlags};
 
 use crate::{
     AxVmError, AxVmResult, RunId,
@@ -64,7 +64,10 @@ impl MemoryRevision {
 }
 
 /// Published guest RAM and the host owner that keeps those bytes valid.
-pub(crate) struct RamBacking(HostRam);
+pub(crate) struct RamBacking {
+    ram: HostRam,
+    access: GuestRamAccess,
+}
 
 impl RamBacking {
     /// Allocates guest RAM through the host provider.
@@ -72,28 +75,32 @@ impl RamBacking {
     /// The provider publishes the pages zeroed. The host lines of the published
     /// extent are released as well, because a guest can write this RAM with
     /// translation and caches off before any other cache maintenance runs.
-    pub(crate) fn allocate(request: HostRamRequest) -> AxVmResult<Arc<Self>> {
-        let ram = default_host()
-            .allocate_ram(request)
-            .ok_or(AxVmError::GuestRamAllocation {
-                pages: request.pages().get(),
-                alignment: request.physical_alignment(),
-                range: request
-                    .physical_range()
-                    .map(|r| (r.start.as_usize(), r.end.as_usize())),
-            })?;
+    pub(crate) fn allocate(
+        request: HostRamRequest,
+        access: GuestRamAccess,
+    ) -> AxVmResult<Arc<Self>> {
+        let ram =
+            default_host()
+                .allocate_ram(request, access)
+                .ok_or(AxVmError::GuestRamAllocation {
+                    pages: request.pages().get(),
+                    alignment: request.physical_alignment(),
+                    range: request
+                        .physical_range()
+                        .map(|r| (r.start.as_usize(), r.end.as_usize())),
+                })?;
         crate::arch::current::make_guest_memory_visible(ram.virtual_start(), ram.length());
-        Ok(Arc::new(Self(ram)))
+        Ok(Arc::new(Self { ram, access }))
     }
 
     pub(crate) fn physical_start(&self) -> HostPhysAddr {
-        self.0.physical_start()
+        self.ram.physical_start()
     }
-    pub(crate) fn address(&self) -> HostVirtAddr {
-        self.0.virtual_start()
+    fn address(&self) -> HostVirtAddr {
+        self.ram.virtual_start()
     }
     pub(crate) fn length(&self) -> usize {
-        self.0.length()
+        self.ram.length()
     }
 
     /// Physical start of `length` bytes at `offset` inside the published extent.
@@ -107,6 +114,9 @@ impl RamBacking {
 
     /// Host virtual start of `length` bytes at `offset` inside the published extent.
     pub(crate) fn virtual_extent(&self, offset: usize, length: usize) -> Option<HostVirtAddr> {
+        if self.access == GuestRamAccess::GuestExclusive && !self.ram.owner().host_accessible() {
+            return None;
+        }
         self.extent_start(self.address().as_usize(), offset, length)
             .map(HostVirtAddr::from_usize)
     }
@@ -158,7 +168,7 @@ impl MappingLease {
             AxVmError::invalid_input("allocate guest mapping", "RAM range must not be empty")
         })?;
         let request = HostRamRequest::new(pages, page_size, page_size, None)?;
-        let backing = RamBacking::allocate(request)?;
+        let backing = RamBacking::allocate(request, GuestRamAccess::HostShared)?;
         Self::new(range, flags, backing, 0)
     }
 
@@ -188,8 +198,28 @@ impl MappingLease {
         })
     }
 
+    pub(crate) fn exclusive(&self) -> bool {
+        self.backing.access == GuestRamAccess::GuestExclusive
+    }
+
+    pub(crate) fn host_accessible(&self) -> bool {
+        self.backing.ram.owner().host_accessible()
+    }
+
+    /// # Safety
+    /// The caller has retired all translations and DMA users. Only coherent
+    /// write-back lines may remain in the host cache domain.
+    pub(crate) unsafe fn restore_host_access(&self) -> AxVmResult {
+        if self.exclusive() && !self.host_accessible() {
+            // SAFETY: the lifecycle owner supplies the retirement proof.
+            unsafe { self.backing.ram.owner().restore()? };
+        }
+        Ok(())
+    }
+
     pub(crate) fn region(&self) -> crate::VMMemoryRegion {
         crate::VMMemoryRegion {
+            access: self.backing.access,
             gpa: self.range.start,
             hpa: self.host,
             hva: self.backing.address() + self.backing_offset,
@@ -409,13 +439,52 @@ impl CommittedRam {
         &self.grants
     }
 
-    /// Returns the leases that keep these grants alive.
-    pub(crate) fn leases(&self) -> Vec<MappingLease> {
+    /// Only shared grants may reach a host copy or instruction decoder.
+    pub(crate) fn host_leases(&self) -> Vec<MappingLease> {
         self.grants
             .iter()
+            .filter(|grant| !grant.lease.exclusive())
             .cloned()
             .map(OwnedRamGrant::into_lease)
             .collect()
+    }
+
+    pub(crate) fn has_exclusive_ram(&self) -> bool {
+        self.grants.iter().any(|grant| grant.lease.exclusive())
+    }
+
+    /// Withdraw boot RAM after loading images but before publishing the run.
+    ///
+    /// # Safety
+    /// Each boot grant owns one complete allocation. No other aliases may
+    /// exist and no guest or device may start until the entire batch succeeds.
+    pub(crate) unsafe fn withdraw_boot_ram(&self) -> AxVmResult {
+        for (index, grant) in self.grants.iter().enumerate() {
+            if !grant.lease.exclusive() {
+                continue;
+            }
+            // SAFETY: the caller excludes all access. Host ports never include
+            // these grants, even if a later transaction rebuilds their views.
+            if let Err(error) = unsafe { grant.lease.backing.ram.owner().withdraw() } {
+                for previous in self.grants[..index]
+                    .iter()
+                    .rev()
+                    .filter(|g| g.lease.exclusive())
+                {
+                    // SAFETY: admission is still closed. No guest translation
+                    // was activated, and no device has observed the new run.
+                    unsafe { previous.lease.restore_host_access()? };
+                }
+                return Err(error);
+            }
+            info!(
+                "guest-exclusive RAM: GPA={:#x} HPA={:#x} bytes={:#x} host mapping withdrawn",
+                grant.range().start().as_usize(),
+                grant.host().as_usize(),
+                grant.range().length()
+            );
+        }
+        Ok(())
     }
 
     /// A BAR-only change advances the translation revision while retaining
@@ -744,7 +813,7 @@ impl GuestMemoryPort {
         // The verified boot snapshot alone grants DMA access. A later
         // publication can change the served mappings but never these roots.
         let revision = boot.revision();
-        let mappings = boot.leases();
+        let mappings = boot.host_leases();
         let device_roots = mappings
             .iter()
             .map(|mapping| OwnedDmaRoot {
@@ -1173,6 +1242,36 @@ mod tests {
         )
         .expect("lease over the same backing");
         assert!(CommittedRam::from_leases(revision(1), &[owner, alias]).is_err());
+    }
+
+    #[test]
+    fn exclusive_boot_grants_never_enter_host_views() {
+        let flags = MappingFlags::READ | MappingFlags::WRITE;
+        let shared = allocated(BASE, flags);
+        let private = GuestPhysAddr::from(BASE + PAGE);
+        let request = HostRamRequest::new(NonZeroUsize::MIN, PAGE, PAGE, None).unwrap();
+        let backing = RamBacking::allocate(request, GuestRamAccess::GuestExclusive).unwrap();
+        let exclusive =
+            MappingLease::new(GuestRange::new(private, PAGE).unwrap(), flags, backing, 0).unwrap();
+        let boot = CommittedRam::from_leases(revision(1), &[shared, exclusive]).unwrap();
+        assert_eq!(boot.grants().len(), 2);
+        let port = GuestMemoryPort::new(&boot, || {});
+        for sequence in 1..=2 {
+            if sequence == 2 {
+                port.close();
+                let next = boot.with_revision(revision(sequence));
+                port.publish(next.revision(), next.host_leases()).unwrap();
+                port.reopen(next.revision()).unwrap();
+            }
+            port.write_bytes(GuestPhysAddr::from(BASE), &[1]).unwrap();
+            assert!(port.read_bytes(private, &mut [0]).is_err());
+            assert!(port.write_bytes(private, &[2]).is_err());
+            assert!(
+                port.with_device_access(|access| access.read(private, &mut [0]))
+                    .unwrap()
+                    .is_err()
+            );
+        }
     }
 
     #[test]

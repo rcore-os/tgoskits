@@ -54,8 +54,8 @@ pub use ax_cpumask::CpuMask;
 pub use ax_std::os::arceos::task::sched::{RtPriority, SchedulePolicy};
 pub use axdevice::{IvshmemLinkRegistry, SerialBackend, SerialBackendFactory};
 pub use axvm_types::{
-    AccessWidth, GuestPhysAddr, HostPhysAddr, InterruptTriggerMode, MappingFlags, Port, SysRegAddr,
-    VMId, VmBackendError, VmVcpuState,
+    AccessWidth, GuestPhysAddr, GuestRamAccess, HostPhysAddr, InterruptTriggerMode, MappingFlags,
+    Port, SysRegAddr, VMId, VmBackendError, VmVcpuState,
 };
 pub use configured::{
     ConfiguredDeviceCatalog, ConfiguredDeviceError, ConfiguredModelConstructor,

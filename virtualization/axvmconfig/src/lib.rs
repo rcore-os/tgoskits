@@ -31,9 +31,9 @@ use alloc::{
 };
 
 pub use axvm_types::{
-    GuestPermissions, GuestPlacement, GuestRamRequest, GuestRamRequestError, HostAddressAssignment,
-    HostDeviceAssignment, HostPortAssignment, PageConstraints, RamRegionId, RamSource,
-    ReservedAddressConfig, VMBootProtocol,
+    GuestPermissions, GuestPlacement, GuestRamAccess, GuestRamRequest, GuestRamRequestError,
+    HostAddressAssignment, HostDeviceAssignment, HostPortAssignment, PageConstraints, RamRegionId,
+    RamSource, ReservedAddressConfig, VMBootProtocol,
 };
 
 mod error;
@@ -63,6 +63,8 @@ const DEFAULT_GUEST_RAM_ALIGNMENT: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct GuestRamRequestSerde {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access: Option<RamAccessSerde>,
     gpa: Option<usize>,
     size: usize,
     source: RamSourceKindSerde,
@@ -108,6 +110,14 @@ impl Default for GuestPermissionsSerde {
             execute: true,
         }
     }
+}
+
+#[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RamAccessSerde {
+    HostShared,
+    GuestExclusive,
 }
 
 impl TryFrom<GuestRamRequestSerde> for GuestRamRequest {
@@ -168,6 +178,12 @@ impl TryFrom<GuestRamRequestSerde> for GuestRamRequest {
             }
         };
         GuestRamRequest::try_new(size, source, placement, permissions)
+            .map(|request| {
+                request.with_access(match value.access {
+                    None | Some(RamAccessSerde::HostShared) => GuestRamAccess::HostShared,
+                    Some(RamAccessSerde::GuestExclusive) => GuestRamAccess::GuestExclusive,
+                })
+            })
             .map_err(|error: GuestRamRequestError| error.to_string())
     }
 }
@@ -192,6 +208,10 @@ impl From<&GuestRamRequest> for GuestRamRequestSerde {
         };
         let permissions = value.permissions();
         Self {
+            access: match value.access() {
+                GuestRamAccess::HostShared => None,
+                GuestRamAccess::GuestExclusive => Some(RamAccessSerde::GuestExclusive),
+            },
             gpa: value.fixed_gpa().map(|gpa| gpa.as_usize()),
             size: value.size_bytes(),
             source,

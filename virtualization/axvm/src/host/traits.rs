@@ -100,6 +100,32 @@ fn is_page_alignment(alignment: usize) -> bool {
     alignment >= PAGE_SIZE_4K && alignment.is_power_of_two()
 }
 
+/// The provider retains every block until it is safe to release. Ordinary
+/// owners expose no direct-map transition capability.
+pub(crate) trait RamOwner: Send + Sync {
+    fn host_accessible(&self) -> bool {
+        true
+    }
+
+    /// # Safety
+    /// Exclude all host access and aliases until a confirmed restore.
+    unsafe fn withdraw(&self) -> AxVmResult {
+        Err(crate::AxVmError::unsupported(
+            "withdraw guest RAM",
+            "host cannot retire direct mappings",
+        ))
+    }
+
+    /// # Safety
+    /// Retire all external users, translations and incompatible cache state.
+    unsafe fn restore(&self) -> AxVmResult {
+        Err(crate::AxVmError::unsupported(
+            "restore guest RAM",
+            "host cannot restore direct mappings",
+        ))
+    }
+}
+
 /// Ordinary guest RAM served by the host provider together with its real owner.
 ///
 /// The provider publishes exactly the requested pages: the physical and virtual
@@ -110,15 +136,14 @@ pub(crate) struct HostRam {
     physical_start: HostPhysAddr,
     virtual_start: HostVirtAddr,
     length: usize,
-    /// Real owner; dropping it returns the bytes to the host.
-    _owner: Box<dyn Send + Sync>,
+    owner: Box<dyn RamOwner>,
 }
 
 impl HostRam {
     /// Builds the value a provider returns for one served [`HostRamRequest`].
     ///
     /// This is the boundary where a provider hands raw host addresses and a
-    /// type-erased owner to the safe copies above it, so the caller carries the
+    /// retained owner to the safe copies above it, so the caller carries the
     /// proof that keeps those copies sound.
     ///
     /// # Safety
@@ -135,14 +160,18 @@ impl HostRam {
         physical_start: HostPhysAddr,
         virtual_start: HostVirtAddr,
         length: usize,
-        owner: Box<dyn Send + Sync>,
+        owner: Box<dyn RamOwner>,
     ) -> Self {
         Self {
             physical_start,
             virtual_start,
             length,
-            _owner: owner,
+            owner,
         }
+    }
+
+    pub(crate) fn owner(&self) -> &dyn RamOwner {
+        self.owner.as_ref()
     }
 
     /// Physical start the host allocator served for these pages.
@@ -169,7 +198,11 @@ pub(crate) trait HostMemory {
     /// memory, publishes them zeroed, and reports the physical and virtual starts
     /// the host allocator gave for that same block. It returns `None` when the
     /// placement cannot be satisfied instead of widening the request.
-    fn allocate_ram(&self, request: HostRamRequest) -> Option<HostRam>;
+    fn allocate_ram(
+        &self,
+        request: HostRamRequest,
+        access: axvm_types::GuestRamAccess,
+    ) -> Option<HostRam>;
 
     /// Allocate one 4 KiB host frame.
     fn alloc_frame(&self) -> Option<HostPhysAddr>;

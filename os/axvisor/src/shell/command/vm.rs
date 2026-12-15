@@ -994,11 +994,12 @@ fn show_vm_full_details(vm_id: usize) {
             ""
         };
         println!(
-            "  Region {}: GPA={:#x} HVA={:#x} Size={} Type=Allocated{}",
+            "  Region {}: GPA={:#x} HPA={:#x} Size={} Access={:?}{}",
             i,
             region.gpa,
-            region.hva,
+            region.hpa,
             format_memory_size(region.size()),
+            region.access,
             identical
         );
     }
@@ -1273,21 +1274,34 @@ fn probe_ram_aperture(vm: &axvm::VmHandle, vm_id: usize) -> anyhow::Result<()> {
     println!("RAM_APERTURE_REVOKE seq={}", revoked.sequence());
     println!("RAM_APERTURE_UNMAPPED ok");
 
-    // The run's own guest RAM must still be served after that revision churn:
-    // one read from the first configured region proves the aperture work left the
-    // guest's memory translations in place instead of replacing them.
+    // Check the boot grant after both root replacements. Its original
+    // access policy must survive the publication of the new revision.
     let guest = snapshot
         .memory
         .regions
         .first()
         .context("the VM reports no configured guest memory region")?;
     let mut lead = [0u8; 8];
-    port.read_bytes(guest.gpa, &mut lead)
-        .context("read the first configured guest memory region")?;
-    println!(
-        "RAM_APERTURE_GUEST_RAM ok gpa={:#x} lead={lead:02x?}",
-        guest.gpa.as_usize()
-    );
+    match guest.access {
+        axvm::GuestRamAccess::HostShared => {
+            port.read_bytes(guest.gpa, &mut lead)
+                .context("read the first configured guest memory region")?;
+            println!(
+                "RAM_APERTURE_GUEST_RAM ok gpa={:#x} lead={lead:02x?}",
+                guest.gpa.as_usize()
+            );
+        }
+        axvm::GuestRamAccess::GuestExclusive => {
+            anyhow::ensure!(
+                port.read_bytes(guest.gpa, &mut lead).is_err(),
+                "the host can read exclusive boot RAM"
+            );
+            println!(
+                "RAM_APERTURE_EXCLUSIVE denied gpa={:#x}",
+                guest.gpa.as_usize()
+            );
+        }
+    }
 
     let after = vm.snapshot();
     anyhow::ensure!(

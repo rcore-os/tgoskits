@@ -422,7 +422,7 @@ fn ram_requests_preserve_declaration_order_and_placement() {
     let text = config_with_memory_regions(
         r#"    { gpa = 0xb000_0000, size = 0x1000_0000 },
     { gpa = 0x4000_0000, size = 0x20_0000, physical_range = [0x4000_0000, 0x4020_0000] },
-    { size = 0x2000_0000, placement = "identity" },"#,
+    { size = 0x2000_0000, placement = "identity", access = "guest-exclusive" },"#,
     );
     let config = GuestConfig::from_toml(&text).unwrap();
 
@@ -454,6 +454,8 @@ fn ram_requests_preserve_declaration_order_and_placement() {
     );
 
     let identity = &config.kernel.memory_regions[2];
+    assert_eq!(named.access(), GuestRamAccess::HostShared);
+    assert_eq!(identity.access(), GuestRamAccess::GuestExclusive);
     assert_eq!(identity.placement(), GuestPlacement::Identity);
     assert!(identity.fixed_gpa().is_none());
     match identity.source() {
