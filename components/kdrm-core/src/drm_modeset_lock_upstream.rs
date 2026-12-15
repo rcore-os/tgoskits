@@ -338,6 +338,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_transaction_unlinks_before_its_context_is_released() {
+        use core::sync::atomic::AtomicPtr;
+        use std::{sync::Barrier, thread};
+
+        crate::test_support::init_runtime();
+        let mut shared = DrmModesetLock::default();
+        let mut local = DrmModesetLock::default();
+        let mut older = DrmModesetAcquireCtx::default();
+        let shared = AtomicPtr::new(&raw mut shared);
+        let local = &raw mut local;
+        let older = &raw mut older;
+        let ready = Barrier::new(2);
+        // SAFETY: Storage outlives both scoped tasks. Each task exclusively
+        // drives its own context. The barriers keep the owner in place while
+        // the waiter is interrupted and removed from the shared lock.
+        unsafe {
+            drm_modeset_lock_init(shared.load(Ordering::Relaxed));
+            drm_modeset_lock_init(local);
+            drm_modeset_acquire_init(older, DRM_MODESET_ACQUIRE_INTERRUPTIBLE);
+            assert_eq!(drm_modeset_lock(local, older), 0);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut younger = DrmModesetAcquireCtx::default();
+                    let younger = &raw mut younger;
+                    drm_modeset_acquire_init(younger, 0);
+                    let result = drm_modeset_lock(shared.load(Ordering::Relaxed), younger);
+                    ready.wait();
+                    ready.wait();
+                    assert_eq!(result, 0);
+                    assert!((*younger).wounded.load(Ordering::Acquire));
+                    drm_modeset_drop_locks(younger);
+                    drm_modeset_acquire_fini(younger);
+                });
+                ready.wait();
+                let lock = shared.load(Ordering::Relaxed);
+                let result = crate::test_support::with_task_policy(false, true, || {
+                    drm_modeset_lock(lock, older)
+                });
+                let empty = inspect(lock, |state| state.waiters.is_null());
+                ready.wait();
+                assert_eq!(result, -EINTR);
+                assert!(empty);
+            });
+            let lock = shared.load(Ordering::Relaxed);
+            assert_eq!(drm_modeset_lock(lock, older), 0);
+            assert_eq!(drm_modeset_lock(lock, older), 0);
+            drm_modeset_drop_locks(older);
+            drm_modeset_acquire_fini(older);
+        }
+    }
+
+    #[test]
     fn older_waiter_wounds_a_younger_owner_even_after_handoff() {
         let mut state = Contention::default();
         let mut old = DrmModesetAcquireCtx {

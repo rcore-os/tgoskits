@@ -27,7 +27,7 @@ const ENOENT: i32 = 2;
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
-/// - `obj` must point to allocated, writable memory for a `DrmGemObject`.
+/// - `obj` must point to a fresh, default-initialized `DrmGemObject` at its permanent address.
 /// - `size` must be page-aligned.
 pub unsafe fn drm_gem_object_init(dev: *mut DrmDevice, obj: *mut DrmGemObject, size: usize) {
     if obj.is_null() {
