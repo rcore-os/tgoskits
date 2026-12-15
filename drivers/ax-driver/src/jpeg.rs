@@ -27,6 +27,8 @@ const RK_MMU_COMMAND: usize = 0x08;
 const RK_MMU_INT_MASK: usize = 0x1c;
 const RK_MMU_CMD_DISABLE_PAGING: u32 = 1;
 const RK_MMU_CMD_FORCE_RESET: u32 = 6;
+const RK_MMU_PAGING_ENABLED: u32 = 1;
+const RK_MMU_TIMEOUT_NS: u64 = 100_000_000;
 
 crate::model_register!(
     name: "Rockchip JPEG Decoder",
@@ -104,30 +106,37 @@ fn bypass_iommu(base: NonNull<u8>) -> Result<(), OnProbeError> {
     // page. Probe owns the powered device before publishing it.
     unsafe {
         let mmu = base.as_ptr().add(IOMMU_OFFSET);
-        mmu.add(RK_MMU_COMMAND)
-            .cast::<u32>()
-            .write_volatile(RK_MMU_CMD_FORCE_RESET);
-        // The force-reset is asynchronous — the block ignores register writes while
-        // it is in flight (like Linux `rk_iommu_force_reset`). Wait for it to settle
-        // (STATUS reads back 0) before reprogramming, bounded so a wedged block can
-        // never hang probe; the volatile read also orders the following writes.
-        for _ in 0..1000 {
-            if mmu.add(RK_MMU_STATUS).cast::<u32>().read_volatile() == 0 {
-                break;
-            }
-            core::hint::spin_loop();
+        let command = mmu.add(RK_MMU_COMMAND).cast::<u32>();
+        let status = mmu.add(RK_MMU_STATUS).cast::<u32>();
+        let directory = mmu.add(RK_MMU_DTE_ADDR).cast::<u32>();
+
+        command.write_volatile(RK_MMU_CMD_DISABLE_PAGING);
+        wait_mmu(|| status.read_volatile() & RK_MMU_PAGING_ENABLED == 0)?;
+        // Linux rk_iommu_force_reset checks that reset clears a known
+        // directory address. An idle MMU still has nonzero STATUS bits.
+        // Use an aligned marker so both Rockchip address layouts preserve it.
+        const DTE_MARKER: u32 = 0xcafe_b000;
+        directory.write_volatile(DTE_MARKER);
+        if directory.read_volatile() != DTE_MARKER {
+            return Err(OnProbeError::other("JPEG MMU directory readback failed"));
         }
-        if mmu.add(RK_MMU_STATUS).cast::<u32>().read_volatile() != 0 {
-            return Err(OnProbeError::other("JPEG MMU reset did not complete"));
-        }
-        mmu.add(RK_MMU_DTE_ADDR).cast::<u32>().write_volatile(0);
-        mmu.add(RK_MMU_COMMAND)
-            .cast::<u32>()
-            .write_volatile(RK_MMU_CMD_DISABLE_PAGING);
+        command.write_volatile(RK_MMU_CMD_FORCE_RESET);
+        wait_mmu(|| directory.read_volatile() == 0)?;
         mmu.add(RK_MMU_INT_MASK).cast::<u32>().write_volatile(0);
-        if mmu.add(RK_MMU_STATUS).cast::<u32>().read_volatile() & 1 != 0 {
+        if status.read_volatile() & RK_MMU_PAGING_ENABLED != 0 {
             return Err(OnProbeError::other("JPEG MMU paging remains enabled"));
         }
+    }
+    Ok(())
+}
+
+fn wait_mmu(mut ready: impl FnMut() -> bool) -> Result<(), OnProbeError> {
+    let start = axklib::time::monotonic_nanos();
+    while !ready() {
+        if axklib::time::monotonic_nanos().saturating_sub(start) >= RK_MMU_TIMEOUT_NS {
+            return Err(OnProbeError::other("JPEG MMU command timed out"));
+        }
+        core::hint::spin_loop();
     }
     Ok(())
 }
