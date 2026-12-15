@@ -362,7 +362,7 @@ fn bind_rk3588_master(info: &FdtInfo<'_>) -> Result<Option<DeviceDma>, OnProbeEr
     let path = info.node.path();
     let root = root_of(info.node);
     if info.node.parent().map(|node| node.id()) != Some(root.id())
-        || info.node.regs().first().map(|reg| reg.address as u64) != Some(base)
+        || info.node.regs().first().map(|reg| reg.address) != Some(base)
     {
         return Err(OnProbeError::other(format!(
             "[{path}] unrecognized RK3588 DMA master"
