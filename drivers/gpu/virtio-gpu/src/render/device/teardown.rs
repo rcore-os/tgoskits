@@ -23,7 +23,7 @@ pub struct ResourceTeardownRequest {
     ///
     /// `Some` means a blob MAP completed and still needs UNMAP. The guard
     /// prevents reuse of the allocation until dropped. See the safety contract
-    /// on [`VirtIoGpuDevice::begin_resource_teardown`].
+    /// on [`crate::render::RenderDevice::release_buffer`].
     pub bar_reservation: Option<Box<dyn Send>>,
 }
 
@@ -36,22 +36,6 @@ impl fmt::Debug for ResourceTeardownRequest {
     }
 }
 
-/// A retirement accepted by a particular device owner. IDs are never reused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[must_use = "retain the ID to observe and reclaim the retirement"]
-pub struct ResourceTeardownId(BufferHandle);
-
-/// Completion semantics supplied by the device binding for retirement commands.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ResourceTeardownCompletion {
-    /// Require a matching wire fence, as guaranteed by the VirtIO specification.
-    #[default]
-    Fenced,
-    /// The selected backend only responds after finishing these resource commands,
-    /// without a renderer fence. See the admission safety contract.
-    SynchronousResponse,
-}
-
 /// Evidence that the accepted retirement's owners can be released.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceReclaimProof {
@@ -60,17 +44,6 @@ pub enum ResourceReclaimProof {
     CommandsCompleted,
     /// Whole-device reset was confirmed by transport status readback.
     DeviceReset,
-}
-
-/// State of an accepted retirement that has not yet been taken by the runtime.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResourceTeardownStatus {
-    /// Accepted; the owner retains the resource and any BAR reservation.
-    Pending,
-    /// No further commands will be issued; neither backing nor BAR is free.
-    DeviceLostRetained,
-    /// The runtime can take the owners and drop them outside its device lock.
-    Reclaimable(ResourceReclaimProof),
 }
 
 /// The owners of a retired resource, safe to drop outside the device lock.
@@ -109,10 +82,9 @@ enum Progress {
 }
 
 pub(super) struct Teardown {
-    id: ResourceTeardownId,
+    id: BufferHandle,
     resource: Resource,
     bar_reservation: Option<Box<dyn Send>>,
-    completion: ResourceTeardownCompletion,
     deadline: u64,
     progress: Progress,
 }
@@ -137,16 +109,10 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     /// Omit it only if no MAP or UNMAP is outstanding and the resource is not
     /// BAR-mapped. Do not run legacy cleanup for the same resource. After
     /// rejection, retain the guard until acceptance or independent stop proof.
-    ///
-    /// Select [`ResourceTeardownCompletion::SynchronousResponse`] only on a
-    /// backend known to complete UNMAP, DETACH and UNREF before returning
-    /// their unfenced success responses. VirtIO does not guarantee that for
-    /// arbitrary backends. Use [`ResourceTeardownCompletion::Fenced`] otherwise.
-    pub unsafe fn begin_resource_teardown(
+    pub(super) unsafe fn begin_resource_teardown(
         &mut self,
         request: ResourceTeardownRequest,
-        completion: ResourceTeardownCompletion,
-    ) -> Result<ResourceTeardownId, (GpuError, ResourceTeardownRequest)> {
+    ) -> Result<(), (GpuError, ResourceTeardownRequest)> {
         if let Err(error) = self.reserve_teardown(&request) {
             return Err((error, request));
         }
@@ -154,7 +120,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         let Some(resource) = self.resources.remove(&request.resource.id().get()) else {
             return Err((GpuError::InvalidHandle, request));
         };
-        let id = ResourceTeardownId(request.resource);
+        let id = request.resource;
         let step = if request.bar_reservation.is_some() {
             TeardownStep::Unmap
         } else {
@@ -164,11 +130,10 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             id,
             resource,
             bar_reservation: request.bar_reservation,
-            completion,
             deadline,
             progress: Progress::Ready(step),
         });
-        Ok(id)
+        Ok(())
     }
 
     fn reserve_teardown(&mut self, request: &ResourceTeardownRequest) -> Result<(), GpuError> {
@@ -191,25 +156,11 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             .map_err(|_| GpuError::OutOfMemory)
     }
 
-    /// Observes an accepted retirement without sending or retrying commands.
-    ///
-    /// Returns `None` for another owner's ID or an already reclaimed operation.
-    pub fn resource_teardown_status(
-        &self,
-        id: ResourceTeardownId,
-    ) -> Option<ResourceTeardownStatus> {
-        let job = self.teardowns.iter().find(|job| job.id == id)?;
-        Some(match job.progress {
-            Progress::Reclaimable(proof) => ResourceTeardownStatus::Reclaimable(proof),
-            _ if self.lost => ResourceTeardownStatus::DeviceLostRetained,
-            _ => ResourceTeardownStatus::Pending,
-        })
-    }
-
-    /// Takes the reclaimed owners once. Pending or unconfirmed lost work
-    /// remains in the device. Drop the returned value outside the device lock.
-    pub fn take_reclaimed_resource(&mut self, id: ResourceTeardownId) -> Option<ReclaimedResource> {
-        let index = self.teardowns.iter().position(|job| job.id == id)?;
+    pub(super) fn reclaim_one(&mut self) -> Option<ReclaimedResource> {
+        let index = self
+            .teardowns
+            .iter()
+            .position(|job| matches!(job.progress, Progress::Reclaimable(_)))?;
         let Progress::Reclaimable(proof) = self.teardowns[index].progress else {
             return None;
         };
@@ -241,7 +192,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     ///
     /// A failed reset readback leaves all uncertain work retained. Retry from
     /// task context after releasing the device lock, not in a locked loop.
-    pub fn service_resource_teardowns(&mut self) -> Result<(), ResetUnconfirmed> {
+    pub(super) fn service_resource_teardowns(&mut self) -> Result<(), ResetUnconfirmed> {
         if !self
             .teardowns
             .iter()
@@ -323,7 +274,7 @@ impl Teardown {
         if raw.ctrl.now_ns() >= self.deadline {
             return Err(Error::TimedOut);
         }
-        match raw.enqueue_teardown(self.resource.id, step, self.completion) {
+        match raw.enqueue_teardown(self.resource.id, step) {
             Ok(token) => self.progress = Progress::Waiting(step, token),
             Err(Error::QueueBusy) => {}
             Err(error) => return Err(error),

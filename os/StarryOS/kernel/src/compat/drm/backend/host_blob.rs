@@ -1,9 +1,9 @@
 //! Host-visible blob mappings. The GEM owner pins each BAR slot until UNMAP
 //! and resource release have been accepted, including all surviving VMAs.
 
-use alloc::collections::BTreeMap;
+use alloc::{boxed::Box, collections::BTreeMap};
 
-use ax_graphics::render::{BufferHandle, GpuError, HostMemoryRegion};
+use ax_graphics::render::{BufferHandle, HostMemoryRegion};
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use ax_task::sync::Mutex;
 use drm_kapi::config::{EINVAL, ENOSPC, EOPNOTSUPP, PAGE_SIZE};
@@ -105,7 +105,7 @@ impl Layout {
                 return Err(error);
             }
         };
-        let slot = BarSlot(offset);
+        let slot = Box::new(BarSlot(offset));
         let base = match usize::try_from(self.region.base + offset) {
             Ok(base) => base,
             Err(_) => {
@@ -121,16 +121,15 @@ impl Layout {
         let info = match result {
             Ok(info) => info,
             Err(error) => {
-                // Even a timed-out MAP may still reach the host. Keep the
-                // slot reserved until resource release confirms quiescence.
-                super::gem::release_resource(resource);
+                // A timeout cannot rule out a completed host mapping.
+                super::gem::retire(resource, Some(slot));
                 return Err(error);
             }
         };
         Ok(HostMapping {
             physical: PhysAddrRange::from_start_size(PhysAddr::from_usize(base), self.gem_size),
             cached: info & 0xf == 1, // VIRTIO_GPU_MAP_CACHE_CACHED
-            _slot: slot,
+            slot,
         })
     }
 }
@@ -146,31 +145,12 @@ impl Drop for BarSlot {
 pub(super) struct HostMapping {
     pub(super) physical: PhysAddrRange,
     pub(super) cached: bool,
-    _slot: BarSlot,
+    slot: Box<BarSlot>,
 }
 
-/// Do not let a failed enqueue release a still-mapped slot. Retry until UNMAP
-/// is queued or RDIF confirms that device loss has stopped all device access.
-pub(super) fn unmap_before_release(resource: BufferHandle) {
-    loop {
-        let result = ax_graphics::with_gpu_for_cleanup(|gpu| {
-            let virgl = gpu.render().ok_or(GpuError::Unsupported)?;
-            let result = virgl.unmap_blob(resource);
-            virgl.ctrl_notify();
-            result
-        })
-        .and_then(core::convert::identity);
-        // Publish cleanup progress without making completion queries self-wake.
-        super::fence::on_gpu_completion();
-        match result {
-            Ok(()) | Err(GpuError::DeviceLost) => return,
-            Err(error) => {
-                log::debug!("retrying host-visible blob unmap after {error}");
-                if drm_kapi::task_runtime::sleep_ns(1_000_000).is_err() {
-                    drm_kapi::task_runtime::yield_now();
-                }
-            }
-        }
+impl HostMapping {
+    pub(super) fn into_reservation(self) -> Box<dyn Send> {
+        self.slot
     }
 }
 

@@ -26,10 +26,7 @@ mod teardown;
 mod transaction;
 
 pub(crate) use teardown::TeardownStep;
-pub use teardown::{
-    ReclaimedResource, ResourceReclaimProof, ResourceTeardownCompletion, ResourceTeardownId,
-    ResourceTeardownRequest, ResourceTeardownStatus,
-};
+pub use teardown::{ReclaimedResource, ResourceReclaimProof, ResourceTeardownRequest};
 
 struct Resource {
     id: u32,
@@ -264,30 +261,12 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         unsafe { self.raw.resource_attach_backing_segments(id, &entries) }.map_err(map_error)
     }
 
-    fn confirm_display_resource(&mut self, result: Result<(), Error>) -> Result<(), GpuError> {
-        match result {
-            Ok(()) => Ok(()),
-            Err(Error::QueueBusy) => Err(GpuError::Busy),
-            Err(_) => {
-                self.lost = true;
-                Err(GpuError::DeviceLost)
-            }
-        }
-    }
-
     fn cleanup_failed_create(&mut self, id: u32) {
-        // A failed create may have enqueued commands whose completion the
-        // caller cannot observe, and the UNREF submission no longer drains
-        // on its own (the hot-path wait moved to the OS layer). This cold
-        // recovery path still needs the completion proof before the caller
-        // drops its backing, so drain explicitly; `confirm_drain` marks the
-        // device lost — stopping all DMA — exactly when that proof stays
-        // unconfirmable.
-        if self.raw.resource_unref(id).is_err() {
+        // Creation may already have attached guest pages. A rejected or
+        // ambiguous cleanup cannot authorize dropping them.
+        if self.raw.unref_display_resource(id).is_err() {
             self.mark_lost();
-            return;
         }
-        let _ = self.confirm_drain();
     }
 
     /// Delivers the accumulated fire-and-forget batch and waits until the host

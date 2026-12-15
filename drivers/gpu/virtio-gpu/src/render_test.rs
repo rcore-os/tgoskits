@@ -118,9 +118,6 @@ struct Host {
     device_features: u64,
     reset_readback: bool,
     commands: Vec<u32>,
-    /// `CtrlHeader::flags` word of every `RESOURCE_UNREF` request the host
-    /// processed, for wire-contract assertions.
-    unref_flags: Vec<u32>,
     created_formats: Vec<u32>,
     events_read: u32,
     interrupt_status: InterruptStatus,
@@ -144,9 +141,6 @@ impl Host {
     fn reply(&mut self, request: &[u8]) -> Vec<u8> {
         let command = word(request, 0);
         self.commands.push(command);
-        if command == Command::RESOURCE_UNREF.0 {
-            self.unref_flags.push(word(request, 4));
-        }
         if command == Command::RESOURCE_CREATE_2D.0 {
             self.created_formats.push(word(request, 28));
         }
@@ -346,6 +340,39 @@ fn make_device(host: &Arc<Mutex<Host>>, clock: fn() -> u64) -> VirtIoGpuDevice<T
     .unwrap()
 }
 
+fn release(device: &mut VirtIoGpuDevice<TestTransport>, resource: render::BufferHandle) {
+    // SAFETY: The tests retire only unmapped resources after their last use.
+    unsafe {
+        device.release_buffer(render::ResourceTeardownRequest {
+            resource,
+            bar_reservation: None,
+        })
+    }
+    .unwrap();
+    use rdif_display::transaction::{DisplayController, DisplayEvent, DisplayEventSink};
+    struct NoDisplayEvents;
+    impl DisplayEventSink for NoDisplayEvents {
+        fn publish(&mut self, _: DisplayEvent) {
+            panic!("render retirement emitted a display event");
+        }
+    }
+    for _ in 0..3 {
+        if device.transaction_display_selected() {
+            DisplayController::service(device, &mut NoDisplayEvents).unwrap();
+        } else {
+            device.service_retirements();
+        }
+        if let Some(owner) = device.take_reclaimed_resource() {
+            assert_eq!(
+                owner.proof(),
+                render::ResourceReclaimProof::CommandsCompleted
+            );
+            return;
+        }
+    }
+    panic!("the synchronous host did not acknowledge detach and unref");
+}
+
 fn resource_3d(format: u32) -> Resource3d {
     Resource3d {
         target: 2,
@@ -427,7 +454,7 @@ fn context_close_releases_attachments_after_drain() {
     device.attach_resource(context, resource).unwrap();
 
     device.destroy_context(context).unwrap();
-    device.release_buffer(resource).unwrap();
+    release(&mut device, resource);
     assert!(weak.upgrade().is_none());
     let (detached, destroyed, unreferenced) = {
         let host = host.lock().unwrap();
@@ -486,8 +513,8 @@ fn resource_creation_passes_the_format_through() {
     let xrgb = device
         .create_buffer(descriptor(PixelFormat::Xrgb8888), TestBacking::new())
         .unwrap();
-    device.release_buffer(argb).unwrap();
-    device.release_buffer(xrgb).unwrap();
+    release(&mut device, argb);
+    release(&mut device, xrgb);
     // The device-side formats arrive in ring order: B8G8R8A8 (1) for ARGB8888,
     // B8G8R8X8 (2) for XRGB8888.
     assert_eq!(host.lock().unwrap().created_formats, [1, 2]);
@@ -569,25 +596,32 @@ fn scanout_view_checks_texture_layout_and_holds_the_resource_until_release() {
             device.display_image_from_resource(handle, &layout),
             Err(DisplayError::InvalidImage)
         );
-        device.release_buffer(handle).unwrap();
+        release(&mut device, handle);
     }
     let handle = device.create_resource_3d(resource_3d(2), None).unwrap();
     let image = device.display_image_from_resource(handle, &layout).unwrap();
-    assert_eq!(device.release_buffer(handle), Err(GpuError::Busy));
+    // SAFETY: No external users or BAR mapping exist. The driver's own
+    // view must reject retirement before taking the request.
+    let request = render::ResourceTeardownRequest {
+        resource: handle,
+        bar_reservation: None,
+    };
+    assert!(matches!(
+        unsafe { device.release_buffer(request) },
+        Err((GpuError::Busy, _))
+    ));
+    assert!(device.buffer_backing(handle).is_ok());
     assert!(matches!(
         rdif_display::transaction::DisplayController::release_image(&mut device, image),
         Ok(Submission::Complete(()))
     ));
-    device.release_buffer(handle).unwrap();
+    release(&mut device, handle);
 }
 
-/// The buffer-release drain moved to the caller: with the host stalled the
-/// release still submits and succeeds instead of timing out and resetting
-/// the device — the OS layer waits for the drain outside the device lock.
 #[test]
-fn stalled_release_submits_without_resetting_the_device() {
+fn stalled_release_keeps_backing_until_detach_and_unref() {
     let host = Arc::new(Mutex::new(Host::default()));
-    let mut device = make_device(&host, ticking_clock);
+    let mut device = make_device(&host, frozen_clock);
     let descriptor = BufferDescriptor::Image2d {
         width: WIDTH,
         height: HEIGHT,
@@ -600,60 +634,35 @@ fn stalled_release_submits_without_resetting_the_device() {
     drop(backing);
 
     host.lock().unwrap().stall = true;
-    // The old contract reset the device here when the inline drain timed
-    // out; the submission is fire-and-forget with a driver-local
-    // completion token now, so a stalled host no longer wedges or resets
-    // on release.
-    let completion = device.release_buffer(buffer).unwrap();
-    let Completion::Pending(fence) = completion else {
-        panic!("a stalled release must report a pending fence, got {completion:?}")
-    };
-
-    // The completion proof is the caller's fence wait now: the fence has
-    // not fired under the stall, and the query succeeding proves the device
-    // was NOT reset — a lost device fails every operation fast with
-    // DeviceLost.
-    assert!(!device.fence_completed(fence.get()).unwrap());
+    // SAFETY: The resource has no CPU, context, display or BAR users.
+    unsafe {
+        device.release_buffer(render::ResourceTeardownRequest {
+            resource: buffer,
+            bar_reservation: None,
+        })
+    }
+    .unwrap();
+    assert!(device.service_retirements());
+    assert!(device.take_reclaimed_resource().is_none());
     assert!(weak.upgrade().is_some());
-}
-
-/// Wire contract (Linux `virtio_gpu_cmd_resource_unref` alignment): the unref
-/// must be submitted WITHOUT `VIRTIO_GPU_FLAG_FENCE`. The completion proof is
-/// the used-ring pop, not a host fence object: a venus-only host has no virgl
-/// fence support and parks a plain-fenced control command on its fence queue
-/// forever, so during teardown — when no later EXECBUFFER fence sweeps that
-/// queue — a fenced unref is never popped and its completion waiter wedges
-/// permanently. The driver-local token still completes through the pop, so
-/// the release observes its completion as soon as the host answers (even an
-/// error answer pops the entry and completes the token).
-#[test]
-fn resource_unref_is_unfenced_on_the_wire_and_completes_on_the_pop() {
-    let host = Arc::new(Mutex::new(Host::default()));
-    let mut device = make_device(&host, frozen_clock);
-    let buffer = device
-        .create_buffer(
-            BufferDescriptor::Image2d {
-                width: WIDTH,
-                height: HEIGHT,
-                stride: WIDTH * 4,
-                format: PixelFormat::Xrgb8888,
-            },
-            TestBacking::new(),
-        )
-        .unwrap();
-
-    let completion = device.release_buffer(buffer).unwrap();
-    let Completion::Pending(fence) = completion else {
-        panic!("release must report a pending token, got {completion:?}")
-    };
-    // The host answered the unfenced unref right away (OK_NODATA), so the
-    // pop completed the driver-local token — no host fence involved.
+    {
+        let mut host = host.lock().unwrap();
+        host.stall = false;
+        host.process_queue();
+        assert!(!host.commands.contains(&Command::RESOURCE_UNREF.0));
+    }
+    assert!(device.service_retirements());
+    assert!(weak.upgrade().is_some());
+    assert!(!device.service_retirements());
+    let owner = device.take_reclaimed_resource().unwrap();
     assert_eq!(
-        device.completion_status(completion).unwrap(),
-        render::CompletionStatus::Complete
+        owner.proof(),
+        render::ResourceReclaimProof::CommandsCompleted
     );
-    assert!(device.fence_completed(fence.get()).unwrap());
-    assert_eq!(host.lock().unwrap().unref_flags, vec![0]);
+    assert!(device.take_reclaimed_resource().is_none());
+    assert!(weak.upgrade().is_some());
+    drop(owner);
+    assert!(weak.upgrade().is_none());
 }
 
 /// Async submit semantics: `submit` returns a pending fence token, and the

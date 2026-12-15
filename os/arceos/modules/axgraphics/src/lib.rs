@@ -414,6 +414,52 @@ pub fn with_gpu<R>(access: impl FnOnce(&mut dyn RenderDevice) -> R) -> Result<R,
     result
 }
 
+/// Close a render handle and transfer its backing and BAR lease to the
+/// worker. Rejected requests keep their owners until a retry or confirmed stop.
+///
+/// # Safety
+/// The handle must be live on the default rendering device. The caller must
+/// have retired all uses and must transfer the actual reservation of any
+/// mapped blob, as required by [`RenderDevice::release_buffer`].
+pub unsafe fn retire_buffer(mut request: render::ResourceTeardownRequest) {
+    let owner = default_render().expect("a published buffer retains its graphics registration");
+    loop {
+        let mut runtime = owner.control.lock();
+        let device = &mut runtime.device;
+        let gpu = device.gpu().expect("registered render device");
+        // SAFETY: The caller owns the final use. Every retry below carries
+        // the original request, and only a rejection permits another attempt.
+        match unsafe { gpu.release_buffer(request) } {
+            Ok(()) => {
+                drop(runtime);
+                if GPU_WORK_NOTIFY.is_inited() {
+                    session::kick_worker(&owner);
+                } else {
+                    // Registration rollback can run before the task worker.
+                    while service_native_display() {
+                        GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
+                    }
+                }
+                return;
+            }
+            Err((error, rejected)) => {
+                request = rejected;
+                if !matches!(error, GpuError::Busy | GpuError::OutOfMemory) {
+                    device.request_native_display_stop();
+                    if device.try_stop_dma() {
+                        return;
+                    }
+                }
+            }
+        }
+        drop(runtime);
+        // Keep the worker available for a full queue even if this final
+        // reference was itself dropped by the completion worker.
+        service_native_display();
+        GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
+    }
+}
+
 /// Allows resource teardown while deferred device work reports an error.
 /// Callers must only complete or release resources, never start new work.
 pub fn with_gpu_for_cleanup<R>(
@@ -689,6 +735,24 @@ pub fn service_native_display() -> bool {
         if let Some(pending) = service_native_owner(&owner) {
             serviced = true;
             timer_needed |= pending;
+        }
+        // A BAR guard or imported backing can release other graphics
+        // objects. Never run its destructor under the device lock.
+        let mut runtime = owner.control.lock();
+        if let Some(gpu) = runtime.device.gpu() {
+            timer_needed |= gpu.service_retirements();
+        }
+        loop {
+            let Some(resource) = runtime
+                .device
+                .gpu()
+                .and_then(|gpu| gpu.take_reclaimed_resource())
+            else {
+                break;
+            };
+            drop(runtime);
+            drop(resource);
+            runtime = owner.control.lock();
         }
     }
     if serviced {

@@ -19,10 +19,9 @@ use crate::{
     cursor::{CURSOR_QUEUE, CursorQueue},
     wire::{
         CmdCtxCreate, CmdCtxResource, CmdGetCapset, CmdGetCapsetInfo, CmdResourceCreate3D,
-        CmdResourceCreateBlob, CmdResourceMapBlob, CmdResourceUnmapBlob, CmdSubmit3D,
-        CmdTransferHost3D, Command, Config, CtrlHeader, Features, GPU_FLAG_FENCE, MemEntry,
-        ResourceAttachBacking, ResourceCreate2D, ResourceDetachBacking, ResourceFlush,
-        ResourceUnref, RespCapsetInfo, RespDisplayInfo, RespMapInfo, SUPPORTED_FEATURES,
+        CmdResourceCreateBlob, CmdResourceMapBlob, CmdSubmit3D, CmdTransferHost3D, Command, Config,
+        CtrlHeader, Features, GPU_FLAG_FENCE, MemEntry, ResourceAttachBacking, ResourceCreate2D,
+        ResourceFlush, RespCapsetInfo, RespDisplayInfo, RespMapInfo, SUPPORTED_FEATURES,
         SetScanout, SetScanoutBlob, TransferToHost2D, VIRTIO_GPU_EVENT_DISPLAY,
     },
 };
@@ -721,9 +720,7 @@ impl<T: Transport> VirtIoGpu<T> {
     /// The device reads and writes `paddr..paddr + length` directly for as long
     /// as the resource exists, so the caller must guarantee that the range is
     /// device-accessible guest memory and stays allocated, unaliased and free of
-    /// concurrent access until the matching [`VirtIoGpu::resource_unref`]
-    /// (after a [`VirtIoGpu::resource_detach_backing`], when the caller drives
-    /// the teardown itself).
+    /// concurrent access until confirmed detach, resource retirement or reset.
     ///
     /// # Safety
     ///
@@ -843,23 +840,11 @@ impl<T: Transport> VirtIoGpu<T> {
     }
 
     #[cfg(feature = "render")]
-    pub(crate) fn detach_display_backing(&mut self, resource_id: u32) -> Result<(), Error> {
-        let token = self.enqueue_display_detach(resource_id)?;
-        self.wait_display_resource(token)
-    }
-
-    #[cfg(feature = "render")]
     pub(crate) fn enqueue_display_detach(
         &mut self,
         resource_id: u32,
     ) -> Result<crate::ControlToken, Error> {
-        self.enqueue_display_fenced(Command::RESOURCE_DETACH_BACKING, None, |header| {
-            ResourceDetachBacking {
-                header,
-                resource_id,
-                _padding: 0,
-            }
-        })
+        self.enqueue_teardown(resource_id, crate::render::TeardownStep::Detach)
     }
 
     #[cfg(feature = "render")]
@@ -873,11 +858,7 @@ impl<T: Transport> VirtIoGpu<T> {
         &mut self,
         resource_id: u32,
     ) -> Result<crate::ControlToken, Error> {
-        self.enqueue_display_fenced(Command::RESOURCE_UNREF, None, |header| ResourceUnref {
-            header,
-            resource_id,
-            _padding: 0,
-        })
+        self.enqueue_teardown(resource_id, crate::render::TeardownStep::Unref)
     }
 
     #[cfg(feature = "render")]
@@ -885,7 +866,6 @@ impl<T: Transport> VirtIoGpu<T> {
         &mut self,
         resource_id: u32,
         step: crate::render::TeardownStep,
-        completion: crate::render::ResourceTeardownCompletion,
     ) -> Result<crate::ControlToken, Error> {
         use crate::render::TeardownStep;
 
@@ -894,51 +874,11 @@ impl<T: Transport> VirtIoGpu<T> {
             TeardownStep::Detach => Command::RESOURCE_DETACH_BACKING,
             TeardownStep::Unref => Command::RESOURCE_UNREF,
         };
-        // QEMU with synchronous resource command handlers can reply without
-        // creating a renderer fence, which can stall on Venus-only hosts.
-        // Either way require this descriptor's own successful response.
-        let (header, next_wire) = match completion {
-            crate::render::ResourceTeardownCompletion::Fenced => {
-                let wire = self.wire_fence()?;
-                (CtrlHeader::with_fence(command, 0, wire), Some(wire + 1))
-            }
-            crate::render::ResourceTeardownCompletion::SynchronousResponse => {
-                (CtrlHeader::with_type(command), None)
-            }
-        };
-        let token = match step {
-            TeardownStep::Unmap => self.ctrl.enqueue_tracked(
-                &mut self.transport,
-                &CmdResourceUnmapBlob {
-                    header,
-                    resource_id,
-                    _padding: 0,
-                },
-                None,
-            ),
-            TeardownStep::Detach => self.ctrl.enqueue_tracked(
-                &mut self.transport,
-                &ResourceDetachBacking {
-                    header,
-                    resource_id,
-                    _padding: 0,
-                },
-                None,
-            ),
-            TeardownStep::Unref => self.ctrl.enqueue_tracked(
-                &mut self.transport,
-                &ResourceUnref {
-                    header,
-                    resource_id,
-                    _padding: 0,
-                },
-                None,
-            ),
-        }?;
-        if let Some(next_wire) = next_wire {
-            self.next_wire_fence = next_wire;
-        }
-        Ok(token)
+        self.enqueue_display_fenced(command, None, |header| crate::wire::ResourceRelease {
+            header,
+            resource_id,
+            _padding: 0,
+        })
     }
 
     #[cfg(feature = "render")]
@@ -958,71 +898,6 @@ impl<T: Transport> VirtIoGpu<T> {
             progress?;
             spin_loop();
         }
-    }
-
-    /// Detaches the backing memory from a resource.
-    ///
-    /// After the host processes this command it no longer reads or writes the
-    /// ranges that were attached. Fire-and-forget: the caller is responsible
-    /// for the completion proof — drain ([`VirtIoGpu::wait_idle`]) or observe
-    /// a later fenced command's fence — before releasing the memory. The
-    /// driver's teardown paths pair this command with the completion-tokened
-    /// `resource_unref` and drain explicitly; the OS layer waits on the
-    /// unref's token.
-    pub fn resource_detach_backing(&mut self, resource_id: u32) -> Result<(), Error> {
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &ResourceDetachBacking {
-                    header: CtrlHeader::with_type(Command::RESOURCE_DETACH_BACKING),
-                    resource_id,
-                    _padding: 0,
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
-    }
-
-    /// Releases a resource.
-    ///
-    /// The protocol has a single `RESOURCE_UNREF` for 2D and 3D resources, so
-    /// this is also the only way to destroy a 3D resource. Like Linux's
-    /// `virtio_gpu_cmd_resource_unref` the command carries no
-    /// `VIRTIO_GPU_FLAG_FENCE` on the wire: a conforming host answers (or
-    /// rejects) it right away, so the used entry pops without waiting for any
-    /// host-side fence object. A plain-fenced control command instead asks
-    /// the host to create a virgl fence before answering, and a venus-only
-    /// host has no virgl fence support — it parks such a command on its fence
-    /// queue forever, and during teardown, when no later EXECBUFFER fence
-    /// sweeps that queue, nothing ever pops it again (observed as a permanent
-    /// guest wedge in the unref's completion waiter).
-    ///
-    /// The submission is still fire-and-forget with a *driver-local*
-    /// completion token: the returned id is only bookkeeping for the
-    /// completion pump, which folds the locally recorded token into its
-    /// watermark when the used entry pops ([`ControlQueue::pump_completions`]
-    /// reads its own enqueue record, never the response header). The pop is
-    /// the proof that the host stopped touching the released backing: the
-    /// used ring is FIFO, so the pop of this unref implies the pop of every
-    /// earlier command (the same implicit ordering fire-and-forget submits
-    /// rely on). The guest memory previously attached to the resource may
-    /// only be freed after the OS layer observes that token outside the
-    /// device lock. Cold recovery paths inside this crate that must not
-    /// return without the proof drain explicitly via
-    /// [`VirtIoGpu::wait_idle`].
-    pub fn resource_unref(&mut self, resource_id: u32) -> Result<u64, Error> {
-        let completion = self.enqueue_legacy(
-            &ResourceUnref {
-                header: CtrlHeader::with_type(Command::RESOURCE_UNREF),
-                resource_id,
-                _padding: 0,
-            },
-            None,
-            None,
-        )?;
-        self.ctrl_notify();
-        Ok(completion)
     }
 
     /// Issues a local ticket only after acceptance. Commands with a wire
@@ -1387,30 +1262,6 @@ impl<T: Transport> VirtIoGpu<T> {
         Ok(resp.map_info & MAP_CACHE_MASK)
     }
 
-    /// Unmaps a blob resource from the shared-memory window. Fire-and-forget
-    /// (Linux `virtio_gpu_cmd_resource_unmap_blob` waits, but the host may
-    /// suspend the unmap until its renderer releases the resource — a
-    /// teardown race that is normal at client exit — so waiting would stall
-    /// teardown behind the renderer for up to the bounded-wait timeout).
-    /// The completion pump logs device rejections.
-    pub fn unmap_blob(&mut self, resource_id: u32) -> Result<(), Error> {
-        if !self.has_resource_blob || self.hostmem.is_none() {
-            return Err(Error::Unsupported);
-        }
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &CmdResourceUnmapBlob {
-                    header: CtrlHeader::with_type(Command::RESOURCE_UNMAP_BLOB),
-                    resource_id,
-                    _padding: 0,
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
-    }
-
     /// Creates a blob resource such as host-visible memory or a dma-buf.
     /// Fire-and-forget (Linux `virtio_gpu_cmd_resource_create_blob` doesn't
     /// wait). Device errors are logged, not returned.
@@ -1435,7 +1286,7 @@ impl<T: Transport> VirtIoGpu<T> {
     /// guest memory at the addresses in the entries. The caller must guarantee
     /// that every range is valid device-accessible memory and stays allocated
     /// and free of concurrent access for as long as the blob resource exists,
-    /// that is until the matching [`VirtIoGpu::resource_unref`]. The ranges
+    /// until confirmed resource retirement or reset. The ranges
     /// must also cover `size` bytes in total: a blob larger than its backing
     /// would let the device reach past the end of the provided ranges.
     /// `HOST3D` blobs must pass no entries at all.

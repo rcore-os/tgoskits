@@ -5,7 +5,10 @@ use core::num::NonZeroU64;
 
 use virtio_drivers::transport::Transport;
 
-use super::{Resource, ResourceKind, VirtIoGpuDevice, map_error, scanout_format};
+use super::{
+    ReclaimedResource, Resource, ResourceKind, ResourceTeardownRequest, VirtIoGpuDevice, map_error,
+    scanout_format,
+};
 use crate::{
     Error, GpuBox, ResourceCreate3d, ResourceCreateBlob,
     render::{
@@ -127,61 +130,27 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
             .ok_or(GpuError::InvalidHandle)
     }
 
-    fn release_buffer(&mut self, buffer: BufferHandle) -> Result<Completion, GpuError> {
-        self.ensure_ready()?;
-        let key = buffer.id().get();
-        let id = self.resource_id(buffer)?;
-        if self.resource_is_held(buffer) {
-            return Err(GpuError::Busy);
+    unsafe fn release_buffer(
+        &mut self,
+        request: ResourceTeardownRequest,
+    ) -> Result<(), (GpuError, ResourceTeardownRequest)> {
+        // SAFETY: The caller transferred all outstanding owners. Fenced
+        // responses make no additional assumptions about the renderer.
+        unsafe { self.begin_resource_teardown(request) }
+    }
+
+    fn service_retirements(&mut self) -> bool {
+        if self.teardowns.is_empty() {
+            return false;
         }
-        if self.transactions.is_some() && matches!(self.resources[&key].kind, ResourceKind::TwoD(_))
-        {
-            if self.resources[&key].attached {
-                let result = self.raw.detach_display_backing(id);
-                self.confirm_display_resource(result)?;
-                self.resources.get_mut(&key).unwrap().attached = false;
-            }
-            let result = self.raw.unref_display_resource(id);
-            self.confirm_display_resource(result)?;
-            self.resources.remove(&key);
-            return Ok(Completion::Complete);
+        if self.transactions.is_none() && self.service_resource_teardowns().is_err() {
+            return true;
         }
-        if self.resources[&key].attached {
-            match self.raw.resource_detach_backing(id) {
-                Ok(()) => {}
-                // The host is draining but the queue is momentarily exhausted;
-                // nothing was sent, so the caller can retry the release.
-                Err(Error::QueueBusy) => return Err(GpuError::Busy),
-                Err(_) => {
-                    // Without a confirmed detach the host may still DMA backing.
-                    self.mark_lost();
-                    return Err(GpuError::DeviceLost);
-                }
-            }
-            self.resources.get_mut(&key).unwrap().attached = false;
-        }
-        // The UNREF submission carries its own completion proof: the caller
-        // observes the returned token outside the device lock before freeing
-        // the backing (the used ring is FIFO, so the unref's pop implies
-        // every earlier command's pop too; the command is unfenced on the
-        // wire like Linux's `virtio_gpu_cmd_resource_unref`, so a host that
-        // merely answers it — even with an error — still pops it). A
-        // submission failure is ambiguous — reset stops all DMA before the
-        // caller can release the backing.
-        match self.raw.resource_unref(id) {
-            Ok(fence) => {
-                // The fence counter starts at 1 and only increases, so the
-                // token always fits the NonZeroU64 the completion carries.
-                let fence = NonZeroU64::new(fence).expect("fence ids start at 1 and only increase");
-                self.resources.remove(&key);
-                Ok(Completion::Pending(fence))
-            }
-            Err(Error::QueueBusy) => Err(GpuError::Busy),
-            Err(_) => {
-                self.mark_lost();
-                Err(GpuError::DeviceLost)
-            }
-        }
+        self.resource_teardown_deadline_ns().is_some()
+    }
+
+    fn take_reclaimed_resource(&mut self) -> Option<ReclaimedResource> {
+        self.reclaim_one()
     }
 
     fn completion_status(&mut self, completion: Completion) -> Result<CompletionStatus, GpuError> {
@@ -587,12 +556,6 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         self.ensure_ready()?;
         let resource_id = self.resource_id(resource)?;
         self.raw.map_blob(resource_id, offset).map_err(map_error)
-    }
-
-    fn unmap_blob(&mut self, resource: BufferHandle) -> Result<(), GpuError> {
-        self.ensure_ready()?;
-        let resource_id = self.resource_id(resource)?;
-        self.raw.unmap_blob(resource_id).map_err(map_error)
     }
 
     fn host_memory_region(&self) -> Option<HostMemoryRegion> {

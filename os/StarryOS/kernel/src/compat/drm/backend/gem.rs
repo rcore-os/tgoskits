@@ -2,7 +2,7 @@
 // Copyright 2026 The TGOSKits contributors.
 //! GEM objects whose actual storage is owned by the registered RDIF GPU.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{ffi::c_void, mem::size_of, num::NonZeroUsize, ptr};
 
 use ax_graphics::{
@@ -149,11 +149,11 @@ impl ObjectState {
 impl Drop for ObjectState {
     fn drop(&mut self) {
         if let Some(resource) = self.resource.take() {
-            if self.host_mapping.is_some() {
-                super::host_blob::unmap_before_release(resource);
-            }
-            // Keep every backing owner and BAR slot live until completion.
-            release_resource(resource);
+            let guard = self
+                .host_mapping
+                .take()
+                .map(|mapping| mapping.into_reservation());
+            retire(resource, guard);
         }
     }
 }
@@ -1248,49 +1248,17 @@ impl Drop for BoxedPrivate {
 }
 
 pub(crate) fn release_resource(resource: BufferHandle) {
-    let mut last_retry_error = None;
-    loop {
-        let result = ax_graphics::with_gpu_for_cleanup(|gpu| gpu.release_buffer(resource));
-        // Cleanup may drain completions without leaving another device IRQ.
-        super::fence::on_gpu_completion();
-        match result {
-            Ok(Ok(Completion::Complete)) => return,
-            Ok(Ok(completion @ Completion::Pending(_))) => loop {
-                let result =
-                    ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT);
-                super::fence::on_gpu_completion();
-                match result {
-                    Ok(()) | Err(GpuError::DeviceLost) => return,
-                    Err(GpuError::TimedOut) => continue,
-                    Err(error) => {
-                        if last_retry_error != Some(error) {
-                            log::debug!("retrying GPU GEM release wait after {error}");
-                            last_retry_error = Some(error);
-                        }
-                        if drm_kapi::task_runtime::sleep_ns(1_000_000).is_err() {
-                            drm_kapi::task_runtime::yield_now();
-                        }
-                    }
-                }
-            },
-            Ok(Err(GpuError::Busy)) => {
-                // Each attached file context owns a GEM ref; final GEM release
-                // therefore occurs only after its contexts detached the
-                // resource. Busy here is a transient queue/backpressure
-                // condition, so service RDIF progress and retry instead of
-                // dropping the last backing owner.
-            }
-            Ok(Err(GpuError::DeviceLost)) | Err(GpuError::DeviceLost) => return,
-            Ok(Err(error)) | Err(error) => {
-                if last_retry_error != Some(error) {
-                    log::debug!("retrying GPU GEM release after {error}");
-                    last_retry_error = Some(error);
-                }
-            }
-        }
-        if drm_kapi::task_runtime::sleep_ns(1_000_000).is_err() {
-            drm_kapi::task_runtime::yield_now();
-        }
+    retire(resource, None);
+}
+
+pub(super) fn retire(resource: BufferHandle, bar_reservation: Option<Box<dyn Send>>) {
+    // SAFETY: The final GEM/framebuffer reference or creation rollback owns
+    // this handle exclusively. A mapped blob transfers its original BAR slot.
+    unsafe {
+        ax_graphics::retire_buffer(ax_graphics::render::ResourceTeardownRequest {
+            resource,
+            bar_reservation,
+        });
     }
 }
 

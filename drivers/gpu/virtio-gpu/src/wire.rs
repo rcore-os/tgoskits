@@ -88,11 +88,13 @@ impl Command {
     // 2D and display commands.
     pub(crate) const GET_DISPLAY_INFO: Command = Command(0x100);
     pub(crate) const RESOURCE_CREATE_2D: Command = Command(0x101);
+    #[cfg(feature = "render")]
     pub(crate) const RESOURCE_UNREF: Command = Command(0x102);
     pub(crate) const SET_SCANOUT: Command = Command(0x103);
     pub(crate) const RESOURCE_FLUSH: Command = Command(0x104);
     pub(crate) const TRANSFER_TO_HOST_2D: Command = Command(0x105);
     pub(crate) const RESOURCE_ATTACH_BACKING: Command = Command(0x106);
+    #[cfg(feature = "render")]
     pub(crate) const RESOURCE_DETACH_BACKING: Command = Command(0x107);
     pub(crate) const GET_CAPSET_INFO: Command = Command(0x108);
     pub(crate) const GET_CAPSET: Command = Command(0x109);
@@ -109,6 +111,7 @@ impl Command {
     pub(crate) const TRANSFER_FROM_HOST_3D: Command = Command(0x0206);
     pub(crate) const SUBMIT_3D: Command = Command(0x0207);
     pub(crate) const RESOURCE_MAP_BLOB: Command = Command(0x0208);
+    #[cfg(feature = "render")]
     pub(crate) const RESOURCE_UNMAP_BLOB: Command = Command(0x0209);
 
     // Success responses used by this driver.
@@ -302,19 +305,11 @@ pub(crate) struct ResourceAttachBacking {
     pub(crate) nr_entries: u32,
 }
 
-/// `VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING`.
+/// UNMAP_BLOB, DETACH_BACKING and UNREF share this layout.
+#[cfg(feature = "render")]
 #[repr(C)]
 #[derive(Debug, Immutable, IntoBytes, KnownLayout)]
-pub(crate) struct ResourceDetachBacking {
-    pub(crate) header: CtrlHeader,
-    pub(crate) resource_id: u32,
-    pub(crate) _padding: u32,
-}
-
-/// `VIRTIO_GPU_CMD_RESOURCE_UNREF`.
-#[repr(C)]
-#[derive(Debug, Immutable, IntoBytes, KnownLayout)]
-pub(crate) struct ResourceUnref {
+pub(crate) struct ResourceRelease {
     pub(crate) header: CtrlHeader,
     pub(crate) resource_id: u32,
     pub(crate) _padding: u32,
@@ -498,15 +493,6 @@ pub(crate) struct CmdResourceMapBlob {
     pub(crate) offset: u64,
 }
 
-/// `VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB`.
-#[repr(C)]
-#[derive(Debug, Immutable, IntoBytes, KnownLayout)]
-pub(crate) struct CmdResourceUnmapBlob {
-    pub(crate) header: CtrlHeader,
-    pub(crate) resource_id: u32,
-    pub(crate) _padding: u32,
-}
-
 /// `VIRTIO_GPU_RESP_OK_MAP_INFO`.
 ///
 /// `map_info` reports how the host mapped the blob into the shared memory
@@ -526,7 +512,8 @@ const _: () = {
     assert!(core::mem::size_of::<CtrlHeader>() == 24);
     assert!(core::mem::size_of::<SetScanoutBlob>() == 96);
     assert!(core::mem::size_of::<CmdResourceMapBlob>() == 40);
-    assert!(core::mem::size_of::<CmdResourceUnmapBlob>() == 32);
+    #[cfg(feature = "render")]
+    assert!(core::mem::size_of::<ResourceRelease>() == 32);
     assert!(core::mem::size_of::<RespMapInfo>() == 32);
     assert!(core::mem::size_of::<CmdResourceCreateBlob>() == 56);
 };

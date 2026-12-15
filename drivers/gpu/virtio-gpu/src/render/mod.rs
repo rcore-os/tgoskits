@@ -11,8 +11,7 @@ use core::{num::NonZeroU64, ops::Range};
 
 pub(crate) use device::TeardownStep;
 pub use device::{
-    ReclaimedResource, ResourceReclaimProof, ResourceTeardownCompletion, ResourceTeardownId,
-    ResourceTeardownRequest, ResourceTeardownStatus, VirtIoGpuDevice,
+    ReclaimedResource, ResourceReclaimProof, ResourceTeardownRequest, VirtIoGpuDevice,
 };
 pub use dma_api::{DeviceDma, DmaAddr, DmaDomainId, DmaMapping, DmaSegment};
 pub use rdif_base::DriverGeneric;
@@ -187,7 +186,7 @@ impl ContextHandle {
 /// [`VirtGpuRender::fence_completed`].
 ///
 /// The token is the completion proof for fenced fire-and-forget submissions
-/// (`submit`, `transfer_from_host`, `release_buffer`): dropping it without
+/// (`submit`, `transfer_from_host`): dropping it without
 /// observing it releases the caller's share of the ordering proof, so the
 /// compiler flags every discard — silence it with `let _ =` only where the
 /// direction is intentionally fire-and-forget.
@@ -349,7 +348,7 @@ pub trait RenderDevice: DriverGeneric {
     fn capabilities(&self) -> GpuCapabilities;
 
     /// On failure the device must not retain `backing` or publish a resource.
-    /// A successful resource retains its backing until `release_buffer` has
+    /// A successful resource retains its backing until the retirement worker has
     /// confirmed it is no longer referenced by hardware, contexts or scanout.
     fn create_buffer(
         &mut self,
@@ -361,13 +360,24 @@ pub trait RenderDevice: DriverGeneric {
     /// Host-only resources return `None`; unknown handles return an error.
     fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<Arc<dyn Backing>>, GpuError>;
 
-    /// Fails with `Busy` while context, scanout or in-flight work still uses
-    /// the buffer; its backing remains owned by the device in that case.
-    /// On success the submission is fire-and-forget and carries a fence; the
-    /// returned completion is the caller's proof that the host stopped
-    /// touching the backing — observe it (outside the device lock) before
-    /// freeing the backing memory.
-    fn release_buffer(&mut self, buffer: BufferHandle) -> Result<Completion, GpuError>;
+    /// Transfer the resource and any BAR slot to the device worker. Rejection
+    /// returns the unmodified request for retry. Acceptance closes the handle.
+    ///
+    /// # Safety
+    /// End all render, context, CPU and display uses first. If a blob has a
+    /// host mapping, pass its exact reservation and never reuse that slot
+    /// before the returned ownership is reclaimed or device stop is confirmed.
+    unsafe fn release_buffer(
+        &mut self,
+        request: ResourceTeardownRequest,
+    ) -> Result<(), (GpuError, ResourceTeardownRequest)>;
+
+    /// Advance retirements without blocking. The display service already
+    /// advances these jobs when transactional display is active.
+    fn service_retirements(&mut self) -> bool;
+
+    /// Return a completed owner once. Drop it outside the device lock.
+    fn take_reclaimed_resource(&mut self) -> Option<ReclaimedResource>;
 
     /// Reports whether a fenced submission is complete. Like
     /// [`VirtGpuRender::fence_completed`], implementations advance their
@@ -568,11 +578,6 @@ pub trait VirtGpuRender {
     /// adapter resolved a shared-memory region.
     fn map_blob(&mut self, resource: BufferHandle, offset: u64) -> Result<u32, GpuError> {
         let _ = (resource, offset);
-        Err(GpuError::Unsupported)
-    }
-    /// Unmaps a blob resource previously mapped by [`VirtGpuRender::map_blob`].
-    fn unmap_blob(&mut self, resource: BufferHandle) -> Result<(), GpuError> {
-        let _ = resource;
         Err(GpuError::Unsupported)
     }
     /// The shared-memory window backing mappable blob resources, if the bus
