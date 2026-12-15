@@ -278,17 +278,8 @@ unsafe fn release_handle(id: u32, object: NonNull<DrmGemObject>, file_priv: *mut
         unsafe { close(obj, file_priv) };
     }
 
-    // SAFETY: `file_priv` owns `prime`; `prime.lock` is taken before the PRIME handle table is edited.
-    unsafe { mutex_lock(core::ptr::addr_of_mut!((*file_priv).prime.lock)) };
-    // SAFETY: `prime.lock` on `file_priv` is held from the call above, which the PRIME table requires; `id` is the detached handle number.
-    unsafe {
-        crate::drm_prime_upstream::drm_prime_remove_buf_handle(
-            core::ptr::addr_of_mut!((*file_priv).prime),
-            id,
-        )
-    };
-    // SAFETY: Releases the `prime.lock` taken above on the same `file_priv`, so the lock is not leaked on this path.
-    unsafe { mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock)) };
+    // SAFETY: The caller pins the file while the cache detaches its reference.
+    unsafe { (*file_priv).prime.remove(id) };
 
     // SAFETY: `obj` is live through its handle reference, and `vma_node` is its embedded node; revoking drops this file's mmap permission for it.
     unsafe { drm_vma_node_revoke(core::ptr::addr_of_mut!((*obj).vma_node), file_priv) };
@@ -1533,38 +1524,16 @@ mod tests {
             assert!(!dmabuf.is_null());
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 3);
 
-            mutex_lock(core::ptr::addr_of_mut!((*file_priv).prime.lock));
-            assert_eq!(
-                crate::drm_prime_upstream::drm_prime_add_buf_handle(
-                    core::ptr::addr_of_mut!((*file_priv).prime),
-                    dmabuf,
-                    handle
-                ),
-                0
-            );
-            mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock));
+            let cache = &(*file_priv).prime;
+            cache.with_locked(|entries| {
+                entries.reserve().unwrap();
+                entries.insert(handle, NonNull::new(dmabuf).unwrap());
+                assert_eq!(entries.buffer(handle).unwrap().as_ptr(), dmabuf);
+            });
 
-            // Verify lookup finds it
-            mutex_lock(core::ptr::addr_of_mut!((*file_priv).prime.lock));
-            let found = crate::drm_prime_upstream::drm_prime_lookup_buf_by_handle(
-                core::ptr::addr_of_mut!((*file_priv).prime),
-                handle,
-            );
-            mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock));
-            assert_eq!(found, dmabuf,);
-
-            // Delete handle: triggers release_handle -> drm_prime_remove_buf_handle -> dma_buf_put
             assert_eq!(drm_gem_handle_delete(file_priv, handle), 0);
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 2);
-
-            // Prime handle is gone
-            mutex_lock(core::ptr::addr_of_mut!((*file_priv).prime.lock));
-            let found = crate::drm_prime_upstream::drm_prime_lookup_buf_by_handle(
-                core::ptr::addr_of_mut!((*file_priv).prime),
-                handle,
-            );
-            mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock));
-            assert!(found.is_null());
+            assert!(cache.with_locked(|entries| entries.buffer(handle).is_none()));
 
             // The exported file still owns one reference, so handle removal
             // must not release the exporter or its retained GEM reference.

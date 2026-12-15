@@ -14,7 +14,7 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_auth_types::DrmMaster, drm_device_types::DrmDevice, drm_prime_types::DrmPrimeFilePrivate,
+    drm_auth_types::DrmMaster, drm_device_types::DrmDevice, prime_cache::PrimeCache,
     uapi_drm_types::DrmEvent,
 };
 
@@ -73,7 +73,7 @@ pub struct DrmFile {
     pub event_list: ListHead,
     pub event_space: i32,
     pub event_read_lock: Mutex,
-    pub prime: DrmPrimeFilePrivate,
+    pub(crate) prime: PrimeCache,
     pub client_name: ClientName,
 }
 

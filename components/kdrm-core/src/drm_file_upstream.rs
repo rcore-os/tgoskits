@@ -39,7 +39,6 @@ use crate::{
     drm_file_types::{DrmFile, DrmMemoryStats, DrmMinor, DrmPendingEvent},
     drm_gem_types::{DRM_GEM_OBJECT_ACTIVE, DRM_GEM_OBJECT_PURGEABLE, DRM_GEM_OBJECT_RESIDENT},
     drm_mode_object_upstream::DRIVER_MODESET,
-    drm_prime_upstream::{drm_prime_destroy_file_private, drm_prime_init_file_private},
     drm_print_types::DrmPrinter,
     uapi_drm_types::DrmEvent,
 };
@@ -108,8 +107,6 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
             (*file_priv).syncobj_handles = Some(Default::default());
         }
 
-        drm_prime_init_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
-
         if let Some(driver) = (*dev).driver.as_ref()
             && let Some(open_cb) = driver.open
         {
@@ -117,7 +114,6 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
             if ret < 0 {
                 drop((*file_priv).syncobj_handles.take());
                 crate::drm_gem_upstream::release_handles(file_priv);
-                drm_prime_destroy_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
                 drop(Box::from_raw(file_priv));
                 return core::ptr::null_mut();
             }
@@ -199,8 +195,6 @@ pub unsafe extern "C" fn drm_file_free(file_priv: *mut DrmFile) {
         {
             postclose(dev, file_priv);
         }
-
-        drm_prime_destroy_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
 
         drop(Box::from_raw(file_priv));
     }

@@ -56,7 +56,6 @@ pub mod drm_modes_types;
 pub mod drm_modeset_helper_vtables_types;
 pub mod drm_modeset_lock_types;
 pub mod drm_plane_types;
-pub mod drm_prime_types;
 pub mod drm_print_types;
 pub mod drm_property_types;
 pub mod drm_rect_types;
@@ -69,6 +68,7 @@ pub mod hdmi_types;
 pub mod iosys_map_types;
 pub mod kernel_placeholder_types;
 pub mod kmsg_dump_types;
+mod prime_cache;
 pub(crate) use linux_drm_uapi::{uapi_drm_consts, uapi_drm_mode_types, uapi_drm_types};
 
 pub mod drm_atomic_helper_upstream;

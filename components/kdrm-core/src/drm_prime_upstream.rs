@@ -3,22 +3,24 @@
 //! Port of Linux `drivers/gpu/drm/drm_prime.c`.
 //!
 //! PRIME buffer sharing between devices: handle <-> dma-buf / fd conversions,
-//! prime lookup trees, import and export.
+//! per-file identity, import and export.
 
-use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use core::{
+    ffi::{c_char, c_int, c_uint, c_ulong, c_void},
+    ptr::NonNull,
+};
 
 use drm_kapi::{
     config::{EINVAL, ENOMEM, EOVERFLOW, GFP_KERNEL, PAGE_SHIFT, PAGE_SIZE, is_err},
     kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
     memory::{kfree, kmalloc},
-    mutex::{mutex_init, mutex_lock, mutex_unlock},
-    rbtree::{rb_erase, rb_insert_color, rb_link_node},
+    mutex::{mutex_lock, mutex_unlock},
     scatterlist::{
         sg_alloc_table_from_pages_segment, sg_dma_address, sg_dma_len, sg_free_table, sg_next,
         sg_page,
     },
     shmem::{pfn_to_page, try_page_to_phys},
-    types::{File, ListHead, Page, RbNode, SgTable, Spinlock},
+    types::{File, ListHead, Page, SgTable, Spinlock},
 };
 
 use crate::{
@@ -30,7 +32,6 @@ use crate::{
     },
     drm_file_types::DrmFile,
     drm_gem_types::DrmGemObject,
-    drm_prime_types::DrmPrimeFilePrivate,
     iosys_map_types::IosysMap,
     uapi_drm_types::DrmPrimeHandle,
 };
@@ -123,14 +124,6 @@ pub static DRM_GEM_PRIME_DMABUF_OPS: DmaBufOps = DmaBufOps {
     vunmap: Some(drm_gem_dmabuf_vunmap),
 };
 
-#[repr(C)]
-struct DrmPrimeMember {
-    dma_buf: *mut DmaBuf,
-    handle: u32,
-    rb_buf: RbNode,
-    rb_handle: RbNode,
-}
-
 // upstream: include/linux/dma-buf.h get_dma_buf()
 #[inline]
 /// # Safety
@@ -140,286 +133,6 @@ pub unsafe fn get_dma_buf(dmabuf: *mut DmaBuf) {
     // SAFETY: Forwarding `dmabuf` to `crate::drm_dma_buf_upstream::get_dma_buf`. If non-null,
     // caller holds an existing file reference and this call increments its reference count.
     unsafe { crate::drm_dma_buf_upstream::get_dma_buf(dmabuf) };
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_init_file_private()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `prime_fpriv` is non-null, it must point to exclusively owned, properly aligned, writable
-/// memory for `DrmPrimeFilePrivate` that is not yet published to other threads.
-pub unsafe extern "C" fn drm_prime_init_file_private(prime_fpriv: *mut DrmPrimeFilePrivate) {
-    if prime_fpriv.is_null() {
-        return;
-    }
-    // SAFETY: `prime_fpriv` is non-null and exclusively owned. Initializing `lock` mutex and
-    // setting root pointers of `dmabufs` and `handles` RB trees to null creates an empty, valid state.
-    unsafe {
-        mutex_init(core::ptr::addr_of_mut!((*prime_fpriv).lock));
-        (*prime_fpriv).dmabufs.node = core::ptr::null_mut();
-        (*prime_fpriv).handles.node = core::ptr::null_mut();
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_destroy_file_private()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `prime_fpriv` is non-null, it must point to an initialized `DrmPrimeFilePrivate`. The caller
-/// must not already hold `prime_fpriv.lock`, and no concurrent thread may access this file's tables.
-pub unsafe extern "C" fn drm_prime_destroy_file_private(prime_fpriv: *mut DrmPrimeFilePrivate) {
-    if prime_fpriv.is_null() {
-        return;
-    }
-    // SAFETY: `prime_fpriv` is non-null and points to an initialized `DrmPrimeFilePrivate`.
-    // Acquiring `lock` serializes cleanup. Traversing `handles` tree, unlinking each node from
-    // both trees, releasing its `dma_buf` reference, and freeing each `DrmPrimeMember` drains
-    // all registered members without leaks.
-    unsafe {
-        mutex_lock(core::ptr::addr_of_mut!((*prime_fpriv).lock));
-        while !(*prime_fpriv).handles.node.is_null() {
-            let node = (*prime_fpriv).handles.node;
-            let member = node
-                .cast::<u8>()
-                .wrapping_sub(core::mem::offset_of!(DrmPrimeMember, rb_handle))
-                .cast::<DrmPrimeMember>();
-            rb_erase(
-                core::ptr::addr_of_mut!((*member).rb_handle),
-                core::ptr::addr_of_mut!((*prime_fpriv).handles),
-            );
-            rb_erase(
-                core::ptr::addr_of_mut!((*member).rb_buf),
-                core::ptr::addr_of_mut!((*prime_fpriv).dmabufs),
-            );
-            dma_buf_put((*member).dma_buf);
-            kfree(member);
-        }
-        mutex_unlock(core::ptr::addr_of_mut!((*prime_fpriv).lock));
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_add_buf_handle()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `prime_fpriv` must point to an initialized `DrmPrimeFilePrivate` whose `lock` mutex is held by
-/// the caller. `dma_buf` must be a valid, live `DmaBuf` with a caller-owned reference. The handle
-/// must not already exist in `prime_fpriv`.
-pub unsafe extern "C" fn drm_prime_add_buf_handle(
-    prime_fpriv: *mut DrmPrimeFilePrivate,
-    dma_buf: *mut DmaBuf,
-    handle: u32,
-) -> i32 {
-    if prime_fpriv.is_null() || dma_buf.is_null() {
-        return -EINVAL;
-    }
-    let member =
-        kmalloc(core::mem::size_of::<DrmPrimeMember>(), GFP_KERNEL).cast::<DrmPrimeMember>();
-    if member.is_null() {
-        return -ENOMEM;
-    }
-    // SAFETY: `member` points to `size_of::<DrmPrimeMember>()` bytes allocated by `kmalloc`,
-    // which was checked non-null. Initializing fields, taking an additional reference on `dma_buf`,
-    // and inserting `rb_buf` and `rb_handle` into `prime_fpriv`'s RB trees is safe because
-    // the caller holds `prime_fpriv.lock` and owns `dma_buf`.
-    unsafe {
-        member.write(DrmPrimeMember {
-            dma_buf,
-            handle,
-            rb_buf: core::mem::zeroed(),
-            rb_handle: core::mem::zeroed(),
-        });
-        get_dma_buf(dma_buf);
-
-        // Insert into dmabufs tree
-        let mut parent: *mut RbNode = core::ptr::null_mut();
-        let mut link = core::ptr::addr_of_mut!((*prime_fpriv).dmabufs.node);
-        while !(*link).is_null() {
-            parent = *link;
-            let existing = parent
-                .cast::<u8>()
-                .wrapping_sub(core::mem::offset_of!(DrmPrimeMember, rb_buf))
-                .cast::<DrmPrimeMember>();
-            if (dma_buf as usize) < ((*existing).dma_buf as usize) {
-                link = core::ptr::addr_of_mut!((*parent).left);
-            } else {
-                link = core::ptr::addr_of_mut!((*parent).right);
-            }
-        }
-        rb_link_node(core::ptr::addr_of_mut!((*member).rb_buf), parent, link);
-        rb_insert_color(
-            core::ptr::addr_of_mut!((*member).rb_buf),
-            core::ptr::addr_of_mut!((*prime_fpriv).dmabufs),
-        );
-
-        // Insert into handles tree
-        parent = core::ptr::null_mut();
-        link = core::ptr::addr_of_mut!((*prime_fpriv).handles.node);
-        while !(*link).is_null() {
-            parent = *link;
-            let existing = parent
-                .cast::<u8>()
-                .wrapping_sub(core::mem::offset_of!(DrmPrimeMember, rb_handle))
-                .cast::<DrmPrimeMember>();
-            if handle < (*existing).handle {
-                link = core::ptr::addr_of_mut!((*parent).left);
-            } else {
-                link = core::ptr::addr_of_mut!((*parent).right);
-            }
-        }
-        rb_link_node(core::ptr::addr_of_mut!((*member).rb_handle), parent, link);
-        rb_insert_color(
-            core::ptr::addr_of_mut!((*member).rb_handle),
-            core::ptr::addr_of_mut!((*prime_fpriv).handles),
-        );
-
-        0
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_lookup_buf_by_handle()
-/// Lookup an exported DMA-BUF by its PRIME handle in the per-file table.
-///
-/// # Safety
-/// `prime_fpriv` must point to an initialized per-file `DrmPrimeFilePrivate`. The caller
-/// must hold its mutex lock to serialize `handles` tree traversal.
-pub(crate) unsafe fn drm_prime_lookup_buf_by_handle(
-    prime_fpriv: *mut DrmPrimeFilePrivate,
-    handle: u32,
-) -> *mut DmaBuf {
-    let mut node = unsafe {
-        // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-        (*prime_fpriv).handles.node
-    };
-    while !node.is_null() {
-        let member = node
-            .cast::<u8>()
-            .wrapping_sub(core::mem::offset_of!(DrmPrimeMember, rb_handle))
-            .cast::<DrmPrimeMember>();
-        if handle
-            < unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*member).handle
-            }
-        {
-            node = unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*node).left
-            };
-        } else if handle
-            > unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*member).handle
-            }
-        {
-            node = unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*node).right
-            };
-        } else {
-            return unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*member).dma_buf
-            };
-        }
-    }
-    core::ptr::null_mut()
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_lookup_buf_handle()
-/// Lookup a handle registered for `dma_buf` in the per-file table.
-///
-/// # Safety
-/// `prime_fpriv` must point to an initialized `DrmPrimeFilePrivate` whose `lock` mutex is held
-/// by the caller to serialize `dmabufs` tree traversal. If `handle` is non-null, it must point
-/// to writable `u32` memory for storing the retrieved handle.
-unsafe fn drm_prime_lookup_buf_handle(
-    prime_fpriv: *mut DrmPrimeFilePrivate,
-    dma_buf: *mut DmaBuf,
-    handle: *mut u32,
-) -> i32 {
-    let mut node = unsafe {
-        // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-        (*prime_fpriv).dmabufs.node
-    };
-    while !node.is_null() {
-        let member = node
-            .cast::<u8>()
-            .wrapping_sub(core::mem::offset_of!(DrmPrimeMember, rb_buf))
-            .cast::<DrmPrimeMember>();
-        if (dma_buf as usize)
-            < (unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*member).dma_buf
-            } as usize)
-        {
-            node = unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*node).left
-            };
-        } else if (dma_buf as usize)
-            > (unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*member).dma_buf
-            } as usize)
-        {
-            node = unsafe {
-                // SAFETY: The caller holds `prime_fpriv`'s handle-table lock while traversing its RB nodes, and each matching DMA-BUF entry owns a reference.
-                (*node).right
-            };
-        } else {
-            if !handle.is_null() {
-                // SAFETY: Matching member found. `handle` is non-null and caller guarantees writable `u32`.
-                unsafe {
-                    *handle = (*member).handle;
-                }
-            }
-            return 0;
-        }
-    }
-    -ENOENT
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_remove_buf_handle()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `prime_fpriv` is non-null, it must point to an initialized `DrmPrimeFilePrivate` whose
-/// mutex the caller holds. Calling this consumes the matching `DrmPrimeMember` and puts its
-/// associated `DmaBuf` reference.
-pub unsafe extern "C" fn drm_prime_remove_buf_handle(
-    prime_fpriv: *mut DrmPrimeFilePrivate,
-    handle: u32,
-) {
-    if prime_fpriv.is_null() {
-        return;
-    }
-    // SAFETY: `prime_fpriv` is non-null and caller holds its mutex lock. Traversing `handles`
-    // tree by pointer arithmetic to `DrmPrimeMember`, erasing from both `handles` and `dmabufs`
-    // trees via `rb_erase`, putting `member.dma_buf` reference, and deallocating `member` via
-    // `kfree` safely removes the handle without racing.
-    unsafe {
-        let mut node = (*prime_fpriv).handles.node;
-        while !node.is_null() {
-            let member = node
-                .cast::<u8>()
-                .wrapping_sub(core::mem::offset_of!(DrmPrimeMember, rb_handle))
-                .cast::<DrmPrimeMember>();
-            if handle < (*member).handle {
-                node = (*node).left;
-            } else if handle > (*member).handle {
-                node = (*node).right;
-            } else {
-                rb_erase(
-                    core::ptr::addr_of_mut!((*member).rb_handle),
-                    core::ptr::addr_of_mut!((*prime_fpriv).handles),
-                );
-                rb_erase(
-                    core::ptr::addr_of_mut!((*member).rb_buf),
-                    core::ptr::addr_of_mut!((*prime_fpriv).dmabufs),
-                );
-                dma_buf_put((*member).dma_buf);
-                kfree(member);
-                break;
-            }
-        }
-    }
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_export()
@@ -494,129 +207,66 @@ pub unsafe extern "C" fn drm_gem_prime_fd_to_handle(
     prime_fd: i32,
     handle: *mut u32,
 ) -> i32 {
-    let dmabuf = unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        dma_buf_get(prime_fd)
-    };
-    if (dmabuf as isize) < 0 && (dmabuf as isize) > -4096 {
-        return dmabuf as isize as i32;
+    // SAFETY: The fd lookup acquires a file reference, released after unlocking.
+    let buffer = unsafe { dma_buf_get(prime_fd) };
+    if is_err(buffer) {
+        return buffer as isize as i32;
     }
-    unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        mutex_lock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
+    let Some(buffer) = NonNull::new(buffer) else {
+        return -EINVAL;
     };
-    let mut ret = unsafe {
-        drm_prime_lookup_buf_handle(core::ptr::addr_of_mut!((*file_priv).prime), dmabuf, handle)
-    };
-    if ret == 0 {
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-        };
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            dma_buf_put(dmabuf)
-        };
-        return 0;
-    }
-    unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        mutex_lock(core::ptr::addr_of_mut!((*dev).object_name_lock))
-    };
-    let obj = if let Some(driver) = unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        (*dev).driver.as_ref()
-    } {
-        if let Some(import) = driver.gem_prime_import {
-            unsafe {
-                // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-                import(dev, dmabuf.cast())
+    // SAFETY: The caller pins the file and its device. The PRIME mutex
+    // serializes imports of the same buffer until the new handle is visible.
+    let result = unsafe {
+        (*file_priv).prime.with_locked(|entries| {
+            if let Some(id) = entries.handle(buffer) {
+                return Ok(id);
             }
-        } else {
-            unsafe {
-                // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-                drm_gem_prime_import(dev, dmabuf)
+            entries.reserve()?;
+            let dmabuf = buffer.as_ptr();
+            let name_lock = &raw mut (*dev).object_name_lock;
+            mutex_lock(name_lock);
+            let obj = match (*dev)
+                .driver
+                .as_ref()
+                .and_then(|driver| driver.gem_prime_import)
+            {
+                Some(import) => import(dev, dmabuf.cast()),
+                None => drm_gem_prime_import(dev, dmabuf),
+            };
+            if obj.is_null() || is_err(obj) {
+                mutex_unlock(name_lock);
+                return Err(if obj.is_null() {
+                    -ENOMEM
+                } else {
+                    obj as isize as i32
+                });
             }
+            if (*obj).dma_buf.is_null() {
+                get_dma_buf(dmabuf);
+                (*obj).dma_buf = dmabuf.cast();
+            }
+            let mut id = 0;
+            // The tail consumes object_name_lock on success and failure.
+            let ret = crate::drm_gem_upstream::drm_gem_handle_create_tail(file_priv, obj, &mut id);
+            crate::drm_gem_upstream::drm_gem_object_put(obj);
+            if ret != 0 {
+                return Err(ret);
+            }
+            entries.insert(id, buffer);
+            Ok(id)
+        })
+    };
+    // SAFETY: This balances the fd lookup, independently of the cache entry.
+    unsafe { dma_buf_put(buffer.as_ptr()) };
+    match result {
+        Ok(id) => {
+            // SAFETY: The caller provided writable output storage.
+            unsafe { *handle = id };
+            0
         }
-    } else {
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            drm_gem_prime_import(dev, dmabuf)
-        }
-    };
-    if (obj as isize) < 0 && (obj as isize) > -4096 {
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock))
-        };
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-        };
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            dma_buf_put(dmabuf)
-        };
-        return obj as isize as i32;
+        Err(err) => err,
     }
-    if unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        (*obj).dma_buf
-    }
-    .is_null()
-    {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        unsafe {
-            (*obj).dma_buf = dmabuf.cast();
-        }
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            get_dma_buf(dmabuf)
-        };
-    }
-    ret = unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        crate::drm_gem_upstream::drm_gem_handle_create_tail(file_priv, obj, handle)
-    };
-    unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        crate::drm_gem_upstream::drm_gem_object_put(obj)
-    };
-    if ret != 0 {
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-        };
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            dma_buf_put(dmabuf)
-        };
-        return ret;
-    }
-    // SAFETY: Registering the `(dmabuf, handle)` pair into `file_priv.prime` under `prime.lock`.
-    ret = unsafe {
-        drm_prime_add_buf_handle(core::ptr::addr_of_mut!((*file_priv).prime), dmabuf, *handle)
-    };
-    unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-    };
-    if ret != 0 {
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            crate::drm_gem_upstream::drm_gem_handle_delete(file_priv, *handle)
-        };
-        unsafe {
-            // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-            dma_buf_put(dmabuf)
-        };
-        return ret;
-    }
-    unsafe {
-        // SAFETY: `dev` and `file_priv` remain referenced for the ioctl, and `dma_buf_get` supplies a live DMA-BUF reference until import and handle publication finish.
-        dma_buf_put(dmabuf)
-    };
-    0
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_prime_fd_to_handle_ioctl()
@@ -699,7 +349,7 @@ unsafe fn export_and_register_object(
             drm_gem_prime_export(obj, flags as i32)
         }
     };
-    if (dmabuf as isize) < 0 && (dmabuf as isize) > -4096 {
+    if dmabuf.is_null() || is_err(dmabuf) {
         return dmabuf;
     }
     // SAFETY: Caching the exported `dmabuf` on `obj.dma_buf`.
@@ -725,119 +375,47 @@ pub unsafe extern "C" fn drm_gem_prime_handle_to_dmabuf(
     handle: u32,
     flags: u32,
 ) -> *mut DmaBuf {
+    // SAFETY: The caller retains the file and device. Lookup takes an
+    // independent object reference before releasing the GEM slot lock.
     unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        mutex_lock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-    };
-    let obj = unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        crate::drm_gem_upstream::drm_gem_object_lookup(file_priv, handle)
-    };
-    if obj.is_null() {
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-        };
-        return (-ENOENT as isize) as *mut DmaBuf;
-    }
-    // SAFETY: Checking whether `handle` was already exported and cached in `file_priv.prime`.
-    let cached = unsafe {
-        drm_prime_lookup_buf_by_handle(core::ptr::addr_of_mut!((*file_priv).prime), handle)
-    };
-    if !cached.is_null() {
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            get_dma_buf(cached)
-        };
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            crate::drm_gem_upstream::drm_gem_object_put(obj)
-        };
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-        };
-        return cached;
-    }
-    unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        mutex_lock(core::ptr::addr_of_mut!((*dev).object_name_lock))
-    };
-    let mut dmabuf: *mut DmaBuf;
-    if !unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        (*obj).import_attach
-    }
-    .is_null()
-    {
-        dmabuf = unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            (*(*obj).import_attach.cast::<DmaBufAttachment>()).dmabuf
-        };
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            get_dma_buf(dmabuf)
-        };
-    } else if !unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        (*obj).dma_buf
-    }
-    .is_null()
-    {
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            get_dma_buf((*obj).dma_buf.cast())
-        };
-        dmabuf = unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            (*obj).dma_buf
-        }
-        .cast();
-    } else {
-        dmabuf = unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            export_and_register_object(dev, obj, flags)
-        };
-        if (dmabuf as isize) < 0 && (dmabuf as isize) > -4096 {
-            unsafe {
-                // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-                mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock))
+        (*file_priv).prime.with_locked(|entries| {
+            let obj = crate::drm_gem_upstream::drm_gem_object_lookup(file_priv, handle);
+            if obj.is_null() {
+                return drm_kapi::config::err_ptr(-ENOENT);
+            }
+            let result = if let Some(cached) = entries.buffer(handle) {
+                get_dma_buf(cached.as_ptr());
+                cached.as_ptr()
+            } else if let Err(err) = entries.reserve() {
+                drm_kapi::config::err_ptr(err)
+            } else {
+                let name_lock = &raw mut (*dev).object_name_lock;
+                mutex_lock(name_lock);
+                let buffer = if let Some(attachment) =
+                    (*obj).import_attach.cast::<DmaBufAttachment>().as_ref()
+                {
+                    get_dma_buf(attachment.dmabuf);
+                    attachment.dmabuf
+                } else if !(*obj).dma_buf.is_null() {
+                    get_dma_buf((*obj).dma_buf.cast());
+                    (*obj).dma_buf.cast()
+                } else {
+                    export_and_register_object(dev, obj, flags)
+                };
+                mutex_unlock(name_lock);
+                if buffer.is_null() {
+                    drm_kapi::config::err_ptr(-ENOMEM)
+                } else {
+                    if !is_err(buffer) {
+                        entries.insert(handle, NonNull::new_unchecked(buffer));
+                    }
+                    buffer
+                }
             };
-            unsafe {
-                // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-                crate::drm_gem_upstream::drm_gem_object_put(obj)
-            };
-            unsafe {
-                // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-                mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-            };
-            return dmabuf;
-        }
+            crate::drm_gem_upstream::drm_gem_object_put(obj);
+            result
+        })
     }
-    // SAFETY: Recording `(dmabuf, handle)` mapping in `file_priv.prime` under `prime.lock`.
-    let ret = unsafe {
-        drm_prime_add_buf_handle(core::ptr::addr_of_mut!((*file_priv).prime), dmabuf, handle)
-    };
-    unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock))
-    };
-    if ret != 0 {
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            dma_buf_put(dmabuf)
-        };
-        dmabuf = (ret as isize) as *mut DmaBuf;
-    }
-    unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        crate::drm_gem_upstream::drm_gem_object_put(obj)
-    };
-    unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        mutex_unlock(core::ptr::addr_of_mut!((*file_priv).prime.lock))
-    };
-    dmabuf
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_handle_to_fd()
