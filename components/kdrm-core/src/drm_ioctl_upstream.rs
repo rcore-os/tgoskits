@@ -29,7 +29,9 @@ use crate::{
         drm_mode_create_lease_ioctl, drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl,
         drm_mode_revoke_lease_ioctl,
     },
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature},
+    drm_mode_object_upstream::{
+        DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET, drm_core_check_feature,
+    },
     drm_prime_upstream::{drm_prime_fd_to_handle_ioctl, drm_prime_handle_to_fd_ioctl},
     uapi_drm_consts::*,
     uapi_drm_types::{
@@ -490,6 +492,21 @@ pub unsafe extern "C" fn drm_setclientcap(
                 }
                 (*file_priv)
                     .aspect_ratio_allowed
+                    .store((*req).value != 0, core::sync::atomic::Ordering::Relaxed);
+            }
+            DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT => {
+                if !drm_core_check_feature(dev, DRIVER_CURSOR_HOTSPOT) {
+                    return -EOPNOTSUPP;
+                }
+                if !(*file_priv)
+                    .atomic
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    || (*req).value > 1
+                {
+                    return -EINVAL;
+                }
+                (*file_priv)
+                    .supports_virtualized_cursor_plane
                     .store((*req).value != 0, core::sync::atomic::Ordering::Relaxed);
             }
             DRM_CLIENT_CAP_WRITEBACK_CONNECTORS => {
@@ -1113,7 +1130,8 @@ mod tests {
         // are released. Each call gets an initialized request and a live file.
         unsafe {
             let mut driver: DrmDriver = core::mem::zeroed();
-            driver.driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_SYNCOBJ_TIMELINE;
+            driver.driver_features =
+                DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_SYNCOBJ_TIMELINE | DRIVER_CURSOR_HOTSPOT;
             let dev = drm_dev_alloc(&driver, core::ptr::null_mut());
             let file = drm_file_alloc((*dev).primary);
             let set = move |capability: u32, value| {
@@ -1124,8 +1142,8 @@ mod tests {
                 drm_setclientcap(dev, core::ptr::addr_of_mut!(req).cast(), file)
             };
             let hotspot = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
+            (*dev).driver_features &= !DRIVER_CURSOR_HOTSPOT;
             assert_eq!(set(hotspot, 1), -EOPNOTSUPP);
-            driver.driver_features |= 1 << 9;
             (*dev).driver_features = driver.driver_features;
             assert_eq!(set(hotspot, 1), -EINVAL);
             assert_eq!(set(DRM_CLIENT_CAP_ATOMIC, 1), 0);

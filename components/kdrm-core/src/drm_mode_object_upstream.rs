@@ -69,6 +69,8 @@ pub const DRM_OBJECT_MAX_PROPERTY: i32 = 64;
 pub const DRIVER_MODESET: u32 = 1 << 1;
 /// `DRIVER_ATOMIC` (include/drm/drm_drv.h).
 pub const DRIVER_ATOMIC: u32 = 1 << 4;
+/// Virtual cursor coordinates require a client-provided hotspot.
+pub const DRIVER_CURSOR_HOTSPOT: u32 = 1 << 9;
 /// `DRIVER_GEM` (include/drm/drm_drv.h).
 pub const DRIVER_GEM: u32 = 1 << 0;
 /// `DRIVER_RENDER` (include/drm/drm_drv.h).

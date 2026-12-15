@@ -42,7 +42,7 @@ use crate::{
     drm_file_types::{DrmFile, DrmPendingEvent},
     drm_framebuffer_types::DrmFramebuffer,
     drm_mode_object_types::DrmModeObject,
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
+    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::{
         DRM_PLANE_TYPE_CURSOR, DRM_PLANE_TYPE_OVERLAY, DRM_SCALING_FILTER_DEFAULT,
@@ -112,9 +112,6 @@ unsafe extern "C" {
     ) -> *mut DrmProperty;
     fn drm_property_add_enum(property: *mut DrmProperty, value: u64, name: *const c_char) -> i32;
 }
-
-/// `DRIVER_CURSOR_HOTSPOT` (include/drm/drm_drv.h).
-const DRIVER_CURSOR_HOTSPOT: u32 = 1 << 6;
 
 // upstream: include/uapi/drm/drm.h event-union accessors (ManuallyDrop union fields)
 /// # Safety

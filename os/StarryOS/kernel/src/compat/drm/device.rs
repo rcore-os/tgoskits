@@ -209,6 +209,7 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
         | DRIVER_MODESET
         | DRIVER_RENDER
         | DRIVER_ATOMIC
+        | kdrm_core::drm_mode_object_upstream::DRIVER_CURSOR_HOTSPOT
         | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ
         | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ_TIMELINE,
 });
@@ -402,6 +403,9 @@ pub(crate) fn init() -> Result<(), i32> {
     // also retained by DeviceOwner after registration succeeds.
     // SAFETY: `drm` is non-null from `drm_dev_alloc` above. `Arc::into_raw` creates a raw pointer transferring ownership of one strong reference to `dev_private`.
     unsafe {
+        if private.cursor.is_none() {
+            (*drm).driver_features &= !kdrm_core::drm_mode_object_upstream::DRIVER_CURSOR_HOTSPOT;
+        }
         (*drm).dev_private = Arc::into_raw(private.clone()) as *mut DriverPrivate as *mut c_void;
     }
 
