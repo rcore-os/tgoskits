@@ -255,6 +255,38 @@ impl Drop for PreparedCurrentPark {
     }
 }
 
+/// Wait for a producer that already owns a direct thread wake capability.
+/// Recheck the non-blocking predicate inside Parking, so a notification that
+/// raced preparation cannot strand this generation. No object is enqueued.
+pub(crate) fn wait_for_direct_wake(
+    permit: &BlockingPermit,
+    deadline: Option<MonotonicDeadline>,
+    ready: impl Fn() -> bool,
+) -> Result<bool, TaskError> {
+    loop {
+        if ready() {
+            return Ok(false);
+        }
+        if deadline.is_some_and(|end| task_runtime::monotonic_now().reached(end)) {
+            return Ok(!ready());
+        }
+        let CurrentParkStart::Prepared(mut park) = begin_current_park_with_permit(permit)? else {
+            continue;
+        };
+        if ready() {
+            park.cancel()?;
+            return Ok(false);
+        }
+        if let Some(end) = deadline
+            && let Err(error) = park.arm_deadline(end)
+        {
+            park.cancel()?;
+            return Err(error);
+        }
+        park.commit()?;
+    }
+}
+
 /// Begins a scheduler-owned park transaction for an OS-owned waiter queue.
 ///
 /// The caller must serialize its condition check and waiter publication so a
