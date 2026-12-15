@@ -10,6 +10,7 @@ pub(super) fn run() {
     semaphore_grants_and_cancellation();
     semaphore_hard_irq_release();
     dynamic_wait_order();
+    donation_reorders_blocked_owner();
     timed_pi_cleanup();
 }
 
@@ -647,4 +648,70 @@ fn timed_pi_cleanup() {
     assert_eq!(owner.effective_policy(), original);
     drop(held);
     assert!(mutex.try_lock().is_some());
+}
+
+// An owner can be blocked on a resource with no owner of its own. Donation
+// must change its selection key, without propagating PI into the semaphore.
+fn donation_reorders_blocked_owner() {
+    use ax_task::{
+        sync::{InterruptibleMutexExt, Mutex, PiWaitError, Semaphore, WaitOrder},
+        thread::ThreadState,
+    };
+
+    pin_current_to_cpu(0);
+    for revoke in [false, true] {
+        let lock = Arc::new(Mutex::new(()));
+        let gate = Arc::new(Semaphore::with_order(0, WaitOrder::Priority));
+        let winner = Arc::new(AtomicUsize::new(0));
+        let queue = |id, policy| {
+            let gate = gate.clone();
+            let lock = lock.clone();
+            let winner = winner.clone();
+            let task = ax_std::os::arceos::thread::builder("pi-gate".into())
+                .affinity(cpu_mask(0))
+                .policy(policy)
+                .spawn(move || {
+                    let _held = (id == 1).then(|| lock.lock());
+                    gate.down().unwrap();
+                    let _ = winner.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire);
+                })
+                .unwrap();
+            wait_until(
+                || task.state() == ThreadState::Blocked,
+                "gate did not block",
+            );
+            task
+        };
+        let owner = queue(1, SchedulePolicy::default());
+        let peer = queue(2, SchedulePolicy::fifo(RtPriority::new(50).unwrap()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let interrupted = cancel.clone();
+        let donor = ax_std::os::arceos::thread::builder("pi-gate-donor".into())
+            .affinity(cpu_mask(1))
+            .policy(SchedulePolicy::fifo(RtPriority::new(80).unwrap()))
+            .spawn(move || {
+                let result = lock.lock_interruptible(|| interrupted.load(Ordering::Acquire));
+                assert_eq!(result.err(), revoke.then_some(PiWaitError::Interrupted));
+            })
+            .unwrap();
+        wait_until(
+            || donor.state() == ThreadState::Blocked,
+            "donor did not park",
+        );
+        if revoke {
+            cancel.store(true, Ordering::Release);
+            donor.wake_handle().wake();
+            assert_eq!(donor.wait().unwrap(), 0);
+        }
+        gate.up().unwrap();
+        wait_until(
+            || winner.load(Ordering::Acquire) != 0,
+            "lost grant after PI update",
+        );
+        assert_eq!(winner.load(Ordering::Acquire), if revoke { 2 } else { 1 });
+        gate.up().unwrap();
+        for task in [owner, peer, donor] {
+            assert_eq!(task.join().unwrap(), 0);
+        }
+    }
 }
