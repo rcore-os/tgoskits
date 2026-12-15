@@ -8,10 +8,6 @@ use hashbrown::{HashMap, HashSet};
 use super::{DirEntry, DirNode, ValidatedName, VfsError, VfsResult};
 use crate::{Location, WeakDirEntry};
 
-// Bound attacker-controlled missing names without evicting live positive
-// entries, whose user_data may own the only dirty file-page cache.
-const MAX_NEGATIVE_ENTRIES: usize = 128;
-
 #[derive(Default)]
 pub(super) struct DirectoryCache {
     entries: HashMap<String, DirEntry>,
@@ -20,96 +16,12 @@ pub(super) struct DirectoryCache {
     transient_mounts: HashMap<String, DirEntry>,
     identities: BTreeMap<Arc<str>, WeakDirEntry>,
     sweep_after: Option<Arc<str>>,
-    missing: HashSet<String>,
     // A cache purge is not authority to revalidate an uncertain native slot.
     indeterminate: HashSet<String>,
-    missing_version: Option<u64>,
     generation: u64,
 }
 
 impl DirNode {
-    pub(super) fn is_backing_entry(&self, name: &str, entry: &DirEntry) -> bool {
-        let cache = self.cache.lock();
-        !cache.transient_mounts.contains_key(name)
-            && cache
-                .identities
-                .get(name)
-                .is_some_and(|weak| weak.points_to(entry))
-    }
-
-    pub(super) fn lookup_and_cache(&self, validated: ValidatedName<'_>) -> VfsResult<DirEntry> {
-        let name = validated.as_str();
-        if !self.ops.is_cacheable_child(name) {
-            return self.ops.lookup(validated);
-        }
-
-        let ordered = self.has_ordered_names();
-        let generation = {
-            let cache = self.cache.lock();
-            if let Some(entry) = cache.visible_entry(name) {
-                return Ok(entry.clone());
-            }
-            if ordered && let Some(entry) = cache.identity(name) {
-                return Ok(entry);
-            }
-            cache.generation
-        };
-
-        let version = self.ops.negative_cache_generation()?;
-        if let Some(version) = version {
-            let cache = self.cache.lock();
-            if cache.generation == generation
-                && cache.missing_version == Some(version)
-                && cache.missing.contains(name)
-            {
-                return Err(VfsError::NotFound);
-            }
-        }
-
-        let result = self.ops.lookup(validated);
-        // Recheck aliases and transaction visibility without a cache guard.
-        // Unavailable versions cannot certify the namespace seen by lookup.
-        let missing_version = if matches!(result, Err(VfsError::NotFound))
-            && version.is_some()
-            && self.ops.negative_cache_generation()? == version
-        {
-            version
-        } else {
-            None
-        };
-        let mut cache = self.cache.lock();
-        if cache.generation != generation {
-            // A purge invalidates residency, not identity. Ordered callers
-            // cannot race a name mutation here; remember a live winner
-            // without repopulating the cleared strong cache.
-            if ordered && let Ok(entry) = &result {
-                cache.remember_identity(name.into(), entry);
-            }
-            return result;
-        }
-        match &result {
-            Ok(entry) => {
-                // Preserve the winning lookup's shared user_data. Keep the
-                // losing result alive until after the cache guard is dropped.
-                let cached = cache
-                    .entries
-                    .entry(name.to_owned())
-                    .or_insert_with(|| entry.clone())
-                    .clone();
-                if ordered {
-                    cache.remember_identity(name.into(), &cached);
-                }
-                drop(cache);
-                Ok(cached)
-            }
-            Err(VfsError::NotFound) if missing_version.is_some() => {
-                cache.remember_missing(name, missing_version);
-                result
-            }
-            Err(_) => result,
-        }
-    }
-
     // These operations require the domain gate; only residency purges can
     // interleave. Purges preserve both weak identity and uncertain slots.
     pub(super) fn lookup_transaction_cache(
@@ -201,7 +113,7 @@ impl DirNode {
         let identity = key.into();
         let name = key.to_owned();
         let mut cache = self.cache.lock();
-        cache.invalidate_missing();
+        cache.generation = cache.generation.wrapping_add(1);
         cache.identities.remove(key);
         let retired = cache.entries.remove(key);
         if let Some(entry) = entry {
@@ -215,43 +127,11 @@ impl DirNode {
 
     /// Looks up a positive directory entry in the cache.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
-        if self.ops.is_cacheable_child(name)
-            && (self.namespace_domain().is_none()
-                || self.ops.namespace_lookup_policy(name)
-                    == super::NamespaceLookupPolicy::Permanent)
-        {
+        if self.ops.namespace_lookup_policy(name) == super::NamespaceLookupPolicy::Permanent {
             self.cache.lock().visible_entry(name).cloned()
         } else {
             None
         }
-    }
-
-    /// Caches an entry without changing the backing filesystem.
-    ///
-    /// An ordered slot only accepts its exact current entry, never an
-    /// alternate wrapper or an arbitrary cache-only name. Returns the
-    /// previous strong cache owner if it was replaced.
-    pub fn insert_cache(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
-        if self.namespace_domain().is_some() || !self.ops.is_cacheable_child(&name) {
-            return None;
-        }
-        let current;
-        let names = self.lock_names();
-        if names.is_some() {
-            let validated = ValidatedName::parse(&name).ok()?;
-            current = self.lookup_and_cache(validated).ok()?;
-            if !entry.ptr_eq(&current) {
-                return None;
-            }
-        }
-        let mut cache = self.cache.lock();
-        if cache.transient_mounts.contains_key(&name) {
-            return None;
-        }
-        if names.is_none() {
-            cache.invalidate_missing();
-        }
-        cache.entries.insert(name, entry)
     }
 
     /// Selects the current directory, or publishes a cache-only mount target.
@@ -264,18 +144,11 @@ impl DirNode {
     ) -> VfsResult<Option<DirEntry>> {
         let (current, retired);
         self.prepare_namespace_lookup(name.as_str())?;
-        let txn = self
-            .namespace_domain()
-            .map(|domain| domain.write_namespace());
-        let names = if txn.is_some() {
-            None
-        } else {
-            self.lock_names()
-        };
+        let txn = self.filesystem().domain().write_namespace();
         if !parent.is_readonly() {
             return Err(VfsError::InvalidInput);
         }
-        let lookup = if let Some(txn) = &txn {
+        let lookup = {
             parent.validate_namespace_origin_in(txn.access())?;
             if self.ops.namespace_lookup_policy(name.as_str())
                 != super::NamespaceLookupPolicy::Permanent
@@ -286,8 +159,6 @@ impl DirNode {
                 return Err(VfsError::InvalidInput);
             }
             self.lookup_in(txn.access(), name.as_str())
-        } else {
-            self.lookup_and_cache(name)
         };
         current = match lookup {
             Ok(entry) if entry.is_dir() => return Ok(Some(entry)),
@@ -296,13 +167,6 @@ impl DirNode {
             Err(error) => return Err(error),
         };
         let name = name.as_str();
-        if !self.ops.is_cacheable_child(name) {
-            return if names.is_some() || txn.is_some() {
-                Err(VfsError::OperationNotSupported)
-            } else {
-                Ok(None)
-            };
-        }
         // Do not obscure an already attached stable entry. This only
         // arbitrates publication against mount attach, not backend mutation.
         let shadow = current
@@ -314,67 +178,15 @@ impl DirNode {
         }
         {
             let mut cache = self.cache.lock();
-            retired = if names.is_some() || txn.is_some() {
-                // A directory winner would already have returned above.
-                // Leave the canonical cache, weak index and backing misses intact.
-                cache
-                    .transient_mounts
-                    .insert(name.to_owned(), placeholder.clone())
-            } else {
-                cache.invalidate_missing();
-                cache.entries.insert(name.to_owned(), placeholder.clone())
-            };
+            retired = cache
+                .transient_mounts
+                .insert(name.to_owned(), placeholder.clone());
         }
         drop(shadow);
-        drop(names);
+
         drop(txn);
         drop(retired);
         Ok(None)
-    }
-
-    pub(super) fn check_mutation_slot(&self, name: &str) -> VfsResult<()> {
-        if self.has_ordered_names() {
-            let cache = self.cache.lock();
-            if cache.transient_mounts.contains_key(name) {
-                return Err(VfsError::ResourceBusy);
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn install_committed(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
-        let ordered = self.has_ordered_names();
-        if self.ops.is_cacheable_child(&name) {
-            let mut cache = self.cache.lock();
-            cache.invalidate_missing();
-            if ordered {
-                cache.remember_identity(name.as_str().into(), &entry);
-            }
-            cache.entries.insert(name, entry)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn remove_cache_after_mutation(&self, name: &str) -> Option<DirEntry> {
-        let mut cache = self.cache.lock();
-        cache.invalidate_missing();
-        cache.identities.remove(name);
-        cache.entries.remove(name)
-    }
-
-    // A backend may change the namespace and then fail during persistence.
-    // Preserve existing positive owners, but never retain pre-operation misses.
-    pub(super) fn invalidate_missing_entries(&self) {
-        self.cache.lock().invalidate_missing();
-    }
-
-    // A rename retires the old entries before installing the new slots.
-    // The outer filesystem gate excludes all other pathname publishers.
-    pub(super) fn install_renamed(&self, name: String, entry: DirEntry) {
-        let mut cache = self.cache.lock();
-        cache.remember_identity(name.as_str().into(), &entry);
-        cache.entries.insert(name, entry);
     }
 
     /// Clears cached names and user data without unlinking backing entries.
@@ -385,7 +197,7 @@ impl DirNode {
     pub fn clear_cached_entries(&self) {
         let (children, transient_mounts, identities) = {
             let mut cache = self.cache.lock();
-            cache.invalidate_missing();
+            cache.generation = cache.generation.wrapping_add(1);
             (
                 mem::take(&mut cache.entries),
                 cache
@@ -450,38 +262,5 @@ impl DirectoryCache {
             }
             self.sweep_after = Some(name);
         }
-    }
-
-    fn remember_missing(&mut self, name: &str, version: Option<u64>) {
-        if self.missing.len() == MAX_NEGATIVE_ENTRIES || self.missing_version != version {
-            self.missing.clear();
-        }
-        self.missing_version = version;
-        self.missing.insert(name.to_owned());
-    }
-
-    fn invalidate_missing(&mut self) {
-        self.missing.clear();
-        self.missing_version = None;
-        // Both the observed version and publication use the same mutex. A
-        // lookup cannot span 2^64 completed namespace changes in practice.
-        self.generation = self.generation.wrapping_add(1);
-    }
-
-    pub(super) fn remove_renamed(
-        &mut self,
-        source: &str,
-        destination: &str,
-    ) -> (Option<DirEntry>, Option<DirEntry>) {
-        self.invalidate_missing();
-        self.identities.remove(source);
-        self.identities.remove(destination);
-        let source_entry = self.entries.remove(source);
-        let destination_entry = if source == destination {
-            None
-        } else {
-            self.entries.remove(destination)
-        };
-        (source_entry, destination_entry)
     }
 }

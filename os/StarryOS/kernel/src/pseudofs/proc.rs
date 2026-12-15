@@ -32,7 +32,7 @@ use axfs_ng_vfs::{
     FilesystemOps, Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeFlags, NodeOps,
     NodePermission, NodeType, Reference, RegularFileOps, VfsDomain, VfsError, VfsResult,
     WeakDirEntry,
-    path::{DOT, DOTDOT, ValidatedName},
+    path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
 use kernel_elf_parser::{AuxEntry, AuxType};
@@ -1310,14 +1310,6 @@ impl<C: ProcDirOps> NodeOps for ProcDirectory<C> {
 }
 
 impl<C: ProcDirOps> DirNodeOps for ProcDirectory<C> {
-    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
-        self.lookup_binding(name.as_str(), None)
-    }
-
-    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(self.filesystem().domain())
-    }
-
     fn namespace_mut_ops(&self) -> VfsResult<&dyn axfs_ng_vfs::NamespaceDirMutOps> {
         Err(VfsError::OperationNotPermitted)
     }

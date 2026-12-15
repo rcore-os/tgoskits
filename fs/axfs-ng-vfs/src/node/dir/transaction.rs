@@ -149,39 +149,53 @@ pub struct RenameEffect {
 pub trait NamespaceDirMutOps: Send + Sync {
     fn create_in(
         &self,
-        txn: &mut NamespaceWrite<'_>,
-        slot: &CanonicalSlot<'_>,
-        spec: CreateSpec<'_>,
-        attr: CreateAttr,
-    ) -> NamespaceOutcome<InstallEffect>;
+        _txn: &mut NamespaceWrite<'_>,
+        _slot: &CanonicalSlot<'_>,
+        _spec: CreateSpec<'_>,
+        _attr: CreateAttr,
+    ) -> NamespaceOutcome<InstallEffect> {
+        NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::OperationNotSupported)
+    }
 
     fn link_in(
         &self,
-        txn: &mut NamespaceWrite<'_>,
-        slot: &CanonicalSlot<'_>,
-        source: &DirEntry,
-    ) -> NamespaceOutcome<InstallEffect>;
+        _txn: &mut NamespaceWrite<'_>,
+        _slot: &CanonicalSlot<'_>,
+        _source: &DirEntry,
+    ) -> NamespaceOutcome<InstallEffect> {
+        NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::OperationNotSupported)
+    }
 
     fn unlink_in(
         &self,
-        txn: &mut NamespaceWrite<'_>,
-        slot: &CanonicalSlot<'_>,
-    ) -> NamespaceOutcome<RemoveEffect>;
+        _txn: &mut NamespaceWrite<'_>,
+        _slot: &CanonicalSlot<'_>,
+    ) -> NamespaceOutcome<RemoveEffect> {
+        NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::OperationNotSupported)
+    }
 
     fn rename_in(
         &self,
-        txn: &mut NamespaceWrite<'_>,
-        source: &CanonicalSlot<'_>,
+        _txn: &mut NamespaceWrite<'_>,
+        _source: &CanonicalSlot<'_>,
         target: &CanonicalSlot<'_>,
-        options: RenameOptions,
-    ) -> NamespaceOutcome<RenameEffect>;
+        _options: RenameOptions,
+    ) -> NamespaceOutcome<RenameEffect> {
+        NamespaceOutcome::rejected(
+            RenameEffect {
+                source: SlotAfter::Source,
+                target: if target.entry().is_some() {
+                    SlotAfter::Target
+                } else {
+                    SlotAfter::Absent
+                },
+            },
+            VfsError::OperationNotSupported,
+        )
+    }
 }
 
 impl DirNode {
-    pub(crate) fn namespace_domain(&self) -> Option<&Arc<crate::VfsDomain>> {
-        self.ops.namespace_domain()
-    }
-
     /// Prepares a single child component before acquiring a namespace read
     /// or write guard. The name must be an ordinary component, not `.` or `..`.
     ///
@@ -189,17 +203,11 @@ impl DirNode {
     /// still resolves. The transaction must still select and validate its slot.
     pub fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
         let name = ValidatedName::parse(name)?;
-        if self.namespace_domain().is_some() {
-            self.ops.prepare_namespace_lookup(name)?;
-        }
-        Ok(())
+        self.ops.prepare_namespace_lookup(name)
     }
 
     fn namespace_parent(&self, access: NamespaceAccess<'_>) -> VfsResult<DirEntry> {
-        access.check_domain(
-            self.namespace_domain()
-                .ok_or(VfsError::OperationNotSupported)?,
-        )?;
+        access.check_domain(self.filesystem().domain())?;
         self.this
             .as_ref()
             .and_then(crate::WeakDirEntry::upgrade)
@@ -288,10 +296,7 @@ impl DirNode {
         name: &str,
         child: &DirEntry,
     ) -> VfsResult<()> {
-        let Some(domain) = self.namespace_domain() else {
-            return Ok(());
-        };
-        access.check_domain(domain)?;
+        access.check_domain(self.filesystem().domain())?;
         if child.is_mount_shadow() || child.has_dynamic_cover() {
             return Ok(());
         }
@@ -320,7 +325,9 @@ impl DirNode {
         child.disconnect();
         let child = child.clone();
         access.defer_owned(move || {
-            Self::forget_removed_entry(Some(child));
+            if let Ok(dir) = child.as_dir() {
+                dir.clear_cached_entries();
+            }
             drop(retired);
         });
     }
@@ -416,7 +423,7 @@ impl DirNode {
                 && !entry.ptr_eq(source)
                 && entry.0.node.inode_user_data().is_none()
             {
-                // Legacy peers may keep user data on the dentry rather than the inode.
+                // Hard links share file data even when the inode supplies no storage for it.
                 let shared = source.user_data().clone();
                 let retired = mem::replace(&mut *entry.user_data(), shared);
                 txn.defer(move || drop(retired));
@@ -748,5 +755,9 @@ fn publish_rename(
 
 fn retire_directory(txn: &mut NamespaceWrite<'_>, entry: &DirEntry) {
     let entry = entry.clone();
-    txn.defer(move || DirNode::forget_removed_entry(Some(entry)));
+    txn.defer(move || {
+        if let Ok(dir) = entry.as_dir() {
+            dir.clear_cached_entries();
+        }
+    });
 }

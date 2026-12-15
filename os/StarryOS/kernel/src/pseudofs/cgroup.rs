@@ -15,7 +15,7 @@ use axfs_ng_vfs::{
     InstallEffect, Location, Metadata, MetadataUpdate, NameKey, NamespaceAccess,
     NamespaceDirMutOps, NamespaceLookupPolicy, NamespaceOutcome, NamespaceWrite, NodeOps,
     NodePermission, NodeType, Reference, RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    VfsError, VfsResult, WeakDirEntry,
 };
 use inherit_methods_macro::inherit_methods;
 
@@ -310,14 +310,6 @@ impl DirNodeOps for CgroupDir {
                 .last()
                 .map_or(FIRST_CHILD, |(cookie, _)| cookie + 1),
         ))
-    }
-
-    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
-        self.lookup_binding(name.as_str())
-    }
-
-    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(self.fs.domain())
     }
 
     fn namespace_lookup_policy(&self, _: &str) -> NamespaceLookupPolicy {

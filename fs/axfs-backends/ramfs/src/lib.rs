@@ -837,10 +837,6 @@ impl RegularFileOps for MemoryNode {
     }
 }
 impl DirNodeOps for MemoryNode {
-    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(&self.fs.domain)
-    }
-
     fn lookup_in(
         &self,
         access: axfs_ng_vfs::NamespaceAccess<'_>,
@@ -908,11 +904,6 @@ impl DirNodeOps for MemoryNode {
             count += 1;
         }
         Ok(count)
-    }
-
-    fn lookup(&self, _name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
-        // Standalone callers must use DirNode's transaction-aware entry point.
-        Err(VfsError::OperationNotSupported)
     }
 }
 

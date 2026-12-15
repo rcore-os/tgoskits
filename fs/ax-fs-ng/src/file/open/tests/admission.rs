@@ -12,7 +12,7 @@ use axfs_ng_vfs::{
     Metadata, MetadataUpdate, Mountpoint, NameKey, NamespaceAccess, NamespaceDirMutOps,
     NamespaceOutcome, NamespaceWrite, NodeOps, NodePermission, NodeType, Reference, RemoveEffect,
     RenameEffect, RenameOptions, VfsDomain, VfsError, VfsResult, WeakDirEntry,
-    path::{Path, ValidatedName},
+    path::Path,
     tree::{SimpleFile, SimpleFs, SimpleFsNode},
 };
 
@@ -844,14 +844,8 @@ impl DirNodeOps for CompletionFaultDir {
     fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
         Err(VfsError::OperationNotSupported)
     }
-    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(self.fs.domain())
-    }
     fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
-        self.lookup(ValidatedName::parse(key.as_str())?)
-    }
-    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
-        if name.as_str() != "slot" {
+        if key.as_str() != "slot" {
             return Err(VfsError::NotFound);
         }
         self.state

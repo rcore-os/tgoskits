@@ -24,12 +24,6 @@ impl Location {
         self.validate_namespace_origin_in(access)
     }
 
-    pub(super) fn uses_namespace_transaction(&self) -> bool {
-        self.entry
-            .as_dir()
-            .is_ok_and(|dir| dir.namespace_domain().is_some())
-    }
-
     /// Proves the live ancestry of a held origin in this namespace view.
     ///
     /// Validate once at a walk's start, after an out-of-band jump and at

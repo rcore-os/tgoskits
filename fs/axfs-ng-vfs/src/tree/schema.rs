@@ -13,7 +13,7 @@ use super::{DirMaker, NodeOpsMux, SchemaEntry, SimpleFs, SimpleFsNode};
 use crate::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FilesystemOps,
     Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeOps, NodePermission, NodeType,
-    Reference, VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    Reference, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT, ValidatedName},
 };
 
@@ -278,10 +278,6 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
         Ok(count)
     }
 
-    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(self.filesystem().domain())
-    }
-
     fn prepare_namespace_lookup(&self, name: ValidatedName<'_>) -> VfsResult<()> {
         self.ops.prepare_namespace_lookup(name.as_str())
     }
@@ -305,12 +301,6 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
     ) -> VfsResult<bool> {
         access.check_domain(self.filesystem().domain())?;
         self.ops.revalidate_child_in(access, key.as_str(), expected)
-    }
-
-    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
-        let name = name.as_str();
-        let ops = self.ops.lookup_child(name)?;
-        Ok(self.entry_for_child(name, ops))
     }
 
     fn is_cacheable(&self) -> bool {

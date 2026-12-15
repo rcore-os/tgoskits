@@ -13,7 +13,7 @@ use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileExtentMap, FileExtentTarget,
     FilesystemOps, Location, Metadata, MetadataUpdate, NameKey, NamespaceAccess,
     NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType, Reference, VfsError,
-    VfsResult, WeakDirEntry, XattrOps, XattrSetMode, path::ValidatedName,
+    VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
@@ -296,10 +296,6 @@ impl XattrOps for OverlayDir {
 }
 
 impl DirNodeOps for OverlayDir {
-    fn namespace_domain(&self) -> Option<&Arc<axfs_ng_vfs::VfsDomain>> {
-        Some(&self.fs.domain)
-    }
-
     fn namespace_lookup_policy(&self, _: &str) -> NamespaceLookupPolicy {
         // Private layers have no external writers. Borrowed layer writers
         // change their own index and share our domain, but not this index.
@@ -312,10 +308,6 @@ impl DirNodeOps for OverlayDir {
 
     fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
         Ok(self)
-    }
-
-    fn lookup(&self, _: ValidatedName<'_>) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotSupported)
     }
 
     fn lookup_in(&self, access: NamespaceAccess<'_>, name: &NameKey) -> VfsResult<DirEntry> {

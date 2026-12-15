@@ -4,7 +4,7 @@ use core::any::Any;
 use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, DirectoryReadState, FileNode,
     FilesystemOps, Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeOps, NodePermission,
-    NodeType, Reference, VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    NodeType, Reference, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT, ValidatedName},
 };
 use inherit_methods_macro::inherit_methods;
@@ -63,25 +63,17 @@ impl<C: Send + Sync + 'static> NodeOps for StaticDir<C> {
 }
 
 impl<C: Send + Sync + 'static> DirNodeOps for StaticDir<C> {
-    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(self.filesystem().domain())
-    }
-
     fn namespace_mut_ops(&self) -> VfsResult<&dyn axfs_ng_vfs::NamespaceDirMutOps> {
         Err(VfsError::OperationNotPermitted)
     }
 
     fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         access.check_domain(self.filesystem().domain())?;
-        self.lookup(ValidatedName::parse(key.as_str())?)
-    }
-
-    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
         let parent = self.this.upgrade().ok_or(VfsError::NotFound)?;
         let entry = self
             .entries
             .iter()
-            .find(|entry| entry.name == name.as_str())
+            .find(|entry| entry.name == key.as_str())
             .ok_or(VfsError::NotFound)?;
         (entry.make)(
             &self.context,

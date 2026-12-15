@@ -25,10 +25,6 @@ struct Ext4DirectoryReadState {
 }
 
 impl DirNodeOps for Inode {
-    fn namespace_domain(&self) -> Option<&Arc<axfs_ng_vfs::VfsDomain>> {
-        Some(self.fs().domain())
-    }
-
     fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         self.check_namespace_access(access)?;
         // The local read/refresh protocol never acquires a VFS domain guard.
@@ -97,12 +93,6 @@ impl DirNodeOps for Inode {
             .directory_end_cursor(self.number())
             .map_err(into_vfs_err)?;
         Ok(core_to_vfs_directory_cursor(cursor, None))
-    }
-
-    fn lookup(&self, _name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
-        // The transitional VFS trait still requires a legacy hook. An ext4
-        // lookup must carry NamespaceAccess rather than bypass the domain.
-        Err(VfsError::OperationNotSupported)
     }
 }
 

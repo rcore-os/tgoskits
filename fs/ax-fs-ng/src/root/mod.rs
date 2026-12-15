@@ -894,9 +894,9 @@ mod tests {
     use core::{any::Any, time::Duration};
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps, FileNode, Filesystem,
-        FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps,
-        StatFs, VfsResult, WeakDirEntry,
+        DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, Filesystem, FilesystemOps,
+        Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps, StatFs, VfsResult,
+        WeakDirEntry,
     };
     use rdif_block::DeviceInfo;
 
@@ -1134,7 +1134,11 @@ mod tests {
             Ok(0)
         }
 
-        fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        fn lookup_in(
+            &self,
+            _: axfs_ng_vfs::NamespaceAccess<'_>,
+            name: &axfs_ng_vfs::NameKey,
+        ) -> VfsResult<DirEntry> {
             let name = name.as_str();
             match name {
                 "." => self.this.upgrade().ok_or(VfsError::NotFound),
@@ -1172,7 +1176,7 @@ mod tests {
             }
         }
 
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        fn namespace_mut_ops(&self) -> VfsResult<&dyn axfs_ng_vfs::NamespaceDirMutOps> {
             Err(VfsError::ReadOnlyFilesystem)
         }
     }

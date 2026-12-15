@@ -237,7 +237,6 @@ pub struct DentryId(usize);
 pub(crate) enum ReferenceKey {
     Root,
     Entry(DentryId),
-    LegacySlot(Option<DentryId>, Arc<str>),
 }
 
 #[derive(Debug)]
@@ -248,9 +247,9 @@ pub struct Reference {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotBinding {
-    Legacy,
-    OrderedBacking,
-    OrderedMountShadow,
+    Unbound,
+    Backing,
+    MountShadow,
     DynamicBacking,
     Ephemeral,
 }
@@ -280,20 +279,15 @@ impl Reference {
             .parent()
             .and_then(|parent| parent.as_dir().ok())
         else {
-            return SlotBinding::Legacy;
+            return SlotBinding::Unbound;
         };
-        if dir.namespace_domain().is_some() && !self.transient_mount_slot {
-            match dir.inner().namespace_lookup_policy(self.position.name()) {
-                NamespaceLookupPolicy::Permanent => {}
-                NamespaceLookupPolicy::Revalidate => return SlotBinding::DynamicBacking,
-                NamespaceLookupPolicy::Ephemeral => return SlotBinding::Ephemeral,
-            }
+        if self.transient_mount_slot {
+            return SlotBinding::MountShadow;
         }
-        let ordered = dir.has_ordered_names() || dir.namespace_domain().is_some();
-        match (ordered, self.transient_mount_slot) {
-            (false, _) => SlotBinding::Legacy,
-            (true, false) => SlotBinding::OrderedBacking,
-            (true, true) => SlotBinding::OrderedMountShadow,
+        match dir.inner().namespace_lookup_policy(self.position.name()) {
+            NamespaceLookupPolicy::Permanent => SlotBinding::Backing,
+            NamespaceLookupPolicy::Revalidate => SlotBinding::DynamicBacking,
+            NamespaceLookupPolicy::Ephemeral => SlotBinding::Ephemeral,
         }
     }
 
@@ -588,16 +582,7 @@ impl DirEntry {
         match self.position() {
             DentryPosition::Root => ReferenceKey::Root,
             DentryPosition::Anonymous { name } if name.is_empty() => ReferenceKey::Root,
-            DentryPosition::Anonymous { name } => ReferenceKey::LegacySlot(None, name),
-            DentryPosition::Linked { parent, name }
-            | DentryPosition::Disconnected { parent, name }
-            | DentryPosition::Indeterminate { parent, name } => {
-                if self.0.slot_binding != SlotBinding::Legacy {
-                    ReferenceKey::Entry(self.id())
-                } else {
-                    ReferenceKey::LegacySlot(Some(parent.id()), name)
-                }
-            }
+            _ => ReferenceKey::Entry(self.id()),
         }
     }
 
@@ -606,7 +591,7 @@ impl DirEntry {
             // An uncached lookup has no stable slot for an attachment.
             return Err(VfsError::OperationNotSupported);
         }
-        if self.0.slot_binding == SlotBinding::Legacy {
+        if self.0.slot_binding == SlotBinding::Unbound {
             return Ok(None);
         }
         let mut use_state = self.0.name_use.lock();
@@ -624,13 +609,13 @@ impl DirEntry {
     }
 
     fn is_mount_shadow(&self) -> bool {
-        self.0.slot_binding == SlotBinding::OrderedMountShadow
+        self.0.slot_binding == SlotBinding::MountShadow
     }
 
     // Called while the parent cache owns this shadow. Serialize retirement
     // with anchor capture, without acquiring the mount topology lock.
     fn try_retire_mount_shadow(&self) -> bool {
-        debug_assert!(self.0.slot_binding == SlotBinding::OrderedMountShadow);
+        debug_assert!(self.0.slot_binding == SlotBinding::MountShadow);
         let use_state = self.0.name_use.lock();
         if use_state.attachments != 0 {
             return false;
@@ -670,7 +655,7 @@ impl DirEntry {
     pub(crate) fn begin_name_change(&self) -> VfsResult<Option<NameChange<'_>>> {
         if !matches!(
             self.0.slot_binding,
-            SlotBinding::OrderedBacking | SlotBinding::DynamicBacking
+            SlotBinding::Backing | SlotBinding::DynamicBacking
         ) {
             return Ok(None);
         }
@@ -690,8 +675,7 @@ impl DirEntry {
         self.0.position.lock().clone()
     }
 
-    /// Whether the snapshot is a root or a linked name. Legacy backends
-    /// retain historical spelling and do not certify current reachability.
+    /// Whether the snapshot is a root or a linked name.
     pub fn is_linked(&self) -> bool {
         matches!(
             &*self.0.position.lock(),
@@ -748,14 +732,6 @@ impl DirEntry {
             DentryPosition::Linked { parent: actual, name: component }
                 if actual.ptr_eq(parent) && component.as_ref() == name
         )
-    }
-
-    pub(crate) fn has_ordered_backing_binding(&self) -> bool {
-        self.0.slot_binding == SlotBinding::OrderedBacking
-    }
-
-    pub(crate) fn is_ordered_backing_at(&self, parent: &Self, name: &str) -> bool {
-        self.has_ordered_backing_binding() && self.is_linked_at(parent, name)
     }
 
     fn relocate(&self, parent: DirEntry, name: Arc<str>) -> DentryPosition {

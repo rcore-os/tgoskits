@@ -18,12 +18,11 @@ use hashbrown::HashMap;
 use inherit_methods_macro::inherit_methods;
 
 use crate::{
-    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, DirectoryReadState, Filesystem, FilesystemMountLease, FilesystemMountState,
-    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    ObservedUnlinkError, OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey,
-    RenameOptions, RenameReport, TypeMap, UnlinkOutcome, VfsDomain, VfsError, VfsResult,
-    WeakDirEntry, XattrSetMode,
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor,
+    DirectoryReadState, Filesystem, FilesystemMountLease, FilesystemMountState, FilesystemOps,
+    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, RawSpinLock,
+    RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap, VfsDomain, VfsError,
+    VfsResult, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -46,7 +45,7 @@ pub use unmount::*;
 
 struct SyntheticMountDir {
     parent: DirEntry,
-    this: WeakDirEntry,
+
     inode: u64,
     mode: NodePermission,
     uid: u32,
@@ -54,17 +53,9 @@ struct SyntheticMountDir {
 }
 
 impl SyntheticMountDir {
-    fn new(
-        parent: DirEntry,
-        this: WeakDirEntry,
-        inode: u64,
-        mode: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> Self {
+    fn new(parent: DirEntry, inode: u64, mode: NodePermission, uid: u32, gid: u32) -> Self {
         Self {
             parent,
-            this,
             inode,
             mode,
             uid,
@@ -115,10 +106,6 @@ impl NodeOps for SyntheticMountDir {
 }
 
 impl DirNodeOps for SyntheticMountDir {
-    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(self.filesystem().domain())
-    }
-
     fn namespace_mut_ops(&self) -> VfsResult<&dyn crate::NamespaceDirMutOps> {
         Err(VfsError::ReadOnlyFilesystem)
     }
@@ -126,10 +113,10 @@ impl DirNodeOps for SyntheticMountDir {
     fn lookup_in(
         &self,
         access: crate::NamespaceAccess<'_>,
-        key: &crate::NameKey,
+        _key: &crate::NameKey,
     ) -> VfsResult<DirEntry> {
         access.check_domain(self.filesystem().domain())?;
-        self.lookup(ValidatedName::parse(key.as_str())?)
+        Err(VfsError::NotFound)
     }
 
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
@@ -151,19 +138,6 @@ impl DirNodeOps for SyntheticMountDir {
             count += 1;
         }
         Ok(count)
-    }
-
-    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
-        let name = name.as_str();
-        match name {
-            DOT => self.this.upgrade().ok_or(VfsError::NotFound),
-            DOTDOT => Ok(self.parent.clone()),
-            _ => Err(VfsError::NotFound),
-        }
-    }
-
-    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
-        Err(VfsError::ReadOnlyFilesystem)
     }
 }
 
@@ -1135,40 +1109,22 @@ impl Location {
     }
 
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
-        if self.uses_namespace_transaction() {
-            self.prepare_namespace_lookup(name)?;
-            let read = self.mountpoint.domain().read_namespace();
-            self.validate_namespace_origin_in(read.access())?;
-            return self.lookup_no_follow_in(read.access(), name);
-        }
-        Ok(match name {
-            DOT => self.clone(),
-            DOTDOT => self.parent().unwrap_or_else(|| self.clone()),
-            _ => {
-                let loc = Self::new(self.mountpoint.clone(), self.entry.as_dir()?.lookup(name)?);
-                loc.resolve_mountpoint()
-            }
-        })
+        self.prepare_namespace_lookup(name)?;
+        let read = self.mountpoint.domain().read_namespace();
+        self.validate_namespace_origin_in(read.access())?;
+        self.lookup_no_follow_in(read.access(), name)
     }
 
     pub fn create(&self, name: &str, spec: CreateSpec<'_>, attr: CreateAttr) -> VfsResult<Self> {
-        if self.uses_namespace_transaction() {
-            self.prepare_namespace_lookup(name)?;
-            return self
-                .create_in(
-                    &mut self.mountpoint.domain().write_namespace(),
-                    name,
-                    spec,
-                    attr,
-                )
-                .into_result()
-                .map(|entry| self.wrap(entry));
-        }
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
-        let entry = self.entry.as_dir()?.create(name, spec, attr)?;
-        Ok(self.wrap(entry))
+        self.prepare_namespace_lookup(name)?;
+        self.create_in(
+            &mut self.mountpoint.domain().write_namespace(),
+            name,
+            spec,
+            attr,
+        )
+        .into_result()
+        .map(|entry| self.wrap(entry))
     }
 
     /// Creates an in-memory directory entry that exists only as a mount target.
@@ -1197,10 +1153,9 @@ impl Location {
         let parent = self.entry.clone();
         let reference = Reference::transient_mount_slot(parent.clone(), name.to_owned());
         let entry = DirEntry::new_dir(
-            |this| {
+            |_| {
                 DirNode::new(Arc::new(SyntheticMountDir::new(
                     parent,
-                    this,
                     self.mountpoint
                         .domain()
                         .next_synthetic_inode
@@ -1219,21 +1174,10 @@ impl Location {
     }
 
     pub fn link(&self, name: &str, node: &Self) -> VfsResult<Self> {
-        if self.uses_namespace_transaction() {
-            self.prepare_namespace_lookup(name)?;
-            return self
-                .link_in(&mut self.mountpoint.domain().write_namespace(), name, node)
-                .into_result()
-                .map(|entry| self.wrap(entry));
-        }
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
-        if !Arc::ptr_eq(&self.mountpoint, &node.mountpoint) {
-            return Err(VfsError::CrossesDevices);
-        }
-        let entry = self.entry.as_dir()?.link(name, &node.entry)?;
-        Ok(self.wrap(entry))
+        self.prepare_namespace_lookup(name)?;
+        self.link_in(&mut self.mountpoint.domain().write_namespace(), name, node)
+            .into_result()
+            .map(|entry| self.wrap(entry))
     }
 
     pub fn rename(&self, src_name: &str, dst_dir: &Self, dst_name: &str) -> VfsResult<()> {
@@ -1247,151 +1191,26 @@ impl Location {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
-        if self.uses_namespace_transaction() {
-            self.prepare_namespace_lookup(src_name)?;
-            dst_dir.prepare_namespace_lookup(dst_name)?;
-            return self
-                .rename_in(
-                    &mut self.mountpoint.domain().write_namespace(),
-                    src_name,
-                    dst_dir,
-                    dst_name,
-                    options,
-                )
-                .map(|outcome| outcome.status)?;
-        }
-        self.rename_with_report(src_name, dst_dir, dst_name, options)?
-            .status
-    }
-
-    /// Renames an entry and returns any certified backing-slot transitions.
-    /// The returned objects do not follow covering mounts.
-    /// Validation errors cannot have committed. For a backend operation,
-    /// inspect the report even when its completion status is an error.
-    pub fn rename_with_report(
-        &self,
-        src_name: &str,
-        dst_dir: &Self,
-        dst_name: &str,
-        options: RenameOptions,
-    ) -> VfsResult<RenameReport<Self>> {
-        if self.is_readonly() || dst_dir.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
-        if !Arc::ptr_eq(&self.mountpoint, &dst_dir.mountpoint) {
-            return Err(VfsError::CrossesDevices);
-        }
-        let src_loc = self.lookup_no_follow(src_name)?;
-        // Disallow moving a directory into one of its own descendants. Regular
-        // files may still be renamed into child directories (e.g. Redis AOF
-        // `temp-rewriteaof-*.aof` -> `appendonlydir/...`).
-        if src_loc.node_type() == NodeType::Directory
-            && !self.ptr_eq(dst_dir)
-            && src_loc.entry.is_ancestor_of(&dst_dir.entry)?
-        {
-            return Err(VfsError::InvalidInput);
-        }
-        if options.exchange() {
-            let dst_loc = dst_dir.lookup_no_follow(dst_name)?;
-            if dst_loc.node_type() == NodeType::Directory
-                && !self.ptr_eq(dst_dir)
-                && dst_loc.entry.is_ancestor_of(&self.entry)?
-            {
-                return Err(VfsError::InvalidInput);
-            }
-        }
-        let report = self.entry.as_dir()?.rename_report(
+        self.prepare_namespace_lookup(src_name)?;
+        dst_dir.prepare_namespace_lookup(dst_name)?;
+        self.rename_in(
+            &mut self.mountpoint.domain().write_namespace(),
             src_name,
-            dst_dir.entry.as_dir()?,
+            dst_dir,
             dst_name,
             options,
-        )?;
-        Ok(report.map(|entry| self.wrap(entry)))
+        )?
+        .status
     }
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        if self.uses_namespace_transaction() {
-            self.prepare_namespace_lookup(name)?;
-            return self
-                .unlink_in(
-                    &mut self.mountpoint.domain().write_namespace(),
-                    name,
-                    is_dir,
-                )
-                .status;
-        }
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
-        self.entry.as_dir()?.unlink(name, is_dir)
-    }
-
-    /// Unlinks only the exact object observed at a backing directory name.
-    ///
-    /// Obtain `expected` through the backing directory's [`DirNode::lookup`],
-    /// not a lookup that follows covering mounts. This checks the backing
-    /// slot, not reachability of this parent in a mount or merged view.
-    /// The ordered namespace gate covers comparison, unlink and publication.
-    /// Inspect the outcome even when completion failed: `Removed(Err(_))`
-    /// means the name is already gone and must not be deleted again.
-    pub fn unlink_observed(
-        &self,
-        name: &str,
-        expected: &DirEntry,
-        is_dir: bool,
-    ) -> Result<UnlinkOutcome, ObservedUnlinkError> {
-        if self.is_readonly() {
-            return Err(ObservedUnlinkError::Rejected(VfsError::ReadOnlyFilesystem));
-        }
-        self.entry
-            .as_dir()
-            .map_err(ObservedUnlinkError::Rejected)?
-            .unlink_observed(&self.entry, name, expected, is_dir)
-    }
-
-    pub fn open_file(&self, name: &str, options: &OpenOptions) -> VfsResult<Location> {
-        self.open_file_with_status(name, options)
-            .map(|(location, _)| location)
-    }
-
-    /// Opens (or creates) a file and reports whether this call created it.
-    pub fn open_file_with_status(
-        &self,
-        name: &str,
-        options: &OpenOptions,
-    ) -> VfsResult<(Location, bool)> {
-        if self.is_readonly() && (options.create || options.create_new) {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
-        let opened = self.entry.as_dir()?.open_file_with_status(name, options)?;
-        Ok((self.wrap(opened.0).resolve_mountpoint(), opened.1))
-    }
-
-    /// Opens a name and checks permission to create only when the lookup
-    /// selecting the create branch found it missing.
-    ///
-    /// `check_create` may block; it runs before calling the backend create
-    /// operation and outside raw cache locks. This does not by itself pin the
-    /// walked ancestry or authorize creation relative to a constrained root.
-    pub fn open_file_with_status_checked(
-        &self,
-        name: &str,
-        options: &OpenOptions,
-        check_create: impl FnOnce() -> VfsResult<()>,
-    ) -> VfsResult<(Location, bool)> {
-        let (entry, created) =
-            self.entry
-                .as_dir()?
-                .open_file_checked(name, options, |missing| {
-                    if missing {
-                        check_create()?;
-                    }
-                    if self.is_readonly() && (options.create || options.create_new) {
-                        return Err(VfsError::ReadOnlyFilesystem);
-                    }
-                    Ok(())
-                })?;
-        Ok((self.wrap(entry).resolve_mountpoint(), created))
+        self.prepare_namespace_lookup(name)?;
+        self.unlink_in(
+            &mut self.mountpoint.domain().write_namespace(),
+            name,
+            is_dir,
+        )
+        .status
     }
 
     pub fn read_dir(
@@ -1735,7 +1554,11 @@ mod tests {
         ) -> VfsResult<usize> {
             Ok(0)
         }
-        fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        fn lookup_in(
+            &self,
+            _: crate::NamespaceAccess<'_>,
+            _name: &crate::NameKey,
+        ) -> VfsResult<DirEntry> {
             #[cfg(feature = "host-test")]
             if let Some(resolve) = NEXT_MOUNT_TARGET.with_borrow_mut(Option::take) {
                 return Ok(resolve());
@@ -1743,7 +1566,7 @@ mod tests {
             Err(VfsError::NotFound)
         }
 
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        fn namespace_mut_ops(&self) -> VfsResult<&dyn crate::NamespaceDirMutOps> {
             Err(VfsError::ReadOnlyFilesystem)
         }
     }
@@ -1783,11 +1606,15 @@ mod tests {
             Ok(0)
         }
 
-        fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        fn lookup_in(
+            &self,
+            _: crate::NamespaceAccess<'_>,
+            _name: &crate::NameKey,
+        ) -> VfsResult<DirEntry> {
             Err(VfsError::NotFound)
         }
 
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        fn namespace_mut_ops(&self) -> VfsResult<&dyn crate::NamespaceDirMutOps> {
             Err(VfsError::ReadOnlyFilesystem)
         }
     }
@@ -1827,51 +1654,43 @@ mod tests {
             Ok(0)
         }
 
-        fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        fn lookup_in(
+            &self,
+            _: crate::NamespaceAccess<'_>,
+            _name: &crate::NameKey,
+        ) -> VfsResult<DirEntry> {
             Err(VfsError::NotFound)
         }
 
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        fn namespace_mut_ops(&self) -> VfsResult<&dyn crate::NamespaceDirMutOps> {
             Ok(self)
         }
     }
 
-    impl DirMutOps for SymlinkDir {
-        fn create(
+    impl crate::NamespaceDirMutOps for SymlinkDir {
+        fn create_in(
             &self,
-            name: ValidatedName<'_>,
+            _: &mut crate::NamespaceWrite<'_>,
+            slot: &crate::CanonicalSlot<'_>,
             spec: CreateSpec<'_>,
-            _attr: CreateAttr,
-        ) -> VfsResult<DirEntry> {
+            _: CreateAttr,
+        ) -> crate::NamespaceOutcome<crate::InstallEffect> {
             let CreateSpec::Symlink { target } = spec else {
-                return Err(VfsError::InvalidInput);
+                return crate::NamespaceOutcome::rejected(
+                    crate::InstallEffect::Unchanged,
+                    VfsError::InvalidInput,
+                );
             };
             self.symlink_create_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(DirEntry::new_symlink(
-                Arc::new(SymlinkFile {
-                    filesystem: self.filesystem.clone(),
-                    target: target.to_string(),
-                }),
-                Reference::new(None, name.as_str().to_string()),
+            crate::NamespaceOutcome::committed(crate::InstallEffect::Installed(
+                DirEntry::new_symlink(
+                    Arc::new(SymlinkFile {
+                        filesystem: self.filesystem.clone(),
+                        target: target.to_string(),
+                    }),
+                    Reference::new(Some(slot.parent().clone()), slot.key().as_str().to_string()),
+                ),
             ))
-        }
-
-        fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
-            Err(VfsError::OperationNotSupported)
-        }
-
-        fn unlink(&self, _name: &str, _is_dir: bool) -> VfsResult<()> {
-            Err(VfsError::OperationNotSupported)
-        }
-
-        fn rename(
-            &self,
-            _src: &str,
-            _dst_dir: &DirNode,
-            _dst: &str,
-            _options: RenameOptions,
-        ) -> VfsResult<()> {
-            Err(VfsError::OperationNotSupported)
         }
     }
 

@@ -6,7 +6,7 @@ use axfs_ng_vfs::{
     DirectoryCursor, FilesystemOps, InstallEffect, Metadata, MetadataUpdate, NameKey,
     NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NodeFlags, NodeOps,
     NodePermission, NodeType, Reference, RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
+    VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
 };
 
 use super::{
@@ -128,10 +128,6 @@ impl NodeOps for FatDirNode {
 }
 
 impl DirNodeOps for FatDirNode {
-    fn namespace_domain(&self) -> Option<&Arc<VfsDomain>> {
-        Some(self.fs.domain())
-    }
-
     fn name_key(&self, access: NamespaceAccess<'_>, name: ValidatedName<'_>) -> VfsResult<NameKey> {
         self.check_access(access)?;
         let fs = self.fs.lock();
@@ -169,10 +165,6 @@ impl DirNodeOps for FatDirNode {
 
     fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
         Ok(self)
-    }
-
-    fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotSupported)
     }
 
     fn has_children(&self) -> VfsResult<bool> {
