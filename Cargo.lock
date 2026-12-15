@@ -3306,6 +3306,7 @@ dependencies = [
 name = "drm-kapi"
 version = "0.1.0"
 dependencies = [
+ "axpoll",
  "log",
  "spin",
 ]
