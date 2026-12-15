@@ -10,10 +10,7 @@ use drm_kapi::{
     types::Mutex,
 };
 
-use crate::{
-    drm_dma_buf_upstream::{dma_buf_put, get_dma_buf},
-    drm_prime_upstream::DmaBuf,
-};
+use crate::{drm_dma_buf_upstream::BufferRef, drm_prime_upstream::DmaBuf};
 
 #[derive(Default)]
 pub(crate) struct PrimeCache {
@@ -46,15 +43,6 @@ impl PrimeCache {
     }
 }
 
-struct BufferRef(NonNull<DmaBuf>);
-
-impl Drop for BufferRef {
-    fn drop(&mut self) {
-        // SAFETY: Each entry owns exactly the file reference acquired on insert.
-        unsafe { dma_buf_put(self.0.as_ptr()) };
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Entries {
     by_handle: Vec<(u32, BufferRef)>,
@@ -68,7 +56,7 @@ impl Entries {
             .by_handle
             .binary_search_by_key(&handle, |entry| entry.0)
             .ok()?;
-        Some(self.by_handle[index].1.0)
+        Some(self.by_handle[index].1.buffer())
     }
 
     pub(crate) fn handle(&self, buffer: NonNull<DmaBuf>) -> Option<u32> {
@@ -93,8 +81,8 @@ impl Entries {
         let key = (buffer, handle);
         let reverse = self.by_buffer.partition_point(|entry| *entry < key);
         // SAFETY: The caller retains the original reference during insertion.
-        unsafe { get_dma_buf(buffer.as_ptr()) };
-        self.by_handle.insert(index, (handle, BufferRef(buffer)));
+        let owner = unsafe { BufferRef::retain(buffer) };
+        self.by_handle.insert(index, (handle, owner));
         self.by_buffer.insert(reverse, key);
     }
 
@@ -103,7 +91,7 @@ impl Entries {
             .by_handle
             .binary_search_by_key(&handle, |entry| entry.0)
             .ok()?;
-        let key = (self.by_handle[index].1.0, handle);
+        let key = (self.by_handle[index].1.buffer(), handle);
         let reverse = self
             .by_buffer
             .binary_search(&key)

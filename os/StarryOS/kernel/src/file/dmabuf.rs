@@ -10,12 +10,9 @@ use ax_memory_addr::PAGE_SIZE_4K;
 use ax_mm::{MmError, SharedBuffer};
 use axpoll::{IoEvents, Pollable};
 use dma_api::CpuMemoryType;
-use drm_kapi::{
-    anon_file::{self, File as LinuxKpiFile},
-    config::is_err,
-};
+use drm_kapi::anon_file::File as LinuxKpiFile;
 use kdrm_core::{
-    drm_dma_buf_upstream::dma_buf_export,
+    drm_dma_buf_upstream::BufferRef,
     drm_prime_upstream::{
         DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps, MappedSegments, unmap_direct,
     },
@@ -59,10 +56,10 @@ impl Drop for DmaBufAlloc {
 pub struct DmaBufFile {
     alloc: Arc<DmaBufAlloc>,
     access: u32,
-    /// Root LinuxKPI file reference for the common DRM DMA-BUF identity.
+    /// Repeated imports of this heap file share one DMA-BUF identity.
     /// The exported private owner retains the allocation, never this wrapper,
     /// so the VFS fd and the DMA-BUF file do not form an ownership cycle.
-    drm_file: Mutex<usize>,
+    export: Mutex<Option<BufferRef>>,
 }
 
 impl DmaBufFile {
@@ -102,7 +99,7 @@ impl DmaBufFile {
         Ok(Self {
             alloc,
             access,
-            drm_file: Mutex::new(0),
+            export: Mutex::new(None),
         })
     }
 
@@ -133,48 +130,40 @@ impl DmaBufFile {
         SharedMapping::shared_buffer(self.alloc.clone(), crate::mm::OffsetMode::Resolved)
     }
 
-    /// Returns a new reference to the shared LinuxKPI DMA-BUF file.
-    ///
-    /// The cached reference is one per Starry DmaBufFile object, so repeated
-    /// PRIME imports of the same heap fd see the same dma_buf identity.
+    /// Transfer a new reference to the descriptor lookup caller.
     pub(crate) fn get_drm_file(&self) -> *mut LinuxKpiFile {
-        let mut cached = self.drm_file.lock();
-        if *cached == 0 {
-            let Ok(owner) = Box::try_new(StarryDmaBufExport {
-                alloc: self.alloc.clone(),
-            }) else {
-                return ptr::null_mut();
-            };
-            let owner = Box::into_raw(owner);
-            let info = DmaBufExportInfo {
-                exp_name: c"starry-dma-heap".as_ptr(),
-                owner: ptr::null_mut(),
-                ops: &STARRY_DMABUF_OPS,
-                size: self.alloc.buffer.mapped_len(),
-                flags: 0,
-                resv: ptr::null_mut(),
-                r#priv: owner.cast::<c_void>(),
-            };
-            // SAFETY: `info` points to a stack-allocated `DmaBufExportInfo` whose fields and ops are initialized and live.
-            let dma_buf = unsafe { dma_buf_export(&info) };
-            if dma_buf.is_null() || is_err(dma_buf) {
-                // Export did not take ownership unless it returned a live
-                // dma_buf; its release callback therefore has not run.
-                // SAFETY: `dma_buf_export` failed and did not take ownership; restoring `Box` frees the allocated owner.
-                unsafe { drop(Box::from_raw(owner)) };
-                return ptr::null_mut();
-            }
-            // SAFETY: `dma_buf` is a valid, live `DmaBuf` pointer returned by `dma_buf_export`.
-            let file = unsafe { (*dma_buf).file.cast::<LinuxKpiFile>() };
-            if file.is_null() || is_err(file) {
-                // SAFETY: `dma_buf` is valid; drops our reference since `file` extraction failed.
-                unsafe { kdrm_core::drm_dma_buf_upstream::dma_buf_put(dma_buf) };
-                return ptr::null_mut();
-            }
-            *cached = file as usize;
+        self.export_buffer()
+            .map_or(ptr::null_mut(), BufferRef::into_file)
+    }
+
+    fn export_buffer(&self) -> StarryResult<BufferRef> {
+        let mut cached = self.export.lock();
+        if let Some(buffer) = cached.as_ref() {
+            return Ok(buffer.clone());
         }
-        // SAFETY: `cached` stores a valid, non-null pointer to a live `LinuxKpiFile`; increments file reference count.
-        unsafe { anon_file::get_file_file(*cached as *mut LinuxKpiFile) }
+        let owner = Box::try_new(StarryDmaBufExport {
+            alloc: self.alloc.clone(),
+        })
+        .map_err(|_| StarryError::NoMemory)?;
+        let owner = Box::into_raw(owner);
+        let info = DmaBufExportInfo {
+            exp_name: c"starry-dma-heap".as_ptr(),
+            owner: ptr::null_mut(),
+            ops: &STARRY_DMABUF_OPS,
+            size: self.alloc.buffer.mapped_len(),
+            flags: 0,
+            resv: ptr::null_mut(),
+            r#priv: owner.cast::<c_void>(),
+        };
+        // SAFETY: The static operations retain the allocation through the
+        // private owner and support release by the final importing task.
+        let buffer = unsafe { BufferRef::export(&info) }.map_err(|error| {
+            // SAFETY: Failed export leaves the private owner with the caller.
+            unsafe { drop(Box::from_raw(owner)) };
+            crate::Errno::new(error.saturating_neg())
+        })?;
+        *cached = Some(buffer.clone());
+        Ok(buffer)
     }
 
     /// Import into the same device pool that will validate and execute the blit.
@@ -369,19 +358,6 @@ unsafe extern "C" fn starry_dmabuf_release(dma_buf: *mut DmaBuf) {
     drop(owner);
 }
 
-impl Drop for DmaBufFile {
-    fn drop(&mut self) {
-        // Drop already has exclusive access, so do not acquire the sleepable
-        // mutex here. A buffer that was never PRIME-exported may be destroyed
-        // before the task runtime (and its mutex provider) is initialized.
-        let raw = core::mem::replace(self.drm_file.get_mut(), 0);
-        if raw != 0 {
-            // SAFETY: `raw` was stored from a valid `LinuxKpiFile` reference and is dropped here.
-            unsafe { anon_file::fput_file(raw as *mut LinuxKpiFile) };
-        }
-    }
-}
-
 #[cfg(feature = "rknpu")]
 // SAFETY: both addresses and the mapping policy come from the retained
 // shared owner. Access revalidates the actual NPU scope and bypass address.
@@ -469,28 +445,18 @@ impl FileLike for DmaBufFile {
         let end = flags & END != 0;
         // PRIME importers publish fences on this same reservation object.
         // No file or allocator lock is held across an interruptible wait.
-        let file = self.get_drm_file();
-        if file.is_null() {
-            return Err(StarryError::NoMemory);
-        }
-        use kdrm_core::drm_dma_buf_upstream::{
-            dma_buf_begin_cpu_access, dma_buf_end_cpu_access, drm_dma_buf_from_file,
-        };
-        // SAFETY: get_drm_file acquired a live file reference. The checked
-        // dma-buf remains pinned until we release that reference below.
+        let owner = self.export_buffer()?;
+        use kdrm_core::drm_dma_buf_upstream::{dma_buf_begin_cpu_access, dma_buf_end_cpu_access};
+        // SAFETY: This reference retains the same export used by PRIME
+        // throughout the wait, with the cache mutex already released.
         let result = unsafe {
-            let result = drm_dma_buf_from_file(file).map(|buffer| {
-                if end {
-                    self.alloc.buffer.sync_cpu_mapping(true);
-                    dma_buf_end_cpu_access(buffer, direction)
-                } else {
-                    dma_buf_begin_cpu_access(buffer, direction)
-                }
-            });
-            anon_file::fput_file(file);
-            result
-        }
-        .ok_or(StarryError::BadState)?;
+            if end {
+                self.alloc.buffer.sync_cpu_mapping(true);
+                dma_buf_end_cpu_access(owner.buffer().as_ptr(), direction)
+            } else {
+                dma_buf_begin_cpu_access(owner.buffer().as_ptr(), direction)
+            }
+        };
         if result == -drm_kapi::config::ERESTARTSYS {
             return Err(StarryError::Interrupted);
         }

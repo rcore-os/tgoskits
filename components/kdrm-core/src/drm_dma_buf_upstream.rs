@@ -10,7 +10,7 @@
 use core::{
     ffi::{c_int, c_void},
     mem::size_of,
-    ptr,
+    ptr::{self, NonNull},
 };
 
 use drm_kapi::{
@@ -34,6 +34,62 @@ const DMA_BIDIRECTIONAL: c_int = 0;
 const DMA_TO_DEVICE: c_int = 1;
 const DMA_RESV_USAGE_WRITE: c_int = 1;
 const DMA_RESV_USAGE_READ: c_int = 2;
+
+/// A reference to a DMA-BUF retained by its anonymous file.
+pub struct BufferRef(NonNull<DmaBuf>);
+
+// SAFETY: DMA-BUF references can cross tasks. The file count is atomic,
+// and exporters must permit the final release on any owning task.
+unsafe impl Send for BufferRef {}
+
+impl BufferRef {
+    /// Export a backing and take ownership of the initial file reference.
+    ///
+    /// # Safety
+    /// The caller must satisfy [`dma_buf_export`]. On success the exporter
+    /// must support final release from any task that owns a reference.
+    pub unsafe fn export(info: &DmaBufExportInfo) -> Result<Self, i32> {
+        // SAFETY: The caller retains the descriptor and supplies live ops.
+        let buffer = unsafe { dma_buf_export(info) };
+        if is_err(buffer) {
+            return Err(ptr_err(buffer));
+        }
+        NonNull::new(buffer).map(Self).ok_or(-ENOMEM)
+    }
+
+    /// # Safety
+    /// The caller must retain a live, transferable DMA-BUF during this call.
+    pub(crate) unsafe fn retain(buffer: NonNull<DmaBuf>) -> Self {
+        // SAFETY: The caller's reference pins the file during acquisition.
+        unsafe { get_dma_buf(buffer.as_ptr()) };
+        Self(buffer)
+    }
+
+    pub fn buffer(&self) -> NonNull<DmaBuf> {
+        self.0
+    }
+
+    /// Transfer this reference into the host file table.
+    pub fn into_file(self) -> *mut AnonFile {
+        let owner = core::mem::ManuallyDrop::new(self);
+        // SAFETY: The owner pins the immutable file link until transfer.
+        unsafe { (*owner.0.as_ptr()).file }
+    }
+}
+
+impl Clone for BufferRef {
+    fn clone(&self) -> Self {
+        // SAFETY: The source reference remains live throughout the clone.
+        unsafe { Self::retain(self.0) }
+    }
+}
+
+impl Drop for BufferRef {
+    fn drop(&mut self) {
+        // SAFETY: Each instance owns exactly one DMA-BUF file reference.
+        unsafe { dma_buf_put(self.0.as_ptr()) };
+    }
+}
 
 /// File identity used by `dma_buf_get()`; unlike an fd registry this survives
 /// dup/close semantics through the actual LinuxKPI file reference count.
