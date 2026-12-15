@@ -378,7 +378,6 @@ impl WaitQueue {
 
 /// Blocks until `condition` is true while publishing one exact wake token.
 ///
-/// `register` runs after the scheduler park exists, but before the park is
 /// `acquire` must return the external queue lock that protects `condition` and
 /// waiter publication. The lock is held while the scheduler park is prepared
 /// and `register` publishes the token, then released before the park commits.
@@ -423,6 +422,8 @@ where
     R: FnMut(&mut G, WaitQueueWakeToken) -> WaitQueueRegistration<H>,
 {
     let permit = acquire_blocking_permit()?;
+    let wake = current_thread_handle()?.into_wake_handle();
+    let mut waiter = Arc::new(WaiterWake::new(wake.thread_id(), 0, wake));
     let mut queue_guard = acquire();
     if condition() {
         drop(queue_guard);
@@ -435,13 +436,10 @@ where
         }
         CurrentParkStart::Prepared(park) => park,
     };
-    let token = WaitQueueWakeToken {
-        waiter: Arc::new(WaiterWake::new(
-            park.thread_id(),
-            park.generation(),
-            park.wake_handle(),
-        )),
-    };
+    Arc::get_mut(&mut waiter)
+        .expect("private external registration")
+        .claim = WaitWakeClaim::new(park.thread_id(), park.generation());
+    let token = WaitQueueWakeToken { waiter };
     let registration = register(&mut queue_guard, token.clone());
     drop(queue_guard);
     let (registration, retry) = match registration {

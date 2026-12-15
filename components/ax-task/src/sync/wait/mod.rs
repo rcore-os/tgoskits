@@ -1,8 +1,8 @@
 //! Shared task-side waiter publication, indexing and cancellation.
 mod index;
 mod registration;
-pub(crate) use registration::{WaitBinding, drain_retired};
-pub(super) use registration::{WaitRegistration, WaitSet, retire_after_irq};
+pub(crate) use registration::{RetiredWaiters, WaitBinding};
+pub(super) use registration::{WaitRegistration, WaitSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 /// Selection order for condition notifications and permit handoffs.

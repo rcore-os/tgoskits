@@ -364,6 +364,7 @@ impl TaskSystem {
             deferred_thread_cancellations: SchedulerInbox::new(InboxKind::Reclaim),
             deferred_deadline_callbacks: SchedulerInbox::new(InboxKind::TaskWork),
             deferred_scheduler_ticks: SchedulerInbox::new(InboxKind::TaskWork),
+            retired_waiters: crate::sync::wait::RetiredWaiters::new(),
             task_work,
         })
     }

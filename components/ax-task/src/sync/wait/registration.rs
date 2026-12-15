@@ -32,10 +32,12 @@ impl fmt::Debug for WaitBinding {
     }
 }
 impl WaitBinding {
-    pub(crate) fn rekey(&self, urgency: SchedulingUrgency) {
-        if let Some(node) = &self.0 {
-            node.owner.lock().rekey(node, urgency);
-        }
+    /// Keep selection excluded until the scheduler commits the even sequence.
+    pub(crate) fn rekey(&self, urgency: SchedulingUrgency) -> Option<impl Drop + '_> {
+        let node = self.0.as_ref()?;
+        let mut index = node.owner.lock();
+        index.rekey(node, urgency);
+        Some(index)
     }
 }
 
@@ -169,25 +171,38 @@ impl WaitRegistration {
 }
 
 intrusive_adapter!(Retired = Arc<WaitRegistration>: WaitRegistration {reclaim: LinkedListAtomicLink});
-static RETIRED: RawSpinLock<Option<LinkedList<Retired>>> = RawSpinLock::new(None);
+/// Detached producer references, drained by this scheduler's task worker.
+pub(crate) struct RetiredWaiters(RawSpinLock<Option<LinkedList<Retired>>>);
 
-/// Transfer the producer reference to the task-work service. Only a removed
-/// permit registration can reach this path, exactly once per registration.
-pub(in crate::sync) fn retire_after_irq(node: Arc<WaitRegistration>) {
-    RETIRED
-        .lock_irqsave()
-        .get_or_insert_with(|| LinkedList::new(Retired::new()))
-        .push_back(node);
-    crate::runtime::service::reclaim::notify_address_space_reclaim();
-}
-pub(crate) fn drain_retired(limit: usize) {
-    for _ in 0..limit {
-        let node = RETIRED
-            .lock_irqsave()
-            .as_mut()
-            .and_then(LinkedList::pop_front);
-        let Some(node) = node else { return };
-        drop(node);
+impl fmt::Debug for RetiredWaiters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetiredWaiters").finish_non_exhaustive()
     }
-    crate::runtime::service::reclaim::notify_address_space_reclaim();
+}
+
+impl RetiredWaiters {
+    pub(crate) const fn new() -> Self {
+        Self(RawSpinLock::new(None))
+    }
+    pub(in crate::sync) fn push(&self, node: Arc<WaitRegistration>) {
+        self.0
+            .lock_irqsave()
+            .get_or_insert_with(|| LinkedList::new(Retired::new()))
+            .push_back(node);
+    }
+
+    /// Returns true when a full batch warrants another pass. Destructors
+    /// run after releasing the IRQ-safe metadata guard.
+    pub(crate) fn drain(&self, limit: usize) -> bool {
+        for _ in 0..limit {
+            let node = self
+                .0
+                .lock_irqsave()
+                .as_mut()
+                .and_then(LinkedList::pop_front);
+            let Some(node) = node else { return false };
+            drop(node);
+        }
+        true
+    }
 }

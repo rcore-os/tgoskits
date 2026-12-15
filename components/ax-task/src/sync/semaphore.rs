@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 
 use super::{
     RawSpinLock, WaitOrder,
-    wait::{WaitRegistration, WaitSet, retire_after_irq},
+    wait::{WaitRegistration, WaitSet},
 };
 use crate::{
     runtime::{context::runtime_task_system, task_runtime},
@@ -241,7 +241,8 @@ fn deliver(node: Arc<WaitRegistration>) {
     let system = runtime_task_system().expect("registered waiter has a live scheduler");
     system.wake_park_generation(&node.wake.core, node.generation());
     if task_runtime::in_hard_irq() {
-        retire_after_irq(node);
+        system.retired_waiters.push(node);
+        system.publish_resource_release_ready();
     }
 }
 

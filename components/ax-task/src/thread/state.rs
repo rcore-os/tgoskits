@@ -351,6 +351,22 @@ mod tests {
     }
 
     #[test]
+    fn retired_claim_cannot_notify_the_replacement_park() {
+        let lifecycle = ThreadLifecycle::new();
+        lifecycle.transition(ThreadState::Running).unwrap();
+        lifecycle.enter_parking(1).unwrap();
+        lifecycle.transition(ThreadState::Running).unwrap();
+        lifecycle.enter_parking(2).unwrap();
+        assert!(lifecycle.publish_park_wake(1).is_none());
+        assert_eq!(
+            lifecycle.publish_blocked_from_parking().unwrap(),
+            ParkPublication::Blocked
+        );
+        assert!(lifecycle.publish_park_wake(1).is_none());
+        assert!(lifecycle.publish_park_wake(2).is_some());
+    }
+
+    #[test]
     fn rejects_runnable_to_blocked_shortcut() {
         assert!(!transition_is_valid(
             ThreadState::Running,
