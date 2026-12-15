@@ -265,13 +265,13 @@ fn assert_controlled_thermal_limits(domains: &[&DomainInfo]) {
     };
 
     set_test_cpu_temperature_mc(Some(86_000));
-    let hot = wait_for_snapshots(domains, &within_allowed_max);
+    let hot = wait_for_snapshots(domains, within_allowed_max);
     for (domain, snapshot) in domains.iter().zip(&hot) {
         assert_domain(domain, snapshot.current_opp);
     }
     set_test_cpu_temperature_mc(Some(80_000));
     std::thread::sleep(Duration::from_millis(150));
-    wait_for_snapshots(domains, &within_allowed_max);
+    wait_for_snapshots(domains, within_allowed_max);
     set_test_cpu_temperature_mc(Some(79_000));
     let restored = wait_for_snapshots(domains, |snapshots| {
         snapshots.iter().zip(&normal).all(|(now, before)| {
