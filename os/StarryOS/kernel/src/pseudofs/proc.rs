@@ -17,6 +17,7 @@ use axfs_ng_vfs::{
 };
 use directory::{ProcBinding, ProcDirOps, ProcDirectory, ProcPidRole, parse_number};
 use inode::ProcInodes;
+use schema::ThreadDirectoryKind;
 use symbols::read_kallsyms;
 #[cfg(feature = "jpeg")]
 use system::read_dt_root_property;
@@ -24,7 +25,7 @@ use system::{
     render_cpuinfo, render_diskstats, render_meminfo, render_proc_bus_usb_devices,
     render_proc_net_arp, render_proc_net_dev, render_proc_net_snmp, render_stat, render_vmstat,
 };
-use task::{ThreadDirectoryKind, thread_directory};
+use task::thread_directory;
 
 #[cfg(axtest_coverage)]
 use crate::pseudofs::{RwFile, SimpleFileOperation};
@@ -47,6 +48,7 @@ mod host_tests;
 mod inode;
 mod magic;
 mod memory;
+mod schema;
 mod status;
 mod symbols;
 mod sysctl;
@@ -102,7 +104,6 @@ pub fn new_procfs(observer: PidNamespaceRef) -> Filesystem {
     )
 }
 struct ProcRootDir {
-    fs: Arc<SimpleFs>,
     inodes: Arc<ProcInodes>,
     static_nodes: DirSchema,
     observer: PidNamespaceRef,
@@ -196,7 +197,6 @@ impl ProcDirOps for ProcRootDir {
         };
         access.defer_drop(process.clone());
         let entry = thread_directory(
-            self.fs.clone(),
             self.inodes.clone(),
             task.as_ref(),
             &process,
@@ -469,8 +469,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
         fs.clone(),
         0o555,
         ProcRootDir {
-            fs,
-            inodes: Arc::new(ProcInodes::new()),
+            inodes: Arc::new(ProcInodes::new(fs)),
             static_nodes: root,
             observer,
             view,

@@ -19,8 +19,7 @@ fn proc_sysctl_paths_reuse_static_dentries_under_namespace_access() {
             fs.clone(),
             0o555,
             ProcRootDir {
-                fs,
-                inodes: Arc::new(ProcInodes::new()),
+                inodes: Arc::new(ProcInodes::new(fs)),
                 static_nodes,
                 view: PidView::new(observer.clone()),
                 observer,

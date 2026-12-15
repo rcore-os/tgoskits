@@ -16,11 +16,11 @@ use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_RDONLY, O_RDWR, O_WRONLY};
 use super::{
     directory::{ProcBinding, require_lookup_task, require_proc_task},
     inode::{ProcInodeKind, ProcInodes, ProcNode},
-    task::{ThreadDirectoryKind, ThreadEntry},
+    schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry},
 };
 use crate::{
     file::{Directory, FD_TABLE, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd},
-    pseudofs::{SimpleFs, static_dir::mode},
+    pseudofs::static_dir::mode,
     task::{UserTaskRef, WeakUserTaskRef, try_current_user_task},
 };
 
@@ -32,30 +32,6 @@ pub(super) enum MagicKind {
     Namespace(NamespaceEntry),
 }
 
-/// Namespace kinds under `ns/`. The enum doubles as the structured identity
-/// component of [`ProcInodeKind::NsEntry`], so it carries a total order.
-#[derive(
-    Clone,
-    Copy,
-    Eq,
-    Ord,
-    PartialEq,
-    PartialOrd,
-    strum::EnumIter,
-    strum::EnumString,
-    strum::IntoStaticStr,
-)]
-#[strum(serialize_all = "snake_case")]
-pub(super) enum NamespaceEntry {
-    Uts,
-    Ipc,
-    Mnt,
-    Pid,
-    Net,
-    User,
-    Cgroup,
-}
-
 struct ProcMagicLink {
     node: ProcNode,
     task: WeakUserTaskRef,
@@ -65,8 +41,7 @@ struct ProcMagicLink {
 /// Creates a magic link carrying the registry-backed identity of its backing
 /// entity. Target resolution and readlink semantics are unchanged.
 pub(super) fn magic_entry(
-    fs: Arc<SimpleFs>,
-    inodes: Arc<ProcInodes>,
+    inodes: &ProcInodes,
     view_kind: ThreadDirectoryKind,
     weak: WeakUserTaskRef,
     kind: MagicKind,
@@ -84,20 +59,17 @@ pub(super) fn magic_entry(
         // fd links resolve through magic_fd_entry with an installation token.
         MagicKind::Fd { .. } => return Err(VfsError::InvalidInput),
     };
-    let identity = inodes.node(
-        &fs,
+    let node = inodes.node(
         &thread.pid_identity(),
         identity_kind,
         NodeType::Symlink,
         0o777,
         None,
     )?;
-    let node = ProcNode::from_identity(identity);
     make_magic_entry(node, weak, kind, reference, (cred.euid, cred.egid), 0o777)
 }
 
 pub(super) fn magic_fd_entry(
-    fs: Arc<SimpleFs>,
     inodes: &ProcInodes,
     weak: WeakUserTaskRef,
     kind: ThreadDirectoryKind,
@@ -122,15 +94,13 @@ pub(super) fn magic_fd_entry(
             _ => 0,
         }
     };
-    let identity = inodes.node(
-        &fs,
+    let node = inodes.node(
         &thread.pid_identity(),
         ProcInodeKind::FdSlot(kind, fd),
         NodeType::Symlink,
         bits,
         Some(&slot),
     )?;
-    let node = ProcNode::from_identity(identity);
     let entry = make_magic_entry(
         node,
         weak,

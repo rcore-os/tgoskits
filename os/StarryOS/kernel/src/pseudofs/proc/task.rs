@@ -17,19 +17,20 @@ use super::{
         PROC_DIR_BATCH, ProcBinding, ProcDirOps, ProcDirectory, ProcPidRole, numeric_name_batch,
         parse_number, require_lookup_task, require_proc_task, static_name_batch, upgrade_proc_task,
     },
-    inode::{ProcInodeKind, ProcInodes, dynamic_file_entry, file_with_identity},
-    magic::{MagicKind, NamespaceEntry, magic_entry, magic_fd_entry},
+    inode::{ProcInodeKind, ProcInodes},
+    magic::{MagicKind, magic_entry, magic_fd_entry},
     memory::{
         ProcMemFile, render_thread_auxv, render_thread_maps, render_thread_stat,
         render_thread_statm,
     },
     mount_table_node,
+    schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry},
     status::render_thread_status,
 };
 use crate::{
     file::{FD_TABLE, MountTableFormat, PidFd},
     pseudofs::{
-        NodeOpsMux, RwFile, SeqObject, SimpleFile, SimpleFileOperation, SimpleFs, SpecialFsFile,
+        NodeOpsMux, RwFile, SeqObject, SimpleFile, SimpleFileOperation, SpecialFsFile,
         static_dir::{FIRST_CHILD, make_entry, mode, set_mode},
     },
     task::{
@@ -54,7 +55,6 @@ fn may_map_id(
         || (privileged(cred) && thread.proc_data.namespace_snapshot().in_initial_user_ns())
 }
 struct ProcessTaskDir {
-    fs: Arc<SimpleFs>,
     inodes: Arc<ProcInodes>,
     process: Weak<Process>,
     view: PidView,
@@ -120,7 +120,6 @@ impl ProcDirOps for ProcessTaskDir {
             return Err(VfsError::NotFound);
         }
         let entry = thread_directory(
-            self.fs.clone(),
             self.inodes.clone(),
             Some(&task),
             &process,
@@ -140,7 +139,6 @@ impl ProcDirOps for ProcessTaskDir {
 }
 /// The /proc/[pid]/fd directory
 struct ThreadFdDir {
-    fs: Arc<SimpleFs>,
     inodes: Arc<ProcInodes>,
     task: WeakUserTaskRef,
     kind: ThreadDirectoryKind,
@@ -215,7 +213,6 @@ impl ProcDirOps for ThreadFdDir {
         access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         magic_fd_entry(
-            self.fs.clone(),
             &self.inodes,
             self.task,
             self.kind,
@@ -228,7 +225,6 @@ impl ProcDirOps for ThreadFdDir {
 
 /// The /proc/[pid]/fdinfo directory.
 struct ThreadFdInfoDir {
-    fs: Arc<SimpleFs>,
     inodes: Arc<ProcInodes>,
     task: WeakUserTaskRef,
     kind: ThreadDirectoryKind,
@@ -249,7 +245,7 @@ impl ProcDirOps for ThreadFdInfoDir {
         reference: Reference,
         access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
-        let fs = self.fs.clone();
+        let fs = self.inodes.fs.clone();
         let task = require_lookup_task(&self.task, access)?;
         let fd = parse_number(name)? as usize;
         let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
@@ -260,8 +256,7 @@ impl ProcDirOps for ThreadFdInfoDir {
         let pidfd = file.downcast_ref::<PidFd>().map(PidFd::identity);
         access.defer_drop((file, fd_table));
         let identity_kind = ProcInodeKind::FdInfoSlot(self.kind, fd);
-        let (ino, meta_node) = self.inodes.node(
-            &fs,
+        let node = self.inodes.node(
             &task.as_thread().pid_identity(),
             identity_kind,
             NodeType::RegularFile,
@@ -298,7 +293,7 @@ impl ProcDirOps for ThreadFdInfoDir {
                 })
             }
         };
-        let entry = make_entry(file_with_identity((ino, meta_node), file), reference);
+        let entry = make_entry(node.file(file), reference);
         set_mode(&entry, 0o400, owner)?;
         ProcBinding::Fd(self.task, fd, Arc::downgrade(&slot)).attach(&entry);
         Ok(entry)
@@ -307,7 +302,6 @@ impl ProcDirOps for ThreadFdInfoDir {
 
 /// Namespace entries carry the namespace reference selected during lookup.
 struct NsDir {
-    fs: Arc<SimpleFs>,
     inodes: Arc<ProcInodes>,
     task: WeakUserTaskRef,
     kind: ThreadDirectoryKind,
@@ -342,8 +336,7 @@ impl ProcDirOps for NsDir {
             .parse::<NamespaceEntry>()
             .map_err(|_| VfsError::NotFound)?;
         magic_entry(
-            self.fs.clone(),
-            self.inodes.clone(),
+            &self.inodes,
             self.kind,
             self.task,
             MagicKind::Namespace(kind),
@@ -353,14 +346,7 @@ impl ProcDirOps for NsDir {
     }
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum ThreadDirectoryKind {
-    Process,
-    Thread,
-}
-
 struct ThreadDir {
-    fs: Arc<SimpleFs>,
     inodes: Arc<ProcInodes>,
     task: Option<WeakUserTaskRef>,
     process: Weak<Process>,
@@ -375,7 +361,6 @@ fn proc_directory_owner(task: Option<&UserTaskRef>, process: &Process) -> (u32, 
 }
 
 pub(super) fn thread_directory(
-    fs: Arc<SimpleFs>,
     inodes: Arc<ProcInodes>,
     task: Option<&UserTaskRef>,
     process: &Arc<Process>,
@@ -391,9 +376,8 @@ pub(super) fn thread_directory(
             ProcInodeKind::Thread,
         ),
     };
-    let identity = inodes.node(&fs, &pid, inode_kind, NodeType::Directory, 0o555, None)?;
+    let identity = inodes.node(&pid, inode_kind, NodeType::Directory, 0o555, None)?;
     let directory = ThreadDir {
-        fs: fs.clone(),
         inodes,
         task: task.map(UserTaskRef::downgrade),
         process: Arc::downgrade(process),
@@ -401,73 +385,12 @@ pub(super) fn thread_directory(
         view,
     };
     let entry = make_entry(
-        ProcDirectory::maker_with_identity(directory, identity).into(),
+        ProcDirectory::with_node(directory, identity).into(),
         reference,
     );
     set_mode(&entry, 0o555, owner)?;
     Ok(entry)
 }
-/// The entries of a TGID- or TID-view directory. The enum doubles as the
-/// structured identity component of [`ProcInodeKind::ThreadChild`], so it
-/// carries a total order.
-#[derive(
-    Clone,
-    Copy,
-    Eq,
-    Ord,
-    PartialEq,
-    PartialOrd,
-    strum::EnumIter,
-    strum::EnumString,
-    strum::IntoStaticStr,
-)]
-#[strum(serialize_all = "snake_case")]
-pub(super) enum ThreadEntry {
-    Stat,
-    Statm,
-    Status,
-    OomScoreAdj,
-    Maps,
-    Mem,
-    Auxv,
-    Mounts,
-    Mountinfo,
-    Cmdline,
-    Comm,
-    Exe,
-    Environ,
-    Root,
-    Cwd,
-    Fd,
-    Fdinfo,
-    UidMap,
-    GidMap,
-    Setgroups,
-    Cgroup,
-    Ns,
-}
-
-impl ThreadEntry {
-    fn mode(self) -> u16 {
-        match self {
-            Self::Environ | Self::Auxv => 0o400,
-            Self::Mem => 0o600,
-            Self::Comm | Self::OomScoreAdj | Self::UidMap | Self::GidMap | Self::Setgroups => 0o644,
-            Self::Fd | Self::Fdinfo => 0o500,
-            Self::Ns => 0o511,
-            Self::Exe | Self::Root | Self::Cwd => 0o777,
-            Self::Stat
-            | Self::Statm
-            | Self::Status
-            | Self::Maps
-            | Self::Mounts
-            | Self::Mountinfo
-            | Self::Cmdline
-            | Self::Cgroup => 0o444,
-        }
-    }
-}
-
 /// The TGID table has the group-only `task` entry followed by the TID table.
 const TASK_ENTRY: &str = "task";
 
@@ -505,7 +428,7 @@ impl ProcDirOps for ThreadDir {
         reference: Reference,
         access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
-        let fs = self.fs.clone();
+        let fs = self.inodes.fs.clone();
         if matches!(self.kind, ThreadDirectoryKind::Process) && name == TASK_ENTRY {
             let process = self.process.upgrade().ok_or(VfsError::NotFound)?;
             let pid = process.identity();
@@ -513,7 +436,6 @@ impl ProcDirOps for ThreadDir {
             let owner = proc_directory_owner(task.as_ref(), &process);
             access.defer_drop((process, task));
             let identity = self.inodes.node(
-                &fs,
                 &pid,
                 ProcInodeKind::TaskDirectory,
                 NodeType::Directory,
@@ -521,9 +443,8 @@ impl ProcDirOps for ThreadDir {
                 None,
             )?;
             let entry = make_entry(
-                ProcDirectory::maker_with_identity(
+                ProcDirectory::with_node(
                     ProcessTaskDir {
-                        fs,
                         inodes: self.inodes.clone(),
                         process: self.process.clone(),
                         view: self.view.clone(),
@@ -552,9 +473,6 @@ impl ProcDirOps for ThreadDir {
             }
             ThreadDirectoryKind::Thread => task.as_thread().pid_identity(),
         };
-        // Most arms move `fs` into freshly built content; keep one clone for
-        // the shared identity attached below.
-        let identity_fs = fs.clone();
         let ops = match entry {
             ThreadEntry::Stat => {
                 let view = self.view.clone();
@@ -659,8 +577,7 @@ impl ProcDirOps for ThreadDir {
             .into(),
             ThreadEntry::Exe => {
                 return magic_entry(
-                    fs,
-                    self.inodes.clone(),
+                    &self.inodes,
                     self.kind,
                     task_ref,
                     MagicKind::Exe,
@@ -681,8 +598,7 @@ impl ProcDirOps for ThreadDir {
             .into(),
             ThreadEntry::Root => {
                 return magic_entry(
-                    fs,
-                    self.inodes.clone(),
+                    &self.inodes,
                     self.kind,
                     task_ref,
                     MagicKind::Root,
@@ -692,8 +608,7 @@ impl ProcDirOps for ThreadDir {
             }
             ThreadEntry::Cwd => {
                 return magic_entry(
-                    fs,
-                    self.inodes.clone(),
+                    &self.inodes,
                     self.kind,
                     task_ref,
                     MagicKind::Cwd,
@@ -703,16 +618,14 @@ impl ProcDirOps for ThreadDir {
             }
             ThreadEntry::Fd => {
                 let identity = self.inodes.node(
-                    &fs,
                     &pid,
                     ProcInodeKind::ThreadChild(self.kind, entry),
                     NodeType::Directory,
                     bits,
                     None,
                 )?;
-                ProcDirectory::maker_with_identity(
+                ProcDirectory::with_node(
                     ThreadFdDir {
-                        fs,
                         inodes: self.inodes.clone(),
                         task: task_ref,
                         kind: self.kind,
@@ -723,16 +636,14 @@ impl ProcDirOps for ThreadDir {
             }
             ThreadEntry::Fdinfo => {
                 let identity = self.inodes.node(
-                    &fs,
                     &pid,
                     ProcInodeKind::ThreadChild(self.kind, entry),
                     NodeType::Directory,
                     bits,
                     None,
                 )?;
-                ProcDirectory::maker_with_identity(
+                ProcDirectory::with_node(
                     ThreadFdInfoDir {
-                        fs,
                         inodes: self.inodes.clone(),
                         task: task_ref,
                         kind: self.kind,
@@ -911,16 +822,14 @@ impl ProcDirOps for ThreadDir {
             .into(),
             ThreadEntry::Ns => {
                 let identity = self.inodes.node(
-                    &fs,
                     &pid,
                     ProcInodeKind::ThreadChild(self.kind, entry),
                     NodeType::Directory,
                     bits,
                     None,
                 )?;
-                ProcDirectory::maker_with_identity(
+                ProcDirectory::with_node(
                     NsDir {
-                        fs,
                         inodes: self.inodes.clone(),
                         task: task_ref,
                         kind: self.kind,
@@ -934,15 +843,16 @@ impl ProcDirOps for ThreadDir {
         // registry identity so repeated lookups and readdir agree on the
         // inode. Directory and magic entries already carry theirs.
         let ops = match ops {
-            NodeOpsMux::File(inner) => dynamic_file_entry(
-                &self.inodes,
-                &identity_fs,
-                &pid,
-                self.kind,
-                entry,
-                bits,
-                inner,
-            )?,
+            NodeOpsMux::File(inner) => self
+                .inodes
+                .node(
+                    &pid,
+                    ProcInodeKind::ThreadChild(self.kind, entry),
+                    NodeType::RegularFile,
+                    bits,
+                    None,
+                )?
+                .file(inner),
             ops => ops,
         };
         let entry = make_entry(ops, reference);

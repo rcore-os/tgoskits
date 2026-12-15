@@ -19,7 +19,7 @@ use super::inode::ProcNode;
 use crate::{
     file::FD_TABLE,
     pseudofs::{
-        DirMaker, SimpleFs, SimpleFsNode,
+        DirMaker, SimpleFs,
         static_dir::{FIRST_CHILD, child_reference},
     },
     task::{PidIdentity, PidNumber, PidView, Process, Tgid, Tid, UserTaskRef, WeakUserTaskRef},
@@ -185,22 +185,14 @@ impl<C: ProcDirOps> ProcDirectory<C> {
 
     /// A mount-static directory that owns its node, such as the procfs root.
     pub(super) fn maker(fs: Arc<SimpleFs>, bits: u16, ops: C) -> DirMaker {
-        let ops = Arc::new(ops);
-        Arc::new(move |this| {
-            Arc::new(Self {
-                node: ProcNode::new_owned(fs.clone(), NodeType::Directory, bits),
-                this,
-                ops: ops.clone(),
-            })
-        })
+        Self::with_node(ops, ProcNode::new_owned(fs, NodeType::Directory, bits))
     }
 
-    /// A dynamic directory sharing the registry's identity across lookups.
-    pub(super) fn maker_with_identity(ops: C, identity: (u64, Arc<SimpleFsNode>)) -> DirMaker {
+    pub(super) fn with_node(ops: C, node: ProcNode) -> DirMaker {
         let ops = Arc::new(ops);
         Arc::new(move |this| {
             Arc::new(Self {
-                node: ProcNode::from_identity(identity.clone()),
+                node: node.clone(),
                 this,
                 ops: ops.clone(),
             })

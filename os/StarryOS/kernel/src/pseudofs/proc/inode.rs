@@ -15,10 +15,7 @@ use axfs_ng_vfs::{
 };
 use inherit_methods_macro::inherit_methods;
 
-use super::{
-    magic::NamespaceEntry,
-    task::{ThreadDirectoryKind, ThreadEntry},
-};
+use super::schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry};
 use crate::{
     pseudofs::{NodeOpsMux, SimpleFs, SimpleFsNode, static_dir::mode},
     sync::Mutex,
@@ -55,14 +52,14 @@ pub(super) enum ProcInodeKind {
 struct LiveProcInode {
     pid: Weak<PidIdentity>,
     slot: Option<Weak<()>>,
-    inode: u64,
     /// Shared metadata/inode object for this logical node. Dentries are
     /// rebuilt on every lookup, but every lookup of one live node reports the
     /// same inode number, type and ownership metadata through this object.
-    node: Arc<SimpleFsNode>,
+    node: ProcNode,
 }
 
 pub(super) struct ProcInodes {
+    pub(super) fs: Arc<SimpleFs>,
     state: Mutex<ProcInodeState>,
 }
 
@@ -111,8 +108,9 @@ impl ProcInodeState {
 }
 
 impl ProcInodes {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(fs: Arc<SimpleFs>) -> Self {
         Self {
+            fs,
             state: Mutex::new(ProcInodeState {
                 next: FIRST_DYNAMIC_INODE,
                 live: BTreeMap::new(),
@@ -134,13 +132,12 @@ impl ProcInodes {
     /// fresh inode for the new incarnation.
     pub(super) fn node(
         &self,
-        fs: &Arc<SimpleFs>,
         pid: &Arc<PidIdentity>,
         kind: ProcInodeKind,
         node_type: NodeType,
         bits: u16,
         slot: Option<&Arc<()>>,
-    ) -> VfsResult<(u64, Arc<SimpleFsNode>)> {
+    ) -> VfsResult<ProcNode> {
         // Keep old and new installations distinct, even if a lookup that
         // sampled the old slot completes after a lookup of the replacement.
         let key = ProcInodeKey {
@@ -162,20 +159,22 @@ impl ProcInodes {
                 _ => false,
             };
             if same_pid && same_slot {
-                return Ok((entry.inode, entry.node.clone()));
+                return Ok(entry.node.clone());
             }
         }
         let inode = state.next;
         state.next = inode.checked_add(1).ok_or(VfsError::ValueOverflow)?;
         // Hits never scan the registry. Misses pay for one bounded batch.
         let retired = state.prune_batch();
-        let node = Arc::new(SimpleFsNode::new(fs.clone(), node_type, mode(bits)));
+        let node = ProcNode {
+            inode,
+            node: Arc::new(SimpleFsNode::new(self.fs.clone(), node_type, mode(bits))),
+        };
         let replaced = state.live.insert(
             key,
             LiveProcInode {
                 pid: Arc::downgrade(pid),
                 slot: slot.map(Arc::downgrade),
-                inode,
                 node: node.clone(),
             },
         );
@@ -183,32 +182,30 @@ impl ProcInodes {
         // Release the registry before dropping either set of retired values.
         drop(state);
         drop((retired, replaced));
-        Ok((inode, node))
+        Ok(node)
     }
 }
 
 // The wrappers share an inode number and metadata, not a dentry. Enumeration
 // and stat both resolve this identity.
+#[derive(Clone)]
 pub(super) struct ProcNode {
     node: Arc<SimpleFsNode>,
-    inode: Option<u64>,
+    inode: u64,
 }
 
 impl ProcNode {
     /// A mount-static node that owns its metadata, such as the procfs root.
     pub(super) fn new_owned(fs: Arc<SimpleFs>, node_type: NodeType, bits: u16) -> Self {
+        let node = Arc::new(SimpleFsNode::new(fs, node_type, mode(bits)));
         Self {
-            node: Arc::new(SimpleFsNode::new(fs, node_type, mode(bits))),
-            inode: None,
+            inode: node.inode(),
+            node,
         }
     }
 
-    /// A dynamic node sharing the registry's metadata object across lookups.
-    pub(super) fn from_identity(identity: (u64, Arc<SimpleFsNode>)) -> Self {
-        Self {
-            node: identity.1,
-            inode: Some(identity.0),
-        }
+    pub(super) fn file(self, inner: Arc<dyn RegularFileOps>) -> NodeOpsMux {
+        NodeOpsMux::File(Arc::new(ProcFileNode { node: self, inner }))
     }
 }
 
@@ -219,7 +216,7 @@ impl NodeOps for ProcNode {
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 
     fn inode(&self) -> u64 {
-        self.inode.unwrap_or_else(|| self.node.inode())
+        self.inode
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
@@ -237,34 +234,18 @@ impl NodeOps for ProcNode {
 /// constructed fresh per lookup (so seq-file state is never shared between
 /// opens), while the inode number and ownership metadata come from the
 /// registry's shared node and stay stable across lookups.
-struct ProcFileNode<F: ?Sized> {
-    inode: u64,
-    meta: Arc<SimpleFsNode>,
-    inner: Arc<F>,
+struct ProcFileNode {
+    node: ProcNode,
+    inner: Arc<dyn RegularFileOps>,
 }
 
-impl<F: RegularFileOps + ?Sized> NodeOps for ProcFileNode<F> {
-    fn inode(&self) -> u64 {
-        self.inode
-    }
-
-    fn metadata(&self) -> VfsResult<Metadata> {
-        let mut metadata = self.meta.metadata()?;
-        metadata.inode = self.inode;
-        Ok(metadata)
-    }
-
-    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        self.meta.update_metadata(update)
-    }
-
-    fn filesystem(&self) -> &dyn FilesystemOps {
-        self.meta.filesystem()
-    }
-
-    fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.meta.sync(data_only)
-    }
+#[inherit_methods(from = "self.node")]
+impl NodeOps for ProcFileNode {
+    fn inode(&self) -> u64;
+    fn metadata(&self) -> VfsResult<Metadata>;
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+    fn filesystem(&self) -> &dyn FilesystemOps;
+    fn sync(&self, data_only: bool) -> VfsResult<()>;
 
     fn len(&self) -> VfsResult<u64> {
         self.inner.len()
@@ -284,47 +265,10 @@ impl<F: RegularFileOps + ?Sized> NodeOps for ProcFileNode<F> {
     }
 }
 
-impl<F: RegularFileOps + ?Sized> RegularFileOps for ProcFileNode<F> {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.inner.read_at(buf, offset)
-    }
-
-    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.inner.write_at(buf, offset)
-    }
-
-    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        self.inner.append(buf)
-    }
-
-    fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.inner.set_len(len)
-    }
-}
-/// Attaches the registry-backed identity to freshly built file content.
-pub(super) fn dynamic_file_entry<F: RegularFileOps + ?Sized>(
-    inodes: &ProcInodes,
-    fs: &Arc<SimpleFs>,
-    pid: &Arc<PidIdentity>,
-    view_kind: ThreadDirectoryKind,
-    entry: ThreadEntry,
-    bits: u16,
-    inner: Arc<F>,
-) -> VfsResult<NodeOpsMux> {
-    let (ino, meta_node) = inodes.node(
-        fs,
-        pid,
-        ProcInodeKind::ThreadChild(view_kind, entry),
-        NodeType::RegularFile,
-        bits,
-        None,
-    )?;
-    Ok(file_with_identity((ino, meta_node), inner))
-}
-
-pub(super) fn file_with_identity<F: RegularFileOps + ?Sized>(
-    (inode, meta): (u64, Arc<SimpleFsNode>),
-    inner: Arc<F>,
-) -> NodeOpsMux {
-    NodeOpsMux::File(Arc::new(ProcFileNode { inode, meta, inner }))
+#[inherit_methods(from = "self.inner")]
+impl RegularFileOps for ProcFileNode {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
+    fn set_len(&self, len: u64) -> VfsResult<()>;
 }
