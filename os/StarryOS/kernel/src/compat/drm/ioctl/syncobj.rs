@@ -79,13 +79,10 @@ impl Session<'_> {
     }
 
     fn objects(&self, address: u64, count: u32) -> Result<Vec<Arc<DrmSyncobj>>, i32> {
-        if address == 0 {
-            return Err(-EINVAL);
+        if count != 0 && address == 0 {
+            return Err(-EFAULT);
         }
-        self.resolve(self.array::<u32>(address, count)?)
-    }
-
-    fn resolve(&self, handles: Vec<u32>) -> Result<Vec<Arc<DrmSyncobj>>, i32> {
+        let handles = self.array::<u32>(address, count)?;
         let mut objects = Vec::new();
         objects
             .try_reserve_exact(handles.len())
@@ -230,13 +227,9 @@ pub(super) unsafe fn handle(
             if args.flags != 0 {
                 return Err(-EINVAL);
             }
-            if args.handles == 0 {
-                return Err(-EINVAL);
-            }
-            // Linux copies both arrays before looking up any handle.
-            let handles = session.array(args.handles, args.count_handles)?;
+            let objects = session.objects(args.handles, args.count_handles)?;
             let points = session.array(args.points, args.count_handles)?;
-            signal_points(&session.resolve(handles)?, &points)
+            signal_points(&objects, &points)
         }
         DRM_IOCTL_SYNCOBJ_TRANSFER => {
             let args = record::<DrmSyncobjTransfer>(payload)?;

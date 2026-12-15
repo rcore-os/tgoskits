@@ -440,6 +440,15 @@ int main(void)
     int timeline = create_syncobj(drm_fd, 0);
     if (timeline) {
         uint32_t handle = (uint32_t)timeline;
+        uint32_t missing = 0;
+        struct drm_syncobj_timeline_array invalid = { .count_handles = 1 };
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &invalid),
+                  EFAULT, "signal requires a readable handle array");
+        invalid.handles = (uint64_t)(uintptr_t)&missing;
+        invalid.points = UINT64_MAX;
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &invalid),
+                  ENOENT, "signal resolves handles before reading points");
+
         uint64_t point = 17;
         struct drm_syncobj_timeline_wait wait = {
             .handles = (uint64_t)(uintptr_t)&handle,
