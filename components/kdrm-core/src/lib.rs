@@ -35,8 +35,6 @@ pub mod drm_damage_helper_types;
 pub mod drm_debugfs_crc_types;
 pub mod drm_device_types;
 pub mod drm_displayid_internal_types;
-pub mod drm_dp_helper_types;
-pub mod drm_dp_types;
 pub mod drm_drv_types;
 pub mod drm_edid_types;
 pub mod drm_encoder_types;
@@ -97,7 +95,6 @@ pub mod drm_gem_atomic_helper_upstream;
 pub mod drm_gem_framebuffer_helper_upstream;
 pub mod drm_gem_shmem_helper_upstream;
 pub mod drm_gem_upstream;
-pub mod drm_hdmi_helper_upstream;
 pub mod drm_ioctl_upstream;
 pub mod drm_lease_upstream;
 pub mod drm_managed_upstream;
@@ -118,7 +115,6 @@ pub mod drm_vblank_helper_upstream;
 pub mod drm_vblank_upstream;
 pub mod drm_vblank_work_upstream;
 pub mod drm_vma_manager_upstream;
-pub mod hdmi_upstream;
 
 /// Linux 7.2.3 renamed drm_atomic_state to drm_atomic_commit.
 pub use drm_atomic_types::DrmAtomicCommit as DrmAtomicState;
