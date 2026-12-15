@@ -44,6 +44,8 @@ const MS_UNBINDABLE: i32 = 1 << 17;
 const MS_PRIVATE: i32 = 1 << 18;
 const MS_SLAVE: i32 = 1 << 19;
 const MS_SHARED: i32 = 1 << 20;
+const MS_MGC_VAL: u32 = 0xC0ED_0000;
+const MS_MGC_MSK: u32 = 0xFFFF_0000;
 
 const LEGACY_ATIME_FLAGS: i32 = MS_NOATIME | MS_RELATIME | MS_STRICTATIME;
 
@@ -551,6 +553,12 @@ pub fn sys_mount(
     if !cred.has_cap_sys_admin() {
         return Err(crate::StarryError::OperationNotPermitted);
     }
+
+    let flags = if (flags as u32 & MS_MGC_MSK) == MS_MGC_VAL {
+        (flags as u32 & !MS_MGC_MSK) as i32
+    } else {
+        flags
+    };
 
     let propagation = flags & PROPAGATION_FLAGS;
 
