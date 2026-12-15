@@ -23,6 +23,16 @@ name = "riscv64-bare"
 target = "riscv64gc-unknown-none-elf"
 
 [[package.metadata.clippy.configurations]]
+name = "riscv64-efi"
+target = "riscv64gc-unknown-none-elf"
+features = ["efi"]
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64-efi-thead-mae"
+target = "riscv64gc-unknown-none-elf"
+features = ["efi", "thead-mae"]
+
+[[package.metadata.clippy.configurations]]
 name = "loongarch64-efi"
 target = "loongarch64-unknown-none-softfloat"
 features = ["efi"]
@@ -32,8 +42,13 @@ name = "loongarch64-efi-handoff"
 target = "loongarch64-unknown-none-softfloat"
 features = ["efi-handoff"]
 
+[[package.metadata.clippy.configurations]]
+name = "native-uefi-boot-resources"
+target = "x86_64-unknown-uefi"
+features = ["boot-resources"]
+
 [features]
-efi = []
+efi = ["dep:efi-boot", "dep:uefi", "dep:uefi-raw"]
 boot-resources = []
 efi-handoff = ["efi", "boot-resources"]
 hv = []
@@ -76,25 +91,32 @@ somehal-macros = { workspace = true }
 tock-registers.workspace = true
 
 [target.'cfg(all(target_arch = "loongarch64", not(target_os = "uefi")))'.dependencies]
+efi-boot.workspace = true
 loongArch64 = "0.2"
 uefi.workspace = true
 uefi-raw.workspace = true
 
 [target.'cfg(all(target_arch = "aarch64", not(target_os = "uefi")))'.dependencies]
+efi-boot.workspace = true
 aarch64-cpu = "11"
 smccc = "0.2"
 uefi.workspace = true
 uefi-raw.workspace = true
 
 [target.'cfg(all(target_arch = "x86_64", not(target_os = "uefi")))'.dependencies]
+efi-boot.workspace = true
 uefi.workspace = true
 uefi-raw.workspace = true
 x86 = "0.52"
 
 [target.'cfg(all(target_arch = "riscv64", not(target_os = "uefi")))'.dependencies]
+efi-boot = { workspace = true, optional = true }
 sbi-rt = { workspace = true, features = ["legacy"] }
+uefi = { workspace = true, optional = true }
+uefi-raw = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "uefi")'.dependencies]
+efi-boot = { workspace = true, features = ["alloc"] }
 uefi.workspace = true
 uefi-raw.workspace = true
 

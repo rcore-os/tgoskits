@@ -665,34 +665,151 @@ command = "cargo xtask clippy --all"
         self.assertFalse(plan["starry_required"])
         self.assertTrue(plan["axvisor_required"])
 
-    def test_pull_request_impact_package_selects_standalone_check(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("bootloader/axloader/src/main.rs",),
-                changed_packages=("axloader",),
-                affected_packages=("axloader",),
-            ),
-        )
+    def test_workspace_package_inputs_select_standalone_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checks = root / "checks.toml"
+            manifest = """\
+schema_version = 3
+phase = "test"
+group = "AxVisor"
 
-        plan = ci_plan.build_main_plan(context)
-        ids = {row["id"] for row in main_test_rows(plan)}
-        expected = {
-            check["id"]
-            for check in ci_plan.load_catalog(ci_plan.MAIN_MANIFESTS)
-            if "axloader" in check.get("impact_packages", [])
-        }
-        self.assertTrue(expected)
-        self.assertTrue(expected <= ids)
-        self.assertIn("Workspace", {row["group"] for row in main_test_rows(plan)})
-        self.assertTrue(
-            all(row["group"] in {"Workspace", "AxVisor"} for row in main_test_rows(plan))
-        )
+[[check]]
+id = "workspace"
+name = "Workspace checks"
+group = "Workspace"
+command = "run-workspace"
+
+[[check]]
+id = "run-image"
+name = "Image boot"
+command = "prepare-image && run-image"
+impact_packages = ["image-app", "runtime-fixture", "managed-app", "suite-fixture"]
+
+[[check]]
+id = "starry-suite"
+name = "Starry suite"
+group = "Starry"
+command = "cargo xtask starry test qemu --arch aarch64"
+impact_targets = ["starry:aarch64"]
+impact_packages = ["suite-fixture"]
+[[check.suite]]
+kind = "starry-qemu"
+arch = "aarch64"
+"""
+            checks.write_text(manifest)
+            prepare = root / "static.toml"
+            prepare.write_text("""\
+schema_version = 3
+phase = "static"
+group = "Static"
+[[check]]
+id = "prepare"
+name = "Prepare"
+command = "build-tool"
+upload_xtask_bin_artifact = true
+""")
+            suite = Path("test-suit/starryos/qemu/example/qemu-aarch64.toml")
+            (root / suite.parent).mkdir(parents=True)
+            (root / suite).touch()
+            (root / suite.parent / "build-aarch64-unknown-none-softfloat.toml").touch()
+            suite_command = "cargo xtask starry test qemu --arch aarch64"
+            exact_command = f"{suite_command} --test-case qemu/example"
+
+            package_dirs = {
+                "image-app": "apps/image",
+                "ordinary-app": "apps/image-ordinary",
+                "managed-app": "apps/managed",
+                "runtime-fixture": "fixtures/runtime",
+                "external-fixture": "fixtures/external",
+                "suite-fixture": str(suite.parent / "payload"),
+                **{name: name for name in ci_impact.OS_ROOT_PACKAGES.values()},
+            }
+            packages = [
+                {
+                    "id": name,
+                    "name": name,
+                    "manifest_path": str(root / path / "Cargo.toml"),
+                }
+                for name, path in package_dirs.items()
+            ]
+            members = [name for name in package_dirs if name != "external-fixture"]
+            metadata = {"workspace_members": members, "packages": packages}
+            graph = dict(metadata, resolve={"nodes": [{"id": name} for name in members]})
+            graphs = dict.fromkeys(ci_impact.ARCH_TARGETS, graph)
+            metadata_result = subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(metadata), stderr="",
+            )
+            output = root / "outputs"
+            argv = [
+                "ci_plan.py", "--mode", "main",
+                "--repository", "rcore-os/tgoskits", "--repository-owner", "rcore-os",
+                "--event-name", "pull_request", "--since-ref", "base",
+                "--output-file", str(output), "--summary-file", str(root / "summary"),
+            ]
+
+            def run(paths: list[Path]) -> tuple[int, str]:
+                output.unlink(missing_ok=True)
+                stderr = io.StringIO()
+                with (
+                    patch.object(ci_plan, "WORKSPACE_ROOT", root),
+                    patch.object(ci_plan, "MAIN_PLAN_MANIFESTS", (prepare, checks)),
+                    patch.object(sys, "argv", argv),
+                    patch("ci_impact.changed_paths_since", return_value=paths),
+                    patch("ci_impact.load_metadata_by_arch", return_value=graphs),
+                    patch(
+                        "ci_impact.CI_OWNED_APP_INPUTS",
+                        ((Path("apps/managed"), "starry:qemu:aarch64"),),
+                    ),
+                    patch.object(subprocess, "run", return_value=metadata_result),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    result = ci_plan.main()
+                return result, stderr.getvalue()
+
+            source = Path("apps/image/src/main.rs")
+            config = Path("fixtures/runtime/build.toml")
+            shared = Path("test-suit/host-initramfs/marker")
+            ordinary = Path("apps/image-ordinary/src/main.rs")
+            for paths, selects_image, expected_suite in (
+                ([source], True, None),
+                ([Path("apps/image/build.toml")], True, None),
+                ([config], True, None),
+                ([Path("apps/managed/src/main.rs")], True, suite_command),
+                ([suite.parent / "payload/src/main.rs"], True, suite_command),
+                ([shared], True, suite_command),
+                ([ordinary], False, None),
+                ([suite], False, exact_command),
+                ([suite, source, config, ordinary], True, exact_command),
+            ):
+                with self.subTest(paths=paths):
+                    result, stderr = run(paths)
+                    self.assertEqual(result, 0, stderr)
+                    plan = {
+                        name: json.loads(value)
+                        for name, value in (
+                            line.split("=", 1) for line in output.read_text().splitlines()
+                        )
+                    }
+                    rows = self.assert_unique_ids(main_test_rows(plan))
+                    self.assertEqual("run-image" in rows, selects_image)
+                    if selects_image:
+                        self.assertEqual(
+                            rows["run-image"]["command"], "prepare-image && run-image"
+                        )
+                    self.assertEqual(
+                        [row["command"] for row in rows.values() if row["group"] == "Starry"],
+                        [expected_suite] if expected_suite else [],
+                    )
+
+            checks.write_text(
+                manifest.replace('"image-app"', '"missing", "external-fixture"')
+            )
+            result, stderr = run([source])
+            self.assertEqual(result, 1)
+            self.assertIn("unknown workspace packages", stderr)
+            self.assertIn("external-fixture", stderr)
+            self.assertIn("missing", stderr)
 
     def test_change_verification_cli_shares_topic_scope_and_keeps_full_branches(self) -> None:
         incremental = ci_plan.CiImpact(
