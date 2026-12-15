@@ -31,6 +31,7 @@ use drm_kapi::{
 
 use crate::{
     drm_connector_upstream::drm_connector_lookup,
+    drm_file_types::ClientCapability,
     drm_framebuffer_upstream::{drm_framebuffer_check_src_coords, drm_framebuffer_lookup},
     drm_lease_upstream::drm_lease_held,
     drm_mode_object_upstream::{
@@ -183,6 +184,23 @@ unsafe fn for_each_crtc(dev: *mut DrmDevice, mut f: impl FnMut(*mut DrmCrtc) -> 
             cur = (*cur).next;
         }
     }
+}
+
+/// # Safety
+/// The caller must retain the device and its registered CRTC list.
+pub unsafe fn supports_flip_target(dev: *mut DrmDevice) -> bool {
+    let mut supported = true;
+    // SAFETY: The registered list and its function tables are stable for this walk.
+    unsafe {
+        for_each_crtc(dev, |crtc| {
+            supported = (*crtc)
+                .funcs
+                .as_ref()
+                .is_some_and(|ops| ops.page_flip_target.is_some());
+            supported
+        });
+    }
+    supported
 }
 
 /// Returns the CRTC with the given index, or null.
@@ -817,8 +835,9 @@ pub unsafe extern "C" fn drm_mode_getcrtc(
         }
 
         if !(*file_priv)
-            .aspect_ratio_allowed
-            .load(core::sync::atomic::Ordering::Relaxed)
+            .capabilities
+            .snapshot()
+            .has(ClientCapability::AspectRatio)
         {
             (*crtc_resp).mode.flags &= !DRM_MODE_FLAG_PIC_AR_MASK;
         }
@@ -1035,8 +1054,9 @@ pub unsafe extern "C" fn drm_mode_setcrtc(
                     }
 
                     if !(*file_priv)
-                        .aspect_ratio_allowed
-                        .load(core::sync::atomic::Ordering::Relaxed)
+                        .capabilities
+                        .snapshot()
+                        .has(ClientCapability::AspectRatio)
                         && ((*crtc_req).mode.flags & DRM_MODE_FLAG_PIC_AR_MASK)
                             != DRM_MODE_FLAG_PIC_AR_NONE
                     {

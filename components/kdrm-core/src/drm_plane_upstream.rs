@@ -29,6 +29,7 @@ use drm_kapi::{
 };
 
 use crate::{
+    drm_file_types::ClientCapability,
     drm_file_upstream::{drm_event_cancel_free, drm_event_reserve_init},
     drm_framebuffer_upstream::{
         drm_framebuffer_check_src_coords, drm_framebuffer_lookup, drm_internal_framebuffer_create,
@@ -946,6 +947,7 @@ pub unsafe extern "C" fn drm_mode_getplane_res(
             return -EOPNOTSUPP;
         }
 
+        let view = (*file_priv).capabilities.snapshot();
         let plane_ptr = (*plane_resp).plane_id_ptr as usize as *mut u32;
         let mut count: u32 = 0;
         let mut err: Option<i32> = None;
@@ -956,9 +958,7 @@ pub unsafe extern "C" fn drm_mode_getplane_res(
             // Unless userspace set the 'universal planes' capability bit, only
             // advertise overlays.
             if (*plane).r#type != DRM_PLANE_TYPE_OVERLAY
-                && !(*file_priv)
-                    .universal_planes
-                    .load(core::sync::atomic::Ordering::Relaxed)
+                && !view.has(ClientCapability::UniversalPlanes)
             {
                 return true;
             }
@@ -968,12 +968,8 @@ pub unsafe extern "C" fn drm_mode_getplane_res(
             // planes because they'll be broken due to missing cursor hotspot info.
             if (*plane).r#type == DRM_PLANE_TYPE_CURSOR
                 && drm_core_check_feature(dev, DRIVER_CURSOR_HOTSPOT)
-                && (*file_priv)
-                    .atomic
-                    .load(core::sync::atomic::Ordering::Relaxed)
-                && !(*file_priv)
-                    .supports_virtualized_cursor_plane
-                    .load(core::sync::atomic::Ordering::Relaxed)
+                && view.has(ClientCapability::Atomic)
+                && !view.has(ClientCapability::CursorHotspot)
             {
                 return true;
             }

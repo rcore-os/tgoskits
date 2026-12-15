@@ -42,7 +42,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_encoder_types::DrmEncoder,
     drm_encoder_upstream::{drm_encoder_register_all, drm_encoder_unregister_all},
-    drm_file_types::DrmFile,
+    drm_file_types::{ClientCapability, DrmFile},
     drm_framebuffer_types::DrmFramebuffer,
     drm_framebuffer_upstream::drm_framebuffer_free,
     drm_lease_upstream::drm_lease_held,
@@ -317,15 +317,14 @@ pub unsafe extern "C" fn drm_mode_getresources(
         let conn_iter = conn_iter.as_mut_ptr();
         drm_connector_list_iter_begin(dev, conn_iter);
         count = 0;
+        let view = (*file_priv).capabilities.snapshot();
         let connector_id = (*card_res).connector_id_ptr as usize as *mut u32;
         loop {
             let connector: *mut DrmConnector = drm_connector_list_iter_next(conn_iter);
             if connector.is_null() {
                 break;
             }
-            if !(*file_priv)
-                .writeback_connectors
-                .load(core::sync::atomic::Ordering::Relaxed)
+            if !view.has(ClientCapability::Writeback)
                 && (*connector).connector_type == DRM_MODE_CONNECTOR_WRITEBACK as i32
             {
                 continue;

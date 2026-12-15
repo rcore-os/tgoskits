@@ -22,7 +22,7 @@ use kdrm_core::{
     },
     drm_gem_upstream::{drm_gem_close_ioctl, drm_gem_flink_ioctl, drm_gem_open_ioctl},
     drm_ioctl_types::{DRM_AUTH, DRM_MASTER, DRM_RENDER_ALLOW, DRM_ROOT_ONLY},
-    drm_ioctl_upstream::{drm_getcap, drm_getunique, drm_setclientcap, drm_setversion},
+    drm_ioctl_upstream::{drm_getunique, drm_setversion},
     drm_lease_upstream::{
         drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl, drm_mode_revoke_lease_ioctl,
     },
@@ -52,6 +52,7 @@ pub(super) enum Handler {
     CreateLease,
     Version,
     Client,
+    Capabilities,
     SetClientName,
     Stats,
     Noop,
@@ -117,8 +118,8 @@ const REQUESTS: &[Request] = &[
     registered(DRM_IOCTL_GET_MAGIC, drm_getmagic, 0),
     request(DRM_IOCTL_GET_CLIENT, Handler::Client, 0),
     request(DRM_IOCTL_GET_STATS, Handler::Stats, 0),
-    registered(DRM_IOCTL_GET_CAP, drm_getcap, DRM_RENDER_ALLOW),
-    registered(DRM_IOCTL_SET_CLIENT_CAP, drm_setclientcap, 0),
+    request(DRM_IOCTL_GET_CAP, Handler::Capabilities, DRM_RENDER_ALLOW),
+    request(DRM_IOCTL_SET_CLIENT_CAP, Handler::Capabilities, 0),
     registered(DRM_IOCTL_SET_VERSION, drm_setversion, DRM_MASTER),
     request(
         DRM_IOCTL_SET_UNIQUE,

@@ -22,7 +22,7 @@ use crate::{
     drm_auth_upstream::{drm_file_get_master, drm_master_create, drm_master_get, drm_master_put},
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
-    drm_file_types::DrmFile,
+    drm_file_types::{ClientCapability, DrmFile},
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, drm_mode_object_find, drm_mode_object_put,
@@ -479,7 +479,12 @@ unsafe fn populate_lease_set(
     // SAFETY: The live lessor file owns this atomic. This single snapshot
     // selects both validation and implicit-plane expansion for this request;
     // it does not publish other state, so relaxed ordering is sufficient.
-    let universal_planes = unsafe { (*lessor_priv).universal_planes.load(Ordering::Relaxed) };
+    let universal_planes = unsafe {
+        (*lessor_priv)
+            .capabilities
+            .snapshot()
+            .has(ClientCapability::UniversalPlanes)
+    };
 
     // SAFETY: Resolves each requested object ID, enforces lease rules, and populates `leases`.
     unsafe {

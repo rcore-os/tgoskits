@@ -28,7 +28,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_encoder_types::DrmEncoder,
     drm_encoder_upstream::{drm_encoder_mask, kasprintf_name_id},
-    drm_file_types::DrmFile,
+    drm_file_types::{ClientCapability, DrmFile},
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         __drm_mode_object_add, DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature,
@@ -2311,26 +2311,19 @@ pub unsafe extern "C" fn drm_connector_lookup(
 // upstream: drm_connector.c drm_mode_expose_to_userspace()
 /// # Safety
 ///
-/// `mode` and `file_priv` must be valid pointers.
+/// `mode` and the display mode list must remain live during enumeration.
 unsafe fn drm_mode_expose_to_userspace(
     mode: *const DrmDisplayMode,
     modes: *const ListHead,
-    file_priv: *const DrmFile,
+    view: crate::drm_file_types::ClientView,
 ) -> bool {
     // SAFETY: Check whether display mode is stereo and permitted for caller.
     unsafe {
-        if !(*file_priv)
-            .stereo_allowed
-            .load(core::sync::atomic::Ordering::Relaxed)
-            && drm_mode_is_stereo(mode)
-        {
+        if !view.has(ClientCapability::Stereo) && drm_mode_is_stereo(mode) {
             return false;
         }
 
-        if !(*file_priv)
-            .aspect_ratio_allowed
-            .load(core::sync::atomic::Ordering::Relaxed)
-        {
+        if !view.has(ClientCapability::AspectRatio) {
             let head = modes as *mut ListHead;
             let mut cur = (*head).next;
             while cur != head {
@@ -2372,6 +2365,7 @@ pub unsafe extern "C" fn drm_mode_getconnector(
 ) -> i32 {
     // SAFETY: `data` is the ioctl's `DrmModeGetConnector` argument, kept live by the ioctl layer for this call; `u_mode` is zeroed stack storage used as the copy-out buffer.
     unsafe {
+        let view = (*file_priv).capabilities.snapshot();
         let out_resp = data.cast::<DrmModeGetConnector>();
         let mut mode_count: u32 = 0;
         let ret: i32;
@@ -2449,7 +2443,7 @@ pub unsafe extern "C" fn drm_mode_getconnector(
                     .sub(offset_of!(DrmDisplayMode, head))
                     .cast::<DrmDisplayMode>();
                 warn_on((*mode).expose_to_userspace);
-                if drm_mode_expose_to_userspace(mode, modes_head, file_priv) {
+                if drm_mode_expose_to_userspace(mode, modes_head, view) {
                     (*mode).expose_to_userspace = true;
                     mode_count += 1;
                 }
@@ -2471,10 +2465,7 @@ pub unsafe extern "C" fn drm_mode_getconnector(
                     }
                     (*mode).expose_to_userspace = false;
                     drm_mode_convert_to_umode(&mut u_mode, mode);
-                    if !(*file_priv)
-                        .aspect_ratio_allowed
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                    {
+                    if !view.has(ClientCapability::AspectRatio) {
                         u_mode.flags &= !DRM_MODE_FLAG_PIC_AR_MASK;
                     }
                     if copy_to_user(
@@ -2527,12 +2518,8 @@ pub unsafe extern "C" fn drm_mode_getconnector(
 
             ret = drm_mode_object_get_properties(
                 core::ptr::addr_of_mut!((*connector).base),
-                (*file_priv)
-                    .atomic
-                    .load(core::sync::atomic::Ordering::Relaxed),
-                (*file_priv)
-                    .plane_color_pipeline
-                    .load(core::sync::atomic::Ordering::Relaxed),
+                view.has(ClientCapability::Atomic),
+                view.has(ClientCapability::ColorPipeline),
                 (*out_resp).props_ptr as usize as *mut u32,
                 (*out_resp).prop_values_ptr as usize as *mut u64,
                 core::ptr::addr_of_mut!((*out_resp).count_props),

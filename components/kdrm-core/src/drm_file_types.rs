@@ -5,7 +5,11 @@
 //! Linux DRM type definitions. Source headers:
 //! `include/drm/drm_file.h`
 
-use core::{ffi::c_void, mem::size_of, sync::atomic::AtomicBool};
+use core::{
+    ffi::c_void,
+    mem::size_of,
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+};
 
 use drm_kapi::{
     completion::Completion,
@@ -38,6 +42,59 @@ pub struct DrmPendingEvent {
     pub pending_link: ListHead,
 }
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum ClientCapability {
+    Stereo          = 1,
+    UniversalPlanes = 1 << 1,
+    Atomic          = 1 << 2,
+    AspectRatio     = 1 << 3,
+    Writeback       = 1 << 4,
+    CursorHotspot   = 1 << 5,
+    ColorPipeline   = 1 << 6,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClientView(u8);
+
+impl ClientView {
+    pub(crate) fn has(self, capability: ClientCapability) -> bool {
+        self.0 & capability as u8 != 0
+    }
+}
+
+/// All seven bits describe the same open file. A single update publishes
+/// atomic modesetting together with both of its implied capabilities.
+#[derive(Default)]
+pub struct ClientCapabilities(AtomicU8);
+
+impl ClientCapabilities {
+    pub(crate) fn snapshot(&self) -> ClientView {
+        ClientView(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Reject dependent capabilities unless atomic mode is enabled at
+    /// the instant the new flags are installed. No other data is published.
+    pub fn set(&self, capability: ClientCapability, enabled: bool) -> Result<(), i32> {
+        use ClientCapability::*;
+        let mask = match capability {
+            Atomic => Atomic as u8 | UniversalPlanes as u8 | AspectRatio as u8,
+            other => other as u8,
+        };
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                if matches!(capability, Writeback | CursorHotspot | ColorPipeline)
+                    && !ClientView(old).has(Atomic)
+                {
+                    return None;
+                }
+                Some(if enabled { old | mask } else { old & !mask })
+            })
+            .map(|_| ())
+            .map_err(|_| -drm_kapi::config::EINVAL)
+    }
+}
+
 #[repr(C, align(8))]
 // Per-open flags may be observed or changed by concurrent ioctls on shared fds.
 // Each scalar is atomic; none publishes unrelated object storage. Master pointers
@@ -45,15 +102,9 @@ pub struct DrmPendingEvent {
 #[derive(Default)]
 pub struct DrmFile {
     pub authenticated: AtomicBool,
-    pub stereo_allowed: AtomicBool,
-    pub universal_planes: AtomicBool,
-    pub atomic: AtomicBool,
-    pub aspect_ratio_allowed: AtomicBool,
-    pub writeback_connectors: AtomicBool,
-    pub plane_color_pipeline: AtomicBool,
+    pub capabilities: ClientCapabilities,
     pub was_master: AtomicBool,
     pub is_master: AtomicBool,
-    pub supports_virtualized_cursor_plane: AtomicBool,
     pub master: *mut DrmMaster,
     pub master_lookup_lock: Spinlock,
     pub client_id: u64,

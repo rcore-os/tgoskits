@@ -464,11 +464,21 @@ int main(void)
     struct drm_mode_get_plane_res universal = {0};
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &universal), 0,
               "probe universal planes before atomic mode");
+    client_cap.capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap),
+              universal.count_planes == 2 ? EINVAL : EOPNOTSUPP,
+              "cursor hotspots require an atomic client and a capable device");
     client_cap.capability = DRM_CLIENT_CAP_ATOMIC;
     CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
               "SET_CLIENT_CAP ATOMIC before atomic KMS use");
 
     client_cap.capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
+    if (universal.count_planes == 2) {
+        client_cap.value = 2;
+        CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), EINVAL,
+                  "hotspot opt-in accepts only boolean values");
+        client_cap.value = 1;
+    }
     int hotspot = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap);
     if (universal.count_planes == 2) {
         CHECK_RET(hotspot, 0, "enable virtual cursor hotspots");

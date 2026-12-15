@@ -67,6 +67,11 @@ _Static_assert(DRM_IOCTL_GET_CLIENT == 0xc0286405U, "GET_CLIENT ioctl encoding")
 _Static_assert(DRM_IOCTL_SET_CLIENT_NAME == 0xc01064d1U, "SET_CLIENT_NAME ioctl encoding");
 
 #define DRM_CAP_DUMB_BUFFER             0x1
+#define DRM_CAP_DUMB_PREFERRED_DEPTH    0x3
+#define DRM_CAP_DUMB_PREFER_SHADOW      0x4
+#define DRM_CAP_ASYNC_PAGE_FLIP         0x7
+#define DRM_CAP_PAGE_FLIP_TARGET        0x11
+#define DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP  0x15
 #define DRM_CLIENT_CAP_UNIVERSAL_PLANES 2
 #define DRM_CLIENT_CAP_ATOMIC           3
 
@@ -168,11 +173,20 @@ int main(void)
     struct drm_get_cap cap = { .capability = DRM_CAP_DUMB_BUFFER };
     CHECK_RET(ioctl(fd, DRM_IOCTL_GET_CAP, &cap), 0, "GET_CAP DUMB_BUFFER");
     CHECK(cap.value == 1, "DUMB_BUFFER capability value == 1");
-    const uint64_t known_caps[] = {3, 4, 7, 0x11, 0x15};
+    /* This output advertises 24-bit depth and synchronous flips only. */
+    const struct drm_get_cap known_caps[] = {
+        { DRM_CAP_DUMB_PREFERRED_DEPTH, 24 },
+        { DRM_CAP_DUMB_PREFER_SHADOW, 0 },
+        { DRM_CAP_ASYNC_PAGE_FLIP, 0 },
+        { DRM_CAP_PAGE_FLIP_TARGET, 0 },
+        { DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, 0 },
+    };
     for (unsigned i = 0; i < sizeof(known_caps) / sizeof(known_caps[0]); ++i) {
-        cap.capability = known_caps[i];
+        cap.capability = known_caps[i].capability;
+        cap.value = UINT64_MAX;
         CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_GET_CAP, &cap), 0,
-                  "known KMS capability query succeeds, including unsupported zero values");
+                  "known KMS capability query succeeds");
+        CHECK(cap.value == known_caps[i].value, "GET_CAP replaces the caller's value");
     }
     cap.capability = (1ULL << 32) | DRM_CAP_DUMB_BUFFER;
     CHECK_ERR(syscall(SYS_ioctl, fd, DRM_IOCTL_GET_CAP, &cap), EINVAL,

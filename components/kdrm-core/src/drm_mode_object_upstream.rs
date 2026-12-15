@@ -37,7 +37,7 @@ use crate::{
     drm_connector_upstream::drm_connector_set_obj_prop,
     drm_crtc_upstream::drm_mode_crtc_set_obj_prop,
     drm_device_types::DrmDevice,
-    drm_file_types::DrmFile,
+    drm_file_types::{ClientCapability, DrmFile},
     drm_lease_upstream::_drm_lease_held,
     drm_mode_object_types::{DrmModeObject, DrmObjectProperties},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
@@ -689,14 +689,11 @@ pub unsafe extern "C" fn drm_mode_obj_get_properties_ioctl(
                 drm_mode_object_put(obj);
                 return -EINVAL;
             }
+            let view = (*file_priv).capabilities.snapshot();
             let ret = drm_mode_object_get_properties(
                 obj,
-                (*file_priv)
-                    .atomic
-                    .load(core::sync::atomic::Ordering::Relaxed),
-                (*file_priv)
-                    .plane_color_pipeline
-                    .load(core::sync::atomic::Ordering::Relaxed),
+                view.has(ClientCapability::Atomic),
+                view.has(ClientCapability::ColorPipeline),
                 (*arg).props_ptr as usize as *mut u32,
                 (*arg).prop_values_ptr as usize as *mut u64,
                 core::ptr::addr_of_mut!((*arg).count_props),

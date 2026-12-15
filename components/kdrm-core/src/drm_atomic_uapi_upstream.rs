@@ -20,7 +20,7 @@ use crate::{
     drm_connector_types::{DRM_LINK_STATUS_GOOD, DrmConnector, DrmConnectorState},
     drm_crtc_types::{DrmCrtc, DrmCrtcState},
     drm_device_types::DrmDevice,
-    drm_file_types::DrmFile,
+    drm_file_types::{ClientCapability, DrmFile},
     drm_file_upstream::{drm_event_cancel_free, drm_event_reserve_init},
     drm_framebuffer_types::DrmFramebuffer,
     drm_framebuffer_upstream::drm_framebuffer_lookup,
@@ -1828,11 +1828,8 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
     }
 
     // SAFETY: `file_priv` was verified non-null above and points to live `DrmFile`.
-    if unsafe {
-        !(*file_priv)
-            .atomic
-            .load(core::sync::atomic::Ordering::Relaxed)
-    } {
+    let view = unsafe { (*file_priv).capabilities.snapshot() };
+    if !view.has(ClientCapability::Atomic) {
         return -EINVAL;
     }
 
@@ -1879,11 +1876,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
         );
         (*state).acquire_ctx = ctx.as_mut_ptr();
         (*state).set_allow_modeset(((*arg).flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
-        (*state).set_plane_color_pipeline(
-            (*file_priv)
-                .plane_color_pipeline
-                .load(core::sync::atomic::Ordering::Relaxed),
-        );
+        (*state).set_plane_color_pipeline(view.has(ClientCapability::ColorPipeline));
     }
 
     // SAFETY: `arg` points to caller-supplied `DrmModeAtomic`.

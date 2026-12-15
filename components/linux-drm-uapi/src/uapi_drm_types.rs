@@ -309,12 +309,14 @@ pub struct DrmGemChangeHandle {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmGetCap {
     pub capability: u64,
     pub value: u64,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSetClientCap {
     pub capability: u64,
     pub value: u64,

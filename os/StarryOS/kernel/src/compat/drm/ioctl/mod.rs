@@ -1,5 +1,6 @@
 //! Starry DRM ioctl dispatch for an open file session.
 
+mod capabilities;
 mod envelope;
 mod syncobj;
 mod table;
@@ -129,6 +130,9 @@ unsafe fn dispatch(
                 client.magic = 0;
                 client.iocs = 0;
                 0
+            }
+            Handler::Capabilities => {
+                capabilities::handle(open, request.cmd, payload).map_or_else(|error| error, |()| 0)
             }
             Handler::SetClientName => {
                 let [len, address]: [u64; 2] =
