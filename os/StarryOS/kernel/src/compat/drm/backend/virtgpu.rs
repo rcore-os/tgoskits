@@ -1273,18 +1273,13 @@ unsafe extern "C" fn ioctl_blob_create(
     let descriptor = BlobDescriptor {
         memory: request.blob_mem,
         flags: request.blob_flags,
-        // QEMU's memory listener registers the hostmem section by the
-        // device-side blob size. A non-page-multiple size produces an
-        // unaligned memory section that HVF silently skips (`skip unaligned
-        // memory section gpa=0x8040000000 size=0x200c4` observed with a
-        // 131,268-byte Venus ring blob), so no stage-2 mapping is created
-        // and the first guest access faults forever. Round the device-facing
-        // size up to the BAR slot granularity, the same rounding
-        // `host_blob::Layout` applies to its slot reservation; the GEM
-        // object and mmap keep facing the user-requested size.
-        size: host_layout
-            .as_ref()
-            .map_or(request.size, |layout| layout.wire_size()),
+        // The BAR offset may require coarser alignment than the exported
+        // host allocation. Only the guest mapping length belongs on the wire.
+        size: if host_layout.is_some() {
+            size as u64
+        } else {
+            request.size
+        },
         id: request.blob_id,
     };
     let created = with_virgl(|virgl| {

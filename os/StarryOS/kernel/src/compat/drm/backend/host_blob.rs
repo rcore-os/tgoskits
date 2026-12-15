@@ -49,7 +49,7 @@ pub(super) struct Layout {
     region: HostMemoryRegion,
     alignment: u64,
     slot_size: u64,
-    pub(super) gem_size: usize,
+    gem_size: usize,
 }
 
 impl Layout {
@@ -81,14 +81,6 @@ impl Layout {
             slot_size,
             gem_size,
         })
-    }
-
-    /// The device-facing blob size: `size` rounded up to the slot
-    /// granularity. Sending this size in RESOURCE_CREATE_BLOB keeps the
-    /// hostmem section the host registers for the mapping slot-aligned and
-    /// page-multiple, matching the reserved BAR slot exactly.
-    pub(super) fn wire_size(&self) -> u64 {
-        self.slot_size
     }
 
     /// On success the caller retains the resource and the returned BAR lease.
