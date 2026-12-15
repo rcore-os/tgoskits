@@ -306,7 +306,7 @@ mod tests {
         Device, DeviceAccess, DeviceContext, DeviceError, DeviceResult, InterruptControllerId,
         ItsId, LpiId, MsiDeviceId, MsiEventId, Resource,
     };
-    use axvm_types::{AddressSpacePolicy, GuestPhysAddr};
+    use axvm_types::GuestPhysAddr;
 
     use super::*;
     use crate::{
@@ -925,9 +925,7 @@ mod tests {
             .address();
         assert_eq!(bar2_address, 0x4000_0000);
 
-        let mut planner =
-            crate::layout::GuestRegionPlanner::new(AddressSpacePolicy::Virtualized, 0, 1 << 40)
-                .unwrap();
+        let mut planner = crate::layout::GuestLayoutPlanner::new(0, 1 << 40).unwrap();
         planner
             .reserve(
                 inherited_reserved[0].0,

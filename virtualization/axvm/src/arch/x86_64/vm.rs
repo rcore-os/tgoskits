@@ -346,14 +346,14 @@ mod tests {
     #[test]
     fn svm_reserves_the_local_apic_trap_region() {
         let layout = crate::layout::build_address_layout(
-            axvm_types::AddressSpacePolicy::Passthrough,
             0,
             0x1_0000_0000,
-            &[],
-            &[axvm_types::HostAddressAssignment {
-                base_gpa: X86_LOCAL_APIC_GPA - 0x1000,
-                length: X86_LOCAL_APIC_SIZE + 0x2000,
-            }],
+            [axdevice::HostPassthroughMapping::new(
+                (X86_LOCAL_APIC_GPA - 0x1000) as u64,
+                (X86_LOCAL_APIC_GPA - 0x1000) as u64,
+                (X86_LOCAL_APIC_SIZE + 0x2000) as u64,
+            )
+            .unwrap()],
             &ARCH_OWNED_REGIONS,
             &[],
         )

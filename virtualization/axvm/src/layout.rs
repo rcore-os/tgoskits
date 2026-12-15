@@ -21,6 +21,7 @@ use std::{
 };
 
 use ax_memory_addr::{PAGE_SIZE_4K, align_down_4k};
+use axdevice::HostPassthroughMapping;
 use axdevice_base::Resource;
 use axvm_types::*;
 
@@ -29,7 +30,7 @@ use crate::{AxVmResult, ax_err_type};
 /// The ownership class of a guest physical range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmRegionKind {
-    /// The range is identity-passthrough to host physical memory.
+    /// The range is backed by an assigned host device.
     Passthrough,
     /// The range is backed by VM-owned guest memory.
     Memory,
@@ -185,24 +186,18 @@ impl VmAddressLayout {
 }
 
 /// Planner for guest physical address mappings.
-pub struct GuestRegionPlanner {
-    policy: AddressSpacePolicy,
+pub struct GuestLayoutPlanner {
     guest_base: usize,
     guest_end: usize,
     explicit_mappings: Vec<VmStage2Mapping>,
     owned_regions: Vec<PlannedRegion>,
 }
 
-impl GuestRegionPlanner {
+impl GuestLayoutPlanner {
     /// Creates a planner for a guest physical address space.
-    pub fn new(
-        policy: AddressSpacePolicy,
-        guest_base: usize,
-        guest_size: usize,
-    ) -> AxVmResult<Self> {
+    pub fn new(guest_base: usize, guest_size: usize) -> AxVmResult<Self> {
         let guest_end = checked_end("guest address space", guest_base, guest_size)?;
         Ok(Self {
-            policy,
             guest_base,
             guest_end,
             explicit_mappings: Vec::new(),
@@ -264,47 +259,38 @@ impl GuestRegionPlanner {
             normalize_linear_range("passthrough", base_gpa, base_hpa, length)?;
         self.ensure_guest_range("passthrough", base_gpa, size)?;
 
-        // A device tree may describe a provider that is partly emulated.
-        // Subtract only the reserved intersections from this assignment.
-        // Unassigned addresses never become implicit identity mappings.
-        if self.policy == AddressSpacePolicy::Passthrough && base_gpa == base_hpa {
-            let end = base_gpa + size;
-            let mut start = base_gpa;
-            self.owned_regions
-                .sort_unstable_by_key(|region| region.base);
-            for index in 0..self.owned_regions.len() {
-                let region = self.owned_regions[index];
-                if region.base >= end {
-                    break;
-                }
-                if start < region.base {
-                    self.insert_mapping(start, start, region.base - start)?;
-                }
-                start = start.max(region.end());
-                if start >= end {
-                    return Ok(());
-                }
+        // Keep the same linear translation on both sides of an emulated
+        // register window. RAM and boot data cannot be assigned to a device.
+        let end = base_gpa + size;
+        let mut cursor = base_gpa;
+        self.owned_regions
+            .sort_unstable_by_key(|region| region.base);
+        for index in 0..self.owned_regions.len() {
+            let region = self.owned_regions[index];
+            if region.base >= end {
+                break;
             }
-            return self.insert_mapping(start, start, end - start);
-        }
-
-        for region in &self.owned_regions {
-            if ranges_overlap(base_gpa, size, region.base, region.size) {
+            if region.end() <= base_gpa {
+                continue;
+            }
+            if matches!(
+                region.kind,
+                VmRegionKind::Memory | VmRegionKind::BootDescription
+            ) {
                 return Err(ax_err_type!(
                     InvalidInput,
-                    format!(
-                        "passthrough range [{:#x}, {:#x}) conflicts with {} range [{:#x}, {:#x})",
-                        base_gpa,
-                        base_gpa + size,
-                        region.kind.name(),
-                        region.base,
-                        region.end()
-                    )
+                    "device overlaps guest RAM or boot data"
                 ));
             }
+            if cursor < region.base {
+                self.insert_mapping(cursor, base_hpa + (cursor - base_gpa), region.base - cursor)?;
+            }
+            cursor = cursor.max(region.end());
         }
-
-        self.insert_mapping(base_gpa, base_hpa, size)
+        if cursor < end {
+            self.insert_mapping(cursor, base_hpa + (cursor - base_gpa), end - cursor)?;
+        }
+        Ok(())
     }
 
     fn insert_mapping(&mut self, base_gpa: usize, base_hpa: usize, size: usize) -> AxVmResult {
@@ -343,11 +329,6 @@ impl GuestRegionPlanner {
 
         self.explicit_mappings.push(mapping);
         Ok(())
-    }
-
-    /// Adds an explicit identity passthrough mapping.
-    pub fn add_identity_passthrough(&mut self, base_gpa: usize, length: usize) -> AxVmResult {
-        self.add_passthrough_mapping(base_gpa, base_gpa, length)
     }
 
     /// Finishes the layout and returns final stage-2 mappings.
@@ -401,15 +382,13 @@ impl GuestRegionPlanner {
 
 /// Plans all non-memory stage-2 mappings for a VM.
 pub(crate) fn build_address_layout(
-    policy: AddressSpacePolicy,
     guest_base: usize,
     guest_size: usize,
-    passthrough_devices: &[HostDeviceAssignment],
-    passthrough_addresses: &[HostAddressAssignment],
+    assignments: impl IntoIterator<Item = HostPassthroughMapping>,
     owned_regions: &[GuestOwnedRegion],
     emulated_resources: &[Resource],
 ) -> AxVmResult<VmAddressLayout> {
-    let mut planner = GuestRegionPlanner::new(policy, guest_base, guest_size)?;
+    let mut planner = GuestLayoutPlanner::new(guest_base, guest_size)?;
 
     for region in owned_regions {
         planner.reserve(region.base, region.length, region.kind)?;
@@ -433,12 +412,17 @@ pub(crate) fn build_address_layout(
         }
     }
 
-    for device in passthrough_devices {
-        planner.add_passthrough_mapping(device.base_gpa, device.base_hpa, device.length)?;
-    }
-
-    for address in passthrough_addresses {
-        planner.add_identity_passthrough(address.base_gpa, address.length)?;
+    for mapping in assignments {
+        let address = |value| {
+            usize::try_from(value).map_err(|_| {
+                crate::AxVmError::invalid_config("assigned device range exceeds usize")
+            })
+        };
+        planner.add_passthrough_mapping(
+            address(mapping.guest_base())?,
+            address(mapping.host_base())?,
+            address(mapping.length())?,
+        )?;
     }
 
     planner.finish()
@@ -586,7 +570,6 @@ impl VmRegionKind {
 
 #[cfg(test)]
 mod tests {
-    use axvm_types::{HostAddressAssignment, HostDeviceAssignment};
 
     use super::*;
 
@@ -594,35 +577,12 @@ mod tests {
     const GUEST_SIZE: usize = 0x1_0000;
 
     #[test]
-    fn virtualized_policy_only_maps_explicit_passthrough() {
-        let layout = build_address_layout(
-            AddressSpacePolicy::Virtualized,
-            GUEST_BASE,
-            GUEST_SIZE,
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
+    fn only_maps_explicit_assignments() {
+        let layout = build_address_layout(GUEST_BASE, GUEST_SIZE, [], &[], &[]).unwrap();
         assert!(layout.mappings().is_empty());
 
-        let device = HostDeviceAssignment {
-            name: std::string::String::from("uart"),
-            base_gpa: 0x2000,
-            base_hpa: 0x9000,
-            length: 0x1000,
-        };
-        let layout = build_address_layout(
-            AddressSpacePolicy::Virtualized,
-            GUEST_BASE,
-            GUEST_SIZE,
-            &[device],
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
+        let device = HostPassthroughMapping::new(0x2000, 0x9000, 0x1000).unwrap();
+        let layout = build_address_layout(GUEST_BASE, GUEST_SIZE, [device], &[], &[]).unwrap();
         assert_eq!(layout.mappings().len(), 1);
         assert_eq!(layout.mappings()[0].gpa.as_usize(), 0x2000);
         assert_eq!(layout.mappings()[0].hpa.as_usize(), 0x9000);
@@ -630,22 +590,21 @@ mod tests {
     }
 
     #[test]
-    fn only_assigned_device_pages_survive_memory_and_emulated_holes() {
-        let owned = [GuestOwnedRegion::new(0x2000, 0x2000, VmRegionKind::Memory)];
+    fn assigned_device_excludes_reservations_and_emulated_registers() {
+        let owned = [GuestOwnedRegion::new(
+            0x2000,
+            0x2000,
+            VmRegionKind::Reserved,
+        )];
         let emu = [Resource::MmioRange {
             base: 0x8000,
             size: 0x1000,
         }];
 
         let layout = build_address_layout(
-            AddressSpacePolicy::Passthrough,
             GUEST_BASE,
             GUEST_SIZE,
-            &[],
-            &[HostAddressAssignment {
-                base_gpa: 0x1000,
-                length: 0x9000,
-            }],
+            [HostPassthroughMapping::new(0x1000, 0x1000, 0x9000).unwrap()],
             &owned,
             &emu,
         )
@@ -671,7 +630,7 @@ mod tests {
             (owned_regions[0].gpa.as_usize(), owned_regions[0].size),
             (0x2000, 0x2000)
         );
-        assert_eq!(owned_regions[0].kind, VmRegionKind::Memory);
+        assert_eq!(owned_regions[0].kind, VmRegionKind::Reserved);
         assert_eq!(
             (owned_regions[1].gpa.as_usize(), owned_regions[1].size),
             (0x8000, 0x1000)
@@ -681,25 +640,22 @@ mod tests {
 
     #[test]
     fn device_translation_preserves_the_host_offset_around_a_trap() {
-        let provider = HostDeviceAssignment {
-            name: std::string::String::from("shared-clock-provider"),
-            base_gpa: 0x7000,
-            base_hpa: 0x17000,
-            length: 0x3000,
-        };
-        let emulated = [Resource::MmioRange { base: 0x8000, size: 0x1000 }];
-        let layout = build_address_layout(
-            AddressSpacePolicy::Virtualized,
-            GUEST_BASE,
-            GUEST_SIZE,
-            &[provider],
-            &[],
-            &[],
-            &emulated,
-        ).unwrap();
-        let spans: Vec<_> = layout.mappings().iter()
-            .map(|m| (m.gpa.as_usize(), m.hpa.as_usize(), m.size)).collect();
-        assert_eq!(spans, [(0x7000, 0x17000, 0x1000), (0x9000, 0x19000, 0x1000)]);
+        let provider = HostPassthroughMapping::new(0x7000, 0x17000, 0x3000).unwrap();
+        let emulated = [Resource::MmioRange {
+            base: 0x8000,
+            size: 0x1000,
+        }];
+        let layout =
+            build_address_layout(GUEST_BASE, GUEST_SIZE, [provider], &[], &emulated).unwrap();
+        let spans: Vec<_> = layout
+            .mappings()
+            .iter()
+            .map(|m| (m.gpa.as_usize(), m.hpa.as_usize(), m.size))
+            .collect();
+        assert_eq!(
+            spans,
+            [(0x7000, 0x17000, 0x1000), (0x9000, 0x19000, 0x1000)]
+        );
     }
 
     #[test]
@@ -710,16 +666,7 @@ mod tests {
             VmRegionKind::Reserved,
         )];
 
-        let layout = build_address_layout(
-            AddressSpacePolicy::Passthrough,
-            GUEST_BASE,
-            GUEST_SIZE,
-            &[],
-            &[],
-            &owned,
-            &[],
-        )
-        .unwrap();
+        let layout = build_address_layout(GUEST_BASE, GUEST_SIZE, [], &owned, &[]).unwrap();
 
         assert!(layout.mappings().is_empty());
         let owned_regions = layout.owned_regions().collect::<Vec<_>>();
@@ -739,16 +686,7 @@ mod tests {
             size: 0x100,
         }];
 
-        let layout = build_address_layout(
-            AddressSpacePolicy::Passthrough,
-            GUEST_BASE,
-            GUEST_SIZE,
-            &[],
-            &[],
-            &owned,
-            &emulated,
-        )
-        .unwrap();
+        let layout = build_address_layout(GUEST_BASE, GUEST_SIZE, [], &owned, &emulated).unwrap();
 
         assert!(layout.mappings().iter().all(|mapping| {
             !ranges_overlap(mapping.gpa.as_usize(), mapping.size, 0x8000, 0x1000)
@@ -762,30 +700,11 @@ mod tests {
     #[test]
     fn passthrough_device_uses_base_hpa_and_keeps_non_contiguous_mappings_split() {
         let devices = [
-            HostDeviceAssignment {
-                name: std::string::String::from("dev0"),
-                base_gpa: 0x1000,
-                base_hpa: 0x9000,
-                length: 0x1000,
-            },
-            HostDeviceAssignment {
-                name: std::string::String::from("dev1"),
-                base_gpa: 0x2000,
-                base_hpa: 0xb000,
-                length: 0x1000,
-            },
+            HostPassthroughMapping::new(0x1000, 0x9000, 0x1000).unwrap(),
+            HostPassthroughMapping::new(0x2000, 0xb000, 0x1000).unwrap(),
         ];
 
-        let layout = build_address_layout(
-            AddressSpacePolicy::Virtualized,
-            GUEST_BASE,
-            GUEST_SIZE,
-            &devices,
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
+        let layout = build_address_layout(GUEST_BASE, GUEST_SIZE, devices, &[], &[]).unwrap();
 
         assert_eq!(layout.mappings().len(), 2);
         assert_eq!(layout.mappings()[0].hpa.as_usize(), 0x9000);
@@ -795,30 +714,11 @@ mod tests {
     #[test]
     fn duplicate_explicit_passthrough_ranges_are_merged_when_linear_mapping_matches() {
         let devices = [
-            HostDeviceAssignment {
-                name: std::string::String::from("dev0"),
-                base_gpa: 0x1000,
-                base_hpa: 0x9000,
-                length: 0x2000,
-            },
-            HostDeviceAssignment {
-                name: std::string::String::from("dev1"),
-                base_gpa: 0x2000,
-                base_hpa: 0xa000,
-                length: 0x2000,
-            },
+            HostPassthroughMapping::new(0x1000, 0x9000, 0x2000).unwrap(),
+            HostPassthroughMapping::new(0x2000, 0xa000, 0x2000).unwrap(),
         ];
 
-        let layout = build_address_layout(
-            AddressSpacePolicy::Virtualized,
-            GUEST_BASE,
-            GUEST_SIZE,
-            &devices,
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
+        let layout = build_address_layout(GUEST_BASE, GUEST_SIZE, devices, &[], &[]).unwrap();
 
         assert_eq!(layout.mappings().len(), 1);
         assert_eq!(layout.mappings()[0].gpa.as_usize(), 0x1000);
@@ -828,21 +728,9 @@ mod tests {
 
     #[test]
     fn passthrough_address_is_identity_and_unaligned_ranges_are_expanded() {
-        let addresses = [HostAddressAssignment {
-            base_gpa: 0x1803,
-            length: 0x20,
-        }];
+        let addresses = [HostPassthroughMapping::new(0x1803, 0x1803, 0x20).unwrap()];
 
-        let layout = build_address_layout(
-            AddressSpacePolicy::Virtualized,
-            GUEST_BASE,
-            GUEST_SIZE,
-            &[],
-            &addresses,
-            &[],
-            &[],
-        )
-        .unwrap();
+        let layout = build_address_layout(GUEST_BASE, GUEST_SIZE, addresses, &[], &[]).unwrap();
 
         assert_eq!(layout.mappings().len(), 1);
         assert_eq!(layout.mappings()[0].gpa.as_usize(), 0x1000);
@@ -852,66 +740,14 @@ mod tests {
 
     #[test]
     fn invalid_and_conflicting_ranges_are_rejected() {
-        let zero = [HostAddressAssignment {
-            base_gpa: 0x1000,
-            length: 0,
-        }];
-        assert!(
-            build_address_layout(
-                AddressSpacePolicy::Virtualized,
-                GUEST_BASE,
-                GUEST_SIZE,
-                &[],
-                &zero,
-                &[],
-                &[],
-            )
-            .is_err()
-        );
-
         let owned = [GuestOwnedRegion::new(0x2000, 0x1000, VmRegionKind::Memory)];
-        let conflict = [HostAddressAssignment {
-            base_gpa: 0x2000,
-            length: 0x1000,
-        }];
-        assert!(
-            build_address_layout(
-                AddressSpacePolicy::Virtualized,
-                GUEST_BASE,
-                GUEST_SIZE,
-                &[],
-                &conflict,
-                &owned,
-                &[],
-            )
-            .is_err()
-        );
+        let conflict = [HostPassthroughMapping::new(0x2000, 0x2000, 0x1000).unwrap()];
+        assert!(build_address_layout(GUEST_BASE, GUEST_SIZE, conflict, &owned, &[],).is_err());
 
         let conflicting_hpa = [
-            HostDeviceAssignment {
-                name: std::string::String::from("dev0"),
-                base_gpa: 0x3000,
-                base_hpa: 0x9000,
-                length: 0x1000,
-            },
-            HostDeviceAssignment {
-                name: std::string::String::from("dev1"),
-                base_gpa: 0x3000,
-                base_hpa: 0xa000,
-                length: 0x1000,
-            },
+            HostPassthroughMapping::new(0x3000, 0x9000, 0x1000).unwrap(),
+            HostPassthroughMapping::new(0x3000, 0xa000, 0x1000).unwrap(),
         ];
-        assert!(
-            build_address_layout(
-                AddressSpacePolicy::Virtualized,
-                GUEST_BASE,
-                GUEST_SIZE,
-                &conflicting_hpa,
-                &[],
-                &[],
-                &[],
-            )
-            .is_err()
-        );
+        assert!(build_address_layout(GUEST_BASE, GUEST_SIZE, conflicting_hpa, &[], &[],).is_err());
     }
 }
