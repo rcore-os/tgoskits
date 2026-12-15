@@ -807,7 +807,7 @@ mod tests {
     const RSP: u32 = RESP_SIZE as u32;
 
     fn command(sequence: u32) -> CtrlHeader {
-        CtrlHeader::with_type_and_ctx(Command::CTX_DESTROY, sequence)
+        CtrlHeader::with_type(Command(sequence))
     }
 
     // --- Fake device plumbing (virtio-drivers 0.13.0 keeps its own fakes
@@ -1067,7 +1067,7 @@ mod tests {
 
             if input.len() >= size_of::<CtrlHeader>() {
                 let cmd = CtrlHeader::read_from_bytes(&input[..size_of::<CtrlHeader>()]).unwrap();
-                st.processed.push(cmd.ctx_id);
+                st.processed.push(cmd.hdr_type.0);
             }
             st.last_input = input.clone();
 
