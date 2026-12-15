@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use fdt_edit::{Fdt, Node, NodeId, Property};
+use fdt_edit::{Fdt, Node, NodeId, NodeType, PciRange, Property};
 
 use crate::{AxVmError, AxVmResult};
 
@@ -35,6 +35,51 @@ pub(super) fn cpu_registers(fdt: &Fdt, node_id: NodeId) -> AxVmResult<Vec<Range<
         }
     }
     Ok(registers)
+}
+
+/// PCI ranges encode an address in the host bridge's parent bus. The
+/// bridge's own three-cell PCI address is not a CPU address.
+pub(super) fn cpu_pci_ranges(fdt: &Fdt, id: NodeId) -> AxVmResult<Vec<PciRange>> {
+    let Some(NodeType::Pci(pci)) = fdt.view_typed(id) else {
+        return Ok(Vec::new());
+    };
+    let Some(parent) = fdt.parent_of(id) else {
+        return Ok(Vec::new());
+    };
+    let node = fdt.node(id).expect("PCI node exists");
+    let Some(property) = node.get_property("ranges") else {
+        return Ok(Vec::new());
+    };
+    let address = fdt
+        .node(parent)
+        .expect("PCI parent exists")
+        .address_cells()
+        .unwrap_or(2);
+    let size = node.size_cells().unwrap_or(2);
+    if !matches!(address, 1 | 2)
+        || !matches!(size, 1 | 2)
+        || !property
+            .data
+            .len()
+            .is_multiple_of((3 + address + size) as usize * 4)
+    {
+        return Err(AxVmError::invalid_config("invalid PCI ranges geometry"));
+    }
+    let mut result = Vec::new();
+    for mut window in pci
+        .ranges()
+        .ok_or_else(|| AxVmError::invalid_config("invalid PCI ranges"))?
+    {
+        if window.size == 0 {
+            continue;
+        }
+        let range = checked_range(window.cpu_address, window.size)?;
+        if let Some(cpu) = translate(fdt, parent, range)? {
+            window.cpu_address = cpu.start;
+            result.push(window);
+        }
+    }
+    Ok(result)
 }
 
 fn translate(

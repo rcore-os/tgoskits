@@ -22,9 +22,12 @@ use std::{
 };
 
 use axvmconfig::{GuestConfig, GuestProfile, HostDeviceAssignment, ReservedAddressConfig};
-use fdt_edit::{Fdt, Node, NodeType, PciRange, PciSpace};
+use fdt_edit::{Fdt, Node, PciRange, PciSpace};
 
-use super::policy::DecodedInterrupt;
+use super::{
+    policy::DecodedInterrupt,
+    registers::{cpu_pci_ranges, cpu_registers},
+};
 use crate::{config::*, *};
 
 const PAGE_SIZE_4K: usize = 0x1000;
@@ -250,19 +253,6 @@ fn push_reserved_address_range(
     ranges.push(merged);
 }
 
-fn node_regs(fdt: &Fdt, node_id: usize) -> Vec<fdt_edit::RegFixed> {
-    fdt.view_typed(node_id)
-        .map(|node| node.regs())
-        .unwrap_or_default()
-}
-
-fn node_pci_ranges(fdt: &Fdt, node_id: usize) -> Vec<PciRange> {
-    match fdt.view_typed(node_id) {
-        Some(NodeType::Pci(pci)) => pci.ranges().unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
 pub fn reserve_excluded_device_ranges(
     vm_cfg: &mut AxVMConfig,
     crate_cfg: &GuestConfig,
@@ -292,15 +282,15 @@ pub fn reserve_excluded_device_ranges(
         }
 
         exclude_node_interrupt_sources(vm_cfg, &fdt, node_id, decode_interrupt);
-        for reg in node_regs(&fdt, node_id) {
+        for reg in cpu_registers(&fdt, node_id)? {
             push_reserved_address_range(
                 &mut reserved_ranges,
                 &node_path,
-                reg.address as usize,
-                reg.size.unwrap_or(0) as usize,
+                reg.start as usize,
+                (reg.end - reg.start) as usize,
             );
         }
-        for range in node_pci_ranges(&fdt, node_id) {
+        for range in cpu_pci_ranges(&fdt, node_id)? {
             push_reserved_address_range(
                 &mut reserved_ranges,
                 &node_path,
@@ -405,23 +395,19 @@ fn is_partition_like_node(node: &Node, node_path: &str) -> bool {
         || node_path.contains("/partitions/")
 }
 
-fn should_skip_passthrough_node(
-    fdt: &Fdt,
-    node_id: usize,
+fn overlaps_guest_memory(
     node: &Node,
+    registers: &[core::ops::Range<u64>],
     config: &GuestConfig,
 ) -> bool {
     is_memory_like_compatible(node)
-        && node_regs(fdt, node_id).iter().any(|reg| {
-            let start = reg.address;
-            let size = reg.size.unwrap_or(0);
-            size != 0
-                && config
-                    .kernel
-                    .memory_regions
-                    .iter()
-                    .filter_map(|region| region.fixed_range())
-                    .any(|(base, end)| start < end && base < start.saturating_add(size))
+        && registers.iter().any(|reg| {
+            config
+                .kernel
+                .memory_regions
+                .iter()
+                .filter_map(|region| region.fixed_range())
+                .any(|(base, end)| reg.start < end && base < reg.end)
         })
 }
 
@@ -485,7 +471,7 @@ pub fn set_phys_cpu_sets(
                 .strip_prefix("/cpus/cpu@")
                 .and_then(|id| id.split('/').next())
                 .and_then(|id| usize::from_str_radix(id, 16).ok())?;
-            let hardware_cpu_id = node_regs(fdt, node_id).first()?.address as usize;
+            let hardware_cpu_id = fdt.view_typed(node_id)?.regs().first()?.address as usize;
             info!(
                 "CPU node: {}, node_id: 0x{:x}, hardware_cpu_id: 0x{:x}",
                 path, node_id_from_path, hardware_cpu_id
@@ -692,39 +678,27 @@ pub fn parse_passthrough_devices_address(
             continue;
         }
 
-        if is_partition_like_node(node, &node_path)
-            || should_skip_passthrough_node(&fdt, node_id, node, crate_cfg)
-        {
+        if is_partition_like_node(node, &node_path) {
             continue;
         }
-
-        let node_name = node.name();
-        if node_name.starts_with("pcie@") || node_name.contains("pci") {
-            for (index, range) in node_pci_ranges(&fdt, node_id).iter().enumerate() {
+        let registers = cpu_registers(&fdt, node_id)?;
+        if overlaps_guest_memory(node, &registers, crate_cfg) {
+            continue;
+        }
+        if node.is_pci() {
+            for (index, range) in cpu_pci_ranges(&fdt, node_id)?.iter().enumerate() {
                 add_pci_ranges_config(vm_cfg, &node_path, range, index);
             }
-
-            for (index, reg) in node_regs(&fdt, node_id).iter().enumerate() {
-                add_device_address_config(
-                    vm_cfg,
-                    &node_path,
-                    reg.address as usize,
-                    reg.size.unwrap_or(0) as usize,
-                    index,
-                    Some("ecam"),
-                );
-            }
-        } else {
-            for (index, reg) in node_regs(&fdt, node_id).iter().enumerate() {
-                add_device_address_config(
-                    vm_cfg,
-                    &node_path,
-                    reg.address as usize,
-                    reg.size.unwrap_or(0) as usize,
-                    index,
-                    None,
-                );
-            }
+        }
+        for (index, reg) in registers.iter().enumerate() {
+            add_device_address_config(
+                vm_cfg,
+                &node_path,
+                reg.start as usize,
+                (reg.end - reg.start) as usize,
+                index,
+                node.is_pci().then_some("ecam"),
+            );
         }
     }
     Ok(())

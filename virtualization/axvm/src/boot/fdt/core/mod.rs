@@ -28,6 +28,7 @@ pub(crate) mod pci;
 mod policy;
 mod print;
 mod references;
+mod registers;
 mod reserved;
 pub(crate) mod serial;
 pub(crate) mod timer;
