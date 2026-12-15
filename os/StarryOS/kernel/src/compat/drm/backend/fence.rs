@@ -1138,6 +1138,7 @@ mod tests {
 
     #[test]
     fn missing_reservation_slot_is_rejected_before_admission() {
+        crate::compat::drm::backend::presentation::tests::init_host_services();
         // The read fence is reserved and attached under one lock before
         // admission. Without a reservation slot this must fail here, instead of
         // relying on a spare slot that another ring could consume and then
