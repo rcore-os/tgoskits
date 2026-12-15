@@ -10,7 +10,7 @@
 //! - [`mpp`]: the Rockchip MPP `/dev/mpp_service` wire ABI (session state machine).
 //!
 //! [`JpuCore`] is the MMIO runtime (reset, program, poll, decode); [`RockchipJpeg`]
-//! is the probed device (engine + DMA capability + boot self-test).
+//! is the probed device (engine and DMA capability).
 
 #![no_std]
 
@@ -22,13 +22,13 @@ pub mod command;
 pub mod mpp;
 pub mod parser;
 pub mod registers;
-pub mod selftest;
+#[cfg(test)]
+mod selftest;
 pub mod status;
 
 use core::ptr::NonNull;
 
 use dma_api::DeviceDma;
-pub use selftest::{SELFTEST_JPEG_CAPACITY, write_selftest_jpeg};
 
 use crate::{
     parser::JpegInfo,
@@ -271,20 +271,6 @@ impl<M: JpuMmio> JpuCore<M> {
     }
 }
 
-/// Errors from the JPEG decode self-test path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SelftestError {
-    /// The JPEG header could not be parsed.
-    #[error("self-test JPEG parsing failed: {0}")]
-    Parse(#[source] parser::ParseError),
-    /// A DMA buffer allocation failed.
-    #[error("self-test DMA allocation failed")]
-    Alloc,
-    /// The hardware decode failed.
-    #[error("self-test JPEG decode failed: {0}")]
-    Decode(#[source] JpuError),
-}
-
 /// A probed RK3588 JPEG decoder device: the hardware engine plus a DMA
 /// capability for allocating contiguous decode buffers.
 pub struct RockchipJpeg {
@@ -314,53 +300,6 @@ impl RockchipJpeg {
     /// Read the hardware ID register (upper half is `prod_num`).
     pub fn read_id(&self) -> u32 {
         self.core.read_id()
-    }
-
-    /// Decode a baseline JPEG into a freshly-allocated NV12 buffer using
-    /// contiguous (IOMMU-bypass) DMA buffers; returns the decode status.
-    pub fn decode_jpeg<C: FnMut() -> u64>(
-        &mut self,
-        jpeg: &[u8],
-        clock: &mut C,
-        timeout: u64,
-    ) -> Result<DecodeStatus, SelftestError> {
-        let info = parser::parse(jpeg).map_err(SelftestError::Parse)?;
-
-        let mut stream = self
-            .dma
-            .coherent_array_zero::<u8>(jpeg.len())
-            .map_err(|_| SelftestError::Alloc)?;
-        stream.copy_from_slice_cpu(jpeg);
-
-        let mut table_buf = [0u8; command::TABLE_SIZE];
-        command::build_table_buffer(&info, &mut table_buf);
-        let mut table = self
-            .dma
-            .coherent_array_zero::<u8>(command::TABLE_SIZE)
-            .map_err(|_| SelftestError::Alloc)?;
-        table.copy_from_slice_cpu(&table_buf);
-
-        let out_w = (info.width as usize + 15) & !15;
-        let out_h = (info.height as usize + 15) & !15;
-        let out_size = out_w * out_h * 3 / 2;
-        let output = self
-            .dma
-            .coherent_array_zero::<u8>(out_size)
-            .map_err(|_| SelftestError::Alloc)?;
-
-        let addrs = DecodeAddrs {
-            table_phys: table.dma_addr().as_u64() as u32,
-            stream_phys: stream.dma_addr().as_u64() as u32,
-            output_phys: output.dma_addr().as_u64() as u32,
-        };
-
-        // Buffers stay alive across the synchronous (poll-to-completion) decode.
-        let status = self
-            .core
-            .decode(&info, addrs, clock, timeout)
-            .map_err(SelftestError::Decode)?;
-        drop((stream, table, output));
-        Ok(status)
     }
 }
 

@@ -3,9 +3,7 @@
 //! Probes the device-tree node, maps its registers, brings the engine out of
 //! reset (clocks + soft reset), puts the per-block IOMMU into
 //! pass-through (bypass) so contiguous buffers reach the engine by physical
-//! address, and registers a [`RockchipJpeg`] device. An optional boot-time
-//! self-test (feature `jpu-selftest`) decodes an embedded JPEG to validate the
-//! datapath without userspace.
+//! address, and registers a [`RockchipJpeg`] device.
 
 use core::ptr::NonNull;
 
@@ -29,9 +27,6 @@ const RK_MMU_COMMAND: usize = 0x08;
 const RK_MMU_INT_MASK: usize = 0x1c;
 const RK_MMU_CMD_DISABLE_PAGING: u32 = 1;
 const RK_MMU_CMD_FORCE_RESET: u32 = 6;
-
-#[cfg(feature = "jpu-selftest")]
-const SELFTEST_TIMEOUT_NS: u64 = 200_000_000;
 
 crate::model_register!(
     name: "Rockchip JPEG Decoder",
@@ -71,15 +66,6 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         "JPEG decoder probed: base={start_raw:#x} id={:#010x}",
         jpeg.read_id()
     );
-
-    // The self-test needs `&mut`; rebind as mutable only when that feature is on,
-    // so the normal build doesn't carry an unused `mut`.
-    #[cfg(feature = "jpu-selftest")]
-    let jpeg = {
-        let mut jpeg = jpeg;
-        run_selftest(&mut jpeg);
-        jpeg
-    };
 
     plat_dev.register(jpeg);
     info!("JPEG decoder registered");
@@ -144,26 +130,6 @@ fn bypass_iommu(base: NonNull<u8>) -> Result<(), OnProbeError> {
         }
     }
     Ok(())
-}
-
-#[cfg(feature = "jpu-selftest")]
-fn run_selftest(jpeg: &mut RockchipJpeg) {
-    let mut clock = axklib::time::monotonic_nanos;
-    let mut buf = [0u8; rockchip_jpeg::SELFTEST_JPEG_CAPACITY];
-    let Some(len) = rockchip_jpeg::write_selftest_jpeg(&mut buf) else {
-        info!("JPU_SELFTEST_FAIL: could not encode the self-test JPEG");
-        return;
-    };
-    match jpeg.decode_jpeg(&buf[..len], &mut clock, SELFTEST_TIMEOUT_NS) {
-        Ok(status) if status.is_success() => {
-            info!("JPU_SELFTEST_PASS reg1={:#010x}", status.raw())
-        }
-        Ok(status) => info!(
-            "JPU_SELFTEST_FAIL (not done, no error bit) reg1={:#010x}",
-            status.raw()
-        ),
-        Err(e) => info!("JPU_SELFTEST_FAIL: {e:?}"),
-    }
 }
 
 fn page_aligned_region(start_raw: usize, size_raw: usize) -> (usize, usize, usize) {
