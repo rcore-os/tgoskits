@@ -622,24 +622,37 @@ pub unsafe extern "C" fn drm_gem_flink_ioctl(
             return -ENOENT;
         }
 
-        mutex_lock(core::ptr::addr_of_mut!((*dev).object_name_lock));
-        let ret = if (*obj).name != 0 {
-            (*args).name = (*obj).name as u32;
-            0
-        } else {
-            match (*dev).object_names.insert(obj) {
-                Ok(name) => {
-                    (*obj).name = name;
-                    (*args).name = name as u32;
-                    0
-                }
-                Err(error) => error,
-            }
-        };
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock));
-
+        let ret = flink_name(obj);
         drm_gem_object_put(obj);
-        ret
+        match ret {
+            Ok(name) => {
+                (*args).name = name;
+                0
+            }
+            Err(error) => error,
+        }
+    }
+}
+
+/// # Safety
+/// The caller holds a lookup reference and keeps the device alive.
+unsafe fn flink_name(obj: *mut DrmGemObject) -> Result<u32, i32> {
+    // SAFETY: The object and its parent stay live. The device's name
+    // lock protects the name registry and the object's published name.
+    unsafe {
+        let dev = (*obj).dev;
+        let lock = &raw mut (*dev).object_name_lock;
+        mutex_lock(lock);
+        let result = if (*obj).name != 0 {
+            Ok((*obj).name as u32)
+        } else {
+            (*dev).object_names.insert(obj).map(|name| {
+                (*obj).name = name;
+                name as u32
+            })
+        };
+        mutex_unlock(lock);
+        result
     }
 }
 
@@ -1386,6 +1399,10 @@ mod tests {
                 Err(err) if err == -EINVAL
             ));
             assert_eq!(drm_gem_handle_delete(file_priv, handle), 0);
+            // FLINK looked up the object before the last CLOSE. The pin
+            // retains storage but no longer confers the right to publish it.
+            assert_eq!(flink_name(pin.as_ptr()), Err(-ENOENT));
+            assert_eq!((*obj).name, 0);
             assert_eq!((*obj).handle_count, 0);
             assert_eq!(pin.as_ptr(), obj);
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 2);
