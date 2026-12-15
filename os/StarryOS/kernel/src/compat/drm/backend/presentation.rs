@@ -114,7 +114,7 @@ pub(crate) mod tests {
             let mut vblank: DrmVblankCrtc = core::mem::zeroed();
             let mut crtc: DrmCrtc = core::mem::zeroed();
             let mut funcs: DrmCrtcFuncs = core::mem::zeroed();
-            let mut file: DrmFile = core::mem::zeroed();
+            let mut file = DrmFile::default();
             let hw = AtomicU32::new(0);
             dev.driver = ptr::addr_of!(driver).cast_mut();
             dev.dev_private = ptr::addr_of!(hw).cast_mut().cast();

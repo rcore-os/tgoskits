@@ -14,13 +14,13 @@ use core::{
 
 // `struct mutex` (include/linux/mutex_types.h): opaque 24-byte x86_64 record.
 #[repr(C, align(8))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Mutex {
     _opaque: [u8; 24],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct ListHead {
     pub next: *mut ListHead,
     pub prev: *mut ListHead,
@@ -60,7 +60,7 @@ pub struct RbNode {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct RbRoot {
     pub node: *mut RbNode,
 }
@@ -258,6 +258,7 @@ const _: () = assert!(core::mem::size_of::<crate::ww_mutex::WwMutex>() == 32);
 const _: () = assert!(core::mem::offset_of!(DmaResv, fences) == 32);
 
 #[repr(C)]
+#[derive(Default)]
 pub struct WaitQueueHead {
     pub lock: Spinlock,
     pub head: ListHead,
@@ -331,6 +332,7 @@ const _: [(); 0] = [(); core::mem::offset_of!(SgTable, sgl)];
 const _: [(); 8] = [(); core::mem::offset_of!(SgTable, nents)];
 
 #[repr(C)]
+#[derive(Default)]
 pub struct RadixTreeRoot {
     pub height: u32,
     pub gfp_mask: u32,

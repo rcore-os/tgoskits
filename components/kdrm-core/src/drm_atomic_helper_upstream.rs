@@ -4548,8 +4548,7 @@ mod pre_swap_tests {
 
         let mut drm = TestDrm::new(0);
         let dev = drm.ptr();
-        // SAFETY: DrmFile mock initialized with all-zeroes pattern for unit test.
-        let mut file: DrmFile = unsafe { zeroed() };
+        let mut file = DrmFile::default();
         // SAFETY: DrmMinor mock initialized with all-zeroes pattern for unit test.
         let mut minor: DrmMinor = unsafe { zeroed() };
         // SAFETY: File mock initialized with all-zeroes pattern for unit test.

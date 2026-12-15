@@ -12,6 +12,7 @@ use core::mem::{align_of, size_of};
 use drm_kapi::types::{Mutex, RbRoot};
 
 #[repr(C, align(8))]
+#[derive(Default)]
 pub struct DrmPrimeFilePrivate {
     pub lock: Mutex,
     pub dmabufs: RbRoot,

@@ -44,6 +44,7 @@ pub struct DrmPendingEvent {
 // Per-open flags may be observed or changed by concurrent ioctls on shared fds.
 // Each scalar is atomic; none publishes unrelated object storage. Master pointers
 // retain their separate device/master lookup lock protocol.
+#[derive(Default)]
 pub struct DrmFile {
     pub authenticated: AtomicBool,
     pub stereo_allowed: AtomicBool,
@@ -57,15 +58,13 @@ pub struct DrmFile {
     pub supports_virtualized_cursor_plane: AtomicBool,
     pub master: *mut DrmMaster,
     pub master_lookup_lock: Spinlock,
-    pub pid: *mut c_void,
     pub client_id: u64,
     pub magic: u32,
     pub lhead: ListHead,
     pub minor: *mut DrmMinor,
     pub object_idr: Idr,
     pub table_lock: Spinlock,
-    // Created before publication and taken at final release; opaque to C-ABI users.
-    pub(crate) syncobj_handles: *mut c_void,
+    pub(crate) syncobj_handles: Option<crate::drm_syncobj_upstream::SyncobjHandles>,
     pub filp: *mut File,
     pub driver_priv: *mut c_void,
     pub fbs: ListHead,
@@ -78,12 +77,17 @@ pub struct DrmFile {
     pub event_read_lock: Mutex,
     pub prime: DrmPrimeFilePrivate,
     pub client_name: ClientName,
-    pub debugfs_client: *mut c_void,
 }
 
 /// A file owns its bounded, printable client label. Zero bytes represent
 /// the empty suffix, including the initial all-zero file state.
 pub struct ClientName(spin::Mutex<[u8; Self::CAPACITY]>);
+
+impl Default for ClientName {
+    fn default() -> Self {
+        Self(spin::Mutex::new([0; Self::CAPACITY]))
+    }
+}
 
 impl ClientName {
     /// Linux counts the printable bytes, excluding any terminator.

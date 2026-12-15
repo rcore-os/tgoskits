@@ -1649,8 +1649,8 @@ mod tests {
         unsafe {
             let mut object: DrmGemObject = core::mem::zeroed();
             drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
-            let mut first: DrmFile = core::mem::zeroed();
-            let mut second: DrmFile = core::mem::zeroed();
+            let mut first = DrmFile::default();
+            let mut second = DrmFile::default();
             assert_eq!(open(ptr::null_mut(), &mut first), 0);
             assert_eq!(open(ptr::null_mut(), &mut second), 0);
             for _ in 0..32 {

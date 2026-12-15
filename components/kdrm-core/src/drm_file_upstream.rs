@@ -31,7 +31,6 @@ use crate::{
     drm_drv_upstream::{drm_minor_acquire, drm_minor_release, drm_minors_xa},
     drm_framebuffer_upstream::drm_fb_release,
     drm_property_upstream::drm_property_destroy_user_blobs,
-    drm_syncobj_upstream::{drm_syncobj_open, drm_syncobj_release},
 };
 
 const O_NONBLOCK: u32 = 0x800;
@@ -81,15 +80,15 @@ pub unsafe extern "C" fn drm_dev_needs_global_mutex(dev: *mut DrmDevice) -> bool
 /// # Safety
 ///
 /// `minor` must point to an initialized, live `DrmMinor` with a valid, non-null `dev` pointer.
-/// Returns a newly allocated `DrmFile` owning a reference to `minor->dev`, or an `err_ptr` on failure.
+/// Returns an owned file or null on failure. The caller keeps the minor live.
 pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
     if minor.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: minor is non-null and points to a valid DrmMinor; allocates, zeroes, and initializes a DrmFile struct.
+    // SAFETY: minor is non-null and points to a valid DrmMinor; the file stays at a stable address while its list heads are initialized.
     unsafe {
         let dev = (*minor).dev;
-        let file_priv = Box::into_raw(Box::new(core::mem::zeroed::<DrmFile>()));
+        let file_priv = Box::into_raw(Box::new(DrmFile::default()));
 
         (*file_priv).client_id = CLIENT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         (*file_priv).minor = minor;
@@ -116,7 +115,7 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
             crate::drm_gem_upstream::drm_gem_open(dev, file_priv);
         }
         if ((*dev).driver_features & DRIVER_SYNCOBJ) != 0 {
-            drm_syncobj_open(file_priv);
+            (*file_priv).syncobj_handles = Some(Default::default());
         }
 
         drm_prime_init_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
@@ -127,9 +126,7 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
             let ret = open_cb(dev, file_priv);
             if ret < 0 {
                 drm_prime_destroy_file_private(core::ptr::addr_of_mut!((*file_priv).prime));
-                if ((*dev).driver_features & DRIVER_SYNCOBJ) != 0 {
-                    drm_syncobj_release(file_priv);
-                }
+                drop((*file_priv).syncobj_handles.take());
                 if ((*dev).driver_features & DRIVER_GEM) != 0 {
                     crate::drm_gem_upstream::drm_gem_release(dev, file_priv);
                 }
@@ -200,9 +197,8 @@ pub unsafe extern "C" fn drm_file_free(file_priv: *mut DrmFile) {
             drm_property_destroy_user_blobs(dev, file_priv);
         }
 
-        if ((*dev).driver_features & DRIVER_SYNCOBJ) != 0 {
-            drm_syncobj_release(file_priv);
-        }
+        // Detach before dropping references: final fence callbacks may run here.
+        drop((*file_priv).syncobj_handles.take());
 
         if ((*dev).driver_features & DRIVER_GEM) != 0 {
             crate::drm_gem_upstream::drm_gem_release(dev, file_priv);

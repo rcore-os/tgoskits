@@ -6,7 +6,7 @@
 //! are Linux `dma_fence_chain` nodes. VirtGPU and other drivers therefore use
 //! the same fence/sync-file representation as the rest of the DRM core.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     ffi::{c_int, c_long, c_void},
@@ -784,7 +784,7 @@ fn schedule_eventfd(waiter: *mut SyncobjEventfdWaiter, ready: EventfdReady) {
 
 /// Per-session ownership of the references published as userspace handles.
 #[derive(Default)]
-struct SyncobjHandles(spin::Mutex<HandleSlots>);
+pub(crate) struct SyncobjHandles(spin::Mutex<HandleSlots>);
 
 #[derive(Default)]
 struct HandleSlots {
@@ -828,15 +828,6 @@ impl SyncobjHandles {
         // The caller drops the transferred reference outside this lock.
         Some(object)
     }
-}
-
-/// # Safety
-/// `file` must be live for `'a`. Its handle table cannot be taken until
-/// all in-flight operations on the session have finished.
-unsafe fn syncobj_handles<'a>(file: *mut DrmFile) -> Option<&'a SyncobjHandles> {
-    // SAFETY: Only open and final release can write the field. The caller pins
-    // the session between those phases; the table synchronizes slot mutations.
-    unsafe { (*file).syncobj_handles.cast::<SyncobjHandles>().as_ref() }
 }
 
 fn create_software_fence(signaled: bool) -> Option<*mut DmaFence> {
@@ -1057,37 +1048,6 @@ pub unsafe fn drm_syncobj_sync_file_fput(file: *mut c_void) {
     unsafe { fput(file) };
 }
 
-/// Linux `drm_syncobj_open()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `file` must be null or point to a live `DrmFile` being initialized.
-pub unsafe extern "C" fn drm_syncobj_open(file: *mut DrmFile) {
-    if file.is_null() {
-        return;
-    }
-    let table = Box::into_raw(Box::new(SyncobjHandles::default())).cast();
-    // SAFETY: This session has not been published and the field is initially null.
-    unsafe { (*file).syncobj_handles = table };
-}
-
-/// Linux `drm_syncobj_release()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `file` must be null or point to a live `DrmFile` being closed. The caller must ensure no concurrent ioctls access `file`.
-pub unsafe extern "C" fn drm_syncobj_release(file: *mut DrmFile) {
-    if file.is_null() {
-        return;
-    }
-    // SAFETY: Final release is exclusive. Taking the table before dropping it
-    // leaves no table or guard held while its fences run final callbacks.
-    let table = unsafe { ptr::replace(&raw mut (*file).syncobj_handles, ptr::null_mut()) };
-    if !table.is_null() {
-        // SAFETY: Open stored this Box in the field. The replacement takes its
-        // only owning pointer and all in-flight session borrows have ended.
-        drop(unsafe { Box::from_raw(table.cast::<SyncobjHandles>()) });
-    }
-}
-
 /// Linux `drm_syncobj_find()`: one owned reference, or NULL for a missing handle.
 #[unsafe(no_mangle)]
 /// # Safety
@@ -1097,7 +1057,7 @@ pub unsafe extern "C" fn drm_syncobj_find(file: *mut DrmFile, handle: u32) -> *m
         return ptr::null_mut();
     }
     // SAFETY: The caller retains the live session throughout the lookup.
-    unsafe { syncobj_handles(file) }
+    unsafe { (*file).syncobj_handles.as_ref() }
         .and_then(|handles| handles.get(handle))
         .map_or(ptr::null_mut(), |object| Arc::into_raw(object).cast_mut())
 }
@@ -1179,7 +1139,7 @@ fn drm_syncobj_get_fd(syncobj: *mut DrmSyncobj) -> Result<c_int, c_int> {
 /// `file` must be a live open session retained throughout the insertion.
 unsafe fn insert_syncobj(file: *mut DrmFile, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
     // SAFETY: The caller pins the session; the table retains the published object.
-    unsafe { syncobj_handles(file) }
+    unsafe { (*file).syncobj_handles.as_ref() }
         .ok_or(-EOPNOTSUPP)?
         .insert(object)
 }
@@ -1201,7 +1161,8 @@ pub unsafe fn create_syncobj_handle(file: *mut DrmFile, signaled: bool) -> Resul
 pub unsafe fn destroy_syncobj_handle(file: *mut DrmFile, handle: u32) -> Result<(), i32> {
     // SAFETY: The caller retains the live session. Removal transfers the
     // table's reference and releases the lock before the reference is dropped.
-    let object = unsafe { syncobj_handles(file) }.and_then(|handles| handles.remove(handle));
+    let object =
+        unsafe { (*file).syncobj_handles.as_ref() }.and_then(|handles| handles.remove(handle));
     object.map(drop).ok_or(-EINVAL)
 }
 

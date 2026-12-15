@@ -21,6 +21,7 @@ static RADIX_SLOTS_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 /// `struct idr` (include/linux/idr.h): an xarray plus the allocation base and
 /// next-free cursor. Oracle DWARF size 24, align 8.
 #[repr(C)]
+#[derive(Default)]
 pub struct Idr {
     pub idr_rt: RadixTreeRoot,
     pub idr_base: u32,

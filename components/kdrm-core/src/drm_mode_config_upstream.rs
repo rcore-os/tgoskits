@@ -1145,8 +1145,7 @@ mod tests {
         let dev = t.ptr();
         // SAFETY: `DrmModeCardRes` is a C-compatible struct where all-zero is a valid bit pattern.
         let mut res: crate::uapi_drm_mode_types::DrmModeCardRes = unsafe { core::mem::zeroed() };
-        // SAFETY: `DrmFile` is a C-compatible struct where all-zero is a valid bit pattern.
-        let mut file: crate::drm_file_types::DrmFile = unsafe { core::mem::zeroed() };
+        let mut file = crate::drm_file_types::DrmFile::default();
         // SAFETY: `dev` is valid from TestDrm and `res`/`file` are valid stack-allocated buffers.
         let rc =
             unsafe { drm_mode_getresources(dev, core::ptr::addr_of_mut!(res).cast(), &mut file) };

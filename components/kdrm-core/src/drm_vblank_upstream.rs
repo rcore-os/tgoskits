@@ -2916,7 +2916,7 @@ mod tests {
             (*v).max_vblank_count = u32::MAX; // trust the hardware counter
             fx.hw.counter.store(4, Ordering::SeqCst);
 
-            let mut file: DrmFile = zeroed();
+            let mut file = DrmFile::default();
             file.event_space = 4096;
             init_list_head(core::ptr::addr_of_mut!(file.event_list));
             init_list_head(core::ptr::addr_of_mut!(file.pending_event_list));

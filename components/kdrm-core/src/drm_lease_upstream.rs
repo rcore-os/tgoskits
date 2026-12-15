@@ -968,7 +968,7 @@ mod tests {
             );
             // Fail the real scratch Vec allocation after the fallible input
             // copy has been allocated. This stack file borrows our live master.
-            let mut file: DrmFile = core::mem::zeroed();
+            let mut file = DrmFile::default();
             file.master = master;
             drm_kapi::locks::spin_lock_init(&mut file.master_lookup_lock);
             let objects = [plane.id; 3];
