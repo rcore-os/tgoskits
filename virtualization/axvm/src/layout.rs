@@ -155,28 +155,6 @@ impl PlannedRegion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PassthroughWindow {
-    base: usize,
-    size: usize,
-}
-
-impl PassthroughWindow {
-    fn end(&self) -> usize {
-        self.base + self.size
-    }
-
-    fn to_mapping(self) -> VmStage2Mapping {
-        VmStage2Mapping::new(
-            self.base,
-            self.base,
-            self.size,
-            device_mapping_flags(),
-            VmRegionKind::Passthrough,
-        )
-    }
-}
-
 /// Final guest physical address layout owned by [`crate::AxVMResources`].
 #[derive(Debug, Default, Clone)]
 pub struct VmAddressLayout {
@@ -211,7 +189,6 @@ pub struct GuestRegionPlanner {
     policy: AddressSpacePolicy,
     guest_base: usize,
     guest_end: usize,
-    windows: Vec<PassthroughWindow>,
     explicit_mappings: Vec<VmStage2Mapping>,
     owned_regions: Vec<PlannedRegion>,
 }
@@ -224,24 +201,16 @@ impl GuestRegionPlanner {
         guest_size: usize,
     ) -> AxVmResult<Self> {
         let guest_end = checked_end("guest address space", guest_base, guest_size)?;
-        let windows = match policy {
-            AddressSpacePolicy::Virtualized => Vec::new(),
-            AddressSpacePolicy::Passthrough => std::vec![PassthroughWindow {
-                base: guest_base,
-                size: guest_size,
-            }],
-        };
         Ok(Self {
             policy,
             guest_base,
             guest_end,
-            windows,
             explicit_mappings: Vec::new(),
             owned_regions: Vec::new(),
         })
     }
 
-    /// Reserves a VM-owned range and punches it out of passthrough windows.
+    /// Reserves a VM-owned range before device assignments are applied.
     pub fn reserve(&mut self, base: usize, length: usize, kind: VmRegionKind) -> AxVmResult {
         let (base, size) = normalize_guest_range(kind.name(), base, length)?;
         self.ensure_guest_range(kind.name(), base, size)?;
@@ -280,7 +249,6 @@ impl GuestRegionPlanner {
             }
         }
 
-        self.punch_hole(base, size);
         self.owned_regions.push(region);
         Ok(())
     }
@@ -296,12 +264,28 @@ impl GuestRegionPlanner {
             normalize_linear_range("passthrough", base_gpa, base_hpa, length)?;
         self.ensure_guest_range("passthrough", base_gpa, size)?;
 
-        // A passthrough address space already contains every identity mapping.
-        // Keep VM-owned holes authoritative instead of re-inserting an
-        // explicitly discovered physical-device range over an emulated or
-        // reserved resource.
+        // A device tree may describe a provider that is partly emulated.
+        // Subtract only the reserved intersections from this assignment.
+        // Unassigned addresses never become implicit identity mappings.
         if self.policy == AddressSpacePolicy::Passthrough && base_gpa == base_hpa {
-            return Ok(());
+            let end = base_gpa + size;
+            let mut start = base_gpa;
+            self.owned_regions
+                .sort_unstable_by_key(|region| region.base);
+            for index in 0..self.owned_regions.len() {
+                let region = self.owned_regions[index];
+                if region.base >= end {
+                    break;
+                }
+                if start < region.base {
+                    self.insert_mapping(start, start, region.base - start)?;
+                }
+                start = start.max(region.end());
+                if start >= end {
+                    return Ok(());
+                }
+            }
+            return self.insert_mapping(start, start, end - start);
         }
 
         for region in &self.owned_regions {
@@ -320,6 +304,10 @@ impl GuestRegionPlanner {
             }
         }
 
+        self.insert_mapping(base_gpa, base_hpa, size)
+    }
+
+    fn insert_mapping(&mut self, base_gpa: usize, base_hpa: usize, size: usize) -> AxVmResult {
         let mut mapping = VmStage2Mapping::new(
             base_gpa,
             base_hpa,
@@ -353,9 +341,6 @@ impl GuestRegionPlanner {
             }
         }
 
-        if self.policy == AddressSpacePolicy::Passthrough {
-            self.punch_hole(base_gpa, size);
-        }
         self.explicit_mappings.push(mapping);
         Ok(())
     }
@@ -366,13 +351,8 @@ impl GuestRegionPlanner {
     }
 
     /// Finishes the layout and returns final stage-2 mappings.
-    pub fn finish(mut self) -> AxVmResult<VmAddressLayout> {
-        let mut mappings: Vec<_> = self
-            .windows
-            .drain(..)
-            .map(PassthroughWindow::to_mapping)
-            .chain(self.explicit_mappings)
-            .collect();
+    pub fn finish(self) -> AxVmResult<VmAddressLayout> {
+        let mut mappings = self.explicit_mappings;
         mappings.sort_by_key(|mapping| mapping.gpa.as_usize());
 
         let mut merged = Vec::<VmStage2Mapping>::new();
@@ -402,35 +382,6 @@ impl GuestRegionPlanner {
         }
 
         Ok(VmAddressLayout::new(merged, self.owned_regions))
-    }
-
-    fn punch_hole(&mut self, base: usize, size: usize) {
-        if self.policy == AddressSpacePolicy::Virtualized {
-            return;
-        }
-
-        let end = base + size;
-        let mut next_windows = Vec::with_capacity(self.windows.len() + 1);
-        for window in self.windows.drain(..) {
-            if !ranges_overlap(window.base, window.size, base, size) {
-                next_windows.push(window);
-                continue;
-            }
-
-            if window.base < base {
-                next_windows.push(PassthroughWindow {
-                    base: window.base,
-                    size: base - window.base,
-                });
-            }
-            if end < window.end() {
-                next_windows.push(PassthroughWindow {
-                    base: end,
-                    size: window.end() - end,
-                });
-            }
-        }
-        self.windows = next_windows;
     }
 
     fn ensure_guest_range(&self, name: &str, base: usize, size: usize) -> AxVmResult {
