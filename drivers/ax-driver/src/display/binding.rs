@@ -4,10 +4,7 @@ use core::num::NonZeroUsize;
 use dma_api::{DeviceDma, DmaMapping, DmaSharedMappingBacking};
 use rdif_display::transaction;
 use rdrive::DriverGeneric;
-use virtio_gpu::{
-    legacy_display::DisplayController,
-    render::{GpuIrqEndpoint, RenderDevice},
-};
+use virtio_gpu::render::{GpuIrqEndpoint, RenderDevice};
 
 use crate::{
     BindingInfo, BindingIrq, Error,
@@ -19,10 +16,6 @@ use crate::{
 /// to any shared transport and resource storage.
 pub trait GraphicsOwner: DriverGeneric {
     fn gpu(&mut self) -> Option<&mut dyn RenderDevice> {
-        None
-    }
-
-    fn display(&mut self) -> Option<&mut dyn DisplayController> {
         None
     }
 

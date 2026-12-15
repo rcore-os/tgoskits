@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 
 use ax_display::PixelFormat;
-use ax_graphics::{MappableBacking, SharedFramebuffer};
+use ax_graphics::SharedFramebuffer;
 use ax_runtime::hal::cpu::user::user_copy;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use dma_api::CpuMemoryType;
@@ -93,21 +93,7 @@ async fn refresh_task() {
 }
 
 pub struct FrameBuffer {
-    mapping: FrameBufferMapping,
-}
-
-enum FrameBufferMapping {
-    Shared(Arc<SharedFramebuffer>),
-    Compatibility(Arc<MappableBacking>),
-}
-
-impl FrameBufferMapping {
-    fn physical(&self) -> ax_memory_addr::PhysAddrRange {
-        match self {
-            Self::Shared(mapping) => mapping.physical(),
-            Self::Compatibility(mapping) => mapping.physical(),
-        }
-    }
+    mapping: Arc<SharedFramebuffer>,
 }
 
 /// Node cacheability of storage that a page owner published.
@@ -123,11 +109,7 @@ fn node_flags(memory_type: CpuMemoryType) -> NodeFlags {
 
 impl FrameBuffer {
     pub fn open() -> Option<Self> {
-        let mapping = if let Some(shared) = ax_graphics::shared_boot_framebuffer() {
-            FrameBufferMapping::Shared(shared)
-        } else {
-            FrameBufferMapping::Compatibility(ax_display::framebuffer_mapping().ok()?)
-        };
+        let mapping = ax_graphics::shared_boot_framebuffer()?;
         crate::task::kernel_thread_builder("fb-refresh".into())
             .spawn(|| crate::task::future::block_on(refresh_task()))
             .expect("failed to spawn kernel thread");
@@ -137,53 +119,51 @@ impl FrameBuffer {
 impl DeviceDriver for FrameBuffer {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let off = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
-        match &self.mapping {
-            FrameBufferMapping::Compatibility(mapping) => {
-                mapping.read_at(buf, off).map_err(|_| VfsError::Io)
-            }
-            FrameBufferMapping::Shared(mapping) => {
-                let count = buf.len().min(mapping.physical().size().saturating_sub(off));
-                if count == 0 {
-                    return Ok(0);
-                }
-                // SAFETY: the Arc retains a cacheable kernel mapping, and
-                // count lies in both buffers. The assembly copy does not
-                // borrow the shared pages as Rust references; userspace
-                // writes can change contents but cannot invalidate the map.
-                let remaining = unsafe {
-                    user_copy(buf.as_mut_ptr(), mapping.cpu_address().as_ptr().add(off), count)
-                };
-                if remaining == 0 { Ok(count) } else { Err(VfsError::Io) }
-            }
+        let mapping = &self.mapping;
+
+        let count = buf.len().min(mapping.physical().size().saturating_sub(off));
+        if count == 0 {
+            return Ok(0);
+        }
+        // SAFETY: the Arc retains a cacheable kernel mapping, and
+        // count lies in both buffers. The assembly copy does not
+        // borrow the shared pages as Rust references; userspace
+        // writes can change contents but cannot invalidate the map.
+        let remaining = unsafe {
+            user_copy(
+                buf.as_mut_ptr(),
+                mapping.cpu_address().as_ptr().add(off),
+                count,
+            )
+        };
+        if remaining == 0 {
+            Ok(count)
+        } else {
+            Err(VfsError::Io)
         }
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let off = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
-        match &self.mapping {
-            FrameBufferMapping::Compatibility(mapping) => mapping
-                .write_at(buf, off)
-                .map_err(|error| match error {
-                    ax_graphics::render::GpuError::InvalidArgument => VfsError::StorageFull,
-                    _ => VfsError::Io,
-                }),
-            FrameBufferMapping::Shared(mapping) => {
-                if buf.is_empty() {
-                    return Ok(0);
-                }
-                let count = buf.len().min(mapping.physical().size().saturating_sub(off));
-                if count == 0 {
-                    return Err(VfsError::StorageFull);
-                }
-                // SAFETY: off..off+count is inside the retained allocation,
-                // and buf supplies at least count source bytes. The raw
-                // assembly copy uses the shared address without a Rust
-                // borrow of the externally accessible storage.
-                let remaining = unsafe {
-                    user_copy(mapping.cpu_address().as_ptr().add(off), buf.as_ptr(), count)
-                };
-                if remaining == 0 { Ok(count) } else { Err(VfsError::Io) }
-            }
+        let mapping = &self.mapping;
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let count = buf.len().min(mapping.physical().size().saturating_sub(off));
+        if count == 0 {
+            return Err(VfsError::StorageFull);
+        }
+        // SAFETY: off..off+count is inside the retained allocation,
+        // and buf supplies at least count source bytes. The raw
+        // assembly copy uses the shared address without a Rust
+        // borrow of the externally accessible storage.
+        let remaining =
+            unsafe { user_copy(mapping.cpu_address().as_ptr().add(off), buf.as_ptr(), count) };
+        if remaining == 0 {
+            Ok(count)
+        } else {
+            Err(VfsError::Io)
         }
     }
 
@@ -304,32 +284,12 @@ impl DeviceDriver for FrameBuffer {
         if end > self.mapping.physical().size() as u64 {
             return None;
         }
-        match &self.mapping {
-            // The native scanout is a page owner, so the plan takes its extent,
-            // its window and its cache attributes from that owner and keeps it
-            // anchored until the VMA and its TLB entries retire. The requested
-            // offset and length reach the plan through the `sys_mmap` placement
-            // this call was made from.
-            FrameBufferMapping::Shared(mapping) => {
-                Some(SharedMapping::write_back_buffer(mapping.shared_buffer()))
-            }
-            // The compatibility path names a device window that no page owner
-            // describes, so it keeps its resolved offsets and uncached attribute.
-            FrameBufferMapping::Compatibility(mapping) => Some(SharedMapping::linear(
-                mapping.physical(),
-                Some(mapping.clone()),
-                crate::mm::OffsetMode::Resolved,
-                true,
-            )),
-        }
+        Some(SharedMapping::write_back_buffer(
+            self.mapping.shared_buffer(),
+        ))
     }
 
     fn flags(&self) -> NodeFlags {
-        match &self.mapping {
-            FrameBufferMapping::Shared(mapping) => {
-                node_flags(mapping.shared_buffer().cpu_memory_type())
-            }
-            FrameBufferMapping::Compatibility(_) => NodeFlags::NON_CACHEABLE,
-        }
+        node_flags(self.mapping.shared_buffer().cpu_memory_type())
     }
 }

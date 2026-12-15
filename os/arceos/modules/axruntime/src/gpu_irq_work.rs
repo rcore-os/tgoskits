@@ -16,15 +16,12 @@ pub(crate) fn start() {
         return;
     }
     if let Err(error) = crate::thread::builder(String::from("gpu-irq-work")).spawn(|| {
-        let mut boot_stop_pending = true;
         loop {
             // Reset readback need not generate an interrupt. Wait on a timer
             // only while a backing is retained and never under a device lock.
-            boot_stop_pending = boot_stop_pending && ax_graphics::retry_boot_scanout_stop();
-            let native_pending = ax_graphics::service_native_display();
-            let wait = if boot_stop_pending || native_pending {
+            let wait = if ax_graphics::service_native_display() {
                 GPU_IRQ_WORK
-                    .wait_timeout(Duration::from_millis(if native_pending { 1 } else { 10 }))
+                    .wait_timeout(Duration::from_millis(1))
                     .map(|_| ())
             } else {
                 GPU_IRQ_WORK.wait()

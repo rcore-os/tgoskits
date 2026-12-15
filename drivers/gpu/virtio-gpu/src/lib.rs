@@ -66,8 +66,6 @@ mod device;
 mod dma;
 mod error;
 #[cfg(feature = "render")]
-pub mod legacy_display;
-#[cfg(feature = "render")]
 pub mod render;
 #[cfg(all(feature = "render", test))]
 mod render_test;

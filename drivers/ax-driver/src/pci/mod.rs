@@ -1482,22 +1482,22 @@ fn take_virtio_transport_with_intx_policy(
 }
 
 #[cfg(virtio_dev)]
+pub(crate) fn virtio_endpoint_type(endpoint: &Endpoint) -> Option<DeviceType> {
+    match (endpoint.vendor_id(), endpoint.device_id()) {
+        (0x1af4, 0x1000..=0x107f) => virtio_device_type(&as_device_function_info(endpoint)),
+        _ => None,
+    }
+}
+
+#[cfg(virtio_dev)]
 pub(crate) fn take_virtio_pci_endpoint(
     endpoint: &mut EndpointRc,
     expected: DeviceType,
 ) -> Result<(DeviceFunction, EndpointConfigAccess), OnProbeError> {
-    match (endpoint.vendor_id(), endpoint.device_id()) {
-        (0x1af4, 0x1000..=0x107f) => {}
-        _ => return Err(OnProbeError::NotMatch),
-    }
-
-    let bdf = as_device_function(endpoint.address());
-    let dev_info = as_device_function_info(endpoint);
-    let ty = virtio_device_type(&dev_info).ok_or(OnProbeError::NotMatch)?;
-    if ty != expected {
+    if virtio_endpoint_type(endpoint) != Some(expected) {
         return Err(OnProbeError::NotMatch);
     }
-
+    let bdf = as_device_function(endpoint.address());
     if rdrive::probe::pci::bound_iommu_domain(endpoint.address()).is_some() {
         return Err(OnProbeError::other(format!(
             "VirtIO PCI endpoint {bdf} requires translated DMA, which VirtIoHalImpl does not \

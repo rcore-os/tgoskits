@@ -491,6 +491,22 @@ pub(crate) unsafe fn create_framebuffer(
     base
 }
 
+/// Device resource a framebuffer scans out: the per-framebuffer 2D resource
+/// when one was created, otherwise the GEM object's own resource.
+pub(crate) fn framebuffer_handle(framebuffer: *const DrmFramebuffer) -> Option<BufferHandle> {
+    if let Some(resource) = framebuffer_scanout_resource(framebuffer) {
+        return Some(resource);
+    }
+    if framebuffer.is_null() {
+        return None;
+    }
+    // SAFETY: `framebuffer` is non-null and points to an `AxFramebuffer`.
+    let object = unsafe { (*framebuffer.cast::<AxFramebuffer>()).base.obj[0] };
+    // SAFETY: the framebuffer retains the GEM object through this lookup.
+    let private = unsafe { private_from_object(object) }?;
+    private.state.lock().resource
+}
+
 /// The upstream generic FB helper rejects host3D GEMs whose userspace shadow
 /// allocation is smaller than the image. Match its lookup/format/FB init path
 /// while applying a resource-metadata check for host3D and strict byte bounds
@@ -1240,7 +1256,8 @@ pub(crate) fn release_resource(resource: BufferHandle) {
         match result {
             Ok(Ok(Completion::Complete)) => return,
             Ok(Ok(completion @ Completion::Pending(_))) => loop {
-                let result = ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT);
+                let result =
+                    ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT);
                 super::fence::on_gpu_completion();
                 match result {
                     Ok(()) | Err(GpuError::DeviceLost) => return,
@@ -1313,22 +1330,6 @@ fn framebuffer_storage_valid_for(
             && resource.samples <= 1
     } else {
         required <= size
-    }
-}
-
-pub(crate) fn scanout_buffer(
-    obj: *mut DrmGemObject,
-) -> Option<ax_graphics::legacy_display::ScanoutBuffer> {
-    // SAFETY: Caller holds a live GEM reference through the framebuffer.
-    let private = unsafe { private_from_object(obj) }?;
-    let state = private.state.lock();
-    if let Some(resource) = state.resource {
-        Some(ax_graphics::legacy_display::ScanoutBuffer::Gpu(resource))
-    } else {
-        state
-            .backing
-            .as_ref()
-            .map(|backing| ax_graphics::legacy_display::ScanoutBuffer::Backing(backing.clone()))
     }
 }
 

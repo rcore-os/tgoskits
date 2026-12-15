@@ -3,8 +3,8 @@
 use alloc::sync::Arc;
 
 use super::{
-    Backing, BootPath, DisplayError, GpuRuntime, MappableBacking, PixelFormat, SharedFramebuffer,
-    default_display, native_boot::BootMemory, notify_completions, service_pending,
+    BootPath, DisplayError, PixelFormat, SharedFramebuffer, default_display,
+    native_boot::BootMemory,
 };
 
 /// Geometry of the boot framebuffer. No borrow or address escapes with this
@@ -24,29 +24,6 @@ impl DisplayInfo {
     }
 }
 
-fn boot_framebuffer(runtime: &GpuRuntime) -> Result<(DisplayInfo, &MappableBacking), DisplayError> {
-    let (state, mapping) = runtime.compatibility_scanout()?;
-    let framebuffer = state
-        .framebuffer
-        .as_ref()
-        .ok_or(DisplayError::NotAvailable)?;
-    let stride = framebuffer.stride as usize;
-    let fb_size = stride
-        .checked_mul(framebuffer.height as usize)
-        .filter(|&size| size <= mapping.backing.len())
-        .ok_or(DisplayError::InvalidState)?;
-    Ok((
-        DisplayInfo {
-            width: framebuffer.width,
-            height: framebuffer.height,
-            stride,
-            format: framebuffer.format,
-            fb_size,
-        },
-        mapping,
-    ))
-}
-
 /// Read the boot framebuffer geometry without exposing a device buffer handle.
 pub fn boot_framebuffer_info() -> Result<DisplayInfo, DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
@@ -60,7 +37,7 @@ pub fn boot_framebuffer_info() -> Result<DisplayInfo, DisplayError> {
             .then_some(native.info)
             .ok_or(DisplayError::Io);
     }
-    Ok(boot_framebuffer(&runtime)?.0)
+    Err(DisplayError::NotAvailable)
 }
 
 /// Access the boot framebuffer under its owner lock, without using a
@@ -75,49 +52,26 @@ pub unsafe fn with_boot_framebuffer(
     access: &mut dyn FnMut(&mut [u8], DisplayInfo),
 ) -> Result<(), DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
-    let mut runtime = owner.control.lock();
-    let result = (|| {
-        if let BootPath::Native {
-            boot: Some(native),
-            events,
-        } = &runtime.boot_path
-        {
-            if events.lost {
-                return Err(DisplayError::Io);
-            }
-            let info = native.info;
-            let BootMemory::Exclusive(memory) = &native.memory else {
-                return Err(DisplayError::Unsupported);
-            };
-            return memory
-                .with_cpu_bytes(|bytes| access(&mut bytes[..info.fb_size], info))
-                .map_err(|error| match error {
-                    dma_api::DmaAccessError::Busy => DisplayError::Busy,
-                    _ => DisplayError::Io,
-                });
-        }
-        service_pending(&owner, &mut runtime)?;
-        let (info, mapping) = boot_framebuffer(&runtime)?;
-        // SAFETY: the caller excludes aliases and prior DMA writes. The
-        // owner lock prevents any new device work during the CPU borrow.
-        unsafe {
-            mapping
-                .backing
-                .with_cpu_bytes(&mut |bytes| access(&mut bytes[..info.fb_size], info))?;
-        }
-        Ok(())
-    })();
-    drop(runtime);
-    notify_completions();
-    result
-}
-
-/// Retain boot framebuffer memory without exposing its scanout handle.
-pub fn boot_framebuffer_mapping() -> Result<Arc<MappableBacking>, DisplayError> {
-    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let runtime = owner.control.lock();
-    let (_, mapping) = runtime.compatibility_scanout()?;
-    Ok(mapping.clone())
+    let BootPath::Native {
+        boot: Some(boot),
+        events,
+    } = &runtime.boot_path
+    else {
+        return Err(DisplayError::NotAvailable);
+    };
+    if events.lost {
+        return Err(DisplayError::Io);
+    }
+    let BootMemory::Exclusive(memory) = &boot.memory else {
+        return Err(DisplayError::Unsupported);
+    };
+    memory
+        .with_cpu_bytes(|bytes| access(&mut bytes[..boot.info.fb_size], boot.info))
+        .map_err(|error| match error {
+            dma_api::DmaAccessError::Busy => DisplayError::Busy,
+            _ => DisplayError::Io,
+        })
 }
 
 /// The mappable framebuffer selected by a native display owner.

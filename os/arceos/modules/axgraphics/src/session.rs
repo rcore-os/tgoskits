@@ -13,9 +13,9 @@ use core::{sync::atomic::Ordering, time::Duration};
 use ax_lazyinit::OnceLock;
 use rdif_display::transaction::{
     CommitId, DisplayController, DisplayError, DisplayEvent, DisplayEventSink, DisplayImageId,
-    DisplayState, DisplayTopology, DisplayTransaction, ImageLayout, ImageUseId, LayerConfig,
-    LayerId, OperationId, PipelineId, PresentationCapability, PresentationInfo, Submission,
-    SubmitError,
+    DisplayState, DisplayTopology, DisplayTransaction, ImageCandidate, ImageLayout, ImageUseId,
+    LayerConfig, LayerId, OperationId, PipelineId, PresentationCapability, PresentationInfo,
+    Submission, SubmitError,
 };
 use virtio_gpu::render::BufferHandle;
 
@@ -319,6 +319,23 @@ impl DisplaySession {
             .native_display()
             .ok_or(DisplayError::Unsupported)?
             .check(request)
+    }
+
+    /// Pure transaction validation against a resource that has no published
+    /// image view. No view is created, registered or retained, so a caller can
+    /// validate exactly what a commit of that resource would bind.
+    pub fn check_candidate(
+        &self,
+        request: &DisplayTransaction,
+        candidate: &ImageCandidate,
+    ) -> Result<(), DisplayError> {
+        let mut runtime = self.owner.control.lock();
+        runtime.session_events()?;
+        runtime
+            .device
+            .native_display()
+            .ok_or(DisplayError::Unsupported)?
+            .check_candidate(request, candidate)
     }
 
     /// Creates a view of a render resource on this exact owner. Not for use

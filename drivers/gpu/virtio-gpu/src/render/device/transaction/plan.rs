@@ -29,6 +29,28 @@ impl Engine {
         planning: Planning,
         resources: &BTreeMap<u64, Resource>,
     ) -> Result<Plan, DisplayError> {
+        self.plan_view(txn, planning, resources, None)
+    }
+
+    /// Validate a transaction whose primary image is an unpublished candidate.
+    /// The candidate is used exactly where a registered view would be, so the
+    /// verdict matches a commit of the same resource and layout.
+    pub(super) fn plan_candidate(
+        &self,
+        txn: &DisplayTransaction,
+        resources: &BTreeMap<u64, Resource>,
+        candidate: Image,
+    ) -> Result<Plan, DisplayError> {
+        self.plan_view(txn, Planning::Check, resources, Some(candidate))
+    }
+
+    fn plan_view(
+        &self,
+        txn: &DisplayTransaction,
+        planning: Planning,
+        resources: &BTreeMap<u64, Resource>,
+        candidate: Option<Image>,
+    ) -> Result<Plan, DisplayError> {
         if txn.policy != CommitPolicy::Ordered {
             return Err(DisplayError::Unsupported);
         }
@@ -129,7 +151,13 @@ impl Engine {
             }
         }
         let mut commands = VecDeque::new();
-        let new_use = target.image().is_some() && target.image() != before.image();
+        // An unpublished candidate is a different image by construction, so the
+        // check exercises the bind path a real commit of it would take.
+        let new_use = match (candidate.is_some(), target.image()) {
+            (true, Some(_)) => true,
+            (false, Some(image)) => Some(image) != before.image(),
+            (_, None) => false,
+        };
         let routed = target.output.pipeline == Some(target.pipeline.pipeline)
             && self.topology.outputs[index].connection == ConnectionState::Connected;
         match (
@@ -158,10 +186,13 @@ impl Engine {
                 if !routed || pipeline != state.pipeline {
                     return Err(DisplayError::InvalidState);
                 }
-                let image = self
-                    .images
-                    .get(&state.image)
-                    .ok_or(DisplayError::InvalidImage)?;
+                let image = match &candidate {
+                    Some(image) => image,
+                    None => self
+                        .images
+                        .get(&state.image)
+                        .ok_or(DisplayError::InvalidImage)?,
+                };
                 let scanout_rect = validate_surface(state, image, mode.size, dirty)?;
                 let bind_needed = new_use
                     || before.output != target.output
@@ -245,6 +276,11 @@ impl Engine {
                 scanout_id: index as u32,
                 resource_id: 0,
             }));
+        }
+        if candidate.is_some() && cursor_change.is_some() {
+            // A candidate validates the primary lane only: it carries no cursor
+            // image and may not borrow a registered one.
+            return Err(DisplayError::Unsupported);
         }
         cursor::append(
             index,
@@ -404,4 +440,186 @@ fn validate_surface(
         width: mode.width,
         height: mode.height,
     })
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use core::num::NonZeroU64;
+
+    use rdif_display::{
+        OutputId,
+        transaction::{
+            BlendMode, CommitPolicy, Composition, Crop, DisplayImageId, DisplayTransaction,
+            ImageFormat, ImageLayout, LayerChange, LayerId, Mode, OutputChange, PipelineChange,
+            PipelineId, Point, Rect, Size, SurfaceChange, SurfaceGeometry, SurfaceState,
+            VirtualMode,
+        },
+    };
+    use rdif_image::{FourCc, PlaneLayout};
+
+    use super::{super::OutputSnapshot, *};
+    use crate::render::{BufferDescriptor, PixelFormat};
+
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 64;
+    /// One more scanout-capable framebuffer than the driver's bounded image
+    /// view table holds, so exhausting that table would be visible here.
+    const MANY_FRAMEBUFFERS: usize = 72;
+
+    fn engine() -> Engine {
+        Engine::new(
+            NonZeroU64::new(1).unwrap(),
+            &[OutputSnapshot {
+                connected: true,
+                size: Some((WIDTH, HEIGHT)),
+            }],
+            false,
+        )
+    }
+
+    fn resource(id: u32) -> Resource {
+        Resource {
+            id,
+            backing: None,
+            kind: ResourceKind::TwoD(BufferDescriptor::Image2d {
+                width: WIDTH,
+                height: HEIGHT,
+                stride: WIDTH * 4,
+                format: PixelFormat::Xrgb8888,
+            }),
+            attached: true,
+        }
+    }
+
+    fn layout() -> ImageLayout {
+        ImageLayout {
+            size: Size {
+                width: WIDTH,
+                height: HEIGHT,
+            },
+            format: ImageFormat::linear(FourCc::XRGB8888),
+            planes: alloc::vec![PlaneLayout {
+                memory_index: 0,
+                offset: 0,
+                stride: WIDTH * 4,
+            }],
+        }
+    }
+
+    fn transaction(image: DisplayImageId) -> DisplayTransaction {
+        DisplayTransaction {
+            outputs: alloc::vec![OutputChange::Bind {
+                output: OutputId::new(0),
+                pipeline: PipelineId::new(0),
+            }],
+            pipelines: alloc::vec![PipelineChange::SetMode {
+                pipeline: PipelineId::new(0),
+                mode: Mode::Virtual(VirtualMode {
+                    size: Size {
+                        width: WIDTH,
+                        height: HEIGHT,
+                    },
+                    refresh_millihertz: None,
+                }),
+            }],
+            layers: alloc::vec![LayerChange::Surface {
+                layer: LayerId::new(0),
+                change: SurfaceChange::Set {
+                    state: SurfaceState {
+                        pipeline: PipelineId::new(0),
+                        image,
+                        geometry: SurfaceGeometry {
+                            source: Crop {
+                                x: 0,
+                                y: 0,
+                                width: WIDTH << 16,
+                                height: HEIGHT << 16,
+                            },
+                            destination: Rect {
+                                origin: Point { x: 0, y: 0 },
+                                size: Size {
+                                    width: WIDTH,
+                                    height: HEIGHT,
+                                },
+                            },
+                        },
+                        composition: Composition {
+                            z_order: 0,
+                            alpha: u16::MAX,
+                            blend: BlendMode::Opaque,
+                        },
+                    },
+                    damage: Damage::Full,
+                },
+            }],
+            policy: CommitPolicy::Ordered,
+        }
+    }
+
+    /// Candidate validation runs the commit planner on an unpublished resource.
+    /// It must neither register a view nor consume the driver's bounded image
+    /// table, so more scanout-capable framebuffers than that table holds can
+    /// still be validated. Registering a view is the commit path's job.
+    #[test]
+    fn candidate_validation_consumes_no_image_view_budget() {
+        let engine = engine();
+        let mut resources = BTreeMap::new();
+        let count = MANY_FRAMEBUFFERS;
+        for index in 0..count {
+            let key = index as u64 + 1;
+            resources.insert(key, resource(index as u32 + 1));
+        }
+        for index in 0..count {
+            let key = index as u64 + 1;
+            let candidate = super::super::image::resource_image(key, &resources[&key], &layout())
+                .expect("the candidate describes the resource");
+            engine
+                .plan_candidate(&transaction(DisplayImageId::new(0)), &resources, candidate)
+                .expect("the planner accepts an unpublished scanout resource");
+        }
+        assert!(
+            engine.images.is_empty(),
+            "candidate validation registers no view"
+        );
+        assert!(
+            engine.image_jobs.is_empty(),
+            "candidate validation queues no image work"
+        );
+        // Without a candidate the same state still requires a registered view.
+        assert_eq!(
+            engine
+                .plan(
+                    &transaction(DisplayImageId::new(0)),
+                    Planning::Check,
+                    &resources
+                )
+                .err(),
+            Some(DisplayError::InvalidImage)
+        );
+    }
+
+    /// A missing reservation slot or an unknown resource must be rejected here,
+    /// not deferred to the commit.
+    #[test]
+    fn candidate_for_an_unknown_resource_is_rejected() {
+        let engine = engine();
+        let resources = BTreeMap::new();
+        let candidate = Image {
+            resource: 1,
+            size: Size {
+                width: WIDTH,
+                height: HEIGHT,
+            },
+            format: ImageFormat::linear(FourCc::XRGB8888),
+            source: ImageSource::Legacy2d {
+                byte_len: (WIDTH * HEIGHT * 4) as usize,
+            },
+        };
+        assert_eq!(
+            engine
+                .plan_candidate(&transaction(DisplayImageId::new(0)), &resources, candidate)
+                .err(),
+            Some(DisplayError::InvalidImage)
+        );
+    }
 }

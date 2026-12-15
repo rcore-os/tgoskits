@@ -13,10 +13,11 @@ use rdif_display::{
     transaction::{
         BlendMode, CommitId, Completion, ConnectionState, DisplayController, DisplayError,
         DisplayEvent, DisplayEventSink, DisplayImageId, DisplayState, DisplayTopology,
-        DisplayTransaction, ImageFormat, ImageMapping, ImageUseId, LayerCapabilities, LayerConfig,
-        LayerId, LayerInfo, LayerState, Mode, ModeInfo, OperationId, OutputInfo, OutputState,
-        PipelineConfig, PipelineId, PipelineInfo, PipelineState, PresentationCapability, Size,
-        Submission, SubmitError, SurfaceCapabilities, VirtualMode,
+        DisplayTransaction, ImageCandidate, ImageFormat, ImageMapping, ImageUseId,
+        LayerCapabilities, LayerConfig, LayerId, LayerInfo, LayerState, Mode, ModeInfo,
+        OperationId, OutputInfo, OutputState, PipelineConfig, PipelineId, PipelineInfo,
+        PipelineState, PresentationCapability, Size, Submission, SubmitError, SurfaceCapabilities,
+        VirtualMode,
     },
 };
 use rdif_image::FourCc;
@@ -351,8 +352,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         self.transactions.is_some()
     }
 
-    /// Selects the transactional display face before any legacy display commit
-    /// or resource creation. This selection is permanent for this device owner.
+    /// Selects the transactional display face before creating render resources. This selection is permanent for this device owner.
     /// Schedule display service after acceptance and thereafter on queue
     /// notifications (and a deadline wakeup if the device ceases responding).
     pub fn enable_transaction_display(
@@ -374,9 +374,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         if self.lost || self.raw.is_reset() {
             return Err(DisplayError::DeviceLost);
         }
-        if self.transactions.is_none()
-            && (self.states.iter().any(Option::is_some) || !self.resources.is_empty())
-        {
+        if self.transactions.is_none() && !self.resources.is_empty() {
             return Err(DisplayError::Busy);
         }
         Ok(())
@@ -480,6 +478,28 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             .as_ref()
             .ok_or(DisplayError::Unsupported)?
             .plan(txn, plan::Planning::Check, &self.resources)
+            .map(|_| ())
+    }
+
+    fn check_candidate(
+        &self,
+        txn: &DisplayTransaction,
+        candidate: &ImageCandidate,
+    ) -> Result<(), DisplayError> {
+        self.display_ready()?;
+        let engine = self
+            .transactions
+            .as_ref()
+            .ok_or(DisplayError::Unsupported)?;
+        let resource = self
+            .resources
+            .get(&candidate.resource)
+            .ok_or(DisplayError::InvalidImage)?;
+        // The candidate is described exactly like a view of this resource; no
+        // table entry is created and nothing is retained.
+        let image = image::resource_image(candidate.resource, resource, &candidate.layout)?;
+        engine
+            .plan_candidate(txn, &self.resources, image)
             .map(|_| ())
     }
 

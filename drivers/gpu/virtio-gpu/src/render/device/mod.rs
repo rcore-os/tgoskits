@@ -2,7 +2,7 @@
 
 use alloc::{
     boxed::Box,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     string::ToString,
     sync::Arc,
     vec::Vec,
@@ -19,13 +19,9 @@ use super::{
     Backing, BlobDescriptor, BufferDescriptor, BufferHandle, BusIdentity, ContextHandle,
     DmaDomainId, DriverVersion, GpuError, GpuIdentity, GpuIrqEndpoint, PixelFormat, Resource3d,
 };
-use crate::{
-    BlobMemory, Error, Resource2dFormat, VirtIoGpu,
-    legacy_display::{DisplayEvent, DisplayState, ScanoutBuffer},
-};
+use crate::{BlobMemory, Error, Resource2dFormat, VirtIoGpu};
 
 mod commands;
-mod legacy;
 mod teardown;
 mod transaction;
 
@@ -51,7 +47,7 @@ enum ResourceKind {
     Blob(BlobDescriptor),
 }
 
-// Normalize to the connection and mode reported by both display faces. A
+// Normalize to the connection and mode advertised by the device. A
 // change to an unused rectangle must not produce a compatibility event.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OutputSnapshot {
@@ -106,9 +102,6 @@ pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
     contexts: BTreeMap<u64, u32>,
     attachments: BTreeSet<(u64, u64)>,
     outputs: Vec<OutputSnapshot>,
-    states: Vec<Option<DisplayState>>,
-    events: VecDeque<DisplayEvent>,
-    display_change_pending: bool,
     irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     lost: bool,
     cursor_copy_completion: bool,
@@ -159,7 +152,6 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         if identity.description.is_empty() {
             identity.description = "VirtIO GPU".to_string();
         }
-        let states = alloc::vec![None; outputs.len()];
         Ok(Self {
             raw,
             identity,
@@ -170,9 +162,6 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
             contexts: BTreeMap::new(),
             attachments: BTreeSet::new(),
             outputs,
-            states,
-            events: VecDeque::new(),
-            display_change_pending: false,
             irq_endpoint,
             lost: false,
             cursor_copy_completion: false,
@@ -362,7 +351,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         self.raw.poll_stop()?;
         self.confirm_resource_teardown_stop();
         if self.transactions.is_none() {
-            self.clear_legacy_resources();
+            self.clear_render_resources();
         }
         Ok(())
     }
@@ -373,12 +362,10 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         self.retire_display_dma_after_reset();
         self.lost = true;
         self.confirm_resource_teardown_stop();
-        self.clear_legacy_resources();
+        self.clear_render_resources();
     }
 
-    fn clear_legacy_resources(&mut self) {
-        self.states.fill(None);
-        self.display_change_pending = false;
+    fn clear_render_resources(&mut self) {
         self.attachments.clear();
         self.contexts.clear();
         self.resources.clear();
@@ -393,11 +380,6 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
                 .attachments
                 .iter()
                 .any(|(_, resource)| *resource == key)
-            || self.states.iter().flatten().any(|state| {
-                state.framebuffer.as_ref().is_some_and(
-                    |fb| matches!(&fb.buffer, ScanoutBuffer::Gpu(current) if *current == buffer),
-                )
-            })
     }
 }
 

@@ -19,9 +19,10 @@ use core::{
     ptr::NonNull,
     sync::atomic::{AtomicU16, AtomicU64, Ordering},
 };
-use std::sync::{Mutex, Weak};
+use std::sync::Mutex;
 
-use rdif_display::OutputId;
+use rdif_display::transaction::{DisplayController, DisplayError, Submission};
+use rdif_image::{FourCc, ImageFormat, ImageLayout, PlaneLayout, Size};
 use virtio_drivers::{
     BufferDirection, Hal, PAGE_SIZE, PhysAddr, Result as VirtIoResult,
     transport::{DeviceStatus, DeviceType, InterruptStatus, Transport},
@@ -30,9 +31,6 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
     VirtIoGpu,
-    legacy_display::{
-        self, DisplayController, DisplayEvent, DisplayState, Framebuffer, ScanoutBuffer,
-    },
     render::{
         self, Backing, BufferDescriptor, Completion, ContextHandle, DmaAddr, DmaDomainId,
         DmaSegment, GpuError, PixelFormat, RenderDevice, Resource3d, VirtGpuRender,
@@ -153,13 +151,8 @@ struct Host {
     /// processed, for wire-contract assertions.
     unref_flags: Vec<u32>,
     created_formats: Vec<u32>,
-    scanout: u32,
-    output_width: u32,
     events_read: u32,
     interrupt_status: InterruptStatus,
-    /// One-shot: the next `GET_DISPLAY_INFO` reply is rejected with
-    /// `ERR_UNSPEC` (a synchronous command, so the rejection is observable).
-    fail_display_info: bool,
     /// One-shot: the next synchronous reply omits the fence echo, so the
     /// response cannot be attributed to the request that caused it.
     strip_sync_fence: bool,
@@ -186,17 +179,13 @@ impl Host {
         if command == Command::RESOURCE_CREATE_2D.0 {
             self.created_formats.push(word(request, 28));
         }
-        if command == Command::GET_DISPLAY_INFO.0 && self.fail_display_info {
-            self.fail_display_info = false;
-            return self.response(request, 0x1200, 24); // ERR_UNSPEC
-        }
         if command == Command::GET_DISPLAY_INFO.0 {
             let mut reply = self.response(
                 request,
                 Command::OK_DISPLAY_INFO.0,
                 size_of::<RespDisplayInfo>(),
             );
-            set_word(&mut reply, 24 + 8, self.output_width.max(WIDTH));
+            set_word(&mut reply, 24 + 8, WIDTH);
             set_word(&mut reply, 24 + 12, HEIGHT);
             set_word(&mut reply, 24 + 16, 1);
             if self.strip_sync_fence {
@@ -204,9 +193,6 @@ impl Host {
                 set_word(&mut reply, 4, 0);
             }
             return reply;
-        }
-        if command == Command::SET_SCANOUT.0 {
-            self.scanout = word(request, 44);
         }
         self.response(request, 0x1100 /* OK_NODATA */, 24)
     }
@@ -516,156 +502,47 @@ fn resource_creation_passes_the_format_through() {
 }
 
 #[test]
-fn display_change_remains_pending_after_output_query_fails() {
-    let host = Arc::new(Mutex::new(Host::default()));
-    let mut device = make_device(&host, frozen_clock);
-    {
-        let mut host = host.lock().unwrap();
-        host.output_width = WIDTH + 1;
-        host.events_read = 1;
-        host.interrupt_status = InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT;
-        host.fail_display_info = true;
-    }
-
-    assert!(device.service_pending().is_err());
-    assert_eq!(host.lock().unwrap().events_read, 0);
-    assert_eq!(device.poll_event(), None);
-    device.service_pending().unwrap();
-    {
-        let mut host = host.lock().unwrap();
-        host.output_width = WIDTH + 2;
-        host.events_read = 1;
-        host.interrupt_status = InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT;
-    }
-    device.service_pending().unwrap();
-    assert_eq!(
-        device.poll_event(),
-        Some(DisplayEvent::OutputChanged(OutputId::new(0)))
-    );
-    assert_eq!(device.poll_event(), None);
-    assert_eq!(
-        device.output(OutputId::new(0)).unwrap().modes[0].width,
-        WIDTH + 2
-    );
-}
-
-#[test]
-fn scanout_rejects_a_3d_resource_with_an_incompatible_format() {
+fn scanout_view_checks_texture_layout_and_holds_the_resource_until_release() {
     let host = Arc::new(Mutex::new(Host {
         device_features: 1, // VIRTIO_GPU_F_VIRGL
         ..Host::default()
     }));
     let mut device = make_device(&host, frozen_clock);
-    let mode = device
-        .output(OutputId::new(0))
-        .unwrap()
-        .preferred_mode
-        .unwrap();
-    let argb = device.create_resource_3d(resource_3d(1), None).unwrap();
-    assert!(device.check(&scanout_state(argb, mode)).is_err());
-    let xrgb = device.create_resource_3d(resource_3d(2), None).unwrap();
-    device.check(&scanout_state(xrgb, mode)).unwrap();
-    let wider = device
-        .create_resource_3d(
-            Resource3d {
-                width: WIDTH + 1,
-                ..resource_3d(2)
-            },
-            None,
-        )
-        .unwrap();
-    assert!(device.check(&scanout_state(wider, mode)).is_err());
-    device.release_buffer(argb).unwrap();
-    device.release_buffer(xrgb).unwrap();
-    device.release_buffer(wider).unwrap();
-}
-
-fn scanout_state(handle: render::BufferHandle, mode: legacy_display::Mode) -> DisplayState {
-    DisplayState {
-        output: OutputId::new(0),
-        mode: Some(mode),
-        framebuffer: Some(Framebuffer {
-            buffer: ScanoutBuffer::Gpu(handle),
+    device.enable_transaction_display().unwrap();
+    let layout = ImageLayout {
+        size: Size {
             width: WIDTH,
             height: HEIGHT,
-            stride: WIDTH * 4,
+        },
+        format: ImageFormat::linear(FourCc::XRGB8888),
+        planes: alloc::vec![PlaneLayout {
+            memory_index: 0,
             offset: 0,
-            format: PixelFormat::Xrgb8888,
-        }),
-        damage: Vec::new(),
-    }
-}
-
-fn current_handle(device: &impl DisplayController) -> render::BufferHandle {
-    let state = device.current_state(OutputId::new(0)).unwrap().unwrap();
-    let framebuffer = state.framebuffer.unwrap();
-    let ScanoutBuffer::Gpu(handle) = framebuffer.buffer else {
-        panic!("GPU scanout expected")
+            stride: WIDTH * 4
+        }],
     };
-    handle
-}
-
-#[test]
-fn test_only_and_release_keep_scanout_and_backing() {
-    let host = Arc::new(Mutex::new(Host::default()));
-    let mut device = make_device(&host, frozen_clock);
-    let descriptor = BufferDescriptor::Image2d {
-        width: WIDTH,
-        height: HEIGHT,
-        stride: WIDTH * 4,
-        format: PixelFormat::Xrgb8888,
-    };
-    let old_backing = TestBacking::new();
-    let old_weak: Weak<TestBacking> = Arc::downgrade(&old_backing);
-    let old = device
-        .create_buffer(descriptor, old_backing.clone())
-        .unwrap();
-    drop(old_backing);
-    let new_backing = TestBacking::new();
-    let new_weak: Weak<TestBacking> = Arc::downgrade(&new_backing);
-    let new = device
-        .create_buffer(descriptor, new_backing.clone())
-        .unwrap();
-    drop(new_backing);
-    let mode = device
-        .output(OutputId::new(0))
-        .unwrap()
-        .preferred_mode
-        .unwrap();
-    let old_state = scanout_state(old, mode);
-    let next_state = scanout_state(new, mode);
-    for _ in 0..4 {
-        device.commit(&old_state).unwrap();
+    for texture in [
+        resource_3d(1),
+        Resource3d {
+            width: WIDTH + 1,
+            ..resource_3d(2)
+        },
+    ] {
+        let handle = device.create_resource_3d(texture, None).unwrap();
+        assert_eq!(
+            device.display_image_from_resource(handle, &layout),
+            Err(DisplayError::InvalidImage)
+        );
+        device.release_buffer(handle).unwrap();
     }
-    assert_eq!(device.poll_event(), None);
-    let old_id = host.lock().unwrap().scanout;
-    assert_ne!(old_id, 0);
-    assert_eq!(current_handle(&device), old);
-
-    let command_count = host.lock().unwrap().commands.len();
-    device.check(&next_state).unwrap(); // TEST_ONLY
-    assert_eq!(host.lock().unwrap().commands.len(), command_count);
-
-    // A scanout binding keeps its buffer busy.
-    assert_eq!(device.release_buffer(old), Err(GpuError::Busy));
-    assert!(old_weak.upgrade().is_some());
-
-    device.commit(&next_state).unwrap();
-    assert_eq!(current_handle(&device), new);
-    assert_ne!(host.lock().unwrap().scanout, old_id);
-
-    device
-        .commit(&DisplayState {
-            output: OutputId::new(0),
-            mode: None,
-            framebuffer: None,
-            damage: Vec::new(),
-        })
-        .unwrap();
-    device.release_buffer(old).unwrap();
-    device.release_buffer(new).unwrap();
-    assert!(old_weak.upgrade().is_none());
-    assert!(new_weak.upgrade().is_none());
+    let handle = device.create_resource_3d(resource_3d(2), None).unwrap();
+    let image = device.display_image_from_resource(handle, &layout).unwrap();
+    assert_eq!(device.release_buffer(handle), Err(GpuError::Busy));
+    assert!(matches!(
+        device.release_image(image),
+        Ok(Submission::Complete(()))
+    ));
+    device.release_buffer(handle).unwrap();
 }
 
 /// The buffer-release drain moved to the caller: with the host stalled the

@@ -9,9 +9,7 @@ use core::{
 };
 
 use ax_sync::RawSpinLock;
-use dma_api::{
-    DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping, DmaSharedMappingBacking,
-};
+use dma_api::{DmaCoherency, DmaMapping, DmaSharedMappingBacking};
 use rdif_display::transaction;
 use rdif_pcie::PciAddress;
 use rdrive::{PlatformDevice, probe::OnProbeError};
@@ -21,7 +19,6 @@ use virtio_drivers::{
 };
 use virtio_gpu::{
     VirtIoGpu,
-    legacy_display::DisplayController,
     render::{
         BusIdentity, GpuIrqEndpoint, GpuIrqEvent, PciIdentity, RenderDevice, VirtIoGpuDevice,
     },
@@ -59,14 +56,6 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
 
     fn take_irq_endpoint(&mut self) -> Option<Box<dyn GpuIrqEndpoint>> {
         self.device.take_irq_endpoint()
-    }
-
-    fn display(&mut self) -> Option<&mut dyn DisplayController> {
-        if self.device.transaction_display_selected() {
-            None
-        } else {
-            Some(&mut self.device)
-        }
     }
 
     fn select_native_display(&mut self) -> Result<(), transaction::DisplayError> {
@@ -181,6 +170,11 @@ crate::model_register!(
 #[cfg(feature = "pci")]
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
     let endpoint = probe.endpoint();
+    if crate::pci::virtio_endpoint_type(endpoint)
+        != Some(virtio_drivers::transport::DeviceType::GPU)
+    {
+        return Err(OnProbeError::NotMatch);
+    }
     let class = endpoint.revision_and_class();
     let bus = BusIdentity::Pci(PciIdentity {
         vendor: endpoint.vendor_id(),
@@ -197,6 +191,11 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     // 3D face degrades to "no mappable blobs".
     let pci_info = probe.info();
     let info = binding_info_from_pci(pci_info, PciIrqRequirement::Optional)?;
+    if pci_info.iommu.is_some() {
+        return Err(OnProbeError::other(
+            "VirtIO GPU requires guest-physical DMA",
+        ));
+    }
     let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
     let coherency = if pci_info.dma_coherent {
         DmaCoherency::Coherent
@@ -274,11 +273,13 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     bus: BusIdentity,
     cursor: TransportOptions,
 ) -> Result<(), OnProbeError> {
-    let dma = axklib::dma::device(DmaDeviceInfo::new(
-        DmaDomainId::Direct,
-        coherency,
-        DmaConstraints::new(u64::MAX),
-    ));
+    if coherency != DmaCoherency::Coherent {
+        return Err(OnProbeError::other(
+            "VirtIO GPU queues require coherent DMA",
+        ));
+    }
+    let windows = crate::platform_dma::guest_ram_windows("virtio-gpu")?;
+    let constraints = crate::binding_resolver::window_constraint_ceiling(&windows);
     let (transport, irq_endpoint) = SharedGpuTransport::new(transport);
     // The monotonic clock bounds the driver's blocking waits (`wait_fence`,
     // teardown drains), so a stalled host unwedges the holder of the GPU lock
@@ -287,13 +288,19 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // IRQ acknowledges it once and defers drainage to the task owner.
     // Leave PCI INTx masked until the runtime installs its shared handler.
     // These checks establish transport availability, not backend semantics.
-    let init = if cursor.doorbell && info.irq().is_some() && coherency == DmaCoherency::Coherent {
+    let init = if cursor.doorbell && info.irq().is_some() {
         VirtIoGpu::<VirtIoHalImpl, _>::new_with_cursor
     } else {
         VirtIoGpu::<VirtIoHalImpl, _>::new
     };
     let mut raw = init(transport, axklib::time::monotonic_nanos)
         .map_err(|error| OnProbeError::other(format!("virtio-gpu init: {error:?}")))?;
+    // SAFETY: the initialized transport refused ACCESS_PLATFORM before
+    // publishing queues, so VirtIO 1.2 section 6.1 guarantees untranslated
+    // physical addresses. The platform limits the mapping to guest RAM and
+    // the probe confirmed coherency. Only this owner receives the capability.
+    let dma = unsafe { axklib::dma::bind_direct(windows, coherency, constraints) }
+        .map_err(|error| OnProbeError::other(format!("virtio-gpu DMA: {error}")))?;
     if let Some(region) = shm {
         log::info!(
             "virtio-gpu: hostmem region phys={:#x} len={:#x}",
@@ -308,6 +315,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     let mut identity = VirtIoGpuDevice::<VirtIoHalImpl, SharedGpuTransport<T>>::virtual_identity();
     identity.bus = bus;
     identity.modalias = Some("platform:virtio-gpu".to_string());
+    let count = raw.output_count();
     let mut device = VirtIoGpuDevice::new_with_dma(raw, dma.clone(), identity, Some(irq_endpoint))
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
     if let Some(address) = cursor.cursor_copy_instance {
@@ -324,7 +332,6 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
             }
         }
     }
-    let count = device.output_count();
     let irq = platform.register_graphics(
         VirtioGraphics {
             device,

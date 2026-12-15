@@ -118,7 +118,7 @@ use core::num::NonZeroU64;
 
 use ax_driver::platform_dma::{
     DeviceDma, DirectWindow, DirectWindows, DmaAddr, DmaCoherency, DmaConstraints, DmaPhysAddr,
-    install_fdt_direct_dma,
+    install_fdt_direct_dma, install_guest_ram_windows,
 };
 use ax_lazyinit::OnceLock;
 use mmio_api::MmioAddr;
@@ -334,6 +334,11 @@ struct TransportIdentity {
 /// device tree by then, and the post-kernel probes that may ask for DMA start
 /// afterwards.
 pub(crate) fn install_builtin_direct_dma() {
+    // SAFETY: identity_windows intersects the boot firmware's free RAM with
+    // the platform RAM map. Both descriptions are immutable after handoff.
+    if let Err(error) = unsafe { install_guest_ram_windows(identity_windows) } {
+        warn!("axplat-dyn: cannot install guest RAM windows: {error}");
+    }
     if machine_model().is_none() {
         debug!("axplat-dyn: this architecture has no verified built-in VirtIO MMIO transports");
         return;
@@ -947,9 +952,11 @@ fn identity_windows(requester: &str) -> Result<DirectWindows, OnProbeError> {
         if !reachable.iter().any(|&(range_start, range_size)| {
             let range_start = range_start as u64;
             start >= range_start
-                && start
-                    .checked_add(len.get())
-                    .is_some_and(|end| end <= range_start + range_size as u64)
+                && start.checked_add(len.get()).is_some_and(|end| {
+                    range_start
+                        .checked_add(range_size as u64)
+                        .is_some_and(|limit| end <= limit)
+                })
         }) {
             return Err(OnProbeError::other(format!(
                 "[{requester}] firmware free RAM {start:#x}+{len:#x} lies outside the platform \

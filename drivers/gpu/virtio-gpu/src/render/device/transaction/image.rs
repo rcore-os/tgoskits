@@ -293,7 +293,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
     }
 }
 
-fn resource_image(
+pub(super) fn resource_image(
     key: u64,
     resource: &Resource,
     layout: &ImageLayout,

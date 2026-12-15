@@ -12,7 +12,11 @@ use core::{
     time::Duration,
 };
 
-use ax_graphics::render::{Completion, CompletionStatus, GpuError};
+use ax_graphics::{
+    DisplayOperation, DisplaySession,
+    rdif_display::transaction::{CommitId, DisplayError as NativeDisplayError, DisplayImageId},
+    render::{Completion, CompletionStatus, GpuError},
+};
 use ax_lazyinit::LazyInit;
 use drm_kapi::{
     config::GFP_KERNEL,
@@ -63,6 +67,57 @@ struct PendingList {
     tail: usize,
 }
 
+/// Queue of native display obligations. Each node owes a terminal result, an
+/// event delivery, the release of the replaced image view and the read
+/// boundary of the replaced scanout.
+#[derive(Default)]
+struct NativeList {
+    head: usize,
+    tail: usize,
+}
+
+impl NativeList {
+    fn push(&mut self, node: *mut PendingNative) {
+        debug_assert!(!node.is_null());
+        // SAFETY: 'node' is non-null, aligned and points to a newly allocated
+        // PendingNative whose ownership transfers to this list.
+        unsafe { (*node).next = ptr::null_mut() };
+        let tail = self.tail as *mut PendingNative;
+        if tail.is_null() {
+            self.head = node as usize;
+        } else {
+            // SAFETY: 'tail' was stored from a live node of this list.
+            unsafe { (*tail).next = node };
+        }
+        self.tail = node as usize;
+    }
+
+    fn take(&mut self) -> *mut PendingNative {
+        let head = self.head as *mut PendingNative;
+        self.head = 0;
+        self.tail = 0;
+        head
+    }
+}
+
+/// One published native display obligation.
+#[repr(C)]
+struct PendingNative {
+    next: *mut PendingNative,
+    fence: *mut DmaFence,
+    keepalive_object: *mut DrmGemObject,
+    keepalive_framebuffer: *mut DrmFramebuffer,
+    event_crtc: *mut DrmCrtc,
+    event: *mut DrmPendingVblankEvent,
+    session: DisplaySession,
+    /// Accepted command whose terminal result and event are still owed.
+    operation: Option<DisplayOperation<CommitId>>,
+    /// View bound by the previous accepted commit, or the view of a request
+    /// that was never accepted.
+    previous: Option<DisplayImageId>,
+    release: Option<DisplayOperation<()>>,
+}
+
 impl PendingList {
     fn push(&mut self, node: *mut PendingFence) {
         debug_assert!(!node.is_null());
@@ -89,6 +144,7 @@ impl PendingList {
 struct CompletionQueue {
     work: core::cell::UnsafeCell<WorkStruct>,
     pending: spin::Mutex<PendingList>,
+    native: spin::Mutex<NativeList>,
     requested: AtomicBool,
 }
 
@@ -108,6 +164,7 @@ impl CompletionQueue {
         Self {
             work: core::cell::UnsafeCell::new(work),
             pending: spin::Mutex::new(PendingList::default()),
+            native: spin::Mutex::new(NativeList::default()),
             requested: AtomicBool::new(false),
         }
     }
@@ -402,55 +459,218 @@ fn allocate_fence(completion: Completion) -> *mut DmaFence {
     allocation.cast::<DmaFence>()
 }
 
-/// Attach a display completion to the old GEM object's reservation. The
-/// RDIF display token means the previously scanned-out buffer can now be
-/// released; it is therefore a read-usage fence on that old object.
+/// Owners one staged commit must transfer to the completion queue.
 ///
-/// # Safety
-/// If non-null, `obj` must point to an initialized `DrmGemObject` with a valid reference held by caller.
-/// If non-null, `framebuffer` must point to an initialized `DrmFramebuffer` with a valid reference held by caller.
-/// If non-null, `event_crtc` and `event` must be valid and live.
-pub(crate) unsafe fn track_read_completion(
-    obj: *mut DrmGemObject,
+/// A commit reserves these before it admits anything: the node, the read
+/// fence, one reservation slot on the replaced object and the replaced
+/// framebuffer/object references. Acceptance therefore has no fallible
+/// bookkeeping left, and a reservation that is never accepted is cancelled.
+pub(crate) struct NativeReservation {
+    node: *mut PendingNative,
+    fence: *mut DmaFence,
+    object: *mut DrmGemObject,
     framebuffer: *mut DrmFramebuffer,
-    completion: Completion,
-    event_crtc: *mut DrmCrtc,
-    event: *mut DrmPendingVblankEvent,
-) {
-    if completion == Completion::Complete {
-        // RDIF command completion releases device-use owners, but presentation
-        // still completes at the next vblank on an active CRTC.
-        // SAFETY: The caller owns the event and retains the live CRTC.
-        unsafe { send_event(event_crtc, event) };
-        return;
+}
+
+impl NativeReservation {
+    /// Whether this reservation holds the scanout a commit is about to replace.
+    pub(crate) fn replaces(
+        &self,
+        object: *mut DrmGemObject,
+        framebuffer: *mut DrmFramebuffer,
+    ) -> bool {
+        self.object == object && self.framebuffer == framebuffer
     }
-    if !obj.is_null() {
-        // SAFETY: The caller's reference protects the object while this
-        // independent completion reference is acquired.
-        unsafe { drm_gem_object_get(obj) };
+
+    /// Cancel before a render view has been created.
+    pub(crate) fn cancel(mut self) {
+        self.cancel_replacement();
+        // SAFETY: the node was never published or initialized.
+        unsafe { kfree(self.node.cast::<c_void>()) };
     }
-    if !framebuffer.is_null() {
-        // SAFETY: Caller retains a live framebuffer ref through this call.
-        unsafe { drm_framebuffer_get(framebuffer) };
-    }
-    let fence = new_completion_with_owners(completion, obj, framebuffer, event_crtc, event);
-    if fence.is_null() {
-        // The allocation-failure path waited to terminal completion and
-        // released its transferred object reference before returning.
-        return;
-    }
-    if !obj.is_null() {
-        // SAFETY: 'obj' is non-null and held live by the reference acquired above. 'fence' is a valid DmaFence.
-        let ret = unsafe { add_to_object_resv(obj, fence, 2) };
-        if ret != 0 {
-            // The pending worker still owns the object until RDIF completes;
-            // do not synthesize an early error signal on reservation OOM.
-            log::debug!("unable to attach GEM dma-resv display completion: {ret}");
+
+    /// A rejected transaction never replaced the active scanout. Reuse its
+    /// reserved node for releasing the new view, even under memory pressure.
+    pub(crate) fn reject(mut self, session: &DisplaySession, image: Option<DisplayImageId>) {
+        let Some(image) = image else {
+            return self.cancel();
+        };
+        self.cancel_replacement();
+        // SAFETY: the view has no command or event. The completion queue
+        // drives exactly one release operation and tracks it to retirement.
+        unsafe {
+            self.publish(
+                session.clone(),
+                None,
+                Some(image),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
         }
     }
-    // Release the local ref; the reservation retained its own.
-    // SAFETY: 'fence' is a valid DmaFence reference created by new_completion_with_owners; dropping this local reference leaves the reservation's reference intact.
-    unsafe { dma_fence_put(fence) };
+
+    fn cancel_replacement(&mut self) {
+        // SAFETY: before publication this reservation exclusively owns these
+        // references. The previous scanout keeps its original references.
+        unsafe {
+            if !self.fence.is_null() {
+                resolve_rejected_fence(self.fence);
+                dma_fence_put(self.fence);
+                self.fence = ptr::null_mut();
+            }
+            drm_gem_object_put(core::mem::replace(&mut self.object, ptr::null_mut()));
+            drm_framebuffer_put(core::mem::replace(&mut self.framebuffer, ptr::null_mut()));
+        }
+    }
+
+    /// Publish an accepted transaction. The queue owns the fence, the replaced
+    /// owners, the previous view and the event from here on.
+    ///
+    /// # Safety
+    /// `event_crtc` and `event` must be live and are consumed exactly once by
+    /// event delivery.
+    pub(crate) unsafe fn publish(
+        self,
+        session: DisplaySession,
+        operation: Option<DisplayOperation<CommitId>>,
+        previous: Option<DisplayImageId>,
+        event_crtc: *mut DrmCrtc,
+        event: *mut DrmPendingVblankEvent,
+    ) {
+        let Some(queue) = COMPLETIONS.get() else {
+            // Admission required a queue, so this is an invariant break. Keep
+            // every owner pinned instead of freeing under an unobserved device.
+            log::error!("virtio-gpu display completion queue vanished; owners retained");
+            return;
+        };
+        // SAFETY: 'node' is a fresh allocation of the right size and the fields
+        // are written once before the node is published to the queue.
+        unsafe {
+            ptr::write(
+                self.node,
+                PendingNative {
+                    next: ptr::null_mut(),
+                    fence: self.fence,
+                    keepalive_object: self.object,
+                    keepalive_framebuffer: self.framebuffer,
+                    event_crtc,
+                    event,
+                    session,
+                    operation,
+                    previous,
+                    release: None,
+                },
+            );
+        }
+        queue.native.lock().push(self.node);
+        schedule_completion_worker();
+    }
+}
+
+/// Reserve the completion bookkeeping and the owners a staged commit replaces.
+///
+/// Failure is reported as an errno the caller returns *before* admission.
+pub(crate) fn reserve_native_completion(
+    object: *mut DrmGemObject,
+    framebuffer: *mut DrmFramebuffer,
+    fence_required: bool,
+) -> Result<NativeReservation, i32> {
+    if COMPLETIONS.get().is_none() {
+        return Err(-drm_kapi::config::ENODEV);
+    }
+    reserve_owners(object, framebuffer, fence_required)
+}
+
+/// Allocate the node and fence, pin the replaced owners and provision the
+/// reservation slot. Split from [`reserve_native_completion`] so the reference
+/// balance is testable without the process-wide queue.
+fn reserve_owners(
+    object: *mut DrmGemObject,
+    framebuffer: *mut DrmFramebuffer,
+    fence_required: bool,
+) -> Result<NativeReservation, i32> {
+    let node = kmalloc(size_of::<PendingNative>(), GFP_KERNEL).cast::<PendingNative>();
+    if node.is_null() {
+        return Err(-drm_kapi::config::ENOMEM);
+    }
+    let fence = if fence_required {
+        let fence = allocate_fence(Completion::Complete);
+        if fence.is_null() {
+            // SAFETY: the node was allocated above and never published.
+            unsafe { kfree(node.cast::<c_void>()) };
+            return Err(-drm_kapi::config::ENOMEM);
+        }
+        fence
+    } else {
+        ptr::null_mut()
+    };
+    if !fence.is_null() {
+        // Reserve and attach under one lock while a rejection can still be
+        // reported; acceptance then has no fallible locking or allocation left.
+        if let Err(errno) = attach_read_fence(object, fence) {
+            // SAFETY: both values were created above and never published.
+            unsafe {
+                dma_fence_put(fence);
+                kfree(node.cast::<c_void>());
+            }
+            return Err(errno);
+        }
+    }
+    // SAFETY: the caller holds a reference on both values through this call.
+    unsafe {
+        drm_gem_object_get(object);
+        drm_framebuffer_get(framebuffer);
+    }
+    Ok(NativeReservation {
+        node,
+        fence,
+        object,
+        framebuffer,
+    })
+}
+
+/// Publish a display read fence on the replaced object's reservation.
+///
+/// The slot is provisioned and the fence attached under one lock, so the
+/// capacity cannot be consumed by another ring between the two steps and the
+/// attach cannot allocate. Failure is reported to the caller, who is still
+/// before admission.
+fn attach_read_fence(obj: *mut DrmGemObject, fence: *mut DmaFence) -> Result<(), i32> {
+    if obj.is_null() || fence.is_null() {
+        return Err(-drm_kapi::config::EINVAL);
+    }
+    // SAFETY: the caller holds a live reference on 'obj' and owns 'fence'.
+    unsafe {
+        let resv = (*obj).resv;
+        if resv.is_null() {
+            return Err(-drm_kapi::config::EINVAL);
+        }
+        let lock = ptr::addr_of_mut!((*resv).lock);
+        let ret = drm_kapi::ww_mutex::ww_mutex_lock(lock, ptr::null_mut());
+        if ret != 0 {
+            return Err(ret);
+        }
+        let reserved = dma_resv_reserve_fences(resv, 1);
+        if reserved == 0 {
+            dma_resv_add_fence(resv, fence, 2);
+        }
+        drm_kapi::ww_mutex::ww_mutex_unlock(lock);
+        if reserved == 0 { Ok(()) } else { Err(reserved) }
+    }
+}
+
+/// Resolve a read fence this owner attached for a request that was never
+/// accepted. The request claimed no scanout use, so the fence is reported
+/// broken instead of pretending the replaced read ended.
+///
+/// # Safety
+/// `fence` must be the live fence this reservation attached.
+unsafe fn resolve_rejected_fence(fence: *mut DmaFence) {
+    // SAFETY: the caller owns the reservation's creation reference.
+    unsafe {
+        dma_fence_set_error(fence, NEG_EIO);
+        dma_fence_signal(fence);
+    }
 }
 
 /// Add a caller-owned fence reference to a GEM reservation. The caller keeps
@@ -509,6 +729,7 @@ fn poll_pending_completions() -> usize {
     let Some(queue) = COMPLETIONS.get() else {
         return 0;
     };
+    let native = poll_native_completions(queue);
     let mut pending = PendingList::default();
     pending.head = queue.pending.lock().take() as usize;
     let confirmed = poll_completions(&mut pending, |completion| {
@@ -526,15 +747,155 @@ fn poll_pending_completions() -> usize {
         node = next;
     }
     drop(shared);
+    native + confirmed
+}
+
+/// Poll every queued native display obligation once. Each node is retired as
+/// soon as its terminal result, event delivery and replaced-use release are
+/// all published; the rest return to the shared queue.
+fn poll_native_completions(queue: &CompletionQueue) -> usize {
+    let mut detached = NativeList {
+        head: queue.native.lock().take() as usize,
+        ..NativeList::default()
+    };
+    let mut node = detached.take();
+    let mut keep = NativeList::default();
+    let mut confirmed = 0;
+    while !node.is_null() {
+        // SAFETY: The detached list exclusively owns every node in it.
+        let next = unsafe { (*node).next };
+        // SAFETY: See above; a completed node is freed by the step.
+        if unsafe { poll_native_node(node) } {
+            confirmed += 1;
+        } else {
+            keep.push(node);
+        }
+        node = next;
+    }
+    let mut shared = queue.native.lock();
+    let mut node = keep.take();
+    while !node.is_null() {
+        // SAFETY: The keeper list exclusively owns these live nodes.
+        let next = unsafe { (*node).next };
+        shared.push(node);
+        node = next;
+    }
     confirmed
+}
+
+impl PendingNative {
+    /// Keep an accepted release until its terminal result. An error after
+    /// acceptance requires stop confirmation, never a second submission.
+    fn view_retired(&mut self) -> bool {
+        let Some(image) = self.previous else {
+            return true;
+        };
+        if self.session.is_stopped() {
+            return true;
+        }
+        if self.release.is_none() {
+            match self.session.release_image(image) {
+                Ok(operation) => self.release = Some(operation),
+                Err(NativeDisplayError::Busy | NativeDisplayError::OutOfMemory) => return false,
+                Err(NativeDisplayError::InvalidImage) => return true,
+                Err(_) => {
+                    self.session.stop_after_inconsistent_state();
+                    return false;
+                }
+            }
+        }
+        match self.release.as_ref().and_then(DisplayOperation::result) {
+            Some(Ok(())) => true,
+            Some(Err(_)) => {
+                self.session.stop_after_inconsistent_state();
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// Advance one native display obligation. Returns true when the node published
+/// every owner and was freed.
+///
+/// # Safety
+/// `node` must be exclusively owned by a detached native list and point to an
+/// initialized `PendingNative`.
+unsafe fn poll_native_node(node: *mut PendingNative) -> bool {
+    // SAFETY: the caller owns the node exclusively for this pass.
+    let record = unsafe { &mut *node };
+    if let Some(operation) = record.operation.as_ref() {
+        let Some(result) = operation.result() else {
+            return false;
+        };
+        if result.is_err() {
+            // Rejection was no longer possible once the device accepted the
+            // transaction. The error becomes observable on the display
+            // fence, but it does not authorize releasing the replaced
+            // scanout: a failed command still leaves the previous image on
+            // screen.
+            if !record.fence.is_null() {
+                // SAFETY: the fence is live and owned by this node.
+                unsafe { dma_fence_set_error(record.fence, NEG_EIO) };
+            }
+            record.session.stop_after_inconsistent_state();
+            log::warn!("virtio-gpu display transaction failed after acceptance");
+        }
+        // RDIF command completion ends the command, not the scanout: the
+        // compat event still belongs to the next compatible vblank of an
+        // active CRTC.
+        // SAFETY: the event and CRTC were transferred live, consumed once.
+        unsafe { send_event(record.event_crtc, record.event) };
+        record.operation = None;
+    }
+    if !record.view_retired() {
+        return false;
+    }
+    // SAFETY: the command and view have both reached their terminal states.
+    unsafe { finish_native_node(node) }
+}
+
+/// Publish the replaced object's read boundary and drop every owner.
+///
+/// # Safety
+/// `node` must be exclusively owned, initialized and have published its event
+/// and its replaced view.
+unsafe fn finish_native_node(node: *mut PendingNative) -> bool {
+    // SAFETY: the caller owns the node exclusively for this pass.
+    let record = unsafe { &mut *node };
+    {
+        // This fence is the replaced scanout's read reservation. Neither a
+        // completed command nor a failed one ends that read, so it is resolved
+        // only once the replaced view was released or the device stopped.
+        if !record.fence.is_null() {
+            // SAFETY: the fence is live; signaling publishes the read boundary.
+            unsafe { dma_fence_signal(record.fence) };
+        }
+    }
+    // SAFETY: every owner reached a terminal observation above. The payload is
+    // moved out first so its Rust fields drop exactly once, outside any queue
+    // lock; only then is the node storage freed.
+    unsafe {
+        let fence = record.fence;
+        drm_gem_object_put(record.keepalive_object);
+        drm_framebuffer_put(record.keepalive_framebuffer);
+        let payload = ptr::read(node);
+        kfree(node.cast::<c_void>());
+        drop(payload);
+        if !fence.is_null() {
+            dma_fence_put(fence);
+        }
+    }
+    true
 }
 
 /// Whether any completion token still awaits observation. Called between
 /// passes, when the shared queue owns every node.
 fn completions_pending() -> bool {
-    COMPLETIONS
-        .get()
-        .is_some_and(|queue| queue.pending.lock().head != 0)
+    COMPLETIONS.get().is_some_and(|queue| {
+        let native = queue.native.lock().head != 0;
+        native || queue.pending.lock().head != 0
+    })
 }
 
 /// Background completion pump (see `init`): the last-resort observer for
@@ -747,6 +1108,54 @@ mod tests {
                 assert_eq!(drm_kapi::memory::kref_read(&objects[index].refcount), 1);
                 dma_fence_put(fence);
             }
+        }
+    }
+
+    #[test]
+    fn reserved_owners_are_released_exactly_once_by_cancel() {
+        // SAFETY: the object and node are owned by this test; the zeroed GEM
+        // record is only used for its reference count.
+        unsafe {
+            let mut object: DrmGemObject = core::mem::zeroed();
+            drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
+            let held = drm_kapi::memory::kref_read(&object.refcount);
+            let reservation = reserve_owners(ptr::addr_of_mut!(object), ptr::null_mut(), false)
+                .expect("reservation allocates");
+            assert_eq!(
+                drm_kapi::memory::kref_read(&object.refcount),
+                held + 1,
+                "the reservation pins the replaced object"
+            );
+            assert!(reservation.replaces(ptr::addr_of_mut!(object), ptr::null_mut()));
+            reservation.cancel();
+            assert_eq!(
+                drm_kapi::memory::kref_read(&object.refcount),
+                held,
+                "cancelling an unaccepted request releases only its own pin"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_reservation_slot_is_rejected_before_admission() {
+        // The read fence is reserved and attached under one lock before
+        // admission. Without a reservation slot this must fail here, instead of
+        // relying on a spare slot that another ring could consume and then
+        // attaching (or silently skipping) after acceptance.
+        // SAFETY: the zeroed GEM record has no reservation, which is the case
+        // this test exercises; no fence is attached.
+        unsafe {
+            let mut object: DrmGemObject = core::mem::zeroed();
+            drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
+            let errno = reserve_owners(ptr::addr_of_mut!(object), ptr::null_mut(), true)
+                .err()
+                .expect("a fence without a reservation slot must be rejected");
+            assert_eq!(errno, -drm_kapi::config::EINVAL);
+            assert_eq!(
+                drm_kapi::memory::kref_read(&object.refcount),
+                1,
+                "a rejected reservation leaves no reference behind"
+            );
         }
     }
 

@@ -11,7 +11,7 @@ pub(crate) fn probe_all_devices() {
 #[cfg(feature = "display")]
 pub(crate) fn init_gpu() {
     let boot_display = if cfg!(feature = "starry-init") {
-        ax_graphics::BootDisplay::Compatibility
+        ax_graphics::BootDisplay::NativeMappable
     } else {
         ax_graphics::BootDisplay::Native
     };

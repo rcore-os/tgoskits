@@ -10,7 +10,10 @@ use core::{
     sync::atomic::AtomicBool,
 };
 
-use ax_graphics::rdif_display::OutputId;
+use ax_graphics::{
+    DisplaySession,
+    rdif_display::{OutputId, transaction},
+};
 use ax_lazyinit::LazyInit;
 use drm_kapi::dma::{DMA_BIDIRECTIONAL, DMA_FROM_DEVICE, DMA_TO_DEVICE, DmaOps, install_dma_ops};
 use kdrm_core::{
@@ -155,8 +158,15 @@ fn direct_dma_iommu_mapped(dev: *mut c_void) -> bool {
 pub(crate) struct DriverPrivate {
     pub(crate) output: OutputId,
     pub(crate) connected: AtomicBool,
+    /// Native display session of the same registration, opened once at
+    /// initialization. All display queries, admission and retirement travel
+    /// through it; there is no second display interface on this owner.
+    pub(crate) session: DisplaySession,
     pub(crate) last_scanout: spin::Mutex<*mut DrmGemObject>,
     pub(crate) last_scanout_fb: spin::Mutex<*mut DrmFramebuffer>,
+    /// Display view bound by the last accepted commit. Only the commit path
+    /// writes it, and only under the modeset commit serialization.
+    pub(crate) last_image: spin::Mutex<Option<transaction::DisplayImageId>>,
     pub(crate) precommitted: spin::Mutex<Option<kms::PrecommittedDisplay>>,
     pub(crate) pipe: UnsafeCell<DrmSimpleDisplayPipe>,
     pub(crate) crtc_helper: UnsafeCell<DrmCrtcHelperFuncs>,
@@ -363,15 +373,24 @@ pub(crate) fn init() -> Result<(), i32> {
     if identity.driver_name != "virtio_gpu" {
         return Ok(());
     }
-    let output = first_connected_output().ok_or(-drm_kapi::config::ENODEV)?;
+    // The KMS device describes one display generation: the native session the
+    // runtime selected at registration. Without it there is nothing to drive.
+    let Some(session) = kms::open_session() else {
+        return Ok(());
+    };
+    let Some(output) = first_connected_output(&session) else {
+        return Ok(());
+    };
     // The KAPI map/unmap provider is device-scoped by this opaque token; it
     // never infers a DMA device from a null parent pointer.
     install_dma_ops(&DMA_OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
     let private = Arc::new(DriverPrivate {
         output,
         connected: AtomicBool::new(true),
+        session,
         last_scanout: spin::Mutex::new(ptr::null_mut()),
         last_scanout_fb: spin::Mutex::new(ptr::null_mut()),
+        last_image: spin::Mutex::new(None),
         precommitted: spin::Mutex::new(None),
         // SAFETY: The simple-KMS C records are initialized to zero before
         // their individual DRM constructors fill every field they expose. All-zeroes is a valid bit pattern for this uninit buffer.
@@ -458,14 +477,14 @@ unsafe fn probe_initial_modes(drm: *mut DrmDevice, connector: *mut DrmConnector)
     }
 }
 
-fn first_connected_output() -> Option<OutputId> {
-    ax_graphics::with_display(|display| {
-        (0..display.output_count())
-            .map(OutputId::new)
-            .find(|id| display.output(*id).is_ok_and(|output| output.connected))
-    })
-    .ok()
-    .flatten()
+/// First connected output of the native topology this KMS device drives.
+fn first_connected_output(session: &DisplaySession) -> Option<OutputId> {
+    let (topology, _) = session.snapshot().ok()?;
+    topology
+        .outputs
+        .iter()
+        .find(|output| output.connection == transaction::ConnectionState::Connected)
+        .map(|output| output.id)
 }
 
 /// # Safety
@@ -476,7 +495,7 @@ unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
     if drm.is_null() {
         return -drm_kapi::config::EINVAL;
     }
-    let formats = match kms::scanout_formats(private.output) {
+    let formats = match kms::scanout_formats(private) {
         Ok(formats) => formats,
         Err(error) => return error,
     };

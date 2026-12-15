@@ -3,13 +3,11 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::num::NonZeroU64;
 
-use rdif_display::OutputId;
 use virtio_drivers::{Hal, transport::Transport};
 
-use super::{Resource, ResourceKind, VirtIoGpuDevice, map_error, read_output, scanout_format};
+use super::{Resource, ResourceKind, VirtIoGpuDevice, map_error, scanout_format};
 use crate::{
     Error, GpuBox, ResourceCreate3d, ResourceCreateBlob,
-    legacy_display::DisplayEvent,
     render::{
         Backing, BlobDescriptor, BufferDescriptor, BufferHandle, CapsetInfo, Completion,
         CompletionStatus, ContextHandle, DriverGeneric, GpuCapabilities, GpuError, GpuIdentity,
@@ -223,23 +221,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> RenderDevice for VirtIoGpu
         // undelivered commands would never make progress).
         self.raw.ctrl_notify();
         self.raw.pump_completions().map_err(map_error)?;
-        if self.transactions.is_some() {
-            return Ok(());
-        }
-        let event = self.raw.ack_interrupt();
-        self.display_change_pending |= event.display_changed;
-        if self.display_change_pending {
-            for index in 0..self.outputs.len() {
-                let output = read_output(&mut self.raw, index as u32).map_err(map_error)?;
-                if output != self.outputs[index] {
-                    self.outputs[index] = output;
-                    let event = DisplayEvent::OutputChanged(OutputId::new(index as u32));
-                    if !self.events.contains(&event) {
-                        self.events.push_back(event);
-                    }
-                }
-            }
-            self.display_change_pending = false;
+        if self.transactions.is_none() {
+            // The display service owns configuration interrupts once selected.
+            self.raw.ack_interrupt();
         }
         Ok(())
     }

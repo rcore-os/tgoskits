@@ -31,25 +31,19 @@ use ax_lazyinit::LazyInit;
 use ax_task::sync::{Mutex, WaitQueue};
 use backing::DmaFramebuffer;
 pub use boot_framebuffer::{
-    DisplayInfo, boot_framebuffer_info, boot_framebuffer_mapping, shared_boot_framebuffer,
-    with_boot_framebuffer,
+    DisplayInfo, boot_framebuffer_info, shared_boot_framebuffer, with_boot_framebuffer,
 };
 use dma_api::DeviceDma;
 use irq_framework::IrqId;
 use native_boot::BootPath;
 pub use rdif_display;
-use rdif_display::OutputId;
+pub use rdif_image;
 pub use session::{DisplayOperation, DisplayPresentation, DisplayRetirement, DisplaySession};
 pub use shared_framebuffer::SharedFramebuffer;
-pub use virtio_gpu::{legacy_display, render};
-use virtio_gpu::{
-    legacy_display::{
-        DisplayController, DisplayError, DisplayState, Framebuffer, Rect, ScanoutBuffer,
-    },
-    render::{
-        Backing, BufferDescriptor, Completion, CompletionStatus, GpuCapabilities, GpuError,
-        GpuIdentity, GpuIrqEndpoint, PixelFormat, RenderDevice,
-    },
+pub use virtio_gpu::render;
+use virtio_gpu::render::{
+    Backing, Completion, CompletionStatus, GpuCapabilities, GpuError, GpuIdentity, GpuIrqEndpoint,
+    PixelFormat, RenderDevice,
 };
 
 /// Prepared device and its DMA domain supplied by platform discovery.
@@ -65,32 +59,37 @@ struct GpuRuntime {
     boot_path: BootPath,
 }
 
-enum CompatibilityDisplay {
-    Idle,
-    Active(DisplayState, Arc<MappableBacking>),
-    Stopping(Arc<MappableBacking>),
-    Stopped,
+/// Failures exposed by the boot framebuffer API.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayError {
+    /// No connected boot framebuffer.
+    #[error("display is not available")]
+    NotAvailable,
+    /// The display worker has not started.
+    #[error("display is not ready")]
+    NotReady,
+    /// The memory or image layout is not supported.
+    #[error("unsupported framebuffer operation")]
+    Unsupported,
+    /// The framebuffer geometry is invalid.
+    #[error("invalid framebuffer state")]
+    InvalidState,
+    /// A conflicting operation is in flight.
+    #[error("framebuffer is busy")]
+    Busy,
+    /// The device failed to service an operation.
+    #[error("display I/O failed")]
+    Io,
+    /// The render device failed.
+    #[error(transparent)]
+    Gpu(#[from] GpuError),
 }
 
 impl GpuRuntime {
     fn ensure_running(&self) -> Result<(), GpuError> {
         match self.boot_path {
-            BootPath::Compatibility(
-                CompatibilityDisplay::Stopping(_) | CompatibilityDisplay::Stopped,
-            ) => Err(GpuError::DeviceLost),
+            BootPath::Stopping | BootPath::Stopped => Err(GpuError::DeviceLost),
             _ => Ok(()),
-        }
-    }
-
-    fn compatibility_scanout(
-        &self,
-    ) -> Result<(&DisplayState, &Arc<MappableBacking>), DisplayError> {
-        self.ensure_running()?;
-        match &self.boot_path {
-            BootPath::Compatibility(CompatibilityDisplay::Active(state, mapping)) => {
-                Ok((state, mapping))
-            }
-            _ => Err(DisplayError::NotAvailable),
         }
     }
 }
@@ -180,8 +179,6 @@ pub enum BootDisplay {
     NativeMappable,
     /// Select native transactions without installing a boot framebuffer.
     NativeSession,
-    /// Starry's mmap and KMS consumers have not yet migrated to native display.
-    Compatibility,
 }
 
 /// Register platform-discovered devices and select the boot rendering owner.
@@ -203,10 +200,7 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
     let mut default_render = boot_can_render.then_some(boot);
     for mut registration in devices {
         let can_render = registration.device.gpu().is_some();
-        let path = match boot_display {
-            BootDisplay::Compatibility => BootPath::Compatibility(CompatibilityDisplay::Idle),
-            _ => select_boot_path(&mut registration, BootDisplay::NativeSession),
-        };
+        let path = select_boot_path(&mut registration, BootDisplay::NativeSession);
         let id = register_gpu(&mut registry, registration, path);
         if can_render && default_render.is_none() {
             default_render = Some(id);
@@ -221,15 +215,6 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
 
 fn select_boot_path(registration: &mut GpuRegistration, mode: BootDisplay) -> BootPath {
     let owner = registration.device.as_mut();
-    if matches!(mode, BootDisplay::Compatibility) {
-        let mut display = CompatibilityDisplay::Idle;
-        if owner.display().is_some()
-            && let Err(error) = create_default_scanout(owner, &registration.dma, &mut display)
-        {
-            log::warn!("GPU display initialization failed: {error}");
-        }
-        return BootPath::Compatibility(display);
-    }
     if let Err(error) = owner.select_native_display() {
         log::warn!("native display unavailable: {error}");
         return BootPath::NoOutput;
@@ -274,107 +259,6 @@ fn register_gpu(
         .unwrap_or_else(|_| panic!("could not reserve a graphics registry entry"))
 }
 
-fn create_default_scanout(
-    owner: &mut dyn GraphicsOwner,
-    dma: &DeviceDma,
-    display: &mut CompatibilityDisplay,
-) -> Result<(), DisplayError> {
-    let device = owner.display().ok_or(DisplayError::NotAvailable)?;
-    let output = (0..device.output_count())
-        .map(OutputId::new)
-        .find_map(|id| device.output(id).ok().filter(|info| info.connected))
-        .ok_or(DisplayError::NotAvailable)?;
-    let Some(mode) = output
-        .preferred_mode
-        .or_else(|| output.modes.first().copied())
-    else {
-        return Ok(());
-    };
-    let mut formats = output.formats;
-    formats.sort_by_key(|format| u8::from(*format != PixelFormat::Xrgb8888));
-    for format in formats {
-        let stride = mode
-            .width
-            .checked_mul(format.bytes_per_pixel() as u32)
-            .ok_or(DisplayError::InvalidState)?;
-        let size = (stride as usize)
-            .checked_mul(mode.height as usize)
-            .and_then(NonZeroUsize::new)
-            .ok_or(DisplayError::InvalidState)?;
-        let mapping = Arc::new(MappableBacking::new(Arc::new(DmaFramebuffer::allocate(
-            dma, size,
-        )?)));
-        let buffer = match owner
-            .gpu()
-            .ok_or(DisplayError::NotAvailable)?
-            .create_buffer(
-                BufferDescriptor::Image2d {
-                    width: mode.width,
-                    height: mode.height,
-                    stride,
-                    format,
-                },
-                mapping.backing(),
-            ) {
-            Ok(handle) => ScanoutBuffer::Gpu(handle),
-            Err(GpuError::Unsupported) => ScanoutBuffer::Backing(mapping.backing()),
-            Err(error) => {
-                // A failed create can have reached the host.
-                *display = CompatibilityDisplay::Stopping(mapping);
-                return Err(error.into());
-            }
-        };
-        let state = DisplayState {
-            output: output.id,
-            mode: Some(mode),
-            framebuffer: Some(Framebuffer {
-                buffer: buffer.clone(),
-                width: mode.width,
-                height: mode.height,
-                stride,
-                offset: 0,
-                format,
-            }),
-            damage: alloc::vec![Rect {
-                x: 0,
-                y: 0,
-                width: mode.width,
-                height: mode.height,
-            }],
-        };
-        let checked = owner
-            .display()
-            .ok_or(DisplayError::NotAvailable)
-            .and_then(|display| display.check(&state));
-        if let Err(error) = checked {
-            if matches!(buffer, ScanoutBuffer::Gpu(_)) {
-                // The resource already owns an attachment. A legacy unref
-                // ticket cannot prove that failed rollback stopped its DMA.
-                *display = CompatibilityDisplay::Stopping(mapping);
-                return Err(error);
-            }
-            if matches!(
-                error,
-                DisplayError::Unsupported | DisplayError::InvalidState
-            ) {
-                continue;
-            }
-            return Err(error);
-        }
-        let committed = owner
-            .display()
-            .ok_or(DisplayError::NotAvailable)
-            .and_then(|display| display.commit(&state));
-        if let Err(error) = committed {
-            *display = CompatibilityDisplay::Stopping(mapping);
-            return Err(error);
-        }
-        *display = CompatibilityDisplay::Active(state, mapping);
-        return Ok(());
-    }
-    Err(DisplayError::Unsupported)
-}
-
 /// Whether a GPU was registered, including a headless rendering device.
 pub fn has_gpu() -> bool {
     GRAPHICS
@@ -386,6 +270,15 @@ pub fn has_gpu() -> bool {
 /// unrelated display device or relying on enumeration order.
 pub fn default_render_id() -> Option<DeviceId> {
     GRAPHICS.get()?.default_render
+}
+
+/// Identity of the boot display registration, if one was registered.
+///
+/// Display consumers open the boot owner through
+/// [`DisplaySession::open`] with this identity; the runtime never re-selects
+/// the display generation for them.
+pub fn boot_display_id() -> Option<DeviceId> {
+    GRAPHICS.get().map(|graphics| graphics.boot)
 }
 
 /// Whether the active GPU exposes a display controller with output slots.
@@ -402,11 +295,7 @@ pub fn has_display_controller() -> bool {
                 .native_display()
                 .is_some_and(|display| !display.topology().outputs.is_empty());
     }
-    runtime.ensure_running().is_ok()
-        && runtime
-            .device
-            .display()
-            .is_some_and(|device| device.output_count() != 0)
+    false
 }
 
 /// Enumerates actual registered owners without holding any device lock
@@ -494,15 +383,6 @@ pub fn allocate_mappable_backing(len: NonZeroUsize) -> Result<Arc<MappableBackin
     Ok(Arc::new(MappableBacking::new(backing)))
 }
 
-/// The boot framebuffer and its CPU physical mapping remain owned by the
-/// runtime even when an application presents a different scanout resource.
-pub fn default_framebuffer_mapping() -> Result<(DisplayState, Arc<MappableBacking>), DisplayError> {
-    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
-    let runtime = owner.control.lock();
-    let (state, mapping) = runtime.compatibility_scanout()?;
-    Ok((state.clone(), mapping.clone()))
-}
-
 /// Accesses GPU resources under the default rendering device lock.
 /// The closure must not recursively enter `ax-graphics` or retain device borrows.
 pub fn with_gpu<R>(access: impl FnOnce(&mut dyn RenderDevice) -> R) -> Result<R, GpuError> {
@@ -558,45 +438,6 @@ pub fn with_gpu_for_cleanup<R>(
         // an immediate interrupt. Arm the worker before waiting on a result.
         session::kick_worker(&owner);
     }
-    notify_completions();
-    result
-}
-
-/// Accesses the display capability of the same registered GPU.
-pub fn with_display<R>(
-    access: impl FnOnce(&mut dyn DisplayController) -> R,
-) -> Result<R, DisplayError> {
-    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
-    let mut runtime = owner.control.lock();
-    let result = service_pending(&owner, &mut runtime)
-        .map_err(DisplayError::from)
-        .and_then(|_| {
-            runtime
-                .device
-                .display()
-                .map(access)
-                .ok_or(DisplayError::NotAvailable)
-        });
-    drop(runtime);
-    notify_completions();
-    result
-}
-
-/// Allows a display cleanup operation while an output-change query is pending.
-/// Callers must not use stale output information to select a new scanout.
-pub fn with_display_for_cleanup<R>(
-    access: impl FnOnce(&mut dyn DisplayController) -> R,
-) -> Result<R, DisplayError> {
-    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
-    let mut runtime = owner.control.lock();
-    runtime.ensure_running()?;
-    service_pending_for_access(&owner, &mut runtime);
-    let result = runtime
-        .device
-        .display()
-        .map(access)
-        .ok_or(DisplayError::NotAvailable);
-    drop(runtime);
     notify_completions();
     result
 }
@@ -735,52 +576,6 @@ pub fn wait_completion(completion: Completion, timeout: Duration) -> Result<(), 
     }
 }
 
-/// Returns the active framebuffer backing, retaining its memory after the
-/// device lock is released. The caller still needs to coordinate CPU writes
-/// with GPU submissions through `with_display`.
-pub fn framebuffer_backing() -> Result<Arc<dyn Backing>, DisplayError> {
-    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
-    let mut runtime = owner.control.lock();
-    let result = (|| {
-        service_pending(&owner, &mut runtime)?;
-        let device = runtime.device.display().ok_or(DisplayError::NotAvailable)?;
-        for id in (0..device.output_count()).map(OutputId::new) {
-            let Some(framebuffer) = device
-                .current_state(id)?
-                .and_then(|state| state.framebuffer)
-            else {
-                continue;
-            };
-            return match framebuffer.buffer {
-                ScanoutBuffer::Backing(backing) => Ok(backing),
-                ScanoutBuffer::Gpu(buffer) => runtime
-                    .device
-                    .gpu()
-                    .ok_or(DisplayError::NotAvailable)?
-                    .buffer_backing(buffer)?
-                    .ok_or(DisplayError::NotAvailable),
-            };
-        }
-        Err(DisplayError::NotAvailable)
-    })();
-    drop(runtime);
-    notify_completions();
-    result
-}
-
-/// Rebinds the boot framebuffer after another scanout has been displayed.
-pub fn restore_default_scanout() -> Result<(), DisplayError> {
-    if let Some(result) = update_native_boot_scanout(true) {
-        return result;
-    }
-    let (state, _) = default_framebuffer_mapping()?;
-    with_display(|display| {
-        // The default mapping is retained even if another image is active.
-        let _ = display.commit(&state)?;
-        Ok(())
-    })?
-}
-
 fn service_pending_for_access(owner: &RegisteredGpu, runtime: &mut GpuRuntime) {
     // A display event query may fail while resource cleanup still needs the
     // device. Keep the event pending for the IRQ worker without blocking access.
@@ -835,47 +630,12 @@ fn notify_completions() {
     }
 }
 
-/// Tries to stop a device with an ambiguous boot scanout rollback.
-/// Returns true while the worker must retry, even if there is no IRQ.
-pub fn retry_boot_scanout_stop() -> bool {
-    let Some(owner) = default_display() else {
-        return false;
-    };
-    let retained = {
-        let mut runtime = owner.control.lock();
-        let GpuRuntime {
-            device, boot_path, ..
-        } = &mut *runtime;
-        let BootPath::Compatibility(display @ CompatibilityDisplay::Stopping(_)) = boot_path else {
-            return false;
-        };
-        if !device.try_stop_dma() {
-            return true;
-        }
-        core::mem::replace(display, CompatibilityDisplay::Stopped)
-    };
-    if let CompatibilityDisplay::Stopping(backing) = retained {
-        drop(backing);
-        log::info!("ax-graphics: stopped failed boot scanout and released its backing");
-    }
-    false
-}
-
-/// Refresh the native boot framebuffer, if this kernel uses the native path.
-/// `None` directs the temporary compatibility consumer to its existing path.
-pub fn refresh_native_boot_scanout() -> Option<Result<(), DisplayError>> {
-    update_native_boot_scanout(false)
-}
-
-fn update_native_boot_scanout(restore: bool) -> Option<Result<(), DisplayError>> {
-    let owner = default_display()?;
+/// Rebind the boot image after a modeset, or refresh only if it is still active.
+pub fn update_boot_scanout(restore: bool) -> Result<(), DisplayError> {
+    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let operation = {
         let mut runtime = owner.control.lock();
         match &mut *runtime {
-            GpuRuntime {
-                boot_path: BootPath::Compatibility(_),
-                ..
-            } => return None,
             GpuRuntime {
                 boot_path:
                     BootPath::Native {
@@ -886,16 +646,16 @@ fn update_native_boot_scanout(restore: bool) -> Option<Result<(), DisplayError>>
                 ..
             } => {
                 if !GPU_WORK_NOTIFY.is_inited() {
-                    return Some(Err(DisplayError::NotReady));
+                    return Err(DisplayError::NotReady);
                 }
                 if events.lost {
-                    return Some(Err(DisplayError::Io));
+                    return Err(DisplayError::Io);
                 }
                 let Some(display) = device.native_display() else {
-                    return Some(Err(DisplayError::NotAvailable));
+                    return Err(DisplayError::NotAvailable);
                 };
                 let Some(request) = boot.transaction(display, restore) else {
-                    return Some(Ok(()));
+                    return Ok(());
                 };
                 // Selecting the boot image and admitting its refresh happen
                 // under the same lock, so a KMS flip cannot change the image
@@ -908,13 +668,13 @@ fn update_native_boot_scanout(restore: bool) -> Option<Result<(), DisplayError>>
         }
     };
     session::kick_worker(&owner);
-    Some(operation.and_then(|operation| {
+    operation.and_then(|operation| {
         operation
             .wait(GPU_WAIT_TIMEOUT)
             .ok_or_else(|| DisplayError::from(GpuError::TimedOut))?
             .map(|_| ())
             .map_err(native_boot::display_error)
-    }))
+    })
 }
 
 /// Services native display completions. Pending operations and unconfirmed
@@ -1054,9 +814,7 @@ impl RegisteredGpu {
     /// Called in task context after the platform enabled this device's IRQ action.
     pub fn enable_irq_source(&self) {
         let mut runtime = self.control.lock();
-        if runtime.ensure_running().is_ok()
-            && !matches!(runtime.boot_path, BootPath::Stopping | BootPath::Stopped)
-        {
+        if runtime.ensure_running().is_ok() {
             runtime.device.enable_irq_source();
         }
     }

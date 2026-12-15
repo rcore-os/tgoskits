@@ -241,6 +241,18 @@ pub struct CursorState {
     pub hotspot: Point,
 }
 
+/// A device resource offered for validation without publishing an image view.
+///
+/// It carries no identity, lifetime or registration: a controller may validate
+/// a transaction exactly as if `resource` had been imported with `layout`, and
+/// must not allocate, register, retain or command anything while doing so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageCandidate {
+    /// Device-scoped resource identity the controller issued for this owner.
+    pub resource: u64,
+    pub layout: ImageLayout,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitPolicy {
     RequireAtomic,
@@ -449,6 +461,22 @@ pub trait DisplayController: rdif_base::DriverGeneric {
     /// Pure validation: it does not submit, allocate hardware resources or
     /// publish events. Validation alone does not reserve acceptance capacity.
     fn check(&self, transaction: &DisplayTransaction) -> Result<(), DisplayError>;
+
+    /// Pure validation of `transaction` where the layer's image is the
+    /// unpublished `candidate`.
+    ///
+    /// Like [`Self::check`] it must not submit, allocate, register, retain or
+    /// publish anything; the candidate exists only for the duration of the
+    /// call. Controllers that cannot validate an unpublished resource keep the
+    /// default rejection.
+    fn check_candidate(
+        &self,
+        transaction: &DisplayTransaction,
+        candidate: &ImageCandidate,
+    ) -> Result<(), DisplayError> {
+        let _ = (transaction, candidate);
+        Err(DisplayError::Unsupported)
+    }
 
     /// Revalidate under exclusive access. Once any effect has been attempted,
     /// retain the operation and publish its true outcome instead of returning

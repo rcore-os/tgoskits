@@ -209,8 +209,14 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         }
         let initial = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
         transport.set_status(initial);
-        let negotiated =
-            Features::from_bits_truncate(transport.read_device_features()) & SUPPORTED_FEATURES;
+        let offered = Features::from_bits_truncate(transport.read_device_features());
+        // VirtIO 1.2 section 6.1 guarantees guest-physical addressing only
+        // when ACCESS_PLATFORM is absent. Reject before publishing any queue.
+        if offered.contains(Features::ACCESS_PLATFORM) {
+            transport.set_status(initial | DeviceStatus::FAILED);
+            return Err(Error::Unsupported);
+        }
+        let negotiated = offered & SUPPORTED_FEATURES;
         transport.write_driver_features(negotiated.bits());
         transport.set_status(initial | DeviceStatus::FEATURES_OK);
         transport.set_guest_page_size(PAGE_SIZE as u32);

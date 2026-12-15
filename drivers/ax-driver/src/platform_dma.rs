@@ -107,3 +107,31 @@ pub fn fdt_direct_dma(info: &FdtInfo<'_>) -> Result<Option<DeviceDma>, OnProbeEr
 fn installed_provider() -> Option<FdtDirectDmaProvider> {
     PROVIDER.get().copied()
 }
+
+/// Returns identity windows covering only the platform's allocatable guest RAM.
+/// This describes memory, not permission for a particular device to access it.
+pub type GuestRamWindows = fn(&str) -> Result<DirectWindows, OnProbeError>;
+
+static GUEST_RAM: LazyInit<GuestRamWindows> = LazyInit::new();
+
+/// Publish the platform memory map before transport discovery.
+///
+/// # Safety
+/// Every window must name real guest RAM at its CPU physical address and
+/// remain valid for the lifetime of all devices using this boot memory map.
+pub unsafe fn install_guest_ram_windows(
+    provider: GuestRamWindows,
+) -> Result<(), ProviderInstallError> {
+    GUEST_RAM
+        .call_once(|| provider)
+        .map(|_| ())
+        .ok_or(ProviderInstallError::AlreadyInstalled)
+}
+
+#[cfg(feature = "virtio-gpu")]
+pub(crate) fn guest_ram_windows(requester: &str) -> Result<DirectWindows, OnProbeError> {
+    let provider = GUEST_RAM
+        .get()
+        .ok_or_else(|| OnProbeError::other("platform guest RAM windows unavailable"))?;
+    provider(requester)
+}

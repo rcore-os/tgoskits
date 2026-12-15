@@ -28,7 +28,6 @@ struct Route {
 }
 
 pub(super) enum BootPath {
-    Compatibility(super::CompatibilityDisplay),
     Native {
         boot: Option<Box<NativeBoot>>,
         events: super::session::SessionEvents,
@@ -294,8 +293,6 @@ pub(super) fn display_error(error: tx::DisplayError) -> DisplayError {
         | tx::DisplayError::InvalidState => DisplayError::InvalidState,
         tx::DisplayError::Busy => DisplayError::Busy,
         tx::DisplayError::OutOfMemory => GpuError::OutOfMemory.into(),
-        // The old DisplayError::DeviceLost implies stopped access. Do not
-        // claim this for an asynchronous failure.
         tx::DisplayError::DeviceLost | tx::DisplayError::Io => DisplayError::Io,
     }
 }
