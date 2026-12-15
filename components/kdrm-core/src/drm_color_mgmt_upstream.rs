@@ -31,7 +31,6 @@ use crate::{
         DRM_COLOR_ENCODING_MAX, DRM_COLOR_RANGE_MAX, DrmColorEncoding, DrmColorRange,
     },
     drm_crtc_types::DrmCrtc,
-    drm_device_types::DrmDevice,
     drm_file_upstream::OpenFile,
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::DrmPlane,
