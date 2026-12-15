@@ -45,13 +45,26 @@ impl AxStage2Remap {
         }
     }
 
-    /// Drops every committed mapping record after a VM address-space reset.
-    ///
-    /// The stage-2 mappings themselves are gone with `clear()`; only the
-    /// diagnosis registry needs an explicit reset.
-    pub(crate) fn reset_registry(&self) {
-        let retired = core::mem::take(&mut *self.committed.lock_irqsave());
-        drop(retired);
+    /// Reset after device stop, taking locks in the same order as relocation.
+    /// Retire the old backing only after the root has been cleared and both
+    /// locks have been released, including on failure to restore RAM.
+    pub(super) fn reset(&self, leases: &[crate::guest_memory::MappingLease]) -> AxVmResult {
+        let _retired;
+        let mut registry = self.committed.lock_irqsave();
+        let mut space = self.address_space.lock_irqsave();
+        space.clear();
+        _retired = core::mem::take(&mut *registry);
+        for lease in leases {
+            space
+                .map_linear(
+                    lease.range.start,
+                    lease.host,
+                    lease.range.length,
+                    lease.flags,
+                )
+                .map_err(|error| AxVmError::from_addrspace("restore guest RAM mappings", error))?;
+        }
+        Ok(())
     }
 
     fn stage2_flags(writable: bool, uncached: bool) -> MappingFlags {

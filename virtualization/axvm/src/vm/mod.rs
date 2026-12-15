@@ -152,19 +152,7 @@ impl AxVMResources {
         // A retired run's nonissuance does not carry over: the next assembly
         // re-derives it, and until then this VM is treated as device-written.
         self.stage2_writer = Stage2WriterProvenance::Issued;
-        let mut address_space = self.address_space.lock_irqsave();
-        address_space.clear();
-        self.stage2_remap.reset_registry();
-        for lease in &self.memory_leases {
-            address_space
-                .map_linear(
-                    lease.range.start,
-                    lease.host,
-                    lease.range.length,
-                    lease.flags,
-                )
-                .map_err(|error| AxVmError::from_addrspace("restore guest RAM mappings", error))?;
-        }
+        self.stage2_remap.reset(&self.memory_leases)?;
         Ok(self.devices.take())
     }
 }
