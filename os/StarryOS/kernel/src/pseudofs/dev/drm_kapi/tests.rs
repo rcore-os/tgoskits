@@ -1,6 +1,7 @@
 //! Shared DRM waits exercised with real Starry threads, signals and epoll.
 
-use core::{sync::atomic::AtomicUsize, task::Poll};
+use alloc::boxed::Box;
+use core::{mem, sync::atomic::AtomicUsize, task::Poll};
 
 use ax_std::os::arceos::task::thread::ThreadState;
 use drm_kapi::anon_file::FileOperations;
@@ -98,17 +99,18 @@ fn pending_input_fence_is_interrupted_by_a_real_starry_signal() {
     drop(reservation);
 }
 
-// The callbacks below only adapt the Linux file_operations prototypes. The
-// actual readiness, queue registration, unplug and release remain in DRM core.
-unsafe extern "C" fn poll_drm(file: *mut LinuxKpiFile, table: *mut PollTable) -> u32 {
-    // SAFETY: The anon inode owns a full-sized core File allocation as its
-    // opaque payload; it is distinct from the smaller anonymous File wrapper.
+unsafe fn drm_queue(file: *mut LinuxKpiFile) -> *mut drm_kapi::types::WaitQueueHead {
+    // SAFETY: The test file owns the open DRM payload until release_drm.
     unsafe {
         let core = (*file)._private_data.cast::<drm_kapi::types::File>();
         let private = (*core).private_data.cast::<kdrm_core::drm_file_types::DrmFile>();
-        register_poll_wait(file.cast(), ptr::addr_of_mut!((*private).event_wait), table);
-        drm_poll(core, ptr::null_mut())
+        ptr::addr_of_mut!((*private).event_wait)
     }
+}
+
+unsafe fn poll_drm(file: *mut LinuxKpiFile) -> u32 {
+    // SAFETY: The test file owns the open DRM payload until release_drm.
+    unsafe { drm_poll((*file)._private_data.cast()) }
 }
 
 unsafe extern "C" fn release_drm(file: *mut LinuxKpiFile) -> c_int {
@@ -124,7 +126,7 @@ unsafe extern "C" fn release_drm(file: *mut LinuxKpiFile) -> c_int {
 #[axtest::axtest]
 fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
     init_services();
-    for callback in [wake_poll_waiters, super::super::card0::wake_poll_waiters] {
+    {
         let device = Arc::new(AtomicUsize::new(0));
         let published = device.clone();
         let result = Arc::new(AtomicU32::new(0));
@@ -134,7 +136,7 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
             // scalar fields. It stays pinned until after device destruction.
             let mut driver = Box::new(unsafe { mem::zeroed::<DrmDriver>() });
             driver.name = c"drm-unplug-test".as_ptr().cast_mut().cast();
-            let fops = FileOperations { poll: Some(poll_drm), release: Some(release_drm), ..FileOperations::empty() };
+            let fops = FileOperations { poll: Some(drm_kapi::anon_file::PollOps {queue: drm_queue, readiness: poll_drm}), release: Some(release_drm), ..FileOperations::empty() };
             // SAFETY: The driver and fops remain live through all fd owners.
             unsafe {
                 let dev = drm_dev_alloc(&*driver, ptr::null_mut());
@@ -149,10 +151,6 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                 drm_kapi::kernel_services::fd_install(fd, raw);
                 let epoll = Epoll::new();
                 epoll.add(fd, EpollEvent { events: IoEvents::empty(), user_data: 7 }, EpollFlags::empty()).unwrap();
-                let wrapper = KAPI_FILES.lock().get(&(raw as usize)).and_then(Weak::upgrade).unwrap();
-                // This isolated device cannot notify before the parent unplugs
-                // it. Exercise each production adapter's actual wake callback.
-                for entry in wrapper.wait_entries.lock().iter() { (*entry.entry.get()).func = Some(callback); }
                 published.store(dev as usize, Ordering::Release);
                 let events = crate::task::future::block_on(crate::task::future::poll_shared(
                     || {
@@ -168,7 +166,6 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                 observed.store(events, Ordering::Release);
                 epoll.delete(fd).unwrap();
                 close_file_like(fd).unwrap();
-                drop(wrapper);
                 drm_dev_unregister(dev);
                 drm_dev_put(dev);
             }
@@ -183,7 +180,7 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
             drm_dev_put(dev);
         }
         assert_eq!(task.join(), 0);
-        assert_eq!(result.load(Ordering::Acquire), EPOLLERR | EPOLLHUP);
+        assert_eq!(result.load(Ordering::Acquire), linux_raw_sys::general::EPOLLERR | linux_raw_sys::general::EPOLLHUP);
         drop(reservation);
     }
 }

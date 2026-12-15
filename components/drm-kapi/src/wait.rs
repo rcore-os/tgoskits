@@ -715,36 +715,6 @@ macro_rules! wait_event_interruptible {
     }};
 }
 
-pub type PollQueueProc =
-    Option<unsafe extern "C" fn(*mut crate::types::File, *mut WaitQueueHead, *mut PollTable)>;
-
-#[repr(C)]
-pub struct PollTable {
-    pub qproc: PollQueueProc,
-    pub key: u32,
-}
-
-/// Linux `poll_wait()`: registers a wait queue with a poll table.
-///
-/// # Safety
-/// Each non-null pointer must refer to a live object of its declared type;
-/// `wait_address` must remain valid while the poll registration may be used.
-#[inline]
-pub unsafe fn poll_wait(
-    filp: *mut crate::types::File,
-    wait_address: *mut WaitQueueHead,
-    p: *mut PollTable,
-) {
-    // SAFETY: p is non-null and points to an aligned PollTable struct.
-    if !p.is_null()
-        && !wait_address.is_null()
-        && let Some(qproc) = unsafe { (*p).qproc }
-    {
-        // SAFETY: qproc is a valid function pointer called with live filp, wait_address, and p pointers.
-        unsafe { qproc(filp, wait_address, p) };
-    }
-}
-
 /// Linux `wake_up_interruptible_poll()`.
 ///
 /// # Safety

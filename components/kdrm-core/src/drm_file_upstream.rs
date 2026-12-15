@@ -19,7 +19,7 @@ use drm_kapi::{
     mutex::{mutex_init, mutex_lock, mutex_lock_interruptible, mutex_unlock},
     types::{File, Mutex},
     usercopy::copy_to_user,
-    wait::{init_waitqueue_head, poll_wait, wake_up, wake_up_interruptible_poll},
+    wait::{init_waitqueue_head, wake_up, wake_up_interruptible_poll},
     wait_event_interruptible,
 };
 
@@ -548,13 +548,11 @@ pub unsafe fn drm_read_kernel_to(
     }
 }
 
-// upstream: drivers/gpu/drm/drm_file.c drm_poll()
-#[unsafe(no_mangle)]
-/// # Safety
+/// Read current readiness. The host subscribes to event_wait at open.
 ///
-/// `filp` must point to an open VFS `File` with a valid `DrmFile` in `private_data`.
-/// If non-null, `wait` must point to a live poll table structure for wait queue registration.
-pub unsafe extern "C" fn drm_poll(filp: *mut File, wait: *mut c_void) -> u32 {
+/// # Safety
+/// `filp` must be a live DRM file for the duration of this call.
+pub unsafe fn drm_poll(filp: *mut File) -> u32 {
     const EPOLLIN: u32 = 0x0001;
     const EPOLLRDNORM: u32 = 0x0040;
     const EPOLLERR: u32 = 0x0008;
@@ -570,12 +568,6 @@ pub unsafe extern "C" fn drm_poll(filp: *mut File, wait: *mut c_void) -> u32 {
             return 0;
         }
         let dev = (*(*file_priv).minor).dev;
-
-        poll_wait(
-            filp,
-            core::ptr::addr_of_mut!((*file_priv).event_wait),
-            wait.cast(),
-        );
 
         let mut mask = 0;
         if events_pending(file_priv) {
@@ -1047,7 +1039,6 @@ mod tests {
         completion::Completion,
         config::GFP_KERNEL,
         memory::{kfree, kmalloc},
-        types::WaitQueueHead,
     };
 
     use super::*;
@@ -1176,7 +1167,7 @@ mod tests {
             let filp = &mut filp_struct as *mut File;
 
             // Poll should report not ready initially
-            let poll_mask = drm_poll(filp, core::ptr::null_mut());
+            let poll_mask = drm_poll(filp);
             assert_eq!(poll_mask, 0);
 
             // Allocate and reserve event 1 (size 32, type 0x11)
@@ -1200,14 +1191,14 @@ mod tests {
             assert_eq!((*file_priv).event_space, 4096 - 32 - 40);
 
             // Still not delivered to event_list, poll returns 0
-            assert_eq!(drm_poll(filp, core::ptr::null_mut()), 0);
+            assert_eq!(drm_poll(filp), 0);
 
             // Send event 1 and event 2
             drm_send_event(dev, pe1);
             drm_send_event(dev, pe2);
 
             // Poll now reports readable (EPOLLIN | EPOLLRDNORM = 0x41)
-            assert_eq!(drm_poll(filp, core::ptr::null_mut()), 0x41);
+            assert_eq!(drm_poll(filp), 0x41);
 
             // Read events: verify FIFO order (e1 then e2)
             let mut read_buf = [0u8; 128];
@@ -1448,48 +1439,6 @@ mod tests {
                 drm_read_kernel_to(&mut filp, 64, (&mut full as *mut Sink).cast(), sink_writer,),
                 -EAGAIN as isize,
             );
-
-            drm_file_free(file_priv);
-            drm_dev_put(dev);
-        }
-    }
-
-    #[test]
-    fn test_poll_registers_wait_queue() {
-        crate::test_support::init_runtime();
-        // SAFETY: test exercises drm_poll registering wait queue on mock drm file.
-        unsafe {
-            let driver: DrmDriver = core::mem::zeroed();
-            let dev = drm_dev_alloc(&driver, core::ptr::null_mut());
-            let file_priv = drm_file_alloc((*dev).primary);
-            let mut filp_struct: File = core::mem::zeroed();
-            filp_struct.private_data = file_priv.cast();
-            let filp = &mut filp_struct as *mut File;
-
-            static CALLED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            CALLED.store(false, Ordering::SeqCst);
-
-            /// # Safety
-            /// `wait_address`, if non-null, must point to a live `WaitQueueHead`.
-            unsafe extern "C" fn test_qproc(
-                _filp: *mut File,
-                wait_address: *mut WaitQueueHead,
-                _p: *mut drm_kapi::wait::PollTable,
-            ) {
-                if !wait_address.is_null() {
-                    CALLED.store(true, Ordering::SeqCst);
-                }
-            }
-
-            let mut pt = drm_kapi::wait::PollTable {
-                qproc: Some(test_qproc as _),
-                key: 0,
-            };
-
-            let mask = drm_poll(filp, &mut pt as *mut _ as *mut c_void);
-            assert_eq!(mask, 0);
-            assert!(CALLED.load(Ordering::SeqCst));
 
             drm_file_free(file_priv);
             drm_dev_put(dev);

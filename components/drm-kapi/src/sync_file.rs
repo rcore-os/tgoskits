@@ -33,7 +33,7 @@ use crate::{
     memory::{kfree, kzalloc_obj},
     types::{DmaFence, DmaFenceCb, WaitQueueHead},
     usercopy::{copy_from_user, copy_to_user},
-    wait::{PollTable, init_waitqueue_head, poll_wait, wake_up_all},
+    wait::{init_waitqueue_head, wake_up_all},
 };
 
 const EFAULT: c_int = 14;
@@ -63,7 +63,10 @@ pub struct SyncFile {
 /// File operations shared by every sync_file. Poll and ioctl are dispatched
 /// by this module; `release` runs when the last reference is dropped.
 pub static SYNC_FILE_FOPS: FileOperations = FileOperations {
-    poll: Some(sync_file_poll),
+    poll: Some(crate::anon_file::PollOps {
+        queue: sync_file_wait_queue,
+        readiness: sync_file_poll,
+    }),
     unlocked_ioctl: Some(sync_file_ioctl),
     release: Some(sync_file_fop_release),
 };
@@ -396,17 +399,13 @@ unsafe extern "C" fn sync_file_fop_release(file: *mut File) -> c_int {
     0
 }
 
-/// Poll entry of [`SYNC_FILE_FOPS`]. Registers the caller on the wait queue,
-/// arms the fence wakeup on first use, and returns `EPOLLIN` once the fence
-/// has signaled.
+/// Arm the fence on first use and report its current readiness.
 ///
 /// # Safety
-/// `file` must be a live sync_file file; `pt` must be null or live.
-pub unsafe extern "C" fn sync_file_poll(file: *mut File, pt: *mut PollTable) -> c_uint {
+/// `file` must be a live sync_file file.
+unsafe fn sync_file_poll(file: *mut File) -> c_uint {
     // SAFETY: the file is live, so its SyncFile is too.
     let sync_file = unsafe { sync_file_of(file) };
-    // SAFETY: the wait queue lives inside the live SyncFile.
-    unsafe { poll_wait(file.cast(), ptr::addr_of_mut!((*sync_file).wq), pt) };
     // The atomic flag alone elects the callback registrar. Reading cb.node
     // here would race the fence callback-list mutation under its own lock.
     {
@@ -931,10 +930,10 @@ mod tests {
             let fence = pending_fence(77, 1);
             let sync_file = sync_file_create(fence);
             let file = (*sync_file).file;
-            let poll = SYNC_FILE_FOPS.poll.unwrap();
-            assert_eq!(poll(file, ptr::null_mut()), 0);
+            let poll = SYNC_FILE_FOPS.poll.as_ref().unwrap().readiness;
+            assert_eq!(poll(file), 0);
             dma_fence_signal(fence);
-            assert_eq!(poll(file, ptr::null_mut()), EPOLLIN);
+            assert_eq!(poll(file), EPOLLIN);
             fput_file(file);
         }
     }

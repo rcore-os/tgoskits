@@ -7,37 +7,28 @@
 #[cfg(all(test, axtest))]
 mod tests;
 
-use alloc::{
-    borrow::Cow,
-    boxed::Box,
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use core::{
-    cell::UnsafeCell,
     ffi::{c_char, c_int, c_long, c_void},
-    mem, ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use axfs_ng_vfs::DeviceId;
 use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
 use drm_kapi::{
     anon_file::{self, File as LinuxKpiFile},
     config::{EINVAL, EIO, ENOMEM, err_ptr, is_err},
     kernel_services::{
         EventfdOps, FileOps, TaskOps, install_eventfd_ops, install_file_ops, install_task_ops,
     },
-    types::{WaitQueueEntry, WaitQueueHead},
     usercopy::{self, UserCopy},
-    wait::{PollTable, add_wait_queue, remove_wait_queue},
 };
 use linux_raw_sys::general::{
     ANON_INODE_FS_MAGIC, CAP_PERFMON, CAP_SYS_ADMIN, DMA_BUF_MAGIC, O_CLOEXEC, O_NONBLOCK,
 };
 
+use super::card0::{DrmWait, linux_poll_events};
 use crate::{
     StarryError, StarryResult,
     compat::drm::user_memory,
@@ -49,13 +40,6 @@ use crate::{
     sync::Mutex,
     task::{UserTaskRef, try_current_user_task},
 };
-
-const EPOLLIN: u32 = 0x0001;
-const EPOLLOUT: u32 = 0x0004;
-const EPOLLERR: u32 = 0x0008;
-const EPOLLHUP: u32 = 0x0010;
-const EPOLLRDNORM: u32 = 0x0040;
-const EPOLLWRNORM: u32 = 0x0100;
 
 static TASK_OPS: TaskOps = TaskOps {
     copy_current_comm,
@@ -84,11 +68,6 @@ struct PendingFd {
 }
 
 static FD_RESERVATIONS: Mutex<BTreeMap<(usize, c_int), PendingFd>> = Mutex::new(BTreeMap::new());
-/// Resolve an installed LinuxKPI `struct file` back to its Starry owner while
-/// `poll_table.qproc` runs. A weak entry avoids making the file table a second
-/// owner and lets close remove the lookup before final fput.
-static KAPI_FILES: Mutex<BTreeMap<usize, Weak<KapiFile>>> = Mutex::new(BTreeMap::new());
-
 /// Install the common kernel services before any DRM node is published.
 pub(crate) fn init() {
     install_task_ops(&TASK_OPS).expect("DRM task provider already belongs to another kernel");
@@ -247,14 +226,17 @@ unsafe extern "C" fn fd_install(fd: c_int, raw: *mut LinuxKpiFile) {
     if raw.is_null() || is_err(raw) {
         panic!("DRM fd_install received a non-file pointer");
     }
-    let pending = FD_RESERVATIONS
+    let mut pending = FD_RESERVATIONS
         .lock()
         .remove(&(active_table_key(), fd))
         .unwrap_or_else(|| panic!("DRM fd_install without a Starry fd reservation"));
-    pending.file.install(raw);
-    KAPI_FILES
-        .lock()
-        .insert(raw as usize, Arc::downgrade(&pending.file));
+    // SAFETY: The reservation exclusively owns this pinned wrapper until
+    // publication. The transferred file reference retains its wait queue.
+    unsafe {
+        Arc::get_mut(&mut pending.file)
+            .expect("unpublished DRM file")
+            .install(raw)
+    };
     let inner: Arc<dyn FileLike> = pending.file;
     pending.reservation.install(FileDescriptor {
         inner,
@@ -269,7 +251,7 @@ unsafe extern "C" fn fget(fd: c_int) -> *mut LinuxKpiFile {
         return ptr::null_mut();
     };
     if let Some(kapi) = file.downcast_ref::<KapiFile>() {
-        let raw = kapi.raw();
+        let raw = kapi.raw;
         if raw.is_null() {
             return ptr::null_mut();
         }
@@ -318,84 +300,55 @@ unsafe extern "C" fn eventfd_ctx_put(ctx: *mut c_void) {
 }
 
 struct KapiFile {
-    raw: AtomicPtr<LinuxKpiFile>,
+    raw: *mut LinuxKpiFile,
     flags: AtomicU32,
-    nonblocking: AtomicBool,
-    poll: PollSet,
-    wait_entries: Mutex<Vec<WaitEntryOwner>>,
-    flags_lock: Mutex<()>,
+    wait: DrmWait,
 }
 
-struct WaitEntryOwner {
-    head: usize,
-    entry: Box<UnsafeCell<WaitQueueEntry>>,
-}
-
-// SAFETY: Linux file fields are internally synchronized by LinuxKPI, while
-// Starry's f_flags mirror and wait-entry collection use explicit locks/atomics.
+// SAFETY: The file reference is transferable and released exactly once.
+// Its wait entry is pinned in the Arc and detached before final release.
 unsafe impl Send for KapiFile {}
-// SAFETY: FileLike operations may run concurrently on one open file description;
-// the raw LinuxKPI file contract supports that, and wrapper state is synchronized.
+// SAFETY: The pointer is immutable after publication. File callbacks and
+// the wait queue synchronize their state, and flags are atomic.
 unsafe impl Sync for KapiFile {}
 
 impl KapiFile {
     fn pending(flags: u32) -> Self {
         Self {
-            raw: AtomicPtr::new(ptr::null_mut()),
+            raw: ptr::null_mut(),
             flags: AtomicU32::new(flags),
-            nonblocking: AtomicBool::new(flags & O_NONBLOCK != 0),
-            poll: PollSet::new(),
-            wait_entries: Mutex::new(Vec::new()),
-            flags_lock: Mutex::new(()),
+            wait: DrmWait::new(),
         }
     }
 
-    fn install(&self, raw: *mut LinuxKpiFile) {
-        assert!(
-            self.raw
-                .compare_exchange(ptr::null_mut(), raw, Ordering::Release, Ordering::Relaxed)
-                .is_ok(),
-            "LinuxKPI file installed into Starry wrapper twice"
-        );
-        // SAFETY: `raw` is non-null and points to a valid live `LinuxKpiFile`.
-        let flags = unsafe { (*raw).f_flags };
-        self.flags.store(flags, Ordering::Release);
-        self.nonblocking
-            .store(flags & O_NONBLOCK != 0, Ordering::Release);
-    }
-
-    fn raw(&self) -> *mut LinuxKpiFile {
-        self.raw.load(Ordering::Acquire)
+    /// # Safety
+    /// Transfer one live file reference into this unpublished, pinned wrapper.
+    unsafe fn install(&mut self, raw: *mut LinuxKpiFile) {
+        self.raw = raw;
+        // SAFETY: The file owns a stable operations table and any poll
+        // queue it exposes until fput_file, which runs after detach.
+        unsafe {
+            *self.flags.get_mut() = (*raw).f_flags;
+            if let Some(ops) = (*raw).f_op.as_ref().and_then(|ops| ops.poll.as_ref()) {
+                self.wait.attach((ops.queue)(raw));
+            }
+        }
     }
 }
 
 impl Drop for KapiFile {
     fn drop(&mut self) {
-        let raw = self.raw.swap(ptr::null_mut(), Ordering::AcqRel);
-        if raw.is_null() {
-            return;
+        if !self.raw.is_null() {
+            self.wait.detach();
+            // SAFETY: Only the final wrapper owner releases this reference.
+            unsafe { anon_file::fput_file(self.raw) };
         }
-        KAPI_FILES.lock().remove(&(raw as usize));
-        let entries = mem::take(&mut *self.wait_entries.lock());
-        for entry in entries {
-            // Detach before fput can run the owning file_operations release.
-            // SAFETY: `entry.head` is a valid pointer to WaitQueueHead registered previously.
-            unsafe { remove_wait_queue(entry.head_as_ptr(), entry.entry.get()) };
-        }
-        // SAFETY: Ownership of `raw` is transferred to `fput_file` to release the LinuxKPI file reference.
-        unsafe { anon_file::fput_file(raw) };
-    }
-}
-
-impl WaitEntryOwner {
-    fn head_as_ptr(&self) -> *mut WaitQueueHead {
-        self.head as *mut WaitQueueHead
     }
 }
 
 impl FileLike for KapiFile {
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
-        let raw = self.raw();
+        let raw = self.raw;
         if raw.is_null() {
             return None;
         }
@@ -410,7 +363,7 @@ impl FileLike for KapiFile {
     }
 
     fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
-        let raw = self.raw();
+        let raw = self.raw;
         if raw.is_null() {
             return Err(StarryError::BadFileDescriptor);
         }
@@ -445,7 +398,7 @@ impl FileLike for KapiFile {
             rdev: DeviceId::default(),
             ..Kstat::default()
         };
-        let raw = self.raw();
+        let raw = self.raw;
         if !raw.is_null()
             // SAFETY: `raw` is non-null and points to a valid live `LinuxKpiFile`.
             && let Some(dmabuf) =
@@ -462,7 +415,7 @@ impl FileLike for KapiFile {
     }
 
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
-        let raw = self.raw();
+        let raw = self.raw;
         if raw.is_null() {
             return Err(StarryError::BadFileDescriptor);
         }
@@ -493,7 +446,7 @@ impl FileLike for KapiFile {
     }
 
     fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
-        let raw = self.raw();
+        let raw = self.raw;
         if raw.is_null() {
             return Err(StarryError::BadFileDescriptor);
         }
@@ -556,25 +509,22 @@ impl FileLike for KapiFile {
     }
 
     fn nonblocking(&self) -> bool {
-        self.nonblocking.load(Ordering::Acquire)
+        self.open_flags() & O_NONBLOCK != 0
     }
 
     fn set_nonblocking(&self, nonblocking: bool) -> StarryResult {
-        let _guard = self.flags_lock.lock();
-        let flags = if nonblocking {
-            self.flags.load(Ordering::Acquire) | O_NONBLOCK
+        if nonblocking {
+            self.flags.fetch_or(O_NONBLOCK, Ordering::AcqRel);
         } else {
-            self.flags.load(Ordering::Acquire) & !O_NONBLOCK
-        };
-        self.flags.store(flags, Ordering::Release);
-        self.nonblocking.store(nonblocking, Ordering::Release);
+            self.flags.fetch_and(!O_NONBLOCK, Ordering::AcqRel);
+        }
         Ok(())
     }
 }
 
 impl Pollable for KapiFile {
     fn poll(&self) -> IoEvents {
-        let raw = self.raw();
+        let raw = self.raw;
         if raw.is_null() {
             return IoEvents::ERR | IoEvents::HUP;
         }
@@ -583,16 +533,12 @@ impl Pollable for KapiFile {
         if fops.is_null() {
             return IoEvents::IN | IoEvents::OUT;
         }
-        // SAFETY: `fops` is non-null and points to valid `FileOperations`.
-        let Some(poll) = (unsafe { (*fops).poll }) else {
+        // SAFETY: The wrapper retains the immutable operations and payload.
+        let Some(poll) = (unsafe { &(*fops).poll }) else {
             return IoEvents::IN | IoEvents::OUT;
         };
-        let mut table = PollTable {
-            qproc: Some(register_poll_wait),
-            key: EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM,
-        };
-        // SAFETY: Calls driver poll callback with live `raw` and valid stack-allocated `PollTable`.
-        linux_poll_events(unsafe { poll(raw, &mut table) })
+        // SAFETY: The queue was attached before descriptor publication.
+        linux_poll_events(unsafe { (poll.readiness)(raw) })
     }
 
     /// # Safety
@@ -611,9 +557,9 @@ impl Pollable for KapiFile {
                 | IoEvents::ERR
                 | IoEvents::HUP,
         ) {
-            // SAFETY: `&self.poll` is pinned by `self` and implements `PollSource`. Registration
+            // SAFETY: `&self.wait.poll` is pinned by `self` and implements `PollSource`. Registration
             // is performed in task/deferred context as required by caller contract.
-            unsafe { sink.register_shared(&self.poll, events) };
+            unsafe { sink.register_shared(&self.wait.poll, events) };
         }
     }
 
@@ -633,100 +579,11 @@ impl Pollable for KapiFile {
                 | IoEvents::ERR
                 | IoEvents::HUP,
         ) {
-            // SAFETY: `&self.poll` is pinned by `self` and implements `PollSource`. Registration
+            // SAFETY: `&self.wait.poll` is pinned by `self` and implements `PollSource`. Registration
             // is performed in task/deferred context as required by caller contract.
-            unsafe { sink.register_exclusive(&self.poll, events) };
+            unsafe { sink.register_exclusive(&self.wait.poll, events) };
         }
     }
-}
-
-/// # Safety
-/// `filp` is a live file identity token used only as a lookup key, never
-/// dereferenced; `head` must point to an initialized `WaitQueueHead`.
-unsafe extern "C" fn register_poll_wait(
-    filp: *mut drm_kapi::types::File,
-    head: *mut WaitQueueHead,
-    _table: *mut PollTable,
-) {
-    if filp.is_null() || head.is_null() {
-        return;
-    }
-    let target = filp as usize;
-    let Some(wrapper) = KAPI_FILES.lock().get(&target).and_then(Weak::upgrade) else {
-        return;
-    };
-    // The upgraded Arc pins the wrapper through registration, even if the
-    // original descriptor is concurrently closed.
-    let mut entries = wrapper.wait_entries.lock();
-    if entries.iter().any(|entry| entry.head == head as usize) {
-        return;
-    }
-    // SAFETY: Zeroed memory creates an initial unlinked WaitQueueEntry.
-    let Ok(entry) = Box::try_new(UnsafeCell::new(unsafe { mem::zeroed::<WaitQueueEntry>() }))
-    else {
-        return;
-    };
-    // SAFETY: The Box gives stable storage, not yet published. UnsafeCell
-    // keeps later queue-link mutations from aliasing an exclusive Box borrow.
-    unsafe {
-        (*entry.get()).private = (&wrapper.poll as *const PollSet).cast_mut().cast();
-        (*entry.get()).func = Some(wake_poll_waiters);
-        drm_kapi::list::init_list_head(ptr::addr_of_mut!((*entry.get()).entry));
-    }
-    // SAFETY: `head` is non-null and valid per caller contract; `entry` is pinned by Box.
-    unsafe { add_wait_queue(head, entry.get()) };
-    if entries.try_reserve(1).is_err() {
-        // SAFETY: Removes `entry` from `head` if allocating vector space fails.
-        unsafe { remove_wait_queue(head, entry.get()) };
-        return;
-    }
-    entries.push(WaitEntryOwner {
-        head: head as usize,
-        entry,
-    });
-}
-
-/// # Safety
-/// `entry`, if non-null, must point to a live `WaitQueueEntry` registered via `register_poll_wait`.
-unsafe extern "C" fn wake_poll_waiters(
-    entry: *mut WaitQueueEntry,
-    _mode: u32,
-    _sync: c_int,
-    key: *mut c_void,
-) -> c_int {
-    if entry.is_null() {
-        return 0;
-    }
-    // SAFETY: `entry` is non-null and points to a registered `WaitQueueEntry` whose `private`
-    // was assigned a valid pointer to `PollSet`.
-    let poll = unsafe { (*entry).private.cast::<PollSet>() };
-    if !poll.is_null() {
-        // the DRM compatibility layer sends RDIF completion and synthetic-vblank notifications
-        // from task/deferred context. A future hardware IRQ path must defer
-        // before entering the common DRM event-send path.
-        // Preserve keyed device-terminal notifications as well as read events.
-        // SAFETY: The embedded PollSet stays pinned until this wait entry is
-        // detached, and the DRM compatibility layer sends completion/vblank events from
-        // task/deferred context.
-        let events = if key.is_null() {
-            IoEvents::IN | IoEvents::RDNORM
-        } else {
-            super::card0::linux_poll_events(key as usize as u32)
-        };
-        unsafe { (&*poll).wake_all(events) };
-    }
-    1
-}
-
-fn linux_poll_events(mask: u32) -> IoEvents {
-    let mut events = IoEvents::empty();
-    events.set(IoEvents::IN, mask & EPOLLIN != 0);
-    events.set(IoEvents::OUT, mask & EPOLLOUT != 0);
-    events.set(IoEvents::RDNORM, mask & EPOLLRDNORM != 0);
-    events.set(IoEvents::WRNORM, mask & EPOLLWRNORM != 0);
-    events.set(IoEvents::ERR, mask & EPOLLERR != 0);
-    events.set(IoEvents::HUP, mask & EPOLLHUP != 0);
-    events
 }
 
 // Pin the calling process only for this copy. Starry handles faults, access

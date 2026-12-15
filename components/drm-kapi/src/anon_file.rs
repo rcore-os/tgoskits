@@ -19,8 +19,15 @@ pub struct File {
     refs: AtomicUsize,
 }
 
+/// A pollable payload owns one stable queue until its final release.
+/// The host attaches its waiter before publishing the descriptor.
+pub struct PollOps {
+    pub queue: unsafe fn(*mut File) -> *mut crate::types::WaitQueueHead,
+    pub readiness: unsafe fn(*mut File) -> u32,
+}
+
 pub struct FileOperations {
-    pub poll: Option<unsafe extern "C" fn(*mut File, *mut crate::wait::PollTable) -> u32>,
+    pub poll: Option<PollOps>,
     pub unlocked_ioctl: Option<unsafe extern "C" fn(*mut File, u32, usize) -> c_long>,
     pub release: Option<unsafe extern "C" fn(*mut File) -> c_int>,
 }

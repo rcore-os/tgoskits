@@ -4653,7 +4653,7 @@ mod pre_swap_tests {
         // SAFETY: Querying if the test out_fence is signaled after commit error.
         assert!(unsafe { drm_kapi::dma_fence::dma_fence_is_signaled(&mut out_fence) });
         // SAFETY: Polling file descriptor for events on the unplugged file.
-        let poll = unsafe { crate::drm_file_upstream::drm_poll(&mut filp, core::ptr::null_mut()) };
+        let poll = unsafe { crate::drm_file_upstream::drm_poll(&mut filp) };
         assert_ne!(poll & 0x0008, 0); // EPOLLERR
         assert_ne!(poll & 0x0010, 0); // EPOLLHUP
         assert_eq!(poll & 0x0041, 0); // no EPOLLIN/RDNORM without a success event

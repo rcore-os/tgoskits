@@ -19,7 +19,7 @@ use axpoll_set::PollSet;
 use drm_kapi::{
     config::EFAULT,
     list::init_list_head,
-    types::{File as LinuxFile, WaitQueueEntry},
+    types::{File as LinuxFile, WaitQueueEntry, WaitQueueHead},
     wait::{add_wait_queue, remove_wait_queue},
 };
 use kdrm_core::{
@@ -162,8 +162,7 @@ struct Card0File {
     base: KernelFile,
     device: Arc<drm::DeviceOwner>,
     raw: UnsafeCell<LinuxFile>,
-    wait_entry: UnsafeCell<WaitQueueEntry>,
-    poll: PollSet,
+    wait: DrmWait,
     open_flags: AtomicU32,
     nonblocking: AtomicBool,
     flags_lock: Mutex<()>,
@@ -191,10 +190,7 @@ impl Card0File {
             base,
             device,
             raw: UnsafeCell::new(raw),
-            // SAFETY: A zeroed wait-queue entry is initialized with an
-            // intrusive list head before it is linked during open.
-            wait_entry: UnsafeCell::new(unsafe { mem::zeroed() }),
-            poll: PollSet::new(),
+            wait: DrmWait::new(),
             open_flags: AtomicU32::new(flags),
             nonblocking: AtomicBool::new(flags & O_NONBLOCK != 0),
             flags_lock: Mutex::new(()),
@@ -279,14 +275,7 @@ impl Card0File {
             if private.is_null() {
                 return Err(StarryError::NoSuchDevice);
             }
-            let entry = self.wait_entry.get();
-            (*entry).private = (&self.poll as *const PollSet).cast_mut().cast();
-            (*entry).func = Some(wake_poll_waiters);
-            init_list_head(ptr::addr_of_mut!((*entry).entry));
-            add_wait_queue(
-                ptr::addr_of_mut!((*private).event_wait),
-                ptr::addr_of_mut!(*entry),
-            );
+            self.wait.attach(ptr::addr_of_mut!((*private).event_wait));
         }
         Ok(())
     }
@@ -313,10 +302,8 @@ impl Card0File {
     }
 
     fn poll_events(&self) -> IoEvents {
-        // SAFETY: `raw` is a live open DRM file. The null table asks the DRM
-        // core only for its current readiness mask; Starry's persistent entry
-        // was installed on event_wait during open.
-        linux_poll_events(unsafe { drm_poll(self.raw(), ptr::null_mut()) })
+        // SAFETY: The open file retains its event queue and device.
+        linux_poll_events(unsafe { drm_poll(self.raw()) })
     }
 }
 
@@ -354,9 +341,52 @@ unsafe extern "C" fn copy_event_to_io_dst(
     }
 }
 
+/// One stable subscription per Starry file description, shared by all dup fds.
+pub(super) struct DrmWait {
+    pub(super) poll: PollSet,
+    entry: UnsafeCell<WaitQueueEntry>,
+    head: *mut WaitQueueHead,
+}
+
+impl DrmWait {
+    pub(super) fn new() -> Self {
+        Self {
+            poll: PollSet::new(),
+            // SAFETY: Zero represents an unlinked entry with no callback.
+            entry: UnsafeCell::new(unsafe { mem::zeroed() }),
+            head: ptr::null_mut(),
+        }
+    }
+
+    /// # Safety
+    /// Attach once before publication. Keep self pinned and the queue alive
+    /// until detach has synchronized with any in-progress wakeup.
+    pub(super) unsafe fn attach(&mut self, head: *mut WaitQueueHead) {
+        assert!(self.head.is_null() && !head.is_null());
+        self.head = head;
+        let entry = self.entry.get();
+        // SAFETY: The entry is exclusive until linked. The owning file
+        // retains both the poll set and the queue until detach.
+        unsafe {
+            (*entry).private = ptr::from_ref(&self.poll).cast_mut().cast();
+            (*entry).func = Some(wake_poll_waiters);
+            init_list_head(ptr::addr_of_mut!((*entry).entry));
+            add_wait_queue(head, entry);
+        }
+    }
+
+    pub(super) fn detach(&mut self) {
+        if !self.head.is_null() {
+            // SAFETY: The attach contract keeps the queue and entry live.
+            unsafe { remove_wait_queue(self.head, self.entry.get()) };
+            self.head = ptr::null_mut();
+        }
+    }
+}
+
 /// # Safety
 /// If non-null, `entry` must point to a valid, live `WaitQueueEntry` whose `private` field points to a live `PollSet`.
-pub(super) unsafe extern "C" fn wake_poll_waiters(
+unsafe extern "C" fn wake_poll_waiters(
     entry: *mut WaitQueueEntry,
     _mode: u32,
     _sync: c_int,
@@ -418,8 +448,8 @@ impl Pollable for Card0File {
                 | IoEvents::ERR
                 | IoEvents::HUP,
         ) {
-            // SAFETY: The caller guarantees that 'sink' is valid for registration; '&self.poll' lives as long as 'self'.
-            unsafe { sink.register_shared(&self.poll, events) };
+            // SAFETY: The caller guarantees that 'sink' is valid for registration; '&self.wait.poll' lives as long as 'self'.
+            unsafe { sink.register_shared(&self.wait.poll, events) };
         }
     }
 
@@ -438,8 +468,8 @@ impl Pollable for Card0File {
                 | IoEvents::ERR
                 | IoEvents::HUP,
         ) {
-            // SAFETY: The caller guarantees that 'sink' is valid for registration; '&self.poll' lives as long as 'self'.
-            unsafe { sink.register_exclusive(&self.poll, events) };
+            // SAFETY: The caller guarantees that 'sink' is valid for registration; '&self.wait.poll' lives as long as 'self'.
+            unsafe { sink.register_exclusive(&self.wait.poll, events) };
         }
     }
 }
@@ -552,11 +582,7 @@ impl Drop for Card0File {
         unsafe {
             let private = (*self.raw()).private_data.cast::<DrmFile>();
             if !private.is_null() {
-                let entry = self.wait_entry.get();
-                remove_wait_queue(
-                    ptr::addr_of_mut!((*private).event_wait),
-                    ptr::addr_of_mut!(*entry),
-                );
+                self.wait.detach();
                 drm_release(ptr::null_mut(), self.raw());
             }
         }
