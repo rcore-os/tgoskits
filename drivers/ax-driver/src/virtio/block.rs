@@ -302,7 +302,15 @@ pub unsafe fn register_fdt_transport<T: Transport + Send + 'static>(
     }
     // The probe binds the direct DMA capability before any ring byte exists, so
     // every later allocation is made under the identity the firmware proved.
-    let dma = crate::binding_resolver::bind_virtio_mmio_dma(info)?;
+    use crate::binding_resolver::{VirtioAddressing, bind_virtio_mmio_dma};
+    // RawBlock never negotiates ACCESS_PLATFORM. Its modern queues contain
+    // guest physical addresses. Legacy PFNs retain platform-specific limits.
+    let addressing = if transport.requires_legacy_layout() {
+        VirtioAddressing::Platform
+    } else {
+        VirtioAddressing::GuestPhysical
+    };
+    let dma = bind_virtio_mmio_dma(info, addressing)?;
     let reg = info
         .node
         .regs()

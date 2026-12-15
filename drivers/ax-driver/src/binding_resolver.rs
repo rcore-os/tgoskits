@@ -249,6 +249,14 @@ pub(crate) fn window_constraint_ceiling(
 #[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 pub(crate) use crate::dma_windows::dma_windows_from_fdt;
 
+/// Address space accepted by this transport before it publishes a ring.
+#[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VirtioAddressing {
+    Platform,
+    GuestPhysical,
+}
+
 /// Binds the direct DMA capability of one VirtIO MMIO device.
 ///
 /// The decision follows the order the device tree can actually support:
@@ -259,15 +267,31 @@ pub(crate) use crate::dma_windows::dma_windows_from_fdt;
 ///    resolver cannot follow.
 /// 2. An explicit coherent declaration together with a non-empty, resolvable
 ///    `dma-ranges` chain binds exactly those windows.
-/// 3. A path with no proven window and no conflict asks the platform for its own
+/// 3. Without ACCESS_PLATFORM a modern coherent transport can address
+///    guest RAM directly. Never apply a bus translation in that mode.
+/// 4. A path with no proven window and no conflict asks the platform for its own
 ///    proof, because a machine may create the transport itself and know both its
 ///    coherency and the range it can reach, as RISC-V QEMU does. A platform
 ///    refusal is propagated and an absent answer is refused; neither is ever
 ///    replaced by an identity window covering the whole address space.
 #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
-pub(crate) fn bind_virtio_mmio_dma(info: &FdtInfo<'_>) -> Result<dma_api::DeviceDma, OnProbeError> {
+pub(crate) fn bind_virtio_mmio_dma(
+    info: &FdtInfo<'_>,
+    addressing: VirtioAddressing,
+) -> Result<dma_api::DeviceDma, OnProbeError> {
     let coherency = walk_dma_path(info)?;
     if let Some(windows) = dma_windows_from_fdt(info)? {
+        if addressing == VirtioAddressing::GuestPhysical
+            && windows
+                .windows()
+                .iter()
+                .any(|w| w.phys_start().as_u64() != w.dma_start().as_u64())
+        {
+            return Err(OnProbeError::other(format!(
+                "[{}] translated DMA conflicts with guest-physical VirtIO addresses",
+                info.node.path()
+            )));
+        }
         return match coherency {
             PathCoherency::DeclaredCoherent => bind_windows(info, windows),
             // A declared window set with no coherency declaration cannot be bound
@@ -279,6 +303,13 @@ pub(crate) fn bind_virtio_mmio_dma(info: &FdtInfo<'_>) -> Result<dma_api::Device
                 info.node.path()
             ))),
         };
+    }
+    if addressing == VirtioAddressing::GuestPhysical && coherency == PathCoherency::DeclaredCoherent
+    {
+        // VirtIO 1.2 section 6.1 supplies the addressing contract. Bound
+        // reachability to the RAM reported by this guest's boot inventory.
+        let windows = crate::platform_dma::guest_ram_windows(&info.node.path())?;
+        return bind_windows(info, windows);
     }
     // No proven window and no conflict: ask the machine that built this
     // transport. The platform owns the whole decision, so its refusal is
@@ -308,7 +339,7 @@ fn bind_windows(
 ) -> Result<dma_api::DeviceDma, OnProbeError> {
     let constraints = window_constraint_ceiling(&windows);
     // SAFETY: This runs in the probe of the requester itself. `windows` carries
-    // only the fragments the device-tree `dma-ranges` chain proves reachable,
+    // only proven bus windows or boot RAM under guest-physical addressing,
     // `DmaCoherency::Coherent` is what this same path declares, and the
     // constraints are an upper bound derived from those windows.
     unsafe { axklib::dma::bind_direct(windows, DmaCoherency::Coherent, constraints) }.map_err(
@@ -998,7 +1029,7 @@ mod dma_coherency_fdt_tests {
 
     #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn capture_virtio_binding(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
-        let binding = super::bind_virtio_mmio_dma(probe.info())
+        let binding = super::bind_virtio_mmio_dma(probe.info(), super::VirtioAddressing::Platform)
             .map(|dma| (dma.info().coherency(), dma.info().constraints().addr_mask))
             .map_err(|error| format!("{error}"));
         CAPTURED_BINDINGS

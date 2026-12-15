@@ -136,13 +136,15 @@ pub(super) fn register_fdt_transport<T: Transport + Send + 'static>(
     if binding.irq_sources().is_empty() {
         return Err(OnProbeError::other("virtio-net requires a wired IRQ"));
     }
+    use crate::binding_resolver::{VirtioAddressing, bind_virtio_mmio_dma};
+    let legacy = transport.requires_legacy_layout();
     let (net, dma) = VirtioNet::new(transport, |platform| {
-        let dma = crate::binding_resolver::bind_virtio_mmio_dma(info)?;
-        if platform {
-            Ok(dma)
+        let addressing = if platform || legacy {
+            VirtioAddressing::Platform
         } else {
-            super::bind_guest_dma("virtio-net")
-        }
+            VirtioAddressing::GuestPhysical
+        };
+        bind_virtio_mmio_dma(info, addressing)
     })?;
     plat_dev.register_net_with_info("virtio-net", net, dma, binding)
 }
