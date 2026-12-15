@@ -701,46 +701,10 @@ impl OwnedDmaRoot {
     }
 }
 
-/// Device DMA authority of one run, minted once from its boot mappings.
-enum DeviceDmaScope {
-    /// The boot RAM is not fully proven owned, so
-    /// no per-backing authority can be minted. This profile keeps the behaviour it
-    /// had before device authorization existed instead of treating an unowned
-    /// claim as a grant, and it is the only shape that skips the check.
-    Unproven,
-    /// Every boot mapping was real owned RAM; a device callback reaches exactly
-    /// these mappings and nothing a later revision installs.
-    Owned(Box<[OwnedDmaRoot]>),
-}
-
-impl DeviceDmaScope {
-    /// Mints the device authority of one boot revision.
-    ///
-    /// `CommittedRam` is the proof the stage-2 update path already trusts: it
-    /// accepts only real owned RAM, in whole pages, with write-back attributes
-    /// and no second guest view of the same host pages. A profile that does not
-    /// pass it is isolated rather than handed authority nobody proved.
-    fn mint(revision: MemoryRevision, mappings: &[MappingLease]) -> Self {
-        if CommittedRam::from_leases(revision, mappings).is_err() {
-            return Self::Unproven;
-        }
-        let roots = mappings
-            .iter()
-            .map(|mapping| OwnedDmaRoot {
-                range: mapping.range,
-                backing: Arc::downgrade(&mapping.backing),
-                backing_offset: mapping.backing_offset,
-                flags: mapping.flags,
-            })
-            .collect::<Vec<_>>();
-        Self::Owned(roots.into_boxed_slice())
-    }
-}
-
 struct MemoryState {
     publication: Mutex<Publication>,
     /// Device DMA authority minted from the boot mappings; never widened later.
-    device_scope: DeviceDmaScope,
+    device_roots: Box<[OwnedDmaRoot]>,
     notify_idle: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -776,14 +740,20 @@ impl GuestMemoryPort {
             .map_err(|error| AxVmError::device("copy guest memory write", error))
     }
 
-    pub(crate) fn new(
-        revision: MemoryRevision,
-        mappings: Vec<MappingLease>,
-        notify_idle: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
-        // The boot leases are the only RAM a device callback inherits; `publish`
-        // replaces what this port serves, never what a device may reach.
-        let device_scope = DeviceDmaScope::mint(revision, &mappings);
+    pub(crate) fn new(boot: &CommittedRam, notify_idle: impl Fn() + Send + Sync + 'static) -> Self {
+        // The verified boot snapshot alone grants DMA access. A later
+        // publication can change the served mappings but never these roots.
+        let revision = boot.revision();
+        let mappings = boot.leases();
+        let device_roots = mappings
+            .iter()
+            .map(|mapping| OwnedDmaRoot {
+                range: mapping.range,
+                backing: Arc::downgrade(&mapping.backing),
+                backing_offset: mapping.backing_offset,
+                flags: mapping.flags,
+            })
+            .collect();
         Self {
             state: Arc::new(MemoryState {
                 publication: Mutex::new(Publication {
@@ -791,7 +761,7 @@ impl GuestMemoryPort {
                     open: true,
                     accesses: 0,
                 }),
-                device_scope,
+                device_roots,
                 notify_idle: Box::new(notify_idle),
             }),
         }
@@ -822,14 +792,9 @@ impl GuestMemoryPort {
         operation: impl FnOnce(&mut dyn GuestMemoryAccess) -> T,
     ) -> DeviceResult<T> {
         let mut access = self.acquire()?;
-        let DeviceDmaScope::Owned(roots) = &self.state.device_scope else {
-            // An unproven profile carries no per-backing authority, so it keeps
-            // the admission rules it had before device authorization existed.
-            return Ok(operation(&mut access));
-        };
         let mut scoped = DeviceScopedMemory {
             access: &mut access,
-            roots,
+            roots: &self.state.device_roots,
         };
         Ok(operation(&mut scoped))
     }
@@ -1221,7 +1186,9 @@ mod tests {
         .expect("host-provided guest RAM");
         let tail = allocated(BASE + 2 * PAGE, writable);
         let tail_range = tail.range;
-        let port = GuestMemoryPort::new(revision(1), std::vec![boot.clone(), tail.clone()], || {});
+        let initial =
+            CommittedRam::from_leases(revision(1), &[boot.clone(), tail.clone()]).unwrap();
+        let port = GuestMemoryPort::new(&initial, || {});
 
         // The shared segment walker splits this transfer at the mapping edge and
         // each segment is authorized by its own boot root, so one device access
@@ -1295,7 +1262,8 @@ mod tests {
 
     #[test]
     fn a_run_without_boot_owned_ram_grants_no_device_authority() {
-        let port = GuestMemoryPort::new(revision(1), std::vec![], || {});
+        let initial = CommittedRam::from_leases(revision(1), &[]).unwrap();
+        let port = GuestMemoryPort::new(&initial, || {});
         let mut probe = [0u8; 4];
         let refused = port
             .with_device_access(|memory| memory.read(GuestPhysAddr::from(BASE), &mut probe))

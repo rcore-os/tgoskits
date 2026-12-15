@@ -52,12 +52,11 @@ impl Owner {
             current::make_guest_memory_visible(region.hva, region.size());
         }
         let weak = Arc::downgrade(&self.shared);
-        let memory =
-            GuestMemoryPort::new(revision, self.vm.resources.boot_leases.clone(), move || {
-                if let Some(shared) = weak.upgrade() {
-                    shared.post_event(VcpuEvent::MemoryIdle { run: id });
-                }
-            });
+        let memory = GuestMemoryPort::new(&committed, move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.post_event(VcpuEvent::MemoryIdle { run: id });
+            }
+        });
         crate::arch::current::prepare_task_services(&self.vm.resources, memory.clone())?;
         let architecture = Arc::new(CurrentArch::prepare_entry(
             &self.vm.resources,
