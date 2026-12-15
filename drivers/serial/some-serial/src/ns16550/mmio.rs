@@ -269,7 +269,7 @@ mod tests {
         // UnsafeCell permits raw MMIO-style access without aliased references.
         unsafe {
             uart.base.write_reg(UART_LCR, DIVISOR_LATCH_ACCESS | 3);
-            uart.open();
+            uart.adopt_firmware_console().unwrap();
             assert_eq!(uart.base.read_reg(UART_LCR), 3);
             assert_eq!(uart.base.read_reg(UART_IER), XSCALE_UNIT_ENABLE);
             assert!(

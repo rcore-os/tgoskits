@@ -754,6 +754,25 @@ impl BootConsole {
         }
     }
 
+    /// Identifies the UART actually acquired by the boot console.
+    ///
+    /// The MMIO address remains physical across page-table changes. SBI, EFI,
+    /// and absent or failed UART selections have no hardware address here.
+    pub const fn serial_address(&self) -> Option<rdif_serial::SerialAddress> {
+        match self.output {
+            EarlyConsole::Serial {
+                resource: SerialResource::Mmio { paddr, .. },
+                ..
+            } => Some(rdif_serial::SerialAddress::Mmio(paddr)),
+            #[cfg(target_arch = "x86_64")]
+            EarlyConsole::Serial {
+                resource: SerialResource::Port(port),
+                ..
+            } => Some(rdif_serial::SerialAddress::Port(port)),
+            _ => None,
+        }
+    }
+
     /// Returns the interrupt associated with the selected UART, when available.
     pub fn irq_num(&self) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]

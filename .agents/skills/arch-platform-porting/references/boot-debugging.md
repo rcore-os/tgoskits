@@ -353,7 +353,11 @@ SMP4、ITS、NVMe 测试停滞时，先采样各核调用栈和实际中断标�
 - 扁平设备树 `reg` 硬件线程标识保持为固件处理器标识，再单独映射到连续逻辑标识。VisionFive2 的 `cpu@0` 是禁用的 S7 管理硬件线程，可用 U74 为 `cpu@1` 到 `cpu@4`；完整启动应从硬件线程 1 开始并拉起 2 到 4，不能退成单处理器。
 - 释放次处理器时板卡陷入，修改 `max_cpu_num` 前先输出启动设备树的 `/cpus`。禁用或非操作系统处理器节点常导致 `cpu_on` 选择错误硬件线程。
 
-## Banana Pi BPI-SM10 的 RISC-V 早期串口
+## Banana Pi BPI-SM10（K3）
+
+BPI-SM10 使用 SpacemiT K3。早期启动和运行时使用同一个 XScale UART，运行时的外部中断经 APLIC 和 IMSIC 投递。
+
+### RISC-V 早期串口
 
 K3 的 XScale UART 可通过 `earlycon=xscale,mmio32,0xd4017000` 选择。设备树中
 `reg-shift` 指定寄存器间距的二进制位移，`reg-io-width` 指定每次访问的字节数。
@@ -385,6 +389,82 @@ cargo xtask arceos test qemu --arch riscv64 --test-group cpu --test-case riscv-n
 
 在板卡配置中使用 `earlycon=xscale,mmio32,0xd4017000`，应用构建日志级别设为 `Info`，
 以便观察正式页表安装后的平台日志。QEMU 用例断言 NS16550 重绑到实际使用的高地址别名。
+
+### 监管者中断控制器与运行时串口
+
+K3 在 SBI 之上使用监管者 APLIC 的 MSI 模式。somehal 从 IMSIC 的
+`interrupts-extended`、`reg` 和索引属性解析每个逻辑 CPU 的监管者文件，再解析
+APLIC 的 `msi-parent`。固件负责机器态 APLIC 和 MSI 地址寄存器。
+
+启动时发布一个监管者外部中断后端，每个 hart 先初始化自己的 PLIC context 或
+IMSIC 文件，再打开外部中断输入。中断入口按已选后端完成一次领取。APLIC 固定预留
+`1..=min(num_sources,num_ids)` 的 EIID，通过同一份路由把 EIID 还原成 APLIC 来源，
+再交给 IRQ 框架。发布后端前回读 `DOMAINCFG.DM`。EIID 预留范围只规定编号映射，
+配置某个来源时还需回读触发模式和 MSI 目标，确认监管者控制器接受了配置后才允许启用。
+硬件拒绝配置时保持屏蔽，并保留具体的触发模式和目标供下次启用时重试。
+完成电平中断后重新采样来源。关闭来源无法撤回已发送的 MSI，首次
+启用后固定目标 hart 和触发方式。PLIC 在原 context 完成领取的中断，继续支持延期完成。
+
+运行时 XScale 绑定复用早期 UART 的寄存器布局和接收超时行为。时钟优先取非零的
+`clock-frequency`、core 时钟提供者和固定时钟。没有已知输入时钟时保留固件分频。
+串口探测只读取固件描述。运行时核对实际寄存器地址并取得独占所有权后，才读取 FIFO
+状态并接管同一台 UART。独立启动 UART 时，`startup()` 按固件波特率提示或默认
+115200、8-N-1 配置线路。
+
+### StarryOS 原生启动
+
+`test-suit/starryos/board/bananapi-k3/boot/board-bananapi-k3.toml` 使用
+`target/axbuild/board-assets/bananapi-k3` 下的两个本地输入：
+
+- `board.dtb` 来自板卡实际使用的 BPI-SM10 设备树。监管者 APLIC 位于
+  `0xe0804000`。确认 UART0 节点 `/soc/serial@d4017000` 具有
+  `interrupts = <42 4>`（电平高）和指向该 APLIC 的 `interrupt-parent`。
+  若原树缺少这两个属性，在副本补上，保持原树中的控制器 phandle 和 CPU 拓扑。
+- `root.cpio.gz` 是从 FIT 装载的 RISC-V 内存根文件系统。归档提供
+  `/bin/busybox`，`/init` 启动提示符为 `starry-bpi> ` 的交互 shell。
+
+从仓库根目录运行下列命令。`K3_DTB` 指向从该板固件获得的设备树，
+`K3_BUSYBOX` 指向包含 `sh`、`uname` 和 `cat` 的静态链接 RISC-V BusyBox。
+板测还通过 BusyBox 的 `awk` 从 `/sys/kernel/debug/serial_irq` 读取串口 RX 中断计数。
+这里用 `fdtget` 核对控制器的中断单元数量，再由 `fdtput` 更新设备树副本。
+
+```bash
+assets="$PWD/target/axbuild/board-assets/bananapi-k3"
+uart=/soc/serial@d4017000
+aplic=/soc/interrupt-controller@e0804000
+test "$(fdtget -t u "$K3_DTB" "$aplic" '#interrupt-cells')" = 2
+phandle=$(fdtget -t x "$K3_DTB" "$aplic" phandle)
+mkdir -p "$assets"
+cp "$K3_DTB" "$assets/board.dtb"
+fdtput -t x "$assets/board.dtb" "$uart" interrupt-parent "$phandle"
+fdtput -t x "$assets/board.dtb" "$uart" interrupts 2a 4
+
+root=$(mktemp -d)
+mkdir -p "$root/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp"
+install -m 755 "$K3_BUSYBOX" "$root/bin/busybox"
+ln -s busybox "$root/bin/sh"
+cat > "$root/init" <<'EOF'
+#!/bin/sh
+export PATH=/bin
+export PS1='starry-bpi> '
+exec /bin/sh -i
+EOF
+chmod 755 "$root/init"
+(cd "$root" && find . -print0 | cpio --null -o -H newc --owner=0:0) |
+    gzip -n > "$assets/root.cpio.gz"
+rm -r "$root"
+```
+
+StarryOS 在启动用户程序前挂载 `/proc` 和 `/sys`。上述 `init` 只负责进入
+交互 shell。
+
+```bash
+cargo xtask starry test board --board bananapi-k3 --list
+cargo xtask starry test board --board bananapi-k3 --server <板卡服务地址> --port <端口>
+```
+
+板卡配置依次核对早期 UART 重绑、监管者 IMSIC/APLIC 注册、`ttyS0` 中断式运行时串口启动、
+串口接收 shell 命令、RISC-V 用户程序运行及 16 个在线 CPU。
 
 ## RK3576 ROCK 4D 板卡
 

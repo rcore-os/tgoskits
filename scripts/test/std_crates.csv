@@ -52,6 +52,7 @@ rockchip-soc
 sg200x-audio
 sg200x-pwm
 some-serial
+riscv-aia-driver
 virtio-gpu
 virtio-snd
 ax-arm-pl031

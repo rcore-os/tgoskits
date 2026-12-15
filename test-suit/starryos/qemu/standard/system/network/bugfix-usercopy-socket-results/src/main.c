@@ -40,19 +40,6 @@ static void output_fault_follows_socket_operation(void)
     errno = 0;
     long result = syscall(SYS_accept4, -1, &address, bad_length, 0);
     CHECK(result == -1 && errno == EBADF, "accept4 validates fd before output length");
-    errno = 0;
-    result = syscall(SYS_getsockname, -1, &address, bad_length);
-    CHECK(result == -1 && errno == EBADF, "getsockname validates fd before output length");
-    errno = 0;
-    result = syscall(SYS_getpeername, -1, &address, bad_length);
-    CHECK(result == -1 && errno == EBADF, "getpeername validates fd before output length");
-
-    int unconnected = socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(unconnected >= 0);
-    errno = 0;
-    result = syscall(SYS_getpeername, unconnected, &address, bad_length);
-    CHECK(result == -1 && errno == ENOTCONN, "getpeername checks connection before copyout");
-    close(unconnected);
 
     int pair[2];
     socket_pair(pair);

@@ -952,6 +952,32 @@ impl SharedFileMappingLease {
     }
 }
 
+/// Narrow, owned page-cache prefetch capability that may cross the VMA
+/// publication lock for `madvise(MADV_WILLNEED)` without retaining a general
+/// mapping executor.
+#[derive(Clone)]
+pub(crate) struct CachedFilePrefetchLease {
+    cache: CachedFile,
+    start_pn: u32,
+    end_pn: u32,
+}
+
+impl CachedFilePrefetchLease {
+    pub(crate) fn new(cache: CachedFile, start_pn: u32, end_pn: u32) -> Option<Self> {
+        (start_pn < end_pn).then_some(Self {
+            cache,
+            start_pn,
+            end_pn,
+        })
+    }
+
+    pub(crate) fn prefetch(&self, should_stop: impl FnMut() -> bool) -> StarryResult<usize> {
+        self.cache
+            .prefetch_pages(self.start_pn, self.end_pn, should_stop)
+            .map_err(StarryError::from)
+    }
+}
+
 /// Exact materialized leaf retained by a mapping preimage.
 ///
 /// Grouping identity, PTE shape and accounting ownership prevents rollback
@@ -1120,6 +1146,20 @@ impl MappingOperation {
                 })
             }
             _ => None,
+        }
+    }
+
+    /// Returns a page-cache prefetch lease for cached private or shared file
+    /// mappings over `range`. Non-file mappings and uncached file handles
+    /// return `None`.
+    pub(crate) fn willneed_prefetch_lease(
+        &self,
+        range: VirtAddrRange,
+    ) -> Option<CachedFilePrefetchLease> {
+        match &self.kind {
+            MappingOperationKind::Cow(cow) => cow.willneed_prefetch_lease(range),
+            MappingOperationKind::File(file) => file.willneed_prefetch_lease(range),
+            MappingOperationKind::Shared(_) | MappingOperationKind::Linear(_) => None,
         }
     }
 

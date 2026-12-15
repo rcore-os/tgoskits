@@ -270,8 +270,9 @@ install(TARGETS mytest RUNTIME DESTINATION usr/bin/starry-test-suit)
 ```
 
 串口/TTY 事务回归由 `qemu/system/test-tty-termios-transaction` 覆盖。它在真实
-`/dev/ttyS0` 上验证配置错误不会发布新 termios，并让普通输出与
-`TCSETSW2`/`TCSETSF2` 并发；同时通过 PTY 验证 `TCSETSF2` 在配置事务完成后清理旧输入。
+`/dev/ttyS0` 上验证配置错误不会发布新 termios，旧式 `TCSETS`、`TCSETSW` 和
+`TCSETSF` 修改回显时保留自定义波特率，并让普通输出与 `TCSETSW2`、`TCSETSF2` 并发。
+测试还通过 PTY 验证 `TCSETSF2` 在配置事务完成后清理旧输入。
 该子目录不放自己的 `qemu-*.toml`，而是由 `qemu/system/qemu-*.toml` 的统一 SMP4 guest
 承载。单独运行四个架构时使用：
 
@@ -286,6 +287,17 @@ cargo xtask starry test qemu --arch loongarch64 -c qemu/system/test-tty-termios-
 `tty-bugfix-bug-raw-terminal-polling`。前者保持 `TCIFLUSH`、`TCOFLUSH`、`TCIOFLUSH`
 以及串口 output flush 的断言，后者保持 raw mode 下 `poll()` 超时的原有成功/失败条件。
 `tty-console-input-burst` 继续作为独立 shell-injection case，不迁入 grouped runner。
+
+`qemu/riscv64-serial-irq` 包含两个独立的 SMP4 场景，分别使用
+`virt,aia=aplic-imsic` 和 `virt,aia=none`。在实际运行时串口上等待用户进程阻塞后，
+宿主逐轮发送短输入和一段超过 FIFO 容量的连续输入。客户机核对收到的字节和
+`/sys/kernel/debug/serial_irq` 的 UART RX 回调计数（串口行的第三列），并通过
+`/proc/interrupts` 确认定时器中断继续推进。
+现有 RISC-V CI 命令自动发现两种场景。可以定向运行：
+
+```bash
+cargo xtask starry test qemu --arch riscv64 -c qemu/riscv64-serial-irq
+```
 
 如果某个 C 子测例只支持部分架构，优先使用 `system/common/starry_arch_filter.cmake`
 生成 skip 二进制。skip 输出要清楚说明目标和原因，并返回 0。

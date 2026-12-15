@@ -35,13 +35,6 @@ case ",${STARRY_GROUPED_C_SUBCASES:-}," in
 esac
 
 case ",${STARRY_GROUPED_C_SUBCASES:-}," in
-    *,madvise-populate,*)
-        apk_add_with_retry linux-headers
-        test -f "$STARRY_STAGING_ROOT/usr/include/linux/mman.h"
-        ;;
-esac
-
-case ",${STARRY_GROUPED_C_SUBCASES:-}," in
     *,alsa-pcm,*)
         IFS= read -r staging_arch < "$STARRY_STAGING_ROOT/etc/apk/arch"
         if [ "$staging_arch" = x86_64 ]; then

@@ -63,15 +63,12 @@ impl Pl011 {
         unsafe { &*self.base.0.as_ptr() }
     }
 
-    pub(super) fn current_baudrate(&self) -> u32 {
+    pub(super) fn current_baudrate(&self) -> Option<core::num::NonZeroU32> {
         let ibrd = self.registers().uartibrd.read(UARTIBRD::BAUD_DIVINT);
         let fbrd = self.registers().uartfbrd.read(UARTFBRD::BAUD_DIVFRAC);
-        let divisor = ibrd * 64 + fbrd;
-        if divisor == 0 {
-            0
-        } else {
-            self.clock_freq * 64 / (16 * divisor)
-        }
+        let divisor = u64::from(ibrd * 64 + fbrd) * 16;
+        let baudrate = (u64::from(self.clock_freq) * 64).checked_div(divisor)?;
+        core::num::NonZeroU32::new(u32::try_from(baudrate).ok()?)
     }
 
     /// 自动检测或确定合理的时钟频率
