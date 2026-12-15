@@ -812,6 +812,16 @@ mod tests {
                 0
             );
 
+            // A second probe can finish before the first device is published.
+            let other_driver: DrmDriver = core::mem::zeroed();
+            let other = drm_dev_alloc(&other_driver, core::ptr::null_mut());
+            assert!(!other.is_null());
+            let primary = (*(*dev).primary).index;
+            let render = (*(*dev).render).index;
+            assert_ne!(primary, (*(*other).primary).index);
+            assert_ne!(render, (*(*other).render).index);
+            drm_dev_put(other);
+
             // Test register
             assert_eq!(drm_dev_register(dev, 0), 0);
             assert!((*dev).registered);
@@ -823,7 +833,7 @@ mod tests {
             drm_dev_exit(idx);
 
             // Test minor acquire/release
-            let minor = drm_minor_acquire(core::ptr::addr_of_mut!(drm_minors_xa), 0);
+            let minor = drm_minor_acquire(core::ptr::addr_of_mut!(drm_minors_xa), primary as u32);
             assert!(!minor.is_null());
             assert_eq!((*minor).dev, dev);
             drm_minor_release(minor);
