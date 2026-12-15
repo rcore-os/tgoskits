@@ -1107,6 +1107,41 @@ mod tests {
     }
 
     #[test]
+    fn virtual_cursor_requires_atomic_opt_in_independently_of_timeline_sync() {
+        crate::test_support::init_runtime();
+        // SAFETY: The driver table stays alive until the file and the device
+        // are released. Each call gets an initialized request and a live file.
+        unsafe {
+            let mut driver: DrmDriver = core::mem::zeroed();
+            driver.driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_SYNCOBJ_TIMELINE;
+            let dev = drm_dev_alloc(&driver, core::ptr::null_mut());
+            let file = drm_file_alloc((*dev).primary);
+            let set = |capability: u32, value| {
+                let mut req = DrmSetClientCap {
+                    capability: capability.into(),
+                    value,
+                };
+                drm_setclientcap(dev, core::ptr::addr_of_mut!(req).cast(), file)
+            };
+            let hotspot = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
+            assert_eq!(set(hotspot, 1), -EOPNOTSUPP);
+            driver.driver_features |= 1 << 9;
+            (*dev).driver_features = driver.driver_features;
+            assert_eq!(set(hotspot, 1), -EINVAL);
+            assert_eq!(set(DRM_CLIENT_CAP_ATOMIC, 1), 0);
+            assert_eq!(set(hotspot, 2), -EINVAL);
+            assert_eq!(set(hotspot, 1), 0);
+            assert!(
+                (*file)
+                    .supports_virtualized_cursor_plane
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            );
+            drm_file_free(file);
+            drm_dev_put(dev);
+        }
+    }
+
+    #[test]
     fn client_name_replacement_validates_before_publishing() {
         crate::test_support::init_runtime();
         // SAFETY: All pointers refer to initialized, uniquely owned test objects.
