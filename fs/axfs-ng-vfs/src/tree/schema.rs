@@ -57,14 +57,6 @@ pub trait SimpleDirOps: Send + Sync + 'static {
     fn is_cacheable_child(&self, _name: &str) -> bool {
         self.is_cacheable()
     }
-
-    /// Combines two directories into one.
-    fn chain<N: SimpleDirOps>(self, other: N) -> ChainedDirOps<Self, N>
-    where
-        Self: Sized,
-    {
-        ChainedDirOps(self, other)
-    }
 }
 
 impl SimpleDirOps for DirSchema {
@@ -143,41 +135,6 @@ impl DirSchema {
 impl Default for DirSchema {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Directory created by [`SimpleDirOps::chain`].
-pub struct ChainedDirOps<A, B>(A, B);
-
-impl<A: SimpleDirOps, B: SimpleDirOps> SimpleDirOps for ChainedDirOps<A, B> {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(self.0.child_names().chain(self.1.child_names()))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        match self.0.lookup_child(name) {
-            Ok(ops) => Ok(ops),
-            Err(VfsError::NotFound) => self.1.lookup_child(name),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
-        self.0.prepare_namespace_lookup(name)?;
-        self.1.prepare_namespace_lookup(name)
-    }
-
-    fn lookup_child_in(&self, access: NamespaceAccess<'_>, name: &str) -> VfsResult<NodeOpsMux> {
-        match self.0.lookup_child_in(access, name) {
-            Err(VfsError::NotFound) => self.1.lookup_child_in(access, name),
-            result => result,
-        }
-    }
-
-    fn is_cacheable(&self) -> bool {
-        // TODO: If one of the ops is not cacheable while the other is, the
-        // behavior is undefined.
-        self.0.is_cacheable() && self.1.is_cacheable()
     }
 }
 

@@ -28,7 +28,7 @@ use ax_std::os::arceos::task::{
     thread::ThreadState,
 };
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, DirEntrySink, DirNodeOps, DirectoryCursor, DirectoryReadState, Filesystem,
+    DeviceId, DirEntry, DirEntrySink, DirNodeOps, DirectoryCursor, Filesystem,
     FilesystemOps, Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeFlags, NodeOps,
     NodePermission, NodeType, Reference, RegularFileOps, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
@@ -111,7 +111,7 @@ fn may_map_id(
 }
 
 fn upgrade_proc_task(task: &WeakUserTaskRef) -> VfsResult<Option<UserTaskRef>> {
-    upgrade_lookup_task(task, None)
+    live_task(task, |_| {})
 }
 
 pub(super) fn require_proc_task(task: &WeakUserTaskRef) -> VfsResult<UserTaskRef> {
@@ -1132,12 +1132,6 @@ pub(super) enum ProcPidRole {
     MemberThread(WeakUserTaskRef),
 }
 
-pub(super) fn keep_proc_lookup_owner<T: 'static>(access: Option<NamespaceAccess<'_>>, owner: T) {
-    if let Some(access) = access {
-        access.defer_drop(owner);
-    }
-}
-
 impl ProcBinding {
     pub(super) fn attach(self, entry: &DirEntry) {
         entry.user_data().insert(self);
@@ -1184,19 +1178,16 @@ impl ProcBinding {
                 Ok(live)
             }
             Self::Task(task) => {
-                let task = upgrade_lookup_task(task, Some(access))?;
-                let live = task.is_some();
-                access.defer_drop(task);
-                Ok(live)
+                Ok(upgrade_lookup_task(task, access)?.is_some())
             }
             Self::Fd(task, number, installation) => {
-                let Some(task) = upgrade_lookup_task(task, Some(access))? else {
+                let Some(task) = upgrade_lookup_task(task, access)? else {
                     return Ok(false);
                 };
                 let table = task.as_thread().clone_scope_item(&FD_TABLE);
                 let file = table.pin_proc_descriptor(*number, installation);
                 let current = file.is_some();
-                access.defer_drop((task, table, file));
+                access.defer_drop((table, file));
                 Ok(current)
             }
         }
@@ -1205,16 +1196,26 @@ impl ProcBinding {
 
 fn upgrade_lookup_task(
     task: &WeakUserTaskRef,
-    access: Option<NamespaceAccess<'_>>,
+    access: NamespaceAccess<'_>,
+) -> VfsResult<Option<UserTaskRef>> {
+    live_task(task, |owner| access.defer_drop(owner.clone()))
+}
+
+fn live_task(
+    task: &WeakUserTaskRef,
+    retain: impl FnOnce(&UserTaskRef),
 ) -> VfsResult<Option<UserTaskRef>> {
     let task = (*task).upgrade().map_err(|_| VfsError::BadState)?;
-    keep_proc_lookup_owner(access, task.clone());
+    // Even an expired binding can own the last reference during validation.
+    if let Some(owner) = &task {
+        retain(owner);
+    }
     Ok(task.filter(|task| task.as_thread().pid_identity().live_task().as_ref() == Some(task)))
 }
 
 pub(super) fn require_lookup_task(
     task: &WeakUserTaskRef,
-    access: Option<NamespaceAccess<'_>>,
+    access: NamespaceAccess<'_>,
 ) -> VfsResult<UserTaskRef> {
     upgrade_lookup_task(task, access)?.ok_or(VfsError::NotFound)
 }
@@ -1233,7 +1234,7 @@ trait ProcDirOps: Send + Sync + 'static {
         &self,
         name: &str,
         reference: Reference,
-        access: Option<NamespaceAccess<'_>>,
+        access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry>;
 
     fn child_binding(&self, _name: &str) -> Option<ProcBinding> {
@@ -1259,7 +1260,7 @@ impl<C: ProcDirOps> ProcDirectory<C> {
     fn lookup_binding(
         &self,
         name: &str,
-        access: Option<NamespaceAccess<'_>>,
+        access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         let entry = self
             .ops
@@ -1315,7 +1316,7 @@ impl<C: ProcDirOps> DirNodeOps for ProcDirectory<C> {
 
     fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         access.check_domain(self.filesystem().domain())?;
-        self.lookup_binding(key.as_str(), Some(access))
+        self.lookup_binding(key.as_str(), access)
     }
 
     fn revalidate_child_in(
@@ -1345,21 +1346,6 @@ impl<C: ProcDirOps> DirNodeOps for ProcDirectory<C> {
 
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         read_dir_batched(&self.this, &*self.ops, cursor, sink)
-    }
-
-    fn open_directory_read_state(&self) -> VfsResult<Box<dyn DirectoryReadState>> {
-        // A cursor is a name's numeric slot, not its index in a snapshot.
-        // No snapshot or task reference is retained across reads or seeks.
-        Ok(Box::new(()))
-    }
-
-    fn read_dir_with_state(
-        &self,
-        _state: &mut dyn DirectoryReadState,
-        cursor: DirectoryCursor,
-        sink: &mut dyn DirEntrySink,
-    ) -> VfsResult<usize> {
-        self.read_dir(cursor, sink)
     }
 
     fn directory_end_cursor(&self) -> VfsResult<DirectoryCursor> {
@@ -1553,10 +1539,10 @@ impl ProcDirOps for ProcessTaskDir {
         &self,
         name: &str,
         reference: Reference,
-        access: Option<NamespaceAccess<'_>>,
+        access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         let process = self.process.upgrade().ok_or(VfsError::NotFound)?;
-        keep_proc_lookup_owner(access, process.clone());
+        access.defer_drop(process.clone());
         let number = PidNumber::try_from(parse_number(name)?).map_err(|_| VfsError::NotFound)?;
         let identity = self
             .view
@@ -1566,7 +1552,7 @@ impl ProcDirOps for ProcessTaskDir {
             return Err(VfsError::NotFound);
         }
         let task = identity.live_task().ok_or(VfsError::NotFound)?;
-        keep_proc_lookup_owner(access, task.clone());
+        access.defer_drop(task.clone());
         if !Arc::ptr_eq(&task.as_thread().proc_data.proc, &process) {
             return Err(VfsError::NotFound);
         }
@@ -1886,7 +1872,7 @@ impl ProcDirOps for ThreadFdDir {
         &self,
         name: &str,
         reference: Reference,
-        access: Option<NamespaceAccess<'_>>,
+        access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         magic_fd_entry(
             self.fs.clone(),
@@ -1921,7 +1907,7 @@ impl ProcDirOps for ThreadFdInfoDir {
         &self,
         name: &str,
         reference: Reference,
-        access: Option<NamespaceAccess<'_>>,
+        access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         let fs = self.fs.clone();
         let task = require_lookup_task(&self.task, access)?;
@@ -1932,7 +1918,7 @@ impl ProcDirOps for ThreadFdInfoDir {
         // inheriting the previous installation's identity.
         let (file, slot) = fd_table.proc_descriptor(fd).ok_or(VfsError::NotFound)?;
         let pidfd = file.downcast_ref::<PidFd>().map(PidFd::identity);
-        keep_proc_lookup_owner(access, (file, fd_table));
+        access.defer_drop((file, fd_table));
         let identity_kind = ProcInodeKind::FdInfoSlot(self.kind, fd);
         let (ino, meta_node) = self.inodes.node(
             &fs,
@@ -2017,7 +2003,7 @@ impl ProcDirOps for NsDir {
         &self,
         name: &str,
         reference: Reference,
-        access: Option<NamespaceAccess<'_>>,
+        access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         let kind = name
             .parse::<NamespaceEntry>()
@@ -2413,7 +2399,7 @@ impl ProcDirOps for ThreadDir {
         &self,
         name: &str,
         reference: Reference,
-        access: Option<NamespaceAccess<'_>>,
+        access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         let fs = self.fs.clone();
         if matches!(self.kind, ThreadDirectoryKind::Process) && name == TASK_ENTRY {
@@ -2421,7 +2407,7 @@ impl ProcDirOps for ThreadDir {
             let pid = process.identity();
             let task = pid.live_task();
             let owner = proc_directory_owner(task.as_ref(), &process);
-            keep_proc_lookup_owner(access, (process, task));
+            access.defer_drop((process, task));
             let identity = self.inodes.node(
                 &fs,
                 &pid,
@@ -2923,7 +2909,7 @@ impl ProcDirOps for ProcRootDir {
         &self,
         name: &str,
         reference: Reference,
-        access: Option<NamespaceAccess<'_>>,
+        access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         match self.static_nodes.lookup_child(name) {
             Ok(ops) => return Ok(make_entry(ops, reference)),
@@ -2937,7 +2923,7 @@ impl ProcDirOps for ProcRootDir {
             .resolve_identity(number)
             .map_err(|_| VfsError::NotFound)?;
         let task = identity.live_task();
-        keep_proc_lookup_owner(access, task.clone());
+        access.defer_drop(task.clone());
         let (process, kind, role) = if identity.has_role::<Tgid>() {
             (
                 identity.public_process().map_err(|_| VfsError::NotFound)?,
@@ -2954,7 +2940,7 @@ impl ProcDirOps for ProcRootDir {
         } else {
             return Err(VfsError::NotFound);
         };
-        keep_proc_lookup_owner(access, process.clone());
+        access.defer_drop(process.clone());
         let entry = thread_directory(
             self.fs.clone(),
             self.inodes.clone(),
@@ -3680,7 +3666,7 @@ mod tests {
             &self,
             name: &str,
             reference: Reference,
-            _access: Option<NamespaceAccess<'_>>,
+            _access: NamespaceAccess<'_>,
         ) -> VfsResult<DirEntry> {
             let index: usize = name.parse().map_err(|_| VfsError::NotFound)?;
             if index >= self.children {

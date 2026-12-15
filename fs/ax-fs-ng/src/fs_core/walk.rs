@@ -114,7 +114,6 @@ pub struct PreparedPath<T = Infallible> {
     pub flags: ResolveFlags,
     pub epoch: u64,
     pub target: WalkTarget<T>,
-    pub searched: Vec<Location>,
 }
 
 impl<T> PreparedPath<T> {
@@ -174,7 +173,6 @@ pub(super) struct PathWalk<'ctx, 'a, 'trace, T = Infallible> {
     resolver: &'a mut dyn LinkResolver<T>,
     pub(super) observer: SearchObserver<'a, 'trace>,
     pub(super) followed: usize,
-    searched: Vec<Location>,
 }
 
 impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
@@ -193,7 +191,6 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             resolver,
             observer,
             followed: 0,
-            searched: Vec::new(),
         })
     }
 
@@ -227,12 +224,6 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         if self.scoped() && !self.contained(loc) {
             return Err(VfsError::CrossesDevices);
         }
-        Ok(())
-    }
-
-    fn search(&mut self, directory: &Location) -> VfsResult<()> {
-        self.observer.search(directory)?;
-        self.searched.push(directory.clone());
         Ok(())
     }
 
@@ -290,7 +281,6 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             self.root().validate_namespace_origin_in(read.access())?;
             read.epoch()
         };
-        self.searched.clear();
         let mut tail = WalkTail::initial(intent.follow_final && !intent.exclusive);
         if intent.require_directory {
             tail.required = DirectoryRequirement::Directory;
@@ -317,7 +307,6 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             flags: self.flags,
             epoch,
             target,
-            searched: core::mem::take(&mut self.searched),
         })
     }
 
@@ -332,7 +321,6 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         // are stacked; a chain of terminal links replaces the active segment.
         let mut suffixes = Vec::new();
         'walk: loop {
-            let mut jumped = false;
             while segment.offset < segment.text.len() {
                 let offset = segment.offset;
                 let mut components = Path::new(&segment.text[offset..]).components();
@@ -355,7 +343,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         location = root.clone();
                     }
                     Component::ParentDir => {
-                        self.search(&location)?;
+                        self.observer.search(&location)?;
                         let domain = location.mountpoint().domain().clone();
                         let read = domain.read_if_epoch(epoch)?;
                         let parent = if FsContext::at_lookup_root(&location, self.root()) {
@@ -374,7 +362,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     Component::Normal(name) => {
                         // Policy and resolver hooks may enter OS business state.
                         // Neither is called while a namespace guard is held.
-                        self.search(&location)?;
+                        self.observer.search(&location)?;
                         let final_component = components.next().is_none();
                         let terminal_component = final_component && segment.tail.terminal;
                         let domain = location.mountpoint().domain().clone();
@@ -429,7 +417,10 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                     }
                                     location = target;
                                     if final_component {
-                                        jumped = true;
+                                        if segment.tail.required == DirectoryRequirement::Directory
+                                        {
+                                            segment.tail.required = DirectoryRequirement::Search;
+                                        }
                                         break;
                                     }
                                 }
@@ -446,10 +437,10 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     }
                 }
             }
-            match (segment.tail.required, jumped) {
-                (DirectoryRequirement::None, _) => {}
-                (DirectoryRequirement::Directory, false) => location.check_is_dir()?,
-                _ => self.search(&location)?,
+            match segment.tail.required {
+                DirectoryRequirement::None => {}
+                DirectoryRequirement::Directory => location.check_is_dir()?,
+                DirectoryRequirement::Search => self.observer.search(&location)?,
             }
             self.check_containment(&location)?;
             match suffixes.pop() {
@@ -562,7 +553,6 @@ impl PathWalk<'_, '_, '_> {
             flags: self.flags,
             epoch,
             target,
-            searched: core::mem::take(&mut self.searched),
         };
         {
             let read = domain.read_if_epoch(epoch)?;

@@ -17,7 +17,7 @@ use super::{
     SimpleFs,
     proc::{
         ProcBinding, ProcInodeKind, ProcInodes, ProcNode, ThreadDirectoryKind, ThreadEntry,
-        keep_proc_lookup_owner, require_lookup_task, require_proc_task,
+        require_lookup_task, require_proc_task,
     },
     static_dir::mode,
 };
@@ -75,7 +75,7 @@ pub(super) fn magic_entry(
     weak: WeakUserTaskRef,
     kind: MagicKind,
     reference: Reference,
-    access: Option<NamespaceAccess<'_>>,
+    access: NamespaceAccess<'_>,
 ) -> VfsResult<DirEntry> {
     let task = require_lookup_task(&weak, access)?;
     let thread = task.as_thread();
@@ -107,7 +107,7 @@ pub(super) fn magic_fd_entry(
     kind: ThreadDirectoryKind,
     fd: usize,
     reference: Reference,
-    access: Option<NamespaceAccess<'_>>,
+    access: NamespaceAccess<'_>,
 ) -> VfsResult<DirEntry> {
     let task = require_lookup_task(&weak, access)?;
     let thread = task.as_thread();
@@ -115,7 +115,7 @@ pub(super) fn magic_fd_entry(
     let table = thread.clone_scope_item(&FD_TABLE);
     let (file, slot) = table.proc_descriptor(fd).ok_or(VfsError::NotFound)?;
     let flags = file.open_flags();
-    keep_proc_lookup_owner(access, (file, table));
+    access.defer_drop((file, table));
     let bits = if flags & O_PATH != 0 {
         0
     } else {

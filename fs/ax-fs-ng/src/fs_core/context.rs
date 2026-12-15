@@ -597,41 +597,6 @@ impl FsContext {
         self.resolve_traced(path.as_ref(), false, None)
     }
 
-    /// Resolves a path's parent and records every directory searched during traversal.
-    pub fn resolve_parent_with_search<'a>(
-        &self,
-        path: &'a Path,
-    ) -> VfsResult<(Location, Cow<'a, str>, Vec<Location>)> {
-        self.resolve_parent_with_search_checked(path, |_| Ok(()))
-    }
-
-    /// Resolves a path's parent while checking each directory immediately
-    /// before it is searched. The trace can also enforce a dirfd boundary.
-    pub fn resolve_parent_with_search_checked<'a>(
-        &self,
-        path: &'a Path,
-        check_search: impl Fn(&Location) -> VfsResult<()>,
-    ) -> VfsResult<(Location, Cow<'a, str>, Vec<Location>)> {
-        if path.as_str().is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        let mut trace = Vec::new();
-        let mut custom = self.link_resolver.map(|make| make());
-        let mut default = DefaultLinkResolver;
-        let resolver = custom.as_deref_mut().unwrap_or(&mut default);
-        let observer = SearchObserver {
-            check: Some(&check_search),
-            trace: Some(&mut trace),
-        };
-        let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, observer)?;
-        let (dir, name) = Self::walk_parent(path, &mut walk)?;
-        if name.is_some() {
-            walk.observer.search(&dir)?;
-        }
-        let (parent, name) = self.named_parent(dir, name, false)?;
-        Ok((parent, name, trace))
-    }
-
     /// Resolves and records the searched directories, checking each before lookup.
     pub fn resolve_with_search_checked(
         &self,
