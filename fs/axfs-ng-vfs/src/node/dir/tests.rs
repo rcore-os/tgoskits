@@ -224,12 +224,19 @@ fn shared_native_slot_revalidation_retires_only_the_old_view_binding() {
     let right = view();
     let left_old = left.lookup_no_follow("slot").unwrap().entry().downgrade();
     let right_old = right.lookup_no_follow("slot").unwrap();
+    // The root is stable, but a resident native slot still needs its owner.
+    let epoch = domain.stable_epoch();
+    assert!(right.has_stable_origin(&domain, epoch));
+    assert!(!right_old.has_stable_origin(&domain, epoch));
+    assert!(right.lookup_cached_at("slot", epoch).is_none());
     right.entry().as_dir().unwrap().clear_cached_entries();
     assert!(right.lookup_no_follow("slot").unwrap().ptr_eq(&right_old));
 
     // Model a native writer acting through another view of the same slot.
     {
         let _txn = domain.write_namespace();
+        assert!(!right.has_stable_origin(&domain, epoch));
+        assert!(!right.has_stable_origin(&domain, domain.namespace_epoch()));
         let removed = native.lock().take();
         assert!(Arc::ptr_eq(&removed.unwrap(), &initial));
     }
