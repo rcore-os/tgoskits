@@ -1,5 +1,6 @@
 //! Sync object ABI for one open DRM session.
 
+mod file;
 use alloc::{sync::Arc, vec::Vec};
 
 use drm_kapi::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
@@ -14,12 +15,12 @@ use kdrm_core::{
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
-        DRM_IOCTL_SYNCOBJ_QUERY, DRM_IOCTL_SYNCOBJ_RESET, DRM_IOCTL_SYNCOBJ_SIGNAL,
-        DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
-        DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT, DRM_SYNCOBJ_CREATE_SIGNALED,
-        DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE,
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+        DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY,
+        DRM_IOCTL_SYNCOBJ_RESET, DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
+        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT,
+        DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     },
     uapi_drm_types::{
         DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy, DrmSyncobjEventfd,
@@ -183,6 +184,8 @@ pub(super) unsafe fn handle(
     let required = match cmd {
         DRM_IOCTL_SYNCOBJ_CREATE
         | DRM_IOCTL_SYNCOBJ_DESTROY
+        | DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD
+        | DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE
         | DRM_IOCTL_SYNCOBJ_WAIT
         | DRM_IOCTL_SYNCOBJ_RESET
         | DRM_IOCTL_SYNCOBJ_SIGNAL => DRIVER_SYNCOBJ,
@@ -210,6 +213,8 @@ pub(super) unsafe fn handle(
             // SAFETY: dispatch retains the file through removal.
             unsafe { destroy_syncobj_handle(file, args.handle) }
         }
+        DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => session.export(record(payload)?),
+        DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => session.import(record(payload)?),
         DRM_IOCTL_SYNCOBJ_EVENTFD => session.eventfd(record(payload)?),
         DRM_IOCTL_SYNCOBJ_QUERY => session.query(record(payload)?),
         DRM_IOCTL_SYNCOBJ_RESET | DRM_IOCTL_SYNCOBJ_SIGNAL => {

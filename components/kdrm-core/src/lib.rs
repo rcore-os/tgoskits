@@ -107,4 +107,6 @@ pub use drm_drv_types::DrmDriver;
 pub use drm_file_types::DrmFile;
 
 #[cfg(test)]
+mod test_file_ops;
+#[cfg(test)]
 mod test_support;

@@ -674,8 +674,8 @@ mod tests {
 
     #[test]
     fn file_refs_attachments_mapping_and_cpu_access_follow_exporter_ops() {
-        let _serial = crate::drm_syncobj_upstream::test_file_ops::serial();
-        crate::drm_syncobj_upstream::test_file_ops::install();
+        let _serial = crate::test_file_ops::serial();
+        crate::test_file_ops::install();
         RELEASES.store(0, Ordering::SeqCst);
         ATTACHES.store(0, Ordering::SeqCst);
         DETACHES.store(0, Ordering::SeqCst);
@@ -733,7 +733,7 @@ mod tests {
 
         // SAFETY: getting second reference to test fd cleanup.
         let outstanding = unsafe { dma_buf_get(fd) };
-        crate::drm_syncobj_upstream::test_file_ops::close_fd(fd);
+        crate::test_file_ops::close_fd(fd);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
         // SAFETY: final put triggers release.
         unsafe { dma_buf_put(outstanding) };
@@ -742,8 +742,8 @@ mod tests {
 
     #[test]
     fn export_rejects_incomplete_ops_and_get_rejects_other_file_types() {
-        let _serial = crate::drm_syncobj_upstream::test_file_ops::serial();
-        crate::drm_syncobj_upstream::test_file_ops::install();
+        let _serial = crate::test_file_ops::serial();
+        crate::test_file_ops::install();
         let bad_ops = DmaBufOps {
             attach: Some(attach),
             detach: Some(detach),
@@ -772,7 +772,7 @@ mod tests {
         assert!(is_err(err));
         assert_eq!(drm_kapi::config::ptr_err(err), -EINVAL);
 
-        let fd = crate::drm_syncobj_upstream::test_file_ops::install_plain_file();
+        let fd = crate::test_file_ops::install_plain_file();
         // SAFETY: testing get on non-DMA-BUF file.
         let err = unsafe { dma_buf_get(fd) };
         assert!(is_err(err));
@@ -785,6 +785,6 @@ mod tests {
         assert_eq!(unsafe { drm_dma_buf_from_file(file) }, None);
         // SAFETY: dropping plain file reference.
         unsafe { fput_file(file) };
-        crate::drm_syncobj_upstream::test_file_ops::close_fd(fd);
+        crate::test_file_ops::close_fd(fd);
     }
 }

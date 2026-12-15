@@ -39,7 +39,6 @@ use kdrm_core::{
         drm_mode_createblob_ioctl, drm_mode_destroyblob_ioctl, drm_mode_getblob_ioctl,
         drm_mode_getproperty_ioctl,
     },
-    drm_syncobj_upstream::{drm_syncobj_fd_to_handle_ioctl, drm_syncobj_handle_to_fd_ioctl},
     drm_vblank_upstream::{
         drm_crtc_get_sequence_ioctl, drm_crtc_queue_sequence_ioctl, drm_wait_vblank_ioctl,
     },
@@ -233,16 +232,8 @@ const REQUESTS: &[Request] = &[
         drm_mode_destroyblob_ioctl,
         0,
     ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
-        drm_syncobj_handle_to_fd_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
-        drm_syncobj_fd_to_handle_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
+    syncobj(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD),
+    syncobj(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE),
     syncobj(DRM_IOCTL_SYNCOBJ_TRANSFER),
     syncobj(DRM_IOCTL_SYNCOBJ_WAIT),
     syncobj(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT),

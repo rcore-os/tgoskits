@@ -761,7 +761,7 @@ mod tests {
             drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_lookup,
             drm_gem_object_put, drm_gem_private_object_init,
         },
-        drm_syncobj_upstream::test_file_ops,
+        test_file_ops,
     };
 
     #[test]

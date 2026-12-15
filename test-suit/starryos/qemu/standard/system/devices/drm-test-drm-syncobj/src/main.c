@@ -381,14 +381,24 @@ int main(void)
         CHECK_RET(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
                         &export_handle), 0, "HANDLE_TO_FD exports syncobj ref");
         int syncobj_fd = export_handle.fd;
+        CHECK_RET(fcntl(syncobj_fd, F_GETFD), FD_CLOEXEC,
+                  "syncobj export sets close-on-exec");
         destroy_syncobj(drm_fd, (uint32_t)binary);
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
+                        &export_handle), EINVAL, "cannot export a destroyed handle");
 
         struct drm_syncobj_handle import_handle = {
-            .fd = syncobj_fd,
+            .fd = drm_fd,
         };
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+                        &import_handle), EINVAL, "cannot import a DRM device as a syncobj");
+        import_handle.fd = syncobj_fd;
         CHECK_RET(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
                         &import_handle), 0, "FD_TO_HANDLE imports retained syncobj");
         CHECK_RET(close(syncobj_fd), 0, "close exported syncobj fd");
+
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+                        &import_handle), EINVAL, "cannot import a closed syncobj fd");
 
         if (import_handle.handle) {
             uint32_t handle = import_handle.handle;

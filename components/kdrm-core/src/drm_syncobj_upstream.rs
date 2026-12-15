@@ -16,7 +16,7 @@ use core::{
 };
 
 use drm_kapi::{
-    anon_file::{File, FileOperations, fput, fput_file},
+    anon_file::fput,
     config::{EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
     dma_fence::{
         dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
@@ -25,7 +25,7 @@ use drm_kapi::{
     },
     dma_fence_array::dma_fence_array_create_owned,
     dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
-    kernel_services::{anon_inode_getfile, fget, reserve_fd},
+    kernel_services::reserve_fd,
     memory::{kfree, kmalloc},
     sync_file::{sync_file_create, sync_file_get_fence},
     types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead, WaitQueueEntry, WaitQueueHead},
@@ -34,162 +34,14 @@ use drm_kapi::{
 
 use crate::{
     drm_crtc_upstream::DmaFenceOps,
-    drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
-    drm_ioctl_upstream::DRIVER_SYNCOBJ,
     uapi_drm_consts::{
-        DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
-        DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE,
         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     },
-    uapi_drm_types::DrmSyncobjHandle,
 };
 const WAIT_FOR_SUBMIT_TIMEOUT_JIFFIES: u64 = 5000;
 const O_CLOEXEC: c_int = 0x80000;
-
-/// Shared hosted file-descriptor provider for DRM crate tests. The LinuxKPI
-/// provider is install-once, so all tests in this crate must use the same
-/// table rather than registering independent mocks.
-#[cfg(test)]
-pub(crate) mod test_file_ops {
-    use alloc::vec::Vec;
-    use core::{
-        ffi::{c_char, c_int, c_void},
-        ptr,
-        sync::atomic::{AtomicI32, AtomicUsize, Ordering},
-    };
-
-    use drm_kapi::{
-        anon_file::{File, FileOperations, fput_file, get_file_file, new_file},
-        config::{err_ptr, is_err},
-        kernel_services::{FileOps, install_file_ops},
-    };
-    use spin::{Mutex, MutexGuard};
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    static FD_TABLE: Mutex<Vec<(c_int, usize)>> = Mutex::new(Vec::new());
-    static NEXT_FD: AtomicI32 = AtomicI32::new(10);
-    static NEXT_FD_ERROR: AtomicI32 = AtomicI32::new(0);
-    static ANON_INODE_ERROR: AtomicI32 = AtomicI32::new(0);
-    static PUT_UNUSED_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-    static PLAIN_FILE_OPS: FileOperations = FileOperations::empty();
-
-    /// Mock implementation of Linux `anon_inode_getfile()` for hosted DRM tests.
-    ///
-    /// # Safety
-    /// - `name` must be null or point to a valid null-terminated C string.
-    /// - `fops` must point to a live `FileOperations` structure outliving the returned file.
-    /// - `private_data` must be a valid pointer or cookie for the file instance.
-    unsafe extern "C" fn anon_inode_getfile(
-        name: *const c_char,
-        fops: *const c_void,
-        private_data: *mut c_void,
-        flags: c_int,
-    ) -> *mut File {
-        let error = ANON_INODE_ERROR.swap(0, Ordering::SeqCst);
-        if error != 0 {
-            return err_ptr::<File>(error);
-        }
-        // SAFETY: The test provider receives the same lifetime contract as the driver.
-        unsafe { new_file(name, fops, private_data, flags) }
-    }
-
-    struct TestFd(c_int);
-
-    impl Drop for TestFd {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                PUT_UNUSED_COUNT.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    impl drm_kapi::kernel_services::ReservedFd for TestFd {
-        fn fd(&self) -> c_int {
-            self.0
-        }
-
-        unsafe fn install(mut self: alloc::boxed::Box<Self>, file: *mut File) {
-            FD_TABLE.lock().push((self.0, file as usize));
-            self.0 = -1;
-        }
-    }
-
-    /// # Safety
-    /// Callable via C ABI function pointer. If `fd` is present in `FD_TABLE`, its stored pointer must remain a valid `File`.
-    unsafe extern "C" fn fget(fd: c_int) -> *mut File {
-        let table = FD_TABLE.lock();
-        match table.iter().find(|(entry, _)| *entry == fd) {
-            // SAFETY: `*file` was installed into FD_TABLE as a live `File` pointer; get_file_file increments its reference count.
-            Some((_, file)) => unsafe { get_file_file(*file as *mut File) },
-            None => ptr::null_mut(),
-        }
-    }
-
-    static TEST_FILE_OPS: FileOps = FileOps {
-        anon_inode_getfile,
-        reserve: |_| {
-            let error = NEXT_FD_ERROR.swap(0, Ordering::SeqCst);
-            if error != 0 {
-                return Err(error);
-            }
-            Ok(alloc::boxed::Box::new(TestFd(
-                NEXT_FD.fetch_add(1, Ordering::SeqCst),
-            )))
-        },
-        fget,
-    };
-
-    pub(crate) fn install() {
-        install_file_ops(&TEST_FILE_OPS)
-            .expect("DRM tests must share one LinuxKPI file-ops provider");
-    }
-
-    pub(crate) fn serial() -> MutexGuard<'static, ()> {
-        TEST_LOCK.lock()
-    }
-
-    pub(crate) fn fail_next_fd(error: c_int) {
-        NEXT_FD_ERROR.store(error, Ordering::SeqCst);
-    }
-
-    pub(crate) fn fail_next_anon_inode(error: c_int) {
-        ANON_INODE_ERROR.store(error, Ordering::SeqCst);
-    }
-
-    pub(crate) fn put_unused_count() -> usize {
-        PUT_UNUSED_COUNT.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn install_plain_file() -> c_int {
-        let slot = drm_kapi::kernel_services::reserve_fd(0).unwrap();
-        let fd = slot.fd();
-        // SAFETY: The operations table is static and needs no payload.
-        let file = unsafe {
-            new_file(
-                c"plain-test-file".as_ptr(),
-                ptr::addr_of!(PLAIN_FILE_OPS).cast(),
-                ptr::null_mut(),
-                0,
-            )
-        };
-        assert!(!file.is_null() && !is_err(file));
-        // SAFETY: Transfer the newly allocated file into the reserved slot.
-        unsafe { slot.install(file) };
-        fd
-    }
-
-    pub(crate) fn close_fd(fd: c_int) {
-        let mut table = FD_TABLE.lock();
-        if let Some(index) = table.iter().position(|(entry, _)| *entry == fd) {
-            let (_, file) = table.remove(index);
-            // SAFETY: `file` was stored in FD_TABLE with an owned reference; fput_file releases that reference.
-            unsafe { fput_file(file as *mut File) };
-        }
-    }
-}
 
 /// An owned reference to the Linux `dma_fence` ABI.
 struct FenceRef(*mut DmaFence);
@@ -962,53 +814,9 @@ pub unsafe fn lookup_syncobj(file: *mut DrmFile, handle: u32) -> Result<Arc<DrmS
         .ok_or(-ENOENT)
 }
 
-/// Linux `drm_syncobj_file_fops`: the identity of syncobj descriptors. Its only
-/// operation drops the reference the descriptor holds on the syncobj.
-pub static DRM_SYNCOBJ_FILE_FOPS: FileOperations = FileOperations {
-    release: Some(drm_syncobj_file_release),
-    ..FileOperations::empty()
-};
-
-/// Linux `drm_syncobj_file_release()`.
-///
-/// # Safety
-/// `file` must point to a live `File` whose `_private_data` holds an owned reference to a `DrmSyncobj`.
-unsafe extern "C" fn drm_syncobj_file_release(file: *mut File) -> c_int {
-    // SAFETY: The descriptor owns exactly one Arc transferred on export.
-    let raw = unsafe { (*file)._private_data }.cast::<DrmSyncobj>();
-    // SAFETY: This final file release consumes the descriptor's reference.
-    unsafe { drop(Arc::from_raw(raw)) };
-    0
-}
-
-/// Linux `drm_syncobj_get_fd()`: a new descriptor that holds its own reference
-/// to `syncobj`. Returns the descriptor or a negative errno.
-fn drm_syncobj_get_fd(syncobj: Arc<DrmSyncobj>) -> Result<c_int, c_int> {
-    let slot = reserve_fd(O_CLOEXEC)?;
-    let fd = slot.fd();
-    // SAFETY: `anon_inode_getfile` creates an anonymous file with `DRM_SYNCOBJ_FILE_FOPS` and `syncobj` private data.
-    let file = unsafe {
-        anon_inode_getfile(
-            c"syncobj_file".as_ptr(),
-            ptr::addr_of!(DRM_SYNCOBJ_FILE_FOPS).cast(),
-            Arc::as_ptr(&syncobj).cast_mut().cast(),
-            0,
-        )
-    };
-    if drm_kapi::config::is_err(file) {
-        let error = drm_kapi::config::ptr_err(file);
-        return Err(error);
-    }
-    // The unpublished file now owns this reference until its release hook.
-    let _ = Arc::into_raw(syncobj);
-    // SAFETY: `fd` and `file` are valid uninstalled descriptor and file pointers.
-    unsafe { slot.install(file) };
-    Ok(fd)
-}
-
 /// # Safety
 /// `file` must be a live open session retained throughout the insertion.
-unsafe fn insert_syncobj(file: *mut DrmFile, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
+pub unsafe fn insert_syncobj(file: *mut DrmFile, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
     // SAFETY: The caller pins the session; the table retains the published object.
     unsafe { (*file).syncobj_handles.as_ref() }
         .ok_or(-EOPNOTSUPP)?
@@ -1413,169 +1221,43 @@ fn syncobj_wait_ready(
     Ok(false)
 }
 
-/// Return whether the given DRM driver feature flag is set for `dev`.
+/// Export the submitted fence, reserving the fd before looking up the handle.
 ///
 /// # Safety
-/// `dev` must be null or point to a live `DrmDevice`.
-#[inline]
-unsafe fn feature(dev: *mut DrmDevice, flag: u32) -> bool {
-    // SAFETY: `dev` is confirmed non-null and caller guarantees it points to a live DrmDevice.
-    !dev.is_null() && unsafe { (*dev).driver_features & flag != 0 }
-}
-
-/// Linux `drm_syncobj_handle_to_fd_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned, readable and writable `DrmSyncobjHandle` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_handle_to_fd_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjHandle buffer.
-    let args = unsafe { &mut *data.cast::<DrmSyncobjHandle>() };
-    let flags =
-        DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE | DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE;
-    if args.pad != 0 || args.flags & !flags != 0 {
-        return -EINVAL;
-    }
-    let point = if args.flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE != 0 {
-        args.point
-    } else {
-        0
-    };
-    if args.flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE == 0 {
-        if args.point != 0 {
-            return -EINVAL;
-        }
-        // SAFETY: `file` is a valid DrmFile pointer.
-        let Ok(syncobj) = (unsafe { lookup_syncobj(file, args.handle) }) else {
-            return -EINVAL;
-        };
-        let ret = drm_syncobj_get_fd(syncobj);
-        return match ret {
-            Ok(fd) => {
-                args.fd = fd;
-                0
-            }
-            Err(error) => error,
-        };
-    }
-
-    // Linux drm_syncobj_export_sync_file(): reserve the descriptor first.
-    let slot = match reserve_fd(O_CLOEXEC) {
-        Ok(slot) => slot,
-        Err(error) => return error,
-    };
-    // SAFETY: The ioctl retains this session while the handle is resolved.
-    let fence = match unsafe { lookup_syncobj(file, args.handle) }
-        .and_then(|object| object.submitted_fence(point, false))
-    {
-        Ok(fence) => fence,
-        Err(error) => return error,
-    };
-    // SAFETY: The local reference pins the fence during sync-file creation.
+/// The caller retains the open DRM session throughout the lookup.
+pub unsafe fn export_sync_file(file: *mut DrmFile, handle: u32, point: u64) -> Result<c_int, i32> {
+    let slot = reserve_fd(O_CLOEXEC)?;
+    // SAFETY: The session remains live while acquiring an owned fence.
+    let fence = unsafe { lookup_syncobj(file, handle) }?.submitted_fence(point, false)?;
+    // SAFETY: The local reference pins the fence through creation.
     let sync_file = unsafe { sync_file_create(fence.0) };
     if sync_file.is_null() {
-        return -EINVAL;
+        return Err(-EINVAL);
     }
-    // SAFETY: `sync_file` is the live sync_file `sync_file_create` returned.
-    args.fd = slot.fd();
+    let fd = slot.fd();
+    // SAFETY: Installation consumes the newly created file reference.
     unsafe { slot.install((*sync_file).file) };
-    0
+    Ok(fd)
 }
 
-/// Linux `drm_syncobj_fd_to_handle_ioctl()`.
-#[unsafe(no_mangle)]
+/// Import a sync-file fence into an existing object.
+///
 /// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned, readable and writable `DrmSyncobjHandle` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_fd_to_handle_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
+/// The caller retains the open DRM session throughout the lookup.
+pub unsafe fn import_sync_file(
     file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjHandle buffer.
-    let args = unsafe { &mut *data.cast::<DrmSyncobjHandle>() };
-    let flags =
-        DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE | DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE;
-    if args.pad != 0 || args.flags & !flags != 0 {
-        return -EINVAL;
-    }
-    if args.flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE == 0 {
-        if args.point != 0 {
-            return -EINVAL;
-        }
-        // Linux drm_syncobj_fd_to_handle(): the descriptor must be a syncobj file.
-        // SAFETY: `fget` retrieves the file pointer corresponding to `args.fd` safely.
-        let linux_file = unsafe { fget(args.fd) }.cast::<File>();
-        if linux_file.is_null() {
-            return -EINVAL;
-        }
-        if !ptr::eq(
-            // SAFETY: `linux_file` is confirmed non-null; reading its file_operations pointer.
-            unsafe { (*linux_file).f_op },
-            ptr::addr_of!(DRM_SYNCOBJ_FILE_FOPS),
-        ) {
-            // SAFETY: releasing the file reference obtained from fget.
-            unsafe { fput_file(linux_file) };
-            return -EINVAL;
-        }
-        // The handle table takes its own reference; the fd reference is dropped below.
-        // SAFETY: `linux_file` is confirmed to use `DRM_SYNCOBJ_FILE_FOPS`, so `_private_data` holds a valid `DrmSyncobj` pointer.
-        let syncobj = unsafe { (*linux_file)._private_data }.cast::<DrmSyncobj>();
-        // SAFETY: acquiring a new strong reference for the imported handle.
-        unsafe { Arc::increment_strong_count(syncobj) };
-        // SAFETY: releasing the file reference from fget.
-        unsafe { fput_file(linux_file) };
-        // SAFETY: the reference taken above is the one `Arc::from_raw` consumes.
-        let syncobj = unsafe { Arc::from_raw(syncobj) };
-        // SAFETY: The ioctl pins the open session through handle publication.
-        return match unsafe { insert_syncobj(file, syncobj) } {
-            Ok(handle) => {
-                args.handle = handle;
-                0
-            }
-            Err(error) => error,
-        };
-    }
-
-    // SAFETY: `sync_file_get_fence` retrieves the fence associated with `args.fd`.
-    let fence = unsafe { sync_file_get_fence(args.fd) };
+    handle: u32,
+    fd: c_int,
+    point: u64,
+) -> Result<(), i32> {
+    // SAFETY: The provider validates the descriptor and returns an owned fence.
+    let fence = unsafe { sync_file_get_fence(fd) };
     if fence.is_null() {
-        return -EINVAL;
+        return Err(-EINVAL);
     }
     let fence = FenceRef(fence);
-    // SAFETY: The ioctl retains the session while the handle is resolved.
-    let syncobj = match unsafe { lookup_syncobj(file, args.handle) } {
-        Ok(object) => object,
-        Err(error) => return error,
-    };
-    let point = if args.flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE != 0 {
-        args.point
-    } else {
-        0
-    };
-    syncobj
-        .submit(fence, point)
-        .map_or_else(|error| error, |()| 0)
+    // SAFETY: The session remains live while acquiring the object.
+    unsafe { lookup_syncobj(file, handle) }?.submit(fence, point)
 }
 
 impl DrmSyncobj {
@@ -1661,43 +1343,7 @@ pub fn signal_points(objects: &[Arc<DrmSyncobj>], points: &[u64]) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use drm_kapi::config::{EINVAL, ENODEV, ENOMEM};
-
     use super::*;
-    use crate::{
-        drm_drv_types::DrmDriver,
-        drm_drv_upstream::{drm_dev_alloc, drm_dev_put},
-        drm_file_upstream::{drm_file_alloc, drm_file_free},
-    };
-
-    fn test_device() -> (*mut DrmDevice, alloc::boxed::Box<DrmDriver>) {
-        crate::test_support::init_runtime();
-        // SAFETY: `DrmDriver` is a C-compatible repr(C) driver struct; all fields are zero-initializable.
-        let mut driver = alloc::boxed::Box::new(unsafe { core::mem::zeroed::<DrmDriver>() });
-        driver.driver_features = DRIVER_SYNCOBJ;
-        // SAFETY: `driver` is an allocated DrmDriver; parent device pointer is null.
-        let dev = unsafe { drm_dev_alloc(&*driver, ptr::null_mut()) };
-        assert!(!dev.is_null());
-        (dev, driver)
-    }
-
-    fn syncobj_handle_ioctl(
-        dev: *mut DrmDevice,
-        file: *mut DrmFile,
-        args: &mut DrmSyncobjHandle,
-    ) -> i32 {
-        // SAFETY: `dev`, `args`, and `file` are valid test harness pointers.
-        unsafe { drm_syncobj_handle_to_fd_ioctl(dev, (args as *mut DrmSyncobjHandle).cast(), file) }
-    }
-
-    fn syncobj_fd_ioctl(
-        dev: *mut DrmDevice,
-        file: *mut DrmFile,
-        args: &mut DrmSyncobjHandle,
-    ) -> i32 {
-        // SAFETY: `dev`, `args`, and `file` are valid test harness pointers.
-        unsafe { drm_syncobj_fd_to_handle_ioctl(dev, (args as *mut DrmSyncobjHandle).cast(), file) }
-    }
 
     fn assert_native_inline_fence_lock(fence: *mut DmaFence) {
         // SAFETY: `fence` is a valid, live software or chain fence initialized with inline lock storage.
@@ -1783,191 +1429,5 @@ mod tests {
         signal_points(&objects, &points).unwrap();
         assert_eq!(wait_syncobjs(&objects, &points, 0, 0, 0), Ok(0));
         assert_eq!(objects[0].query_point(false), points[0]);
-    }
-
-    #[test]
-    fn syncobj_handle_fd_handle_round_trip_preserves_references_across_close() {
-        let _serial = test_file_ops::serial();
-        test_file_ops::install();
-
-        let (dev, _driver) = test_device();
-        // SAFETY: `dev` was allocated by test_device(); files are allocated via drm_file_alloc;
-        // all ioctl structures point to valid, aligned stack variables.
-        unsafe {
-            let file1 = drm_file_alloc((*dev).primary);
-            let file2 = drm_file_alloc((*dev).primary);
-            let file3 = drm_file_alloc((*dev).primary);
-            assert!(!file1.is_null() && !file2.is_null() && !file3.is_null());
-
-            let handle = create_syncobj_handle(file1, false).unwrap();
-            let original = lookup_syncobj(file1, handle).unwrap();
-
-            let mut export = DrmSyncobjHandle {
-                handle,
-                flags: 0,
-                fd: -1,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_handle_ioctl(dev, file1, &mut export), 0);
-            assert!(export.fd >= 0);
-
-            let mut import = DrmSyncobjHandle {
-                handle: 0,
-                flags: 0,
-                fd: export.fd,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_fd_ioctl(dev, file2, &mut import), 0);
-            let imported = lookup_syncobj(file2, import.handle).unwrap();
-            assert!(Arc::ptr_eq(&imported, &original));
-            drop(imported);
-
-            // Destroying the source handle must not invalidate the exported
-            // descriptor: it retains an independent syncobj reference.
-            destroy_syncobj_handle(file1, handle).unwrap();
-            let mut import_again = DrmSyncobjHandle {
-                handle: 0,
-                flags: 0,
-                fd: export.fd,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_fd_ioctl(dev, file3, &mut import_again), 0);
-            let imported_again = lookup_syncobj(file3, import_again.handle).unwrap();
-            assert!(Arc::ptr_eq(&imported_again, &original));
-            drop(imported_again);
-
-            // Closing the descriptor drops only its own reference. Imported
-            // handles continue to identify the same object and remain usable.
-            test_file_ops::close_fd(export.fd);
-            let mut closed_import = DrmSyncobjHandle {
-                handle: 0,
-                flags: 0,
-                fd: export.fd,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_fd_ioctl(dev, file3, &mut closed_import), -EINVAL);
-            let still_alive_file2 = lookup_syncobj(file2, import.handle).unwrap();
-            assert!(Arc::ptr_eq(&still_alive_file2, &original));
-            drop(still_alive_file2);
-            let still_alive = lookup_syncobj(file3, import_again.handle).unwrap();
-            assert!(Arc::ptr_eq(&still_alive, &original));
-            drop(still_alive);
-            drop(original);
-
-            for (file, handle) in [(file2, import.handle), (file3, import_again.handle)] {
-                destroy_syncobj_handle(file, handle).unwrap();
-            }
-            drm_file_free(file3);
-            drm_file_free(file2);
-            drm_file_free(file1);
-            drm_dev_put(dev);
-        }
-    }
-
-    #[test]
-    fn syncobj_fd_conversion_rejects_invalid_inputs_and_unwinds_failures() {
-        let _serial = test_file_ops::serial();
-        test_file_ops::install();
-
-        let (dev, _driver) = test_device();
-        // SAFETY: `dev` was allocated by test_device(); `file` is allocated via drm_file_alloc;
-        // all ioctl structures point to valid, aligned stack variables.
-        unsafe {
-            let file = drm_file_alloc((*dev).primary);
-            assert!(!file.is_null());
-            let handle = create_syncobj_handle(file, false).unwrap();
-
-            let mut invalid_handle = DrmSyncobjHandle {
-                handle: handle + 10,
-                flags: 0,
-                fd: -1,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(
-                syncobj_handle_ioctl(dev, file, &mut invalid_handle),
-                -EINVAL
-            );
-
-            let mut bad_flags = DrmSyncobjHandle {
-                handle,
-                flags: 1 << 31,
-                fd: -1,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_handle_ioctl(dev, file, &mut bad_flags), -EINVAL);
-            let mut bad_pad = DrmSyncobjHandle {
-                handle,
-                flags: 0,
-                fd: -1,
-                pad: 1,
-                point: 0,
-            };
-            assert_eq!(syncobj_handle_ioctl(dev, file, &mut bad_pad), -EINVAL);
-
-            let mut missing_fd = DrmSyncobjHandle {
-                handle: 0,
-                flags: 0,
-                fd: i32::MAX,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_fd_ioctl(dev, file, &mut missing_fd), -EINVAL);
-
-            let plain_fd = test_file_ops::install_plain_file();
-            let mut wrong_file_type = DrmSyncobjHandle {
-                handle: 0,
-                flags: 0,
-                fd: plain_fd,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_fd_ioctl(dev, file, &mut wrong_file_type), -EINVAL);
-            test_file_ops::close_fd(plain_fd);
-
-            let mut point_without_timeline = DrmSyncobjHandle {
-                handle,
-                flags: 0,
-                fd: -1,
-                pad: 0,
-                point: 1,
-            };
-            assert_eq!(
-                syncobj_handle_ioctl(dev, file, &mut point_without_timeline),
-                -EINVAL
-            );
-
-            let put_count = test_file_ops::put_unused_count();
-            test_file_ops::fail_next_fd(-ENODEV);
-            let mut no_descriptor = DrmSyncobjHandle {
-                handle,
-                flags: 0,
-                fd: -1,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_handle_ioctl(dev, file, &mut no_descriptor), -ENODEV);
-            assert_eq!(test_file_ops::put_unused_count(), put_count);
-
-            test_file_ops::fail_next_anon_inode(-ENOMEM);
-            let mut no_file = DrmSyncobjHandle {
-                handle,
-                flags: 0,
-                fd: -1,
-                pad: 0,
-                point: 0,
-            };
-            assert_eq!(syncobj_handle_ioctl(dev, file, &mut no_file), -ENOMEM);
-            assert_eq!(test_file_ops::put_unused_count(), put_count + 1);
-
-            destroy_syncobj_handle(file, handle).unwrap();
-            drm_file_free(file);
-            drm_dev_put(dev);
-        }
     }
 }
