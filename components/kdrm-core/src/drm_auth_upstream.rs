@@ -605,6 +605,12 @@ mod tests {
                 -EBUSY
             );
 
+            // Promotion creates a new master. The file's previous magic
+            // belongs to the old master's registry, even after consumption.
+            assert_eq!(drm_dropmaster_ioctl(dev, core::ptr::null_mut(), file1), 0);
+            assert_eq!(drm_setmaster_ioctl(dev, core::ptr::null_mut(), file2), 0);
+            assert_eq!((*file2).magic, 0);
+            assert_ne!((*file1).master, (*file2).master);
             drm_file_free(file2);
             drm_file_free(file1);
             drm_dev_put(dev);
