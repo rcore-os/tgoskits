@@ -2,7 +2,7 @@
 // Copyright 2026 The TGOSKits contributors.
 //! VirtIO GPU private DRM ioctls translated to the active RDIF device.
 
-use alloc::{format, vec::Vec};
+use alloc::{boxed::Box, format, vec::Vec};
 use core::{
     ffi::c_void,
     mem::size_of,
@@ -16,13 +16,9 @@ use ax_graphics::render::{
     Transfer3d, TransferBox, VirtGpuRender,
 };
 use drm_kapi::{
-    config::{
-        EBUSY, EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, GFP_KERNEL,
-        PAGE_SIZE,
-    },
+    config::{EBUSY, EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
     dma_fence::dma_fence_put,
     kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
-    memory::{kfree, kmalloc},
     mm_native::{copy_from_user, copy_to_user},
     types::DmaFence,
 };
@@ -60,7 +56,6 @@ const NEG_ETIME: i32 = -ETIME;
 const DMA_RESV_USAGE_READ: u32 = 2;
 static NEXT_CONTEXT: AtomicU64 = AtomicU64::new(1);
 
-#[repr(C)]
 struct FilePrivate {
     state: spin::Mutex<FileState>,
 }
@@ -70,16 +65,44 @@ struct FileState {
     context_init: u32,
     num_rings: u32,
     creating_context: bool,
-    attached: *mut AttachedResource,
+    attached: Vec<AttachedResource>,
 }
 
-#[repr(C)]
 struct AttachedResource {
-    handle: Option<BufferHandle>,
-    handles: usize,
-    attaching: bool,
     object: *mut DrmGemObject,
-    next: *mut AttachedResource,
+    handles: usize,
+    handle: Option<BufferHandle>,
+    in_flight: bool,
+}
+
+// SAFETY: The owned GEM reference can be put on any thread. The file lock
+// serializes metadata and the GPU owner serializes device operations.
+unsafe impl Send for AttachedResource {}
+
+impl Drop for AttachedResource {
+    fn drop(&mut self) {
+        // SAFETY: Insertion acquired one reference. Removal transfers that
+        // reference out of both locks before a final put can reenter the GPU.
+        unsafe { drm_gem_object_put(self.object) };
+    }
+}
+
+impl FileState {
+    fn attachment(&mut self, object: *mut DrmGemObject) -> Option<&mut AttachedResource> {
+        self.attached
+            .iter_mut()
+            .find(|entry| entry.object == object)
+    }
+
+    fn take_unused(&mut self, object: *mut DrmGemObject) -> Option<AttachedResource> {
+        let index = self.attached.iter().position(|entry| {
+            entry.object == object
+                && entry.handles == 0
+                && entry.handle.is_none()
+                && !entry.in_flight
+        })?;
+        Some(self.attached.swap_remove(index))
+    }
 }
 
 struct ExecOutputSyncobj {
@@ -95,275 +118,157 @@ pub(crate) unsafe extern "C" fn open(_dev: *mut DrmDevice, file: *mut DrmFile) -
     if file.is_null() {
         return NEG_EINVAL;
     }
-    let private = kmalloc(size_of::<FilePrivate>(), GFP_KERNEL).cast::<FilePrivate>();
-    if private.is_null() {
+    let Ok(private) = Box::try_new(FilePrivate {
+        state: spin::Mutex::new(FileState {
+            context: None,
+            context_init: 0,
+            num_rings: 1,
+            creating_context: false,
+            attached: Vec::new(),
+        }),
+    }) else {
         return NEG_ENOMEM;
-    }
-    // SAFETY: `private` points to freshly allocated heap memory sized and aligned
-    // for `FilePrivate`. `ptr::write` initializes it without dropping uninitialized
-    // memory. `file` was validated non-null and points to an open `DrmFile` where
-    // `driver_priv` can be initialized.
-    unsafe {
-        ptr::write(
-            private,
-            FilePrivate {
-                state: spin::Mutex::new(FileState {
-                    context: None,
-                    context_init: 0,
-                    num_rings: 1,
-                    creating_context: false,
-                    attached: ptr::null_mut(),
-                }),
-            },
-        );
-        (*file).driver_priv = private.cast();
-    }
+    };
+    // SAFETY: Open has exclusive access until publication. Final postclose
+    // takes exactly this allocation back.
+    unsafe { (*file).driver_priv = Box::into_raw(private).cast() };
     0
 }
 
 /// # Safety
-///
-/// If non-null, `file` must point to a valid `DrmFile` undergoing teardown by kdrm-core,
-/// with no concurrent calls using `file->driver_priv`.
+/// Final close has exclusive access after all ioctls and GEM callbacks ended.
 pub(crate) unsafe extern "C" fn postclose(_dev: *mut DrmDevice, file: *mut DrmFile) {
     if file.is_null() {
         return;
     }
-    // SAFETY: `file` was checked non-null and points to a valid `DrmFile`.
-    // Reading `driver_priv` accesses driver state allocated in `open`.
-    let private = unsafe { (*file).driver_priv.cast::<FilePrivate>() };
-    if private.is_null() {
+    // SAFETY: Open transferred the only Box into this slot.
+    let raw = unsafe { ptr::replace(&raw mut (*file).driver_priv, ptr::null_mut()) };
+    if raw.is_null() {
         return;
     }
-    // SAFETY: `file` is valid and non-null; resetting `driver_priv` detaches private
-    // state before destruction to prevent any subsequent use.
-    unsafe { (*file).driver_priv = ptr::null_mut() };
-    let (context, mut attached) = {
-        // SAFETY: `private` was allocated in `open` and remains valid until dropped and freed below.
-        let mut state = unsafe { &*private }.state.lock();
-        let attached = state.attached;
-        state.attached = ptr::null_mut();
-        (state.context, attached)
-    };
-    if let Some(context) = context {
+    // SAFETY: The slot has been cleared and all session borrows have ended.
+    let mut private = unsafe { Box::from_raw(raw.cast::<FilePrivate>()) };
+    if let Some(context) = private.state.get_mut().context.take() {
         destroy_context_before_drop(context);
     }
-    // The attachment references keep each GEM object (and its RDIF resource)
-    // alive until this file's context has released all host-side attachments.
-    while !attached.is_null() {
-        let node = attached;
-        // SAFETY: `node` is non-null and points to a valid `AttachedResource` allocated
-        // by `attach_resource`. Teardown is serialized, so reading `node` is safe.
-        let entry = unsafe { node.read() };
-        attached = entry.next;
-        // SAFETY: `entry.object` holds a reference acquired during `attach_resource`.
-        // Releasing it via `drm_gem_object_put` balances the reference count.
-        // `node` was allocated via `kmalloc` and is freed with `kfree`.
-        unsafe {
-            drm_gem_object_put(entry.object);
-            kfree(node.cast::<c_void>());
-        }
-    }
-    // SAFETY: `private` was allocated with `kmalloc` and holds a valid `FilePrivate`.
-    // It is no longer referenced anywhere; running drop_in_place destroys the mutex
-    // and `kfree` deallocates the backing storage.
-    unsafe {
-        ptr::drop_in_place(private);
-        kfree(private.cast::<c_void>());
-    }
+    // Dropping the table now releases even attachments retained on detach errors.
 }
 
-/// Register each handle before it becomes visible in the core's IDR. The
-/// file-local count is independent of global handles, PRIME and VMA owners.
-///
 /// # Safety
-/// The core retains both the object and the open file throughout this hook.
+/// The handle table keeps the file and object live through this call.
 pub(crate) unsafe extern "C" fn gem_open(obj: *mut DrmGemObject, file: *mut DrmFile) -> i32 {
-    if obj.is_null() || file.is_null() {
+    if obj.is_null() {
         return NEG_EINVAL;
     }
-    // SAFETY: The caller retains the live file, initialized by `open`.
+    // SAFETY: The file remains live through the handle callback.
     let Ok(private) = (unsafe { file_private(file) }) else {
         return NEG_EINVAL;
     };
-    let node = kmalloc(size_of::<AttachedResource>(), GFP_KERNEL).cast::<AttachedResource>();
-    if node.is_null() {
-        return NEG_ENOMEM;
-    }
-    let mut state = private.state.lock();
-    // SAFETY: The state lock protects the list and every node until removal.
-    unsafe {
-        let found = find_attachment(&state, obj);
-        if !found.is_null() {
-            let Some(count) = (*found).handles.checked_add(1) else {
-                drop(state);
-                kfree(node);
+    let mut spare = Vec::new();
+    loop {
+        let mut state = private.state.lock();
+        if let Some(entry) = state.attachment(obj) {
+            let Some(count) = entry.handles.checked_add(1) else {
                 return NEG_ENOMEM;
             };
-            (*found).handles = count;
-            drop(state);
-            kfree(node);
+            entry.handles = count;
             return 0;
         }
-        drm_gem_object_get(obj);
-        node.write(AttachedResource {
-            handle: None,
-            handles: 1,
-            attaching: false,
+        let entries = &mut state.attached;
+        if entries.len() == entries.capacity() {
+            if spare.capacity() <= entries.len() {
+                let capacity = entries.len().saturating_mul(2).max(4);
+                drop(state);
+                // Allocation may reclaim memory. Recheck the table after
+                // reacquiring the lock, including concurrent opens of this GEM.
+                if spare.try_reserve_exact(capacity).is_err() {
+                    return NEG_ENOMEM;
+                }
+                continue;
+            }
+            spare.append(entries);
+            core::mem::swap(entries, &mut spare);
+        }
+        // SAFETY: The caller pins the GEM and insertion cannot allocate.
+        unsafe { drm_gem_object_get(obj) };
+        entries.push(AttachedResource {
             object: obj,
-            next: state.attached,
+            handles: 1,
+            handle: None,
+            in_flight: false,
         });
-        state.attached = node;
-    }
-    0
-}
-
-/// # Safety
-/// The state lock is held; `object` is compared by identity, not dereferenced.
-unsafe fn find_attachment(state: &FileState, object: *mut DrmGemObject) -> *mut AttachedResource {
-    let mut node = state.attached;
-    while !node.is_null() {
-        // SAFETY: All nodes remain allocated while the state lock is held.
-        unsafe {
-            if (*node).object == object {
-                return node;
-            }
-            node = (*node).next;
-        }
-    }
-    ptr::null_mut()
-}
-
-/// # Safety
-/// The state lock is held and `node` is a linked member with no handles or
-/// in-flight attachment. The caller consumes the removed allocation.
-unsafe fn unlink_attachment(state: &mut FileState, node: *mut AttachedResource) {
-    let mut link = ptr::addr_of_mut!(state.attached);
-    // SAFETY: Traversal and mutation are serialized by the state lock.
-    unsafe {
-        while !(*link).is_null() {
-            if *link == node {
-                *link = (*node).next;
-                return;
-            }
-            link = ptr::addr_of_mut!((**link).next);
-        }
+        return 0;
     }
 }
 
-/// Consume one file-local handle and release an unattached last keepalive.
-/// Returns true only when device serialization is required for a host attachment.
-///
-/// # Safety
-/// `private` belongs to the live file and `obj` is retained by the DRM core.
-unsafe fn close_handle(private: &FilePrivate, obj: *mut DrmGemObject) -> bool {
+/// Return true if last close needs the GPU lock to retire a device attachment.
+fn close_handle(private: &FilePrivate, obj: *mut DrmGemObject) -> bool {
     let mut state = private.state.lock();
-    // SAFETY: The state lock protects traversal and every node field.
-    unsafe {
-        let node = find_attachment(&state, obj);
-        if node.is_null() || (*node).handles == 0 {
-            return false;
-        }
-        (*node).handles -= 1;
-        if (*node).handles != 0 {
-            return false;
-        }
-        if (*node).handle.is_some() || (*node).attaching {
-            return true;
-        }
-        unlink_attachment(&mut state, node);
-        drop(state);
-        // Final GEM release can reenter the device owner; never hold the
-        // short file-state lock while dropping this detached reference.
-        drm_gem_object_put((*node).object);
-        kfree(node);
+    let Some(entry) = state.attachment(obj) else {
+        return false;
+    };
+    let Some(remaining) = entry.handles.checked_sub(1) else {
+        return false;
+    };
+    entry.handles = remaining;
+    if remaining != 0 {
+        return false;
     }
-    false
+    let retired = state.take_unused(obj);
+    drop(state);
+    retired.is_none()
 }
 
-/// Last file-local handle close detaches before releasing the attachment's
-/// keepalive. Active submissions, VMAs and other files retain their own refs.
-///
 /// # Safety
-/// The core retains the object through this hook, and the file is still open.
+/// The GEM handle and file stay live until this callback returns.
 pub(crate) unsafe extern "C" fn gem_close(obj: *mut DrmGemObject, file: *mut DrmFile) {
-    if obj.is_null() || file.is_null() {
-        return;
-    }
-    // SAFETY: The caller retains the initialized file throughout this callback.
+    // SAFETY: The caller retains the session through this callback.
     let Ok(private) = (unsafe { file_private(file) }) else {
         return;
     };
-    // SAFETY: Both the file state and object remain live through this hook.
-    if !unsafe { close_handle(private, obj) } {
+    if !close_handle(private, obj) {
         return;
     }
-    let retired = {
-        // Use the same device lock as attach_resource. Never take a sleeping
-        // GPU lock while holding the short file-state spinlock.
-        ax_graphics::with_gpu_for_cleanup(|gpu| {
-            let (node, resource, context) = {
-                let state = private.state.lock();
-                // SAFETY: The file state protects all node fields.
-                let node = unsafe { find_attachment(&state, obj) };
-                if node.is_null() || unsafe { (*node).handles != 0 } {
-                    return Ok(ptr::null_mut());
-                }
-                // SAFETY: Attach completed before the GPU lock was acquired.
-                // SAFETY: Keep even an unattached node pinned while this
-                // cleanup temporarily releases the state lock.
-                unsafe {
-                    (*node).attaching = true;
-                }
-                (node, unsafe { (*node).handle }, state.context)
-            };
-            if let Some(resource) = resource {
-                let virgl = gpu.render().ok_or(GpuError::Unsupported)?;
-                let result =
-                    virgl.detach_resource(context.ok_or(GpuError::InvalidHandle)?, resource);
-                virgl.ctrl_notify();
-                if let Err(error) = result {
-                    let _state = private.state.lock();
-                    // SAFETY: The pending-operation flag pins this node.
-                    unsafe {
-                        (*node).attaching = false;
-                    }
-                    return Err(error);
-                }
-            }
+    let retired = ax_graphics::with_gpu_for_cleanup(|gpu| {
+        let (resource, context) = {
             let mut state = private.state.lock();
-            // SAFETY: No other last-close owns this node, and attach/detach are
-            // serialized by the GPU lock. A new open can only increase handles.
-            unsafe {
-                (*node).handle = None;
-                (*node).attaching = false;
-                if (*node).handles != 0 {
-                    return Ok(ptr::null_mut());
-                }
-                unlink_attachment(&mut state, node);
+            let Some(entry) = state.attachment(obj) else {
+                return Ok(None);
+            };
+            if entry.handles != 0 {
+                return Ok(None);
             }
-            Ok(node)
-        })
-        .and_then(|result| result)
-    };
-    // Publish progress pumped by cleanup, after releasing the GPU lock.
+            entry.in_flight = true;
+            (entry.handle, state.context)
+        };
+        let result = match resource {
+            Some(resource) => detach_resource(gpu, context, resource),
+            None => Ok(()),
+        };
+        let mut state = private.state.lock();
+        let entry = state.attachment(obj).ok_or(GpuError::InvalidHandle)?;
+        entry.in_flight = false;
+        result?;
+        entry.handle = None;
+        Ok(state.take_unused(obj))
+    })
+    .and_then(|result| result);
+    // The returned owner drops outside both locks, even on the last GEM put.
     fence::on_gpu_completion();
-    match retired {
-        Ok(node) if !node.is_null() => {
-            // SAFETY: The removed node owns one GEM reference. Drop outside
-            // both locks because final GEM release can reenter the GPU owner.
-            unsafe {
-                drm_gem_object_put((*node).object);
-                kfree(node);
-            }
-        }
-        Ok(_) => {}
-        Err(error) => {
-            // A failed detach cannot authorize releasing device-owned storage.
-            // Keep the zero-handle entry until context teardown confirms safety.
-            log::warn!("retaining VirtGPU attachment after detach failure: {error}");
-        }
+    if let Err(error) = retired {
+        log::warn!("retaining VirtGPU attachment after detach failure: {error}");
     }
+}
+
+fn detach_resource(
+    gpu: &mut dyn ax_graphics::render::RenderDevice,
+    context: Option<ContextHandle>,
+    resource: BufferHandle,
+) -> Result<(), GpuError> {
+    let virgl = gpu.render().ok_or(GpuError::Unsupported)?;
+    let result = virgl.detach_resource(context.ok_or(GpuError::InvalidHandle)?, resource);
+    virgl.ctrl_notify();
+    result
 }
 
 /// # Safety
@@ -516,32 +421,26 @@ fn attach_resource(
     // SAFETY: The ioctl owns the live file and an independent GEM lookup ref.
     let private = unsafe { file_private(file) }?;
     with_virgl(|virgl| {
-        let node = {
-            let state = private.state.lock();
-            // SAFETY: The state lock pins the node during lookup and mutation.
-            let node = unsafe { find_attachment(&state, object) };
-            if node.is_null() || unsafe { (*node).handles == 0 } {
+        {
+            let mut state = private.state.lock();
+            let entry = state.attachment(object).ok_or(GpuError::InvalidHandle)?;
+            if entry.handles == 0 {
                 return Err(GpuError::InvalidHandle);
             }
-            // SAFETY: Mark the node before releasing the lock. Last close must
-            // then acquire the GPU lock and cannot free it across this request.
-            unsafe {
-                if (*node).handle.is_some() {
-                    return Ok(());
-                }
-                (*node).attaching = true;
+            if entry.handle.is_some() {
+                return Ok(());
             }
-            node
-        };
+            entry.in_flight = true;
+        }
         let result = virgl.attach_resource(context, resource);
         virgl.ctrl_notify();
-        let _state = private.state.lock();
-        // SAFETY: The GPU lock and attaching flag keep the node allocated.
-        unsafe {
-            (*node).attaching = false;
-            if result.is_ok() {
-                (*node).handle = Some(resource);
-            }
+        // The GPU lock excludes detach. A concurrent open may move the
+        // vector, so resolve the retained entry again by its GEM identity.
+        let mut state = private.state.lock();
+        let entry = state.attachment(object).ok_or(GpuError::InvalidHandle)?;
+        entry.in_flight = false;
+        if result.is_ok() {
+            entry.handle = Some(resource);
         }
         result
     })
@@ -1783,10 +1682,9 @@ mod tests {
             // repeated-resource QEMU application, not by a fake GPU runtime.
             for file in [&mut first, &mut second] {
                 let private = file.driver_priv.cast::<FilePrivate>();
-                assert!((*private).state.lock().attached.is_null());
-                ptr::drop_in_place(private);
-                kfree(private);
-                file.driver_priv = ptr::null_mut();
+                assert!((*private).state.lock().attached.is_empty());
+                postclose(ptr::null_mut(), file);
+                assert!(file.driver_priv.is_null());
             }
         }
     }
