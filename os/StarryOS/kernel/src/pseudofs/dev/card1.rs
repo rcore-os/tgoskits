@@ -717,7 +717,11 @@ impl Card1File {
             buf.dma_phys_base() as u64,
             buf.dma_cpu_base().ok_or(VfsError::InvalidInput)?,
             buf.dma_size(),
-            0,
+            match buf.memory_type() {
+                dma_api::CpuMemoryType::WriteBack => GemCachePolicy::Cacheable,
+                dma_api::CpuMemoryType::NonCacheable => GemCachePolicy::NonCacheable,
+            }
+            .flags(),
             buf.dma_retainer(),
         )
         .map_err(map_rknpu_err)?;

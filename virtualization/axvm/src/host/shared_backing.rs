@@ -4,8 +4,8 @@ use core::{mem::ManuallyDrop, num::NonZeroUsize};
 use std::{format, sync::Arc};
 
 use ax_api::modules::{
-    ax_alloc::{PageRequest, UsageKind, global_allocator},
-    ax_mm::{SharedBuffer, allocate_non_cacheable},
+    ax_alloc::{PageRequest, UsageKind},
+    ax_mm::{MmError, SharedBuffer},
     dma_api::CpuMemoryType,
 };
 use ax_memory_addr::PAGE_SIZE_4K;
@@ -40,36 +40,22 @@ unsafe impl SharedMemoryProvider for PlatformSharedMemoryProvider {
         let mut pages = PageRequest::contiguous(count, UsageKind::VirtMem);
         pages.physical_alignment = alignment;
         pages.virtual_alignment = alignment;
-        let buffer = match request.memory_type() {
-            SharedMemoryType::WriteBack => {
-                let owner = global_allocator().allocate_pages(pages).map_err(|_| {
-                    IvshmemError::AllocationFailed {
-                        operation: "allocate ivshmem pages",
-                    }
-                })?;
-                // SAFETY: fresh allocator pages still have their canonical WB
-                // mapping. No address has been handed to a guest or device.
-                unsafe { SharedBuffer::from_fresh_pages(owner, len) }
-            }
-            SharedMemoryType::NonCacheable => {
-                let owner = allocate_non_cacheable(pages).map_err(|error| match error {
-                    ax_api::modules::ax_mm::MmError::Unsupported => {
-                        IvshmemError::UnsupportedSharedMemory {
-                            detail: "host cannot provide non-cacheable ivshmem pages",
-                        }
-                    }
-                    _ => IvshmemError::AllocationFailed {
-                        operation: "allocate non-cacheable ivshmem pages",
-                    },
-                })?;
-                // SAFETY: the provider has switched the exclusive run. We have
-                // not published either address and preserve its NC mapping.
-                unsafe { SharedBuffer::from_non_cacheable(owner, len) }
-            }
-        }
-        .map_err(|error| IvshmemError::InvalidBacking {
-            detail: format!("cannot initialize ivshmem backing: {error}"),
-        })?;
+        let memory_type = match request.memory_type() {
+            SharedMemoryType::WriteBack => CpuMemoryType::WriteBack,
+            SharedMemoryType::NonCacheable => CpuMemoryType::NonCacheable,
+        };
+        let buffer =
+            SharedBuffer::allocate(pages, len, memory_type).map_err(|error| match error {
+                MmError::Unsupported => IvshmemError::UnsupportedSharedMemory {
+                    detail: "host cannot provide the requested ivshmem cache policy",
+                },
+                MmError::NoMemory => IvshmemError::AllocationFailed {
+                    operation: "allocate ivshmem pages",
+                },
+                _ => IvshmemError::InvalidBacking {
+                    detail: format!("cannot initialize ivshmem backing: {error}"),
+                },
+            })?;
         let Some(segment) = buffer.contiguous_segment() else {
             // SAFETY: no address has left this function.
             unsafe { buffer.release_after_retirement() }.map_err(retirement_error)?;

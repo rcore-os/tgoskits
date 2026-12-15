@@ -749,19 +749,16 @@ fn builder(
         );
     }
 
-    // /dev/dma_heap — the real contiguous, DMA-coherent allocator that the
-    // accelerators and GPUs share buffers from. Every heap name maps to the
-    // same allocator. GPU PRIME import also accepts these direct-domain pages.
     if ax_graphics::has_gpu() || cfg!(any(feature = "jpeg", feature = "rknpu", feature = "rga")) {
         let mut dma_heap_dir = DirSchema::new();
-        for name in dmaheap::HEAP_NAMES {
+        for (name, heap) in dmaheap::HEAPS {
             dma_heap_dir.add(
                 *name,
                 DeviceNode::new(
                     fs.clone(),
                     SpecialNodeKind::CharacterDevice,
                     dmaheap::DMA_HEAP_DEVICE_ID,
-                    Arc::new(dmaheap::DmaHeap),
+                    Arc::new(*heap),
                 )
                 .into_ops(),
             );

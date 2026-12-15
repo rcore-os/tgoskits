@@ -22,6 +22,15 @@ pub enum GemCachePolicy {
 }
 
 impl GemCachePolicy {
+    /// Translate the actual backing policy into the RKNPU memory ABI.
+    pub const fn flags(self) -> u32 {
+        match self {
+            Self::Cacheable => RKNPU_MEM_CACHEABLE,
+            Self::NonCacheable => 0,
+            Self::WriteCombine => RKNPU_MEM_WRITE_COMBINE,
+        }
+    }
+
     fn from_flags(flags: u32) -> Self {
         if flags & RKNPU_MEM_CACHEABLE != 0 {
             Self::Cacheable

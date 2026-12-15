@@ -25,7 +25,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::num::{NonZeroU64, NonZeroUsize};
 
-use ax_alloc::{OwnedPages, PageSegment};
+use ax_alloc::{OwnedPages, PageRequest, PageSegment, global_allocator};
 use ax_hal::mem::{DCacheOp, dcache_range};
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ax_sync::RawSpinLock;
@@ -109,6 +109,30 @@ pub struct SharedBuffer {
 }
 
 impl SharedBuffer {
+    /// Allocate fresh storage and zero the complete page range before publication.
+    /// The requested memory type is binding, including when NC is unavailable.
+    pub fn allocate(
+        request: PageRequest,
+        len: NonZeroUsize,
+        memory_type: CpuMemoryType,
+    ) -> MmResult<Self> {
+        match memory_type {
+            CpuMemoryType::WriteBack => {
+                let owner = global_allocator()
+                    .allocate_pages(request)
+                    .map_err(|_| MmError::NoMemory)?;
+                // SAFETY: no address has escaped the fresh WB allocation.
+                unsafe { Self::from_fresh_pages(owner, len) }
+            }
+            CpuMemoryType::NonCacheable => {
+                let owner = crate::allocate_non_cacheable(request)?;
+                // SAFETY: the provider owns the exclusive converted run. No
+                // mapping, attachment or CPU access has been published yet.
+                unsafe { Self::from_non_cacheable(owner, len) }
+            }
+        }
+    }
+
     /// Takes over a fresh page allocation as the storage of one shared buffer.
     ///
     /// `len` is the logical byte length published to peers. It may be shorter
@@ -688,7 +712,22 @@ struct DirectAttachment {
     direction: DmaDirection,
 }
 
-impl DirectAttachment {
+impl SharedBuffer {
+    /// Synchronize persistent CPU mappings without borrowing their contents.
+    /// This is not a lock. The caller must order the handoff against device
+    /// completion and concurrent writers using the exporter's fence protocol.
+    pub fn sync_cpu_mapping(&self, end: bool) {
+        if ax_hal::mem::has_dma_cache_maintenance() {
+            // Preserve dirty bytes in partially modified cache lines. An
+            // exporter must never discard CPU writes on a repeated START.
+            self.maintain(if end {
+                DCacheOp::Clean
+            } else {
+                DCacheOp::CleanInvalidate
+            });
+        }
+    }
+
     /// Runs one real cache-ownership transition over the logical bytes.
     ///
     /// Every run is maintained through the owner's own kernel address. The run
@@ -701,10 +740,10 @@ impl DirectAttachment {
     /// nothing to clean or invalidate, and the DMA API derives that from the
     /// reported attributes instead of calling these hooks.
     fn maintain(&self, op: DCacheOp) {
-        if !self.owner.needs_maintenance() {
+        if !self.needs_maintenance() {
             return;
         }
-        for (page, bytes) in self.owner.covered_pages() {
+        for (page, bytes) in self.covered_pages() {
             let owned = page.page_count.get() * PAGE_SIZE_4K;
             let maintained = bytes
                 .div_ceil(PAGE_SIZE_4K)
@@ -771,7 +810,7 @@ unsafe impl DmaSharedMappingBacking for DirectAttachment {
         // protocol, so a CPU write racing the transfer is owned by neither side
         // and may be lost; the request this hook prepares is the only handover
         // boundary.
-        self.maintain(DCacheOp::Clean);
+        self.owner.maintain(DCacheOp::Clean);
     }
 
     unsafe fn sync_for_cpu(&self, direction: DmaDirection) {
@@ -786,7 +825,7 @@ unsafe impl DmaSharedMappingBacking for DirectAttachment {
         // It must not clean: writing a stale line back would overwrite what the
         // device put there. The caller's completion evidence, not this hook,
         // proves the device stopped.
-        self.maintain(DCacheOp::Invalidate);
+        self.owner.maintain(DCacheOp::Invalidate);
     }
 }
 
