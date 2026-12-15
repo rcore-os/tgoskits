@@ -1945,7 +1945,6 @@ mod tests {
     use linux_drm_uapi::uapi_drm_consts::DRM_FORMAT_XRGB8888;
 
     use super::*;
-    use crate::compat::drm::{runtime::list::init_list_head, test_support::TestDrm};
 
     /// Plane funcs with no optional hooks.
     fn funcs() -> *mut DrmPlaneFuncs {
