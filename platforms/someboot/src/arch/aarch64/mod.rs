@@ -185,20 +185,6 @@ impl ArchTrait for Arch {
         unsafe { ax_cpu::cache::maintain_dcache_to_poc(op.into(), range) };
     }
 
-    fn dma_coherent_before_map_uncached(addr: usize, size: usize) {
-        Self::dcache_range(crate::DCacheOp::CleanInvalidate, addr, size);
-        ax_cpu::barrier::data_sync_system();
-    }
-
-    fn dma_coherent_before_unmap_uncached(_addr: usize, _size: usize) {
-        ax_cpu::barrier::data_sync_system();
-    }
-
-    fn dma_coherent_after_mapping_update() {
-        ax_cpu::barrier::data_sync_system();
-        ax_cpu::barrier::instruction_sync();
-    }
-
     // Safety: the EFI stub guarantees the same contract as the trait docs.
     unsafe fn efi_enter_kernel(system_table: *const ::core::ffi::c_void) -> bool {
         #[cfg(efi)]

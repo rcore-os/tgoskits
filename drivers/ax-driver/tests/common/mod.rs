@@ -160,23 +160,6 @@ impl_trait! {
             Err(KlibError::Unsupported)
         }
 
-        fn mem_map_dma_coherent_uncached(
-            _addr: core::ptr::NonNull<u8>,
-            _size: usize,
-        ) -> axklib::DmaCoherentMappingOutcome {
-            axklib::DmaCoherentMappingOutcome::NotStarted(KlibError::Unsupported)
-        }
-
-        fn mem_unmap_dma_coherent(_addr: core::ptr::NonNull<u8>, _size: usize) -> KlibResult {
-            Err(KlibError::Unsupported)
-        }
-
-        fn dma_cache_clean(_addr: VirtAddr, _size: usize) {}
-
-        fn dma_cache_invalidate(_addr: VirtAddr, _size: usize) {}
-
-        fn dma_cache_clean_invalidate(_addr: VirtAddr, _size: usize) {}
-
         fn time_busy_wait(_dur: Duration) {}
 
         fn time_monotonic_nanos() -> u64 {

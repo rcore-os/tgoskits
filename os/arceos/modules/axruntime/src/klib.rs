@@ -12,16 +12,14 @@
 use alloc::boxed::Box;
 #[cfg(feature = "paging")]
 use core::mem::MaybeUninit;
-use core::{ptr::NonNull, time::Duration};
+use core::time::Duration;
 
 #[cfg(feature = "paging")]
 use ax_alloc::PageSegment;
-#[cfg(feature = "paging")]
-use ax_memory_addr::MemoryAddr;
 use axklib::{
-    BoxedIrqHandler, ConcurrentBoxedIrqHandler, DmaCoherentMappingOutcome, IrqCpuId, IrqCpuMask,
-    IrqError, IrqHandle, IrqId, KlibError, KlibResult, PageRequest, PhysAddr, VirtAddr,
-    dma::NonCacheableDmaOwner, klib::impl_trait,
+    BoxedIrqHandler, ConcurrentBoxedIrqHandler, IrqCpuId, IrqCpuMask, IrqError, IrqHandle, IrqId,
+    KlibError, KlibResult, PageRequest, PhysAddr, VirtAddr, dma::NonCacheableDmaOwner,
+    klib::impl_trait,
 };
 
 struct KlibImpl;
@@ -96,18 +94,6 @@ pub(crate) fn map_mm_error(err: ax_mm::MmError) -> KlibError {
             ax_hal::cache::TlbShootdownError::GenerationExhausted => KlibError::BadState,
         },
     }
-}
-
-#[cfg(feature = "paging")]
-fn dma_coherent_range(addr: NonNull<u8>, size: usize) -> Option<(VirtAddr, usize)> {
-    if size == 0 {
-        return None;
-    }
-
-    let addr = VirtAddr::from_usize(addr.as_ptr() as usize);
-    let start = addr.align_down_4k();
-    let end = (addr + size).align_up_4k();
-    Some((start, end - start))
 }
 
 fn map_irq_error(err: IrqError) -> KlibError {
@@ -245,61 +231,6 @@ impl_trait! {
             }
         }
 
-        fn mem_map_dma_coherent_uncached(
-            addr: NonNull<u8>,
-            size: usize,
-        ) -> DmaCoherentMappingOutcome {
-            #[cfg(feature = "paging")]
-            {
-                let Some((start, size)) = dma_coherent_range(addr, size) else {
-                    return DmaCoherentMappingOutcome::Mapped(addr);
-                };
-
-                ax_hal::mem::dma_coherent_before_map_uncached(start, size);
-                let paddr = ax_hal::mem::virt_to_phys(start);
-                let alias = match crate::kernel_mapping::map_dma_coherent_alias(paddr, size) {
-                    Ok(alias) => alias,
-                    Err(crate::kernel_mapping::MappingTransactionError::NotStarted(err)) => {
-                        return DmaCoherentMappingOutcome::NotStarted(
-                            crate::error::runtime_error_to_klib_error(err),
-                        );
-                    }
-                };
-                ax_hal::mem::dma_coherent_after_mapping_update();
-                DmaCoherentMappingOutcome::Mapped(alias)
-            }
-            #[cfg(not(feature = "paging"))]
-            {
-                let _ = (addr, size);
-                DmaCoherentMappingOutcome::NotStarted(KlibError::Unsupported)
-            }
-        }
-
-        fn mem_unmap_dma_coherent(addr: NonNull<u8>, size: usize) -> KlibResult {
-            #[cfg(feature = "paging")]
-            {
-                let Some((start, size)) = dma_coherent_range(addr, size) else {
-                    return Ok(());
-                };
-
-                ax_hal::mem::dma_coherent_before_unmap_uncached(start, size);
-                crate::kernel_mapping::unmap_dma_coherent_alias(addr, size)
-                .map_err(crate::error::runtime_error_to_klib_error)?;
-                ax_hal::mem::dma_coherent_after_mapping_update();
-                Ok(())
-            }
-            #[cfg(not(feature = "paging"))]
-            {
-                let _ = (addr, size);
-                Err(KlibError::Unsupported)
-            }
-        }
-
-        /// Busy-wait for the given duration by calling into `ax-hal`.
-        ///
-        /// Short delays are serviced by the hardware abstraction layer's
-        /// busy-wait implementation. This is suitable for small spin waits
-        /// but should not be used for long sleeps.
         fn time_busy_wait(dur: Duration) {
             ax_hal::time::busy_wait(dur);
         }
@@ -374,23 +305,5 @@ impl_trait! {
         fn cpu_resolve_logical_index(hardware_id: usize) -> Option<usize> {
             ax_hal::topology::resolve_cpu_index(hardware_id)
         }
-    }
-}
-
-#[cfg(all(test, not(feature = "paging")))]
-mod tests {
-    use axklib::Klib;
-
-    use super::*;
-
-    #[test]
-    fn coherent_mapping_reports_not_started_without_paging() {
-        assert_eq!(
-            KlibImpl::mem_map_dma_coherent_uncached(
-                NonNull::new(0x1000 as *mut u8).unwrap(),
-                0x1000,
-            ),
-            DmaCoherentMappingOutcome::NotStarted(KlibError::Unsupported)
-        );
     }
 }

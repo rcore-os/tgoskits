@@ -219,53 +219,8 @@ impl DirectDma {
         layout: Layout,
     ) -> Result<DmaAllocHandle, DmaError> {
         let plan = DirectPagePlan::new(&self.windows, constraints, layout)?;
-        // The record is reserved before the platform installs the mapping: no
-        // allocation may fail after that point, because losing the record would leave
-        // an extent that no release path can find.
-        let mut record: Box<MaybeUninit<CoherentMapping>> =
-            Box::try_new_uninit().map_err(|_| DmaError::NoMemory)?;
-        let owner = plan
-            .page_requests()
-            .find_map(
-                |request| match crate::klib::dma_alloc_non_cacheable(request) {
-                    Err(KlibError::NoMemory) => None,
-                    result => Some(result),
-                },
-            )
-            .ok_or(DmaError::NoMemory)?
-            .map_err(non_cacheable_error)?;
-        let segment = owner.segment();
-        // The extent comes from the platform, so its shape is revalidated instead of
-        // trusted: a shorter, discontiguous or unaligned run cannot carry this
-        // transfer through this window.
-        let dma_addr = match plan.map_segment(segment) {
-            Ok(dma_addr) => dma_addr,
-            // Nothing was published to a device yet, so the owner can still return
-            // the extent.
-            Err(error) => return Err(release_unpublished(owner, error)),
-        };
-        let cpu_addr = match cpu_pointer(segment) {
-            Ok(cpu_addr) => cpu_addr,
-            Err(error) => return Err(release_unpublished(owner, error)),
-        };
-        let physical_addr = DmaPhysAddr::new(segment.physical_start.as_usize() as u64);
-        record.write(CoherentMapping(owner));
-        // SAFETY: the record was initialized exactly once and owns the platform
-        // mapping, which is the only thing that can restore the extent.
-        let owner: Box<dyn Any + Send> = unsafe { record.assume_init() };
-        // SAFETY: the handle publishes the non-cacheable extent of `layout` whose
-        // single owner is the record moved into it. Initialization stays with the
-        // high-level allocation, which decides how much of the extent it clears and
-        // who may observe the rest.
-        Ok(unsafe {
-            DmaAllocHandle::new_contiguous_physical_with_owner(
-                cpu_addr,
-                cpu_addr,
-                physical_addr,
-                dma_addr,
-                layout,
-                owner,
-            )
+        allocate_nc(layout, plan.page_requests(), |segment| {
+            plan.map_segment(segment)
         })
     }
 
@@ -385,22 +340,8 @@ impl DmaOp for DirectDma {
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        if handle.size() == 0 {
-            return Ok(());
-        }
-        // SAFETY: the handle was created by `allocate_non_cacheable`, which owns the
-        // only owner of these pages; that owner releases explicitly because a
-        // non-cacheable extent is not returned by `Drop`.
-        match unsafe { handle.into_backend_owner::<CoherentMapping>() } {
-            Ok(record) => {
-                let CoherentMapping(owner) = *record;
-                // SAFETY: the device has stopped and this record was the only
-                // remaining handle of the extent.
-                unsafe { owner.release() }.map_err(|_| DmaError::CoherentReleaseFailed)
-            }
-            // The owner is unknown, so nothing here can prove how to release it.
-            Err(_) => Err(DmaError::CoherentReleaseFailed),
-        }
+        // SAFETY: the caller has retired all access to this handle.
+        unsafe { release_nc(handle) }
     }
 
     unsafe fn map_streaming(
@@ -627,5 +568,83 @@ fn narrower<T: Ord>(bounds: Option<T>, requested: Option<T>) -> Option<T> {
         (Some(bounds), Some(requested)) => Some(bounds.min(requested)),
         (Some(limit), None) | (None, Some(limit)) => Some(limit),
         (None, None) => None,
+    }
+}
+
+/// Acquire one canonical NC run, then validate its device-specific translation
+/// before publishing either address.
+pub(super) fn allocate_nc(
+    layout: Layout,
+    requests: impl IntoIterator<Item = ax_alloc::PageRequest>,
+    map: impl FnOnce(ax_alloc::PageSegment) -> Result<dma_api::DmaAddr, DmaError>,
+) -> Result<DmaAllocHandle, DmaError> {
+    // The record is reserved before the platform installs the mapping: no
+    // allocation may fail after that point, because losing the record would leave
+    // an extent that no release path can find.
+    let mut record: Box<MaybeUninit<CoherentMapping>> =
+        Box::try_new_uninit().map_err(|_| DmaError::NoMemory)?;
+    let owner = requests
+        .into_iter()
+        .find_map(
+            |request| match crate::klib::dma_alloc_non_cacheable(request) {
+                Err(KlibError::NoMemory) => None,
+                result => Some(result),
+            },
+        )
+        .ok_or(DmaError::NoMemory)?
+        .map_err(non_cacheable_error)?;
+    let segment = owner.segment();
+    // The extent comes from the platform, so its shape is revalidated instead of
+    // trusted: a shorter, discontiguous or unaligned run cannot carry this
+    // transfer through this window.
+    let dma_addr = match map(segment) {
+        Ok(dma_addr) => dma_addr,
+        // Nothing was published to a device yet, so the owner can still return
+        // the extent.
+        Err(error) => return Err(release_unpublished(owner, error)),
+    };
+    let cpu_addr = match cpu_pointer(segment) {
+        Ok(cpu_addr) => cpu_addr,
+        Err(error) => return Err(release_unpublished(owner, error)),
+    };
+    let physical_addr = DmaPhysAddr::new(segment.physical_start.as_usize() as u64);
+    record.write(CoherentMapping(owner));
+    // SAFETY: the record was initialized exactly once and owns the platform
+    // mapping, which is the only thing that can restore the extent.
+    let owner: Box<dyn Any + Send> = unsafe { record.assume_init() };
+    // SAFETY: the handle publishes the non-cacheable extent of `layout` whose
+    // single owner is the record moved into it. Initialization stays with the
+    // high-level allocation, which decides how much of the extent it clears and
+    // who may observe the rest.
+    Ok(unsafe {
+        DmaAllocHandle::new_contiguous_physical_with_owner(
+            cpu_addr,
+            cpu_addr,
+            physical_addr,
+            dma_addr,
+            layout,
+            owner,
+        )
+    })
+}
+
+/// # Safety
+/// The handle must belong to this backend and all CPU and device access must have ended.
+pub(super) unsafe fn release_nc(handle: DmaAllocHandle) -> Result<(), DmaError> {
+    if handle.size() == 0 {
+        return Ok(());
+    }
+    // SAFETY: the handle was created by `allocate_non_cacheable`, which owns the
+    // only owner of these pages; that owner releases explicitly because a
+    // non-cacheable extent is not returned by `Drop`.
+    match unsafe { handle.into_backend_owner::<CoherentMapping>() } {
+        Ok(record) => {
+            let CoherentMapping(owner) = *record;
+            // SAFETY: the device has stopped and this record was the only
+            // remaining handle of the extent.
+            unsafe { owner.release() }.map_err(|_| DmaError::CoherentReleaseFailed)
+        }
+        // The owner is unknown, so nothing here can prove how to release it.
+        Err(_) => Err(DmaError::CoherentReleaseFailed),
     }
 }

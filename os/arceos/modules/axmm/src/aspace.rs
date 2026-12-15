@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use core::{fmt, ptr::NonNull};
+use core::fmt;
 
 #[cfg(feature = "copy")]
 use ax_hal::paging::PagingError;
@@ -32,10 +32,6 @@ enum LinearMappingKind {
     Boot {
         max_leaf_size: Option<usize>,
     },
-}
-
-fn dma_alias_search_start(address_space_base: VirtAddr) -> VirtAddr {
-    VirtAddr::from_usize(address_space_base.as_usize().max(PAGE_SIZE_4K))
 }
 
 /// Leaf attributes the kernel direct map installs for allocatable RAM.
@@ -583,19 +579,6 @@ impl AddrSpace {
         )
     }
 
-    fn finish_confirmed_tlb_mutation<R>(
-        &mut self,
-        gather: TlbGather,
-        operation_result: MmResult<R>,
-    ) -> MmResult<R> {
-        crate::tlb::resolve_confirmed_mutation(
-            operation_result,
-            self.tlb_quarantine
-                .commit(gather)
-                .map_err(MmError::TlbShootdown),
-        )
-    }
-
     /// Retries every resource release quarantined by an earlier shootdown.
     pub fn retry_quarantined_tlb_reclaims(&mut self) -> MmResult {
         self.retry_tlb_quarantine()
@@ -829,64 +812,6 @@ impl AddrSpace {
             gather.invalidate(start, size);
         }
         self.finish_tlb_mutation(gather, mapping)
-    }
-
-    /// Maps contiguous pages through a new uncached kernel alias.
-    ///
-    /// The existing direct mapping is deliberately left unchanged. The caller
-    /// owns the returned alias and must remove it with
-    /// [`Self::unmap_dma_coherent_alias`] before releasing the physical pages.
-    pub fn map_dma_coherent_alias(
-        &mut self,
-        start_paddr: PhysAddr,
-        size: usize,
-    ) -> MmResult<NonNull<u8>> {
-        if !start_paddr.is_aligned_4k() || !is_aligned_4k(size) || size == 0 {
-            return Err(MmError::InvalidInput(
-                "DMA coherent range is not page aligned",
-            ));
-        }
-        start_paddr
-            .as_usize()
-            .checked_add(size)
-            .ok_or(MmError::InvalidInput("DMA coherent range overflows"))?;
-
-        let range = VirtAddrRange::new(self.base(), self.end());
-        let search_start = dma_alias_search_start(self.base());
-        let alias = self
-            .find_free_area(search_start, size, range)
-            .ok_or(MmError::NoMemory)?;
-        let alias_ptr = NonNull::new(alias.as_mut_ptr()).ok_or(MmError::BadState(
-            "DMA alias allocator returned the null page",
-        ))?;
-        self.map_linear(
-            alias,
-            start_paddr,
-            size,
-            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::UNCACHED,
-        )?;
-        Ok(alias_ptr)
-    }
-
-    /// Removes a DMA-coherent alias without releasing its physical pages.
-    pub fn unmap_dma_coherent_alias(&mut self, alias: NonNull<u8>, size: usize) -> MmResult {
-        let start = VirtAddr::from_usize(alias.as_ptr() as usize);
-        self.retry_tlb_quarantine()?;
-        if !self.contains_range(start, size) {
-            return Err(MmError::InvalidInput(
-                "DMA alias range is outside address space",
-            ));
-        }
-        if !start.is_aligned_4k() || !is_aligned_4k(size) {
-            return Err(MmError::InvalidInput("DMA alias range is not page aligned"));
-        }
-
-        let mut gather = TlbGather::new();
-        let operation = self
-            .areas
-            .unmap(start, size, &mut gather, &mut self.pt)
-            .map_err(Into::into);
-        self.finish_confirmed_tlb_mutation(gather, operation)
     }
 
     /// Add or replace a linear mapping.
@@ -1339,17 +1264,6 @@ impl Drop for AddrSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dma_alias_search_reserves_the_null_page() {
-        assert_eq!(
-            dma_alias_search_start(VirtAddr::from_usize(0)),
-            VirtAddr::from_usize(PAGE_SIZE_4K)
-        );
-
-        let high_base = VirtAddr::from_usize(0xffff_0000_0000_0000);
-        assert_eq!(dma_alias_search_start(high_base), high_base);
-    }
 
     #[test]
     fn linear_physical_interval_follows_each_area_delta() {

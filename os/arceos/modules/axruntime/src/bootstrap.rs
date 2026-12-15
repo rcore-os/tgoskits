@@ -45,6 +45,19 @@ pub(super) fn initialize_scheduler_before_platform<E>(
 fn initialize_primary_platform(cpu_id: usize, arg: usize) {
     info!("Initialize platform devices...");
     ax_hal::init_later(cpu_id, arg);
+    #[cfg(feature = "paging")]
+    if ax_hal::boot::native_direct_map_ready() {
+        ax_mm::install_non_cacheable_allocation_provider(|request| {
+            // SAFETY: native boot has retired the wide root before driver
+            // probe. Secondary CPUs use the same kernel root. User mappings
+            // and device grants retain their page owners through retirement,
+            // so the allocator can only return unreferenced runs. ax-mm checks
+            // whole leaves and kernel aliases under the kernel address-space
+            // lock and invalidates the shared translations before reuse.
+            unsafe { ax_mm::NonCacheableAllocation::allocate(request) }
+        })
+        .expect("failed to install the native non-cacheable page provider");
+    }
     if rdrive::is_initialized() {
         crate::registers::append_linker_registers();
         ax_hal::irq::init_boot_irqs(cpu_id)

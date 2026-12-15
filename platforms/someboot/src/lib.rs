@@ -194,17 +194,6 @@ cfg_select! {
 
             fn dcache_range(op: DCacheOp, addr: usize, size: usize);
 
-            /// Prepare cached pages before creating an uncached DMA alias.
-            fn dma_coherent_before_map_uncached(addr: usize, size: usize) {
-                Self::dcache_range(DCacheOp::CleanInvalidate, addr, size);
-            }
-
-            /// Order accesses before removing an uncached DMA alias.
-            fn dma_coherent_before_unmap_uncached(_addr: usize, _size: usize) {}
-
-            /// Complete ordering after a DMA coherent alias update.
-            fn dma_coherent_after_mapping_update() {}
-
             /// Continues kernel entry using the firmware boot state.
             ///
             /// Returns `false` on architectures without EFI handoff.

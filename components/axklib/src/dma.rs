@@ -1,5 +1,5 @@
 use alloc::boxed::Box;
-use core::{alloc::Layout, any::Any, mem::MaybeUninit, num::NonZeroUsize, ptr::NonNull};
+use core::{alloc::Layout, any::Any, num::NonZeroUsize, ptr::NonNull};
 
 use ax_alloc::{
     OwnedPages, PageLayout, PageRequest, PageSegment, Placement, UsageKind, global_allocator,
@@ -10,8 +10,6 @@ use dma_api::{
     DmaMapHandle, DmaOp, DmaPhysAddr,
 };
 use mbarrier::mb;
-
-use crate::DmaCoherentMappingOutcome;
 
 #[path = "dma/direct.rs"]
 mod direct;
@@ -42,47 +40,6 @@ struct WriteBackPages {
     _pages: OwnedPages,
 }
 
-/// Release record of one coherent allocation.
-///
-/// The uncached alias and the allocator mapping describe the same pages, so a
-/// release has to remove the alias before the owner may return them. Only this
-/// record knows the alias, which is why no other path can release the extent.
-///
-/// The alias is kept as a plain address because the record travels in the
-/// type-erased owner box, which requires `Send`, while ownership of the record
-/// stays exclusive: the address never outlives the mapping it describes.
-struct CoherentPages {
-    pages: OwnedPages,
-    alias: usize,
-    num_pages: usize,
-}
-
-impl CoherentPages {
-    /// Removes the uncached alias and then returns the pages to the allocator.
-    ///
-    /// A failed alias removal keeps the pages quarantined: without proof that the
-    /// alias is gone, handing them to a new owner would let the cacheable and the
-    /// uncached mapping race.
-    fn release(self) -> Result<(), DmaError> {
-        let Self {
-            pages,
-            alias,
-            num_pages,
-        } = self;
-        let mut pages = Some(pages);
-        let released = release_coherent_pages(
-            || CoherentDmaPolicy::unmap_alias(alias, num_pages),
-            || {
-                // The alias is gone, so the pages may return to the allocator.
-                drop(pages.take());
-            },
-        );
-        // Whatever the release closure did not take stays out of the allocator.
-        core::mem::forget(pages);
-        released
-    }
-}
-
 /// Release record of the independent bounce pages of one streaming mapping.
 struct BouncePages {
     _pages: OwnedPages,
@@ -98,22 +55,12 @@ struct Allocation {
     pages: OwnedPages,
     /// Allocator-provided physical and virtual start of those pages.
     segment: PageSegment,
-    /// Alignment the request was built from and the allocation proves.
-    ///
-    /// A second mapping of the same pages, such as a coherent alias, is checked
-    /// against this value instead of a weaker one computed again.
-    align: usize,
 }
 
-/// Allocates the pages of one layout and proves they can carry it.
-///
-/// The request describes placement, both alignments and the usage to the page
-/// allocator, which hands back an owner together with its own description of the
-/// pages. Nothing here translates a device address back into a physical one,
-/// invents a window, or reconstructs ownership from a virtual address.
-fn allocate_pages(constraints: DmaConstraints, layout: Layout) -> Result<Allocation, DmaError> {
+/// Apply the same address mask and CPU alignment to WB and NC allocations.
+fn page_request(constraints: DmaConstraints, layout: Layout) -> Result<PageRequest, DmaError> {
     let align = layout_align(layout, constraints)?;
-    let request = PageRequest {
+    Ok(PageRequest {
         count: layout_page_count(layout)?,
         // The mask decides where the pages may live. The range is half open and
         // is never widened, so the complete allocated block, not only the
@@ -125,7 +72,12 @@ fn allocate_pages(constraints: DmaConstraints, layout: Layout) -> Result<Allocat
         physical_boundary: None,
         layout: PageLayout::Contiguous,
         usage: UsageKind::Dma,
-    };
+    })
+}
+
+fn allocate_pages(constraints: DmaConstraints, layout: Layout) -> Result<Allocation, DmaError> {
+    let request = page_request(constraints, layout)?;
+    let align = request.physical_alignment;
     let pages = global_allocator()
         .allocate_pages(request)
         .map_err(|_| DmaError::NoMemory)?;
@@ -134,32 +86,7 @@ fn allocate_pages(constraints: DmaConstraints, layout: Layout) -> Result<Allocat
     // dropped.
     let segment = pages.contiguous_segment().ok_or(DmaError::NoMemory)?;
     validate_allocated_segment(segment, constraints, align)?;
-    Ok(Allocation {
-        pages,
-        segment,
-        align,
-    })
-}
-
-/// Proves that a CPU mapping of an allocation keeps the alignment it was planned
-/// with.
-///
-/// A platform installs a coherent alias for the page-aligned extent, which is
-/// weaker than the alignment this request was planned with, while callers receive
-/// the alias as the typed buffer of the allocation. An alias below that alignment
-/// therefore cannot be published: writing through it would break the alignment the
-/// allocation promised.
-fn require_alias_alignment(alias: NonNull<u8>, align: usize) -> Result<(), DmaError> {
-    let address = alias.as_ptr() as usize;
-    if address.is_multiple_of(align) {
-        return Ok(());
-    }
-    Err(DmaError::AlignMismatch {
-        required: align,
-        // The reported value is a plain CPU address here, not a device address: the
-        // caller writes through this alias.
-        address: DmaAddr::from(address as u64),
-    })
+    Ok(Allocation { pages, segment })
 }
 
 /// Number of base pages one nonzero layout needs.
@@ -274,74 +201,6 @@ fn empty_handle(layout: Layout) -> DmaAllocHandle {
     unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, DmaAddr::from(0), layout) }
 }
 
-struct CoherentDmaPolicy;
-
-impl CoherentDmaPolicy {
-    /// Installs the uncached alias of one freshly allocated extent.
-    ///
-    /// The extent is a nonzero allocation, so the platform is always asked for a
-    /// real alias and is never handed a numerical zero as if it were a mapping.
-    fn map_uncached(allocation: NonNull<u8>, num_pages: usize) -> DmaCoherentMappingOutcome {
-        crate::klib::mem_map_dma_coherent_uncached(allocation, num_pages * PAGE_SIZE_4K)
-    }
-
-    /// Removes the uncached alias before its pages are returned.
-    ///
-    /// A coherent record only exists for a nonzero allocation, so the alias
-    /// describes at least one page. No other path may release these pages, so a
-    /// failed removal is reported as a coherent release failure.
-    fn unmap_alias(alias: usize, num_pages: usize) -> Result<(), DmaError> {
-        // A coherent record only exists for a nonzero allocation and only after
-        // the platform returned a non-null alias, so this address is a real
-        // mapping; a missing one keeps the pages quarantined.
-        let alias = NonNull::new(alias as *mut u8).ok_or(DmaError::CoherentReleaseFailed)?;
-        crate::klib::mem_unmap_dma_coherent(alias, num_pages * PAGE_SIZE_4K)
-            .map_err(|_| DmaError::CoherentReleaseFailed)
-    }
-}
-
-/// Runs one coherent release: the alias is removed first, and the pages are handed
-/// back only when no alias remains.
-///
-/// A failed alias removal returns its error unchanged and never calls
-/// `release_pages`, so the caller still owns the pages and keeps them quarantined.
-fn release_coherent_pages(
-    unmap_alias: impl FnOnce() -> Result<(), DmaError>,
-    release_pages: impl FnOnce(),
-) -> Result<(), DmaError> {
-    unmap_alias()?;
-    release_pages();
-    Ok(())
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CoherentMappingFailure {
-    Reclaim,
-    Quarantine,
-}
-
-fn finish_coherent_mapping(
-    outcome: DmaCoherentMappingOutcome,
-) -> Result<NonNull<u8>, CoherentMappingFailure> {
-    match outcome {
-        DmaCoherentMappingOutcome::Mapped(alias) => Ok(alias),
-        DmaCoherentMappingOutcome::NotStarted(_) => Err(CoherentMappingFailure::Reclaim),
-        // The PTE update may already be visible on only part of the CPU set.
-        // Returning these pages to the allocator could let cached and uncached
-        // aliases race with a new owner, so quarantine them permanently.
-        DmaCoherentMappingOutcome::StateUncertain(_) => Err(CoherentMappingFailure::Quarantine),
-    }
-}
-
-/// # Safety
-///
-/// The handle's CPU pointer must be writable for its full layout and must not
-/// yet be observable by another owner.
-unsafe fn initialize_coherent_handle(handle: DmaAllocHandle) -> DmaAllocHandle {
-    unsafe { handle.as_ptr().write_bytes(0, handle.size()) };
-    handle
-}
-
 impl DmaOp for KlibDma {
     fn page_size(&self) -> usize {
         PAGE_SIZE_4K
@@ -393,87 +252,36 @@ impl DmaOp for KlibDma {
         constraints: DmaConstraints,
         layout: Layout,
     ) -> Option<DmaAllocHandle> {
+        // SAFETY: forwards the same allocation contract.
+        unsafe { self.try_alloc_coherent(constraints, layout) }.ok()
+    }
+
+    unsafe fn try_alloc_coherent(
+        &self,
+        constraints: DmaConstraints,
+        layout: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
         if layout.size() == 0 {
-            return Some(empty_handle(layout));
+            return Ok(empty_handle(layout));
         }
-        let allocation = allocate_pages(constraints, layout).ok()?;
-        let allocation_ptr = cpu_pointer(allocation.segment).ok()?;
-        let num_pages = allocation.segment.page_count.get();
-        // The record is reserved before the platform installs the alias: no
-        // allocation may fail after that point, because losing the record would
-        // leave an extent that no release path can find.
-        let mut record: Box<MaybeUninit<CoherentPages>> = Box::try_new_uninit().ok()?;
-        let alias = match finish_coherent_mapping(CoherentDmaPolicy::map_uncached(
-            allocation_ptr,
-            num_pages,
-        )) {
-            Ok(alias) => alias,
-            // The mapping transaction never started, so the owner can still return
-            // the pages to the allocator.
-            Err(CoherentMappingFailure::Reclaim) => return None,
-            // The final alias state cannot be proven, so the pages stay quarantined
-            // instead of returning to the allocator while a mapping may still reach
-            // them.
-            Err(CoherentMappingFailure::Quarantine) => {
-                core::mem::forget(allocation.pages);
-                return None;
+        let request = page_request(constraints, layout)?;
+        let count = request.count;
+        let align = request.physical_alignment;
+        let handle = direct::allocate_nc(layout, [request], |segment| {
+            if segment.page_count != count {
+                return Err(DmaError::MappingFailed);
             }
-        };
-        // The runtime only page-aligns the alias, while this allocation was planned
-        // with a stronger CPU alignment that its callers rely on, so the alias is
-        // checked before anything is published.
-        if require_alias_alignment(alias, allocation.align).is_err() {
-            // The alias is installed but was never published. It is released through
-            // the same record a published handle uses, so the unmap runs before the
-            // pages return to the allocator, and a release whose unmap cannot be
-            // confirmed keeps the owner instead of dropping the pages.
-            record.write(CoherentPages {
-                pages: allocation.pages,
-                alias: alias.as_ptr() as usize,
-                num_pages,
-            });
-            // SAFETY: the record was initialized exactly once and owns the pages and
-            // the alias of this unpublished allocation.
-            let unpublished: Box<CoherentPages> = unsafe { record.assume_init() };
-            let _ = (*unpublished).release();
-            return None;
-        }
-        record.write(CoherentPages {
-            pages: allocation.pages,
-            alias: alias.as_ptr() as usize,
-            num_pages,
-        });
-        // SAFETY: the record was initialized exactly once and now owns the allocator
-        // pages together with the alias that maps them.
-        let owner: Box<dyn Any + Send> = unsafe { record.assume_init() };
-        // SAFETY: the handle publishes the uncached alias as its CPU mapping, keeps
-        // the allocator mapping privately for the release, and reports the physical
-        // start of those same pages.
-        let handle = unsafe {
-            DmaAllocHandle::new_contiguous_physical_with_owner(
-                alias,
-                allocation_ptr,
-                DmaPhysAddr::new(allocation.segment.physical_start.as_usize() as u64),
-                segment_dma_addr(allocation.segment),
-                layout,
-                owner,
-            )
-        };
-        Some(unsafe { initialize_coherent_handle(handle) })
+            validate_allocated_segment(segment, constraints, align)?;
+            Ok(segment_dma_addr(segment))
+        })?;
+        // SAFETY: the validated run is exclusive and has not been published.
+        unsafe { handle.as_ptr().write_bytes(0, layout.size()) };
+        Ok(handle)
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        if handle.size() == 0 {
-            // A zero-sized allocation owns no page, no alias and no record.
-            return Ok(());
-        }
-        // SAFETY: the handle was created by `alloc_coherent`, which owns the only
-        // release record of these pages and of their alias.
-        match unsafe { handle.into_backend_owner::<CoherentPages>() } {
-            Ok(record) => (*record).release(),
-            // The owner is unknown, so nothing here can prove how to release it.
-            Err(_) => Err(DmaError::CoherentReleaseFailed),
-        }
+        // SAFETY: the caller has retired all CPU and device access.
+        unsafe { direct::release_nc(handle) }
     }
 
     unsafe fn map_streaming(
@@ -583,11 +391,8 @@ fn dma_mapping_can_be_direct(dma_addr: u64, size: usize, constraints: DmaConstra
 
 #[cfg(test)]
 mod tests {
-    use alloc::{rc::Rc, vec::Vec};
-    use core::cell::RefCell;
 
     use super::*;
-    use crate::KlibError;
 
     fn segment(physical_start: usize, virtual_start: usize, pages: usize) -> PageSegment {
         PageSegment {
@@ -595,93 +400,6 @@ mod tests {
             virtual_start: VirtAddr::from_usize(virtual_start),
             page_count: NonZeroUsize::new(pages).expect("a test segment owns pages"),
         }
-    }
-
-    #[test]
-    fn coherent_release_unmaps_alias_before_freeing_original_pages() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let unmap_events = events.clone();
-        let free_events = events.clone();
-
-        let result = release_coherent_pages(
-            move || {
-                unmap_events.borrow_mut().push("unmap_alias");
-                Ok(())
-            },
-            move || free_events.borrow_mut().push("free"),
-        );
-
-        assert_eq!(result, Ok(()));
-        assert_eq!(*events.borrow(), ["unmap_alias", "free"]);
-    }
-
-    #[test]
-    fn coherent_release_quarantines_pages_when_alias_unmap_fails() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let unmap_events = events.clone();
-        let free_events = events.clone();
-
-        let result = release_coherent_pages(
-            move || {
-                unmap_events.borrow_mut().push("unmap_alias");
-                Err(DmaError::CoherentReleaseFailed)
-            },
-            move || free_events.borrow_mut().push("free"),
-        );
-
-        assert_eq!(result, Err(DmaError::CoherentReleaseFailed));
-        assert_eq!(*events.borrow(), ["unmap_alias"]);
-    }
-
-    #[test]
-    fn coherent_mapping_marks_not_started_pages_as_reclaimable() {
-        let result = finish_coherent_mapping(DmaCoherentMappingOutcome::NotStarted(
-            KlibError::Unsupported,
-        ));
-
-        assert_eq!(result, Err(CoherentMappingFailure::Reclaim));
-    }
-
-    #[test]
-    fn unaligned_coherent_alias_is_never_published_and_unmaps_before_reclaim() {
-        let alias = NonNull::new(0x1000 as *mut u8).unwrap();
-
-        // A platform installs the page-aligned alias, which does not satisfy the
-        // stronger alignment this allocation was planned with, so it must not reach a
-        // typed handle.
-        assert_eq!(
-            require_alias_alignment(alias, 0x2000),
-            Err(DmaError::AlignMismatch {
-                required: 0x2000,
-                address: DmaAddr::from(0x1000),
-            })
-        );
-        assert_eq!(require_alias_alignment(alias, PAGE_SIZE_4K), Ok(()));
-
-        // Releasing that unpublished alias reuses the coherent sequence: the unmap
-        // runs first, and only then may the pages be reclaimed.
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let unmap_events = events.clone();
-        let reclaim_events = events.clone();
-        let released = release_coherent_pages(
-            move || {
-                unmap_events.borrow_mut().push("unmap_alias");
-                Ok(())
-            },
-            move || reclaim_events.borrow_mut().push("reclaim_pages"),
-        );
-
-        assert_eq!(released, Ok(()));
-        assert_eq!(*events.borrow(), ["unmap_alias", "reclaim_pages"]);
-    }
-
-    #[test]
-    fn coherent_mapping_marks_uncertain_pages_for_quarantine() {
-        let result = finish_coherent_mapping(DmaCoherentMappingOutcome::StateUncertain(
-            KlibError::TimedOut,
-        ));
-
-        assert_eq!(result, Err(CoherentMappingFailure::Quarantine));
     }
 
     #[test]
@@ -757,30 +475,6 @@ mod tests {
             }),
             "the caller writes through the CPU pointer, so the layout alignment holds there too"
         );
-    }
-
-    #[test]
-    fn coherent_allocation_publishes_the_independent_cpu_alias() {
-        let alias = NonNull::new(0x8000 as *mut u8).unwrap();
-        let mapped = finish_coherent_mapping(DmaCoherentMappingOutcome::Mapped(alias));
-
-        assert_eq!(mapped, Ok(alias));
-    }
-
-    #[test]
-    fn coherent_allocation_is_zeroed_through_the_published_alias() {
-        let mut allocation = [0_u8; 8];
-        let mut alias_bytes = [0xa5_u8; 8];
-        let allocation_ptr = NonNull::from_mut(&mut allocation[0]);
-        let alias = NonNull::from_mut(&mut alias_bytes[0]);
-        let layout = Layout::from_size_align(alias_bytes.len(), 1).unwrap();
-        let handle =
-            unsafe { DmaAllocHandle::new(alias, allocation_ptr, 0x1000_u64.into(), layout) };
-
-        let handle = unsafe { initialize_coherent_handle(handle) };
-
-        assert_eq!(handle.as_ptr(), alias);
-        assert_eq!(alias_bytes, [0; 8]);
     }
 
     #[test]
