@@ -86,13 +86,6 @@ pub const DRIVER_GEM: u32 = 1 << 0;
 /// `DRIVER_RENDER` (include/drm/drm_drv.h).
 pub const DRIVER_RENDER: u32 = 1 << 3;
 
-/// Logs a DRM KMS debug message (`drm_dbg_kms()`), via the kapi DRM logger.
-macro_rules! drm_dbg_kms {
-    ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {
-        drm_kapi::drm_dbg!($device, $format $(, $argument)*)
-    };
-}
-
 /// Linux `WARN_ON()` on a C-style condition.
 macro_rules! WARN_ON_C {
     ($cond:expr) => {
@@ -309,7 +302,7 @@ pub unsafe extern "C" fn __drm_mode_object_find(
             && drm_mode_object_lease_required((*obj).r#type)
             && !_drm_lease_held(file_priv, id as i32)
         {
-            drm_dbg_kms!(dev, "[OBJECT:%d] not included in lease", id);
+            log::debug!("[OBJECT:{}] not included in lease", id);
             obj = core::ptr::null_mut();
         }
         if !obj.is_null() && (*obj).free_cb.is_some() && !kref_get_unless_zero(&(*obj).refcount) {
@@ -344,12 +337,7 @@ pub unsafe extern "C" fn drm_mode_object_put(obj: *mut DrmModeObject) {
     // SAFETY: `obj` is valid; decrementing `obj->refcount` via `kref_put` executes `free_cb` on final release.
     unsafe {
         if let Some(free_cb) = (*obj).free_cb {
-            drm_dbg_kms!(
-                core::ptr::null_mut::<DrmDevice>(),
-                "OBJ ID: %d (%d)\n",
-                (*obj).id,
-                kref_read(&(*obj).refcount)
-            );
+            log::debug!("OBJ ID: {} ({})", (*obj).id, kref_read(&(*obj).refcount));
             kref_put(core::ptr::addr_of_mut!((*obj).refcount), free_cb);
         }
     }
@@ -364,12 +352,7 @@ pub unsafe extern "C" fn drm_mode_object_get(obj: *mut DrmModeObject) {
     // SAFETY: `obj` is valid; incrementing `obj->refcount` via `kref_get`.
     unsafe {
         if (*obj).free_cb.is_some() {
-            drm_dbg_kms!(
-                core::ptr::null_mut::<DrmDevice>(),
-                "OBJ ID: %d (%d)\n",
-                (*obj).id,
-                kref_read(&(*obj).refcount)
-            );
+            log::debug!("OBJ ID: {} ({})", (*obj).id, kref_read(&(*obj).refcount));
             kref_get(core::ptr::addr_of_mut!((*obj).refcount));
         }
     }

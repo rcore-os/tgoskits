@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//
-// Field-for-field mirror of the Linux v7.2.3 x86_64 definitions below,
-// generated from the configured reference build's DWARF layout (pahole). Every
-// size and field offset is pinned by a compile-time assertion.
-//! Linux DRM type definitions. Source headers:
-//! `include/drm/drm_crtc.h`
+//! Internal DRM state and driver callbacks based on `include/drm/drm_crtc.h`.
 
 use core::{
     ffi::{c_char, c_void},
@@ -26,7 +21,6 @@ use crate::{
     drm_modeset_helper_vtables_types::DrmCrtcHelperFuncs,
     drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
     drm_plane_types::{DrmPlane, DrmScalingFilter},
-    drm_print_types::DrmPrinter,
     drm_property_types::{DrmProperty, DrmPropertyBlob},
     drm_vblank_types::DrmPendingVblankEvent,
 };
@@ -198,7 +192,6 @@ pub struct DrmCrtcFuncs {
     pub verify_crc_source:
         Option<unsafe extern "C" fn(*mut DrmCrtc, *mut c_char, *mut usize) -> i32>,
     pub get_crc_sources: Option<unsafe extern "C" fn(*mut DrmCrtc, *mut usize) -> *mut c_char>,
-    pub atomic_print_state: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmCrtcState)>,
     pub get_vblank_counter: Option<unsafe extern "C" fn(*mut DrmCrtc) -> u32>,
     pub enable_vblank: Option<unsafe extern "C" fn(*mut DrmCrtc) -> i32>,
     pub disable_vblank: Option<unsafe extern "C" fn(*mut DrmCrtc)>,
@@ -282,31 +275,6 @@ const _: () = assert!(core::mem::offset_of!(DrmCrtcState, sharpness_strength) ==
 const _: () = assert!(core::mem::offset_of!(DrmCrtcState, event) == 320);
 const _: () = assert!(core::mem::offset_of!(DrmCrtcState, commit) == 328);
 const _: () = assert!(core::mem::offset_of!(DrmCrtcState, state) == 336);
-const _: () = assert!(size_of::<DrmCrtcFuncs>() == 192);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, reset) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, cursor_set) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, cursor_set2) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, cursor_move) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, gamma_set) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, destroy) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, set_config) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, page_flip) == 56);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, page_flip_target) == 64);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, set_property) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, atomic_duplicate_state) == 80);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, atomic_destroy_state) == 88);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, atomic_set_property) == 96);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, atomic_get_property) == 104);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, late_register) == 112);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, early_unregister) == 120);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, set_crc_source) == 128);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, verify_crc_source) == 136);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, get_crc_sources) == 144);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, atomic_print_state) == 152);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, get_vblank_counter) == 160);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, enable_vblank) == 168);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, disable_vblank) == 176);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcFuncs, get_vblank_timestamp) == 184);
 const _: () = assert!(size_of::<DrmCrtc>() == 1648);
 const _: () = assert!(align_of::<DrmCrtc>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmCrtc, dev) == 0);

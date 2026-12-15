@@ -9,7 +9,6 @@ use crate::{
     drm_file_types::{DrmFile, DrmMinor},
     drm_gem_types::DrmGemObject,
     drm_prime_upstream::{DmaBufAttachment, MappedSegments},
-    drm_print_types::DrmPrinter,
 };
 
 #[repr(C)]
@@ -25,7 +24,6 @@ pub struct DrmDriver {
     pub gem_prime_import_segments: Option<
         unsafe fn(*mut DrmDevice, *mut DmaBufAttachment, MappedSegments) -> *mut DrmGemObject,
     >,
-    pub show_fdinfo: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmFile)>,
     pub major: i32,
     pub minor: i32,
     pub patchlevel: i32,

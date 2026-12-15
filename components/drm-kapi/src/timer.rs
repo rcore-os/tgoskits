@@ -18,7 +18,6 @@ use core::{
 
 use crate::{
     clock::{self, NANOS_PER_SECOND},
-    fields::KtimeT,
     locks::{NoPreempt, NoPreemptIrqSave},
     types::{HlistNode, Hrtimer, TimerList},
 };
@@ -45,8 +44,8 @@ pub enum TimerExecutorError {
 
 /// Linux `ns_to_ktime()` for the target's scalar `ktime_t` representation.
 #[inline]
-pub const fn ns_to_ktime(ns: u64) -> KtimeT {
-    ns as KtimeT
+pub const fn ns_to_ktime(ns: u64) -> i64 {
+    ns as i64
 }
 
 const TIMER_WORKER_UNINITIALIZED: u8 = 0;
@@ -785,7 +784,7 @@ pub unsafe extern "C" fn hrtimer_setup(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hrtimer_start_range_ns(
     timer: *mut Hrtimer,
-    time: KtimeT,
+    time: i64,
     _range_ns: u64,
     mode: i32,
 ) {
@@ -834,7 +833,7 @@ pub unsafe fn hrtimer_active(timer: *const Hrtimer) -> bool {
 /// # Safety
 /// `timer` must point to a live hrtimer initialized by [`hrtimer_setup`] and
 /// must not be concurrently freed or reinitialized.
-pub unsafe fn hrtimer_get_expires(timer: *const Hrtimer) -> KtimeT {
+pub unsafe fn hrtimer_get_expires(timer: *const Hrtimer) -> i64 {
     assert!(!timer.is_null());
     let h = timer.cast::<HrtimerImpl>();
     let _queue = TIMER_QUEUE.lock();
@@ -842,7 +841,7 @@ pub unsafe fn hrtimer_get_expires(timer: *const Hrtimer) -> KtimeT {
     unsafe { (*h).expires_ns }
 }
 
-fn forward_deadline(expires_ns: i64, now_ns: i64, interval_ns: KtimeT) -> (i64, u64) {
+fn forward_deadline(expires_ns: i64, now_ns: i64, interval_ns: i64) -> (i64, u64) {
     if interval_ns <= 0 || now_ns < expires_ns {
         return (expires_ns, 0);
     }
@@ -862,7 +861,7 @@ fn forward_deadline(expires_ns: i64, now_ns: i64, interval_ns: KtimeT) -> (i64, 
 /// # Safety
 /// `timer` must point to a live hrtimer initialized by [`hrtimer_setup`] and
 /// must not be concurrently freed or reinitialized.
-pub unsafe fn hrtimer_forward_now(timer: *mut Hrtimer, interval: KtimeT) -> u64 {
+pub unsafe fn hrtimer_forward_now(timer: *mut Hrtimer, interval: i64) -> u64 {
     assert!(!timer.is_null());
     let h = timer.cast::<HrtimerImpl>();
     let _queue = TIMER_QUEUE.lock();

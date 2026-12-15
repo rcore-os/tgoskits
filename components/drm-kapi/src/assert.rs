@@ -111,26 +111,6 @@ macro_rules! WARN_ON_ONCE {
 }
 
 #[macro_export]
-macro_rules! WARN_ONCE {
-    ($condition:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
-        static __WARNED: core::sync::atomic::AtomicBool =
-            core::sync::atomic::AtomicBool::new(false);
-        let __condition = $condition;
-        if __condition && !__WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-            let __message = alloc::format!($format $(, $argument)*);
-            $crate::print::drm_log_at(
-                $crate::print::DrmLogLevel::Warn,
-                "drm WARN_ONCE",
-                file!(),
-                line!(),
-                &__message,
-            );
-        }
-        __condition
-    }};
-}
-
-#[macro_export]
 macro_rules! drm_WARN_ON {
     ($device:expr, $condition:expr $(,)?) => {{
         let __device = $device;

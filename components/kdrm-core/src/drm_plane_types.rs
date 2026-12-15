@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//
-// Field-for-field mirror of the Linux v7.2.3 x86_64 definitions below,
-// generated from the configured reference build's DWARF layout (pahole). Every
-// size and field offset is pinned by a compile-time assertion.
-//! Linux DRM type definitions. Source headers:
-//! `include/drm/drm_plane.h`
+//! Internal DRM state and driver callbacks based on `include/drm/drm_plane.h`.
 
 use core::{
     ffi::{c_char, c_void},
@@ -23,7 +18,6 @@ use crate::{
     drm_mode_object_types::{DrmModeObject, DrmObjectProperties},
     drm_modeset_helper_vtables_types::DrmPlaneHelperFuncs,
     drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
-    drm_print_types::DrmPrinter,
     drm_property_types::{DrmProperty, DrmPropertyBlob},
     drm_rect_types::DrmRect,
     kmsg_dump_types::KmsgDumper,
@@ -115,7 +109,6 @@ pub struct DrmPlaneFuncs {
     >,
     pub late_register: Option<unsafe extern "C" fn(*mut DrmPlane) -> i32>,
     pub early_unregister: Option<unsafe extern "C" fn(*mut DrmPlane)>,
-    pub atomic_print_state: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmPlaneState)>,
     pub format_mod_supported: Option<unsafe extern "C" fn(*mut DrmPlane, u32, u64) -> bool>,
     pub format_mod_supported_async: Option<unsafe extern "C" fn(*mut DrmPlane, u32, u64) -> bool>,
 }
@@ -201,21 +194,6 @@ const _: () = assert!(core::mem::offset_of!(DrmPlaneState, color_pipeline) == 15
 const _: () = assert!(core::mem::offset_of!(DrmPlaneState, commit) == 160);
 const _: () = assert!(core::mem::offset_of!(DrmPlaneState, state) == 168);
 const _: () = assert!(core::mem::offset_of!(DrmPlaneState, _bitfields_176) == 176);
-const _: () = assert!(size_of::<DrmPlaneFuncs>() == 112);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, update_plane) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, disable_plane) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, destroy) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, reset) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, set_property) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, atomic_duplicate_state) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, atomic_destroy_state) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, atomic_set_property) == 56);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, atomic_get_property) == 64);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, late_register) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, early_unregister) == 80);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, atomic_print_state) == 88);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, format_mod_supported) == 96);
-const _: () = assert!(core::mem::offset_of!(DrmPlaneFuncs, format_mod_supported_async) == 104);
 const _: () = assert!(size_of::<DrmPlane>() == 1352);
 const _: () = assert!(align_of::<DrmPlane>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmPlane, dev) == 0);

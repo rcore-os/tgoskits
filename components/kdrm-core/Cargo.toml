@@ -22,4 +22,5 @@ targets = [
 dma-api.workspace = true
 drm-kapi.workspace = true
 linux-drm-uapi.workspace = true
+log.workspace = true
 spin.workspace = true

@@ -13,8 +13,6 @@
 //! - The colorop list (`drm_colorop.c`, optional and not yet ported) is never
 //!   populated, so its iteration in `drm_mode_config_reset()` and
 //!   `drm_mode_config_cleanup()` is omitted.
-//! - The leaked-framebuffer dump prints only the id; the full
-//!   `drm_framebuffer_print_info()` dump depends on the print helpers.
 
 use core::{
     ffi::{c_char, c_void},
@@ -63,17 +61,6 @@ use crate::{
     },
     uapi_drm_mode_types::DrmModeCardRes,
 };
-
-/// `WARN(cond, fmt, ...)`: logs the message when `cond` holds and yields `cond`.
-macro_rules! warn_if {
-    ($cond:expr, $device:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
-        let __cond: bool = $cond;
-        if __cond {
-            drm_kapi::drm_warn!($device, $format $(, $argument)*);
-        }
-        __cond
-    }};
-}
 
 /// `drm_crtc_mask()`: one bit per CRTC index (drm_crtc.h).
 // upstream: include/drm/drm_crtc.h drm_crtc_mask()
@@ -761,7 +748,7 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
                 if connector.is_null() {
                     break;
                 }
-                drm_kapi::drm_err!(dev, "connector %s leaked!\n", (*connector).name);
+                log::error!("connector[{}] leaked", (*connector).base.id);
             }
             drm_connector_list_iter_end(conn_iter);
         }
@@ -830,7 +817,7 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
             let next = (*cur).next;
             let fb = fb_from_head(cur);
             // The "[leaked fb]" dump is reduced to the id; see the module comment.
-            drm_kapi::drm_err!(dev, "framebuffer[%u]: leaked\n", (*fb).base.id);
+            log::error!("framebuffer[{}] leaked", (*fb).base.id);
             drm_framebuffer_free(core::ptr::addr_of_mut!((*fb).base.refcount));
             cur = next;
         }
@@ -888,35 +875,34 @@ unsafe fn validate_encoder_possible_clones(encoder: *mut DrmEncoder) {
         let mut cur = (*head).next;
         while cur != head {
             let other = encoder_from_head(cur);
-            warn_if!(
-                ((*encoder).possible_clones & drm_encoder_mask(other) != 0)
-                    != ((*other).possible_clones & drm_encoder_mask(encoder) != 0),
-                dev,
-                "possible_clones mismatch: [ENCODER:%d:%s] mask=0x%x possible_clones=0x%x vs. \
-                 [ENCODER:%d:%s] mask=0x%x possible_clones=0x%x\n",
-                (*encoder).base.id,
-                (*encoder).name,
-                drm_encoder_mask(encoder),
-                (*encoder).possible_clones,
-                (*other).base.id,
-                (*other).name,
-                drm_encoder_mask(other),
-                (*other).possible_clones
-            );
+            if ((*encoder).possible_clones & drm_encoder_mask(other) != 0)
+                != ((*other).possible_clones & drm_encoder_mask(encoder) != 0)
+            {
+                log::warn!(
+                    "possible_clones mismatch: [ENCODER:{}] mask=0x{:x} possible_clones=0x{:x} \
+                     vs. [ENCODER:{}] mask=0x{:x} possible_clones=0x{:x}",
+                    (*encoder).base.id,
+                    drm_encoder_mask(encoder),
+                    (*encoder).possible_clones,
+                    (*other).base.id,
+                    drm_encoder_mask(other),
+                    (*other).possible_clones
+                );
+            }
             cur = (*cur).next;
         }
 
-        warn_if!(
-            ((*encoder).possible_clones & drm_encoder_mask(encoder)) == 0
-                || ((*encoder).possible_clones & !encoder_mask) != 0,
-            dev,
-            "Bogus possible_clones: [ENCODER:%d:%s] possible_clones=0x%x (full encoder \
-             mask=0x%x)\n",
-            (*encoder).base.id,
-            (*encoder).name,
-            (*encoder).possible_clones,
-            encoder_mask
-        );
+        if ((*encoder).possible_clones & drm_encoder_mask(encoder)) == 0
+            || ((*encoder).possible_clones & !encoder_mask) != 0
+        {
+            log::warn!(
+                "Bogus possible_clones: [ENCODER:{}] possible_clones=0x{:x} (full encoder \
+                 mask=0x{:x})",
+                (*encoder).base.id,
+                (*encoder).possible_clones,
+                encoder_mask
+            );
+        }
     }
 }
 
@@ -947,16 +933,17 @@ unsafe fn validate_encoder_possible_crtcs(encoder: *mut DrmEncoder) {
     // SAFETY: `encoder` and `(*encoder).dev` are valid.
     unsafe {
         let crtc_mask = full_crtc_mask((*encoder).dev);
-        warn_if!(
-            ((*encoder).possible_crtcs & crtc_mask) == 0
-                || ((*encoder).possible_crtcs & !crtc_mask) != 0,
-            (*encoder).dev,
-            "Bogus possible_crtcs: [ENCODER:%d:%s] possible_crtcs=0x%x (full crtc mask=0x%x)\n",
-            (*encoder).base.id,
-            (*encoder).name,
-            (*encoder).possible_crtcs,
-            crtc_mask
-        );
+        if ((*encoder).possible_crtcs & crtc_mask) == 0
+            || ((*encoder).possible_crtcs & !crtc_mask) != 0
+        {
+            log::warn!(
+                (*encoder).dev,
+                "Bogus possible_crtcs: [ENCODER:{}] possible_crtcs=0x{:x} (full crtc mask=0x{:x})",
+                (*encoder).base.id,
+                (*encoder).possible_crtcs,
+                crtc_mask
+            );
+        }
     }
 }
 
@@ -997,76 +984,63 @@ pub unsafe extern "C" fn drm_mode_config_validate(dev: *mut DrmDevice) {
             let funcs = (*crtc).funcs;
             let has_cursor = !(*crtc).cursor.is_null();
 
-            warn_if!(
-                (*crtc).primary.is_null(),
-                dev,
-                "Missing primary plane on [CRTC:%d:%s]\n",
-                (*crtc).base.id,
-                (*crtc).name
-            );
-            warn_if!(
-                has_cursor && (*funcs).cursor_set.is_some(),
-                dev,
-                "[CRTC:%d:%s] must not have both a cursor plane and a cursor_set func",
-                (*crtc).base.id,
-                (*crtc).name
-            );
-            warn_if!(
-                has_cursor && (*funcs).cursor_set2.is_some(),
-                dev,
-                "[CRTC:%d:%s] must not have both a cursor plane and a cursor_set2 func",
-                (*crtc).base.id,
-                (*crtc).name
-            );
-            warn_if!(
-                has_cursor && (*funcs).cursor_move.is_some(),
-                dev,
-                "[CRTC:%d:%s] must not have both a cursor plane and a cursor_move func",
-                (*crtc).base.id,
-                (*crtc).name
-            );
+            if (*crtc).primary.is_null() {
+                log::warn!("Missing primary plane on [CRTC:{}]", (*crtc).base.id);
+            }
+            if has_cursor && (*funcs).cursor_set.is_some() {
+                log::warn!(
+                    "[CRTC:{}] must not have both a cursor plane and a cursor_set func",
+                    (*crtc).base.id
+                );
+            }
+            if has_cursor && (*funcs).cursor_set2.is_some() {
+                log::warn!(
+                    "[CRTC:{}] must not have both a cursor plane and a cursor_set2 func",
+                    (*crtc).base.id
+                );
+            }
+            if has_cursor && (*funcs).cursor_move.is_some() {
+                log::warn!(
+                    "[CRTC:{}] must not have both a cursor plane and a cursor_move func",
+                    (*crtc).base.id
+                );
+            }
 
             if !(*crtc).primary.is_null() {
                 let primary = (*crtc).primary;
-                warn_if!(
-                    (*primary).possible_crtcs & drm_crtc_mask(crtc) == 0,
-                    dev,
-                    "Bogus primary plane possible_crtcs: [PLANE:%d:%s] must be compatible with \
-                     [CRTC:%d:%s]\n",
-                    (*primary).base.id,
-                    (*primary).name,
-                    (*crtc).base.id,
-                    (*crtc).name
-                );
-                warn_if!(
-                    primary_with_crtc & drm_plane_mask(primary) != 0,
-                    dev,
-                    "Primary plane [PLANE:%d:%s] used for multiple CRTCs",
-                    (*primary).base.id,
-                    (*primary).name
-                );
+                if (*primary).possible_crtcs & drm_crtc_mask(crtc) == 0 {
+                    log::warn!(
+                        "Bogus primary plane possible_crtcs: [PLANE:{}] must be compatible with \
+                         [CRTC:{}]",
+                        (*primary).base.id,
+                        (*crtc).base.id,
+                    );
+                }
+                if primary_with_crtc & drm_plane_mask(primary) != 0 {
+                    log::warn!(
+                        "Primary plane [PLANE:{}] used for multiple CRTCs",
+                        (*primary).base.id,
+                    );
+                }
                 primary_with_crtc |= drm_plane_mask(primary);
             }
 
             if has_cursor {
                 let cursor = (*crtc).cursor;
-                warn_if!(
-                    (*cursor).possible_crtcs & drm_crtc_mask(crtc) == 0,
-                    dev,
-                    "Bogus cursor plane possible_crtcs: [PLANE:%d:%s] must be compatible with \
-                     [CRTC:%d:%s]\n",
-                    (*cursor).base.id,
-                    (*cursor).name,
-                    (*crtc).base.id,
-                    (*crtc).name
-                );
-                warn_if!(
-                    cursor_with_crtc & drm_plane_mask(cursor) != 0,
-                    dev,
-                    "Cursor plane [PLANE:%d:%s] used for multiple CRTCs",
-                    (*cursor).base.id,
-                    (*cursor).name
-                );
+                if (*cursor).possible_crtcs & drm_crtc_mask(crtc) == 0 {
+                    log::warn!(
+                        "Bogus cursor plane possible_crtcs: [PLANE:{}] must be compatible with \
+                         [CRTC:{}]",
+                        (*cursor).base.id,
+                        (*crtc).base.id,
+                    );
+                }
+                if cursor_with_crtc & drm_plane_mask(cursor) != 0 {
+                    log::warn!(
+                        "Cursor plane [PLANE:{}] used for multiple CRTCs",
+                        (*cursor).base.id,
+                    );
+                }
                 cursor_with_crtc |= drm_plane_mask(cursor);
             }
 
@@ -1083,14 +1057,14 @@ pub unsafe extern "C" fn drm_mode_config_validate(dev: *mut DrmDevice) {
             cur = (*cur).next;
         }
 
-        warn_if!(
-            num_primary != (*dev).mode_config.num_crtc as u32,
-            dev,
-            "Must have as many primary planes as there are CRTCs, but have %u primary planes and \
-             %u CRTCs",
-            num_primary,
-            (*dev).mode_config.num_crtc
-        );
+        if num_primary != (*dev).mode_config.num_crtc as u32 {
+            log::warn!(
+                "Must have as many primary planes as there are CRTCs, but have {} primary planes \
+                 and {} CRTCs",
+                num_primary,
+                (*dev).mode_config.num_crtc
+            );
+        }
     }
 }
 

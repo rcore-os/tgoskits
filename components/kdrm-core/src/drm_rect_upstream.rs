@@ -5,13 +5,9 @@
 //! Source-faithful transcription of Linux 7.2.3. Header-inline helpers from
 //! `include/drm/drm_rect.h` are provided as plain functions below.
 
-use alloc::format;
-use core::ffi::c_char;
-
 use drm_kapi::{
     assert::warn_on,
     config::{EINVAL, ERANGE},
-    print::{DrmLogLevel, drm_log_at},
 };
 
 use crate::{
@@ -209,56 +205,6 @@ pub unsafe extern "C" fn drm_rect_calc_vscale(
         return -ERANGE;
     }
     vscale
-}
-
-// upstream: drm_rect.c drm_rect_debug_print()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `r` must be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads.
-/// - `prefix` may be null (treated as an empty string). If non-null, it must point to a valid NUL-terminated C string in readable memory that remains unmodified for the duration of the call.
-/// - `r` must not be concurrently mutated for the duration of the call.
-pub unsafe extern "C" fn drm_rect_debug_print(
-    prefix: *const c_char,
-    r: *const DrmRect,
-    fixed_point: bool,
-) {
-    // SAFETY: `r` is non-null, properly aligned, and points to an initialized `DrmRect` valid for reads with no concurrent writes per function contract.
-    let r = unsafe { &*r };
-    let prefix = if prefix.is_null() {
-        ""
-    } else {
-        // SAFETY: `prefix` is checked non-null and points to a valid NUL-terminated C string in readable memory per function contract.
-        unsafe { core::ffi::CStr::from_ptr(prefix) }
-            .to_str()
-            .unwrap_or("")
-    };
-    let w = drm_rect_width(r);
-    let h = drm_rect_height(r);
-    let body = if fixed_point {
-        // DRM_RECT_FP_FMT "%d.%06ux%d.%06u%+d.%06u%+d.%06u" with DRM_RECT_FP_ARG(r)
-        format!(
-            "{}.{:06}x{}.{:06}{:+}.{:06}{:+}.{:06}",
-            w >> 16,
-            ((w & 0xffff) * 15625) >> 10,
-            h >> 16,
-            ((h & 0xffff) * 15625) >> 10,
-            r.x1 >> 16,
-            ((r.x1 & 0xffff) * 15625) >> 10,
-            r.y1 >> 16,
-            ((r.y1 & 0xffff) * 15625) >> 10,
-        )
-    } else {
-        // DRM_RECT_FMT "%dx%d%+d%+d"
-        format!("{}x{}{:+}{:+}", w, h, r.x1, r.y1)
-    };
-    drm_log_at(
-        DrmLogLevel::Debug,
-        "drm_rect",
-        file!(),
-        line!(),
-        &format!("{prefix}{body}"),
-    );
 }
 
 // upstream: drm_rect.c drm_rect_rotate()

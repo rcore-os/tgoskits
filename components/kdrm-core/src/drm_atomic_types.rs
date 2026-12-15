@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//
-// Field-for-field mirror of the Linux v7.2.3 x86_64 definitions below,
-// generated from the configured reference build's DWARF layout (pahole). Every
-// size and field offset is pinned by a compile-time assertion.
-//! Linux DRM type definitions. Source headers:
-//! `include/drm/drm_atomic.h`
+//! Internal DRM state and driver callbacks based on `include/drm/drm_atomic.h`.
 
 use core::{
     ffi::c_void,
@@ -23,7 +18,6 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
     drm_plane_types::{DrmPlane, DrmPlaneState},
-    drm_print_types::DrmPrinter,
     drm_vblank_types::DrmPendingVblankEvent,
 };
 
@@ -83,7 +77,6 @@ pub struct DrmPrivateStateFuncs {
         Option<unsafe extern "C" fn(*mut DrmPrivateObj) -> *mut DrmPrivateState>,
     pub atomic_destroy_state:
         Option<unsafe extern "C" fn(*mut DrmPrivateObj, *mut DrmPrivateState)>,
-    pub atomic_print_state: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmPrivateState)>,
 }
 
 #[repr(C, align(8))]
@@ -266,11 +259,6 @@ const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, state_to_destro
 const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, old_state) == 16);
 const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, new_state) == 24);
 const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, out_fence_ptr) == 32);
-const _: () = assert!(size_of::<DrmPrivateStateFuncs>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmPrivateStateFuncs, atomic_create_state) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmPrivateStateFuncs, atomic_duplicate_state) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmPrivateStateFuncs, atomic_destroy_state) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmPrivateStateFuncs, atomic_print_state) == 24);
 const _: () = assert!(size_of::<DrmPrivateObj>() == 88);
 const _: () = assert!(align_of::<DrmPrivateObj>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObj, dev) == 0);

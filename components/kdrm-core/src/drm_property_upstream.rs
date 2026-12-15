@@ -102,13 +102,6 @@ pub(crate) unsafe fn drm_property_find(
     }
 }
 
-/// Logs a DRM atomic debug message (`drm_dbg_atomic()`), via the kapi logger.
-macro_rules! drm_dbg_atomic {
-    ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {
-        drm_kapi::drm_dbg!($device, $format $(, $argument)*)
-    };
-}
-
 /// `strlen()` on a NUL-terminated C string.
 ///
 /// # Safety
@@ -737,14 +730,13 @@ pub unsafe extern "C" fn drm_property_replace_blob_from_id(
         if blob_id != 0 {
             new_blob = drm_property_lookup_blob(dev, blob_id as u32);
             if new_blob.is_null() {
-                drm_dbg_atomic!(dev, "cannot find blob ID %llu\n", blob_id);
+                log::debug!("cannot find blob ID {}", blob_id);
                 return -EINVAL;
             }
 
             if max_size > 0 && (*new_blob).length as isize > max_size {
-                drm_dbg_atomic!(
-                    dev,
-                    "[BLOB:%d] length %zu greater than max %zu\n",
+                log::debug!(
+                    "[BLOB:{}] length {} greater than max {}",
                     (*new_blob).base.id,
                     (*new_blob).length,
                     max_size
@@ -754,9 +746,8 @@ pub unsafe extern "C" fn drm_property_replace_blob_from_id(
             }
 
             if expected_size > 0 && (*new_blob).length as isize != expected_size {
-                drm_dbg_atomic!(
-                    dev,
-                    "[BLOB:%d] length %zu different from expected %zu\n",
+                log::debug!(
+                    "[BLOB:{}] length {} different from expected {}",
                     (*new_blob).base.id,
                     (*new_blob).length,
                     expected_size
@@ -766,9 +757,8 @@ pub unsafe extern "C" fn drm_property_replace_blob_from_id(
             }
 
             if expected_elem_size > 0 && (*new_blob).length as isize % expected_elem_size != 0 {
-                drm_dbg_atomic!(
-                    dev,
-                    "[BLOB:%d] length %zu not divisible by element size %zu\n",
+                log::debug!(
+                    "[BLOB:{}] length {} not divisible by element size {}",
                     (*new_blob).base.id,
                     (*new_blob).length,
                     expected_elem_size

@@ -6,13 +6,11 @@
 //! atomic state lookup are declared as C ABI references and resolved by the
 //! other modules in this shared crate.
 
-use alloc::format;
 use core::ffi::c_char;
 
 use drm_kapi::{
     assert::warn_on,
     config::{EINVAL, ENOMEM, is_err, ptr_err},
-    print::{DrmLogLevel, drm_log_at},
 };
 
 use crate::{
@@ -36,12 +34,6 @@ pub const DRM_BLEND_ALPHA_OPAQUE: u32 = 0xffff;
 pub const DRM_MODE_BLEND_PREMULTI: u32 = 0;
 pub const DRM_MODE_BLEND_COVERAGE: u32 = 1;
 pub const DRM_MODE_BLEND_PIXEL_NONE: u32 = 2;
-
-// `drm_dbg_atomic()` routed to the kernel log.
-fn drm_dbg_atomic(dev: *mut DrmDevice, msg: &str) {
-    let _ = dev;
-    drm_log_at(DrmLogLevel::Debug, "drm_atomic", file!(), line!(), msg);
-}
 
 // upstream: include/drm/drm_blend.h BIT(), __builtin_ffs()
 #[inline]
@@ -301,14 +293,11 @@ unsafe fn drm_atomic_helper_crtc_normalize_zpos(
     let total_planes = unsafe { (*dev).mode_config.num_total_plane };
     let mut ret = 0;
 
-    drm_dbg_atomic(
-        dev,
+    log::debug!(
         // SAFETY: `crtc` is valid; reading `base.id` and `name` for diagnostic log.
-        &format!(
-            "[CRTC:{}:{}] calculating normalized zpos values",
-            unsafe { (*crtc).base.id },
-            cstr_name(unsafe { (*crtc).name })
-        ),
+        "[CRTC:{}:{}] calculating normalized zpos values",
+        unsafe { (*crtc).base.id },
+        cstr_name(unsafe { (*crtc).name })
     );
 
     // kmalloc_objs(*states, total_planes)
@@ -348,15 +337,12 @@ unsafe fn drm_atomic_helper_crtc_normalize_zpos(
         // SAFETY: `states` has capacity for `total_planes` entries and `n < total_planes`.
         unsafe { *states.add(n) = plane_state };
         n += 1;
-        drm_dbg_atomic(
-            dev,
+        log::debug!(
             // SAFETY: `plane` and `plane_state` are valid pointers for diagnostic logging.
-            &format!(
-                "[PLANE:{}:{}] processing zpos value {}",
-                unsafe { (*plane).base.id },
-                cstr_name(unsafe { (*plane).name }),
-                unsafe { (*plane_state).zpos }
-            ),
+            "[PLANE:{}:{}] processing zpos value {}",
+            unsafe { (*plane).base.id },
+            cstr_name(unsafe { (*plane).name }),
+            unsafe { (*plane_state).zpos }
         );
     }
 
@@ -373,15 +359,12 @@ unsafe fn drm_atomic_helper_crtc_normalize_zpos(
             let plane = unsafe { (*st).plane };
             // SAFETY: `st` points to a mutable DrmPlaneState.
             unsafe { (*st).normalized_zpos = i as u32 };
-            drm_dbg_atomic(
-                dev,
+            log::debug!(
                 // SAFETY: `plane` is valid for diagnostic logging.
-                &format!(
-                    "[PLANE:{}:{}] normalized zpos value {}",
-                    unsafe { (*plane).base.id },
-                    cstr_name(unsafe { (*plane).name }),
-                    i
-                ),
+                "[PLANE:{}:{}] normalized zpos value {}",
+                unsafe { (*plane).base.id },
+                cstr_name(unsafe { (*plane).name }),
+                i
             );
         }
         crtc_state_zpos_changed_set(crtc_state, true);

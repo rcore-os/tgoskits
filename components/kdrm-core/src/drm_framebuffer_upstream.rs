@@ -16,7 +16,6 @@
 //! - ioctl `data` pointers are kernel-resident (the uAPI copy has already been
 //!   made), except `DIRTYFB` clips, which are copied from the user pointer.
 
-use alloc::format;
 use core::{
     ffi::{c_char, c_void},
     mem::{offset_of, size_of},
@@ -43,7 +42,7 @@ use crate::{
     drm_crtc_upstream::drm_crtc_force_disable,
     drm_gem_upstream::{
         drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_handle_get_if_exists_unlocked,
-        drm_gem_object_handle_put_unlocked, drm_gem_print_info,
+        drm_gem_object_handle_put_unlocked,
     },
     drm_mode_object_upstream::{
         __drm_mode_object_add, __drm_mode_object_find, drm_mode_object_register,
@@ -58,7 +57,6 @@ use drm_kapi::{
     list::{list_add, list_add_tail, list_del, list_del_init, list_empty},
     memory::{kfree, kref_get, kref_put, kzalloc_objs},
     mutex::{mutex_lock, mutex_unlock},
-    print::{DrmLogLevel, drm_log_at},
     types::{Kref, ListHead},
 };
 
@@ -82,7 +80,6 @@ use crate::{
         drm_modeset_unlock_all,
     },
     drm_plane_types::DrmPlane,
-    drm_print_types::DrmPrinter,
     uapi_drm_consts::*,
     uapi_drm_mode_types::{DrmModeClosefb, DrmModeFbCmd, DrmModeFbCmd2, DrmModeFbDirtyCmd},
     uapi_drm_types::DrmClipRect,
@@ -177,24 +174,18 @@ pub unsafe extern "C" fn drm_framebuffer_check_src_coords(
         || src_h > fb_height
         || src_y > fb_height - src_h
     {
-        drm_log_at(
-            DrmLogLevel::Debug,
-            "drm_framebuffer",
-            file!(),
-            line!(),
-            &format!(
-                "Invalid source coordinates {}.{:06}x{}.{:06}+{}.{:06}+{}.{:06} (fb {}x{})",
-                src_w >> 16,
-                ((src_w & 0xffff) * 15625) >> 10,
-                src_h >> 16,
-                ((src_h & 0xffff) * 15625) >> 10,
-                src_x >> 16,
-                ((src_x & 0xffff) * 15625) >> 10,
-                src_y >> 16,
-                ((src_y & 0xffff) * 15625) >> 10,
-                fb.width,
-                fb.height
-            ),
+        log::debug!(target: "drm_framebuffer",
+            "Invalid source coordinates {}.{:06}x{}.{:06}+{}.{:06}+{}.{:06} (fb {}x{})",
+            src_w >> 16,
+            ((src_w & 0xffff) * 15625) >> 10,
+            src_h >> 16,
+            ((src_h & 0xffff) * 15625) >> 10,
+            src_x >> 16,
+            ((src_x & 0xffff) * 15625) >> 10,
+            src_y >> 16,
+            ((src_y & 0xffff) * 15625) >> 10,
+            fb.width,
+            fb.height
         );
         return -ENOSPC;
     }
@@ -234,13 +225,7 @@ pub unsafe extern "C" fn drm_mode_addfb(
     // SAFETY: `dev` is valid; determine legacy pixel format from bpp and depth.
     r.pixel_format = unsafe { drm_driver_legacy_fb_format(dev, or_.bpp, or_.depth) };
     if r.pixel_format == DRM_FORMAT_INVALID {
-        drm_log_at(
-            DrmLogLevel::Debug,
-            "drm_framebuffer",
-            file!(),
-            line!(),
-            &format!("bad {{bpp:{}, depth:{}}}", or_.bpp, or_.depth),
-        );
+        log::debug!(target: "drm_framebuffer", "bad {{bpp:{}, depth:{}}}", or_.bpp, or_.depth);
         return -EINVAL;
     }
 
@@ -289,12 +274,12 @@ unsafe fn framebuffer_check(
     // SAFETY: `r` points to valid, caller-owned `DrmModeFbCmd2`.
     let r = unsafe { &*r };
     if r.width == 0 {
-        dbg_kms(dev, &format!("bad framebuffer width {}", r.width));
+        log::debug!("bad framebuffer width {}", r.width);
         return -EINVAL;
     }
 
     if r.height == 0 {
-        dbg_kms(dev, &format!("bad framebuffer height {}", r.height));
+        log::debug!("bad framebuffer height {}", r.height);
         return -EINVAL;
     }
 
@@ -304,15 +289,12 @@ unsafe fn framebuffer_check(
         let min_pitch = info_ref.min_pitch(i, width);
 
         if block_size == 0 && r.modifier[i] == DRM_FORMAT_MOD_LINEAR {
-            dbg_kms(
-                dev,
-                &format!("Format requires non-linear modifier for plane {}", i),
-            );
+            log::debug!("Format requires non-linear modifier for plane {}", i);
             return -EINVAL;
         }
 
         if r.handles[i] == 0 {
-            dbg_kms(dev, &format!("no buffer object handle for plane {}", i));
+            log::debug!("no buffer object handle for plane {}", i);
             return -EINVAL;
         }
 
@@ -325,23 +307,17 @@ unsafe fn framebuffer_check(
         }
 
         if block_size != 0 && (r.pitches[i] as u64) < min_pitch {
-            dbg_kms(dev, &format!("bad pitch {} for plane {}", r.pitches[i], i));
+            log::debug!("bad pitch {} for plane {}", r.pitches[i], i);
             return -EINVAL;
         }
 
         if r.modifier[i] != 0 && r.flags & DRM_MODE_FB_MODIFIERS == 0 {
-            dbg_kms(
-                dev,
-                &format!("bad fb modifier {} for plane {}", r.modifier[i], i),
-            );
+            log::debug!("bad fb modifier {} for plane {}", r.modifier[i], i);
             return -EINVAL;
         }
 
         if r.flags & DRM_MODE_FB_MODIFIERS != 0 && r.modifier[i] != r.modifier[0] {
-            dbg_kms(
-                dev,
-                &format!("bad fb modifier {} for plane {}", r.modifier[i], i),
-            );
+            log::debug!("bad fb modifier {} for plane {}", r.modifier[i], i);
             return -EINVAL;
         }
 
@@ -352,7 +328,7 @@ unsafe fn framebuffer_check(
                     || !height.is_multiple_of(32)
                     || r.pitches[i] % 128 != 0) =>
             {
-                dbg_kms(dev, &format!("bad modifier data for plane {}", i));
+                log::debug!("bad modifier data for plane {}", i);
                 return -EINVAL;
             }
             _ => {}
@@ -361,7 +337,7 @@ unsafe fn framebuffer_check(
 
     for i in info_ref.plane_count()..4 {
         if r.modifier[i] != 0 {
-            dbg_kms(dev, &format!("non-zero modifier for unused plane {}", i));
+            log::debug!("non-zero modifier for unused plane {}", i);
             return -EINVAL;
         }
 
@@ -370,28 +346,22 @@ unsafe fn framebuffer_check(
         }
 
         if r.handles[i] != 0 {
-            dbg_kms(dev, &format!("buffer object handle for unused plane {}", i));
+            log::debug!("buffer object handle for unused plane {}", i);
             return -EINVAL;
         }
 
         if r.pitches[i] != 0 {
-            dbg_kms(dev, &format!("non-zero pitch for unused plane {}", i));
+            log::debug!("non-zero pitch for unused plane {}", i);
             return -EINVAL;
         }
 
         if r.offsets[i] != 0 {
-            dbg_kms(dev, &format!("non-zero offset for unused plane {}", i));
+            log::debug!("non-zero offset for unused plane {}", i);
             return -EINVAL;
         }
     }
 
     0
-}
-
-// drm_dbg_kms(dev, ...) routed to the kernel log.
-fn dbg_kms(dev: *const DrmDevice, msg: &str) {
-    let _ = dev;
-    drm_log_at(DrmLogLevel::Debug, "drm_kms", file!(), line!(), msg);
 }
 
 // upstream: drm_framebuffer.c drm_internal_framebuffer_create()
@@ -414,33 +384,27 @@ pub unsafe extern "C" fn drm_internal_framebuffer_create(
     let rr = unsafe { &*r };
 
     if rr.flags & !(DRM_MODE_FB_INTERLACED | DRM_MODE_FB_MODIFIERS) != 0 {
-        dbg_kms(dev, &format!("bad framebuffer flags 0x{:08x}", rr.flags));
+        log::debug!("bad framebuffer flags 0x{:08x}", rr.flags);
         return err_ptr(-EINVAL);
     }
 
     // SAFETY: `config` is valid; read min/max width and height constraints.
     unsafe {
         if (*config).min_width > rr.width || rr.width > (*config).max_width {
-            dbg_kms(
-                dev,
-                &format!(
-                    "bad framebuffer width {}, should be >= {} && <= {}",
-                    rr.width,
-                    (*config).min_width,
-                    (*config).max_width
-                ),
+            log::debug!(
+                "bad framebuffer width {}, should be >= {} && <= {}",
+                rr.width,
+                (*config).min_width,
+                (*config).max_width
             );
             return err_ptr(-EINVAL);
         }
         if (*config).min_height > rr.height || rr.height > (*config).max_height {
-            dbg_kms(
-                dev,
-                &format!(
-                    "bad framebuffer height {}, should be >= {} && <= {}",
-                    rr.height,
-                    (*config).min_height,
-                    (*config).max_height
-                ),
+            log::debug!(
+                "bad framebuffer height {}, should be >= {} && <= {}",
+                rr.height,
+                (*config).min_height,
+                (*config).max_height
             );
             return err_ptr(-EINVAL);
         }
@@ -448,15 +412,12 @@ pub unsafe extern "C" fn drm_internal_framebuffer_create(
 
     // SAFETY: `config` is valid; check `fb_modifiers_not_supported` flag.
     if rr.flags & DRM_MODE_FB_MODIFIERS != 0 && unsafe { (*config).fb_modifiers_not_supported } {
-        dbg_kms(dev, "driver does not support fb modifiers");
+        log::debug!("driver does not support fb modifiers");
         return err_ptr(-EINVAL);
     }
 
     let Some(info) = drm_format_info(rr.pixel_format) else {
-        dbg_kms(
-            dev,
-            &format!("bad framebuffer format {:#010x}", rr.pixel_format),
-        );
+        log::debug!("bad framebuffer format {:#010x}", rr.pixel_format);
         return err_ptr(-EINVAL);
     };
 
@@ -471,7 +432,7 @@ pub unsafe extern "C" fn drm_internal_framebuffer_create(
     // SAFETY: Invoke driver's `fb_create` callback with verified arguments.
     let fb = unsafe { fb_create(dev, file_priv, info, r as *mut DrmModeFbCmd2) };
     if is_err(fb) {
-        dbg_kms(dev, "could not create framebuffer");
+        log::debug!("could not create framebuffer");
         return fb;
     }
 
@@ -504,7 +465,7 @@ pub unsafe extern "C" fn drm_mode_addfb2(
 
     // SAFETY: `fb` is a valid pointer to newly created framebuffer; read its ID.
     let id = unsafe { (*fb).base.id };
-    dbg_kms(dev, &format!("[FB:{}]", id));
+    log::debug!("[FB:{}]", id);
     // SAFETY: `r` is a valid, mutable pointer; store assigned `fb_id`.
     unsafe { (*r).fb_id = id };
 
@@ -565,14 +526,10 @@ unsafe fn drm_mode_rmfb_work_fn(arg: *mut DrmModeRmfbWork) {
                 .cast::<u8>()
                 .sub(offset_of!(DrmFramebuffer, filp_head))
         } as *mut DrmFramebuffer;
-        dbg_kms(
-            // SAFETY: `fb` is valid; read its device pointer.
-            unsafe { (*fb).dev },
-            &format!(
-                "Removing [FB:{}] from all active usage due to RMFB ioctl",
-                // SAFETY: `fb` is valid; read its mode object ID.
-                unsafe { (*fb).base.id }
-            ),
+        log::debug!(
+            "Removing [FB:{}] from all active usage due to RMFB ioctl",
+            // SAFETY: `fb` is valid; read its mode object ID.
+            unsafe { (*fb).base.id }
         );
         // SAFETY: Remove framebuffer from the work item list.
         unsafe { list_del_init(core::ptr::addr_of_mut!((*fb).filp_head)) };
@@ -1383,15 +1340,12 @@ unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer) -> i32 {
                     continue;
                 }
 
-                dbg_kms(
-                    dev,
-                    &format!(
-                        "Disabling [PLANE:{}] because [FB:{}] is removed",
-                        // SAFETY: Read plane mode object ID for debug log.
-                        unsafe { (*plane).base.id },
-                        // SAFETY: Read framebuffer mode object ID for debug log.
-                        unsafe { (*fb).base.id }
-                    ),
+                log::debug!(
+                    "Disabling [PLANE:{}] because [FB:{}] is removed",
+                    // SAFETY: Read plane mode object ID for debug log.
+                    unsafe { (*plane).base.id },
+                    // SAFETY: Read framebuffer mode object ID for debug log.
+                    unsafe { (*fb).base.id }
                 );
                 // SAFETY: Get or create atomic plane state for `plane`.
                 let plane_state = unsafe { drm_atomic_get_plane_state(state, plane) };
@@ -1405,15 +1359,12 @@ unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer) -> i32 {
                 let pcrtc = unsafe { (*plane_state).crtc };
                 // SAFETY: Check if plane is the primary plane for `pcrtc`.
                 if disable_crtcs && unsafe { (*pcrtc).primary } == plane {
-                    dbg_kms(
-                        dev,
-                        &format!(
-                            "Disabling [CRTC:{}] because [FB:{}] is removed",
-                            // SAFETY: Read CRTC mode object ID for debug log.
-                            unsafe { (*pcrtc).base.id },
-                            // SAFETY: Read framebuffer mode object ID for debug log.
-                            unsafe { (*fb).base.id }
-                        ),
+                    log::debug!(
+                        "Disabling [CRTC:{}] because [FB:{}] is removed",
+                        // SAFETY: Read CRTC mode object ID for debug log.
+                        unsafe { (*pcrtc).base.id },
+                        // SAFETY: Read framebuffer mode object ID for debug log.
+                        unsafe { (*fb).base.id }
                     );
                     // SAFETY: Get new CRTC state for `pcrtc`.
                     let crtc_state = unsafe { drm_atomic_get_new_crtc_state_inline(state, pcrtc) };
@@ -1533,27 +1484,18 @@ unsafe fn legacy_remove_fb(fb: *mut DrmFramebuffer) {
         link = unsafe { (*link).next };
         // SAFETY: `crtc->primary` is valid; check if primary plane displays `fb`.
         if unsafe { (*(*crtc).primary).fb } == fb {
-            dbg_kms(
-                dev,
-                &format!(
-                    "Disabling [CRTC:{}] because [FB:{}] is removed",
-                    // SAFETY: Read CRTC mode object ID for log.
-                    unsafe { (*crtc).base.id },
-                    // SAFETY: Read framebuffer ID for log.
-                    unsafe { (*fb).base.id }
-                ),
+            log::debug!(
+                "Disabling [CRTC:{}] because [FB:{}] is removed",
+                // SAFETY: Read CRTC mode object ID for log.
+                unsafe { (*crtc).base.id },
+                // SAFETY: Read framebuffer ID for log.
+                unsafe { (*fb).base.id }
             );
             // SAFETY: Force disable CRTC displaying the framebuffer.
             if unsafe { drm_crtc_force_disable(crtc) } != 0 {
-                drm_log_at(
-                    DrmLogLevel::Error,
-                    "drm",
-                    file!(),
-                    line!(),
-                    &format!(
-                        "*ERROR* failed to reset crtc {:p} when fb was deleted",
-                        crtc
-                    ),
+                log::error!(target: "drm",
+                    "*ERROR* failed to reset crtc {:p} when fb was deleted",
+                    crtc
                 );
             }
         }
@@ -1570,15 +1512,12 @@ unsafe fn legacy_remove_fb(fb: *mut DrmFramebuffer) {
         link = unsafe { (*link).next };
         // SAFETY: Check if plane displays `fb`.
         if unsafe { (*plane).fb } == fb {
-            dbg_kms(
-                dev,
-                &format!(
-                    "Disabling [PLANE:{}] because [FB:{}] is removed",
-                    // SAFETY: Read plane mode object ID for log.
-                    unsafe { (*plane).base.id },
-                    // SAFETY: Read framebuffer ID for log.
-                    unsafe { (*fb).base.id }
-                ),
+            log::debug!(
+                "Disabling [PLANE:{}] because [FB:{}] is removed",
+                // SAFETY: Read plane mode object ID for log.
+                unsafe { (*plane).base.id },
+                // SAFETY: Read framebuffer ID for log.
+                unsafe { (*fb).base.id }
             );
             // SAFETY: Force disable plane displaying the framebuffer.
             unsafe { drm_plane_force_disable(plane) };
@@ -1620,93 +1559,4 @@ pub unsafe extern "C" fn drm_framebuffer_remove(fb: *mut DrmFramebuffer) {
 
     // SAFETY: Drop caller's reference to framebuffer.
     unsafe { drm_framebuffer_put(fb) };
-}
-
-// upstream: drm_framebuffer.c drm_framebuffer_print_info()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `p` must point to a valid, initialized `DrmPrinter`.
-/// - `fb` must point to a valid, readable `DrmFramebuffer` whose format and backing objects can be inspected.
-pub unsafe extern "C" fn drm_framebuffer_print_info(
-    p: *mut DrmPrinter,
-    indent: u32,
-    fb: *const DrmFramebuffer,
-) {
-    // SAFETY: `fb` is valid; dereference to immutable reference.
-    let fb_ref = unsafe { &*fb };
-    let format = fb_ref.format;
-
-    printf_indent(
-        p,
-        indent,
-        &format!("allocated by = {}\n", cstr_of(fb_ref.comm.as_ptr())),
-    );
-    printf_indent(
-        p,
-        indent,
-        // SAFETY: Read atomic reference count of framebuffer for debug print.
-        &format!("refcount={}\n", unsafe {
-            drm_framebuffer_read_refcount(fb)
-        }),
-    );
-    printf_indent(
-        p,
-        indent,
-        // SAFETY: Read pixel format fourcc code from format info.
-        &format!("format={:#010x}\n", unsafe { (*format).format }),
-    );
-    printf_indent(p, indent, &format!("modifier=0x{:x}\n", fb_ref.modifier));
-    printf_indent(
-        p,
-        indent,
-        &format!("size={}x{}\n", fb_ref.width, fb_ref.height),
-    );
-    printf_indent(p, indent, "layers:\n");
-
-    // SAFETY: The framebuffer retains the format throughout the dump.
-    let info = unsafe { &*format };
-    for i in 0..info.plane_count() {
-        let (width, height) = info.plane_size(fb_ref.width, fb_ref.height, i);
-        printf_indent(p, indent + 1, &format!("size[{i}]={width}x{height}\n"));
-        printf_indent(
-            p,
-            indent + 1,
-            &format!("pitch[{}]={}\n", i, fb_ref.pitches[i]),
-        );
-        printf_indent(
-            p,
-            indent + 1,
-            &format!("offset[{}]={}\n", i, fb_ref.offsets[i]),
-        );
-        let obj = fb_ref.obj[i];
-        printf_indent(
-            p,
-            indent + 1,
-            &format!("obj[{}]:{}\n", i, if obj.is_null() { "(null)" } else { "" }),
-        );
-        if !obj.is_null() {
-            // SAFETY: Print GEM object information for backing plane buffer.
-            unsafe { drm_gem_print_info(p, indent + 2, obj) };
-        }
-    }
-}
-
-// drm_printf_indent(): one tab per indent level, then the formatted text.
-fn printf_indent(p: *mut DrmPrinter, indent: u32, text: &str) {
-    let mut line = alloc::string::String::new();
-    for _ in 0..indent {
-        line.push('\t');
-    }
-    line.push_str(text);
-    // SAFETY: Format and print formatted text through `DrmPrinter`.
-    unsafe { crate::drm_print_upstream::drm_printf(p, &line) };
-}
-
-// NUL-terminated C char array to &str (for `comm`).
-fn cstr_of<'a>(p: *const c_char) -> &'a str {
-    // SAFETY: `p` points to a valid null-terminated C string; convert to `&str`.
-    unsafe { core::ffi::CStr::from_ptr(p) }
-        .to_str()
-        .unwrap_or("")
 }

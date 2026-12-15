@@ -182,7 +182,6 @@ static CRTC_FUNCS: DrmCrtcFuncs = DrmCrtcFuncs {
     set_crc_source: None,
     verify_crc_source: None,
     get_crc_sources: None,
-    atomic_print_state: None,
     get_vblank_counter: None,
     enable_vblank: Some(drm_crtc_vblank_helper_enable_vblank_timer),
     disable_vblank: Some(drm_crtc_vblank_helper_disable_vblank_timer),
@@ -222,7 +221,6 @@ pub(super) const PLANE_FUNCS: DrmPlaneFuncs = DrmPlaneFuncs {
     atomic_get_property: None,
     late_register: None,
     early_unregister: None,
-    atomic_print_state: None,
     format_mod_supported: Some(plane_format_mod_supported),
     format_mod_supported_async: None,
 };

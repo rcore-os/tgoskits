@@ -61,13 +61,6 @@ unsafe fn encoder_from_head(link: *mut ListHead) -> *mut DrmEncoder {
     }
 }
 
-/// Logs a DRM KMS debug message (`DRM_DEBUG_KMS()`) through the kapi logger.
-macro_rules! drm_dbg_kms {
-    ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {
-        drm_kapi::drm_dbg!($device, $format $(, $argument)*)
-    };
-}
-
 /// `drm_connector_enum_list[]` names, indexed by connector type.
 // upstream: drm_connector.c drm_connector_enum_list[]
 const DRM_CONNECTOR_ENUM_NAMES: [&[u8]; 21] = [
@@ -1126,12 +1119,10 @@ pub unsafe extern "C" fn drm_mode_getconnector(
                         );
                     }
                 } else {
-                    drm_dbg_kms!(
-                        dev,
-                        "User-space requested a forced probe on [CONNECTOR:%d:%s] but is not the \
-                         DRM master, demoting to read-only probe\n",
+                    log::debug!(
+                        "User-space requested a forced probe on [CONNECTOR:{}] but is not the DRM \
+                         master, demoting to read-only probe",
                         (*connector).base.id,
-                        (*connector).name
                     );
                 }
             }
@@ -1287,7 +1278,6 @@ mod tests {
             atomic_destroy_state: None,
             atomic_set_property: None,
             atomic_get_property: None,
-            atomic_print_state: None,
             debugfs_init: None,
         }
     }

@@ -12,7 +12,6 @@ use drm_kapi::{
     list::{list_add_tail, list_del},
     memory::{kfree, kzalloc_obj},
     mutex::mutex_is_locked,
-    print::{DrmLogLevel, drm_log_at},
     types::ListHead,
 };
 
@@ -20,10 +19,6 @@ use crate::{
     drm_connector_types::DrmConnector, drm_device_types::DrmDevice, drm_modes_types::*,
     uapi_drm_consts::*, uapi_drm_mode_types::DrmModeModeinfo,
 };
-
-fn drm_dbg_kms(msg: &str) {
-    drm_log_at(DrmLogLevel::Debug, "drm_kms", file!(), line!(), msg);
-}
 
 // upstream: include/drm/drm_modes.h DRM_MODE_FMT / DRM_MODE_ARG
 fn mode_fmt(mode: *const DrmDisplayMode) -> String {
@@ -56,16 +51,6 @@ fn name_str(name: &[c_char; 32]) -> &str {
     // a valid contiguous byte slice within the array bounds.
     let bytes = unsafe { core::slice::from_raw_parts(name.as_ptr().cast::<u8>(), len) };
     core::str::from_utf8(bytes).unwrap_or("")
-}
-
-// upstream: drm_modes.c drm_mode_debug_printmodeline()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `mode` must be non-null and point to a valid, initialized [`DrmDisplayMode`] that remains
-/// readable for the duration of the call.
-pub unsafe extern "C" fn drm_mode_debug_printmodeline(mode: *const DrmDisplayMode) {
-    drm_dbg_kms(&format!("Modeline {}", mode_fmt(mode)));
 }
 
 // upstream: drm_modes.c drm_mode_create()
@@ -843,20 +828,14 @@ pub unsafe extern "C" fn drm_mode_prune_invalid(
             // SAFETY: link is a valid node in mode_list and is deleted from the list.
             unsafe { list_del(link) };
             if m.r#type as u32 & DRM_MODE_TYPE_USERDEF != 0 {
-                drm_log_at(
-                    DrmLogLevel::Warn,
-                    "drm",
-                    file!(),
-                    line!(),
-                    &format!("[drm] User-defined mode not supported: {}", mode_fmt(mode)),
-                );
+                log::warn!(target: "drm", "[drm] User-defined mode not supported: {}", mode_fmt(mode));
             }
             if verbose {
                 // SAFETY: drm_get_mode_status_name returns a pointer to a static null-terminated C string.
                 let name = unsafe { core::ffi::CStr::from_ptr(drm_get_mode_status_name(m.status)) }
                     .to_str()
                     .unwrap_or("");
-                drm_dbg_kms(&format!("Rejected mode: {} ({})", mode_fmt(mode), name));
+                log::debug!("Rejected mode: {} ({})", mode_fmt(mode), name);
             }
             // SAFETY: mode was removed from mode_list above and has invalid status; destroying it frees its memory.
             unsafe { drm_mode_destroy(dev, mode) };

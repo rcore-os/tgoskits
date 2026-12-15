@@ -10,7 +10,7 @@ use drm_kapi::types::{Kref, ListHead, Mutex};
 
 use crate::{
     dma_resv_types::DmaResv, drm_device_types::DrmDevice, drm_file_types::DrmFile,
-    drm_print_types::DrmPrinter, iosys_map_types::IosysMap,
+    iosys_map_types::IosysMap,
 };
 
 /// Translate an exported GEM backing into the importing device's domain.
@@ -24,7 +24,6 @@ pub struct DrmGemObjectFuncs {
     pub free: Option<unsafe extern "C" fn(*mut DrmGemObject)>,
     pub open: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut DrmFile) -> i32>,
     pub close: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut DrmFile)>,
-    pub print_info: Option<unsafe extern "C" fn(*mut DrmPrinter, u32, *mut DrmGemObject)>,
     pub export: Option<unsafe extern "C" fn(*mut DrmGemObject, i32) -> *mut c_void>,
     pub map_dma: Option<MapGem>,
     pub vmap: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut IosysMap) -> i32>,

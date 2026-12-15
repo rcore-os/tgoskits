@@ -15,7 +15,6 @@ use crate::{
     drm_mode_object_types::{DrmModeObject, DrmObjectProperties},
     drm_modes_types::HdmiPictureAspect,
     drm_modeset_helper_vtables_types::DrmConnectorHelperFuncs,
-    drm_print_types::DrmPrinter,
     drm_property_types::{DrmProperty, DrmPropertyBlob},
 };
 
@@ -82,7 +81,6 @@ pub struct DrmConnectorFuncs {
             *mut u64,
         ) -> i32,
     >,
-    pub atomic_print_state: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmConnectorState)>,
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmConnector, *mut c_void)>,
 }
 

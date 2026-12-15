@@ -57,7 +57,6 @@ static GEM_FUNCS: SyncGemFuncs = SyncGemFuncs(DrmGemObjectFuncs {
     free: Some(gem_free),
     open: Some(crate::compat::drm::backend::virtgpu::gem_open),
     close: Some(crate::compat::drm::backend::virtgpu::gem_close),
-    print_info: None,
     export: Some(gem_export),
     map_dma: Some(gem_map_dma),
     vmap: None,

@@ -114,7 +114,6 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     debugfs_init: None,
     gem_prime_import: None,
     gem_prime_import_segments: Some(gem::prime_import_segments),
-    show_fdinfo: None,
     major: VERSION.numbers[0],
     minor: VERSION.numbers[1],
     patchlevel: VERSION.numbers[2],
@@ -157,7 +156,6 @@ static CONNECTOR_FUNCS: DrmConnectorFuncs = DrmConnectorFuncs {
     atomic_destroy_state: Some(drm_atomic_helper_connector_destroy_state),
     atomic_set_property: None,
     atomic_get_property: None,
-    atomic_print_state: None,
     debugfs_init: None,
 };
 

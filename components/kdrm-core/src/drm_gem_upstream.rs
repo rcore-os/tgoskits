@@ -28,7 +28,6 @@ use crate::{
     drm_file_types::DrmFile,
     drm_file_upstream::OpenFile,
     drm_gem_types::{DrmGemLru, DrmGemObject},
-    drm_print_types::DrmPrinter,
     gem_mapping::{GemPin, drm_gem_free_mmap_offset},
 };
 
@@ -816,29 +815,6 @@ pub unsafe extern "C" fn drm_gem_mmap(filp: *mut c_void, vma: *mut c_void) -> i3
         return -EINVAL;
     }
     0
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_print_info()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `p` must point to a valid, initialized `DrmPrinter`.
-/// - `obj` must point to a valid, readable `DrmGemObject`.
-pub unsafe extern "C" fn drm_gem_print_info(
-    p: *mut DrmPrinter,
-    indent: c_uint,
-    obj: *const DrmGemObject,
-) {
-    if p.is_null() || obj.is_null() {
-        return;
-    }
-    // SAFETY: `obj` is checked non-null above and readable per this function's `# Safety`; a null `funcs` pointer is reported as `None`.
-    if let Some(funcs) = unsafe { (*obj).funcs.as_ref() }
-        && let Some(print_info) = funcs.print_info
-    {
-        // SAFETY: `p` is the printer and `obj` the readable object from this function's `# Safety`; the driver callback reads both and does not keep them.
-        unsafe { print_info(p, indent, obj.cast_mut()) };
-    }
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_vmap_locked()
