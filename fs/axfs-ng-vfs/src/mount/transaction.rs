@@ -65,6 +65,32 @@ impl Location {
         }
     }
 
+    /// Tries one ordinary component after search permission and preparation.
+    /// As with `lookup_no_follow_in`, the origin must already be proven in
+    /// this epoch. A miss requires a guarded lookup, never a negative answer.
+    pub fn lookup_cached_at(&self, name: &str, epoch: u64) -> Option<Self> {
+        let domain = self.mountpoint.domain();
+        if epoch & 1 != 0 || domain.namespace_epoch() != epoch {
+            return None;
+        }
+        let dir = self.entry.as_dir().ok()?;
+        if !alloc::sync::Arc::ptr_eq(dir.filesystem().domain(), domain) {
+            return None;
+        }
+        self.entry.validate_binding().ok()?;
+        // Local locks protect the data itself. Clone the strong reference
+        // before releasing the cache lock, and leave mount traversal to the
+        // guarded path. No backend lookup or cache publication happens here.
+        let child = self.wrap(dir.lookup_cache(name)?);
+        if child.is_mountpoint() {
+            return None;
+        }
+        // Order the binding, cache and mount observations before the final
+        // sequence sample. A concurrent publication invalidates the hit.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        (domain.namespace_epoch() == epoch).then_some(child)
+    }
+
     /// Resolves a child without following symlinks or reacquiring the namespace.
     /// As with `lookup_no_follow`, covering mounts are followed.
     ///

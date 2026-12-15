@@ -125,13 +125,20 @@ impl DirNode {
         retired
     }
 
-    /// Looks up a positive directory entry in the cache.
+    /// Returns a resident positive entry for an exact, stable name. A miss
+    /// cannot establish absence. Native aliases, shadows and uncertain slots
+    /// require a transaction, even if the requested spelling is resident.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
-        if self.ops.namespace_lookup_policy(name) == super::NamespaceLookupPolicy::Permanent {
-            self.cache.lock().visible_entry(name).cloned()
-        } else {
-            None
+        if self.ops.name_resolver().is_some()
+            || self.ops.namespace_lookup_policy(name) != super::NamespaceLookupPolicy::Permanent
+        {
+            return None;
         }
+        let cache = self.cache.lock();
+        if cache.indeterminate.contains(name) || cache.transient_mounts.contains_key(name) {
+            return None;
+        }
+        cache.entries.get(name).cloned()
     }
 
     /// Selects the current directory, or publishes a cache-only mount target.
@@ -155,7 +162,7 @@ impl DirNode {
             {
                 return Err(VfsError::OperationNotSupported);
             }
-            if self.ops.name_key(txn.access(), name)?.as_str() != name.as_str() {
+            if self.name_key(txn.access(), name)?.as_str() != name.as_str() {
                 return Err(VfsError::InvalidInput);
             }
             self.lookup_in(txn.access(), name.as_str())
@@ -229,12 +236,6 @@ impl DirNode {
 }
 
 impl DirectoryCache {
-    fn visible_entry(&self, name: &str) -> Option<&DirEntry> {
-        self.transient_mounts
-            .get(name)
-            .or_else(|| self.entries.get(name))
-    }
-
     fn identity(&self, name: &str) -> Option<DirEntry> {
         self.identities.get(name).and_then(WeakDirEntry::upgrade)
     }

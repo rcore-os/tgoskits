@@ -428,7 +428,9 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         let terminal_component = final_component && segment.tail.terminal;
                         let domain = location.mountpoint().domain().clone();
                         location.prepare_namespace_lookup(name)?;
-                        let selected = {
+                        let selected = if let Some(hit) = location.lookup_cached_at(name, epoch) {
+                            Ok(hit)
+                        } else {
                             let read = domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
                             location.lookup_no_follow_in(read.access(), name)
                         };

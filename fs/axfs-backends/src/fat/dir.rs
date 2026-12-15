@@ -4,9 +4,9 @@ use core::{any::Any, mem, ops::Deref, time::Duration};
 use axfs_ng_vfs::{
     CanonicalSlot, CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps,
     DirectoryCursor, FilesystemOps, InstallEffect, Metadata, MetadataUpdate, NameKey,
-    NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NodeFlags, NodeOps,
-    NodePermission, NodeType, Reference, RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
-    VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
+    NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NativeNameResolver,
+    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RemoveEffect, RenameEffect,
+    RenameOptions, SlotAfter, VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
 };
 
 use super::{
@@ -127,7 +127,7 @@ impl NodeOps for FatDirNode {
     }
 }
 
-impl DirNodeOps for FatDirNode {
+impl NativeNameResolver for FatDirNode {
     fn name_key(&self, access: NamespaceAccess<'_>, name: ValidatedName<'_>) -> VfsResult<NameKey> {
         self.check_access(access)?;
         let fs = self.fs.lock();
@@ -146,6 +146,12 @@ impl DirNodeOps for FatDirNode {
             find_unique_entry(&dir, &canonical)?;
         }
         Ok(NameKey::exact(ValidatedName::parse(&canonical)?))
+    }
+}
+
+impl DirNodeOps for FatDirNode {
+    fn name_resolver(&self) -> Option<&dyn NativeNameResolver> {
+        Some(self)
     }
 
     fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {

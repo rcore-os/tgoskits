@@ -206,6 +206,17 @@ impl DirNode {
         self.ops.prepare_namespace_lookup(name)
     }
 
+    pub(super) fn name_key(
+        &self,
+        access: NamespaceAccess<'_>,
+        name: ValidatedName<'_>,
+    ) -> VfsResult<NameKey> {
+        match self.ops.name_resolver() {
+            Some(resolver) => resolver.name_key(access, name),
+            None => Ok(NameKey::exact(name)),
+        }
+    }
+
     fn namespace_parent(&self, access: NamespaceAccess<'_>) -> VfsResult<DirEntry> {
         access.check_domain(self.filesystem().domain())?;
         self.this
@@ -247,7 +258,7 @@ impl DirNode {
         parent: &DirEntry,
         name: &str,
     ) -> VfsResult<DirEntry> {
-        let key = self.ops.name_key(access, ValidatedName::parse(name)?)?;
+        let key = self.name_key(access, ValidatedName::parse(name)?)?;
         let policy = self.ops.namespace_lookup_policy(key.as_str());
         self.lookup_key_in(access, parent, &key, policy)
     }
@@ -340,7 +351,7 @@ impl DirNode {
         let parent = self.namespace_parent(access)?;
         parent.validate_binding_chain(access, None)?;
         let spelling = ValidatedName::parse(name)?;
-        let key = self.ops.name_key(access, spelling)?;
+        let key = self.name_key(access, spelling)?;
         self.check_transaction_slot(key.as_str())?;
         let policy = self.ops.namespace_lookup_policy(key.as_str());
         let entry = match self.lookup_key_in(access, &parent, &key, policy) {

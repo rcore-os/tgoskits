@@ -215,6 +215,16 @@ impl CreateAttr {
     }
 }
 
+/// Resolves folded names and aliases under namespace access. A missing
+/// name must map to the key that a successful creation would install.
+pub trait NativeNameResolver {
+    fn name_key(
+        &self,
+        access: crate::NamespaceAccess<'_>,
+        name: ValidatedName<'_>,
+    ) -> VfsResult<NameKey>;
+}
+
 pub trait DirNodeOps: NodeOps {
     /// Queries allocated mappings for a filesystem-backed directory inode.
     fn map_extents(
@@ -291,16 +301,10 @@ pub trait DirNodeOps: NodeOps {
         Ok(())
     }
 
-    /// Resolves a validated spelling to the canonical native slot key.
-    ///
-    /// For a missing name, return the key which would be installed. Folded
-    /// names and aliases must be resolved by the native naming rules.
-    fn name_key(
-        &self,
-        _access: crate::NamespaceAccess<'_>,
-        name: ValidatedName<'_>,
-    ) -> VfsResult<NameKey> {
-        Ok(NameKey::exact(name))
+    /// Native spelling rules are part of lookup, even on a resident hit.
+    /// Exact-name directories use the default and need no native query.
+    fn name_resolver(&self) -> Option<&dyn NativeNameResolver> {
+        None
     }
 
     /// Loads the object in a canonical slot, without taking a namespace guard.

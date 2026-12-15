@@ -1040,7 +1040,27 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 
     let child_fs = new_fs(&domain, "childfs", false, 20, &["put-old", "inside"]);
     let mnt = root.lookup_no_follow("mnt").unwrap();
+    let before_mount = domain.namespace_epoch();
+    assert!(
+        root.lookup_cached_at("mnt", before_mount)
+            .unwrap()
+            .entry()
+            .ptr_eq(mnt.entry())
+    );
     let child_mount = mnt.mount(&child_fs).unwrap();
+    assert!(root.lookup_cached_at("created", before_mount).is_none());
+    assert!(
+        root.lookup_cached_at("created", domain.namespace_epoch())
+            .is_some()
+    );
+    assert!(
+        root.lookup_cached_at("mnt", domain.namespace_epoch())
+            .is_none()
+    );
+    assert!(
+        root.lookup_cached_at("transient", domain.namespace_epoch())
+            .is_none()
+    );
     assert!(mnt.is_mountpoint());
     assert_eq!(root_mount.children().len(), 1);
     assert!(matches!(mnt.mount(&child_fs), Err(VfsError::ResourceBusy)));
