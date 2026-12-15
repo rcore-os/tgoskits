@@ -526,6 +526,8 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
             });
         };
         if plan.commands.is_empty() {
+            // A blank modeset changes routing without issuing a host command.
+            engine.apply(plan.index, plan.lanes, plan.target);
             return Ok(Submission::Complete(CommitId::new(sequence.get())));
         }
         if plan.new_use
