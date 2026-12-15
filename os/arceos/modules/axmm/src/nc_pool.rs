@@ -44,8 +44,7 @@ use crate::{
     },
 };
 
-/// One canonical direct-map leaf: the smallest run the attribute switch replaces
-/// as a whole on the AArch64 4 KiB granule.
+/// Maximum direct-map leaf size for convertible RAM on AArch64 and Sv39.
 ///
 /// The boot policy keeps a free RAM range mapped no coarser than this, so one leaf
 /// is a run the switch can replace. It is only the shape this module asks the
@@ -283,11 +282,7 @@ fn lease_published_in(
 /// only when the exact candidate that came back admits the run, so a window and a
 /// boundary that leave no legal start never cost an attribute switch.
 fn convert_leaf(request: &PageRequest) -> MmResult<Option<NonCacheableExtent>> {
-    let leaf = whole_request(
-        request,
-        LEAF_PAGES,
-        LEAF_BYTES.max(request.physical_alignment),
-    );
+    let leaf = whole_request(request, LEAF_PAGES);
     let pages = match global_allocator().allocate_pages(leaf) {
         Ok(pages) => pages,
         // A window that cannot hold one aligned leaf is not a failure of the
@@ -463,8 +458,8 @@ fn dedicated(pages: OwnedPages, segment: PageSegment) -> MmResult<NonCacheableAl
 fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
     let mut owner_pages = next_owner_pages(request.count.get())?;
     for _ in 0..OWNER_ATTEMPTS {
-        let alignment = owner_alignment(owner_pages, &request);
-        let owner = whole_request(&request, owner_pages, alignment);
+        let owner = whole_request(&request, owner_pages);
+        let alignment = owner.physical_alignment;
         let pages = global_allocator()
             .allocate_pages(owner)
             .map_err(map_alloc_error)?;
@@ -514,7 +509,8 @@ fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
 /// and the request's physical alignment, so the block is a whole number of leaves on a
 /// grid the request asked for. The usage stays the request's own: these pages are
 /// accounted and returned under it, and an extent of them serves only that usage.
-fn whole_request(request: &PageRequest, count: NonZeroUsize, alignment: usize) -> PageRequest {
+fn whole_request(request: &PageRequest, count: NonZeroUsize) -> PageRequest {
+    let alignment = owner_alignment(count, request);
     PageRequest {
         count,
         // The padding the leaf rounding adds is never published, so it has to stay
@@ -926,11 +922,16 @@ mod tests {
 
     #[test]
     fn a_leaf_aligned_owner_carries_the_run_at_its_start() {
-        let request = request(2, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
-        assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT, &request),
-            SubRun::Fits(0)
-        );
+        // A buddy section may start one leaf past a block-size boundary.
+        // The entire block is still made up of whole direct-map leaves.
+        for pages in [2, LEAF_PAGES.get() + 1] {
+            let request = request(pages, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
+            let count = next_owner_pages(pages).unwrap();
+            let owner = whole_request(&request, count);
+            let start = PHYS + LEAF_BYTES;
+            assert!(start.is_multiple_of(owner.physical_alignment));
+            assert_eq!(place(count.get(), start, VIRT, &request), SubRun::Fits(0));
+        }
     }
 
     #[test]

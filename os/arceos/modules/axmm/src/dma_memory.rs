@@ -543,7 +543,7 @@ fn replace_run(
     };
     let before_break = || match direction {
         SwitchDirection::FromWriteBack => publish_write_back_contents_for_device(start, size),
-        SwitchDirection::ToWriteBack => drain_non_cacheable_stores(),
+        SwitchDirection::ToWriteBack => complete_memory_accesses(),
     };
 
     // SAFETY: the caller established the whole-leaf run, the exclusivity of the
@@ -625,16 +625,13 @@ fn platform_ready() -> MmResult {
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn publish_write_back_contents_for_device(start: usize, size: usize) {
     dcache_range(DCacheOp::CleanInvalidate, VirtAddr::from_usize(start), size);
-    drain_non_cacheable_stores();
+    complete_memory_accesses();
 }
 
-/// Orders the non-cacheable accesses of the run before it becomes write-back.
-///
-/// Non-cacheable accesses allocate no cache lines, so there is nothing to clean
-/// and cleaning through that mapping would maintain lines it never created; only
-/// the completion of its stores needs ordering.
+/// Complete write-back cache maintenance before conversion or drain
+/// non-cacheable stores before restoring the write-back mapping.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-fn drain_non_cacheable_stores() {
+fn complete_memory_accesses() {
     #[cfg(target_arch = "aarch64")]
     ax_cpu::barrier::data_sync_system();
     #[cfg(target_arch = "riscv64")]
