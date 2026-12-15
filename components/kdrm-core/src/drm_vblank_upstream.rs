@@ -701,14 +701,14 @@ pub unsafe extern "C" fn drm_vblank_disable_and_save(dev: *mut DrmDevice, pipe: 
         // Update vblank count and disable vblank interrupts only if the interrupts
         // were enabled. This avoids calling the ->disable_vblank() operation in
         // atomic context with the hardware potentially runtime suspended.
-        if (*vblank).enabled {
+        if (*vblank).enabled.load(Ordering::Acquire) {
             // Update the count and timestamp to maintain the appearance that the
             // counter has been ticking all along until this time. This makes the
             // count account for the entire time between drm_crtc_vblank_on() and
             // drm_crtc_vblank_off().
             drm_update_vblank_count(dev, pipe, false);
             __disable_vblank(dev, pipe);
-            (*vblank).enabled = false;
+            (*vblank).enabled.store(false, Ordering::Release);
         }
 
         spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock), irqflags);
@@ -731,7 +731,9 @@ pub unsafe extern "C" fn vblank_disable_fn(t: *mut drm_kapi::types::TimerList) {
         let mut irqflags: core::ffi::c_ulong = 0;
 
         spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).vbl_lock), &mut irqflags);
-        if atomic_read(core::ptr::addr_of!((*vblank).refcount)) == 0 && (*vblank).enabled {
+        if atomic_read(core::ptr::addr_of!((*vblank).refcount)) == 0
+            && (*vblank).enabled.load(Ordering::Acquire)
+        {
             // drm_dbg_core(dev, "disabling vblank on crtc %u\n", pipe): dropped
             drm_vblank_disable_and_save(dev, pipe);
         }
@@ -752,7 +754,7 @@ unsafe extern "C" fn drm_vblank_init_release(dev: *mut c_void, ptr: *mut c_void)
         let dev = dev as *mut DrmDevice;
 
         warn_on(
-            core::ptr::read_volatile(core::ptr::addr_of!((*vblank).enabled))
+            (*vblank).enabled.load(Ordering::Acquire)
                 && drm_core_check_feature(dev, DRIVER_MODESET),
         );
 
@@ -1242,7 +1244,7 @@ unsafe fn drm_vblank_enable(dev: *mut DrmDevice, pipe: u32) -> i32 {
 
         // assert_spin_locked(&dev->vbl_lock)
         spin_lock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
-        if !(*vblank).enabled {
+        if !(*vblank).enabled.load(Ordering::Acquire) {
             // Enable vblank irqs under vblank_time_lock protection. All vblank count &
             // timestamp updates are held off until we are done reinitializing master
             // counter and timestamps. Filtercode in drm_handle_vblank() will prevent
@@ -1255,7 +1257,7 @@ unsafe fn drm_vblank_enable(dev: *mut DrmDevice, pipe: u32) -> i32 {
                 // drm_update_vblank_count() includes a wmb so we just need to ensure
                 // that the compiler emits the write to mark the vblank as enabled
                 // after the call to drm_update_vblank_count().
-                core::ptr::write_volatile(core::ptr::addr_of_mut!((*vblank).enabled), true);
+                (*vblank).enabled.store(true, Ordering::Release);
             }
         }
         spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
@@ -1289,7 +1291,7 @@ pub unsafe extern "C" fn drm_vblank_get(dev: *mut DrmDevice, pipe: u32) -> i32 {
         // Going from 0->1 means we have to enable interrupts again
         if atomic_add_return(1, core::ptr::addr_of_mut!((*vblank).refcount)) == 1 {
             ret = drm_vblank_enable(dev, pipe);
-        } else if !(*vblank).enabled {
+        } else if !(*vblank).enabled.load(Ordering::Acquire) {
             atomic_dec(core::ptr::addr_of_mut!((*vblank).refcount));
             ret = -EINVAL;
         }
@@ -1720,7 +1722,7 @@ unsafe fn drm_queue_vblank_event(
         // drm_vblank_get(). drm_crtc_vblank_off() holds event_lock around the vblank
         // disable, so no need for further locking. The reference from
         // drm_vblank_get() protects against vblank disable from another source.
-        if !core::ptr::read_volatile(core::ptr::addr_of!((*vblank).enabled)) {
+        if !(*vblank).enabled.load(Ordering::Acquire) {
             drm_kapi::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!((*dev).event_lock));
             drm_kapi::memory::kfree(e);
             drm_vblank_put(dev, pipe);
@@ -1817,6 +1819,19 @@ unsafe fn drm_wait_vblank_supported(dev: *const DrmDevice) -> bool {
 }
 
 /// Legacy WAIT_VBLANK ioctl: blocks until a sequence, or queues an event.
+/// A wakeup requests a fresh observation. A modeset completed before the
+/// waiter runs is not itself a reason to complete a future sequence.
+///
+/// # Safety
+/// The caller holds a vblank reference for this initialized pipe.
+unsafe fn vblank_wait_ready(vblank: *mut DrmVblankCrtc, target: u64) -> bool {
+    // SAFETY: The reference pins the pipe, its counter and its device.
+    unsafe {
+        drm_vblank_passed(drm_vblank_count((*vblank).dev, (*vblank).pipe), target)
+            || !(*vblank).enabled.load(Ordering::Acquire)
+    }
+}
+
 // upstream: drm_vblank.c drm_wait_vblank_ioctl()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -1888,7 +1903,7 @@ pub unsafe extern "C" fn drm_wait_vblank_ioctl(
         // to return the cached timestamp of the last vblank.
         if (*vblank).config.disable_immediate
             && drm_wait_vblank_is_query(vblwait)
-            && core::ptr::read_volatile(core::ptr::addr_of!((*vblank).enabled))
+            && (*vblank).enabled.load(Ordering::Acquire)
         {
             drm_wait_vblank_reply(
                 dev,
@@ -1939,8 +1954,7 @@ pub unsafe extern "C" fn drm_wait_vblank_ioctl(
                 // drm_dbg_core(...): dropped
                 let wait = drm_kapi::wait_event_interruptible_timeout!(
                     (*vblank).queue,
-                    drm_vblank_passed(drm_vblank_count(dev, pipe), req_seq)
-                        || !core::ptr::read_volatile(core::ptr::addr_of!((*vblank).enabled)),
+                    vblank_wait_ready(vblank, req_seq),
                     drm_kapi::primitives::msecs_to_jiffies(3000u32),
                 );
                 match wait {
@@ -2028,7 +2042,7 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
         spin_lock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
 
         // Vblank irq handling disabled. Nothing to do.
-        if !core::ptr::read_volatile(core::ptr::addr_of!((*vblank).enabled)) {
+        if !(*vblank).enabled.load(Ordering::Acquire) {
             spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
             spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), irqflags);
             return false;
@@ -2202,7 +2216,7 @@ pub unsafe extern "C" fn drm_crtc_get_sequence_ioctl(
         let vblank = drm_crtc_vblank_crtc(crtc);
         let vblank_enabled =
             core::ptr::read_volatile(core::ptr::addr_of!((*vblank).config.disable_immediate))
-                && core::ptr::read_volatile(core::ptr::addr_of!((*vblank).enabled));
+                && (*vblank).enabled.load(Ordering::Acquire);
 
         if !vblank_enabled {
             let ret = drm_crtc_vblank_get(crtc);
@@ -2308,7 +2322,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
         // drm_crtc_vblank_get(). drm_crtc_vblank_off() holds event_lock around the
         // vblank disable, so no need for further locking. The reference from
         // drm_crtc_vblank_get() protects against vblank disable from another source.
-        if !core::ptr::read_volatile(core::ptr::addr_of!((*vblank).enabled)) {
+        if !(*vblank).enabled.load(Ordering::Acquire) {
             ret = -EINVAL;
             drm_kapi::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!((*dev).event_lock));
             drm_crtc_vblank_put(crtc);
@@ -2483,7 +2497,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_get_vblank_timeout(
         let mut cur_time: i64 = 0;
         let mut interval: i64;
 
-        if !core::ptr::read_volatile(core::ptr::addr_of!((*vblank).enabled)) {
+        if !(*vblank).enabled.load(Ordering::Acquire) {
             *vblank_time = drm_kapi::primitives::ktime_get();
             return;
         }
@@ -2758,7 +2772,7 @@ mod tests {
                     .load(core::sync::atomic::Ordering::Relaxed),
                 1
             );
-            assert!((*v).enabled);
+            assert!((*v).enabled.load(Ordering::Acquire));
             assert_eq!(fx.hw.enable_calls.load(Ordering::SeqCst), 1);
 
             // The second reference does not re-enable the interrupt.
@@ -2773,7 +2787,7 @@ mod tests {
 
             drm_vblank_put(dev, 0);
             assert_eq!(fx.hw.disable_calls.load(Ordering::SeqCst), 0);
-            assert!((*v).enabled);
+            assert!((*v).enabled.load(Ordering::Acquire));
 
             // The last put with offdelay < 0 disables at once.
             drm_vblank_put(dev, 0);
@@ -2784,7 +2798,7 @@ mod tests {
                 0
             );
             assert_eq!(fx.hw.disable_calls.load(Ordering::SeqCst), 1);
-            assert!(!(*v).enabled);
+            assert!(!(*v).enabled.load(Ordering::Acquire));
 
             // A new reference turns the interrupt back on.
             assert_eq!(drm_crtc_vblank_get(fx.crtc(0)), 0);
@@ -2819,6 +2833,14 @@ mod tests {
                 frozen + 2
             );
             assert_eq!(timestamp, queried_at);
+            // Keep the waiter's reference across the modeset. Observe both
+            // schedules directly, without relying on FIFO priority across ioctls.
+            let target = drm_vblank_count(dev, 0) + 100_000;
+            assert!(!vblank_wait_ready(v, target));
+            drm_crtc_vblank_off(fx.crtc(0));
+            assert!(vblank_wait_ready(v, target));
+            drm_crtc_vblank_on_config(fx.crtc(0), &config);
+            assert!(!vblank_wait_ready(v, target));
             drm_vblank_put(dev, 0);
         }
     }
@@ -2834,7 +2856,7 @@ mod tests {
         unsafe {
             let crtc = fx.crtc(0);
             let v = fx.vblank(0);
-            (*v).enabled = true;
+            (*v).enabled.store(true, Ordering::Release);
             (*v).refcount.counter.store(1, Ordering::SeqCst);
             (*v).framedur_ns = FRAME_NS as i32;
             (*(*crtc).funcs).get_vblank_timestamp = Some(
@@ -2881,7 +2903,7 @@ mod tests {
             assert_eq!(drm_vblank_get(dev, 0), 0);
             drm_vblank_put(dev, 0);
             assert_eq!(fx.hw.disable_calls.load(Ordering::SeqCst), 0);
-            assert!((*fx.vblank(0)).enabled);
+            assert!((*fx.vblank(0)).enabled.load(Ordering::Acquire));
         }
     }
 
@@ -2911,7 +2933,7 @@ mod tests {
         // SAFETY: Sets `enabled` and `refcount` on fixture pipe 0, queues events, and drives `drm_handle_vblank`.
         unsafe {
             let v = fx.vblank(0);
-            (*v).enabled = true;
+            (*v).enabled.store(true, Ordering::Release);
             (*v).refcount.counter.store(3, Ordering::SeqCst);
             (*v).max_vblank_count = u32::MAX; // trust the hardware counter
             fx.hw.counter.store(4, Ordering::SeqCst);

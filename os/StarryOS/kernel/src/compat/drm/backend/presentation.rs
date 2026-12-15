@@ -131,7 +131,7 @@ pub(crate) mod tests {
                 ptr::addr_of_mut!(dev.mode_config.crtc_list),
             );
             vblank.dev = &mut dev;
-            vblank.enabled = true;
+            vblank.enabled.store(true, Ordering::Release);
             vblank
                 .refcount
                 .counter
@@ -146,7 +146,7 @@ pub(crate) mod tests {
             drm_kapi::wait::init_waitqueue_head(&mut file.event_wait);
 
             for active in [true, false] {
-                vblank.enabled = active;
+                vblank.enabled.store(active, Ordering::Release);
                 let event =
                     drm_kapi::memory::kzalloc(size_of::<DrmPendingVblankEvent>(), GFP_KERNEL)
                         .cast::<DrmPendingVblankEvent>();

@@ -10,6 +10,7 @@
 use core::{
     ffi::c_void,
     mem::{ManuallyDrop, align_of, size_of},
+    sync::atomic::AtomicBool,
 };
 
 use drm_kapi::types::{
@@ -70,7 +71,8 @@ pub struct DrmVblankCrtc {
     pub linedur_ns: i32,
     pub hwmode: DrmDisplayMode,
     pub config: DrmVblankCrtcConfig,
-    pub enabled: bool,
+    // Waiters observe this without taking the vblank lock.
+    pub enabled: AtomicBool,
     pub worker: *mut c_void,
     pub pending_work: ListHead,
     pub work_wait_queue: WaitQueueHead,
