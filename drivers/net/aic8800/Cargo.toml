@@ -28,7 +28,7 @@ path = "tests/std.rs"
 required-features = ["host-test"]
 
 [build-dependencies]
-ureq = "3"
+ureq = "3.6"
 sha2 = "0.10"
 
 [dev-dependencies]
