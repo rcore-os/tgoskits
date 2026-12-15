@@ -7,8 +7,5 @@ authors = ["Shiping Yuan <robert_yuan@pku.edu.com>"]
 description = "ArceOS screen output access"
 license.workspace = true
 
-[features]
-host-test = ["ax-graphics/host-test"]
-
 [dependencies]
 ax-graphics.workspace = true

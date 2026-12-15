@@ -432,7 +432,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "axfs-ng-vfs"
         | "scope-local"
         | "ax-sync"
-        | "ax-display"
+        | "ax-graphics"
         | "ax-input"
         | "ax-ipi"
         | "ax-log"
