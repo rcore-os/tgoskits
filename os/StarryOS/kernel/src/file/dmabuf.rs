@@ -34,6 +34,8 @@ use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
 struct DmaBufAlloc {
     buffer: ManuallyDrop<Arc<SharedBuffer>>,
     segment: PageSegment,
+    #[cfg(feature = "rknpu")]
+    _quota: Option<ax_driver::rknpu::GemReservation>,
 }
 
 impl Borrow<SharedBuffer> for DmaBufAlloc {
@@ -99,6 +101,8 @@ impl DmaBufFile {
         let alloc = Arc::try_new(DmaBufAlloc {
             buffer: ManuallyDrop::new(Arc::new(buffer)),
             segment,
+            #[cfg(feature = "rknpu")]
+            _quota: None,
         })
         .map_err(|_| StarryError::NoMemory)?;
         Ok(Self {
@@ -109,8 +113,30 @@ impl DmaBufFile {
     }
 
     #[cfg(feature = "rknpu")]
-    pub(crate) fn memory_type(&self) -> CpuMemoryType {
-        self.alloc.buffer.cpu_memory_type()
+    pub(crate) fn for_npu(
+        quota: ax_driver::rknpu::GemReservation,
+        memory_type: CpuMemoryType,
+    ) -> StarryResult<Self> {
+        use ax_memory_addr::{PhysAddr, PhysAddrRange};
+        let placement = Placement::Within(PhysAddrRange::new(
+            PhysAddr::from_usize(0),
+            PhysAddr::from_usize(1usize << 32),
+        ));
+        let mut file = Self::alloc(
+            quota.bytes(),
+            placement,
+            memory_type,
+            linux_raw_sys::general::O_RDWR,
+        )?;
+        Arc::get_mut(&mut file.alloc)
+            .ok_or(StarryError::BadState)?
+            ._quota = Some(quota);
+        Ok(file)
+    }
+
+    #[cfg(feature = "rknpu")]
+    pub(crate) fn gem_mapping(&self) -> SharedMapping {
+        SharedMapping::shared_buffer(self.alloc.clone(), crate::mm::OffsetMode::Resolved)
     }
 
     /// Returns a new reference to the shared LinuxKPI DMA-BUF file.
@@ -390,17 +416,10 @@ impl Drop for DmaBufFile {
 // shared owner. Access revalidates the actual NPU scope and bypass address.
 unsafe impl ax_driver::rknpu::GemImport for DmaBufFile {
     fn info(&self) -> ax_driver::rknpu::GemBufferInfo {
-        use ax_driver::rknpu::{GemBufferInfo, GemCachePolicy};
-        let cache_policy = match self.memory_type() {
-            CpuMemoryType::WriteBack => GemCachePolicy::Cacheable,
-            CpuMemoryType::NonCacheable => GemCachePolicy::NonCacheable,
-        };
-        GemBufferInfo {
+        ax_driver::rknpu::GemBufferInfo {
             obj_addr: self.alloc.segment.virtual_start.as_usize(),
             dma_addr: self.phys_base() as u64,
             size: self.size(),
-            flags: cache_policy.flags(),
-            cache_policy,
         }
     }
 
@@ -546,6 +565,9 @@ impl FileLike for DmaBufFile {
     fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         // Retain the allocation for the lifetime of the mapping so the pages are
         // not freed if userspace closes the fd while it is still mapped.
-        Ok(Some(SharedMapping::shared_buffer(self.alloc.clone())))
+        Ok(Some(SharedMapping::shared_buffer(
+            self.alloc.clone(),
+            crate::mm::OffsetMode::Bytes,
+        )))
     }
 }

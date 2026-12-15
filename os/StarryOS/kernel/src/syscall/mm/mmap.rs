@@ -1507,8 +1507,6 @@ pub fn sys_munlock(
 #[cfg(all(test, not(axtest)))]
 fn mmap_device_map_len_rules_hold_for_test() -> bool {
     use crate::mm::device_map_len;
-    #[cfg(feature = "rknpu")]
-    use crate::mm::page_capped_device_map_len;
     // KPU_CFG_SIZE is 0x800 on the K230. The VMA is page-granular, so the
     // ordinary MMIO contract must retain the containing 4 KiB page.
     let page_size = PAGE_SIZE_4K;
@@ -1518,34 +1516,6 @@ fn mmap_device_map_len_rules_hold_for_test() -> bool {
     );
     assert_eq!(device_map_len(0x800, 0x800, PAGE_SIZE_4K).unwrap(), 0x800);
 
-    #[cfg(feature = "rknpu")]
-    {
-        // Device GEMs expose only fully initialized pages; a partial final
-        // page is not safe to publish because its allocation layout covers
-        // only the requested bytes.
-        assert_eq!(
-            page_capped_device_map_len(1000, 4096, page_size).unwrap(),
-            1000
-        ); // request < available
-        assert_eq!(
-            page_capped_device_map_len(8192, 4096, page_size).unwrap(),
-            4096
-        ); // request > available
-        assert_eq!(page_capped_device_map_len(0, 8192, page_size).unwrap(), 0); // zero request
-        assert_eq!(
-            page_capped_device_map_len(5000, 4096, page_size).unwrap(),
-            4096
-        ); // request > available (aligned)
-        assert_eq!(
-            page_capped_device_map_len(0x2_000, 0x1_001, page_size).unwrap(),
-            0x1_000
-        );
-        assert_eq!(
-            page_capped_device_map_len(0x10_000, 0x9_708, page_size).unwrap(),
-            0x9_000
-        );
-        assert!(page_capped_device_map_len(0x1000, 0x1001, 0).is_err());
-    }
     assert!(checked_align_up(usize::MAX, page_size).is_err());
     true
 }

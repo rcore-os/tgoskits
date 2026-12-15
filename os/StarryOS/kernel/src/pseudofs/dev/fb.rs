@@ -284,7 +284,10 @@ impl DeviceDriver for FrameBuffer {
         if end > self.mapping.physical().size() as u64 {
             return None;
         }
-        Some(SharedMapping::shared_buffer(self.mapping.shared_buffer()))
+        Some(SharedMapping::shared_buffer(
+            self.mapping.shared_buffer(),
+            crate::mm::OffsetMode::Bytes,
+        ))
     }
 
     fn flags(&self) -> NodeFlags {

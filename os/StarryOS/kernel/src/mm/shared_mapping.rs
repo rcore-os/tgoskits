@@ -76,20 +76,10 @@ impl SharedMapping {
     /// Maps a linear register window or DMA allocation. Resolved addresses have
     /// had any offset selection applied by the producer.
     pub(crate) fn linear(
-        range: PhysAddrRange,
-        owner: Option<BackingOwner>,
-        offset_mode: OffsetMode,
-        uncached: bool,
-    ) -> Self {
-        Self::linear_with_cap(range, owner, offset_mode, uncached, device_map_len)
-    }
-
-    fn linear_with_cap(
         mut range: PhysAddrRange,
         owner: Option<BackingOwner>,
         offset_mode: OffsetMode,
         uncached: bool,
-        cap: fn(usize, usize, usize) -> StarryResult<usize>,
     ) -> Self {
         Self::new(move |placement| {
             if matches!(offset_mode, OffsetMode::Bytes) {
@@ -101,7 +91,7 @@ impl SharedMapping {
             if range.is_empty() {
                 return Err(StarryError::InvalidInput);
             }
-            let length = cap(placement.length, range.size(), placement.page_size)?;
+            let length = device_map_len(placement.length, range.size(), placement.page_size)?;
             let backend = match owner {
                 Some(owner) => {
                     MappingOperation::new_linear_anchored(placement.start, range.start, true, owner)
@@ -124,6 +114,7 @@ impl SharedMapping {
     /// The anchor survives VMA splits, fd close and page-table retirement.
     pub(crate) fn shared_buffer<T: Borrow<SharedBuffer> + Send + Sync + 'static>(
         owner: Arc<T>,
+        mode: OffsetMode,
     ) -> Self {
         Self::new(move |placement| {
             let buffer = owner.as_ref().borrow();
@@ -133,7 +124,10 @@ impl SharedMapping {
             let (start_paddr, length) = shared_window(
                 segment,
                 buffer.mapped_len(),
-                placement.offset,
+                match mode {
+                    OffsetMode::Bytes => placement.offset,
+                    OffsetMode::Resolved => 0,
+                },
                 placement.length,
                 placement.page_size,
             )?;
@@ -203,22 +197,6 @@ impl SharedMapping {
                 backend,
             })
         })
-    }
-
-    /// Exposes only complete initialized pages of a GEM allocation.
-    #[cfg(feature = "rknpu")]
-    pub(crate) fn complete_pages(
-        range: PhysAddrRange,
-        owner: Option<BackingOwner>,
-        uncached: bool,
-    ) -> Self {
-        Self::linear_with_cap(
-            range,
-            owner,
-            OffsetMode::Resolved,
-            uncached,
-            page_capped_device_map_len,
-        )
     }
 
     /// Maps pages in the order requested by the opened file.
@@ -317,18 +295,6 @@ pub(crate) fn device_map_len(
         .ok_or(StarryError::InvalidInput)?
         & !(page_size - 1);
     Ok(requested.min(rounded))
-}
-
-#[cfg(feature = "rknpu")]
-pub(crate) fn page_capped_device_map_len(
-    requested: usize,
-    available: usize,
-    page_size: usize,
-) -> StarryResult<usize> {
-    if !page_size.is_power_of_two() {
-        return Err(StarryError::InvalidInput);
-    }
-    Ok(requested.min(available & !(page_size - 1)))
 }
 
 #[cfg(all(test, axtest, feature = "ivshmem"))]

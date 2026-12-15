@@ -11,7 +11,7 @@ use rdrive::{
     register::ProbeFdt,
 };
 pub use rockchip_npu::{
-    GemBufferInfo, GemCachePolicy, GemImport, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK,
+    GemBufferInfo, GemImport, GemOwner, GemReservation, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK,
     RKNPU_CORE2_MASK, RknpuAction, RknpuError, RknpuTask,
     ioctrl::{RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
@@ -331,9 +331,9 @@ pub fn normalize_core_mask(requested_mask: u32) -> Result<u32, Error> {
     })
 }
 
-pub fn mem_create(owner: &GemOwner, args: &mut RknpuMemCreate) -> Result<(), Error> {
+pub fn reserve_gem(owner: &GemOwner, size: usize) -> Result<GemReservation, Error> {
     with_npu(|npu| {
-        npu.create(owner, args).map_err(|error| match error {
+        npu.reserve(owner, size).map_err(|error| match error {
             rockchip_npu::RknpuError::OutOfMemory => Error::NoMemory,
             _ => Error::InvalidData,
         })
