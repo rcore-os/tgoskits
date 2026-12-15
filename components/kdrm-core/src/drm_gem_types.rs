@@ -13,6 +13,12 @@ use crate::{
     drm_print_types::DrmPrinter, iosys_map_types::IosysMap,
 };
 
+/// Translate an exported GEM backing into the importing device's domain.
+pub type MapGem = unsafe fn(
+    *mut DrmGemObject,
+    *mut c_void,
+) -> Result<crate::drm_prime_upstream::MappedSegments, i32>;
+
 #[repr(C)]
 pub struct DrmGemObjectFuncs {
     pub free: Option<unsafe extern "C" fn(*mut DrmGemObject)>,
@@ -20,12 +26,7 @@ pub struct DrmGemObjectFuncs {
     pub close: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut DrmFile)>,
     pub print_info: Option<unsafe extern "C" fn(*mut DrmPrinter, u32, *mut DrmGemObject)>,
     pub export: Option<unsafe extern "C" fn(*mut DrmGemObject, i32) -> *mut c_void>,
-    pub map_dma: Option<
-        unsafe fn(
-            *mut DrmGemObject,
-            *mut c_void,
-        ) -> Result<crate::drm_prime_upstream::MappedSegments, i32>,
-    >,
+    pub map_dma: Option<MapGem>,
     pub vmap: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut IosysMap) -> i32>,
     pub vunmap: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut IosysMap)>,
     pub mmap: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut c_void) -> i32>,

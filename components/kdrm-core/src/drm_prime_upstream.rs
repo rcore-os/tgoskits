@@ -39,13 +39,16 @@ const DRM_RDWR: u32 = 0x2;
 /// retains the backing while the attachment owns the mapping.
 pub type MappedSegments = alloc::sync::Arc<[dma_api::DmaSegment]>;
 
+/// Resolve the live attachment for the requested DMA direction.
+pub type MapAttachment = unsafe fn(*mut DmaBufAttachment, c_int) -> Result<MappedSegments, i32>;
+
 #[repr(C)]
 pub struct DmaBufOps {
     pub attach: Option<unsafe extern "C" fn(*mut DmaBuf, *mut DmaBufAttachment) -> c_int>,
     pub detach: Option<unsafe extern "C" fn(*mut DmaBuf, *mut DmaBufAttachment)>,
     pub pin: Option<unsafe extern "C" fn(*mut DmaBufAttachment) -> c_int>,
     pub unpin: Option<unsafe extern "C" fn(*mut DmaBufAttachment)>,
-    pub map_dma_buf: Option<unsafe fn(*mut DmaBufAttachment, c_int) -> Result<MappedSegments, i32>>,
+    pub map_dma_buf: Option<MapAttachment>,
     pub unmap_dma_buf: Option<unsafe fn(*mut DmaBufAttachment, MappedSegments, c_int)>,
     pub release: Option<unsafe extern "C" fn(*mut DmaBuf)>,
     pub begin_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,

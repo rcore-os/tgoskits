@@ -74,7 +74,7 @@ pub unsafe fn get_file_file(file: *mut File) -> *mut File {
     if !file.is_null() && !is_err(file) {
         // SAFETY: The caller holds a reference preventing final release.
         let refs = unsafe { &(*file).refs };
-        refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .expect("anonymous file reference overflow");
     }
     file
