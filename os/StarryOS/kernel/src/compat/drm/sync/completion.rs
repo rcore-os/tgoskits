@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: MIT
 //! One-shot completion shared by all observers of a display commit.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::compat::drm::runtime::{
     clock,
     config::{CONFIG_HZ, ERESTARTSYS, MAX_SCHEDULE_TIMEOUT},
+    signal, wait,
 };
+
+const PENDING: u8 = 0;
+const WAITING: u8 = 1;
+const DONE: u8 = 2;
+const NS_PER_TICK: u64 = 1_000_000_000 / CONFIG_HZ as u64;
 
 #[derive(Default)]
 pub struct Completion {
-    done: AtomicBool,
+    state: AtomicU8,
 }
 
 /// How long a wait may last, in nanoseconds of the monotonic clock.
@@ -25,9 +31,8 @@ impl Budget {
         if jiffies >= MAX_SCHEDULE_TIMEOUT as i64 {
             return Budget::Unbounded;
         }
-        let ns_per_tick = 1_000_000_000 / u64::from(CONFIG_HZ);
         let ticks = u64::try_from(jiffies).unwrap_or(0);
-        Budget::Ns(ticks.saturating_mul(ns_per_tick))
+        Budget::Ns(ticks.saturating_mul(NS_PER_TICK))
     }
 
     /// Whole jiffies left after a successful wait that took `elapsed_ns`.
@@ -36,17 +41,16 @@ impl Budget {
         match self {
             Budget::Unbounded => MAX_SCHEDULE_TIMEOUT as i64,
             Budget::Ns(total) => {
-                let ns_per_tick = 1_000_000_000 / u64::from(CONFIG_HZ);
                 let left = total.saturating_sub(elapsed_ns);
-                (left.div_ceil(ns_per_tick) as i64).max(1)
+                (left.div_ceil(NS_PER_TICK) as i64).max(1)
             }
         }
     }
 
-    fn is_exhausted(self, elapsed_ns: u64) -> bool {
+    fn remaining_ns(self, elapsed_ns: u64) -> Option<u64> {
         match self {
-            Budget::Unbounded => false,
-            Budget::Ns(total) => elapsed_ns >= total,
+            Budget::Unbounded => None,
+            Budget::Ns(total) => Some(total.saturating_sub(elapsed_ns)),
         }
     }
 }
@@ -54,25 +58,29 @@ impl Budget {
 impl Completion {
     pub const fn new() -> Self {
         Self {
-            done: AtomicBool::new(false),
+            state: AtomicU8::new(PENDING),
         }
     }
 
     pub fn complete_all(&self) {
-        self.done.store(true, Ordering::Release);
+        // Most commits finish before anyone waits. Avoid broadcasting to
+        // unrelated DRM waiters unless an observer registered interest.
+        if self.state.swap(DONE, Ordering::Release) == WAITING {
+            wait::wake_all();
+        }
     }
 
     pub fn is_done(&self) -> bool {
-        self.done.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == DONE
     }
 
     /// Blocks for at most `timeout_jiffies`. Returns the jiffies left (at
-    /// least one) if the credit was taken, or zero if the time ran out.
+    /// least one) if complete, or zero if the time ran out.
     pub fn wait_timeout(&self, timeout_jiffies: i64) -> i64 {
         self.wait_for(timeout_jiffies, false)
     }
 
-    /// Blocks until credit is available or a signal arrives. Returns zero on
+    /// Blocks until completion or a signal arrives. Returns zero on
     /// success or `-ERESTARTSYS` when interrupted.
     pub fn wait_interruptible(&self) -> i32 {
         if self.wait_for(MAX_SCHEDULE_TIMEOUT as i64, true) == -(ERESTARTSYS as i64) {
@@ -92,19 +100,33 @@ impl Completion {
     fn wait_for(&self, timeout_jiffies: i64, interruptible: bool) -> i64 {
         let budget = Budget::from_jiffies(timeout_jiffies);
         let started = clock::now_ns();
+        let interrupted = || interruptible && signal::signal_pending_current();
         loop {
+            let elapsed = clock::now_ns().saturating_sub(started);
             if self.is_done() {
-                let elapsed = clock::now_ns().saturating_sub(started);
                 return budget.remaining_jiffies(elapsed);
             }
-            let elapsed = clock::now_ns().saturating_sub(started);
-            if interruptible && crate::compat::drm::runtime::signal::signal_pending_current() {
+            if interrupted() {
                 return -(ERESTARTSYS as i64);
             }
-            if budget.is_exhausted(elapsed) {
+            let remaining = budget.remaining_ns(elapsed);
+            if remaining == Some(0) {
                 return 0;
             }
-            clock::relax();
+            // The transition races only with DONE. The queue rechecks DONE
+            // after sampling its notification generation, covering both orders.
+            // WAITING may stay set after a timeout until this one-shot completes.
+            let _ =
+                self.state
+                    .compare_exchange(PENDING, WAITING, Ordering::Relaxed, Ordering::Relaxed);
+            // Task signals do not notify the DRM queue. Recheck them at
+            // least once per tick without extending the original deadline.
+            let timeout = if interruptible {
+                Some(remaining.map_or(NS_PER_TICK, |ns| ns.min(NS_PER_TICK)))
+            } else {
+                remaining
+            };
+            wait::wait_timeout_until(timeout, &|| self.is_done() || interrupted());
         }
     }
 }
