@@ -31,8 +31,7 @@ use crate::{
         drm_modeset_drop_locks, drm_modeset_lock, drm_modeset_lock_all_ctx, drm_modeset_unlock,
     },
     drm_property_upstream::{
-        drm_property_blob_put, drm_property_create_blob, drm_property_create_enum,
-        drm_property_replace_blob,
+        build_blob, drm_property_blob_put, drm_property_create_enum, drm_property_replace_blob,
     },
 };
 
@@ -312,8 +311,8 @@ unsafe fn drm_crtc_legacy_gamma_set(
     ctx: *mut DrmModesetAcquireCtx,
 ) -> i32 {
     // SAFETY: `crtc` is valid and live. If `gamma_set` hook is defined, delegating to it passes valid buffers.
-    // Otherwise, `drm_property_create_blob` allocates a new blob of `size * size_of::<DrmColorLut>()` bytes;
-    // indexing `blob_data` up to `size` matches the allocated capacity and caller buffers `red`, `green`, `blue`.
+    // Otherwise, `build_blob` allocates a new blob of `size * size_of::<DrmColorLut>()` bytes;
+    // indexing `lut` up to `size` matches the allocated capacity and caller buffers `red`, `green`, `blue`.
     // Updating CRTC state and committing via `drm_atomic_commit` follows the atomic state API; allocated
     // commit state and property blobs are cleaned up via `drm_atomic_commit_put` and `drm_property_blob_put`.
     unsafe {
@@ -346,27 +345,21 @@ unsafe fn drm_crtc_legacy_gamma_set(
             return -ENOMEM;
         }
 
-        let mut blob: *mut DrmPropertyBlob = drm_property_create_blob(
-            dev,
-            size_of::<DrmColorLut>() * size as usize,
-            core::ptr::null(),
-        );
-        if drm_kapi::config::is_err(blob) {
-            ret = drm_kapi::config::ptr_err(blob);
-            blob = core::ptr::null_mut();
-            // goto fail
-            drm_atomic_commit_put(state);
-            drm_property_blob_put(blob);
-            return ret;
-        }
-
-        // Prepare GAMMA_LUT with the legacy values.
-        let blob_data = (*blob).data as *mut DrmColorLut;
-        for i in 0..size as usize {
-            (*blob_data.add(i)).red = *red.add(i);
-            (*blob_data.add(i)).green = *green.add(i);
-            (*blob_data.add(i)).blue = *blue.add(i);
-        }
+        let blob = match build_blob(dev, size_of::<DrmColorLut>() * size as usize, |bytes| {
+            let lut = bytes.as_mut_ptr().cast::<DrmColorLut>();
+            for i in 0..size as usize {
+                (*lut.add(i)).red = *red.add(i);
+                (*lut.add(i)).green = *green.add(i);
+                (*lut.add(i)).blue = *blue.add(i);
+            }
+            Ok(())
+        }) {
+            Ok(blob) => blob,
+            Err(error) => {
+                drm_atomic_commit_put(state);
+                return error;
+            }
+        };
 
         (*state).acquire_ctx = ctx;
         let crtc_state = drm_atomic_get_crtc_state(state, crtc);

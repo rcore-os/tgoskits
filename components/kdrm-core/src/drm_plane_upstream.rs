@@ -45,7 +45,7 @@ use crate::{
         drm_modeset_drop_locks, drm_modeset_lock, drm_modeset_lock_init, drm_modeset_unlock,
     },
     drm_property_upstream::{
-        drm_property_add_enum, drm_property_create, drm_property_create_blob,
+        build_blob, drm_property_add_enum, drm_property_create, drm_property_create_blob,
         drm_property_create_enum, drm_property_create_signed_range, drm_property_destroy,
     },
 };
@@ -261,47 +261,45 @@ unsafe fn create_in_format_blob(
         blob_size += align_up(formats_size, 8);
         blob_size += modifiers_size;
 
-        let blob = drm_property_create_blob(dev, blob_size, core::ptr::null());
-        if is_err(blob) {
-            return blob;
-        }
+        build_blob(dev, blob_size, |bytes| {
+            let blob_data = bytes.as_mut_ptr().cast::<DrmFormatModifierBlob>();
+            (*blob_data).version = FORMAT_BLOB_CURRENT;
+            (*blob_data).count_formats = (*plane).format_count;
+            (*blob_data).formats_offset = size_of::<DrmFormatModifierBlob>() as u32;
+            (*blob_data).count_modifiers = (*plane).modifier_count;
+            (*blob_data).modifiers_offset =
+                align_up((*blob_data).formats_offset as usize + formats_size, 8) as u32;
 
-        let blob_data = (*blob).data as *mut DrmFormatModifierBlob;
-        (*blob_data).version = FORMAT_BLOB_CURRENT;
-        (*blob_data).count_formats = (*plane).format_count;
-        (*blob_data).formats_offset = size_of::<DrmFormatModifierBlob>() as u32;
-        (*blob_data).count_modifiers = (*plane).modifier_count;
-        (*blob_data).modifiers_offset =
-            align_up((*blob_data).formats_offset as usize + formats_size, 8) as u32;
+            core::ptr::copy_nonoverlapping(
+                (*plane).format_types as *const u8,
+                formats_ptr(blob_data) as *mut u8,
+                formats_size,
+            );
 
-        core::ptr::copy_nonoverlapping(
-            (*plane).format_types as *const u8,
-            formats_ptr(blob_data) as *mut u8,
-            formats_size,
-        );
-
-        let mut md = modifiers_ptr(blob_data);
-        for i in 0..(*plane).modifier_count as usize {
-            for j in 0..(*plane).format_count as usize {
-                let supported = match format_mod_supported {
-                    None => true,
-                    Some(f) => f(
-                        plane,
-                        *(*plane).format_types.add(j),
-                        *(*plane).modifiers.add(i),
-                    ),
-                };
-                if supported {
-                    (*md).formats |= 1u64 << j;
+            let mut md = modifiers_ptr(blob_data);
+            for i in 0..(*plane).modifier_count as usize {
+                for j in 0..(*plane).format_count as usize {
+                    let supported = match format_mod_supported {
+                        None => true,
+                        Some(f) => f(
+                            plane,
+                            *(*plane).format_types.add(j),
+                            *(*plane).modifiers.add(i),
+                        ),
+                    };
+                    if supported {
+                        (*md).formats |= 1u64 << j;
+                    }
                 }
+                (*md).modifier = *(*plane).modifiers.add(i);
+                (*md).offset = 0;
+                (*md).pad = 0;
+                md = md.add(1);
             }
-            (*md).modifier = *(*plane).modifiers.add(i);
-            (*md).offset = 0;
-            (*md).pad = 0;
-            md = md.add(1);
-        }
 
-        blob
+            Ok(())
+        })
+        .unwrap_or_else(drm_kapi::config::err_ptr)
     }
 }
 

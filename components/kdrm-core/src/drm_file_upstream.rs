@@ -28,7 +28,6 @@ use crate::{
     drm_file_types::{DrmFile, DrmMinor, DrmPendingEvent},
     drm_framebuffer_upstream::drm_fb_release,
     drm_mode_object_upstream::DRIVER_MODESET,
-    drm_property_upstream::drm_property_destroy_user_blobs,
     uapi_drm_types::DrmEvent,
 };
 
@@ -84,7 +83,6 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
 
         init_list_head(core::ptr::addr_of_mut!((*file_priv).fbs));
         mutex_init(core::ptr::addr_of_mut!((*file_priv).fbs_lock));
-        init_list_head(core::ptr::addr_of_mut!((*file_priv).blobs));
         init_waitqueue_head(&mut (*file_priv).event_wait);
         init_list_head(core::ptr::addr_of_mut!((*file_priv).pending_event_list));
         init_list_head(core::ptr::addr_of_mut!((*file_priv).event_list));
@@ -161,7 +159,7 @@ pub unsafe extern "C" fn drm_file_free(file_priv: *mut DrmFile) {
 
         if ((*dev).driver_features & DRIVER_MODESET) != 0 {
             drm_fb_release(file_priv);
-            drm_property_destroy_user_blobs(dev, file_priv);
+            (*file_priv).blobs.clear();
         }
 
         crate::drm_gem_upstream::release_handles(file_priv);

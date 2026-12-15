@@ -1,5 +1,6 @@
 //! Starry DRM ioctl dispatch for an open file session.
 
+mod blob;
 mod capabilities;
 mod envelope;
 mod gem;
@@ -104,6 +105,9 @@ unsafe fn dispatch(
                 super::device::VERSION
                     .negotiate(args)
                     .map_or_else(|err| -err.into_raw(), |()| 0)
+            }
+            Handler::Blob => {
+                blob::handle(current, open, request.cmd, payload).map_or_else(|error| error, |()| 0)
             }
             Handler::Lease => lease::handle(current, open, request.cmd, payload, open_lessee)
                 .map_or_else(|error| error, |()| 0),

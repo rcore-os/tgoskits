@@ -115,7 +115,7 @@ pub struct DrmFile {
     pub driver_priv: *mut c_void,
     pub fbs: ListHead,
     pub fbs_lock: Mutex,
-    pub blobs: ListHead,
+    pub(crate) blobs: alloc::vec::Vec<crate::drm_property_upstream::BlobRef>,
     pub event_wait: WaitQueueHead,
     pub pending_event_list: ListHead,
     pub event_list: ListHead,

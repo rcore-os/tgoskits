@@ -384,6 +384,9 @@ int main(void)
         .data = (uint64_t)(uintptr_t)&modes[0],
         .length = sizeof(modes[0]),
     };
+    struct drm_mode_create_blob fault = { .length = cb.length };
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &fault), EFAULT,
+              "inaccessible blob input");
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &cb), 0,
               "CREATEPROPBLOB");
     CHECK(cb.blob_id != 0, "blob id nonzero");
@@ -395,6 +398,20 @@ int main(void)
         .length = sizeof(modes_back),
         .data = (uint64_t)(uintptr_t)&modes_back,
     };
+    struct drm_mode_get_blob query = { .blob_id = cb.blob_id, .length = 1 };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &query), 0,
+              "mismatched length only queries size");
+    CHECK(query.length == cb.length, "query returns the full blob length");
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &query), EFAULT,
+              "matching length requires writable storage");
+    int peer = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    CHECK(peer >= 0, "open an independent DRM file");
+    if (peer >= 0) {
+        struct drm_mode_destroy_blob foreign = { .blob_id = cb.blob_id };
+        CHECK_ERR(ioctl(peer, DRM_IOCTL_MODE_DESTROYPROPBLOB, &foreign), EPERM,
+                  "only the creating file owns the blob");
+        close(peer);
+    }
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &gb), 0, "GETPROPBLOB");
     CHECK(gb.length == sizeof(modes[0]), "blob length round-trips");
     CHECK(memcmp(&modes_back, &modes[0], sizeof(modes[0])) == 0,

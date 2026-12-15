@@ -164,6 +164,7 @@ pub struct DrmModeObjSetProperty {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeGetBlob {
     pub blob_id: u32,
     pub length: u32,
@@ -384,6 +385,7 @@ pub struct DrmFormatModifier {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeCreateBlob {
     pub data: u64,
     pub length: u32,
@@ -391,6 +393,7 @@ pub struct DrmModeCreateBlob {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeDestroyBlob {
     pub blob_id: u32,
 }

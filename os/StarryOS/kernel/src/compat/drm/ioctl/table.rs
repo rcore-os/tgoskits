@@ -24,10 +24,7 @@ use kdrm_core::{
         drm_mode_cursor_ioctl, drm_mode_cursor2_ioctl, drm_mode_getplane, drm_mode_getplane_res,
         drm_mode_page_flip_ioctl, drm_mode_setplane,
     },
-    drm_property_upstream::{
-        drm_mode_createblob_ioctl, drm_mode_destroyblob_ioctl, drm_mode_getblob_ioctl,
-        drm_mode_getproperty_ioctl,
-    },
+    drm_property_upstream::drm_mode_getproperty_ioctl,
     drm_vblank_upstream::{
         drm_crtc_get_sequence_ioctl, drm_crtc_queue_sequence_ioctl, drm_wait_vblank_ioctl,
     },
@@ -47,6 +44,7 @@ type Callback = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
     Lease,
+    Blob,
     Version,
     SetVersion,
     Unique,
@@ -227,7 +225,7 @@ const REQUESTS: &[Request] = &[
         drm_connector_property_set_ioctl,
         DRM_MASTER,
     ),
-    registered(DRM_IOCTL_MODE_GETPROPBLOB, drm_mode_getblob_ioctl, 0),
+    request(DRM_IOCTL_MODE_GETPROPBLOB, Handler::Blob, 0),
     registered(DRM_IOCTL_MODE_GETFB, drm_mode_getfb, 0),
     registered(DRM_IOCTL_MODE_GETFB2, drm_mode_getfb2_ioctl, 0),
     registered(DRM_IOCTL_MODE_ADDFB, drm_mode_addfb_ioctl, 0),
@@ -255,12 +253,8 @@ const REQUESTS: &[Request] = &[
     ),
     registered(DRM_IOCTL_MODE_CURSOR2, drm_mode_cursor2_ioctl, DRM_MASTER),
     registered(DRM_IOCTL_MODE_ATOMIC, drm_mode_atomic_ioctl, DRM_MASTER),
-    registered(DRM_IOCTL_MODE_CREATEPROPBLOB, drm_mode_createblob_ioctl, 0),
-    registered(
-        DRM_IOCTL_MODE_DESTROYPROPBLOB,
-        drm_mode_destroyblob_ioctl,
-        0,
-    ),
+    request(DRM_IOCTL_MODE_CREATEPROPBLOB, Handler::Blob, 0),
+    request(DRM_IOCTL_MODE_DESTROYPROPBLOB, Handler::Blob, 0),
     syncobj(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD),
     syncobj(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE),
     syncobj(DRM_IOCTL_SYNCOBJ_TRANSFER),

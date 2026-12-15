@@ -15,15 +15,16 @@ use core::{
 use drm_kapi::{
     assert::warn_on,
     config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, EPERM, GFP_KERNEL},
-    list::{init_list_head, list_add_tail, list_del, list_del_init},
+    list::{init_list_head, list_add_tail, list_del},
     memory::{kfree, kvfree, kzalloc},
     types::{Kref, ListHead},
-    usercopy::{copy_from_user, copy_to_user},
+    usercopy::copy_to_user,
 };
 
 use crate::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
+    drm_file_upstream::OpenFile,
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         __drm_mode_object_add, __drm_mode_object_find, DRIVER_MODESET, drm_core_check_feature,
@@ -37,10 +38,7 @@ use crate::{
         DRM_MODE_PROP_IMMUTABLE, DRM_MODE_PROP_LEGACY_TYPE, DRM_MODE_PROP_OBJECT,
         DRM_MODE_PROP_RANGE, DRM_MODE_PROP_SIGNED_RANGE,
     },
-    uapi_drm_mode_types::{
-        DrmModeCreateBlob, DrmModeDestroyBlob, DrmModeGetBlob, DrmModeGetProperty,
-        DrmModePropertyEnum,
-    },
+    uapi_drm_mode_types::{DrmModeGetProperty, DrmModePropertyEnum},
 };
 
 /// `DRM_PROP_NAME_LEN` (include/drm/drm_property.h).
@@ -764,21 +762,40 @@ pub unsafe extern "C" fn drm_property_create_blob(
     length: usize,
     data: *const c_void,
 ) -> *mut DrmPropertyBlob {
-    // SAFETY: `length` is checked against 0 and overflow; `kzalloc` allocates contiguous memory for `DrmPropertyBlob` plus `length` payload bytes; `copy_nonoverlapping` safely copies `length` bytes from `data` into newly allocated `(*blob).data`; mode object registration and insertion into `property_blob_list` under `blob_lock` complete the setup.
+    // SAFETY: The supplied source, when present, is readable for length
+    // bytes and cannot overlap the newly allocated destination.
+    unsafe {
+        build_blob(dev, length, |bytes| {
+            if !data.is_null() {
+                core::ptr::copy_nonoverlapping(data.cast::<u8>(), bytes.as_mut_ptr(), length);
+            }
+            Ok(())
+        })
+        .unwrap_or_else(err_ptr_c)
+    }
+}
+
+/// Populate private storage before the registry can expose an ID.
+///
+/// # Safety
+/// The device must remain live through initialization and registration.
+pub(crate) unsafe fn build_blob(
+    dev: *mut DrmDevice,
+    length: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+) -> Result<*mut DrmPropertyBlob, i32> {
+    // SAFETY: A checked single allocation contains the header and aligned
+    // payload. Only this constructor can reach it until registration.
     unsafe {
         if length == 0 || length > (i32::MAX as usize) - size_of::<DrmPropertyBlob>() {
-            return err_ptr_c(-EINVAL);
+            return Err(-EINVAL);
         }
 
         let blob =
             kzalloc(size_of::<DrmPropertyBlob>() + length, GFP_KERNEL).cast::<DrmPropertyBlob>();
         if blob.is_null() {
-            return err_ptr_c(-ENOMEM);
+            return Err(-ENOMEM);
         }
-
-        // This must be explicitly initialised, so we can safely call list_del
-        // on it in the error path.
-        init_list_head(core::ptr::addr_of_mut!((*blob).head_file));
 
         (*blob).data = blob
             .cast::<u8>()
@@ -787,8 +804,10 @@ pub unsafe extern "C" fn drm_property_create_blob(
         (*blob).length = length;
         (*blob).dev = dev;
 
-        if !data.is_null() {
-            core::ptr::copy_nonoverlapping(data.cast::<u8>(), (*blob).data.cast::<u8>(), length);
+        let bytes = core::slice::from_raw_parts_mut((*blob).data.cast::<u8>(), length);
+        if let Err(error) = fill(bytes) {
+            kvfree(blob.cast());
+            return Err(error);
         }
 
         let ret = __drm_mode_object_add(
@@ -800,7 +819,7 @@ pub unsafe extern "C" fn drm_property_create_blob(
         );
         if ret != 0 {
             kvfree(blob.cast::<c_void>());
-            return err_ptr_c(-EINVAL);
+            return Err(-EINVAL);
         }
 
         mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.blob_lock));
@@ -810,7 +829,7 @@ pub unsafe extern "C" fn drm_property_create_blob(
         );
         mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.blob_lock));
 
-        blob
+        Ok(blob)
     }
 }
 
@@ -842,34 +861,6 @@ pub unsafe extern "C" fn drm_property_blob_put(blob: *mut DrmPropertyBlob) {
             return;
         }
         drm_mode_object_put(core::ptr::addr_of_mut!((*blob).base));
-    }
-}
-
-// upstream: drm_property.c drm_property_destroy_user_blobs()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `file_priv` must be non-null and point to a live `DrmFile` being closed, with exclusive access to `(*file_priv).blobs`.
-/// - Drops file-owned references to all blobs attached to `file_priv`.
-pub unsafe extern "C" fn drm_property_destroy_user_blobs(
-    _dev: *mut DrmDevice,
-    file_priv: *mut DrmFile,
-) {
-    // SAFETY: `(*file_priv).blobs` list is traversed safely by caching `(*cur).next` before unlinking; each node's containing `DrmPropertyBlob` is unlinked with `list_del_init` and its file reference dropped with `drm_property_blob_put`.
-    unsafe {
-        let head = core::ptr::addr_of_mut!((*file_priv).blobs);
-        let mut cur = (*head).next;
-        while cur != head {
-            // list_for_each_entry_safe(): grab the successor before unlinking.
-            let next = (*cur).next;
-            let blob = cur
-                .cast::<u8>()
-                .sub(offset_of!(DrmPropertyBlob, head_file))
-                .cast::<DrmPropertyBlob>();
-            list_del_init(cur);
-            drm_property_blob_put(blob);
-            cur = next;
-        }
     }
 }
 
@@ -1063,179 +1054,83 @@ pub unsafe extern "C" fn drm_property_replace_blob_from_id(
     }
 }
 
-// upstream: drm_property.c drm_mode_getblob_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
-/// - `data` must be non-null, properly aligned, and point to a readable and writable `DrmModeGetBlob` ioctl structure.
-/// - The user-space destination buffer referenced by `data` is written via `copy_to_user` and returns `-EFAULT` if inaccessible.
-pub unsafe extern "C" fn drm_mode_getblob_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    _file_priv: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `data` is cast to `*mut DrmModeGetBlob` per contract; `drm_property_lookup_blob` acquires a reference to the blob matching `blob_id`; payload bytes are safely copied to user space via fault-checked `copy_to_user`, and the lookup reference is released with `drm_property_blob_put`.
-    unsafe {
-        let out_resp = data.cast::<DrmModeGetBlob>();
-        let mut ret = 0;
+/// One registry reference, held either by a file or by a temporary lookup.
+pub(crate) struct BlobRef(*mut DrmPropertyBlob);
 
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
+impl Drop for BlobRef {
+    fn drop(&mut self) {
+        // SAFETY: Each constructor transfers one live reference into this guard.
+        unsafe { drm_property_blob_put(self.0) }
+    }
+}
 
-        let blob = drm_property_lookup_blob(dev, (*out_resp).blob_id);
+impl OpenFile {
+    fn lookup_blob(&self, id: u32) -> Result<BlobRef, i32> {
+        // SAFETY: The session pins the device. Lookup returns a retained blob.
+        let blob = unsafe { drm_property_lookup_blob((*(*self.as_ptr()).minor).dev, id) };
         if blob.is_null() {
-            return -ENOENT;
+            Err(-ENOENT)
+        } else {
+            Ok(BlobRef(blob))
         }
-
-        'unref: {
-            if (*out_resp).length as usize == (*blob).length
-                && copy_to_user(
-                    ((*out_resp).data as usize) as *mut c_void,
-                    (*blob).data,
-                    (*blob).length,
-                ) != 0
-            {
-                ret = -EFAULT;
-                break 'unref;
-            }
-            (*out_resp).length = (*blob).length as u32;
-        }
-
-        drm_property_blob_put(blob);
-        ret
     }
-}
 
-/// # Safety
-/// The device must be live for the duration of the constructor.
-pub(crate) unsafe fn build_blob(
-    dev: *mut DrmDevice,
-    length: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<(), i32>,
-) -> Result<*mut DrmPropertyBlob, i32> {
-    // SAFETY: The creator retains one reference through the input copy.
-    unsafe {
-        let blob = drm_property_create_blob(dev, length, core::ptr::null());
-        if is_err_c(blob) {
-            return Err(ptr_err_c(blob));
-        }
-        let bytes = core::slice::from_raw_parts_mut((*blob).data.cast::<u8>(), length);
-        if let Err(err) = fill(bytes) {
-            drm_property_blob_put(blob);
-            return Err(err);
-        }
-        Ok(blob)
+    /// Keep the payload pinned while the caller consumes its immutable bytes.
+    pub fn read_blob<T>(&self, id: u32, read: impl FnOnce(&[u8]) -> T) -> Result<T, i32> {
+        let blob = self.lookup_blob(id)?;
+        // SAFETY: The lookup guard pins the initialized trailing allocation
+        // until the callback returns. Its borrowed slice cannot escape.
+        let bytes =
+            unsafe { core::slice::from_raw_parts((*blob.0).data.cast::<u8>(), (*blob.0).length) };
+        Ok(read(bytes))
     }
-}
 
-// upstream: drm_property.c drm_mode_createblob_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
-/// - `data` must be non-null, properly aligned, and point to a readable and writable `DrmModeCreateBlob` ioctl structure.
-/// - `file_priv` must be non-null and point to a live `DrmFile` structure.
-/// - User payload referenced by `data` is read via `copy_from_user` and returns `-EFAULT` if inaccessible.
-pub unsafe extern "C" fn drm_mode_createblob_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `data` is cast to `*mut DrmModeCreateBlob` per contract; `drm_property_create_blob` allocates a new blob with refcount 1; `copy_from_user` copies `length` bytes from user space into `(*blob).data`; `blob->head_file` is appended to `(*file_priv).blobs` under `blob_lock`.
-    unsafe {
-        let out_resp = data.cast::<DrmModeCreateBlob>();
-
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
-
-        let blob = match build_blob(dev, (*out_resp).length as usize, |bytes| {
-            if copy_from_user(
-                bytes.as_mut_ptr().cast(),
-                (*out_resp).data as *const c_void,
-                bytes.len(),
-            ) != 0
-            {
-                return Err(-EFAULT);
+    /// Publish a fully populated property and retain its creator reference.
+    pub fn create_blob(
+        &self,
+        length: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+    ) -> Result<u32, i32> {
+        let file = self.as_ptr();
+        // SAFETY: The session pins the device across input and registration.
+        // The file list is accessed only under blob_lock. Drop the guard
+        // outside this lock because final release reacquires it.
+        unsafe {
+            let dev = (*(*file).minor).dev;
+            let blob = BlobRef(build_blob(dev, length, fill)?);
+            let id = (*blob.0).base.id;
+            let lock = &raw mut (*dev).mode_config.blob_lock;
+            mutex_lock(lock);
+            let owned = &mut (*file).blobs;
+            let reserved = owned.try_reserve(1);
+            if reserved.is_ok() {
+                owned.push(blob);
             }
-            Ok(())
-        }) {
-            Ok(blob) => blob,
-            Err(error) => return error,
+            mutex_unlock(lock);
+            reserved.map_err(|_| -ENOMEM)?;
+            Ok(id)
+        }
+    }
+
+    /// Remove only the creating file's reference. Active display state can
+    /// retain the same blob independently.
+    pub fn destroy_blob(&self, id: u32) -> Result<(), i32> {
+        let lookup = self.lookup_blob(id)?;
+        let file = self.as_ptr();
+        // SAFETY: The file stays live. Its ownership table is serialized
+        // under blob_lock and both references are dropped after unlocking.
+        let removed = unsafe {
+            let lock = &raw mut (*(*(*file).minor).dev).mode_config.blob_lock;
+            mutex_lock(lock);
+            let owned = &mut (*file).blobs;
+            let removed = owned
+                .iter()
+                .position(|item| item.0 == lookup.0)
+                .map(|index| owned.swap_remove(index));
+            mutex_unlock(lock);
+            removed
         };
-
-        mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.blob_lock));
-        (*out_resp).blob_id = (*blob).base.id;
-        list_add_tail(
-            core::ptr::addr_of_mut!((*blob).head_file),
-            core::ptr::addr_of_mut!((*file_priv).blobs),
-        );
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.blob_lock));
-
-        0
-    }
-}
-
-// upstream: drm_property.c drm_mode_destroyblob_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
-/// - `data` must be non-null, properly aligned, and point to a readable `DrmModeDestroyBlob` ioctl structure.
-/// - `file_priv` must be non-null and point to a live `DrmFile` structure.
-pub unsafe extern "C" fn drm_mode_destroyblob_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `data` is cast to `*mut DrmModeDestroyBlob` per contract; `drm_property_lookup_blob` acquires a reference; `file_priv->blobs` list is searched under `blob_lock` to verify ownership; if found, `head_file` is unlinked with `list_del_init` and both the lookup and file references are dropped via `drm_property_blob_put`.
-    unsafe {
-        let out_resp = data.cast::<DrmModeDestroyBlob>();
-        let mut found = false;
-
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
-
-        let blob = drm_property_lookup_blob(dev, (*out_resp).blob_id);
-        if blob.is_null() {
-            return -ENOENT;
-        }
-
-        mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.blob_lock));
-
-        // Ensure the property was actually created by this user.
-        let head = core::ptr::addr_of_mut!((*file_priv).blobs);
-        let mut cur = (*head).next;
-        while cur != head {
-            let bt = cur
-                .cast::<u8>()
-                .sub(offset_of!(DrmPropertyBlob, head_file))
-                .cast::<DrmPropertyBlob>();
-            if bt == blob {
-                found = true;
-                break;
-            }
-            cur = (*cur).next;
-        }
-
-        if !found {
-            mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.blob_lock));
-            drm_property_blob_put(blob);
-            return -EPERM;
-        }
-
-        // We must drop head_file here, because we may not be the last
-        // reference holder.
-        list_del_init(core::ptr::addr_of_mut!((*blob).head_file));
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.blob_lock));
-
-        // One reference from lookup, and one from the filp.
-        drm_property_blob_put(blob);
-        drm_property_blob_put(blob);
-        0
+        removed.map(drop).ok_or(-EPERM)
     }
 }
 
