@@ -487,9 +487,7 @@ impl<T: Transport> VirtIoGpu<T> {
 
     // --- 2D resource and scanout commands ---
 
-    /// Creates a 2D resource in the requested device format. Fire-and-forget
-    /// (Linux `virtio_gpu_cmd_resource_create_2d` doesn't wait); see the
-    /// [`VirtIoGpu`] submission-model docs.
+    /// Create a 2D resource and wait for the host to confirm it.
     pub fn resource_create_2d(
         &mut self,
         resource_id: u32,
@@ -497,20 +495,8 @@ impl<T: Transport> VirtIoGpu<T> {
         height: u32,
         format: Resource2dFormat,
     ) -> Result<(), Error> {
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &ResourceCreate2D {
-                    header: CtrlHeader::with_type(Command::RESOURCE_CREATE_2D),
-                    resource_id,
-                    format,
-                    width,
-                    height,
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
+        let token = self.enqueue_display_create(resource_id, width, height, format)?;
+        self.wait_display_resource(token)
     }
 
     /// Accept a display command without blocking. The token must be consumed
@@ -605,42 +591,14 @@ impl<T: Transport> VirtIoGpu<T> {
     }
 
     /// Attaches device-visible ranges to a resource in their supplied order.
-    /// Fire-and-forget; the entries ride the command as its data buffer.
+    /// Waits for the host to confirm the attachment.
     ///
     /// # Safety
     ///
-    /// Every range must remain mapped, allocated and free of conflicting CPU
-    /// access until the device confirms detach or unref. The caller must own
-    /// all ranges for the entire attachment lifetime.
+    /// All ranges must remain allocated, mapped and free of conflicting
+    /// CPU access until confirmed detach, unref or reset, even if the
+    /// attachment response is lost.
     pub unsafe fn resource_attach_backing_segments(
-        &mut self,
-        resource_id: u32,
-        segments: &[BlobMemory],
-    ) -> Result<(), Error> {
-        let (nr_entries, data) = encode_backing_segments(segments)?;
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &ResourceAttachBacking {
-                    header: CtrlHeader::with_type(Command::RESOURCE_ATTACH_BACKING),
-                    resource_id,
-                    nr_entries,
-                },
-                Some(&data),
-                0,
-            )
-            .map(|_| ())
-    }
-
-    /// See `resource_attach_backing_segments` for the caller's DMA ownership
-    /// obligations. This version confirms the individual command response.
-    ///
-    /// # Safety
-    ///
-    /// All ranges remain mapped and allocated until confirmed detach, unref
-    /// or reset, including on ambiguous failure.
-    #[cfg(feature = "render")]
-    pub(crate) unsafe fn attach_display_backing(
         &mut self,
         resource_id: u32,
         segments: &[BlobMemory],
@@ -657,7 +615,6 @@ impl<T: Transport> VirtIoGpu<T> {
         self.wait_display_resource(token)
     }
 
-    #[cfg(feature = "render")]
     pub(crate) fn enqueue_display_create(
         &mut self,
         resource_id: u32,
@@ -749,7 +706,6 @@ impl<T: Transport> VirtIoGpu<T> {
         !self.reset_requested && self.transport_ready()
     }
 
-    #[cfg(feature = "render")]
     fn wait_display_resource(&mut self, token: crate::ControlToken) -> Result<(), Error> {
         self.ctrl_notify();
         loop {

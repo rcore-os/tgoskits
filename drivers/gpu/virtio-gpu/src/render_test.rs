@@ -1,12 +1,8 @@
 //! Protocol-backed tests for the RDIF display transaction boundary.
 //!
-//! The control queue runs in the Linux fire-and-forget model (see the `ctrl`
-//! module): the fake host below processes the *whole* accumulated batch when
-//! the driver's boundary notify kicks it, mirroring one host drain of the
-//! delivered avail ring. Device-side rejections of fire-and-forget commands
-//! are log-only, so the ambiguity these tests inject is a stalled host: a
-//! teardown drain that cannot be confirmed must reset the device before the
-//! caller releases backing.
+//! The fake host drains the available batch when notified. Fenced replies
+//! identify the command that finished. A stalled host leaves the backing
+//! pinned until teardown completes or the transport confirms reset.
 
 extern crate std;
 

@@ -62,53 +62,24 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
             return Err(GpuError::Unsupported);
         }
         let size = desc.required_len().ok_or(GpuError::InvalidArgument)?;
-        self.validate_backing(backing.as_ref(), size)?;
-        let (id, handle) = self.alloc_resource()?;
+        let entries = self.validate_backing(backing.as_ref(), size)?;
         let device_format = scanout_format(format).ok_or(GpuError::Unsupported)?;
+        backing.sync_for_device(0..size)?;
+        let (id, handle) = self.alloc_resource()?;
         if let Err(error) = self
             .raw
             .resource_create_2d(id, width, height, device_format)
         {
-            // A transport failure may arrive after the host accepted CREATE.
-            // UNREF confirmation (or reset) closes that ambiguous lifetime.
             if !matches!(error, Error::DeviceRejected(_)) {
-                if self.transactions.is_some() {
-                    self.lost = true;
-                    return Err(GpuError::DeviceLost);
-                }
                 self.cleanup_failed_create(id);
             }
             return Err(map_error(error));
         }
-        if self.transactions.is_some() {
-            let entries = self.validate_backing(backing.as_ref(), size)?;
-            if backing.sync_for_device(0..size).is_err() {
-                self.lost = true;
-                return Err(GpuError::DeviceLost);
-            }
-            // Keep the owner before submitting the attachment: even a lost
-            // response must leave the backing pinned until confirmed stop.
-            self.resources.insert(
-                handle.id().get(),
-                Resource {
-                    id,
-                    backing: Some(backing),
-                    kind: ResourceKind::TwoD(desc),
-                    attached: false,
-                },
-            );
-            // SAFETY: the table retains the backing on success and on
-            // ambiguous failure; it is released only following stop proof.
-            if unsafe { self.raw.attach_display_backing(id, &entries) }.is_err() {
-                self.lost = true;
-                return Err(GpuError::DeviceLost);
-            }
-            self.resources.get_mut(&handle.id().get()).unwrap().attached = true;
-            return Ok(handle);
-        }
-        if let Err(error) = self.attach_backing(id, &backing, size) {
+        // SAFETY: The local owner stays live through confirmed cleanup on
+        // failure and moves into the resource table on success.
+        if let Err(error) = unsafe { self.raw.resource_attach_backing_segments(id, &entries) } {
             self.cleanup_failed_create(id);
-            return Err(error);
+            return Err(map_error(error));
         }
         self.resources.insert(
             handle.id().get(),

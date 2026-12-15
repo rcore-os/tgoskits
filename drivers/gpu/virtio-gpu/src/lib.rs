@@ -37,10 +37,10 @@
 //! feature provides managed VirtIO resources and contexts, plus the native display
 //! transaction implementation over the same protocol object.
 //!
-//! The control queue runs in the Linux virtio_gpu submission model (see the
-//! `ctrl` module): fire-and-forget commands enqueue and return immediately,
-//! blocking commands keep waiting for the device's answer, and the two mix
-//! freely because the used ring is FIFO.
+//! Render batches and tracked display commands share one control queue.
+//! Each used descriptor identifies its own request, so a later completion
+//! cannot retire an earlier request. Resource creation and attachment wait
+//! for individual replies before publishing a managed 2D buffer.
 //!
 //! # Safety
 //!
