@@ -671,6 +671,24 @@ fn eventfd_point(head: Option<FenceRef>, point: u64) -> Option<EventfdReady> {
 }
 
 impl EventWaiter {
+    fn new(target: Arc<dyn EventSignal>, point: u64, available: bool) -> Result<Box<Self>, i32> {
+        Box::try_new(Self {
+            callback: DmaFenceCb {
+                node: ListHead {
+                    next: ptr::null_mut(),
+                    prev: ptr::null_mut(),
+                },
+                func: None,
+            },
+            target,
+            point,
+            available,
+            next: None,
+            fence: None,
+        })
+        .map_err(|_| -ENOMEM)
+    }
+
     fn schedule(mut self: Box<Self>, ready: EventfdReady) {
         let EventfdReady::Fence(fence) = ready else {
             return self.target.signal();
@@ -2071,21 +2089,13 @@ pub unsafe extern "C" fn drm_syncobj_eventfd_ioctl(
         Ok(target) => target,
         Err(error) => return error,
     };
-    let Ok(waiter) = Box::try_new(EventWaiter {
-        callback: DmaFenceCb {
-            node: ListHead {
-                next: ptr::null_mut(),
-                prev: ptr::null_mut(),
-            },
-            func: None,
-        },
+    let waiter = match EventWaiter::new(
         target,
-        point: args.point,
-        available: args.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0,
-        next: None,
-        fence: None,
-    }) else {
-        return -ENOMEM;
+        args.point,
+        args.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0,
+    ) {
+        Ok(waiter) => waiter,
+        Err(error) => return error,
     };
     syncobj.register_eventfd(waiter);
     0
@@ -2393,6 +2403,33 @@ mod tests {
             drm_kapi::dma_fence::dma_fence_put(base);
             drm_kapi::dma_fence::dma_fence_put(child);
         }
+    }
+
+    #[test]
+    fn reset_after_first_wakeup_preserves_all_notifications_for_the_submission() {
+        struct Reader {
+            object: alloc::sync::Weak<DrmSyncobj>,
+            count: AtomicU32,
+        }
+        impl EventSignal for Reader {
+            fn signal(&self) {
+                if self.count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.object.upgrade().unwrap().replace_fence(None);
+                }
+            }
+        }
+
+        crate::test_support::init_runtime();
+        let object = DrmSyncobj::new().unwrap();
+        let reader = Arc::new(Reader {
+            object: Arc::downgrade(&object),
+            count: AtomicU32::new(0),
+        });
+        for _ in 0..2 {
+            object.register_eventfd(EventWaiter::new(reader.clone(), 0, false).unwrap());
+        }
+        object.replace_fence(Some(FenceRef(create_software_fence(true).unwrap())));
+        assert_eq!(reader.count.load(Ordering::Relaxed), 2);
     }
 
     #[test]
