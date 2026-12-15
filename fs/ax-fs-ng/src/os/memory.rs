@@ -175,11 +175,15 @@ pub mod test_support {
     /// and allocation counters. Keep the guard until the fixture is dropped.
     #[must_use]
     pub fn lock_test_page_provider() -> impl Drop {
+        acquire_provider(true)
+    }
+
+    fn acquire_provider(translate: bool) -> impl Drop {
         let guard = TEST_PAGE_PROVIDER_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         install_page_provider(&TEST_PAGE_PROVIDER);
-        TEST_PAGE_PROVIDER.reset(true);
+        TEST_PAGE_PROVIDER.reset(translate);
         guard
     }
 
@@ -187,10 +191,7 @@ pub mod test_support {
         translate: bool,
         f: impl FnOnce(&TestPageProvider) -> R,
     ) -> R {
-        let _guard = lock_test_page_provider();
-        TEST_PAGE_PROVIDER
-            .translate
-            .store(translate, Ordering::Release);
+        let _guard = acquire_provider(translate);
         let result = f(&TEST_PAGE_PROVIDER);
         TEST_PAGE_PROVIDER.translate.store(true, Ordering::Release);
         result

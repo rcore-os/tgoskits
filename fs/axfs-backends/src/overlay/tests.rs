@@ -1032,14 +1032,10 @@ fn scoped_open_publishes_a_missing_merged_name_and_reads_it_back() {
 }
 
 #[cfg(feature = "vfs")]
-#[test]
-fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
-    let _pages = lock_test_page_provider();
-    use core::{num::NonZeroU64, ops::ControlFlow};
+fn mount_layers(root: &Location, at: &Location) -> (ax_fs_ng::FsContext, Location) {
     use std::cell::RefCell;
 
-    use ax_fs_ng::{FsContext, ResolveFlags};
-    use axfs_ng_vfs::{AllowAllPolicy, path::Path};
+    use ax_fs_ng::FsContext;
 
     std::thread_local! {
         static MOUNT_CONTEXT: RefCell<Option<FsContext>> = const { RefCell::new(None) };
@@ -1050,9 +1046,36 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
                 .borrow()
                 .as_ref()
                 .ok_or(VfsError::BadState)?
-                .resolve(Path::new(path))
+                .resolve(path)
         })
     }
+
+    let context = FsContext::new(root.clone()).unwrap();
+    MOUNT_CONTEXT.with(|slot| *slot.borrow_mut() = Some(context.clone()));
+    let mut mount = OverlayMount::new(root.mountpoint().domain().clone(), resolve);
+    mount
+        .configure_legacy("lowerdir=/lower,upperdir=/upper,workdir=/work")
+        .unwrap();
+    MOUNT_CONTEXT.with(|slot| slot.borrow_mut().take());
+    let filesystem = Box::new(mount)
+        .create(MountRequest {
+            source: None,
+            readonly: false,
+        })
+        .unwrap();
+    let merged = at.mount(&filesystem).unwrap().root_location();
+    let context = context.with_current_dir(merged.clone()).unwrap();
+    (context, merged)
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
+    let _pages = lock_test_page_provider();
+    use core::{num::NonZeroU64, ops::ControlFlow};
+
+    use ax_fs_ng::ResolveFlags;
+    use axfs_ng_vfs::AllowAllPolicy;
 
     // Native root + four directories + lower seed + spare fill the quota.
     let native = tmpfs_in(&VfsDomain::new(), NonZeroU64::new(7));
@@ -1067,20 +1090,7 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
         .write_at(b"lower".as_slice(), 0)
         .unwrap();
     upper.create("spare", CreateSpec::Regular, ATTR).unwrap();
-    let context = FsContext::new(root.clone()).unwrap();
-    MOUNT_CONTEXT.with(|slot| *slot.borrow_mut() = Some(context.clone()));
-    let mut mount = OverlayMount::new(root.mountpoint().domain().clone(), resolve);
-    mount
-        .configure_legacy("lowerdir=/lower,upperdir=/upper,workdir=/work")
-        .unwrap();
-    let filesystem = Box::new(mount)
-        .create(MountRequest {
-            source: None,
-            readonly: false,
-        })
-        .unwrap();
-    let merged = mount_at.mount(&filesystem).unwrap().root_location();
-    let context = context.with_current_dir(merged.clone()).unwrap();
+    let (context, merged) = mount_layers(&root, &mount_at);
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).direct(true);
     let open = |name: &str| {
@@ -1139,7 +1149,6 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
     );
     assert_eq!(&bytes, b"borrowed");
     assert_eq!(file.read_at(&mut bytes[..], 0), Ok(8));
-    MOUNT_CONTEXT.with(|slot| slot.borrow_mut().take());
 }
 
 // The common writer must support an ordinary multi-component path,
@@ -1149,22 +1158,9 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
 fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement() {
     let _pages = lock_test_page_provider();
     use core::ops::ControlFlow;
-    use std::cell::RefCell;
 
     use ax_fs_ng::{FsContext, ResolveFlags};
-    use axfs_ng_vfs::{AllowAllPolicy, path::Path};
-
-    std::thread_local! {
-        static CONTEXT: RefCell<Option<FsContext>> = const { RefCell::new(None) };
-    }
-    fn resolve(path: &str) -> VfsResult<Location> {
-        CONTEXT.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .ok_or(VfsError::BadState)?
-                .resolve(Path::new(path))
-        })
-    }
+    use axfs_ng_vfs::AllowAllPolicy;
 
     let root = isolated_root();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
@@ -1228,20 +1224,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         .create("to-dir", CreateSpec::Symlink { target: "dir" }, ATTR)
         .unwrap();
 
-    let context = FsContext::new(root.clone()).unwrap();
-    CONTEXT.with(|slot| *slot.borrow_mut() = Some(context.clone()));
-    let mut mount = OverlayMount::new(root.mountpoint().domain().clone(), resolve);
-    mount
-        .configure_legacy("lowerdir=/lower,upperdir=/upper,workdir=/work")
-        .unwrap();
-    let filesystem = Box::new(mount)
-        .create(MountRequest {
-            source: None,
-            readonly: false,
-        })
-        .unwrap();
-    let merged = at.mount(&filesystem).unwrap().root_location();
-    let context = context.with_current_dir(merged.clone()).unwrap();
+    let (context, merged) = mount_layers(&root, &at);
     // This independently looked-up lower-only wrapper must observe the same
     // native tree publication, not wait for the creating wrapper to change.
     let held_parent = merged
@@ -1531,7 +1514,6 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
             b"clamped".to_vec()
         ]
     );
-    CONTEXT.with(|slot| slot.borrow_mut().take());
 }
 
 #[test]
