@@ -46,17 +46,17 @@ fn initialize_primary_platform(cpu_id: usize, arg: usize) {
     info!("Initialize platform devices...");
     ax_hal::init_later(cpu_id, arg);
     #[cfg(feature = "paging")]
-    if ax_hal::boot::native_direct_map_ready() {
+    if ax_hal::boot::initial_wb_root_retired() {
         ax_mm::install_non_cacheable_allocation_provider(|request| {
-            // SAFETY: native boot has retired the wide root before driver
-            // probe. Secondary CPUs use the same kernel root. User mappings
-            // and device grants retain their page owners through retirement,
-            // so the allocator can only return unreferenced runs. ax-mm checks
-            // whole leaves and kernel aliases under the kernel address-space
-            // lock and invalidates the shared translations before reuse.
+            // SAFETY: the wide boot root is retired and secondary CPUs use
+            // the same final root. User and guest mappings retain their actual
+            // allocations until CPU and device retirement. AxVM excludes
+            // allocator RAM from direct MMIO and firmware ranges. Thus fresh
+            // pages have only the kernel alias, whose complete leaves ax-mm
+            // verifies and invalidates before publishing the new owner.
             unsafe { ax_mm::NonCacheableAllocation::allocate(request) }
         })
-        .expect("failed to install the native non-cacheable page provider");
+        .expect("failed to install the non-cacheable page provider");
     }
     if rdrive::is_initialized() {
         crate::registers::append_linker_registers();

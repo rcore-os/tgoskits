@@ -36,12 +36,6 @@ pub fn initial_wb_root_retired() -> bool {
     false
 }
 
-/// Whether native boot has retired the wide root and no hypervisor can
-/// introduce an independent stage-two translation of allocator RAM.
-pub fn native_direct_map_ready() -> bool {
-    cfg!(all(target_arch = "aarch64", not(feature = "hv"))) && initial_wb_root_retired()
-}
-
 /// The validated, reserved physical range of the host archive, if provided.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InitramfsRange {

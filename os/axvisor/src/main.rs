@@ -70,20 +70,6 @@ fn main() {
     axvisor::builtin::prepare_root()
         .unwrap_or_else(|error| panic!("failed to prepare Axvisor boot resources: {error:#}"));
 
-    #[cfg(target_arch = "aarch64")]
-    if ax_hal::boot::initial_wb_root_retired() {
-        use ax_std::os::arceos::modules::ax_mm;
-
-        ax_mm::install_non_cacheable_allocation_provider(|request| {
-            // SAFETY: AxVM obtains guest RAM from live page owners and excludes
-            // allocator RAM from direct device and reserved mappings. Each BAR
-            // retains its own shared buffer. No guest can map a fresh extent
-            // before ax-mm changes its complete leaves and invalidates EL2 TLBs.
-            unsafe { ax_mm::NonCacheableAllocation::allocate(request) }
-        })
-        .expect("install Axvisor non-cacheable page provider");
-    }
-
     info!("Starting virtualization...");
     let manager = manager::AxvmManager::new()
         .unwrap_or_else(|error| panic!("failed to initialize AxVM manager: {error:#}"));
