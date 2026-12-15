@@ -122,6 +122,13 @@ entry = "crate::task::kernel_timer::run"
 category = "task"
 
 [[batches.general.tests]]
+id = "task-notification"
+name = "single-receiver value notification and hard timer delivery"
+entry = "crate::task::notification::run"
+category = "task"
+arches = ["x86_64"]
+
+[[batches.general.tests]]
 id = "task-mutex"
 name = "mutex contention and wakeup"
 entry = "crate::task::mutex::run"

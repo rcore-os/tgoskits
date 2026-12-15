@@ -1,0 +1,121 @@
+//! Deterministic cross-CPU interleavings between successive parks and wake publication.
+
+use core::{
+    hint::spin_loop,
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    time::Duration,
+};
+
+use crate::{
+    runtime::{lock::PreemptScope, task_runtime},
+    thread::ThreadId,
+};
+
+const IDLE: u8 = 0;
+const ARMED: u8 = 1;
+const REGISTERED: u8 = 2;
+const PUBLISHER_HELD: u8 = 3;
+const RELEASED: u8 = 4;
+const TIMED_OUT: u8 = 5;
+const SOFT_DEADLINE_ARMED: u8 = 6;
+const PUBLISHED: u8 = 7;
+
+static RECEIVER: AtomicU64 = AtomicU64::new(0);
+static PHASE: AtomicU8 = AtomicU8::new(IDLE);
+
+/// Single-use fault-injection gate for a cross-CPU park wake test.
+pub struct ParkWakeGate(());
+
+impl ParkWakeGate {
+    /// Stops this receiver before committing its next notification park.
+    pub fn for_notification(receiver: ThreadId) -> Self {
+        Self::arm(receiver, ARMED)
+    }
+
+    /// Stops the soft timer worker after completing this receiver's timeout.
+    pub fn for_soft_deadline(receiver: ThreadId) -> Self {
+        Self::arm(receiver, SOFT_DEADLINE_ARMED)
+    }
+
+    fn arm(receiver: ThreadId, phase: u8) -> Self {
+        RECEIVER
+            .compare_exchange(0, receiver.as_u64(), Ordering::AcqRel, Ordering::Acquire)
+            .expect("another park wake probe is running");
+        PHASE.store(phase, Ordering::Release);
+        Self(())
+    }
+
+    /// The original attempt is registered and the receiver has not committed it.
+    pub fn receiver_registered(&self) -> bool {
+        PHASE.load(Ordering::Acquire) == REGISTERED
+    }
+
+    /// The old publisher is paused just before calling the scheduler.
+    pub fn publisher_held(&self) -> bool {
+        PHASE.load(Ordering::Acquire) == PUBLISHER_HELD
+    }
+
+    /// The delayed timer publisher has returned from the scheduler wake.
+    pub fn timer_publish_completed(&self) -> bool {
+        PHASE.load(Ordering::Acquire) == PUBLISHED
+    }
+
+    /// Releases the old publisher after the receiver prepares the next park.
+    pub fn release_publisher(&self) {
+        PHASE
+            .compare_exchange(
+                PUBLISHER_HELD,
+                RELEASED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .expect("old wake publisher was not held at the gate");
+    }
+}
+
+impl Drop for ParkWakeGate {
+    fn drop(&mut self) {
+        PHASE.store(IDLE, Ordering::Release);
+        RECEIVER.store(0, Ordering::Release);
+    }
+}
+
+pub(crate) fn receiver_registered(receiver: ThreadId) {
+    if RECEIVER.load(Ordering::Acquire) == receiver.as_u64() {
+        let _preempt = PreemptScope::enter();
+        pause(ARMED, REGISTERED);
+    }
+}
+
+pub(crate) fn before_publish(receiver: ThreadId) {
+    if RECEIVER.load(Ordering::Acquire) == receiver.as_u64() {
+        pause(REGISTERED, PUBLISHER_HELD);
+    }
+}
+
+pub(crate) fn before_soft_deadline_publish(receiver: ThreadId) -> bool {
+    RECEIVER.load(Ordering::Acquire) == receiver.as_u64()
+        && pause(SOFT_DEADLINE_ARMED, PUBLISHER_HELD)
+}
+
+pub(crate) fn after_soft_deadline_publish() {
+    let _ = PHASE.compare_exchange(RELEASED, PUBLISHED, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn pause(from: u8, held: u8) -> bool {
+    if PHASE
+        .compare_exchange(from, held, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let deadline = task_runtime::monotonic_now().deadline_after(Duration::from_secs(2));
+    while PHASE.load(Ordering::Acquire) == held {
+        if task_runtime::monotonic_now().reached(deadline) {
+            let _ = PHASE.compare_exchange(held, TIMED_OUT, Ordering::AcqRel, Ordering::Acquire);
+            break;
+        }
+        spin_loop();
+    }
+    true
+}

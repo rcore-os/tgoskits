@@ -1153,6 +1153,7 @@ dependencies = [
  "ax-io",
  "ax-posix-api",
  "ax-runtime",
+ "ax-std",
  "syscalls",
 ]
 

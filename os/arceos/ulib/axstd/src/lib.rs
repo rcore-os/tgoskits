@@ -31,6 +31,7 @@
 
 #![cfg_attr(all(not(test), not(doc)), no_std)]
 #![cfg_attr(doc, feature(doc_cfg))]
+#![cfg_attr(feature = "freertos-c-abi", feature(allocator_ext))]
 
 extern crate alloc;
 extern crate ax_driver as _;
@@ -55,6 +56,8 @@ pub mod sync;
 pub mod thread;
 pub mod time;
 
+#[cfg(feature = "freertos-c-abi")]
+mod freertos;
 #[cfg(feature = "fs")]
 pub mod fs;
 #[cfg(feature = "net")]

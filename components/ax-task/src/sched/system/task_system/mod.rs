@@ -105,8 +105,8 @@ use crate::{
         ParkPrepare, ParkTicket, PiDonation, PiWaitKey, PiWaitRegistration, REALTIME_CLASS_RANK,
         SchedulingUrgency, SwitchReason, TaskError, ThreadCore, ThreadCoreInit, ThreadExtension,
         ThreadExtensionBorrow, ThreadExtensionLease, ThreadExtensionView, ThreadHandle, ThreadId,
-        ThreadRuntimeSnapshot, ThreadSpec, ThreadState, ThreadWakeHandle, WaitWakeClaim,
-        WaitWakeDelivery, WakeIntent, WakeResult,
+        ThreadRuntimeSnapshot, ThreadSpec, ThreadState, WaitWakeClaim, WaitWakeDelivery,
+        WakeIntent, WakeResult,
     },
     time::{
         MonotonicDeadline, MonotonicInstant,

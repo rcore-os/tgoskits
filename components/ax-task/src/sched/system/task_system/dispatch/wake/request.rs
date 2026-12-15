@@ -126,7 +126,8 @@ impl TaskSystem {
                 task_runtime::fatal_invariant(0x574b_000f, core.id().as_u64() as usize);
             }
 
-            return self.wake_on_rq_locked(core, sched, target, intent, context);
+            self.wake_on_rq_locked(core, sched, target, intent, context);
+            return WakeResult::Notified;
         }
         let previous = sched
             .placement
@@ -142,17 +143,27 @@ impl TaskSystem {
         match transition {
             WakeTransition::Notified => WakeResult::Notified,
             WakeTransition::Activate => {
-                self.activate_waking_thread_locked(core, sched, target, intent, context)
+                self.activate_waking_thread_locked(core, sched, target, intent, context);
+                WakeResult::Notified
             }
         }
     }
 
-    /// Delivers one wait-queue notification to the exact park generation that
-    /// published its waiter.
+    /// Wakes a park already selected by its notification slot or timer.
+    pub(crate) fn wake_park_generation(
+        &self,
+        core: &Arc<ThreadCore>,
+        generation: u64,
+    ) -> WaitWakeDelivery {
+        let claim = WaitWakeClaim::new_selected(core.id(), generation);
+        self.wake_wait_claim_from_current_cpu(core, &claim, WakeIntent::Normal)
+    }
+
+    /// Delivers an exact wake to the park generation selected by its source.
     ///
-    /// Selection is owned by the wait-queue lock. This scheduler transaction
-    /// publishes `Delivered` only after every recoverable placement step has
-    /// succeeded and immediately before the no-fail runnable publication.
+    /// The wait queue, notification slot, or timer owns selection. The
+    /// scheduler publishes `Delivered` after fallible placement preparation;
+    /// the lifecycle CAS still decides whether this park can accept a wake.
     pub(crate) fn wake_wait_claim_from_current_cpu(
         &self,
         core: &Arc<ThreadCore>,
@@ -170,17 +181,23 @@ impl TaskSystem {
         let _preempt = crate::runtime::lock::PreemptScope::enter();
         let context = WakeTransactionContext::current();
         let sched = core.sched().lock();
-        if core.ordinary_park_generation() != claim.park_generation() {
+        let generation = claim.park_generation();
+        if core.ordinary_park_generation() != generation {
             claim.cancel_selected();
             return WaitWakeDelivery::Cancelled;
         }
+        // Selection may win before the owner consumes an independent wake.
+        // A completed claim does not by itself imply a runnable publication.
+        let delivered_without_preemption = WaitWakeDelivery::Delivered {
+            higher_local_priority: false,
+        };
         if core.in_rt_lock_wait() {
             if !claim.deliver_selected() {
                 return WaitWakeDelivery::Cancelled;
             }
-            let publication = core.publish_wake();
-            debug_assert!(publication.saved_state_only());
-            return WaitWakeDelivery::Delivered;
+            let publication = core.publish_park_wake(generation);
+            debug_assert!(publication.is_none_or(|wake| wake.saved_state_only()));
+            return delivered_without_preemption;
         }
         match sched.lifecycle.state() {
             ThreadState::Parking => {
@@ -188,14 +205,17 @@ impl TaskSystem {
                     return WaitWakeDelivery::Cancelled;
                 }
 
-                // The sticky publication normally makes the owner's final
-                // park CAS restore Running. The rq-only block path may win
-                // that CAS immediately before this store; the state returned
-                // by fetch_or then proves that this waker must finish wakeup
-                // instead of leaving a sleeping task with a pending bit.
-                let wake = core.publish_wake();
+                #[cfg(feature = "fault-injection")]
+                crate::diagnostics::park_wake_race::before_publish(core.id());
+
+                // The rq-only commit can advance or retire this park without
+                // the task lock. Only publish to the still-active generation;
+                // a successful CAS observing Blocked must finish activation.
+                let Some(wake) = core.publish_park_wake(generation) else {
+                    return delivered_without_preemption;
+                };
                 if wake.state() != ThreadState::Blocked {
-                    return WaitWakeDelivery::Delivered;
+                    return delivered_without_preemption;
                 }
                 // The rq-only parker does not take this task lock. It reserves
                 // ownership publication before publishing Blocked, so a claim
@@ -206,10 +226,10 @@ impl TaskSystem {
                 // under p->pi_lock.
                 drop(sched);
                 let sched = core.sched().lock();
-                if core.park_generation() != claim.park_generation()
+                if core.park_generation() != generation
                     || sched.lifecycle.state() != ThreadState::Blocked
                 {
-                    return WaitWakeDelivery::Delivered;
+                    return delivered_without_preemption;
                 }
                 let assigned = sched.placement.assigned_cpu().unwrap_or_else(|| {
                     task_runtime::fatal_invariant(0x574b_0017, core.id().as_u64() as usize)
@@ -224,31 +244,32 @@ impl TaskSystem {
                 if transition != WakeTransition::Activate {
                     task_runtime::fatal_invariant(0x574b_001b, core.id().as_u64() as usize);
                 }
-                let result = if on_rq {
+                let higher_local_priority = if on_rq {
                     self.wake_on_rq_locked(core, sched, target, intent, context)
                 } else {
                     self.activate_waking_thread_locked(core, sched, target, intent, context)
                 };
-                if result != WakeResult::Notified {
-                    task_runtime::fatal_invariant(0x574b_001c, core.id().as_u64() as usize);
+                WaitWakeDelivery::Delivered {
+                    higher_local_priority,
                 }
-                WaitWakeDelivery::Delivered
             }
             ThreadState::Blocked => {
                 if let Some(target) = sched.placement.queued_cpu() {
                     if !claim.deliver_selected() {
                         return WaitWakeDelivery::Cancelled;
                     }
-                    let _already_pending = core.publish_wake();
+                    if core.publish_park_wake(generation).is_none() {
+                        return delivered_without_preemption;
+                    }
                     let transition = Self::consume_on_rq_wake_locked(core);
                     if transition != WakeTransition::Activate {
                         task_runtime::fatal_invariant(0x574b_0011, core.id().as_u64() as usize);
                     }
-                    let result = self.wake_on_rq_locked(core, sched, target, intent, context);
-                    if result != WakeResult::Notified {
-                        task_runtime::fatal_invariant(0x574b_0012, core.id().as_u64() as usize);
-                    }
-                    return WaitWakeDelivery::Delivered;
+                    let higher_local_priority =
+                        self.wake_on_rq_locked(core, sched, target, intent, context);
+                    return WaitWakeDelivery::Delivered {
+                        higher_local_priority,
+                    };
                 }
                 let target = if let Some(target) = sched.placement.committed_migration_target() {
                     // Linux's `task_rq_lock()` waits out
@@ -277,17 +298,18 @@ impl TaskSystem {
                 if !claim.deliver_selected() {
                     return WaitWakeDelivery::Cancelled;
                 }
-                let _already_pending = core.publish_wake();
+                if core.publish_park_wake(generation).is_none() {
+                    return delivered_without_preemption;
+                }
                 let transition = Self::consume_wake_locked(core);
                 if transition != WakeTransition::Activate {
                     task_runtime::fatal_invariant(0x574b_000c, core.id().as_u64() as usize);
                 }
-                let result =
+                let higher_local_priority =
                     self.activate_waking_thread_locked(core, sched, target, intent, context);
-                if result != WakeResult::Notified {
-                    task_runtime::fatal_invariant(0x574b_000d, core.id().as_u64() as usize);
+                WaitWakeDelivery::Delivered {
+                    higher_local_priority,
                 }
-                WaitWakeDelivery::Delivered
             }
             ThreadState::Exited => {
                 claim.cancel_selected();

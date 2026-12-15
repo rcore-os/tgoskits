@@ -32,6 +32,8 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 extern crate ax_driver as _;
+#[cfg(feature = "freertos-c-abi")]
+extern crate ax_std as _;
 
 use ax_posix_api::ctypes;
 

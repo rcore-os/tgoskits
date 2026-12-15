@@ -76,7 +76,7 @@ impl TaskSystem {
         target: CpuId,
         intent: WakeIntent,
         context: WakeTransactionContext,
-    ) -> WakeResult {
+    ) -> bool {
         // PREEMPT_RT disables TTWU_QUEUE. The waker therefore retains the task
         // lock, pairs this acquire wait with `finish_task()`'s release-clear of
         // `on_cpu`, then activates the task under its selected rq lock.
@@ -134,7 +134,7 @@ impl TaskSystem {
                 run_queue.commit();
                 drop(sched_guard);
                 self.publish_owner_deadline_refresh(core, target);
-                return WakeResult::Notified;
+                return false;
             }
             WakeActivationPreparation::Ready {
                 policy,
@@ -203,6 +203,8 @@ impl TaskSystem {
         );
 
         let reschedule = preemption.reschedule_kind(policy);
+        let higher_local_priority =
+            context.higher_local_priority(target, preemption, policy, &run_queue);
 
         #[cfg(feature = "qperf-metrics")]
         let preempts_current = reschedule.is_some();
@@ -270,6 +272,6 @@ impl TaskSystem {
         if let Some(class) = push_class {
             self.root_domain.start_rt_deadline_push_from(class, target);
         }
-        WakeResult::Notified
+        higher_local_priority
     }
 }

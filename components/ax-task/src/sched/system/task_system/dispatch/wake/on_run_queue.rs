@@ -17,7 +17,7 @@ impl TaskSystem {
         target: CpuId,
         intent: WakeIntent,
         context: WakeTransactionContext,
-    ) -> WakeResult {
+    ) -> bool {
         let remote = &self.cpu_remotes[target.as_usize()];
         remote.cancel_idle_pull_if_uncommitted();
         let on_rq_publication = {
@@ -131,6 +131,8 @@ impl TaskSystem {
                     };
 
                     let reschedule = preemption.reschedule_kind(policy);
+                    let higher_local_priority =
+                        context.higher_local_priority(target, preemption, policy, &run_queue);
 
                     // Fair reactivation changes placement, not the published
                     // policy key. Policy/PI writers publish under the task lock.
@@ -148,18 +150,18 @@ impl TaskSystem {
                         &irq_owner,
                     );
                     run_queue.commit();
-                    Some(())
+                    Some(higher_local_priority)
                 }
             }
         };
 
-        let Some(()) = on_rq_publication else {
+        let Some(higher_local_priority) = on_rq_publication else {
             if sched_guard.transition(core, ThreadState::Waking).is_err() {
                 task_runtime::fatal_invariant(0x574b_0016, core.id().as_u64() as usize);
             }
             return self.activate_waking_thread_locked(core, sched_guard, target, intent, context);
         };
         drop(sched_guard);
-        WakeResult::Notified
+        higher_local_priority
     }
 }

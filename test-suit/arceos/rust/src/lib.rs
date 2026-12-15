@@ -89,6 +89,7 @@ pub mod nvme;
         feature = "task-executor",
         feature = "task-mutex",
         feature = "task-nohz-full",
+        feature = "task-notification",
         feature = "task-pi-mutex",
         feature = "task-preempt-guard",
         feature = "task-priority",

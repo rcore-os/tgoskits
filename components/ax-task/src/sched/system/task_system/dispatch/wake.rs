@@ -27,6 +27,40 @@ impl WakeTransactionContext {
             producer: CpuId::new(unsafe { task_runtime::current_cpu_id().as_u32() }),
         }
     }
+
+    // An equal-priority push or a Fair scheduling decision is not a strict
+    // fixed-priority wakeup. Inspect the interrupted policy under the same rq
+    // lock that selects and publishes preemption.
+    fn higher_local_priority(
+        self,
+        target: CpuId,
+        preemption: WakePreemptionDecision,
+        wakee: SchedulePolicy,
+        run_queue: &OwnerRqTxn<'_>,
+    ) -> bool {
+        if target != self.producer
+            || !matches!(
+                preemption,
+                WakePreemptionDecision::WakeeSelected
+                    | WakePreemptionDecision::DedicatedIdlePreempted
+            )
+        {
+            return false;
+        }
+        let Some(priority) = wakee.rt_priority() else {
+            return false;
+        };
+        run_queue
+            .current()
+            .is_none_or(|current| match current.schedule_policy() {
+                SchedulePolicy::Fair { .. } => true,
+                SchedulePolicy::Fifo { priority: running }
+                | SchedulePolicy::RoundRobin {
+                    priority: running, ..
+                } => priority > running,
+                SchedulePolicy::Deadline(_) | SchedulePolicy::KernelStop => false,
+            })
+    }
 }
 
 struct FairWakeAffineContext {
