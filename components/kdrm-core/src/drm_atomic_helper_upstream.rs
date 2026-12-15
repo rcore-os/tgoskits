@@ -1428,12 +1428,12 @@ pub unsafe extern "C" fn drm_atomic_helper_update_legacy_modeset_state(
     // SAFETY: `state` contains committed atomic states. Writing legacy `mode`, `enabled`, `x`, `y`,
     // and connector routing fields is serialized by the caller holding `dev.mode_config.mutex`.
     unsafe {
-        let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let connector = (*conn_entry).ptr;
-            let old_conn_state = (*conn_entry).old_state;
-            let new_conn_state = (*conn_entry).new_state;
+        // Detach all previous routes before assigning encoders to new ones.
+        let outputs = (*state).connectors.iter().filter(|slot| !slot.ptr.is_null());
+        for conn_entry in outputs.clone() {
+            let connector = conn_entry.ptr;
+            let old_conn_state = conn_entry.old_state;
+            let new_conn_state = conn_entry.new_state;
 
             if !(*connector).encoder.is_null() {
                 (*(*connector).encoder).crtc = core::ptr::null_mut();
@@ -1452,10 +1452,9 @@ pub unsafe extern "C" fn drm_atomic_helper_update_legacy_modeset_state(
             }
         }
 
-        for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let connector = (*conn_entry).ptr;
-            let new_conn_state = (*conn_entry).new_state;
+        for conn_entry in outputs {
+            let connector = conn_entry.ptr;
+            let new_conn_state = conn_entry.new_state;
 
             if (*new_conn_state).crtc.is_null() {
                 continue;
@@ -1468,12 +1467,9 @@ pub unsafe extern "C" fn drm_atomic_helper_update_legacy_modeset_state(
             (*(*connector).encoder).crtc = (*new_conn_state).crtc;
         }
 
-        let dev = (*state).dev;
-        let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        for i in 0..num_crtcs {
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            let crtc = (*entry).ptr;
-            let new_crtc_state = (*entry).new_state;
+        for entry in &(*state).crtcs {
+            let crtc = entry.ptr;
+            let new_crtc_state = entry.new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
                 continue;
             }
