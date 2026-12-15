@@ -4,7 +4,6 @@
 
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{
-    ffi::c_void,
     mem::size_of,
     num::NonZeroUsize,
     ptr::{self, NonNull},
@@ -18,24 +17,22 @@ use ax_graphics::render::{
 use drm_kapi::{
     config::{EBUSY, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
     kernel_services::reserve_fd,
-    usercopy::{copy_from_user, copy_to_user},
 };
 use kdrm_core::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_gem_types::DrmGemObject,
-    drm_gem_upstream::{
-        drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_lookup, drm_gem_object_put,
-    },
+    drm_gem_upstream::{drm_gem_handle_create, drm_gem_handle_delete},
     fence::FenceRef,
     gem_mapping::GemPin,
 };
 use linux_drm_uapi::virtgpu::*;
 
 use super::{
-    super::{Client, syncobj::DrmSyncobj},
+    super::{Client, ioctl::record, syncobj::DrmSyncobj, user_memory},
     fence, gem,
 };
+use crate::task::UserTaskRef;
 
 const MAX_COMMAND: usize = 16 * 1024 * 1024;
 const MAX_HANDLES: usize = 4096;
@@ -482,41 +479,85 @@ fn destroy_context_before_drop(context: ContextHandle) {
     }
 }
 
-fn copy_from_user_array<T: Copy + Default>(
-    pointer: u64,
+pub(in crate::compat::drm) fn handle(
+    current: &UserTaskRef,
+    open: &Client,
+    cmd: u32,
+    payload: &mut [u8],
+) -> Result<(), i32> {
+    match cmd {
+        DRM_IOCTL_VIRTGPU_GETPARAM => getparam(current, record(payload)?),
+        DRM_IOCTL_VIRTGPU_GET_CAPS => get_caps(current, record(payload)?),
+        DRM_IOCTL_VIRTGPU_CONTEXT_INIT => context_init(current, open, record(payload)?),
+        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE => resource_create(open, record(payload)?),
+        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB => blob_create(current, open, record(payload)?),
+        DRM_IOCTL_VIRTGPU_RESOURCE_INFO => resource_info(open, record(payload)?),
+        DRM_IOCTL_VIRTGPU_MAP => map(open, record(payload)?),
+        DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST => transfer(open, record(payload)?, true),
+        DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST => transfer(open, record(payload)?, false),
+        DRM_IOCTL_VIRTGPU_WAIT => wait(open, record(payload)?),
+        DRM_IOCTL_VIRTGPU_EXECBUFFER => execbuffer(current, open, record(payload)?),
+        _ => Err(NEG_EINVAL),
+    }
+}
+
+// Copy only the known prefix of each extended record. The MM guard never
+// crosses a wait, GPU submission or device lock.
+fn read_array<T: bytemuck::Pod + Default>(
+    current: &UserTaskRef,
+    address: u64,
     count: u32,
     limit: usize,
+    stride: usize,
 ) -> Result<Vec<T>, i32> {
-    if count as usize > limit {
+    let count = count as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count > limit || stride < size_of::<T>() {
         return Err(NEG_EINVAL);
     }
-    if count != 0 && pointer == 0 {
+    if address == 0 {
         return Err(NEG_EFAULT);
     }
     let mut values = Vec::new();
-    values
-        .try_reserve_exact(count as usize)
-        .map_err(|_| NEG_ENOMEM)?;
-    for index in 0..count as usize {
-        let address = pointer
-            .checked_add((index * size_of::<T>()) as u64)
-            .ok_or(NEG_EINVAL)?;
-        let mut value = T::default();
-        // SAFETY: `&mut value` points to a live local stack variable with size `size_of::<T>()`.
-        // `copy_from_user` safely handles userspace pointer validation and returns non-zero on fault.
-        if unsafe {
-            copy_from_user(
-                (&mut value as *mut T).cast(),
-                address as usize as *const c_void,
-                size_of::<T>(),
-            )
-        } != 0
-        {
+    values.try_reserve_exact(count).map_err(|_| NEG_ENOMEM)?;
+    values.resize(count, T::default());
+    let mm = current
+        .as_thread()
+        .proc_data
+        .pin_aspace()
+        .map_err(|_| NEG_EFAULT)?;
+    if stride == size_of::<T>() {
+        if !user_memory::read(&mm, address as usize, bytemuck::cast_slice_mut(&mut values)) {
             return Err(NEG_EFAULT);
         }
-        values.push(value);
+    } else {
+        for (index, value) in values.iter_mut().enumerate() {
+            let offset = index
+                .checked_mul(stride)
+                .and_then(|n| address.checked_add(n as u64))
+                .ok_or(NEG_EINVAL)?;
+            if !user_memory::read(&mm, offset as usize, bytemuck::bytes_of_mut(value)) {
+                return Err(NEG_EFAULT);
+            }
+        }
     }
     Ok(values)
+}
+
+fn write_output(current: &UserTaskRef, address: u64, bytes: &[u8]) -> Result<(), i32> {
+    if address == 0 || bytes.is_empty() {
+        return Err(NEG_EFAULT);
+    }
+    let mm = current
+        .as_thread()
+        .proc_data
+        .pin_aspace()
+        .map_err(|_| NEG_EFAULT)?;
+    user_memory::write(&mm, address as usize, bytes)
+        .then_some(())
+        .ok_or(NEG_EFAULT)
 }
 
 fn supported_capset(id: u32, version: u32) -> Result<ax_graphics::render::CapsetInfo, i32> {
@@ -533,24 +574,8 @@ fn supported_capset(id: u32, version: u32) -> Result<ax_graphics::render::Capset
     Err(NEG_EINVAL)
 }
 
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuGetparam` ioctl buffer.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_getparam(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    _file: *mut DrmFile,
-) -> i32 {
-    if data.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: drm ioctl core guarantees `data` points to a valid kernel-space
-    // `DrmVirtgpuGetparam` structure.
-    let request = unsafe { *data.cast::<DrmVirtgpuGetparam>() };
-    let caps = match capabilities() {
-        Ok(caps) => caps,
-        Err(error) => return error,
-    };
+fn getparam(current: &UserTaskRef, request: &DrmVirtgpuGetparam) -> Result<(), i32> {
+    let caps = capabilities()?;
     // Linux `virtgpu_getparam_ioctl()` writes an `int` through this user
     // pointer, even though the pointer itself is carried in a `u64` field.
     // Writing eight bytes here corrupts the adjacent userspace object for
@@ -583,153 +608,91 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_getparam(
                 mask as u32
             }
         }
-        _ => return NEG_EINVAL,
+        _ => return Err(NEG_EINVAL),
     };
-    if request.value == 0
-        // SAFETY: `&value` points to a valid stack `u32` of size `size_of::<u32>()`.
-        // `copy_to_user` validates the userspace address `request.value` and returns non-zero on fault.
-        || unsafe {
-            copy_to_user(
-                request.value as usize as *mut c_void,
-                (&value as *const u32).cast(),
-                size_of::<u32>(),
-            )
-        } != 0
-    {
-        return NEG_EFAULT;
-    }
-    0
+
+    write_output(current, request.value, bytemuck::bytes_of(&value))
 }
 
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuGetCaps` ioctl buffer.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_get_caps(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    _file: *mut DrmFile,
-) -> i32 {
-    if data.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: drm ioctl core guarantees `data` points to a valid kernel-space
-    // `DrmVirtgpuGetCaps` structure.
-    let request = unsafe { *data.cast::<DrmVirtgpuGetCaps>() };
+fn get_caps(current: &UserTaskRef, request: &DrmVirtgpuGetCaps) -> Result<(), i32> {
     if request.size == 0 {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
     if request.addr == 0 {
-        return NEG_EFAULT;
+        return Err(NEG_EFAULT);
     }
-    let info = match supported_capset(request.cap_set_id, request.cap_set_ver) {
-        Ok(info) => info,
-        Err(error) => return error,
-    };
-    let contents = match with_virgl(|virgl| {
-        virgl.capset(request.cap_set_id, request.cap_set_ver, info.max_size)
-    }) {
-        Ok(contents) => contents,
-        Err(error) => return error,
-    };
+
+    let info = supported_capset(request.cap_set_id, request.cap_set_ver)?;
+    let contents =
+        with_virgl(|virgl| virgl.capset(request.cap_set_id, request.cap_set_ver, info.max_size))?;
     let copy_len = (request.size as usize).min(contents.len());
-    if copy_len == 0
-        // SAFETY: `contents` is a valid Vec buffer with at least `copy_len` bytes.
-        // `copy_to_user` validates userspace address `request.addr` and returns non-zero on fault.
-        || unsafe {
-            copy_to_user(
-                request.addr as usize as *mut c_void,
-                contents.as_ptr().cast(),
-                copy_len,
-            )
-        } != 0
-    {
-        return NEG_EFAULT;
-    }
-    0
+    write_output(current, request.addr, &contents[..copy_len])
 }
 
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuContextInit` ioctl buffer,
-/// and `file` must point to an active, valid `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_context_init(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    if data.is_null() || file.is_null() {
-        return NEG_EINVAL;
+fn context_init(
+    current: &UserTaskRef,
+    open: &Client,
+    request: &DrmVirtgpuContextInit,
+) -> Result<(), i32> {
+    let caps = capabilities()?;
+    if !caps.supports_context_init || !caps.supports_3d {
+        return Err(NEG_EINVAL);
     }
-    // SAFETY: `data` was validated non-null and points to a valid `DrmVirtgpuContextInit`
-    // buffer managed by drm ioctl core.
-    let request = unsafe { *data.cast::<DrmVirtgpuContextInit>() };
-    let caps = match capabilities() {
-        Ok(caps) => caps,
-        Err(error) => return error,
-    };
-    if !caps.supports_context_init || !caps.supports_3d || request.num_params > 3 {
-        return NEG_EINVAL;
-    }
-    let params = match copy_from_user_array::<DrmVirtgpuContextSetParam>(
+    let params = read_array(
+        current,
         request.ctx_set_params,
         request.num_params,
         3,
-    ) {
-        Ok(params) => params,
-        Err(error) => return error,
-    };
-    let config = match ContextConfig::parse(&params) {
-        Ok(config) => config,
-        Err(error) => return error,
-    };
+        size_of::<DrmVirtgpuContextSetParam>(),
+    )?;
+    let config = ContextConfig::parse(&params)?;
     // Venus advertises capset version 0; max_version is not a requirement to
     // support version 1. Probe the version-independent capset ID here.
     if supported_capset(config.capset_id, 0).is_err() {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
-    match create_context(file, config, true) {
-        Ok(_) => 0,
-        Err(error) => error,
-    }
+
+    create_context(open.core.as_ptr(), config, true).map(|_| ())
 }
 
-/// # Safety
-///
-/// If non-null, `dev` must point to an active `DrmDevice`, `data` must point to a
-/// valid kernel-space `DrmVirtgpuResourceCreate` ioctl buffer, and `file` must point
-/// to an active, valid `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_resource_create(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    if dev.is_null() || data.is_null() || file.is_null() {
-        return NEG_EINVAL;
+fn publish_resource(open: &Client, info: gem::VirglObjectInfo) -> Result<u32, i32> {
+    let file = open.core.as_ptr();
+    let context = info.context;
+    let resource = info.resource;
+    // SAFETY: The session retains its minor and device through publication.
+    let dev = unsafe { (*(*file).minor).dev };
+    let obj = NonNull::new(gem::create_virgl_object(dev, info)?).ok_or(NEG_ENOMEM)?;
+    // SAFETY: Creation transfers its initial reference to this guard.
+    let pin = unsafe { GemPin::from_owned(obj) };
+    let mut handle = 0;
+    // SAFETY: Both the file and object remain pinned during handle creation.
+    let status = unsafe { drm_gem_handle_create(file, pin.as_ptr(), &mut handle) };
+    if status != 0 {
+        return Err(status);
     }
-    // SAFETY: `data` was validated non-null and points to a kernel `DrmVirtgpuResourceCreate` buffer.
-    let mut request = unsafe { *data.cast::<DrmVirtgpuResourceCreate>() };
+    if let Some(context) = context
+        && let Err(error) = attach_resource(file, context, resource, pin.as_ptr())
+    {
+        // SAFETY: Undo the handle created above before releasing the initial reference.
+        unsafe { drm_gem_handle_delete(file, handle) };
+        return Err(error);
+    }
+    Ok(handle)
+}
+
+fn resource_create(open: &Client, request: &mut DrmVirtgpuResourceCreate) -> Result<(), i32> {
     if !capabilities().is_ok_and(|caps| caps.supports_3d) {
-        return NEG_EOPNOTSUPP;
+        return Err(NEG_EOPNOTSUPP);
     }
-    let context = match ensure_context(file) {
-        Ok(context) => context,
-        Err(error) => return error,
-    };
-    let requested = (request.size as usize).max(PAGE_SIZE);
-    let Some(size) = requested
-        .checked_add(PAGE_SIZE - 1)
-        .map(|size| size & !(PAGE_SIZE - 1))
-        .filter(|size| *size <= MAX_RESOURCE_SIZE)
-    else {
-        return NEG_EINVAL;
-    };
-    let Some(nonzero) = NonZeroUsize::new(size) else {
-        return NEG_EINVAL;
-    };
-    let mapping = match ax_graphics::allocate_mappable_backing(nonzero) {
-        Ok(mapping) => mapping,
-        Err(error) => return gem::gpu_error_to_errno(error),
-    };
+
+    let context = ensure_context(open.core.as_ptr())?;
+    let size = blob_gem_size(
+        VIRTGPU_BLOB_MEM_GUEST,
+        u64::from(request.size).max(PAGE_SIZE as u64),
+    )?;
+    let mapping =
+        ax_graphics::allocate_mappable_backing(NonZeroUsize::new(size).ok_or(NEG_EINVAL)?)
+            .map_err(gem::gpu_error_to_errno)?;
     let backing = mapping.backing();
     let desc = Resource3d {
         target: request.target,
@@ -743,18 +706,14 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_resource_create(
         samples: request.nr_samples,
         flags: request.flags,
     };
-    let created = with_virgl(|virgl| {
+    let (resource, id) = with_virgl(|virgl| {
         let resource = virgl.create_resource_3d(desc, Some(backing.clone()))?;
         virgl.ctrl_notify();
         let id = virgl.command_resource_id(resource)?;
         Ok((resource, id))
-    });
-    let (resource, id) = match created {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    let obj = match gem::create_virgl_object(
-        dev,
+    })?;
+    let handle = publish_resource(
+        open,
         gem::VirglObjectInfo {
             size,
             mapping: Some(mapping),
@@ -768,167 +727,43 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_resource_create(
             blob_flags: 0,
             is_blob: false,
         },
-    ) {
-        Ok(obj) => obj,
-        Err(error) => return error,
-    };
-    let mut handle = 0;
-    // SAFETY: `file` and `obj` are valid pointers; `&mut handle` is a valid out-pointer.
-    let ret = unsafe { drm_gem_handle_create(file, obj, &mut handle) };
-    if ret != 0 {
-        // SAFETY: `obj` holds an initial refcount from creation that must be dropped on failure.
-        unsafe { drm_gem_object_put(obj) };
-        return ret;
-    }
-    if let Err(error) = attach_resource(file, context, resource, obj) {
-        // SAFETY: `file` is valid; deleting the handle cleans up the newly registered handle.
-        unsafe { drm_gem_handle_delete(file, handle) };
-        // SAFETY: Releasing initial refcount from creation.
-        unsafe { drm_gem_object_put(obj) };
-        return error;
-    }
-    // SAFETY: Releasing the initial reference from `create_virgl_object`, leaving
-    // the reference held by the handle table and attachment.
-    unsafe { drm_gem_object_put(obj) };
+    )?;
     request.bo_handle = handle;
     request.res_handle = id;
     request.size = size.min(u32::MAX as usize) as u32;
-    // SAFETY: `data` was validated non-null and points to a writable `DrmVirtgpuResourceCreate` buffer.
-    unsafe { *data.cast::<DrmVirtgpuResourceCreate>() = request };
-    0
+
+    Ok(())
 }
 
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuResourceInfo` ioctl buffer,
-/// and `file` must point to an active, valid `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_resource_info(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    if data.is_null() || file.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: `data` was validated non-null and points to a kernel `DrmVirtgpuResourceInfo` buffer.
-    let mut request = unsafe { *data.cast::<DrmVirtgpuResourceInfo>() };
-    // SAFETY: `file` is valid and non-null; `drm_gem_object_lookup` returns a referenced
-    // GEM object pointer if found, or null.
-    let obj = unsafe { drm_gem_object_lookup(file, request.bo_handle) };
-    if obj.is_null() {
-        return NEG_ENOENT;
-    }
-    let info = gem::virgl_resource_info(obj);
-    // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
-    unsafe { drm_gem_object_put(obj) };
-    let Some((_, _, resource_id, size, blob_mem, _)) = info else {
-        return NEG_EINVAL;
-    };
+fn resource_info(open: &Client, request: &mut DrmVirtgpuResourceInfo) -> Result<(), i32> {
+    let pin = GemPin::lookup(&open.core, request.bo_handle).ok_or(NEG_ENOENT)?;
+    let (_, _, resource_id, size, blob_mem, _) =
+        gem::virgl_resource_info(pin.as_ptr()).ok_or(NEG_EINVAL)?;
     request.res_handle = resource_id;
     request.size = size.min(u32::MAX as usize) as u32;
     request.blob_mem = blob_mem;
-    // SAFETY: `data` was validated non-null and points to a writable `DrmVirtgpuResourceInfo` buffer.
-    unsafe { *data.cast::<DrmVirtgpuResourceInfo>() = request };
-    0
+
+    Ok(())
 }
 
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuMap` ioctl buffer,
-/// and `file` must point to an active, valid `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_map(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    if data.is_null() || file.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: `data` was validated non-null and points to a kernel `DrmVirtgpuMap` buffer.
-    let mut request = unsafe { *data.cast::<DrmVirtgpuMap>() };
-    // SAFETY: `file` is valid and non-null; `drm_gem_object_lookup` returns a referenced
-    // GEM object pointer if found, or null.
-    let obj = unsafe { drm_gem_object_lookup(file, request.handle) };
-    if obj.is_null() {
-        return NEG_ENOENT;
-    }
+fn map(open: &Client, request: &mut DrmVirtgpuMap) -> Result<(), i32> {
+    let pin = GemPin::lookup(&open.core, request.handle).ok_or(NEG_ENOENT)?;
+    let obj = pin.as_ptr();
     if gem::cpu_mapping(obj).is_none() || gem::is_imported(obj) {
-        // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
-        unsafe { drm_gem_object_put(obj) };
-        return NEG_EOPNOTSUPP;
+        return Err(NEG_EOPNOTSUPP);
     }
-    // SAFETY: `obj` was validated non-null and points to a valid GEM object.
-    let result = unsafe { kdrm_core::gem_mapping::mmap_offset(obj) };
-    // SAFETY: Balance the reference acquired via `drm_gem_object_lookup`.
-    unsafe { drm_gem_object_put(obj) };
-    request.offset = match result {
-        Ok(offset) => offset,
-        Err(error) => return error,
-    };
-    // SAFETY: `data` was validated non-null and points to a writable `DrmVirtgpuMap` buffer.
-    unsafe { *data.cast::<DrmVirtgpuMap>() = request };
-    0
+    // SAFETY: The lookup reference stays alive through offset allocation.
+    request.offset = unsafe { kdrm_core::gem_mapping::mmap_offset(obj) }?;
+    Ok(())
 }
 
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpu3dTransferToHost` ioctl buffer,
-/// and `file` must point to an active, valid `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_transfer_to_host(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: Forwarding valid ioctl pointers to `ioctl_transfer`.
-    unsafe { ioctl_transfer(data, file, true) }
-}
-
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpu3dTransferToHost` ioctl buffer,
-/// and `file` must point to an active, valid `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_transfer_from_host(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: Forwarding valid ioctl pointers to `ioctl_transfer`.
-    unsafe { ioctl_transfer(data, file, false) }
-}
-
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpu3dTransferToHost` ioctl buffer,
-/// and `file` must point to an active, valid `DrmFile`.
-unsafe fn ioctl_transfer(data: *mut c_void, file: *mut DrmFile, to_host: bool) -> i32 {
-    if data.is_null() || file.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: `data` was validated non-null and points to a kernel-space transfer request buffer.
-    let request = unsafe { *data.cast::<DrmVirtgpu3dTransferToHost>() };
-    // SAFETY: `file` is valid; looking up GEM handle returns object with reference count incremented or null.
-    let obj = unsafe { drm_gem_object_lookup(file, request.bo_handle) };
-    if obj.is_null() {
-        return NEG_ENOENT;
-    }
-    let Some((resource, ..)) = gem::virgl_resource_info(obj) else {
-        // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
-        unsafe { drm_gem_object_put(obj) };
-        return NEG_EINVAL;
-    };
-    let context = match ensure_context(file) {
-        Ok(context) => context,
-        Err(error) => {
-            // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
-            unsafe { drm_gem_object_put(obj) };
-            return error;
-        }
-    };
-    if let Err(error) = attach_resource(file, context, resource, obj) {
-        // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
-        unsafe { drm_gem_object_put(obj) };
-        return error;
-    }
+fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) -> Result<(), i32> {
+    let file = open.core.as_ptr();
+    let pin = GemPin::lookup(&open.core, request.bo_handle).ok_or(NEG_ENOENT)?;
+    let obj = pin.as_ptr();
+    let (resource, ..) = gem::virgl_resource_info(obj).ok_or(NEG_EINVAL)?;
+    let context = ensure_context(file)?;
+    attach_resource(file, context, resource, obj)?;
     let transfer = Transfer3d {
         resource,
         context,
@@ -953,78 +788,46 @@ unsafe fn ioctl_transfer(data: *mut c_void, file: *mut DrmFile, to_host: bool) -
         };
         virgl.ctrl_notify();
         Ok(completion)
-    });
-    let ret = match completion {
-        Ok(completion) => {
-            gem::record_completion(obj, completion);
-            let usage = if to_host {
-                DMA_RESV_USAGE_READ
-            } else {
-                kdrm_core::drm_gem_atomic_helper_upstream::DMA_RESV_USAGE_WRITE as u32
-            };
-            track_gem_completion(obj, completion, usage)
-        }
-        Err(error) => error,
+    })?;
+    gem::record_completion(obj, completion);
+    let usage = if to_host {
+        DMA_RESV_USAGE_READ
+    } else {
+        kdrm_core::drm_gem_atomic_helper_upstream::DMA_RESV_USAGE_WRITE as u32
     };
-    // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
-    unsafe { drm_gem_object_put(obj) };
-    ret
-}
 
-fn track_gem_completion(obj: *mut DrmGemObject, completion: Completion, usage: u32) -> i32 {
     if completion == Completion::Complete {
-        return 0;
+        return Ok(());
     }
-    let Some(fence) = fence::new_completion(completion) else {
-        return NEG_ENOMEM;
-    };
-    // SAFETY: The caller retains the GEM object and the fence lives through insertion.
-    unsafe { fence::add_to_object_resv(obj, fence.as_ptr(), usage) }
+    let fence = fence::new_completion(completion).ok_or(NEG_ENOMEM)?;
+    // SAFETY: Both the lookup reference and fence live through insertion.
+    let status = unsafe { fence::add_to_object_resv(obj, fence.as_ptr(), usage) };
+    if status == 0 { Ok(()) } else { Err(status) }
 }
 
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpu3dWait` ioctl buffer,
-/// and `file` must point to an active, valid `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_wait(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    if data.is_null() || file.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: `data` was validated non-null and points to a kernel `DrmVirtgpu3dWait` buffer.
-    let request = unsafe { *data.cast::<DrmVirtgpu3dWait>() };
+fn wait(open: &Client, request: &DrmVirtgpu3dWait) -> Result<(), i32> {
     if request.flags & !VIRTGPU_WAIT_NOWAIT != 0 {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
-    // SAFETY: `file` is valid; looking up GEM handle returns object with reference count incremented or null.
-    let obj = unsafe { drm_gem_object_lookup(file, request.handle) };
-    if obj.is_null() {
-        return NEG_ENOENT;
-    }
-    let completion = gem::last_completion(obj);
-    let result = if let Some(completion) = completion {
-        if request.flags & VIRTGPU_WAIT_NOWAIT != 0 {
-            match ax_graphics::with_gpu(|device| device.completion_status(completion)) {
-                Ok(Ok(ax_graphics::render::CompletionStatus::Complete)) => 0,
-                Ok(Ok(ax_graphics::render::CompletionStatus::Pending)) => NEG_EBUSY,
-                Ok(Err(error)) | Err(error) => gem::gpu_error_to_errno(error),
-            }
-        } else {
-            match ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT) {
-                Ok(()) => 0,
-                Err(GpuError::TimedOut) => NEG_ETIME,
-                Err(error) => gem::gpu_error_to_errno(error),
-            }
+
+    let pin = GemPin::lookup(&open.core, request.handle).ok_or(NEG_ENOENT)?;
+    let Some(completion) = gem::last_completion(pin.as_ptr()) else {
+        return Ok(());
+    };
+    if request.flags & VIRTGPU_WAIT_NOWAIT != 0 {
+        match ax_graphics::with_gpu(|device| device.completion_status(completion)) {
+            Ok(Ok(ax_graphics::render::CompletionStatus::Complete)) => Ok(()),
+            Ok(Ok(ax_graphics::render::CompletionStatus::Pending)) => Err(NEG_EBUSY),
+            Ok(Err(error)) | Err(error) => Err(gem::gpu_error_to_errno(error)),
         }
     } else {
-        0
-    };
-    // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
-    unsafe { drm_gem_object_put(obj) };
-    result
+        ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT).map_err(|error| {
+            match error {
+                GpuError::TimedOut => NEG_ETIME,
+                error => gem::gpu_error_to_errno(error),
+            }
+        })
+    }
 }
 
 // Guest-backed blobs consume kernel DMA memory. Host-only blobs consume no
@@ -1040,27 +843,17 @@ fn blob_gem_size(memory: u32, size: u64) -> Result<usize, i32> {
         .ok_or(NEG_EINVAL)
 }
 
-/// # Safety
-///
-/// If non-null, `dev` must point to an active `DrmDevice`, `data` must point to a valid
-/// kernel-space `DrmVirtgpuResourceCreateBlob` buffer, and `file` must point to an active `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_blob_create(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    if dev.is_null() || data.is_null() || file.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: `data` was validated non-null and points to a kernel `DrmVirtgpuResourceCreateBlob` buffer.
-    let mut request = unsafe { *data.cast::<DrmVirtgpuResourceCreateBlob>() };
+fn blob_create(
+    current: &UserTaskRef,
+    open: &Client,
+    request: &mut DrmVirtgpuResourceCreateBlob,
+) -> Result<(), i32> {
+    let file = open.core.as_ptr();
     if !capabilities().is_ok_and(|caps| caps.supports_blob) {
-        return NEG_EOPNOTSUPP;
+        return Err(NEG_EOPNOTSUPP);
     }
-    let size = match blob_gem_size(request.blob_mem, request.size) {
-        Ok(size) => size,
-        Err(error) => return error,
-    };
+
+    let size = blob_gem_size(request.blob_mem, request.size)?;
     let known_flags = VIRTGPU_BLOB_FLAG_USE_MAPPABLE
         | VIRTGPU_BLOB_FLAG_USE_SHAREABLE
         | VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE;
@@ -1068,15 +861,13 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_blob_create(
         || request.blob_flags & VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE != 0
         || request.blob_hints & !DRM_VIRTGPU_BLOB_FLAG_HINT_DEFER_MAPPING != 0
     {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
     if request.cmd_size as usize > MAX_COMMAND || (request.cmd_size != 0 && request.cmd == 0) {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
-    let commands = match copy_bytes(request.cmd, request.cmd_size as usize, MAX_COMMAND) {
-        Ok(commands) => commands,
-        Err(error) => return error,
-    };
+
+    let commands = read_array::<u8>(current, request.cmd, request.cmd_size, MAX_COMMAND, 1)?;
     let needs_context = matches!(
         request.blob_mem,
         VIRTGPU_BLOB_MEM_HOST3D | VIRTGPU_BLOB_MEM_HOST3D_GUEST
@@ -1085,23 +876,17 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_blob_create(
         request.blob_mem,
         VIRTGPU_BLOB_MEM_GUEST | VIRTGPU_BLOB_MEM_HOST3D | VIRTGPU_BLOB_MEM_HOST3D_GUEST
     ) {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
     let context = if needs_context {
-        match ensure_context(file) {
-            Ok(context) => Some(context),
-            Err(error) => return error,
-        }
+        Some(ensure_context(file)?)
     } else {
         context(file).ok().flatten()
     };
     let host_layout = if request.blob_mem == VIRTGPU_BLOB_MEM_HOST3D
         && request.blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE != 0
     {
-        match super::host_blob::Layout::new(request.size) {
-            Ok(layout) => Some(layout),
-            Err(error) => return error,
-        }
+        Some(super::host_blob::Layout::new(request.size)?)
     } else {
         None
     };
@@ -1109,15 +894,13 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_blob_create(
         || request.blob_mem == VIRTGPU_BLOB_MEM_HOST3D_GUEST
     {
         let Some(nonzero) = NonZeroUsize::new(size) else {
-            return NEG_EINVAL;
+            return Err(NEG_EINVAL);
         };
-        match ax_graphics::allocate_mappable_backing(nonzero) {
-            Ok(mapping) => {
-                let backing = mapping.backing();
-                (Some(mapping), Some(backing))
-            }
-            Err(error) => return gem::gpu_error_to_errno(error),
-        }
+
+        let mapping =
+            ax_graphics::allocate_mappable_backing(nonzero).map_err(gem::gpu_error_to_errno)?;
+        let backing = mapping.backing();
+        (Some(mapping), Some(backing))
     } else {
         (None, None)
     };
@@ -1133,31 +916,19 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_blob_create(
         },
         id: request.blob_id,
     };
-    let created = with_virgl(|virgl| {
+    let (resource, resource_id) = with_virgl(|virgl| {
         let resource = virgl.create_blob(context, descriptor, backing.clone(), &commands)?;
         virgl.ctrl_notify();
         let resource_id = virgl.command_resource_id(resource)?;
         Ok((resource, resource_id))
-    });
-    let (resource, resource_id) = match created {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    let host_mapping = if request.blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE != 0 {
-        if let Some(layout) = &host_layout {
-            match layout.map(resource) {
-                Ok(mapping) => Some(mapping),
-                // Mapping failure consumes the newly created device resource.
-                Err(error) => return error,
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let obj = match gem::create_virgl_object(
-        dev,
+    })?;
+    // Mapping failure consumes the newly created device resource.
+    let host_mapping = host_layout
+        .as_ref()
+        .map(|layout| layout.map(resource))
+        .transpose()?;
+    let handle = publish_resource(
+        open,
         gem::VirglObjectInfo {
             size,
             mapping,
@@ -1171,62 +942,14 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_blob_create(
             blob_flags: request.blob_flags,
             is_blob: true,
         },
-    ) {
-        Ok(obj) => obj,
-        Err(error) => return error,
-    };
-    let mut handle = 0;
-    // SAFETY: `file` and `obj` are valid; `&mut handle` is a valid out-pointer.
-    let ret = unsafe { drm_gem_handle_create(file, obj, &mut handle) };
-    if ret != 0 {
-        // SAFETY: Initial refcount from `create_virgl_object` dropped on error.
-        unsafe { drm_gem_object_put(obj) };
-        return ret;
-    }
-    if let Some(context) = context
-        && let Err(error) = attach_resource(file, context, resource, obj)
-    {
-        // SAFETY: Handle was registered above and must be removed on failure.
-        unsafe { drm_gem_handle_delete(file, handle) };
-        // SAFETY: Initial refcount from `create_virgl_object` dropped on error.
-        unsafe { drm_gem_object_put(obj) };
-        return error;
-    }
-    // SAFETY: Releasing initial reference from `create_virgl_object`, leaving
-    // reference held by handle table (and attachment if any).
-    unsafe { drm_gem_object_put(obj) };
+    )?;
     request.bo_handle = handle;
     request.res_handle = resource_id;
-    // SAFETY: `data` was validated non-null and points to a writable `DrmVirtgpuResourceCreateBlob` buffer.
-    unsafe { *data.cast::<DrmVirtgpuResourceCreateBlob>() = request };
-    0
+    Ok(())
 }
 
-fn copy_bytes(pointer: u64, size: usize, limit: usize) -> Result<Vec<u8>, i32> {
-    if size > limit || (size != 0 && pointer == 0) {
-        return Err(NEG_EINVAL);
-    }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| NEG_ENOMEM)?;
-    bytes.resize(size, 0);
-    // SAFETY: `bytes` was resized to `size` bytes, so `bytes.as_mut_ptr()` points to
-    // valid, initialized kernel memory of length `size`. `copy_from_user` validates
-    // the userspace pointer `pointer` and returns non-zero on fault.
-    if size != 0
-        && unsafe {
-            copy_from_user(
-                bytes.as_mut_ptr().cast(),
-                pointer as usize as *const c_void,
-                size,
-            )
-        } != 0
-    {
-        return Err(NEG_EFAULT);
-    }
-    Ok(bytes)
-}
-
-pub(in crate::compat::drm) fn execbuffer(
+fn execbuffer(
+    current: &UserTaskRef,
     open: &Client,
     request: &mut DrmVirtgpuExecbuffer,
 ) -> Result<(), i32> {
@@ -1272,11 +995,16 @@ pub(in crate::compat::drm) fn execbuffer(
         FenceRef::from_sync_file(request.fence_fd)?.wait()?;
     }
 
-    let command = copy_bytes(request.command, request.size as usize, MAX_COMMAND)?;
-    let handles =
-        copy_from_user_array::<u32>(request.bo_handles, request.num_bo_handles, MAX_HANDLES)?;
-    wait_input_syncobjs(open, request)?;
-    let outputs = collect_output_syncobjs(open, request)?;
+    let command = read_array::<u8>(current, request.command, request.size, MAX_COMMAND, 1)?;
+    let handles = read_array::<u32>(
+        current,
+        request.bo_handles,
+        request.num_bo_handles,
+        MAX_HANDLES,
+        size_of::<u32>(),
+    )?;
+    wait_input_syncobjs(current, open, request)?;
+    let outputs = collect_output_syncobjs(current, open, request)?;
     let mut resources = Vec::new();
     resources
         .try_reserve_exact(handles.len())
@@ -1333,11 +1061,17 @@ pub(in crate::compat::drm) fn execbuffer(
     Ok(())
 }
 
-fn wait_input_syncobjs(open: &Client, request: &DrmVirtgpuExecbuffer) -> Result<(), i32> {
-    let descriptors = copy_strided_syncobjs(
+fn wait_input_syncobjs(
+    current: &UserTaskRef,
+    open: &Client,
+    request: &DrmVirtgpuExecbuffer,
+) -> Result<(), i32> {
+    let descriptors = read_array::<DrmVirtgpuExecbufferSyncobj>(
+        current,
         request.in_syncobjs,
-        request.syncobj_stride,
         request.num_in_syncobjs,
+        MAX_HANDLES,
+        request.syncobj_stride as usize,
     )?;
     for descriptor in descriptors {
         if descriptor.flags & !VIRTGPU_EXECBUF_SYNCOBJ_FLAGS != 0 {
@@ -1353,13 +1087,16 @@ fn wait_input_syncobjs(open: &Client, request: &DrmVirtgpuExecbuffer) -> Result<
 }
 
 fn collect_output_syncobjs(
+    current: &UserTaskRef,
     open: &Client,
     request: &DrmVirtgpuExecbuffer,
 ) -> Result<Vec<ExecOutputSyncobj>, i32> {
-    let descriptors = copy_strided_syncobjs(
+    let descriptors = read_array::<DrmVirtgpuExecbufferSyncobj>(
+        current,
         request.out_syncobjs,
-        request.syncobj_stride,
         request.num_out_syncobjs,
+        MAX_HANDLES,
+        request.syncobj_stride as usize,
     )?;
     let mut output = Vec::new();
     output
@@ -1376,45 +1113,6 @@ fn collect_output_syncobjs(
         });
     }
     Ok(output)
-}
-
-fn copy_strided_syncobjs(
-    pointer: u64,
-    stride: u32,
-    count: u32,
-) -> Result<Vec<DrmVirtgpuExecbufferSyncobj>, i32> {
-    if count as usize > MAX_HANDLES {
-        return Err(NEG_EINVAL);
-    }
-    if count != 0 && pointer == 0 {
-        return Err(NEG_EFAULT);
-    }
-    let mut descriptors = Vec::new();
-    descriptors
-        .try_reserve_exact(count as usize)
-        .map_err(|_| NEG_ENOMEM)?;
-    for index in 0..count as usize {
-        let offset = index
-            .checked_mul(stride as usize)
-            .and_then(|offset| u64::try_from(offset).ok())
-            .and_then(|offset| pointer.checked_add(offset))
-            .ok_or(NEG_EINVAL)?;
-        let mut descriptor = DrmVirtgpuExecbufferSyncobj::default();
-        // SAFETY: `&mut descriptor` points to a live local stack variable.
-        // `copy_from_user` validates userspace address `offset` and returns non-zero on fault.
-        if unsafe {
-            copy_from_user(
-                (&mut descriptor as *mut DrmVirtgpuExecbufferSyncobj).cast(),
-                offset as usize as *const c_void,
-                size_of::<DrmVirtgpuExecbufferSyncobj>(),
-            )
-        } != 0
-        {
-            return Err(NEG_EFAULT);
-        }
-        descriptors.push(descriptor);
-    }
-    Ok(descriptors)
 }
 
 #[cfg(all(test, not(axtest)))]

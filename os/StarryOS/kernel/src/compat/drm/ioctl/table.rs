@@ -45,8 +45,6 @@ use kdrm_core::{
 };
 use linux_drm_uapi::{uapi_drm_consts::*, virtgpu::*};
 
-use super::super::backend::virtgpu;
-
 type Callback = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) -> i32;
 
 #[derive(Clone, Copy)]
@@ -59,7 +57,7 @@ pub(super) enum Handler {
     Noop,
     Invalid,
     Syncobj,
-    ExecBuffer,
+    VirtGpu,
     Registered(Callback),
 }
 
@@ -80,6 +78,10 @@ const fn request(cmd: u32, handler: Handler, flags: u32) -> Request {
         flags,
         handler,
     }
+}
+
+const fn virtgpu(cmd: u32) -> Request {
+    request(cmd, Handler::VirtGpu, DRM_RENDER_ALLOW)
 }
 
 const fn syncobj(cmd: u32) -> Request {
@@ -271,55 +273,15 @@ const REQUESTS: &[Request] = &[
     ),
     syncobj(DRM_IOCTL_SYNCOBJ_CREATE),
     syncobj(DRM_IOCTL_SYNCOBJ_DESTROY),
-    registered(DRM_IOCTL_VIRTGPU_MAP, virtgpu::ioctl_map, DRM_RENDER_ALLOW),
-    request(
-        DRM_IOCTL_VIRTGPU_EXECBUFFER,
-        Handler::ExecBuffer,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_GETPARAM,
-        virtgpu::ioctl_getparam,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,
-        virtgpu::ioctl_resource_create,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
-        virtgpu::ioctl_resource_info,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,
-        virtgpu::ioctl_transfer_from_host,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,
-        virtgpu::ioctl_transfer_to_host,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_WAIT,
-        virtgpu::ioctl_wait,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_GET_CAPS,
-        virtgpu::ioctl_get_caps,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB,
-        virtgpu::ioctl_blob_create,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_VIRTGPU_CONTEXT_INIT,
-        virtgpu::ioctl_context_init,
-        DRM_RENDER_ALLOW,
-    ),
+    virtgpu(DRM_IOCTL_VIRTGPU_MAP),
+    virtgpu(DRM_IOCTL_VIRTGPU_EXECBUFFER),
+    virtgpu(DRM_IOCTL_VIRTGPU_GETPARAM),
+    virtgpu(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE),
+    virtgpu(DRM_IOCTL_VIRTGPU_RESOURCE_INFO),
+    virtgpu(DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST),
+    virtgpu(DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST),
+    virtgpu(DRM_IOCTL_VIRTGPU_WAIT),
+    virtgpu(DRM_IOCTL_VIRTGPU_GET_CAPS),
+    virtgpu(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB),
+    virtgpu(DRM_IOCTL_VIRTGPU_CONTEXT_INIT),
 ];

@@ -123,6 +123,14 @@ impl Offsets {
 pub struct GemPin(NonNull<DrmGemObject>);
 
 impl GemPin {
+    /// Take ownership of an existing GEM reference without incrementing it.
+    ///
+    /// # Safety
+    /// The caller must transfer one live reference and never release it again.
+    pub unsafe fn from_owned(object: NonNull<DrmGemObject>) -> Self {
+        Self(object)
+    }
+
     /// Take an independent reference while the handle is still published.
     pub fn lookup(open: &OpenFile, handle: u32) -> Option<Self> {
         // SAFETY: The client outlives lookup, which transfers one owned reference.

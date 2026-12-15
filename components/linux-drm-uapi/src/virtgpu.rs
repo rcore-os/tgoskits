@@ -53,7 +53,7 @@ pub const VIRTGPU_CONTEXT_PARAM_NUM_RINGS: u64 = 0x0002;
 pub const VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK: u64 = 0x0003;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuMap {
     pub offset: u64,
     pub handle: u32,
@@ -61,7 +61,7 @@ pub struct DrmVirtgpuMap {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuExecbufferSyncobj {
     pub handle: u32,
     pub flags: u32,
@@ -86,14 +86,14 @@ pub struct DrmVirtgpuExecbuffer {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuGetparam {
     pub param: u64,
     pub value: u64,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuResourceCreate {
     pub target: u32,
     pub format: u32,
@@ -112,7 +112,7 @@ pub struct DrmVirtgpuResourceCreate {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuResourceInfo {
     pub bo_handle: u32,
     pub res_handle: u32,
@@ -121,7 +121,7 @@ pub struct DrmVirtgpuResourceInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpu3dBox {
     pub x: u32,
     pub y: u32,
@@ -132,7 +132,7 @@ pub struct DrmVirtgpu3dBox {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpu3dTransferToHost {
     pub bo_handle: u32,
     pub box_: DrmVirtgpu3dBox,
@@ -145,14 +145,14 @@ pub struct DrmVirtgpu3dTransferToHost {
 pub type DrmVirtgpu3dTransferFromHost = DrmVirtgpu3dTransferToHost;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpu3dWait {
     pub handle: u32,
     pub flags: u32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuGetCaps {
     pub cap_set_id: u32,
     pub cap_set_ver: u32,
@@ -162,7 +162,7 @@ pub struct DrmVirtgpuGetCaps {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuResourceCreateBlob {
     pub blob_mem: u32,
     pub blob_flags: u32,
@@ -178,14 +178,14 @@ pub struct DrmVirtgpuResourceCreateBlob {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuContextSetParam {
     pub param: u64,
     pub value: u64,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuContextInit {
     pub num_params: u32,
     pub pad: u32,

@@ -159,11 +159,10 @@ unsafe fn dispatch(
             Handler::Invalid => -EINVAL,
             Handler::Syncobj => syncobj::handle(current, open, request.cmd, payload)
                 .map_or_else(|error| error, |()| 0),
-            Handler::ExecBuffer => match record(payload) {
-                Ok(args) => super::backend::virtgpu::execbuffer(open, args)
-                    .map_or_else(|error| error, |()| 0),
-                Err(error) => error,
-            },
+            Handler::VirtGpu => {
+                super::backend::virtgpu::handle(current, open, request.cmd, payload)
+                    .map_or_else(|error| error, |()| 0)
+            }
             // SAFETY: The descriptor supplies the canonical size and callback.
             // The envelope provides aligned, initialized bytes for that size.
             Handler::Registered(func) => unsafe { func(dev, payload.as_mut_ptr().cast(), session) },
@@ -173,7 +172,7 @@ unsafe fn dispatch(
 
 /// The envelope can contain a larger userspace record. Only borrow the
 /// canonical prefix, leaving any extension unchanged on copyout.
-fn record<T: bytemuck::Pod>(payload: &mut [u8]) -> Result<&mut T, i32> {
+pub(super) fn record<T: bytemuck::Pod>(payload: &mut [u8]) -> Result<&mut T, i32> {
     let prefix = payload.get_mut(..size_of::<T>()).ok_or(-EINVAL)?;
     bytemuck::try_from_bytes_mut(prefix).map_err(|_| -EINVAL)
 }
