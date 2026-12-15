@@ -2,18 +2,15 @@
 
 mod envelope;
 mod syncobj;
+mod table;
 
 use core::sync::atomic::Ordering;
 
 use drm_kapi::config::{EINVAL, ENODEV, ENOTTY};
-use kdrm_core::{
-    drm_file_types::DrmFile,
-    drm_ioctl_types::{DRM_RENDER_ALLOW, DrmIoctlFn},
-    drm_ioctl_upstream::{DRM_IOCTLS, drm_ioctl_permit},
-};
-use linux_drm_uapi::uapi_drm_consts::{DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY};
+use kdrm_core::{drm_file_types::DrmFile, drm_ioctl_upstream::drm_ioctl_permit};
 
-use super::{backend::virtgpu, errno_from_linux, user_memory};
+use self::table::Handler;
+use super::{errno_from_linux, user_memory};
 use crate::{StarryResult, task::UserTaskRef};
 
 /// Run an ioctl using the calling thread's actual process address space.
@@ -50,11 +47,6 @@ pub(crate) unsafe fn ioctl(
     }
 }
 
-enum Handler {
-    Syncobj,
-    Registered(DrmIoctlFn),
-}
-
 /// # Safety
 /// A non-null session, its minor and its device must remain live through
 /// both user copies and the registered callback.
@@ -77,37 +69,23 @@ unsafe fn dispatch(
     if (cmd >> 8) & 0xff != u32::from(b'd') {
         return -ENOTTY;
     }
-    let key = cmd & 0xffff;
-    let (canonical, flags, handler) = if let Some(request) =
-        [DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY]
-            .into_iter()
-            .find(|request| request & 0xffff == key)
-    {
-        (request, DRM_RENDER_ALLOW, Handler::Syncobj)
-    } else {
-        let Some(desc) = virtgpu::IOCTLS
-            .iter()
-            .chain(DRM_IOCTLS)
-            .find(|desc| desc.cmd & 0xffff == key)
-        else {
-            return -EINVAL;
-        };
-        (desc.cmd, desc.flags, Handler::Registered(desc.func))
+    let Some(request) = table::lookup(cmd) else {
+        return -EINVAL;
     };
-    envelope::with_ioctl_payload(cmd, canonical, read, write, |payload| {
+    envelope::with_ioctl_payload(cmd, request.cmd, read, write, |payload| {
         if unplugged.load(Ordering::Acquire) {
             return -ENODEV;
         }
         // SAFETY: The file is live through the permission check.
-        let error = unsafe { drm_ioctl_permit(flags, session) };
+        let error = unsafe { drm_ioctl_permit(request.flags, session) };
         if error != 0 {
             return error;
         }
         // SAFETY: The descriptor supplies both the canonical size and handler.
         // The envelope provides aligned, initialized bytes for that size.
         unsafe {
-            match handler {
-                Handler::Syncobj => syncobj::handle(session, canonical, payload),
+            match request.handler {
+                Handler::Syncobj => syncobj::handle(session, request.cmd, payload),
                 Handler::Registered(func) => func(dev, payload.as_mut_ptr().cast(), session),
             }
         }

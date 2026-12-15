@@ -34,7 +34,6 @@ use kdrm_core::{
         drm_gem_create_mmap_offset, drm_gem_handle_create, drm_gem_handle_delete,
         drm_gem_object_get, drm_gem_object_lookup, drm_gem_object_put,
     },
-    drm_ioctl_types::{DRM_RENDER_ALLOW, DrmIoctlDesc},
     drm_syncobj_upstream::{
         DrmSyncobj, drm_syncobj_find, drm_syncobj_find_fence, drm_syncobj_put,
         drm_syncobj_replace_fence, drm_syncobj_sync_file_create, drm_syncobj_sync_file_file,
@@ -86,34 +85,6 @@ struct AttachedResource {
 struct ExecOutputSyncobj {
     object: *mut DrmSyncobj,
     point: u64,
-}
-
-pub(crate) static IOCTLS: &[DrmIoctlDesc] = &[
-    desc(DRM_IOCTL_VIRTGPU_MAP, ioctl_map),
-    desc(DRM_IOCTL_VIRTGPU_EXECBUFFER, ioctl_execbuffer),
-    desc(DRM_IOCTL_VIRTGPU_GETPARAM, ioctl_getparam),
-    desc(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, ioctl_resource_create),
-    desc(DRM_IOCTL_VIRTGPU_RESOURCE_INFO, ioctl_resource_info),
-    desc(
-        DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,
-        ioctl_transfer_from_host,
-    ),
-    desc(DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, ioctl_transfer_to_host),
-    desc(DRM_IOCTL_VIRTGPU_WAIT, ioctl_wait),
-    desc(DRM_IOCTL_VIRTGPU_GET_CAPS, ioctl_get_caps),
-    desc(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, ioctl_blob_create),
-    desc(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, ioctl_context_init),
-];
-
-const fn desc(
-    cmd: u32,
-    function: unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) -> i32,
-) -> DrmIoctlDesc {
-    DrmIoctlDesc {
-        cmd,
-        flags: DRM_RENDER_ALLOW,
-        func: function,
-    }
 }
 
 /// # Safety
@@ -679,7 +650,7 @@ fn supported_capset(id: u32, version: u32) -> Result<ax_graphics::render::Capset
 /// # Safety
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuGetparam` ioctl buffer.
-unsafe extern "C" fn ioctl_getparam(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_getparam(
     _dev: *mut DrmDevice,
     data: *mut c_void,
     _file: *mut DrmFile,
@@ -747,7 +718,7 @@ unsafe extern "C" fn ioctl_getparam(
 /// # Safety
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuGetCaps` ioctl buffer.
-unsafe extern "C" fn ioctl_get_caps(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_get_caps(
     _dev: *mut DrmDevice,
     data: *mut c_void,
     _file: *mut DrmFile,
@@ -795,7 +766,7 @@ unsafe extern "C" fn ioctl_get_caps(
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuContextInit` ioctl buffer,
 /// and `file` must point to an active, valid `DrmFile`.
-unsafe extern "C" fn ioctl_context_init(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_context_init(
     _dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -841,7 +812,7 @@ unsafe extern "C" fn ioctl_context_init(
 /// If non-null, `dev` must point to an active `DrmDevice`, `data` must point to a
 /// valid kernel-space `DrmVirtgpuResourceCreate` ioctl buffer, and `file` must point
 /// to an active, valid `DrmFile`.
-unsafe extern "C" fn ioctl_resource_create(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_resource_create(
     dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -945,7 +916,7 @@ unsafe extern "C" fn ioctl_resource_create(
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuResourceInfo` ioctl buffer,
 /// and `file` must point to an active, valid `DrmFile`.
-unsafe extern "C" fn ioctl_resource_info(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_resource_info(
     _dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -979,7 +950,11 @@ unsafe extern "C" fn ioctl_resource_info(
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuMap` ioctl buffer,
 /// and `file` must point to an active, valid `DrmFile`.
-unsafe extern "C" fn ioctl_map(_dev: *mut DrmDevice, data: *mut c_void, file: *mut DrmFile) -> i32 {
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_map(
+    _dev: *mut DrmDevice,
+    data: *mut c_void,
+    file: *mut DrmFile,
+) -> i32 {
     if data.is_null() || file.is_null() {
         return NEG_EINVAL;
     }
@@ -1018,7 +993,7 @@ unsafe extern "C" fn ioctl_map(_dev: *mut DrmDevice, data: *mut c_void, file: *m
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpu3dTransferToHost` ioctl buffer,
 /// and `file` must point to an active, valid `DrmFile`.
-unsafe extern "C" fn ioctl_transfer_to_host(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_transfer_to_host(
     _dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -1031,7 +1006,7 @@ unsafe extern "C" fn ioctl_transfer_to_host(
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpu3dTransferToHost` ioctl buffer,
 /// and `file` must point to an active, valid `DrmFile`.
-unsafe extern "C" fn ioctl_transfer_from_host(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_transfer_from_host(
     _dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -1135,7 +1110,7 @@ fn track_gem_completion(obj: *mut DrmGemObject, completion: Completion, usage: u
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpu3dWait` ioctl buffer,
 /// and `file` must point to an active, valid `DrmFile`.
-unsafe extern "C" fn ioctl_wait(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_wait(
     _dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -1193,7 +1168,7 @@ fn blob_gem_size(memory: u32, size: u64) -> Result<usize, i32> {
 ///
 /// If non-null, `dev` must point to an active `DrmDevice`, `data` must point to a valid
 /// kernel-space `DrmVirtgpuResourceCreateBlob` buffer, and `file` must point to an active `DrmFile`.
-unsafe extern "C" fn ioctl_blob_create(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_blob_create(
     dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -1379,7 +1354,7 @@ fn copy_bytes(pointer: u64, size: usize, limit: usize) -> Result<Vec<u8>, i32> {
 ///
 /// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuExecbuffer` ioctl buffer,
 /// and `file` must point to an active, valid `DrmFile`.
-unsafe extern "C" fn ioctl_execbuffer(
+pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
     _dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
