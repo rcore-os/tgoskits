@@ -100,13 +100,8 @@ impl Location {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> NamespaceOutcome<InstallEffect> {
-        let mut run = || {
-            txn.access().check_domain(self.mountpoint.domain())?;
-            self.validate_namespace_attachments_in(txn.access())?;
-            let _write = self.mountpoint.reserve_namespace_write()?;
-            Ok(self.entry.as_dir()?.create_in(txn, name, spec, attr))
-        };
-        run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
+        self.create_checked_in(txn, name, spec, attr, &AllowAllPolicy)
+            .unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
     }
 
     /// Installs a name after checking the actual parent and vacant slot.
@@ -137,16 +132,8 @@ impl Location {
         name: &str,
         source: &Self,
     ) -> NamespaceOutcome<InstallEffect> {
-        let mut run = || {
-            txn.access().check_domain(self.mountpoint.domain())?;
-            if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &source.mountpoint) {
-                return Err(VfsError::CrossesDevices);
-            }
-            self.validate_namespace_attachments_in(txn.access())?;
-            let _write = self.mountpoint.reserve_namespace_write()?;
-            Ok(self.entry.as_dir()?.link_in(txn, name, &source.entry))
-        };
-        run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
+        self.link_checked_in(txn, name, source, &AllowAllPolicy)
+            .unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
     }
 
     /// Links a selected data object at the vacant destination in this writer.
@@ -158,21 +145,21 @@ impl Location {
         source: &Self,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<NamespaceOutcome<InstallEffect>> {
-        if source.is_dir() {
-            return Err(VfsError::OperationNotPermitted);
-        }
         self.validate_namespace_origin_in(txn.access())?;
-        if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &source.mountpoint) {
-            return Err(VfsError::CrossesDevices);
-        }
         policy.check_access(self, NodePermission::OTHER_EXEC)?;
         Ok(self
             .entry
             .as_dir()?
             .link_authorized_in(txn, name, &source.entry, || {
-                policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                // Linux finishes destination lookup and write admission before
+                // comparing the two mounts (filename_create in do_linkat).
+                let admission = self.mountpoint.reserve_namespace_write()?;
+                if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &source.mountpoint) {
+                    return Err(VfsError::CrossesDevices);
+                }
                 policy.check_hard_link(source)?;
-                self.mountpoint.reserve_namespace_write()
+                policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                Ok(admission)
             }))
     }
 
@@ -183,13 +170,8 @@ impl Location {
         name: &str,
         is_dir: bool,
     ) -> NamespaceOutcome<RemoveEffect> {
-        let mut run = || {
-            txn.access().check_domain(self.mountpoint.domain())?;
-            self.validate_namespace_attachments_in(txn.access())?;
-            let _write = self.mountpoint.reserve_namespace_write()?;
-            Ok(self.entry.as_dir()?.unlink_in(txn, name, is_dir))
-        };
-        run().unwrap_or_else(|err| NamespaceOutcome::rejected(RemoveEffect::Unchanged, err))
+        self.unlink_checked_in(txn, name, is_dir, false, &AllowAllPolicy, |_| {})
+            .unwrap_or_else(|err| NamespaceOutcome::rejected(RemoveEffect::Unchanged, err))
     }
 
     /// Removes the slot selected by this writer after checking permission on

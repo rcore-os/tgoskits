@@ -879,13 +879,7 @@ impl FsContext {
         let (parent, outcome) = self.with_source_and_parent_writer(
             destination,
             policy,
-            || {
-                let source = select()?;
-                if source.is_dir() {
-                    return Err(VfsError::OperationNotPermitted);
-                }
-                Ok(source)
-            },
+            select,
             |write, source, parent, name| {
                 let outcome = parent.link_checked_in(write, name, source, policy)?;
                 Ok((parent.clone(), outcome))
