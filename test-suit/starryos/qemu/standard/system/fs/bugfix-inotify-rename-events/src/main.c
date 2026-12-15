@@ -45,8 +45,13 @@ static void cleanup(void)
     const char *files[] = {
         "d1/a", "d1/b", "d1/c", "d2/sub2/child", "d1/x", "d2/y",
         "oneshot-a", "oneshot-b", "oneshot-c",
+        "d1/hl1", "d1/hl2", "d1/hl3",
+        "d1/ov-src", "d1/ov-dst", "d1/ov-os-src", "d1/ov-os-dst",
+        "d1/ov-hl-src", "d1/ov-hl-dst", "d1/ov-hl-keep",
     };
-    const char *directories[] = {"d1/sub", "d2/sub2", "d1", "d2"};
+    const char *directories[] = {
+        "d1/sub", "d2/sub2", "d1/ov-dir-src", "d1/ov-dir-dst", "d1", "d2",
+    };
     int failed = 0;
 
     if (monitor_fd >= 0 && close(monitor_fd) < 0) {
@@ -322,6 +327,110 @@ static void test_oneshot(void)
     expect_events("second oneshot rename", NULL, 0);
 }
 
+static void test_hardlink_rename_and_same_inode_noop(int wd_d1)
+{
+    create_file("d1/hl1");
+    if (link("d1/hl1", "d1/hl2") < 0) {
+        fail("link", "d1/hl2");
+    }
+    int wd_hl1 = add_watch("d1/hl1", IN_MOVE_SELF | IN_ATTRIB | IN_DELETE_SELF);
+
+    const struct expected_event rename_link[] = {
+        {wd_d1, IN_MOVED_FROM, "hl2", FIRST_PAIR},
+        {wd_d1, IN_MOVED_TO, "hl3", FIRST_PAIR},
+        {wd_hl1, IN_MOVE_SELF, NULL, NO_COOKIE},
+    };
+    rename_path("d1/hl2", "d1/hl3");
+    expect_events("hardlink rename hl2 -> hl3", rename_link, ARRAY_SIZE(rename_link));
+
+    /* Renaming a hardlink onto another link of the same inode is a no-op. */
+    rename_path("d1/hl1", "d1/hl3");
+    expect_events("same-inode rename hl1 -> hl3", NULL, 0);
+
+    long result = syscall(SYS_renameat2, AT_FDCWD, "d1/hl1",
+                          AT_FDCWD, "d1/hl3", RENAME_EXCHANGE);
+    if (result == 0) {
+        expect_events("same-inode exchange hl1 <-> hl3", NULL, 0);
+    } else if (errno == EINVAL || errno == EOPNOTSUPP) {
+        /* RENAME_EXCHANGE support depends on the backing filesystem. */
+    } else {
+        fail("renameat2 same-inode RENAME_EXCHANGE", "d1/hl1 <-> d1/hl3");
+    }
+}
+
+static void test_overwrite_attrib_and_hardlink(int wd_d1)
+{
+    create_file("d1/ov-src");
+    create_file("d1/ov-dst");
+    int wd_src = add_watch("d1/ov-src", IN_MOVE_SELF);
+    int wd_dst = add_watch("d1/ov-dst", IN_ATTRIB | IN_DELETE_SELF);
+
+    const struct expected_event overwrite[] = {
+        {wd_d1, IN_MOVED_FROM, "ov-src", FIRST_PAIR},
+        {wd_d1, IN_MOVED_TO, "ov-dst", FIRST_PAIR},
+        {wd_dst, IN_ATTRIB, NULL, NO_COOKIE},
+        {wd_src, IN_MOVE_SELF, NULL, NO_COOKIE},
+        {wd_dst, IN_DELETE_SELF, NULL, NO_COOKIE},
+        {wd_dst, IN_IGNORED, NULL, NO_COOKIE},
+    };
+    rename_path("d1/ov-src", "d1/ov-dst");
+    expect_events("overwrite regular file", overwrite, ARRAY_SIZE(overwrite));
+
+    create_file("d1/ov-os-src");
+    create_file("d1/ov-os-dst");
+    int wd_os = add_watch("d1/ov-os-dst", IN_ATTRIB | IN_DELETE_SELF | IN_ONESHOT);
+
+    const struct expected_event overwrite_oneshot[] = {
+        {wd_d1, IN_MOVED_FROM, "ov-os-src", FIRST_PAIR},
+        {wd_d1, IN_MOVED_TO, "ov-os-dst", FIRST_PAIR},
+        {wd_os, IN_ATTRIB, NULL, NO_COOKIE},
+        {wd_os, IN_IGNORED, NULL, NO_COOKIE},
+    };
+    rename_path("d1/ov-os-src", "d1/ov-os-dst");
+    expect_events("overwrite oneshot target", overwrite_oneshot, ARRAY_SIZE(overwrite_oneshot));
+
+    create_file("d1/ov-hl-src");
+    create_file("d1/ov-hl-dst");
+    if (link("d1/ov-hl-dst", "d1/ov-hl-keep") < 0) {
+        fail("link", "d1/ov-hl-keep");
+    }
+    int wd_hl_src = add_watch("d1/ov-hl-src", IN_MOVE_SELF);
+    int wd_hl_dst = add_watch("d1/ov-hl-dst", IN_ATTRIB | IN_MODIFY | IN_DELETE_SELF);
+
+    const struct expected_event overwrite_hardlink[] = {
+        {wd_d1, IN_MOVED_FROM, "ov-hl-src", FIRST_PAIR},
+        {wd_d1, IN_MOVED_TO, "ov-hl-dst", FIRST_PAIR},
+        {wd_hl_dst, IN_ATTRIB, NULL, NO_COOKIE},
+        {wd_hl_src, IN_MOVE_SELF, NULL, NO_COOKIE},
+    };
+    rename_path("d1/ov-hl-src", "d1/ov-hl-dst");
+    expect_events("overwrite hardlinked file", overwrite_hardlink,
+                  ARRAY_SIZE(overwrite_hardlink));
+
+    const struct expected_event modify[] = {{wd_hl_dst, IN_MODIFY, NULL, NO_COOKIE}};
+    write_byte("d1/ov-hl-keep");
+    expect_events("modify surviving hardlink", modify, ARRAY_SIZE(modify));
+}
+
+static void test_overwrite_directory(int wd_d1)
+{
+    create_dir("d1/ov-dir-src");
+    create_dir("d1/ov-dir-dst");
+    int wd_dir_src = add_watch("d1/ov-dir-src", IN_MOVE_SELF);
+    int wd_dir_dst = add_watch("d1/ov-dir-dst", IN_ATTRIB | IN_DELETE_SELF);
+
+    const struct expected_event overwrite_dir[] = {
+        {wd_d1, IN_MOVED_FROM | IN_ISDIR, "ov-dir-src", FIRST_PAIR},
+        {wd_d1, IN_MOVED_TO | IN_ISDIR, "ov-dir-dst", FIRST_PAIR},
+        {wd_dir_dst, IN_ATTRIB | IN_ISDIR, NULL, NO_COOKIE},
+        {wd_dir_src, IN_MOVE_SELF, NULL, NO_COOKIE},
+        {wd_dir_dst, IN_DELETE_SELF, NULL, NO_COOKIE},
+        {wd_dir_dst, IN_IGNORED, NULL, NO_COOKIE},
+    };
+    rename_path("d1/ov-dir-src", "d1/ov-dir-dst");
+    expect_events("overwrite directory", overwrite_dir, ARRAY_SIZE(overwrite_dir));
+}
+
 int main(void)
 {
     if (atexit(cleanup) != 0) {
@@ -350,6 +459,9 @@ int main(void)
     test_directory_rename(wd_d1, wd_d2);
     test_exchange(wd_d1, wd_d2);
     test_oneshot();
+    test_hardlink_rename_and_same_inode_noop(wd_d1);
+    test_overwrite_attrib_and_hardlink(wd_d1);
+    test_overwrite_directory(wd_d1);
     puts("PASS: inotify rename event semantics");
     return EXIT_SUCCESS;
 }
