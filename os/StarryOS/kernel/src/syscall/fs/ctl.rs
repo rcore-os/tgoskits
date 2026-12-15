@@ -1147,7 +1147,12 @@ pub fn sys_renameat2(
     };
     let cred = current.as_thread().cred();
     let source = fs_snapshot(old_dirfd)?;
-    let destination = fs_snapshot(new_dirfd)?;
+    // Two names relative to the same directory must see one cwd/root snapshot.
+    let destination = if old_dirfd == new_dirfd {
+        source.clone()
+    } else {
+        fs_snapshot(new_dirfd)?
+    };
     source
         .rename_paths_with_effect(
             Path::new(&old_path),

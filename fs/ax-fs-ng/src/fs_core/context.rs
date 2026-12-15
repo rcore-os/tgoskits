@@ -132,14 +132,18 @@ pub struct ReadDirEntry {
 /// Provides `std::fs`-like interface.
 #[derive(Debug, Clone)]
 pub struct FsContext {
+    paths: Arc<FsPaths>,
+    link_resolver: Option<fn() -> Box<dyn LinkResolver>>,
+}
+
+/// One published set of paths. Snapshots retain the pins without taking
+/// additional dentry locks. A writer detaches only if a snapshot is live.
+#[derive(Debug, Clone)]
+struct FsPaths {
     #[cfg(feature = "vfs")]
     mnt_ns: Arc<MountNamespace>,
     root_dir: PinnedLocation,
     current_dir: PinnedLocation,
-    /// Changes with every publication of root, cwd, or namespace. Shared
-    /// contexts publish these paths and their generation under one mutex.
-    paths_generation: u64,
-    link_resolver: Option<fn() -> Box<dyn LinkResolver>>,
 }
 
 impl FsContext {
@@ -150,6 +154,7 @@ impl FsContext {
     /// same registration; its weak entry expires after the last owner leaves.
     pub fn into_shared(self) -> Arc<Mutex<Self>> {
         let pivot = self
+            .paths
             .root_dir
             .mountpoint()
             .domain()
@@ -171,9 +176,10 @@ impl FsContext {
         #[cfg(not(feature = "vfs"))]
         {
             Ok(Self {
-                root_dir: root_dir.clone(),
-                current_dir: root_dir,
-                paths_generation: 0,
+                paths: Arc::new(FsPaths {
+                    root_dir: root_dir.clone(),
+                    current_dir: root_dir,
+                }),
                 link_resolver: None,
             })
         }
@@ -182,28 +188,29 @@ impl FsContext {
     #[cfg(feature = "vfs")]
     fn new_in_namespace(mnt_ns: Arc<MountNamespace>, root_dir: PinnedLocation) -> Self {
         Self {
-            root_dir: root_dir.clone(),
-            current_dir: root_dir,
-            paths_generation: 0,
+            paths: Arc::new(FsPaths {
+                root_dir: root_dir.clone(),
+                current_dir: root_dir,
+                mnt_ns,
+            }),
             link_resolver: None,
-            mnt_ns,
         }
     }
 
     /// Returns the mount namespace backing this filesystem context.
     #[cfg(feature = "vfs")]
     pub fn mount_namespace(&self) -> &Arc<MountNamespace> {
-        &self.mnt_ns
+        &self.paths.mnt_ns
     }
 
     /// Returns a reference to the root directory.
     pub fn root_dir(&self) -> &Location {
-        &self.root_dir
+        &self.paths.root_dir
     }
 
     /// Returns a reference to the current working directory.
     pub fn current_dir(&self) -> &Location {
-        &self.current_dir
+        &self.paths.current_dir
     }
 
     /// Checks a snapshot taken from this context before publishing an update.
@@ -213,10 +220,8 @@ impl FsContext {
     /// Call under the same context lock used for the update. This does not
     /// validate the topology of the referenced mounts or dentries.
     pub fn check_snapshot(&self, snapshot: &Self) -> VfsResult<()> {
-        if self.paths_generation != snapshot.paths_generation
-            || !self.root_dir.ptr_eq(&snapshot.root_dir)
-            || !self.current_dir.ptr_eq(&snapshot.current_dir)
-        {
+        // The retained Arc prevents reuse, even after changing away and back.
+        if !Arc::ptr_eq(&self.paths, &snapshot.paths) {
             return Err(VfsError::WouldBlock);
         }
         Ok(())
@@ -247,18 +252,14 @@ impl FsContext {
     ) -> VfsResult<PinnedLocation> {
         self.check_snapshot(snapshot)?;
         target.check_is_dir()?;
-        self.paths_changed();
-        Ok(core::mem::replace(&mut self.root_dir, target.clone()))
-    }
-
-    fn paths_changed(&mut self) {
-        // A single snapshot cannot survive 2^64 context publications.
-        self.paths_generation = self.paths_generation.wrapping_add(1);
+        Ok(core::mem::replace(
+            &mut Arc::make_mut(&mut self.paths).root_dir,
+            target.clone(),
+        ))
     }
 
     fn replace_current_dir(&mut self, target: PinnedLocation) -> PinnedLocation {
-        self.paths_changed();
-        core::mem::replace(&mut self.current_dir, target)
+        core::mem::replace(&mut Arc::make_mut(&mut self.paths).current_dir, target)
     }
 
     /// Changes the current working directory to `current_dir`.
@@ -274,12 +275,13 @@ impl FsContext {
     pub fn with_current_dir(&self, current_dir: Location) -> VfsResult<Self> {
         current_dir.check_is_dir()?;
         Ok(Self {
-            root_dir: self.root_dir.clone(),
-            current_dir: PinnedLocation::new(current_dir)?,
-            paths_generation: self.paths_generation,
+            paths: Arc::new(FsPaths {
+                root_dir: self.paths.root_dir.clone(),
+                current_dir: PinnedLocation::new(current_dir)?,
+                #[cfg(feature = "vfs")]
+                mnt_ns: self.paths.mnt_ns.clone(),
+            }),
             link_resolver: self.link_resolver,
-            #[cfg(feature = "vfs")]
-            mnt_ns: self.mnt_ns.clone(),
         })
     }
 
@@ -300,14 +302,11 @@ impl FsContext {
     /// Rebind this context to a freshly cloned mount namespace.
     #[cfg(feature = "vfs")]
     pub fn unshare_mount_namespace(&mut self) -> VfsResult<()> {
-        let mut root = self.root_dir.clone();
-        let mut cwd = self.current_dir.clone();
-        self.mnt_ns = self
+        let mut paths = self.paths.as_ref().clone();
+        paths.mnt_ns = paths
             .mnt_ns
-            .clone_with_locations(&mut [&mut root, &mut cwd])?;
-        self.root_dir = root;
-        self.current_dir = cwd;
-        self.paths_changed();
+            .clone_with_locations(&mut [&mut paths.root_dir, &mut paths.current_dir])?;
+        self.paths = Arc::new(paths);
         Ok(())
     }
 
@@ -315,16 +314,17 @@ impl FsContext {
     #[cfg(feature = "vfs")]
     pub fn set_mount_namespace(&mut self, new_ns: Arc<MountNamespace>) -> VfsResult<()> {
         if !Arc::ptr_eq(
-            self.mnt_ns.root_mount().domain(),
+            self.paths.mnt_ns.root_mount().domain(),
             new_ns.root_mount().domain(),
         ) {
             return Err(VfsError::CrossesDevices);
         }
         let new_root = new_ns.pin_root()?;
-        let mut replacement = Self::new_in_namespace(new_ns, new_root);
-        replacement.paths_generation = self.paths_generation;
-        replacement.paths_changed();
-        *self = replacement;
+        self.paths = Arc::new(FsPaths {
+            mnt_ns: new_ns,
+            root_dir: new_root.clone(),
+            current_dir: new_root,
+        });
         Ok(())
     }
 
@@ -650,18 +650,18 @@ impl FsContext {
         new_root: Location,
         put_old: Location,
     ) -> VfsResult<PinnedLocation> {
-        let old_root = self.root_dir.clone();
-        let old_root_mp = self.root_dir.mountpoint().clone();
+        let old_root = self.paths.root_dir.clone();
+        let old_root_mp = old_root.mountpoint().clone();
         let new_root_mp = new_root.mountpoint().clone();
         let new_root_loc = PinnedLocation::new(new_root_mp.root_location())?;
         old_root_mp.pivot_mount(&new_root_mp, &put_old)?;
-        self.root_dir = new_root_loc.clone();
+        let paths = Arc::make_mut(&mut self.paths);
+        paths.root_dir = new_root_loc.clone();
         // Only replace cwd if it was pointing at the old root — mirrors
         // Linux's chroot_fs_refs / replace_path semantics.
-        if old_root.ptr_eq(&self.current_dir) {
-            self.current_dir = new_root_loc.clone();
+        if old_root.ptr_eq(&paths.current_dir) {
+            paths.current_dir = new_root_loc.clone();
         }
-        self.paths_changed();
         Ok(new_root_loc)
     }
 
@@ -704,17 +704,17 @@ impl FsContext {
                 continue;
             }
 
-            let update_root = old_root.ptr_eq(&ctx.root_dir);
-            let update_cwd = old_root.ptr_eq(&ctx.current_dir);
-
+            let update_root = old_root.ptr_eq(ctx.root_dir());
+            let update_cwd = old_root.ptr_eq(ctx.current_dir());
+            if !update_root && !update_cwd {
+                continue;
+            }
+            let paths = Arc::make_mut(&mut ctx.paths);
             if update_root {
-                ctx.root_dir = new_root.clone();
+                paths.root_dir = new_root.clone();
             }
             if update_cwd {
-                ctx.current_dir = new_root.clone();
-            }
-            if update_root || update_cwd {
-                ctx.paths_changed();
+                paths.current_dir = new_root.clone();
             }
         }
     }
@@ -822,9 +822,11 @@ mod tests {
         // Two successful updates restore the original cwd without restoring
         // the original context snapshot.
         context.commit_current_dir(&stale, &target).unwrap();
+        assert!(stale.current_dir().ptr_eq(&root));
         let latest = context.clone();
         let original = PinnedLocation::new(root.clone()).unwrap();
         context.commit_current_dir(&latest, &original).unwrap();
+        assert!(latest.current_dir().ptr_eq(&target));
 
         assert!(matches!(
             context.commit_root_dir(&stale, &target),
