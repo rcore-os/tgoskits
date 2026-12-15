@@ -7,7 +7,7 @@ use core::{
     ffi::c_void,
     mem::size_of,
     num::NonZeroUsize,
-    ptr,
+    ptr::{self, NonNull},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -17,6 +17,7 @@ use ax_graphics::render::{
 };
 use drm_kapi::{
     config::{EBUSY, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
+    kernel_services::reserve_fd,
     usercopy::{copy_from_user, copy_to_user},
 };
 use kdrm_core::{
@@ -25,10 +26,10 @@ use kdrm_core::{
     drm_file_upstream::OpenFile,
     drm_gem_types::DrmGemObject,
     drm_gem_upstream::{
-        drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_get, drm_gem_object_lookup,
-        drm_gem_object_put,
+        drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_lookup, drm_gem_object_put,
     },
     drm_syncobj_upstream::{DrmSyncobj, FenceRef},
+    gem_mapping::GemPin,
 };
 use linux_drm_uapi::virtgpu::*;
 
@@ -62,7 +63,7 @@ struct FileState {
 }
 
 struct AttachedResource {
-    object: *mut DrmGemObject,
+    object: GemPin,
     handles: usize,
     handle: Option<BufferHandle>,
     in_flight: bool,
@@ -72,24 +73,16 @@ struct AttachedResource {
 // serializes metadata and the GPU owner serializes device operations.
 unsafe impl Send for AttachedResource {}
 
-impl Drop for AttachedResource {
-    fn drop(&mut self) {
-        // SAFETY: Insertion acquired one reference. Removal transfers that
-        // reference out of both locks before a final put can reenter the GPU.
-        unsafe { drm_gem_object_put(self.object) };
-    }
-}
-
 impl FileState {
     fn attachment(&mut self, object: *mut DrmGemObject) -> Option<&mut AttachedResource> {
         self.attached
             .iter_mut()
-            .find(|entry| entry.object == object)
+            .find(|entry| entry.object.as_ptr() == object)
     }
 
     fn take_unused(&mut self, object: *mut DrmGemObject) -> Option<AttachedResource> {
         let index = self.attached.iter().position(|entry| {
-            entry.object == object
+            entry.object.as_ptr() == object
                 && entry.handles == 0
                 && entry.handle.is_none()
                 && !entry.in_flight
@@ -150,9 +143,9 @@ pub(crate) unsafe extern "C" fn postclose(_dev: *mut DrmDevice, file: *mut DrmFi
 /// # Safety
 /// The handle table keeps the file and object live through this call.
 pub(crate) unsafe extern "C" fn gem_open(obj: *mut DrmGemObject, file: *mut DrmFile) -> i32 {
-    if obj.is_null() {
+    let Some(object) = NonNull::new(obj) else {
         return NEG_EINVAL;
-    }
+    };
     // SAFETY: The file remains live through the handle callback.
     let Ok(private) = (unsafe { file_private(file) }) else {
         return NEG_EINVAL;
@@ -182,10 +175,9 @@ pub(crate) unsafe extern "C" fn gem_open(obj: *mut DrmGemObject, file: *mut DrmF
             spare.append(entries);
             core::mem::swap(entries, &mut spare);
         }
-        // SAFETY: The caller pins the GEM and insertion cannot allocate.
-        unsafe { drm_gem_object_get(obj) };
         entries.push(AttachedResource {
-            object: obj,
+            // SAFETY: The handle retains the GEM through insertion.
+            object: unsafe { GemPin::acquire(object) },
             handles: 1,
             handle: None,
             in_flight: false,
@@ -1235,7 +1227,7 @@ fn copy_bytes(pointer: u64, size: usize, limit: usize) -> Result<Vec<u8>, i32> {
 pub(in crate::compat::drm) fn execbuffer(
     open: &OpenFile,
     request: &mut DrmVirtgpuExecbuffer,
-) -> i32 {
+) -> Result<(), i32> {
     let file = open.as_ptr();
     if request.flags & !VIRTGPU_EXECBUF_FLAGS != 0
         || request.size as usize > MAX_COMMAND
@@ -1244,34 +1236,26 @@ pub(in crate::compat::drm) fn execbuffer(
         || (request.num_bo_handles != 0 && request.bo_handles == 0)
         || (request.flags & VIRTGPU_EXECBUF_FENCE_FD_IN != 0 && request.fence_fd < 0)
     {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
     if !capabilities().is_ok_and(|caps| caps.supports_3d) {
-        return NEG_EOPNOTSUPP;
+        return Err(NEG_EOPNOTSUPP);
     }
-    if request.num_in_syncobjs != 0
+    if (request.num_in_syncobjs != 0 || request.num_out_syncobjs != 0)
         && (request.syncobj_stride as usize) < size_of::<DrmVirtgpuExecbufferSyncobj>()
-        || request.num_out_syncobjs != 0
-            && (request.syncobj_stride as usize) < size_of::<DrmVirtgpuExecbufferSyncobj>()
     {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
-    let context = match ensure_context(file) {
-        Ok(context) => context,
-        Err(error) => return error,
-    };
+    let context = ensure_context(file)?;
     let (capset_id, num_rings) = {
         // SAFETY: The ioctl retains the live file and private allocation.
-        let private = match unsafe { file_private(file) } {
-            Ok(private) => private,
-            Err(error) => return error,
-        };
+        let private = unsafe { file_private(file) }?;
         let state = private.state.lock();
         (state.context_init, state.num_rings)
     };
     let ring = if request.flags & VIRTGPU_EXECBUF_RING_IDX != 0 {
         if request.ring_idx >= num_rings {
-            return NEG_EINVAL;
+            return Err(NEG_EINVAL);
         }
         Some(request.ring_idx as u8)
     } else if capset_id == 4 {
@@ -1280,70 +1264,34 @@ pub(in crate::compat::drm) fn execbuffer(
         None
     };
     if request.size == 0 && capset_id != 4 {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
-    if request.flags & VIRTGPU_EXECBUF_FENCE_FD_IN != 0
-        && let Err(error) =
-            FenceRef::from_sync_file(request.fence_fd).and_then(|fence| fence.wait())
-    {
-        return error;
+    if request.flags & VIRTGPU_EXECBUF_FENCE_FD_IN != 0 {
+        FenceRef::from_sync_file(request.fence_fd)?.wait()?;
     }
 
-    let command = match copy_bytes(request.command, request.size as usize, MAX_COMMAND) {
-        Ok(command) => command,
-        Err(error) => return error,
-    };
-    let handles = match copy_from_user_array::<u32>(
-        request.bo_handles,
-        request.num_bo_handles,
-        MAX_HANDLES,
-    ) {
-        Ok(handles) => handles,
-        Err(error) => return error,
-    };
-    if let Err(error) = wait_input_syncobjs(open, request) {
-        return error;
-    }
-    let output_syncobjs = match collect_output_syncobjs(open, request) {
-        Ok(output) => output,
-        Err(error) => return error,
-    };
-    let mut objects = Vec::new();
-    if objects.try_reserve_exact(handles.len()).is_err() {
-        return NEG_ENOMEM;
-    }
+    let command = copy_bytes(request.command, request.size as usize, MAX_COMMAND)?;
+    let handles =
+        copy_from_user_array::<u32>(request.bo_handles, request.num_bo_handles, MAX_HANDLES)?;
+    wait_input_syncobjs(open, request)?;
+    let outputs = collect_output_syncobjs(open, request)?;
+    let mut resources = Vec::new();
+    resources
+        .try_reserve_exact(handles.len())
+        .map_err(|_| NEG_ENOMEM)?;
     for handle in handles {
-        // SAFETY: `file` is valid; looking up GEM handle returns object with reference count incremented or null.
-        let object = unsafe { drm_gem_object_lookup(file, handle) };
-        if object.is_null() {
-            release_objects(objects);
-            return NEG_ENOENT;
-        }
-        if gem::virgl_resource_info(object).is_none() {
-            // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
-            unsafe { drm_gem_object_put(object) };
-            release_objects(objects);
-            return NEG_EINVAL;
-        }
-        objects.push(object);
+        let pin = GemPin::lookup(open, handle).ok_or(NEG_ENOENT)?;
+        let (resource, ..) = gem::virgl_resource_info(pin.as_ptr()).ok_or(NEG_EINVAL)?;
+        resources.push((pin, resource));
     }
-
-    let mut attach_error = 0;
-    for object in &objects {
-        let Some((resource, ..)) = gem::virgl_resource_info(*object) else {
-            attach_error = NEG_EINVAL;
-            break;
-        };
-        if let Err(error) = attach_resource(file, context, resource, *object) {
-            attach_error = error;
-            break;
-        }
+    // Validate all input objects and reserve the output before touching the GPU.
+    let slot = (request.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0)
+        .then(|| reserve_fd(linux_raw_sys::general::O_CLOEXEC as i32))
+        .transpose()?;
+    for (object, resource) in &resources {
+        attach_resource(file, context, *resource, object.as_ptr())?;
     }
-    if attach_error != 0 {
-        release_objects(objects);
-        return attach_error;
-    }
-    let completion = match with_virgl(|virgl| {
+    let completion = with_virgl(|virgl| {
         let completion = if let Some(ring) = ring {
             virgl.submit_ring(context, &command, ring)?
         } else {
@@ -1351,63 +1299,36 @@ pub(in crate::compat::drm) fn execbuffer(
         };
         virgl.ctrl_notify();
         Ok(completion)
-    }) {
-        Ok(completion) => completion,
-        Err(error) => {
-            release_objects(objects);
-            return error;
-        }
-    };
-    let Some(fence) = fence::new_completion(completion) else {
-        release_objects(objects);
-        return NEG_ENOMEM;
-    };
-    let mut reservation_error = 0;
-    for object in &objects {
-        gem::record_completion(*object, completion);
-        // SAFETY: `*object` is a valid GEM object from `objects`, and `fence` is a valid fence.
-        let ret = unsafe {
+    })?;
+
+    // Work is in flight. Record it for every consumer even if another
+    // reservation or timeline could not be updated.
+    let fence = fence::new_completion(completion).ok_or(NEG_ENOMEM)?;
+    let mut reservation = Ok(());
+    for (object, _) in &resources {
+        gem::record_completion(object.as_ptr(), completion);
+        // SAFETY: The object and fence remain pinned until insertion returns.
+        let status = unsafe {
             fence::add_to_object_resv(
-                *object,
+                object.as_ptr(),
                 fence.as_ptr(),
                 kdrm_core::drm_gem_atomic_helper_upstream::DMA_RESV_USAGE_WRITE as u32,
             )
         };
-        if ret != 0 && reservation_error == 0 {
-            reservation_error = ret;
+        if status != 0 && reservation.is_ok() {
+            reservation = Err(status);
         }
     }
-
-    let mut output_error = 0;
-    for output in &output_syncobjs {
-        if let Err(error) = output.object.submit(fence.clone(), output.point)
-            && output_error == 0
-        {
-            output_error = error;
-        }
+    let mut publication = Ok(());
+    for output in outputs {
+        publication = publication.and(output.object.submit(fence.clone(), output.point));
     }
-    let fd_error = if request.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0 {
-        match fence.export() {
-            Ok(fd) => {
-                request.fence_fd = fd;
-                0
-            }
-            Err(error) => error,
-        }
-    } else {
-        0
-    };
-    release_objects(objects);
-    if fd_error != 0 {
-        return fd_error;
+    publication?;
+    reservation?;
+    if let Some(slot) = slot {
+        request.fence_fd = fence.install(slot).ok_or(NEG_ENOMEM)?;
     }
-    if output_error != 0 {
-        return output_error;
-    }
-    if reservation_error != 0 {
-        return reservation_error;
-    }
-    0
+    Ok(())
 }
 
 fn wait_input_syncobjs(open: &OpenFile, request: &DrmVirtgpuExecbuffer) -> Result<(), i32> {
@@ -1498,13 +1419,6 @@ fn copy_strided_syncobjs(
         descriptors.push(descriptor);
     }
     Ok(descriptors)
-}
-
-fn release_objects(objects: Vec<*mut DrmGemObject>) {
-    for object in objects {
-        // SAFETY: `object` holds a reference acquired via `drm_gem_object_lookup`.
-        unsafe { drm_gem_object_put(object) };
-    }
 }
 
 #[cfg(all(test, not(axtest)))]

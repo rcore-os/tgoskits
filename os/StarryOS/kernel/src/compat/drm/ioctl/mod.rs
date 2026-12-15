@@ -161,7 +161,8 @@ unsafe fn dispatch(
             Handler::Syncobj => syncobj::handle(current, open, request.cmd, payload)
                 .map_or_else(|error| error, |()| 0),
             Handler::ExecBuffer => match record(payload) {
-                Ok(args) => super::backend::virtgpu::execbuffer(open, args),
+                Ok(args) => super::backend::virtgpu::execbuffer(open, args)
+                    .map_or_else(|error| error, |()| 0),
                 Err(error) => error,
             },
             // SAFETY: The descriptor supplies the canonical size and callback.

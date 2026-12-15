@@ -82,12 +82,8 @@ impl FenceRef {
         if status == 0 { Ok(()) } else { Err(status) }
     }
 
-    /// Publish a driver completion as a close-on-exec sync file.
-    pub fn export(&self) -> Result<c_int, i32> {
-        self.install(reserve_fd(O_CLOEXEC)?).ok_or(-ENOMEM)
-    }
-
-    fn install(&self, slot: Box<dyn ReservedFd>) -> Option<c_int> {
+    /// Publish a sync file in a slot reserved before driver submission.
+    pub fn install(&self, slot: Box<dyn ReservedFd>) -> Option<c_int> {
         // SAFETY: The reference pins the fence until the sync file retains it.
         let sync_file = unsafe { sync_file_create(self.0) };
         if sync_file.is_null() {

@@ -11,8 +11,11 @@ use drm_kapi::{
 
 use crate::{
     drm_file_types::DrmFile,
+    drm_file_upstream::OpenFile,
     drm_gem_types::DrmGemObject,
-    drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put, has_gem_handle},
+    drm_gem_upstream::{
+        drm_gem_object_get, drm_gem_object_lookup, drm_gem_object_put, has_gem_handle,
+    },
 };
 
 // Linux reserves the first 4 GiB for legacy mappings on 64-bit targets.
@@ -120,6 +123,12 @@ impl Offsets {
 pub struct GemPin(NonNull<DrmGemObject>);
 
 impl GemPin {
+    /// Take an independent reference while the handle is still published.
+    pub fn lookup(open: &OpenFile, handle: u32) -> Option<Self> {
+        // SAFETY: The client outlives lookup, which transfers one owned reference.
+        NonNull::new(unsafe { drm_gem_object_lookup(open.as_ptr(), handle) }).map(Self)
+    }
+
     /// # Safety
     /// The caller must hold a live reference until this call returns.
     pub unsafe fn acquire(object: NonNull<DrmGemObject>) -> Self {
