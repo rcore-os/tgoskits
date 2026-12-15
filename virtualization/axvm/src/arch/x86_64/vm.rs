@@ -307,14 +307,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn x86_device_plan_intercepts_the_amd_fch_mmio_window() {
+    fn x86_device_plan_intercepts_absent_platform_registers() {
         use crate::vm::prepare::device_plan::ArchitectureVmPlan;
 
         let mut catalog = crate::ConfiguredDeviceCatalog::new();
         crate::machine::register_devices(&mut catalog).unwrap();
         let config = AxVMConfig::new(AxVMConfigParams {
             id: 1,
-            name: "x86-amd-fch-mmio-test".into(),
+            name: "x86-platform-mmio-test".into(),
             phys_cpu_ls: PhysCpuList::new(1, None, None),
             memory_regions: std::vec![axvm_types::GuestRamRequest::fixed(0, 0x2000_0000).unwrap()],
             virtual_device_catalog: std::sync::Arc::new(catalog),
@@ -326,21 +326,21 @@ mod tests {
         )
         .unwrap();
         let graph = ArchitectureVmPlan::devices(&device_plan).graph();
-        let resources = graph
-            .resources_for(&DeviceNodeId::new("amd-fch-mmio").unwrap())
-            .unwrap();
-
-        assert_eq!(
-            resources
-                .mmio_ranges()
-                .map(|(slot, base, size)| (slot.clone(), base, size))
-                .collect::<std::vec::Vec<_>>(),
-            std::vec![(
-                ResourceSlot::new("registers").unwrap(),
-                AMD_FCH_MMIO_BASE as u64,
-                AMD_FCH_MMIO_SIZE as u64,
-            )]
-        );
+        for (name, base, size) in [
+            ("amd-fch-mmio", 0xfed8_0000, 0x1_0000),
+            ("tpm-tis-mmio", 0xfed4_0000, 0x5000),
+        ] {
+            let resources = graph
+                .resources_for(&DeviceNodeId::new(name).unwrap())
+                .unwrap_or_else(|err| panic!("missing MMIO trap for {name}: {err}"));
+            assert_eq!(
+                resources
+                    .mmio_ranges()
+                    .map(|(slot, base, size)| (slot.clone(), base, size))
+                    .collect::<std::vec::Vec<_>>(),
+                std::vec![(ResourceSlot::new("registers").unwrap(), base, size)]
+            );
+        }
     }
 
     #[test]
