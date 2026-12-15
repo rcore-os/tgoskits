@@ -7,7 +7,7 @@ use core::{ffi::c_void, mem::size_of, ptr};
 
 use drm_kapi::{
     config::{ENOMEM, GFP_KERNEL},
-    list::{list_add, list_del},
+    list::{list_add, list_del, list_empty},
     locks::{spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
     memory::{kfree, kzalloc},
     types::ListHead,
@@ -97,7 +97,7 @@ pub unsafe fn drm_managed_release(dev: *mut DrmDevice) {
     // calling out and fetch the next head only after the callback returns.
     unsafe {
         let head = &raw mut (*dev).managed.resources;
-        while (*head).next != head {
+        while !list_empty(&*head) {
             let node = (*head).next;
             let record = node.cast::<Record>();
             list_del(node);
