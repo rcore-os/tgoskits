@@ -18,9 +18,9 @@ use alloc::vec::Vec;
 use core::{fmt, mem::ManuallyDrop};
 
 use ax_alloc::{OwnedPages, PageSegment, UsageKind};
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use ax_hal::mem::{DCacheOp, dcache_range};
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use ax_hal::paging::{PagingResult, TableMeta};
 use ax_hal::{
     mem::{MemRegionFlags, memory_regions, phys_to_virt},
@@ -29,7 +29,7 @@ use ax_hal::{
         PagingError,
     },
 };
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use ax_memory_addr::VirtAddr;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr};
 
@@ -345,9 +345,11 @@ fn preflight_direct_map_run(
     size: usize,
     expected_flags: MappingFlags,
 ) -> MmResult<usize> {
-    // Only the root hardware actually loads can be revalidated; a switch through
-    // any other table would leave the live translation with the old attributes.
-    if aspace.page_table_root() != ax_hal::KernelMmu::read_kernel_page_table() {
+    #[cfg(target_arch = "riscv64")]
+    let matches = aspace.shares_active_kernel_tables(segment.virtual_start, size);
+    #[cfg(not(target_arch = "riscv64"))]
+    let matches = aspace.page_table_root() == ax_hal::KernelMmu::read_kernel_page_table();
+    if !matches {
         return Err(MmError::BadState(
             "the loaded page-table root is not the kernel address space",
         ));
@@ -521,8 +523,8 @@ fn transition_direct_map(
     SwitchOutcome::NotStarted(MmError::NoMemory)
 }
 
-/// Replaces every leaf descriptor of the run on the AArch64 runtime table.
-#[cfg(target_arch = "aarch64")]
+/// Replaces the run on the live kernel table in the validated TLB domain.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn replace_run(
     page_table: &mut PageTable,
     segment: PageSegment,
@@ -558,9 +560,8 @@ fn replace_run(
     })
 }
 
-/// Refuses to replace descriptors: the switch needs the AArch64 inner-shareable
-/// break-before-make domain and AArch64 cache-maintenance primitives.
-#[cfg(not(target_arch = "aarch64"))]
+/// Other backends do not yet provide a validated attribute transition.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 fn replace_run(
     _page_table: &mut PageTable,
     _segment: PageSegment,
@@ -577,12 +578,23 @@ fn replace_run(
 /// boot root mapping allocatable RAM is retired and will not be reloaded. It is
 /// not a proof about any other page-table root or alias, which stays part of the
 /// caller's obligation.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn platform_ready() -> MmResult {
-    // Only the runtime AArch64 4 KiB stage-one table has the base pages, block
-    // descriptors and inner-shareable break-before-make domain this module
-    // assumes; neither the architecture name nor a feature switch substitutes
-    // for that runtime fact.
+    #[cfg(target_arch = "riscv64")]
+    {
+        use ax_cpu::paging::Pte;
+        use ax_hal::paging::PageTableEntry;
+
+        // Local SFENCE.VMA covers all ASIDs, but cannot retire remote
+        // translations. Require real MAE encoding and cache maintenance.
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::UNCACHED;
+        if ax_hal::cpu_num() != 1
+            || !ax_hal::mem::has_dma_cache_maintenance()
+            || Pte::new_page(PhysAddr::from_usize(0), flags, false).config(false) != flags
+        {
+            return Err(MmError::Unsupported);
+        }
+    }
     if <ArchPagingMeta as TableMeta>::PAGE_SIZE != PAGE_SIZE_4K {
         return Err(MmError::Unsupported);
     }
@@ -593,13 +605,13 @@ fn platform_ready() -> MmResult {
             "the boot page table still maps allocatable pages",
         ));
     }
-    // Reports a missing inner-shareable domain before anything is cleared.
+    // Validate the architecture invalidation domain before clearing any entry.
     <ArchPagingMeta as TableMeta>::prepare_break_before_make().map_err(|_| MmError::Unsupported)?;
     Ok(())
 }
 
 /// Refuses the switch unless this build can perform it safely.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 fn platform_ready() -> MmResult {
     Err(MmError::Unsupported)
 }
@@ -610,10 +622,10 @@ fn platform_ready() -> MmResult {
 /// the attribute change and overwrite what a device wrote, or keep answering
 /// accesses that are supposed to bypass the cache. The clean runs by virtual
 /// address while the leaves still select Normal write-back memory.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn publish_write_back_contents_for_device(start: usize, size: usize) {
     dcache_range(DCacheOp::CleanInvalidate, VirtAddr::from_usize(start), size);
-    ax_cpu::barrier::data_sync_system();
+    drain_non_cacheable_stores();
 }
 
 /// Orders the non-cacheable accesses of the run before it becomes write-back.
@@ -621,9 +633,12 @@ fn publish_write_back_contents_for_device(start: usize, size: usize) {
 /// Non-cacheable accesses allocate no cache lines, so there is nothing to clean
 /// and cleaning through that mapping would maintain lines it never created; only
 /// the completion of its stores needs ordering.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn drain_non_cacheable_stores() {
+    #[cfg(target_arch = "aarch64")]
     ax_cpu::barrier::data_sync_system();
+    #[cfg(target_arch = "riscv64")]
+    ax_cpu::barrier::data_fence();
 }
 
 /// Reports a run that must never be reused, after the lock has been released.

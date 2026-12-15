@@ -1006,6 +1006,31 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         Ok(())
     }
 
+    /// Whether every root slot covering this range points to the same
+    /// child table in both roots. Equal leaf mappings are insufficient:
+    /// replacing a copied root leaf would leave the other root unchanged.
+    pub fn shares_root_tables(
+        &self,
+        other: &PageTableRef<T, A>,
+        start: VirtAddr,
+        size: usize,
+    ) -> PagingResult<bool> {
+        let Some(mut entries) = Self::root_entry_range(start, size)? else {
+            return Ok(false);
+        };
+        let local = self.inner.root.as_slice();
+        let remote = other.root.as_slice();
+        Ok(entries.all(|index| {
+            let a = local[index];
+            let b = remote[index];
+            a.present()
+                && b.present()
+                && !a.huge(true)
+                && !b.huge(true)
+                && a.paddr(true) == b.paddr(true)
+        }))
+    }
+
     fn root_entry_range(start_vaddr: VirtAddr, size: usize) -> PagingResult<Option<Range<usize>>> {
         if size == 0 {
             return Ok(None);

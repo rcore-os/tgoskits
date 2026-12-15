@@ -370,6 +370,27 @@ impl AddrSpace {
         self.pt.root_paddr()
     }
 
+    /// The active process borrows kernel subtrees, never copies their leaves.
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn shares_active_kernel_tables(&self, start: VirtAddr, size: usize) -> bool {
+        use ax_hal::paging::PageTableRef;
+
+        let active = ax_hal::KernelMmu::read_kernel_page_table();
+        if active == self.page_table_root() {
+            return true;
+        }
+        if active.as_usize() == 0 || !active.is_aligned_4k() || ax_hal::cpu_num() != 1 {
+            return false;
+        }
+        // SAFETY: The kernel address-space lock masks local interrupts on
+        // the sole hart. The loaded satp root and its frames stay live and
+        // mapped through this read-only comparison of kernel directories.
+        let current = unsafe { PageTableRef::from_paddr(active, PagingAllocator) };
+        self.pt
+            .shares_root_tables(&current, start, size)
+            .unwrap_or(false)
+    }
+
     /// Checks if the address space contains the given address range.
     pub fn contains_range(&self, start: VirtAddr, size: usize) -> bool {
         self.va_range

@@ -150,6 +150,12 @@ pub(crate) fn finalize_secondary_boot_metadata() -> bool {
             size_of::<PerCpuMeta>(),
         );
     }
+    // A single-hart MAE platform has no secondary that could reload the
+    // initial root. The primary must already have installed a different root.
+    #[cfg(all(target_arch = "riscv64", feature = "thead-mae"))]
+    if runtime_cpu_count() == 1 && primary_table != 0 && primary_table != boot_table {
+        return true;
+    }
     transition.is_some()
 }
 

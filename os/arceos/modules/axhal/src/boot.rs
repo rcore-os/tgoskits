@@ -18,11 +18,9 @@ pub fn bootargs() -> Option<&'static str> {
 /// Reports whether the boot CPU retired the initial wide boot page table as the
 /// root for later CPU startup.
 ///
-/// The fact only exists on the AArch64 boot path: it becomes `true` once the
-/// primary installed a final root that differs from the boot root and every
-/// reachable secondary boot record names a minimal transition root. Host
-/// builds and every other architecture report `false` instead of pretending to
-/// support the transition.
+/// AArch64 replaces every reachable secondary boot root with a minimal
+/// transition root. A single-hart T-Head MAE build has no secondary startup
+/// and checks that the primary switched roots. Host builds return false.
 ///
 /// The value proves that no later CPU startup loads the wide boot root. It says
 /// nothing about TLB invalidation on CPUs that already run.

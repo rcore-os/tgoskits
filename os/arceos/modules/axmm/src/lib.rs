@@ -73,21 +73,17 @@ fn reg_flag_to_map_flag(f: MemRegionFlags) -> MappingFlags {
 /// Largest block descriptor allowed for one boot direct-map region.
 ///
 /// Allocatable RAM on the AArch64 4 KiB granule must stay mappable at 2 MiB
-/// granularity: the kernel later replaces or removes single direct-map
-/// translations, and an architected 1 GiB block would have to be split before
-/// that is possible. Device windows, firmware reservations and the ranges the
-/// boot stage already owns keep the mapping they had. Other architectures and
-/// other AArch64 granules also keep it, because a 2 MiB block exists only for
-/// this granule.
+/// granularity. A 1 GiB root leaf could not be replaced through a shared
+/// child table on Sv39. Keep the same 2 MiB ceiling on MAE platforms.
 fn boot_direct_map_max_leaf_size(flags: MemRegionFlags) -> Option<usize> {
-    #[cfg(target_arch = "aarch64")]
-    if flags.intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
+    let supports_conversion = cfg!(target_arch = "aarch64")
+        || (cfg!(target_arch = "riscv64") && ax_hal::mem::has_dma_cache_maintenance());
+    if supports_conversion
+        && flags.intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
         && <ax_hal::paging::ArchPagingMeta as ax_hal::paging::TableMeta>::PAGE_SIZE == PAGE_SIZE_4K
     {
         return Some(ax_memory_addr::PAGE_SIZE_2M);
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    let _ = flags;
     None
 }
 

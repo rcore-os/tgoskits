@@ -299,9 +299,8 @@ cfg_select! {
 
         /// Finalizes secondary page-table metadata on the primary CPU.
         ///
-        /// Returns whether the recorded secondary root replaced the boot root:
-        /// `true` states that every kickable record now names the minimal
-        /// transition root and no later CPU startup loads the wide boot root.
+        /// Returns whether the wide boot root has been retired. The primary
+        /// switched roots and no later secondary startup can load the old one.
         ///
         /// # Safety
         /// Call once with local IRQs masked, after installing the primary page
