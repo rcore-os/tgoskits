@@ -406,6 +406,7 @@ pub struct DrmModeCreateLease {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeListLessees {
     pub count_lessees: u32,
     pub pad: u32,
@@ -413,6 +414,7 @@ pub struct DrmModeListLessees {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeGetLease {
     pub count_objects: u32,
     pub pad: u32,
@@ -420,6 +422,7 @@ pub struct DrmModeGetLease {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeRevokeLease {
     pub lessee_id: u32,
 }

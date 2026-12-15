@@ -7,14 +7,13 @@
 //! enabling independent control over separate display outputs.
 
 use alloc::vec::Vec;
-use core::{ffi::c_void, sync::atomic::Ordering};
+use core::sync::atomic::Ordering;
 
 use drm_kapi::{
-    config::{EBUSY, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, err_ptr, is_err, ptr_err},
+    config::{EBUSY, EINVAL, ENOMEM, err_ptr, is_err, ptr_err},
     list::{list_add_tail, list_del},
     mutex::{mutex_lock, mutex_unlock},
     types::ListHead,
-    usercopy::{copy_from_user, copy_to_user},
 };
 
 use crate::{
@@ -23,20 +22,14 @@ use crate::{
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_file_types::{ClientCapability, DrmFile},
+    drm_file_upstream::OpenFile,
     drm_mode_object_types::DrmModeObject,
-    drm_mode_object_upstream::{
-        DRIVER_MODESET, drm_core_check_feature, drm_mode_object_find, drm_mode_object_put,
-    },
+    drm_mode_object_upstream::{drm_mode_object_find, drm_mode_object_put},
     uapi_drm_consts::{DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_PLANE},
-    uapi_drm_mode_types::{
-        DrmModeCreateLease, DrmModeGetLease, DrmModeListLessees, DrmModeRevokeLease,
-    },
 };
 
 const EACCES: i32 = 13;
 const ENOENT: i32 = 2;
-const O_NONBLOCK: u32 = 0o4000;
-const O_CLOEXEC: u32 = 0o2000000;
 
 /// Holds one master reference until it is transferred to a new session.
 /// Closing an unpublished lease removes it from the lessor's registry.
@@ -547,267 +540,159 @@ unsafe fn populate_lease_set(
     }
 }
 
-/// Validate the requested objects and retain the new lease while the host
-/// creates its file. The host publishes the fd only after attaching the lease.
-///
-/// # Safety
-/// The device and lessor session must remain live for this call. Nested
-/// user addresses must belong to the calling task.
-pub unsafe fn prepare_lease(
-    dev: *mut DrmDevice,
-    lessor_priv: *mut DrmFile,
-    request: &DrmModeCreateLease,
-) -> Result<PendingLease, i32> {
-    // SAFETY: The caller retains the device and the open lessor session.
-    unsafe {
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return Err(-EOPNOTSUPP);
+/// Selects the IDs visible to the current master.
+pub enum LeaseQuery {
+    Lessees,
+    Objects,
+}
+
+struct MasterRef(*mut DrmMaster);
+
+impl Drop for MasterRef {
+    fn drop(&mut self) {
+        // SAFETY: Acquisition took one reference under the file lookup lock.
+        unsafe { drm_master_put(&mut self.0) }
+    }
+}
+
+impl MasterRef {
+    /// # Safety
+    /// The caller must keep the file alive during lookup.
+    unsafe fn acquire(file: *mut DrmFile) -> Result<Self, i32> {
+        // SAFETY: The live file serializes replacement with reference acquisition.
+        let master = unsafe { drm_file_get_master(file) };
+        if master.is_null() {
+            Err(-EINVAL)
+        } else {
+            Ok(Self(master))
         }
-        if request.flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
-            return Err(-EINVAL);
+    }
+
+    fn with_registry<T>(&self, op: impl FnOnce(*mut DrmMaster, *mut DrmDevice) -> T) -> T {
+        // SAFETY: This reference pins the master and its device. The private
+        // callbacks only inspect or change registry state and never access user memory.
+        unsafe {
+            let dev = (*self.0).dev;
+            let lock = &raw mut (*dev).mode_config.registry_mutex;
+            mutex_lock(lock);
+            let result = op(self.0, dev);
+            mutex_unlock(lock);
+            result
         }
-        let mut lessor = drm_file_get_master(lessor_priv);
-        if lessor.is_null() {
-            return Err(-EINVAL);
+    }
+}
+
+impl OpenFile {
+    /// Pin the lessor before reading the object list. Nested leases are
+    /// rejected without consuming the caller's input.
+    pub fn prepare_lease(
+        &self,
+        read_ids: impl FnOnce() -> Result<Vec<u32>, i32>,
+    ) -> Result<PendingLease, i32> {
+        // SAFETY: The open session keeps the file alive across input and publication.
+        unsafe { prepare_lease(self.as_ptr(), read_ids) }
+    }
+
+    /// Return the full count and a bounded prefix from the same snapshot.
+    pub fn lease_ids(&self, query: LeaseQuery, limit: u32) -> Result<(u32, Vec<u32>), i32> {
+        // SAFETY: The open session retains the file during lookup.
+        let master = unsafe { MasterRef::acquire(self.as_ptr()) }?;
+        let mut ids = Vec::new();
+        loop {
+            ids.clear();
+            let mut total = 0u32;
+            let mut emit = |id| {
+                if total < limit && ids.len() < ids.capacity() {
+                    ids.push(id);
+                }
+                total += 1;
+            };
+            master.with_registry(|owner, dev| {
+                // SAFETY: The registry lock protects the hierarchy, object IDs
+                // and leased sets. Only scalar IDs escape the critical section.
+                unsafe {
+                    match query {
+                        LeaseQuery::Lessees => for_each_lessee(owner, |child| {
+                            if (*child)
+                                .leases
+                                .as_deref()
+                                .is_some_and(|set| !set.is_empty())
+                            {
+                                emit((*child).lessee_id as u32);
+                            }
+                            true
+                        }),
+                        LeaseQuery::Objects if (*owner).lessor.is_null() => {
+                            for (id, _) in (*dev).mode_config.objects.published() {
+                                emit(id);
+                            }
+                        }
+                        LeaseQuery::Objects => {
+                            for &id in (*owner).leases.as_deref().unwrap_or_default() {
+                                emit(id);
+                            }
+                        }
+                    }
+                }
+            });
+            let needed = total.min(limit) as usize;
+            if ids.len() == needed {
+                return Ok((total, ids));
+            }
+            // Size from the observed registry, never from an unchecked user
+            // count. Retry if a concurrent publication grew the next snapshot.
+            ids.try_reserve_exact(needed - ids.len())
+                .map_err(|_| -ENOMEM)?;
         }
-        let result = prepare_objects(dev, lessor_priv, lessor, request);
-        drm_master_put(&mut lessor);
-        result
+    }
+
+    pub fn revoke_lease(&self, id: u32) -> Result<(), i32> {
+        // SAFETY: The open session retains the file during lookup.
+        let master = unsafe { MasterRef::acquire(self.as_ptr()) }?;
+        master.with_registry(|owner, _| {
+            // SAFETY: Lookup, parent check and revocation share the registry lock.
+            unsafe {
+                let target = find_lessee_master(owner, id as i32);
+                if target.is_null() {
+                    return Err(-ENOENT);
+                }
+                if (*target).lessor != owner {
+                    return Err(-EACCES);
+                }
+                revoke_lease_hierarchy(target);
+                Ok(())
+            }
+        })
     }
 }
 
 /// # Safety
-/// The caller holds the lessor reference and its originating open session.
-unsafe fn prepare_objects(
-    dev: *mut DrmDevice,
+/// The open session must outlive input collection and publication.
+unsafe fn prepare_lease(
     file: *mut DrmFile,
-    lessor: *mut DrmMaster,
-    request: &DrmModeCreateLease,
+    read_ids: impl FnOnce() -> Result<Vec<u32>, i32>,
 ) -> Result<PendingLease, i32> {
-    // SAFETY: A referenced master retains its parent for its lifetime.
-    if !unsafe { (*lessor).lessor.is_null() } {
+    // SAFETY: The file remains live, and the master pins its immutable parent.
+    let lessor = unsafe { MasterRef::acquire(file) }?;
+    // SAFETY: The parent link is immutable while referenced.
+    if !unsafe { (*lessor.0).lessor.is_null() } {
         return Err(-EINVAL);
     }
+    let ids = read_ids()?;
     let mut leases = Vec::new();
-    let count = request.object_count as usize;
-    if count != 0 {
-        let mut ids = Vec::<u32>::new();
-        ids.try_reserve_exact(count).map_err(|_| -ENOMEM)?;
-        ids.resize(count, 0);
-        // SAFETY: The copy provider borrows initialized bytes. Resolve
-        // objects only after the entire input has been copied.
-        unsafe {
-            if copy_from_user(
-                ids.as_mut_ptr().cast(),
-                request.object_ids as *const c_void,
-                count * size_of::<u32>(),
-            ) != 0
-            {
-                return Err(-EFAULT);
-            }
-            let error = populate_lease_set(dev, file, &mut leases, &ids);
-            if error != 0 {
-                return Err(error);
-            }
+    if !ids.is_empty() {
+        // SAFETY: The master retains its device and the input is kernel-owned.
+        let error = unsafe { populate_lease_set((*lessor.0).dev, file, &mut leases, &ids) };
+        if error != 0 {
+            return Err(error);
         }
     }
     // SAFETY: Publication rechecks the object set under the registry lock.
-    let master = unsafe { create_lessee_master(lessor, &mut leases) };
+    let master = unsafe { create_lessee_master(lessor.0, &mut leases) };
     if is_err(master) {
         Err(ptr_err(master))
     } else {
         Ok(PendingLease(master))
-    }
-}
-
-fn lease_output_address(base: u64, index: u32) -> Option<*mut c_void> {
-    let offset = (index as usize).checked_mul(core::mem::size_of::<u32>())?;
-    let address = (base as usize).checked_add(offset)?;
-    address.checked_add(core::mem::size_of::<u32>())?;
-    Some(address as *mut c_void)
-}
-
-/// Handler for the DRM_IOCTL_MODE_LIST_LESSEES ioctl.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev`, `data`, and `lessor_priv` must be non-null and point to valid instances of their respective types.
-pub unsafe extern "C" fn drm_mode_list_lessees_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut core::ffi::c_void,
-    lessor_priv: *mut DrmFile,
-) -> i32 {
-    let arg = data.cast::<DrmModeListLessees>();
-    // SAFETY: Checking modeset capability and querying lessees list.
-    unsafe {
-        if (*arg).pad != 0 {
-            return -EINVAL;
-        }
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
-
-        let mut lessor = drm_file_get_master(lessor_priv);
-        if lessor.is_null() {
-            return -EINVAL;
-        }
-
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
-        mutex_lock(mutex_ptr);
-
-        let max_entries = (*arg).count_lessees;
-        let mut total_active = 0u32;
-        let mut err = 0;
-
-        for_each_lessee(lessor, |lessee| {
-            if (*lessee)
-                .leases
-                .as_deref()
-                .is_some_and(|ids| !ids.is_empty())
-            {
-                if total_active < max_entries {
-                    let id_val = (*lessee).lessee_id as u32;
-                    let Some(dest) = lease_output_address((*arg).lessees_ptr, total_active) else {
-                        err = -EFAULT;
-                        return false;
-                    };
-                    if copy_to_user(
-                        dest,
-                        core::ptr::addr_of!(id_val).cast(),
-                        core::mem::size_of::<u32>(),
-                    ) != 0
-                    {
-                        err = -EFAULT;
-                        return false;
-                    }
-                }
-                total_active += 1;
-            }
-            true
-        });
-
-        if err == 0 {
-            (*arg).count_lessees = total_active;
-        }
-        mutex_unlock(mutex_ptr);
-        drm_master_put(core::ptr::addr_of_mut!(lessor));
-        err
-    }
-}
-
-/// Handler for the DRM_IOCTL_MODE_GET_LEASE ioctl.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev`, `data`, and `lessee_priv` must be non-null and point to valid instances of their respective types.
-pub unsafe extern "C" fn drm_mode_get_lease_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut core::ffi::c_void,
-    lessee_priv: *mut DrmFile,
-) -> i32 {
-    let arg = data.cast::<DrmModeGetLease>();
-    // SAFETY: Checking modeset capability and querying leased objects.
-    unsafe {
-        if (*arg).pad != 0 {
-            return -EINVAL;
-        }
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
-
-        let mut lessee = drm_file_get_master(lessee_priv);
-        if lessee.is_null() {
-            return -EINVAL;
-        }
-
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
-        mutex_lock(mutex_ptr);
-
-        let max_objects = (*arg).count_objects;
-        let mut total_count = 0u32;
-        let mut emit = |id_val: u32| {
-            if total_count < max_objects {
-                let Some(dest) = lease_output_address((*arg).objects_ptr, total_count) else {
-                    return Err(-EFAULT);
-                };
-                if copy_to_user(
-                    dest,
-                    core::ptr::addr_of!(id_val).cast(),
-                    core::mem::size_of::<u32>(),
-                ) != 0
-                {
-                    return Err(-EFAULT);
-                }
-            }
-
-            total_count += 1;
-            Ok(())
-        };
-        let result = if (*lessee).lessor.is_null() {
-            (*dev)
-                .mode_config
-                .objects
-                .published()
-                .try_for_each(|(id, _)| emit(id))
-        } else {
-            (*lessee)
-                .leases
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .copied()
-                .try_for_each(emit)
-        };
-
-        if result.is_ok() {
-            (*arg).count_objects = total_count;
-        }
-        mutex_unlock(mutex_ptr);
-        drm_master_put(core::ptr::addr_of_mut!(lessee));
-        result.err().unwrap_or(0)
-    }
-}
-
-/// Handler for the DRM_IOCTL_MODE_REVOKE_LEASE ioctl.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev`, `data`, and `lessor_priv` must be non-null and point to valid instances of their respective types.
-pub unsafe extern "C" fn drm_mode_revoke_lease_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut core::ffi::c_void,
-    lessor_priv: *mut DrmFile,
-) -> i32 {
-    let arg = data.cast::<DrmModeRevokeLease>();
-    // SAFETY: Checking modeset capability and revoking designated lessee.
-    unsafe {
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
-
-        let mut lessor = drm_file_get_master(lessor_priv);
-        if lessor.is_null() {
-            return -EINVAL;
-        }
-
-        let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.registry_mutex);
-        mutex_lock(mutex_ptr);
-
-        let target_lessee = find_lessee_master(lessor, (*arg).lessee_id as i32);
-        if target_lessee.is_null() {
-            mutex_unlock(mutex_ptr);
-            drm_master_put(core::ptr::addr_of_mut!(lessor));
-            return -ENOENT;
-        }
-
-        if (*target_lessee).lessor != lessor {
-            mutex_unlock(mutex_ptr);
-            drm_master_put(core::ptr::addr_of_mut!(lessor));
-            return -EACCES;
-        }
-
-        revoke_lease_hierarchy(target_lessee);
-
-        mutex_unlock(mutex_ptr);
-        drm_master_put(core::ptr::addr_of_mut!(lessor));
-        0
     }
 }
 
@@ -820,7 +705,9 @@ mod tests {
         drm_drv_types::DrmDriver,
         drm_drv_upstream::{drm_dev_alloc, drm_dev_put},
         drm_file_upstream::{drm_file_alloc, drm_file_free},
-        drm_mode_object_upstream::{drm_mode_object_add, drm_mode_object_unregister},
+        drm_mode_object_upstream::{
+            DRIVER_MODESET, drm_mode_object_add, drm_mode_object_unregister,
+        },
     };
 
     #[test]
@@ -862,24 +749,15 @@ mod tests {
             file.master = master;
             drm_kapi::locks::spin_lock_init(&mut file.master_lookup_lock);
             let objects = [plane.id; 3];
-            let request = DrmModeCreateLease {
-                object_ids: objects.as_ptr() as u64,
-                object_count: objects.len() as u32,
-                flags: 0,
-                lessee_id: u32::MAX,
-                fd: u32::MAX,
-            };
             let refs = drm_kapi::memory::kref_read(&(*master).refcount);
             let (result, rejected, balance) = crate::test_support::with_allocation_failure(
                 core::alloc::Layout::array::<*mut DrmModeObject>(objects.len()).unwrap(),
-                || prepare_lease(dev, &mut file, &request).err(),
+                || prepare_lease(&mut file, || Ok(objects.to_vec())).err(),
             );
             assert!(rejected, "the scratch allocation must actually fail");
             assert_eq!(result, Some(-ENOMEM));
             assert_eq!(balance, 0, "the copied input buffer must be freed");
             assert_eq!(drm_kapi::memory::kref_read(&(*master).refcount), refs);
-            assert_eq!(request.lessee_id, u32::MAX);
-            assert_eq!(request.fd, u32::MAX);
             assert!((*master).lessee_ids.published().next().is_none());
 
             let mut first = Vec::new();
@@ -906,16 +784,6 @@ mod tests {
 
             drm_master_put(&mut master);
         }
-    }
-
-    #[test]
-    fn lease_output_rejects_overflow_in_index_and_write_end() {
-        assert_eq!(
-            lease_output_address(4092, 2),
-            Some(4100usize as *mut c_void)
-        );
-        assert!(lease_output_address(u64::MAX - 2, 0).is_none());
-        assert!(lease_output_address(u64::MAX - 7, 2).is_none());
     }
 
     #[test]

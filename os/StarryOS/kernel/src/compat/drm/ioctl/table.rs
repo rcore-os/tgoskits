@@ -16,9 +16,6 @@ use kdrm_core::{
         drm_mode_addfb_ioctl, drm_mode_addfb2_ioctl, drm_mode_closefb_ioctl,
         drm_mode_dirtyfb_ioctl, drm_mode_getfb, drm_mode_getfb2_ioctl, drm_mode_rmfb_ioctl,
     },
-    drm_lease_upstream::{
-        drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl, drm_mode_revoke_lease_ioctl,
-    },
     drm_mode_config_upstream::drm_mode_getresources,
     drm_mode_object_upstream::{
         drm_mode_obj_get_properties_ioctl, drm_mode_obj_set_property_ioctl,
@@ -49,7 +46,7 @@ type Callback = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) 
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
-    CreateLease,
+    Lease,
     Version,
     SetVersion,
     Unique,
@@ -280,26 +277,10 @@ const REQUESTS: &[Request] = &[
         drm_crtc_queue_sequence_ioctl,
         0,
     ),
-    request(
-        DRM_IOCTL_MODE_CREATE_LEASE,
-        Handler::CreateLease,
-        DRM_MASTER,
-    ),
-    registered(
-        DRM_IOCTL_MODE_LIST_LESSEES,
-        drm_mode_list_lessees_ioctl,
-        DRM_MASTER,
-    ),
-    registered(
-        DRM_IOCTL_MODE_GET_LEASE,
-        drm_mode_get_lease_ioctl,
-        DRM_MASTER,
-    ),
-    registered(
-        DRM_IOCTL_MODE_REVOKE_LEASE,
-        drm_mode_revoke_lease_ioctl,
-        DRM_MASTER,
-    ),
+    request(DRM_IOCTL_MODE_CREATE_LEASE, Handler::Lease, DRM_MASTER),
+    request(DRM_IOCTL_MODE_LIST_LESSEES, Handler::Lease, DRM_MASTER),
+    request(DRM_IOCTL_MODE_GET_LEASE, Handler::Lease, DRM_MASTER),
+    request(DRM_IOCTL_MODE_REVOKE_LEASE, Handler::Lease, DRM_MASTER),
     syncobj(DRM_IOCTL_SYNCOBJ_CREATE),
     syncobj(DRM_IOCTL_SYNCOBJ_DESTROY),
     virtgpu(DRM_IOCTL_VIRTGPU_MAP),

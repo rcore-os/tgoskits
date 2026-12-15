@@ -3,20 +3,15 @@
 mod capabilities;
 mod envelope;
 mod gem;
+mod lease;
 mod syncobj;
 mod table;
 
 use core::sync::atomic::Ordering;
 
 use drm_kapi::config::{EACCES, EFAULT, EINVAL, ENODEV, ENOTTY};
-use kdrm_core::{
-    drm_file_types::ClientName,
-    drm_lease_upstream::{PendingLease, prepare_lease},
-};
-use linux_drm_uapi::{
-    uapi_drm_mode_types::DrmModeCreateLease,
-    uapi_drm_types::{DrmClient, DrmSetClientName, DrmUnique},
-};
+use kdrm_core::{drm_file_types::ClientName, drm_lease_upstream::PendingLease};
+use linux_drm_uapi::uapi_drm_types::{DrmClient, DrmSetClientName, DrmUnique};
 
 use self::table::Handler;
 use super::{Client, errno_from_linux, user_memory};
@@ -110,25 +105,8 @@ unsafe fn dispatch(
                     .negotiate(args)
                     .map_or_else(|err| -err.into_raw(), |()| 0)
             }
-            Handler::CreateLease => {
-                let Ok(args) = record::<DrmModeCreateLease>(payload) else {
-                    return -EINVAL;
-                };
-                // SAFETY: Nested object IDs are copied from the current task.
-                let lease = match unsafe { prepare_lease(dev, session, args) } {
-                    Ok(lease) => lease,
-                    Err(error) => return error,
-                };
-                let id = lease.id();
-                match open_lessee(args.flags, lease) {
-                    Ok(fd) => {
-                        args.fd = fd as u32;
-                        args.lessee_id = id;
-                        0
-                    }
-                    Err(error) => -error.linux_errno().into_raw(),
-                }
-            }
+            Handler::Lease => lease::handle(current, open, request.cmd, payload, open_lessee)
+                .map_or_else(|error| error, |()| 0),
             Handler::Client => {
                 let Ok(client) = record::<DrmClient>(payload) else {
                     return -EINVAL;
