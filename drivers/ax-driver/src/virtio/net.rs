@@ -734,6 +734,9 @@ impl<T: Transport> NetInner<T> {
             }
         };
         let mut buffer = backing.rx_inflight.take(token)?;
+        // The device writes the header and payload. Finish this handoff
+        // before reading the header or moving payload bytes in place.
+        buffer.complete_for_cpu((reported as usize).min(buffer.len()));
         // The runtime expects the payload at offset zero. Only inspect
         // header fields covered by the completion, then strip the header.
         let packet_len = buffer.write_with_cpu(|bytes| {
@@ -754,7 +757,7 @@ impl<T: Transport> NetInner<T> {
             self.recycle_rx(buffer);
             return None;
         }
-        Some(RxCompletion { buffer, packet_len })
+        Some(RxCompletion::from_cpu(buffer, packet_len))
     }
 
     /// Publishes a receive buffer again after a completion carried no usable frame.
@@ -765,6 +768,7 @@ impl<T: Transport> NetInner<T> {
     /// construction: the reclamation this follows just released one descriptor and
     /// one slot. A refusal is reported, never retried in a loop.
     fn recycle_rx(&mut self, buffer: DmaBuffer) {
+        buffer.prepare_for_device();
         if let Err(error) = self.submit_rx(buffer) {
             log::error!(
                 "virtio-net: cannot recycle receive buffer: {:?}",

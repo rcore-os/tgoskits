@@ -143,22 +143,13 @@ impl RxQueue {
         Ok(submitted)
     }
 
-    /// Returns one completed packet and synchronizes its payload for the CPU.
+    /// Returns one CPU-readable packet from the driver.
     pub fn reclaim(&mut self) -> Option<RxCompletion> {
         let completion = self.queue.reclaim()?;
         self.posted = self
             .posted
             .checked_sub(1)
             .expect("RX driver reclaimed more buffers than were posted");
-        // A corrupted descriptor may report a length beyond both the queue
-        // contract and its actual allocation. Synchronize only memory the
-        // token owns, while preserving the raw length for the protocol owner
-        // to reject and recycle deterministically.
-        let sync_len = completion
-            .packet_len
-            .min(self.config.buf_size)
-            .min(completion.buffer.capacity());
-        completion.buffer.complete_for_cpu(sync_len);
         Some(completion)
     }
 
@@ -448,9 +439,14 @@ mod tests {
         }
     }
 
+    enum Received {
+        Dma(usize),
+        Copied(usize),
+    }
+
     struct ScriptedRxQueue {
         buffers: VecDeque<DmaBuffer>,
-        packet_lengths: VecDeque<usize>,
+        packets: VecDeque<Received>,
     }
 
     impl IRxQueue for ScriptedRxQueue {
@@ -474,14 +470,13 @@ mod tests {
 
         fn reclaim(&mut self) -> Option<RxCompletion> {
             let mut buffer = self.buffers.pop_front()?;
-            let packet_len = self.packet_lengths.pop_front()?;
-            if packet_len > buffer.len() {
-                return Some(RxCompletion { buffer, packet_len });
-            }
-            // A copy-based queue fills the token on the CPU, after DMA into
-            // its own staging area. The returned bytes are already CPU-owned.
-            buffer.write_with_cpu(|data| data[..packet_len].fill(0x5a));
-            Some(RxCompletion { buffer, packet_len })
+            Some(match self.packets.pop_front()? {
+                Received::Dma(length) => RxCompletion::from_dma(buffer, length),
+                Received::Copied(length) => {
+                    buffer.write_with_cpu(|data| data[..length].fill(0x5a));
+                    RxCompletion::from_cpu(buffer, length)
+                }
+            })
         }
     }
 
@@ -538,7 +533,7 @@ mod tests {
     fn rx_synchronizes_only_device_writes_and_bounds_the_reported_length() {
         let queue = ScriptedRxQueue {
             buffers: VecDeque::new(),
-            packet_lengths: VecDeque::from([257, 64]),
+            packets: VecDeque::from([Received::Dma(257), Received::Copied(64)]),
         };
         let config = queue.config();
         static DMA: TestDma = TestDma(AtomicUsize::new(0));

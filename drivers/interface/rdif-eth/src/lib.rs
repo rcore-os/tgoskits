@@ -1039,17 +1039,36 @@ pub trait IRxQueue: Send + 'static {
 
     /// Reclaim the next completed receive buffer.
     ///
-    /// Returns the original token and the received byte count.
+    /// Return a CPU-readable token. Only the driver knows whether DMA
+    /// targeted the token itself or a separate staging buffer. Use
+    /// [`RxCompletion::from_dma`] before exposing device-written bytes and
+    /// [`RxCompletion::from_cpu`] after copying or modifying them on the CPU.
     fn reclaim(&mut self) -> Option<RxCompletion>;
 }
 
-/// One completed receive buffer returned by a hardware queue.
+/// A completed receive buffer whose bytes are already owned by the CPU.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct RxCompletion {
     /// Original buffer token submitted to the queue.
     pub buffer: DmaBuffer,
     /// Number of received bytes at the beginning of `buffer`.
     pub packet_len: usize,
+}
+
+impl RxCompletion {
+    /// Synchronize the device-written prefix exactly once. Preserve the raw
+    /// reported length so the protocol owner can reject malformed frames.
+    pub fn from_dma(buffer: DmaBuffer, packet_len: usize) -> Self {
+        buffer.complete_for_cpu(packet_len.min(buffer.len()));
+        Self { buffer, packet_len }
+    }
+
+    /// The queue already owns CPU-visible data, including any edits it made.
+    /// Invalidating this range again could discard dirty cache lines.
+    pub fn from_cpu(buffer: DmaBuffer, packet_len: usize) -> Self {
+        Self { buffer, packet_len }
+    }
 }
 
 #[cfg(test)]
