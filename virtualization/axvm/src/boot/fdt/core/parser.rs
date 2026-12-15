@@ -959,11 +959,9 @@ mod tests {
             .unwrap()
             .set_property(prop_u32("clocks", 1));
         let error = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("disabled provider /interrupt-controller@1000")
-        );
+        let message = error.to_string();
+        assert!(message.contains("/interrupt-controller@1000-other:clocks"));
+        assert!(message.contains("provider /interrupt-controller@1000"));
     }
 
     fn prop_u32(name: &str, value: u32) -> fdt_edit::Property {

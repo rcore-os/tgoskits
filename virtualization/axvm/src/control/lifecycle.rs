@@ -96,6 +96,7 @@ impl Owner {
             services,
             architecture,
             admission: Arc::new(AtomicBool::new(false)),
+            physical_dma_possible: false,
             committed,
             decode,
             participants: BTreeMap::new(),
@@ -154,9 +155,19 @@ impl Owner {
             }
             self.wait_confirm(operation, &instances, Confirmation::Started)?;
             self.resume_participants(operation)?;
-            let run = self.run.as_ref().expect("started run");
+            let run = self.run.as_mut().expect("started run");
             run.signals
                 .set_poll_owner(instances.first().map(|instance| instance.vcpu_id))?;
+            // A mapped physical device may start bus mastering from the
+            // first guest instruction, even if a later wakeup fails.
+            run.physical_dma_possible = self
+                .vm
+                .resources
+                .planned_devices()
+                .graph()
+                .host_mappings()
+                .next()
+                .is_some();
             run.admission.store(true, Ordering::Release);
             for member in run.participants.values() {
                 run.signals
@@ -269,7 +280,24 @@ impl Owner {
         result
     }
 
-    pub(super) fn stop_run(&mut self, operation: OperationId) -> AxVmResult {
+    pub(super) fn require_dma_quiescence(&self, operation: &'static str) -> AxVmResult {
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.physical_dma_possible)
+        {
+            return Err(AxVmError::unsupported(
+                operation,
+                "passthrough DMA quiescence is unconfirmed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn stop_run(&mut self, operation: OperationId) -> AxVmResult {
+        // Internal stops (faults and start rollback) also retain the entire
+        // run on failure, but must freeze admission via record_failure.
+        self.require_dma_quiescence("retire VM run")?;
         self.last_stop_reason
             .get_or_insert(crate::StopReason::Clean);
         self.shared.publish_run_services(None);
@@ -373,22 +401,8 @@ impl Owner {
         self.vm.resources.stage2_remap.clear_stopped()?;
         let resources = &self.vm.resources;
         if resources.boot_leases.iter().any(|lease| lease.exclusive()) {
-            // A physical assignment may still be bus mastering after vCPU
-            // exit. Keep its run and owner until the platform proves idle.
-            if resources
-                .planned_devices()
-                .graph()
-                .host_mappings()
-                .next()
-                .is_some()
-            {
-                return Err(AxVmError::unsupported(
-                    "return exclusive guest RAM",
-                    "passthrough DMA quiescence is unconfirmed",
-                ));
-            }
             for lease in &resources.boot_leases {
-                // SAFETY: the actual graph has no assigned hardware. All
+                // SAFETY: no physical device was exposed to the guest. All
                 // vCPUs and software devices retired, the old root was
                 // invalidated on every execution CPU and is now empty.
                 // The host owner drains coherent lines before reopening WB.

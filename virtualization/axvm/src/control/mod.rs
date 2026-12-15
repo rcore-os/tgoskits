@@ -64,6 +64,9 @@ struct RunState {
     services: Arc<RunServices>,
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
     admission: Arc<AtomicBool>,
+    // Sticky across pause, failed updates and vCPU exit. None of those
+    // transitions proves a device stopped using guest physical memory.
+    physical_dma_possible: bool,
     /// Sole source of RAM grants and the published translation revision.
     committed: CommittedRam,
     decode: Arc<DecodeMemory>,
@@ -269,6 +272,17 @@ pub(crate) fn run(
 
 impl Owner {
     fn command(&mut self, command: Command, exit: &ControlExit) -> bool {
+        // Reject administrative requests before changing the published state,
+        // stop reason or admission. A guest reset must not be acknowledged
+        // as stopped unless this generation can actually be retired.
+        if matches!(
+            command,
+            Command::Stop(..) | Command::Reset(_) | Command::Destroy(_)
+        ) && let Err(error) = self.require_dma_quiescence("retire VM run")
+        {
+            command.reject(error);
+            return false;
+        }
         let operation = command.id();
         self.current_operation = Some(operation);
         self.publish();
@@ -323,6 +337,8 @@ impl Owner {
                     || self.run.as_ref().is_none_or(|current| current.id != run)
                 {
                     completion.finish(Err(AxVmError::OperationCancelled { operation }));
+                } else if let Err(error) = self.require_dma_quiescence("reset guest") {
+                    completion.finish(Err(error));
                 } else {
                     // A reset guest must leave before stop can join it. Reply
                     // only after this FIFO command validates the original run.

@@ -31,6 +31,8 @@ Buddy 只回收已确认退休的页；通过持有真实 owner 排除 Guest 对
 | 发布与退休 | 在所有相关 vCPU 确认与旧翻译失效后一次发布新 root、revision 与 owner 集合，退休旧根、DecodeMemory 和 leases 后按同一运行状态恢复准入。 |
 | 不确定失败 | 保留可能仍活动的新旧根、访问元数据和租约，关闭准入，记录错误；后续 stop/reset/destroy 重试真实退休，不先清 registry，不以 Drop 或 warn 代替证明。 |
 
+运行前以最终设备图为准。只要客户机曾获准访问物理映射，就不能从暂停、vCPU 退出或清空页表推断设备已停止 DMA。当前物理映射没有逐设备停机证明，因此共享和独占 RAM 均拒绝撤销。管理端的停机、重置和销毁请求在改变运行状态前返回错误。客户机异常退出时关闭准入并保留本次运行的资源。尚未开放执行的启动失败仍可回滚。
+
 BAR/MemorySpace trap 的发起 vCPU 已退出硬件后交出意图并挂起该 exit；不持锁同步请求暂停自己。其他参与者完成切根后，结果经现有 command/event 边界返回，再提交 guest 可见 PCI 状态或保留旧状态。复位、关闭解码、离组和 teardown 使用同一协议。`Stage2AddressSpace` 隶属 VM control/resources；低层 `axaddrspace` 和 NPT 算法不另承接设备业务或维护平行状态。先复用完整根方案，增量优化不得绕开证明。
 
 ### BAR 写入的完成顺序

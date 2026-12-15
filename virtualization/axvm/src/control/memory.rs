@@ -206,13 +206,8 @@ impl Owner {
         // and backing owner. Physical DMA can keep using those addresses while
         // the CPU owners install the new root. Revocation still needs a driver
         // or IOMMU quiescence capability; CPU stop is not evidence of DMA stop.
-        if matches!(&update, MemoryUpdate::Unmap(_))
-            && !self.vm.config().pass_through_devices().is_empty()
-        {
-            return Err(AxVmError::unsupported(
-                "update guest memory",
-                "assigned host devices do not provide DMA quiescence",
-            ));
+        if matches!(&update, MemoryUpdate::Unmap(_)) {
+            self.require_dma_quiescence("update guest memory")?;
         }
         let bars = self.vm.resources.stage2_remap.freeze()?;
         let prepared = self.prepare_memory_update(Some(&update), expected, &bars)?;
