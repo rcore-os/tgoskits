@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 
-use ax_display::PixelFormat;
+use ax_display::{DisplayError, PixelFormat};
 use ax_graphics::SharedFramebuffer;
 use ax_runtime::hal::cpu::user::user_copy;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
@@ -85,8 +85,12 @@ struct FixScreenInfo {
 async fn refresh_task() {
     let delay = core::time::Duration::from_secs_f32(1. / 60.);
     loop {
-        if let Err(error) = ax_display::framebuffer_flush() {
-            warn!("Failed to refresh framebuffer: {error}");
+        match ax_display::framebuffer_flush() {
+            Ok(()) => {}
+            // A modeset can own the pipeline. Recheck the active image on
+            // the next tick instead of resubmitting a stale boot image.
+            Err(DisplayError::Busy) => debug!("Deferring boot framebuffer refresh: display busy"),
+            Err(error) => warn!("Failed to refresh framebuffer: {error}"),
         }
         crate::task::future::sleep(delay).await;
     }
