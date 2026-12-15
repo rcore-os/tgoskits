@@ -3,7 +3,7 @@
 //! Linux DRM type definitions. Source headers:
 //! `include/drm/drm_mode_config.h`
 
-use core::mem::{align_of, size_of};
+use core::mem::size_of;
 
 use drm_kapi::{
     idr::Idr,
