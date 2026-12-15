@@ -3,7 +3,8 @@
 use alloc::sync::Arc;
 use core::alloc::Layout;
 
-use dma_api::{CoherentArray, DeviceDma, DmaError};
+use ax_memory_addr::PAGE_SIZE_4K;
+use dma_api::{DeviceDma, DmaError};
 
 use super::{
     error::{IonError, IonResult},
@@ -49,37 +50,20 @@ impl IonHeapManager {
             return Err(IonError::InvalidArg);
         }
 
-        let dma = match heap_type {
-            IonHeapType::System => {
-                // 系统堆使用普通的 DMA 内存
-                self.alloc_dma_buffer(size, align)?
-            }
-            IonHeapType::DmaCoherent => {
-                // DMA coherent 堆
-                self.alloc_dma_buffer(size, align)?
-            }
-            IonHeapType::Carveout => {
-                // Carveout 堆暂时不支持，使用 DMA 内存代替
-                warn!("Carveout heap not implemented, using DMA heap instead");
-                self.alloc_dma_buffer(size, align)?
-            }
-        };
-
-        let buffer = Arc::new(IonBuffer::new(dma, size));
-        debug!("Allocated Ion buffer with handle: {:?}", buffer.handle);
-
-        Ok(buffer)
-    }
-
-    /// 分配 DMA 内存
-    fn alloc_dma_buffer(&self, size: usize, align: usize) -> IonResult<CoherentArray<u8>> {
-        Layout::from_size_align(size, align).map_err(|_| IonError::InvalidArg)?;
-        self.dma
-            .coherent_array_zero_with_align(size, align)
+        // All exposed heap IDs currently use coherent DMA. User mappings
+        // include the final page, so zero its padding as part of the allocation.
+        let mapped_len = size
+            .checked_next_multiple_of(PAGE_SIZE_4K)
+            .ok_or(IonError::InvalidArg)?;
+        Layout::from_size_align(mapped_len, align).map_err(|_| IonError::InvalidArg)?;
+        let dma = self
+            .dma
+            .coherent_array_zero_with_align(mapped_len, align.max(PAGE_SIZE_4K))
             .map_err(|err| match err {
                 DmaError::LayoutError(_) => IonError::InvalidArg,
                 _ => IonError::NoMemory,
-            })
+            })?;
+        Ok(Arc::new(IonBuffer::new(dma, size)))
     }
 }
 
