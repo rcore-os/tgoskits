@@ -60,6 +60,7 @@ use crate::compat::drm::backend::output::OutputObjects;
 struct Scene {
     pipe: UnsafeCell<OutputObjects>,
     connector: UnsafeCell<DrmConnector>,
+    idle_connector: UnsafeCell<DrmConnector>,
     submissions: UnsafeCell<Vec<bool>>,
     dev: Box<UnsafeCell<DrmDevice>>,
     _driver: Box<DrmDriver>,
@@ -141,6 +142,7 @@ impl Scene {
             let mut scene = Box::new(Self {
                 pipe: UnsafeCell::new(OutputObjects::new()),
                 connector: UnsafeCell::new(core::mem::zeroed()),
+                idle_connector: UnsafeCell::new(core::mem::zeroed()),
                 submissions: UnsafeCell::new(Vec::new()),
                 dev,
                 _driver: driver,
@@ -170,15 +172,19 @@ impl Scene {
                 Some(drm_atomic_helper_connector_destroy_state);
             scene._connector_funcs.destroy = Some(drm_connector_cleanup);
             let connector = scene.connector.get();
-            assert_eq!(
-                drm_connector_init(
-                    dev,
-                    connector,
-                    &*scene._connector_funcs,
-                    DRM_MODE_CONNECTOR_VIRTUAL as i32
-                ),
-                0
-            );
+            // Only the second output participates. A transaction may have
+            // empty slots even when the device has multiple connectors.
+            for output in [scene.idle_connector.get(), connector] {
+                assert_eq!(
+                    drm_connector_init(
+                        dev,
+                        output,
+                        &*scene._connector_funcs,
+                        DRM_MODE_CONNECTOR_VIRTUAL as i32
+                    ),
+                    0
+                );
+            }
             scene._connector_helpers.best_encoder = Some(best_encoder);
             (*connector).helper_private = ptr::addr_of_mut!(*scene._connector_helpers).cast();
             let pipe = scene.pipe.get();
