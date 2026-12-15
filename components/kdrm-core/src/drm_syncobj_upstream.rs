@@ -262,6 +262,25 @@ struct EventWaiter {
     fence: Option<FenceRef>,
 }
 
+impl SyncobjState {
+    // Bind every reached point while publishing the new fence. A concurrent
+    // reset must not change which submission a pending notification observes.
+    fn take_ready(&mut self) -> Option<Box<EventWaiter>> {
+        let mut ready = None;
+        let mut link = &mut self.pending_eventfds;
+        while let Some(mut waiter) = link.take() {
+            if waiter.bind(self.fence.clone()) {
+                *link = waiter.next.take();
+                waiter.next = ready;
+                ready = Some(waiter);
+            } else {
+                link = &mut link.insert(waiter).next;
+            }
+        }
+        ready
+    }
+}
+
 impl Drop for SyncobjState {
     fn drop(&mut self) {
         // A user-controlled number of pending notifications must not recurse.
@@ -533,15 +552,23 @@ impl DrmSyncobj {
     }
 
     fn replace_fence(&self, fence: Option<FenceRef>) {
-        let retired = {
+        let (retired, ready) = {
             let mut state = self.state.lock();
-            core::mem::replace(&mut state.fence, fence)
+            let retired = core::mem::replace(&mut state.fence, fence);
+            (retired, state.take_ready())
         };
-        // SAFETY: `self.wait` is initialized in `new()` and lives for the entire lifetime of `self`.
-        // wake_up_all acquires the wait-queue's internal spinlock.
-        unsafe { wake_up_all(self.wait.get()) };
+        self.notify(ready);
         drop(retired);
-        self.notify_pending_eventfds();
+    }
+
+    fn notify(&self, mut ready: Option<Box<EventWaiter>>) {
+        // SAFETY: The queue remains initialized for the object's lifetime.
+        unsafe { wake_up_all(self.wait.get()) };
+        // Notifications can immediately reenter the object. Run them unlocked.
+        while let Some(mut waiter) = ready {
+            ready = waiter.next.take();
+            waiter.schedule();
+        }
     }
 
     fn point_available(&self, point: u64) -> bool {
@@ -590,37 +617,12 @@ impl DrmSyncobj {
 
     fn register_eventfd(&self, mut waiter: Box<EventWaiter>) {
         let mut state = self.state.lock();
-        if let Some(ready) = eventfd_point(state.fence.clone(), waiter.point) {
+        if waiter.bind(state.fence.clone()) {
             drop(state);
-            waiter.schedule(ready);
+            waiter.schedule();
         } else {
             waiter.next = state.pending_eventfds.take();
             state.pending_eventfds = Some(waiter);
-        }
-    }
-
-    fn take_ready_eventfd(&self) -> Option<(Box<EventWaiter>, EventfdReady)> {
-        let mut state = self.state.lock();
-        let SyncobjState {
-            fence,
-            pending_eventfds,
-        } = &mut *state;
-        let mut link = pending_eventfds;
-        loop {
-            let point = link.as_ref()?.point;
-            if let Some(ready) = eventfd_point(fence.clone(), point) {
-                let mut waiter = link.take()?;
-                *link = waiter.next.take();
-                return Some((waiter, ready));
-            }
-            link = &mut link.as_mut()?.next;
-        }
-    }
-
-    fn notify_pending_eventfds(&self) {
-        // Signaling can wake a caller that immediately reenters the syncobj.
-        while let Some((waiter, ready)) = self.take_ready_eventfd() {
-            waiter.schedule(ready);
         }
     }
 
@@ -628,7 +630,7 @@ impl DrmSyncobj {
         if chain.is_null() || fence.is_null() {
             return -EINVAL;
         }
-        let retired = {
+        let (retired, ready) = {
             let mut state = self.state.lock();
             let previous = state.fence.as_ref().map(|old| old.0);
             // SAFETY: `chain` is non-null and allocated for `DmaFenceChain`; `fence` is checked non-null and valid;
@@ -638,12 +640,11 @@ impl DrmSyncobj {
             }
             // SAFETY: `chain` was initialized as a valid `DmaFenceChain` by `init_chain`.
             let base = unsafe { ptr::addr_of_mut!((*chain).base) };
-            state.fence.replace(FenceRef(base))
+            let retired = state.fence.replace(FenceRef(base));
+            (retired, state.take_ready())
         };
-        // SAFETY: `self.wait` is initialized and valid for the lifetime of `self`; wake_up_all acquires the internal spinlock.
-        unsafe { wake_up_all(self.wait.get()) };
+        self.notify(ready);
         drop(retired);
-        self.notify_pending_eventfds();
         0
     }
 }
@@ -689,15 +690,23 @@ impl EventWaiter {
         .map_err(|_| -ENOMEM)
     }
 
-    fn schedule(mut self: Box<Self>, ready: EventfdReady) {
-        let EventfdReady::Fence(fence) = ready else {
+    fn bind(&mut self, head: Option<FenceRef>) -> bool {
+        match eventfd_point(head, self.point) {
+            None => return false,
+            Some(EventfdReady::AlreadySignaled) => {}
+            Some(EventfdReady::Fence(fence)) => self.fence = Some(fence),
+        }
+        true
+    }
+
+    fn schedule(self: Box<Self>) {
+        let Some(fence) = self.fence.as_ref() else {
             return self.target.signal();
         };
         if self.available {
             return self.target.signal();
         }
         let raw = fence.0;
-        self.fence = Some(fence);
         let completion = Box::into_raw(self);
         // SAFETY: The box retains the fence and has an unlinked callback as
         // its first field. Success transfers sole ownership to the callback.
