@@ -937,7 +937,6 @@ unsafe fn validate_encoder_possible_crtcs(encoder: *mut DrmEncoder) {
             || ((*encoder).possible_crtcs & !crtc_mask) != 0
         {
             log::warn!(
-                (*encoder).dev,
                 "Bogus possible_crtcs: [ENCODER:{}] possible_crtcs=0x{:x} (full crtc mask=0x{:x})",
                 (*encoder).base.id,
                 (*encoder).possible_crtcs,

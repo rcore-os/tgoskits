@@ -263,16 +263,7 @@ pub unsafe extern "C" fn drm_mode_addfb_ioctl(
 }
 
 // upstream: drm_framebuffer.c framebuffer_check()
-/// # Safety
-///
-/// `dev`, `info`, and `r` must be valid, live pointers.
-unsafe fn framebuffer_check(
-    dev: *mut DrmDevice,
-    info_ref: &DrmFormatInfo,
-    r: *const DrmModeFbCmd2,
-) -> i32 {
-    // SAFETY: `r` points to valid, caller-owned `DrmModeFbCmd2`.
-    let r = unsafe { &*r };
+fn framebuffer_check(info: &DrmFormatInfo, r: &DrmModeFbCmd2) -> i32 {
     if r.width == 0 {
         log::debug!("bad framebuffer width {}", r.width);
         return -EINVAL;
@@ -283,10 +274,10 @@ unsafe fn framebuffer_check(
         return -EINVAL;
     }
 
-    for (i, block) in info_ref.planes.iter().enumerate() {
-        let (width, height) = info_ref.plane_size(r.width, r.height, i);
+    for (i, block) in info.planes.iter().enumerate() {
+        let (width, height) = info.plane_size(r.width, r.height, i);
         let block_size = block.bytes;
-        let min_pitch = info_ref.min_pitch(i, width);
+        let min_pitch = info.min_pitch(i, width);
 
         if block_size == 0 && r.modifier[i] == DRM_FORMAT_MOD_LINEAR {
             log::debug!("Format requires non-linear modifier for plane {}", i);
@@ -335,7 +326,7 @@ unsafe fn framebuffer_check(
         }
     }
 
-    for i in info_ref.plane_count()..4 {
+    for i in info.plane_count()..4 {
         if r.modifier[i] != 0 {
             log::debug!("non-zero modifier for unused plane {}", i);
             return -EINVAL;
@@ -421,8 +412,7 @@ pub unsafe extern "C" fn drm_internal_framebuffer_create(
         return err_ptr(-EINVAL);
     };
 
-    // SAFETY: Validate framebuffer dimensions, pitches, and modifiers against format info.
-    let ret = unsafe { framebuffer_check(dev, info, r) };
+    let ret = framebuffer_check(info, rr);
     if ret != 0 {
         return err_ptr(ret);
     }

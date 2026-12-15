@@ -4936,6 +4936,7 @@ dependencies = [
  "dma-api",
  "drm-kapi",
  "linux-drm-uapi",
+ "log",
  "spin",
 ]
 

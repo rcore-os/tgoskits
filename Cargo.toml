@@ -361,7 +361,6 @@ mbarrier = "0.1"
 cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
 lock_api = { version = "0.4", default-features = false }
 spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "once", "lazy"] }
-printf-compat = { version = "0.4", default-features = false }
 spinning_top = { version = "0.3", default-features = false }
 log = "0.4"
 loom = "0.7.2"
