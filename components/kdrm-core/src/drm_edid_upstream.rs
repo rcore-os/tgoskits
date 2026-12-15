@@ -5036,19 +5036,6 @@ fn drm_valid_cea_vic(vic: u8) -> bool {
     cea_mode_for_vic(vic).is_some()
 }
 
-// upstream: drm_edid.c drm_get_cea_aspect_ratio()
-fn drm_get_cea_aspect_ratio(video_code: u8) -> HdmiPictureAspect {
-    match cea_mode_for_vic(video_code) {
-        Some(mode) => mode.picture_aspect_ratio,
-        None => HDMI_PICTURE_ASPECT_NONE,
-    }
-}
-
-// upstream: drm_edid.c drm_get_hdmi_aspect_ratio()
-fn drm_get_hdmi_aspect_ratio(video_code: u8) -> HdmiPictureAspect {
-    EDID_4K_MODES[video_code as usize].picture_aspect_ratio
-}
-
 /// Compute the alternate clock for an HDMI mode.
 ///
 /// # Safety
