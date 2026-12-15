@@ -23,9 +23,8 @@ use core::{
 use drm_kapi::{
     assert::warn_on,
     config::{EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
-    list::{init_list_head, list_add_tail, list_del},
+    list::{list_add_tail, list_del},
     memory::{kfree, kmalloc},
-    mutex::{mutex_destroy, mutex_init},
     types::ListHead,
 };
 
@@ -43,7 +42,7 @@ use crate::{
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, drm_mode_object_add, drm_mode_object_find,
-        drm_mode_object_unregister, mutex_lock, mutex_unlock,
+        drm_mode_object_unregister,
     },
     drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock},
     uapi_drm_consts::DRM_MODE_OBJECT_ENCODER,
@@ -264,7 +263,6 @@ unsafe fn __drm_encoder_init(
     // - `drm_mode_object_add` registers `(*encoder).base` in the registry of `dev`.
     // - `(*encoder).name` is allocated via `kstrdup_c` or `kasprintf_name_id`; on allocation failure,
     //   `drm_mode_object_unregister` cleans up the registered mode object before returning `-ENOMEM`.
-    // - `mutex_init` initializes `bridge_chain_mutex` in-place on `encoder`.
     // - `list_add_tail` inserts `(*encoder).head` into `(*dev).mode_config.encoder_list`.
     unsafe {
         let mut ret: i32;
@@ -301,8 +299,6 @@ unsafe fn __drm_encoder_init(
             return ret;
         }
 
-        init_list_head(core::ptr::addr_of_mut!((*encoder).bridge_chain));
-        mutex_init(core::ptr::addr_of_mut!((*encoder).bridge_chain_mutex));
         list_add_tail(
             core::ptr::addr_of_mut!((*encoder).head),
             core::ptr::addr_of_mut!((*dev).mode_config.encoder_list),
@@ -350,11 +346,9 @@ pub unsafe extern "C" fn drm_encoder_init(
 pub unsafe extern "C" fn drm_encoder_cleanup(encoder: *mut DrmEncoder) {
     // SAFETY:
     // - `encoder` points to a live `DrmEncoder` and `(*encoder).dev` points to the owning `DrmDevice`.
-    // - `mutex_lock` / `mutex_unlock` synchronize checking `(*encoder).bridge_chain`.
     // - `drm_mode_object_unregister` removes the mode object ID from the device registry.
     // - `kfree((*encoder).name)` frees the duplicated name string allocated during initialization.
     // - `list_del` unlinks `(*encoder).head` from `mode_config.encoder_list`.
-    // - `mutex_destroy` tears down `bridge_chain_mutex`.
     // - `write_bytes` zeroes the entire `DrmEncoder` storage to prevent stale reuse.
     unsafe {
         let dev = (*encoder).dev;
@@ -363,21 +357,11 @@ pub unsafe extern "C" fn drm_encoder_cleanup(encoder: *mut DrmEncoder) {
         // remove the drm_encoder at runtime we would have to decrement all
         // the indices on the drm_encoder after us in the encoder_list.
 
-        mutex_lock(core::ptr::addr_of_mut!((*encoder).bridge_chain_mutex));
-        let bridge_chain_empty = drm_kapi::list::list_empty(&(*encoder).bridge_chain);
-        mutex_unlock(core::ptr::addr_of_mut!((*encoder).bridge_chain_mutex));
-        assert!(
-            bridge_chain_empty,
-            "unsupported bridge chain reached encoder cleanup"
-        );
-
         drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*encoder).base));
 
         kfree((*encoder).name);
         list_del(core::ptr::addr_of_mut!((*encoder).head));
         (*dev).mode_config.num_encoder -= 1;
-
-        mutex_destroy(&mut (*encoder).bridge_chain_mutex);
 
         core::ptr::write_bytes(encoder.cast::<u8>(), 0, size_of::<DrmEncoder>());
     }
@@ -614,7 +598,6 @@ mod tests {
             destroy: Some(noop_destroy),
             late_register: None,
             early_unregister: None,
-            debugfs_init: None,
         }
     }
 

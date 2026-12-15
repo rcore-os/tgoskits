@@ -140,7 +140,6 @@ static ENCODER_FUNCS: DrmEncoderFuncs = DrmEncoderFuncs {
     destroy: Some(kdrm_core::drm_encoder_upstream::drm_encoder_cleanup),
     late_register: None,
     early_unregister: None,
-    debugfs_init: None,
 };
 
 static CRTC_HELPER_FUNCS: DrmCrtcHelperFuncs = DrmCrtcHelperFuncs {

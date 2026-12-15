@@ -559,13 +559,6 @@ unsafe fn mode_fixup(state: *mut DrmAtomicCommit) -> i32 {
             (*encoder).helper_private
         } as *const DrmEncoderHelperFuncs;
 
-        // Bridges are outside this component's supported scope. Reject a
-        // non-empty chain instead of silently skipping its atomic check.
-        // SAFETY: `encoder` is non-null; reading its `bridge_chain` list head to verify it is empty.
-        if !unsafe { drm_kapi::list::list_empty(&(*encoder).bridge_chain) } {
-            return -EOPNOTSUPP;
-        }
-
         if !funcs.is_null()
             && unsafe {
                 // SAFETY: `funcs` is non-null, as checked in the enclosing condition, so reading the `atomic_check` callback slot is valid.
@@ -678,11 +671,6 @@ unsafe fn mode_valid_path(
         return ret;
     }
 
-    // SAFETY: `encoder` was verified non-null above; reading its `bridge_chain` list head to verify it is empty.
-    if !encoder.is_null() && !unsafe { drm_kapi::list::list_empty(&(*encoder).bridge_chain) } {
-        return crate::drm_modes_types::MODE_ERROR;
-    }
-
     ret = unsafe {
         // SAFETY: `crtc` is null or a live `DrmCrtc`, and `mode` is the same live mode validated above.
         crate::drm_probe_helper_upstream::drm_crtc_mode_valid(crtc, mode)
@@ -769,7 +757,7 @@ unsafe fn drm_atomic_check_valid_clones(state: *mut DrmAtomicCommit, crtc: *mut 
 /// - `state` must point to an initialized, live `DrmAtomicCommit` containing valid CRTC and connector state arrays.
 /// - If `dev` is non-null, it must point to the `DrmDevice` associated with `state` (otherwise `state.dev` is used).
 /// - Caller must hold DRM modeset locks (via `DrmModesetAcquireCtx`) for all CRTCs and connectors referenced in `state`.
-/// - All encoder and bridge callback tables (`helper_private`) referenced by active connectors must remain valid.
+/// - All encoder callback tables (`helper_private`) referenced by active connectors must remain valid.
 /// - Returns 0 on success, or a negative errno if routing, cloning, or mode validity checks fail.
 pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
     dev: *mut DrmDevice,
@@ -924,32 +912,6 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
             let funcs = (*connector).helper_private as *const DrmConnectorHelperFuncs;
             if !funcs.is_null() && (*funcs).atomic_check.is_some() {
                 ret = ((*funcs).atomic_check.unwrap())(connector, state);
-                if ret != 0 {
-                    return ret;
-                }
-            }
-        }
-
-        for i in 0..num_connectors_after {
-            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
-            let old_conn_state = (*conn_entry).old_state;
-            let new_conn_state = (*conn_entry).new_state;
-
-            if !old_conn_state.is_null() && !(*old_conn_state).best_encoder.is_null() {
-                ret = crate::drm_atomic_upstream::drm_atomic_add_encoder_bridges(
-                    state,
-                    (*old_conn_state).best_encoder,
-                );
-                if ret != 0 {
-                    return ret;
-                }
-            }
-
-            if !new_conn_state.is_null() && !(*new_conn_state).best_encoder.is_null() {
-                ret = crate::drm_atomic_upstream::drm_atomic_add_encoder_bridges(
-                    state,
-                    (*new_conn_state).best_encoder,
-                );
                 if ret != 0 {
                     return ret;
                 }
@@ -1274,19 +1236,19 @@ unsafe fn crtc_needs_disable(old_state: *mut DrmCrtcState, new_state: *mut DrmCr
     }
 }
 
-// upstream: drm_atomic_helper.c drm_atomic_helper_commit_encoder_bridge_disable()
+// upstream: drm_atomic_helper.c drm_atomic_helper_commit_encoder_disable()
 #[unsafe(no_mangle)]
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` with valid connector arrays and routing tables.
-/// - Caller must be in the modeset disable phase of commit tail, holding modeset locks for all affected encoders and bridges.
-/// - Encoder and bridge function tables (`helper_private`) must remain live during callback invocations.
-/// - Traverses connectors whose CRTC or connection was disabled and executes bridge and encoder disable hooks.
-pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_bridge_disable(
+/// - Caller must be in the modeset disable phase of commit tail, holding modeset locks for all affected encoders.
+/// - Encoder function tables (`helper_private`) must remain live during callback invocations.
+/// - Traverses connectors whose CRTC or connection was disabled and executes encoder disable hooks.
+pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_disable(
     _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
     // SAFETY: `state.connectors` contains `num_connector` valid old connector state entries.
-    // Invoking `disable` and DPMS callbacks on detached encoders and bridges is serialized under modeset locks.
+    // Invoking `disable` and DPMS callbacks on detached encoders is serialized under modeset locks.
     unsafe {
         let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
@@ -1407,10 +1369,10 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_disable(
 /// `dev` and `state` must point to live, initialized DRM device and atomic commit structures.
 /// The caller must hold modeset locks and retain object callback tables.
 unsafe fn disable_outputs(dev: *mut DrmDevice, state: *mut DrmAtomicCommit) {
-    // SAFETY: Orchestrating modeset disables calls `commit_encoder_bridge_disable` then `commit_crtc_disable`
+    // SAFETY: Orchestrating modeset disables calls `commit_encoder_disable` then `commit_crtc_disable`
     // on valid state structures under caller-held modeset locks.
     unsafe {
-        drm_atomic_helper_commit_encoder_bridge_disable(dev, state);
+        drm_atomic_helper_commit_encoder_disable(dev, state);
         drm_atomic_helper_commit_crtc_disable(dev, state);
     }
 }
@@ -1429,7 +1391,10 @@ pub unsafe extern "C" fn drm_atomic_helper_update_legacy_modeset_state(
     // and connector routing fields is serialized by the caller holding `dev.mode_config.mutex`.
     unsafe {
         // Detach all previous routes before assigning encoders to new ones.
-        let outputs = (*state).connectors.iter().filter(|slot| !slot.ptr.is_null());
+        let outputs = (*state)
+            .connectors
+            .iter()
+            .filter(|slot| !slot.ptr.is_null());
         for conn_entry in outputs.clone() {
             let connector = conn_entry.ptr;
             let old_conn_state = conn_entry.old_state;
@@ -1580,8 +1545,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_set_mode(
             } else if !funcs.is_null() && (*funcs).mode_set.is_some() {
                 ((*funcs).mode_set.unwrap())(encoder, mode, adjusted_mode);
             }
-
-            // Bridge mode programming is excluded; validation rejects any chain.
         }
     }
 }
@@ -1591,7 +1554,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_set_mode(
 /// # Safety
 /// - `dev` and `state` must point to valid, live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - Caller must hold modeset locks for all objects undergoing a modeset disable transition.
-/// - Sequentially executes `drm_atomic_helper_commit_encoder_bridge_disable` followed by `drm_atomic_helper_commit_crtc_disable`.
+/// - Sequentially executes `drm_atomic_helper_commit_encoder_disable` followed by `drm_atomic_helper_commit_crtc_disable`.
 pub unsafe extern "C" fn drm_atomic_helper_commit_modeset_disables(
     dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
@@ -1681,18 +1644,18 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_enable(
     }
 }
 
-// upstream: drm_atomic_helper.c drm_atomic_helper_commit_encoder_bridge_enable()
+// upstream: drm_atomic_helper.c drm_atomic_helper_commit_encoder_enable()
 #[unsafe(no_mangle)]
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` with valid connector and encoder routing.
 /// - Caller must hold modeset locks covering the active output pipelines.
-/// - Invokes bridge `enable`/`pre_enable` and encoder `atomic_enable`/`enable` hooks; callback tables must remain valid.
-pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_bridge_enable(
+/// - Invokes encoder `atomic_enable`/`enable` hooks; callback tables must remain valid.
+pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_enable(
     _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
     // SAFETY: `state.connectors` contains `num_connector` valid entries. Invoking `enable`/`pre_enable`
-    // hooks on active encoders and bridge chains is serialized under modeset locks.
+    // hooks on active encoders is serialized under modeset locks.
     // for active outputs in display pipeline order under commit synchronization.
     unsafe {
         let num_connectors = (*state).connectors.len();
@@ -1722,8 +1685,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_bridge_enable(
                     ((*funcs).commit.unwrap())(encoder);
                 }
             }
-
-            // Bridge enable is excluded; see atomic modeset validation.
         }
     }
 }
@@ -1733,17 +1694,17 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_bridge_enable(
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` structures.
 /// - Caller must hold modeset locks for all pipelines being enabled.
-/// - Coordinates hardware programming order: `commit_crtc_set_mode` -> `commit_crtc_enable` -> `commit_encoder_bridge_enable` -> `commit_writebacks`.
+/// - Coordinates hardware programming order: `commit_crtc_set_mode` -> `commit_crtc_enable` -> `commit_encoder_enable` -> `commit_writebacks`.
 pub unsafe extern "C" fn drm_atomic_helper_commit_modeset_enables(
     dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) {
     // SAFETY: Coordinating modeset enables sequentially executes `commit_crtc_set_mode`, `commit_crtc_enable`,
-    // `commit_encoder_bridge_enable`, and `commit_writebacks` on live state under caller-held modeset locks.
+    // `commit_encoder_enable`, and `commit_writebacks` on live state under caller-held modeset locks.
     // and vblank timestamping updates under commit synchronization.
     unsafe {
         drm_atomic_helper_commit_crtc_enable(dev, state);
-        drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
+        drm_atomic_helper_commit_encoder_enable(dev, state);
         drm_atomic_helper_commit_writebacks(dev, state);
     }
 }
@@ -4234,28 +4195,6 @@ mod pre_swap_tests {
             drm_crtc_commit_put(new_state.commit);
             drm_crtc_commit_put(state.fake_commit);
         }
-    }
-
-    #[test]
-    fn mode_valid_path_accepts_an_initialized_empty_bridge_chain() {
-        // SAFETY: DrmConnector mock initialized with all-zeroes pattern for unit test.
-        let mut connector: DrmConnector = unsafe { zeroed() };
-        // SAFETY: DrmEncoder mock initialized with all-zeroes pattern for unit test.
-        let mut encoder: DrmEncoder = unsafe { zeroed() };
-        // SAFETY: DrmCrtc mock initialized with all-zeroes pattern for unit test.
-        let mut crtc: DrmCrtc = unsafe { zeroed() };
-        // SAFETY: DrmDisplayMode mock initialized with all-zeroes pattern for unit test.
-        let mode: DrmDisplayMode = unsafe { zeroed() };
-        // SAFETY: `encoder.bridge_chain` is a valid mutable list head being initialized.
-        unsafe {
-            drm_kapi::list::init_list_head(core::ptr::addr_of_mut!(encoder.bridge_chain));
-        }
-
-        assert_eq!(
-            // SAFETY: Stack-allocated mock connector, encoder, CRTC, and mode are valid throughout the call.
-            unsafe { mode_valid_path(&mut connector, &mut encoder, &mut crtc, &mode) },
-            crate::drm_modes_types::MODE_OK
-        );
     }
 
     #[test]

@@ -146,11 +146,6 @@ unsafe fn drm_mode_validate_pipeline(
                 continue;
             }
 
-            if !drm_kapi::list::list_empty(&(*encoder).bridge_chain) {
-                *status = MODE_ERROR;
-                continue;
-            }
-
             let crtc_head = core::ptr::addr_of_mut!((*dev).mode_config.crtc_list);
             let mut crtc_link = (*crtc_head).next;
             while !core::ptr::eq(crtc_link, crtc_head) {

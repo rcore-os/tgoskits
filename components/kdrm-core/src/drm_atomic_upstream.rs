@@ -1179,27 +1179,6 @@ pub unsafe extern "C" fn drm_atomic_get_connector_state(
     connector_state
 }
 
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_add_encoder_bridges()
-/// Adds bridge states associated with `encoder` to `state`.
-///
-/// # Safety
-///
-/// If non-null, `encoder` must point to an initialized `DrmEncoder`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_add_encoder_bridges(
-    state: *mut DrmAtomicCommit,
-    encoder: *mut DrmEncoder,
-) -> i32 {
-    if state.is_null() || encoder.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `encoder` was verified non-null above, pointing to an initialized `DrmEncoder`.
-    if !drm_kapi::list::list_empty(unsafe { &(*encoder).bridge_chain }) {
-        return -EOPNOTSUPP;
-    }
-    0
-}
-
 // upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_add_affected_connectors()
 /// Adds all connectors routed to `crtc` to the atomic commit.
 ///
