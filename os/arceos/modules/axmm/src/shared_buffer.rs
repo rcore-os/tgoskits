@@ -478,6 +478,17 @@ impl SharedBuffer {
         dma: &DeviceDma,
         direction: DmaDirection,
     ) -> Result<Box<dyn DmaSharedMappingBacking>, DmaAccessError> {
+        self.direct_attachment_with_owner(dma, direction, ())
+    }
+
+    /// Retain an exporter (including any quota or retirement guard) until
+    /// the device and pool have dropped the attachment's buffer reference.
+    pub fn direct_attachment_with_owner<T: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        dma: &DeviceDma,
+        direction: DmaDirection,
+        exporter: T,
+    ) -> Result<Box<dyn DmaSharedMappingBacking>, DmaAccessError> {
         // Asking the binding to plan this exact range makes it state its own
         // effective limits. Nothing is allocated, translated or published here.
         let (_, constraints) = dma.direct_placement(self.len)?;
@@ -504,6 +515,7 @@ impl SharedBuffer {
         }
         let attachment: Box<dyn DmaSharedMappingBacking> = Box::try_new(DirectAttachment {
             owner: Arc::clone(self),
+            _exporter: exporter,
             device: dma.clone(),
             segments,
             direction,
@@ -705,8 +717,10 @@ fn refusal_error(owner: NonCacheableAllocation, refusal: MmError) -> MmError {
 /// It owns nothing of its own: the pages stay with the owner it retains, the
 /// capability keeps the translation valid, and the immutable descriptor list
 /// records what the device may reach.
-struct DirectAttachment {
+struct DirectAttachment<T> {
+    // Field order matters. The last exporter may retire the shared buffer.
     owner: Arc<SharedBuffer>,
+    _exporter: T,
     device: DeviceDma,
     segments: Box<[DmaSegment]>,
     direction: DmaDirection,
@@ -771,7 +785,7 @@ impl SharedBuffer {
 // ordering to the caller; a barrier never stands in for maintenance and no second
 // alias is created to fake one. The gate is the single one the owner publishes,
 // and no Rust reference or slice over the bytes is created here.
-unsafe impl DmaSharedMappingBacking for DirectAttachment {
+unsafe impl<T: Send + Sync + 'static> DmaSharedMappingBacking for DirectAttachment<T> {
     fn device(&self) -> &DeviceDma {
         &self.device
     }

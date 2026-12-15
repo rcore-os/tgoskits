@@ -11,7 +11,7 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{mem::ManuallyDrop, num::NonZeroUsize, ptr::NonNull};
+use core::{num::NonZeroUsize, ptr::NonNull};
 
 use dma_api::{
     DeviceDma, DmaAccessError, DmaDirection, DmaMapping, DmaMappingBacking, DmaSharedMappingBacking,
@@ -25,21 +25,15 @@ use rdif_blit::{
 use crate::{
     backend::{RgaBackend, RgaDiag, RgaStatus, rga2::Rga2Backend, rga3::Rga3Backend},
     capabilities::CoreCapabilities,
-    legacy::LegacyFlight,
     native_blit::NativeBlit,
 };
 
 pub mod backend;
-pub mod buffer;
 pub mod capabilities;
 pub mod error;
 pub mod operation;
-pub mod selftest;
 
-mod legacy;
 mod native_blit;
-
-pub use legacy::LegacyImageOwners;
 
 /// Rockchip RGA hardware generation known by this driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,27 +94,25 @@ pub enum CoreState {
 /// One mapped RGA core: a generation-specific backend plus its lifecycle state.
 pub struct RgaCore {
     config: RgaCoreConfig,
-    backend: ManuallyDrop<Box<dyn RgaBackend>>,
+    backend: Box<dyn RgaBackend>,
     caps: CoreCapabilities,
     state: CoreState,
-    legacy: Option<LegacyFlight>,
     native: Option<NativeBlit>,
 }
 
 impl RgaCore {
-    fn new(resource: RgaCoreResource, dma: DeviceDma) -> Self {
+    fn new(resource: RgaCoreResource) -> Self {
         let backend: Box<dyn RgaBackend> = match resource.config.version {
-            RgaVersion::Rga2 => Box::new(Rga2Backend::new(resource.base, dma.clone())),
-            RgaVersion::Rga3 => Box::new(Rga3Backend::new(resource.base, dma.clone())),
+            RgaVersion::Rga2 => Box::new(Rga2Backend::new(resource.base)),
+            RgaVersion::Rga3 => Box::new(Rga3Backend::new(resource.base)),
         };
         let version = backend.read_version();
         let caps = CoreCapabilities::detect(resource.config.version, version);
         Self {
             config: resource.config,
-            backend: ManuallyDrop::new(backend),
+            backend,
             caps,
             state: CoreState::Idle,
-            legacy: None,
             native: None,
         }
     }
@@ -169,11 +161,7 @@ impl RockchipRga {
     /// If rebinding a previously used window, the caller must first prove
     /// that no DMA from the previous binding can still reach memory.
     pub unsafe fn new(resources: &[RgaCoreResource], dma: DeviceDma) -> Self {
-        let cores = resources
-            .iter()
-            .copied()
-            .map(|r| RgaCore::new(r, dma.clone()))
-            .collect();
+        let cores = resources.iter().copied().map(RgaCore::new).collect();
         Self { cores, dma }
     }
 

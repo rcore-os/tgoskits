@@ -183,8 +183,30 @@ impl DmaBufFile {
         unsafe { shmem::get_file_file(*cached as *mut LinuxKpiFile) }
     }
 
+    /// Import into the same device pool that will validate and execute the blit.
+    #[cfg(feature = "rga")]
+    pub(crate) fn map_for_blit(
+        &self,
+        device: &mut rockchip_rga::RockchipRga,
+        direction: dma_api::DmaDirection,
+    ) -> StarryResult<dma_api::DmaMapping> {
+        let backing = self
+            .alloc
+            .buffer
+            .direct_attachment_with_owner(device.dma(), direction, self.alloc.clone())
+            .map_err(|_| StarryError::InvalidInput)?;
+        // SAFETY: ax-mm derived the segments and cache policy for this exact
+        // device. All attachments use the same buffer's access gate and
+        // the exporter is retained even if the job is quarantined.
+        unsafe { device.import_shared_blit_mapping(backing) }.map_err(|err| match err {
+            rdif_blit::BlitError::NoMemory => StarryError::NoMemory,
+            rdif_blit::BlitError::Offline => StarryError::Io,
+            _ => StarryError::InvalidInput,
+        })
+    }
+
     /// Physical base address.
-    #[cfg(any(feature = "rknpu", feature = "rga"))]
+    #[cfg(feature = "rknpu")]
     pub fn phys_base(&self) -> usize {
         self.alloc.segment.physical_start.as_usize()
     }
@@ -199,10 +221,10 @@ impl DmaBufFile {
     }
 }
 
-#[cfg(any(feature = "jpeg", feature = "rga", feature = "rknpu"))]
+#[cfg(any(feature = "jpeg", feature = "rknpu"))]
 pub(crate) use access::DmaBufAccess;
 
-#[cfg(any(feature = "jpeg", feature = "rga", feature = "rknpu"))]
+#[cfg(any(feature = "jpeg", feature = "rknpu"))]
 mod access {
     use alloc::vec::Vec;
 

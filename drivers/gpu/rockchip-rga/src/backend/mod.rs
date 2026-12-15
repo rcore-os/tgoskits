@@ -5,7 +5,6 @@ pub mod rga3;
 use crate::{
     RgaHardwareVersion, RgaVersion,
     error::{Result, RgaError},
-    operation::RgaOperation,
 };
 
 /// Hardware completion status, polled out of hard-IRQ context in PR-1.
@@ -26,25 +25,12 @@ pub struct RgaDiag {
     pub cmd_base: u32,
     pub status: u32,
     pub version: u32,
-    pub cmd_phys: u64,
 }
 
 /// A generation-specific RGA core controller. Owns its MMIO region and DMA context.
 pub trait RgaBackend: Send {
     fn generation(&self) -> RgaVersion;
     fn read_version(&self) -> RgaHardwareVersion;
-    /// Returns Ok(()) if this backend can execute `op`, else `RgaError::Unsupported`.
-    fn supports(&self, op: &RgaOperation) -> Result<()>;
-    /// Program registers/command for a validated `op` and start the engine (non-blocking).
-    /// An error must precede any publication of the command to hardware.
-    ///
-    /// # Safety
-    ///
-    /// The engine must have no outstanding command. Every image range must
-    /// be accessible to this device, synchronized for DMA and retained until
-    /// all access ends. Keep this backend and its command buffer alive until
-    /// then, and do not submit or request a reset in the meantime.
-    unsafe fn submit(&mut self, op: &RgaOperation) -> Result<()>;
     /// Publish a prepared command address. Errors must precede publication.
     ///
     /// # Safety

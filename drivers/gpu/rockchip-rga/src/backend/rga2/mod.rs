@@ -4,14 +4,10 @@ pub mod registers;
 
 use core::ptr::NonNull;
 
-use dma_api::{DeviceDma, DmaDirection};
-
 use crate::{
     RgaHardwareVersion, RgaVersion,
     backend::{RgaBackend, RgaDiag, RgaStatus},
-    buffer::RgaDmaBuffer,
-    error::{Result, RgaError},
-    operation::RgaOperation,
+    error::Result,
 };
 
 // Register bit values from the RK3588 TRM Part2 RGA2 chapter (cross-checked vs the vendor rga2 driver).
@@ -41,23 +37,17 @@ const SYS_CTRL_SOFT_RESET: u32 = (1 << 3) | (1 << 4);
 // and CMD_CTRL.start fetches nothing.
 const SYS_CTRL_RUN: u32 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6);
 
-/// RGA2 core controller. Owns its MMIO region and a lazily-allocated DMA command buffer.
+/// RGA2 core controller. The mapped blit pool owns the command and image leases.
 pub struct Rga2Backend {
     base: NonNull<u8>,
-    dma: DeviceDma,
-    cmd: Option<RgaDmaBuffer>,
 }
 
 // SAFETY: `base` is an MMIO region owned by this backend; access is serialized through `&mut self`.
 unsafe impl Send for Rga2Backend {}
 
 impl Rga2Backend {
-    pub fn new(base: NonNull<u8>, dma: DeviceDma) -> Self {
-        Self {
-            base,
-            dma,
-            cmd: None,
-        }
+    pub fn new(base: NonNull<u8>) -> Self {
+        Self { base }
     }
 
     fn write32(&self, off: usize, val: u32) {
@@ -89,37 +79,6 @@ impl RgaBackend for Rga2Backend {
             major: ((raw >> 24) & 0xff) as u8,
             minor: ((raw >> 20) & 0x0f) as u8,
         }
-    }
-
-    fn supports(&self, _op: &RgaOperation) -> Result<()> {
-        // Validation (incl. Blit geometry/format/CSC) is enforced upstream by op.validate();
-        // RGA2 accepts all validated ops.
-        Ok(())
-    }
-
-    unsafe fn submit(&mut self, op: &RgaOperation) -> Result<()> {
-        op.validate()?;
-        let words = command::encode(op)?;
-        if self.cmd.is_none() {
-            self.cmd = Some(RgaDmaBuffer::alloc(
-                &self.dma,
-                registers::CMD_BUFFER_WORDS * 4,
-                DmaDirection::ToDevice,
-            )?);
-        }
-        let cmd = self.cmd.as_mut().ok_or(RgaError::Dma)?;
-        // SAFETY: the slice is not retained across the device submission below.
-        let bytes = unsafe { cmd.cpu_bytes_mut() };
-        for (i, w) in words.words().iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        cmd.prepare_for_device();
-        let cmd_phys = cmd.phys_addr();
-
-        // SAFETY: the command buffer belongs to this backend; the caller
-        // guarantees the backend and the accessible image backing stay live
-        // until all DMA ends.
-        unsafe { self.start_command(cmd_phys as u32) }
     }
 
     unsafe fn start_command(&mut self, cmd_addr: u32) -> Result<()> {
@@ -163,7 +122,6 @@ impl RgaBackend for Rga2Backend {
             cmd_base: self.read32(registers::CMD_BASE),
             status: self.read32(registers::STATUS),
             version: self.read32(registers::VERSION_INFO),
-            cmd_phys: self.cmd.as_ref().map(|c| c.phys_addr()).unwrap_or(0),
         }
     }
 

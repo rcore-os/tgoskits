@@ -1,5 +1,5 @@
 //! `/dev/rga` character device. Routes `RGA_BLIT_SYNC` (0x5017) and the MultiRGA v1.3.1
-//! handle-import API to the Phase D submit path. Real RGA2 hardware execution is board-gated;
+//! handle-import API to the device-owned blit queue. Real RGA2 hardware execution is board-gated;
 //! on QEMU `get_list` returns empty and the ioctl returns `ENODEV`.
 //!
 //! Lifetime model (mirrors the Linux RGA driver's `file->private_data`): the node object
@@ -14,13 +14,9 @@ use core::ffi::c_int;
 
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
-use rdif_blit::BlitDevice;
-use rockchip_rga::{
-    LegacyImageOwners, RgaCore, RgaVersion, RockchipRga,
-    backend::RgaStatus,
-    error::RgaError,
-    operation::{ImageDesc, RgaOperation},
-};
+use rdif_blit::{BlitDevice, BlitError, ImageMapping, Submission, SubmitError};
+use rdif_image::RowPadding;
+use rockchip_rga::RockchipRga;
 
 use crate::{
     StarryError, StarryResult,
@@ -28,7 +24,7 @@ use crate::{
     device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
-        dmabuf::{DmaBufAccess, DmaBufFile, resolve_contiguous_dmabuf},
+        dmabuf::{DmaBufFile, resolve_contiguous_dmabuf},
     },
     mm::{VmMutPtr, VmPtr},
     sync::RawSpinLock,
@@ -93,6 +89,15 @@ impl DeviceDriver for RgaDevice {
     }
 }
 
+fn blit_error(error: BlitError) -> StarryError {
+    match error {
+        BlitError::NoMemory => StarryError::NoMemory,
+        BlitError::Offline | BlitError::Hardware(_) => StarryError::Io,
+        BlitError::Timeout => StarryError::TimedOut,
+        _ => StarryError::InvalidInput,
+    }
+}
+
 fn open_rga_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dyn FileLike>> {
     Ok(Arc::new(RgaFile::new(KernelFile::open_device(
         file, open_flags,
@@ -145,26 +150,15 @@ impl RgaFile {
 
     /// Resolve a file or imported handle to owned backing for the duration
     /// of a submission. No userspace-supplied address enters a DMA command.
-    fn resolve_buf(
-        &self,
-        raw: u64,
-        handle_flag: bool,
-    ) -> StarryResult<(u64, u64, Option<Arc<DmaBufFile>>)> {
-        if raw == 0 {
-            return Ok((0, 0, None));
-        }
-        let obj = if handle_flag {
+    fn resolve_buf(&self, raw: u64, handle_flag: bool) -> StarryResult<Arc<DmaBufFile>> {
+        let file = if handle_flag {
             let handle = u32::try_from(raw).map_err(|_| StarryError::BadFileDescriptor)?;
-            self.handle_table
-                .lock()
-                .get(&handle)
-                .cloned()
-                .ok_or(StarryError::BadFileDescriptor)?
+            self.handle_table.lock().get(&handle).cloned()
         } else {
             let fd = c_int::try_from(raw).map_err(|_| StarryError::BadFileDescriptor)?;
-            resolve_contiguous_dmabuf(fd).ok_or(StarryError::BadFileDescriptor)?
+            resolve_contiguous_dmabuf(fd)
         };
-        Ok((obj.phys_base() as u64, obj.size() as u64, Some(obj)))
+        file.ok_or(StarryError::BadFileDescriptor)
     }
 
     fn handle_blit_sync(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
@@ -181,227 +175,68 @@ impl RgaFile {
     /// Submit one already-read `RgaReq` to the engine and block until completion.
     /// Shared by the legacy `RGA_BLIT_SYNC` path and the `RGA_IOC_REQUEST_SUBMIT` task path.
     fn execute_blit(&self, req: &librga_abi::RgaReq) -> StarryResult<usize> {
-        let parsed = librga_abi::parse(req).map_err(|e| {
-            warn!("RGA_BLIT: rejecting unsupported request: {e:?}");
-            StarryError::InvalidInput
+        let parsed = librga_abi::parse(req).map_err(|_| StarryError::InvalidInput)?;
+        let resolve = |id| self.resolve_buf(id, req.handle_flag != 0);
+        // Resolve every file and validate lengths before taking the hardware
+        // lock. No file table lookup or user copy can block a running blit.
+        let images = parsed.resolve_images(|image, direction| {
+            let layout = image.layout();
+            let first = resolve(image.addr)?;
+            let second = (layout.planes.get(1).is_some_and(|p| p.memory_index == 1))
+                .then(|| resolve(image.uv_addr))
+                .transpose()?;
+            let lengths = [
+                first.size() as u64,
+                second.as_ref().map_or(0, |file| file.size() as u64),
+            ];
+            layout
+                .validate_linear(&lengths, RowPadding::FullStride)
+                .map_err(|_| StarryError::InvalidInput)?;
+            Ok::<_, StarryError>((layout, first, second, direction))
         })?;
 
-        let handle_flag = req.handle_flag != 0;
-
-        // Resolve source / destination buffers, keeping the backing Arcs alive and recording
-        // each buffer's byte length for the bounds check below.
-        let is_fill = matches!(parsed.kind, librga_abi::ParsedKind::Fill);
-        let (src_phys, src_len, src_keep) = if is_fill {
-            (0, 0, None)
-        } else {
-            self.resolve_buf(parsed.src.addr, handle_flag)?
-        };
-        let (src_uv_phys, src_uv_len, src_uv_keep) = if !is_fill && parsed.src.uv_addr != 0 {
-            let (p, l, k) = self.resolve_buf(parsed.src.uv_addr, handle_flag)?;
-            (Some(p), Some(l), k)
-        } else {
-            (None, None, None)
-        };
-        let (dst_phys, dst_len, dst_keep) = self.resolve_buf(parsed.dst.addr, handle_flag)?;
-        let (dst_uv_phys, dst_uv_len, dst_uv_keep) = if parsed.dst.uv_addr != 0 {
-            let (p, l, k) = self.resolve_buf(parsed.dst.uv_addr, handle_flag)?;
-            (Some(p), Some(l), k)
-        } else {
-            (None, None, None)
-        };
-
-        let op = match parsed.into_operation(src_phys, src_uv_phys, dst_phys, dst_uv_phys) {
-            Ok(o) => o,
-            Err(e) => {
-                warn!("RGA_BLIT into_operation FAIL {:?}", e);
-                return Err(StarryError::InvalidInput);
-            }
-        };
-
-        // RGA2 runs MMU-off, so every plane the engine addresses must stay inside the buffer it
-        // was imported from — otherwise a small buffer with a large geometry would let the DMA
-        // read/write adjacent physical memory. Reject before touching hardware.
-        Self::check_bounds(
-            &op,
-            (src_phys, src_len),
-            src_uv_len,
-            (dst_phys, dst_len),
-            dst_uv_len,
-        )?;
-
-        // QEMU path: no RGA2 device → ENODEV.
-        let devs = rdrive::get_list::<RockchipRga>();
-        if devs.is_empty() {
-            return Err(StarryError::NoSuchDevice);
-        }
-
-        // The RK3588 DTB exposes three RGA cores as separate devices (rga3_core0 @ fdb60000,
-        // rga3_core1 @ fdb70000, rga2_core0 @ fdb80000). Only the RGA2 backend is implemented
-        // (RGA3 is an Unsupported skeleton). Acquire the device that owns the RGA2 core -- NOT
-        // blindly devs[0], which is an RGA3 core on this board with no RGA2 core.
-        //
-        // Serialise with any concurrent blit: another `BLIT_SYNC` may already hold the single
-        // RGA2 device, so "busy" must not be mistaken for "absent". The old `try_lock().ok()`
-        // dropped a busy device and fell through to NoSuchDevice, so a normal concurrent submit
-        // saw ENODEV — as if the hardware were gone — for transient contention. We `try_lock()`
-        // first for the fast uncontended path (and to skip idle RGA3 skeletons without
-        // blocking), then fall back to the blocking `lock()` to wait our turn on a busy device.
-        // NoSuchDevice is therefore reported only when no RGA2 core exists at all, never for a
-        // busy-but-present one. (A future non-blocking submit path should return EBUSY instead.)
-        let mut guard = 'acquire: {
-            for d in devs.iter() {
-                let guard = match d.try_lock() {
-                    Ok(g) => g,
-                    // Busy (or transiently unavailable): wait our turn on it, serialising
-                    // concurrent blits on the RGA2 device instead of reporting it absent.
-                    Err(_) => match d.lock() {
-                        Ok(g) => g,
-                        Err(_) => continue, // device released — not the one we want
-                    },
-                };
-                if guard.capabilities().copy {
-                    break 'acquire guard;
-                }
-                // Not the RGA2 device — release and keep looking.
-                drop(guard);
-            }
-            return Err(StarryError::NoSuchDevice);
-        };
-        let rga = &mut *guard;
-
-        let dma = rga.dma().clone();
-        let core = rga
-            .cores_mut()
-            .iter_mut()
-            .find(|c| c.config().version == RgaVersion::Rga2)
+        let devices = rdrive::get_list::<RockchipRga>();
+        let mut device = devices
+            .iter()
+            .filter_map(|d| d.lock().ok())
+            .find(|rga| rga.capabilities().copy)
             .ok_or(StarryError::NoSuchDevice)?;
-
-        if core.reap_timed_out_legacy() {
-            info!("RGA_BLIT: reaped timed-out command after RGA2 completion");
-        }
-
-        let planes = [src_keep, src_uv_keep, dst_keep, dst_uv_keep];
-        let mut access = DmaBufAccess::new(&dma, planes.len())?;
-        for file in planes.iter().flatten() {
-            // This ABI has already lowered and bounds-checked the operation
-            // against physical offsets. Only the bypass binding is valid.
-            if access.attach(file)? != file.phys_base() as u64 {
-                return Err(StarryError::OperationNotSupported);
+        let op = images.try_map_images(|(layout, first, second, direction)| {
+            let mut memories = alloc::vec![first.map_for_blit(&mut device, direction)?];
+            if let Some(file) = second {
+                memories.push(file.map_for_blit(&mut device, direction)?);
             }
-        }
-        let access: Arc<dyn Send + Sync> =
-            Arc::try_new(access).map_err(|_| StarryError::NoMemory)?;
-        let owners: LegacyImageOwners = planes.map(|file| file.map(|_| access.clone()));
-        // SAFETY: all checked ranges belong to the attached runs. A failed
-        // command retains the same access leases until RGA2 confirms stop.
-        match unsafe { core.start_legacy_with_owners(&op, owners) } {
-            Ok(()) => Self::wait_for_blit(core),
-            Err(RgaError::Hardware) => Err(StarryError::Io),
-            Err(RgaError::Busy) => Err(StarryError::ResourceBusy),
-            Err(e) => {
-                warn!("RGA_BLIT core.start failed: {e:?}");
-                Err(StarryError::InvalidInput)
-            }
-        }
-    }
-
-    fn wait_for_blit(core: &mut RgaCore) -> StarryResult<usize> {
+            Arc::try_new(ImageMapping { layout, memories }).map_err(|_| StarryError::NoMemory)
+        })?;
+        let id = match device.submit(op) {
+            Ok(Submission::Complete(())) => return Ok(0),
+            Ok(Submission::Pending(id)) => id,
+            Err(SubmitError::Busy(_)) => return Err(StarryError::ResourceBusy),
+            Err(SubmitError::Rejected { error, .. }) => return Err(blit_error(error)),
+        };
+        // The device guard serializes this single-command engine. A timeout
+        // ends the ioctl, while the device retains any unconfirmed DMA.
         for _ in 0..500 {
-            match core.finish() {
-                RgaStatus::Done => return Ok(0),
-                RgaStatus::Error => return Err(Self::blit_failure(core, RgaError::Hardware)),
-                RgaStatus::Busy => {
-                    ax_runtime::hal::time::busy_wait(core::time::Duration::from_micros(100));
+            let mut result = None;
+            device.service(&mut |completion| {
+                if completion.operation == id {
+                    result = Some(completion.result);
                 }
+            });
+            if let Some(result) = result {
+                return result.map(|()| 0).map_err(blit_error);
             }
+            ax_runtime::hal::time::busy_wait(core::time::Duration::from_micros(100));
         }
-
-        match core.timeout_legacy() {
-            RgaStatus::Done => Ok(0),
-            RgaStatus::Error => Err(Self::blit_failure(core, RgaError::Hardware)),
-            RgaStatus::Busy => Err(Self::blit_failure(core, RgaError::Timeout)),
-        }
+        device
+            .timeout_blit(id)
+            .ok_or(StarryError::Io)?
+            .result
+            .map(|()| 0)
+            .map_err(blit_error)
     }
 
-    fn blit_failure(core: &RgaCore, failure: RgaError) -> StarryError {
-        let d = core.diag();
-        warn!(
-            "RGA_BLIT {failure:?}: RGA2 offline, command and image backing retained; \\
-             int=0x{:08x} status=0x{:08x} cmd_ctrl=0x{:08x}",
-            d.int, d.status, d.cmd_ctrl
-        );
-        match failure {
-            RgaError::Timeout => StarryError::TimedOut,
-            _ => StarryError::Io,
-        }
-    }
-
-    /// Bound-check every plane an operation will touch against the imported buffer it was
-    /// resolved from. `src`/`dst` are `(base, len)` of the luma/RGB buffers; `*_uv_len` is the
-    /// length of a *separately* imported chroma buffer (`None` when the chroma plane is derived
-    /// inside the luma buffer, or absent).
-    fn check_bounds(
-        op: &RgaOperation,
-        src: (u64, u64),
-        src_uv_len: Option<u64>,
-        dst: (u64, u64),
-        dst_uv_len: Option<u64>,
-    ) -> StarryResult<()> {
-        match op {
-            RgaOperation::Fill { dst: d, .. } => Self::check_desc(d, dst, dst_uv_len),
-            RgaOperation::Copy { src: s, dst: d } => {
-                Self::check_desc(s, src, src_uv_len)?;
-                Self::check_desc(d, dst, dst_uv_len)
-            }
-            RgaOperation::Blit(b) => {
-                Self::check_desc(&b.src, src, src_uv_len)?;
-                Self::check_desc(&b.dst, dst, dst_uv_len)
-            }
-        }
-    }
-
-    /// Verify each plane of `desc` stays within its imported buffer. `buf` is the luma/RGB
-    /// buffer `(base, len)`; `uv_sep_len` is the length of a separately imported chroma buffer.
-    fn check_desc(desc: &ImageDesc, buf: (u64, u64), uv_sep_len: Option<u64>) -> StarryResult<()> {
-        let ext = desc
-            .plane_extents()
-            .map_err(|_| StarryError::InvalidInput)?;
-        let (base, len) = buf;
-        // The luma/RGB plane starts at the imported buffer base.
-        if !Self::within(desc.phys_addr, ext.y, base, len) {
-            warn!("RGA_BLIT: luma/RGB plane addresses past its imported buffer");
-            return Err(StarryError::InvalidInput);
-        }
-        if let Some(uv_ext) = ext.uv {
-            let uv_base = desc.uv_phys_addr.ok_or(StarryError::InvalidInput)?;
-            // A derived chroma plane sits right after luma in the SAME buffer
-            // (uv_base == base + y_extent); a separately imported one has its own length.
-            let ok = if base.checked_add(ext.y) == Some(uv_base) {
-                Self::within(uv_base, uv_ext, base, len)
-            } else if let Some(uv_len) = uv_sep_len {
-                Self::within(uv_base, uv_ext, uv_base, uv_len)
-            } else {
-                false
-            };
-            if !ok {
-                warn!("RGA_BLIT: chroma plane addresses past its imported buffer");
-                return Err(StarryError::InvalidInput);
-            }
-        }
-        Ok(())
-    }
-
-    /// `[start, start + ext)` fully inside `[base, base + len)`, overflow-safe.
-    fn within(start: u64, ext: u64, base: u64, len: u64) -> bool {
-        start >= base
-            && start
-                .checked_sub(base)
-                .and_then(|off| off.checked_add(ext))
-                .is_some_and(|end| end <= len)
-    }
-
-    /// Handle `RGA_IOC_IMPORT_BUFFER`: resolve dma-buf fds → physical addresses and assign
-    /// handles. Processes all `pool.size` entries; writes the assigned handle back to each.
+    /// Retain imported dma-buf files in this open session's handle table.
     fn handle_import_buffer(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
         let pool: librga_abi::RgaBufferPool = unsafe {
             (arg as *const librga_abi::RgaBufferPool)

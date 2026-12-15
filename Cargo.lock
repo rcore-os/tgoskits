@@ -8254,6 +8254,7 @@ dependencies = [
  "rdif-audio",
  "rdif-blit",
  "rdif-block",
+ "rdif-image",
  "rdif-pinctrl",
  "rdif-pwm",
  "rdrive",

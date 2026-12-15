@@ -1,4 +1,4 @@
-//! librga kernel ioctl ABI (RGA_BLIT_SYNC 0x5017) + translation to RgaOperation.
+//! librga kernel ioctl ABI (RGA_BLIT_SYNC 0x5017) + translation to mapped blits.
 //! Struct mirrors verified 2026-06-24 against the MultiRGA v1.3.1 kernel driver
 //! (radxa/kernel linux-6.1-stan-rkr1, drivers/video/rockchip/rga3/include/rga.h).
 //! Sizes confirmed via LP64 C probe (same alignment as aarch64).
@@ -6,7 +6,7 @@
 use rdif_blit::{BlitOperation, Surface, Transfer};
 use rockchip_rga::{
     error::{Result, RgaError},
-    operation::{Blit, CscStandard, ImageDesc, PixelFormat, Rect, RgaOperation},
+    operation::{CscStandard, PixelFormat},
 };
 
 // --- ioctl commands (rga.h:27-40) ---
@@ -447,7 +447,7 @@ impl Default for RgaReq {
 /// Decoded image buffer reference extracted from `RgaImgInfo`.
 ///
 /// `addr`/`uv_addr` hold the raw values from the ioctl argument — these are dma-buf fds or
-/// physical addresses; the kernel layer resolves them before calling `into_operation`.
+/// per-file handles. The file resolves them to storage before submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgaBufferRef {
     pub addr: u64,
@@ -469,7 +469,7 @@ pub enum ParsedKind {
     Copy,
 }
 
-/// A fully-parsed and validated `rga_req` ready for `into_operation`.
+/// A fully-parsed and validated `rga_req` ready for image resolution.
 #[derive(Debug, Clone, Copy)]
 pub struct ParsedRgaReq {
     pub kind: ParsedKind,
@@ -566,47 +566,48 @@ pub fn parse(req: &RgaReq) -> Result<ParsedRgaReq> {
 }
 
 // ---------------------------------------------------------------------------
-// RgaBufferRef / ParsedRgaReq → RgaOperation
+// Image layout and operation translation.
 // ---------------------------------------------------------------------------
 
 impl RgaBufferRef {
-    fn image_desc(&self, phys: u64, uv_phys: Option<u64>) -> ImageDesc {
-        let stride_bytes = self.vir_w * self.format.bytes_per_pixel();
-        // Semiplanar YUV (NV12/NV21/NV16) usually arrives as ONE dma-buf: the
-        // `uv_addr` in the rga_req is left 0 (or equal to the luma handle), and
-        // the chroma plane immediately follows luma. Derive its base the way the
-        // hardware expects (`yrgb + luma_extent`) so a single-fd semiplanar source
-        // gets a valid chroma base; otherwise `ImageDesc::validate` rejects it for
-        // a missing UV base. A genuinely separate chroma plane (distinct base) is
-        // honoured as-is.
-        let uv_phys_addr = if self.format.is_semiplanar() {
-            match uv_phys {
-                Some(uv) if uv != phys => Some(uv),
-                _ => Some(phys + stride_bytes as u64 * self.vir_h as u64),
-            }
-        } else {
-            uv_phys
-        };
-        ImageDesc {
-            width: self.vir_w,
-            height: self.vir_h,
-            stride_bytes,
-            format: self.format,
-            phys_addr: phys,
-            uv_phys_addr,
+    pub(crate) fn layout(&self) -> rdif_image::ImageLayout {
+        use rdif_image::{ImageFormat, ImageLayout, PlaneLayout, Size};
+        let stride = self.vir_w * self.format.bytes_per_pixel();
+        let mut planes = alloc::vec![PlaneLayout {
+            memory_index: 0,
+            offset: 0,
+            stride
+        }];
+        if self.format.is_semiplanar() {
+            let separate = self.uv_addr != 0 && self.uv_addr != self.addr;
+            planes.push(PlaneLayout {
+                memory_index: u32::from(separate),
+                offset: if separate {
+                    0
+                } else {
+                    u64::from(stride) * u64::from(self.vir_h)
+                },
+                stride,
+            });
+        }
+        ImageLayout {
+            size: Size {
+                width: self.vir_w,
+                height: self.vir_h,
+            },
+            format: ImageFormat::linear(self.format.storage_format()),
+            planes,
         }
     }
-
-
 }
 
 impl ParsedRgaReq {
     /// Resolve the decoded request using the real storage of each plane.
     /// The resolver is never called for the source of a fill.
-    pub(crate) fn resolve_images<I>(
+    pub(crate) fn resolve_images<I, E>(
         self,
-        mut resolve: impl FnMut(&RgaBufferRef, dma_api::DmaDirection) -> Result<I>,
-    ) -> Result<BlitOperation<I>> {
+        mut resolve: impl FnMut(&RgaBufferRef, dma_api::DmaDirection) -> core::result::Result<I, E>,
+    ) -> core::result::Result<BlitOperation<I>, E> {
         let surface = |image, description: &RgaBufferRef| Surface {
             image,
             rect: rdif_blit::Rect {
@@ -625,7 +626,10 @@ impl ParsedRgaReq {
             &self.dst,
         );
         if matches!(self.kind, ParsedKind::Fill) {
-            return Ok(BlitOperation::Fill { dst, color: self.fill_color });
+            return Ok(BlitOperation::Fill {
+                dst,
+                color: self.fill_color,
+            });
         }
         let images = Transfer {
             src: surface(
@@ -636,53 +640,12 @@ impl ParsedRgaReq {
         };
         Ok(match self.kind {
             ParsedKind::Copy => BlitOperation::Copy(images),
-            _ if self.src.format != self.dst.format => BlitOperation::Convert { images, csc: self.csc },
+            _ if self.src.format != self.dst.format => BlitOperation::Convert {
+                images,
+                csc: self.csc,
+            },
             _ => BlitOperation::Transform(images),
         })
-    }
-
-    /// Build the legacy command from previously resolved physical addresses.
-    /// `src_phys`/`src_uv` are ignored for `Fill`.
-    pub fn into_operation(
-        self,
-        src_phys: u64,
-        src_uv: Option<u64>,
-        dst_phys: u64,
-        dst_uv: Option<u64>,
-    ) -> Result<RgaOperation> {
-        let request = self.resolve_images(|description, direction| {
-            Ok(match direction {
-                dma_api::DmaDirection::ToDevice => description.image_desc(src_phys, src_uv),
-                _ => description.image_desc(dst_phys, dst_uv),
-            })
-        })?;
-        let window = |rect: rdif_blit::Rect| Rect {
-            x: rect.origin.x as u32,
-            y: rect.origin.y as u32,
-            width: rect.size.width,
-            height: rect.size.height,
-        };
-        match request {
-            BlitOperation::Fill { dst, color } => Ok(RgaOperation::Fill {
-                dst: dst.image,
-                color,
-            }),
-            BlitOperation::Copy(Transfer { src, dst }) => Ok(RgaOperation::Copy {
-                src: src.image,
-                dst: dst.image,
-            }),
-            BlitOperation::Transform(images) | BlitOperation::Convert { images, .. } => {
-                let op = Blit::new(
-                    images.src.image,
-                    images.dst.image,
-                    window(images.src.rect),
-                    window(images.dst.rect),
-                    self.csc,
-                );
-                op.validate()?;
-                Ok(RgaOperation::Blit(op))
-            }
-        }
     }
 }
 
@@ -723,7 +686,7 @@ pub fn rk_format_to_pixel(format_field: u32) -> Result<PixelFormat> {
 
 #[cfg(test)]
 mod tests {
-    use rockchip_rga::operation::{CscStandard, Rect, RgaOperation};
+    use rockchip_rga::operation::CscStandard;
 
     use super::*;
 
@@ -901,109 +864,14 @@ mod tests {
     }
 
     #[test]
-    fn into_operation_blit_geometry() {
-        let req = RgaReq {
-            render_mode: RENDER_BITBLT,
-            src: img(0xa, 1920, 1080, 1920, 0x0100_0000),
-            dst: img(0x2, 640, 640, 640, 0x0300_0000),
-            ..Default::default()
-        };
-        let p = parse(&req).expect("parse failed");
-        assert_eq!(p.kind, ParsedKind::Blit);
-
-        let src_phys: u64 = 0x0100_0000;
-        let src_uv: Option<u64> = Some(0x0200_0000);
-        let dst_phys: u64 = 0x0300_0000;
-
-        let op = p
-            .into_operation(src_phys, src_uv, dst_phys, None)
-            .expect("into_operation failed");
-        match op {
-            RgaOperation::Blit(b) => {
-                assert_eq!(b.src.phys_addr, src_phys);
-                assert_eq!(b.src.uv_phys_addr, src_uv);
-                assert_eq!(b.src.stride_bytes, 1920);
-                assert_eq!(
-                    b.dst_rect,
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: 640,
-                        height: 640
-                    }
-                );
-                b.validate().expect("Blit::validate failed");
-            }
-            _ => panic!("expected Blit, got {:?}", op),
-        }
-    }
-
-    #[test]
-    fn into_operation_fill_uses_fg_color() {
-        let req = RgaReq {
-            render_mode: RENDER_COLOR_FILL,
-            dst: img(0x2, 640, 640, 640, 0x0100_0000),
-            fg_color: 0x727272,
-            ..Default::default()
-        };
-        let p = parse(&req).expect("parse failed");
-        let op = p
-            .into_operation(0, None, 0x0100_0000, None)
-            .expect("into_operation failed");
-        match op {
-            RgaOperation::Fill { color, .. } => assert_eq!(color, 0x727272),
-            _ => panic!("expected Fill"),
-        }
-    }
-
-    #[test]
-    fn into_operation_nv12_sets_uv() {
-        let req = RgaReq {
-            render_mode: RENDER_BITBLT,
-            src: img(0xa, 640, 480, 640, 0x0100_0000),
-            dst: img(0x2, 640, 480, 640, 0x0300_0000),
-            ..Default::default()
-        };
-        let p = parse(&req).expect("parse failed");
-        assert_eq!(p.kind, ParsedKind::Blit);
-
-        let src_phys: u64 = 0x0100_0000;
-        let uv: u64 = 0x0200_0000;
-        let dst_phys: u64 = 0x0300_0000;
-
-        let op = p
-            .into_operation(src_phys, Some(uv), dst_phys, None)
-            .expect("into_operation failed");
-        match op {
-            RgaOperation::Blit(b) => {
-                assert_eq!(b.src.uv_phys_addr, Some(uv));
-            }
-            _ => panic!("expected Blit"),
-        }
-    }
-
-    #[test]
-    fn into_operation_nv12_single_fd_derives_uv() {
-        // Single-fd NV12 (the common librga handle-mode case): the rga_req carries
-        // no separate chroma base (uv == None). image_desc must derive it as
-        // `yrgb + stride*height` so validate() accepts the semiplanar source.
-        let req = RgaReq {
-            render_mode: RENDER_BITBLT,
-            src: img(0xa, 640, 480, 640, 0x0100_0000),
-            dst: img(0x2, 640, 480, 640, 0x0300_0000),
-            ..Default::default()
-        };
-        let p = parse(&req).expect("parse failed");
-        let src_phys: u64 = 0x0100_0000;
-        let op = p
-            .into_operation(src_phys, None, 0x0300_0000, None)
-            .expect("into_operation failed");
-        match op {
-            RgaOperation::Blit(b) => {
-                // stride 640 * 480 rows = luma extent immediately preceding chroma.
-                assert_eq!(b.src.uv_phys_addr, Some(src_phys + 640 * 480));
-            }
-            _ => panic!("expected Blit"),
+    fn semiplanar_layout_tracks_shared_and_distinct_handles() {
+        let mut image = img_ref(&img(0xa, 640, 480, 672, 3)).unwrap();
+        for uv in [0, 3, 4] {
+            image.uv_addr = uv;
+            let layout = image.layout();
+            let chroma = layout.planes[1];
+            assert_eq!(chroma.memory_index, u32::from(uv == 4));
+            assert_eq!(chroma.offset, if uv == 4 { 0 } else { 672 * 480 });
         }
     }
 }

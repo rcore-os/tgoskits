@@ -5,27 +5,23 @@ pub mod registers;
 
 use core::ptr::NonNull;
 
-use dma_api::DeviceDma;
-
 use crate::{
     RgaHardwareVersion, RgaVersion,
     backend::{RgaBackend, RgaStatus},
     error::{Result, RgaError},
-    operation::RgaOperation,
 };
 
 /// RGA3 core controller — skeleton only in PR-1 (no submission path yet).
 pub struct Rga3Backend {
     base: NonNull<u8>,
-    _dma: DeviceDma,
 }
 
 // SAFETY: `base` is an MMIO region owned by this backend; access is serialized through `&mut self`.
 unsafe impl Send for Rga3Backend {}
 
 impl Rga3Backend {
-    pub fn new(base: NonNull<u8>, dma: DeviceDma) -> Self {
-        Self { base, _dma: dma }
+    pub fn new(base: NonNull<u8>) -> Self {
+        Self { base }
     }
 
     fn read32(&self, off: usize) -> u32 {
@@ -47,14 +43,6 @@ impl RgaBackend for Rga3Backend {
             major: ((raw >> 24) & 0xff) as u8,
             minor: ((raw >> 20) & 0x0f) as u8,
         }
-    }
-
-    fn supports(&self, _op: &RgaOperation) -> Result<()> {
-        Err(RgaError::Unsupported)
-    }
-
-    unsafe fn submit(&mut self, _op: &RgaOperation) -> Result<()> {
-        Err(RgaError::Unsupported)
     }
 
     fn poll(&self) -> RgaStatus {

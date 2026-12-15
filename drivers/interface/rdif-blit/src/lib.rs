@@ -53,6 +53,39 @@ pub enum BlitOperation<I = Arc<ImageMapping>> {
 
 /// Supported operation classes. `check` determines the supported subset
 /// for a concrete format, rectangle and mapping combination.
+impl<I> BlitOperation<I> {
+    /// Translate storage while preserving all geometry and operation parameters.
+    pub fn try_map_images<J, E>(
+        self,
+        mut map: impl FnMut(I) -> Result<J, E>,
+    ) -> Result<BlitOperation<J>, E> {
+        let mut surface = |s: Surface<I>| {
+            Ok::<_, E>(Surface {
+                image: map(s.image)?,
+                rect: s.rect,
+            })
+        };
+        let mut transfer = |t: Transfer<I>| {
+            Ok::<_, E>(Transfer {
+                src: surface(t.src)?,
+                dst: surface(t.dst)?,
+            })
+        };
+        Ok(match self {
+            Self::Copy(t) => BlitOperation::Copy(transfer(t)?),
+            Self::Transform(t) => BlitOperation::Transform(transfer(t)?),
+            Self::Convert { images, csc } => BlitOperation::Convert {
+                images: transfer(images)?,
+                csc,
+            },
+            Self::Fill { dst, color } => BlitOperation::Fill {
+                dst: surface(dst)?,
+                color,
+            },
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BlitCapabilities {
     pub copy: bool,

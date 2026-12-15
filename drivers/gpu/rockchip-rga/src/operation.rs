@@ -30,7 +30,8 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    pub(crate) const fn storage_format(self) -> FourCc {
+    /// The equivalent FourCC in memory byte order.
+    pub const fn storage_format(self) -> FourCc {
         // RGA names the bytes in memory order, whereas FourCC RGB formats
         // name the components from the most to the least significant bits.
         match self {

@@ -462,20 +462,22 @@ fn lower(
             },
             color,
         } => {
-            let dst = image(out, DmaDirection::FromDevice)?;
+            let mut dst = image(out, DmaDirection::FromDevice)?;
             let r = rect(*window)?;
             check_rect(&dst, r)?;
-            // The existing fill encoder only implements full RGB surfaces.
-            if dst.format.is_yuv()
-                || r.x != 0
-                || r.y != 0
-                || r.width != dst.width
-                || r.height != dst.height
-                || r.width > DST_MAX_DIMENSION
-                || r.height > DST_MAX_DIMENSION
-            {
+            if dst.format.is_yuv() || r.width > DST_MAX_DIMENSION || r.height > DST_MAX_DIMENSION {
                 return Err(BlitError::Unsupported.into());
             }
+            // The encoder starts at the supplied base and advances by the
+            // original row stride. Limit writes to the validated window.
+            let offset = u64::from(r.y) * u64::from(dst.stride_bytes)
+                + u64::from(r.x) * u64::from(dst.format.bytes_per_pixel());
+            dst.phys_addr = dst
+                .phys_addr
+                .checked_add(offset)
+                .ok_or(BlitError::Mapping)?;
+            dst.width = r.width;
+            dst.height = r.height;
             return Ok(RgaOperation::Fill { dst, color: *color });
         }
     };
