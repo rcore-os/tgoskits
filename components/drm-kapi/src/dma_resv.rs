@@ -597,7 +597,6 @@ mod tests {
                     .load(core::sync::atomic::Ordering::Relaxed),
                 1
             );
-            crate::rcu::rcu_barrier();
         }
     }
 }

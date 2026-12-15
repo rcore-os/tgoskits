@@ -660,7 +660,7 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
         (*mc).connector_indices = core::sync::atomic::AtomicU32::new(0);
 
         drm_kapi::locks::spin_lock_init(&mut (*mc).connector_list_lock);
-        drm_kapi::list::init_llist_head(core::ptr::addr_of_mut!((*mc).connector_free_list));
+        (*mc).retired_connectors = core::ptr::null_mut();
         (*mc).connector_free_work = WorkItem::new(drm_connector_free_work_fn);
 
         let ret = drm_mode_create_standard_properties(dev);

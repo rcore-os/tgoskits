@@ -20,14 +20,8 @@ use crate::{
     config::{CONFIG_HZ, EINVAL, ENOENT, ERESTARTSYS, MAX_SCHEDULE_TIMEOUT},
     list::{init_list_head, list_add_tail, list_del_init, list_empty, list_splice_init},
     locks::{spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
-    memory::{
-        kfree, kref_get_unless_zero, kref_init, kref_put, kzalloc_obj, refcount_inc_not_zero,
-    },
-    primitives::ktime_get,
-    rcu::{call_rcu, rcu_dereference, rcu_read_lock, rcu_read_unlock},
-    types::{
-        DmaFence, DmaFenceCb, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead, RcuHead, Spinlock,
-    },
+    memory::{kfree, kref_init, kref_put, kzalloc_obj, refcount_inc_not_zero},
+    types::{DmaFence, DmaFenceCb, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead, Spinlock},
     wait::wait_until_ready,
 };
 
@@ -96,7 +90,7 @@ unsafe fn flag_word<'a>(fence: *mut DmaFence) -> &'a AtomicUsize {
 ///
 /// # Safety
 /// `fence` must point to a live `DmaFence`.
-unsafe fn test_flag(fence: *mut DmaFence, bit: u32) -> bool {
+pub(crate) unsafe fn test_flag(fence: *mut DmaFence, bit: u32) -> bool {
     // SAFETY: forwarded to `flag_word`, which has the same liveness requirement.
     unsafe { flag_word(fence).load(Ordering::Acquire) & flag(bit) != 0 }
 }
@@ -201,30 +195,8 @@ pub unsafe extern "C" fn dma_fence_get(fence: *mut DmaFence) -> *mut DmaFence {
     fence
 }
 
-/// Take a reference to a fence found through an RCU-protected pointer.
-///
-/// Returns null when the last reference was already dropped. The caller must
-/// be inside an RCU read-side section.
-///
-/// # Safety
-///
-/// `fence` must be null or point to fence memory kept allocated by the
-/// caller's RCU read-side section.
-pub unsafe fn dma_fence_get_rcu(fence: *mut DmaFence) -> *mut DmaFence {
-    if fence.is_null() {
-        return fence;
-    }
-    // SAFETY: the caller is inside an RCU read-side section, so the fence
-    // memory stays allocated while its refcount is probed.
-    if unsafe { kref_get_unless_zero(&(*fence).refcount) } {
-        fence
-    } else {
-        ptr::null_mut()
-    }
-}
-
 /// Drop one reference. The final drop runs the driver's release hook, or
-/// reclaims the fence after a grace period when the driver has none.
+/// reclaims its allocation directly when the driver has none.
 ///
 /// # Safety
 /// `fence` must be null or point to a live fence for which the caller owns one
@@ -265,50 +237,14 @@ unsafe extern "C" fn release_final(refcount: *mut Kref) {
     }
     // SAFETY: per this function's contract the refcount belongs to a fence.
     let fence = unsafe { fence_of_refcount(refcount) };
-    rcu_read_lock();
-    // SAFETY: the fence is still allocated, and the ops pointer is read
-    // volatilely because a concurrent setter may have just changed it.
-    let ops = unsafe { ptr::read_volatile(ptr::addr_of!((*fence).ops)) }.cast::<DmaFenceOps>();
-    // SAFETY: a non-null ops pointer names a table that outlives the fence.
-    let release = unsafe { ops.as_ref() }.and_then(|table| table.release);
-    match release {
-        // SAFETY: the driver's release hook takes ownership of the final drop.
-        Some(hook) => unsafe { hook(fence) },
-        // SAFETY: the final reference is gone, so nobody can reach the fence.
-        None => unsafe { defer_reclaim(fence) },
+    // SAFETY: The operations table is immutable throughout the fence's
+    // lifetime. Only this final owner can release the underlying storage.
+    unsafe {
+        match ops_of(fence).and_then(|ops| ops.release) {
+            Some(hook) => hook(fence),
+            None => kfree(fence),
+        }
     }
-    rcu_read_unlock();
-}
-
-/// Free a fence after the current RCU grace period has elapsed.
-///
-/// # Safety
-/// `fence` must point to a live fence whose references are all gone and whose
-/// reclamation has not already been scheduled.
-unsafe fn defer_reclaim(fence: *mut DmaFence) {
-    // SAFETY: the rcu member is part of the fence's timestamp union, so the
-    // pointer stays inside the fence allocation.
-    let head = unsafe { ptr::addr_of_mut!((*fence).timestamp_union.rcu).cast::<RcuHead>() };
-    call_rcu(head, reclaim_after_grace);
-}
-
-/// RCU callback that releases the storage of a fence.
-///
-/// # Safety
-/// `head` must be the `timestamp_union` rcu member of a fence whose grace
-/// period has elapsed.
-unsafe extern "C" fn reclaim_after_grace(head: *mut RcuHead) {
-    if head.is_null() {
-        return;
-    }
-    // SAFETY: the head is the rcu member of a fence, at a fixed offset.
-    let fence = unsafe {
-        head.cast::<u8>()
-            .sub(offset_of!(DmaFence, timestamp_union))
-            .cast::<DmaFence>()
-    };
-    // SAFETY: the grace period has passed, so no reader holds this fence.
-    unsafe { kfree(fence) };
 }
 
 /// Push an absolute monotonic deadline to the fence's driver hook.
@@ -621,7 +557,7 @@ pub unsafe extern "C" fn dma_fence_set_error(fence: *mut DmaFence, error: c_int)
 /// `fence` must be null or point to a live initialized fence that is not being
 /// freed or reinitialized concurrently. Concurrent signaling is permitted.
 /// The driver's optional signaled callback and its state must remain valid
-/// while this function holds an RCU read-side section.
+/// until this call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dma_fence_is_signaled(fence: *mut DmaFence) -> bool {
     if fence.is_null() {
@@ -645,18 +581,12 @@ pub unsafe extern "C" fn dma_fence_is_signaled(fence: *mut DmaFence) -> bool {
 /// # Safety
 /// `fence` must point to a live initialized fence whose ops table is valid.
 unsafe fn driver_reports_done(fence: *mut DmaFence) -> bool {
-    rcu_read_lock();
-    // SAFETY: the ops slot is read under RCU, and the table it names is valid
-    // by the fence's contract for the duration of this section.
-    let table = unsafe { rcu_dereference(ptr::addr_of!((*fence).ops).cast::<*mut DmaFenceOps>()) };
-    // SAFETY: the table pointer is either null or valid inside the RCU section.
-    let done = match unsafe { table.as_ref() }.and_then(|ops| ops.signaled) {
-        // SAFETY: the driver hook is valid for this fence by contract.
-        Some(hook) => unsafe { hook(fence) },
-        None => false,
-    };
-    rcu_read_unlock();
-    done
+    // SAFETY: The caller retains the fence and its immutable operations table.
+    unsafe {
+        ops_of(fence)
+            .and_then(|ops| ops.signaled)
+            .is_some_and(|hook| hook(fence))
+    }
 }
 
 /// Signal a fence while its lock is held. Pending callbacks are detached under
@@ -684,7 +614,8 @@ unsafe fn signal_with_lock(fence: *mut DmaFence, timestamp: Option<i64>) {
     unsafe {
         init_list_head(pending_head);
         list_splice_init(callback_list(fence), pending_head);
-        (*fence).timestamp_union.timestamp = timestamp.unwrap_or_else(ktime_get);
+        (*fence).timestamp_union.timestamp =
+            timestamp.unwrap_or_else(|| crate::clock::now_ns() as i64);
         flag_word(fence).fetch_or(
             flag(DMA_FENCE_FLAG_SIGNALED_BIT) | flag(DMA_FENCE_FLAG_TIMESTAMP_BIT),
             Ordering::Release,
@@ -857,20 +788,13 @@ pub unsafe extern "C" fn dma_fence_timeline_name(fence: *mut DmaFence) -> *const
     }
 }
 
-/// Schedule reclamation of a fence whose references are gone.
+/// Release the allocation after a container has dropped its members.
 ///
 /// # Safety
-/// `fence` must be null or point to a live fence whose reference count has
-/// reached zero and whose release path has not already been started. No caller
-/// may access it after this call schedules reclamation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dma_fence_free(fence: *mut DmaFence) {
-    if fence.is_null() {
-        return;
-    }
-    // SAFETY: the fence is unreferenced per the contract, so nothing else can
-    // reach it while reclamation is scheduled.
-    unsafe { defer_reclaim(fence) };
+/// The caller must own the final release of a kernel-allocated fence.
+pub(crate) unsafe fn dma_fence_free(fence: *mut DmaFence) {
+    // SAFETY: Every reachable slot retains a counted reference.
+    unsafe { kfree(fence) };
 }
 
 /// Status of a fence while its lock is held: 0 while pending, otherwise the
@@ -914,7 +838,7 @@ pub unsafe fn dma_fence_get_status(fence: *mut DmaFence) -> c_int {
 pub unsafe fn dma_fence_timestamp(fence: *mut DmaFence) -> i64 {
     // SAFETY: the fence is live per the contract.
     if !unsafe { dma_fence_is_signaled(fence) } {
-        return ktime_get();
+        return crate::clock::now_ns() as i64;
     }
     // The signaling thread sets the timestamp flag after storing the timestamp,
     // so waiting for that flag makes the stored value visible.

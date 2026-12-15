@@ -711,8 +711,6 @@ pub unsafe extern "C" fn sync_file_ioctl(file: *mut File, cmd: u32, arg: usize) 
 
 #[cfg(test)]
 mod tests {
-    // Host tests keep the fences they create: the final `dma_fence_put` runs
-    // the RCU release, which needs the task scheduler these tests do not start.
     use core::{ffi::c_void, ptr};
 
     use super::*;
@@ -721,7 +719,7 @@ mod tests {
         dma_fence::{dma_fence_init, dma_fence_signal},
         dma_fence_unwrap::dma_fence_dedup_array,
         kernel_services::{FileOps, install_file_ops},
-        types::{DmaFenceOps, Spinlock},
+        types::DmaFenceOps,
     };
 
     const FD_BASE: c_int = 300;
@@ -810,10 +808,14 @@ mod tests {
     /// The returned fence must be released with `dma_fence_put`.
     unsafe fn pending_fence(context: u64, seqno: u64) -> *mut DmaFence {
         let fence = kzalloc_obj::<DmaFence>();
-        let lock: &'static mut Spinlock =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Spinlock::new()));
         unsafe {
-            dma_fence_init(fence, ptr::addr_of!(TEST_FENCE_OPS), lock, context, seqno);
+            dma_fence_init(
+                fence,
+                ptr::addr_of!(TEST_FENCE_OPS),
+                ptr::null_mut(),
+                context,
+                seqno,
+            );
         }
         fence
     }
@@ -850,6 +852,7 @@ mod tests {
             // A descriptor that is not a sync_file has no fence.
             assert!(sync_file_get_fence(FD_BASE + 99).is_null());
             close_fd(fd);
+            dma_fence_put(fence);
         }
     }
 
@@ -876,6 +879,7 @@ mod tests {
             assert_eq!(CStr::from_ptr(buf.as_ptr()).to_bytes(), b"merged-name");
             fput_file((*merged).file);
             fput_file((*sync_file).file);
+            dma_fence_put(fence);
         }
     }
 
@@ -895,6 +899,8 @@ mod tests {
             fput_file((*merged).file);
             fput_file((*b).file);
             fput_file((*a).file);
+            dma_fence_put(pending);
+            dma_fence_put(done);
         }
     }
 
@@ -904,9 +910,10 @@ mod tests {
             // Each array slot owns the reference the test created.
             let older = pending_fence(5, 1);
             let newer = pending_fence(5, 3);
-            let mut fences = [dma_fence_get(older), dma_fence_get(newer)];
+            let mut fences = [older, newer];
             assert_eq!(dma_fence_dedup_array(&mut fences), 1);
             assert_eq!(fences[0], newer);
+            dma_fence_put(fences[0]);
         }
     }
 
@@ -922,6 +929,7 @@ mod tests {
             dma_fence_signal(fence);
             assert_eq!(poll(file), EPOLLIN);
             fput_file(file);
+            dma_fence_put(fence);
         }
     }
 
@@ -975,6 +983,8 @@ mod tests {
             fput_file((*merged).file);
             fput_file((*b).file);
             fput_file((*a).file);
+            dma_fence_put(pending);
+            dma_fence_put(done);
         }
     }
 }

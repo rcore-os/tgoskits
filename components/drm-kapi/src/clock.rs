@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//! Monotonic clock and delay hooks used by the timed Linux shims.
+//! Monotonic time and polling for DRM waits.
 //!
 //! The kernel installs one platform clock provider during runtime setup. The
 //! shared DRM code depends only on these operations, not on a particular HAL or
@@ -12,19 +12,10 @@ use crate::kernel_services::ProviderSlot;
 /// Number of nanoseconds in one second.
 pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-/// Platform clock operations needed by the DRM kernel shims.
-///
-/// The table must have static lifetime and be installed once during kernel
-/// initialization. `sleep_us` must provide the platform's normal blocking
-/// sleep semantics; callers that cannot sleep should use `delay_us` or
-/// `relax` instead.
+/// Platform operations shared by timeouts and nonblocking waits.
 pub struct ClockOps {
     /// Read a monotonic clock in nanoseconds.
     pub now_ns: fn() -> u64,
-    /// Busy-wait for at least the requested number of microseconds.
-    pub delay_us: fn(u32),
-    /// Sleep for at least the requested number of microseconds.
-    pub sleep_us: fn(u64),
     /// Perform one scheduler or processor relax step.
     pub relax: fn(),
 }
@@ -55,24 +46,11 @@ mod test_clock {
         START.with(|start| start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
     }
 
-    fn delay_us(micros: u32) {
-        std::thread::sleep(std::time::Duration::from_micros(u64::from(micros)));
-    }
-
-    fn sleep_us(micros: u64) {
-        std::thread::sleep(std::time::Duration::from_micros(micros));
-    }
-
     fn relax() {
         std::thread::yield_now();
     }
 
-    pub(super) static OPS: ClockOps = ClockOps {
-        now_ns,
-        delay_us,
-        sleep_us,
-        relax,
-    };
+    pub(super) static OPS: ClockOps = ClockOps { now_ns, relax };
 }
 
 #[cfg(test)]
@@ -94,18 +72,6 @@ fn operations() -> &'static ClockOps {
 #[inline]
 pub fn now_ns() -> u64 {
     (operations().now_ns)()
-}
-
-/// Calibrated busy-wait (`udelay()`).
-#[inline]
-pub fn delay_us(micros: u32) {
-    (operations().delay_us)(micros);
-}
-
-/// Sleep for at least `micros` (`usleep_range()` minimum).
-#[inline]
-pub fn sleep_us(micros: u64) {
-    (operations().sleep_us)(micros);
 }
 
 /// One cooperative relax step inside a polling loop.

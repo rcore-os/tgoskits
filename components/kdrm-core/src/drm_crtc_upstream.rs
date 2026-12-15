@@ -1272,7 +1272,7 @@ pub unsafe extern "C" fn drm_crtc_in_clone_mode(crtc_state: *const DrmCrtcState)
         if crtc_state.is_null() {
             return false;
         }
-        drm_kapi::primitives::hweight32((*crtc_state).encoder_mask) > 1
+        (*crtc_state).encoder_mask.count_ones() > 1
     }
 }
 

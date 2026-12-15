@@ -7,48 +7,18 @@
 //! has already signaled are unlinked lazily while a walk advances through the
 //! timeline, so a long-lived timeline does not keep every past point alive.
 
-use core::{
-    ffi::c_void,
-    mem::{ManuallyDrop, offset_of},
-    ptr,
-    sync::atomic::{AtomicPtr, Ordering},
-};
+use core::{ffi::c_void, mem::offset_of, ptr};
 
 use crate::{
     dma_fence::{
-        DMA_FENCE_FLAG_INLINE_LOCK_BIT, dma_fence_add_callback, dma_fence_default_wait,
-        dma_fence_free, dma_fence_get, dma_fence_get_rcu, dma_fence_is_signaled, dma_fence_put,
+        dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
+        dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
         dma_fence_set_deadline, dma_fence_signal,
     },
-    types::{
-        DmaFence, DmaFenceCb, DmaFenceChain, DmaFenceOps, DmaFenceTimestamp, IrqWork, ListHead,
-        Spinlock,
-    },
+    locks::NoPreemptIrqSave,
+    types::{DmaFence, DmaFenceCb, DmaFenceChain, DmaFenceOps, ListHead},
+    workqueue::{WorkItem, queue_work},
 };
-
-/// Flag bit marking a fence whose sequence numbers span the full 64-bit range.
-const SEQNO64_FLAG_BIT: u32 = 2;
-
-#[cfg(not(test))]
-use crate::dma_fence::dma_fence_context_alloc;
-
-#[cfg(test)]
-mod test_mocks {
-    use core::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_CONTEXT: AtomicU64 = AtomicU64::new(100);
-
-    /// Test stand-in for the kernel context allocator.
-    ///
-    /// # Safety
-    /// Has no preconditions; declared `unsafe` to match the production
-    /// signature it replaces.
-    pub unsafe fn dma_fence_context_alloc(_num: u32) -> u64 {
-        NEXT_CONTEXT.fetch_add(1, Ordering::Relaxed)
-    }
-}
-#[cfg(test)]
-use test_mocks::*;
 
 /// Reports whether `fence` is a chain link, judged by its ops table.
 ///
@@ -64,37 +34,19 @@ unsafe fn is_chain(fence: *const DmaFence) -> bool {
     }
 }
 
-/// Compares two sequence numbers using the width the fence was created with.
-///
-/// # Safety
-/// `fence` must point to a readable fence header.
-#[inline]
-unsafe fn is_later_seqno(fence: *const DmaFence, newer: u64, older: u64) -> bool {
-    // SAFETY: the caller guarantees `fence` is readable, so its flag word can
-    // be read to select the comparison width.
-    if crate::bits::test_bit(SEQNO64_FLAG_BIT, unsafe { &(*fence).flags }) {
-        newer > older
-    } else {
-        (newer as u32).wrapping_sub(older as u32) as i32 > 0
-    }
-}
-
 /// Takes a counted reference to the link currently stored in `chain.prev`.
 /// Returns null when there is no previous link or it has already been freed.
 ///
 /// # Safety
 /// `chain` must point to a live chain link.
 unsafe fn load_prev_ref(chain: *mut DmaFenceChain) -> *mut DmaFence {
-    crate::rcu::rcu_read_lock();
-    // SAFETY: `chain` is live, so its `prev` slot is a valid atomic location;
-    // the RCU read section keeps the loaded link from being freed before the
-    // reference is taken.
-    let prev =
-        unsafe { AtomicPtr::from_ptr(ptr::addr_of_mut!((*chain).prev)).load(Ordering::Acquire) };
-    // SAFETY: the RCU read-side section above keeps `prev` allocated.
-    let taken = unsafe { dma_fence_get_rcu(prev) };
-    crate::rcu::rcu_read_unlock();
-    taken
+    let _irq = NoPreemptIrqSave::new();
+    // SAFETY: A retained chain owns the reference in its slot. Pruning
+    // takes the same lock and drops the displaced reference after unlock.
+    unsafe {
+        let slot = (*chain).prev.lock();
+        dma_fence_get(*slot)
+    }
 }
 
 /// Initialize caller-owned chain storage and transfer optional fence refs.
@@ -117,7 +69,7 @@ pub unsafe extern "C" fn dma_fence_chain_init(
     unsafe {
         let prev_is_chain = is_chain(prev);
         let mut prev_seqno = 0;
-        let context = if prev_is_chain && is_later_seqno(prev, seqno, (*prev).seqno) {
+        let context = if prev_is_chain && seqno > (*prev).seqno {
             // Extending the timeline past its last point keeps the same context.
             prev_seqno = (*prev).seqno;
             (*prev).context
@@ -129,27 +81,25 @@ pub unsafe extern "C" fn dma_fence_chain_init(
             dma_fence_context_alloc(1)
         };
 
-        (*chain).prev = prev;
+        (&raw mut (*chain).work).write(WorkItem::new(chain_deferred_work));
+        (&raw mut (*chain).prev).write(spin::Mutex::new(prev));
+        (&raw mut (*chain).callback).write(DmaFenceCb {
+            node: ListHead {
+                next: ptr::null_mut(),
+                prev: ptr::null_mut(),
+            },
+            func: None,
+        });
         (*chain).fence = fence;
         (*chain).prev_seqno = prev_seqno;
 
-        let base = ptr::addr_of_mut!((*chain).base);
-        (*base).lock.inline_lock = Spinlock::new();
-        (*base).ops = ptr::addr_of!(dma_fence_chain_ops).cast::<c_void>();
-        (*base).timestamp_union = DmaFenceTimestamp {
-            cb_list: ManuallyDrop::new(ListHead {
-                next: ptr::null_mut(),
-                prev: ptr::null_mut(),
-            }),
-        };
-        crate::list::init_list_head(ptr::addr_of_mut!((*base).timestamp_union.cb_list).cast());
-        (*base).context = context;
-        (*base).seqno = seqno;
-        (*base).flags = (1 << SEQNO64_FLAG_BIT) | (1 << DMA_FENCE_FLAG_INLINE_LOCK_BIT);
-        (*base).error = 0;
-        // SAFETY (refcount): the refcount field lives inside `base`, which was
-        // fully initialized just above.
-        crate::memory::kref_init(ptr::addr_of_mut!((*base).refcount));
+        dma_fence_init(
+            &raw mut (*chain).base,
+            &dma_fence_chain_ops,
+            ptr::null_mut(),
+            context,
+            seqno,
+        );
     }
 }
 
@@ -200,14 +150,12 @@ unsafe extern "C" fn chain_timeline_name(_: *mut DmaFence) -> *const core::ffi::
 /// # Safety
 /// `fence` must be a live chain link owned by the caller for this call.
 unsafe extern "C" fn chain_enable_signaling(fence: *mut DmaFence) -> bool {
-    // SAFETY: `fence` is a live chain link per the ops-table contract. The
-    // chain's `work` storage is reused as the callback node, which is sound
-    // because it lives at a fixed offset inside the chain and stays allocated
-    // until the chain is released.
+    // SAFETY: Each arm registers at most one callback. A successful
+    // registration transfers one chain reference to that callback.
     unsafe {
         let chain = fence.cast::<DmaFenceChain>();
         let base = ptr::addr_of_mut!((*chain).base);
-        let node = ptr::addr_of_mut!((*chain).work).cast::<DmaFenceCb>();
+        let node = ptr::addr_of_mut!((*chain).callback);
 
         // Keep the chain alive for as long as any child callback is armed.
         dma_fence_get(base);
@@ -234,32 +182,30 @@ unsafe extern "C" fn chain_enable_signaling(fence: *mut DmaFence) -> bool {
 }
 
 /// Callback run when a child fence signals. Defers the follow-up work to
-/// irq-work context and releases the reference the callback was given.
+/// task context and releases the reference the callback was given.
 ///
 /// # Safety
-/// `callback` must be the `work` storage of a live chain link, and `fence` must
+/// `callback` must be the callback field of a live chain link, and `fence` must
 /// carry the reference handed to this callback.
 unsafe extern "C" fn chain_member_signaled(fence: *mut DmaFence, callback: *mut DmaFenceCb) {
-    // SAFETY: `callback` points at the `work` field embedded in a live chain, so
-    // subtracting the field offset yields the enclosing chain.
+    // SAFETY: The pending registration keeps the enclosing chain alive.
+    // Its reference transfers to the worker before dropping the child.
     unsafe {
         let chain = callback
-            .cast::<u8>()
-            .sub(offset_of!(DmaFenceChain, work))
+            .byte_sub(offset_of!(DmaFenceChain, callback))
             .cast::<DmaFenceChain>();
-        crate::irq_work::init_irq_work(ptr::addr_of_mut!((*chain).work), chain_deferred_work);
-        crate::irq_work::irq_work_queue(ptr::addr_of_mut!((*chain).work));
+        assert!(queue_work(&raw mut (*chain).work));
         dma_fence_put(fence);
     }
 }
 
-/// Irq-work body: re-arm signaling for the remaining members, or signal the
+/// Worker callback: re-arm signaling for the remaining members, or signal the
 /// chain if nothing is left to wait on.
 ///
 /// # Safety
 /// `work` must be the `work` field of a live chain link scheduled by
 /// `chain_member_signaled`.
-unsafe extern "C" fn chain_deferred_work(work: *mut IrqWork) {
+unsafe fn chain_deferred_work(work: *mut WorkItem) {
     // SAFETY: `work` is the `work` field of a live chain, per the contract.
     unsafe {
         let chain = work
@@ -306,13 +252,20 @@ unsafe extern "C" fn chain_release(fence: *mut DmaFence) {
     // except through predecessor slots we are about to take apart.
     unsafe {
         let chain = fence.cast::<DmaFenceChain>();
-        let mut prev = (*chain).prev;
-        while is_chain(prev) && crate::memory::kref_read(&(*prev).refcount) <= 1 {
+        let mut prev = *(*chain).prev.get_mut();
+        while is_chain(prev)
+            && (*prev)
+                .refcount
+                .refcount
+                .refs
+                .counter
+                .load(core::sync::atomic::Ordering::Acquire)
+                == 1
+        {
             let link = prev.cast::<DmaFenceChain>();
-            let beyond = (*link).prev;
-            // Detach the predecessor so its own release does not cascade.
-            (*chain).prev = beyond;
-            (*link).prev = ptr::null_mut();
+            // No other reference reaches this predecessor. Transfer its
+            // slot to the loop before releasing the now detached link.
+            let beyond = core::mem::take((*link).prev.get_mut());
             dma_fence_put(prev);
             prev = beyond;
         }
@@ -394,9 +347,17 @@ unsafe fn prune_signaled_prefix(chain: *mut DmaFenceChain) -> *mut DmaFence {
                 ptr::null_mut()
             };
 
-            let swapped = AtomicPtr::from_ptr(ptr::addr_of_mut!((*chain).prev))
-                .compare_exchange(candidate, replacement, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
+            // Never call a driver or drop a reference under the slot lock.
+            let swapped = {
+                let _irq = NoPreemptIrqSave::new();
+                let mut slot = (*chain).prev.lock();
+                if *slot == candidate {
+                    *slot = replacement;
+                    true
+                } else {
+                    false
+                }
+            };
             if swapped {
                 // The slot's old reference is gone; the replacement now owns the slot's ref.
                 dma_fence_put(candidate);
@@ -409,26 +370,12 @@ unsafe fn prune_signaled_prefix(chain: *mut DmaFenceChain) -> *mut DmaFence {
 }
 
 /// Allocates uninitialized storage sized for one chain link.
-pub fn dma_fence_chain_alloc<T>() -> *mut T {
+pub fn dma_fence_chain_alloc() -> *mut DmaFenceChain {
     crate::memory::kmalloc(
         core::mem::size_of::<DmaFenceChain>(),
         crate::config::GFP_KERNEL,
     )
     .cast()
-}
-
-/// Frees chain storage returned by `dma_fence_chain_alloc`.
-///
-/// # Safety
-/// `chain` must be null or point to a live allocation produced by
-/// `dma_fence_chain_alloc` that is no longer used.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dma_fence_chain_free(chain: *mut c_void) {
-    if !chain.is_null() {
-        // SAFETY: non-null `chain` is a live allocation from `dma_fence_chain_alloc`,
-        // unused per the contract, so handing it to `kfree` is sound.
-        unsafe { crate::memory::kfree(chain) };
-    }
 }
 
 /// Finds the earliest fence on `fence`'s timeline that covers `seqno`, updating
@@ -492,10 +439,10 @@ mod tests {
         let first = first_storage.as_mut_ptr();
         unsafe {
             dma_fence_chain_init(first, ptr::null_mut(), ptr::null_mut(), 10);
-            assert!((*first).prev.is_null());
+            assert!((*first).prev.get_mut().is_null());
             assert_eq!((*first).prev_seqno, 0);
             assert_eq!((*first).base.seqno, 10);
-            assert!((*first).base.context >= 100);
+            assert_ne!((*first).base.context, 0);
         }
 
         // A later point on the same timeline inherits the context and records
@@ -505,7 +452,7 @@ mod tests {
         unsafe {
             let first_base = ptr::addr_of_mut!((*first).base);
             dma_fence_chain_init(second, first_base, ptr::null_mut(), 15);
-            assert_eq!((*second).prev, first_base);
+            assert_eq!(*(*second).prev.get_mut(), first_base);
             assert_eq!((*second).prev_seqno, 10);
             assert_eq!((*second).base.seqno, 15);
             assert_eq!((*second).base.context, (*first).base.context);
@@ -518,7 +465,7 @@ mod tests {
         unsafe {
             let second_base = ptr::addr_of_mut!((*second).base);
             dma_fence_chain_init(third, second_base, ptr::null_mut(), 5);
-            assert_eq!((*third).prev, second_base);
+            assert_eq!(*(*third).prev.get_mut(), second_base);
             assert_eq!((*third).prev_seqno, 0);
             assert_eq!((*third).base.seqno, 15);
             assert_ne!((*third).base.context, (*second).base.context);

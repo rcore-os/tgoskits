@@ -17,7 +17,7 @@ use drm_kapi::{
     locks::{spin_lock_irq, spin_lock_irqsave, spin_unlock_irq, spin_unlock_irqrestore},
     memory::kfree,
     mutex::mutex_init,
-    types::{ListHead, LlistNode, Mutex},
+    types::{ListHead, Mutex},
     usercopy::copy_to_user,
     workqueue::WorkItem,
 };
@@ -127,19 +127,6 @@ unsafe fn connector_from_kref(kref: *mut drm_kapi::types::Kref) -> *mut DrmConne
     }
 }
 
-/// `container_of(link, struct drm_connector, free_node)` for llist members.
-/// # Safety
-///
-/// `node` must point to the `free_node` member embedded in a valid `DrmConnector`.
-unsafe fn connector_from_free_node(node: *mut LlistNode) -> *mut DrmConnector {
-    // SAFETY: per the function's safety contract, `node` is the `free_node` member of a valid `DrmConnector`, so stepping back by its offset stays within that object.
-    unsafe {
-        node.cast::<u8>()
-            .sub(offset_of!(DrmConnector, free_node))
-            .cast::<DrmConnector>()
-    }
-}
-
 /// `container_of(link, struct drm_connector, head)`.
 /// # Safety
 ///
@@ -189,25 +176,19 @@ pub(crate) unsafe fn drm_connector_free_work_fn(work: *mut WorkItem) {
         let dev = (config.cast::<u8>())
             .sub(offset_of!(DrmDevice, mode_config))
             .cast::<DrmDevice>();
-        let config_ptr = core::ptr::addr_of_mut!((*dev).mode_config);
-
-        let mut flags: u64 = 0;
-        spin_lock_irqsave(&mut (*config_ptr).connector_list_lock, &mut flags);
-        let freed = drm_kapi::list::llist_del_all(core::ptr::addr_of_mut!(
-            (*config_ptr).connector_free_list
-        ));
-        spin_unlock_irqrestore(&mut (*config_ptr).connector_list_lock, flags);
-
-        // llist_for_each_entry_safe(connector, n, freed, free_node)
-        let mut node = freed;
-        while !node.is_null() {
-            let next = (*node).next;
-            let connector = connector_from_free_node(node);
+        // Detach the entire batch under the same lock as iterator release.
+        // Destructors may take modeset locks, so run them after unlocking.
+        let mut flags = 0;
+        spin_lock_irqsave(&mut (*config).connector_list_lock, &mut flags);
+        let mut connector = core::mem::take(&mut (*config).retired_connectors);
+        spin_unlock_irqrestore(&mut (*config).connector_list_lock, flags);
+        while !connector.is_null() {
+            let next = (*connector).next_retired;
             drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*connector).base));
             if let Some(destroy) = (*(*connector).funcs).destroy {
                 destroy(connector);
             }
-            node = next;
+            connector = next;
         }
     }
 }
@@ -684,7 +665,7 @@ pub unsafe extern "C" fn drm_connector_list_iter_begin(
 // upstream: drm_connector.c __drm_connector_put_safe()
 /// # Safety
 ///
-/// `conn` must point to a live `DrmConnector` holding a valid reference.
+/// The caller holds connector_list_lock and one iterator reference to `conn`.
 unsafe fn __drm_connector_put_safe(conn: *mut DrmConnector) {
     // SAFETY: Drop reference to previous connector under mode_config connector list lock.
     unsafe {
@@ -693,10 +674,8 @@ unsafe fn __drm_connector_put_safe(conn: *mut DrmConnector) {
         if !drm_kapi::memory::refcount_dec_and_test(&(*conn).base.refcount.refcount) {
             return;
         }
-        drm_kapi::list::llist_add(
-            core::ptr::addr_of_mut!((*conn).free_node),
-            core::ptr::addr_of_mut!((*config).connector_free_list),
-        );
+        (*conn).next_retired = (*config).retired_connectors;
+        (*config).retired_connectors = conn;
         drm_kapi::workqueue::queue_work(core::ptr::addr_of_mut!((*config).connector_free_work));
     }
 }

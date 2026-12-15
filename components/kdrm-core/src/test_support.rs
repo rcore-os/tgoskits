@@ -124,26 +124,12 @@ fn host_now_ns() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn host_delay_us(micros: u32) {
-    let start = Instant::now();
-    let duration = Duration::from_micros(u64::from(micros));
-    while start.elapsed() < duration {
-        std::hint::spin_loop();
-    }
-}
-
-fn host_sleep_us(micros: u64) {
-    std::thread::sleep(Duration::from_micros(micros));
-}
-
 fn host_relax() {
     std::thread::yield_now();
 }
 
 static HOST_CLOCK_OPS: drm_kapi::clock::ClockOps = drm_kapi::clock::ClockOps {
     now_ns: host_now_ns,
-    delay_us: host_delay_us,
-    sleep_us: host_sleep_us,
     relax: host_relax,
 };
 
@@ -276,9 +262,8 @@ fn host_wait_timeout_until(timeout_ns: Option<u64>, ready: &dyn Fn() -> bool) ->
     let deadline =
         timeout_ns.and_then(|timeout| Instant::now().checked_add(Duration::from_nanos(timeout)));
     loop {
-        // The predicate can itself wake this provider (e.g. a DMA-fence
-        // predicate drops an RCU read-side section). Never invoke it while
-        // holding HOST_WAIT_STATE's mutex.
+        // Checking fence completion can itself wake this provider.
+        // Evaluate the predicate outside the wait-state lock.
         let observed = *lock_host_wait_state();
         if ready() {
             return false;

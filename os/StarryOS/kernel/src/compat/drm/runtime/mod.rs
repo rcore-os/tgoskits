@@ -4,8 +4,6 @@
 //! layer and are installed by Starry, not by device discovery. These providers
 //! only bind hardware-independent DRM mechanisms to the running task system.
 
-use core::time::Duration;
-
 use drm_kapi::clock::{ClockOps, install_clock_ops};
 
 mod locks;
@@ -14,18 +12,8 @@ pub(super) mod wait;
 
 static CLOCK_OPS: ClockOps = ClockOps {
     now_ns: ax_hal::time::monotonic_time_nanos,
-    delay_us,
-    sleep_us,
     relax,
 };
-
-fn delay_us(micros: u32) {
-    ax_hal::time::busy_wait(Duration::from_micros(u64::from(micros)));
-}
-
-fn sleep_us(micros: u64) {
-    ax_task::thread::current::sleep(Duration::from_micros(micros));
-}
 
 fn relax() {
     if ax_task::thread::current::validate_blocking_context().is_ok() {

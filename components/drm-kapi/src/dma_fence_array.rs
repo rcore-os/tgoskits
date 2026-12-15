@@ -7,19 +7,20 @@
 
 use alloc::vec::Vec;
 use core::{
-    mem::{ManuallyDrop, MaybeUninit, offset_of},
+    mem::{MaybeUninit, offset_of},
     ptr,
     sync::atomic::{AtomicI32, Ordering},
 };
 
 use crate::{
     dma_fence::{
-        DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, DMA_FENCE_FLAG_INLINE_LOCK_BIT, dma_fence_add_callback,
-        dma_fence_default_wait, dma_fence_free, dma_fence_get, dma_fence_is_signaled,
-        dma_fence_put, dma_fence_set_deadline, dma_fence_signal,
+        DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, dma_fence_add_callback, dma_fence_default_wait,
+        dma_fence_free, dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
+        dma_fence_set_deadline, dma_fence_signal,
     },
-    memory::{atomic_read, atomic_sub_and_test, kref_init},
-    types::{AtomicT, DmaFence, DmaFenceCb, DmaFenceOps, DmaFenceTimestamp, IrqWork, ListHead},
+    memory::{atomic_read, atomic_sub_and_test},
+    types::{AtomicT, DmaFence, DmaFenceCb, DmaFenceOps},
+    workqueue::{WorkItem, queue_work},
 };
 
 /// Error value stored in `base.error` while members are still outstanding.
@@ -41,41 +42,8 @@ pub struct DmaFenceArray {
     num_fences: u32,
     num_pending: AtomicT,
     fences: *mut *mut DmaFence,
-    work: IrqWork,
+    work: WorkItem,
     callbacks: [MaybeUninit<DmaFenceArrayCallback>; 0],
-}
-
-/// Sets up the common fence header shared by array-style containers.
-///
-/// # Safety
-/// `fence` must point to writable, suitably aligned storage for a `DmaFence`
-/// that is not yet in use, and `ops` must stay valid for the fence's lifetime.
-unsafe fn init_container_fence(
-    fence: *mut DmaFence,
-    ops: *const DmaFenceOps,
-    context: u64,
-    seqno: u64,
-) {
-    assert!(!fence.is_null() && !ops.is_null());
-    // SAFETY: `fence` is non-null and writable per the contract; every field is
-    // written here before the fence can be observed by anyone else.
-    unsafe {
-        crate::locks::spin_lock_init(&mut *ptr::addr_of_mut!((*fence).lock.inline_lock));
-        (*fence).ops = ops.cast();
-        (*fence).timestamp_union = DmaFenceTimestamp {
-            cb_list: ManuallyDrop::new(ListHead {
-                next: ptr::null_mut(),
-                prev: ptr::null_mut(),
-            }),
-        };
-        crate::list::init_list_head(ptr::addr_of_mut!((*fence).timestamp_union.cb_list).cast());
-        (*fence).context = context;
-        (*fence).seqno = seqno;
-        (*fence).flags = 1 << DMA_FENCE_FLAG_INLINE_LOCK_BIT;
-        // SAFETY (refcount): `refcount` is part of the header initialized above.
-        kref_init(ptr::addr_of_mut!((*fence).refcount));
-        (*fence).error = 0;
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -189,10 +157,11 @@ pub unsafe extern "C" fn dma_fence_array_create(
             .counter
             .store(num_fences as i32, core::sync::atomic::Ordering::Relaxed);
         (*array).fences = fences;
-        crate::irq_work::init_irq_work(ptr::addr_of_mut!((*array).work), array_deferred_work);
-        init_container_fence(
+        ptr::addr_of_mut!((*array).work).write(WorkItem::new(array_deferred_work));
+        dma_fence_init(
             ptr::addr_of_mut!((*array).base),
             ptr::addr_of!(dma_fence_array_ops),
+            ptr::null_mut(),
             context,
             u64::from(seqno),
         );
@@ -265,13 +234,13 @@ pub unsafe fn dma_fence_array_create_owned(
     array
 }
 
-/// Irq-work body that finishes a composite fence once its last member has
+/// Worker callback that finishes a composite fence once its last member has
 /// reported in.
 ///
 /// # Safety
 /// `work` must be the `work` field of a live array scheduled by
 /// `array_member_signaled`.
-unsafe extern "C" fn array_deferred_work(work: *mut IrqWork) {
+unsafe fn array_deferred_work(work: *mut WorkItem) {
     // SAFETY: `work` is embedded in a live array, so the offset subtraction
     // recovers the enclosing header.
     unsafe {
@@ -299,7 +268,8 @@ unsafe extern "C" fn array_member_signaled(member: *mut DmaFence, callback: *mut
         let array = (*node).array;
         record_member_error(array, (*member).error);
         if atomic_sub_and_test(1, &(*array).num_pending) {
-            crate::irq_work::irq_work_queue(ptr::addr_of_mut!((*array).work));
+            // Only the final member transfers its reference to the worker.
+            assert!(queue_work(&raw mut (*array).work));
         } else {
             dma_fence_put(ptr::addr_of_mut!((*array).base));
         }
@@ -354,7 +324,7 @@ unsafe extern "C" fn array_signaled(fence: *mut DmaFence) -> bool {
     unsafe {
         let array = fence.cast::<DmaFenceArray>();
         let pending = atomic_read(&(*array).num_pending);
-        if crate::bits::test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &(*fence).flags) {
+        if crate::dma_fence::test_flag(fence, DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT) {
             // Callbacks are armed, so the counter is authoritative.
             if pending <= 0 {
                 clear_pending_error(array);
@@ -449,6 +419,3 @@ unsafe extern "C" fn array_set_deadline(fence: *mut DmaFence, deadline: i64) {
 }
 
 const _: [(); 32] = [(); core::mem::size_of::<DmaFenceArrayCallback>()];
-const _: [(); 112] = [(); core::mem::size_of::<DmaFenceArray>()];
-const _: [(); 80] = [(); core::mem::offset_of!(DmaFenceArray, work)];
-const _: [(); 112] = [(); core::mem::offset_of!(DmaFenceArray, callbacks)];

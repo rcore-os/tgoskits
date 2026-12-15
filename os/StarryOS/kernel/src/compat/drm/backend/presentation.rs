@@ -67,8 +67,6 @@ pub(crate) mod tests {
         // vblank advancement is explicit, not a claim about native IRQ timing.
         static CLOCK: drm_kapi::clock::ClockOps = drm_kapi::clock::ClockOps {
             now_ns: host_now,
-            delay_us: |_| {},
-            sleep_us: |_| {},
             relax: std::thread::yield_now,
         };
         static LOCKS: drm_kapi::locks::LockContextOps = drm_kapi::locks::LockContextOps {

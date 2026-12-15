@@ -71,6 +71,11 @@ use crate::{
     vblank_timer::{self, Timer},
 };
 
+/// Round an elapsed interval to the closest whole number of frame periods.
+fn elapsed_frames(elapsed: u64, period: u64) -> u32 {
+    (elapsed.wrapping_add(period / 2) / period) as u32
+}
+
 /// `DRM_TIMESTAMP_MAXRETRIES` (drm_vblank.c).
 const DRM_TIMESTAMP_MAXRETRIES: i32 = 3;
 /// Module parameter `vblankoffdelay` (default 5000 ms).
@@ -421,7 +426,7 @@ unsafe fn drm_update_vblank_count(dev: *mut DrmDevice, pipe: u32, in_vblank_irq:
             // Figure out how many vblanks we've missed based on the difference in
             // the timestamps and the frame/field duration.
             // drm_dbg_vbl(...): dropped
-            diff = drm_kapi::primitives::div_round_closest_ull(diff_ns, framedur_ns as u64) as u32;
+            diff = elapsed_frames(diff_ns, framedur_ns as u64);
         } else {
             // some kind of default for drivers w/o accurate vbl timestamping
             diff = if in_vblank_irq { 1 } else { 0 };
@@ -930,7 +935,7 @@ unsafe fn drm_crtc_get_last_vbltimestamp(
         // GPU high precision timestamp query unsupported or failed. Return current
         // monotonic/gettimeofday timestamp as best estimate.
         if !ret {
-            *tvblank = drm_kapi::primitives::ktime_get();
+            *tvblank = drm_kapi::clock::now_ns() as i64;
         }
         ret
     }
@@ -1458,7 +1463,7 @@ unsafe fn drm_vblank_restore(dev: *mut DrmDevice, pipe: u32) {
 
         let diff_ns = (t_vblank - (*vblank).time) as u64;
         if framedur_ns != 0 {
-            diff = drm_kapi::primitives::div_round_closest_ull(diff_ns, framedur_ns as u64) as u32;
+            diff = elapsed_frames(diff_ns, framedur_ns as u64);
         }
 
         (*vblank).last = cur_vblank.wrapping_sub(diff) & max_vblank_count;
@@ -1981,7 +1986,7 @@ pub unsafe extern "C" fn drm_crtc_send_vblank_event(
         let seq = if drm_dev_has_vblank(dev) {
             drm_vblank_count_and_time(dev, pipe, &mut now)
         } else {
-            now = drm_kapi::primitives::ktime_get();
+            now = drm_kapi::clock::now_ns() as i64;
             0
         };
 
@@ -2286,7 +2291,7 @@ pub unsafe extern "C" fn timer_timestamp(
         let mut interval: i64;
 
         if !(*vblank).enabled.load(Ordering::Acquire) {
-            *vblank_time = drm_kapi::primitives::ktime_get();
+            *vblank_time = drm_kapi::clock::now_ns() as i64;
             return true;
         }
 

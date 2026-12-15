@@ -6,12 +6,13 @@
 use core::mem::size_of;
 
 use drm_kapi::{
-    types::{ListHead, LlistHead, Mutex, Spinlock},
+    types::{ListHead, Mutex, Spinlock},
     workqueue::WorkItem,
 };
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
+    drm_connector_types::DrmConnector,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_fourcc_types::DrmFormatInfo,
@@ -53,7 +54,8 @@ pub struct DrmModeConfig {
     pub num_connector: i32,
     pub(crate) connector_indices: core::sync::atomic::AtomicU32,
     pub connector_list: ListHead,
-    pub connector_free_list: LlistHead,
+    // Final iterator references enqueue under connector_list_lock.
+    pub(crate) retired_connectors: *mut DrmConnector,
     pub connector_free_work: WorkItem,
     pub num_encoder: i32,
     pub encoder_list: ListHead,
@@ -130,35 +132,9 @@ pub struct DrmModeConfig {
     pub helper_private: *mut DrmModeConfigHelperFuncs,
 }
 
-const _: () = assert!(size_of::<Mutex>() == 24);
-
 const _: () = assert!(size_of::<DrmModesetLock>() == 48);
 
-const _: () = assert!(size_of::<Mutex>() == 24);
-
-const _: () = assert!(size_of::<Mutex>() == 24);
-
-const _: () = assert!(size_of::<ListHead>() == 16);
-
 const _: () = assert!(size_of::<Spinlock>() == 4);
-
-const _: () = assert!(size_of::<ListHead>() == 16);
-
-const _: () = assert!(size_of::<LlistHead>() == 8);
-
-const _: () = assert!(size_of::<ListHead>() == 16);
-
-const _: () = assert!(size_of::<ListHead>() == 16);
-
-const _: () = assert!(size_of::<Spinlock>() == 4);
-
-const _: () = assert!(size_of::<ListHead>() == 16);
-
-const _: () = assert!(size_of::<ListHead>() == 16);
-
-const _: () = assert!(size_of::<ListHead>() == 16);
-
-const _: () = assert!(size_of::<ListHead>() == 16);
 
 const _: () = assert!(size_of::<Mutex>() == 24);
 

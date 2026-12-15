@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Shared executor for display commits, connector teardown and GPU completions.
-//! Ordinary work and IRQ callbacks use separate allocation-free FIFOs. A worker
+//! All producers share one allocation-free FIFO. A worker
 //! can release the storage containing its item, so after dispatch the pool only
 //! compares its address until the worker retires the execution slot.
 
@@ -14,10 +14,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering},
 };
 
-use crate::{
-    locks::NoPreemptIrqSave,
-    types::{IrqWork, IrqWorkNode},
-};
+use crate::locks::NoPreemptIrqSave;
 
 const WORKER_UNINITIALIZED: u8 = 0;
 const WORKER_STARTING: u8 = 1;
@@ -54,8 +51,6 @@ impl WorkItem {
 struct WorkList {
     head: *mut WorkItem,
     tail: *mut WorkItem,
-    irq_head: *mut IrqWorkNode,
-    irq_tail: *mut IrqWorkNode,
 }
 
 impl WorkList {
@@ -63,8 +58,6 @@ impl WorkList {
         Self {
             head: ptr::null_mut(),
             tail: ptr::null_mut(),
-            irq_head: ptr::null_mut(),
-            irq_tail: ptr::null_mut(),
         }
     }
 
@@ -118,54 +111,10 @@ impl WorkList {
         }
         Some(work)
     }
-
-    /// Append an IRQ work node to the deferred FIFO. The caller holds
-    /// `WORK_QUEUE`; the node must not be linked in another queue.
-    ///
-    /// # Safety
-    /// `work` must point to a live `IrqWork` whose `node` is unlinked (`next` is null).
-    /// The caller must hold `WORK_QUEUE`.
-    unsafe fn push_irq(&mut self, work: *mut IrqWork) {
-        // SAFETY: Caller guarantees `work` points to a live `IrqWork`.
-        let node = unsafe { ptr::addr_of_mut!((*work).node) };
-        // SAFETY: `node` points to the `node` field within `work`.
-        assert!(unsafe { (*node).next.is_null() });
-        if self.irq_tail.is_null() {
-            self.irq_head = node;
-        } else {
-            // SAFETY: `self.irq_tail` points to a valid queued node under `WORK_QUEUE`.
-            unsafe { (*self.irq_tail).next = node };
-        }
-        self.irq_tail = node;
-    }
-
-    /// Remove the oldest IRQ work node. The caller holds `WORK_QUEUE`.
-    ///
-    /// # Safety
-    /// The caller must hold `WORK_QUEUE`.
-    unsafe fn pop_irq(&mut self) -> *mut IrqWork {
-        let node = self.irq_head;
-        if node.is_null() {
-            return ptr::null_mut();
-        }
-        // SAFETY: `node` is non-null and points to a queued `IrqWorkNode` under `WORK_QUEUE`.
-        self.irq_head = unsafe { (*node).next };
-        if self.irq_head.is_null() {
-            self.irq_tail = ptr::null_mut();
-        }
-        // SAFETY: `node` points to the dequeued `IrqWorkNode`.
-        unsafe { (*node).next = ptr::null_mut() };
-        // SAFETY: `node` was embedded in a live `IrqWork` struct at `offset_of!(IrqWork, node)`.
-        unsafe {
-            node.cast::<u8>()
-                .sub(core::mem::offset_of!(IrqWork, node))
-                .cast()
-        }
-    }
 }
 // Queue pointers are accessed only while WORK_QUEUE is locked, and the caller
 // owns each work item through its dispatch lifetime.
-// SAFETY: `WorkList` contains intrusive pointers (`WorkItem`, `IrqWorkNode`). It is `Send` because access
+// SAFETY: `WorkList` contains intrusive pointers (`WorkItem`). It is `Send` because access
 // is strictly synchronized by `IrqSpinLock<WorkList>` (`WORK_QUEUE`), and the list owns its head/tail pointers.
 unsafe impl Send for WorkList {}
 
@@ -245,11 +194,6 @@ static WORKER_STATE: AtomicU8 = AtomicU8::new(WORKER_UNINITIALIZED);
 static WORK_GENERATION: AtomicUsize = AtomicUsize::new(0);
 /// Items on the FIFO (pending, not yet running). Changed under `WORK_QUEUE`.
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
-/// IRQ work on the shared deferred FIFO (pending, not yet running).
-static IRQ_QUEUED: AtomicUsize = AtomicUsize::new(0);
-/// Bound uninterrupted IRQ-work execution so ordinary work cannot starve.
-const MAX_IRQ_WORK_BURST: usize = 8;
-
 /// Upper bound on pool workers. Each one is a kernel task with its own stack.
 pub const MAX_WORKERS: usize = 32;
 const INITIAL_WORKERS: usize = 2;
@@ -285,9 +229,7 @@ fn notify_workers() {
 
 /// Wake the manager when work is queued and every worker is occupied.
 fn kick_manager_if_starved() {
-    if (QUEUED.load(Ordering::Acquire) != 0 || IRQ_QUEUED.load(Ordering::Acquire) != 0)
-        && IDLE_WORKERS.load(Ordering::Acquire) == 0
-    {
+    if QUEUED.load(Ordering::Acquire) != 0 && IDLE_WORKERS.load(Ordering::Acquire) == 0 {
         crate::wait::wake_all();
     }
 }
@@ -393,43 +335,6 @@ pub unsafe fn queue_work(work: *mut WorkItem) -> bool {
     true
 }
 
-/// Queue an already-claimed `irq_work` item for task-context execution by the
-/// persistent shared worker pool. This path is allocation-free and never
-/// starts or grows the pool, so it is safe for hard-IRQ producers.
-///
-/// The caller must have atomically claimed the item's PENDING and BUSY flags,
-/// initialized its callback, and retain its storage until the callback clears
-/// BUSY. A false return means the item was not enqueued; the caller is
-/// responsible for clearing its claimed flags.
-///
-/// # Safety
-/// `work` must point to a live `IrqWork` whose node is not queued or running,
-/// and whose callback and storage remain valid until dispatch completes.
-pub unsafe fn queue_irq_work(work: *mut IrqWork) -> bool {
-    // SAFETY: `work` is non-null and points to a live `IrqWork`.
-    if work.is_null() || unsafe { (*work).func }.is_none() {
-        return false;
-    }
-    // SAFETY: `work` points to a live `IrqWork`. `node.flags.counter` is an aligned `u32` compatible with `AtomicU32`.
-    let flags = unsafe {
-        &*ptr::addr_of_mut!((*work).node.flags.counter).cast::<core::sync::atomic::AtomicU32>()
-    };
-    let claimed = crate::irq_work::IRQ_WORK_PENDING | crate::irq_work::IRQ_WORK_BUSY;
-    if flags.load(Ordering::Acquire) & claimed != claimed {
-        return false;
-    }
-
-    {
-        let mut queue = WORK_QUEUE.lock();
-        // SAFETY: `work` is live, claimed, and `queue` lock is held.
-        unsafe { queue.push_irq(work) };
-        IRQ_QUEUED.fetch_add(1, Ordering::AcqRel);
-    }
-    notify_workers();
-    kick_manager_if_starved();
-    true
-}
-
 fn running_anywhere(work: *mut WorkItem) -> bool {
     workers()
         .iter()
@@ -438,7 +343,7 @@ fn running_anywhere(work: *mut WorkItem) -> bool {
 
 fn has_runnable_work() -> bool {
     let queue = WORK_QUEUE.lock();
-    !queue.irq_head.is_null() || queue.runnable().is_some()
+    queue.runnable().is_some()
 }
 
 fn take_work(index: usize) -> *mut WorkItem {
@@ -453,22 +358,6 @@ fn take_work(index: usize) -> *mut WorkItem {
     };
     kick_manager_if_starved();
     taken
-}
-
-fn take_irq_work() -> *mut IrqWork {
-    let work = {
-        let mut queue = WORK_QUEUE.lock();
-        // SAFETY: `queue` lock is held, satisfying `pop_irq` preconditions.
-        let work = unsafe { queue.pop_irq() };
-        if !work.is_null() {
-            IRQ_QUEUED.fetch_sub(1, Ordering::AcqRel);
-        }
-        work
-    };
-    if !work.is_null() {
-        kick_manager_if_starved();
-    }
-    work
 }
 
 fn finish_work(index: usize, work: *mut WorkItem) {
@@ -499,39 +388,17 @@ fn workqueue_worker(index: usize) {
         "workqueue worker could not wait for executor publication"
     );
 
-    let mut irq_burst = 0;
     loop {
         let generation = WORK_GENERATION.load(Ordering::Acquire);
 
-        if irq_burst < MAX_IRQ_WORK_BURST {
-            let irq_work = take_irq_work();
-            if !irq_work.is_null() {
-                irq_burst += 1;
-                // SAFETY: `irq_work` is a valid claimed IRQ work item popped from the queue.
-                unsafe { crate::irq_work::run_irq_work(irq_work) };
-                continue;
-            }
-        }
-
         let work = take_work(index);
         if !work.is_null() {
-            irq_burst = 0;
             // SAFETY: `work` is a valid `WorkItem` popped from the queue.
             let callback =
                 unsafe { (*work).function }.expect("queued work item has no initialized callback");
             // SAFETY: `callback` is a valid work function and `work` points to the active `WorkItem`.
             unsafe { callback(work) };
             finish_work(index, work);
-            continue;
-        }
-
-        // If no ordinary work could run, continue draining IRQ work even
-        // after the fairness burst limit.
-        let irq_work = take_irq_work();
-        if !irq_work.is_null() {
-            irq_burst = 1;
-            // SAFETY: `irq_work` is a valid claimed IRQ work item popped from the queue.
-            unsafe { crate::irq_work::run_irq_work(irq_work) };
             continue;
         }
 
@@ -558,7 +425,7 @@ fn workqueue_manager() {
         "workqueue manager could not wait for executor publication"
     );
     let starved = || {
-        (QUEUED.load(Ordering::Acquire) != 0 || IRQ_QUEUED.load(Ordering::Acquire) != 0)
+        QUEUED.load(Ordering::Acquire) != 0
             && IDLE_WORKERS.load(Ordering::Acquire) == 0
             && NR_WORKERS.load(Ordering::Acquire) < MAX_WORKERS
     };
@@ -614,12 +481,10 @@ pub unsafe fn flush_work(work: *mut WorkItem) {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::AtomicU32;
 
     use super::*;
     use crate::task_runtime::test_serial_runtime;
 
-    static IRQ_CALLBACK_CALLED: AtomicU32 = AtomicU32::new(0);
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         test_serial_runtime()
     }
@@ -635,50 +500,63 @@ mod tests {
 
     fn test_callback(_work: *mut WorkItem) {}
 
-    /// # Safety
-    /// Valid C-ABI callback for unit tests.
-    unsafe extern "C" fn test_irq_callback(work: *mut IrqWork) {
-        if IRQ_CALLBACK_CALLED.fetch_add(1, Ordering::SeqCst) == 0 {
-            // A timeline member can finish as soon as the chain rearms it.
-            // Model its callback taking back the embedded slot for the next edge.
-            crate::irq_work::init_irq_work(work, test_irq_callback);
-            crate::irq_work::irq_work_queue(work);
-        }
-    }
-
     #[test]
-    fn irq_work_is_queued_without_inline_execution_and_retired_by_worker() {
+    fn timeline_rearms_before_the_previous_worker_retires() {
+        use crate::{
+            dma_fence::{
+                dma_fence_context_alloc, dma_fence_enable_sw_signaling, dma_fence_init,
+                dma_fence_is_signaled, dma_fence_put, dma_fence_signal,
+            },
+            dma_fence_chain::{dma_fence_chain_alloc, dma_fence_chain_init},
+            memory::kzalloc_obj,
+            types::{DmaFence, DmaFenceOps},
+        };
+
+        static OPS: DmaFenceOps = DmaFenceOps {
+            get_driver_name: None,
+            get_timeline_name: None,
+            enable_signaling: None,
+            signaled: None,
+            wait: None,
+            release: None,
+            set_deadline: None,
+        };
+
         let _serial = serial();
-        IRQ_CALLBACK_CALLED.store(0, Ordering::SeqCst);
-        // SAFETY: Zeroing `IrqWork` produces a valid initial bit pattern before `init_irq_work`.
-        let mut work = alloc::boxed::Box::new(unsafe { core::mem::zeroed::<IrqWork>() });
-        crate::irq_work::init_irq_work(&mut *work, test_irq_callback);
+        claim_test_slots();
+        // SAFETY: Both allocations transfer to the chain. Its head stays
+        // live until the last callback owns the only remaining reference.
+        unsafe {
+            let child = || {
+                let fence = kzalloc_obj::<DmaFence>();
+                assert!(!fence.is_null());
+                dma_fence_init(fence, &OPS, ptr::null_mut(), dma_fence_context_alloc(1), 1);
+                fence
+            };
+            let first = child();
+            let second = child();
+            let chain = dma_fence_chain_alloc();
+            assert!(!chain.is_null());
+            dma_fence_chain_init(chain, first, second, 2);
+            let head = &raw mut (*chain).base;
+            dma_fence_enable_sw_signaling(head);
+            dma_fence_signal(second);
+            let item = take_work(0);
+            assert_eq!(item, &raw mut (*chain).work);
+            (*item).function.unwrap()(item);
+            assert!(!dma_fence_is_signaled(head));
 
-        assert!(crate::irq_work::irq_work_queue(&mut *work));
-        assert_eq!(IRQ_CALLBACK_CALLED.load(Ordering::SeqCst), 0);
-        assert_eq!(IRQ_QUEUED.load(Ordering::Acquire), 1);
-        assert!(!crate::irq_work::irq_work_queue(&mut *work));
-        assert_eq!(IRQ_QUEUED.load(Ordering::Acquire), 1);
-
-        let queued = take_irq_work();
-        assert_eq!(queued, &mut *work as *mut IrqWork);
-        assert_eq!(IRQ_QUEUED.load(Ordering::Acquire), 0);
-        assert_eq!(IRQ_CALLBACK_CALLED.load(Ordering::SeqCst), 0);
-        // SAFETY: `queued` is a valid `IrqWork` pointer from `take_irq_work`.
-        unsafe { crate::irq_work::run_irq_work(queued) };
-        assert_eq!(IRQ_CALLBACK_CALLED.load(Ordering::SeqCst), 1);
-        assert_eq!(IRQ_QUEUED.load(Ordering::Acquire), 1);
-        let pending = work.node.flags.counter.load(Ordering::Acquire);
-        let next = take_irq_work();
-        assert_eq!(next, queued);
-        // SAFETY: The fixture retains both invocations until they finish.
-        unsafe { crate::irq_work::run_irq_work(next) };
-        assert_eq!(IRQ_CALLBACK_CALLED.load(Ordering::Acquire), 2);
-        assert_ne!(
-            pending & crate::irq_work::IRQ_WORK_PENDING as i32,
-            0,
-            "finishing the first callback cleared the next pending invocation"
-        );
+            // A second edge arrives before this worker retires the first.
+            dma_fence_signal(first);
+            assert!(take_work(1).is_null());
+            finish_work(0, item);
+            assert_eq!(take_work(1), item);
+            dma_fence_put(head);
+            (*item).function.unwrap()(item);
+            // The callback released the owner. Retirement uses only its address.
+            finish_work(1, item);
+            assert!(take_work(0).is_null());
+        }
     }
 
     #[test]

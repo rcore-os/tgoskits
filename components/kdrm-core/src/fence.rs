@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
-    ffi::{c_int, c_void},
+    ffi::c_int,
     mem::size_of,
     ptr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -14,12 +14,15 @@ use core::{
 use drm_kapi::{
     config::{EINVAL, ENOENT, ENOMEM, GFP_KERNEL},
     dma_fence::{
-        dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
-        dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
-        dma_fence_set_deadline, dma_fence_signal, dma_fence_wait,
+        dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_get,
+        dma_fence_init, dma_fence_is_signaled, dma_fence_put, dma_fence_set_deadline,
+        dma_fence_signal, dma_fence_wait,
     },
     dma_fence_array::dma_fence_array_create_owned,
-    dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
+    dma_fence_chain::{
+        dma_fence_chain_alloc, dma_fence_chain_find_seqno, dma_fence_chain_init,
+        dma_fence_chain_ops, dma_fence_chain_walk,
+    },
     kernel_services::ReservedFd,
     memory::{kfree, kmalloc},
     sync_file::{sync_file_create, sync_file_get_fence},
@@ -428,92 +431,15 @@ unsafe extern "C" fn software_fence_enable_signaling(_: *mut DmaFence) -> bool {
     true
 }
 
-/// # Safety
-/// `fence` must be a valid, live pointer to a `DmaFence` whose reference count reached zero.
-unsafe extern "C" fn software_fence_release(fence: *mut DmaFence) {
-    // Fence readers may still be inside dma_fence_get_rcu() after the final
-    // reference is dropped. Use the Linux dma-fence RCU free path.
-    // SAFETY: `fence` is a valid `DmaFence` being released through the `DmaFenceOps` callback.
-    unsafe { dma_fence_free(fence) };
-}
-
 static SOFTWARE_FENCE_OPS: DmaFenceOps = DmaFenceOps {
     get_driver_name: Some(software_fence_driver_name),
     get_timeline_name: Some(software_fence_timeline_name),
     enable_signaling: Some(software_fence_enable_signaling),
     signaled: None,
     wait: Some(dma_fence_default_wait),
-    release: Some(software_fence_release),
+    release: None,
     set_deadline: None,
 };
-
-/// Allocate a single timeline chain node over the previous head and new
-/// completion fence. The caller serializes `syncobj` replacement.
-///
-/// # Safety
-/// - `chain` must be a valid, aligned, non-null pointer to uninitialized or zeroed `DmaFenceChain` storage of at least `size_of::<DmaFenceChain>()` bytes.
-/// - `fence` must be a valid, non-null pointer to an initialized `DmaFence`.
-/// - `previous` must be null or point to a valid, initialized `DmaFence`.
-unsafe fn init_chain(
-    chain: *mut DmaFenceChain,
-    previous: Option<*mut DmaFence>,
-    fence: *mut DmaFence,
-    point: u64,
-) {
-    // SAFETY: `chain` is non-null and satisfies DmaFenceChain size and alignment from caller's precondition.
-    unsafe { ptr::write_bytes(chain.cast::<u8>(), 0, size_of::<DmaFenceChain>()) };
-    let previous = previous.unwrap_or_default();
-    let mut previous_point = 0;
-    let (context, seqno) = if previous.is_null() {
-        (dma_fence_context_alloc(1), point)
-    // SAFETY: `previous` is verified non-null; inspecting ops to check if it is a chain node.
-    } else if unsafe { (*previous).ops == ptr::addr_of!(dma_fence_chain_ops).cast() } {
-        // SAFETY: `previous` is non-null and has ops matching `dma_fence_chain_ops`.
-        previous_point = unsafe { (*previous).seqno };
-        if point > previous_point {
-            // SAFETY: `previous` is non-null and valid.
-            (unsafe { (*previous).context }, point)
-        } else {
-            (dma_fence_context_alloc(1), point.max(previous_point))
-        }
-    } else {
-        (dma_fence_context_alloc(1), point)
-    };
-    // SAFETY: `chain` is valid, `context`/`seqno` are valid; `dma_fence_init` initializes the base fence;
-    // `dma_fence_get` increments reference counts for `previous` (if non-null) and `fence`.
-    unsafe {
-        dma_fence_init(
-            ptr::addr_of_mut!((*chain).base),
-            &dma_fence_chain_ops,
-            ptr::null_mut(),
-            context,
-            seqno,
-        );
-        (*chain).prev = if previous.is_null() {
-            ptr::null_mut()
-        } else {
-            dma_fence_get(previous)
-        };
-        (*chain).prev_seqno = previous_point;
-        (*chain).fence = dma_fence_get(fence);
-    }
-}
-
-/// Allocate a timeline node on behalf of driver submit paths.
-fn drm_syncobj_chain_alloc() -> *mut DmaFenceChain {
-    kmalloc(size_of::<DmaFenceChain>(), GFP_KERNEL).cast()
-}
-
-/// Drop an uninitialized timeline chain allocation.
-///
-/// # Safety
-/// `chain` must be null or point to an uninitialized/unlinked `DmaFenceChain` previously allocated via `drm_syncobj_chain_alloc()`.
-unsafe fn drm_syncobj_chain_free(chain: *mut DmaFenceChain) {
-    if !chain.is_null() {
-        // SAFETY: `chain` is confirmed non-null and was allocated via kmalloc in drm_syncobj_chain_alloc.
-        unsafe { kfree(chain.cast::<c_void>()) };
-    }
-}
 
 /// Create a new signaled Linux fence for DRM's signaled-stub semantics.
 pub fn signaled_stub() -> Result<FenceRef, i32> {
@@ -651,7 +577,7 @@ pub struct PendingChain(*mut DmaFenceChain);
 
 impl PendingChain {
     pub fn new() -> Result<Self, i32> {
-        let chain = drm_syncobj_chain_alloc();
+        let chain = dma_fence_chain_alloc();
         if chain.is_null() {
             Err(-ENOMEM)
         } else {
@@ -661,13 +587,13 @@ impl PendingChain {
 
     /// Link a prepared node to a stable predecessor without allocating.
     pub fn link(self, previous: Option<&FenceRef>, fence: &FenceRef, point: u64) -> FenceRef {
-        // SAFETY: This node is uninitialized and both inputs are retained until
-        // init_chain acquires its own references.
+        // SAFETY: The private node takes a reference to each input. The
+        // caller retains both originals throughout initialization.
         unsafe {
-            init_chain(
+            dma_fence_chain_init(
                 self.0,
-                previous.map(FenceRef::as_ptr),
-                fence.as_ptr(),
+                previous.map_or(ptr::null_mut(), |prior| prior.clone().into_raw()),
+                fence.clone().into_raw(),
                 point,
             )
         };
@@ -680,7 +606,7 @@ impl PendingChain {
 impl Drop for PendingChain {
     fn drop(&mut self) {
         // SAFETY: successful publication consumes this owner without running Drop.
-        unsafe { drm_syncobj_chain_free(self.0) };
+        unsafe { kfree(self.0) };
     }
 }
 

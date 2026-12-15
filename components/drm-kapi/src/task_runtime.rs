@@ -16,7 +16,7 @@ pub enum TaskSchedulingPolicy {
     Fifo,
 }
 
-/// Scheduling operations used by deferred work, timers, and RCU callbacks.
+/// Scheduling operations used by deferred work and timers.
 ///
 /// This table is deliberately separate from process credentials and file
 /// descriptors in `kernel_services::TaskOps`, so a device runtime does not

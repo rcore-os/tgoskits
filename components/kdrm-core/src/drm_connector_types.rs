@@ -5,7 +5,7 @@
 
 use core::ffi::{c_char, c_void};
 
-use drm_kapi::types::{ListHead, LlistNode, Mutex};
+use drm_kapi::types::{ListHead, Mutex};
 
 use crate::{
     drm_atomic_types::{DrmAtomicCommit, DrmCrtcCommit},
@@ -122,7 +122,7 @@ pub struct DrmConnector {
     pub possible_encoders: u32,
     pub encoder: *mut DrmEncoder,
     pub state: *mut DrmConnectorState,
-    pub free_node: LlistNode,
+    pub(crate) next_retired: *mut DrmConnector,
 }
 
 #[repr(C)]

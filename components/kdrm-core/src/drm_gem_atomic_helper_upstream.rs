@@ -11,7 +11,7 @@ use drm_kapi::{
     dma_fence::{dma_fence_get, dma_fence_put},
     dma_fence_chain::{dma_fence_chain_alloc, dma_fence_chain_init},
     dma_resv::dma_resv_get_singleton,
-    types::{DmaFence, DmaFenceChain},
+    types::DmaFence,
 };
 
 use crate::{
@@ -78,7 +78,7 @@ unsafe fn merge_implicit_fences(
                 continue;
             }
 
-            let chain = dma_fence_chain_alloc::<DmaFenceChain>();
+            let chain = dma_fence_chain_alloc();
             if chain.is_null() {
                 dma_fence_put(incoming);
                 dma_fence_put(acc);

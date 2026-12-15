@@ -27,18 +27,6 @@ pub struct ListHead {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct LlistNode {
-    pub next: *mut LlistNode,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct LlistHead {
-    pub first: *mut LlistNode,
-}
-
-#[repr(C)]
 #[derive(Default)]
 pub struct AtomicT {
     pub counter: AtomicI32,
@@ -109,12 +97,6 @@ pub struct Kref {
     pub refcount: RefcountT,
 }
 
-#[repr(C, align(8))]
-pub struct RcuHead {
-    pub next: *mut RcuHead,
-    pub func: Option<unsafe extern "C" fn(*mut RcuHead)>,
-}
-
 #[repr(C)]
 pub union DmaFenceLock {
     pub extern_lock: *mut Spinlock,
@@ -125,7 +107,6 @@ pub union DmaFenceLock {
 pub union DmaFenceTimestamp {
     pub cb_list: ManuallyDrop<ListHead>,
     pub timestamp: i64,
-    pub rcu: ManuallyDrop<RcuHead>,
 }
 
 #[repr(C)]
@@ -157,14 +138,13 @@ pub struct DmaFenceCb {
 #[repr(C)]
 pub struct DmaFenceChain {
     pub base: DmaFence,
-    pub prev: *mut DmaFence,
+    pub(crate) prev: spin::Mutex<*mut DmaFence>,
     pub prev_seqno: u64,
     pub fence: *mut DmaFence,
-    // Linux overlays the chain callback and irq_work at this exact offset.
-    pub work: IrqWork,
+    // A completing child can schedule work before the previous dispatch retires.
+    pub(crate) callback: DmaFenceCb,
+    pub(crate) work: crate::workqueue::WorkItem,
 }
-const _: [(); 120] = [(); core::mem::size_of::<DmaFenceChain>()];
-const _: [(); 88] = [(); core::mem::offset_of!(DmaFenceChain, work)];
 
 /// Layout of `struct dma_fence_ops` (include/linux/dma-fence.h), first two hooks
 /// used by this file; the remaining hooks are reserved and left NULL.
@@ -193,21 +173,6 @@ const _: () = assert!(core::mem::align_of::<DmaResv>() == 8);
 const _: () = assert!(core::mem::offset_of!(DmaResv, lock) == 0);
 const _: () = assert!(core::mem::size_of::<crate::ww_mutex::WwMutex>() == 32);
 const _: () = assert!(core::mem::offset_of!(DmaResv, fences) == 32);
-
-#[repr(C, align(8))]
-pub struct IrqWork {
-    pub node: IrqWorkNode,
-    pub func: Option<unsafe extern "C" fn(*mut IrqWork)>,
-    pub irqwait: *mut c_void,
-}
-
-#[repr(C)]
-pub struct IrqWorkNode {
-    pub next: *mut IrqWorkNode,
-    pub flags: AtomicT,
-    pub src: u16,
-    pub dst: u16,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
