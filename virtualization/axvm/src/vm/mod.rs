@@ -449,6 +449,7 @@ impl AxVM {
         let guest =
             guest.ok_or_else(|| ax_err_type!(InvalidInput, "reserved memory GPA is required"))?;
         let host = HostPhysAddr::from(guest.as_usize());
+        crate::host::arceos::exclude_allocator_ram(host.as_usize(), layout.size())?;
         let virtual_address = default_host().phys_to_virt(host);
         // SAFETY: both starts describe the same configured range, which this
         // legacy branch still takes from the MapReserved configuration contract

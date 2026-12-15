@@ -108,6 +108,10 @@ impl AxVMResources {
             &emulated_resources,
         )?;
 
+        // Check the final page-rounded HPA intervals before publishing any.
+        for mapping in address_layout.mappings() {
+            crate::host::arceos::exclude_allocator_ram(mapping.hpa.as_usize(), mapping.size)?;
+        }
         for mapping in address_layout.mappings() {
             debug!(
                 "VM[{vm_id}] stage2 {:?}: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {:?}",

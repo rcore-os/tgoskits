@@ -358,7 +358,10 @@ mod tests {
             0,
             0x1_0000_0000,
             &[],
-            &[],
+            &[axvm_types::HostAddressAssignment {
+                base_gpa: X86_LOCAL_APIC_GPA - 0x1000,
+                length: X86_LOCAL_APIC_SIZE + 0x2000,
+            }],
             &ARCH_OWNED_REGIONS,
             &[],
         )
@@ -370,11 +373,8 @@ mod tests {
                 .map(|mapping| (mapping.gpa.as_usize(), mapping.size))
                 .collect::<std::vec::Vec<_>>(),
             [
-                (0, X86_LOCAL_APIC_GPA),
-                (
-                    X86_LOCAL_APIC_GPA + X86_LOCAL_APIC_SIZE,
-                    0x1_0000_0000 - X86_LOCAL_APIC_GPA - X86_LOCAL_APIC_SIZE,
-                ),
+                (X86_LOCAL_APIC_GPA - 0x1000, 0x1000),
+                (X86_LOCAL_APIC_GPA + X86_LOCAL_APIC_SIZE, 0x1000,),
             ]
         );
     }
