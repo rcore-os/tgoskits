@@ -133,9 +133,6 @@ pub(crate) mod tests {
                 .counter
                 .store(1, core::sync::atomic::Ordering::Relaxed);
             vblank.max_vblank_count = u32::MAX;
-            drm_kapi::wait::init_waitqueue_head(&mut vblank.queue);
-            drm_kapi::list::init_list_head(ptr::addr_of_mut!(vblank.pending_work));
-            drm_kapi::wait::init_waitqueue_head(&mut vblank.work_wait_queue);
             file.event_space = 4096;
             drm_kapi::list::init_list_head(ptr::addr_of_mut!(file.pending_event_list));
             drm_kapi::list::init_list_head(ptr::addr_of_mut!(file.event_list));

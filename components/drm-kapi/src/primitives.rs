@@ -657,22 +657,6 @@ pub fn msecs_to_jiffies_timeout(milliseconds: u32) -> c_ulong {
     min_t(j + 1, crate::config::MAX_SCHEDULE_TIMEOUT) as c_ulong
 }
 
-/// Linux `wait_remaining_ms_from_jiffies()`.
-#[inline]
-pub fn wait_remaining_ms_from_jiffies(timestamp_jiffies: u64, to_wait_ms: i32) {
-    let tmp_jiffies = jiffies();
-    let target_jiffies =
-        timestamp_jiffies.wrapping_add(msecs_to_jiffies_timeout(to_wait_ms.max(0) as u32));
-    if time_after(target_jiffies as c_ulong, tmp_jiffies as c_ulong) {
-        let mut remaining_jiffies = target_jiffies.wrapping_sub(tmp_jiffies) as i64;
-        while remaining_jiffies > 0 {
-            // SAFETY: schedule_timeout_uninterruptible puts current task to sleep for remaining_jiffies ticks without external state mutation.
-            remaining_jiffies =
-                unsafe { crate::wait::schedule_timeout_uninterruptible(remaining_jiffies) };
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // kref and the uniform random helper used by the GT scheduler.
 // ---------------------------------------------------------------------------

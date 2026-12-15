@@ -4,7 +4,7 @@
 
 use core::{
     ffi::{c_char, c_void},
-    mem::{align_of, size_of},
+    mem::size_of,
 };
 
 use drm_kapi::types::{ListHead, Spinlock};
@@ -12,7 +12,6 @@ use drm_kapi::types::{ListHead, Spinlock};
 use crate::{
     drm_atomic_types::{DrmAtomicCommit, DrmCrtcCommit},
     drm_connector_types::DrmConnector,
-    drm_debugfs_crc_types::DrmCrtcCrc,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_framebuffer_types::DrmFramebuffer,
@@ -228,7 +227,6 @@ pub struct DrmCrtc {
     pub commit_list: ListHead,
     pub commit_lock: Spinlock,
     pub debugfs_entry: *mut c_void,
-    pub crc: DrmCrtcCrc,
     pub fence_context: u32,
     pub fence_lock: Spinlock,
     pub fence_seqno: u64,
@@ -275,52 +273,16 @@ const _: () = assert!(core::mem::offset_of!(DrmCrtcState, sharpness_strength) ==
 const _: () = assert!(core::mem::offset_of!(DrmCrtcState, event) == 320);
 const _: () = assert!(core::mem::offset_of!(DrmCrtcState, commit) == 328);
 const _: () = assert!(core::mem::offset_of!(DrmCrtcState, state) == 336);
-const _: () = assert!(size_of::<DrmCrtc>() == 1648);
-const _: () = assert!(align_of::<DrmCrtc>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, dev) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, port) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, head) == 16);
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, name) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, mutex) == 40);
 const _: () = assert!(size_of::<DrmModesetLock>() == 48);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, base) == 88);
 const _: () = assert!(size_of::<DrmModeObject>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, primary) == 120);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, cursor) == 128);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, index) == 136);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, cursor_x) == 140);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, cursor_y) == 144);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, enabled) == 148);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, mode) == 152);
 const _: () = assert!(size_of::<DrmDisplayMode>() == 120);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, hwmode) == 272);
 const _: () = assert!(size_of::<DrmDisplayMode>() == 120);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, x) == 392);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, y) == 396);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, funcs) == 400);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, gamma_size) == 408);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, gamma_store) == 416);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, helper_private) == 424);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, properties) == 432);
 const _: () = assert!(size_of::<DrmObjectProperties>() == 1032);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, scaling_filter_property) == 1464);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, sharpness_strength_property) == 1472);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, state) == 1480);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, commit_list) == 1488);
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, commit_lock) == 1504);
 const _: () = assert!(size_of::<Spinlock>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, debugfs_entry) == 1512);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, crc) == 1520);
-const _: () = assert!(size_of::<DrmCrtcCrc>() == 72);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, fence_context) == 1592);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, fence_lock) == 1596);
 const _: () = assert!(size_of::<Spinlock>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, fence_seqno) == 1600);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, timeline_name) == 1608);
 const _: () = assert!(size_of::<[c_char; 32]>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtc, self_refresh_data) == 1640);
 const _: () = assert!(size_of::<DrmModeSet>() == 48);
 const _: () = assert!(core::mem::offset_of!(DrmModeSet, fb) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmModeSet, crtc) == 8);

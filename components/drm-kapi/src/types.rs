@@ -212,13 +212,6 @@ const _: () = assert!(core::mem::offset_of!(DmaResv, lock) == 0);
 const _: () = assert!(core::mem::size_of::<crate::ww_mutex::WwMutex>() == 32);
 const _: () = assert!(core::mem::offset_of!(DmaResv, fences) == 32);
 
-#[repr(C)]
-#[derive(Default)]
-pub struct WaitQueueHead {
-    pub lock: Spinlock,
-    pub head: ListHead,
-}
-
 #[repr(C, align(8))]
 pub struct IrqWork {
     pub node: IrqWorkNode,
@@ -237,14 +230,6 @@ pub struct IrqWorkNode {
 #[repr(C, align(8))]
 pub struct Hrtimer {
     _opaque: [u8; 80],
-}
-
-#[repr(C, align(8))]
-pub struct WaitQueueEntry {
-    pub flags: u32,
-    pub private: *mut c_void,
-    pub func: Option<unsafe extern "C" fn(*mut WaitQueueEntry, u32, i32, *mut c_void) -> i32>,
-    pub entry: ListHead,
 }
 
 #[repr(C)]

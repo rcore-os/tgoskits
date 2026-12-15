@@ -738,7 +738,7 @@ pub unsafe extern "C" fn vblank_disable_fn(t: *mut drm_kapi::types::TimerList) {
 /// `dev` must point to a live `DrmDevice` and `ptr` must point to a `DrmVblankCrtc` initialized by `drm_vblank_init`.
 unsafe extern "C" fn drm_vblank_init_release(dev: *mut DrmDevice, ptr: *mut c_void) {
     // SAFETY: `dev` and `vblank` are valid pointers registered during `drm_vblank_init`.
-    // Any active hrtimer is cancelled, worker thread destroyed, and disable timer deleted synchronously.
+    // Any active hrtimer is cancelled, and disable timer deleted synchronously.
     unsafe {
         let vblank = ptr as *mut DrmVblankCrtc;
 
@@ -751,16 +751,11 @@ unsafe extern "C" fn drm_vblank_init_release(dev: *mut DrmDevice, ptr: *mut c_vo
             drm_kapi::timer::hrtimer_cancel(core::ptr::addr_of_mut!((*vblank).vblank_timer.timer));
         }
 
-        // Drain and stop the owned kthread adapter when a worker exists.
-        if !(*vblank).worker.is_null() {
-            drm_kapi::kthread::destroy_worker((*vblank).worker.cast());
-        }
-
         drm_kapi::timer::timer_delete_sync(core::ptr::addr_of_mut!((*vblank).disable_timer));
     }
 }
 
-/// Allocates the per-CRTC vblank state and starts each CRTC's vblank worker.
+/// Allocates the per-CRTC vblank state.
 // upstream: drm_vblank.c drm_vblank_init()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -770,8 +765,7 @@ unsafe extern "C" fn drm_vblank_init_release(dev: *mut DrmDevice, ptr: *mut c_vo
 /// concurrently with other vblank operations on `dev`.
 pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) -> i32 {
     // SAFETY: `dev` is valid. `vbl_lock` and `vblank_time_lock` are initialized. Memory for `num_crtcs`
-    // `DrmVblankCrtc` structs is allocated via `drmm_kzalloc` and initialized, release action registered,
-    // and worker thread initialized.
+    // `DrmVblankCrtc` structs is allocated via `drmm_kzalloc` and initialized before registering the release action.
     unsafe {
         spin_lock_init_ptr(core::ptr::addr_of_mut!((*dev).vbl_lock));
         spin_lock_init_ptr(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
@@ -792,7 +786,6 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
             let vblank = drm_vblank_crtc(dev, i);
             (*vblank).dev = dev;
             (*vblank).pipe = i;
-            drm_kapi::wait::init_waitqueue_head(&mut (*vblank).queue);
             drm_kapi::timer::timer_setup(
                 core::ptr::addr_of_mut!((*vblank).disable_timer),
                 vblank_disable_fn,
@@ -807,11 +800,6 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
                 drm_vblank_init_release,
                 vblank as *mut c_void,
             );
-            if ret != 0 {
-                return ret;
-            }
-
-            let ret = crate::drm_vblank_work_upstream::drm_vblank_worker_init(vblank);
             if ret != 0 {
                 return ret;
             }
@@ -842,19 +830,35 @@ pub unsafe extern "C" fn drm_dev_has_vblank(dev: *const DrmDevice) -> bool {
     unsafe { (*dev).num_crtcs != 0 }
 }
 
-/// Wait queue that vblank waiters sleep on.
-// upstream: drm_vblank.c drm_crtc_vblank_waitqueue()
-#[unsafe(no_mangle)]
+/// Arm before checking the counter. A vblank either observes the arm or
+/// publishes its count before the waiter checks it. Shared wakeups are hints.
+fn wait_for_vblank(
+    armed: &core::sync::atomic::AtomicBool,
+    timeout_ns: u64,
+    ready: impl Fn() -> bool,
+) -> bool {
+    drm_kapi::wait::wait_until_ready(Some(timeout_ns), &|| {
+        armed.swap(true, Ordering::AcqRel);
+        ready()
+    })
+}
+
+fn notify_vblank(armed: &core::sync::atomic::AtomicBool) {
+    if armed.swap(false, Ordering::AcqRel) {
+        drm_kapi::wait::wake_all();
+    }
+}
+
 /// # Safety
-///
-/// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` belonging to a `DrmDevice`
-/// with initialized vblank support. The returned waitqueue pointer is valid for the lifetime of `crtc->dev`.
-pub unsafe extern "C" fn drm_crtc_vblank_waitqueue(
-    crtc: *mut DrmCrtc,
-) -> *mut drm_kapi::types::WaitQueueHead {
-    // SAFETY: `drm_crtc_vblank_crtc` returns a valid pointer to the CRTC's vblank structure
-    // whose `queue` waitqueue head is returned.
-    unsafe { core::ptr::addr_of_mut!((*drm_crtc_vblank_crtc(crtc)).queue) }
+/// The caller holds a vblank reference for this controller.
+pub(crate) unsafe fn wait_for_next_vblank(crtc: *mut DrmCrtc, last: u64) -> bool {
+    // SAFETY: The vblank reference retains the CRTC and its counter throughout the wait.
+    unsafe {
+        let vblank = drm_crtc_vblank_crtc(crtc);
+        wait_for_vblank(&(*vblank).wait_armed, 1_000_000_000, || {
+            drm_crtc_vblank_count(crtc) != last
+        })
+    }
 }
 
 /// Recomputes line and frame durations from a mode's timings and copies the
@@ -1357,7 +1361,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_put(crtc: *mut DrmCrtc) {
 /// Must be called from sleepable process context; caller must not hold spinlocks or locks that
 /// would prevent the vblank IRQ handler from executing.
 pub unsafe extern "C" fn drm_crtc_wait_one_vblank(crtc: *mut DrmCrtc) -> i32 {
-    // SAFETY: Obtains vblank reference via `drm_crtc_vblank_get`, waits on `queue` until count advances
+    // SAFETY: Obtains vblank reference via `drm_crtc_vblank_get`, waits until the count advances
     // or timeout, releases reference via `drm_crtc_vblank_put`.
     unsafe {
         let dev = (*crtc).dev;
@@ -1368,30 +1372,12 @@ pub unsafe extern "C" fn drm_crtc_wait_one_vblank(crtc: *mut DrmCrtc) -> i32 {
             return ret;
         }
 
-        let vblank = drm_crtc_vblank_crtc(crtc);
         let last = drm_vblank_count(dev, pipe);
-        let wait = drm_kapi::wait_event_timeout!(
-            (*vblank).queue,
-            last != drm_vblank_count(dev, pipe),
-            drm_kapi::primitives::msecs_to_jiffies(1000u32),
-        );
-
-        // drm_WARN(dev, ret == 0, "vblank wait timed out on crtc %i\n", pipe)
-        warn_on(wait == 0);
+        let advanced = wait_for_next_vblank(crtc, last);
+        warn_on(!advanced);
         drm_vblank_put(dev, pipe);
-
-        if wait != 0 { 0 } else { -ETIMEDOUT }
+        if advanced { 0 } else { -ETIMEDOUT }
     }
-}
-
-/// Flushes the CRTC's vblank worker thread.
-// upstream: drm_internal.h drm_vblank_flush_worker()
-/// # Safety
-///
-/// `vblank` must be a valid, live pointer to `DrmVblankCrtc`.
-unsafe fn drm_vblank_flush_worker(vblank: *mut DrmVblankCrtc) {
-    // SAFETY: If `vblank->worker` is non-null, calls `flush_worker` on the kthread worker.
-    unsafe { drm_kapi::kthread::flush_worker((*vblank).worker.cast()) }
 }
 
 /// Visits every CRTC in `mode_config.crtc_list`.
@@ -1435,8 +1421,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
             return;
         }
 
-        // Grab event_lock early to prevent vblank work from being scheduled while
-        // we're in the middle of shutting down vblank interrupts.
+        // Serialize event delivery with interrupt shutdown.
         drm_kapi::locks::spin_lock_irq_raw(core::ptr::addr_of_mut!((*dev).event_lock));
         spin_lock_raw(core::ptr::addr_of_mut!((*dev).vbl_lock));
 
@@ -1445,7 +1430,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
             drm_vblank_disable_and_save(dev, pipe);
         }
 
-        drm_kapi::wait::wake_up(core::ptr::addr_of_mut!((*vblank).queue));
+        notify_vblank(&(*vblank).wait_armed);
 
         // Prevent subsequent drm_vblank_get() from re-enabling the vblank interrupt
         // by bumping the refcount.
@@ -1471,17 +1456,11 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
             cur = next;
         }
 
-        // Cancel any leftover pending vblank work.
-        crate::drm_vblank_work_upstream::drm_vblank_cancel_pending_works(vblank);
-
         drm_kapi::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!((*dev).event_lock));
 
         // Will be reset by the modeset helpers when re-enabling the crtc by calling
         // drm_calc_timestamping_constants().
         (*vblank).hwmode.crtc_clock = 0;
-
-        // Wait for any vblank work that's still executing to finish.
-        drm_vblank_flush_worker(vblank);
     }
 }
 
@@ -1524,7 +1503,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_reset(crtc: *mut DrmCrtc) {
         drm_kapi::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!((*dev).vbl_lock));
 
         warn_on(!list_empty(&(*dev).vblank_event_list));
-        warn_on(!list_empty(&(*vblank).pending_work));
     }
 }
 
@@ -1940,17 +1918,17 @@ pub unsafe extern "C" fn drm_wait_vblank_ioctl(
 
             if req_seq != seq {
                 // drm_dbg_core(...): dropped
-                let wait = drm_kapi::wait_event_interruptible_timeout!(
-                    (*vblank).queue,
-                    vblank_wait_ready(vblank, req_seq),
-                    drm_kapi::primitives::msecs_to_jiffies(3000u32),
-                );
-                match wait {
-                    0 => ret = -EBUSY,
-                    w if w == -(drm_kapi::config::ERESTARTSYS as i64) => ret = -EINTR,
-                    w if w < 0 => ret = -EINTR,
-                    _ => ret = 0,
-                }
+                let ready = || vblank_wait_ready(vblank, req_seq);
+                let completed = wait_for_vblank(&(*vblank).wait_armed, 3_000_000_000, || {
+                    ready() || drm_kapi::signal::signal_pending_current()
+                });
+                ret = if ready() {
+                    0
+                } else if completed {
+                    -EINTR
+                } else {
+                    -EBUSY
+                };
             }
 
             if ret != -EINTR {
@@ -2003,7 +1981,7 @@ unsafe fn drm_handle_vblank_events(dev: *mut DrmDevice, pipe: u32) {
 }
 
 /// Handles one vblank interrupt for `pipe`: updates the count and timestamp,
-/// wakes waiters, and delivers events and vblank work.
+/// wakes waiters, and delivers pending events.
 // upstream: drm_vblank.c drm_handle_vblank()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -2011,7 +1989,7 @@ unsafe fn drm_handle_vblank_events(dev: *mut DrmDevice, pipe: u32) {
 /// `dev` must point to a live `DrmDevice`, and `pipe` must be `< (*dev).num_crtcs`.
 /// Typically invoked from the driver's hardware vblank interrupt service routine.
 pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bool {
-    // SAFETY: Main vblank IRQ handler: updates count, wakes waitqueue, handles events and pending work.
+    // SAFETY: The driver retains the pipe and device until this handler returns.
     unsafe {
         let vblank = drm_vblank_crtc(dev, pipe);
         let mut irqflags: core::ffi::c_ulong = 0;
@@ -2039,7 +2017,7 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
         drm_update_vblank_count(dev, pipe, true);
         spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
 
-        drm_kapi::wait::wake_up(core::ptr::addr_of_mut!((*vblank).queue));
+        notify_vblank(&(*vblank).wait_armed);
 
         // With instant-off, we defer disabling the interrupt until after we finish
         // processing the following vblank after all events have been signaled. The
@@ -2050,7 +2028,6 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
             && atomic_read(core::ptr::addr_of!((*vblank).refcount)) == 0;
 
         drm_handle_vblank_events(dev, pipe);
-        crate::drm_vblank_work_upstream::drm_handle_vblank_works(vblank);
 
         spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), irqflags);
 
@@ -2534,16 +2511,10 @@ mod tests {
         vec::Vec,
     };
 
-    use drm_kapi::{list::init_list_head, wait::init_waitqueue_head};
+    use drm_kapi::list::init_list_head;
 
     use super::*;
-    use crate::{
-        drm_crtc_types::DrmCrtcFuncs,
-        drm_vblank_work_types::DrmVblankWork,
-        drm_vblank_work_upstream::{drm_vblank_work_init, drm_vblank_work_schedule},
-        kernel_placeholder_types::KthreadWork,
-        test_support::TestDrm,
-    };
+    use crate::{drm_crtc_types::DrmCrtcFuncs, test_support::TestDrm};
 
     /// Per-fixture fake hardware state, reached through `DrmDevice::dev_private`
     /// so host tests do not share a process-global counter or call log.
@@ -2613,13 +2584,8 @@ mod tests {
             (*state).disable_calls.fetch_add(1, Ordering::SeqCst);
         }
     }
-    /// # Safety
-    ///
-    /// Test stub; performs no memory operations.
-    unsafe extern "C" fn noop_work(_work: *mut KthreadWork) {}
-
     /// A device with `n` CRTCs whose vblank state is initialised the way
-    /// `drm_vblank_init()` leaves it (minus the worker thread).
+    /// `drm_vblank_init()` leaves it.
     struct Fixture {
         drm: TestDrm,
         crtcs: Vec<*mut DrmCrtc>,
@@ -2651,9 +2617,6 @@ mod tests {
                     (*v).dev = dev;
                     (*v).pipe = i;
                     (*v).config.offdelay_ms = -1; // immediate disable
-                    init_waitqueue_head(&mut (*v).queue);
-                    init_list_head(core::ptr::addr_of_mut!((*v).pending_work));
-                    init_waitqueue_head(&mut (*v).work_wait_queue);
                     drm_kapi::locks::spin_lock_init(&mut (*v).seqlock.lock);
                 }
 
@@ -3015,50 +2978,6 @@ mod tests {
         unsafe {
             assert!(!drm_handle_vblank(dev, 0));
             assert_eq!(drm_vblank_count(dev, 0), 0);
-        }
-    }
-
-    #[test]
-    fn vblank_work_waits_for_target_then_pending_cancel_releases_reference() {
-        let mut fx = Fixture::new(1);
-        let dev = fx.dev();
-        // SAFETY: Sets `max_vblank_count` and tests scheduling and cancelling `DrmVblankWork` on fixture pipe 0.
-        unsafe {
-            let v = fx.vblank(0);
-            (*v).max_vblank_count = u32::MAX;
-            fx.hw.counter.store(2, Ordering::SeqCst);
-            assert_eq!(drm_vblank_get(dev, 0), 0);
-            drm_vblank_put(dev, 0);
-            drm_update_vblank_count(dev, 0, false);
-            assert_eq!(drm_vblank_count(dev, 0), 2);
-
-            let mut work: DrmVblankWork = zeroed();
-            drm_vblank_work_init(&mut work, fx.crtc(0), noop_work);
-
-            // A future target remains on the vblank list and owns one ref.
-            assert_eq!(drm_vblank_work_schedule(&mut work, 5, false), 1);
-            assert!(!list_empty(&(*v).pending_work));
-            assert_eq!(
-                (*v).refcount
-                    .counter
-                    .load(core::sync::atomic::Ordering::Relaxed),
-                1
-            );
-
-            // Cancel the pending item under the event lock, as the source
-            // helper's caller contract requires. The worker adapter itself is
-            // tested with a real scheduler task in drm-kapi.
-            spin_lock_raw(core::ptr::addr_of_mut!((*dev).event_lock));
-            crate::drm_vblank_work_upstream::drm_vblank_cancel_pending_works(v);
-            spin_unlock_raw(core::ptr::addr_of_mut!((*dev).event_lock));
-            assert!(list_empty(&(*v).pending_work));
-            assert!(list_empty(&work.node));
-            assert_eq!(
-                (*v).refcount
-                    .counter
-                    .load(core::sync::atomic::Ordering::Relaxed),
-                0
-            );
         }
     }
 

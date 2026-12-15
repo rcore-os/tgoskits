@@ -14,8 +14,4 @@ pub struct I2cAdapter {
     _opaque: [u8; 1064],
 }
 
-/// LinuxKPI's field-accurate kthread work record used by DRM vblank helpers.
-pub use drm_kapi::kthread::KthreadWork;
-
 const _: () = assert!(size_of::<I2cAdapter>() == 1064);
-const _: () = assert!(size_of::<KthreadWork>() == 40);

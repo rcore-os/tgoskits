@@ -372,13 +372,14 @@ pub fn init_workqueue_executor() -> Result<(), WorkqueueError> {
 }
 
 /// Queue one invocation, coalescing duplicate requests while it is pending.
+/// The runtime starts the pool before publishing any device. Producers can
+/// hold driver locks and must never attempt to initialize the executor.
 ///
 /// # Safety
 /// The initialized item must stay at a fixed address until its callback takes
 /// ownership. Requeueing or flushing requires the owner to retain the item
 /// through those operations. Only the executor may mutate the queue link.
 pub unsafe fn queue_work(work: *mut WorkItem) -> bool {
-    let _ = init_workqueue_executor();
     {
         let mut queue = WORK_QUEUE.lock();
         // SAFETY: The caller retains the initialized item through dispatch.

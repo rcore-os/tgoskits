@@ -1949,16 +1949,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
                 continue;
             }
 
-            let queue = crate::drm_vblank_upstream::drm_crtc_vblank_waitqueue(crtc);
-            if !queue.is_null() {
-                let last = (*entry).last_vblank_count;
-                let _ = drm_kapi::wait_event_timeout!(
-                    *queue,
-                    last != crate::drm_vblank_upstream::drm_crtc_vblank_count(crtc),
-                    drm_kapi::primitives::msecs_to_jiffies(1000u32) as i64,
-                );
-            }
-
+            crate::drm_vblank_upstream::wait_for_next_vblank(crtc, (*entry).last_vblank_count);
             crate::drm_vblank_upstream::drm_crtc_vblank_put(crtc);
         }
     }

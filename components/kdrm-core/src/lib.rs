@@ -32,7 +32,6 @@ pub mod drm_color_mgmt_types;
 pub mod drm_connector_types;
 pub mod drm_crtc_types;
 pub mod drm_damage_helper_types;
-pub mod drm_debugfs_crc_types;
 pub mod drm_device_types;
 pub mod drm_drv_types;
 pub mod drm_encoder_types;
@@ -49,7 +48,6 @@ pub mod drm_plane_types;
 pub mod drm_property_types;
 pub mod drm_rect_types;
 pub mod drm_vblank_types;
-pub mod drm_vblank_work_types;
 pub mod gem_mapping;
 mod handles;
 pub mod iosys_map_types;
@@ -94,7 +92,6 @@ pub mod fence;
 pub use handles::Handles;
 pub mod drm_vblank_helper_upstream;
 pub mod drm_vblank_upstream;
-pub mod drm_vblank_work_upstream;
 
 /// Linux 7.2.3 renamed drm_atomic_state to drm_atomic_commit.
 pub use drm_atomic_types::DrmAtomicCommit as DrmAtomicState;

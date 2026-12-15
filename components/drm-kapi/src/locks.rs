@@ -681,12 +681,12 @@ pub extern "C" fn cpu_relax() {
 /// context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __cond_resched_lock(lock: *mut Spinlock) -> i32 {
-    if !crate::wait::need_resched() {
+    if !crate::task_runtime::current_need_resched() {
         return 0;
     }
     // SAFETY: caller guarantees `lock` points to an initialized spinlock held by this context.
     unsafe { spin_unlock_raw(lock) };
-    crate::wait::cond_resched();
+    crate::clock::relax();
     // SAFETY: retaking the spinlock whose pointer remains valid as guaranteed by caller contract.
     unsafe { spin_lock_raw(lock) };
     1

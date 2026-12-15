@@ -27,7 +27,6 @@ pub mod iopoll;
 pub mod irq_work;
 pub mod kernel_core;
 pub mod kernel_services;
-pub mod kthread;
 pub mod list;
 pub mod locks;
 pub mod memory;

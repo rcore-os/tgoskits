@@ -4,7 +4,6 @@
 
 use alloc::{boxed::Box, string::String};
 use core::{
-    cell::UnsafeCell,
     ffi::{c_char, c_void},
     mem::{offset_of, size_of},
     ptr,
@@ -27,8 +26,7 @@ use drm_kapi::{
     dma_resv::{dma_resv_add_fence, dma_resv_reserve_fences},
     memory::{kfree, kmalloc},
     task_runtime,
-    types::{DmaFence, DmaFenceOps, ListHead, Spinlock, WaitQueueHead},
-    wait::{init_waitqueue_head, wake_up},
+    types::{DmaFence, DmaFenceOps, Spinlock},
     workqueue::{WorkItem, queue_work},
 };
 use kdrm_core::{
@@ -170,94 +168,18 @@ impl CompletionQueue {
 
 static COMPLETIONS: LazyInit<CompletionQueue> = LazyInit::new();
 
-/// Wake channel for the background completion pump thread, built from the
-/// shared Linux-style wait primitives so this driver reaches the scheduler
-/// exclusively through drm-kapi. Producers run in task context only (submits,
-/// fence-signaling arming, and the ax-graphics completion notifier), so the queue
-/// never sees hard-IRQ callers. The generation counter preserves the
-/// not-lost-wakeup property across pump passes: every notify bumps it, so a
-/// notify that lands between two passes makes the next park return at once
-/// instead of being lost.
-struct PumpWake {
-    queue: UnsafeCell<WaitQueueHead>,
-    generation: AtomicU64,
-}
-
-// SAFETY: the wait queue serializes its own list through the embedded
-// spinlock, and the generation is a plain atomic. Only the pump thread parks
-// entries on the queue; producers only walk already-linked entries.
-unsafe impl Sync for PumpWake {}
-
-static PUMP_WAKE: PumpWake = PumpWake {
-    // SAFETY: the null-linked list head is never walked before `fence::init`
-    // runs `PumpWake::init`: no pump thread exists before that call spawns
-    // one, and producers reach the queue only through
-    // `schedule_completion_worker`, which returns early until `COMPLETIONS`
-    // is initialized — strictly after the queue became valid.
-    queue: UnsafeCell::new(WaitQueueHead {
-        lock: Spinlock::new(),
-        head: ListHead {
-            next: ptr::null_mut(),
-            prev: ptr::null_mut(),
-        },
-    }),
-    generation: AtomicU64::new(0),
-};
-
-impl PumpWake {
-    /// Link the queue while it has no waiters or producers yet.
-    fn init(&self) {
-        // SAFETY: callers hold exclusive access: `fence::init` runs this
-        // before the pump thread exists, and a failed spawn leaves no thread
-        // that could park on or wake the queue before a retry.
-        unsafe { init_waitqueue_head(&mut *self.queue.get()) };
-    }
-
-    /// Publish one notification for the pump.
-    fn notify(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        // SAFETY: `fence::init` linked the queue before any producer or
-        // waiter could reach it; the wake walks only registered entries.
-        unsafe { wake_up(self.queue.get()) };
-    }
-
-    /// Park the calling pump pass until a notification generation newer than
-    /// the caller's last observed one arrives, or `jiffies` elapse.
-    fn wait_for_notification(&self, jiffies: i64) {
-        let seen = self.generation.load(Ordering::Acquire);
-        let _ = drm_kapi::wait_event_timeout!(
-            self.queue.get(),
-            self.generation.load(Ordering::Acquire) != seen,
-            jiffies
-        );
-    }
-}
-
-/// Convert a park duration to jiffies of the shared wait channel, rounding up
-/// so a wait never ends before the requested duration.
-const fn duration_to_jiffies(duration: Duration) -> i64 {
-    let nanos = duration.as_nanos();
-    let scaled = nanos.saturating_mul(drm_kapi::config::CONFIG_HZ as u128);
-    let jiffies = scaled.saturating_add(999_999_999) / 1_000_000_000;
-    // `Ord::min` is not const-callable on this toolchain.
-    if jiffies > i64::MAX as u128 {
-        i64::MAX
-    } else {
-        jiffies as i64
-    }
-}
+// Capture the generation before inspecting the queues. A submission between
+// the inspection and parking must make the predicate true immediately.
+static PUMP_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PUMP_WAKE: ax_task::sync::WaitQueue = ax_task::sync::WaitQueue::new();
 
 /// Poll cadence of the completion pump while fenced work is in flight. The
 /// interval doubles on each pass that confirms nothing, up to
-/// [`PUMP_IDLE_POLL_JIFFIES`], and resets as soon as any fence retires.
+/// [`PUMP_IDLE_POLL`], and resets as soon as any fence retires.
 const PUMP_ACTIVE_POLL: Duration = Duration::from_micros(250);
 /// Upper bound of the pump's backoff, and its re-check period while parked
 /// with an empty queue.
 const PUMP_IDLE_POLL: Duration = Duration::from_millis(50);
-/// Jiffy budgets of the two park shapes above. The shared wait channel is
-/// tick-granular (`CONFIG_HZ` = 100), so the finest park is one tick.
-const PUMP_ACTIVE_POLL_JIFFIES: i64 = duration_to_jiffies(PUMP_ACTIVE_POLL);
-const PUMP_IDLE_POLL_JIFFIES: i64 = duration_to_jiffies(PUMP_IDLE_POLL);
 
 static FENCE_OPS: DmaFenceOps = DmaFenceOps {
     get_driver_name: Some(driver_name),
@@ -294,7 +216,6 @@ fn init_with(entry: task_runtime::TaskEntry, worker: unsafe fn(*mut WorkItem)) -
     if COMPLETIONS.is_inited() {
         return Ok(());
     }
-    PUMP_WAKE.init();
     // R4: a compositor's render thread parks in
     // `DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT` (WAIT_FOR_SUBMIT, INT64_MAX) holding
     // its userspace GL lock, and every other GPU ioctl caller freezes with
@@ -710,7 +631,8 @@ fn schedule_completion_worker() {
     // SAFETY: `work` is initialized by `init`, lives in a static LazyInit, and
     // queue_work is safe to call from the notifier's short callback context.
     unsafe { queue_work(queue.work.get()) };
-    PUMP_WAKE.notify();
+    PUMP_GENERATION.fetch_add(1, Ordering::Release);
+    PUMP_WAKE.notify_all();
 }
 
 /// Poll every queued completion token once and return how many reached a
@@ -897,19 +819,21 @@ fn completions_pending() -> bool {
 /// exponentially to [`PUMP_IDLE_POLL`] when a host stalls, and park until
 /// scheduled (or for the idle period) once the queue drains.
 fn completion_pump() {
-    let mut poll = PUMP_ACTIVE_POLL_JIFFIES;
+    let mut poll = PUMP_ACTIVE_POLL;
     loop {
-        let confirmed = poll_pending_completions();
-        if confirmed > 0 {
-            poll = PUMP_ACTIVE_POLL_JIFFIES;
+        let seen = PUMP_GENERATION.load(Ordering::Acquire);
+        if poll_pending_completions() > 0 {
+            poll = PUMP_ACTIVE_POLL;
         }
-        if !completions_pending() {
-            poll = PUMP_ACTIVE_POLL_JIFFIES;
-            PUMP_WAKE.wait_for_notification(PUMP_IDLE_POLL_JIFFIES);
+        let timeout = if completions_pending() {
+            let timeout = poll;
+            poll = poll.saturating_mul(2).min(PUMP_IDLE_POLL);
+            timeout
         } else {
-            PUMP_WAKE.wait_for_notification(poll);
-            poll = poll.saturating_mul(2).min(PUMP_IDLE_POLL_JIFFIES);
-        }
+            poll = PUMP_ACTIVE_POLL;
+            PUMP_IDLE_POLL
+        };
+        PUMP_WAKE.wait_timeout_until(timeout, || PUMP_GENERATION.load(Ordering::Acquire) != seen);
     }
 }
 
