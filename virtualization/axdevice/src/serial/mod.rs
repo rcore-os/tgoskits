@@ -167,10 +167,20 @@ mod tests {
         uart.write(1, AccessWidth::Byte, 1).unwrap();
         uart.poll().unwrap();
         assert_eq!(sink.levels.lock().unwrap().last(), Some(&true));
+        // The guest masks and unmasks a live RX source before the next
+        // worker pass. The controller must see the intervening low level.
+        uart.write(1, AccessWidth::Byte, 0).unwrap();
+        uart.write(1, AccessWidth::Byte, 1).unwrap();
+        assert_eq!(sink.levels.lock().unwrap().as_slice(), [true]);
+        uart.poll().unwrap();
+        assert_eq!(sink.levels.lock().unwrap().as_slice(), [true, false, true]);
         uart.write(2, AccessWidth::Byte, 1 << 1).unwrap();
         uart.poll().unwrap();
         assert_eq!(sink.levels.lock().unwrap().last(), Some(&false));
-        assert_eq!(sink.levels.lock().unwrap().as_slice(), [true, false]);
+        assert_eq!(
+            sink.levels.lock().unwrap().as_slice(),
+            [true, false, true, false]
+        );
 
         let input: Vec<_> = (0..529).map(|index| (index % 251) as u8).collect();
         backend.push_input(&input);
