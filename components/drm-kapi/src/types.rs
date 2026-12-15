@@ -286,15 +286,6 @@ const _: [(); 0] = [(); core::mem::offset_of!(SgTable, sgl)];
 const _: [(); 8] = [(); core::mem::offset_of!(SgTable, nents)];
 
 #[repr(C)]
-#[derive(Default)]
-pub struct RadixTreeRoot {
-    pub height: u32,
-    pub gfp_mask: u32,
-    pub rnode: *mut c_void,
-}
-const _: [(); 16] = [(); core::mem::size_of::<RadixTreeRoot>()];
-
-#[repr(C)]
 pub struct Scatterlist {
     pub page_link: usize,
     pub offset: u32,

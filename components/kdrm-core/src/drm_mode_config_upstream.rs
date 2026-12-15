@@ -47,10 +47,7 @@ use crate::{
     drm_framebuffer_upstream::drm_framebuffer_free,
     drm_lease_upstream::drm_lease_held,
     drm_managed_upstream::drmm_add_action_or_reset,
-    drm_mode_object_upstream::{
-        DRIVER_MODESET, drm_core_check_feature, idr_destroy, idr_init_base, mutex_lock,
-        mutex_unlock,
-    },
+    drm_mode_object_upstream::{DRIVER_MODESET, drm_core_check_feature, mutex_lock, mutex_unlock},
     drm_modeset_lock_upstream::drm_modeset_lock_init,
     drm_plane_types::{DRM_PLANE_TYPE_PRIMARY, DrmPlane},
     drm_plane_upstream::{drm_plane_register_all, drm_plane_unregister_all},
@@ -679,8 +676,6 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
         init_list_head(core::ptr::addr_of_mut!((*mc).colorop_list));
         init_list_head(core::ptr::addr_of_mut!((*mc).privobj_list));
 
-        idr_init_base(core::ptr::addr_of_mut!((*mc).object_idr), 1);
-        idr_init_base(core::ptr::addr_of_mut!((*mc).tile_idr), 1);
         (*mc).connector_indices = core::sync::atomic::AtomicU32::new(0);
 
         drm_kapi::locks::spin_lock_init(&mut (*mc).connector_list_lock);
@@ -841,8 +836,8 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
             cur = next;
         }
 
-        idr_destroy(core::ptr::addr_of_mut!((*mc).tile_idr));
-        idr_destroy(core::ptr::addr_of_mut!((*mc).object_idr));
+        (*mc).tile_idr.clear();
+        (*mc).object_idr.clear();
 
         // drm_modeset_lock_fini(): WARN_ON(!list_empty(&lock->head)).
         warn_on(!list_empty(&(*mc).connection_mutex.head));

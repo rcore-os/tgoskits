@@ -48,7 +48,7 @@ use crate::{
         drm_drv_uses_atomic_modeset, drm_mode_object_find, drm_mode_object_get,
         drm_mode_object_get_properties, drm_mode_object_put, drm_mode_object_register,
         drm_mode_object_unregister, drm_object_attach_property, drm_object_property_set_value,
-        idr_alloc, idr_remove, mutex_lock, mutex_unlock, obj_to_connector, put_user,
+        mutex_lock, mutex_unlock, obj_to_connector, put_user,
     },
     drm_modes_types::DrmDisplayMode,
     drm_modes_upstream::{drm_mode_convert_to_umode, drm_mode_destroy, drm_mode_match},
@@ -2955,10 +2955,7 @@ unsafe extern "C" fn drm_tile_group_free(kref: *mut drm_kapi::types::Kref) {
         let dev = (*tg).dev;
 
         mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
-        idr_remove(
-            core::ptr::addr_of_mut!((*dev).mode_config.tile_idr),
-            (*tg).id,
-        );
+        (*dev).mode_config.tile_idr.remove((*tg).id as u32);
         mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
 
         kfree(tg);
@@ -2991,22 +2988,17 @@ pub unsafe extern "C" fn drm_mode_get_tile_group(
     // SAFETY: `dev` is live; the tile IDR is walked under `idr_mutex`, which is locked before the walk and protects the `found_tg` result.
     unsafe {
         mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
-        let mut found_tg: *mut DrmTileGroup = core::ptr::null_mut();
-        drm_kapi::idr::idr_for_each(
-            core::ptr::addr_of_mut!((*dev).mode_config.tile_idr),
-            |_id, entry| {
-                if !found_tg.is_null() {
-                    return;
-                }
-                let tg = entry.cast::<DrmTileGroup>();
-                if core::slice::from_raw_parts((*tg).group_data.as_ptr(), 9)
-                    == core::slice::from_raw_parts(topology_id, 9)
-                    && drm_kapi::memory::kref_get_unless_zero(&(*tg).refcount)
-                {
-                    found_tg = tg;
-                }
-            },
-        );
+        let topology = core::slice::from_raw_parts(topology_id, 9);
+        let found_tg = (*dev)
+            .mode_config
+            .tile_idr
+            .published()
+            .map(|(_, group)| group)
+            .find(|&group| {
+                (*group).group_data == topology
+                    && drm_kapi::memory::kref_get_unless_zero(&(*group).refcount)
+            })
+            .unwrap_or(core::ptr::null_mut());
         mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
         found_tg
     }
@@ -3035,17 +3027,12 @@ pub unsafe extern "C" fn drm_mode_create_tile_group(
         (*tg).dev = dev;
 
         mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
-        let ret = idr_alloc(
-            core::ptr::addr_of_mut!((*dev).mode_config.tile_idr),
-            tg.cast(),
-            1,
-            0,
-        );
-        if ret >= 0 {
-            (*tg).id = ret;
-        } else {
-            kfree(tg);
-            tg = core::ptr::null_mut();
+        match (*dev).mode_config.tile_idr.insert(tg) {
+            Ok(id) => (*tg).id = id,
+            Err(_) => {
+                kfree(tg);
+                tg = core::ptr::null_mut();
+            }
         }
         mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
 

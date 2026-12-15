@@ -5,10 +5,7 @@
 
 use core::mem::size_of;
 
-use drm_kapi::{
-    idr::Idr,
-    types::{DelayedWork, ListHead, LlistHead, Mutex, Spinlock, WorkStruct},
-};
+use drm_kapi::types::{DelayedWork, ListHead, LlistHead, Mutex, Spinlock, WorkStruct};
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
@@ -50,8 +47,8 @@ pub struct DrmModeConfig {
     pub connection_mutex: DrmModesetLock,
     pub acquire_ctx: *mut DrmModesetAcquireCtx,
     pub idr_mutex: Mutex,
-    pub object_idr: Idr,
-    pub tile_idr: Idr,
+    pub(crate) object_idr: crate::registry::Registry<crate::drm_mode_object_types::DrmModeObject>,
+    pub(crate) tile_idr: crate::registry::Registry<crate::drm_connector_types::DrmTileGroup>,
     pub fb_lock: Mutex,
     pub num_fb: i32,
     pub fb_list: ListHead,
@@ -173,10 +170,6 @@ const _: () = assert!(size_of::<Mutex>() == 24);
 const _: () = assert!(size_of::<DrmModesetLock>() == 48);
 
 const _: () = assert!(size_of::<Mutex>() == 24);
-
-const _: () = assert!(size_of::<Idr>() == 24);
-
-const _: () = assert!(size_of::<Idr>() == 24);
 
 const _: () = assert!(size_of::<Mutex>() == 24);
 

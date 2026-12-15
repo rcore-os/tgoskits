@@ -474,7 +474,7 @@ impl TestDrm {
             let mc = core::ptr::addr_of_mut!((*ptr).mode_config);
             drm_kapi::mutex::mutex_init(core::ptr::addr_of_mut!((*mc).idr_mutex));
             drm_kapi::mutex::mutex_init(core::ptr::addr_of_mut!((*mc).blob_lock));
-            crate::drm_mode_object_upstream::idr_init(core::ptr::addr_of_mut!((*mc).object_idr));
+
             init_list_head(core::ptr::addr_of_mut!((*mc).property_list));
             init_list_head(core::ptr::addr_of_mut!((*mc).property_blob_list));
         }

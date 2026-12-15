@@ -6,6 +6,7 @@
 //! and connectors) from a primary DRM master to secondary lessee processes,
 //! enabling independent control over separate display outputs.
 
+use alloc::vec::Vec;
 use core::{
     ffi::{c_int, c_void},
     sync::atomic::Ordering,
@@ -17,7 +18,6 @@ use drm_kapi::{
     config::{
         EBUSY, EFAULT, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP, GFP_KERNEL, err_ptr, is_err, ptr_err,
     },
-    idr::{Idr, idr_get_next},
     kernel_services::ProviderSlot,
     list::{list_add_tail, list_del},
     memory::{kfree, kmalloc},
@@ -38,7 +38,6 @@ use crate::{
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, drm_mode_object_find, drm_mode_object_put,
-        idr_alloc, idr_destroy, idr_find, idr_init, idr_remove,
     },
     uapi_drm_consts::{DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_PLANE},
     uapi_drm_mode_types::{
@@ -102,9 +101,6 @@ unsafe extern "C" fn adopt_lessee_master(file_priv: *mut DrmFile, ctx: *mut c_vo
             .store(true, core::sync::atomic::Ordering::Relaxed);
     }
 }
-
-/// Non-null sentinel pointer stored in lease IDRs to indicate object membership.
-static LEASE_OBJECT_TOKEN: u8 = 1;
 
 /// Derives the enclosing `DrmMaster` pointer from its embedded `lessee_list` member.
 #[inline]
@@ -175,11 +171,7 @@ unsafe fn find_lessee_master(master: *mut DrmMaster, lessee_id: i32) -> *mut Drm
         if owner.is_null() {
             return core::ptr::null_mut();
         }
-        idr_find(
-            core::ptr::addr_of_mut!((*owner).lessee_idr),
-            lessee_id as core::ffi::c_ulong,
-        )
-        .cast()
+        (*owner).lessee_idr.get(lessee_id as u32)
     }
 }
 
@@ -194,11 +186,10 @@ unsafe fn master_holds_object(master: *mut DrmMaster, id: i32) -> bool {
         if (*master).lessor.is_null() {
             return true;
         }
-        let found = idr_find(
-            core::ptr::addr_of_mut!((*master).leases),
-            id as core::ffi::c_ulong,
-        );
-        !found.is_null()
+        (*master)
+            .leases
+            .as_deref()
+            .is_some_and(|ids| ids.binary_search(&(id as u32)).is_ok())
     }
 }
 
@@ -331,11 +322,11 @@ pub unsafe extern "C" fn drm_lease_filter_crtcs(file_priv: *mut DrmFile, crtcs_i
 ///
 /// # Safety
 /// `lessor` must be a referenced root master on a live device. `leases` must
-/// be an exclusively owned, initialized IDR of mode object IDs. The caller
+/// be an ordered set of mode object IDs. The caller
 /// must not hold `idr_mutex`. Success transfers the set; failure leaves it owned
 /// by the caller.
-unsafe fn create_lessee_master(lessor: *mut DrmMaster, leases: *mut Idr) -> *mut DrmMaster {
-    // SAFETY: The caller owns the unpublished IDR and retains `lessor` and its
+unsafe fn create_lessee_master(lessor: *mut DrmMaster, leases: &mut Vec<u32>) -> *mut DrmMaster {
+    // SAFETY: The caller owns the unpublished set and retains `lessor` and its
     // device. `idr_mutex` protects all published object/lease lookups through
     // publication, excluding concurrent creation, destruction and revocation.
     unsafe {
@@ -349,36 +340,20 @@ unsafe fn create_lessee_master(lessor: *mut DrmMaster, leases: *mut Idr) -> *mut
         mutex_lock(mutex_ptr);
 
         let result = (|| {
-            let mut object = 0;
-            while !idr_get_next(leases.cast(), &mut object).is_null() {
-                if idr_find(
-                    core::ptr::addr_of_mut!((*dev).mode_config.object_idr),
-                    object as core::ffi::c_ulong,
-                )
-                .is_null()
-                {
+            for &object in leases.iter() {
+                if (*dev).mode_config.object_idr.get(object).is_null() {
                     return Err(-ENOENT);
                 }
-                if is_object_already_leased(lessor, object) {
+                if is_object_already_leased(lessor, object as i32) {
                     return Err(-EBUSY);
                 }
-                object += 1;
             }
 
             let owner = drm_lease_owner(lessor);
-            let id_alloc = idr_alloc(
-                core::ptr::addr_of_mut!((*owner).lessee_idr),
-                lessee.cast(),
-                1,
-                0,
-            );
-            if id_alloc < 0 {
-                return Err(id_alloc);
-            }
-
+            let id_alloc = (*owner).lessee_idr.insert(lessee)?;
             (*lessee).lessee_id = id_alloc;
             (*lessee).lessor = drm_master_get(lessor);
-            core::ptr::swap(core::ptr::addr_of_mut!((*lessee).leases), leases);
+            (*lessee).leases = Some(core::mem::take(leases).into_boxed_slice());
             list_add_tail(
                 core::ptr::addr_of_mut!((*lessee).lessee_list),
                 core::ptr::addr_of_mut!((*lessor).lessees),
@@ -420,10 +395,7 @@ pub unsafe extern "C" fn drm_lease_destroy(master: *mut DrmMaster) {
 
         let owner = drm_lease_owner(lessor);
         if !owner.is_null() {
-            idr_remove(
-                core::ptr::addr_of_mut!((*owner).lessee_idr),
-                (*master).lessee_id,
-            );
+            (*owner).lessee_idr.remove((*master).lessee_id as u32);
         }
         list_del(core::ptr::addr_of_mut!((*master).lessee_list));
 
@@ -446,9 +418,7 @@ unsafe fn revoke_lease_hierarchy(top: *mut DrmMaster) {
             true
         });
 
-        let lease_idr = core::ptr::addr_of_mut!((*top).leases);
-        idr_destroy(lease_idr);
-        idr_init(lease_idr);
+        (*top).leases = None;
     }
 }
 
@@ -506,22 +476,19 @@ unsafe fn validate_lease_objects(
     0
 }
 
-/// Insert an object into the unpublished lease set without treating duplicates
-/// as success. The caller destroys the whole set if any insertion fails.
-///
-/// # Safety
-/// `leases` must be a live, exclusively owned IDR initialized by the caller.
-unsafe fn insert_lease_object(leases: *mut Idr, object_id: u32) -> i32 {
-    let Ok(start) = i32::try_from(object_id) else {
+/// Keep the query order stable and reject duplicate explicit or implicit IDs.
+fn insert_lease_object(leases: &mut Vec<u32>, object_id: u32) -> i32 {
+    if object_id >= i32::MAX as u32 {
         return -EINVAL;
+    }
+    let Err(index) = leases.binary_search(&object_id) else {
+        return -drm_kapi::config::ENOSPC;
     };
-    let Some(end) = start.checked_add(1) else {
-        return -EINVAL;
-    };
-    let marker = core::ptr::addr_of!(LEASE_OBJECT_TOKEN).cast_mut().cast();
-    // SAFETY: The caller owns the unpublished IDR, and the non-null static
-    // marker outlives all leases. The checked range selects exactly this ID.
-    unsafe { idr_alloc(leases, marker, start, end) }
+    if leases.try_reserve(1).is_err() {
+        return -ENOMEM;
+    }
+    leases.insert(index, object_id);
+    0
 }
 
 /// Resolves mode object IDs, checks object type constraints, and records the
@@ -534,7 +501,7 @@ unsafe fn insert_lease_object(leases: *mut Idr, object_id: u32) -> i32 {
 unsafe fn populate_lease_set(
     dev: *mut DrmDevice,
     lessor_priv: *mut DrmFile,
-    leases: *mut Idr,
+    leases: &mut Vec<u32>,
     object_count: usize,
     object_ids: *const u32,
 ) -> i32 {
@@ -644,22 +611,19 @@ pub unsafe extern "C" fn drm_mode_create_lease_ioctl(
         }
 
         let object_count = (*cl).object_count as usize;
-        let mut leases: Idr = core::mem::zeroed();
-        idr_init(core::ptr::addr_of_mut!(leases));
+        let mut leases = Vec::new();
 
         if object_count != 0 {
             let alloc_size = object_count
                 .checked_mul(core::mem::size_of::<u32>())
                 .unwrap_or(0);
             if alloc_size == 0 {
-                idr_destroy(core::ptr::addr_of_mut!(leases));
                 drm_master_put(core::ptr::addr_of_mut!(lessor));
                 return -EINVAL;
             }
 
             let id_buf = kmalloc(alloc_size, GFP_KERNEL).cast::<u32>();
             if id_buf.is_null() {
-                idr_destroy(core::ptr::addr_of_mut!(leases));
                 drm_master_put(core::ptr::addr_of_mut!(lessor));
                 return -ENOMEM;
             }
@@ -671,30 +635,22 @@ pub unsafe extern "C" fn drm_mode_create_lease_ioctl(
             ) != 0
             {
                 kfree(id_buf.cast::<core::ffi::c_void>());
-                idr_destroy(core::ptr::addr_of_mut!(leases));
+
                 drm_master_put(core::ptr::addr_of_mut!(lessor));
                 return -EFAULT;
             }
 
-            let pop_res = populate_lease_set(
-                dev,
-                lessor_priv,
-                core::ptr::addr_of_mut!(leases),
-                object_count,
-                id_buf,
-            );
+            let pop_res = populate_lease_set(dev, lessor_priv, &mut leases, object_count, id_buf);
             kfree(id_buf.cast::<core::ffi::c_void>());
 
             if pop_res != 0 {
-                idr_destroy(core::ptr::addr_of_mut!(leases));
                 drm_master_put(core::ptr::addr_of_mut!(lessor));
                 return pop_res;
             }
         }
 
-        let lessee = create_lessee_master(lessor, core::ptr::addr_of_mut!(leases));
+        let lessee = create_lessee_master(lessor, &mut leases);
         if is_err(lessee) {
-            idr_destroy(core::ptr::addr_of_mut!(leases));
             drm_master_put(core::ptr::addr_of_mut!(lessor));
             return ptr_err(lessee);
         }
@@ -768,10 +724,11 @@ pub unsafe extern "C" fn drm_mode_list_lessees_ioctl(
         let mut err = 0;
 
         for_each_lessee(lessor, |lessee| {
-            let mut dummy = 0;
-            let first_entry =
-                idr_get_next(core::ptr::addr_of_mut!((*lessee).leases).cast(), &mut dummy);
-            if !first_entry.is_null() {
+            if (*lessee)
+                .leases
+                .as_deref()
+                .is_some_and(|ids| !ids.is_empty())
+            {
                 if total_active < max_entries {
                     let id_val = (*lessee).lessee_id as u32;
                     let Some(dest) = lease_output_address((*arg).lessees_ptr, total_active) else {
@@ -829,28 +786,12 @@ pub unsafe extern "C" fn drm_mode_get_lease_ioctl(
         let mutex_ptr = core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex);
         mutex_lock(mutex_ptr);
 
-        let query_idr = if (*lessee).lessor.is_null() {
-            core::ptr::addr_of_mut!((*dev).mode_config.object_idr)
-        } else {
-            core::ptr::addr_of_mut!((*lessee).leases)
-        };
-
         let max_objects = (*arg).count_objects;
         let mut total_count = 0u32;
-        let mut err = 0;
-
-        let mut cursor = 0;
-        loop {
-            let entry = idr_get_next(query_idr.cast(), &mut cursor);
-            if entry.is_null() {
-                break;
-            }
-
+        let mut emit = |id_val: u32| {
             if total_count < max_objects {
-                let id_val = cursor as u32;
                 let Some(dest) = lease_output_address((*arg).objects_ptr, total_count) else {
-                    err = -EFAULT;
-                    break;
+                    return Err(-EFAULT);
                 };
                 if copy_to_user(
                     dest,
@@ -858,21 +799,35 @@ pub unsafe extern "C" fn drm_mode_get_lease_ioctl(
                     core::mem::size_of::<u32>(),
                 ) != 0
                 {
-                    err = -EFAULT;
-                    break;
+                    return Err(-EFAULT);
                 }
             }
 
             total_count += 1;
-            cursor += 1;
-        }
+            Ok(())
+        };
+        let result = if (*lessee).lessor.is_null() {
+            (*dev)
+                .mode_config
+                .object_idr
+                .published()
+                .try_for_each(|(id, _)| emit(id))
+        } else {
+            (*lessee)
+                .leases
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .try_for_each(emit)
+        };
 
-        if err == 0 {
+        if result.is_ok() {
             (*arg).count_objects = total_count;
         }
         mutex_unlock(mutex_ptr);
         drm_master_put(core::ptr::addr_of_mut!(lessee));
-        err
+        result.err().unwrap_or(0)
     }
 }
 
@@ -996,12 +951,10 @@ mod tests {
             assert_eq!(drm_kapi::memory::kref_read(&(*master).refcount), refs);
             assert_eq!(request.lessee_id, u32::MAX);
             assert_eq!(request.fd, u32::MAX);
-            assert!(drm_kapi::idr::idr_is_empty(&(*master).lessee_idr));
+            assert!((*master).lessee_idr.published().next().is_none());
 
-            let mut first: Idr = core::mem::zeroed();
-            let mut pending: Idr = core::mem::zeroed();
-            idr_init(&mut first);
-            idr_init(&mut pending);
+            let mut first = Vec::new();
+            let mut pending = Vec::new();
             assert!(insert_lease_object(&mut first, plane.id) >= 0);
             assert!(insert_lease_object(&mut pending, plane.id) >= 0);
 
@@ -1014,18 +967,15 @@ mod tests {
             assert!(is_err(loser));
             assert_eq!(ptr_err(loser), -EBUSY);
             assert!(master_holds_object(winner, plane.id as i32));
-            assert!(!idr_find(&mut pending, plane.id as core::ffi::c_ulong).is_null());
+            assert_eq!(pending, [plane.id]);
 
             drm_master_put(&mut winner);
             let mut retry = create_lessee_master(master, &mut pending);
             assert!(!retry.is_null() && !is_err(retry));
             drm_master_put(&mut retry);
-            idr_destroy(&mut first);
-            idr_destroy(&mut pending);
             drm_mode_object_unregister(dev, &mut plane);
 
             drm_master_put(&mut master);
-            idr_destroy(core::ptr::addr_of_mut!((*dev).mode_config.object_idr));
         }
     }
 

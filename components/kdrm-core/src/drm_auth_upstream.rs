@@ -24,10 +24,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_lease_upstream::{drm_lease_destroy, drm_lease_owner, drm_lease_revoke},
-    drm_mode_object_upstream::{
-        DRIVER_MODESET, drm_core_check_feature, idr_alloc, idr_destroy, idr_find, idr_init,
-        idr_init_base, idr_remove, idr_replace,
-    },
+    drm_mode_object_upstream::{DRIVER_MODESET, drm_core_check_feature},
     uapi_drm_types::DrmAuth,
 };
 
@@ -90,12 +87,10 @@ pub unsafe extern "C" fn drm_getmagic(
     unsafe {
         mutex_lock(core::ptr::addr_of_mut!((*dev).master_mutex));
         if (*file_priv).magic == 0 {
-            ret = idr_alloc(
-                core::ptr::addr_of_mut!((*(*file_priv).master).magic_map),
-                file_priv.cast(),
-                1,
-                0,
-            );
+            ret = (*(*file_priv).master)
+                .magic_map
+                .insert(file_priv)
+                .unwrap_or_else(|error| error);
             if ret >= 0 {
                 (*file_priv).magic = ret as u32;
             }
@@ -124,20 +119,15 @@ pub unsafe extern "C" fn drm_authmagic(
     // `master_mutex` protects searching and replacing the entry in `(*(*file_priv).master).magic_map`.
     unsafe {
         mutex_lock(core::ptr::addr_of_mut!((*dev).master_mutex));
-        let file = idr_find(
-            core::ptr::addr_of_mut!((*(*file_priv).master).magic_map),
-            (*auth).magic as core::ffi::c_ulong,
-        )
-        .cast::<DrmFile>();
+        let magic = (*auth).magic;
+        let file = (*(*file_priv).master).magic_map.get(magic);
         if !file.is_null() {
             (*file)
                 .authenticated
                 .store(true, core::sync::atomic::Ordering::Relaxed);
-            idr_replace(
-                core::ptr::addr_of_mut!((*(*file_priv).master).magic_map),
-                core::ptr::null_mut(),
-                (*auth).magic as i32,
-            );
+            (*(*file_priv).master)
+                .magic_map
+                .replace(magic, core::ptr::null_mut());
         }
         mutex_unlock(core::ptr::addr_of_mut!((*dev).master_mutex));
 
@@ -153,16 +143,13 @@ pub unsafe extern "C" fn drm_master_create(dev: *mut DrmDevice) -> *mut DrmMaste
     // SAFETY: Zeroed allocation produces an unaliased, initialized `DrmMaster` on the heap.
     let master = Box::into_raw(Box::new(unsafe { core::mem::zeroed::<DrmMaster>() }));
 
-    // SAFETY: `master` is a newly allocated non-null pointer. Initializing refcount, IDRs, and lists
+    // SAFETY: `master` is a newly allocated non-null pointer. Initializing refcount and lists
     // sets up all invariants expected by the DRM master and lease subsystems.
     unsafe {
         (*master).dev = dev;
         kref_init(core::ptr::addr_of_mut!((*master).refcount));
-        idr_init_base(core::ptr::addr_of_mut!((*master).magic_map), 1);
         init_list_head(core::ptr::addr_of_mut!((*master).lessees));
         init_list_head(core::ptr::addr_of_mut!((*master).lessee_list));
-        idr_init(core::ptr::addr_of_mut!((*master).leases));
-        idr_init_base(core::ptr::addr_of_mut!((*master).lessee_idr), 1);
     }
 
     master
@@ -391,10 +378,7 @@ pub unsafe extern "C" fn drm_master_release(file_priv: *mut DrmFile) {
         mutex_lock(core::ptr::addr_of_mut!((*dev).master_mutex));
         let master = (*file_priv).master;
         if (*file_priv).magic != 0 && !master.is_null() {
-            idr_remove(
-                core::ptr::addr_of_mut!((*master).magic_map),
-                (*file_priv).magic as i32,
-            );
+            (*master).magic_map.remove((*file_priv).magic);
         }
 
         if drm_is_current_master_locked(file_priv)
@@ -462,16 +446,13 @@ pub unsafe extern "C" fn drm_file_get_master(file_priv: *mut DrmFile) -> *mut Dr
 /// whose reference count has reached zero.
 unsafe extern "C" fn drm_master_destroy(kref: *mut Kref) {
     let master = kref.cast::<DrmMaster>();
-    // SAFETY: The kref count reached zero with no remaining references. Destroys leases and IDRs,
+    // SAFETY: The kref count reached zero with no remaining references. Destroys leases and registries,
     // frees `unique` string if allocated, and reclaims memory via `Box::from_raw(master)`.
     unsafe {
         let dev = (*master).dev;
         if drm_core_check_feature(dev, DRIVER_MODESET) {
             drm_lease_destroy(master);
         }
-        idr_destroy(core::ptr::addr_of_mut!((*master).magic_map));
-        idr_destroy(core::ptr::addr_of_mut!((*master).leases));
-        idr_destroy(core::ptr::addr_of_mut!((*master).lessee_idr));
 
         if !(*master).unique.is_null() {
             kfree((*master).unique);

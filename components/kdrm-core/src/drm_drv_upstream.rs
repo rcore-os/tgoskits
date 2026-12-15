@@ -13,7 +13,6 @@ use core::{
 pub use drm_kapi::config::ENODEV;
 use drm_kapi::{
     config::{EBUSY, EINVAL, ENOMEM, GFP_KERNEL},
-    idr::idr_init_base,
     list::init_list_head,
     locks::spin_lock_init,
     memory::{kfree, kmalloc, kref_init, kref_put},
@@ -339,7 +338,7 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
         init_list_head(core::ptr::addr_of_mut!((*dev).vblank_event_list));
 
         mutex_init(core::ptr::addr_of_mut!((*dev).object_name_lock));
-        idr_init_base(core::ptr::addr_of_mut!((*dev).object_name_idr), 1);
+
         mutex_init(core::ptr::addr_of_mut!((*dev).gem_lru_mutex));
 
         let inode = drm_fs_inode_new();
@@ -468,6 +467,7 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
         {
             release(dev);
         }
+        (*dev).object_name_idr.clear();
         drop((*dev).offsets.take());
         release_minors(dev);
         if !(*dev).unique.is_null() {

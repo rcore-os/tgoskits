@@ -65,6 +65,7 @@ pub mod iosys_map_types;
 pub mod kernel_placeholder_types;
 pub mod kmsg_dump_types;
 mod prime_cache;
+mod registry;
 pub(crate) use linux_drm_uapi::{uapi_drm_consts, uapi_drm_mode_types, uapi_drm_types};
 
 pub mod drm_atomic_helper_upstream;

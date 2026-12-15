@@ -2,14 +2,10 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Port of Linux `drivers/gpu/drm/drm_mode_object.c`.
 //!
-//! Object id registry (`idr_alloc`/`idr_replace`/`idr_remove`/`idr_find` on
-//! `mode_config.object_idr`), refcounted object lookup, property attachment
-//! and value access, and the `OBJ_GET_PROPERTIES` / `OBJ_SET_PROPERTY` ioctls.
-//! The `idr_*` helpers are exported to `drm_connector_upstream.rs` and
-//! `drm_mode_config_upstream.rs` (tile and object ids) through `pub(crate)`.
+//! Object publication, reference acquisition and property access.
 
 use core::{
-    ffi::{c_ulong, c_void},
+    ffi::c_void,
     mem::{MaybeUninit, offset_of, size_of},
 };
 
@@ -104,11 +100,6 @@ macro_rules! WARN_ON_C {
     };
 }
 
-pub use drm_kapi::idr::{
-    idr_alloc, idr_destroy, idr_find, idr_for_each, idr_get_next, idr_init, idr_init_base,
-    idr_is_empty, idr_preload, idr_preload_end, idr_remove, idr_replace,
-};
-
 /// `to_drm_device()`-style helper: `drm_core_check_feature()` from drm_drv.h.
 // upstream: include/drm/drm_drv.h drm_core_check_feature()
 /// # Safety
@@ -198,11 +189,15 @@ pub unsafe extern "C" fn __drm_mode_object_add(
         let idr_mutex = &mut (*dev).mode_config.idr_mutex as *mut Mutex;
         mutex_lock(idr_mutex);
         let ptr = if register_obj {
-            obj.cast::<c_void>()
+            obj
         } else {
             core::ptr::null_mut()
         };
-        let ret = idr_alloc(&mut (*dev).mode_config.object_idr, ptr, 1, 0);
+        let ret = (*dev)
+            .mode_config
+            .object_idr
+            .insert(ptr)
+            .unwrap_or_else(|error| error);
         if ret >= 0 {
             // Set up the object linking under the protection of the idr lock
             // so that other users can't see inconsistent state.
@@ -242,11 +237,7 @@ pub unsafe extern "C" fn drm_mode_object_register(dev: *mut DrmDevice, obj: *mut
     unsafe {
         let idr_mutex = &mut (*dev).mode_config.idr_mutex as *mut Mutex;
         mutex_lock(idr_mutex);
-        idr_replace(
-            &mut (*dev).mode_config.object_idr,
-            obj.cast::<c_void>(),
-            (*obj).id as i32,
-        );
+        (*dev).mode_config.object_idr.replace((*obj).id, obj);
         mutex_unlock(idr_mutex);
     }
 }
@@ -269,7 +260,7 @@ pub unsafe extern "C" fn drm_mode_object_unregister(
         let idr_mutex = &mut (*dev).mode_config.idr_mutex as *mut Mutex;
         mutex_lock(idr_mutex);
         if (*object).id != 0 {
-            idr_remove(&mut (*dev).mode_config.object_idr, (*object).id as i32);
+            (*dev).mode_config.object_idr.remove((*object).id);
             (*object).id = 0;
         }
         mutex_unlock(idr_mutex);
@@ -301,11 +292,7 @@ pub unsafe extern "C" fn __drm_mode_object_find(
     unsafe {
         let idr_mutex = &mut (*dev).mode_config.idr_mutex as *mut Mutex;
         mutex_lock(idr_mutex);
-        let mut obj: *mut DrmModeObject = idr_find(
-            core::ptr::addr_of_mut!((*dev).mode_config.object_idr),
-            id as c_ulong,
-        )
-        .cast::<DrmModeObject>();
+        let mut obj = (*dev).mode_config.object_idr.get(id);
         if !obj.is_null() && r#type != DRM_MODE_OBJECT_ANY && (*obj).r#type != r#type {
             obj = core::ptr::null_mut();
         }

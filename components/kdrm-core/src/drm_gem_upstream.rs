@@ -27,7 +27,6 @@ use crate::{
     drm_dma_buf_upstream::dma_buf_put,
     drm_file_types::DrmFile,
     drm_gem_types::{DrmGemLru, DrmGemObject},
-    drm_mode_object_upstream::{idr_alloc, idr_find, idr_remove},
     drm_print_types::DrmPrinter,
     gem_mapping::{drm_gem_free_mmap_offset, mmap_offset},
     uapi_drm_types::{DrmGemClose, DrmGemFlink, DrmGemOpen},
@@ -189,7 +188,7 @@ unsafe fn drm_gem_object_handle_free(obj: *mut DrmGemObject) {
         let dev = unsafe { (*obj).dev };
         if !dev.is_null() {
             // SAFETY: `dev` is non-null (checked above) and owns `object_name_idr`; the caller holds `dev->object_name_lock`, which serializes this IDR removal.
-            unsafe { idr_remove(core::ptr::addr_of_mut!((*dev).object_name_idr), (*obj).name) };
+            unsafe { (*dev).object_name_idr.remove((*obj).name as u32) };
         }
         // SAFETY: `obj` is valid; clear the assigned flink name.
         unsafe {
@@ -629,19 +628,13 @@ pub unsafe extern "C" fn drm_gem_flink_ioctl(
             (*args).name = (*obj).name as u32;
             0
         } else {
-            let r = idr_alloc(
-                core::ptr::addr_of_mut!((*dev).object_name_idr),
-                obj.cast(),
-                1,
-                0,
-            );
-            if r >= 0 {
-                let name = r as c_int;
-                (*obj).name = name;
-                (*args).name = name as u32;
-                0
-            } else {
-                r
+            match (*dev).object_name_idr.insert(obj) {
+                Ok(name) => {
+                    (*obj).name = name;
+                    (*args).name = name as u32;
+                    0
+                }
+                Err(error) => error,
             }
         };
         mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock));
@@ -670,11 +663,7 @@ pub unsafe extern "C" fn drm_gem_open_ioctl(
     // SAFETY: Look up GEM object by global name under `object_name_lock`, create handle for `file_priv`, and drop reference.
     unsafe {
         mutex_lock(core::ptr::addr_of_mut!((*dev).object_name_lock));
-        let obj = idr_find(
-            core::ptr::addr_of_mut!((*dev).object_name_idr),
-            (*args).name as c_ulong,
-        )
-        .cast::<DrmGemObject>();
+        let obj = (*dev).object_name_idr.get((*args).name);
         if obj.is_null() {
             mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock));
             return -ENOENT;

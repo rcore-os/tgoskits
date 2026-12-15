@@ -9,10 +9,7 @@ use core::{
     sync::atomic::AtomicBool,
 };
 
-use drm_kapi::{
-    idr::Idr,
-    types::{AtomicT, Kref, ListHead, Mutex, Spinlock},
-};
+use drm_kapi::types::{AtomicT, Kref, ListHead, Mutex, Spinlock};
 
 use crate::{
     drm_auth_types::DrmMaster, drm_drv_types::DrmDriver, drm_fb_helper_types::DrmFbHelper,
@@ -70,7 +67,7 @@ pub struct DrmDevice {
     pub num_crtcs: u32,
     pub mode_config: DrmModeConfig,
     pub object_name_lock: Mutex,
-    pub object_name_idr: Idr,
+    pub(crate) object_name_idr: crate::registry::Registry<crate::drm_gem_types::DrmGemObject>,
     pub(crate) offsets: Option<alloc::boxed::Box<Offsets>>,
     pub vram_mm: *mut c_void,
     pub switch_power_state: SwitchPowerState,
@@ -124,8 +121,6 @@ const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(size_of::<Spinlock>() == 4);
 
 const _: () = assert!(size_of::<Mutex>() == 24);
-
-const _: () = assert!(size_of::<Idr>() == 24);
 
 const _: () = assert!(size_of::<SwitchPowerState>() == 4);
 
