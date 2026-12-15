@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,7 +72,32 @@ int main(void)
     if (full != 8)
         return fail("control read must return 8", full, errno);
 
+    // A request shorter than the 8-byte expiration count is EINVAL and must
+    // not consume the pending count (Linux fs/timerfd.c checks
+    // iov_iter_count(to) < sizeof(ticks) before taking it).
+    its.it_value.tv_nsec = 20 * 1000 * 1000;
+    if (timerfd_settime(tfd, 0, &its, NULL) != 0)
+        return fail("timerfd_settime (short request)", -1, errno);
+    usleep(60 * 1000);
+    char small[4];
+    errno = 0;
+    ssize_t rejected = read(tfd, small, sizeof small);
+    int rejected_err = errno;
+    if (rejected != -1 || rejected_err != EINVAL)
+        return fail("4-byte read must be rejected with EINVAL", rejected,
+                    rejected_err);
+
+    // The rejected read must not have consumed the expiration: a full read
+    // still observes the count.
+    errno = 0;
+    uint64_t kept = 0;
+    ssize_t after = read(tfd, &kept, sizeof kept);
+    if (after != 8 || kept != 1)
+        return fail("expiration must survive the rejected read", after,
+                    (int)kept);
+
     close(tfd);
-    puts("timerfd read returns the copied prefix on a cross-page copy");
+    puts("timerfd read returns the copied prefix on a cross-page copy and "
+         "rejects short requests");
     return EXIT_SUCCESS;
 }
