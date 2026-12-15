@@ -213,10 +213,10 @@ unsafe fn handle_conflicting_encoders(
     // caller-held modeset locks; all referenced connectors and encoders remain allocated.
     unsafe {
         let mut encoder_mask = 0u32;
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
 
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
             let new_conn_state = (*conn_entry).new_state;
             if new_conn_state.is_null() || (*new_conn_state).crtc.is_null() {
@@ -364,9 +364,9 @@ unsafe fn steal_encoder(state: *mut DrmAtomicCommit, encoder: *mut DrmEncoder) {
     // SAFETY: `state` is a live atomic commit whose `connectors` array has `num_connector` valid entries.
     // Traversal and stealing of the encoder assignment is serialized by the caller's modeset lock.
     unsafe {
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let old_conn_state = (*conn_entry).old_state;
             let new_conn_state = (*conn_entry).new_state;
 
@@ -493,7 +493,7 @@ unsafe fn mode_fixup(state: *mut DrmAtomicCommit) -> i32 {
     for i in 0..num_crtcs {
         let entry = unsafe {
             // SAFETY: the loop index is below `num_crtcs`, so the offset stays inside the `crtcs` array of `state`.
-            (*state).crtcs.add(i)
+            (*state).crtcs.as_mut_ptr().add(i)
         };
         let new_crtc_state = unsafe {
             // SAFETY: `entry` is an element of the `crtcs` or `planes` array of `state` at an index bounded by the loop range.
@@ -522,12 +522,12 @@ unsafe fn mode_fixup(state: *mut DrmAtomicCommit) -> i32 {
 
     let num_connectors = unsafe {
         // SAFETY: `num_connector` is the length of the live commit's `connectors` array and bounds the loop index.
-        (*state).num_connector
-    } as usize;
+        (*state).connectors.len()
+    };
     for i in 0..num_connectors {
         let conn_entry = unsafe {
             // SAFETY: the loop index is below `num_connectors`, so the offset stays inside the `connectors` array of `state`.
-            (*state).connectors.add(i)
+            (*state).connectors.as_mut_ptr().add(i)
         };
         let new_conn_state = unsafe {
             // SAFETY: `conn_entry` is an element of the `connectors` array at an index below `num_connector`.
@@ -602,7 +602,7 @@ unsafe fn mode_fixup(state: *mut DrmAtomicCommit) -> i32 {
     for i in 0..num_crtcs {
         let entry = unsafe {
             // SAFETY: the loop index is below `num_crtcs`, so the offset stays inside the `crtcs` array of `state`.
-            (*state).crtcs.add(i)
+            (*state).crtcs.as_mut_ptr().add(i)
         };
         let crtc = unsafe {
             // SAFETY: `entry` is an element of the `crtcs` or `planes` array of `state` at an index bounded by the loop range.
@@ -698,9 +698,9 @@ unsafe fn mode_valid(state: *mut DrmAtomicCommit) -> i32 {
     // SAFETY: `state` is a live atomic commit; traversing its `connectors` and `crtcs` arrays
     // and calling probe helper `mode_valid_path` on each active connector-encoder-CRTC path.
     unsafe {
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
             let conn_state = (*conn_entry).new_state;
             if conn_state.is_null() {
@@ -783,14 +783,14 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
         let mut connectors_mask = 0u64;
         let mut user_connectors_mask = 0u64;
 
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
             user_connectors_mask |= 1u64 << i;
         }
 
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let old_crtc_state = (*entry).old_state;
             let new_crtc_state = (*entry).new_state;
@@ -830,7 +830,7 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
         }
 
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
             let old_connector_state = (*conn_entry).old_state;
             let new_connector_state = (*conn_entry).new_state;
@@ -881,7 +881,7 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
         }
 
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
 
@@ -909,9 +909,9 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
             }
         }
 
-        let num_connectors_after = (*state).num_connector as usize;
+        let num_connectors_after = (*state).connectors.len();
         for i in 0..num_connectors_after {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
 
             if (connectors_mask & (1u64 << i)) != 0 {
@@ -928,7 +928,7 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
         }
 
         for i in 0..num_connectors_after {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let old_conn_state = (*conn_entry).old_state;
             let new_conn_state = (*conn_entry).new_state;
 
@@ -1156,7 +1156,7 @@ pub unsafe extern "C" fn drm_atomic_helper_check_planes(
         let mut ret = 0;
 
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let old_plane_state = (*entry).old_state;
             let new_plane_state = (*entry).new_state;
@@ -1184,7 +1184,7 @@ pub unsafe extern "C" fn drm_atomic_helper_check_planes(
 
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
 
@@ -1285,9 +1285,9 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_bridge_disable(
     // SAFETY: `state.connectors` contains `num_connector` valid old connector state entries.
     // Invoking `disable` and DPMS callbacks on detached encoders and bridges is serialized under modeset locks.
     unsafe {
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let old_conn_state = (*conn_entry).old_state;
             let new_conn_state = (*conn_entry).new_state;
 
@@ -1357,7 +1357,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_disable(
     unsafe {
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let old_crtc_state = (*entry).old_state;
             let new_crtc_state = (*entry).new_state;
@@ -1425,9 +1425,9 @@ pub unsafe extern "C" fn drm_atomic_helper_update_legacy_modeset_state(
     // SAFETY: `state` contains committed atomic states. Writing legacy `mode`, `enabled`, `x`, `y`,
     // and connector routing fields is serialized by the caller holding `dev.mode_config.mutex`.
     unsafe {
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
             let old_conn_state = (*conn_entry).old_state;
             let new_conn_state = (*conn_entry).new_state;
@@ -1450,7 +1450,7 @@ pub unsafe extern "C" fn drm_atomic_helper_update_legacy_modeset_state(
         }
 
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
             let new_conn_state = (*conn_entry).new_state;
 
@@ -1468,7 +1468,7 @@ pub unsafe extern "C" fn drm_atomic_helper_update_legacy_modeset_state(
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
@@ -1507,7 +1507,7 @@ pub unsafe extern "C" fn drm_atomic_helper_calc_timestamping_constants(
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
@@ -1541,7 +1541,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_set_mode(
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
@@ -1558,9 +1558,9 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_set_mode(
             }
         }
 
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let new_conn_state = (*conn_entry).new_state;
             if new_conn_state.is_null() || (*new_conn_state).best_encoder.is_null() {
                 continue;
@@ -1626,9 +1626,9 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_writebacks(
     // to writeback connectors with active framebuffers is serialized under modeset locks.
     // Iterating over connectors array to assert no writeback jobs are queued under commit synchronization.
     unsafe {
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let new_conn_state = (*conn_entry).new_state;
             if !new_conn_state.is_null() {
                 assert!(
@@ -1656,7 +1656,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_enable(
     unsafe {
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
@@ -1696,9 +1696,9 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_bridge_enable(
     // hooks on active encoders and bridge chains is serialized under modeset locks.
     // for active outputs in display pipeline order under commit synchronization.
     unsafe {
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let new_conn_state = (*conn_entry).new_state;
             if new_conn_state.is_null() || (*new_conn_state).best_encoder.is_null() {
                 continue;
@@ -1766,7 +1766,7 @@ unsafe fn set_fence_deadline(_dev: *mut DrmDevice, state: *mut DrmAtomicCommit) 
         let mut vbltime: i64 = 0;
 
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
@@ -1796,7 +1796,7 @@ unsafe fn set_fence_deadline(_dev: *mut DrmDevice, state: *mut DrmAtomicCommit) 
 
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let new_plane_state = (*entry).new_state;
             if new_plane_state.is_null() || (*new_plane_state).fence.is_null() {
                 continue;
@@ -1828,7 +1828,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_fences(
 
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let new_plane_state = (*entry).new_state;
             if new_plane_state.is_null() || (*new_plane_state).fence.is_null() {
                 continue;
@@ -1869,7 +1869,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
         let mut crtc_mask = 0u32;
 
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
             if crtc.is_null() || new_crtc_state.is_null() || !(*new_crtc_state).active {
@@ -1886,7 +1886,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
         }
 
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             if crtc.is_null() {
                 continue;
@@ -1917,7 +1917,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_flip_done(
     unsafe {
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let commit = (*entry).commit;
             let crtc = (*entry).ptr;
             if crtc.is_null() || commit.is_null() {
@@ -2009,7 +2009,7 @@ unsafe fn commit_tail(state: *mut DrmAtomicCommit) {
 // upstream: drm_atomic_helper.c commit_work()
 /// # Safety
 /// `work` must point to the `commit_work` field of a live `DrmAtomicCommit`.
-unsafe fn commit_work(work: *mut WorkItem) {
+pub(crate) unsafe fn commit_work(work: *mut WorkItem) {
     // SAFETY: `work` is the `commit_work` field of a live `DrmAtomicCommit` (function contract),
     // so stepping back by its offset recovers the state passed to `commit_tail`.
     unsafe {
@@ -2037,7 +2037,7 @@ pub unsafe extern "C" fn drm_atomic_helper_async_check(
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc_state = (*entry).new_state;
             if !crtc_state.is_null() && drm_atomic_crtc_needs_modeset(crtc_state) {
                 return -EINVAL;
@@ -2051,7 +2051,7 @@ pub unsafe extern "C" fn drm_atomic_helper_async_check(
         let mut target_new_plane_state: *mut DrmPlaneState = core::ptr::null_mut();
 
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let old_plane_state = (*entry).old_state;
             let new_plane_state = (*entry).new_state;
@@ -2112,7 +2112,7 @@ pub unsafe extern "C" fn drm_atomic_helper_async_commit(
         let dev = (*state).dev;
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let plane_state = (*entry).new_state;
             if plane.is_null() || plane_state.is_null() {
@@ -2161,8 +2161,6 @@ pub unsafe fn drm_atomic_helper_commit<T>(
         if ret != 0 {
             return ret;
         }
-
-        (*state).commit_work = WorkItem::new(commit_work);
 
         ret = drm_atomic_helper_prepare_planes(dev, state);
         if ret != 0 {
@@ -2315,7 +2313,7 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
 
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let old_crtc_state = (*entry).old_state;
             let new_crtc_state = (*entry).new_state;
@@ -2371,9 +2369,9 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
             drm_crtc_commit_get(commit);
         }
 
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let old_conn_state = (*conn_entry).old_state;
             let new_conn_state = (*conn_entry).new_state;
             if old_conn_state.is_null() || new_conn_state.is_null() {
@@ -2401,7 +2399,7 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
 
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let old_plane_state = (*entry).old_state;
             let new_plane_state = (*entry).new_state;
             if old_plane_state.is_null() || new_plane_state.is_null() {
@@ -2445,16 +2443,16 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_dependencies(state: *mut Drm
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let old_crtc_state = (*entry).old_state;
             if !old_crtc_state.is_null() && !(*old_crtc_state).commit.is_null() {
                 let _ = crate::drm_atomic_upstream::drm_crtc_commit_wait((*old_crtc_state).commit);
             }
         }
 
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let old_conn_state = (*conn_entry).old_state;
             if !old_conn_state.is_null() && !(*old_conn_state).commit.is_null() {
                 let _ = crate::drm_atomic_upstream::drm_crtc_commit_wait((*old_conn_state).commit);
@@ -2463,7 +2461,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_dependencies(state: *mut Drm
 
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let old_plane_state = (*entry).old_state;
             if !old_plane_state.is_null() && !(*old_plane_state).commit.is_null() {
                 let _ = crate::drm_atomic_upstream::drm_crtc_commit_wait((*old_plane_state).commit);
@@ -2486,7 +2484,7 @@ pub unsafe extern "C" fn drm_atomic_helper_fake_vblank(state: *mut DrmAtomicComm
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
 
@@ -2520,7 +2518,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_hw_done(state: *mut DrmAtomicC
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let old_crtc_state = (*entry).old_state;
             let new_crtc_state = (*entry).new_state;
 
@@ -2594,7 +2592,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_error(state: *mut DrmAtomicCom
 
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let new_crtc_state = (*entry).new_state;
             if new_crtc_state.is_null() {
                 continue;
@@ -2657,7 +2655,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_cleanup_done(state: *mut DrmAt
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let old_crtc_state = (*entry).old_state;
 
@@ -2696,12 +2694,12 @@ pub unsafe extern "C" fn drm_atomic_helper_prepare_planes(
 ) -> i32 {
     let num_connectors = unsafe {
         // SAFETY: `num_connector` is the length of the live commit's `connectors` array and bounds the loop index.
-        (*state).num_connector
-    } as usize;
+        (*state).connectors.len()
+    };
     for i in 0..num_connectors {
         let conn_entry = unsafe {
             // SAFETY: the loop index is below `num_connectors`, so the offset stays inside the `connectors` array of `state`.
-            (*state).connectors.add(i)
+            (*state).connectors.as_mut_ptr().add(i)
         };
         let new_conn_state = unsafe {
             // SAFETY: `conn_entry` is an element of the `connectors` array at an index below `num_connector`.
@@ -2729,7 +2727,7 @@ pub unsafe extern "C" fn drm_atomic_helper_prepare_planes(
     for i in 0..num_planes {
         let entry = unsafe {
             // SAFETY: the loop index is below the plane count read above, so the offset stays inside the `planes` array of `state`.
-            (*state).planes.add(i)
+            (*state).planes.as_mut_ptr().add(i)
         };
         let plane = unsafe {
             // SAFETY: `entry` is an element of the `crtcs` or `planes` array of `state` at an index bounded by the loop range.
@@ -2779,7 +2777,7 @@ pub unsafe extern "C" fn drm_atomic_helper_prepare_planes(
             for j in 0..prepared_planes {
                 let prev_entry = unsafe {
                     // SAFETY: the loop index is below the plane count read above, so the offset stays inside the `planes` array of `state`.
-                    (*state).planes.add(j)
+                    (*state).planes.as_mut_ptr().add(j)
                 };
                 let prev_plane = unsafe {
                     // SAFETY: `prev_entry` was prepared earlier in this loop, so its index is below `prepared_planes` and it is in bounds.
@@ -2816,7 +2814,7 @@ pub unsafe extern "C" fn drm_atomic_helper_prepare_planes(
     for i in 0..num_planes {
         let entry = unsafe {
             // SAFETY: the loop index is below the plane count read above, so the offset stays inside the `planes` array of `state`.
-            (*state).planes.add(i)
+            (*state).planes.as_mut_ptr().add(i)
         };
         let plane = unsafe {
             // SAFETY: `entry` is an element of the `crtcs` or `planes` array of `state` at an index bounded by the loop range.
@@ -2849,7 +2847,7 @@ pub unsafe extern "C" fn drm_atomic_helper_prepare_planes(
                 for j in 0..accessed_planes {
                     let prev_entry = unsafe {
                         // SAFETY: the loop index is below the plane count read above, so the offset stays inside the `planes` array of `state`.
-                        (*state).planes.add(j)
+                        (*state).planes.as_mut_ptr().add(j)
                     };
                     let prev_plane = unsafe {
                         // SAFETY: `prev_entry` was prepared earlier in this loop, so its index is below `prepared_planes` and it is in bounds.
@@ -2881,7 +2879,7 @@ pub unsafe extern "C" fn drm_atomic_helper_prepare_planes(
                 for j in 0..num_planes {
                     let prev_entry = unsafe {
                         // SAFETY: the loop index is below the plane count read above, so the offset stays inside the `planes` array of `state`.
-                        (*state).planes.add(j)
+                        (*state).planes.as_mut_ptr().add(j)
                     };
                     let prev_plane = unsafe {
                         // SAFETY: `prev_entry` was prepared earlier in this loop, so its index is below `prepared_planes` and it is in bounds.
@@ -2935,7 +2933,7 @@ pub unsafe extern "C" fn drm_atomic_helper_unprepare_planes(
     unsafe {
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let new_plane_state = (*entry).new_state;
             if plane.is_null() || new_plane_state.is_null() {
@@ -2949,7 +2947,7 @@ pub unsafe extern "C" fn drm_atomic_helper_unprepare_planes(
         }
 
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let new_plane_state = (*entry).new_state;
             if plane.is_null() || new_plane_state.is_null() {
@@ -2998,7 +2996,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
 
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let old_crtc_state = (*entry).old_state;
             if crtc.is_null() || old_crtc_state.is_null() {
@@ -3018,7 +3016,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
 
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let old_plane_state = (*entry).old_state;
             let new_plane_state = (*entry).new_state;
@@ -3067,7 +3065,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
         }
 
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let new_crtc_state = (*entry).new_state;
             if crtc.is_null() || new_crtc_state.is_null() {
@@ -3084,7 +3082,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
         }
 
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let old_plane_state = (*entry).old_state;
             if plane.is_null() || old_plane_state.is_null() {
@@ -3224,7 +3222,7 @@ pub unsafe extern "C" fn drm_atomic_helper_cleanup_planes(
     unsafe {
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let old_plane_state = (*entry).old_state;
             if plane.is_null() || old_plane_state.is_null() {
@@ -3250,7 +3248,7 @@ unsafe fn wait_for_hw_done(state: *mut DrmAtomicCommit) -> i32 {
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let old = (*(*state).crtcs.add(i)).old_state;
+            let old = (*(*state).crtcs.as_mut_ptr().add(i)).old_state;
             if !old.is_null() && !(*old).commit.is_null() {
                 let ret = (*(*old).commit).hw_done.wait_interruptible();
                 if ret != 0 {
@@ -3259,9 +3257,9 @@ unsafe fn wait_for_hw_done(state: *mut DrmAtomicCommit) -> i32 {
             }
         }
 
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let old = (*(*state).connectors.add(i)).old_state;
+            let old = (*(*state).connectors.as_mut_ptr().add(i)).old_state;
             if !old.is_null() && !(*old).commit.is_null() {
                 let ret = (*(*old).commit).hw_done.wait_interruptible();
                 if ret != 0 {
@@ -3272,7 +3270,7 @@ unsafe fn wait_for_hw_done(state: *mut DrmAtomicCommit) -> i32 {
 
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let old = (*(*state).planes.add(i)).old_state;
+            let old = (*(*state).planes.as_mut_ptr().add(i)).old_state;
             if !old.is_null() && !(*old).commit.is_null() {
                 let ret = (*(*old).commit).hw_done.wait_interruptible();
                 if ret != 0 {
@@ -3293,11 +3291,11 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
     unsafe {
         let dev = (*state).dev;
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         let num_planes = (*dev).mode_config.num_total_plane as usize;
 
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
             let old_conn_state = (*conn_entry).old_state;
             let new_conn_state = (*conn_entry).new_state;
@@ -3313,7 +3311,7 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
         }
 
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             let old_crtc_state = (*entry).old_state;
             let new_crtc_state = (*entry).new_state;
@@ -3340,7 +3338,7 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
         }
 
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             let old_plane_state = (*entry).old_state;
             let new_plane_state = (*entry).new_state;
@@ -3572,9 +3570,9 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_all(
             cur = (*cur).next;
         }
 
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let conn_state = (*conn_entry).new_state;
             if conn_state.is_null() {
                 continue;
@@ -3591,7 +3589,7 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_all(
 
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane_state = (*entry).new_state;
             if plane_state.is_null() {
                 continue;
@@ -3830,7 +3828,7 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_duplicated_state(
         let dev = (*state).dev;
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             let plane = (*entry).ptr;
             if !plane.is_null() {
                 (*entry).old_state = (*plane).state;
@@ -3839,16 +3837,16 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_duplicated_state(
 
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             if !crtc.is_null() {
                 (*entry).old_state = (*crtc).state;
             }
         }
 
-        let num_connectors = (*state).num_connector as usize;
+        let num_connectors = (*state).connectors.len();
         for i in 0..num_connectors {
-            let conn_entry = (*state).connectors.add(i);
+            let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
             if !connector.is_null() {
                 (*conn_entry).old_state = (*connector).state;
@@ -4044,7 +4042,7 @@ mod pre_swap_tests {
     };
 
     use super::*;
-    use crate::{drm_atomic_types::DrmPlanesState, test_support::TestDrm};
+    use crate::{drm_atomic_types::PlaneSlot, test_support::TestDrm};
 
     static TEST_FENCE_SIGNALED: AtomicBool = AtomicBool::new(false);
     static TEST_FENCE_PROBES: AtomicUsize = AtomicUsize::new(0);
@@ -4127,10 +4125,10 @@ mod pre_swap_tests {
         // SAFETY: `state.dev` is an active `DrmDevice` configured with `CommitCounters` in `dev_private`.
         let counters = unsafe { &*counters_from_dev((*state).dev) };
         counters.tails.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: In this test fixture, `state.planes` points to a valid `DrmPlanesState` array.
-        let entry = unsafe { (*state).planes };
+        // SAFETY: In this test fixture, `state.planes` points to a valid `PlaneSlot` array.
+        let entry = unsafe { (*state).planes.as_mut_ptr() };
         if !entry.is_null() {
-            // SAFETY: `entry` is non-null and points to a valid `DrmPlanesState` in this test fixture.
+            // SAFETY: `entry` is non-null and points to a valid `PlaneSlot` in this test fixture.
             let plane_state = unsafe { (*entry).new_state };
             // SAFETY: `plane_state` is non-null and points to the mock `DrmPlaneState`.
             if !plane_state.is_null() && unsafe { (*plane_state).fence.is_null() } {
@@ -4188,10 +4186,10 @@ mod pre_swap_tests {
         let mut old_state: DrmPlaneState = unsafe { zeroed() };
         // SAFETY: DrmPlaneState POD struct mock initialized with all-zeroes pattern for unit test.
         let mut new_state: DrmPlaneState = unsafe { zeroed() };
-        // SAFETY: DrmPlanesState POD struct mock initialized with all-zeroes pattern for unit test.
-        let mut plane_entry: DrmPlanesState = unsafe { zeroed() };
+        // SAFETY: PlaneSlot POD struct mock initialized with all-zeroes pattern for unit test.
+        let mut plane_entry: PlaneSlot = unsafe { zeroed() };
         // SAFETY: DrmAtomicCommit POD struct mock initialized with all-zeroes pattern for unit test.
-        let mut state: DrmAtomicCommit = unsafe { zeroed() };
+        let mut state = DrmAtomicCommit::new(core::ptr::null_mut());
         plane.dev = dev;
         plane.helper_private = core::ptr::addr_of!(PLANE_HELPERS).cast_mut().cast();
         plane.state = &mut old_state;
@@ -4205,7 +4203,7 @@ mod pre_swap_tests {
         plane_entry.new_state = &mut new_state;
 
         state.dev = dev;
-        state.planes = &mut plane_entry;
+        state.planes.push(plane_entry);
 
         // SAFETY: `dev` and `state` are initialized mock structures wired up for synchronous commit failure testing.
         let result = unsafe {
@@ -4227,7 +4225,7 @@ mod pre_swap_tests {
         // failing pre-swap hook must prevent the tail from being scheduled.
         assert_eq!(counters.tails.load(Ordering::SeqCst), 0);
         assert!(core::ptr::eq(plane.state, &old_state));
-        assert!(plane_entry.state_to_destroy.is_null());
+        assert!(state.planes[0].state_to_destroy.is_null());
         assert!(core::ptr::eq(new_state.state, &state));
 
         // setup_commit gave the plane and the atomic state one reference each
@@ -4314,7 +4312,7 @@ mod pre_swap_tests {
             new_state.state = state;
             new_state.fence = &mut fence;
 
-            let entry = (*state).planes;
+            let entry = (*state).planes.as_mut_ptr();
             (*entry).ptr = &mut plane;
             (*entry).old_state = &mut *old_state;
             (*entry).new_state = &mut *new_state;
@@ -4376,7 +4374,7 @@ mod pre_swap_tests {
         use core::mem::ManuallyDrop;
 
         use crate::{
-            drm_atomic_types::{DrmCrtcCommit, DrmCrtcsState},
+            drm_atomic_types::{CrtcSlot, DrmCrtcCommit},
             drm_crtc_types::DrmCrtcState,
             drm_file_types::{DrmFile, DrmMinor},
             drm_vblank_types::DrmPendingVblankEvent,
@@ -4419,10 +4417,10 @@ mod pre_swap_tests {
         let mut old_crtc_state: DrmCrtcState = unsafe { zeroed() };
         // SAFETY: DrmCrtcState mock initialized with all-zeroes pattern for unit test.
         let mut new_crtc_state: DrmCrtcState = unsafe { zeroed() };
-        // SAFETY: DrmCrtcsState mock initialized with all-zeroes pattern for unit test.
-        let mut crtc_entry: DrmCrtcsState = unsafe { zeroed() };
+        // SAFETY: CrtcSlot mock initialized with all-zeroes pattern for unit test.
+        let mut crtc_entry: CrtcSlot = unsafe { zeroed() };
         // SAFETY: DrmAtomicCommit mock initialized with all-zeroes pattern for unit test.
-        let mut state: DrmAtomicCommit = unsafe { zeroed() };
+        let mut state = DrmAtomicCommit::new(core::ptr::null_mut());
         let event_header = crate::uapi_drm_types::DrmEvent {
             r#type: 0x8000_0000,
             length: core::mem::size_of::<crate::uapi_drm_types::DrmEvent>() as u32,
@@ -4460,7 +4458,7 @@ mod pre_swap_tests {
             crtc_entry.old_state = &mut old_crtc_state;
             crtc_entry.new_state = &mut new_crtc_state;
             state.dev = dev;
-            state.crtcs = &mut crtc_entry;
+            state.crtcs.push(crtc_entry);
             (*dev).mode_config.num_crtc = 1;
         }
 

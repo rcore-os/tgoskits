@@ -456,7 +456,7 @@ unsafe fn drm_atomic_get_new_crtc_state_inline(
     // SAFETY: `crtc` is a valid pointer to DrmCrtc with valid `index`.
     let index = unsafe { (*crtc).index } as usize;
     // SAFETY: `state->crtcs` contains at least `index + 1` entries in atomic state commit.
-    unsafe { (*(*state).crtcs.add(index)).new_state }
+    unsafe { (*(*state).crtcs.as_mut_ptr().add(index)).new_state }
 }
 
 // upstream: drm_blend.c drm_plane_create_blend_mode_property()

@@ -2,20 +2,16 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Port of Linux `drivers/gpu/drm/drm_atomic.c`.
 
-use core::{ffi::c_void, mem::size_of};
+use alloc::boxed::Box;
 
 use drm_kapi::{
-    config::{
-        EINVAL, ENOMEM, ENOSPC, EOPNOTSUPP, ERANGE, ETIMEDOUT, GFP_KERNEL, HZ, is_err, ptr_err,
-    },
-    memory::{kfree, krealloc, kref_init, kzalloc, kzalloc_objs},
+    config::{EINVAL, ENOMEM, ENOSPC, EOPNOTSUPP, ERANGE, ETIMEDOUT, HZ, is_err, ptr_err},
+    memory::kfree,
     types::Kref,
 };
 
 use crate::{
-    drm_atomic_types::{
-        DrmAtomicCommit, DrmConnnectorsState, DrmCrtcCommit, DrmCrtcsState, DrmPlanesState,
-    },
+    drm_atomic_types::{DrmAtomicCommit, DrmCrtcCommit},
     drm_connector_types::{
         DRM_LINK_STATUS_GOOD, DrmConnector, DrmConnectorListIter, DrmConnectorState,
     },
@@ -55,8 +51,6 @@ pub unsafe fn drm_atomic_crtc_needs_modeset(state: *const DrmCrtcState) -> bool 
         (*state).connectors_changed()
     })
 }
-
-// - `krealloc`: `p` must be null or an existing kernel heap allocation from the same allocator.
 
 /// Returns the index of the given CRTC.
 ///
@@ -234,20 +228,15 @@ pub unsafe fn drm_atomic_get_old_crtc_state(
     state: *const DrmAtomicCommit,
     crtc: *mut DrmCrtc,
 ) -> *mut DrmCrtcState {
-    if state.is_null()
-        || crtc.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).crtcs.is_null()
-        }
-    {
+    if state.is_null() || crtc.is_null() {
         return core::ptr::null_mut();
     }
-    unsafe {
-        // SAFETY: `state` and `crtc` are non-null and valid. `(*state).crtcs` is non-null,
-        // and per caller preconditions `drm_crtc_index(crtc)` is within the allocated bounds of `crtcs`.
-        (*(*state).crtcs.add(drm_crtc_index(crtc))).old_state
-    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).crtcs, drm_crtc_index(crtc)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.old_state)
 }
 
 /// Returns the new CRTC state for `crtc` in `state`, or null if not found or invalid.
@@ -264,20 +253,15 @@ pub unsafe fn drm_atomic_get_new_crtc_state(
     state: *const DrmAtomicCommit,
     crtc: *mut DrmCrtc,
 ) -> *mut DrmCrtcState {
-    if state.is_null()
-        || crtc.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).crtcs.is_null()
-        }
-    {
+    if state.is_null() || crtc.is_null() {
         return core::ptr::null_mut();
     }
-    unsafe {
-        // SAFETY: `state` and `crtc` are non-null and valid. `(*state).crtcs` is non-null,
-        // and per caller preconditions `drm_crtc_index(crtc)` is within the allocated bounds of `crtcs`.
-        (*(*state).crtcs.add(drm_crtc_index(crtc))).new_state
-    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).crtcs, drm_crtc_index(crtc)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.new_state)
 }
 
 /// Returns the old plane state for `plane` in `state`, or null if not found or invalid.
@@ -294,20 +278,15 @@ pub unsafe fn drm_atomic_get_old_plane_state(
     state: *const DrmAtomicCommit,
     plane: *mut DrmPlane,
 ) -> *mut DrmPlaneState {
-    if state.is_null()
-        || plane.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).planes.is_null()
-        }
-    {
+    if state.is_null() || plane.is_null() {
         return core::ptr::null_mut();
     }
-    unsafe {
-        // SAFETY: `state` and `plane` are non-null and valid. `(*state).planes` is non-null,
-        // and per caller preconditions `drm_plane_index(plane)` is within the allocated bounds of `planes`.
-        (*(*state).planes.add(drm_plane_index(plane))).old_state
-    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).planes, drm_plane_index(plane)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.old_state)
 }
 
 /// Returns the new plane state for `plane` in `state`, or null if not found or invalid.
@@ -324,20 +303,15 @@ pub unsafe fn drm_atomic_get_new_plane_state(
     state: *const DrmAtomicCommit,
     plane: *mut DrmPlane,
 ) -> *mut DrmPlaneState {
-    if state.is_null()
-        || plane.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).planes.is_null()
-        }
-    {
+    if state.is_null() || plane.is_null() {
         return core::ptr::null_mut();
     }
-    unsafe {
-        // SAFETY: `state` and `plane` are non-null and valid. `(*state).planes` is non-null,
-        // and per caller preconditions `drm_plane_index(plane)` is within the allocated bounds of `planes`.
-        (*(*state).planes.add(drm_plane_index(plane))).new_state
-    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).planes, drm_plane_index(plane)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.new_state)
 }
 
 /// Returns the old connector state for `connector` in `state`, or null if not found or invalid.
@@ -352,32 +326,15 @@ pub unsafe fn drm_atomic_get_old_connector_state(
     state: *const DrmAtomicCommit,
     connector: *mut DrmConnector,
 ) -> *mut DrmConnectorState {
-    if state.is_null()
-        || connector.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).connectors.is_null()
-        }
-    {
+    if state.is_null() || connector.is_null() {
         return core::ptr::null_mut();
     }
-    let index = unsafe {
-        // SAFETY: `connector` was verified non-null above and points to an initialized `DrmConnector`.
-        drm_connector_index(connector)
-    };
-    if index
-        >= unsafe {
-            // SAFETY: `state` was verified non-null above and points to an initialized `DrmAtomicCommit`.
-            (*state).num_connector as usize
-        }
-    {
-        return core::ptr::null_mut();
-    }
-    unsafe {
-        // SAFETY: `(*state).connectors` is non-null, and `index` was verified to be strictly less
-        // than `(*state).num_connector`, so `connectors.add(index)` is within allocated bounds.
-        (*(*state).connectors.add(index)).old_state
-    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).connectors, drm_connector_index(connector)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.old_state)
 }
 
 /// Returns the new connector state for `connector` in `state`, or null if not found or invalid.
@@ -392,32 +349,15 @@ pub unsafe fn drm_atomic_get_new_connector_state(
     state: *const DrmAtomicCommit,
     connector: *mut DrmConnector,
 ) -> *mut DrmConnectorState {
-    if state.is_null()
-        || connector.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).connectors.is_null()
-        }
-    {
+    if state.is_null() || connector.is_null() {
         return core::ptr::null_mut();
     }
-    let index = unsafe {
-        // SAFETY: `connector` was verified non-null above and points to an initialized `DrmConnector`.
-        drm_connector_index(connector)
-    };
-    if index
-        >= unsafe {
-            // SAFETY: `state` was verified non-null above and points to an initialized `DrmAtomicCommit`.
-            (*state).num_connector as usize
-        }
-    {
-        return core::ptr::null_mut();
-    }
-    unsafe {
-        // SAFETY: `(*state).connectors` is non-null, and `index` was verified to be strictly less
-        // than `(*state).num_connector`, so `connectors.add(index)` is within allocated bounds.
-        (*(*state).connectors.add(index)).new_state
-    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).connectors, drm_connector_index(connector)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.new_state)
 }
 
 #[inline]
@@ -481,96 +421,36 @@ pub unsafe extern "C" fn drm_crtc_commit_wait(commit: *mut DrmCrtcCommit) -> i32
     0
 }
 
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_default_release()
-/// Releases the per-object state pointer arrays associated with an atomic commit.
+/// Allocate the fixed plane and CRTC slots before taking a device reference.
+/// Connector indices can increase on hotplug, so their slots grow on demand.
 ///
 /// # Safety
-///
-/// If non-null, `state` must point to an initialized `DrmAtomicCommit` whose array pointers
-/// (`connectors`, `crtcs`, `planes`), if non-null, were allocated
-/// by the kernel allocator and are not aliased or concurrently accessed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_commit_default_release(state: *mut DrmAtomicCommit) {
-    if state.is_null() {
-        return;
-    }
-    unsafe {
-        // SAFETY: `state` was verified non-null above. The arrays were allocated via `kzalloc_objs`
-        // or `krealloc`. `kfree` safely handles null or valid heap pointers.
-        kfree((*state).connectors);
-        kfree((*state).crtcs);
-        kfree((*state).planes);
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_init()
-/// Initializes an uninitialized or zeroed `DrmAtomicCommit` structure.
-///
-/// # Safety
-///
-/// - `dev` must point to a valid, initialized `DrmDevice` with an initialized `mode_config`.
-/// - `state` must point to an allocated, properly aligned memory block of at least
-///   `size_of::<DrmAtomicCommit>()` bytes, unaliased and writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_commit_init(
-    dev: *mut DrmDevice,
-    state: *mut DrmAtomicCommit,
-) -> i32 {
-    if dev.is_null() || state.is_null() {
-        return -EINVAL;
-    }
-    unsafe {
-        // SAFETY: `state` is non-null, properly aligned, and unaliased per caller preconditions.
-        kref_init(core::ptr::addr_of_mut!((*state).r#ref));
-        (*state).allow_modeset = true;
-
-        let num_crtc = (*dev).mode_config.num_crtc;
-        if num_crtc > 0 {
-            (*state).crtcs = kzalloc_objs::<DrmCrtcsState, i32>(num_crtc);
-            if (*state).crtcs.is_null() {
-                drm_atomic_commit_default_release(state);
-                return -ENOMEM;
-            }
-        }
-
-        let num_planes = (*dev).mode_config.num_total_plane;
-        if num_planes > 0 {
-            (*state).planes = kzalloc_objs::<DrmPlanesState, i32>(num_planes);
-            if (*state).planes.is_null() {
-                drm_atomic_commit_default_release(state);
-                return -ENOMEM;
-            }
-        }
-
-        drm_dev_get(dev);
-        (*state).dev = dev;
-    }
-
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_alloc()
-/// Allocates and initializes a new `DrmAtomicCommit` structure for `dev`.
-///
-/// # Safety
-///
-/// `dev` must point to a valid, initialized `DrmDevice` with an initialized `mode_config`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut DrmAtomicCommit {
+/// The caller holds a live device with a stable plane and CRTC topology.
+pub unsafe fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut DrmAtomicCommit {
     if dev.is_null() {
         return core::ptr::null_mut();
     }
-    let state = kzalloc(size_of::<DrmAtomicCommit>(), GFP_KERNEL).cast::<DrmAtomicCommit>();
-    if state.is_null() {
-        return state;
-    }
-    // SAFETY: The commit is exclusively owned until all arrays are ready.
-    if unsafe { drm_atomic_commit_init(dev, state) } < 0 {
-        // SAFETY: Initialization already released any allocated arrays.
-        unsafe { kfree(state) };
+    // SAFETY: The device and its registered mode objects are live.
+    let (crtcs, planes) = unsafe {
+        (
+            (*dev).mode_config.num_crtc as usize,
+            (*dev).mode_config.num_total_plane as usize,
+        )
+    };
+    let mut state = DrmAtomicCommit::new(dev);
+    if state.crtcs.try_reserve_exact(crtcs).is_err()
+        || state.planes.try_reserve_exact(planes).is_err()
+    {
         return core::ptr::null_mut();
     }
-    state
+    state.crtcs.resize_with(crtcs, Default::default);
+    state.planes.resize_with(planes, Default::default);
+    let Ok(state) = Box::try_new(state) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: The final put releases this reference after destroying all slots.
+    unsafe { drm_dev_get(dev) };
+    Box::into_raw(state)
 }
 
 // upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_clear()
@@ -586,94 +466,53 @@ pub unsafe extern "C" fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit) {
         return;
     }
     // SAFETY: `state` is verified non-null above and points to an initialized `DrmAtomicCommit`.
-    let dev = unsafe { (*state).dev };
-    if dev.is_null() {
-        return;
-    }
-    // SAFETY: `dev` is verified non-null above and points to an initialized `DrmDevice`.
-    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
-
+    // SAFETY: Clear has exclusive access to the commit. Each populated
+    // slot owns one state and any references taken when it was acquired.
     unsafe {
-        // SAFETY: `state`, `dev`, and `config` are non-null and exclusively owned by the caller.
-        // We iterate through valid allocated entries and invoke corresponding `atomic_destroy_state`
-        // function pointers, dropping references via `drm_connector_put` and `drm_crtc_commit_put`.
         (*state).requested_planes = None;
-
-        let num_conn = (*state).num_connector as usize;
-        for i in 0..num_conn {
-            let conn_entry = (*state).connectors.add(i);
-            let connector = (*conn_entry).ptr;
+        for slot in &mut (*state).connectors {
+            let entry = core::mem::take(slot);
+            let connector = entry.ptr;
             if connector.is_null() {
                 continue;
             }
-
             let funcs = (*connector).funcs;
             if !funcs.is_null()
-                && let Some(destroy_fn) = (*funcs).atomic_destroy_state
+                && let Some(destroy) = (*funcs).atomic_destroy_state
             {
-                destroy_fn(connector, (*conn_entry).state_to_destroy);
+                destroy(connector, entry.state_to_destroy);
             }
-
-            (*conn_entry).ptr = core::ptr::null_mut();
-            (*conn_entry).state_to_destroy = core::ptr::null_mut();
-            (*conn_entry).old_state = core::ptr::null_mut();
-            (*conn_entry).new_state = core::ptr::null_mut();
             drm_connector_put(connector);
         }
-
-        let num_crtc = (*config).num_crtc as usize;
-        for i in 0..num_crtc {
-            if (*state).crtcs.is_null() {
-                break;
-            }
-            let crtc_entry = (*state).crtcs.add(i);
-            let crtc = (*crtc_entry).ptr;
+        for slot in &mut (*state).crtcs {
+            let entry = core::mem::take(slot);
+            let crtc = entry.ptr;
             if crtc.is_null() {
                 continue;
             }
-
             let funcs = (*crtc).funcs;
             if !funcs.is_null()
-                && let Some(destroy_fn) = (*funcs).atomic_destroy_state
+                && let Some(destroy) = (*funcs).atomic_destroy_state
             {
-                destroy_fn(crtc, (*crtc_entry).state_to_destroy);
+                destroy(crtc, entry.state_to_destroy);
             }
-
-            (*crtc_entry).ptr = core::ptr::null_mut();
-            (*crtc_entry).state_to_destroy = core::ptr::null_mut();
-            (*crtc_entry).old_state = core::ptr::null_mut();
-            (*crtc_entry).new_state = core::ptr::null_mut();
-
-            if !(*crtc_entry).commit.is_null() {
-                drm_crtc_commit_put((*crtc_entry).commit);
-                (*crtc_entry).commit = core::ptr::null_mut();
+            if !entry.commit.is_null() {
+                drm_crtc_commit_put(entry.commit);
             }
         }
-
-        let num_planes = (*config).num_total_plane as usize;
-        for i in 0..num_planes {
-            if (*state).planes.is_null() {
-                break;
-            }
-            let plane_entry = (*state).planes.add(i);
-            let plane = (*plane_entry).ptr;
+        for slot in &mut (*state).planes {
+            let entry = core::mem::take(slot);
+            let plane = entry.ptr;
             if plane.is_null() {
                 continue;
             }
-
             let funcs = (*plane).funcs;
             if !funcs.is_null()
-                && let Some(destroy_fn) = (*funcs).atomic_destroy_state
+                && let Some(destroy) = (*funcs).atomic_destroy_state
             {
-                destroy_fn(plane, (*plane_entry).state_to_destroy);
+                destroy(plane, entry.state_to_destroy);
             }
-
-            (*plane_entry).ptr = core::ptr::null_mut();
-            (*plane_entry).state_to_destroy = core::ptr::null_mut();
-            (*plane_entry).old_state = core::ptr::null_mut();
-            (*plane_entry).new_state = core::ptr::null_mut();
         }
-
         if !(*state).fake_commit.is_null() {
             drm_crtc_commit_put((*state).fake_commit);
             (*state).fake_commit = core::ptr::null_mut();
@@ -692,8 +531,7 @@ unsafe extern "C" fn __drm_atomic_commit_free(reference: *mut Kref) {
             .cast::<DrmAtomicCommit>();
         let dev = (*state).dev;
         drm_atomic_commit_clear(state);
-        drm_atomic_commit_default_release(state);
-        kfree(state);
+        drop(Box::from_raw(state));
         drm_dev_put(dev);
     }
 }
@@ -746,7 +584,7 @@ pub unsafe extern "C" fn drm_atomic_get_crtc_state(
     unsafe {
         // SAFETY: `index` is within bounds of `(*state).crtcs`, and `crtc_state` was just
         // successfully duplicated. The modeset lock is held to protect state updates.
-        let entry = (*state).crtcs.add(index);
+        let entry = (*state).crtcs.as_mut_ptr().add(index);
         (*entry).state_to_destroy = crtc_state;
         (*entry).old_state = (*crtc).state;
         (*entry).new_state = crtc_state;
@@ -888,7 +726,7 @@ pub unsafe extern "C" fn drm_atomic_get_plane_state(
     unsafe {
         // SAFETY: `index` is within bounds of `(*state).planes`, and `plane_state` was just
         // successfully duplicated. The modeset lock is held to protect state updates.
-        let entry = (*state).planes.add(index);
+        let entry = (*state).planes.as_mut_ptr().add(index);
         (*entry).state_to_destroy = plane_state;
         (*entry).ptr = plane;
         (*entry).old_state = (*plane).state;
@@ -1115,7 +953,7 @@ pub unsafe extern "C" fn drm_atomic_get_old_connector_for_encoder(
         || encoder.is_null()
         || unsafe {
             // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).connectors.is_null()
+            (*state).connectors.is_empty()
         }
     {
         return core::ptr::null_mut();
@@ -1123,15 +961,15 @@ pub unsafe extern "C" fn drm_atomic_get_old_connector_for_encoder(
 
     for i in 0..(unsafe {
         // SAFETY: `state` was verified non-null above, pointing to an initialized `DrmAtomicCommit`.
-        (*state).num_connector as usize
+        (*state).connectors.len()
     }) {
         let conn = unsafe {
-            // SAFETY: `i` is strictly less than `(*state).num_connector`, within allocated bounds.
-            (*(*state).connectors.add(i)).ptr
+            // SAFETY: `i` is strictly less than `(*state).connectors.len()`, within allocated bounds.
+            (*(*state).connectors.as_mut_ptr().add(i)).ptr
         };
         let conn_state = unsafe {
-            // SAFETY: `i` is strictly less than `(*state).num_connector`, within allocated bounds.
-            (*(*state).connectors.add(i)).old_state
+            // SAFETY: `i` is strictly less than `(*state).connectors.len()`, within allocated bounds.
+            (*(*state).connectors.as_mut_ptr().add(i)).old_state
         };
         if !conn_state.is_null()
             && unsafe {
@@ -1161,7 +999,7 @@ pub unsafe extern "C" fn drm_atomic_get_new_connector_for_encoder(
         || encoder.is_null()
         || unsafe {
             // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).connectors.is_null()
+            (*state).connectors.is_empty()
         }
     {
         return core::ptr::null_mut();
@@ -1169,15 +1007,15 @@ pub unsafe extern "C" fn drm_atomic_get_new_connector_for_encoder(
 
     for i in 0..(unsafe {
         // SAFETY: `state` was verified non-null above, pointing to an initialized `DrmAtomicCommit`.
-        (*state).num_connector as usize
+        (*state).connectors.len()
     }) {
         let conn = unsafe {
-            // SAFETY: `i` is strictly less than `(*state).num_connector`, within allocated bounds.
-            (*(*state).connectors.add(i)).ptr
+            // SAFETY: `i` is strictly less than `(*state).connectors.len()`, within allocated bounds.
+            (*(*state).connectors.as_mut_ptr().add(i)).ptr
         };
         let conn_state = unsafe {
-            // SAFETY: `i` is strictly less than `(*state).num_connector`, within allocated bounds.
-            (*(*state).connectors.add(i)).new_state
+            // SAFETY: `i` is strictly less than `(*state).connectors.len()`, within allocated bounds.
+            (*(*state).connectors.as_mut_ptr().add(i)).new_state
         };
         if !conn_state.is_null()
             && unsafe {
@@ -1333,29 +1171,18 @@ pub unsafe extern "C" fn drm_atomic_get_connector_state(
     // SAFETY: `connector` is non-null and valid.
     let index = unsafe { drm_connector_index(connector) };
     // SAFETY: `state` is non-null and valid.
-    if index >= unsafe { (*state).num_connector as usize } {
+    if index >= unsafe { (*state).connectors.len() } {
         // SAFETY: `config` is a valid pointer to `mode_config`.
         let alloc = core::cmp::max(index + 1, unsafe { (*config).num_connector as usize });
-        let size = size_of::<DrmConnnectorsState>() * alloc;
-        let c = unsafe {
-            // SAFETY: `state.connectors` is null or a live allocation from `krealloc`/`kzalloc`.
-            krealloc((*state).connectors as *mut c_void, size, GFP_KERNEL)
-                as *mut DrmConnnectorsState
-        };
-        if c.is_null() {
+        // SAFETY: The connection lock serializes changes to the connector set.
+        // No slot reference survives a lookup that can grow this vector.
+        let slots = unsafe { &mut (*state).connectors };
+        if slots.try_reserve_exact(alloc - slots.len()).is_err() {
             return drm_kapi::config::err_ptr(-ENOMEM);
         }
-
-        unsafe {
-            // SAFETY: `c` is a valid reallocated buffer of size `size`. Zero out newly added elements.
-            (*state).connectors = c;
-            let old_num = (*state).num_connector as usize;
-            core::ptr::write_bytes((*state).connectors.add(old_num), 0, alloc - old_num);
-            (*state).num_connector = alloc as i32;
-        }
+        slots.resize_with(alloc, Default::default);
     }
 
-    // SAFETY: `state` and `connector` are valid pointers.
     let connector_state = unsafe { drm_atomic_get_new_connector_state(state, connector) };
     if !connector_state.is_null() {
         return connector_state;
@@ -1378,7 +1205,7 @@ pub unsafe extern "C" fn drm_atomic_get_connector_state(
         // SAFETY: `connector` is a live connector whose refcount is bumped by `drm_connector_get`.
         drm_connector_get(connector);
         // SAFETY: `index` was verified < `num_connector` (reallocated if needed above).
-        let entry = (*state).connectors.add(index);
+        let entry = (*state).connectors.as_mut_ptr().add(index);
         (*entry).state_to_destroy = connector_state;
         (*entry).old_state = (*connector).state;
         (*entry).new_state = connector_state;
@@ -1558,10 +1385,10 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
         let mut requested = 0u32;
         let num_planes = (*config).num_total_plane as usize;
         for i in 0..num_planes {
-            if (*state).planes.is_null() {
+            if (*state).planes.is_empty() {
                 break;
             }
-            let entry = (*state).planes.add(i);
+            let entry = (*state).planes.as_mut_ptr().add(i);
             if (*entry).ptr.is_null() {
                 continue;
             }
@@ -1574,10 +1401,10 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
 
         let num_crtcs = (*config).num_crtc as usize;
         for i in 0..num_crtcs {
-            if (*state).crtcs.is_null() {
+            if (*state).crtcs.is_empty() {
                 break;
             }
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             if (*entry).ptr.is_null() {
                 continue;
             }
@@ -1587,12 +1414,12 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
             }
         }
 
-        let num_conns = (*state).num_connector as usize;
+        let num_conns = (*state).connectors.len();
         for i in 0..num_conns {
-            if (*state).connectors.is_null() {
+            if (*state).connectors.is_empty() {
                 break;
             }
-            let entry = (*state).connectors.add(i);
+            let entry = (*state).connectors.as_mut_ptr().add(i);
             if (*entry).ptr.is_null() {
                 continue;
             }
@@ -1617,10 +1444,10 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
 
         if !(*state).allow_modeset {
             for i in 0..num_crtcs {
-                if (*state).crtcs.is_null() {
+                if (*state).crtcs.is_empty() {
                     break;
                 }
-                let entry = (*state).crtcs.add(i);
+                let entry = (*state).crtcs.as_mut_ptr().add(i);
                 if (*entry).ptr.is_null() {
                     continue;
                 }
@@ -1783,9 +1610,9 @@ unsafe fn update_output_state(state: *mut DrmAtomicCommit, set: *mut DrmModeSet)
 
     unsafe {
         // SAFETY: `state` points to an initialized `DrmAtomicCommit`.
-        let num_conns = (*state).num_connector as usize;
+        let num_conns = (*state).connectors.len();
         for i in 0..num_conns {
-            let entry = (*state).connectors.add(i);
+            let entry = (*state).connectors.as_mut_ptr().add(i);
             if (*entry).ptr.is_null() {
                 continue;
             }
@@ -1820,7 +1647,7 @@ unsafe fn update_output_state(state: *mut DrmAtomicCommit, set: *mut DrmModeSet)
 
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             if crtc.is_null() || crtc == (*set).crtc {
                 continue;

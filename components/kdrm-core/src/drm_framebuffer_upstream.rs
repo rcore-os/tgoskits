@@ -1391,10 +1391,10 @@ unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer) -> i32 {
                 // for_each_new_connector_in_state(): connectors are walked by the
                 // atomic state's connector array.
                 // SAFETY: `state` is valid; read number of affected connectors.
-                let nconn = unsafe { (*state).num_connector } as usize;
+                let nconn = unsafe { (*state).connectors.len() };
                 for i in 0..nconn {
                     // SAFETY: Read connector state entry at index `i`.
-                    let entry = unsafe { &*(*state).connectors.add(i) };
+                    let entry = unsafe { &*(*state).connectors.as_mut_ptr().add(i) };
                     if entry.ptr.is_null() {
                         continue;
                     }
@@ -1449,7 +1449,7 @@ unsafe fn drm_atomic_get_new_crtc_state_inline(
     crtc: *mut DrmCrtc,
 ) -> *mut DrmCrtcState {
     // SAFETY: Read new CRTC state pointer from atomic state array.
-    unsafe { (*(*state).crtcs.add((*crtc).index as usize)).new_state }
+    unsafe { (*(*state).crtcs.as_mut_ptr().add((*crtc).index as usize)).new_state }
 }
 
 // upstream: drm_framebuffer.c legacy_remove_fb()

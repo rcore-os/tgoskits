@@ -470,7 +470,7 @@ unsafe fn set_out_fence_for_crtc(
     let index = unsafe { drm_crtc_index(crtc) };
     // SAFETY: `state.crtcs` is allocated with enough entries to index `crtc` by `index` per caller contract.
     unsafe {
-        (*(*state).crtcs.add(index)).out_fence_ptr = fence_ptr;
+        (*(*state).crtcs.as_mut_ptr().add(index)).out_fence_ptr = fence_ptr;
     }
 }
 
@@ -484,8 +484,8 @@ unsafe fn get_out_fence_for_crtc(state: *mut DrmAtomicCommit, crtc: *mut DrmCrtc
     let index = unsafe { drm_crtc_index(crtc) };
     // SAFETY: `state.crtcs` is allocated with enough entries to index `crtc` by `index` per caller contract.
     unsafe {
-        let fence_ptr = (*(*state).crtcs.add(index)).out_fence_ptr;
-        (*(*state).crtcs.add(index)).out_fence_ptr = core::ptr::null_mut();
+        let fence_ptr = (*(*state).crtcs.as_mut_ptr().add(index)).out_fence_ptr;
+        (*(*state).crtcs.as_mut_ptr().add(index)).out_fence_ptr = core::ptr::null_mut();
         fence_ptr
     }
 }
@@ -1416,9 +1416,9 @@ pub unsafe extern "C" fn drm_atomic_connector_commit_dpms(
     let mut active = false;
     // SAFETY: `state` points to active `DrmAtomicCommit` with connectors array of length `num_connector`; `crtc_state` is valid.
     unsafe {
-        let num_conns = (*state).num_connector as usize;
+        let num_conns = (*state).connectors.len();
         for i in 0..num_conns {
-            let entry = (*state).connectors.add(i);
+            let entry = (*state).connectors.as_mut_ptr().add(i);
             if (*entry).ptr.is_null() {
                 continue;
             }
@@ -1656,10 +1656,10 @@ unsafe fn prepare_signaling(
     unsafe {
         let num_crtcs = (*config).num_crtc as usize;
         for i in 0..num_crtcs {
-            if (*state).crtcs.is_null() {
+            if (*state).crtcs.is_empty() {
                 break;
             }
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             let crtc = (*entry).ptr;
             if crtc.is_null() {
                 continue;
@@ -1747,10 +1747,10 @@ unsafe fn complete_signaling(
     unsafe {
         let num_crtcs = (*(*state).dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
-            if (*state).crtcs.is_null() {
+            if (*state).crtcs.is_empty() {
                 break;
             }
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             if (*entry).ptr.is_null() {
                 continue;
             }
@@ -1783,10 +1783,10 @@ unsafe fn set_async_flip(state: *mut DrmAtomicCommit) {
     // SAFETY: `state.crtcs` contains allocated entries up to `num_crtc`; `new_state` is initialized and `async_flip` write is aligned.
     unsafe {
         for i in 0..num_crtcs {
-            if (*state).crtcs.is_null() {
+            if (*state).crtcs.is_empty() {
                 break;
             }
-            let entry = (*state).crtcs.add(i);
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
             if (*entry).ptr.is_null() {
                 continue;
             }

@@ -2,11 +2,12 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Internal DRM state and driver callbacks based on `include/drm/drm_atomic.h`.
 
+use alloc::vec::Vec;
 use core::mem::{align_of, size_of};
 
 use drm_kapi::{
     completion::Completion,
-    types::{Kref, ListHead},
+    types::{AtomicT, Kref, ListHead, RefcountT},
     workqueue::WorkItem,
 };
 
@@ -31,16 +32,16 @@ pub struct DrmCrtcCommit {
     pub abort_completion: bool,
 }
 
-#[repr(C)]
-pub struct DrmPlanesState {
+#[derive(Default)]
+pub(crate) struct PlaneSlot {
     pub ptr: *mut DrmPlane,
     pub state_to_destroy: *mut DrmPlaneState,
     pub old_state: *mut DrmPlaneState,
     pub new_state: *mut DrmPlaneState,
 }
 
-#[repr(C)]
-pub struct DrmCrtcsState {
+#[derive(Default)]
+pub(crate) struct CrtcSlot {
     pub ptr: *mut DrmCrtc,
     pub state_to_destroy: *mut DrmCrtcState,
     pub old_state: *mut DrmCrtcState,
@@ -50,16 +51,14 @@ pub struct DrmCrtcsState {
     pub last_vblank_count: u64,
 }
 
-#[repr(C)]
-pub struct DrmConnnectorsState {
+#[derive(Default)]
+pub(crate) struct ConnectorSlot {
     pub ptr: *mut DrmConnector,
     pub state_to_destroy: *mut DrmConnectorState,
     pub old_state: *mut DrmConnectorState,
     pub new_state: *mut DrmConnectorState,
-    pub out_fence_ptr: *mut i32,
 }
 
-#[repr(C, align(8))]
 pub struct DrmAtomicCommit {
     pub r#ref: Kref,
     pub dev: *mut DrmDevice,
@@ -68,16 +67,37 @@ pub struct DrmAtomicCommit {
     pub(crate) async_update: bool,
     pub(crate) duplicated: bool,
     pub(crate) requested_planes: Option<u32>,
-    pub planes: *mut DrmPlanesState,
-    pub crtcs: *mut DrmCrtcsState,
-    pub num_connector: i32,
-    pub connectors: *mut DrmConnnectorsState,
+    pub(crate) planes: Vec<PlaneSlot>,
+    pub(crate) crtcs: Vec<CrtcSlot>,
+    pub(crate) connectors: Vec<ConnectorSlot>,
     pub acquire_ctx: *mut DrmModesetAcquireCtx,
     pub fake_commit: *mut DrmCrtcCommit,
     pub commit_work: WorkItem,
 }
 
 impl DrmAtomicCommit {
+    pub(crate) fn new(dev: *mut DrmDevice) -> Self {
+        Self {
+            r#ref: Kref {
+                refcount: RefcountT {
+                    refs: AtomicT { counter: 1.into() },
+                },
+            },
+            dev,
+            allow_modeset: true,
+            legacy_cursor_update: false,
+            async_update: false,
+            duplicated: false,
+            requested_planes: None,
+            planes: Vec::new(),
+            crtcs: Vec::new(),
+            connectors: Vec::new(),
+            acquire_ctx: core::ptr::null_mut(),
+            fake_commit: core::ptr::null_mut(),
+            commit_work: WorkItem::new(crate::drm_atomic_helper_upstream::commit_work),
+        }
+    }
+
     /// Report the original request, excluding planes added by validation.
     /// Plane registration is limited to the 32 bits of a DRM plane mask.
     pub fn plane_requested(&self, index: u32) -> bool {
@@ -101,25 +121,3 @@ const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, commit_entry) == 112)
 const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, event) == 128);
 const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, abort_completion) == 136);
-const _: () = assert!(size_of::<DrmPlanesState>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmPlanesState, ptr) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmPlanesState, state_to_destroy) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmPlanesState, old_state) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmPlanesState, new_state) == 24);
-const _: () = assert!(size_of::<DrmCrtcsState>() == 56);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, ptr) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, state_to_destroy) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, old_state) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, new_state) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, commit) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, out_fence_ptr) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcsState, last_vblank_count) == 48);
-const _: () = assert!(size_of::<DrmConnnectorsState>() == 40);
-const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, ptr) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, state_to_destroy) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, old_state) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, new_state) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmConnnectorsState, out_fence_ptr) == 32);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(size_of::<DrmModesetLock>() == 48);
-const _: () = assert!(size_of::<Kref>() == 4);
