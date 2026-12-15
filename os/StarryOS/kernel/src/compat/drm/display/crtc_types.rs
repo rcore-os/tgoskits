@@ -55,11 +55,6 @@ pub struct DrmCrtcState {
 
 impl DrmCrtcState {
     #[inline]
-    pub fn planes_changed(&self) -> bool {
-        (self._bitfields_10[0] & 1) != 0
-    }
-
-    #[inline]
     pub fn set_planes_changed(&mut self, val: bool) {
         if val {
             self._bitfields_10[0] |= 1;
@@ -108,11 +103,6 @@ impl DrmCrtcState {
         } else {
             self._bitfields_10[0] &= !(1 << 3);
         }
-    }
-
-    #[inline]
-    pub fn zpos_changed(&self) -> bool {
-        (self._bitfields_10[0] & (1 << 4)) != 0
     }
 
     #[inline]

@@ -403,23 +403,6 @@ pub unsafe extern "C" fn drm_connector_attach_encoder(
     }
 }
 
-// upstream: drm_connector.c drm_connector_has_possible_encoder()
-/// # Safety
-/// `connector` must be live and `encoder` must be a live `DrmEncoder`. Neither pointer is
-/// stored; the function only reads the connector's possible-encoder mask and the encoder's
-/// index bit.
-pub unsafe extern "C" fn drm_connector_has_possible_encoder(
-    connector: *mut DrmConnector,
-    encoder: *mut DrmEncoder,
-) -> bool {
-    // SAFETY: `connector` is valid; check if encoder mask intersects possible encoders.
-    unsafe {
-        (*connector).possible_encoders
-            & crate::compat::drm::display::encoder::drm_encoder_mask(encoder)
-            != 0
-    }
-}
-
 // upstream: drm_connector.c drm_mode_remove()
 /// # Safety
 ///

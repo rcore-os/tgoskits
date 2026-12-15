@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 use core::{
-    ffi::{c_char, c_int, c_void},
+    ffi::c_int,
     ptr,
     sync::atomic::{AtomicI32, Ordering},
 };
@@ -21,22 +21,6 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 static FD_TABLE: Mutex<Vec<(c_int, usize)>> = Mutex::new(Vec::new());
 static NEXT_FD: AtomicI32 = AtomicI32::new(10);
 static PLAIN_FILE_OPS: FileOperations = FileOperations::empty();
-
-/// Mock implementation of Linux `anon_inode_getfile()` for hosted DRM tests.
-///
-/// # Safety
-/// - `name` must be null or point to a valid null-terminated C string.
-/// - `fops` must point to a live `FileOperations` structure outliving the returned file.
-/// - `private_data` must be a valid pointer or cookie for the file instance.
-unsafe extern "C" fn anon_inode_getfile(
-    name: *const c_char,
-    fops: *const c_void,
-    private_data: *mut c_void,
-    flags: c_int,
-) -> *mut File {
-    // SAFETY: The test provider receives the same lifetime contract as the driver.
-    unsafe { new_file(name, fops, private_data, flags) }
-}
 
 struct TestFd(c_int);
 

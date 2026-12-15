@@ -370,23 +370,6 @@ pub unsafe extern "C" fn drm_encoder_cleanup(encoder: *mut DrmEncoder) {
     }
 }
 
-// upstream: drm_encoder.c drmm_encoder_alloc_release()
-/// # Safety
-///
-/// `ptr` must point to a `DrmEncoder` embedded in a container allocated via `drmm_kzalloc` and
-/// initialized with managed encoder initialization.
-unsafe extern "C" fn drmm_encoder_alloc_release(_dev: *mut DrmDevice, ptr: *mut c_void) {
-    // SAFETY: `ptr` points to the managed `DrmEncoder` whose `dev` field is validated non-null before
-    // invoking `drm_encoder_cleanup`.
-    unsafe {
-        let encoder = ptr.cast::<DrmEncoder>();
-        if warn_on((*encoder).dev.is_null()) {
-            return;
-        }
-        drm_encoder_cleanup(encoder);
-    }
-}
-
 // upstream: drm_encoder.c __drmm_encoder_init()
 /// # Safety
 ///
@@ -470,24 +453,6 @@ pub unsafe extern "C" fn __drmm_encoder_alloc(
 // upstream: drm_encoder.c drmm_encoder_init()
 //
 // The C variadic `name` format is not expanded; see the module comment.
-
-/// # Safety
-///
-/// - `dev` must point to an initialized, live `DrmDevice`.
-/// - `encoder` must point to allocated, properly aligned, writable `DrmEncoder` memory.
-/// - `funcs` must point to a valid `DrmEncoderFuncs` table where `destroy` is `None`.
-/// - If `name` is non-null, it must point to a valid NUL-terminated C string.
-pub unsafe extern "C" fn drmm_encoder_init(
-    dev: *mut DrmDevice,
-    encoder: *mut DrmEncoder,
-    funcs: *const DrmEncoderFuncs,
-    encoder_type: i32,
-    name: *const c_char,
-) -> i32 {
-    // SAFETY: Forwards valid pointers `dev`, allocated storage `encoder`, function table `funcs`,
-    // and optional C-string `name` to initialize and register the encoder with `dev` managed resources.
-    unsafe { __drmm_encoder_init(dev, encoder, funcs, encoder_type, name) }
-}
 
 // upstream: drm_encoder.c drm_encoder_get_crtc()
 /// # Safety

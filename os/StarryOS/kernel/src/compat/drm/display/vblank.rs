@@ -90,14 +90,6 @@ static DRM_VBLANK_OFFDELAY: AtomicI32 = AtomicI32::new(5000);
 /// Module parameter `timestamp_precision_usec` (default 20 us).
 static DRM_TIMESTAMP_PRECISION: AtomicI32 = AtomicI32::new(20);
 
-/// `struct timespec64` (include/linux/time64.h).
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct Timespec64 {
-    pub tv_sec: i64,
-    pub tv_nsec: i64,
-}
-
 // ---------------------------------------------------------------------------
 // Header inlines and small helpers.
 // ---------------------------------------------------------------------------
@@ -1197,33 +1189,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_put(crtc: *mut DrmCrtc) {
     unsafe { drm_vblank_put((*crtc).dev, drm_crtc_index(crtc)) }
 }
 
-/// Waits up to one second for the next vblank.
-// upstream: drm_vblank.c drm_crtc_wait_one_vblank()
-/// # Safety
-///
-/// `crtc` must be a valid, non-null pointer to an initialized, active `DrmCrtc`.
-/// Must be called from sleepable process context; caller must not hold spinlocks or locks that
-/// would prevent the vblank IRQ handler from executing.
-pub unsafe extern "C" fn drm_crtc_wait_one_vblank(crtc: *mut DrmCrtc) -> i32 {
-    // SAFETY: Obtains vblank reference via `drm_crtc_vblank_get`, waits until the count advances
-    // or timeout, releases reference via `drm_crtc_vblank_put`.
-    unsafe {
-        let dev = (*crtc).dev;
-        let pipe = drm_crtc_index(crtc);
-
-        let ret = drm_vblank_get(dev, pipe);
-        if warn_on(ret != 0) {
-            return ret;
-        }
-
-        let last = drm_vblank_count(dev, pipe);
-        let advanced = wait_for_next_vblank(crtc, last);
-        warn_on(!advanced);
-        drm_vblank_put(dev, pipe);
-        if advanced { 0 } else { -ETIMEDOUT }
-    }
-}
-
 /// Visits every CRTC in `mode_config.crtc_list`.
 // upstream: include/drm/drm_crtc.h drm_for_each_crtc()
 /// # Safety
@@ -1356,25 +1321,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_reset(crtc: *mut DrmCrtc) {
     }
 }
 
-/// Sets the hardware counter's maximum for a CRTC (once per device).
-// upstream: drm_vblank.c drm_crtc_set_max_vblank_count()
-/// # Safety
-///
-/// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` with initialized vblank support.
-/// Must be called during driver initialization or under modeset lock before enabling vblank interrupts.
-pub unsafe extern "C" fn drm_crtc_set_max_vblank_count(crtc: *mut DrmCrtc, max_vblank_count: u32) {
-    // SAFETY: Locks `vbl_lock` with irqsave, updates `vblank->max_vblank_count` and software `last` count.
-    unsafe {
-        let dev = (*crtc).dev;
-        let vblank = drm_crtc_vblank_crtc(crtc);
-
-        warn_on((*dev).max_vblank_count != 0);
-        warn_on(core::ptr::read_volatile(core::ptr::addr_of!((*vblank).inmodeset)) == 0);
-
-        (*vblank).max_vblank_count = max_vblank_count;
-    }
-}
-
 /// Enables vblank processing with an explicit configuration.
 // upstream: drm_vblank.c drm_crtc_vblank_on_config()
 /// # Safety
@@ -1438,59 +1384,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_on(crtc: *mut DrmCrtc) {
             disable_immediate: (*(*crtc).dev).vblank_disable_immediate,
         };
         drm_crtc_vblank_on_config(crtc, &config);
-    }
-}
-
-/// Estimates how many vblanks passed while the interrupt was off and
-/// rewinds the software `last` count accordingly.
-// upstream: drm_vblank.c drm_vblank_restore()
-/// # Safety
-///
-/// `dev` must be a valid pointer to `DrmDevice`, `pipe < dev->num_crtcs`, and `vbl_lock` must be held.
-unsafe fn drm_vblank_restore(dev: *mut DrmDevice, pipe: u32) {
-    // SAFETY: Estimates elapsed frames while off via timestamp or hw counter, rewinds `last` count.
-    unsafe {
-        let max_vblank_count = drm_max_vblank_count(dev, pipe);
-        let mut t_vblank: i64 = 0;
-        let mut cur_vblank: u32 = 0;
-        let mut diff: u32 = 1;
-
-        if warn_on(pipe >= (*dev).num_crtcs) {
-            return;
-        }
-
-        let vblank = drm_vblank_crtc(dev, pipe);
-        let framedur_ns = (*vblank).framedur_ns;
-
-        get_vblank_counter_and_timestamp(dev, pipe, &mut cur_vblank, &mut t_vblank, false);
-
-        let diff_ns = (t_vblank - (*vblank).time) as u64;
-        if framedur_ns != 0 {
-            diff = elapsed_frames(diff_ns, framedur_ns as u64);
-        }
-
-        (*vblank).last = cur_vblank.wrapping_sub(diff) & max_vblank_count;
-    }
-}
-
-/// Restores the software vblank state after a hardware-only power cycle.
-// upstream: drm_vblank.c drm_crtc_vblank_restore()
-/// # Safety
-///
-/// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
-/// Hardware must have returned to an active state; caller must hold modeset synchronization for `crtc`.
-pub unsafe extern "C" fn drm_crtc_vblank_restore(crtc: *mut DrmCrtc) {
-    // SAFETY: Acquires `vbl_lock` with irqsave, calls `drm_vblank_restore` to restore sequence count.
-    unsafe {
-        let dev = (*crtc).dev;
-        let pipe = drm_crtc_index(crtc);
-        let vblank = drm_vblank_crtc(dev, pipe);
-
-        warn_on((*(*crtc).funcs).get_vblank_timestamp.is_none());
-        warn_on((*vblank).inmodeset != 0);
-        warn_on(!(*vblank).config.disable_immediate);
-
-        drm_vblank_restore(dev, pipe);
     }
 }
 
@@ -2820,33 +2713,6 @@ mod tests {
     }
 
     #[test]
-    fn wait_one_vblank_succeeds_when_vblank_arrives() {
-        let mut fx = Fixture::new(1);
-        let dev = fx.dev();
-        let crtc = fx.crtc(0);
-        // SAFETY: Spawns worker thread driving `drm_handle_vblank` while main thread waits in `drm_crtc_wait_one_vblank`.
-        unsafe {
-            let v = fx.vblank(0);
-            (*v).max_vblank_count = u32::MAX;
-            fx.hw.counter.store(1, Ordering::SeqCst);
-            assert_eq!(drm_vblank_get(dev, 0), 0);
-            drm_vblank_put(dev, 0);
-
-            let dev_addr = dev as usize;
-            let hw = Arc::clone(&fx.hw);
-            let worker = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                hw.counter.store(2, Ordering::SeqCst);
-                drm_handle_vblank(dev_addr as *mut DrmDevice, 0);
-            });
-
-            let ret = drm_crtc_wait_one_vblank(crtc);
-            worker.join().unwrap();
-            assert_eq!(ret, 0);
-        }
-    }
-
-    #[test]
     fn wait_vblank_ioctl_succeeds_when_sequence_arrives() {
         let mut fx = Fixture::new(1);
         let dev = fx.dev();
@@ -2877,24 +2743,6 @@ mod tests {
             );
             worker.join().unwrap();
             assert_eq!(ret, 0);
-        }
-    }
-
-    #[test]
-    fn wait_one_vblank_times_out_when_no_vblank() {
-        let mut fx = Fixture::new(1);
-        let dev = fx.dev();
-        let crtc = fx.crtc(0);
-        // SAFETY: Calls `drm_crtc_wait_one_vblank` on fixture with no vblank interrupts to verify timeout handling.
-        unsafe {
-            let v = fx.vblank(0);
-            (*v).max_vblank_count = u32::MAX;
-            fx.hw.counter.store(1, Ordering::SeqCst);
-            assert_eq!(drm_vblank_get(dev, 0), 0);
-            drm_vblank_put(dev, 0);
-
-            let ret = drm_crtc_wait_one_vblank(crtc);
-            assert_eq!(ret, -ETIMEDOUT);
         }
     }
 

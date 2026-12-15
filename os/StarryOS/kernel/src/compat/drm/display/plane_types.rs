@@ -64,11 +64,6 @@ pub struct DrmPlaneState {
 
 impl DrmPlaneState {
     #[inline]
-    pub fn color_mgmt_changed(&self) -> bool {
-        (self._bitfields_176[0] & 1) != 0
-    }
-
-    #[inline]
     pub fn set_color_mgmt_changed(&mut self, val: bool) {
         if val {
             self._bitfields_176[0] |= 1;
@@ -152,8 +147,6 @@ pub struct DrmPlane {
 }
 
 pub type DrmScalingFilter = u32;
-pub const DRM_SCALING_FILTER_DEFAULT: DrmScalingFilter = 0;
-pub const DRM_SCALING_FILTER_NEAREST_NEIGHBOR: DrmScalingFilter = 1;
 
 pub type DrmPlaneType = u32;
 pub const DRM_PLANE_TYPE_OVERLAY: DrmPlaneType = 0;

@@ -68,10 +68,6 @@ pub struct DrmDevice {
 }
 
 pub type SwitchPowerState = u32;
-pub const DRM_SWITCH_POWER_ON: SwitchPowerState = 0;
-pub const DRM_SWITCH_POWER_OFF: SwitchPowerState = 1;
-pub const DRM_SWITCH_POWER_CHANGING: SwitchPowerState = 2;
-pub const DRM_SWITCH_POWER_DYNAMIC_OFF: SwitchPowerState = 3;
 
 const _: () = assert!(size_of::<DrmWedgeTaskInfo>() == 20);
 const _: () = assert!(core::mem::offset_of!(DrmWedgeTaskInfo, pid) == 0);

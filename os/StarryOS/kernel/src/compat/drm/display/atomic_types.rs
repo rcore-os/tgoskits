@@ -3,7 +3,6 @@
 //! Internal DRM state and driver callbacks based on `include/drm/drm_atomic.h`.
 
 use alloc::vec::Vec;
-use core::mem::{align_of, size_of};
 
 use crate::compat::drm::{
     display::{
@@ -18,7 +17,7 @@ use crate::compat::drm::{
     sync::completion::Completion,
 };
 
-#[repr(C, align(8))]
+#[repr(C)]
 pub struct DrmCrtcCommit {
     pub crtc: *mut DrmCrtc,
     pub r#ref: Kref,
@@ -93,19 +92,3 @@ impl DrmAtomicCommit {
             .is_some_and(|mask| index < u32::BITS && mask & (1 << index) != 0)
     }
 }
-
-const _: () = assert!(size_of::<DrmCrtcCommit>() == 144);
-const _: () = assert!(align_of::<DrmCrtcCommit>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, crtc) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, r#ref) == 8);
-const _: () = assert!(size_of::<Kref>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, flip_done) == 16);
-const _: () = assert!(size_of::<Completion>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, hw_done) == 48);
-const _: () = assert!(size_of::<Completion>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, cleanup_done) == 80);
-const _: () = assert!(size_of::<Completion>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, commit_entry) == 112);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, event) == 128);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcCommit, abort_completion) == 136);

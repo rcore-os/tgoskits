@@ -133,53 +133,15 @@ pub struct DrmConnectorListIter {
 }
 
 pub type SubpixelOrder = u32;
-pub const SUBPIXELUNKNOWN: SubpixelOrder = 0;
-pub const SUBPIXELHORIZONTALRGB: SubpixelOrder = 1;
-pub const SUBPIXELHORIZONTALBGR: SubpixelOrder = 2;
-pub const SUBPIXELVERTICALRGB: SubpixelOrder = 3;
-pub const SUBPIXELVERTICALBGR: SubpixelOrder = 4;
-pub const SUBPIXELNONE: SubpixelOrder = 5;
 
 pub type DrmHdmiBroadcastRgb = u32;
-pub const DRM_HDMI_BROADCAST_RGB_AUTO: DrmHdmiBroadcastRgb = 0;
-pub const DRM_HDMI_BROADCAST_RGB_FULL: DrmHdmiBroadcastRgb = 1;
-pub const DRM_HDMI_BROADCAST_RGB_LIMITED: DrmHdmiBroadcastRgb = 2;
-
-pub type DrmOutputColorFormat = u32;
-pub const DRM_OUTPUT_COLOR_FORMAT_RGB444: DrmOutputColorFormat = 0;
-pub const DRM_OUTPUT_COLOR_FORMAT_YCBCR444: DrmOutputColorFormat = 1;
-pub const DRM_OUTPUT_COLOR_FORMAT_YCBCR422: DrmOutputColorFormat = 2;
-pub const DRM_OUTPUT_COLOR_FORMAT_YCBCR420: DrmOutputColorFormat = 3;
 
 pub type DrmLinkStatus = u32;
 pub const DRM_LINK_STATUS_GOOD: DrmLinkStatus = 0;
-pub const DRM_LINK_STATUS_BAD: DrmLinkStatus = 1;
 
 pub type DrmColorspace = u32;
-pub const DRM_MODE_COLORIMETRY_DEFAULT: DrmColorspace = 0;
-pub const DRM_MODE_COLORIMETRY_NO_DATA: DrmColorspace = 0;
-pub const DRM_MODE_COLORIMETRY_SMPTE_170M_YCC: DrmColorspace = 1;
-pub const DRM_MODE_COLORIMETRY_BT709_YCC: DrmColorspace = 2;
-pub const DRM_MODE_COLORIMETRY_XVYCC_601: DrmColorspace = 3;
-pub const DRM_MODE_COLORIMETRY_XVYCC_709: DrmColorspace = 4;
-pub const DRM_MODE_COLORIMETRY_SYCC_601: DrmColorspace = 5;
-pub const DRM_MODE_COLORIMETRY_OPYCC_601: DrmColorspace = 6;
-pub const DRM_MODE_COLORIMETRY_OPRGB: DrmColorspace = 7;
-pub const DRM_MODE_COLORIMETRY_BT2020_CYCC: DrmColorspace = 8;
-pub const DRM_MODE_COLORIMETRY_BT2020_RGB: DrmColorspace = 9;
-pub const DRM_MODE_COLORIMETRY_BT2020_YCC: DrmColorspace = 10;
-pub const DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65: DrmColorspace = 11;
-pub const DRM_MODE_COLORIMETRY_DCI_P3_RGB_THEATER: DrmColorspace = 12;
-pub const DRM_MODE_COLORIMETRY_RGB_WIDE_FIXED: DrmColorspace = 13;
-pub const DRM_MODE_COLORIMETRY_RGB_WIDE_FLOAT: DrmColorspace = 14;
-pub const DRM_MODE_COLORIMETRY_BT601_YCC: DrmColorspace = 15;
-pub const DRM_MODE_COLORIMETRY_COUNT: DrmColorspace = 16;
 
 pub type DrmPrivacyScreenStatus = u32;
-pub const PRIVACY_SCREEN_DISABLED: DrmPrivacyScreenStatus = 0;
-pub const PRIVACY_SCREEN_ENABLED: DrmPrivacyScreenStatus = 1;
-pub const PRIVACY_SCREEN_DISABLED_LOCKED: DrmPrivacyScreenStatus = 2;
-pub const PRIVACY_SCREEN_ENABLED_LOCKED: DrmPrivacyScreenStatus = 3;
 
 pub type DrmConnectorStatus = u32;
 pub const CONNECTOR_STATUS_CONNECTED: DrmConnectorStatus = 1;
@@ -188,16 +150,12 @@ pub const CONNECTOR_STATUS_UNKNOWN: DrmConnectorStatus = 3;
 
 pub type DrmConnectorForce = u32;
 pub const DRM_FORCE_UNSPECIFIED: DrmConnectorForce = 0;
-pub const DRM_FORCE_OFF: DrmConnectorForce = 1;
+
 pub const DRM_FORCE_ON: DrmConnectorForce = 2;
 pub const DRM_FORCE_ON_DIGITAL: DrmConnectorForce = 3;
 
 pub type DrmPanelOrientation = i32;
 pub const DRM_MODE_PANEL_ORIENTATION_UNKNOWN: DrmPanelOrientation = -1;
-pub const DRM_MODE_PANEL_ORIENTATION_NORMAL: DrmPanelOrientation = 0;
-pub const DRM_MODE_PANEL_ORIENTATION_BOTTOM_UP: DrmPanelOrientation = 1;
-pub const DRM_MODE_PANEL_ORIENTATION_LEFT_UP: DrmPanelOrientation = 2;
-pub const DRM_MODE_PANEL_ORIENTATION_RIGHT_UP: DrmPanelOrientation = 3;
 
 pub type DrmConnectorRegistrationState = u32;
 pub const DRM_CONNECTOR_INITIALIZING: DrmConnectorRegistrationState = 0;

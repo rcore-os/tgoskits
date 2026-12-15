@@ -580,23 +580,6 @@ pub unsafe extern "C" fn drm_universal_plane_init(
     }
 }
 
-/// Managed-release action: tears down a plane allocated by
-/// [`__drmm_universal_plane_alloc`].
-// upstream: drm_plane.c drmm_universal_plane_alloc_release()
-/// # Safety
-///
-/// `ptr` must point to a `DrmPlane` managed by `drmm_universal_plane_alloc`.
-unsafe extern "C" fn drmm_universal_plane_alloc_release(_dev: *mut DrmDevice, ptr: *mut c_void) {
-    // SAFETY: `ptr` points to the `DrmPlane` registered with drmm action.
-    unsafe {
-        let plane = ptr as *mut DrmPlane;
-        if warn_on((*plane).dev.is_null()) {
-            return;
-        }
-        drm_plane_cleanup(plane);
-    }
-}
-
 /// Allocates a managed container with the plane at `offset` and initializes it.
 // upstream: drm_plane.c __drmm_universal_plane_alloc()
 /// # Safety
@@ -772,16 +755,6 @@ pub unsafe extern "C" fn drm_plane_unregister_all(dev: *mut DrmDevice) {
     }
 }
 
-/// `drm_plane_index()` (include/drm/drm_plane.h, inline): the plane's
-/// position in the device's plane list.
-// upstream: include/drm/drm_plane.h drm_plane_index()
-/// # Safety
-/// `plane` must point to an initialized `DrmPlane`.
-pub unsafe extern "C" fn drm_plane_index(plane: *const DrmPlane) -> u32 {
-    // SAFETY: `plane` is a valid pointer to an initialized DrmPlane; reading immutable `index`.
-    unsafe { (*plane).index }
-}
-
 /// Tears down a plane initialized by one of the init functions above.
 // upstream: drm_plane.c drm_plane_cleanup()
 /// # Safety
@@ -823,25 +796,6 @@ pub unsafe extern "C" fn drm_plane_cleanup(plane: *mut DrmPlane) {
 
         // memset(plane, 0, sizeof(*plane))
         core::ptr::write_bytes(plane, 0, 1);
-    }
-}
-
-/// Returns the plane with the given index, or null.
-// upstream: drm_plane.c drm_plane_from_index()
-/// # Safety
-/// `dev` must point to a live `DrmDevice` whose `mode_config.plane_list` is valid.
-pub unsafe extern "C" fn drm_plane_from_index(dev: *mut DrmDevice, idx: i32) -> *mut DrmPlane {
-    // SAFETY: traversing `dev->mode_config.plane_list` under caller synchronization to match `index`.
-    unsafe {
-        let mut found: *mut DrmPlane = core::ptr::null_mut();
-        drm_for_each_plane(dev, |plane| {
-            if idx == (*plane).index as i32 {
-                found = plane;
-                return false;
-            }
-            true
-        });
-        found
     }
 }
 
@@ -2021,24 +1975,6 @@ pub unsafe extern "C" fn drm_mode_page_flip_ioctl(
     }
 }
 
-/// Marks the plane as accepting FB_DAMAGE_CLIPS.
-// upstream: drm_plane.c drm_plane_enable_fb_damage_clips()
-/// # Safety
-/// `plane` must point to a live `DrmPlane` whose `dev` points to an initialized `DrmDevice`
-/// with initialized `mode_config.prop_fb_damage_clips`.
-pub unsafe extern "C" fn drm_plane_enable_fb_damage_clips(plane: *mut DrmPlane) {
-    // SAFETY: `plane` is a valid pointer to DrmPlane with valid `dev` and initialized `mode_config`.
-    unsafe {
-        let dev = (*plane).dev;
-        let config = core::ptr::addr_of!((*dev).mode_config);
-        drm_object_attach_property(
-            core::ptr::addr_of_mut!((*plane).base),
-            (*config).prop_fb_damage_clips,
-            0,
-        );
-    }
-}
-
 /// Number of damage clips set by userspace on the plane state.
 // upstream: drm_plane.c drm_plane_get_damage_clips_count()
 /// # Safety
@@ -2070,202 +2006,6 @@ pub unsafe fn __drm_plane_get_damage_clips(state: *const DrmPlaneState) -> *mut 
     }
 }
 
-/// Damage clip array, warning when FB_DAMAGE_CLIPS was not enabled.
-// upstream: drm_plane.c drm_plane_get_damage_clips()
-/// # Safety
-/// `state` must point to a live `DrmPlaneState` whose `plane` field points to a live `DrmPlane`.
-pub unsafe extern "C" fn drm_plane_get_damage_clips(
-    state: *const DrmPlaneState,
-) -> *mut DrmModeRect {
-    // SAFETY: `state` and `(*state).plane` must be valid pointers to initialized structures.
-    unsafe {
-        let dev = (*(*state).plane).dev;
-        let config = core::ptr::addr_of!((*dev).mode_config);
-
-        // check that drm_plane_enable_fb_damage_clips() was called
-        if drm_mode_obj_find_prop_id(
-            core::ptr::addr_of_mut!((*(*state).plane).base),
-            (*(*config).prop_fb_damage_clips).base.id,
-        )
-        .is_null()
-        {
-            // drm_warn_once(dev, "drm_plane_enable_fb_damage_clips() not called\n")
-            warn_on(true);
-        }
-
-        __drm_plane_get_damage_clips(state)
-    }
-}
-
-/// Builds the SCALING_FILTER enum property for the supported filters.
-// upstream: drm_plane.c drm_create_scaling_filter_prop()
-/// # Safety
-/// `dev` must point to a live `DrmDevice`.
-pub unsafe extern "C" fn drm_create_scaling_filter_prop(
-    dev: *mut DrmDevice,
-    supported_filters: u32,
-) -> *mut DrmProperty {
-    // SAFETY: `dev` is a valid pointer to DrmDevice; string literals are null-terminated.
-    // Property destruction cleans up on error.
-    unsafe {
-        // static const struct drm_prop_enum_list props[]
-        let props: [(u32, &[u8]); 2] = [
-            (DRM_SCALING_FILTER_DEFAULT, b"Default\0"),
-            (DRM_SCALING_FILTER_NEAREST_NEIGHBOR, b"Nearest Neighbor\0"),
-        ];
-        let valid_mode_mask: u32 =
-            (1u32 << DRM_SCALING_FILTER_DEFAULT) | (1u32 << DRM_SCALING_FILTER_NEAREST_NEIGHBOR);
-
-        if warn_on(
-            (supported_filters & !valid_mode_mask) != 0
-                || (supported_filters & (1u32 << DRM_SCALING_FILTER_DEFAULT)) == 0,
-        ) {
-            return crate::compat::drm::runtime::config::err_ptr::<DrmProperty>(-EINVAL);
-        }
-
-        let prop = drm_property_create(
-            dev,
-            DRM_MODE_PROP_ENUM,
-            c"SCALING_FILTER".as_ptr(),
-            supported_filters.count_ones() as i32,
-        );
-        if prop.is_null() {
-            return crate::compat::drm::runtime::config::err_ptr::<DrmProperty>(-ENOMEM);
-        }
-
-        for (value, name) in props.iter() {
-            if (1u32 << *value) & supported_filters == 0 {
-                continue;
-            }
-            let ret = drm_property_add_enum(prop, *value as u64, name.as_ptr().cast::<c_char>());
-            if ret != 0 {
-                drm_property_destroy(dev, prop);
-                return crate::compat::drm::runtime::config::err_ptr::<DrmProperty>(ret);
-            }
-        }
-
-        prop
-    }
-}
-
-/// Creates and attaches the plane SCALING_FILTER property.
-// upstream: drm_plane.c drm_plane_create_scaling_filter_property()
-/// # Safety
-/// `plane` must point to a live `DrmPlane` with an initialized `dev` field.
-pub unsafe extern "C" fn drm_plane_create_scaling_filter_property(
-    plane: *mut DrmPlane,
-    supported_filters: u32,
-) -> i32 {
-    // SAFETY: `plane` is a valid pointer to DrmPlane; `plane->dev` is initialized.
-    unsafe {
-        let prop = drm_create_scaling_filter_prop((*plane).dev, supported_filters);
-        if is_err(prop) {
-            return ptr_err(prop);
-        }
-
-        drm_object_attach_property(
-            core::ptr::addr_of_mut!((*plane).base),
-            prop,
-            DRM_SCALING_FILTER_DEFAULT as u64,
-        );
-        (*plane).scaling_filter_property = prop;
-        0
-    }
-}
-
-/// Attaches the SIZE_HINTS blob (cursor planes only).
-// upstream: drm_plane.c drm_plane_add_size_hints_property()
-/// # Safety
-/// - `plane` must point to a live `DrmPlane` of type `DRM_PLANE_TYPE_CURSOR`.
-/// - `hints` must point to an array of at least `num_hints` initialized `DrmPlaneSizeHint` entries.
-pub unsafe extern "C" fn drm_plane_add_size_hints_property(
-    plane: *mut DrmPlane,
-    hints: *const DrmPlaneSizeHint,
-    num_hints: i32,
-) -> i32 {
-    // SAFETY: `plane` is a valid DrmPlane pointer; `hints` points to an array of `num_hints`
-    // initialized `DrmPlaneSizeHint` entries.
-    unsafe {
-        let dev = (*plane).dev;
-        let config = core::ptr::addr_of!((*dev).mode_config);
-
-        // extending to other plane types needs actual thought
-        if warn_on((*plane).r#type != DRM_PLANE_TYPE_CURSOR) {
-            return -EINVAL;
-        }
-
-        // array_size(sizeof(hints[0]), num_hints): saturates to SIZE_MAX on overflow
-        let size = size_of::<DrmPlaneSizeHint>().saturating_mul(num_hints as usize);
-        let blob = drm_property_create_blob(dev, size, hints as *const c_void);
-        if is_err(blob) {
-            return ptr_err(blob);
-        }
-
-        drm_object_attach_property(
-            core::ptr::addr_of_mut!((*plane).base),
-            (*config).size_hints_property,
-            (*blob).base.id as u64,
-        );
-        0
-    }
-}
-
-/// Creates the COLOR_PIPELINE enum property: a default Bypass entry followed
-/// by the driver's pipelines.
-// upstream: drm_plane.c drm_plane_create_color_pipeline_property()
-/// # Safety
-/// - `plane` must point to a live `DrmPlane` with an initialized `dev` field.
-/// - `pipelines` must point to an array of at least `num_pipelines` initialized `DrmPropEnumList` entries.
-pub unsafe extern "C" fn drm_plane_create_color_pipeline_property(
-    plane: *mut DrmPlane,
-    pipelines: *const DrmPropEnumList,
-    num_pipelines: i32,
-) -> i32 {
-    // SAFETY: `plane` is a valid DrmPlane pointer; `pipelines` points to `num_pipelines` initialized
-    // `DrmPropEnumList` entries. `all_pipelines` is allocated via `kzalloc` for `n` items and freed before return.
-    unsafe {
-        let n = (num_pipelines + 1) as usize;
-        let all_pipelines = crate::compat::drm::runtime::memory::kzalloc(
-            n * size_of::<DrmPropEnumList>(),
-            GFP_KERNEL,
-        ) as *mut DrmPropEnumList;
-        if all_pipelines.is_null() {
-            // drm_err(plane->dev, "failed to allocate color pipeline\n")
-            return -ENOMEM;
-        }
-
-        let mut len = 0usize;
-        // Create default Bypass color pipeline
-        (*all_pipelines.add(len)).r#type = 0;
-        (*all_pipelines.add(len)).name = c"Bypass".as_ptr().cast_mut();
-        len += 1;
-
-        // Add all other color pipelines
-        for i in 0..num_pipelines as usize {
-            (*all_pipelines.add(len)).r#type = (*pipelines.add(i)).r#type;
-            (*all_pipelines.add(len)).name = (*pipelines.add(i)).name;
-            len += 1;
-        }
-
-        let prop = drm_property_create_enum(
-            (*plane).dev,
-            DRM_MODE_PROP_ATOMIC,
-            c"COLOR_PIPELINE".as_ptr(),
-            all_pipelines,
-            len as i32,
-        );
-        if prop.is_null() {
-            crate::compat::drm::runtime::memory::kfree(all_pipelines);
-            return -ENOMEM;
-        }
-
-        drm_object_attach_property(core::ptr::addr_of_mut!((*plane).base), prop, 0);
-        (*plane).color_pipeline_property = prop;
-        crate::compat::drm::runtime::memory::kfree(all_pipelines);
-        0
-    }
-}
-
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use core::mem::zeroed;
@@ -2280,33 +2020,6 @@ mod tests {
     fn funcs() -> *mut DrmPlaneFuncs {
         // SAFETY: In test environment, zeroing DrmPlaneFuncs creates a valid blank function table.
         Box::leak(Box::new(unsafe { zeroed() }))
-    }
-
-    #[test]
-    fn plane_lookup_by_index_walks_the_plane_list() {
-        let mut drm = TestDrm::new(DRIVER_MODESET);
-        let dev = drm.ptr();
-        // SAFETY: Test harness setup: `dev` is valid from `TestDrm`; `p0` and `p1` are boxed zeroed
-        // planes with valid list heads added to `mode_config.plane_list`.
-        unsafe {
-            init_list_head(core::ptr::addr_of_mut!((*dev).mode_config.plane_list));
-            let p0: *mut DrmPlane = Box::into_raw(Box::new(zeroed()));
-            let p1: *mut DrmPlane = Box::into_raw(Box::new(zeroed()));
-            (*p0).index = 0;
-            (*p1).index = 1;
-            list_add_tail(
-                core::ptr::addr_of_mut!((*p0).head),
-                core::ptr::addr_of_mut!((*dev).mode_config.plane_list),
-            );
-            list_add_tail(
-                core::ptr::addr_of_mut!((*p1).head),
-                core::ptr::addr_of_mut!((*dev).mode_config.plane_list),
-            );
-            assert_eq!(drm_plane_from_index(dev, 0), p0);
-            assert_eq!(drm_plane_from_index(dev, 1), p1);
-            assert!(drm_plane_from_index(dev, 2).is_null());
-            assert_eq!(drm_num_planes(dev), 2);
-        }
     }
 
     #[test]

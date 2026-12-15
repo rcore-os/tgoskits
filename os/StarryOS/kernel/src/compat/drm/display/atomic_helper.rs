@@ -946,43 +946,6 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
 // Section 2: Plane Check & Helpers
 // =========================================================================
 
-// upstream: drm_atomic_helper.c drm_atomic_helper_check_wb_connector_state()
-/// # Safety
-/// - `connector` must point to a live `DrmConnector` with `DRM_MODE_CONNECTOR_WRITEBACK` type and valid `writeback` helper private pointer.
-/// - `state` must point to a live `DrmAtomicCommit` tracking `connector` and its target CRTC.
-/// - Caller must hold the modeset lock covering `connector`.
-/// - If `connector` or `state` is null, returns `-EINVAL`.
-/// - Returns 0 if pixel format and CRTC routing are valid, or `-EINVAL` / `-ENOLINK` on failure.
-pub unsafe extern "C" fn drm_atomic_helper_check_wb_connector_state(
-    connector: *mut DrmConnector,
-    state: *mut DrmAtomicCommit,
-) -> i32 {
-    if connector.is_null() || state.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `connector` and `state` were verified non-null above. `drm_atomic_get_new_connector_state`
-    // looks up the corresponding state entry in `state.connectors` under caller-held modeset locks.
-    // `connector` and `conn_state` performs read-only checks on connector type and writeback job pointer.
-    unsafe {
-        let conn_state = crate::compat::drm::display::atomic::drm_atomic_get_new_connector_state(
-            state, connector,
-        );
-        if is_err(conn_state) {
-            return ptr_err(conn_state);
-        }
-        if conn_state.is_null() {
-            return -EINVAL;
-        }
-        if (*connector).connector_type
-            == linux_drm_uapi::uapi_drm_consts::DRM_MODE_CONNECTOR_WRITEBACK as i32
-            || !(*conn_state).writeback_job.is_null()
-        {
-            return -EOPNOTSUPP;
-        }
-        0
-    }
-}
-
 // upstream: drm_atomic_helper.c drm_atomic_helper_check_plane_state()
 /// # Safety
 /// - `plane_state` must point to a live, mutable `DrmPlaneState` with valid `plane` and optional `fb` pointers.
@@ -1085,37 +1048,6 @@ pub unsafe extern "C" fn drm_atomic_helper_check_plane_state(
         }
 
         0
-    }
-}
-
-// upstream: drm_atomic_helper.c drm_atomic_helper_check_crtc_primary_plane()
-/// # Safety
-/// - `crtc_state` must point to a live, mutable `DrmCrtcState` with an initialized `state` (`DrmAtomicCommit`) pointer.
-/// - If `crtc_state.enable` is false or the CRTC has no primary plane, returns 0 without modification.
-/// - The caller must hold modeset locks covering the CRTC and its primary plane.
-/// - Returns 0 if primary plane dimensions and framebuffer coverage are valid, or `-EINVAL` if dimensions mismatch.
-pub unsafe extern "C" fn drm_atomic_helper_check_crtc_primary_plane(
-    crtc_state: *mut DrmCrtcState,
-) -> i32 {
-    // SAFETY: `crtc_state` is non-null and points to a live `DrmCrtcState`. Traversing `dev.mode_config.plane_list`
-    // to find an enabled primary plane matching `plane_mask` is serialized under modeset locks.
-    unsafe {
-        let crtc = (*crtc_state).crtc;
-        let dev = (*crtc).dev;
-        let plane_mask = (*crtc_state).plane_mask;
-
-        let head = core::ptr::addr_of_mut!((*dev).mode_config.plane_list);
-        let mut cur = (*head).next;
-        while cur != head {
-            let plane = (cur as *mut u8).sub(8) as *mut DrmPlane;
-            let mask = 1u32 << (*plane).index;
-            if (plane_mask & mask) != 0 && (*plane).r#type == DRM_PLANE_TYPE_PRIMARY {
-                return 0;
-            }
-            cur = (*cur).next;
-        }
-
-        -EINVAL
     }
 }
 
@@ -1891,27 +1823,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_tail(state: *mut DrmAtomicComm
     }
 }
 
-// upstream: drm_atomic_helper.c drm_atomic_helper_commit_tail_rpm()
-/// # Safety
-/// - `state` must point to a valid, committed `DrmAtomicCommit` for a runtime-PM-capable driver.
-/// - Powers on the device hardware via runtime PM before executing planes commit and modeset enables.
-/// - Caller transfers ownership of this state reference to the commit tail routine.
-pub unsafe extern "C" fn drm_atomic_helper_commit_tail_rpm(state: *mut DrmAtomicCommit) {
-    // SAFETY: `state` is a valid committed atomic state. Executes runtime PM-aware modeset disables,
-    // plane commits, and modeset enables under driver commit serialization.
-    unsafe {
-        let dev = (*state).dev;
-
-        drm_atomic_helper_commit_modeset_disables(dev, state);
-        drm_atomic_helper_commit_modeset_enables(dev, state);
-        drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
-        drm_atomic_helper_fake_vblank(state);
-        drm_atomic_helper_commit_hw_done(state);
-        drm_atomic_helper_wait_for_vblanks(dev, state);
-        drm_atomic_helper_cleanup_planes(dev, state);
-    }
-}
-
 // upstream: drm_atomic_helper.c commit_tail()
 /// # Safety
 /// `state` must point to a valid, committed `DrmAtomicCommit` whose hardware execution has been prepared.
@@ -1995,7 +1906,7 @@ pub unsafe extern "C" fn drm_atomic_helper_async_check(
         }
 
         if !(*target_old_plane_state).commit.is_null()
-            && !(*(*target_old_plane_state).commit).hw_done.try_wait()
+            && !(*(*target_old_plane_state).commit).hw_done.is_done()
         {
             return -EBUSY;
         }
@@ -2143,7 +2054,7 @@ unsafe fn stall_checks(crtc: *mut DrmCrtc, nonblock: bool) -> i32 {
                 .sub(offset_of!(DrmCrtcCommit, commit_entry))
                 .cast::<DrmCrtcCommit>();
             if i == 0 {
-                completed = (*commit).flip_done.try_wait();
+                completed = (*commit).flip_done.is_done();
                 if !completed && nonblock {
                     spin_unlock_raw(core::ptr::addr_of_mut!((*crtc).commit_lock));
                     return -EBUSY;
@@ -2283,7 +2194,7 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
 
             if nonblock
                 && !(*old_conn_state).commit.is_null()
-                && !(*(*old_conn_state).commit).flip_done.try_wait()
+                && !(*(*old_conn_state).commit).flip_done.is_done()
             {
                 return -EBUSY;
             }
@@ -2309,7 +2220,7 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
 
             if nonblock
                 && !(*old_plane_state).commit.is_null()
-                && !(*(*old_plane_state).commit).flip_done.try_wait()
+                && !(*(*old_plane_state).commit).flip_done.is_done()
             {
                 return -EBUSY;
             }

@@ -1136,22 +1136,22 @@ mod tests {
                 assert_eq!(gem_open(&mut object, &mut first), 0);
                 assert_eq!(gem_open(&mut object, &mut second), 0);
                 assert_eq!(
-                    crate::compat::drm::runtime::memory::refcount_read(&object.refcount.refcount),
+                    crate::compat::drm::runtime::memory::kref_read(&object.refcount),
                     3
                 );
                 assert!(!close_handle(file_private(&first).unwrap(), &mut object));
                 assert_eq!(
-                    crate::compat::drm::runtime::memory::refcount_read(&object.refcount.refcount),
+                    crate::compat::drm::runtime::memory::kref_read(&object.refcount),
                     3
                 );
                 assert!(!close_handle(file_private(&second).unwrap(), &mut object));
                 assert_eq!(
-                    crate::compat::drm::runtime::memory::refcount_read(&object.refcount.refcount),
+                    crate::compat::drm::runtime::memory::kref_read(&object.refcount),
                     2
                 );
                 assert!(!close_handle(file_private(&first).unwrap(), &mut object));
                 assert_eq!(
-                    crate::compat::drm::runtime::memory::refcount_read(&object.refcount.refcount),
+                    crate::compat::drm::runtime::memory::kref_read(&object.refcount),
                     1
                 );
             }

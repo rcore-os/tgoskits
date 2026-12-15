@@ -47,31 +47,6 @@ pub fn drm_rect_visible(r: &DrmRect) -> bool {
     drm_rect_width(r) > 0 && drm_rect_height(r) > 0
 }
 
-// upstream: include/drm/drm_rect.h drm_rect_init()
-#[inline]
-pub fn drm_rect_init(r: &mut DrmRect, x: i32, y: i32, width: i32, height: i32) {
-    r.x1 = x;
-    r.y1 = y;
-    r.x2 = x.wrapping_add(width);
-    r.y2 = y.wrapping_add(height);
-}
-
-// upstream: drm_rect.c drm_rect_intersect()
-/// # Safety
-///
-/// - `r1` must be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads and writes.
-/// - `r2` must be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads.
-/// - `r1` and `r2` must not alias each other if `r1` is mutated, and must not be concurrently accessed by other threads for the duration of the call.
-pub unsafe extern "C" fn drm_rect_intersect(r1: *mut DrmRect, r2: *const DrmRect) -> bool {
-    // SAFETY: `r1` and `r2` are non-null, properly aligned, and point to initialized `DrmRect` instances per function contract; `r1` is converted to an exclusive mutable reference and `r2` to a shared reference with disjoint memory and no concurrent access during this call.
-    let (r1, r2) = unsafe { (&mut *r1, &*r2) };
-    r1.x1 = r1.x1.max(r2.x1);
-    r1.y1 = r1.y1.max(r2.y1);
-    r1.x2 = r1.x2.min(r2.x2);
-    r1.y2 = r1.y2.min(r2.y2);
-    drm_rect_visible(r1)
-}
-
 // upstream: drm_rect.c clip_scaled()
 fn clip_scaled(src: i32, dst: i32, clip: &mut i32) -> u32 {
     if dst == 0 {

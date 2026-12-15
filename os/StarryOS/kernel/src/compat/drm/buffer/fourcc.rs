@@ -325,21 +325,4 @@ pub unsafe extern "C" fn drm_driver_legacy_fb_format(
     fmt
 }
 
-// upstream: drm_fourcc.c drm_driver_color_mode_format()
-/// Converts a legacy color depth mode into a standard DRM fourcc format.
-///
-/// # Safety
-/// - `dev` must be non-null, properly aligned, and point to an initialized `DrmDevice` with
-///   a valid `mode_config` structure, satisfying all invariants required by [`drm_driver_legacy_fb_format`].
-pub unsafe extern "C" fn drm_driver_color_mode_format(dev: *mut DrmDevice, color_mode: u32) -> u32 {
-    match color_mode {
-        // SAFETY: forwards the valid `dev` pointer to `drm_driver_legacy_fb_format` with fixed 16 bpp and 15 depth for 15-bit RGB555 mode.
-        15 => unsafe { drm_driver_legacy_fb_format(dev, 16, 15) },
-        // SAFETY: forwards the valid `dev` pointer to `drm_driver_legacy_fb_format` with fixed 32 bpp and 24 depth for 32-bit XRGB8888 mode.
-        32 => unsafe { drm_driver_legacy_fb_format(dev, 32, 24) },
-        // SAFETY: forwards the valid `dev` pointer to `drm_driver_legacy_fb_format` using `color_mode` as both bpp and depth.
-        _ => unsafe { drm_driver_legacy_fb_format(dev, color_mode, color_mode) },
-    }
-}
-
 // upstream: drm_fourcc.c __drm_format_info()

@@ -449,24 +449,6 @@ unsafe fn __drm_object_property_get_value(
     }
 }
 
-// upstream: drm_mode_object.c drm_object_property_get_value()
-/// # Safety
-///
-/// - `obj` must point to a valid `DrmModeObject`.
-/// - `property` must point to a valid `DrmProperty` belonging to a legacy (non-atomic) driver.
-/// - `val` must point to a valid, aligned, and writable `u64`.
-pub unsafe extern "C" fn drm_object_property_get_value(
-    obj: *mut DrmModeObject,
-    property: *mut DrmProperty,
-    val: *mut u64,
-) -> i32 {
-    // SAFETY: Caller ensures `obj`, `property`, and `val` are valid pointers; delegated to `__drm_object_property_get_value`.
-    unsafe {
-        WARN_ON_C!(drm_drv_uses_atomic_modeset((*property).dev));
-        __drm_object_property_get_value(obj, property, val)
-    }
-}
-
 // upstream: drm_mode_object.c drm_object_property_get_default_value()
 /// # Safety
 ///
@@ -957,18 +939,18 @@ mod tests {
             assert_eq!(props.count, 1);
 
             let mut val = 0u64;
-            assert_eq!(drm_object_property_get_value(&mut obj, prop, &mut val), 0);
+            assert_eq!(__drm_object_property_get_value(&mut obj, prop, &mut val), 0);
             assert_eq!(val, 5);
 
             assert_eq!(drm_object_property_set_value(&mut obj, prop, 42), 0);
-            assert_eq!(drm_object_property_get_value(&mut obj, prop, &mut val), 0);
+            assert_eq!(__drm_object_property_get_value(&mut obj, prop, &mut val), 0);
             assert_eq!(val, 42);
 
             // A property that was never attached to this object.
             let other = drm_property_create_range(dev, 0, b"other\0".as_ptr().cast(), 0, 1);
             assert_eq!(drm_object_property_set_value(&mut obj, other, 1), -EINVAL);
             assert_eq!(
-                drm_object_property_get_value(&mut obj, other, &mut val),
+                __drm_object_property_get_value(&mut obj, other, &mut val),
                 -EINVAL
             );
 

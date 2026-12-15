@@ -540,16 +540,7 @@ pub unsafe extern "C" fn drm_send_event_timestamp_locked(
     unsafe { drm_send_event_helper(dev, e, timestamp) }
 }
 
-// upstream: drivers/gpu/drm/drm_file.c drm_send_event_locked()
-/// # Safety
-///
-/// Caller must hold `dev->event_lock`.
-/// `dev` and `e` must point to live, valid objects; `e` must be an initialized pending event.
-pub unsafe extern "C" fn drm_send_event_locked(dev: *mut DrmDevice, e: *mut DrmPendingEvent) {
-    // SAFETY: dev and e satisfy drm_send_event_timestamp_locked preconditions per caller contract.
-    unsafe { drm_send_event_timestamp_locked(dev, e, 0) }
-}
-
+#[cfg(all(test, not(axtest)))]
 // upstream: drivers/gpu/drm/drm_file.c drm_send_event()
 /// # Safety
 ///

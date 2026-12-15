@@ -276,53 +276,6 @@ pub unsafe extern "C" fn drm_property_create_enum(
     }
 }
 
-// upstream: drm_property.c drm_property_create_bitmask()
-/// # Safety
-///
-/// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
-/// - `name` must be non-null and point to a readable NUL-terminated C string.
-/// - If `num_props > 0`, `props` must point to a readable array of at least `num_props` initialized `DrmPropEnumList` elements, each containing a valid NUL-terminated `name` C string.
-/// - `num_props` must be non-negative.
-/// - Caller must hold `dev->mode_config.mutex` (or call during early device registration).
-pub unsafe extern "C" fn drm_property_create_bitmask(
-    dev: *mut DrmDevice,
-    mut flags: u32,
-    name: *const c_char,
-    props: *const DrmPropEnumList,
-    num_props: i32,
-    supported_bits: u64,
-) -> *mut DrmProperty {
-    // SAFETY: `dev` and `name` are forwarded to `drm_property_create` with `num_values` derived from `supported_bits.count_ones()`; `props.add(i)` reads elements within caller-guaranteed bounds `0..num_props`, and failures are rolled back via `drm_property_destroy`.
-    unsafe {
-        let num_values = supported_bits.count_ones() as i32;
-
-        flags |= DRM_MODE_PROP_BITMASK;
-
-        let property = drm_property_create(dev, flags, name, num_values);
-        if property.is_null() {
-            return core::ptr::null_mut();
-        }
-
-        for i in 0..num_props as usize {
-            if supported_bits & (1u64 << (*props.add(i)).r#type) == 0 {
-                continue;
-            }
-
-            let ret = drm_property_add_enum(
-                property,
-                (*props.add(i)).r#type as u64,
-                (*props.add(i)).name,
-            );
-            if ret != 0 {
-                drm_property_destroy(dev, property);
-                return core::ptr::null_mut();
-            }
-        }
-
-        property
-    }
-}
-
 // upstream: drm_property.c property_create_range()
 /// # Safety
 ///
@@ -979,38 +932,6 @@ mod tests {
             drm_property_change_valid_put(prop, r);
             assert!(!drm_property_change_valid_get(prop, 101, &mut r));
             assert!(r.is_null());
-            drm_property_destroy(dev, prop);
-        }
-    }
-
-    #[test]
-    fn bitmask_property_counts_its_bits() {
-        let mut t = TestDrm::new(DRIVER_MODESET);
-        t.init_registry();
-        let dev = t.ptr();
-        let list = [
-            DrmPropEnumList {
-                r#type: 0,
-                name: b"a\0".as_ptr().cast::<c_char>() as *mut c_char,
-            },
-            DrmPropEnumList {
-                r#type: 2,
-                name: b"c\0".as_ptr().cast::<c_char>() as *mut c_char,
-            },
-        ];
-        // SAFETY: `t` provides a valid stack-allocated `TestDrm` fixture; `list` elements contain valid static C string literals; tests bitmask property creation and cleanup.
-        unsafe {
-            let prop = drm_property_create_bitmask(
-                dev,
-                0,
-                b"bits\0".as_ptr().cast(),
-                list.as_ptr(),
-                2,
-                0b101,
-            );
-            assert!(!prop.is_null());
-            assert_eq!((*prop).values.len(), 2);
-            assert_ne!((*prop).flags & DRM_MODE_PROP_BITMASK, 0);
             drm_property_destroy(dev, prop);
         }
     }

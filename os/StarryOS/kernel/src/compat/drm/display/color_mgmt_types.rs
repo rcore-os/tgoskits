@@ -8,12 +8,5 @@
 //! `include/drm/drm_color_mgmt.h`
 
 pub type DrmColorEncoding = u32;
-pub const DRM_COLOR_YCBCR_BT601: DrmColorEncoding = 0;
-pub const DRM_COLOR_YCBCR_BT709: DrmColorEncoding = 1;
-pub const DRM_COLOR_YCBCR_BT2020: DrmColorEncoding = 2;
-pub const DRM_COLOR_ENCODING_MAX: DrmColorEncoding = 3;
 
 pub type DrmColorRange = u32;
-pub const DRM_COLOR_YCBCR_LIMITED_RANGE: DrmColorRange = 0;
-pub const DRM_COLOR_YCBCR_FULL_RANGE: DrmColorRange = 1;
-pub const DRM_COLOR_RANGE_MAX: DrmColorRange = 2;

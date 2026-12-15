@@ -122,17 +122,6 @@ unsafe fn raw_lock(lock: *mut Spinlock) {
 
 /// # Safety
 ///
-/// `lock` must point to live, properly aligned and initialized `Spinlock` storage.
-#[inline]
-unsafe fn raw_try_lock(lock: *mut Spinlock) -> bool {
-    // SAFETY: forwarded from raw_try_lock's caller; see raw_lock.
-    unsafe { AtomicU32::from_ptr(lock.cast::<u32>()) }
-        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-}
-
-/// # Safety
-///
 /// `lock` must point to live, properly aligned and initialized `Spinlock` storage held by the caller.
 #[inline]
 unsafe fn raw_unlock(lock: *mut Spinlock) {
@@ -158,24 +147,6 @@ pub fn spin_lock_init(lock: &mut Spinlock) {
     unsafe {
         core::ptr::write_bytes(lock_ptr(lock).cast::<u8>(), 0, size_of::<Spinlock>());
     }
-}
-
-/// Acquire a Linux-style spin lock, disabling preemption for the hold interval.
-#[inline]
-pub fn spin_lock(lock: &mut Spinlock) {
-    preempt_disable();
-    // SAFETY: the reference is live and correctly aligned; callers initialize
-    // each lock before use and do not access its storage non-atomically.
-    unsafe { raw_lock(lock_ptr(lock)) };
-}
-
-/// Release a Linux-style spin lock and re-enable preemption.
-#[inline]
-pub fn spin_unlock(lock: &mut Spinlock) {
-    // SAFETY: the reference is live and correctly aligned; caller must own the
-    // lock, matching Linux spin_unlock's contract.
-    unsafe { raw_unlock(lock_ptr(lock)) };
-    preempt_enable();
 }
 
 /// Acquire a spin lock with local IRQs disabled, preserving their prior state.
@@ -221,38 +192,6 @@ pub fn spin_unlock_irq(lock: &mut Spinlock) {
     unsafe { raw_unlock(lock_ptr(lock)) };
     local_irq_enable();
     preempt_enable();
-}
-
-/// Try to acquire a spin lock without disabling local IRQs.
-#[inline]
-pub fn spin_trylock(lock: &mut Spinlock) -> bool {
-    preempt_disable();
-    // SAFETY: the reference is live and correctly aligned; see spin_lock.
-    if unsafe { raw_try_lock(lock_ptr(lock)) } {
-        true
-    } else {
-        preempt_enable();
-        false
-    }
-}
-
-/// Try to acquire a spin lock with IRQ-save semantics.
-///
-/// On failure, the IRQ state and preemption nesting are restored before
-/// returning `false`, matching Linux `spin_trylock_irqsave`.
-#[inline]
-pub fn spin_trylock_irqsave(lock: &mut Spinlock, flags: &mut c_ulong) -> bool {
-    let saved = irq_save_flags();
-    preempt_disable();
-    // SAFETY: the reference is live and correctly aligned; see spin_lock.
-    if unsafe { raw_try_lock(lock_ptr(lock)) } {
-        *flags = saved;
-        true
-    } else {
-        preempt_enable();
-        irq_restore_flags(saved);
-        false
-    }
 }
 
 /// Disable local interrupts without changing their saved state.
@@ -342,25 +281,6 @@ pub unsafe fn spin_unlock_irq_raw(lock: *mut Spinlock) {
     preempt_enable();
 }
 
-/// Try to acquire a spin lock with IRQ-save semantics through a raw pointer.
-///
-/// # Safety
-/// `lock` must meet `spin_lock_raw`'s pointer requirements.
-#[inline]
-pub unsafe fn spin_trylock_irqsave_raw(lock: *mut Spinlock, flags: &mut c_ulong) -> bool {
-    let saved = irq_save_flags();
-    preempt_disable();
-    // SAFETY: required by this function's contract.
-    if unsafe { raw_try_lock(lock) } {
-        *flags = saved;
-        true
-    } else {
-        preempt_enable();
-        irq_restore_flags(saved);
-        false
-    }
-}
-
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use alloc::vec::Vec;
@@ -431,19 +351,5 @@ mod tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(counter.load(Ordering::Relaxed), THREADS * ITERATIONS);
-    }
-
-    #[test]
-    fn irqsave_trylock_failure_restores_host_context() {
-        let mut storage = MaybeUninit::<Spinlock>::zeroed();
-        // SAFETY: zeroed bytes are valid storage and no concurrent users exist.
-        unsafe { spin_lock_init(storage.assume_init_mut()) };
-        // SAFETY: initialized above and local to this test.
-        let mut lock = unsafe { storage.assume_init() };
-        let mut flags: c_ulong = 0;
-
-        assert!(spin_trylock_irqsave(&mut lock, &mut flags));
-        assert!(!spin_trylock_irqsave(&mut lock, &mut flags));
-        spin_unlock_irqrestore(&mut lock, flags);
     }
 }

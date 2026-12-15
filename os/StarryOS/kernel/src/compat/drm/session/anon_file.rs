@@ -108,10 +108,3 @@ pub unsafe fn fput_file(file: *mut File) {
         dealloc(file.cast(), Layout::new::<File>());
     }
 }
-
-/// # Safety
-/// The opaque pointer must satisfy [`fput_file`]'s contract.
-pub unsafe fn fput(file: *mut c_void) {
-    // SAFETY: The caller transfers the same reference through the opaque API.
-    unsafe { fput_file(file.cast()) };
-}

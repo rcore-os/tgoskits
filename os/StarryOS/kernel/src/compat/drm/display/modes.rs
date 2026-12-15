@@ -497,27 +497,6 @@ pub unsafe extern "C" fn drm_mode_init(dst: *mut DrmDisplayMode, src: *const Drm
     }
 }
 
-// upstream: drm_modes.c drm_mode_duplicate()
-/// # Safety
-///
-/// - `dev` may be null or point to a valid [`DrmDevice`].
-/// - `mode` must point to a valid, initialized [`DrmDisplayMode`] readable for the call.
-///
-/// If allocation succeeds, returns a newly allocated duplicate [`DrmDisplayMode`] that must be freed via [`drm_mode_destroy`].
-pub unsafe extern "C" fn drm_mode_duplicate(
-    dev: *mut DrmDevice,
-    mode: *const DrmDisplayMode,
-) -> *mut DrmDisplayMode {
-    // SAFETY: drm_mode_create allocates a new zero-initialized DrmDisplayMode for dev.
-    let nmode = unsafe { drm_mode_create(dev) };
-    if nmode.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: nmode is checked non-null above and newly allocated; mode is valid and readable per caller contract.
-    unsafe { drm_mode_copy(nmode, mode) };
-    nmode
-}
-
 // upstream: drm_modes.c drm_mode_match_timings()
 fn drm_mode_match_timings(m1: &DrmDisplayMode, m2: &DrmDisplayMode) -> bool {
     m1.hdisplay == m2.hdisplay
@@ -612,36 +591,6 @@ pub unsafe extern "C" fn drm_mode_equal(
                 | DRM_MODE_MATCH_ASPECT_RATIO,
         )
     }
-}
-
-// upstream: drm_modes.c drm_mode_equal_no_clocks()
-/// # Safety
-///
-/// If non-null, `mode1` and `mode2` must point to valid, properly aligned, and readable [`DrmDisplayMode`] objects.
-pub unsafe extern "C" fn drm_mode_equal_no_clocks(
-    mode1: *const DrmDisplayMode,
-    mode2: *const DrmDisplayMode,
-) -> bool {
-    // SAFETY: Forwards mode1 and mode2 to drm_mode_match ignoring clock match flags.
-    unsafe {
-        drm_mode_match(
-            mode1,
-            mode2,
-            DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_FLAGS | DRM_MODE_MATCH_3D_FLAGS,
-        )
-    }
-}
-
-// upstream: drm_modes.c drm_mode_equal_no_clocks_no_stereo()
-/// # Safety
-///
-/// If non-null, `mode1` and `mode2` must point to valid, properly aligned, and readable [`DrmDisplayMode`] objects.
-pub unsafe extern "C" fn drm_mode_equal_no_clocks_no_stereo(
-    mode1: *const DrmDisplayMode,
-    mode2: *const DrmDisplayMode,
-) -> bool {
-    // SAFETY: Forwards mode1 and mode2 to drm_mode_match comparing only timings and flags.
-    unsafe { drm_mode_match(mode1, mode2, DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_FLAGS) }
 }
 
 // upstream: drm_modes.c drm_mode_validate_basic()

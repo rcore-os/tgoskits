@@ -20,12 +20,6 @@ pub struct KmsgDumper {
 }
 
 pub type KmsgDumpReason = u32;
-pub const KMSG_DUMP_UNDEF: KmsgDumpReason = 0;
-pub const KMSG_DUMP_PANIC: KmsgDumpReason = 1;
-pub const KMSG_DUMP_OOPS: KmsgDumpReason = 2;
-pub const KMSG_DUMP_EMERG: KmsgDumpReason = 3;
-pub const KMSG_DUMP_SHUTDOWN: KmsgDumpReason = 4;
-pub const KMSG_DUMP_MAX: KmsgDumpReason = 5;
 
 #[repr(C)]
 pub struct KmsgDumpDetail {

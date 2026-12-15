@@ -80,8 +80,6 @@ use crate::compat::drm::{
     session::{device_types::DrmDevice, file_types::DrmFile},
 };
 
-/// `DRM_SCALING_FILTER_DEFAULT` (include/drm/drm_plane.h).
-const DRM_SCALING_FILTER_DEFAULT: u32 = 0;
 /// `DRM_PLANE_TYPE_PRIMARY` / `DRM_PLANE_TYPE_CURSOR` (include/drm/drm_plane.h).
 const DRM_PLANE_TYPE_PRIMARY: u32 = 1;
 const DRM_PLANE_TYPE_CURSOR: u32 = 2;
@@ -612,15 +610,6 @@ pub unsafe extern "C" fn drm_crtc_init_with_planes(
     }
 }
 
-// upstream: drm_crtc.c drmm_crtc_init_with_planes_cleanup()
-/// # Safety
-/// `ptr` must point to a `DrmCrtc` initialized via `__drmm_crtc_init_with_planes`.
-unsafe extern "C" fn drmm_crtc_init_with_planes_cleanup(_dev: *mut DrmDevice, ptr: *mut c_void) {
-    // SAFETY: `ptr` was passed as `crtc as *mut c_void` during action registration, so casting back
-    // to `*mut DrmCrtc` and invoking `drm_crtc_cleanup` is valid.
-    unsafe { drm_crtc_cleanup(ptr as *mut DrmCrtc) }
-}
-
 // upstream: drm_crtc.c __drmm_crtc_init_with_planes()
 /// # Safety
 /// Preconditions match `__drm_crtc_init_with_planes`, with `(*funcs).destroy` set to None.
@@ -647,28 +636,6 @@ unsafe fn __drmm_crtc_init_with_planes(
             drmm_crtc_init_with_planes_cleanup,
             crtc as *mut c_void,
         );
-        if ret != 0 {
-            return ret;
-        }
-        0
-    }
-}
-
-/// Managed variant of [`drm_crtc_init_with_planes`]: cleanup runs with the device.
-// upstream: drm_crtc.c drmm_crtc_init_with_planes()
-/// # Safety
-/// Preconditions match `__drmm_crtc_init_with_planes`.
-pub unsafe extern "C" fn drmm_crtc_init_with_planes(
-    dev: *mut DrmDevice,
-    crtc: *mut DrmCrtc,
-    primary: *mut DrmPlane,
-    cursor: *mut DrmPlane,
-    funcs: *const DrmCrtcFuncs,
-    name: *const c_char,
-) -> i32 {
-    // SAFETY: Forwarding to `__drmm_crtc_init_with_planes` under matching preconditions.
-    unsafe {
-        let ret = __drmm_crtc_init_with_planes(dev, crtc, primary, cursor, funcs, name);
         if ret != 0 {
             return ret;
         }
@@ -1203,69 +1170,6 @@ pub unsafe extern "C" fn drm_mode_crtc_set_obj_prop(
     }
 }
 
-/// Creates and attaches the CRTC scaling-filter enum property.
-// upstream: drm_crtc.c drm_crtc_create_scaling_filter_property()
-/// # Safety
-/// `crtc` must point to an initialized `DrmCrtc` associated with an initialized `DrmDevice`.
-pub unsafe extern "C" fn drm_crtc_create_scaling_filter_property(
-    crtc: *mut DrmCrtc,
-    supported_filters: u32,
-) -> i32 {
-    // SAFETY: `(*crtc).dev` is valid. Creating scaling filter prop and attaching to `(*crtc).base`
-    // attaches property ownership to the CRTC base object during initialization.
-    unsafe {
-        let prop = crate::compat::drm::display::plane::drm_create_scaling_filter_prop(
-            (*crtc).dev,
-            supported_filters,
-        );
-        if is_err(prop) {
-            return ptr_err(prop);
-        }
-
-        drm_object_attach_property(
-            core::ptr::addr_of_mut!((*crtc).base),
-            prop,
-            DRM_SCALING_FILTER_DEFAULT as u64,
-        );
-        (*crtc).scaling_filter_property = prop;
-        0
-    }
-}
-
-/// Creates and attaches the SHARPNESS_STRENGTH range property (0..=255).
-// upstream: drm_crtc.c drm_crtc_create_sharpness_strength_property()
-/// # Safety
-/// `crtc` must point to an initialized `DrmCrtc` associated with an initialized `DrmDevice`.
-pub unsafe extern "C" fn drm_crtc_create_sharpness_strength_property(crtc: *mut DrmCrtc) -> i32 {
-    // SAFETY: Creating range property on `(*crtc).dev` and attaching to `(*crtc).base` attaches
-    // property ownership during CRTC initialization.
-    unsafe {
-        let dev = (*crtc).dev;
-        let prop = drm_property_create_range(dev, 0, c"SHARPNESS_STRENGTH".as_ptr(), 0, 255);
-        if prop.is_null() {
-            return -ENOMEM;
-        }
-
-        (*crtc).sharpness_strength_property = prop;
-        drm_object_attach_property(core::ptr::addr_of_mut!((*crtc).base), prop, 0);
-        0
-    }
-}
-
-/// True when more than one encoder feeds the CRTC (clone mode).
-// upstream: drm_crtc.c drm_crtc_in_clone_mode()
-/// # Safety
-/// If non-null, `crtc_state` must point to a valid, readable `DrmCrtcState`.
-pub unsafe extern "C" fn drm_crtc_in_clone_mode(crtc_state: *const DrmCrtcState) -> bool {
-    // SAFETY: Checked for null. Reading `(*crtc_state).encoder_mask` is safe per caller precondition.
-    unsafe {
-        if crtc_state.is_null() {
-            return false;
-        }
-        (*crtc_state).encoder_mask.count_ones() > 1
-    }
-}
-
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use core::mem::zeroed;
@@ -1300,20 +1204,6 @@ mod tests {
             // SAFETY: `c` has valid index.
             assert_eq!(unsafe { drm_crtc_mask(&c) }, 1 << i);
         }
-    }
-
-    #[test]
-    fn clone_mode_needs_more_than_one_encoder() {
-        // SAFETY: Zeroed memory is a valid initial bit pattern for test dummy `DrmCrtcState`.
-        let mut st: DrmCrtcState = unsafe { zeroed() };
-        // SAFETY: Testing null pointer handling.
-        assert!(!unsafe { drm_crtc_in_clone_mode(core::ptr::null()) });
-        st.encoder_mask = 0b01;
-        // SAFETY: `st` is valid test state.
-        assert!(!unsafe { drm_crtc_in_clone_mode(&st) });
-        st.encoder_mask = 0b11;
-        // SAFETY: `st` is valid test state.
-        assert!(unsafe { drm_crtc_in_clone_mode(&st) });
     }
 
     #[test]

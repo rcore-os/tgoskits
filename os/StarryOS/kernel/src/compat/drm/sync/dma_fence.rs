@@ -30,7 +30,6 @@ pub const DMA_FENCE_FLAG_INLINE_LOCK_BIT: u32 = 1;
 pub const DMA_FENCE_FLAG_SIGNALED_BIT: u32 = 3;
 pub const DMA_FENCE_FLAG_TIMESTAMP_BIT: u32 = 4;
 pub const DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT: u32 = 5;
-pub const DMA_FENCE_FLAG_USER_BITS: u32 = 6;
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// Names reported when a fence has no driver-provided ops or name hook.
@@ -259,6 +258,7 @@ pub unsafe extern "C" fn dma_fence_set_deadline(fence: *mut DmaFence, deadline: 
     }
 }
 
+#[cfg(all(test, not(axtest)))]
 /// Return the spinlock protecting a fence.
 ///
 /// # Safety
@@ -268,34 +268,6 @@ pub unsafe extern "C" fn dma_fence_spinlock(fence: *mut DmaFence) -> *mut Spinlo
     assert!(!fence.is_null());
     // SAFETY: the fence is live per this function's contract.
     unsafe { lock_of(fence) }
-}
-
-/// Acquire a fence's lock with IRQs disabled, saving the previous IRQ state.
-///
-/// # Safety
-/// `fence` must point to a live initialized fence with a valid lock, and
-/// `flags` must point to writable, properly aligned storage. The caller must
-/// later unlock this same fence exactly once with the saved flags, on the same
-/// execution context.
-pub unsafe extern "C" fn dma_fence_lock_irqsave(fence: *mut DmaFence, flags: *mut c_ulong) {
-    assert!(!fence.is_null() && !flags.is_null());
-    // SAFETY: the fence is live and `flags` is writable per the contract.
-    unsafe {
-        let lock = lock_of(fence);
-        spin_lock_irqsave_raw(lock, &mut *flags);
-    }
-}
-
-/// Release a fence's lock and restore the IRQ state saved when it was taken.
-///
-/// # Safety
-/// `fence` must be a live initialized fence whose lock is currently held by
-/// this caller from a matching `dma_fence_lock_irqsave`; `flags` must be the
-/// saved interrupt state from that acquisition.
-pub unsafe extern "C" fn dma_fence_unlock_irqrestore(fence: *mut DmaFence, flags: c_ulong) {
-    assert!(!fence.is_null());
-    // SAFETY: the fence is live and its lock is held by the caller per the contract.
-    unsafe { spin_unlock_irqrestore_raw(lock_of(fence), flags) };
 }
 
 static CONTEXT_IDS: AtomicU64 = AtomicU64::new(1);
@@ -662,17 +634,6 @@ pub unsafe extern "C" fn dma_fence_signal_timestamp(fence: *mut DmaFence, timest
     unsafe { signal_with_lock(fence, Some(timestamp)) };
 }
 
-/// Signal a fence whose lock the caller already holds with IRQ state saved.
-///
-/// # Safety
-/// `fence` must be a live initialized fence, and its fence lock must already
-/// be held by the caller with IRQ state saved. Queued callback records and
-/// their state must remain live until callbacks, which run inline, return.
-pub unsafe extern "C" fn dma_fence_signal_locked(fence: *mut DmaFence) {
-    // SAFETY: the caller holds the lock per the contract.
-    unsafe { signal_with_lock(fence, None) };
-}
-
 /// Register a completion callback, or report that the fence already signaled.
 ///
 /// Returns 0 when the callback was queued, `-ENOENT` when the fence had already
@@ -915,35 +876,6 @@ mod tests {
             dma_fence_signal_timestamp(&mut fence, 123_456_789);
         }
 
-        assert!(unsafe { dma_fence_is_signaled(&mut fence) });
-        assert_eq!(unsafe { dma_fence_timestamp(&mut fence) }, 123_456_789);
-    }
-
-    #[test]
-    fn null_lock_selects_inline_spinlock() {
-        let mut fence = unsafe { core::mem::zeroed::<DmaFence>() };
-        unsafe {
-            dma_fence_init(&mut fence, ptr::addr_of!(STUB_OPS), ptr::null_mut(), 0, 2);
-        }
-
-        assert_ne!(
-            fence.flags & (1 << DMA_FENCE_FLAG_INLINE_LOCK_BIT),
-            0,
-            "a null external lock must select the inline lock"
-        );
-        let inline_lock = ptr::addr_of_mut!(fence.lock.inline_lock);
-        let selected = unsafe { dma_fence_spinlock(&mut fence) };
-        assert_eq!(selected, inline_lock);
-
-        let word = unsafe { AtomicUsize::from_ptr(selected.cast::<usize>()) };
-        assert_eq!(word.load(Ordering::Acquire), 0);
-        let mut flags: c_ulong = 0;
-        unsafe { dma_fence_lock_irqsave(&mut fence, &mut flags) };
-        assert_eq!(word.load(Ordering::Acquire), 1);
-        unsafe { dma_fence_unlock_irqrestore(&mut fence, flags) };
-        assert_eq!(word.load(Ordering::Acquire), 0);
-
-        unsafe { dma_fence_signal_timestamp(&mut fence, 123_456_789) };
         assert!(unsafe { dma_fence_is_signaled(&mut fence) });
         assert_eq!(unsafe { dma_fence_timestamp(&mut fence) }, 123_456_789);
     }

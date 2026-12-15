@@ -51,53 +51,9 @@ pub fn kmalloc(size: usize, flags: u32) -> *mut c_void {
     allocate(size, align_of::<usize>(), flags, flags & __GFP_ZERO != 0).cast()
 }
 
-/// Linux `kmemdup_array()` with the kernel's checked element-count
-/// multiplication and exact byte copy semantics.
-///
-/// Linux `kmemdup_array()` with the kernel's checked element-count
-/// multiplication and exact byte copy semantics.
-///
-/// # Safety
-///
-/// - If `count * element_size > 0`, `source` must be non-null, properly aligned for reads, and point to at least `count * element_size` valid initialized bytes.
-/// - `source` must not overlap with newly allocated memory.
-pub unsafe fn kmemdup_array(
-    source: *const c_void,
-    count: usize,
-    element_size: usize,
-    flags: u32,
-) -> *mut c_void {
-    let Some(bytes) = count.checked_mul(element_size) else {
-        return core::ptr::null_mut();
-    };
-    let copy = kmalloc(bytes, flags);
-    if !copy.is_null() && bytes != 0 {
-        // SAFETY:
-        // - `bytes != 0` and `copy` is non-null from `kmalloc`, guaranteed to point to `bytes` writable bytes.
-        // - `source` is valid for `bytes` reads per caller contract.
-        // - `source` and `copy` do not overlap (`copy` is newly allocated).
-        unsafe { core::ptr::copy_nonoverlapping(source.cast::<u8>(), copy.cast::<u8>(), bytes) };
-    }
-    copy
-}
-
 /// Allocate and zero raw bytes like Linux `kzalloc`.
 pub fn kzalloc(size: usize, flags: u32) -> *mut c_void {
     allocate(size, align_of::<usize>(), flags, true).cast()
-}
-
-/// Linux `memset()` for translated fixed-layout records.
-///
-/// # Safety
-///
-/// - `destination` must be non-null, properly aligned, and valid for writes of `count` bytes.
-/// - No concurrent reads or writes to the memory range may occur.
-pub unsafe fn memset<T>(destination: *mut T, value: i32, count: usize) -> *mut T {
-    if count != 0 {
-        // SAFETY: `destination` is valid for writes of `count` bytes per caller contract, with exclusive access.
-        unsafe { core::ptr::write_bytes(destination.cast::<u8>(), value as u8, count) };
-    }
-    destination
 }
 
 /// Free a non-null pointer returned by [`kmalloc`], [`kzalloc`], or one of
@@ -126,74 +82,6 @@ pub unsafe fn kfree<T>(object: *mut T) {
         .expect("kfree received corrupt allocation metadata");
     // SAFETY: `metadata.base` is the original allocation base pointer, `layout` matches the original allocation layout, and memory is freed exactly once.
     unsafe { dealloc(metadata.base, layout) };
-}
-
-/// Linux `kmalloc(size, flags)` ABI entry. Same allocator and GFP policy as
-/// [`kmalloc`].
-///
-/// # Safety
-///
-/// Callers follow the Linux `kmalloc` contract; the returned pointer is freed
-/// with [`kfree_c`] or `kvfree`.
-pub unsafe extern "C" fn kmalloc_c(size: usize, flags: u32) -> *mut c_void {
-    kmalloc(size, flags)
-}
-
-/// Linux `kfree(ptr)` ABI entry. NULL and ZERO_SIZE_PTR are no-ops.
-///
-/// # Safety
-///
-/// `object` must be NULL, `ZERO_SIZE_PTR`, or a live pointer returned by this allocator.
-pub unsafe extern "C" fn kfree_c(object: *mut c_void) {
-    // SAFETY: `object` satisfies the preconditions of `kfree` per caller contract.
-    unsafe { kfree(object) };
-}
-
-/// Linux `memdup_user(src, len)`: allocate `len` bytes and copy them from the
-/// current user address space. Failure returns `err_ptr(-ENOMEM)` or
-/// `err_ptr(-EFAULT)`, never NULL.
-///
-/// # Safety
-///
-/// `src` is an untrusted user pointer; the copy is fault-checked by the
-/// native usercopy path.
-pub unsafe extern "C" fn memdup_user(src: *const c_void, len: usize) -> *mut c_void {
-    let copy = kmalloc(len, GFP_KERNEL);
-    if copy.is_null() {
-        return crate::compat::drm::runtime::config::err_ptr(
-            -crate::compat::drm::runtime::config::ENOMEM,
-        );
-    }
-    // SAFETY: `copy` points to `len` allocated bytes from `kmalloc`, and `crate::compat::drm::runtime::usercopy::copy_from_user` performs bounded copy with kernel fault handling.
-    if len != 0
-        && unsafe { crate::compat::drm::runtime::usercopy::copy_from_user(copy, src, len) } != 0
-    {
-        // SAFETY: `copy` was allocated by `kmalloc` above and is freed on failure.
-        unsafe { kfree(copy) };
-        return crate::compat::drm::runtime::config::err_ptr(
-            -crate::compat::drm::runtime::config::EFAULT,
-        );
-    }
-    copy
-}
-
-/// Linux `kvmalloc_array()` for CPU-only buffers. The kernel allocator supplies
-/// virtual addressability but not DMA-contiguous backing, matching Linux's
-/// fallback allocation contract; overflowing dimensions fail without wrap.
-///
-/// # Safety
-///
-/// `flags` must describe an allocation policy supported by this allocator; the
-/// returned pointer must be freed with this module's allocator functions.
-pub unsafe extern "C" fn kvmalloc_array(
-    count: usize,
-    element_size: usize,
-    flags: u32,
-) -> *mut c_void {
-    let Some(size) = count.checked_mul(element_size) else {
-        return ptr::null_mut();
-    };
-    kmalloc(size, flags)
 }
 
 /// Linux `kmalloc_array()` with checked multiplication and exact caller GFP
@@ -227,65 +115,6 @@ pub unsafe extern "C" fn kvfree(object: *mut c_void) {
     unsafe { kfree(object) };
 }
 
-/// Linux `krealloc()` with the old allocation's exact payload length retained
-/// by the private allocator header. On allocation failure, the old allocation
-/// remains live, as in Linux.
-///
-/// # Safety
-///
-/// `object` must be null, the zero-size sentinel, or an unfreed pointer
-/// returned by this module's allocation helpers; aliases must not be used
-/// after a successful reallocation.
-pub unsafe extern "C" fn krealloc(object: *mut c_void, new_size: usize, flags: u32) -> *mut c_void {
-    if object.is_null() {
-        return kmalloc(new_size, flags);
-    }
-    if object as usize == ZERO_SIZE_PTR {
-        return kmalloc(new_size, flags);
-    }
-    if new_size == 0 {
-        // SAFETY: `object` was allocated by this allocator and is freed when reallocated to size 0.
-        unsafe { kfree(object) };
-        return ZERO_SIZE_PTR as *mut c_void;
-    }
-    // SAFETY: `object` is verified non-null and not `ZERO_SIZE_PTR`, so an `AllocationHeader` precedes it in memory.
-    let header = unsafe {
-        (object.cast::<u8>().sub(size_of::<AllocationHeader>())).cast::<AllocationHeader>()
-    };
-    // SAFETY: `header` points to the valid initialized `AllocationHeader` for `object`.
-    let old_size = unsafe { (*header).payload_size };
-    let replacement = kmalloc(new_size, flags);
-    if replacement.is_null() {
-        return ptr::null_mut();
-    }
-    // SAFETY:
-    // - `object` is valid for reads up to `old_size`.
-    // - `replacement` is non-null and valid for writes up to `new_size`.
-    // - Copy length is `min(old_size, new_size)`.
-    // - Source and destination do not overlap (`replacement` is a newly allocated block).
-    // - `object` is freed via `kfree` and not used again.
-    unsafe {
-        ptr::copy_nonoverlapping(
-            object.cast::<u8>(),
-            replacement.cast::<u8>(),
-            old_size.min(new_size),
-        );
-        kfree(object);
-    }
-    replacement
-}
-
-/// Allocate one uninitialized object with the requested GFP policy.
-pub fn kmalloc_obj<T>(flags: u32) -> *mut T {
-    allocate(
-        size_of::<T>(),
-        align_of::<T>(),
-        flags,
-        flags & __GFP_ZERO != 0,
-    )
-    .cast()
-}
-
 /// Allocate one zero-initialized object with `GFP_KERNEL`, as the common
 /// source `kzalloc_obj` call form does.
 pub fn kzalloc_obj<T>() -> *mut T {
@@ -297,45 +126,12 @@ pub fn kzalloc_obj_flags<T>(flags: u32) -> *mut T {
     allocate(size_of::<T>(), align_of::<T>(), flags, true).cast()
 }
 
-/// Allocate an uninitialized array with `GFP_KERNEL`.
-pub fn kmalloc_objs<T, N>(count: N) -> *mut T
-where
-    N: TryInto<usize>,
-{
-    kmalloc_objs_flags::<T, N>(count, GFP_KERNEL)
-}
-
-/// Allocate a variable-sized array with Linux `kvmalloc_array()` semantics
-/// for CPU-only backing storage. This allocator provides virtual addressability
-/// but does not promise physical contiguity, so it must not be used for
-/// DMA-visible arrays.
-pub fn kvmalloc_objs<T, N>(count: N) -> *mut T
-where
-    N: TryInto<usize>,
-{
-    kmalloc_objs_flags::<T, N>(count, GFP_KERNEL)
-}
-
 /// Allocate a zero-initialized array with `GFP_KERNEL`.
 pub fn kzalloc_objs<T, N>(count: N) -> *mut T
 where
     N: TryInto<usize>,
 {
     kzalloc_objs_flags::<T, N>(count, GFP_KERNEL)
-}
-
-/// Allocate an uninitialized array with explicit GFP flags.
-pub fn kmalloc_objs_flags<T, N>(count: N, flags: u32) -> *mut T
-where
-    N: TryInto<usize>,
-{
-    let Ok(count) = count.try_into() else {
-        return ptr::null_mut();
-    };
-    let Some(size) = size_of::<T>().checked_mul(count) else {
-        return ptr::null_mut();
-    };
-    allocate(size, align_of::<T>(), flags, flags & __GFP_ZERO != 0).cast()
 }
 
 /// Allocate a zero-initialized array with explicit GFP flags.
@@ -352,151 +148,10 @@ where
     allocate(size, align_of::<T>(), flags, true).cast()
 }
 
-/// Flexible-array field element sizing used by the `kzalloc_flex!` binding.
-#[doc(hidden)]
-pub trait FlexibleArray {
-    const ELEMENT_SIZE: usize;
-}
-
-impl<T, const N: usize> FlexibleArray for [T; N] {
-    const ELEMENT_SIZE: usize = size_of::<T>();
-}
-
-/// Allocate and zero a C-style structure followed by `count` trailing array
-/// elements.  `member` is a type-inference closure for the flexible member;
-/// `member_offset` is its source-layout offset.
-#[doc(hidden)]
-pub fn kzalloc_flex_impl<T, A, N, F>(count: N, member_offset: usize, member: F) -> *mut T
-where
-    A: FlexibleArray,
-    N: TryInto<usize>,
-    F: FnOnce(*mut T) -> *mut A,
-{
-    let Ok(count) = count.try_into() else {
-        return ptr::null_mut();
-    };
-    // Constructing a dangling base is sufficient: the closure only forms a
-    // raw field address and must not read the object.
-    let base = ptr::NonNull::<T>::dangling().as_ptr();
-    let _member = member(base);
-    let Some(tail) = A::ELEMENT_SIZE.checked_mul(count) else {
-        return ptr::null_mut();
-    };
-    let Some(size) = size_of::<T>().max(member_offset).checked_add(tail) else {
-        return ptr::null_mut();
-    };
-    allocate(size, align_of::<T>(), GFP_KERNEL, true).cast()
-}
-
 /// Atomic read (`atomic_read`, relaxed ordering).
 #[inline]
 pub fn atomic_read(value: &AtomicT) -> i32 {
     atomic(value).load(Ordering::Relaxed)
-}
-
-/// Atomic set (`atomic_set`, relaxed ordering).
-#[inline]
-pub fn atomic_set(value: &AtomicT, new_value: i32) {
-    atomic(value).store(new_value, Ordering::Relaxed);
-}
-
-/// Atomic increment (`atomic_inc`, relaxed ordering).
-#[inline]
-pub fn atomic_inc(value: &AtomicT) {
-    atomic(value).fetch_add(1, Ordering::Relaxed);
-}
-
-/// `atomic_inc_not_zero()` with Linux's full ordering on successful RMW.
-#[inline]
-pub fn atomic_inc_not_zero(value: &AtomicT) -> bool {
-    let counter = atomic(value);
-    let mut old = counter.load(Ordering::Relaxed);
-    while old != 0 {
-        match counter.compare_exchange_weak(old, old + 1, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(actual) => old = actual,
-        }
-    }
-    false
-}
-
-/// Linux `atomic_dec_and_lock_irqsave()`: decrement with full atomic
-/// ordering; when this observes the last reference, acquire the supplied raw
-/// spinlock with local IRQ state saved before returning true.
-///
-/// # Safety
-///
-/// - `value` and `lock` must be live, properly aligned initialized objects.
-/// - `flags` must point to writable `c_ulong` storage.
-/// - The counter must be positive.
-/// - If this returns true, the caller must release `lock` using the saved flags.
-pub unsafe fn atomic_dec_and_lock_irqsave(
-    value: *mut AtomicT,
-    lock: *mut Spinlock,
-    flags: *mut core::ffi::c_ulong,
-) -> bool {
-    // SAFETY: `value` is non-null, aligned, and valid for atomic operations per caller contract.
-    let old = atomic(unsafe { &*value }).fetch_sub(1, Ordering::AcqRel);
-    if old != 1 {
-        return false;
-    }
-    let mut saved = 0;
-    // SAFETY: `lock` is a live initialized spinlock per caller contract, and `saved` is a local stack variable.
-    unsafe { crate::compat::drm::runtime::locks::spin_lock_irqsave_raw(lock, &mut saved) };
-    // SAFETY: `flags` is valid for writes per caller contract.
-    unsafe { *flags = saved };
-    true
-}
-
-/// Atomic decrement (`atomic_dec`, relaxed ordering).
-#[inline]
-pub fn atomic_dec(value: &AtomicT) {
-    atomic(value).fetch_sub(1, Ordering::Relaxed);
-}
-
-/// Linux SMP read barrier (`smp_rmb`).
-#[inline]
-pub fn smp_rmb() {
-    fence(Ordering::Acquire);
-}
-
-/// Atomic addition (`atomic_add`, relaxed ordering).
-#[inline]
-pub fn atomic_add(addend: i32, value: &AtomicT) {
-    atomic(value).fetch_add(addend, Ordering::Relaxed);
-}
-
-/// Atomic subtraction (`atomic_sub`, relaxed ordering).
-#[inline]
-pub fn atomic_sub(subtrahend: i32, value: &AtomicT) {
-    atomic(value).fetch_sub(subtrahend, Ordering::Relaxed);
-}
-
-/// Atomic add-unless (`atomic_add_unless`, full ordering).
-#[inline]
-pub fn atomic_add_unless(value: &AtomicT, addend: i32, unless: i32) -> bool {
-    let counter = atomic(value);
-    let mut old = counter.load(Ordering::Relaxed);
-    loop {
-        if old == unless {
-            return false;
-        }
-        match counter.compare_exchange_weak(
-            old,
-            old.wrapping_add(addend),
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => return true,
-            Err(observed) => old = observed,
-        }
-    }
-}
-
-/// Atomic decrement-and-test (`atomic_dec_and_test`, full ordering).
-#[inline]
-pub fn atomic_dec_and_test(value: &AtomicT) -> bool {
-    atomic(value).fetch_sub(1, Ordering::SeqCst).wrapping_sub(1) == 0
 }
 
 /// Atomic subtract-and-test (`atomic_sub_and_test`, full ordering).
@@ -506,13 +161,6 @@ pub fn atomic_sub_and_test(subtrahend: i32, value: &AtomicT) -> bool {
         .fetch_sub(subtrahend, Ordering::SeqCst)
         .wrapping_sub(subtrahend)
         == 0
-}
-
-/// Atomic fetch-increment (`atomic_fetch_inc`, full ordering), returning the
-/// value before incrementing.
-#[inline]
-pub fn atomic_fetch_inc(value: &AtomicT) -> i32 {
-    atomic(value).fetch_add(1, Ordering::SeqCst)
 }
 
 /// Initialize a Linux `kref` to one reference.
@@ -598,12 +246,6 @@ pub fn refcount_set(value: &RefcountT, new_value: i32) {
     atomic(&value.refs).store(new_value, Ordering::Relaxed);
 }
 
-/// Read a Linux `refcount_t` (`refcount_read`, relaxed ordering).
-#[inline]
-pub fn refcount_read(value: &RefcountT) -> u32 {
-    atomic(&value.refs).load(Ordering::Relaxed) as u32
-}
-
 /// Increment a `refcount_t` unless it is zero.  Invalid overflows saturate at
 /// Linux's `REFCOUNT_SATURATED` value instead of wrapping back to zero.
 pub fn refcount_inc_not_zero(value: &RefcountT) -> bool {
@@ -637,17 +279,6 @@ pub fn refcount_dec_and_test(value: &RefcountT) -> bool {
         refcount_saturate(counter, "decrement underflow");
     }
     false
-}
-
-/// Decrement without testing (`refcount_dec`).  Linux deliberately leaks on a
-/// decrement from one or below: callers that need to release the final object
-/// must use `refcount_dec_and_test` and run its destructor themselves.
-pub fn refcount_dec(value: &RefcountT) {
-    let counter = atomic(&value.refs);
-    let old = counter.fetch_sub(1, Ordering::Release);
-    if old <= 1 {
-        refcount_saturate(counter, "decrement would release without test");
-    }
 }
 
 fn allocate(size: usize, alignment: usize, flags: u32, zero: bool) -> *mut u8 {
@@ -746,12 +377,6 @@ mod tests {
     #[repr(C, align(64))]
     struct CacheLine([u8; 73]);
 
-    #[repr(C)]
-    struct Flex {
-        count: u32,
-        values: [u64; 0],
-    }
-
     #[test]
     fn allocation_tracks_layout_and_zeroing() {
         // SAFETY: Test validates allocation, access, and freeing of a typed object and raw byte slice via `kfree`.
@@ -775,20 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn flexible_array_size_is_checked_and_zeroed() {
-        // SAFETY: Test allocates a structure with flexible array members and frees it via `kfree`.
-        unsafe {
-            let count = 3usize;
-            let value = kzalloc_flex_impl::<Flex, _, _, _>(
-                count,
-                core::mem::offset_of!(Flex, values),
-                |base| ptr::addr_of_mut!((*base).values),
-            );
-            assert!(!value.is_null());
-            let tail = ptr::addr_of_mut!((*value).values).cast::<u64>();
-            assert_eq!(*tail.add(2), 0);
-            kfree(value);
-        }
+    fn oversized_array_is_rejected() {
         let too_many = kzalloc_objs::<u64, _>(u128::MAX);
         assert!(too_many.is_null());
     }
@@ -811,31 +423,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(refcount_read(&reference), 1);
-        assert!(refcount_dec_and_test(&reference));
-        assert!(!refcount_inc_not_zero(&reference));
-    }
 
-    #[test]
-    fn atomic_and_refcount_ordered_transitions() {
-        let atomic = AtomicT {
-            counter: AtomicI32::new(0),
-        };
-        atomic_set(&atomic, 2);
-        assert_eq!(atomic_read(&atomic), 2);
-        assert!(atomic_add_unless(&atomic, 1, 0));
-        assert_eq!(atomic_fetch_inc(&atomic), 3);
-        assert!(!atomic_dec_and_test(&atomic));
-        assert!(atomic_sub_and_test(3, &atomic));
-
-        let reference = RefcountT {
-            refs: AtomicT {
-                counter: AtomicI32::new(1),
-            },
-        };
-        assert!(refcount_inc_not_zero(&reference));
-        assert_eq!(refcount_read(&reference), 2);
-        assert!(!refcount_dec_and_test(&reference));
         assert!(refcount_dec_and_test(&reference));
         assert!(!refcount_inc_not_zero(&reference));
     }

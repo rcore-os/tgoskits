@@ -44,10 +44,6 @@ pub struct Seqcount {
     pub sequence: u32,
 }
 
-// CONFIG_LOCKDEP and CONFIG_PREEMPT_RT are disabled in the source kernel
-// configuration used for this translation, so seqcount_mutex_t is seqcount_t.
-pub type SeqcountMutex = Seqcount;
-
 /// `rwlock_t` storage for the non-RT, non-debug x86_64 configuration
 /// (asserted against the reference DWARF size of 8 bytes, align 4).
 #[repr(C, align(4))]
@@ -156,26 +152,4 @@ pub struct DmaFenceOps {
     pub wait: Option<unsafe extern "C" fn(*mut DmaFence, bool, i64) -> i64>,
     pub release: Option<unsafe extern "C" fn(*mut DmaFence)>,
     pub set_deadline: Option<unsafe extern "C" fn(*mut DmaFence, i64)>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PinCookie;
-
-#[repr(C)]
-pub union TaskletCallbacks {
-    pub func: Option<unsafe extern "C" fn(c_ulong)>,
-    pub callback: Option<unsafe extern "C" fn(*mut TaskletStruct)>,
-}
-
-/// `struct tasklet_struct` from linux/interrupt.h, embedded by the scheduler
-/// engine header.
-#[repr(C)]
-pub struct TaskletStruct {
-    pub next: *mut TaskletStruct,
-    pub state: c_ulong,
-    pub count: AtomicT,
-    pub use_callback: bool,
-    pub callbacks: TaskletCallbacks,
-    pub data: c_ulong,
 }

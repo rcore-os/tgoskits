@@ -29,15 +29,8 @@ use crate::compat::drm::{
 };
 
 pub const DRM_MINOR_PRIMARY: c_int = 0;
-pub const DRM_MINOR_CONTROL: c_int = 1;
-pub const DRM_MINOR_RENDER: c_int = 2;
-pub const DRM_MINOR_ACCEL: c_int = 3;
 
-#[repr(C)]
-pub struct DrmWedgeTaskInfo {
-    pub pid: i32,
-    pub comm: [u8; 16],
-}
+pub const DRM_MINOR_RENDER: c_int = 2;
 
 // Each device owns a primary (0..64) and render (128..192) minor. Reserve
 // both at probe, publish together after registration and keep their numbers
@@ -151,30 +144,6 @@ pub unsafe extern "C" fn drm_minor_release(minor: *mut DrmMinor) {
     }
 }
 
-// upstream: drivers/gpu/drm/drm_drv.c drm_dev_enter()
-/// # Safety
-///
-/// - `dev` must be null or point to an active `DrmDevice`.
-/// - `idx` must be null or point to a valid, writable `c_int`.
-pub unsafe extern "C" fn drm_dev_enter(dev: *mut DrmDevice, idx: *mut c_int) -> bool {
-    if dev.is_null() {
-        return false;
-    }
-    // SAFETY: `dev` was checked non-null above; `idx` is checked non-null before writing.
-    unsafe {
-        if !idx.is_null() {
-            *idx = 0;
-        }
-        !(*dev).unplugged.load(Ordering::Acquire)
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_dev_exit()
-/// # Safety
-///
-/// Caller should pass the cookie `_idx` returned by matching `drm_dev_enter`.
-pub unsafe extern "C" fn drm_dev_exit(_idx: c_int) {}
-
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_unplug()
 /// # Safety
 ///
@@ -199,32 +168,6 @@ pub unsafe extern "C" fn drm_dev_unplug(dev: *mut DrmDevice) {
         }
         mutex_unlock(core::ptr::addr_of_mut!((*dev).filelist_mutex));
     }
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_dev_set_dma_dev()
-/// # Safety
-///
-/// `dev` must be null or point to an active `DrmDevice`.
-pub unsafe extern "C" fn drm_dev_set_dma_dev(dev: *mut DrmDevice, dma_dev: *mut c_void) {
-    if dev.is_null() {
-        return;
-    }
-    // SAFETY: `dev` was checked non-null and is a valid, writable pointer.
-    unsafe {
-        (*dev).dma_dev = dma_dev;
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drm_dev_wedged_event()
-/// # Safety
-///
-/// If `_dev` is non-null, it must point to an active `DrmDevice`.
-pub unsafe extern "C" fn drm_dev_wedged_event(
-    _dev: *mut DrmDevice,
-    _method: c_ulong,
-    _info: *mut DrmWedgeTaskInfo,
-) -> i32 {
-    0
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_init()
@@ -413,29 +356,6 @@ pub unsafe extern "C" fn drm_dev_put(dev: *mut DrmDevice) {
     }
 }
 
-// upstream: drivers/gpu/drm/drm_drv.c drm_put_dev()
-/// # Safety
-///
-/// If `dev` is non-null, it must point to an active `DrmDevice` with a positive reference count.
-pub unsafe extern "C" fn drm_put_dev(dev: *mut DrmDevice) {
-    // SAFETY: Delegated to `drm_dev_put`.
-    unsafe {
-        drm_dev_put(dev);
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_drv.c drmm_cgroup_register_region()
-/// # Safety
-///
-/// If `_dev` is non-null, it must point to an active `DrmDevice`.
-pub unsafe extern "C" fn drmm_cgroup_register_region(
-    _dev: *mut DrmDevice,
-    _region_name: *const c_char,
-    _size: u64,
-) -> *mut c_void {
-    core::ptr::null_mut()
-}
-
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_register()
 /// # Safety
 ///
@@ -541,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn test_device_lifecycle_and_enter_exit() {
+    fn device_registration_unplug_and_final_release() {
         // SAFETY: `DrmDriver` is a POD-like C struct with optional function pointer fields, valid to zero-initialize.
         let mut driver: DrmDriver = unsafe { core::mem::zeroed() };
         driver.driver_features = 0;
@@ -582,12 +502,6 @@ mod tests {
             assert_eq!(drm_dev_register(dev, 0), 0);
             assert!((*dev).registered);
 
-            // Test enter/exit before unplug
-            let mut idx: c_int = -1;
-            assert!(drm_dev_enter(dev, &mut idx));
-            assert_eq!(idx, 0);
-            drm_dev_exit(idx);
-
             // Test minor acquire/release
             for id in [primary, render] {
                 let minor = drm_minor_acquire(id as u32).unwrap().as_ptr();
@@ -599,7 +513,6 @@ mod tests {
             // Test unplug
             drm_dev_unplug(dev);
             assert!((*dev).unplugged.load(Ordering::Acquire));
-            assert!(!drm_dev_enter(dev, &mut idx));
 
             // Test unregister
             drm_dev_unregister(dev);

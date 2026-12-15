@@ -1214,21 +1214,6 @@ pub unsafe extern "C" fn drm_framebuffer_lookup(
     }
 }
 
-// upstream: drm_framebuffer.c drm_framebuffer_unregister_private()
-/// # Safety
-///
-/// `fb` must point to a valid, live `DrmFramebuffer` being unregistered. Caller must ensure
-/// thread safety with respect to any concurrent file release or lookup operations.
-pub unsafe extern "C" fn drm_framebuffer_unregister_private(fb: *mut DrmFramebuffer) {
-    if fb.is_null() {
-        return;
-    }
-    // SAFETY: `fb` is valid; read its device pointer.
-    let dev = unsafe { (*fb).dev };
-    // SAFETY: Unregister framebuffer mode object from the registry.
-    unsafe { drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*fb).base)) };
-}
-
 // upstream: drm_framebuffer.c drm_framebuffer_cleanup()
 /// # Safety
 ///
