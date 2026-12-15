@@ -17,7 +17,6 @@ use crate::{
     identity::next_generation,
     runtime::vcpus::{VcpuCommand, VcpuEvent},
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
-    vm::Stage2WriterProvenance,
 };
 
 impl Owner {
@@ -53,16 +52,9 @@ impl Owner {
             run: id,
             sequence: 1,
         };
-        // A withheld writer means no device in this run can install a
-        // translation, so the run's own leases are the only source an update may
-        // replay from. A run whose RAM is not fully owned keeps no snapshot and
-        // refuses runtime updates instead of translating from the live table.
-        let committed = match self.vm.resources.stage2_writer {
-            Stage2WriterProvenance::Withheld => {
-                CommittedRam::from_leases(revision, &self.vm.resources.memory_leases).ok()
-            }
-            Stage2WriterProvenance::Issued => None,
-        };
+        // Only fully owned RAM can be replayed. Static device windows and
+        // active shared BAR plans are retained separately by this run.
+        let committed = CommittedRam::from_leases(revision, &self.vm.resources.memory_leases).ok();
         let weak = Arc::downgrade(&self.shared);
         let memory = GuestMemoryPort::new(
             revision,

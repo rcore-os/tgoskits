@@ -183,7 +183,7 @@ impl RamBacking {
 
 /// A mapping and the ownership needed to keep its physical backing valid.
 #[derive(Clone)]
-pub struct MappingLease {
+pub(crate) struct MappingLease {
     pub(crate) range: GuestRange,
     /// Host physical start of this lease, derived from its backing base.
     pub(crate) host: HostPhysAddr,
@@ -281,7 +281,7 @@ impl MappingLease {
 }
 
 /// A control-owner transaction that installs RAM or retires a guest range.
-pub enum MemoryUpdate {
+pub(crate) enum MemoryUpdate {
     /// Installs a mapping with an owned RAM lifetime lease.
     Map(MappingLease),
     /// Removes a range after access and architecture translation retirement.

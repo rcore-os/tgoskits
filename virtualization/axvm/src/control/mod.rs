@@ -22,7 +22,7 @@ use crate::{
         vcpus::{CpuOnArgs, VcpuPort},
     },
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
-    vm::{AxVM, Stage2WriterProvenance},
+    vm::AxVM,
 };
 
 mod confirmations;
@@ -336,48 +336,6 @@ impl Owner {
                     if let Err(error) = result {
                         self.last_failure = Some(error);
                     }
-                }
-                false
-            }
-            Command::UpdateMemory {
-                expected,
-                update,
-                completion,
-            } => {
-                // A run whose devices hold no stage-2 writer replays only sealed
-                // owned-RAM requests. The legacy path translates a caller's own
-                // lease and would bypass that ownership, so it is refused here,
-                // before any translation is prepared, installed or retired. The
-                // refusal states the missing capability instead of a stale
-                // revision and leaves the run's committed RAM and revision as
-                // they were.
-                if matches!(
-                    self.vm.resources.stage2_writer,
-                    Stage2WriterProvenance::Withheld
-                ) {
-                    // The run keeps executing; only the refused request retires.
-                    self.current_operation = None;
-                    self.publish();
-                    completion.reject(AxVmError::unsupported(
-                        "update guest memory",
-                        "this run accepts only sealed owned-RAM requests",
-                    ));
-                    return false;
-                }
-                match self.run.as_ref() {
-                    Some(run) if run.id == expected.run && run.revision == expected => {
-                        completion.accept();
-                        let result = self.apply_memory_update(operation, update, expected);
-                        self.finish(result, completion);
-                    }
-                    Some(run) => completion.reject(AxVmError::StaleRevision {
-                        expected,
-                        current: run.revision,
-                    }),
-                    None => completion.reject(AxVmError::StaleRun {
-                        expected: expected.run,
-                        current: self.last_run,
-                    }),
                 }
                 false
             }

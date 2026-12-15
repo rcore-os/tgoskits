@@ -12,7 +12,7 @@
 use std::{collections::BTreeMap, string::ToString, sync::Arc};
 
 use ax_std::os::arceos::sync::RawSpinLock;
-use axaddrspace::AddrSpace;
+use axaddrspace::{AddrSpace, LinearMapping};
 use axdevice::{DeviceNodeId, DirectMapping, DirectMappingFault, IvshmemDirectPlan, Stage2Remap};
 use axdevice_base::DeviceError;
 use axvm_types::{GuestPhysAddr, HostPhysAddr, MappingFlags};
@@ -24,10 +24,24 @@ type GuestSpace = AddrSpace<crate::arch::current::ArchNestedPageTable>;
 /// Plans own the backing, including while an endpoint is being stopped.
 #[derive(Default)]
 struct Registry {
+    frozen: bool,
     plans: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
     /// A failed rollback leaves translation state uncertain. Keep the new
     /// backing too and reject further edits until the entire root is cleared.
     quarantined: Option<Arc<IvshmemDirectPlan>>,
+}
+
+/// Prevent BAR relocation while a replacement root is being prepared and
+/// installed. No spin lock is held while waiting for vCPU acknowledgements.
+pub(crate) struct FrozenBars {
+    service: Arc<AxStage2Remap>,
+    pub(crate) plans: Vec<Arc<IvshmemDirectPlan>>,
+}
+
+impl Drop for FrozenBars {
+    fn drop(&mut self) {
+        self.service.committed.lock_irqsave().frozen = false;
+    }
 }
 
 /// Stage-2 update service for one VM.
@@ -45,12 +59,34 @@ impl AxStage2Remap {
         }
     }
 
+    pub(crate) fn freeze(self: &Arc<Self>) -> AxVmResult<FrozenBars> {
+        let mut registry = self.committed.lock_irqsave();
+        if registry.frozen || registry.quarantined.is_some() {
+            return Err(AxVmError::invalid_state(
+                "prepare translation root",
+                "BAR registry unavailable",
+            ));
+        }
+        let plans = registry.plans.values().cloned().collect();
+        registry.frozen = true;
+        Ok(FrozenBars {
+            service: self.clone(),
+            plans,
+        })
+    }
+
     /// Reset after device stop, taking locks in the same order as relocation.
     /// Retire the old backing only after the root has been cleared and both
     /// locks have been released, including on failure to restore RAM.
     pub(super) fn reset(&self, leases: &[crate::guest_memory::MappingLease]) -> AxVmResult {
         let _retired;
         let mut registry = self.committed.lock_irqsave();
+        if registry.frozen {
+            return Err(AxVmError::invalid_state(
+                "clear translation root",
+                "BAR registry frozen",
+            ));
+        }
         let mut space = self.address_space.lock_irqsave();
         space.clear();
         _retired = core::mem::take(&mut *registry);
@@ -83,16 +119,13 @@ impl AxStage2Remap {
         flags
     }
 
-    fn map_one(space: &mut GuestSpace, mapping: &DirectMapping) -> AxVmResult {
-        space
-            .map_linear(
-                GuestPhysAddr::from(mapping.gpa_base() as usize),
-                HostPhysAddr::from(mapping.hpa_base() as usize),
-                mapping.size() as usize,
-                Self::stage2_flags(mapping.writable(), mapping.uncached()),
-            )
-            .map_err(|error| AxVmError::from_addrspace("map direct device mapping", error))?;
-        Ok(())
+    pub(crate) fn translation(mapping: &DirectMapping) -> LinearMapping {
+        LinearMapping {
+            guest: GuestPhysAddr::from(mapping.gpa_base() as usize),
+            host: HostPhysAddr::from(mapping.hpa_base() as usize),
+            size: mapping.size() as usize,
+            flags: Self::stage2_flags(mapping.writable(), mapping.uncached()),
+        }
     }
 
     // IvshmemMemoryLayout packs state, common and output sections in order.
@@ -127,6 +160,12 @@ impl Stage2Remap for AxStage2Remap {
         plan: Option<Arc<IvshmemDirectPlan>>,
     ) -> Result<(), DeviceError> {
         let mut registry = self.committed.lock_irqsave();
+        if registry.frozen {
+            return Err(DeviceError::ResourceBusy {
+                resource: "translation root".into(),
+                operation: "replace shared BAR",
+            });
+        }
         if registry.quarantined.is_some() {
             return Err(DeviceError::InvalidState {
                 operation: "replace shared BAR",
@@ -157,7 +196,10 @@ impl Stage2Remap for AxStage2Remap {
         let mut installed = 0;
         let result = (|| {
             for section in sections {
-                Self::map_one(&mut space, section)?;
+                let entry = Self::translation(section);
+                space
+                    .map_linear(entry.guest, entry.host, entry.size, entry.flags)
+                    .map_err(|error| AxVmError::from_addrspace("install shared BAR", error))?;
                 installed += 1;
             }
             if let Some(previous) = old {

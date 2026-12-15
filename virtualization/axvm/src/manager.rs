@@ -148,7 +148,7 @@ use crate::{
         AddressSpacePolicy, AxVMConfig, HostAddressAssignment, HostDeviceAssignment,
         PassthroughInterrupt, VMImageConfig,
     },
-    guest_memory::{GuestMemoryPort, MemoryRevision, MemoryUpdate, OwnedRamUpdate},
+    guest_memory::{GuestMemoryPort, MemoryRevision, OwnedRamUpdate},
     host::{
         HostPlatform, default_host,
         task::{SchedulePolicy, SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadId},
@@ -480,25 +480,6 @@ impl VmHandle {
                 current: other.map(|services| services.run_id()),
             }),
         }
-    }
-
-    /// Applies one guest-memory translation update to an exact run revision.
-    ///
-    /// The owner replays the request only against the revision it published, so a
-    /// stale request is rejected by the owner, not by the dispatch path, and a
-    /// rejection never changes the run's translations.
-    pub fn update_memory(
-        &self,
-        expected: MemoryRevision,
-        update: MemoryUpdate,
-    ) -> AxVmResult<VmOperation<MemoryRevision>> {
-        let (operation, completion) = self.shared.new_operation()?;
-        self.shared.dispatch_command(Command::UpdateMemory {
-            expected,
-            update,
-            completion,
-        })?;
-        Ok(operation)
     }
 
     /// Applies one sealed owned-RAM request to the run revision it replays from.
@@ -927,15 +908,6 @@ pub(crate) enum Command {
     },
     /// Destroy the instance and unregister it.
     Destroy(OperationCompletion<()>),
-    /// Apply one guest-memory translation update to an exact run.
-    UpdateMemory {
-        /// The run revision the update is expected to observe.
-        expected: MemoryRevision,
-        /// The prepared mapping update.
-        update: MemoryUpdate,
-        /// Completes with the newly published revision.
-        completion: OperationCompletion<MemoryRevision>,
-    },
     /// Apply one sealed owned-RAM request to the run revision it replays from.
     UpdateOwnedRam {
         /// The move-only request, bound to the revision it was minted for.
@@ -956,7 +928,6 @@ impl Command {
             Command::Reset(completion) => completion.id(),
             Command::GuestReset { completion, .. } => completion.id(),
             Command::Destroy(completion) => completion.id(),
-            Command::UpdateMemory { completion, .. } => completion.id(),
             Command::UpdateOwnedRam { completion, .. } => completion.id(),
         }
     }
@@ -974,7 +945,6 @@ impl Command {
             Command::Reset(completion) => completion.reject(error),
             Command::GuestReset { completion, .. } => completion.reject(error),
             Command::Destroy(completion) => completion.reject(error),
-            Command::UpdateMemory { completion, .. } => completion.reject(error),
             Command::UpdateOwnedRam { completion, .. } => completion.reject(error),
         }
     }

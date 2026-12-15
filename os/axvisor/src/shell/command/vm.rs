@@ -1144,10 +1144,7 @@ fn vm_test_ram_aperture(cmd: &ParsedCommand) {
 
 #[cfg(feature = "ram-aperture-test")]
 fn probe_ram_aperture(vm: &axvm::VmHandle, vm_id: usize) -> anyhow::Result<()> {
-    use axvm::{
-        AxVmError, GuestPhysAddr, GuestRange, MappingFlags, MappingLease, MemoryUpdate,
-        OwnedRamUpdate, VmStatus,
-    };
+    use axvm::{AxVmError, GuestPhysAddr, GuestRange, MappingFlags, OwnedRamUpdate, VmStatus};
 
     let snapshot = vm.snapshot();
     if snapshot.state != VmStatus::Running {
@@ -1216,35 +1213,24 @@ fn probe_ram_aperture(vm: &axvm::VmHandle, vm_id: usize) -> anyhow::Result<()> {
     );
     println!("RAM_APERTURE_READBACK ok");
 
-    // The legacy device-written path must be refused on this run: its devices hold
-    // no stage-2 writer, so only sealed owned-RAM requests may replay here. The
-    // refusal must arrive before any translation is prepared and leave both the
-    // fresh page and the published revision untouched.
-    let legacy = MappingLease::allocate(range, MappingFlags::READ | MappingFlags::WRITE)
-        .context("allocate the legacy-path witness page")?;
-    match vm
-        .update_memory(inserted, MemoryUpdate::Map(legacy))
-        .context("dispatch the legacy mapping update")?
-        .wait()
-    {
-        Err(AxVmError::Unsupported { .. }) => {}
-        other => {
-            anyhow::bail!("the legacy mapping update was not refused as unsupported: {other:?}")
-        }
+    // A second request for the same aperture must preserve both the first
+    // allocation and the revision under which the guest can see it.
+    let duplicate =
+        OwnedRamUpdate::allocate(inserted, range, MappingFlags::READ | MappingFlags::WRITE)
+            .context("allocate the overlapping page")?;
+    match vm.update_owned_ram(duplicate)?.wait() {
+        Err(AxVmError::ResourceConflict { .. }) => {}
+        other => anyhow::bail!("overlapping RAM insertion returned {other:?}"),
     }
-    anyhow::ensure!(
-        port.revision() == inserted,
-        "the refused legacy attempt changed the revision to {:?}",
-        port.revision()
-    );
-    readback = [0u8; RAM_APERTURE_PATTERN.len()];
+    anyhow::ensure!(port.revision() == inserted, "conflict changed the revision");
+    readback.fill(0);
     port.read_bytes(address, &mut readback)
-        .context("re-read the aperture after the refused legacy attempt")?;
+        .context("read after conflicting insertion")?;
     anyhow::ensure!(
         readback == RAM_APERTURE_PATTERN,
-        "the refused legacy attempt disturbed the fresh page: {readback:02x?}"
+        "conflict changed the page"
     );
-    println!("RAM_APERTURE_LEGACY_UNSUPPORTED ok");
+    println!("RAM_APERTURE_CONFLICT rejected");
 
     // A revocation bound to the superseded revision must be rejected and must
     // leave both the committed translations and the observable content intact.
