@@ -22,7 +22,7 @@ use alloc::boxed::Box;
 use core::{num::NonZeroUsize, ptr::NonNull};
 
 use dma_api::{
-    CoherentArray, CompletedDma, CpuDmaBuffer, DeviceDma, DmaDirection, InFlightDma, PreparedDma,
+    CompletedDma, ContiguousArray, CpuDmaBuffer, DeviceDma, DmaDirection, InFlightDma, PreparedDma,
 };
 use sdmmc_host::legacy::{
     Command, DataDirection,
@@ -69,21 +69,32 @@ pub(crate) struct Adma2Desc64 {
     address_high: u32,
 }
 
+/// The controller only reads the table. The depth-one queue permits the CPU
+/// to rewrite it after completion or quiescence, then publish the complete
+/// descriptor list (including its terminator) before arming the next command.
 pub(crate) enum Adma2DescriptorTable {
-    Addr32(CoherentArray<Adma2Desc32>),
-    Addr64(CoherentArray<Adma2Desc64>),
+    Addr32(ContiguousArray<Adma2Desc32>),
+    Addr64(ContiguousArray<Adma2Desc64>),
 }
 
 impl Adma2DescriptorTable {
     pub(crate) fn allocate(dma: &DeviceDma, use_64bit: bool) -> Result<Self, Error> {
         if use_64bit {
-            dma.coherent_array_zero_with_align::<Adma2Desc64>(ADMA2_DESC_COUNT, ADMA2_DESC_ALIGN)
-                .map(Self::Addr64)
-                .map_err(map_dma_error)
+            dma.contiguous_array_zero_with_align::<Adma2Desc64>(
+                ADMA2_DESC_COUNT,
+                ADMA2_DESC_ALIGN,
+                DmaDirection::ToDevice,
+            )
+            .map(Self::Addr64)
+            .map_err(map_dma_error)
         } else {
-            dma.coherent_array_zero_with_align::<Adma2Desc32>(ADMA2_DESC_COUNT, ADMA2_DESC_ALIGN)
-                .map(Self::Addr32)
-                .map_err(map_dma_error)
+            dma.contiguous_array_zero_with_align::<Adma2Desc32>(
+                ADMA2_DESC_COUNT,
+                ADMA2_DESC_ALIGN,
+                DmaDirection::ToDevice,
+            )
+            .map(Self::Addr32)
+            .map_err(map_dma_error)
         }
     }
 
@@ -382,7 +393,7 @@ pub(crate) fn build_descriptors(
 }
 
 fn build_descriptors32_into_dma(
-    desc: &mut CoherentArray<Adma2Desc32>,
+    desc: &mut ContiguousArray<Adma2Desc32>,
     base: u64,
     total_len: usize,
     phase: Phase,
@@ -392,9 +403,7 @@ fn build_descriptors32_into_dma(
     }
     let mut table = [Adma2Desc32::default(); ADMA2_DESC_COUNT];
     let written = build_descriptors(&mut table, base, total_len, phase)?;
-    desc.write_with_cpu(ADMA2_DESC_COUNT, |descs| {
-        descs.copy_from_slice(&table);
-    });
+    desc.copy_to_device_from_slice(&table);
     Ok(written)
 }
 
@@ -444,7 +453,7 @@ fn build_descriptors64(
 }
 
 fn build_descriptors64_into_dma(
-    desc: &mut CoherentArray<Adma2Desc64>,
+    desc: &mut ContiguousArray<Adma2Desc64>,
     base: u64,
     total_len: usize,
 ) -> Result<usize, Error> {
@@ -453,9 +462,7 @@ fn build_descriptors64_into_dma(
     }
     let mut table = [Adma2Desc64::default(); ADMA2_DESC_COUNT];
     let written = build_descriptors64(&mut table, base, total_len)?;
-    desc.write_with_cpu(ADMA2_DESC_COUNT, |descs| {
-        descs.copy_from_slice(&table);
-    });
+    desc.copy_to_device_from_slice(&table);
     Ok(written)
 }
 
