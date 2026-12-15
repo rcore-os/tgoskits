@@ -10,7 +10,6 @@ use crate::{
     drm_gem_types::DrmGemObject,
     drm_prime_upstream::{DmaBufAttachment, MappedSegments},
     drm_print_types::DrmPrinter,
-    uapi_drm_mode_types::DrmModeCreateDumb,
 };
 
 #[repr(C)]
@@ -28,10 +27,6 @@ pub struct DrmDriver {
     pub gem_prime_import_segments: Option<
         unsafe fn(*mut DrmDevice, *mut DmaBufAttachment, MappedSegments) -> *mut DrmGemObject,
     >,
-    pub dumb_create:
-        Option<unsafe extern "C" fn(*mut DrmFile, *mut DrmDevice, *mut DrmModeCreateDumb) -> i32>,
-    pub dumb_map_offset:
-        Option<unsafe extern "C" fn(*mut DrmFile, *mut DrmDevice, u32, *mut u64) -> i32>,
     pub show_fdinfo: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmFile)>,
     pub major: i32,
     pub minor: i32,

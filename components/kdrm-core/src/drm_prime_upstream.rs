@@ -235,13 +235,9 @@ unsafe fn import_buffer(file_priv: *mut DrmFile, owner: &BufferRef) -> Result<u3
                 get_dma_buf(dmabuf);
                 (*obj).dma_buf = dmabuf.cast();
             }
-            let mut id = 0;
-            // The tail consumes object_name_lock on success and failure.
-            let ret = crate::drm_gem_upstream::drm_gem_handle_create_tail(file_priv, obj, &mut id);
+            let result = crate::drm_gem_upstream::create_handle_locked(file_priv, obj, || Ok(()));
             crate::drm_gem_upstream::drm_gem_object_put(obj);
-            if ret != 0 {
-                return Err(ret);
-            }
+            let id = result?;
             entries.insert(id, buffer);
             Ok(id)
         })

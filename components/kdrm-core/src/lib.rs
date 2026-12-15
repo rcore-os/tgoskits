@@ -72,7 +72,6 @@ pub mod drm_crtc_upstream;
 pub mod drm_damage_helper_upstream;
 pub mod drm_dma_buf_upstream;
 pub mod drm_drv_upstream;
-pub mod drm_dumb_buffers_upstream;
 pub mod drm_encoder_upstream;
 pub mod drm_file_upstream;
 pub mod drm_fourcc_upstream;

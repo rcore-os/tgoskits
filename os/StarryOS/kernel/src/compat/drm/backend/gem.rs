@@ -19,6 +19,7 @@ use drm_kapi::{
 use kdrm_core::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
+    drm_file_upstream::OpenFile,
     drm_fourcc_types::DrmFormatInfo,
     drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
     drm_framebuffer_upstream::{drm_framebuffer_init, drm_framebuffer_put},
@@ -27,13 +28,13 @@ use kdrm_core::{
     },
     drm_gem_types::{DrmGemObject, DrmGemObjectFuncs},
     drm_gem_upstream::{
-        drm_gem_dumb_map_offset, drm_gem_handle_create, drm_gem_object_init, drm_gem_object_lookup,
-        drm_gem_object_put, drm_gem_object_release,
+        drm_gem_object_init, drm_gem_object_lookup, drm_gem_object_put, drm_gem_object_release,
     },
     drm_plane_upstream::drm_any_plane_has_format,
     drm_prime_upstream::{
         DmaBuf, DmaBufAttachment, MappedSegments, drm_gem_prime_export, drm_prime_gem_destroy,
     },
+    gem_mapping::GemPin,
 };
 use linux_drm_uapi::uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeFbCmd2};
 
@@ -195,56 +196,60 @@ unsafe fn allocate_gem_object(
     Ok(obj)
 }
 
-/// # Safety
-///
-/// - `file` and `dev` must be live DRM core objects.
-/// - `args` must point to a live, writable `DrmModeCreateDumb` struct provided by DRM ioctl handler.
-pub(crate) unsafe extern "C" fn dumb_create(
-    file: *mut DrmFile,
-    dev: *mut DrmDevice,
-    args: *mut DrmModeCreateDumb,
-) -> i32 {
-    if file.is_null() || dev.is_null() || args.is_null() {
-        return NEG_EINVAL;
+fn allocate_for_file(open: &OpenFile, state: ObjectState) -> Result<GemPin, i32> {
+    // SAFETY: The session pins the device, and a successful allocation
+    // transfers its initial GEM reference to the returned guard.
+    unsafe {
+        let dev = (*(*open.as_ptr()).minor).dev;
+        let obj = allocate_gem_object(dev, state.size, state)?;
+        Ok(GemPin::from_owned(
+            ptr::NonNull::new(obj).ok_or(NEG_ENOMEM)?,
+        ))
     }
-    // SAFETY: The DRM ioctl core passes a kernel copy of the request struct.
-    let request = unsafe { &mut *args };
+}
+
+pub(in crate::compat::drm) fn dumb_create(
+    open: &OpenFile,
+    request: &mut DrmModeCreateDumb,
+) -> Result<(), i32> {
+    request.handle = 0;
+    request.pitch = 0;
+    request.size = 0;
     if request.flags != 0
         || request.width == 0
         || request.height == 0
         || request.width > MAX_DIMENSION
         || request.height > MAX_DIMENSION
     {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
     // Match virtio_gpu_mode_dumb_create: the virtio DRM dumb-buffer ABI only
     // accepts 32 bpp, even though this backend supports other scanout formats
     // through ADDFB2 and PRIME.
     if request.bpp != 32 {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     }
     let format = PixelFormat::Xrgb8888;
     let bytes_per_pixel = format.bytes_per_pixel() as u32;
     let Some(stride) = request.width.checked_mul(bytes_per_pixel) else {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     };
     let Some(raw_size) = (stride as usize).checked_mul(request.height as usize) else {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     };
     let Some(size) = raw_size
         .checked_add(PAGE_SIZE - 1)
         .map(|size| size & !(PAGE_SIZE - 1))
         .filter(|size| *size != 0 && *size <= MAX_BUFFER_SIZE)
     else {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     };
     let Some(nonzero_size) = NonZeroUsize::new(size) else {
-        return NEG_EINVAL;
+        return Err(NEG_EINVAL);
     };
-    let mapping = match ax_graphics::allocate_mappable_backing(nonzero_size) {
-        Ok(mapping) => mapping,
-        Err(error) => return gpu_error_to_errno(error),
-    };
+
+    let mapping =
+        ax_graphics::allocate_mappable_backing(nonzero_size).map_err(gpu_error_to_errno)?;
     let backing = mapping.backing();
     let resource = match ax_graphics::capabilities() {
         Some(capabilities) if capabilities.supports_image_2d => {
@@ -261,7 +266,7 @@ pub(crate) unsafe extern "C" fn dumb_create(
             }) {
                 Ok(Ok(handle)) => Some(handle),
                 Ok(Err(GpuError::Unsupported)) => None,
-                Ok(Err(error)) | Err(error) => return gpu_error_to_errno(error),
+                Ok(Err(error)) | Err(error) => return Err(gpu_error_to_errno(error)),
             }
         }
         _ => None,
@@ -274,59 +279,28 @@ pub(crate) unsafe extern "C" fn dumb_create(
     state.mapping = Some(mapping);
     state.backing = Some(backing);
     state.resource = resource;
-    // SAFETY: `dev` is a live `DrmDevice`; `state` contains initialized fields and Arc references.
-    let obj = match unsafe { allocate_gem_object(dev, size, state) } {
-        Ok(obj) => obj,
-        Err(error) => return error,
-    };
-    let mut handle = 0;
-    // SAFETY: `file` and `obj` are live DRM objects; `handle` is a valid stack pointer.
-    let ret = unsafe { drm_gem_handle_create(file, obj, &mut handle) };
-    if ret != 0 {
-        // SAFETY: Drop the reference created during allocation on handle creation failure.
-        unsafe { drm_gem_object_put(obj) };
-        return ret;
-    }
-    // SAFETY: Drop our reference; the newly created handle holds the remaining active reference.
-    unsafe { drm_gem_object_put(obj) };
-    request.handle = handle;
+
+    let pin = allocate_for_file(open, state)?;
+    request.handle = open.publish_handle(&pin, || Ok(()))?;
     request.pitch = stride;
     request.size = size as u64;
-    0
+    Ok(())
 }
 
-/// Build the GEM shell for a RDIF-backed VirtGPU resource. Device ownership
-/// remains in ax-graphics; this object retains only its RDIF handle and backing.
-/// Only RDIF-owned mappable allocations have a corresponding Starry VMA.
-/// Imported DMA-BUFs and host-only blobs must not receive a synthetic dumb
-/// offset that the mmap adapter cannot back.
-///
-/// # Safety
-///
-/// - `file` and `dev` must be live DRM core objects.
-/// - `offset` must point to a writable `u64` storage.
-pub(crate) unsafe extern "C" fn dumb_map_offset(
-    file: *mut DrmFile,
-    dev: *mut DrmDevice,
+/// Both mapping ABIs must validate and allocate the offset on the same
+/// object, even when another thread closes and reuses the handle number.
+pub(in crate::compat::drm) fn map_offset(
+    open: &OpenFile,
     handle: u32,
-    offset: *mut u64,
-) -> i32 {
-    if file.is_null() || dev.is_null() || offset.is_null() {
-        return NEG_EINVAL;
+    unmappable: i32,
+) -> Result<u64, i32> {
+    let pin = GemPin::lookup(open, handle).ok_or(NEG_ENOENT)?;
+    let obj = pin.as_ptr();
+    if is_imported(obj) || cpu_mapping(obj).is_none() {
+        return Err(unmappable);
     }
-    // SAFETY: `file` is valid; looking up `handle` returns a new reference to `DrmGemObject` if found.
-    let object = unsafe { drm_gem_object_lookup(file, handle) };
-    if object.is_null() {
-        return NEG_ENOENT;
-    }
-    let mappable = !is_imported(object) && cpu_mapping(object).is_some();
-    // SAFETY: Drops the reference obtained from `drm_gem_object_lookup`.
-    unsafe { drm_gem_object_put(object) };
-    if !mappable {
-        return NEG_EINVAL;
-    }
-    // SAFETY: `file`, `dev`, and `offset` are valid per preconditions; forwards to DRM core helper.
-    unsafe { drm_gem_dumb_map_offset(file, dev, handle, offset) }
+    // SAFETY: The original lookup pin remains held through offset allocation.
+    unsafe { kdrm_core::gem_mapping::mmap_offset(obj) }
 }
 
 /// Create a framebuffer whose allocation is embedded with its RDIF scanout
@@ -608,10 +582,7 @@ pub(crate) struct VirglObjectInfo {
     pub(crate) is_blob: bool,
 }
 
-pub(crate) fn create_virgl_object(
-    dev: *mut DrmDevice,
-    info: VirglObjectInfo,
-) -> Result<*mut DrmGemObject, i32> {
+pub(super) fn create_virgl_object(open: &OpenFile, info: VirglObjectInfo) -> Result<GemPin, i32> {
     let mut state = ObjectState::new(info.size);
     state.mapping = info.mapping;
     state.host_mapping = info.host_mapping;
@@ -626,8 +597,7 @@ pub(crate) fn create_virgl_object(
     if info.size == 0 {
         return Err(NEG_EINVAL);
     }
-    // SAFETY: `dev` is a live `DrmDevice` pointer.
-    unsafe { allocate_gem_object(dev, info.size, state) }
+    allocate_for_file(open, state)
 }
 
 /// Metadata needed by the VirtGPU ioctl adapter while the caller owns a GEM

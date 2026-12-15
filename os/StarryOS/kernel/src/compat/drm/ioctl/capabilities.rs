@@ -57,13 +57,8 @@ fn query(open: &Client, cap: u32) -> Result<u64, i32> {
                 u64::from((*mode).async_page_flip && features & DRIVER_ATOMIC != 0)
             }
             DRM_CAP_PAGE_FLIP_TARGET => u64::from(supports_flip_target(dev)),
-            DRM_CAP_DUMB_BUFFER => u64::from(
-                (*dev)
-                    .driver
-                    .as_ref()
-                    .is_some_and(|driver| driver.dumb_create.is_some()),
-            ),
-            DRM_CAP_VBLANK_HIGH_CRTC | DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
+            // The Starry modesetting adapter always implements CREATE_DUMB.
+            DRM_CAP_DUMB_BUFFER | DRM_CAP_VBLANK_HIGH_CRTC | DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
             DRM_CAP_CURSOR_WIDTH | DRM_CAP_CURSOR_HEIGHT => {
                 let size = if cap == DRM_CAP_CURSOR_WIDTH {
                     (*mode).cursor_width

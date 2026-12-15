@@ -19,12 +19,8 @@ use drm_kapi::{
     kernel_services::reserve_fd,
 };
 use kdrm_core::{
-    drm_device_types::DrmDevice,
-    drm_file_types::DrmFile,
-    drm_gem_types::DrmGemObject,
-    drm_gem_upstream::{drm_gem_handle_create, drm_gem_handle_delete},
-    fence::FenceRef,
-    gem_mapping::GemPin,
+    drm_device_types::DrmDevice, drm_file_types::DrmFile, drm_gem_types::DrmGemObject,
+    fence::FenceRef, gem_mapping::GemPin,
 };
 use linux_drm_uapi::virtgpu::*;
 
@@ -659,25 +655,13 @@ fn publish_resource(open: &Client, info: gem::VirglObjectInfo) -> Result<u32, i3
     let file = open.core.as_ptr();
     let context = info.context;
     let resource = info.resource;
-    // SAFETY: The session retains its minor and device through publication.
-    let dev = unsafe { (*(*file).minor).dev };
-    let obj = NonNull::new(gem::create_virgl_object(dev, info)?).ok_or(NEG_ENOMEM)?;
-    // SAFETY: Creation transfers its initial reference to this guard.
-    let pin = unsafe { GemPin::from_owned(obj) };
-    let mut handle = 0;
-    // SAFETY: Both the file and object remain pinned during handle creation.
-    let status = unsafe { drm_gem_handle_create(file, pin.as_ptr(), &mut handle) };
-    if status != 0 {
-        return Err(status);
-    }
-    if let Some(context) = context
-        && let Err(error) = attach_resource(file, context, resource, pin.as_ptr())
-    {
-        // SAFETY: Undo the handle created above before releasing the initial reference.
-        unsafe { drm_gem_handle_delete(file, handle) };
-        return Err(error);
-    }
-    Ok(handle)
+    let pin = gem::create_virgl_object(&open.core, info)?;
+    open.core.publish_handle(&pin, || {
+        if let Some(context) = context {
+            attach_resource(file, context, resource, pin.as_ptr())?;
+        }
+        Ok(())
+    })
 }
 
 fn resource_create(open: &Client, request: &mut DrmVirtgpuResourceCreate) -> Result<(), i32> {
@@ -747,13 +731,7 @@ fn resource_info(open: &Client, request: &mut DrmVirtgpuResourceInfo) -> Result<
 }
 
 fn map(open: &Client, request: &mut DrmVirtgpuMap) -> Result<(), i32> {
-    let pin = GemPin::lookup(&open.core, request.handle).ok_or(NEG_ENOENT)?;
-    let obj = pin.as_ptr();
-    if gem::cpu_mapping(obj).is_none() || gem::is_imported(obj) {
-        return Err(NEG_EOPNOTSUPP);
-    }
-    // SAFETY: The lookup reference stays alive through offset allocation.
-    request.offset = unsafe { kdrm_core::gem_mapping::mmap_offset(obj) }?;
+    request.offset = gem::map_offset(&open.core, request.handle, NEG_EOPNOTSUPP)?;
     Ok(())
 }
 

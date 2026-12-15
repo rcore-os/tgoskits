@@ -29,7 +29,7 @@ use crate::{
     drm_file_upstream::OpenFile,
     drm_gem_types::{DrmGemLru, DrmGemObject},
     drm_print_types::DrmPrinter,
-    gem_mapping::{GemPin, drm_gem_free_mmap_offset, mmap_offset},
+    gem_mapping::{GemPin, drm_gem_free_mmap_offset},
 };
 
 const ENOENT: i32 = 2;
@@ -278,54 +278,14 @@ pub unsafe extern "C" fn drm_gem_handle_delete(filp: *mut DrmFile, handle: u32) 
     0
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_dumb_map_offset()
-#[unsafe(no_mangle)]
 /// # Safety
-///
-/// - `file` must point to an open `DrmFile`.
-/// - `dev` must point to a valid, live `DrmDevice`.
-/// - `offset` must point to a writable `u64` to receive the allocated mmap offset.
-pub unsafe extern "C" fn drm_gem_dumb_map_offset(
-    file: *mut DrmFile,
-    _dev: *mut DrmDevice,
-    handle: u32,
-    offset: *mut u64,
-) -> i32 {
-    // SAFETY: `file` is an open `DrmFile` per this function's `# Safety`; the lookup returns a referenced object that is released below.
-    let obj = unsafe { drm_gem_object_lookup(file, handle) };
-    if obj.is_null() {
-        return -ENOENT;
-    }
-    // SAFETY: `obj` was returned by the lookup above with a reference held, and it is checked non-null, so it is live for offset creation.
-    let ret = match unsafe { mmap_offset(obj) } {
-        Ok(start) => {
-            // SAFETY: The caller provides a writable result slot.
-            unsafe { *offset = start };
-            0
-        }
-        Err(error) => error,
-    };
-    // SAFETY: Releases the reference taken by `drm_gem_object_lookup` above; `obj` is non-null (checked) and is not used afterwards.
-    unsafe { drm_gem_object_put(obj) };
-    ret
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_handle_create_tail()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `file_priv` must point to an open `DrmFile`.
-/// - `obj` must point to a valid, live `DrmGemObject`.
-/// - `handlep` must point to a writable `u32` to receive the allocated handle ID.
-/// - The caller transfers the device object name lock to this function.
-pub unsafe extern "C" fn drm_gem_handle_create_tail(
+/// The caller pins the open file and object and transfers the device
+/// name lock. The callback runs after driver open but before publication.
+pub(crate) unsafe fn create_handle_locked(
     file_priv: *mut DrmFile,
     obj: *mut DrmGemObject,
-    handlep: *mut u32,
-) -> i32 {
-    if file_priv.is_null() || obj.is_null() || handlep.is_null() {
-        return -EINVAL;
-    }
+    prepare: impl FnOnce() -> Result<(), i32>,
+) -> Result<u32, i32> {
     // SAFETY: The caller pins both objects and transfers object_name_lock.
     // The handle reference spans the unlocked driver callback.
     unsafe {
@@ -337,11 +297,11 @@ pub unsafe extern "C" fn drm_gem_handle_create_tail(
             Ok(id) => {
                 table.remove(id);
                 drm_gem_object_handle_put_unlocked(obj);
-                return -drm_kapi::config::ENOSPC;
+                return Err(-drm_kapi::config::ENOSPC);
             }
             Err(err) => {
                 drm_gem_object_handle_put_unlocked(obj);
-                return err;
+                return Err(err);
             }
         };
 
@@ -350,8 +310,14 @@ pub unsafe extern "C" fn drm_gem_handle_create_tail(
             if ret != 0 {
                 table.remove(handle);
                 drm_gem_object_handle_put_unlocked(obj);
-                return ret;
+                return Err(ret);
             }
+        }
+
+        if let Err(error) = prepare() {
+            release_handle(handle, NonNull::new_unchecked(obj), file_priv);
+            table.remove(handle);
+            return Err(error);
         }
 
         // Only this opener can publish or remove its reservation.
@@ -360,8 +326,7 @@ pub unsafe extern "C" fn drm_gem_handle_create_tail(
                 *slot = GemHandle::Live(NonNull::new_unchecked(obj))
             })
             .expect("the file is pinned throughout handle creation");
-        *handlep = handle;
-        0
+        Ok(handle)
     }
 }
 
@@ -383,7 +348,13 @@ pub unsafe extern "C" fn drm_gem_handle_create(
     // SAFETY: `obj` and `obj->dev` are valid; acquire `object_name_lock` to serialize handle creation.
     unsafe {
         mutex_lock(core::ptr::addr_of_mut!((*(*obj).dev).object_name_lock));
-        drm_gem_handle_create_tail(file_priv, obj, handlep)
+        match create_handle_locked(file_priv, obj, || Ok(())) {
+            Ok(id) => {
+                *handlep = id;
+                0
+            }
+            Err(error) => error,
+        }
     }
 }
 
@@ -580,6 +551,27 @@ pub unsafe extern "C" fn drm_gem_dma_resv_wait(
 }
 
 impl OpenFile {
+    /// Keep the handle private until both the driver and the caller have
+    /// finished setup. A failed preparation unwinds the matching driver open.
+    pub fn publish_handle(
+        &self,
+        pin: &GemPin,
+        prepare: impl FnOnce() -> Result<(), i32>,
+    ) -> Result<u32, i32> {
+        let file = self.as_ptr();
+        let object = pin.as_ptr();
+        // SAFETY: Both arguments are pinned. Reject objects from a different
+        // device before transferring the device name lock to handle creation.
+        unsafe {
+            let dev = (*(*file).minor).dev;
+            if (*object).dev != dev {
+                return Err(-EINVAL);
+            }
+            mutex_lock(&raw mut (*dev).object_name_lock);
+            create_handle_locked(file, object, prepare)
+        }
+    }
+
     /// Remove this file's handle, leaving other handles and VMAs intact.
     pub fn close_handle(&self, handle: u32) -> Result<(), i32> {
         // SAFETY: The file stays alive through the final driver callback.
@@ -640,11 +632,7 @@ unsafe fn open_name(file: *mut DrmFile, name: u32) -> Result<(u32, u64), i32> {
             return Err(-ENOENT);
         };
         let pin = GemPin::acquire(object);
-        let mut handle = 0;
-        let status = drm_gem_handle_create_tail(file, pin.as_ptr(), &mut handle);
-        if status != 0 {
-            return Err(status);
-        }
+        let handle = create_handle_locked(file, pin.as_ptr(), || Ok(()))?;
         Ok((handle, (*pin.as_ptr()).size as u64))
     }
 }
@@ -1216,6 +1204,7 @@ mod tests {
         drm_drv_upstream::{drm_dev_alloc, drm_dev_put},
         drm_file_upstream::{drm_file_alloc, drm_file_free},
         drm_gem_types::DrmGemObjectFuncs,
+        gem_mapping::mmap_offset,
         iosys_map_types::{IosysMap, IosysMapAnon0},
     };
 
@@ -1268,6 +1257,17 @@ mod tests {
             let mut obj_raw: DrmGemObject = core::mem::zeroed();
             let obj = &mut obj_raw as *mut DrmGemObject;
             drm_gem_private_object_init(dev, obj, 4096);
+
+            // A failed resource attachment must never expose the reserved
+            // slot to lookups, and must return the handle group's reference.
+            mutex_lock(&raw mut (*dev).object_name_lock);
+            let failed = create_handle_locked(file_priv, obj, || {
+                assert!(!has_gem_handle(file_priv, obj));
+                Err(-ENOMEM)
+            });
+            assert_eq!(failed, Err(-ENOMEM));
+            assert_eq!((*obj).handle_count, 0);
+            assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 1);
 
             // 1. Handle creation and lookup
             let mut handle: u32 = 0;

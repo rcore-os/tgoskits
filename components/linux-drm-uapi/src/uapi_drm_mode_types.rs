@@ -328,6 +328,7 @@ pub struct DrmModeCrtcPageFlipTarget {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeCreateDumb {
     pub height: u32,
     pub width: u32,
@@ -339,6 +340,7 @@ pub struct DrmModeCreateDumb {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeMapDumb {
     pub handle: u32,
     pub pad: u32,
@@ -346,6 +348,7 @@ pub struct DrmModeMapDumb {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeDestroyDumb {
     pub handle: u32,
 }

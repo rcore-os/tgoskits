@@ -11,9 +11,6 @@ use kdrm_core::{
     drm_connector_upstream::{drm_connector_property_set_ioctl, drm_mode_getconnector},
     drm_crtc_upstream::{drm_mode_getcrtc, drm_mode_setcrtc},
     drm_device_types::DrmDevice,
-    drm_dumb_buffers_upstream::{
-        drm_mode_create_dumb_ioctl, drm_mode_destroy_dumb_ioctl, drm_mode_mmap_dumb_ioctl,
-    },
     drm_encoder_upstream::drm_mode_getencoder,
     drm_file_types::DrmFile,
     drm_framebuffer_upstream::{
@@ -246,9 +243,9 @@ const REQUESTS: &[Request] = &[
         DRM_MASTER,
     ),
     registered(DRM_IOCTL_MODE_DIRTYFB, drm_mode_dirtyfb_ioctl, DRM_MASTER),
-    registered(DRM_IOCTL_MODE_CREATE_DUMB, drm_mode_create_dumb_ioctl, 0),
-    registered(DRM_IOCTL_MODE_MAP_DUMB, drm_mode_mmap_dumb_ioctl, 0),
-    registered(DRM_IOCTL_MODE_DESTROY_DUMB, drm_mode_destroy_dumb_ioctl, 0),
+    request(DRM_IOCTL_MODE_CREATE_DUMB, Handler::Gem, 0),
+    request(DRM_IOCTL_MODE_MAP_DUMB, Handler::Gem, 0),
+    request(DRM_IOCTL_MODE_DESTROY_DUMB, Handler::Gem, 0),
     registered(
         DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
         drm_mode_obj_get_properties_ioctl,
