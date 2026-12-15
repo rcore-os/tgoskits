@@ -276,6 +276,7 @@ impl Owner {
                     .stop_lifecycle_devices()
                     .map_err(|error| AxVmError::device("stop prepared devices", error))?;
             }
+            self.vm.resources.stage2_remap.retire_stopped_bars()?;
             self.state = VmStatus::Stopped;
             return Ok(());
         }
@@ -351,6 +352,7 @@ impl Owner {
         }
         self.retire_failed_memory_update()?;
         self.invalidate_root(self.vm.resources.nested_paging)?;
+        self.vm.resources.stage2_remap.retire_stopped_bars()?;
         self.run
             .as_ref()
             .expect("retire stopped memory")

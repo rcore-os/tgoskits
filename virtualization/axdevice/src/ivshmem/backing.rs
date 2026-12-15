@@ -12,19 +12,16 @@
 //! external MMU accesses to the mapped sections and follow the section protocol
 //! (write payload, publish state, ring the doorbell) instead.
 //!
-//! Nothing here returns the storage on `Drop`. A link may give its frames back
-//! only after the control side proved that every guest mapping, vCPU access and
-//! device transaction retired, which is the consuming [`SharedBarBacking::retire`]
-//! call; dropping the backing keeps the bytes instead of guessing.
+//! A completed link returns storage when its final borrower leaves. Every
+//! installed translation retains a plan through vCPU and TLB retirement.
+//! Unpublished storage is returned explicitly by the construction path.
 
 #[cfg(test)]
 use alloc::sync::Arc;
-#[cfg(test)]
-use core::sync::atomic::AtomicBool;
 use core::{
     mem::{align_of, size_of},
     ops::Range,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use ax_sync::RawSpinLock;
@@ -42,7 +39,8 @@ use super::{
 /// protocol contract (write data, publish state, then ring the doorbell), not
 /// an implementation detail of this lock.
 pub struct SharedBarBacking {
-    grant: SharedMemoryGrant,
+    grant: Option<SharedMemoryGrant>,
+    ended: AtomicBool,
     /// Serializes hypervisor-side multi-byte accesses. Guest accesses are
     /// outside this lock and follow the section/protocol ownership rules.
     lock: RawSpinLock<()>,
@@ -53,6 +51,23 @@ pub struct SharedBarBacking {
 // so no Rust reference into the shared bytes is ever formed here. Exact ranges
 // are accessed through raw volatile pointers and naturally aligned atomics, and
 // teardown revokes the direct mappings before the storage is retired.
+
+impl Drop for SharedBarBacking {
+    fn drop(&mut self) {
+        if !self.ended.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(grant) = self.grant.take() {
+            // SAFETY: link admission is closed. Every VM retains a strong
+            // plan reference from before installation until all vCPUs leave
+            // and the root is invalidated. Host accesses also borrow an Arc.
+            // This transport never publishes DMA attachments.
+            if let Err(error) = unsafe { grant.retire() } {
+                warn!("could not retire closed shared BAR: {error}");
+            }
+        }
+    }
+}
 
 impl SharedBarBacking {
     /// Takes over `request` bytes from `provider` as one link's shared BAR2.
@@ -71,14 +86,28 @@ impl SharedBarBacking {
     ) -> Result<Self, IvshmemError> {
         let owner = provider.acquire(request)?;
         Ok(Self {
-            grant: SharedMemoryGrant::new(owner, request)?,
+            grant: Some(SharedMemoryGrant::new(owner, request)?),
+            ended: AtomicBool::new(false),
             lock: RawSpinLock::new(()),
         })
     }
 
+    const fn grant(&self) -> &SharedMemoryGrant {
+        self.grant
+            .as_ref()
+            .expect("only retirement takes the grant")
+    }
+
+    /// Called outside the link lock after the final reservation and endpoint
+    /// have both left. Outstanding plans still hold the backing itself.
+    pub(super) fn end_link(&self) {
+        self.zero();
+        self.ended.store(true, Ordering::Release);
+    }
+
     /// Returns the host-physical base of the backing.
     pub const fn hpa_base(&self) -> u64 {
-        self.grant.hpa_base()
+        self.grant().hpa_base()
     }
 
     /// Returns the cache attributes the backing really carries.
@@ -86,7 +115,7 @@ impl SharedBarBacking {
     /// Stage-2 plans and the PCI transport capability publish this value, so a
     /// peer never maps bytes with attributes the storage does not have.
     pub const fn memory_type(&self) -> SharedMemoryType {
-        self.grant.memory_type()
+        self.grant().memory_type()
     }
 
     /// Returns the kernel-visible base of the retained storage.
@@ -94,7 +123,7 @@ impl SharedBarBacking {
     /// Only bounded raw accesses may use it: the bytes are shared with guests
     /// and devices, so no Rust reference or slice may describe them.
     pub(crate) fn cpu_virtual_base(&self) -> *mut u8 {
-        self.grant.cpu_virtual_base()
+        self.grant().cpu_virtual_base()
     }
 
     /// Consumes the backing and gives its storage back to the provider.
@@ -111,9 +140,9 @@ impl SharedBarBacking {
     /// access through one, every affected TLB entry is invalidated, and every
     /// device attachment is dropped with no address of the run programmed
     /// anywhere.
-    pub unsafe fn retire(self) -> Result<(), IvshmemError> {
+    pub unsafe fn retire(mut self) -> Result<(), IvshmemError> {
         // SAFETY: the caller passed the retirement proof through this call.
-        unsafe { self.grant.retire() }
+        unsafe { self.grant.take().expect("live grant").retire() }
     }
 
     /// Clears every byte of the backing through the permanent virtual view.
@@ -192,7 +221,7 @@ impl SharedBarBacking {
 
     /// Returns the backing size in bytes.
     pub const fn size(&self) -> u64 {
-        self.grant.size()
+        self.grant().size()
     }
 
     /// Reads `width` bytes at `offset` as one little-endian value.

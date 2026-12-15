@@ -22,7 +22,7 @@ pub struct IvshmemDirectPlan {
     bar2_gpa: u64,
     mappings: Vec<DirectMapping>,
     /// Retains the mapped host allocation until this plan is revoked/dropped.
-    _backing: Arc<SharedBarBacking>,
+    backing: Arc<SharedBarBacking>,
 }
 
 impl IvshmemDirectPlan {
@@ -111,8 +111,13 @@ impl IvshmemDirectPlan {
         Ok(Self {
             bar2_gpa,
             mappings,
-            _backing: backing,
+            backing,
         })
+    }
+
+    /// Whether relocation preserves the same physical allocation.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.backing, &other.backing)
     }
 
     /// Returns the resolved BAR2 GPA the plan was built from.

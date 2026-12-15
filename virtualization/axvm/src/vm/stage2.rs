@@ -9,7 +9,7 @@
 //! No device callback runs under either lock. Fault diagnosis sees only the
 //! final registry, and never the intermediate entries of a relocation.
 
-use std::{collections::BTreeMap, string::ToString, sync::Arc};
+use std::{collections::BTreeMap, mem::ManuallyDrop, string::ToString, sync::Arc};
 
 use ax_std::os::arceos::sync::RawSpinLock;
 use axaddrspace::{AddrSpace, LinearMapping};
@@ -25,6 +25,10 @@ type GuestSpace = AddrSpace<crate::arch::current::ArchNestedPageTable>;
 #[derive(Default)]
 struct Registry {
     frozen: bool,
+    // A PTE removal does not retire cached translations. Retain one pin per
+    // endpoint across every relocation, even if an update rolls back. Losing
+    // the VM without a successful retirement must not release those pages.
+    pins: BTreeMap<DeviceNodeId, ManuallyDrop<Arc<IvshmemDirectPlan>>>,
     plans: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
     /// A failed rollback leaves translation state uncertain. Keep the new
     /// backing too and reject further edits until the entire root is cleared.
@@ -75,13 +79,32 @@ impl AxStage2Remap {
         })
     }
 
+    /// Complete device stop after every vCPU returned and all roots were
+    /// invalidated, or after a preparation that never started a vCPU.
+    pub(crate) fn retire_stopped_bars(&self) -> AxVmResult {
+        let pins = {
+            let mut registry = self.committed.lock_irqsave();
+            if registry.frozen || !registry.plans.is_empty() || registry.quarantined.is_some() {
+                return Err(AxVmError::invalid_state(
+                    "retire shared BARs",
+                    "stage-2 mappings remain",
+                ));
+            }
+            core::mem::take(&mut registry.pins)
+        };
+        for pin in pins.into_values() {
+            drop(ManuallyDrop::into_inner(pin));
+        }
+        Ok(())
+    }
+
     /// Reset after device stop, taking locks in the same order as relocation.
     /// Retire the old backing only after the root has been cleared and both
     /// locks have been released, including on failure to restore RAM.
     pub(super) fn reset(&self, leases: &[crate::guest_memory::MappingLease]) -> AxVmResult {
         let _retired;
         let mut registry = self.committed.lock_irqsave();
-        if registry.frozen {
+        if registry.frozen || !registry.pins.is_empty() {
             return Err(AxVmError::invalid_state(
                 "clear translation root",
                 "BAR registry frozen",
@@ -172,9 +195,9 @@ impl Stage2Remap for AxStage2Remap {
                 detail: "stage-2 rollback requires a root reset".into(),
             });
         }
-        let old = registry.plans.get(owner);
+        let old = registry.plans.get(owner).cloned();
         let sections = plan.as_ref().map_or(&[][..], |p| p.mappings());
-        if old.map_or(&[][..], |p| p.mappings()) == sections {
+        if old.as_ref().map_or(&[][..], |p| p.mappings()) == sections {
             return Ok(());
         }
         for (other, current) in &registry.plans {
@@ -190,6 +213,20 @@ impl Stage2Remap for AxStage2Remap {
                     resource: format!("shared BAR owned by {other}"),
                     operation: "replace shared BAR",
                 });
+            }
+        }
+        if let Some(next) = &plan {
+            if let Some(pin) = registry.pins.get(owner) {
+                if !pin.shares_storage(next) {
+                    return Err(DeviceError::InvalidState {
+                        operation: "replace shared BAR",
+                        detail: "backing changed before translation retirement".into(),
+                    });
+                }
+            } else {
+                registry
+                    .pins
+                    .insert(owner.clone(), ManuallyDrop::new(next.clone()));
             }
         }
         let mut space = self.address_space.lock_irqsave();

@@ -1060,7 +1060,7 @@ impl IvshmemLink {
         };
         self.prune_if_idle();
         if let Some(backing) = ended {
-            backing.zero();
+            backing.end_link();
         }
         if let Some((sinks, epoch)) = epoch_change {
             self.notify_epoch_change(sinks, peer, epoch);
@@ -1245,7 +1245,7 @@ impl IvshmemLink {
         };
         self.prune_if_idle();
         if let Some(backing) = ended {
-            backing.zero();
+            backing.end_link();
         }
         if let Some((sinks, epoch)) = epoch_change {
             self.notify_epoch_change(sinks, peer, epoch);
@@ -1353,10 +1353,8 @@ impl IvshmemLink {
     /// the backing is detached for zeroing outside the lifecycle lock, the
     /// peer table resets for the next lifecycle, and the generation advances.
     ///
-    /// The detached backing is never released here. Its frames may still be
-    /// reachable through a guest stage-2 mapping that the control side has not
-    /// observed to be retired, so the storage stays with its owner until the
-    /// control side retires it with that evidence.
+    /// After detachment, final release waits for the VM's translation pins
+    /// and any outstanding host accessors to leave.
     fn maybe_deactivate(
         &self,
         state: &mut LinkState,
