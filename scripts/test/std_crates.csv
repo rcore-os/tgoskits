@@ -64,7 +64,6 @@ arm-gic-driver
 loongarch-intc-driver
 x86-apic-driver
 ax-cpumask
-ax-graphics
 ax-posix-api
 ax-cgroup
 kdrm-core

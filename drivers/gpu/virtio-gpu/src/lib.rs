@@ -20,10 +20,9 @@
 //! descriptor consumption evidence. Image lifetime and display transactions
 //! are the responsibility of the display owner.
 //!
-//! Transport access and the control virtqueue use the `virtio-drivers` surface
-//! ([`virtio_drivers::Hal`], [`virtio_drivers::Transport`],
-//! [`virtio_drivers::queue::VirtQueue`]). The cursor split ring validates
-//! the entire 32-bit used descriptor ID before reclaiming command memory.
+//! The transport uses `virtio-drivers`. Both queues and all control
+//! payloads are allocated through the device's coherent DMA capability.
+//! The split rings validate the full 32-bit used ID before recycling a slot.
 //!
 //! # Two faces, one device
 //!
@@ -68,6 +67,8 @@ mod error;
 pub mod render;
 #[cfg(all(feature = "render", test))]
 mod render_test;
+#[cfg(test)]
+mod test_dma;
 mod wire;
 
 pub use ctrl::ControlToken;

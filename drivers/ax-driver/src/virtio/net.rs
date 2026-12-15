@@ -14,6 +14,7 @@ use core::{
 };
 
 use ax_sync::RawSpinLock;
+use ax_virtio_queue::{Buffer, SplitRing};
 use dma_api::{ContiguousBox, DeviceDma, DmaAddr, DmaDirection};
 use rd_net::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
@@ -29,11 +30,7 @@ use virtio_drivers::{
 };
 
 use super::map_virtio_error;
-use crate::{
-    binding_info_from_fdt,
-    net::PlatformDeviceNet,
-    virtio::ring::{Buffer, SplitRing},
-};
+use crate::{binding_info_from_fdt, net::PlatformDeviceNet};
 
 /// Receive queue index of a virtio-net device.
 const RX_QUEUE: u16 = 0;
@@ -312,8 +309,14 @@ impl<T: Transport> VirtioNet<T> {
         let tx_regions = SplitRing::<QUEUE_SIZE>::allocate(&mut transport, TX_QUEUE, dma)?;
         let rx_inflight = Inflight::new();
         let tx_inflight = Inflight::new();
-        let rx = SplitRing::<QUEUE_SIZE>::program(&mut transport, RX_QUEUE, rx_regions);
-        let tx = SplitRing::<QUEUE_SIZE>::program(&mut transport, TX_QUEUE, tx_regions);
+        // SAFETY: both rings were allocated for this transport. The owner
+        // retains them until confirmed reset once DRIVER_OK is published.
+        let (rx, tx) = unsafe {
+            (
+                SplitRing::program(&mut transport, rx_regions),
+                SplitRing::program(&mut transport, tx_regions),
+            )
+        };
         // `DRIVER_OK` stays clear: the device may not consume a descriptor before the
         // runtime has registered the IRQ endpoints, admitted the packet pools and
         // pinned the owner, and that happens after this probe returns. The owner

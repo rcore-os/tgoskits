@@ -12,6 +12,7 @@ categories = ["hardware-support", "no-std"]
 [dependencies]
 bitflags.workspace = true
 dma-api.workspace = true
+ax-virtio-queue.workspace = true
 rdif-display = { workspace = true, optional = true }
 rdif-base = { workspace = true, optional = true }
 rdif-image = { workspace = true, optional = true }

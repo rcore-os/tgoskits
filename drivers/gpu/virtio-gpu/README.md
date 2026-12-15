@@ -8,12 +8,11 @@ This crate carries only the virtio-gpu control protocol that the current display
 fuller GPU driver; this crate also provides an optional independent cursor queue. Transactional
 display exposes cursor planes only for a backend with proven cursor completion semantics.
 
-Transport access, the control queue and DMA allocation use the published `virtio-drivers = 0.13.0`
-surface (`Hal`, `Transport`, `VirtQueue`, the config-space macros and `Error`). Cursor commands use
-a separate split ring with one read-only descriptor each. The base protocol has no dependency on
-`rdif-display`; the optional `render` feature adds
-managed VirtIO resources and the native display transaction implementation. Neither mode depends
-on `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI.
+传输层沿用 `virtio-drivers` 的 `Transport`。控制队列与块设备、网卡共用
+`ax-virtio-queue`，三者都从各自设备的 `DeviceDma` 分配队列内存。同步命令占用固定的
+发送页和接收页。异步命令的请求、响应、间接描述符共用一个预分配槽，大载荷单独分配。
+设备归还描述符后才能复用该槽，超时后必须等复位确认。光标命令使用独立的一页队列。
+`render` 功能增加原生显示事务和资源管理，协议层不依赖操作系统或 Linux DRM 接口。
 
 Response handling is strict. Every control response first has its reported length checked against the
 receive buffer: an oversized response returns `ResponseTooLarge`, a response too short for its type

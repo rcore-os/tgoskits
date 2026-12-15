@@ -482,6 +482,7 @@ dependencies = [
  "ax-cpu",
  "ax-driver",
  "ax-fs-ng",
+ "ax-graphics",
  "ax-hal",
  "ax-ipi",
  "ax-memory-addr",
@@ -947,6 +948,7 @@ dependencies = [
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-sync",
+ "ax-virtio-queue",
  "axklib",
  "bitflags 2.13.2",
  "cqhci-host",
@@ -962,7 +964,6 @@ dependencies = [
  "intel-hda",
  "irq-framework",
  "log",
- "mbarrier",
  "mmio-api",
  "motorcomm-yt6801",
  "nvme-driver",
@@ -1413,6 +1414,15 @@ dependencies = [
  "paste",
  "thiserror 2.0.21",
  "tp-lexer",
+]
+
+[[package]]
+name = "ax-virtio-queue"
+version = "0.1.0"
+dependencies = [
+ "dma-api",
+ "mbarrier",
+ "virtio-drivers",
 ]
 
 [[package]]
@@ -9549,6 +9559,7 @@ dependencies = [
 name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
+ "ax-virtio-queue",
  "bitflags 2.13.2",
  "dma-api",
  "log",

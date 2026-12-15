@@ -20,10 +20,6 @@ pub mod net;
 #[cfg(feature = "virtio-socket")]
 pub mod vsock;
 
-/// Split virtqueue rings that own the DMA allocations the device reaches.
-#[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
-mod ring;
-
 pub const MMIO_DEVICE_NAME: &str = "virtio-mmio";
 
 #[cfg(any(

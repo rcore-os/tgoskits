@@ -13,7 +13,7 @@ use core::{
 };
 
 use dma_api::{DmaAccessPool, DmaMapping};
-use virtio_drivers::{Hal, transport::Transport};
+use virtio_drivers::transport::Transport;
 
 use super::{
     Backing, BlobDescriptor, BufferDescriptor, BufferHandle, BusIdentity, ContextHandle,
@@ -55,10 +55,7 @@ struct OutputSnapshot {
     size: Option<(u32, u32)>,
 }
 
-fn read_output<H: Hal, T: Transport>(
-    raw: &mut VirtIoGpu<H, T>,
-    index: u32,
-) -> Result<OutputSnapshot, Error> {
+fn read_output<T: Transport>(raw: &mut VirtIoGpu<T>, index: u32) -> Result<OutputSnapshot, Error> {
     let current = raw.output_info(index)?;
     let width = current.rect.width;
     let height = current.rect.height;
@@ -92,8 +89,8 @@ fn new_token() -> Result<NonZeroU64, GpuError> {
 /// The adapter is independent of any OS allocator or lock. The caller supplies
 /// device-domain DMA backing and serializes mutable access. The transport and
 /// backing remain owned until the device confirms detach/unref or is reset.
-pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
-    raw: VirtIoGpu<H, T>,
+pub struct VirtIoGpuDevice<T: Transport> {
+    raw: VirtIoGpu<T>,
     identity: GpuIdentity,
     next_resource: u32,
     next_context: u32,
@@ -109,13 +106,7 @@ pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
     teardowns: Vec<teardown::Teardown>,
 }
 
-// SAFETY: all protocol and resource operations require &mut self, so moving
-// this owner between CPUs cannot introduce concurrent transport or DMA access.
-// The independently shared IRQ endpoint never borrows fields of this object;
-// its transport bridge must serialize raw transport access separately.
-unsafe impl<H: Hal, T: Transport + Send> Send for VirtIoGpuDevice<H, T> {}
-
-impl<H: Hal, T: Transport> Drop for VirtIoGpuDevice<H, T> {
+impl<T: Transport> Drop for VirtIoGpuDevice<T> {
     fn drop(&mut self) {
         if self.display_dma.records().len() != 0 {
             // Preserve the raw owner's blocking-reset contract on drop.
@@ -126,10 +117,10 @@ impl<H: Hal, T: Transport> Drop for VirtIoGpuDevice<H, T> {
     }
 }
 
-impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
+impl<T: Transport> VirtIoGpuDevice<T> {
     /// Uses the transport's DMA capability for all display imports and uploads.
     pub fn new(
-        mut raw: VirtIoGpu<H, T>,
+        mut raw: VirtIoGpu<T>,
         mut identity: GpuIdentity,
         irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     ) -> Result<Self, Error> {

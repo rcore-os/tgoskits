@@ -104,7 +104,7 @@ nvme-direct-dma = [
 ]
 debug-backtrace = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
 debug-panic-path = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
-display-basic = ["ax-std", "ax-driver/virtio-gpu", "ax-std/display"]
+display-basic = ["ax-std", "dep:ax-graphics", "ax-driver/virtio-gpu", "ax-std/display"]
 eventfd-epoll = ["ax-std", "ax-std/fd", "dep:libc"]
 exception-breakpoint = ["ax-std"]
 lockdep-baseline = ["ax-std", "dep:axfs-ng-vfs", "ax-std/alloc"]
@@ -129,6 +129,7 @@ ax-runtime = { workspace = true, optional = true }
 ax-task = { workspace = true, optional = true }
 ax-cpu = { workspace = true, optional = true }
 ax-driver = { workspace = true, optional = true }
+ax-graphics = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }
 ax-hal = { workspace = true, optional = true }

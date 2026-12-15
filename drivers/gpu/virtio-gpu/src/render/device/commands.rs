@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::num::NonZeroU64;
 
-use virtio_drivers::{Hal, transport::Transport};
+use virtio_drivers::transport::Transport;
 
 use super::{Resource, ResourceKind, VirtIoGpuDevice, map_error, scanout_format};
 use crate::{
@@ -16,13 +16,13 @@ use crate::{
     },
 };
 
-impl<H: Hal + 'static, T: Transport + Send + 'static> DriverGeneric for VirtIoGpuDevice<H, T> {
+impl<T: Transport + Send + 'static> DriverGeneric for VirtIoGpuDevice<T> {
     fn name(&self) -> &str {
         &self.identity.device_name
     }
 }
 
-impl<H: Hal + 'static, T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<H, T> {
+impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     fn identity(&self) -> GpuIdentity {
         self.identity.clone()
     }
@@ -233,7 +233,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> RenderDevice for VirtIoGpu
     }
 }
 
-impl<H: Hal, T: Transport> VirtGpuRender for VirtIoGpuDevice<H, T> {
+impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     fn command_resource_id(&self, resource: BufferHandle) -> Result<u32, GpuError> {
         self.resource_id(resource)
     }
@@ -607,7 +607,7 @@ impl<H: Hal, T: Transport> VirtGpuRender for VirtIoGpuDevice<H, T> {
     }
 }
 
-impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
+impl<T: Transport> VirtIoGpuDevice<T> {
     fn transfer_command(&self, transfer: Transfer3d) -> Result<crate::Transfer3d, GpuError> {
         let ctx_id = self.context_id(transfer.context)?;
         let resource_id = self.resource_id(transfer.resource)?;

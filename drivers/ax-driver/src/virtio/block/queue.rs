@@ -1,16 +1,15 @@
 //! Single-request policy of the virtio-blk split virtqueue.
 //!
 //! The rings, their validated geometry and every device-visible access come from
-//! the shared split ring in [`crate::virtio::ring`]. This module adds the policy
+//! the shared split ring in [`ax_virtio_queue`]. This module adds the policy
 //! one virtio-blk controller needs: one request in flight at a time, the legacy
 //! block contract that ignores the reported used length, and protocol faults that
 //! never retire a request.
 
+pub(super) use ax_virtio_queue::Buffer;
+use ax_virtio_queue::SplitRing;
 use dma_api::DeviceDma;
 use virtio_drivers::{Error as VirtIoError, transport::Transport};
-
-pub(super) use crate::virtio::ring::Buffer;
-use crate::virtio::ring::SplitRing;
 
 /// Descriptors, available-ring slots and used-ring slots of this queue.
 pub(super) const QUEUE_SIZE: usize = 16;
@@ -43,7 +42,9 @@ impl SplitQueue {
         dma: &DeviceDma,
     ) -> Result<Self, VirtIoError> {
         Ok(Self {
-            ring: SplitRing::new(transport, index, dma)?,
+            // SAFETY: the block owner retains the queue and its DMA binding
+            // until a complete reset, including on failed initialization.
+            ring: unsafe { SplitRing::new(transport, index, dma)? },
         })
     }
 
@@ -146,15 +147,15 @@ mod tests {
     use alloc::vec::Vec;
     use core::ptr;
 
+    use ax_virtio_queue::{
+        AVAIL_IDX, AVAIL_RING, DESC_ADDR, DESC_F_NEXT, DESC_F_WRITE, DESC_FLAGS, DESC_LEN,
+        DESCRIPTOR_SIZE, LEGACY_PAGE_SIZE, USED_ELEMENT_LEN, USED_IDX, USED_RING,
+    };
     use dma_api::{ContiguousBox, DmaDirection};
 
     use super::{
         super::test_support::{FakeTransport, non_coherent_dma, test_dma, zero_window_dma},
         *,
-    };
-    use crate::virtio::ring::{
-        AVAIL_IDX, AVAIL_RING, DESC_ADDR, DESC_F_NEXT, DESC_F_WRITE, DESC_FLAGS, DESC_LEN,
-        DESCRIPTOR_SIZE, LEGACY_PAGE_SIZE, USED_ELEMENT_LEN, USED_IDX, USED_RING,
     };
 
     /// Bytes the device may write into the two-descriptor test chain.
@@ -439,8 +440,9 @@ mod tests {
         let dma = test_dma();
         let mut transport = FakeTransport::new(false);
         transport.max_queue_size = DEEP_QUEUE as u32;
-        let mut ring =
-            SplitRing::<DEEP_QUEUE>::new(&mut transport, 0, &dma).expect("rings are allocated");
+        // SAFETY: the synchronous test transport only accesses this live ring.
+        let mut ring = unsafe { SplitRing::<DEEP_QUEUE>::new(&mut transport, 0, &dma) }
+            .expect("rings are allocated");
         assert_eq!(ring.available_desc(), DEEP_QUEUE);
 
         let mut in_flight: Vec<(u16, ContiguousBox<[u8; DEEP_BUFFER]>)> = Vec::new();
@@ -574,8 +576,9 @@ mod tests {
         // the guard has to live in the ring.
         let dma = test_dma();
         let mut transport = FakeTransport::new(false);
-        let mut ring =
-            SplitRing::<QUEUE_SIZE>::new(&mut transport, 0, &dma).expect("rings are allocated");
+        // SAFETY: the synchronous test transport only accesses this live ring.
+        let mut ring = unsafe { SplitRing::<QUEUE_SIZE>::new(&mut transport, 0, &dma) }
+            .expect("rings are allocated");
         let header = dma
             .contiguous_box_zero::<[u8; 16]>(DmaDirection::ToDevice)
             .expect("header backing");

@@ -21,7 +21,7 @@ use rdif_display::{
     },
 };
 use rdif_image::FourCc;
-use virtio_drivers::{Hal, transport::Transport};
+use virtio_drivers::transport::Transport;
 
 use super::{OutputSnapshot, Resource, ResourceKind, VirtIoGpuDevice, new_token};
 use crate::{
@@ -315,7 +315,7 @@ impl Engine {
     }
 }
 
-impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
+impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
     /// Binds cursor retirement semantics to this owner before transactional
     /// display is selected. Without this binding the cursor plane is omitted.
     ///
@@ -438,7 +438,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
     }
 }
 
-impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<H, T> {
+impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
     fn topology(&self) -> &DisplayTopology {
         static EMPTY: DisplayTopology = DisplayTopology {
             outputs: Vec::new(),
@@ -700,10 +700,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
     }
 }
 
-fn drain_cursor<H: Hal, T: Transport>(
-    jobs: &mut [Pending],
-    raw: &mut VirtIoGpu<H, T>,
-) -> Result<(), Error> {
+fn drain_cursor<T: Transport>(jobs: &mut [Pending], raw: &mut VirtIoGpu<T>) -> Result<(), Error> {
     while let Some(completed) = raw.cursor_reclaim()? {
         let consumed = jobs
             .iter_mut()
@@ -721,11 +718,11 @@ fn drain_cursor<H: Hal, T: Transport>(
 }
 
 /// Advances one operation by at most one hardware submission per service pass.
-fn advance<H: Hal, T: Transport>(
+fn advance<T: Transport>(
     job: &mut Pending,
     resources: &BTreeMap<u64, Resource>,
     pool: &mut DmaAccessPool,
-    raw: &mut VirtIoGpu<H, T>,
+    raw: &mut VirtIoGpu<T>,
 ) -> Result<bool, Error> {
     let ready = match job.waiting {
         Some(Waiting::Control(token)) => raw.take_display_result(token)?.is_some(),

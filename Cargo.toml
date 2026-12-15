@@ -70,6 +70,7 @@ members = [
     "components/percpu/percpu_macros",
 
     "drivers/ax-driver",
+    "drivers/virtio-queue",
     "drivers/blk/*",
     "drivers/examples/*",
     "drivers/firmware/*",
@@ -175,6 +176,7 @@ linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }
 drm-kapi = { version = "0.1", path = "components/drm-kapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
+ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "fs/ax-block" }
 ax-fs-ng = { version = "0.11", path = "fs/ax-fs-ng" }

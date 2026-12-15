@@ -12,7 +12,7 @@ use rdif_display::transaction::{
     OperationId, Submission, SubmitError,
 };
 use rdif_image::{FourCc, ImageFormat, ImageLayout, Modifier, RowPadding, Size};
-use virtio_drivers::{Hal, transport::Transport};
+use virtio_drivers::transport::Transport;
 
 use super::{
     DISPLAY_TIMEOUT_NS, Engine, Image, ImageSource, Resource, ResourceKind, VirtIoGpu,
@@ -62,7 +62,7 @@ impl ImageJob {
     }
 }
 
-impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
+impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
     /// Allocates zeroed CPU-writable storage mapped for primary 2D uploads.
     ///
     /// Use the mapping with this owner's transactional display controller.
@@ -390,9 +390,9 @@ pub(super) fn resource_image(
 }
 
 impl Engine {
-    pub(super) fn service_images<H: Hal, T: Transport>(
+    pub(super) fn service_images<T: Transport>(
         &mut self,
-        raw: &mut VirtIoGpu<H, T>,
+        raw: &mut VirtIoGpu<T>,
         resources: &mut BTreeMap<u64, Resource>,
         sink: &mut dyn DisplayEventSink,
     ) -> Result<(), Error> {
@@ -428,9 +428,9 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn fail_images<H: Hal, T: Transport>(
+    pub(super) fn fail_images<T: Transport>(
         &mut self,
-        raw: &mut VirtIoGpu<H, T>,
+        raw: &mut VirtIoGpu<T>,
         sink: &mut dyn DisplayEventSink,
     ) {
         for job in self.image_jobs.drain(..) {
@@ -485,17 +485,14 @@ impl UploadLease {
     }
 }
 
-impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
+impl<T: Transport> VirtIoGpuDevice<T> {
     pub(in crate::render::device) fn retire_display_dma_after_reset(&mut self) {
         self.display_dma.close();
         retire_stopped_pool(&self.raw, &mut self.display_dma);
     }
 }
 
-pub(super) fn retire_stopped_pool<H: Hal, T: Transport>(
-    raw: &VirtIoGpu<H, T>,
-    pool: &mut DmaAccessPool,
-) {
+pub(super) fn retire_stopped_pool<T: Transport>(raw: &VirtIoGpu<T>, pool: &mut DmaAccessPool) {
     if !raw.is_reset() {
         return;
     }

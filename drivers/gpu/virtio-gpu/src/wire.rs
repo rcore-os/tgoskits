@@ -68,9 +68,8 @@ bitflags! {
 
 /// Feature set this driver is willing to negotiate.
 ///
-/// `VIRTIO_F_ACCESS_PLATFORM` is deliberately absent: the published
-/// `virtio-drivers` 0.13.0 `Hal` and virtqueue API carry no platform-access
-/// parameter, so the driver must not accept a feature it cannot honour.
+/// The render backing contract currently requires guest physical addresses.
+/// Reject ACCESS_PLATFORM before binding the device and publishing queues.
 /// `EDID` is absent too, because this driver never issues `GET_EDID`.
 pub(crate) const SUPPORTED_FEATURES: Features = Features::RING_EVENT_IDX
     .union(Features::RING_INDIRECT_DESC)

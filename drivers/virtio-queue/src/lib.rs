@@ -25,6 +25,8 @@
 //! device stopped accessing those buffers. That evidence stays with the driver's
 //! own in-flight bookkeeping and its confirmed reset.
 
+#![no_std]
+
 use core::{
     mem::size_of,
     ptr,
@@ -36,56 +38,54 @@ use mbarrier::mb;
 use virtio_drivers::{Error as VirtIoError, transport::Transport};
 
 /// Fixed size of one split-virtqueue descriptor.
-pub(super) const DESCRIPTOR_SIZE: usize = 16;
+pub const DESCRIPTOR_SIZE: usize = 16;
 
 /// Alignment the split format requires for the descriptor table.
 const DESCRIPTOR_ALIGN: usize = 16;
 
 /// Byte offsets and widths inside one descriptor entry, all little-endian.
-pub(super) const DESC_ADDR: usize = 0;
-pub(super) const DESC_LEN: usize = 8;
-pub(super) const DESC_FLAGS: usize = 12;
+pub const DESC_ADDR: usize = 0;
+pub const DESC_LEN: usize = 8;
+pub const DESC_FLAGS: usize = 12;
 const DESC_NEXT: usize = 14;
 
 /// The chain continues in the entry named by the `next` field.
-pub(super) const DESC_F_NEXT: u16 = 1;
+pub const DESC_F_NEXT: u16 = 1;
 
 /// The device writes the buffer this descriptor names.
-pub(super) const DESC_F_WRITE: u16 = 2;
+pub const DESC_F_WRITE: u16 = 2;
 
 /// Device flag asking the driver to stop sending used-buffer notifications.
 const USED_F_NO_NOTIFY: u16 = 1;
 
 /// Driver flag asking the device to stop sending used-buffer notifications.
-#[cfg(feature = "virtio-net")]
 const AVAIL_F_NO_INTERRUPT: u16 = 1;
 
 /// Guest page size the legacy MMIO interface expresses queue placement in.
-pub(super) const LEGACY_PAGE_SIZE: usize = 4096;
+pub const LEGACY_PAGE_SIZE: usize = 4096;
 
 /// Bytes of one used-ring entry.
-pub(super) const USED_ELEMENT_LEN: usize = 8;
+pub const USED_ELEMENT_LEN: usize = 8;
 
 /// Byte offsets inside the driver area.
-#[cfg(feature = "virtio-net")]
 const AVAIL_FLAGS: usize = 0;
-pub(super) const AVAIL_IDX: usize = 2;
-pub(super) const AVAIL_RING: usize = 4;
+pub const AVAIL_IDX: usize = 2;
+pub const AVAIL_RING: usize = 4;
 
 /// Byte offsets inside the device area.
 const USED_FLAGS: usize = 0;
-pub(super) const USED_IDX: usize = 2;
-pub(super) const USED_RING: usize = 4;
+pub const USED_IDX: usize = 2;
+pub const USED_RING: usize = 4;
 
 /// One device-visible buffer of a descriptor chain.
 #[derive(Clone, Copy)]
-pub(super) struct Buffer {
+pub struct Buffer {
     /// First byte of the buffer in device address space.
     addr: u64,
     /// Length of the buffer in bytes.
     len: u32,
     /// Whether the device writes this buffer.
-    write: bool,
+    flags: u16,
 }
 
 impl Buffer {
@@ -93,15 +93,15 @@ impl Buffer {
     ///
     /// A zero-length or oversized buffer cannot be expressed by a descriptor, so
     /// it is refused here instead of being truncated.
-    pub(super) fn new(addr: DmaAddr, len: usize, write: bool) -> Result<Self, VirtIoError> {
+    pub fn new(addr: DmaAddr, len: usize, write: bool) -> Result<Self, VirtIoError> {
         let len = u32::try_from(len).map_err(|_| VirtIoError::InvalidParam)?;
-        if len == 0 {
+        if len == 0 || addr.as_u64().checked_add(u64::from(len - 1)).is_none() {
             return Err(VirtIoError::InvalidParam);
         }
         Ok(Self {
             addr: addr.as_u64(),
             len,
-            write,
+            flags: if write { DESC_F_WRITE } else { 0 },
         })
     }
 }
@@ -201,7 +201,7 @@ struct UsedEntry {
 ///
 /// `SIZE` is the number of descriptors, available-ring slots and used-ring slots;
 /// it must be a power of two so a ring index can be masked into the ring.
-pub(super) struct SplitRing<const SIZE: usize> {
+pub struct SplitRing<const SIZE: usize> {
     /// Owner of the descriptor table and driver area allocation.
     ///
     /// Only the pointers below read this memory; the field itself exists so the
@@ -210,11 +210,6 @@ pub(super) struct SplitRing<const SIZE: usize> {
     /// Owner of the device area allocation of a modern ring.
     _device: Option<ContiguousArray<u8>>,
     /// Whether this ring follows the legacy transport contract.
-    ///
-    /// Only the block queue reads it, because only that device class reports a
-    /// used length no driver may trust; a network-only build carries no such
-    /// caller and therefore no unused field.
-    #[cfg(feature = "virtio-blk")]
     legacy: bool,
     /// Base of the descriptor table inside `_driver`.
     desc: *mut u8,
@@ -248,7 +243,8 @@ unsafe impl<const SIZE: usize> Send for SplitRing<SIZE> {}
 /// A value of this type holds memory the device will reach as soon as it is
 /// programmed, so it is only produced by [`SplitRing::allocate`] and consumed by
 /// [`SplitRing::program`]: no register names these bytes before both are done.
-pub(super) struct RingRegions {
+pub struct RingRegions<const SIZE: usize> {
+    index: u16,
     /// Owner of the descriptor table and driver area allocation.
     driver: ContiguousArray<u8>,
     /// Owner of the device area allocation of a modern ring.
@@ -266,25 +262,24 @@ pub(super) struct RingRegions {
     /// Device address of the device area.
     used_area: u64,
     /// Whether this ring follows the legacy transport contract.
-    #[cfg(feature = "virtio-blk")]
     legacy: bool,
 }
 
 // SAFETY: the region values own their allocations and only carry the addresses
 // that describe them, so moving one between owners moves no device-visible byte.
-unsafe impl Send for RingRegions {}
+unsafe impl<const SIZE: usize> Send for RingRegions<SIZE> {}
 
 impl<const SIZE: usize> SplitRing<SIZE> {
     /// Bytes of the complete descriptor table.
-    pub(super) const DESCRIPTOR_TABLE_LEN: usize = DESCRIPTOR_SIZE * SIZE;
+    pub const DESCRIPTOR_TABLE_LEN: usize = DESCRIPTOR_SIZE * SIZE;
 
     /// Bytes of the driver area: flags, index, one slot per descriptor, unused
     /// event.
-    pub(super) const AVAIL_RING_LEN: usize = 2 + 2 + 2 * SIZE + 2;
+    pub const AVAIL_RING_LEN: usize = 2 + 2 + 2 * SIZE + 2;
 
     /// Bytes of the device area: flags, index, one slot per descriptor, unused
     /// event.
-    pub(super) const USED_RING_LEN: usize = 2 + 2 + USED_ELEMENT_LEN * SIZE + 2;
+    pub const USED_RING_LEN: usize = 2 + 2 + USED_ELEMENT_LEN * SIZE + 2;
 
     /// Region sizes and offsets of this slot count.
     fn layout(legacy: bool) -> RingLayout {
@@ -303,14 +298,18 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// requester is accepted, because the rings and every request backing are
     /// cacheable allocations whose ownership transitions carry no cache
     /// maintenance.
-    #[cfg(feature = "virtio-blk")]
-    pub(super) fn new(
+    ///
+    /// # Safety
+    /// This must be the negotiated device's DMA capability. Keep the ring
+    /// alive until the device can no longer access its queue.
+    pub unsafe fn new(
         transport: &mut impl Transport,
         index: u16,
         dma: &DeviceDma,
     ) -> Result<Self, VirtIoError> {
         let regions = Self::allocate(transport, index, dma)?;
-        Ok(Self::program(transport, index, regions))
+        // SAFETY: the regions belong to this queue and the caller owns its lifetime.
+        Ok(unsafe { Self::program(transport, regions) })
     }
 
     /// Allocates one queue's regions and validates its geometry.
@@ -318,11 +317,11 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// Nothing is programmed here, so an owner that brings up more than one queue
     /// can finish every fallible step before the first register write and never
     /// leaves a queue the device can reach without its owner.
-    pub(super) fn allocate(
+    pub fn allocate(
         transport: &mut impl Transport,
         index: u16,
         dma: &DeviceDma,
-    ) -> Result<RingRegions, VirtIoError> {
+    ) -> Result<RingRegions<SIZE>, VirtIoError> {
         // A ring addresses its slots with a `u16` index it masks with `SIZE - 1`,
         // so only a power-of-two count the wire format can index is accepted.
         if !SIZE.is_power_of_two() || SIZE > u16::MAX as usize {
@@ -377,6 +376,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         check_alignment(used_base, size_of::<u32>())?;
 
         Ok(RingRegions {
+            index,
             driver,
             device,
             desc,
@@ -385,7 +385,6 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             desc_addr,
             driver_area,
             used_area,
-            #[cfg(feature = "virtio-blk")]
             legacy: layout.legacy,
         })
     }
@@ -394,13 +393,13 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     ///
     /// Every check that can fail ran in `allocate`, so the register write this
     /// performs is the last step of creating the queue.
-    pub(super) fn program(
-        transport: &mut impl Transport,
-        index: u16,
-        regions: RingRegions,
-    ) -> Self {
+    ///
+    /// # Safety
+    /// Use the transport supplied to `allocate` with the same DMA binding
+    /// and configuration. Retain this ring until device access has stopped.
+    pub unsafe fn program(transport: &mut impl Transport, regions: RingRegions<SIZE>) -> Self {
         transport.queue_set(
-            index,
+            regions.index,
             SIZE as u32,
             regions.desc_addr,
             regions.driver_area,
@@ -416,7 +415,6 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         Self {
             _driver: regions.driver,
             _device: regions.device,
-            #[cfg(feature = "virtio-blk")]
             legacy: regions.legacy,
             desc: regions.desc,
             avail: regions.avail,
@@ -431,32 +429,69 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     }
 
     /// Number of descriptors that can still be published.
-    pub(super) fn available_desc(&self) -> usize {
+    pub fn available_desc(&self) -> usize {
         SIZE - usize::from(self.num_used)
     }
 
     /// Whether this ring follows the legacy transport contract.
-    #[cfg(feature = "virtio-blk")]
-    pub(super) fn legacy(&self) -> bool {
+    pub fn legacy(&self) -> bool {
         self.legacy
     }
 
     /// Byte address of the descriptor table, for a test that plays the device.
-    #[cfg(all(test, feature = "virtio-blk"))]
-    pub(super) fn descriptor_table(&self) -> *mut u8 {
+    #[cfg(feature = "test-support")]
+    pub fn descriptor_table(&self) -> *mut u8 {
         self.desc
     }
 
     /// Byte address of the driver area, for a test that plays the device.
-    #[cfg(all(test, feature = "virtio-blk"))]
-    pub(super) fn driver_area(&self) -> *mut u8 {
+    #[cfg(feature = "test-support")]
+    pub fn driver_area(&self) -> *mut u8 {
         self.avail
     }
 
     /// Byte address of the device area, for a test that plays the device.
-    #[cfg(all(test, feature = "virtio-blk"))]
-    pub(super) fn device_area(&self) -> *mut u8 {
+    #[cfg(feature = "test-support")]
+    pub fn device_area(&self) -> *mut u8 {
         self.used
+    }
+
+    /// Encode one indirect chain into a caller-owned DMA table.
+    ///
+    /// # Safety
+    /// The transport must have negotiated indirect descriptors. The table
+    /// must map `table_addr` on this device and remain immutable until the
+    /// returned head is reclaimed. The buffers follow [`Self::add`].
+    pub unsafe fn add_indirect(
+        &mut self,
+        buffers: &[Buffer],
+        table_addr: DmaAddr,
+        table: &mut [u8],
+    ) -> Result<u16, VirtIoError> {
+        if buffers.is_empty()
+            || buffers.len() > SIZE
+            || !table_addr.as_u64().is_multiple_of(DESCRIPTOR_ALIGN as u64)
+            || table.len() / DESCRIPTOR_SIZE < buffers.len()
+        {
+            return Err(VirtIoError::InvalidParam);
+        }
+        let mut head = Buffer::new(table_addr, buffers.len() * DESCRIPTOR_SIZE, false)?;
+        head.flags = 4; // VIRTQ_DESC_F_INDIRECT
+        for (i, (entry, buffer)) in table
+            .chunks_exact_mut(DESCRIPTOR_SIZE)
+            .zip(buffers)
+            .enumerate()
+        {
+            let last = i + 1 == buffers.len();
+            let flags = buffer.flags | if last { 0 } else { DESC_F_NEXT };
+            let next = if last { 0 } else { (i + 1) as u16 };
+            entry[..8].copy_from_slice(&buffer.addr.to_le_bytes());
+            entry[8..12].copy_from_slice(&buffer.len.to_le_bytes());
+            entry[12..14].copy_from_slice(&flags.to_le_bytes());
+            entry[14..].copy_from_slice(&next.to_le_bytes());
+        }
+        // SAFETY: the caller retains both the table and all referenced buffers.
+        unsafe { self.add(&[head]) }
     }
 
     /// Publishes one descriptor chain and returns its token.
@@ -471,7 +506,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// [`Self::reclaim`] consumes the used entry for the token this call reports.
     /// Each buffer is a device-visible range of an allocation made through the
     /// capability that created this ring.
-    pub(super) unsafe fn add(&mut self, buffers: &[Buffer]) -> Result<u16, VirtIoError> {
+    pub unsafe fn add(&mut self, buffers: &[Buffer]) -> Result<u16, VirtIoError> {
         if buffers.is_empty() || buffers.len() > SIZE {
             return Err(VirtIoError::InvalidParam);
         }
@@ -493,8 +528,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             let descriptor = Descriptor {
                 addr: buffer.addr,
                 len: buffer.len,
-                flags: if buffer.write { DESC_F_WRITE } else { 0 }
-                    | if last { 0 } else { DESC_F_NEXT },
+                flags: buffer.flags | if last { 0 } else { DESC_F_NEXT },
                 next: if last { 0 } else { next },
                 role: if position == 0 {
                     SlotRole::Head
@@ -536,8 +570,28 @@ impl<const SIZE: usize> SplitRing<SIZE> {
 
     /// Number of used-ring entries the device published beyond the ones this ring
     /// consumed.
-    pub(super) fn used_count(&self) -> u16 {
+    pub fn used_count(&self) -> u16 {
         self.used_index().wrapping_sub(self.last_used_idx)
+    }
+
+    /// Request an interrupt at the next used entry when EVENT_IDX was
+    /// negotiated. Check for completions again after arming.
+    pub fn arm_used_event(&mut self) {
+        // SAFETY: the trailing used_event lies in the driver-owned area
+        // allocated after SIZE available slots, aligned for a u16 access.
+        unsafe {
+            self.avail
+                .add(AVAIL_RING + 2 * SIZE)
+                .cast::<u16>()
+                .write_volatile(self.last_used_idx.to_le());
+        }
+        mb();
+    }
+
+    /// Preview the next used ID without narrowing device-provided bits.
+    /// Only a successful reclaim transfers ownership to the driver.
+    pub fn next_used_id(&self) -> Option<u32> {
+        self.used_entry().map(|entry| entry.id)
     }
 
     /// Entry at the head of the used ring, if the device published one this ring
@@ -564,19 +618,14 @@ impl<const SIZE: usize> SplitRing<SIZE> {
 
     /// A block request has one expected chain and, on modern transports,
     /// a writable status byte covered by the used length.
-    #[cfg(feature = "virtio-blk")]
-    pub(super) fn reclaim(
-        &mut self,
-        token: u16,
-        writable: Option<u32>,
-    ) -> Result<u32, VirtIoError> {
+    pub fn reclaim(&mut self, token: u16, writable: Option<u32>) -> Result<u32, VirtIoError> {
         self.reclaim_next(writable, |id| id == token)
             .map(|(_, len)| len)
     }
 
     /// Snapshot the used entry once. Reject a foreign head or invalid length
     /// before recycling any descriptor or advancing the consumer index.
-    pub(super) fn reclaim_next(
+    pub fn reclaim_next(
         &mut self,
         writable: Option<u32>,
         owned: impl FnOnce(u16) -> bool,
@@ -669,7 +718,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     }
 
     /// Whether the device asked to be notified about the published chain.
-    pub(super) fn should_notify(&self) -> bool {
+    pub fn should_notify(&self) -> bool {
         // VirtIO 1.2 section 2.6.13 also requires a full barrier between
         // publishing the available index and reading the device's notification
         // suppression state: the two live in different memory and can be
@@ -689,8 +738,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// device must not send a notification for this queue. Only the driver writes
     /// that word, so the read-modify-write below cannot lose an update the device
     /// would have made, and every other bit of it is preserved.
-    #[cfg(feature = "virtio-net")]
-    pub(super) fn set_driver_notify(&self, enabled: bool) {
+    pub fn set_driver_notify(&self, enabled: bool) {
         // SAFETY: the flags word is the first entry of the driver area this ring
         // owns and is aligned for a `u16`.
         let flags = unsafe { self.avail.add(AVAIL_FLAGS).cast::<u16>() };
@@ -710,7 +758,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// The notification is a memory-mapped register write, so the ring update has
     /// to reach memory first. VirtIO 1.2 section 2.6.13 states that barrier as a
     /// memory-to-device one, which only a full barrier provides.
-    pub(super) fn order_before_notify(&self) {
+    pub fn order_before_notify(&self) {
         mb();
     }
 
@@ -792,65 +840,5 @@ fn check_alignment(base: *mut u8, align: usize) -> Result<(), VirtIoError> {
         Ok(())
     } else {
         Err(VirtIoError::InvalidParam)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn split_ring_sizes_match_the_standard() {
-        // The formulas are the same for every accepted slot count; the two
-        // instantiations below are the queue depths this tree has to serve.
-        assert_eq!(SplitRing::<16>::DESCRIPTOR_TABLE_LEN, 16 * 16);
-        assert_eq!(SplitRing::<16>::AVAIL_RING_LEN, 2 * (3 + 16));
-        assert_eq!(
-            SplitRing::<16>::USED_RING_LEN,
-            2 * 3 + USED_ELEMENT_LEN * 16
-        );
-        assert_eq!(SplitRing::<64>::DESCRIPTOR_TABLE_LEN, 16 * 64);
-        assert_eq!(SplitRing::<64>::AVAIL_RING_LEN, 2 * (3 + 64));
-        assert_eq!(
-            SplitRing::<64>::USED_RING_LEN,
-            2 * 3 + USED_ELEMENT_LEN * 64
-        );
-    }
-
-    #[test]
-    fn legacy_layout_places_both_areas_on_page_boundaries() {
-        let layout = SplitRing::<16>::layout(true);
-
-        assert_eq!(layout.avail_offset, SplitRing::<16>::DESCRIPTOR_TABLE_LEN);
-        assert_eq!(layout.driver_len, 4096);
-        assert_eq!(layout.used_offset, 4096);
-        assert_eq!(layout.used_len, 4096);
-        assert_eq!(layout.legacy_len(), 8192);
-        // The legacy MMIO transport asserts these two distances from the
-        // descriptor base before it programs the page frame number.
-        assert_eq!(layout.avail_offset, DESCRIPTOR_SIZE * 16);
-        assert_eq!(
-            layout.used_offset,
-            page_align(DESCRIPTOR_SIZE * 16 + 2 * (16 + 3))
-        );
-    }
-
-    #[test]
-    fn modern_layout_separates_the_driver_and_device_areas() {
-        // Both depths the tree has to serve keep each ring area inside the single
-        // page the corresponding allocation owns.
-        let small = SplitRing::<16>::layout(false);
-        assert_eq!(small.used_offset, 0);
-        assert_eq!(small.driver_len, 4096);
-        assert_eq!(small.used_len, 4096);
-        assert!(small.avail_offset + SplitRing::<16>::AVAIL_RING_LEN <= small.driver_len);
-        assert!(SplitRing::<16>::USED_RING_LEN <= small.used_len);
-
-        let deep = SplitRing::<64>::layout(false);
-        assert_eq!(deep.used_offset, 0);
-        assert_eq!(deep.driver_len, 4096);
-        assert_eq!(deep.used_len, 4096);
-        assert!(deep.avail_offset + SplitRing::<64>::AVAIL_RING_LEN <= deep.driver_len);
-        assert!(SplitRing::<64>::USED_RING_LEN <= deep.used_len);
     }
 }

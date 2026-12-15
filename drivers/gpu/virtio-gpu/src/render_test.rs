@@ -12,11 +12,9 @@ extern crate std;
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
-    alloc::Layout,
     mem::size_of,
     num::NonZeroUsize,
     ops::Range,
-    ptr::NonNull,
     sync::atomic::{AtomicU16, AtomicU64, Ordering},
 };
 use std::sync::Mutex;
@@ -24,7 +22,7 @@ use std::sync::Mutex;
 use rdif_display::transaction::{DisplayError, Submission};
 use rdif_image::{FourCc, ImageFormat, ImageLayout, PlaneLayout, Size};
 use virtio_drivers::{
-    BufferDirection, Hal, PAGE_SIZE, PhysAddr, Result as VirtIoResult,
+    PAGE_SIZE, PhysAddr, Result as VirtIoResult,
     transport::{DeviceStatus, DeviceType, InterruptStatus, Transport},
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -58,102 +56,7 @@ fn ticking_clock() -> u64 {
     NOW.fetch_add(1_000_000_000, Ordering::Relaxed)
 }
 
-struct TestHal;
-
-// SAFETY: page allocations are exclusive and page aligned. Device addresses
-// are identity-mapped pointers in this single-threaded host protocol test.
-unsafe impl Hal for TestHal {
-    fn dma_alloc(pages: usize, _direction: BufferDirection) -> (PhysAddr, NonNull<u8>) {
-        let layout = Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).unwrap();
-        // SAFETY: layout has nonzero size and valid alignment.
-        let pointer = unsafe { alloc::alloc::alloc_zeroed(layout) };
-        let pointer = NonNull::new(pointer).unwrap();
-        (pointer.as_ptr() as PhysAddr, pointer)
-    }
-
-    unsafe fn dma_dealloc(_paddr: PhysAddr, vaddr: NonNull<u8>, pages: usize) -> i32 {
-        let layout = Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).unwrap();
-        // SAFETY: this is the allocation and exact layout from dma_alloc.
-        unsafe { alloc::alloc::dealloc(vaddr.as_ptr(), layout) };
-        0
-    }
-
-    unsafe fn mmio_phys_to_virt(paddr: PhysAddr, _size: usize) -> NonNull<u8> {
-        NonNull::new(paddr as *mut u8).unwrap()
-    }
-
-    unsafe fn share(buffer: NonNull<[u8]>, _direction: BufferDirection) -> PhysAddr {
-        buffer.as_ptr() as *mut u8 as PhysAddr
-    }
-
-    unsafe fn unshare(_paddr: PhysAddr, _buffer: NonNull<[u8]>, _direction: BufferDirection) {}
-}
-
-fn test_dma() -> Result<dma_api::DeviceDma, crate::Error> {
-    Ok(dma_api::DeviceDma::new(
-        dma_api::DmaDeviceInfo::new(
-            DmaDomainId::Direct,
-            dma_api::DmaCoherency::Coherent,
-            dma_api::DmaConstraints::new(u64::MAX),
-        ),
-        &TestHal,
-    ))
-}
-
-impl dma_api::DmaOp for TestHal {
-    fn page_size(&self) -> usize {
-        PAGE_SIZE
-    }
-
-    unsafe fn alloc_contiguous(
-        &self,
-        _: dma_api::DmaConstraints,
-        layout: Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
-        // SAFETY: DMA allocations have a nonzero layout. The test host reads
-        // the same address as the driver until dealloc_contiguous.
-        unsafe {
-            let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout))?;
-            Some(dma_api::DmaAllocHandle::new(
-                ptr,
-                ptr,
-                (ptr.as_ptr() as u64).into(),
-                layout,
-            ))
-        }
-    }
-
-    unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
-        // SAFETY: this is the original allocation, released after queue reset.
-        unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) }
-    }
-
-    unsafe fn alloc_coherent(
-        &self,
-        _: dma_api::DmaConstraints,
-        _: Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
-        unreachable!("test host is coherent")
-    }
-
-    unsafe fn dealloc_coherent(&self, _: dma_api::DmaAllocHandle) -> Result<(), dma_api::DmaError> {
-        unreachable!("test host is coherent")
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        _: dma_api::DmaConstraints,
-        _: NonNull<u8>,
-        _: NonZeroUsize,
-        _: dma_api::DmaDirection,
-    ) -> Result<dma_api::DmaMapHandle, dma_api::DmaError> {
-        Err(dma_api::DmaError::MappingFailed)
-    }
-
-    unsafe fn unmap_streaming(&self, _: dma_api::DmaMapHandle) {
-        unreachable!()
-    }
-}
+use crate::test_dma::test_dma;
 
 struct TestBacking {
     bytes: Box<[u8]>,
@@ -433,15 +336,11 @@ impl Transport for TestTransport {
     }
 }
 
-fn make_device(
-    host: &Arc<Mutex<Host>>,
-    clock: fn() -> u64,
-) -> VirtIoGpuDevice<TestHal, TestTransport> {
-    let raw = VirtIoGpu::<TestHal, _>::new(TestTransport(Arc::clone(host)), clock, false, test_dma)
-        .unwrap();
+fn make_device(host: &Arc<Mutex<Host>>, clock: fn() -> u64) -> VirtIoGpuDevice<TestTransport> {
+    let raw = VirtIoGpu::<_>::new(TestTransport(Arc::clone(host)), clock, false, test_dma).unwrap();
     VirtIoGpuDevice::new(
         raw,
-        VirtIoGpuDevice::<TestHal, TestTransport>::virtual_identity(),
+        VirtIoGpuDevice::<TestTransport>::virtual_identity(),
         None,
     )
     .unwrap()
@@ -465,7 +364,7 @@ fn resource_3d(format: u32) -> Resource3d {
 #[test]
 fn normal_drop_confirms_reset_before_releasing_queue() {
     let host = Arc::new(Mutex::new(Host::default()));
-    let raw = VirtIoGpu::<TestHal, _>::new(
+    let raw = VirtIoGpu::<_>::new(
         TestTransport(Arc::clone(&host)),
         frozen_clock,
         false,
@@ -488,7 +387,7 @@ fn sync_response_with_wrong_fence_resets_the_device() {
         strip_sync_fence: true,
         ..Host::default()
     }));
-    let raw = VirtIoGpu::<TestHal, _>::new(
+    let raw = VirtIoGpu::<_>::new(
         TestTransport(Arc::clone(&host)),
         frozen_clock,
         false,
@@ -496,9 +395,9 @@ fn sync_response_with_wrong_fence_resets_the_device() {
     )
     .unwrap();
     // The first output read issues the stripped-fence `GET_DISPLAY_INFO`.
-    let result = VirtIoGpuDevice::<TestHal, TestTransport>::new(
+    let result = VirtIoGpuDevice::<TestTransport>::new(
         raw,
-        VirtIoGpuDevice::<TestHal, TestTransport>::virtual_identity(),
+        VirtIoGpuDevice::<TestTransport>::virtual_identity(),
         None,
     );
     assert!(
@@ -824,8 +723,7 @@ fn cursor_moves_reuse_the_ring_without_control_traffic() {
         ..Host::default()
     }));
     let mut gpu =
-        VirtIoGpu::<TestHal, _>::new(TestTransport(host.clone()), frozen_clock, true, test_dma)
-            .unwrap();
+        VirtIoGpu::<_>::new(TestTransport(host.clone()), frozen_clock, true, test_dma).unwrap();
     let ring = host.lock().unwrap().cursor;
     let mut previous = None;
     for index in 0..32u16 {

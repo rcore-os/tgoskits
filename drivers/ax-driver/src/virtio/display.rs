@@ -28,28 +28,23 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use crate::{
     BindingInfo,
     display::{GraphicsOwner, PlatformDeviceGraphics},
-    virtio::VirtIoHalImpl,
 };
 #[cfg(feature = "pci")]
 use crate::{PciIrqRequirement, binding_info_from_pci};
 
-struct VirtioGraphics<H: virtio_drivers::Hal, T: Transport> {
+struct VirtioGraphics<T: Transport> {
     // Drop the interrupt mask owner before tearing down the transport.
     intx: Option<crate::pci::VirtioPciIntxControl>,
-    device: VirtIoGpuDevice<H, T>,
+    device: VirtIoGpuDevice<T>,
 }
 
-impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> rdrive::DriverGeneric
-    for VirtioGraphics<H, T>
-{
+impl<T: Transport + Send + 'static> rdrive::DriverGeneric for VirtioGraphics<T> {
     fn name(&self) -> &str {
         rdrive::DriverGeneric::name(&self.device)
     }
 }
 
-impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOwner
-    for VirtioGraphics<H, T>
-{
+impl<T: Transport + Send + 'static> GraphicsOwner for VirtioGraphics<T> {
     fn gpu(&mut self) -> Option<&mut dyn RenderDevice> {
         Some(&mut self.device)
     }
@@ -286,7 +281,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // IRQ acknowledges it once and defers drainage to the task owner.
     // Leave PCI INTx masked until the runtime installs its shared handler.
     // These checks establish transport availability, not backend semantics.
-    let mut raw = VirtIoGpu::<VirtIoHalImpl, _>::new(
+    let mut raw = VirtIoGpu::<_>::new(
         transport,
         axklib::time::monotonic_nanos,
         cursor.doorbell && info.irq().is_some(),
@@ -310,7 +305,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
             length: region.length,
         });
     }
-    let mut identity = VirtIoGpuDevice::<VirtIoHalImpl, SharedGpuTransport<T>>::virtual_identity();
+    let mut identity = VirtIoGpuDevice::<SharedGpuTransport<T>>::virtual_identity();
     identity.bus = bus;
     identity.modalias = Some("platform:virtio-gpu".to_string());
     let count = raw.output_count();

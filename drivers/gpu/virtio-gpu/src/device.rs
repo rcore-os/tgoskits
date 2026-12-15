@@ -1,10 +1,10 @@
 //! The virtio-gpu control device.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::{hint::spin_loop, mem::size_of};
 
 use virtio_drivers::{
-    Hal, PAGE_SIZE, read_config,
+    PAGE_SIZE, read_config,
     transport::{DeviceStatus, InterruptStatus, Transport},
     write_config,
 };
@@ -39,12 +39,6 @@ pub struct ResetUnconfirmed {
     /// Last transport status observed.
     pub status: DeviceStatus,
 }
-
-/// Receive buffer for control responses of blocking commands.
-const RECV_BUF_SIZE: usize = PAGE_SIZE;
-
-/// Transmit buffer for control requests of blocking commands.
-const SEND_BUF_SIZE: usize = PAGE_SIZE;
 
 /// A device shared-memory region backing mappable blob resources.
 ///
@@ -128,24 +122,12 @@ pub enum DisplayControl {
 /// semantics through [`ControlQueue::request_sync`]: they wait for the
 /// device's answer and can be freely mixed with async ones (the used ring is
 /// FIFO, so ordering is preserved end to end).
-pub struct VirtIoGpu<H: Hal, T: Transport> {
+pub struct VirtIoGpu<T: Transport> {
     transport: T,
     dma: dma_api::DeviceDma,
     /// Queue carrying control commands, with the async submission state.
-    pub(crate) ctrl: ControlQueue<H>,
+    pub(crate) ctrl: ControlQueue,
     cursor: Option<CursorQueue>,
-    /// Transmit buffer for control requests of blocking commands.
-    ///
-    /// Blocking requests are copied here before they are submitted: the
-    /// device-visible address is whatever [`Hal::share`] derives from it, and
-    /// a caller's request may live anywhere — including a task kernel stack
-    /// in a vmap'd region, which a linear-offset `virt_to_phys` translation
-    /// does not map correctly. Allocator-owned buffers always resolve
-    /// faithfully. (The async path does not need this: [`ControlQueue::enqueue`]
-    /// copies commands into its own heap arenas before adding them.)
-    queue_buf_send: Box<[u8]>,
-    /// Receive buffer for control responses of blocking commands.
-    queue_buf_recv: Box<[u8]>,
     /// Next per-device fence ID for the wire, shared by all control paths.
     next_wire_fence: u64,
     /// Driver-local completion tickets, issued only for accepted legacy async work.
@@ -168,7 +150,7 @@ pub struct VirtIoGpu<H: Hal, T: Transport> {
     hostmem: Option<HostMemRegion>,
 }
 
-impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
+impl<T: Transport> VirtIoGpu<T> {
     /// Initialises the device over `transport` and negotiates the feature set.
     ///
     /// `clock` must return monotonically increasing nanoseconds (for example
@@ -250,11 +232,10 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         } else {
             None
         };
-        let queue_buf_send = alloc::vec![0u8; SEND_BUF_SIZE].into_boxed_slice();
-        let queue_buf_recv = alloc::vec![0u8; RECV_BUF_SIZE].into_boxed_slice();
         let ctrl = ControlQueue::new(
             &mut transport,
             CONTROL_QUEUE,
+            &dma,
             negotiated.contains(Features::RING_INDIRECT_DESC),
             event_idx,
             clock,
@@ -270,8 +251,6 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             dma,
             ctrl,
             cursor,
-            queue_buf_send,
-            queue_buf_recv,
             next_wire_fence: 1,
             next_legacy_completion: 1,
             has_virgl,
@@ -1135,7 +1114,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     ) -> Result<Vec<u8>, Error> {
         self.require_virgl()?;
         let header_len = size_of::<CtrlHeader>();
-        let capacity = self.queue_buf_recv.len().saturating_sub(header_len);
+        let capacity = self.ctrl.sync_response().len().saturating_sub(header_len);
         if size as usize > capacity {
             return Err(Error::ResponseTooLarge);
         }
@@ -1151,7 +1130,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         // wrote so stale receive-buffer contents never leak into the blob.
         let start = header_len;
         let end = used_len.clamp(start, start + size as usize);
-        Ok(self.queue_buf_recv[start..end].to_vec())
+        Ok(self.ctrl.sync_response()[start..end].to_vec())
     }
 
     /// Creates a 3D rendering context.
@@ -1659,11 +1638,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         Rsp: FromBytes,
     {
         let (req_len, fence_id) = self.prepare_request(&req)?;
-        let used_len = match self.ctrl.request_sync(
-            &mut self.transport,
-            &[&self.queue_buf_send[..req_len]],
-            &mut [&mut self.queue_buf_recv],
-        ) {
+        let used_len = match self.ctrl.request_sync(&mut self.transport, req_len) {
             Ok(len) => len as usize,
             Err(_) => {
                 // Submission may have reached the device. Stop DMA before
@@ -1706,7 +1681,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         if self.reset_requested {
             return Err(Error::DeviceLost);
         }
-        let req_len = copy_request_into(&mut self.queue_buf_send, req)?;
+        let req_len = copy_request_into(self.ctrl.sync_request()?, req)?;
         if req_len < size_of::<CtrlHeader>() {
             return Err(Error::InvalidParam);
         }
@@ -1714,8 +1689,8 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         // Every synchronous operation reports synchronous completion. VirtIO
         // GPU may otherwise return a used response before host processing
         // ends.
-        self.queue_buf_send[4..8].copy_from_slice(&GPU_FLAG_FENCE.to_le_bytes());
-        self.queue_buf_send[8..16].copy_from_slice(&fence_id.to_le_bytes());
+        self.ctrl.sync_request()?[4..8].copy_from_slice(&GPU_FLAG_FENCE.to_le_bytes());
+        self.ctrl.sync_request()?[8..16].copy_from_slice(&fence_id.to_le_bytes());
         Ok((req_len, fence_id))
     }
 
@@ -1729,13 +1704,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     }
 
     fn check_fence_response(&self, used_len: usize, fence_id: u64) -> Result<CtrlHeader, Error> {
-        if used_len > self.queue_buf_recv.len() {
+        if used_len > self.ctrl.sync_response().len() {
             return Err(Error::ResponseTooLarge);
         }
         if used_len < size_of::<CtrlHeader>() {
             return Err(Error::InvalidResponse);
         }
-        let (header, _) = CtrlHeader::read_from_prefix(&self.queue_buf_recv[..used_len])
+        let (header, _) = CtrlHeader::read_from_prefix(&self.ctrl.sync_response()[..used_len])
             .map_err(|_| Error::InvalidResponse)?;
         header.check_fence(fence_id)?;
         Ok(header)
@@ -1749,13 +1724,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// larger or smaller value is rejected before any parsing, so stale bytes
     /// left over in the receive buffer are never interpreted as a response.
     fn parse_response<Rsp: FromBytes>(&self, used_len: usize) -> Result<Rsp, Error> {
-        if used_len > self.queue_buf_recv.len() {
+        if used_len > self.ctrl.sync_response().len() {
             return Err(Error::ResponseTooLarge);
         }
         if used_len < size_of::<Rsp>() {
             return Err(Error::InvalidResponse);
         }
-        let (response, _) = Rsp::read_from_prefix(&self.queue_buf_recv[..used_len])
+        let (response, _) = Rsp::read_from_prefix(&self.ctrl.sync_response()[..used_len])
             .map_err(|_| Error::InvalidResponse)?;
         Ok(response)
     }
@@ -1769,7 +1744,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     }
 }
 
-impl<H: Hal, T: Transport> Drop for VirtIoGpu<H, T> {
+impl<T: Transport> Drop for VirtIoGpu<T> {
     fn drop(&mut self) {
         // Confirm that the device stopped DMA before dropping queue memory
         // and any backing retained by the RDIF owner. The reset also
