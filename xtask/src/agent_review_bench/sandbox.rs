@@ -256,7 +256,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::tools::agent_review_bench::cases::{ExpectedFinding, Severity};
+    use crate::agent_review_bench::cases::{ExpectedFinding, Severity};
 
     #[test]
     fn creates_standalone_two_commit_repository_without_ground_truth() {

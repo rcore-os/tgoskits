@@ -268,7 +268,7 @@ class RunnerTrustTests(unittest.TestCase):
         self.assertIn("actions: write", mapping_block(job, "permissions", 4))
         self.assertLess(
             job.index("- name: Cancel older queued or running runs"),
-            job.index("- name: Checkout code"),
+            job.index("- name: Plan check matrices"),
         )
         self.assertNotIn("steps.route.outputs.should_run", cleanup)
 
@@ -344,22 +344,26 @@ class PlannerContractTests(unittest.TestCase):
 
     def test_event_base_selection_does_not_fetch_missing_history(self) -> None:
         script = workflow_step_script("Resolve incremental base revision")
-        fake_git = """
-git() {
-    echo "$*" >> "$GIT_CALLS"
-    case "$*" in
-        "rev-parse --verify HEAD^"|"rev-parse --verify HEAD~1"|"rev-parse HEAD~1")
-            [ -n "$PARENT" ] || return 1
-            echo "$PARENT"
-            ;;
-        "rev-parse HEAD") echo "checkout-head" ;;
-        *) return 1 ;;
-    esac
-}
+        fake_git = """#!/bin/sh
+echo "$*" >> "$GIT_CALLS"
+case "$*" in
+    "rev-parse --verify HEAD^"|"rev-parse --verify HEAD~1"|"rev-parse HEAD~1")
+        [ -n "$PARENT" ] || exit 1
+        echo "$PARENT"
+        ;;
+    "rev-parse HEAD") echo "checkout-head" ;;
+    *) exit 1 ;;
+esac
 """
         with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / "output"
-            git_calls = Path(temporary) / "git-calls"
+            temp_dir = Path(temporary)
+            bin_dir = temp_dir / "bin"
+            bin_dir.mkdir()
+            fake_git_bin = bin_dir / "git"
+            fake_git_bin.write_text(fake_git, encoding="utf-8")
+            fake_git_bin.chmod(0o755)
+            output = temp_dir / "output"
+            git_calls = temp_dir / "git-calls"
             for event, push_before, manual_base, parent, expected in (
                 ("pull_request", "", "", "", "pr-base"),
                 ("push", "push-before", "", "", "push-before"),
@@ -371,9 +375,11 @@ git() {
                     output.write_text("", encoding="utf-8")
                     git_calls.write_text("", encoding="utf-8")
                     subprocess.run(
-                        ["bash", "-c", fake_git + script],
+                        ["bash", "-c", script],
+                        cwd=WORKSPACE_ROOT,
                         env={
                             **os.environ,
+                            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                             "EVENT_NAME": event,
                             "GITHUB_OUTPUT": str(output),
                             "GIT_CALLS": str(git_calls),
@@ -1238,6 +1244,7 @@ def run_route(
         env = os.environ.copy()
         env.update(
             {
+                "CI_GATE_SLEEP_SECONDS": "0",
                 "EVENT_NAME": event_name,
                 "GITHUB_OUTPUT": str(output_file),
                 "GITHUB_REPOSITORY": "rcore-os/tgoskits",
@@ -1324,6 +1331,7 @@ def run_cancellation(
         env = os.environ.copy()
         env.update(
             {
+                "CI_GATE_SLEEP_SECONDS": "0",
                 "CURRENT_RUN_NUMBER": "200",
                 "EVENT_NAME": event_name,
                 "FAKE_CANCEL_RUNS": json.dumps(runs),
@@ -1400,10 +1408,13 @@ def workflow_step_script(step_name: str) -> str:
 def workflow_step_script_in(workflow: str, step_name: str) -> str:
     step = named_step_block(workflow, step_name)
     lines = step.splitlines()
-    run_index = next(
-        index for index, line in enumerate(lines) if line.strip() == "run: |"
-    )
-    return textwrap.dedent("\n".join(lines[run_index + 1 :]))
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped == "run: |":
+            return textwrap.dedent("\n".join(lines[index + 1 :]))
+        if stripped.startswith("run: "):
+            return stripped.removeprefix("run: ").strip()
+    raise KeyError(f"step `{step_name}` has no run script")
 
 
 def run_result_summary_step(
@@ -1442,6 +1453,7 @@ def run_result_summary_step(
 
 
 FAKE_GH = r'''#!/usr/bin/env python3
+import json
 import os
 import sys
 from pathlib import Path
@@ -1459,20 +1471,45 @@ if "actions/workflows/ci.yml/runs" in arguments:
         else 0
     ) + 1
     query_count_file.write_text(str(query_count), encoding="utf-8")
+    runs = []
     if query_count >= int(os.environ["FAKE_PUSH_RUNS_AFTER_QUERY"]):
-        print(os.environ["FAKE_PUSH_RUNS"])
+        for line in os.environ["FAKE_PUSH_RUNS"].splitlines():
+            if not line.strip():
+                continue
+            run_id, run_number, run_url = line.split("\t")
+            runs.append(
+                {
+                    "id": int(run_id),
+                    "run_number": int(run_number),
+                    "html_url": run_url,
+                    "event": "push",
+                    "head_sha": os.environ["HEAD_SHA"],
+                    "head_branch": os.environ["PR_HEAD_REF"],
+                    "conclusion": None,
+                }
+            )
+    print(json.dumps([{"workflow_runs": runs}]))
     sys.exit(int(os.environ["FAKE_RUN_QUERY_EXIT"]))
 if "/actions/runs/" in arguments and "/jobs" in arguments:
     run_id = arguments.split("/actions/runs/", maxsplit=1)[1].split("/", maxsplit=1)[0]
     active_run_ids = os.environ["FAKE_ACTIVE_MATRIX_RUN_IDS"].split(",")
+    jobs = []
     if run_id in active_run_ids or os.environ["FAKE_HAS_ACTIVE_MATRIX"] == "true":
-        print("501")
+        jobs.append({"id": 501, "name": "ArceOS / QEMU", "conclusion": "success"})
+    else:
+        jobs.append({"id": 500, "name": "Plan CI", "conclusion": "success"})
+    print(json.dumps([{"jobs": jobs}]))
     sys.exit(int(os.environ["FAKE_JOB_QUERY_EXIT"]))
 if "/actions/runs/" in arguments:
     run_id = arguments.split("/actions/runs/", maxsplit=1)[1].split()[0]
+    usable = os.environ["FAKE_PUSH_RUN_IS_USABLE"] == "true"
     print(
-        f'{os.environ["FAKE_PUSH_RUN_STATUS"]}\t'
-        f'{os.environ["FAKE_PUSH_RUN_IS_USABLE"]}'
+        json.dumps(
+            {
+                "status": os.environ["FAKE_PUSH_RUN_STATUS"],
+                "conclusion": None if usable else "cancelled",
+            }
+        )
     )
     if run_id in os.environ["FAKE_PUSH_RUN_QUERY_FAIL_IDS"].split(","):
         sys.exit(1)
@@ -1487,7 +1524,6 @@ FAKE_CANCEL_GH = r'''#!/usr/bin/env python3
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -1503,17 +1539,8 @@ if "actions/workflows/ci.yml/runs?status=" in arguments:
         for run in json.loads(os.environ["FAKE_CANCEL_RUNS"])
         if run["status"] == status
     ]
-    jq_index = sys.argv.index("--jq")
-    completed = subprocess.run(
-        ["jq", "-r", sys.argv[jq_index + 1]],
-        input=json.dumps({"workflow_runs": runs}),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    sys.stdout.write(completed.stdout)
-    sys.stderr.write(completed.stderr)
-    sys.exit(completed.returncode)
+    print(json.dumps([{"workflow_runs": runs}]))
+    sys.exit(0)
 
 cancel_match = re.search(r"actions/runs/(\d+)/(?:force-)?cancel", arguments)
 if cancel_match:
@@ -1521,7 +1548,7 @@ if cancel_match:
 
 run_match = re.search(r"actions/runs/(\d+)", arguments)
 if run_match:
-    print(os.environ["FAKE_RECHECK_STATUS"])
+    print(json.dumps({"status": os.environ["FAKE_RECHECK_STATUS"]}))
     sys.exit(0)
 
 print(f"unexpected gh invocation: {arguments}", file=sys.stderr)

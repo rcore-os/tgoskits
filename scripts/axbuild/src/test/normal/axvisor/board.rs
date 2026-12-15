@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::Context;
-use ostool::{board::RunBoardOptions, build::config::Cargo, run::uboot::UbootConfig};
+use ostool::run::uboot::UbootConfig;
 
 use super::{
     BoardTestGroup,
@@ -17,18 +17,11 @@ use super::{
 use crate::{
     axvisor::{ArgsTestBoard, ArgsTestUboot, Axvisor, build},
     context::{AxvisorCliArgs, ResolvedAxvisorRequest, SnapshotPersistence},
-    execution::{board as board_test, qemu as test_qemu},
+    execution::{
+        board::{self as board_test, PreparedBoardBuild, PreparedBoardBuildGroup},
+        qemu as test_qemu,
+    },
 };
-
-struct PreparedBoardBuild {
-    cargo: Cargo,
-    elf_path: PathBuf,
-}
-
-struct PreparedBoardBuildGroup {
-    cargo: Cargo,
-    result: Result<PreparedBoardBuild, String>,
-}
 
 impl Axvisor {
     pub(crate) async fn test_uboot(&mut self, args: ArgsTestUboot) -> anyhow::Result<()> {
@@ -348,11 +341,7 @@ impl Axvisor {
                             prepared.elf_path.clone(),
                             request.config_path().map(Path::to_path_buf),
                             board_config,
-                            RunBoardOptions {
-                                board_type: args.board_type.clone(),
-                                server: args.server.clone(),
-                                port: args.port,
-                            },
+                            args.endpoint.clone().into_run_options(),
                         )
                         .await
                         .with_context(|| {

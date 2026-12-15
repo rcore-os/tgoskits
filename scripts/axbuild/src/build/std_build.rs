@@ -64,17 +64,10 @@ impl StdCargoConfig {
 }
 
 pub(super) fn std_build_target_for(target: &str) -> anyhow::Result<StdBuildTarget> {
-    let (target_name, tool_prefix) = if target.starts_with("x86_64-") {
-        ("x86_64-unknown-linux-musl", "x86_64-linux-musl")
-    } else if target.starts_with("aarch64-") {
-        ("aarch64-unknown-linux-musl", "aarch64-linux-musl")
-    } else if target.starts_with("riscv64") {
-        ("riscv64gc-unknown-linux-musl", "riscv64-linux-musl")
-    } else if target.starts_with("loongarch64-") {
-        ("loongarch64-unknown-linux-musl", "loongarch64-linux-musl")
-    } else {
-        bail!("unsupported ArceOS std target triple `{target}`");
-    };
+    let spec = crate::context::arch_spec_for_target_prefix(target)
+        .ok_or_else(|| anyhow::anyhow!("unsupported ArceOS std target triple `{target}`"))?;
+    let target_name = spec.cross_compile.rust_musl_target;
+    let tool_prefix = spec.cross_compile.gnu_tool_prefix;
 
     let mut env = HashMap::new();
     env.insert(
@@ -93,15 +86,7 @@ pub(super) fn std_build_target_for(target: &str) -> anyhow::Result<StdBuildTarge
 
 /// Resolves explicit kernel standard-library targets for static checking.
 pub(crate) fn std_check_target_for(target: &str) -> Option<super::bare_build::CargoBuildTarget> {
-    if !matches!(
-        target,
-        "x86_64-unknown-linux-musl"
-            | "aarch64-unknown-linux-musl"
-            | "riscv64gc-unknown-linux-musl"
-            | "loongarch64-unknown-linux-musl"
-    ) {
-        return None;
-    }
+    crate::context::arch_spec_for_rust_musl_target(target)?;
     let mut resolved = std_build_target_for(target)
         .expect("the four workspace standard-library targets are supported");
     resolved

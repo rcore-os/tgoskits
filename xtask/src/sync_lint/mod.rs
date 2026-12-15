@@ -1,6 +1,7 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use anyhow::{Context, bail};
+use clap::Args;
 
 mod git;
 mod parser;
@@ -9,9 +10,21 @@ mod rules;
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn run_sync_lint_command(args: &crate::SyncLintArgs) -> anyhow::Result<()> {
-    let workspace_manifest = crate::context::workspace_manifest_path()?;
-    let metadata = crate::context::workspace_metadata_root_manifest(&workspace_manifest)
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyncLintArgs {
+    /// Run sync-lint only for Rust files changed since the git ref
+    #[arg(long, value_name = "REF")]
+    pub(crate) since: Option<String>,
+}
+
+pub(crate) fn run_sync_lint_command(args: &SyncLintArgs) -> anyhow::Result<()> {
+    let workspace_root = axbuild::context::workspace_root_path()?;
+    let workspace_manifest = workspace_root.join("Cargo.toml");
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .current_dir(&workspace_root)
+        .no_deps()
+        .manifest_path(&workspace_manifest)
+        .exec()
         .context("failed to load cargo metadata")?;
     let workspace_root = metadata.workspace_root.clone().into_std_path_buf();
     let packages = git::workspace_packages(&metadata);

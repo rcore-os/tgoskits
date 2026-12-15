@@ -3,7 +3,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
-use crate::axvisor::{ArgsTestBoard, ArgsTestQemu, Axvisor, test::discovery::CaseSource};
+use crate::{
+    BoardEndpointArgs,
+    axvisor::{ArgsTestBoard, ArgsTestQemu, Axvisor, test::discovery::CaseSource},
+};
 
 #[derive(Args)]
 pub struct ArgsApp {
@@ -52,12 +55,8 @@ pub struct ArgsAppBoard {
     /// Select a board configuration when an application provides several
     #[arg(long, value_name = "BOARD", value_delimiter = ',')]
     pub board: Vec<String>,
-    #[arg(short = 'b', long = "board-type")]
-    pub board_type: Option<String>,
-    #[arg(long)]
-    pub server: Option<String>,
-    #[arg(long)]
-    pub port: Option<u16>,
+    #[command(flatten)]
+    pub endpoint: BoardEndpointArgs,
 }
 
 #[derive(Args)]
@@ -115,9 +114,7 @@ impl Axvisor {
                         test_group: args.selection.group,
                         test_case: selectors,
                         board: args.board,
-                        board_type: args.board_type,
-                        server: args.server,
-                        port: args.port,
+                        endpoint: args.endpoint,
                         list: args.selection.list,
                     },
                     source,

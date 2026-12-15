@@ -8,7 +8,7 @@ use serde::Serialize;
 const CACHE_DIR_ENV: &str = "TGOS_OVMF_DIR";
 
 #[derive(Args, Clone, Debug)]
-pub(crate) struct OvmfArgs {
+pub struct OvmfArgs {
     /// OVMF architecture: x86_64, aarch64, riscv64, loongarch64, or ia32
     #[arg(long, value_parser = parse_arch)]
     pub(crate) arch: Arch,

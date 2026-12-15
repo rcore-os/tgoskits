@@ -57,13 +57,13 @@ const AXTEST_SUMMARY_GATE: &str = r"AXTEST_SUMMARY pass=[1-9][0-9]* fail=0(?-u:\
 const COVERAGE_IGNORED_SOURCE_REGEX: &str = r"[/\\](\.(cargo|rustup)|target)[/\\]";
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct ArgsKtest {
+pub struct ArgsKtest {
     #[command(subcommand)]
     pub(crate) command: Command,
 }
 
 #[derive(Subcommand, Debug, Clone)]
-pub(crate) enum Command {
+pub enum Command {
     /// Run a kernel axtest target in QEMU
     Qemu(ArgsKtestQemu),
     /// Run a kernel axtest target on a remote board
@@ -71,7 +71,7 @@ pub(crate) enum Command {
 }
 
 #[derive(Args, Debug, Clone, Default)]
-pub(crate) struct ArgsKtestQemu {
+pub struct ArgsKtestQemu {
     /// Test every workspace package with a direct axtest dependency
     #[arg(long, conflicts_with = "packages")]
     pub(crate) workspace: bool,
@@ -164,7 +164,7 @@ pub(crate) enum KtestCoverageOutFmt {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct ArgsKtestBoard {
+pub struct ArgsKtestBoard {
     /// Cargo package that owns the test target
     #[arg(short = 'p', long = "package", value_name = "PACKAGE")]
     pub(crate) package: String,

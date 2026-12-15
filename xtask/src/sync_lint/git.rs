@@ -53,7 +53,7 @@ pub(super) fn select_sync_lint_files(
         return Ok(SyncLintSelection::All { reason: None });
     };
 
-    let changed_paths = match crate::support::git::changed_paths_since(workspace_root, since) {
+    let changed_paths = match axbuild::context::changed_paths_since(workspace_root, since) {
         Ok(paths) => paths,
         Err(err) => {
             return Ok(SyncLintSelection::All {

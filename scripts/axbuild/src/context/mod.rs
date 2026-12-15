@@ -32,12 +32,12 @@ mod types;
 mod workspace;
 
 pub(crate) use arch::{
-    CrossCompileSpec, LinuxQemuSpec, arch_for_target_checked, arch_spec_for_target,
-    cross_compile_spec_for_arch_checked, default_rootfs_image_for_arch,
-    linux_qemu_spec_for_arch_checked, resolve_arceos_arch_and_target,
-    resolve_axvisor_arch_and_target, resolve_starry_arch_and_target,
-    starry_arch_for_target_checked, starry_target_for_arch_checked, supported_arches,
-    supported_targets, validate_supported_target,
+    CrossCompileSpec, LinuxQemuSpec, arch_for_target_checked, arch_spec_for_rust_musl_target,
+    arch_spec_for_target, arch_spec_for_target_prefix, cross_compile_spec_for_arch_checked,
+    default_rootfs_image_for_arch, linux_qemu_spec_for_arch_checked,
+    resolve_arceos_arch_and_target, resolve_axvisor_arch_and_target,
+    resolve_starry_arch_and_target, starry_arch_for_target_checked, starry_target_for_arch_checked,
+    supported_arches, supported_targets, validate_supported_target,
 };
 pub(crate) use resolve::snapshot_path_value;
 pub(crate) use snapshot::export_config_with_snapshot;
@@ -47,15 +47,17 @@ pub use types::{
     ArceosUbootSnapshot, AxvisorCliArgs, AxvisorCommandSnapshot, AxvisorQemuSnapshot,
     AxvisorUbootSnapshot, BuildCliArgs, DEFAULT_ARCEOS_ARCH, DEFAULT_ARCEOS_TARGET,
     DEFAULT_AXVISOR_ARCH, DEFAULT_AXVISOR_TARGET, DEFAULT_STARRY_ARCH, DEFAULT_STARRY_TARGET,
-    ResolvedAxvisorRequest, ResolvedBuildRequest, ResolvedStarryRequest, STARRY_KERNEL_PACKAGE,
-    STARRY_PACKAGE, STARRY_SNAPSHOT_FILE, StarryCliArgs, StarryCommandSnapshot, StarryQemuSnapshot,
-    StarryUbootSnapshot,
+    QemuSnapshot, ResolvedAxvisorRequest, ResolvedBuildRequest, ResolvedStarryRequest,
+    STARRY_KERNEL_PACKAGE, STARRY_PACKAGE, STARRY_SNAPSHOT_FILE, StarryCliArgs,
+    StarryCommandSnapshot, StarryQemuSnapshot, StarryUbootSnapshot, UbootSnapshot,
 };
+pub use workspace::workspace_root_path;
 pub(crate) use workspace::{
     WorkspaceContext, axbuild_tmp_dir, resolve_axbuild_artifact_path, workspace_manifest_path,
     workspace_metadata_root_manifest, workspace_metadata_root_manifest_with_deps,
-    workspace_root_path,
 };
+
+pub use crate::support::{git::changed_paths_since, process::retry_text_file_busy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapshotPersistence {

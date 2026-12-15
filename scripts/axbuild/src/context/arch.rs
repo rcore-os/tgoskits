@@ -147,6 +147,22 @@ pub(crate) fn arch_spec_for_target(target: &str) -> Option<&'static ArchSpec> {
     ARCH_SPECS.iter().find(|spec| spec.target == target)
 }
 
+pub(crate) fn arch_spec_for_rust_musl_target(target: &str) -> Option<&'static ArchSpec> {
+    ARCH_SPECS
+        .iter()
+        .find(|spec| spec.cross_compile.rust_musl_target == target)
+}
+
+pub(crate) fn arch_spec_for_target_prefix(target: &str) -> Option<&'static ArchSpec> {
+    ARCH_SPECS.iter().find(|spec| {
+        target.starts_with(spec.arch)
+            && matches!(
+                target.as_bytes().get(spec.arch.len()),
+                Some(b'-') | Some(b'g') | None
+            )
+    })
+}
+
 pub(crate) fn arch_for_target(target: &str) -> Option<&'static str> {
     arch_spec_for_target(target).map(|spec| spec.arch)
 }

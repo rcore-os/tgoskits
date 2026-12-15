@@ -76,14 +76,9 @@ fn board_suite_configurations(
         let target = if batch.image == Image::Freestanding {
             build.common.target.context("board target")?
         } else {
-            match batch.arch.as_str() {
-                "aarch64" => "aarch64-unknown-linux-musl",
-                "riscv64" => "riscv64gc-unknown-linux-musl",
-                "x86_64" => "x86_64-unknown-linux-musl",
-                "loongarch64" => "loongarch64-unknown-linux-musl",
-                _ => anyhow::bail!("unsupported board Clippy architecture"),
-            }
-            .to_owned()
+            crate::context::cross_compile_spec_for_arch_checked(&batch.arch)?
+                .rust_musl_target
+                .to_owned()
         };
         let mut env = catalog::build_env(&path, id, "all");
         let cpus = build.common.max_cpu_num.context("board CPU count")?;

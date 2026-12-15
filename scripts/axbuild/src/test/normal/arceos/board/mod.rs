@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Context;
-use ostool::{board::RunBoardOptions, build::config::Cargo};
+use ostool::build::config::Cargo;
 
 use super::{
     ARCEOS_AXTEST_GROUP, ARCEOS_TEST_SUITE_OS, ArgsTestBoard, types::ArceosBoardTestGroup,
@@ -325,11 +325,7 @@ impl ArceOS {
                         prepared.elf_path.clone(),
                         prepared.request.config_path().map(Path::to_path_buf),
                         board_config,
-                        RunBoardOptions {
-                            board_type: args.board_type.clone(),
-                            server: args.server.clone(),
-                            port: args.port,
-                        },
+                        args.endpoint.clone().into_run_options(),
                     )
                     .await
                     .with_context(|| {

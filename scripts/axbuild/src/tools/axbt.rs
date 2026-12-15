@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Args;
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AxbtArgs {
+pub struct AxbtArgs {
     /// Final ELF from which the target-side map is generated.
     #[arg(long)]
     elf: PathBuf,

@@ -95,6 +95,11 @@ jobs:
       axvisor_matrix: ${{ steps.matrix.outputs.axvisor_matrix }}
       axvisor_required: ${{ steps.matrix.outputs.axvisor_required }}
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
+
       - name: Route duplicate events
         id: route
         env:
@@ -103,119 +108,7 @@ jobs:
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
-        run: |
-          set -euo pipefail
-
-          should_run=true
-          if [ "$EVENT_NAME" = "pull_request" ] \
-            && [ "$HEAD_REPOSITORY" = "$GITHUB_REPOSITORY" ]; then
-            for ((attempt = 1; attempt <= 10; attempt++)); do
-              push_runs=""
-              if ! push_runs="$(
-                gh api \
-                  --method GET \
-                  --paginate \
-                  "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
-                  -f event=push \
-                  -f branch="$PR_HEAD_REF" \
-                  -f head_sha="$HEAD_SHA" \
-                  -f per_page=100 \
-                  --jq '.workflow_runs[] | select(
-                    .event == "push"
-                    and .head_sha == env.HEAD_SHA
-                    and .head_branch == env.PR_HEAD_REF
-                    and .conclusion != "cancelled"
-                  ) | [.id, .run_number, .html_url] | @tsv' 2>&1
-              )"; then
-                echo "::warning::Failed to query matching branch push runs: ${push_runs}"
-                break
-              fi
-
-              if [ -z "$push_runs" ]; then
-                # The pull_request record can become visible before its sibling push run.
-                if [ "$attempt" -lt 10 ]; then
-                  sleep 2
-                  continue
-                fi
-                break
-              fi
-
-              reusable_push_runs=""
-              route_query_failed=false
-              while IFS=$'\t' read -r run_id run_number run_url; do
-                if [ -z "$run_id" ]; then
-                  continue
-                fi
-                if ! push_run_state="$(
-                  gh api \
-                    --method GET \
-                    "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \
-                    --jq '[.status, (.conclusion != "cancelled")] | @tsv' 2>&1
-                )"; then
-                  echo "::warning::Failed to recheck branch push run #${run_number}: ${push_run_state}"
-                  route_query_failed=true
-                  continue
-                fi
-                IFS=$'\t' read -r current_status push_run_is_usable <<< "$push_run_state"
-                if [ "$push_run_is_usable" != "true" ]; then
-                  continue
-                fi
-
-                # Push routing is canonical, so an unfinished matching run owns
-                # validation before GitHub materializes its matrix jobs.
-                case "$current_status" in
-                  queued|pending|in_progress|waiting|requested)
-                    ;;
-                  completed)
-                    if ! active_matrix_jobs="$(
-                      gh api \
-                        --method GET \
-                        --paginate \
-                        "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" \
-                        -f filter=latest \
-                        -f per_page=100 \
-                        --jq '.jobs[] | select(
-                          .name != "Plan CI"
-                          and .conclusion != "skipped"
-                          and .conclusion != "cancelled"
-                        ) | .id' 2>&1
-                    )"; then
-                      echo "::warning::Failed to inspect branch push run #${run_number}: ${active_matrix_jobs}"
-                      route_query_failed=true
-                      continue
-                    fi
-                    if [ -z "$active_matrix_jobs" ]; then
-                      continue
-                    fi
-                    ;;
-                  *)
-                    continue
-                    ;;
-                esac
-
-                if [ -n "$reusable_push_runs" ]; then
-                  reusable_push_runs+=$'\n'
-                fi
-                reusable_push_runs+="- #${run_number} (${current_status}): ${run_url}"
-              done <<< "$push_runs"
-
-              if [ "$route_query_failed" = "true" ]; then
-                break
-              fi
-              if [ -n "$reusable_push_runs" ]; then
-                should_run=false
-                {
-                  echo "## Duplicate pull request CI skipped"
-                  echo ""
-                  echo "A branch push run already owns validation for this pull request head commit."
-                  echo ""
-                  echo "$reusable_push_runs"
-                } >> "$GITHUB_STEP_SUMMARY"
-              fi
-              break
-            done
-          fi
-          echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/test/ci_workflow_gate.py route
 
       - name: Cancel older queued or running runs
         if: >-
@@ -231,77 +124,7 @@ jobs:
           PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || '' }}
           REF_NAME: ${{ github.ref_name }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
-        run: |
-          set -uo pipefail
-
-          statuses=(queued in_progress waiting requested)
-
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            selector='select(
-              .run_number < (env.CURRENT_RUN_NUMBER | tonumber)
-              and .event == "pull_request"
-              and (
-                any(.pull_requests[]?; .number == (env.PR_NUMBER | tonumber))
-                or (
-                  (.pull_requests | length) == 0
-                  and env.PR_HEAD_REF != ""
-                  and env.PR_HEAD_REPOSITORY_ID != ""
-                  and .head_branch == env.PR_HEAD_REF
-                  and .head_repository.id == (env.PR_HEAD_REPOSITORY_ID | tonumber)
-                )
-              )
-            )'
-          else
-            selector='select(
-              .run_number < (env.CURRENT_RUN_NUMBER | tonumber)
-              and .head_branch == env.REF_NAME
-              and .event == env.EVENT_NAME
-            )'
-          fi
-
-          for status in "${statuses[@]}"; do
-            if ! runs="$(
-              gh api \
-                --paginate \
-                "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=${status}&per_page=100" \
-                --jq ".workflow_runs[] | ${selector} | [.id, .run_number, .html_url] | @tsv" 2>&1
-            )"; then
-              echo "::warning::Failed to query stale CI runs with status '${status}': ${runs}"
-              continue
-            fi
-
-            while IFS=$'\t' read -r run_id run_number run_url; do
-              if [ -z "$run_id" ]; then
-                continue
-              fi
-              if ! gh api \
-                --method POST \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/cancel" >/dev/null; then
-                echo "::warning::Failed to cancel stale CI run #${run_number}: ${run_url}"
-              fi
-              sleep 2
-              if ! run_status="$(
-                gh api \
-                  --method GET \
-                  "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \
-                  --jq '.status' 2>&1
-              )"; then
-                echo "::warning::Failed to recheck stale CI run #${run_number}: ${run_status}"
-                continue
-              fi
-              if [ "$run_status" != "completed" ] && ! gh api \
-                --method POST \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/force-cancel" >/dev/null; then
-                echo "::warning::Failed to force-cancel stale CI run #${run_number}: ${run_url}"
-              fi
-            done <<< "$runs"
-          done
-
-      - name: Checkout code
-        if: steps.route.outputs.should_run == 'true'
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
+        run: python3 scripts/test/ci_workflow_gate.py cancel-stale
 
       - name: Set up uv for CI configuration
         if: steps.route.outputs.should_run == 'true'
@@ -338,61 +161,7 @@ jobs:
           SINCE_SHA: ${{ inputs.since_sha || '' }}
           PUSH_BEFORE_SHA: ${{ github.event.before || '' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-        run: |
-          set -euo pipefail
-
-          is_empty_or_zero_sha() {
-            local value="$1"
-            [ -z "$value" ] || [ "$value" = "0000000000000000000000000000000000000000" ]
-          }
-
-          if [ "$EVENT_NAME" = "push" ] \
-            && [[ "${GIT_REF:-}" == refs/heads/* ]] \
-            && [ "$GIT_REF" != "refs/heads/dev" ] \
-            && [ "$GIT_REF" != "refs/heads/main" ]; then
-            since_ref=""
-            no_open_pr=false
-            if pull_requests="$(gh api --method GET --paginate --slurp \
-              "repos/${GITHUB_REPOSITORY}/pulls" \
-              -f state=open \
-              -f head="${GITHUB_REPOSITORY_OWNER}:${GIT_REF#refs/heads/}" \
-              -f per_page=100)"; then
-              if ! since_ref="$(printf '%s\n' "$pull_requests" | python3 scripts/test/ci_push_base.py \
-                --repository "$GITHUB_REPOSITORY" --git-ref "$GIT_REF" --head-sha "$HEAD_SHA")"; then
-                echo "::warning::Cannot parse the topic PR metadata; using full CI"
-                since_ref=""
-              elif printf '%s\n' "$pull_requests" | jq -e 'all(.[]; type == "array" and length == 0)' >/dev/null; then
-                no_open_pr=true
-              fi
-            fi
-            # A new topic must cover its entire branch, not just its last push.
-            # Keep the bounded checkout: unavailable ancestry means full CI.
-            # Stale or ambiguous PR metadata is not evidence of a default-branch
-            # target. Only a confirmed empty query may use that fork point.
-            if [ "$no_open_pr" = true ] && [ -n "${DEFAULT_BRANCH:-}" ]; then
-              if candidate="$(gh api --method GET \
-                "repos/${GITHUB_REPOSITORY}/compare/${DEFAULT_BRANCH}...${HEAD_SHA}" \
-                --jq '.merge_base_commit.sha')" \
-                && [[ "$candidate" =~ ^[0-9a-fA-F]{40}$ ]] \
-                && verified="$(git merge-base HEAD "$candidate" 2>/dev/null)" \
-                && [ "$verified" = "$candidate" ]; then
-                since_ref="$candidate"
-              fi
-            fi
-            if [ -z "$since_ref" ]; then
-              echo "::warning::Cannot verify the complete topic range; using full CI"
-            fi
-          elif [ "$EVENT_NAME" = "pull_request" ]; then
-            since_ref="$PR_BASE_SHA"
-          elif [ "$EVENT_NAME" = "push" ] && ! is_empty_or_zero_sha "$PUSH_BEFORE_SHA"; then
-            since_ref="$PUSH_BEFORE_SHA"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && ! is_empty_or_zero_sha "$SINCE_SHA"; then
-            since_ref="$SINCE_SHA"
-          else
-            since_ref="$(git rev-parse --verify HEAD^ 2>/dev/null)" || since_ref=""
-          fi
-
-          echo "since_ref=${since_ref}" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/test/ci_workflow_gate.py resolve-since
 
       - name: Record runner trust
         if: steps.route.outputs.should_run == 'true'
@@ -404,23 +173,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           SINCE_REF: ${{ steps.since.outputs.since_ref }}
-        run: |
-          set -euo pipefail
-          checkout_sha="$(git rev-parse HEAD)"
-          {
-            echo "## Runner trust"
-            echo ""
-            echo "- Event: \`${EVENT_NAME}\`"
-            echo "- Actor: \`${ACTOR}\`"
-            echo "- Workflow repository: \`${GITHUB_REPOSITORY}\`"
-            echo "- Workflow repository owner: \`${REPOSITORY_OWNER}\`"
-            echo "- Base reference: \`${BASE_REF}\`"
-            echo "- Head repository: \`${HEAD_REPOSITORY:-$GITHUB_REPOSITORY}\`"
-            echo "- Head revision: \`${HEAD_SHA}\`"
-            echo "- Checkout revision: \`${checkout_sha}\`"
-            echo "- Runner allocation and exclusions are recorded by the CI planner below."
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: python3 scripts/test/ci_workflow_gate.py record-trust
+
       - name: Plan check matrices
         id: matrix
         if: steps.route.outputs.should_run == 'true'
@@ -538,4 +292,3 @@ jobs:
         ${{ github.event_name == 'push' &&
             (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:

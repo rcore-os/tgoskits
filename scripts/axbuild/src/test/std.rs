@@ -8,7 +8,7 @@ use crate::support::{git::IncrementalPackageSelection, process::run_cargo_output
 
 const STD_CRATES_CSV: &str = "scripts/test/std_crates.csv";
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StdTestArgs {
+pub struct StdTestArgs {
     /// Run std tests only for workspace packages affected since the git ref
     #[arg(long, value_name = "REF")]
     pub(crate) since: Option<String>,

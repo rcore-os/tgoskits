@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
-use ostool::{
-    board::{RunBoardOptions, config::BoardRunConfig},
-    build::config::Cargo,
-};
+use ostool::{board::config::BoardRunConfig, build::config::Cargo};
 
 pub use crate::app::axvisor as app;
-use crate::context::{AppContext, AxvisorCliArgs, ResolvedAxvisorRequest, SnapshotPersistence};
+use crate::{
+    ArgsDefconfig, BoardEndpointArgs, CommonBuildArgs,
+    context::{AppContext, AxvisorCliArgs, ResolvedAxvisorRequest, SnapshotPersistence},
+};
 pub mod build;
 pub(crate) mod bundle;
 pub mod config;
@@ -39,23 +39,8 @@ pub enum Command {
 
 #[derive(Args, Clone)]
 pub struct ArgsBuild {
-    /// Built-in Rust compilation recipe; may be combined with a sparse TOML.
-    #[arg(long, value_name = "NAME")]
-    pub preset: Option<String>,
-    #[arg(short, long)]
-    pub config: Option<PathBuf>,
-
-    #[arg(long)]
-    pub arch: Option<String>,
-
-    #[arg(short, long)]
-    pub target: Option<String>,
-
-    #[arg(long, value_name = "CPUS")]
-    pub smp: Option<usize>,
-
-    #[arg(long)]
-    pub debug: bool,
+    #[command(flatten)]
+    pub common: CommonBuildArgs,
 
     #[arg(long = "vmconfig", alias = "vmconfigs")]
     pub vmconfigs: Vec<PathBuf>,
@@ -91,20 +76,8 @@ pub struct ArgsBoard {
     #[arg(long = "board-config")]
     pub board_config: Option<PathBuf>,
 
-    #[arg(short = 'b', long)]
-    pub board_type: Option<String>,
-
-    #[arg(long)]
-    pub server: Option<String>,
-
-    #[arg(long)]
-    pub port: Option<u16>,
-}
-
-#[derive(Args)]
-pub struct ArgsDefconfig {
-    #[arg(value_name = "PRESET")]
-    pub preset: String,
+    #[command(flatten)]
+    pub endpoint: BoardEndpointArgs,
 }
 
 #[derive(Args)]
@@ -212,14 +185,8 @@ pub struct ArgsTestBoard {
     )]
     pub board: Vec<String>,
 
-    #[arg(short = 'b', long = "board-type", value_name = "BOARD_TYPE")]
-    pub board_type: Option<String>,
-
-    #[arg(long)]
-    pub server: Option<String>,
-
-    #[arg(long)]
-    pub port: Option<u16>,
+    #[command(flatten)]
+    pub endpoint: BoardEndpointArgs,
 
     #[arg(short = 'l', long, help = "List discovered Axvisor board test cases")]
     pub list: bool,
@@ -245,12 +212,12 @@ pub struct Axvisor {
 impl From<&ArgsBuild> for AxvisorCliArgs {
     fn from(args: &ArgsBuild) -> Self {
         Self {
-            preset: args.preset.clone(),
-            config: args.config.clone(),
-            arch: args.arch.clone(),
-            target: args.target.clone(),
-            smp: args.smp,
-            debug: args.debug,
+            preset: args.common.preset.clone(),
+            config: args.common.config.clone(),
+            arch: args.common.arch.clone(),
+            target: args.common.target.clone(),
+            smp: args.common.smp,
+            debug: args.common.debug,
             vmconfigs: args.vmconfigs.clone(),
         }
     }
@@ -312,11 +279,7 @@ impl Axvisor {
                 cargo,
                 request.config_path().map(Path::to_path_buf),
                 board_config,
-                RunBoardOptions {
-                    board_type: args.board_type,
-                    server: args.server,
-                    port: args.port,
-                },
+                args.endpoint.into_run_options(),
             )
             .await
     }

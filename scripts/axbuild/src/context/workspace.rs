@@ -74,7 +74,7 @@ pub(crate) fn resolve_axbuild_artifact_path(
     )
 }
 
-pub(crate) fn workspace_root_path() -> anyhow::Result<PathBuf> {
+pub fn workspace_root_path() -> anyhow::Result<PathBuf> {
     workspace_root_path_from(&env::current_dir()?)
 }
 

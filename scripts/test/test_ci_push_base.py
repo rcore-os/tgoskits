@@ -81,7 +81,7 @@ class PushBaseTests(unittest.TestCase):
             (binaries / "gh").write_text(
                 '#!/bin/sh\ncase "$*" in\n'
                 '  *"/pulls"*) cat "$PR_FIXTURE" ;;\n'
-                '  *"/compare/"*) [ "$COMPARE_OK" = 1 ] || exit 1; printf "%s\\n" "$COMPARE_BASE" ;;\n'
+                '  *"/compare/"*) [ "$COMPARE_OK" = 1 ] || exit 1; printf \'{"merge_base_commit":{"sha":"%s"}}\\n\' "$COMPARE_BASE" ;;\n'
                 '  *) exit 1 ;;\nesac\n'
             )
             (binaries / "gh").chmod(0o755)
@@ -125,9 +125,10 @@ class PushBaseTests(unittest.TestCase):
                     git("clone", f"--depth={depth}", "--branch=topic", upstream.as_uri(),
                         str(checkout), cwd=root)
                     shallow = (checkout / ".git/shallow").read_bytes()
-                    helper = checkout / "scripts/test/ci_push_base.py"
-                    helper.parent.mkdir(parents=True)
-                    shutil.copyfile(Path(__file__).with_name("ci_push_base.py"), helper)
+                    helper_dir = checkout / "scripts/test"
+                    helper_dir.mkdir(parents=True)
+                    for name in ("ci_push_base.py", "ci_workflow_gate.py"):
+                        shutil.copyfile(Path(__file__).with_name(name), helper_dir / name)
                     record = copy.deepcopy(request)
                     if request_state == "stale":
                         record["head"]["sha"] = previous_push

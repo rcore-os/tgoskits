@@ -5,7 +5,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use refs::changed_paths_since;
+pub use refs::changed_paths_since;
 pub(crate) use selection::IncrementalPackageSelection;
 
 pub(crate) fn select_incremental_packages(

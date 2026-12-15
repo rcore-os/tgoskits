@@ -1,5 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 
+pub mod args;
+
 use crate::{
     arceos,
     arceos::ArceOS,
@@ -7,22 +9,22 @@ use crate::{
     axloader::Axloader,
     axvisor,
     axvisor::Axvisor,
-    checks::{clippy, sync_lint},
+    checks::clippy,
     image, starry,
     starry::Starry,
     support,
     test::{self, ktest},
-    tools::{agent_review_bench, axbt, board},
+    tools::{axbt, board},
 };
 
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Command,
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClippyArgs {
+pub struct ClippyArgs {
     /// Audit every workspace package
     #[arg(long)]
     pub(crate) all: bool,
@@ -37,20 +39,8 @@ pub(crate) struct ClippyArgs {
     pub(crate) jobs: usize,
 }
 
-#[derive(Args, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SyncLintArgs {
-    /// Run sync-lint only for Rust files changed since the git ref
-    #[arg(long, value_name = "REF")]
-    pub(crate) since: Option<String>,
-}
-
 #[derive(Subcommand)]
-enum Commands {
-    /// Run offline Codex review benchmarks from historical PR snapshots
-    AgentReviewBench {
-        #[command(subcommand)]
-        command: agent_review_bench::Command,
-    },
+pub enum Command {
     /// Generate a target-side AXBT map from a final ELF
     Axbt(axbt::AxbtArgs),
     /// Run std tests for the configured workspace package whitelist
@@ -61,8 +51,6 @@ enum Commands {
     Ktest(ktest::ArgsKtest),
     /// Run clippy for workspace packages
     Clippy(ClippyArgs),
-    /// Run high-confidence atomic ordering checks for suspicious `Relaxed` synchronization
-    SyncLint(SyncLintArgs),
     /// Remote board management via ostool-server
     Board {
         #[command(subcommand)]
@@ -96,7 +84,7 @@ enum Commands {
 
 pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    run_root_cli(cli).await
+    run_command(cli.command).await
 }
 
 /// Like [`run`], but parses from an explicit argument list instead of
@@ -108,25 +96,23 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let cli = Cli::parse_from(args);
-    run_root_cli(cli).await
+    run_command(cli.command).await
 }
 
-async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
-    match cli.command {
-        Commands::AgentReviewBench { command } => agent_review_bench::execute(command).await,
-        Commands::Axbt(args) => axbt::run(args),
-        Commands::Test(args) => test::std::run_std_test_command(&args),
-        Commands::CrossTest(args) => test::cross::run(args),
-        Commands::Ktest(args) => ktest::run(args).await,
-        Commands::Clippy(args) => clippy::run_workspace_clippy_command(&args),
-        Commands::SyncLint(args) => sync_lint::run_sync_lint_command(&args),
-        Commands::Board { command } => board::execute(command).await,
-        Commands::Image(args) => image::run(args).await,
-        Commands::Ovmf(args) => support::ovmf::execute(args).await,
-        Commands::Axvisor { command } => Axvisor::new()?.execute(command).await,
-        Commands::Axloader { command } => Axloader::new()?.execute(command).await,
-        Commands::Arceos { command } => ArceOS::new()?.execute(command).await,
-        Commands::Starry { command } => Starry::new()?.execute(command).await,
+pub async fn run_command(command: Command) -> anyhow::Result<()> {
+    match command {
+        Command::Axbt(args) => axbt::run(args),
+        Command::Test(args) => test::std::run_std_test_command(&args),
+        Command::CrossTest(args) => test::cross::run(args),
+        Command::Ktest(args) => ktest::run(args).await,
+        Command::Clippy(args) => clippy::run_workspace_clippy_command(&args),
+        Command::Board { command } => board::execute(command).await,
+        Command::Image(args) => image::run(args).await,
+        Command::Ovmf(args) => support::ovmf::execute(args).await,
+        Command::Axvisor { command } => Axvisor::new()?.execute(command).await,
+        Command::Axloader { command } => Axloader::new()?.execute(command).await,
+        Command::Arceos { command } => ArceOS::new()?.execute(command).await,
+        Command::Starry { command } => Starry::new()?.execute(command).await,
     }
 }
 

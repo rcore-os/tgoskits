@@ -1,20 +1,19 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
-use ax_config::{RuntimeEnv, resolve_runtime};
+use ax_config::{RuntimeEnv, RuntimeValues, resolve_runtime};
 
 use super::{
-    AppContext, ArceosCommandSnapshot, ArceosQemuSnapshot, ArceosUbootSnapshot, AxvisorCliArgs,
-    AxvisorCommandSnapshot, AxvisorQemuSnapshot, AxvisorUbootSnapshot, BuildCliArgs,
-    RequestEnvironment, ResolvedAxvisorRequest, ResolvedBuildRequest, ResolvedStarryRequest,
-    STARRY_PACKAGE, StarryCliArgs, StarryCommandSnapshot, StarryQemuSnapshot, StarryUbootSnapshot,
+    AppContext, ArceosCommandSnapshot, AxvisorCliArgs, AxvisorCommandSnapshot, BuildCliArgs,
+    QemuSnapshot, RequestEnvironment, ResolvedAxvisorRequest, ResolvedBuildRequest,
+    ResolvedStarryRequest, STARRY_PACKAGE, StarryCliArgs, StarryCommandSnapshot, UbootSnapshot,
     resolve_arceos_arch_and_target, resolve_axvisor_arch_and_target,
     resolve_starry_arch_and_target,
 };
 use crate::{
     arceos::{cbuild::AX_LIBC_PACKAGE, config::ArceosConfig},
     axvisor::config::AxvisorConfig,
-    build::{ConfigInput, load_config_input},
+    build::{BuildConfiguration, ConfigInput, FileFields, load_config_input},
     starry::config::StarryConfig,
 };
 
@@ -23,6 +22,53 @@ struct ResolvedCommandPaths {
     qemu_config: Option<PathBuf>,
     uboot_config: Option<PathBuf>,
 }
+
+impl ResolvedCommandPaths {
+    fn to_snapshots(&self, workspace_root: &Path) -> (QemuSnapshot, UbootSnapshot) {
+        (
+            QemuSnapshot {
+                qemu_config: self
+                    .qemu_config
+                    .as_deref()
+                    .map(|path| snapshot_path_value(workspace_root, path)),
+            },
+            UbootSnapshot {
+                uboot_config: self
+                    .uboot_config
+                    .as_deref()
+                    .map(|path| snapshot_path_value(workspace_root, path)),
+            },
+        )
+    }
+}
+
+struct CommonCliSelectors<'a> {
+    preset: Option<&'a str>,
+    config: Option<&'a Path>,
+    arch: Option<&'a str>,
+    target: Option<&'a str>,
+    smp: Option<usize>,
+}
+
+struct SavedSelectors<'a> {
+    preset: Option<&'a str>,
+    config: Option<&'a Path>,
+    arch: Option<&'a str>,
+    target: Option<&'a str>,
+    smp: Option<usize>,
+}
+
+struct CommonResolvedInput<T> {
+    input: ConfigInput<T>,
+    arch: String,
+    target: String,
+    smp: Option<usize>,
+    runtime_env: RuntimeEnv,
+    environment_features: Vec<String>,
+    inherit: bool,
+}
+
+type ArchTargetResolver = fn(Option<String>, Option<String>) -> anyhow::Result<(String, String)>;
 
 #[derive(Clone, Copy)]
 enum ArceosDefault {
@@ -67,7 +113,7 @@ impl AppContext {
         cli: BuildCliArgs,
         qemu_config: Option<PathBuf>,
         uboot_config: Option<PathBuf>,
-        input_check: impl FnOnce(&ArceosConfig, crate::build::FileFields) -> anyhow::Result<()>,
+        input_check: impl FnOnce(&ArceosConfig, FileFields) -> anyhow::Result<()>,
     ) -> anyhow::Result<(ResolvedBuildRequest, ArceosCommandSnapshot)> {
         self.resolve_arceos_request(
             cli,
@@ -97,6 +143,67 @@ impl AppContext {
         )
     }
 
+    fn resolve_common_input<T: BuildConfiguration>(
+        &self,
+        cli: CommonCliSelectors<'_>,
+        saved: SavedSelectors<'_>,
+        allow_inherit: bool,
+        provided: Option<(ConfigInput<T>, RequestEnvironment)>,
+        resolve_arch_target: ArchTargetResolver,
+        input_check: impl FnOnce(&T, FileFields) -> anyhow::Result<()>,
+    ) -> anyhow::Result<CommonResolvedInput<T>> {
+        let (provided, environment) = match provided {
+            Some((input, environment)) => (Some(input), environment),
+            None => (None, RequestEnvironment::capture()?),
+        };
+        let inherit = allow_inherit
+            && provided.is_none()
+            && cli.preset.is_none()
+            && cli.config.is_none()
+            && cli.arch.is_none()
+            && cli.target.is_none();
+        let path = cli
+            .config
+            .or_else(|| inherit.then_some(saved.config).flatten());
+        let preset = cli
+            .preset
+            .or_else(|| inherit.then_some(saved.preset).flatten());
+        let input: ConfigInput<T> = match provided {
+            Some(input) => {
+                input.check_preset(cli.preset)?;
+                input
+            }
+            None => self.load_request_input(path, preset)?,
+        };
+        input_check(&input.config, input.file_fields)?;
+        input.check_selectors(cli.target, cli.arch)?;
+        let (arch, target) = resolve_arch_target(
+            cli.arch.map(str::to_owned).or_else(|| {
+                (inherit && cli.target.is_none() && input.config.common().target.is_none())
+                    .then(|| saved.arch.map(str::to_owned))
+                    .flatten()
+            }),
+            cli.target
+                .map(str::to_owned)
+                .or_else(|| input.config.common().target.clone())
+                .or_else(|| {
+                    (inherit && cli.arch.is_none())
+                        .then(|| saved.target.map(str::to_owned))
+                        .flatten()
+                }),
+        )?;
+        let smp = cli.smp.or_else(|| inherit.then_some(saved.smp).flatten());
+        Ok(CommonResolvedInput {
+            input,
+            arch,
+            target,
+            smp,
+            runtime_env: environment.runtime,
+            environment_features: environment.features,
+            inherit,
+        })
+    }
+
     fn resolve_arceos_request(
         &self,
         cli: BuildCliArgs,
@@ -104,68 +211,46 @@ impl AppContext {
         qemu_config: Option<PathBuf>,
         uboot_config: Option<PathBuf>,
         default: ArceosDefault,
-        input_check: impl FnOnce(&ArceosConfig, crate::build::FileFields) -> anyhow::Result<()>,
+        input_check: impl FnOnce(&ArceosConfig, FileFields) -> anyhow::Result<()>,
     ) -> anyhow::Result<(ResolvedBuildRequest, ArceosCommandSnapshot)> {
-        let (provided, environment) = match provided {
-            Some((input, environment)) => (Some(input), environment),
-            None => (None, RequestEnvironment::capture()?),
-        };
-        let runtime_env = environment.runtime;
-        let environment_features = environment.features;
         let saved = ArceosCommandSnapshot::load(self.workspace_root())?;
-        let inherit = provided.is_none()
-            && cli.preset.is_none()
-            && cli.config.is_none()
-            && cli.package.is_none()
-            && cli.arch.is_none()
-            && cli.target.is_none();
-        let path = cli
-            .config
-            .as_deref()
-            .or_else(|| inherit.then_some(saved.config.as_deref()).flatten());
-        let preset = cli
-            .preset
-            .as_deref()
-            .or_else(|| inherit.then_some(saved.preset.as_deref()).flatten());
-        let mut input: ConfigInput<ArceosConfig> = match provided {
-            Some(input) => {
-                input.check_preset(cli.preset.as_deref())?;
-                input
-            }
-            None => self.load_request_input(path, preset)?,
-        };
-        input_check(&input.config, input.file_fields)?;
-        input.check_selectors(cli.target.as_deref(), cli.arch.as_deref())?;
-        let (arch, target) = resolve_arceos_arch_and_target(
-            cli.arch.clone().or_else(|| {
-                (inherit && cli.target.is_none() && input.config.common.target.is_none())
-                    .then(|| saved.arch.clone())
-                    .flatten()
-            }),
-            cli.target
-                .clone()
-                .or(input.config.common.target.clone())
-                .or_else(|| {
-                    (inherit && cli.arch.is_none())
-                        .then(|| saved.target.clone())
-                        .flatten()
-                }),
+        let mut common = self.resolve_common_input(
+            CommonCliSelectors {
+                preset: cli.preset.as_deref(),
+                config: cli.config.as_deref(),
+                arch: cli.arch.as_deref(),
+                target: cli.target.as_deref(),
+                smp: cli.smp,
+            },
+            SavedSelectors {
+                preset: saved.preset.as_deref(),
+                config: saved.config.as_deref(),
+                arch: saved.arch.as_deref(),
+                target: saved.target.as_deref(),
+                smp: saved.smp,
+            },
+            cli.package.is_none(),
+            provided,
+            resolve_arceos_arch_and_target,
+            input_check,
         )?;
+
         let package = cli
             .package
             .clone()
-            .or(input.config.package.clone())
-            .or_else(|| inherit.then(|| saved.package.clone()).flatten());
+            .or(common.input.config.package.clone())
+            .or_else(|| common.inherit.then(|| saved.package.clone()).flatten());
         if package.is_none()
-            && input.config.app_c.is_none()
+            && common.input.config.app_c.is_none()
             && matches!(default, ArceosDefault::QemuHello)
         {
-            input.select_default_qemu(&target)?;
+            common.input.select_default_qemu(&common.target)?;
         }
         let package = package
-            .or(input.config.package.clone())
+            .or(common.input.config.package.clone())
             .or_else(|| {
-                input
+                common
+                    .input
                     .config
                     .app_c
                     .as_ref()
@@ -177,26 +262,31 @@ impl AppContext {
                      `package` in a custom TOML"
                 )
             })?;
-        let smp = cli.smp.or_else(|| inherit.then_some(saved.smp).flatten());
         let paths = self.resolve_runtime_paths(
             qemu_config,
-            inherit.then_some(saved.qemu.qemu_config.as_ref()).flatten(),
+            common
+                .inherit
+                .then_some(saved.qemu.qemu_config.as_ref())
+                .flatten(),
             uboot_config,
-            inherit
+            common
+                .inherit
                 .then_some(saved.uboot.uboot_config.as_ref())
                 .flatten(),
         );
-        let mut config = input.config;
+        let mut config = common.input.config;
         config.package = Some(package.clone());
-        config.common.target = Some(target.clone());
-        crate::build::apply_makefile_features(&mut config.common, &environment_features)?;
-        if let Some(smp) = smp {
-            config.common.max_cpu_num = Some(smp);
-        }
+        apply_common_overrides(
+            &mut config.common,
+            &common.target,
+            &common.environment_features,
+            common.smp,
+        )?;
         config.validate()?;
         if let Some(app_c) = &config.app_c {
-            let base = if input.file_fields.app_c {
-                input
+            let base = if common.input.file_fields.app_c {
+                common
+                    .input
                     .source
                     .path()
                     .and_then(Path::parent)
@@ -208,45 +298,33 @@ impl AppContext {
             config.app_c = Some(crate::arceos::build::resolve_app_c_dir(&app_c)?);
         }
         crate::build::validate_features(&config.common)?;
-        let runtime = resolve_runtime(
-            config.common.max_cpu_num,
-            config.common.runtime,
-            &runtime_env,
-        )?;
+        let runtime = resolve_common_runtime(&config.common, &common.runtime_env)?;
+        let (qemu, uboot) = paths.to_snapshots(self.workspace_root());
         let snapshot = ArceosCommandSnapshot {
-            preset: input.selection_preset,
-            config: input
+            preset: common.input.selection_preset,
+            config: common
+                .input
                 .source
                 .path()
                 .map(|path| snapshot_path_value(self.workspace_root(), path)),
             package: Some(package.clone()),
-            arch: Some(arch.clone()),
-            target: Some(target.clone()),
-            smp,
-            qemu: ArceosQemuSnapshot {
-                qemu_config: paths
-                    .qemu_config
-                    .as_deref()
-                    .map(|path| snapshot_path_value(self.workspace_root(), path)),
-            },
-            uboot: ArceosUbootSnapshot {
-                uboot_config: paths
-                    .uboot_config
-                    .as_deref()
-                    .map(|path| snapshot_path_value(self.workspace_root(), path)),
-            },
+            arch: Some(common.arch.clone()),
+            target: Some(common.target.clone()),
+            smp: common.smp,
+            qemu,
+            uboot,
         };
         let request = ResolvedBuildRequest {
             package,
-            arch,
-            target,
-            smp,
+            arch: common.arch,
+            target: common.target,
+            smp: common.smp,
             debug: cli.debug,
-            source: input.source,
+            source: common.input.source,
             config,
             runtime,
-            runtime_env,
-            environment_features,
+            runtime_env: common.runtime_env,
+            environment_features: common.environment_features,
             qemu_config: paths.qemu_config,
             uboot_config: paths.uboot_config,
         };
@@ -287,106 +365,76 @@ impl AppContext {
         qemu_config: Option<PathBuf>,
         uboot_config: Option<PathBuf>,
     ) -> anyhow::Result<(ResolvedStarryRequest, StarryCommandSnapshot)> {
-        let (provided, environment) = match provided {
-            Some((input, environment)) => (Some(input), environment),
-            None => (None, RequestEnvironment::capture()?),
-        };
-        let runtime_env = environment.runtime;
-        let environment_features = environment.features;
         let saved = StarryCommandSnapshot::load(self.workspace_root())?;
-        let inherit = provided.is_none()
-            && cli.preset.is_none()
-            && cli.config.is_none()
-            && cli.arch.is_none()
-            && cli.target.is_none();
-        let path = cli
-            .config
-            .as_deref()
-            .or_else(|| inherit.then_some(saved.config.as_deref()).flatten());
-        let preset = cli
-            .preset
-            .as_deref()
-            .or_else(|| inherit.then_some(saved.preset.as_deref()).flatten());
-        let mut input: ConfigInput<StarryConfig> = match provided {
-            Some(input) => {
-                input.check_preset(cli.preset.as_deref())?;
-                input
-            }
-            None => self.load_request_input(path, preset)?,
-        };
-        input.check_selectors(cli.target.as_deref(), cli.arch.as_deref())?;
-        let (arch, target) = resolve_starry_arch_and_target(
-            cli.arch.clone().or_else(|| {
-                (inherit && cli.target.is_none() && input.config.common.target.is_none())
-                    .then(|| saved.arch.clone())
-                    .flatten()
-            }),
-            cli.target
-                .clone()
-                .or(input.config.common.target.clone())
-                .or_else(|| {
-                    (inherit && cli.arch.is_none())
-                        .then(|| saved.target.clone())
-                        .flatten()
-                }),
+        let mut common = self.resolve_common_input(
+            CommonCliSelectors {
+                preset: cli.preset.as_deref(),
+                config: cli.config.as_deref(),
+                arch: cli.arch.as_deref(),
+                target: cli.target.as_deref(),
+                smp: cli.smp,
+            },
+            SavedSelectors {
+                preset: saved.preset.as_deref(),
+                config: saved.config.as_deref(),
+                arch: saved.arch.as_deref(),
+                target: saved.target.as_deref(),
+                smp: saved.smp,
+            },
+            true,
+            provided,
+            resolve_starry_arch_and_target,
+            |_, _| Ok(()),
         )?;
-        input.select_default_qemu(&target)?;
-        let smp = cli.smp.or_else(|| inherit.then_some(saved.smp).flatten());
+        common.input.select_default_qemu(&common.target)?;
         let paths = self.resolve_runtime_paths(
             qemu_config,
-            inherit.then_some(saved.qemu.qemu_config.as_ref()).flatten(),
+            common
+                .inherit
+                .then_some(saved.qemu.qemu_config.as_ref())
+                .flatten(),
             uboot_config,
-            inherit
+            common
+                .inherit
                 .then_some(saved.uboot.uboot_config.as_ref())
                 .flatten(),
         );
-        let mut config = input.config;
-        config.common.target = Some(target.clone());
-        crate::build::apply_makefile_features(&mut config.common, &environment_features)?;
-        if let Some(smp) = smp {
-            config.common.max_cpu_num = Some(smp);
-        }
+        let mut config = common.input.config;
+        apply_common_overrides(
+            &mut config.common,
+            &common.target,
+            &common.environment_features,
+            common.smp,
+        )?;
         config.validate()?;
         crate::build::validate_features(&config.common)?;
         config.validate_resources(self.workspace_root())?;
-        let runtime = resolve_runtime(
-            config.common.max_cpu_num,
-            config.common.runtime,
-            &runtime_env,
-        )?;
+        let runtime = resolve_common_runtime(&config.common, &common.runtime_env)?;
+        let (qemu, uboot) = paths.to_snapshots(self.workspace_root());
         let snapshot = StarryCommandSnapshot {
-            preset: input.selection_preset,
-            config: input
+            preset: common.input.selection_preset,
+            config: common
+                .input
                 .source
                 .path()
                 .map(|path| snapshot_path_value(self.workspace_root(), path)),
-            arch: Some(arch.clone()),
-            target: Some(target.clone()),
-            smp,
-            qemu: StarryQemuSnapshot {
-                qemu_config: paths
-                    .qemu_config
-                    .as_deref()
-                    .map(|path| snapshot_path_value(self.workspace_root(), path)),
-            },
-            uboot: StarryUbootSnapshot {
-                uboot_config: paths
-                    .uboot_config
-                    .as_deref()
-                    .map(|path| snapshot_path_value(self.workspace_root(), path)),
-            },
+            arch: Some(common.arch.clone()),
+            target: Some(common.target.clone()),
+            smp: common.smp,
+            qemu,
+            uboot,
         };
         let request = ResolvedStarryRequest {
             package: STARRY_PACKAGE.to_owned(),
-            arch,
-            target,
-            smp,
+            arch: common.arch,
+            target: common.target,
+            smp: common.smp,
             debug: cli.debug,
-            source: input.source,
+            source: common.input.source,
             config,
             runtime,
-            runtime_env,
-            environment_features,
+            runtime_env: common.runtime_env,
+            environment_features: common.environment_features,
             qemu_config: paths.qemu_config,
             uboot_config: paths.uboot_config,
         };
@@ -406,41 +454,29 @@ impl AppContext {
         qemu_config: Option<PathBuf>,
         uboot_config: Option<PathBuf>,
     ) -> anyhow::Result<(ResolvedAxvisorRequest, AxvisorCommandSnapshot)> {
-        let runtime_env = RuntimeEnv::capture()?;
-        let environment_features = crate::build::makefile_features_from_env();
         let saved = AxvisorCommandSnapshot::load(self.workspace_root())?;
-        let inherit = cli.preset.is_none()
-            && cli.config.is_none()
-            && cli.arch.is_none()
-            && cli.target.is_none();
-        let path = cli
-            .config
-            .as_deref()
-            .or_else(|| inherit.then_some(saved.config.as_deref()).flatten());
-        let preset = cli
-            .preset
-            .as_deref()
-            .or_else(|| inherit.then_some(saved.preset.as_deref()).flatten());
-        let mut input: ConfigInput<AxvisorConfig> = self.load_request_input(path, preset)?;
-        input.check_selectors(cli.target.as_deref(), cli.arch.as_deref())?;
-        let (arch, target) = resolve_axvisor_arch_and_target(
-            cli.arch.clone().or_else(|| {
-                (inherit && cli.target.is_none() && input.config.common.target.is_none())
-                    .then(|| saved.arch.clone())
-                    .flatten()
-            }),
-            cli.target
-                .clone()
-                .or(input.config.common.target.clone())
-                .or_else(|| {
-                    (inherit && cli.arch.is_none())
-                        .then(|| saved.target.clone())
-                        .flatten()
-                }),
+        let mut common = self.resolve_common_input::<AxvisorConfig>(
+            CommonCliSelectors {
+                preset: cli.preset.as_deref(),
+                config: cli.config.as_deref(),
+                arch: cli.arch.as_deref(),
+                target: cli.target.as_deref(),
+                smp: cli.smp,
+            },
+            SavedSelectors {
+                preset: saved.preset.as_deref(),
+                config: saved.config.as_deref(),
+                arch: saved.arch.as_deref(),
+                target: saved.target.as_deref(),
+                smp: saved.smp,
+            },
+            true,
+            None,
+            resolve_axvisor_arch_and_target,
+            |_, _| Ok(()),
         )?;
-        input.select_default_qemu(&target)?;
-        let smp = cli.smp.or_else(|| inherit.then_some(saved.smp).flatten());
-        let inherit_runtime = inherit && cli.vmconfigs.is_empty();
+        common.input.select_default_qemu(&common.target)?;
+        let inherit_runtime = common.inherit && cli.vmconfigs.is_empty();
         let paths = self.resolve_runtime_paths(
             qemu_config,
             inherit_runtime
@@ -458,61 +494,50 @@ impl AppContext {
         } else {
             Vec::new()
         };
-        let mut config = input.config;
+        let mut config = common.input.config;
         if !vmconfigs.is_empty() {
             config.vm_configs.clone_from(&vmconfigs);
         }
-        config.common.target = Some(target.clone());
-        crate::build::apply_makefile_features(&mut config.common, &environment_features)?;
-        if let Some(smp) = smp {
-            config.common.max_cpu_num = Some(smp);
-        }
+        apply_common_overrides(
+            &mut config.common,
+            &common.target,
+            &common.environment_features,
+            common.smp,
+        )?;
         config.validate()?;
         crate::axvisor::build::validate_workspace_features(&config, self.workspace_metadata())?;
         crate::build::validate_features(&config.common)?;
-        let runtime = resolve_runtime(
-            config.common.max_cpu_num,
-            config.common.runtime,
-            &runtime_env,
-        )?;
+        let runtime = resolve_common_runtime(&config.common, &common.runtime_env)?;
+        let (qemu, uboot) = paths.to_snapshots(self.workspace_root());
         let snapshot = AxvisorCommandSnapshot {
-            preset: input.selection_preset,
-            config: input
+            preset: common.input.selection_preset,
+            config: common
+                .input
                 .source
                 .path()
                 .map(|path| snapshot_path_value(self.workspace_root(), path)),
-            arch: Some(arch.clone()),
-            target: Some(target.clone()),
-            smp,
+            arch: Some(common.arch.clone()),
+            target: Some(common.target.clone()),
+            smp: common.smp,
             vmconfigs: vmconfigs
                 .iter()
                 .map(|path| snapshot_path_value(self.workspace_root(), path))
                 .collect(),
-            qemu: AxvisorQemuSnapshot {
-                qemu_config: paths
-                    .qemu_config
-                    .as_deref()
-                    .map(|path| snapshot_path_value(self.workspace_root(), path)),
-            },
-            uboot: AxvisorUbootSnapshot {
-                uboot_config: paths
-                    .uboot_config
-                    .as_deref()
-                    .map(|path| snapshot_path_value(self.workspace_root(), path)),
-            },
+            qemu,
+            uboot,
         };
         let request = ResolvedAxvisorRequest {
             package: crate::axvisor::build::AXVISOR_PACKAGE.to_owned(),
             axvisor_dir: self.workspace_root().join("os/axvisor"),
-            arch,
-            target,
-            smp,
+            arch: common.arch,
+            target: common.target,
+            smp: common.smp,
             debug: cli.debug,
-            source: input.source,
+            source: common.input.source,
             config,
             runtime,
-            runtime_env,
-            environment_features,
+            runtime_env: common.runtime_env,
+            environment_features: common.environment_features,
             qemu_config: paths.qemu_config,
             uboot_config: paths.uboot_config,
             vmconfigs,
@@ -527,7 +552,7 @@ impl AppContext {
         snapshot.store(self.workspace_root())
     }
 
-    fn load_request_input<T: crate::build::BuildConfiguration>(
+    fn load_request_input<T: BuildConfiguration>(
         &self,
         path: Option<&Path>,
         preset: Option<&str>,
@@ -562,6 +587,31 @@ impl AppContext {
             .map(|path| self.workspace_root().join(path))
             .collect()
     }
+}
+
+fn apply_common_overrides(
+    common: &mut ax_config::CommonConfig,
+    target: &str,
+    environment_features: &[String],
+    smp: Option<usize>,
+) -> anyhow::Result<()> {
+    common.target = Some(target.to_owned());
+    crate::build::apply_makefile_features(common, environment_features)?;
+    if let Some(smp) = smp {
+        common.max_cpu_num = Some(smp);
+    }
+    Ok(())
+}
+
+fn resolve_common_runtime(
+    common: &ax_config::CommonConfig,
+    runtime_env: &RuntimeEnv,
+) -> anyhow::Result<RuntimeValues> {
+    Ok(resolve_runtime(
+        common.max_cpu_num,
+        common.runtime,
+        runtime_env,
+    )?)
 }
 
 pub(crate) fn resolve_snapshot_path(root: &Path, path: Option<&PathBuf>) -> Option<PathBuf> {

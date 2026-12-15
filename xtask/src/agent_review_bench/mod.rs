@@ -3,11 +3,10 @@
 use std::{fs, path::PathBuf, time::Instant};
 
 use anyhow::{Context, bail};
+use axbuild::context;
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use serde::Serialize;
-
-use crate::context;
 
 mod cases;
 mod runner;
@@ -341,7 +340,7 @@ mod tests {
 
     use super::*;
     #[cfg(unix)]
-    use crate::tools::agent_review_bench::cases::{ExpectedFinding, Severity};
+    use crate::agent_review_bench::cases::{ExpectedFinding, Severity};
 
     #[derive(Parser)]
     struct TestCli {

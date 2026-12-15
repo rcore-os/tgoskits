@@ -1480,8 +1480,6 @@ dependencies = [
  "object 0.38.1",
  "os_pipe",
  "ostool",
- "proc-macro2",
- "quote",
  "regex",
  "regex-automata",
  "reqwest",
@@ -8693,7 +8691,19 @@ version = "0.5.11"
 dependencies = [
  "anyhow",
  "axbuild",
+ "cargo_metadata",
+ "chrono",
+ "clap",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 3.0.7",
+ "tar",
+ "tempfile",
  "tokio",
+ "toml 1.1.8+spec-1.1.0",
+ "walkdir",
 ]
 
 [[package]]

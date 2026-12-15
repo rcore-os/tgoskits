@@ -8,6 +8,7 @@ use ostool::{
 };
 
 use crate::{
+    ArgsDefconfig, BoardEndpointArgs, CommonBuildArgs,
     context::{AppContext, BuildCliArgs, ResolvedBuildRequest, SnapshotPersistence},
     execution::host_http::HostHttpServerGuard,
 };
@@ -56,23 +57,11 @@ pub enum Command {
 
 #[derive(Args)]
 pub struct ArgsBuild {
-    /// Built-in Rust compilation recipe; may be combined with a sparse TOML.
-    #[arg(long, value_name = "NAME")]
-    pub preset: Option<String>,
-    #[arg(short, long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub common: CommonBuildArgs,
+
     #[arg(short, long)]
     pub package: Option<String>,
-    #[arg(long)]
-    pub arch: Option<String>,
-    #[arg(short, long)]
-    pub target: Option<String>,
-
-    #[arg(long, value_name = "CPUS")]
-    pub smp: Option<usize>,
-
-    #[arg(long)]
-    pub debug: bool,
 }
 
 #[derive(Args)]
@@ -105,19 +94,8 @@ pub struct ArgsBoard {
     #[arg(long = "board-config")]
     pub board_config: Option<PathBuf>,
 
-    #[arg(short = 'b', long = "board-type")]
-    pub board_type: Option<String>,
-
-    #[arg(long)]
-    pub server: Option<String>,
-
-    #[arg(long)]
-    pub port: Option<u16>,
-}
-
-#[derive(Args)]
-pub struct ArgsDefconfig {
-    pub preset: String,
+    #[command(flatten)]
+    pub endpoint: BoardEndpointArgs,
 }
 
 #[derive(Args)]
@@ -145,13 +123,13 @@ pub struct ArceOS {
 impl From<&ArgsBuild> for BuildCliArgs {
     fn from(args: &ArgsBuild) -> Self {
         Self {
-            preset: args.preset.clone(),
-            config: args.config.clone(),
+            preset: args.common.preset.clone(),
+            config: args.common.config.clone(),
             package: args.package.clone(),
-            arch: args.arch.clone(),
-            target: args.target.clone(),
-            smp: args.smp,
-            debug: args.debug,
+            arch: args.common.arch.clone(),
+            target: args.common.target.clone(),
+            smp: args.common.smp,
+            debug: args.common.debug,
         }
     }
 }
@@ -236,16 +214,8 @@ impl ArceOS {
     async fn board(&mut self, args: ArgsBoard) -> anyhow::Result<()> {
         let request =
             self.prepare_request((&args.build).into(), None, None, SnapshotPersistence::Store)?;
-        self.run_board_request(
-            request,
-            args.board_config,
-            RunBoardOptions {
-                board_type: args.board_type,
-                server: args.server,
-                port: args.port,
-            },
-        )
-        .await
+        self.run_board_request(request, args.board_config, args.endpoint.into_run_options())
+            .await
     }
 
     // ---- test dispatch ----

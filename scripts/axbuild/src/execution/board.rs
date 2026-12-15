@@ -32,6 +32,16 @@ pub(crate) struct BoardCaseBuildInfo {
     pub(crate) required_env: Vec<String>,
 }
 
+pub(crate) struct PreparedBoardBuild {
+    pub(crate) cargo: ostool::build::config::Cargo,
+    pub(crate) elf_path: PathBuf,
+}
+
+pub(crate) struct PreparedBoardBuildGroup {
+    pub(crate) cargo: ostool::build::config::Cargo,
+    pub(crate) result: Result<PreparedBoardBuild, String>,
+}
+
 const BOARD_TEST_REQUIREMENTS_FILE: &str = "requirements.toml";
 
 #[derive(Debug, Default, Deserialize)]

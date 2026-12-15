@@ -1,6 +1,8 @@
 use anyhow::bail;
 use clap::{Args, Subcommand};
 
+use crate::BoardEndpointArgs;
+
 #[derive(Args)]
 pub struct ArgsTest {
     #[command(subcommand)]
@@ -46,21 +48,6 @@ pub struct ArgsTestQemu {
     /// Print the Rust, C, CPU or driver startup plan without building or starting a machine.
     #[arg(long, conflicts_with = "list")]
     pub plan: bool,
-    /// Removed: Rust tests are selected with `--test-case`.
-    #[arg(
-        short,
-        long,
-        value_name = "PACKAGE",
-        conflicts_with = "only_c",
-        hide = true
-    )]
-    pub package: Vec<String>,
-    /// Only run Rust tests; prefer `--test-group rust`
-    #[arg(long, conflicts_with = "only_c", hide = true)]
-    pub only_rust: bool,
-    /// Only run C tests; prefer `--test-group c`
-    #[arg(long, conflicts_with = "only_rust", hide = true)]
-    pub only_c: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -81,27 +68,11 @@ pub struct ArgsTestBoard {
     )]
     pub board: Option<String>,
 
-    #[arg(short = 'b', long = "board-type", value_name = "BOARD_TYPE")]
-    pub board_type: Option<String>,
-
-    #[arg(long)]
-    pub server: Option<String>,
-
-    #[arg(long)]
-    pub port: Option<u16>,
+    #[command(flatten)]
+    pub endpoint: BoardEndpointArgs,
 
     #[arg(short = 'l', long, help = "List discovered ArceOS board test cases")]
     pub list: bool,
-}
-
-pub(crate) fn reject_removed_rust_package_filter(args: &ArgsTestQemu) -> anyhow::Result<()> {
-    if args.package.is_empty() {
-        return Ok(());
-    }
-    bail!(
-        "ArceOS rust qemu tests no longer support --package; use --test-case <case> to select a \
-         feature-gated test, or omit it to run the `all` feature in one QEMU boot"
-    )
 }
 
 pub(crate) fn reject_missing_qemu_target(args: &ArgsTestQemu) -> anyhow::Result<()> {
@@ -141,9 +112,6 @@ mod tests {
             test_case: None,
             list: false,
             plan: false,
-            package: Vec::new(),
-            only_rust: false,
-            only_c: false,
         };
 
         let err = reject_missing_qemu_target(&args).unwrap_err();

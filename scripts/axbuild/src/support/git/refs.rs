@@ -7,10 +7,7 @@ use anyhow::{Context, bail};
 
 const ZERO_SINCE_REF: &str = "0000000000000000000000000000000000000000";
 
-pub(crate) fn changed_paths_since(
-    workspace_root: &Path,
-    since: &str,
-) -> anyhow::Result<Vec<PathBuf>> {
+pub fn changed_paths_since(workspace_root: &Path, since: &str) -> anyhow::Result<Vec<PathBuf>> {
     changed_paths_since_with_base(workspace_root, since).map(|(paths, _)| paths)
 }
 

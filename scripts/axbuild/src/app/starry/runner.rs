@@ -1,5 +1,4 @@
 //! Application selection, preparation and run orchestration.
-use ostool::board::RunBoardOptions;
 
 use crate::{
     context::{RequestEnvironment, SnapshotPersistence, StarryCliArgs, arch_for_target_checked},
@@ -294,11 +293,7 @@ impl Starry {
             board_config,
             board_config_path,
             session_assets,
-            RunBoardOptions {
-                board_type: args.board_type,
-                server: args.server,
-                port: args.port,
-            },
+            args.endpoint.into_run_options(),
         )
         .await
     }

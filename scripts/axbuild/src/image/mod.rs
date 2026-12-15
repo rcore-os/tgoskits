@@ -130,7 +130,7 @@ pub struct ArgsResize {
     pub size_mib: u64,
 }
 
-pub(crate) async fn run(args: ImageArgs) -> anyhow::Result<()> {
+pub async fn run(args: ImageArgs) -> anyhow::Result<()> {
     execute(args).await
 }
 

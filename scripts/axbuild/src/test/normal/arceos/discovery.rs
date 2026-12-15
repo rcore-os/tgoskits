@@ -183,13 +183,6 @@ pub(crate) fn selected_qemu_test_groups(
     workspace_root: &Path,
     args: &ArgsTestQemu,
 ) -> anyhow::Result<Vec<QemuTestFlow>> {
-    if args.only_c {
-        return Ok(vec![QemuTestFlow::C]);
-    }
-    if args.only_rust {
-        return Ok(vec![QemuTestFlow::Rust]);
-    }
-
     match args.test_group.as_deref() {
         None => {
             let mut flows = vec![QemuTestFlow::Rust, QemuTestFlow::C];
@@ -233,7 +226,7 @@ mod tests {
 
     use super::*;
 
-    fn qemu_args(only_rust: bool, only_c: bool, package: Vec<String>) -> ArgsTestQemu {
+    fn qemu_args() -> ArgsTestQemu {
         ArgsTestQemu {
             arch: None,
             target: Some("x86_64-unknown-none".to_string()),
@@ -241,23 +234,19 @@ mod tests {
             test_case: None,
             list: false,
             plan: false,
-            package,
-            only_rust,
-            only_c,
         }
     }
 
     #[test]
     fn selected_qemu_test_groups_default_runs_rust_then_c() {
         let dir = tempdir().unwrap();
-        let flows =
-            selected_qemu_test_groups(dir.path(), &qemu_args(false, false, Vec::new())).unwrap();
+        let flows = selected_qemu_test_groups(dir.path(), &qemu_args()).unwrap();
 
         assert_eq!(flows, &[QemuTestFlow::Rust, QemuTestFlow::C]);
 
         let root = dir.path().join("test-suit/arceos");
         fs::create_dir_all(root.join("fixture-platform")).unwrap();
-        let mut args = qemu_args(false, false, Vec::new());
+        let mut args = qemu_args();
         args.test_group = Some("fixture-platform".to_owned());
         assert_eq!(
             selected_qemu_test_groups(dir.path(), &args).unwrap(),
