@@ -357,11 +357,14 @@ fn require_same_owner(selected: &FileNode, pinned: FileNode) -> VfsResult<()> {
 
 #[cfg(all(test, feature = "native-resident", not(target_os = "none")))]
 mod tests {
-    use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, Mountpoint, NodePermission};
-    use axfs_ramfs::{MemoryFs, MemoryKind};
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, NodePermission};
+    use axfs_ramfs::MemoryKind;
 
     use super::*;
-    use crate::file::{ExecutableFile, OpenOptions, resident_file};
+    use crate::{
+        file::{ExecutableFile, OpenOptions},
+        test_memory::{isolated_root, with_resident_root},
+    };
 
     fn create(root: &Location, name: &str) -> Location {
         root.create(
@@ -374,93 +377,90 @@ mod tests {
 
     #[test]
     fn prepared_resident_data_retains_object_cache_and_open_leases() {
-        let (fs, _) = MemoryFs::create(
-            crate::filesystem_domain(),
+        with_resident_root(
             MemoryKind::Tmpfs {
                 bytes: Some(8192),
                 inodes: None,
             },
-            resident_file,
-        );
-        let anchor = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
-        let root = anchor.mount(&fs).unwrap().root_location();
-        let location = create(&root, "image");
-        let opened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open_loc(location.clone())
-            .unwrap()
-            .into_file()
-            .unwrap();
-        // The returned File already owns admission; data preparation must
-        // inherit that lease rather than being the first mount owner.
-        assert_eq!(root.unmount(), Err(VfsError::ResourceBusy));
-        // Leave room for a replacement: the unlinked original must continue
-        // charging its own pages while the prepared handle retains it.
-        opened.set_len(4096).unwrap();
-        let handle = FileDataHandle::from_prepared_backing(&opened).unwrap();
-        assert_eq!(handle.write_at(b"owner", 0), Ok(5));
-        let mut bytes = [0; 5];
-        assert_eq!(opened.read_at(&mut bytes[..], 0), Ok(5));
-        assert_eq!(&bytes, b"owner");
-        assert_eq!(handle.write_at(b"x", 8192), Err(VfsError::StorageFull));
+            |root| {
+                let location = create(&root, "image");
+                let opened = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open_loc(location.clone())
+                    .unwrap()
+                    .into_file()
+                    .unwrap();
+                // The returned File already owns admission; data preparation must
+                // inherit that lease rather than being the first mount owner.
+                assert_eq!(root.unmount(), Err(VfsError::ResourceBusy));
+                // Leave room for a replacement: the unlinked original must continue
+                // charging its own pages while the prepared handle retains it.
+                opened.set_len(4096).unwrap();
+                let handle = FileDataHandle::from_prepared_backing(&opened).unwrap();
+                assert_eq!(handle.write_at(b"owner", 0), Ok(5));
+                let mut bytes = [0; 5];
+                assert_eq!(opened.read_at(&mut bytes[..], 0), Ok(5));
+                assert_eq!(&bytes, b"owner");
+                assert_eq!(handle.write_at(b"x", 8192), Err(VfsError::StorageFull));
 
-        drop(opened);
-        assert!(matches!(
-            ExecutableFile::acquire(location.clone()),
-            Err(VfsError::TextFileBusy)
-        ));
-        assert_eq!(root.unmount(), Err(VfsError::ResourceBusy));
-        root.mountpoint().set_readonly(true).unwrap();
-        assert_eq!(handle.write_at(b"x", 0), Err(VfsError::ReadOnlyFilesystem));
-        root.mountpoint().set_readonly(false).unwrap();
-        root.rename("image", &root, "renamed").unwrap();
-        root.unlink("renamed", false).unwrap();
-        let replacement = create(&root, "image");
-        replacement
-            .entry()
-            .as_file()
-            .unwrap()
-            .write_at(b"fresh", 0)
-            .unwrap();
-        root.detach_mount().unwrap();
-        let alias = handle.clone();
-        drop(handle);
-        assert_eq!(alias.len(), Ok(4096));
-        assert_eq!(alias.read_at(&mut bytes, 0), Ok(5));
-        assert_eq!(&bytes, b"owner");
-        alias.sync(false).unwrap();
-        drop(alias);
-        // The data grant, not the source descriptor, owned the writer lease.
-        assert!(ExecutableFile::acquire(location).is_ok());
+                drop(opened);
+                assert!(matches!(
+                    ExecutableFile::acquire(location.clone()),
+                    Err(VfsError::TextFileBusy)
+                ));
+                assert_eq!(root.unmount(), Err(VfsError::ResourceBusy));
+                root.mountpoint().set_readonly(true).unwrap();
+                assert_eq!(handle.write_at(b"x", 0), Err(VfsError::ReadOnlyFilesystem));
+                root.mountpoint().set_readonly(false).unwrap();
+                root.rename("image", &root, "renamed").unwrap();
+                root.unlink("renamed", false).unwrap();
+                let replacement = create(&root, "image");
+                replacement
+                    .entry()
+                    .as_file()
+                    .unwrap()
+                    .write_at(b"fresh", 0)
+                    .unwrap();
+                root.detach_mount().unwrap();
+                let alias = handle.clone();
+                drop(handle);
+                assert_eq!(alias.len(), Ok(4096));
+                assert_eq!(alias.read_at(&mut bytes, 0), Ok(5));
+                assert_eq!(&bytes, b"owner");
+                alias.sync(false).unwrap();
+                drop(alias);
+                // The data grant, not the source descriptor, owned the writer lease.
+                assert!(ExecutableFile::acquire(location).is_ok());
+            },
+        );
     }
 
     #[test]
     fn preparation_preserves_access_and_rejects_unqualified_providers() {
-        let (fs, _) =
-            MemoryFs::create(crate::filesystem_domain(), MemoryKind::Ramfs, resident_file);
-        let root = Mountpoint::new_root(&fs).root_location();
-        let location = create(&root, "image");
-        let file = File::new(FileBackend::Direct(location.clone()), FileFlags::READ);
-        let handle = FileDataHandle::from_prepared_backing(&file).unwrap();
-        assert_eq!(handle.write_at(b"x", 0), Err(VfsError::BadFileDescriptor));
-        assert_eq!(handle.read_at(&mut [0], 0), Ok(0));
+        with_resident_root(MemoryKind::Ramfs, |root| {
+            let location = create(&root, "image");
+            let file = File::new(FileBackend::Direct(location.clone()), FileFlags::READ);
+            let handle = FileDataHandle::from_prepared_backing(&file).unwrap();
+            assert_eq!(handle.write_at(b"x", 0), Err(VfsError::BadFileDescriptor));
+            assert_eq!(handle.read_at(&mut [0], 0), Ok(0));
 
-        // Even a Location-based opened provider is not silently converted back
-        // to a native/cached file, nor invoked to guess its backing ownership.
-        let opened = File::new(
-            FileBackend::Opened {
-                location: location.clone(),
-                io: Arc::new(location),
-            },
-            FileFlags::READ,
-        );
-        assert!(matches!(
-            FileDataHandle::from_prepared_backing(&opened),
-            Err(VfsError::OperationNotSupported)
-        ));
+            // Even a Location-based opened provider is not silently converted back
+            // to a native/cached file, nor invoked to guess its backing ownership.
+            let opened = File::new(
+                FileBackend::Opened {
+                    location: location.clone(),
+                    io: Arc::new(location),
+                },
+                FileFlags::READ,
+            );
+            assert!(matches!(
+                FileDataHandle::from_prepared_backing(&opened),
+                Err(VfsError::OperationNotSupported)
+            ));
+        });
         // ResidentPages alone does not qualify arbitrary pluggable storage.
-        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let root = isolated_root();
         let file = File::new(
             FileBackend::new_cached(create(&root, "other")).unwrap(),
             FileFlags::READ,

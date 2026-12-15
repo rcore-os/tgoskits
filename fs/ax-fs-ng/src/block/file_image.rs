@@ -97,60 +97,62 @@ impl FsBlockDevice for FileImageDevice {
 
 #[cfg(all(test, feature = "native-resident", not(target_os = "none")))]
 mod tests {
-    use axfs_ng_vfs::{CreateAttr, CreateSpec, Mountpoint, NodePermission};
-    use axfs_ramfs::{MemoryFs, MemoryKind};
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission};
+    use axfs_ramfs::MemoryKind;
 
     use super::*;
-    use crate::file::{CachedFile, File, FileBackend, FileDataBinding, FileFlags, resident_file};
+    use crate::{
+        file::{File, FileBackend, FileDataBinding, FileFlags},
+        test_memory::with_resident_root,
+    };
 
     #[test]
     fn prepared_image_keeps_exact_io_permissions_and_revokes_old_snapshots() {
-        let (fs, _) =
-            MemoryFs::create(crate::filesystem_domain(), MemoryKind::Ramfs, resident_file);
-        let root = Mountpoint::new_root(&fs).root_location();
-        let file = root
-            .create(
-                "image",
-                CreateSpec::Regular,
-                CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
-            )
-            .unwrap();
-        let backend = FileBackend::Cached(CachedFile::get_or_create(file).unwrap());
-        backend.set_len(4096).unwrap();
-        let opened = File::new(backend.clone(), FileFlags::READ | FileFlags::WRITE);
-        let data = FileDataHandle::from_prepared_backing(&opened).unwrap();
-        let binding = FileDataBinding::new(data, false).unwrap();
-        let mut device =
-            FileImageDevice::new(binding.data_handle(), "image".into(), false).unwrap();
-        assert!(matches!(device.fork_io(), Err(BlockError::Unsupported)));
-        let bytes = [0x5a; 512];
-        device.write_block(0, &bytes).unwrap();
-        let mut read = [0; 512];
-        device.read_block(0, &mut read).unwrap();
-        assert_eq!(read, bytes);
-        backend.read_at(&mut read[..], 0).unwrap();
-        assert_eq!(read, bytes);
-        assert!(matches!(
-            device.read_block(8, &mut read),
-            Err(BlockError::InvalidRequest)
-        ));
-        device.flush().unwrap();
+        with_resident_root(MemoryKind::Ramfs, |root| {
+            let file = root
+                .create(
+                    "image",
+                    CreateSpec::Regular,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
+                )
+                .unwrap();
+            let backend = FileBackend::new_cached(file).unwrap();
+            backend.set_len(4096).unwrap();
+            let opened = File::new(backend.clone(), FileFlags::READ | FileFlags::WRITE);
+            let data = FileDataHandle::from_prepared_backing(&opened).unwrap();
+            let binding = FileDataBinding::new(data, false).unwrap();
+            let mut device =
+                FileImageDevice::new(binding.data_handle(), "image".into(), false).unwrap();
+            assert!(matches!(device.fork_io(), Err(BlockError::Unsupported)));
+            let bytes = [0x5a; 512];
+            device.write_block(0, &bytes).unwrap();
+            let mut read = [0; 512];
+            device.read_block(0, &mut read).unwrap();
+            assert_eq!(read, bytes);
+            backend.read_at(&mut read[..], 0).unwrap();
+            assert_eq!(read, bytes);
+            assert!(matches!(
+                device.read_block(8, &mut read),
+                Err(BlockError::InvalidRequest)
+            ));
+            device.flush().unwrap();
 
-        let mut readonly =
-            FileImageDevice::new(binding.data_handle(), "image".into(), true).unwrap();
-        assert!(matches!(
-            readonly.write_block(0, &bytes),
-            Err(BlockError::Unsupported)
-        ));
-        binding.publish_state(true, false);
-        assert!(matches!(device.write_block(0, &bytes), Err(BlockError::Io)));
-        device.read_block(0, &mut read).unwrap();
-        assert_eq!(read, bytes);
-        binding.publish_state(false, true);
-        assert!(matches!(
-            device.read_block(0, &mut read),
-            Err(BlockError::Io)
-        ));
-        assert!(matches!(device.flush(), Err(BlockError::Io)));
+            let mut readonly =
+                FileImageDevice::new(binding.data_handle(), "image".into(), true).unwrap();
+            assert!(matches!(
+                readonly.write_block(0, &bytes),
+                Err(BlockError::Unsupported)
+            ));
+            binding.publish_state(true, false);
+            assert!(matches!(device.write_block(0, &bytes), Err(BlockError::Io)));
+            device.read_block(0, &mut read).unwrap();
+            assert_eq!(read, bytes);
+            binding.publish_state(false, true);
+            assert!(matches!(
+                device.read_block(0, &mut read),
+                Err(BlockError::Io)
+            ));
+            assert!(matches!(device.flush(), Err(BlockError::Io)));
+        });
     }
 }

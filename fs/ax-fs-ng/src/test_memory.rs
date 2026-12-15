@@ -59,6 +59,22 @@ pub fn ramfs() -> Filesystem {
     .0
 }
 
+/// Install the page allocator before exposing a native data owner. Keep the
+/// provider locked until all pages and mount leases in the fixture are gone.
+#[cfg(all(feature = "native-resident", not(target_os = "none")))]
+pub fn with_resident_root(kind: MemoryKind, test: impl FnOnce(axfs_ng_vfs::Location)) {
+    crate::os::memory::test_support::with_test_page_provider(true, |_| {
+        let anchor = isolated_root();
+        let (fs, _) = MemoryFs::create(
+            anchor.mountpoint().domain(),
+            kind,
+            crate::file::resident_file,
+        );
+        test(anchor.mount(&fs).unwrap().root_location());
+    });
+}
+
+// This distinct storage type also exercises rejection of unqualified providers.
 fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {
     let pages = ResidentPages::new(move |old, new| quota.resize(old, new));
     data.insert(pages.clone());

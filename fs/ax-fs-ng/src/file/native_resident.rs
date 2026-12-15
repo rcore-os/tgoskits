@@ -90,76 +90,70 @@ impl FileStorage for ResidentFile {
 
 #[cfg(all(test, feature = "native-resident", not(target_os = "none")))]
 mod tests {
-    use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, Mountpoint, NodePermission, VfsError};
-    use axfs_ramfs::{MemoryFs, MemoryKind};
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError};
+    use axfs_ramfs::MemoryKind;
 
     use super::*;
     use crate::file::{File, FileDataBinding, FileDataHandle, FileFlags};
 
-    fn backing() -> (Location, FileBackend) {
-        let (fs, _) = MemoryFs::create(
-            crate::filesystem_domain(),
+    #[test]
+    fn prepared_data_shares_resident_quota_and_revokes_binding_snapshots() {
+        crate::test_memory::with_resident_root(
             MemoryKind::Tmpfs {
                 bytes: Some(8192),
                 inodes: None,
             },
-            resident_file,
+            |root| {
+                let file = root
+                    .create(
+                        "image",
+                        CreateSpec::Regular,
+                        CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
+                    )
+                    .unwrap();
+                let backend = FileBackend::new_cached(file.clone()).unwrap();
+                backend.set_len(8192).unwrap();
+                backend.write_at(&b"initial"[..], 0).unwrap();
+                let opened = File::new(backend.clone(), FileFlags::READ | FileFlags::WRITE);
+                let data = FileDataHandle::from_prepared_backing(&opened).unwrap();
+                let binding = FileDataBinding::new(data, false).unwrap();
+                drop(opened);
+                let endpoint = binding.data_handle();
+                let alias = endpoint.clone();
+                let mut bytes = [0; 7];
+                assert_eq!(alias.read_at(&mut bytes, 0).unwrap(), 7);
+                assert_eq!(&bytes, b"initial");
+                endpoint.write_at(b"changed", 0).unwrap();
+                backend.read_at(&mut bytes[..], 0).unwrap();
+                assert_eq!(&bytes, b"changed");
+
+                backend.set_len(3).unwrap();
+                assert_eq!(endpoint.read_at(&mut bytes, 0).unwrap(), 3);
+                assert_eq!(endpoint.len().unwrap(), 3);
+                endpoint.write_at(b"x", 4096).unwrap();
+                assert_eq!(endpoint.len().unwrap(), 4097);
+                let mut hole = [0xff; 8];
+                endpoint.read_at(&mut hole, 1024).unwrap();
+                assert_eq!(hole, [0; 8]);
+                assert_eq!(endpoint.write_at(b"x", 8192), Err(VfsError::StorageFull));
+                assert_eq!(endpoint.len().unwrap(), 4097);
+
+                root.unlink("image", false).unwrap();
+                drop(backend);
+                drop(file);
+                assert_eq!(endpoint.read_at(&mut bytes, 0).unwrap(), 7);
+                assert_eq!(&bytes[..3], b"cha");
+                assert_eq!(&bytes[3..], &[0; 4]);
+                endpoint.sync(false).unwrap();
+
+                binding.publish_state(true, false);
+                assert_eq!(alias.write_at(b"x", 0), Err(VfsError::ReadOnlyFilesystem));
+                assert!(alias.read_at(&mut bytes, 0).is_ok());
+                binding.publish_state(false, false);
+                alias.write_at(b"y", 0).unwrap();
+                drop(binding);
+                assert_eq!(endpoint.sync(false), Err(VfsError::NoSuchDeviceOrAddress));
+            },
         );
-        let root = Mountpoint::new_root(&fs).root_location();
-        let file = root
-            .create(
-                "image",
-                CreateSpec::Regular,
-                CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
-            )
-            .unwrap();
-        let backend = FileBackend::new_cached(file.clone()).unwrap();
-        (file, backend)
-    }
-
-    #[test]
-    fn prepared_data_shares_resident_quota_and_revokes_binding_snapshots() {
-        let (file, backend) = backing();
-        backend.set_len(8192).unwrap();
-        backend.write_at(&b"initial"[..], 0).unwrap();
-        let opened = File::new(backend.clone(), FileFlags::READ | FileFlags::WRITE);
-        let data = FileDataHandle::from_prepared_backing(&opened).unwrap();
-        let binding = FileDataBinding::new(data, false).unwrap();
-        drop(opened);
-        let endpoint = binding.data_handle();
-        let alias = endpoint.clone();
-        let mut bytes = [0; 7];
-        assert_eq!(alias.read_at(&mut bytes, 0).unwrap(), 7);
-        assert_eq!(&bytes, b"initial");
-        endpoint.write_at(b"changed", 0).unwrap();
-        backend.read_at(&mut bytes[..], 0).unwrap();
-        assert_eq!(&bytes, b"changed");
-
-        backend.set_len(3).unwrap();
-        assert_eq!(endpoint.read_at(&mut bytes, 0).unwrap(), 3);
-        assert_eq!(endpoint.len().unwrap(), 3);
-        endpoint.write_at(b"x", 4096).unwrap();
-        assert_eq!(endpoint.len().unwrap(), 4097);
-        let mut hole = [0xff; 8];
-        endpoint.read_at(&mut hole, 1024).unwrap();
-        assert_eq!(hole, [0; 8]);
-        assert_eq!(endpoint.write_at(b"x", 8192), Err(VfsError::StorageFull));
-        assert_eq!(endpoint.len().unwrap(), 4097);
-
-        file.parent().unwrap().unlink("image", false).unwrap();
-        drop(backend);
-        drop(file);
-        assert_eq!(endpoint.read_at(&mut bytes, 0).unwrap(), 7);
-        assert_eq!(&bytes[..3], b"cha");
-        assert_eq!(&bytes[3..], &[0; 4]);
-        endpoint.sync(false).unwrap();
-
-        binding.publish_state(true, false);
-        assert_eq!(alias.write_at(b"x", 0), Err(VfsError::ReadOnlyFilesystem));
-        assert!(alias.read_at(&mut bytes, 0).is_ok());
-        binding.publish_state(false, false);
-        alias.write_at(b"y", 0).unwrap();
-        drop(binding);
-        assert_eq!(endpoint.sync(false), Err(VfsError::NoSuchDeviceOrAddress));
     }
 }
