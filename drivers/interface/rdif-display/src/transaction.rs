@@ -248,6 +248,8 @@ pub struct CursorState {
 /// must not allocate, register, retain or command anything while doing so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageCandidate {
+    /// The Set change whose image is replaced during validation.
+    pub layer: LayerId,
     /// Device-scoped resource identity the controller issued for this owner.
     pub resource: u64,
     pub layout: ImageLayout,
@@ -458,25 +460,14 @@ pub trait DisplayController: rdif_base::DriverGeneric {
     /// owner accepts and retains the release operation until it can retire.
     fn release_image(&mut self, image: DisplayImageId) -> Result<Submission<()>, DisplayError>;
 
-    /// Pure validation: it does not submit, allocate hardware resources or
-    /// publish events. Validation alone does not reserve acceptance capacity.
-    fn check(&self, transaction: &DisplayTransaction) -> Result<(), DisplayError>;
-
-    /// Pure validation of `transaction` where the layer's image is the
-    /// unpublished `candidate`.
-    ///
-    /// Like [`Self::check`] it must not submit, allocate, register, retain or
-    /// publish anything; the candidate exists only for the duration of the
-    /// call. Controllers that cannot validate an unpublished resource keep the
-    /// default rejection.
-    fn check_candidate(
+    /// Validate existing views and unpublished resources together. Each
+    /// candidate must correspond to one distinct layer Set in the request.
+    /// No views, hardware resources or queue slots are reserved by a check.
+    fn check(
         &self,
         transaction: &DisplayTransaction,
-        candidate: &ImageCandidate,
-    ) -> Result<(), DisplayError> {
-        let _ = (transaction, candidate);
-        Err(DisplayError::Unsupported)
-    }
+        candidates: &[ImageCandidate],
+    ) -> Result<(), DisplayError>;
 
     /// Revalidate under exclusive access. Once any effect has been attempted,
     /// retain the operation and publish its true outcome instead of returning

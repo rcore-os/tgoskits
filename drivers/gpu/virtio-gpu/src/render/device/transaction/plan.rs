@@ -4,9 +4,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 
 use dma_api::DmaAccessPool;
 use rdif_display::transaction::{
-    BlendMode, CommitPolicy, CursorChange, Damage, DisplayError, DisplayTransaction, ImageUseId,
-    LayerChange, LayerConfig, Mode, OutputChange, PipelineChange, PipelineConfig, Size,
-    SurfaceChange,
+    BlendMode, CommitPolicy, CursorChange, Damage, DisplayError, DisplayTransaction,
+    ImageCandidate, ImageUseId, LayerChange, LayerConfig, Mode, OutputChange, PipelineChange,
+    PipelineConfig, Size, SurfaceChange,
 };
 use rdif_image::FourCc;
 
@@ -17,8 +17,8 @@ use super::{
 use crate::{DisplayControl, Rect};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Planning {
-    Check,
+pub(super) enum Planning<'a> {
+    Check(&'a [ImageCandidate]),
     Admit,
 }
 
@@ -26,30 +26,8 @@ impl Engine {
     pub(super) fn plan(
         &self,
         txn: &DisplayTransaction,
-        planning: Planning,
+        planning: Planning<'_>,
         resources: &BTreeMap<u64, Resource>,
-    ) -> Result<Plan, DisplayError> {
-        self.plan_view(txn, planning, resources, None)
-    }
-
-    /// Validate a transaction whose primary image is an unpublished candidate.
-    /// The candidate is used exactly where a registered view would be, so the
-    /// verdict matches a commit of the same resource and layout.
-    pub(super) fn plan_candidate(
-        &self,
-        txn: &DisplayTransaction,
-        resources: &BTreeMap<u64, Resource>,
-        candidate: Image,
-    ) -> Result<Plan, DisplayError> {
-        self.plan_view(txn, Planning::Check, resources, Some(candidate))
-    }
-
-    fn plan_view(
-        &self,
-        txn: &DisplayTransaction,
-        planning: Planning,
-        resources: &BTreeMap<u64, Resource>,
-        candidate: Option<Image>,
     ) -> Result<Plan, DisplayError> {
         if txn.policy != CommitPolicy::Ordered {
             return Err(DisplayError::Unsupported);
@@ -57,6 +35,38 @@ impl Engine {
         txn.validate_intent()
             .map_err(|_| DisplayError::InvalidState)?;
         let index = self.transaction_index(txn)?;
+        let mut primary = None;
+        let mut cursor_image = None;
+        if let Planning::Check(candidates) = planning {
+            for candidate in candidates {
+                let slot = match txn
+                    .layers
+                    .iter()
+                    .find(|change| change.layer() == candidate.layer)
+                {
+                    Some(LayerChange::Surface {
+                        change: SurfaceChange::Set { .. },
+                        ..
+                    }) => &mut primary,
+                    Some(LayerChange::Cursor {
+                        change: CursorChange::Set(_),
+                        ..
+                    }) => &mut cursor_image,
+                    _ => return Err(DisplayError::InvalidImage),
+                };
+                if slot.is_some() {
+                    return Err(DisplayError::InvalidImage);
+                }
+                let resource = resources
+                    .get(&candidate.resource)
+                    .ok_or(DisplayError::InvalidImage)?;
+                *slot = Some(super::image::resource_image(
+                    candidate.resource,
+                    resource,
+                    &candidate.layout,
+                )?);
+            }
+        }
         let mut lanes = if txn.outputs.is_empty() && txn.pipelines.is_empty() {
             0
         } else {
@@ -74,7 +84,7 @@ impl Engine {
             if planning == Planning::Admit && job.plan.lanes & lanes != 0 {
                 return Err(DisplayError::Busy);
             }
-            if planning == Planning::Check {
+            if matches!(planning, Planning::Check(_)) {
                 // Validation sees accepted intent, not queue pressure.
                 // Never reuse the other lane from a job's stale snapshot.
                 before.merge(job.plan.lanes, job.plan.target);
@@ -153,7 +163,7 @@ impl Engine {
         let mut commands = VecDeque::new();
         // An unpublished candidate is a different image by construction, so the
         // check exercises the bind path a real commit of it would take.
-        let new_use = match (candidate.is_some(), target.image()) {
+        let new_use = match (primary.is_some(), target.image()) {
             (true, Some(_)) => true,
             (false, Some(image)) => Some(image) != before.image(),
             (_, None) => false,
@@ -186,7 +196,7 @@ impl Engine {
                 if !routed || pipeline != state.pipeline {
                     return Err(DisplayError::InvalidState);
                 }
-                let image = match &candidate {
+                let image = match &primary {
                     Some(image) => image,
                     None => self
                         .images
@@ -277,17 +287,12 @@ impl Engine {
                 resource_id: 0,
             }));
         }
-        if candidate.is_some() && cursor_change.is_some() {
-            // A candidate validates the primary lane only: it carries no cursor
-            // image and may not borrow a registered one.
-            return Err(DisplayError::Unsupported);
-        }
         cursor::append(
             index,
             cursor_change,
             before,
             &mut target,
-            &self.images,
+            |id| cursor_image.or_else(|| self.images.get(&id).copied()),
             resources,
             &mut commands,
         )?;
@@ -473,7 +478,7 @@ mod candidate_tests {
                 connected: true,
                 size: Some((WIDTH, HEIGHT)),
             }],
-            false,
+            true,
         )
     }
 
@@ -571,10 +576,17 @@ mod candidate_tests {
         }
         for index in 0..count {
             let key = index as u64 + 1;
-            let candidate = super::super::image::resource_image(key, &resources[&key], &layout())
-                .expect("the candidate describes the resource");
+            let candidate = ImageCandidate {
+                layer: LayerId::new(0),
+                resource: key,
+                layout: layout(),
+            };
             engine
-                .plan_candidate(&transaction(DisplayImageId::new(0)), &resources, candidate)
+                .plan(
+                    &transaction(DisplayImageId::new(0)),
+                    Planning::Check(&[candidate]),
+                    &resources,
+                )
                 .expect("the planner accepts an unpublished scanout resource");
         }
         assert!(
@@ -590,7 +602,7 @@ mod candidate_tests {
             engine
                 .plan(
                     &transaction(DisplayImageId::new(0)),
-                    Planning::Check,
+                    Planning::Check(&[]),
                     &resources
                 )
                 .err(),
@@ -598,26 +610,71 @@ mod candidate_tests {
         );
     }
 
-    /// A missing reservation slot or an unknown resource must be rejected here,
-    /// not deferred to the commit.
+    #[test]
+    fn primary_and_cursor_candidates_are_bound_to_their_own_layers() {
+        let engine = engine();
+        let mut cursor = resource(2);
+        let ResourceKind::TwoD(BufferDescriptor::Image2d { format, .. }) = &mut cursor.kind else {
+            unreachable!()
+        };
+        *format = PixelFormat::Argb8888;
+        let resources = BTreeMap::from([(1, resource(1)), (2, cursor)]);
+        let mut txn = transaction(DisplayImageId::new(0));
+        let origin = Point { x: 0, y: 0 };
+        txn.layers.push(LayerChange::Cursor {
+            layer: LayerId::new(1),
+            change: CursorChange::Set(rdif_display::transaction::CursorState {
+                pipeline: PipelineId::new(0),
+                image: DisplayImageId::new(0),
+                position: origin,
+                hotspot: origin,
+            }),
+        });
+        let mut candidates = [
+            ImageCandidate {
+                layer: LayerId::new(1),
+                resource: 2,
+                layout: ImageLayout {
+                    format: ImageFormat::linear(FourCc::ARGB8888),
+                    ..layout()
+                },
+            },
+            ImageCandidate {
+                layer: LayerId::new(0),
+                resource: 1,
+                layout: layout(),
+            },
+        ];
+        let plan = engine
+            .plan(&txn, Planning::Check(&candidates), &resources)
+            .unwrap();
+        assert_eq!(plan.uploads, [Some(1), Some(2)]);
+        candidates[0].layer = LayerId::new(0);
+        assert_eq!(
+            engine
+                .plan(&txn, Planning::Check(&candidates), &resources)
+                .err(),
+            Some(DisplayError::InvalidImage)
+        );
+    }
+
+    /// Unknown resources must be rejected before commit.
     #[test]
     fn candidate_for_an_unknown_resource_is_rejected() {
         let engine = engine();
         let resources = BTreeMap::new();
-        let candidate = Image {
+        let candidate = ImageCandidate {
+            layer: LayerId::new(0),
             resource: 1,
-            size: Size {
-                width: WIDTH,
-                height: HEIGHT,
-            },
-            format: ImageFormat::linear(FourCc::XRGB8888),
-            source: ImageSource::Legacy2d {
-                byte_len: (WIDTH * HEIGHT * 4) as usize,
-            },
+            layout: layout(),
         };
         assert_eq!(
             engine
-                .plan_candidate(&transaction(DisplayImageId::new(0)), &resources, candidate)
+                .plan(
+                    &transaction(DisplayImageId::new(0)),
+                    Planning::Check(&[candidate]),
+                    &resources
+                )
                 .err(),
             Some(DisplayError::InvalidImage)
         );

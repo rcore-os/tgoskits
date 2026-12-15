@@ -472,34 +472,16 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
         self.release_display_image(image)
     }
 
-    fn check(&self, txn: &DisplayTransaction) -> Result<(), DisplayError> {
+    fn check(
+        &self,
+        txn: &DisplayTransaction,
+        candidates: &[ImageCandidate],
+    ) -> Result<(), DisplayError> {
         self.display_ready()?;
         self.transactions
             .as_ref()
             .ok_or(DisplayError::Unsupported)?
-            .plan(txn, plan::Planning::Check, &self.resources)
-            .map(|_| ())
-    }
-
-    fn check_candidate(
-        &self,
-        txn: &DisplayTransaction,
-        candidate: &ImageCandidate,
-    ) -> Result<(), DisplayError> {
-        self.display_ready()?;
-        let engine = self
-            .transactions
-            .as_ref()
-            .ok_or(DisplayError::Unsupported)?;
-        let resource = self
-            .resources
-            .get(&candidate.resource)
-            .ok_or(DisplayError::InvalidImage)?;
-        // The candidate is described exactly like a view of this resource; no
-        // table entry is created and nothing is retained.
-        let image = image::resource_image(candidate.resource, resource, &candidate.layout)?;
-        engine
-            .plan_candidate(txn, &self.resources, image)
+            .plan(txn, plan::Planning::Check(candidates), &self.resources)
             .map(|_| ())
     }
 

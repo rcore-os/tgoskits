@@ -41,7 +41,7 @@ The code derives from `rcore-os/virtio-drivers` and keeps its MIT license (see `
 ## 显式资源退休（`render`，#3170）
 
 ArceOS 启动画面和 StarryOS 的 DRM 都通过 `rdif_display::transaction` 提交显示请求。
-`DisplaySession::check_candidate` 用尚未注册的图像检查布局，试算不占用图像槽位。
+`DisplaySession::check` 按图层同时检查主画面和光标的候选图像，试算不占用图像槽位。
 正式提交前，KMS 为旧画面保留引用和完成记录。设备拒绝提交时，同一条记录负责释放新视图。
 设备接受后，命令完成才允许投递事件，旧视图释放或设备确认停止之后才能解除旧画面的读依赖。
 

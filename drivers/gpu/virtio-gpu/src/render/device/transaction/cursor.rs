@@ -50,7 +50,7 @@ pub(super) fn append(
     change: Option<CursorChange>,
     before: Scanout,
     target: &mut Scanout,
-    images: &BTreeMap<DisplayImageId, Image>,
+    lookup: impl Fn(DisplayImageId) -> Option<Image>,
     resources: &BTreeMap<u64, Resource>,
     steps: &mut VecDeque<Step>,
 ) -> Result<(), DisplayError> {
@@ -64,7 +64,7 @@ pub(super) fn append(
                 if !active || state.pipeline != target.pipeline.pipeline {
                     return Err(DisplayError::InvalidState);
                 }
-                let image = *images.get(&state.image).ok_or(DisplayError::InvalidImage)?;
+                let image = lookup(state.image).ok_or(DisplayError::InvalidImage)?;
                 if image.format != ImageFormat::linear(FourCc::ARGB8888)
                     || image.size
                         != (Size {
@@ -109,7 +109,7 @@ pub(super) fn append(
                     if !active {
                         return Err(DisplayError::InvalidState);
                     }
-                    let image = *images.get(&state.image).ok_or(DisplayError::InvalidImage)?;
+                    let image = lookup(state.image).ok_or(DisplayError::InvalidImage)?;
                     let resource = resource_id(image, resources)?;
                     steps.push_back(Step::Cursor(CursorCommand::Move {
                         scanout,

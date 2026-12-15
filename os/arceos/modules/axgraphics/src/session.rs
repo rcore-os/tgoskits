@@ -310,24 +310,11 @@ impl DisplaySession {
         Ok((display.topology().clone(), display.state().clone()))
     }
 
-    /// Pure transaction validation of handles that have already been imported.
-    pub fn check(&self, request: &DisplayTransaction) -> Result<(), DisplayError> {
-        let mut runtime = self.owner.control.lock();
-        runtime.session_events()?;
-        runtime
-            .device
-            .native_display()
-            .ok_or(DisplayError::Unsupported)?
-            .check(request)
-    }
-
-    /// Pure transaction validation against a resource that has no published
-    /// image view. No view is created, registered or retained, so a caller can
-    /// validate exactly what a commit of that resource would bind.
-    pub fn check_candidate(
+    /// Check the complete transaction without creating views or reserving slots.
+    pub fn check(
         &self,
         request: &DisplayTransaction,
-        candidate: &ImageCandidate,
+        candidates: &[ImageCandidate],
     ) -> Result<(), DisplayError> {
         let mut runtime = self.owner.control.lock();
         runtime.session_events()?;
@@ -335,7 +322,7 @@ impl DisplaySession {
             .device
             .native_display()
             .ok_or(DisplayError::Unsupported)?
-            .check_candidate(request, candidate)
+            .check(request, candidates)
     }
 
     /// Creates a view of a render resource on this exact owner. Not for use

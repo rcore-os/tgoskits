@@ -533,8 +533,9 @@ struct Surface {
 impl Surface {
     /// Unpublished candidate describing exactly this scanout resource and
     /// layout, for pure validation of the same state a commit would bind.
-    fn candidate(&self) -> tx::ImageCandidate {
+    fn candidate(&self, layer: tx::LayerId) -> tx::ImageCandidate {
         tx::ImageCandidate {
+            layer,
             resource: self.buffer.id().get(),
             layout: self.layout.clone(),
         }
@@ -829,11 +830,11 @@ pub(crate) unsafe extern "C" fn atomic_check(
     // as an unpublished candidate, so TEST_ONLY reaches the same planner verdict
     // as the pre-swap hook while no view is created or retained.
     let checked = match &resolved.surface {
-        Some(surface) => private.session.check_candidate(
+        Some(surface) => private.session.check(
             &transaction(&resolved, Some(CHECK_IMAGE)),
-            &surface.candidate(),
+            &[surface.candidate(resolved.layer)],
         ),
-        None => private.session.check(&transaction(&resolved, None)),
+        None => private.session.check(&transaction(&resolved, None), &[]),
     };
     match checked {
         Ok(()) => 0,
