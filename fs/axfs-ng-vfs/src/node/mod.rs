@@ -581,25 +581,24 @@ impl DirEntry {
     pub(crate) fn key(&self) -> ReferenceKey {
         match self.position() {
             DentryPosition::Root => ReferenceKey::Root,
-            DentryPosition::Anonymous { name } if name.is_empty() => ReferenceKey::Root,
             _ => ReferenceKey::Entry(self.id()),
         }
     }
 
-    pub(crate) fn pin_mount_name(&self) -> VfsResult<Option<MountNamePin>> {
-        if self.0.slot_binding == SlotBinding::Ephemeral {
-            // An uncached lookup has no stable slot for an attachment.
+    pub(crate) fn pin_mount_name(&self) -> VfsResult<MountNamePin> {
+        if matches!(
+            self.0.slot_binding,
+            SlotBinding::Ephemeral | SlotBinding::Unbound
+        ) {
+            // Neither ephemeral nor anonymous entries have a stable mount slot.
             return Err(VfsError::OperationNotSupported);
-        }
-        if self.0.slot_binding == SlotBinding::Unbound {
-            return Ok(None);
         }
         let mut use_state = self.0.name_use.lock();
         if use_state.changing || !self.is_linked() {
             return Err(VfsError::ResourceBusy);
         }
         use_state.attachments += 1;
-        Ok(Some(MountNamePin(self.clone())))
+        Ok(MountNamePin(self.clone()))
     }
 
     /// Keep the covered identity reachable until the last attachment leaves.

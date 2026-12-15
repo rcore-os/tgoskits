@@ -1,7 +1,7 @@
 //! The namespace slot at which a mount is registered.
 
 use super::{Arc, DirEntry, Location, Mountpoint, ReferenceKey, VfsResult, Weak};
-use crate::{DentryId, node::MountNamePin};
+use crate::node::MountNamePin;
 
 /// A frozen terminal component in the containing mount. The covered entry is
 /// retained for identity comparisons, not as the source of the registered key
@@ -26,7 +26,7 @@ impl MountAnchor {
         let name_pin = if at_root {
             None
         } else {
-            target.entry().pin_mount_name()?.map(Arc::new)
+            Some(Arc::new(target.entry().pin_mount_name()?))
         };
         Ok(Arc::new(Self {
             parent: Arc::downgrade(target.mountpoint()),
@@ -66,10 +66,6 @@ impl MountAnchor {
     /// ordinary named slot. That distinction also applies to file binds.
     pub(super) fn name(&self) -> Option<&str> {
         (!self.at_root).then_some(self.name.as_ref())
-    }
-
-    pub(super) fn directory_id(&self) -> Option<DentryId> {
-        self.directory.as_ref().map(DirEntry::id)
     }
 
     pub(super) fn directory(&self, parent: &Arc<Mountpoint>) -> Option<Location> {

@@ -14,7 +14,7 @@ use core::{
     time::Duration,
 };
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use inherit_methods_macro::inherit_methods;
 
 use crate::{
@@ -36,7 +36,6 @@ mod transaction;
 
 mod unmount;
 
-use admission::MountRelations;
 use anchor::MountAnchor;
 use namespace::TopologyUpdate;
 pub use namespace::{MountEventObserver, MountNamespace, NamespaceId};
@@ -323,7 +322,7 @@ pub struct Mountpoint {
     peer_group_id: AtomicU64,
     filesystem_state: Arc<FilesystemMountState>,
     active_uses: RawSpinLock<MountUseState>,
-    relations: RawSpinLock<MountRelations>,
+    attach_intents: RawSpinLock<HashSet<ReferenceKey>>,
     /// Per-mount restrictions and access time policy published together.
     mount_options: AtomicU8,
     /// Expire mark for umount2(MNT_EXPIRE).
@@ -430,7 +429,7 @@ impl Mountpoint {
             peer_group_id: AtomicU64::new(0),
             filesystem_state,
             active_uses: RawSpinLock::new(MountUseState::default()),
-            relations: RawSpinLock::default(),
+            attach_intents: RawSpinLock::default(),
             mount_options: AtomicU8::new(options.encode()),
             expired: AtomicBool::new(false),
             propagation: RawSpinLock::new(PropagationType::Private),

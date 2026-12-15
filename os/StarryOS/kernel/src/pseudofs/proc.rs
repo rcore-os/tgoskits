@@ -1,6 +1,5 @@
 use alloc::{
     borrow::Cow,
-    boxed::Box,
     collections::BTreeMap,
     format,
     string::{String, ToString},
