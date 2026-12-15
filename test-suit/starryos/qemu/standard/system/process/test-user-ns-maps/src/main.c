@@ -42,13 +42,13 @@ static void check_mapping(int uid_first)
     require(setgroups(0, NULL) == 0, "setgroups before unshare");
     require(unshare(CLONE_NEWUSER) == 0, "unshare user namespace");
     check_ids(65534, 65534);
-    write_entry("/proc/self/setgroups", "deny");
+    write_entry("/proc/self/setgroups", "deny\n");
     char buf[16] = {0};
     int fd = open("/proc/self/setgroups", O_RDONLY);
     require(fd >= 0, "open setgroups");
     require(read(fd, buf, sizeof(buf) - 1) > 0, "read setgroups");
     require(close(fd) == 0, "close setgroups");
-    require(strcmp(buf, "deny\n") == 0 || strcmp(buf, "deny") == 0, "read back deny");
+    require(strcmp(buf, "deny\n") == 0, "read back deny");
 
     const char *uid_map = "/proc/self/uid_map";
     const char *gid_map = "/proc/self/gid_map";
