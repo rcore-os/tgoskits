@@ -129,7 +129,7 @@ pub use serial::{
     Uart16550, build_16550_mmio, build_16550_port, build_pl011_mmio,
 };
 pub use service::{DeviceServices, ServiceCardinality, ServiceKey};
-pub use stage2_remap::{DirectMapping, DirectMappingFault, GpaRange, Stage2Remap};
+pub use stage2_remap::{DirectMapping, DirectMappingFault, Stage2Remap};
 #[cfg(target_arch = "x86_64")]
 // Reusable x86 device models and narrow typed services. These are target-gated
 // device packages, not part of the architecture-neutral framework core.

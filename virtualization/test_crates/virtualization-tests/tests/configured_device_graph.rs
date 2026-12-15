@@ -686,11 +686,10 @@ impl DeviceModel for WriterProbe {
 struct IdleWriter;
 
 impl Stage2Remap for IdleWriter {
-    fn update(
+    fn replace_ivshmem(
         &self,
         _owner: &DeviceNodeId,
-        _revoke: &[GpaRange],
-        _commit: &[DirectMapping],
+        _plan: Option<Arc<IvshmemDirectPlan>>,
     ) -> Result<(), DeviceError> {
         Ok(())
     }

@@ -15,12 +15,11 @@ use super::{
     link::PeerId,
     shared_memory::SharedMemoryType,
 };
-use crate::stage2_remap::{DirectMapping, GpaRange};
+use crate::stage2_remap::DirectMapping;
 
 /// Direct-mapping plan of one link as seen by one peer.
 pub struct IvshmemDirectPlan {
     bar2_gpa: u64,
-    bar2_size: u64,
     mappings: Vec<DirectMapping>,
     /// Retains the mapped host allocation until this plan is revoked/dropped.
     _backing: Arc<SharedBarBacking>,
@@ -111,7 +110,6 @@ impl IvshmemDirectPlan {
         // Reserved pages stay unmapped by design.
         Ok(Self {
             bar2_gpa,
-            bar2_size: layout.bar2_size(),
             mappings,
             _backing: backing,
         })
@@ -125,11 +123,6 @@ impl IvshmemDirectPlan {
     /// Returns the mappings in ascending GPA order.
     pub fn mappings(&self) -> &[DirectMapping] {
         &self.mappings
-    }
-
-    /// Returns the GPA range covered by the whole BAR2, for revocation.
-    pub const fn revocation_range(&self) -> GpaRange {
-        GpaRange::new(self.bar2_gpa, self.bar2_size)
     }
 }
 
@@ -241,22 +234,6 @@ mod tests {
             0x0c00_0000 + outputs[1].offset()
         );
         assert_eq!(plan.mappings()[2].size(), outputs[1].size());
-    }
-
-    #[test]
-    fn revocation_covers_the_whole_bar2() {
-        let layout = layout();
-        let plan = IvshmemDirectPlan::derive(
-            &layout,
-            0x0c00_0000,
-            backing(SharedMemoryType::NonCacheable),
-            PeerId::new(1),
-        )
-        .unwrap();
-        assert_eq!(plan.bar2_gpa(), 0x0c00_0000);
-        let range = plan.revocation_range();
-        assert_eq!(range.base(), 0x0c00_0000);
-        assert_eq!(range.size(), SHARED_MEMORY_SIZE);
     }
 
     #[test]

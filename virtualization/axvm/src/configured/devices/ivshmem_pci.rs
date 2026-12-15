@@ -433,7 +433,7 @@ struct DirectPlanManager {
 /// is installed, so the VM address-space build can reserve the range before the
 /// guest enables decoding.
 struct DirectPlanState {
-    plan: Option<IvshmemDirectPlan>,
+    plan: Option<Arc<IvshmemDirectPlan>>,
     /// Whether `plan` is currently installed in the guest stage-2.
     installed: bool,
     /// Newest accepted BAR relocation; older callbacks are ignored.
@@ -552,48 +552,27 @@ impl DirectPlanManager {
         next_plan: Option<IvshmemDirectPlan>,
         next_gate: Option<bool>,
     ) -> DeviceResult {
-        let (revoke, commit, enabled, installed) = {
+        let next_plan = next_plan.map(Arc::new);
+        let (enabled, installed, update) = {
             let state = self.state.lock_irqsave();
-            let effective = next_plan.as_ref().or(state.plan.as_ref());
             let enabled = next_gate.unwrap_or(state.memory_space_enabled);
-            let desired = enabled && effective.is_some();
-            let replacing = state.installed
-                && next_plan.as_ref().is_some_and(|next| {
-                    state
-                        .plan
-                        .as_ref()
-                        .is_none_or(|current| current.bar2_gpa() != next.bar2_gpa())
-                });
-            let revoke = if state.installed && (!desired || replacing) {
-                state
-                    .plan
-                    .as_ref()
-                    .map(|plan| std::vec![plan.revocation_range()])
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let commit = if desired && (!state.installed || replacing) {
-                effective
-                    .map(|plan| plan.mappings().to_vec())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (revoke, commit, enabled, desired)
+            let desired = next_plan
+                .as_ref()
+                .or(state.plan.as_ref())
+                .filter(|_| enabled);
+            let current = state.plan.as_ref().filter(|_| state.installed);
+            let changed = current.map(|p| p.bar2_gpa()) != desired.map(|p| p.bar2_gpa());
+            (
+                enabled,
+                desired.is_some(),
+                changed.then(|| desired.cloned()),
+            )
         };
-        if !revoke.is_empty() || !commit.is_empty() {
-            // Stop closes admission first. A failed revoke may still be
-            // retried, but no new mappings may be installed after closure.
-            if !commit.is_empty() {
+        if let Some(plan) = update {
+            if plan.is_some() {
                 self.ensure_online()?;
             }
-            self.stage2_remap
-                .update(&self.owner, &revoke, &commit)
-                .map_err(|error| DeviceError::Backend {
-                    operation: "commit ivshmem direct mappings",
-                    detail: error.to_string(),
-                })?;
+            self.stage2_remap.replace_ivshmem(&self.owner, plan)?;
         }
         // Publish the gate and plan together only after stage-2 accepted both.
         let mut state = self.state.lock_irqsave();
@@ -648,7 +627,7 @@ impl DirectPlanManager {
             .lock_irqsave()
             .plan
             .as_ref()
-            .map(IvshmemDirectPlan::bar2_gpa)
+            .map(|plan| plan.bar2_gpa())
     }
 
     fn bound_gpa(&self) -> Option<u64> {
@@ -1411,7 +1390,6 @@ mod tests {
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     struct TestStage2Update {
-        revoke: Vec<GpaRange>,
         commit: Vec<DirectMapping>,
     }
 
@@ -1426,14 +1404,13 @@ mod tests {
     }
 
     impl Stage2Remap for TestStage2Remap {
-        fn update(
+        fn replace_ivshmem(
             &self,
             owner: &DeviceNodeId,
-            revoke: &[GpaRange],
-            commit: &[DirectMapping],
+            plan: Option<Arc<IvshmemDirectPlan>>,
         ) -> Result<(), DeviceError> {
+            let commit = plan.as_ref().map_or(&[][..], |plan| plan.mappings());
             self.updates.lock().unwrap().push(TestStage2Update {
-                revoke: revoke.to_vec(),
                 commit: commit.to_vec(),
             });
             if self.fail_next_update.swap(false, Ordering::AcqRel) {
@@ -1443,16 +1420,11 @@ mod tests {
                 });
             }
             let mut committed = self.committed.lock().unwrap();
-            let mut next = committed.remove(owner).unwrap_or_default();
-            next.extend_from_slice(commit);
-            next.retain(|mapping| {
-                let start = mapping.gpa_base();
-                let end = start + mapping.size();
-                !revoke
-                    .iter()
-                    .any(|range| start >= range.base() && end <= range.base() + range.size())
-            });
-            committed.insert(owner.clone(), next);
+            if plan.is_some() {
+                committed.insert(owner.clone(), commit.to_vec());
+            } else {
+                committed.remove(owner);
+            }
             Ok(())
         }
 
@@ -3229,7 +3201,6 @@ mod tests {
         peer.enable_memory();
         let updates = stage2.updates();
         assert_eq!(updates.len(), 1);
-        assert!(updates[0].revoke.is_empty());
         assert_eq!(updates[0].commit.len(), 3);
         assert_eq!(updates[0].commit[0].gpa_base(), peer.shared_bar);
 
@@ -3238,11 +3209,8 @@ mod tests {
         peer.set_memory_space(false);
         let updates = stage2.updates();
         assert_eq!(updates.len(), 2);
-        assert_eq!(
-            updates[1].revoke,
-            vec![GpaRange::new(peer.shared_bar, SHARED_MEMORY_SIZE)]
-        );
         assert!(updates[1].commit.is_empty());
+        assert!(stage2.diagnose(peer.shared_bar).is_none());
         // The BAR route is gone with decoding: BAR2 accesses no longer resolve.
         assert!(matches!(
             peer.binding
@@ -3254,7 +3222,6 @@ mod tests {
         peer.enable_memory();
         let updates = stage2.updates();
         assert_eq!(updates.len(), 3);
-        assert!(updates[2].revoke.is_empty());
         assert_eq!(updates[2].commit[0].gpa_base(), peer.shared_bar);
         assert_eq!(
             peer.binding
@@ -3389,7 +3356,6 @@ mod tests {
         direct_plans.open_memory_space_for_test();
         let updates = stage2.updates();
         assert_eq!(updates.len(), 1);
-        assert!(updates[0].revoke.is_empty());
         assert_eq!(updates[0].commit[0].gpa_base(), INITIAL);
 
         let failed_revision = PciBarRevision::initial().next().unwrap();
@@ -3401,6 +3367,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(direct_plans.bar2_gpa(), Some(INITIAL));
+        assert!(stage2.diagnose(INITIAL).is_some());
+        assert!(stage2.diagnose(FAILED).is_none());
 
         direct_plans
             .replace_ordered(replacement_revision, plan(REPLACEMENT))
@@ -3410,11 +3378,9 @@ mod tests {
         let updates = stage2.updates();
         assert_eq!(updates.len(), 3);
         assert_eq!(updates[1].commit[0].gpa_base(), FAILED);
-        assert_eq!(
-            updates[2].revoke,
-            vec![GpaRange::new(INITIAL, SHARED_MEMORY_SIZE)]
-        );
         assert_eq!(updates[2].commit[0].gpa_base(), REPLACEMENT);
+        assert!(stage2.diagnose(INITIAL).is_none());
+        assert!(stage2.diagnose(REPLACEMENT).is_some());
         direct_plans
             .replace_ordered(failed_revision, plan(FAILED))
             .unwrap();
@@ -3436,10 +3402,6 @@ mod tests {
         let updates = stage2.updates();
         assert_eq!(updates.len(), 5);
         for update in &updates[3..] {
-            assert_eq!(
-                update.revoke,
-                vec![GpaRange::new(REPLACEMENT, SHARED_MEMORY_SIZE)]
-            );
             assert!(update.commit.is_empty());
         }
 

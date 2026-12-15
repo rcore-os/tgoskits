@@ -3,14 +3,14 @@
 //! Device semantics layers declare *what* they need mapped (GPA ranges with
 //! stage-2 permissions); the VM layer implements *how* the nested page table
 //! is updated. [`Stage2Remap`] is the only handle crossing that boundary,
-//! and [`DirectMapping`] is the only currency it trades in.
+//! and the VM keeps each installed plan alive until its last section is gone.
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, sync::Arc};
 use core::fmt;
 
 use axdevice_base::DeviceError;
 
-use crate::graph::DeviceNodeId;
+use crate::{IvshmemDirectPlan, graph::DeviceNodeId};
 
 /// One GPA→HPA direct mapping with stage-2 permissions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,30 +113,6 @@ impl DirectMapping {
     }
 }
 
-/// One guest-physical range to revoke, identified by its current mapping.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct GpaRange {
-    base: u64,
-    size: u64,
-}
-
-impl GpaRange {
-    /// Creates one range over `base..base + size`.
-    pub const fn new(base: u64, size: u64) -> Self {
-        Self { base, size }
-    }
-
-    /// Returns the range base.
-    pub const fn base(self) -> u64 {
-        self.base
-    }
-
-    /// Returns the range size in bytes.
-    pub const fn size(self) -> u64 {
-        self.size
-    }
-}
-
 /// Diagnosis of one faulting GPA against committed mappings.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirectMappingFault {
@@ -178,22 +154,18 @@ impl DirectMappingFault {
 /// Implementations live in the VM layer because they touch nested page
 /// tables; devices only express mapping intent through this port.
 pub trait Stage2Remap: Send + Sync {
-    /// Replaces the direct mappings owned by `owner`.
-    ///
-    /// Implementations must install every `commit` entry before revoking
-    /// `revoke`, so a same-address rewrite never exposes a gap. Commit
-    /// entries must not overlap ranges owned by other devices.
+    /// Installs the complete shared BAR plan for this owner, or removes it.
+    /// Only the VM knows the previously installed sections. Reserved holes
+    /// and mappings of other owners are never part of the removal request.
     ///
     /// # Errors
     ///
-    /// Returns `DeviceError::Backend` when the stage-2 update fails; the
-    /// caller keeps its previous mapping state in that case. Owner conflicts
-    /// with other devices' committed ranges return `DeviceError::ResourceBusy`.
-    fn update(
+    /// Returns an error if another mapping conflicts or translation fails.
+    /// The caller must retain its last accepted state on failure.
+    fn replace_ivshmem(
         &self,
         owner: &DeviceNodeId,
-        revoke: &[GpaRange],
-        commit: &[DirectMapping],
+        plan: Option<Arc<IvshmemDirectPlan>>,
     ) -> Result<(), DeviceError>;
 
     /// Diagnoses one faulting GPA against currently committed mappings.
@@ -248,13 +220,6 @@ mod tests {
         assert!(DirectMapping::new(0x1000, 0x1800, 0x1000, false, "x").is_err());
         assert!(DirectMapping::new(0x1000, 0x1000, 0x800, true, "x").is_err());
         assert!(DirectMapping::new(0x1000, 0x1000, 0, true, "x").is_err());
-    }
-
-    #[test]
-    fn gpa_ranges_expose_their_bounds() {
-        let range = GpaRange::new(0x2000, 0x3000);
-        assert_eq!(range.base(), 0x2000);
-        assert_eq!(range.size(), 0x3000);
     }
 
     #[test]
