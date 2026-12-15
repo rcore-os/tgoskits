@@ -297,7 +297,7 @@ mod tests {
         let mut vm_config = build_axvm_config(
             &crate_config,
             &alloc::sync::Arc::new(axvm::IvshmemLinkRegistry::new(
-                axvm::host::shared_backing::platform_shared_backing_allocator(),
+                axvm::host::shared_backing::platform_shared_memory_provider(),
             )),
         )
         .unwrap();

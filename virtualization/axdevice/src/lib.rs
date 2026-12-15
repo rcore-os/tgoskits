@@ -76,7 +76,7 @@ pub use graph::{
 };
 pub use interrupt::{ControllerRegistration, InterruptRegistrationError};
 pub use ivshmem::{
-    BackingAllocation, Bar2CachePolicy, Bar2Section, COMMON_SIZE_OFFSET, DOORBELL_OFFSET,
+    Bar2CachePolicy, Bar2Section, COMMON_SIZE_OFFSET, DOORBELL_OFFSET,
     DOORBELL_SOURCE_BITMAP_OFFSET, DOORBELL_SOURCE_BITMAP_WORDS, Doorbell, DoorbellEvent,
     EVENT_STATUS_DOORBELL, EVENT_STATUS_OFFSET, EVENT_STATUS_PEER_EPOCH, ID_OFFSET,
     INTERRUPT_CONTROL_OFFSET, IvshmemDirectPlan, IvshmemError, IvshmemEventSink, IvshmemLink,
@@ -84,7 +84,8 @@ pub use ivshmem::{
     LinkProfile, MAX_PEERS_LIMIT, MAXIMUM_PEERS_OFFSET, MESSAGE_LANES_MAX_BAR2_SIZE,
     MESSAGE_LANES_MAX_PEERS, OUTPUT_SIZE_OFFSET, PEER_EPOCH_OFFSET, PEER_EPOCH_STRIDE,
     PeerAttachment, PeerId, PeerReservation, REGISTER_PAGE_SIZE, SHARED_MEMORY_SIZE, STATE_OFFSET,
-    SectionDesc, SharedBackingAllocator, SharedBarBacking,
+    SectionDesc, SharedBarBacking, SharedMemory, SharedMemoryGrant, SharedMemoryProvider,
+    SharedMemoryRequest, SharedMemoryType,
 };
 #[cfg(target_arch = "loongarch64")]
 // Reusable LoongArch device models. These are target-gated device packages,

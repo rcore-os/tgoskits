@@ -84,7 +84,7 @@ ax-std = { workspace = true, default-features = false, features = [
     "fs",
 ] }
 irq-framework = { workspace = true }
-ax-api = { workspace = true, features = ["fs"] }
+ax-api = { workspace = true, features = ["fs", "paging", "alloc"] }
 rsext4.workspace = true
 # System dependent modules provided by ArceOS-Hypervisor.
 axaddrspace = { workspace = true }

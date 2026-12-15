@@ -12,7 +12,8 @@ use super::{
     backing::SharedBarBacking,
     error::IvshmemError,
     layout::{Bar2Section, IvshmemMemoryLayout},
-    link::{Bar2CachePolicy, PeerId},
+    link::PeerId,
+    shared_memory::SharedMemoryType,
 };
 use crate::stage2_remap::{DirectMapping, GpaRange};
 
@@ -32,7 +33,9 @@ impl IvshmemDirectPlan {
     /// StateTable maps read-only; Common maps read/write; the peer's own
     /// Output maps read/write; other peers' Output sections map read-only;
     /// Reserved pages are not mapped at all, so accesses fault instead of
-    /// silently succeeding.
+    /// silently succeeding. The memory attributes come from the backing's
+    /// confirmed grant, so a plan never maps bytes with attributes the storage
+    /// does not carry.
     ///
     /// # Errors
     ///
@@ -43,7 +46,6 @@ impl IvshmemDirectPlan {
         bar2_gpa: u64,
         backing: Arc<SharedBarBacking>,
         peer: PeerId,
-        cache_policy: Bar2CachePolicy,
     ) -> Result<Self, IvshmemError> {
         const PAGE: u64 = 0x1000;
         let reject = |detail: String| IvshmemError::InvalidLayout { detail };
@@ -71,7 +73,7 @@ impl IvshmemDirectPlan {
             // stage-2: the guests only agree through explicit memory ordering,
             // so a cacheable mapping would break the doorbell-before-payload
             // contract.
-            let uncached = cache_policy == Bar2CachePolicy::NonCacheable;
+            let uncached = backing.memory_type() == SharedMemoryType::NonCacheable;
             mappings.push(
                 DirectMapping::new(
                     bar2_gpa + offset,
@@ -126,39 +128,31 @@ mod tests {
     use super::*;
     use crate::ivshmem::{
         SHARED_MEMORY_SIZE,
-        backing::{SharedBarBacking, test_allocator},
-        link::{Bar2CachePolicy, LinkProfile},
+        backing::{SharedBarBacking, test_provider},
+        link::LinkProfile,
+        shared_memory::{SharedMemoryRequest, SharedMemoryType},
     };
 
     fn layout() -> IvshmemMemoryLayout {
         IvshmemMemoryLayout::derive(SHARED_MEMORY_SIZE, LinkProfile::baseline()).unwrap()
     }
 
-    fn backing() -> Arc<SharedBarBacking> {
-        Arc::new(SharedBarBacking::try_new(SHARED_MEMORY_SIZE, test_allocator()).unwrap())
+    fn backing(memory_type: SharedMemoryType) -> Arc<SharedBarBacking> {
+        let profile = LinkProfile::baseline();
+        let request = SharedMemoryRequest::new(profile.sections_size(), 0x1000, memory_type);
+        Arc::new(SharedBarBacking::try_new(request, test_provider().as_ref()).unwrap())
     }
 
     #[test]
     fn owner_and_visitor_views_differ_only_in_output_writability() {
         let layout = layout();
-        let backing = backing();
+        let backing = backing(SharedMemoryType::NonCacheable);
         let hpa = backing.hpa_base();
-        let owner = IvshmemDirectPlan::derive(
-            &layout,
-            0x0c00_0000,
-            Arc::clone(&backing),
-            PeerId::new(0),
-            Bar2CachePolicy::NonCacheable,
-        )
-        .unwrap();
-        let visitor = IvshmemDirectPlan::derive(
-            &layout,
-            0x0c00_0000,
-            backing,
-            PeerId::new(1),
-            Bar2CachePolicy::NonCacheable,
-        )
-        .unwrap();
+        let owner =
+            IvshmemDirectPlan::derive(&layout, 0x0c00_0000, Arc::clone(&backing), PeerId::new(0))
+                .unwrap();
+        let visitor =
+            IvshmemDirectPlan::derive(&layout, 0x0c00_0000, backing, PeerId::new(1)).unwrap();
 
         // Both views carry state table + two outputs; the reserved tail is
         // absent from both, and the section sequence is identical.
@@ -185,7 +179,7 @@ mod tests {
         // The visitor view flips the writability.
         assert!(!visitor.mappings()[1].writable());
         assert!(visitor.mappings()[2].writable());
-        // A non-cacheable transport publishes the same policy in stage-2.
+        // A non-cacheable backing publishes the same policy in stage-2.
         assert!(owner.mappings().iter().all(|mapping| mapping.uncached()));
         assert!(visitor.mappings().iter().all(|mapping| mapping.uncached()));
     }
@@ -196,12 +190,37 @@ mod tests {
         let plan = IvshmemDirectPlan::derive(
             &layout,
             0x0c00_0000,
-            backing(),
+            backing(SharedMemoryType::WriteBack),
             PeerId::new(0),
-            Bar2CachePolicy::WriteBack,
         )
         .unwrap();
         assert!(plan.mappings().iter().all(|mapping| !mapping.uncached()));
+    }
+
+    #[test]
+    fn non_cacheable_transport_maps_uncached_sections() {
+        let layout = layout();
+        let plan = IvshmemDirectPlan::derive(
+            &layout,
+            0x0c00_0000,
+            backing(SharedMemoryType::NonCacheable),
+            PeerId::new(0),
+        )
+        .unwrap();
+        assert!(plan.mappings().iter().all(|mapping| mapping.uncached()));
+    }
+
+    #[test]
+    fn a_plan_retains_the_backing_until_it_is_dropped() {
+        // Every published HPA stays valid only while the plan keeps the owner of
+        // the storage, so deriving a plan has to retain it.
+        let backing = backing(SharedMemoryType::NonCacheable);
+        let plan =
+            IvshmemDirectPlan::derive(&layout(), 0x0c00_0000, Arc::clone(&backing), PeerId::new(0))
+                .unwrap();
+        assert_eq!(Arc::strong_count(&backing), 2);
+        drop(plan);
+        assert_eq!(Arc::strong_count(&backing), 1);
     }
 
     #[test]
@@ -210,9 +229,8 @@ mod tests {
         let plan = IvshmemDirectPlan::derive(
             &layout,
             0x0c00_0000,
-            backing(),
+            backing(SharedMemoryType::NonCacheable),
             PeerId::new(0),
-            Bar2CachePolicy::NonCacheable,
         )
         .unwrap();
         let outputs = layout.outputs();
@@ -234,9 +252,8 @@ mod tests {
         let plan = IvshmemDirectPlan::derive(
             &layout,
             0x0c00_0000,
-            backing(),
+            backing(SharedMemoryType::NonCacheable),
             PeerId::new(1),
-            Bar2CachePolicy::NonCacheable,
         )
         .unwrap();
         assert_eq!(plan.bar2_gpa(), 0x0c00_0000);
@@ -252,9 +269,8 @@ mod tests {
             IvshmemDirectPlan::derive(
                 &layout,
                 0x0c00_0800,
-                backing(),
+                backing(SharedMemoryType::NonCacheable),
                 PeerId::new(0),
-                Bar2CachePolicy::NonCacheable,
             )
             .is_err()
         );
@@ -266,14 +282,15 @@ mod tests {
         // table plus both outputs; nothing remains for the reserved tail.
         let profile = LinkProfile::new(2, 0, 0x1000).unwrap();
         let layout = IvshmemMemoryLayout::derive(0x3000, profile).unwrap();
-        let plan = IvshmemDirectPlan::derive(
-            &layout,
-            0x0c00_0000,
-            backing(),
-            PeerId::new(0),
-            Bar2CachePolicy::NonCacheable,
-        )
-        .unwrap();
+        let request = SharedMemoryRequest::new(
+            profile.sections_size(),
+            0x1000,
+            SharedMemoryType::NonCacheable,
+        );
+        let backing =
+            Arc::new(SharedBarBacking::try_new(request, test_provider().as_ref()).unwrap());
+        let plan =
+            IvshmemDirectPlan::derive(&layout, 0x0c00_0000, backing, PeerId::new(0)).unwrap();
         assert_eq!(plan.mappings().len(), 3);
     }
 }

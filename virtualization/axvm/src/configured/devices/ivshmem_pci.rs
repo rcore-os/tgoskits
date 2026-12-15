@@ -62,16 +62,17 @@ const MSIX_MESSAGE_CONTROL_OFFSET: u8 = 2;
 const REGISTER_ACCESS_WIDTH_DETAIL: &str =
     "ivshmem BAR0 registers only accept aligned 32-bit accesses";
 
-/// Returns the capability protocol value of the profile's cache policy.
-const fn transport_protocol(profile: LinkProfile) -> u16 {
-    match profile.bar2_cache_policy() {
-        Bar2CachePolicy::NonCacheable => AXVISOR_TRANSPORT_PROTOCOL_NC,
-        Bar2CachePolicy::WriteBack => AXVISOR_TRANSPORT_PROTOCOL_WB,
+/// Returns the capability protocol value of the confirmed memory type.
+const fn transport_protocol(memory_type: SharedMemoryType) -> u16 {
+    match memory_type {
+        SharedMemoryType::NonCacheable => AXVISOR_TRANSPORT_PROTOCOL_NC,
+        SharedMemoryType::WriteBack => AXVISOR_TRANSPORT_PROTOCOL_WB,
     }
 }
 
 fn axvisor_transport_capability(
     profile: LinkProfile,
+    memory_type: SharedMemoryType,
     epoch_base_offset: u64,
     epoch_stride: u64,
 ) -> PciResult<PciCapabilitySpec> {
@@ -82,7 +83,7 @@ fn axvisor_transport_capability(
     let epoch_stride = u32::try_from(epoch_stride).map_err(|_| invalid("epoch stride"))?;
     let common_size = u32::try_from(profile.common_size()).map_err(|_| invalid("common size"))?;
     let output_size = u32::try_from(profile.output_size()).map_err(|_| invalid("output size"))?;
-    let protocol = transport_protocol(profile);
+    let protocol = transport_protocol(memory_type);
     let features = AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
         | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
         | if profile.message_lanes() {
@@ -276,6 +277,18 @@ struct IvshmemPciModel {
 impl DeviceModel for IvshmemPciModel {
     fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
         let profile = self.reservation.link().profile();
+        // Publish the memory type the backing really carries, so a peer never
+        // negotiates a transport protocol the mapped bytes do not follow. The
+        // link stays active while this reservation holds a slot.
+        let memory_type = self
+            .reservation
+            .link()
+            .backing()
+            .map_err(|error| DeviceManagerError::InvalidState {
+                operation: "declare ivshmem requirements",
+                detail: error.to_string(),
+            })?
+            .memory_type();
         let register_bar =
             PciMemoryBar::new(PciBarIndex::new(REGISTER_BAR_INDEX)?, REGISTER_PAGE_SIZE)?;
         let msix_bar = PciMemoryBar::new(PciBarIndex::new(MSIX_BAR_INDEX)?, MSIX_BAR_SIZE)?;
@@ -295,6 +308,7 @@ impl DeviceModel for IvshmemPciModel {
         .with_capability(msix_capability_spec(1, MSIX_MESSAGE_CONTROL_EFFECT)?)
         .with_capability(axvisor_transport_capability(
             profile,
+            memory_type,
             self.reservation.link().layout().peer_epoch_base_offset(),
             self.reservation.link().layout().peer_epoch_stride(),
         )?);
@@ -925,7 +939,6 @@ impl IvshmemPciFunction {
             bar2_gpa,
             backing,
             self.attachment.peer_id(),
-            self.attachment.link().profile().bar2_cache_policy(),
         )
         .map_err(|error| DeviceError::InvalidState {
             operation: "derive ivshmem direct-mapping plan",
@@ -1299,7 +1312,6 @@ impl PciFunction for IvshmemPciFunction {
 mod tests {
     use std::{alloc::Layout, collections::BTreeMap, vec::Vec};
 
-    use axdevice::{BackingAllocation, SharedBackingAllocator};
     use axdevice_base::{
         ControllerInputId, InterruptTrigger, IrqResult, LpiId, MessageInterruptController,
         MessageInterruptSink, MsiDeviceId, MsiEventId, MsiMessage, VirtualInterruptController,
@@ -1333,43 +1345,103 @@ mod tests {
         }
     }
 
-    /// Page-aligned heap allocator for adapter tests: the returned HPA is
-    /// the virtual address, which pure derivation paths never dereference.
+    /// Provider for adapter tests: every request owns real page-aligned heap
+    /// memory.
+    ///
+    /// The reported memory type is model evidence only: it lets the adapter be
+    /// driven for both kinds of storage without a platform, and the grant, the
+    /// stage-2 plans and the transport capability all publish what the owner
+    /// states.
     #[derive(Default)]
-    struct TestBackingAllocator;
+    struct TestBackingProvider {
+        live: Arc<Mutex<Vec<usize>>>,
+    }
 
-    unsafe impl SharedBackingAllocator for TestBackingAllocator {
-        fn allocate(&self, size: u64) -> Result<BackingAllocation, IvshmemError> {
-            let layout = Layout::from_size_align(size as usize, 0x1000).map_err(|_| {
-                IvshmemError::AllocationFailed {
-                    operation: "test backing layout",
+    /// One heap allocation owned by the adapter test provider.
+    struct TestBackingOwner {
+        base: usize,
+        size: u64,
+        memory_type: SharedMemoryType,
+        live: Arc<Mutex<Vec<usize>>>,
+    }
+
+    // SAFETY: `base` is the start of one page-aligned `alloc_zeroed` block of
+    // exactly `size` bytes, both reported bases are that block because the test
+    // host is an identity address domain, the bytes are zeroed before the owner
+    // leaves the provider, and no Rust reference is formed over them. The
+    // reported memory type is the model evidence of this test provider.
+    unsafe impl SharedMemory for TestBackingOwner {
+        fn hpa_base(&self) -> u64 {
+            self.base as u64
+        }
+
+        fn cpu_virtual_base(&self) -> *mut u8 {
+            self.base as *mut u8
+        }
+
+        fn size(&self) -> u64 {
+            self.size
+        }
+
+        fn memory_type(&self) -> SharedMemoryType {
+            self.memory_type
+        }
+
+        unsafe fn retire(self: Box<Self>) -> Result<(), IvshmemError> {
+            let layout = Layout::from_size_align(self.size as usize, 0x1000).map_err(|_| {
+                IvshmemError::InvalidBacking {
+                    detail: "test backing layout".into(),
                 }
             })?;
+            {
+                let mut live = self.live.lock().unwrap();
+                if !live.contains(&self.base) {
+                    return Ok(());
+                }
+                live.retain(|base| *base != self.base);
+            }
+            // SAFETY: the block came from `alloc_zeroed` with this exact layout
+            // and the ledger proved this owner still holds it.
+            unsafe { std::alloc::dealloc(self.base as *mut u8, layout) };
+            Ok(())
+        }
+    }
+
+    // SAFETY: every owner is the unique handle to one page-aligned heap block of
+    // exactly the requested size, zeroed before it leaves this provider, and the
+    // reported type is this model's stated evidence.
+    unsafe impl SharedMemoryProvider for TestBackingProvider {
+        fn acquire(
+            &self,
+            request: SharedMemoryRequest,
+        ) -> Result<Box<dyn SharedMemory>, IvshmemError> {
+            let layout =
+                Layout::from_size_align(request.size() as usize, request.alignment() as usize)
+                    .map_err(|_| IvshmemError::InvalidBacking {
+                        detail: "test backing layout".into(),
+                    })?;
+            // SAFETY: `alloc_zeroed` is called with the checked layout and its
+            // result is tested for null before it becomes an owner.
             let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
             if pointer.is_null() {
                 return Err(IvshmemError::AllocationFailed {
                     operation: "test backing alloc",
                 });
             }
-            // SAFETY: `alloc_zeroed` returned the unique page-aligned
-            // allocation represented by this token.
-            Ok(
-                unsafe {
-                    BackingAllocation::from_raw_parts(pointer as usize as u64, size, pointer)
-                },
-            )
-        }
-
-        unsafe fn release(&self, allocation: BackingAllocation) {
-            let layout = Layout::from_size_align(allocation.size() as usize, 0x1000).unwrap();
-            // SAFETY: the pointer came from alloc_zeroed with the same
-            // layout and the move-only token is released exactly once.
-            unsafe { std::alloc::dealloc(allocation.virtual_base(), layout) };
+            self.live.lock().unwrap().push(pointer as usize);
+            Ok(Box::new(TestBackingOwner {
+                base: pointer as usize,
+                size: request.size(),
+                memory_type: request.memory_type(),
+                live: Arc::clone(&self.live),
+            }))
         }
     }
 
     fn test_registry() -> Arc<IvshmemLinkRegistry> {
-        Arc::new(IvshmemLinkRegistry::new(Arc::new(TestBackingAllocator)))
+        Arc::new(IvshmemLinkRegistry::new(Arc::new(
+            TestBackingProvider::default(),
+        )))
     }
 
     /// In-memory stage-2 port for adapter tests: mappings are recorded, and
@@ -1614,6 +1686,7 @@ mod tests {
         .with_capability(
             axvisor_transport_capability(
                 profile,
+                profile.shared_memory_request().memory_type(),
                 layout.peer_epoch_base_offset(),
                 layout.peer_epoch_stride(),
             )
@@ -1643,6 +1716,7 @@ mod tests {
         let capability = |profile| {
             axvisor_transport_capability(
                 profile,
+                profile.shared_memory_request().memory_type(),
                 layout.peer_epoch_base_offset(),
                 layout.peer_epoch_stride(),
             )
@@ -1695,13 +1769,14 @@ mod tests {
             Bar2CachePolicy::WriteBack
         );
         assert_eq!(
-            transport_protocol(enabled_profile),
+            transport_protocol(enabled_profile.shared_memory_request().memory_type()),
             AXVISOR_TRANSPORT_PROTOCOL_WB
         );
         let layout =
             IvshmemMemoryLayout::derive(enabled_profile.bar2_size(), enabled_profile).unwrap();
         let enabled_capability = axvisor_transport_capability(
             enabled_profile,
+            enabled_profile.shared_memory_request().memory_type(),
             layout.peer_epoch_base_offset(),
             layout.peer_epoch_stride(),
         )
@@ -1736,13 +1811,14 @@ mod tests {
             Bar2CachePolicy::NonCacheable
         );
         assert_eq!(
-            transport_protocol(benchmark_profile),
+            transport_protocol(benchmark_profile.shared_memory_request().memory_type()),
             AXVISOR_TRANSPORT_PROTOCOL_NC
         );
         let benchmark_layout =
             IvshmemMemoryLayout::derive(benchmark_profile.bar2_size(), benchmark_profile).unwrap();
         let benchmark_capability = axvisor_transport_capability(
             benchmark_profile,
+            benchmark_profile.shared_memory_request().memory_type(),
             benchmark_layout.peer_epoch_base_offset(),
             benchmark_layout.peer_epoch_stride(),
         )
@@ -1764,6 +1840,7 @@ mod tests {
         let raw_layout = IvshmemMemoryLayout::derive(raw_profile.bar2_size(), raw_profile).unwrap();
         let raw_capability = axvisor_transport_capability(
             raw_profile,
+            raw_profile.shared_memory_request().memory_type(),
             raw_layout.peer_epoch_base_offset(),
             raw_layout.peer_epoch_stride(),
         )
@@ -3329,7 +3406,11 @@ mod tests {
         let profile = LinkProfile::baseline();
         let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
         let backing = Arc::new(
-            SharedBarBacking::try_new(SHARED_MEMORY_SIZE, Arc::new(TestBackingAllocator)).unwrap(),
+            SharedBarBacking::try_new(
+                profile.shared_memory_request(),
+                &TestBackingProvider::default(),
+            )
+            .unwrap(),
         );
         let stage2 = Arc::new(TestStage2Remap::default());
         let online = Arc::new(AtomicBool::new(true));
@@ -3339,14 +3420,7 @@ mod tests {
             Arc::clone(&online),
         );
         let plan = |gpa| {
-            IvshmemDirectPlan::derive(
-                &layout,
-                gpa,
-                Arc::clone(&backing),
-                PeerId::new(0),
-                Bar2CachePolicy::NonCacheable,
-            )
-            .unwrap()
+            IvshmemDirectPlan::derive(&layout, gpa, Arc::clone(&backing), PeerId::new(0)).unwrap()
         };
 
         // Bind happens with decoding disabled, as real PCI firmware enumerates
@@ -3764,6 +3838,7 @@ mod tests {
         let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
         let capability = axvisor_transport_capability(
             profile,
+            profile.shared_memory_request().memory_type(),
             layout.peer_epoch_base_offset(),
             layout.peer_epoch_stride(),
         )
