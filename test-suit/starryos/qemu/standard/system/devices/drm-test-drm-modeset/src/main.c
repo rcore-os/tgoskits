@@ -148,6 +148,7 @@ struct drm_event_vblank {
 #define DRM_PLANE_TYPE_CURSOR       2
 #define DRM_CLIENT_CAP_UNIVERSAL_PLANES 2
 #define DRM_CLIENT_CAP_ATOMIC        3
+#define DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT 6
 #define DRM_MODE_PAGE_FLIP_EVENT    0x01
 #define DRM_MODE_ATOMIC_ALLOW_MODESET 0x0400
 #define DRM_MODE_PROP_ENUM          (1 << 3)
@@ -548,9 +549,23 @@ int main(void)
     };
     CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
               "SET_CLIENT_CAP UNIVERSAL_PLANES before plane enumeration");
+    /* Universal planes expose the cursor before atomic clients opt in to
+     * hotspot handling. Compare both views so a missing opt-in cannot skip
+     * the actual cursor ioctls on a capable device. */
+    struct drm_mode_get_plane_res universal = {0};
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &universal), 0,
+              "probe universal planes before atomic mode");
     client_cap.capability = DRM_CLIENT_CAP_ATOMIC;
     CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
               "SET_CLIENT_CAP ATOMIC before atomic KMS use");
+
+    client_cap.capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
+    int hotspot = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap);
+    if (universal.count_planes == 2) {
+        CHECK_RET(hotspot, 0, "enable virtual cursor hotspots");
+    } else {
+        CHECK(hotspot == -1 && errno == EOPNOTSUPP, "no virtual cursor on this device");
+    }
 
     /* --- plane enumeration --- */
     struct drm_mode_get_plane_res pres = {0};
@@ -558,8 +573,9 @@ int main(void)
               "GETPLANERESOURCES probe");
     /* This virtio-gpu configuration has a primary plane, and may add a cursor
      * plane; don't assume IDs or enumeration order are stable. */
-    CHECK(pres.count_planes >= 1 && pres.count_planes <= 2,
-          "plane count in [1, 2]");
+    CHECK(pres.count_planes >= 1 && pres.count_planes <= 2 &&
+              pres.count_planes == universal.count_planes,
+          "atomic and universal clients see the same planes after opt-in");
     uint32_t plane_ids[2] = {0};
     pres.plane_id_ptr = (uint64_t)(uintptr_t)plane_ids;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres), 0,

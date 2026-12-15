@@ -1116,7 +1116,7 @@ mod tests {
             driver.driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_SYNCOBJ_TIMELINE;
             let dev = drm_dev_alloc(&driver, core::ptr::null_mut());
             let file = drm_file_alloc((*dev).primary);
-            let set = |capability: u32, value| {
+            let set = move |capability: u32, value| {
                 let mut req = DrmSetClientCap {
                     capability: capability.into(),
                     value,
