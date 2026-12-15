@@ -11,6 +11,7 @@ use core::{ffi::c_void, mem::offset_of};
 use drm_kapi::{
     completion::Completion,
     config::{EBUSY, EINVAL, ENOMEM, EOPNOTSUPP, ERANGE, GFP_KERNEL, HZ, err_ptr, is_err, ptr_err},
+    dma_fence::{dma_fence_put, dma_fence_set_deadline, dma_fence_wait},
     locks::{spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irqrestore_raw, spin_unlock_raw},
     memory::{kref_get, kref_init, kref_put},
     types::{ListHead, WorkStruct},
@@ -240,15 +241,6 @@ unsafe fn init_work(work: *mut WorkStruct, func: unsafe extern "C" fn(*mut WorkS
         (*work).entry.prev = core::ptr::addr_of_mut!((*work).entry);
         (*work).function = Some(func);
     }
-}
-
-// # Safety
-//
-// - `dma_fence_wait` / `dma_fence_set_deadline` / `dma_fence_put`: `fence` must point to a live `DmaFence`.
-unsafe extern "C" {
-    fn dma_fence_wait(fence: *mut drm_kapi::types::DmaFence, intr: bool) -> i32;
-    fn dma_fence_set_deadline(fence: *mut drm_kapi::types::DmaFence, deadline: i64);
-    fn dma_fence_put(fence: *mut drm_kapi::types::DmaFence);
 }
 
 // =========================================================================

@@ -17,6 +17,7 @@ use drm_kapi::{
     config::{
         EINVAL, EIO, EOPNOTSUPP, EOVERFLOW, GFP_KERNEL, PAGE_SHIFT, PAGE_SIZE, is_err, ptr_err,
     },
+    dma::dma_map_sgtable,
     list::init_list_head,
     memory::{
         kfree, kmalloc, kzalloc_obj, refcount_dec_and_test, refcount_inc_not_zero, refcount_read,
@@ -26,6 +27,7 @@ use drm_kapi::{
         VM_DONTDUMP, VM_DONTEXPAND, VM_FAULT_FALLBACK, VM_FAULT_NOPAGE, VM_FAULT_SIGBUS, VM_PFNMAP,
         VmAreaStruct, VmFault, VmOperationsStruct,
     },
+    mm_native::vmf_insert_pfn,
     scatterlist::{sg_alloc_table_from_pages_segment, sg_free_table},
     shmem::{
         folio_mark_accessed, folio_mark_dirty, fput_file, page_folio, page_to_phys,
@@ -59,11 +61,6 @@ use crate::{
 const DMA_BIDIRECTIONAL: i32 = 0;
 const SHMEM_ALLOC_FLAGS: u32 =
     GFP_KERNEL | drm_kapi::memory::__GFP_RETRY_MAYFAIL | drm_kapi::config::__GFP_NOWARN;
-
-unsafe extern "C" {
-    fn dma_map_sgtable(dev: *mut c_void, sgt: *mut SgTable, direction: i32, attrs: u64) -> i32;
-    fn vmf_insert_pfn(vma: *mut VmAreaStruct, address: usize, pfn: usize) -> u32;
-}
 
 /// # Safety
 /// `gem` must be non-null, properly aligned, and point to an initialized `DrmGemObject`.
@@ -324,7 +321,7 @@ unsafe fn dispatch_fault_handler(vmf: *mut VmFault, order: u32) -> u32 {
             return VM_FAULT_SIGBUS;
         }
         let pfn = page_to_phys(target_page) >> PAGE_SHIFT;
-        let outcome = vmf_insert_pfn(area, (*vmf).address as usize, pfn);
+        let outcome = vmf_insert_pfn(area, (*vmf).address, pfn as u64);
         if outcome == VM_FAULT_NOPAGE {
             folio_mark_accessed(page_folio(target_page));
         }

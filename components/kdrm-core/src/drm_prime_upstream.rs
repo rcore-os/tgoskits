@@ -9,6 +9,7 @@ use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
 use drm_kapi::{
     config::{EINVAL, ENOMEM, EOVERFLOW, GFP_KERNEL, PAGE_SHIFT, PAGE_SIZE, is_err},
+    kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
     memory::{kfree, kmalloc},
     mutex::{mutex_init, mutex_lock, mutex_unlock},
     rbtree::{rb_erase, rb_insert_color, rb_link_node},
@@ -39,12 +40,6 @@ const DRM_CLOEXEC: u32 = 0x80000;
 const DRM_RDWR: u32 = 0x2;
 // Linux include/linux/dma-mapping.h: GEM exports require coherent backing.
 const DMA_ATTR_SKIP_CPU_SYNC: u64 = 1 << 5;
-
-unsafe extern "C" {
-    fn get_unused_fd_flags(flags: c_int) -> c_int;
-    fn put_unused_fd(fd: c_int);
-    fn fd_install(fd: c_int, file: *mut c_void);
-}
 
 #[repr(C)]
 pub struct DmaBufOps {

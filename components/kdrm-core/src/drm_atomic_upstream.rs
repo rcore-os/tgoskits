@@ -10,7 +10,7 @@ use drm_kapi::{
         EINVAL, ENOMEM, ENOSPC, EOPNOTSUPP, ERANGE, ETIMEDOUT, GFP_KERNEL, HZ, is_err, ptr_err,
     },
     list::{list_add_tail, list_del},
-    memory::{kfree, kref_init, kzalloc, kzalloc_objs},
+    memory::{kfree, krealloc, kref_init, kzalloc, kzalloc_objs},
     types::Kref,
 };
 
@@ -61,9 +61,6 @@ pub unsafe fn drm_atomic_crtc_needs_modeset(state: *const DrmCrtcState) -> bool 
 }
 
 // - `krealloc`: `p` must be null or an existing kernel heap allocation from the same allocator.
-unsafe extern "C" {
-    fn krealloc(p: *mut c_void, new_size: usize, flags: u32) -> *mut c_void;
-}
 
 /// Returns the index of the given CRTC.
 ///

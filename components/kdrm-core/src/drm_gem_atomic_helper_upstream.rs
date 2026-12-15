@@ -11,13 +11,14 @@ use core::{ffi::c_void, ptr::null_mut};
 
 use drm_kapi::{
     config::{EINVAL, ENOMEM, GFP_KERNEL},
+    dma_fence::{dma_fence_get, dma_fence_put},
     dma_fence_chain::{dma_fence_chain_alloc, dma_fence_chain_init},
+    dma_resv::dma_resv_get_singleton,
     memory::{kfree, kzalloc},
     types::{DmaFence, DmaFenceChain},
 };
 
 use crate::{
-    dma_resv_types::DmaResv,
     drm_atomic_state_helper_upstream::{
         __drm_atomic_helper_plane_destroy_state, __drm_atomic_helper_plane_duplicate_state,
         __drm_atomic_helper_plane_reset,
@@ -30,13 +31,6 @@ use crate::{
     drm_gem_framebuffer_helper_upstream::{drm_gem_fb_get_obj, drm_gem_fb_vmap, drm_gem_fb_vunmap},
     drm_plane_types::{DrmPlane, DrmPlaneState},
 };
-
-unsafe extern "C" {
-    fn dma_fence_get(fence: *mut DmaFence) -> *mut DmaFence;
-    fn dma_fence_put(fence: *mut DmaFence);
-    fn dma_resv_get_singleton(resv: *mut DmaResv, usage: i32, fence: *mut *mut DmaFence) -> i32;
-
-}
 
 /// Reservation usage that covers every fence on the object (used when the
 /// plane already carries an explicit fence and only kernel work must finish).
@@ -93,7 +87,7 @@ unsafe fn merge_implicit_fences(
             }
 
             let mut incoming: *mut DmaFence = null_mut();
-            let ret = dma_resv_get_singleton((*obj).resv, usage, &mut incoming);
+            let ret = dma_resv_get_singleton((*obj).resv.cast(), usage, &mut incoming);
             if ret != 0 {
                 dma_fence_put_if_set(acc);
                 return Err(ret);

@@ -8,7 +8,7 @@
 
 use core::mem::size_of;
 
-use drm_kapi::{assert::warn_on, config::GFP_KERNEL, types::DmaFence};
+use drm_kapi::{assert::warn_on, config::GFP_KERNEL, dma_fence::dma_fence_put};
 
 use crate::{
     drm_atomic_types::{DrmAtomicCommit, DrmCrtcCommit, DrmPrivateObj, DrmPrivateState},
@@ -31,10 +31,6 @@ use crate::{
 
 pub const DRM_BLEND_ALPHA_OPAQUE: u16 = 0xffff;
 pub const DRM_MODE_BLEND_PREMULTI: u16 = 0;
-
-unsafe extern "C" {
-    fn dma_fence_put(fence: *mut DmaFence);
-}
 
 /// # Safety
 ///

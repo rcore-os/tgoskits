@@ -9,7 +9,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
-    ffi::{c_char, c_int, c_long, c_void},
+    ffi::{c_int, c_long, c_void},
     mem::{MaybeUninit, size_of},
     ptr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -17,14 +17,22 @@ use core::{
 
 use drm_kapi::{
     config::{EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
-    kernel_services::{eventfd_ctx_fdget, eventfd_ctx_put, eventfd_signal},
+    dma_fence::{
+        dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
+        dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
+        dma_fence_set_deadline, dma_fence_set_error, dma_fence_signal, dma_fence_wait,
+    },
+    dma_fence_array::dma_fence_array_create_owned,
+    dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
+    kernel_services::{
+        anon_inode_getfile, eventfd_ctx_fdget, eventfd_ctx_put, eventfd_signal, fd_install, fget,
+        get_unused_fd_flags, put_unused_fd,
+    },
     memory::{kfree, kmalloc},
     mm_native::{copy_from_user, copy_to_user},
-    shmem::{File, FileOperations, Inode, fput_file},
+    shmem::{File, FileOperations, Inode, fput, fput_file},
     sync_file::{sync_file_create, sync_file_get_fence},
-    types::{
-        DmaFence, DmaFenceCb, DmaFenceChain, ListHead, Spinlock, WaitQueueEntry, WaitQueueHead,
-    },
+    types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead, WaitQueueEntry, WaitQueueHead},
     wait::{add_wait_queue, init_waitqueue_head, remove_wait_queue, wake_up_all},
 };
 #[cfg(test)]
@@ -197,50 +205,6 @@ pub(crate) mod test_file_ops {
             unsafe { fput_file(file as *mut File) };
         }
     }
-}
-
-unsafe extern "C" {
-    fn dma_fence_init(
-        fence: *mut DmaFence,
-        ops: *const DmaFenceOps,
-        lock: *mut Spinlock,
-        context: u64,
-        seqno: u64,
-    );
-    fn dma_fence_context_alloc(num: u32) -> u64;
-    fn dma_fence_get(fence: *mut DmaFence) -> *mut DmaFence;
-    fn dma_fence_put(fence: *mut DmaFence);
-    fn dma_fence_signal(fence: *mut DmaFence) -> i32;
-    fn dma_fence_set_error(fence: *mut DmaFence, error: i32);
-    fn dma_fence_free(fence: *mut DmaFence);
-    fn dma_fence_is_signaled(fence: *mut DmaFence) -> bool;
-    fn dma_fence_wait(fence: *mut DmaFence, interruptible: bool) -> i32;
-    fn dma_fence_chain_find_seqno(fence: *mut *mut DmaFence, point: u64) -> i32;
-    fn dma_fence_chain_walk(fence: *mut DmaFence) -> *mut DmaFence;
-    fn dma_fence_array_create(
-        num_fences: u32,
-        fences: *mut *mut DmaFence,
-        context: u64,
-        seqno: u32,
-    ) -> *mut DmaFence;
-    fn dma_fence_set_deadline(fence: *mut DmaFence, deadline: i64);
-    fn dma_fence_add_callback(
-        fence: *mut DmaFence,
-        callback: *mut drm_kapi::types::DmaFenceCb,
-        function: unsafe extern "C" fn(*mut DmaFence, *mut drm_kapi::types::DmaFenceCb),
-    ) -> i32;
-    static dma_fence_chain_ops: DmaFenceOps;
-    fn anon_inode_getfile(
-        name: *const c_char,
-        fops: *const c_void,
-        private_data: *mut c_void,
-        flags: c_int,
-    ) -> *mut c_void;
-    fn fget(fd: c_int) -> *mut c_void;
-    fn get_unused_fd_flags(flags: c_int) -> c_int;
-    fn put_unused_fd(fd: c_int);
-    fn fd_install(fd: c_int, file: *mut c_void);
-    fn fput(file: *mut c_void);
 }
 
 /// An owned reference to the Linux `dma_fence` ABI.
@@ -893,7 +857,7 @@ fn create_software_fence(signaled: bool) -> Option<*mut DmaFence> {
             NEXT_FENCE_SEQNO.fetch_add(1, Ordering::Relaxed) as u64,
         );
         if signaled {
-            let _ = dma_fence_signal(fence);
+            dma_fence_signal(fence);
         }
     }
     Some(fence)
@@ -938,11 +902,6 @@ static SOFTWARE_FENCE_OPS: DmaFenceOps = DmaFenceOps {
     set_deadline: None,
 };
 
-unsafe extern "C" {
-    fn dma_fence_default_wait(fence: *mut DmaFence, interruptible: bool, timeout: c_long)
-    -> c_long;
-}
-
 /// Allocate a single timeline chain node over the previous head and new
 /// completion fence. The caller serializes `syncobj` replacement.
 ///
@@ -964,8 +923,7 @@ unsafe fn init_chain(
     let previous = previous.unwrap_or_default();
     let mut previous_point = 0;
     let (context, seqno) = if previous.is_null() {
-        // SAFETY: `dma_fence_context_alloc` allocates a unique 64-bit fence context ID.
-        (unsafe { dma_fence_context_alloc(1) }, point)
+        (dma_fence_context_alloc(1), point)
     // SAFETY: `previous` is verified non-null; inspecting ops to check if it is a chain node.
     } else if unsafe { (*previous).ops == ptr::addr_of!(dma_fence_chain_ops).cast() } {
         // SAFETY: `previous` is non-null and has ops matching `dma_fence_chain_ops`.
@@ -974,15 +932,10 @@ unsafe fn init_chain(
             // SAFETY: `previous` is non-null and valid.
             (unsafe { (*previous).context }, point)
         } else {
-            (
-                // SAFETY: allocating a new timeline context for out-of-order points.
-                unsafe { dma_fence_context_alloc(1) },
-                point.max(previous_point),
-            )
+            (dma_fence_context_alloc(1), point.max(previous_point))
         }
     } else {
-        // SAFETY: allocating a new timeline context for non-chain previous fence.
-        (unsafe { dma_fence_context_alloc(1) }, point)
+        (dma_fence_context_alloc(1), point)
     };
     // SAFETY: `chain` is valid, `context`/`seqno` are valid; `dma_fence_init` initializes the base fence;
     // `dma_fence_get` increments reference counts for `previous` (if non-null) and `fence`.
@@ -1040,7 +993,7 @@ pub unsafe fn drm_syncobj_fence_signal(fence: *mut DmaFence, error: i32) {
         if error != 0 {
             dma_fence_set_error(fence, error);
         }
-        let _ = dma_fence_signal(fence);
+        dma_fence_signal(fence);
     }
 }
 
@@ -1524,54 +1477,21 @@ fn unwrap_merge_fence(fence: *mut DmaFence) -> Result<FenceRef, i32> {
     match pending.len() {
         0 => signaled_stub(),
         1 => Ok(FenceRef(pending.pop().unwrap())),
-        count if count <= u32::MAX as usize => {
-            let Some(bytes) = count.checked_mul(size_of::<*mut DmaFence>()) else {
-                for child in pending.drain(..) {
-                    // SAFETY: releasing acquired fence references on overflow.
-                    unsafe { dma_fence_put(child) };
-                }
-                return Err(-ENOMEM);
-            };
-            let fences = kmalloc(bytes, GFP_KERNEL).cast::<*mut DmaFence>();
-            if fences.is_null() {
-                for child in pending.drain(..) {
-                    // SAFETY: releasing acquired fence references on allocation failure.
-                    unsafe { dma_fence_put(child) };
-                }
-                return Err(-ENOMEM);
-            }
-            // SAFETY: `pending` has `count` valid pointers; `fences` has allocated capacity `count * sizeof(*mut DmaFence)`; disjoint.
-            unsafe { ptr::copy_nonoverlapping(pending.as_ptr(), fences, count) };
-            // SAFETY: `fences` is allocated with `count` pointers; `dma_fence_array_create` takes ownership of `fences`.
+        _ => {
+            // SAFETY: Each pending entry owns one fence reference. The array
+            // constructor consumes all of them on both success and failure.
             let array = unsafe {
-                dma_fence_array_create(
-                    count as u32,
-                    fences,
+                dma_fence_array_create_owned(
+                    pending,
                     dma_fence_context_alloc(1),
                     NEXT_FENCE_SEQNO.fetch_add(1, Ordering::Relaxed),
                 )
             };
             if array.is_null() {
-                // SAFETY: array creation failed; free the `fences` allocation and release pending fence references.
-                unsafe { kfree(fences.cast::<c_void>()) };
-                for child in pending.drain(..) {
-                    // SAFETY: `child` is an owned reference in `pending`.
-                    unsafe { dma_fence_put(child) };
-                }
-                Err(-ENOMEM)
-            } else {
-                // The fence array now owns each reference and the pointer
-                // vector; only the temporary Vec storage remains to drop.
-                pending.clear();
-                Ok(FenceRef(array))
+                return Err(-ENOMEM);
             }
-        }
-        _ => {
-            for child in pending.drain(..) {
-                // SAFETY: releasing acquired fence references on count error.
-                unsafe { dma_fence_put(child) };
-            }
-            Err(-ENOMEM)
+            // SAFETY: The constructor returned an owned array with a live base.
+            Ok(FenceRef(unsafe { &raw mut (*array).base }))
         }
     }
 }

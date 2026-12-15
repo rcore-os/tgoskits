@@ -14,6 +14,7 @@ use core::mem::{size_of, zeroed};
 use drm_kapi::{
     assert::warn_on,
     config::{EINVAL, ENOMEM, GFP_KERNEL},
+    ww_mutex::ww_mutex_is_locked,
 };
 
 use crate::{
@@ -34,13 +35,6 @@ use crate::{
 const DRM_MODE_ROTATE_0: u32 = 1 << 0;
 /// `DRM_PLANE_NO_SCALING` (include/drm/drm_atomic_helper.h).
 const DRM_PLANE_NO_SCALING: i32 = 1 << 16;
-
-unsafe extern "C" {
-    // upstream: drm_atomic_helper.c drm_atomic_helper_check_plane_state()
-    // upstream: drm_connector.c drm_connector_list_iter_begin/next/end()
-    // upstream: kernel/locking/ww_mutex.c ww_mutex_is_locked() (via drm_modeset_is_locked)
-    fn ww_mutex_is_locked(lock: *mut drm_kapi::ww_mutex::WwMutex) -> bool;
-}
 
 // upstream: include/drm/drm_rect.h drm_rect_width()
 #[inline]

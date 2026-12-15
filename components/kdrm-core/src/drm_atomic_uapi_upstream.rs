@@ -9,7 +9,10 @@ use core::{
 
 use drm_kapi::{
     config::{EDEADLK, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL, is_err, ptr_err},
-    memory::{kfree, kzalloc},
+    dma_fence::dma_fence_put,
+    kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
+    memory::{kfree, krealloc, kzalloc},
+    shmem::fput,
     sync_file::{SyncFile, sync_file_create, sync_file_get_fence},
     types::DmaFence,
 };
@@ -50,15 +53,6 @@ use crate::{
 const EACCES: i32 = 13;
 const O_CLOEXEC: i32 = 0x80000;
 const DRM_MODESET_ACQUIRE_INTERRUPTIBLE: u32 = 0x1;
-
-unsafe extern "C" {
-    fn dma_fence_put(fence: *mut DmaFence);
-    fn get_unused_fd_flags(flags: c_int) -> c_int;
-    fn put_unused_fd(fd: c_int);
-    fn fd_install(fd: c_int, file: *mut c_void);
-    fn fput(file: *mut c_void);
-    fn krealloc(p: *mut c_void, new_size: usize, flags: u32) -> *mut c_void;
-}
 
 /// # Safety
 ///

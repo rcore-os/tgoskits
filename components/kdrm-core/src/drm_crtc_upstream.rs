@@ -26,6 +26,7 @@ use drm_kapi::{
     config::{
         EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERANGE, GFP_KERNEL, err_ptr, is_err, ptr_err,
     },
+    dma_fence::{dma_fence_context_alloc, dma_fence_init},
 };
 
 use crate::{
@@ -83,26 +84,6 @@ const DRM_PLANE_TYPE_CURSOR: u32 = 2;
 /// `struct dma_fence_ops` (include/linux/dma-fence.h), canonical in tk-linux-kapi
 /// next to the fence core that dispatches through it.
 pub use drm_kapi::types::DmaFenceOps;
-
-unsafe extern "C" {
-    // upstream: drm_mode_object.c
-    // upstream: drm_property.c
-    // upstream: drm_modeset_lock.c
-    // upstream: drm_framebuffer.c
-    // upstream: drm_modes.c
-    // upstream: drm_connector.c
-    // upstream: drm_lease.c
-    // upstream: kernel/locking/ww_mutex.c ww_mutex_destroy() not used; drm_modeset_lock_fini() only warns
-    // upstream: drivers/dma-buf/dma-fence.c
-    fn dma_fence_init(
-        fence: *mut DmaFence,
-        ops: *const DmaFenceOps,
-        lock: *mut drm_kapi::types::Spinlock,
-        context: u64,
-        seqno: u64,
-    );
-    fn dma_fence_context_alloc(num: u32) -> u64;
-}
 
 // upstream: include/drm/drm_mode_object.h drm_mode_object_get() / drm_mode_object_put() via fb/connector helpers
 /// # Safety
