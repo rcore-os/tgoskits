@@ -2,31 +2,18 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Port of Linux `drivers/gpu/drm/drm_ioctl.c`.
 //!
-//! DRM core ioctl table with flags/permissions, dispatching and copy in/out
-//! sizing rules, drm_ioctl_permit, and core ioctl implementations:
-//! VERSION, GET_CAP, SET_CLIENT_CAP, GET_UNIQUE, SET_VERSION, GET_CLIENT, GET_STATS.
+//! Core ioctl descriptors, permission checks and device capabilities.
 
-use alloc::vec::Vec;
-#[cfg(test)]
-use core::ffi::c_ulong;
-use core::{
-    ffi::{c_char, c_uint, c_void},
-    slice,
-    sync::atomic::Ordering,
-};
+use core::ffi::{c_char, c_void};
 
-#[cfg(test)]
-use drm_kapi::types::File;
 use drm_kapi::{
-    config::{CAP_SYS_ADMIN, EFAULT, EINVAL, ENODEV, ENOMEM, ENOTTY, EOPNOTSUPP, GFP_KERNEL},
+    config::{CAP_SYS_ADMIN, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
     kernel_services::{capable, current_pid_vnr},
     memory::{kfree, kmalloc},
     mm_native::{copy_from_user, copy_to_user},
     mutex::{mutex_lock, mutex_unlock},
 };
 
-const IOC_IN: u32 = 1 << 30;
-const IOC_OUT: u32 = 2 << 30;
 const OVERFLOW_UID: u64 = 65_534;
 
 use crate::{
@@ -53,8 +40,6 @@ use crate::{
 const EACCES: i32 = 13;
 pub const DRIVER_SYNCOBJ: u32 = 1 << 5;
 pub const DRIVER_SYNCOBJ_TIMELINE: u32 = 1 << 6;
-
-type DrmIoctlFn = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) -> i32;
 
 // upstream: drivers/gpu/drm/drm_ioctl.c drm_noop()
 #[unsafe(no_mangle)]
@@ -663,8 +648,7 @@ macro_rules! ioctl_entry {
         DrmIoctlDesc {
             cmd: $cmd,
             flags: $flags,
-            func: $func as *mut c_void,
-            name: core::ptr::null_mut(),
+            func: $func,
         }
     };
 }
@@ -1064,173 +1048,6 @@ pub static DRM_IOCTLS: &[DrmIoctlDesc] = &[
     ),
 ];
 
-/// Dispatch one Linux DRM ioctl on an open session. The caller owns the
-/// transport for the top-level payload; the existing DRM handlers still own
-/// the interpretation of its fields, including any nested user pointers.
-///
-/// `read` and `write` copy exactly the provided prefix, returning false on a
-/// fault. Neither is called for an empty prefix.
-///
-/// # Safety
-/// If non-null, `file_priv` must point to a live, initialized DRM session
-/// with valid `minor` and `dev` backpointers. It and its driver ioctl table
-/// must remain live and unchanged in identity through both copies and
-/// dispatch. The calling context must support running the registered
-/// handler (including any nested user copies or waits).
-pub unsafe fn dispatch_ioctl(
-    file_priv: *mut DrmFile,
-    cmd: u32,
-    read: impl FnOnce(&mut [u8]) -> bool,
-    write: impl FnOnce(&[u8]) -> bool,
-) -> i32 {
-    if file_priv.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: The caller retains the live session, minor, and device.
-    let dev = unsafe { (*(*file_priv).minor).dev };
-    // SAFETY: `dev` stays live through dispatch.
-    if unsafe { (*dev).unplugged.load(Ordering::Acquire) } {
-        return -ENODEV;
-    }
-    if (cmd >> 8) & 0xff != u32::from(b'd') {
-        return -ENOTTY; // Another device's ioctl namespace.
-    }
-    let nr = cmd & 0xff;
-    let is_driver = (0x40..0xa0).contains(&nr);
-
-    let desc = if is_driver {
-        let idx = (nr - 0x40) as usize;
-        // SAFETY: The live device retains its registered driver and table.
-        if let Some(driver) = unsafe { (*dev).driver.as_ref() } {
-            if idx < driver.num_ioctls as usize && !driver.ioctls.is_null() {
-                // SAFETY: The registered table is non-null and `idx` is in bounds.
-                unsafe { &*driver.ioctls.add(idx) }
-            } else {
-                return -EINVAL;
-            }
-        } else {
-            return -EINVAL;
-        }
-    } else {
-        let Some(desc) = DRM_IOCTLS.iter().find(|item| (item.cmd & 0xff) == nr) else {
-            return -EINVAL;
-        };
-        desc
-    };
-
-    // upstream: drm_ioctl(): `if (unlikely(!func))` -> -EINVAL before any copy.
-    // Driver tables may contain zeroed gaps (designated-initializer holes).
-    if desc.func.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: A non-null registered descriptor contains a `DrmIoctlFn`.
-    let func: DrmIoctlFn = unsafe { core::mem::transmute(desc.func) };
-    let drv_size = (desc.cmd >> 16) & 0x3fff;
-    let mut in_size = (cmd >> 16) & 0x3fff;
-    let mut out_size = in_size;
-    if (desc.cmd & (IOC_IN | IOC_OUT)) != 0 {
-        if (cmd & desc.cmd & IOC_IN) == 0 {
-            in_size = 0;
-        }
-        if (cmd & desc.cmd & IOC_OUT) == 0 {
-            out_size = 0;
-        }
-    }
-    let ksize = drv_size.max(in_size).max(out_size) as usize;
-
-    // The handlers cast the payload to their UAPI struct. Preserve the
-    // 128-byte stack fast path and provide 16-byte alignment on both paths.
-    const BLOCK_SIZE: usize = 128;
-    #[derive(Clone, Copy)]
-    #[repr(C, align(16))]
-    struct AlignedBlock([u8; BLOCK_SIZE]);
-
-    let mut stack = AlignedBlock([0; BLOCK_SIZE]);
-    let mut heap = Vec::<AlignedBlock>::new();
-    let data = if ksize <= BLOCK_SIZE {
-        &mut stack.0[..ksize]
-    } else {
-        let blocks = ksize.div_ceil(BLOCK_SIZE);
-        if heap.try_reserve_exact(blocks).is_err() {
-            return -ENOMEM;
-        }
-        heap.resize(blocks, AlignedBlock([0; BLOCK_SIZE]));
-        // SAFETY: AlignedBlock contains exactly BLOCK_SIZE initialized bytes
-        // with no padding. `ksize` is bounded by the allocated block count.
-        unsafe { slice::from_raw_parts_mut(heap.as_mut_ptr().cast::<u8>(), ksize) }
-    };
-
-    if in_size != 0 && !read(&mut data[..in_size as usize]) {
-        return -EFAULT;
-    }
-
-    // Recheck unplug after the potentially faultable copy, then check access
-    // before calling the handler, as on the old drm_ioctl_kernel path.
-    // SAFETY: `dev` and `file_priv` still belong to the live open session.
-    let permitted = unsafe {
-        if (*dev).unplugged.load(Ordering::Acquire) {
-            -ENODEV
-        } else {
-            drm_ioctl_permit(desc.flags, file_priv)
-        }
-    };
-    let result = if permitted == 0 {
-        // SAFETY: The registered handler matches this descriptor; the
-        // initialized, aligned buffer is at least its declared payload size.
-        unsafe { func(dev, data.as_mut_ptr().cast(), file_priv) }
-    } else {
-        permitted
-    };
-
-    // Linux copies the output prefix even if the handler or permission
-    // check failed, and a copyout fault overrides that result.
-    if out_size != 0 && !write(&data[..out_size as usize]) {
-        -EFAULT
-    } else {
-        result
-    }
-}
-
-// Preserve the existing core tests' transport without publishing it to
-// kernel consumers; production dispatch takes the session and OS copy ops.
-#[cfg(test)]
-unsafe fn drm_ioctl(filp: *mut File, cmd: c_uint, arg: c_ulong) -> i32 {
-    if filp.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: The test owns a live File and its DRM session. The usercopy
-    // closures use only the initialized buffer ranges supplied by dispatch.
-    unsafe {
-        dispatch_ioctl(
-            (*filp).private_data.cast::<DrmFile>(),
-            cmd,
-            |dst| copy_from_user(dst.as_mut_ptr().cast(), arg as *const c_void, dst.len()) == 0,
-            |src| copy_to_user(arg as *mut c_void, src.as_ptr().cast(), src.len()) == 0,
-        )
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_ioctl_flags()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// If `flags` is non-null, it must be properly aligned and valid for writing a `c_uint` without
-/// concurrent conflicting borrows. If `flags` is null, no write is performed.
-pub unsafe extern "C" fn drm_ioctl_flags(nr: c_uint, flags: *mut c_uint) -> bool {
-    if nr >= DRM_COMMAND_BASE as c_uint && nr < DRM_COMMAND_END as c_uint {
-        return false;
-    }
-    if nr as usize >= DRM_IOCTLS.len() {
-        return false;
-    }
-    if !flags.is_null() {
-        // SAFETY: `flags` is non-null, properly aligned, and writable for `c_uint` as required by the caller contract.
-        // `nr` is bounds-checked against `DRM_IOCTLS.len()` above.
-        unsafe { *flags = DRM_IOCTLS[nr as usize].flags };
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1238,8 +1055,6 @@ mod tests {
         drm_drv_types::DrmDriver,
         drm_drv_upstream::{drm_dev_alloc, drm_dev_put},
         drm_file_upstream::{drm_file_alloc, drm_file_free},
-        uapi_drm_consts::DRM_IOCTL_VERSION,
-        uapi_drm_types::DrmVersion,
     };
 
     #[test]
@@ -1428,123 +1243,6 @@ mod tests {
 
             drm_file_free(render_file);
             drm_file_free(primary_file);
-            drm_dev_put(dev);
-        }
-    }
-
-    #[repr(C)]
-    struct DriverTestData {
-        a: u64,
-        b: u64,
-    }
-
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static RECEIVED_A: AtomicU64 = AtomicU64::new(0);
-    static RECEIVED_B: AtomicU64 = AtomicU64::new(0);
-
-    /// # Safety
-    /// `data` must point to a valid, aligned `DriverTestData` buffer.
-    unsafe extern "C" fn test_driver_ioctl(
-        _dev: *mut DrmDevice,
-        data: *mut c_void,
-        _file_priv: *mut DrmFile,
-    ) -> i32 {
-        // SAFETY: data is guaranteed by the test caller to point to a valid, aligned DriverTestData struct.
-        unsafe {
-            let d = data.cast::<DriverTestData>();
-            RECEIVED_A.store((*d).a, Ordering::SeqCst);
-            RECEIVED_B.store((*d).b, Ordering::SeqCst);
-            (*d).a = 0x1111;
-            (*d).b = 0x2222;
-            0
-        }
-    }
-
-    #[test]
-    fn test_ioctl_dispatch_sizing_and_unknown() {
-        crate::test_support::init_runtime();
-        // SAFETY: Test allocates mock driver, device, and file structures to test ioctl dispatch sizing rules, then cleans them up.
-        unsafe {
-            let mut driver: DrmDriver = core::mem::zeroed();
-            driver.major = 1;
-            driver.minor = 2;
-            driver.patchlevel = 3;
-            driver.name = c"testdrv".as_ptr().cast_mut().cast();
-            driver.desc = c"Test Driver".as_ptr().cast_mut().cast();
-
-            // Setup custom driver ioctl at nr 0x40 (DRM_COMMAND_BASE)
-            let drv_desc = DrmIoctlDesc {
-                cmd: (size_of::<DriverTestData>() as u32) << 16 | 0x40,
-                flags: DRM_RENDER_ALLOW,
-                func: test_driver_ioctl as *mut c_void,
-                name: core::ptr::null_mut(),
-            };
-            driver.ioctls = (&drv_desc as *const DrmIoctlDesc).cast_mut();
-            driver.num_ioctls = 1;
-
-            let dev = drm_dev_alloc(&driver, core::ptr::null_mut());
-            let file_priv = drm_file_alloc((*dev).primary);
-
-            let mut filp_struct: File = core::mem::zeroed();
-            filp_struct.private_data = file_priv.cast();
-            let filp = &mut filp_struct as *mut File;
-
-            // 1. Unknown ioctl: nr 0xff (unknown core ioctl) -> -EINVAL
-            assert_eq!(drm_ioctl(filp, 0x0000_64ff, 0), -EINVAL);
-
-            // A different ioctl namespace must not run the same-numbered callback.
-            assert_eq!(drm_ioctl(filp, (b'x' as u32) << 8, 0), -25);
-
-            // 2. Standard core ioctl: DRM_IOCTL_VERSION
-            let mut version_data: DrmVersion = core::mem::zeroed();
-            let ret = drm_ioctl(
-                filp,
-                DRM_IOCTL_VERSION,
-                &mut version_data as *mut DrmVersion as usize as u64,
-            );
-            assert_eq!(ret, 0);
-            assert_eq!(version_data.version_major, 1);
-            assert_eq!(version_data.version_minor, 2);
-            assert_eq!(version_data.version_patchlevel, 3);
-
-            // 3. Zero-extension rule: user passes 8 bytes (user_size = 8 < drv_size = 16)
-            #[repr(C, align(8))]
-            struct AlignedBuf<const N: usize>([u8; N]);
-
-            let mut user_buf_8 = AlignedBuf([0xaa; 8]);
-            let cmd_user_8 = (8u32 << 16) | 0x6440;
-            RECEIVED_A.store(0, Ordering::SeqCst);
-            RECEIVED_B.store(0, Ordering::SeqCst);
-            let ret = drm_ioctl(filp, cmd_user_8, user_buf_8.0.as_mut_ptr() as usize as u64);
-            assert_eq!(ret, 0);
-            assert_eq!(RECEIVED_A.load(Ordering::SeqCst), 0xaaaaaaaaaaaaaaaa);
-            assert_eq!(RECEIVED_B.load(Ordering::SeqCst), 0); // zero-extended!
-
-            // 4. Truncation rule: user passes 24 bytes (user_size = 24 > drv_size = 16)
-            let mut user_buf_24 = AlignedBuf([0u8; 24]);
-            let d_in = user_buf_24.0.as_mut_ptr().cast::<DriverTestData>();
-            (*d_in).a = 0x5555;
-            (*d_in).b = 0x6666;
-            let cmd_user_24 = (24u32 << 16) | 0x6440;
-            let ret = drm_ioctl(
-                filp,
-                cmd_user_24,
-                user_buf_24.0.as_mut_ptr() as usize as u64,
-            );
-            assert_eq!(ret, 0);
-            assert_eq!(RECEIVED_A.load(Ordering::SeqCst), 0x5555);
-            assert_eq!(RECEIVED_B.load(Ordering::SeqCst), 0x6666);
-            // Copied back 16 bytes:
-            assert_eq!((*d_in).a, 0x1111);
-            assert_eq!((*d_in).b, 0x2222);
-            // Trailing 8 bytes untouched:
-            assert_eq!(user_buf_24.0[16], 0);
-
-            // 5. Fault rule: invalid user pointer (< 4096) returns -EFAULT
-            let ret_fault = drm_ioctl(filp, DRM_IOCTL_VERSION, 0x10);
-            assert_eq!(ret_fault, -EFAULT);
-
-            drm_file_free(file_priv);
             drm_dev_put(dev);
         }
     }

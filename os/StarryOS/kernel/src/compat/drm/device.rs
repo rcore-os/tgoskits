@@ -211,9 +211,6 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
         | DRIVER_ATOMIC
         | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ
         | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ_TIMELINE,
-    ioctls: virtgpu::IOCTLS.as_ptr() as *mut _,
-    num_ioctls: virtgpu::IOCTLS.len() as i32,
-    fops: ptr::null_mut(),
 });
 
 static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {

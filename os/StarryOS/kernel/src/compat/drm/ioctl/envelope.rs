@@ -29,8 +29,7 @@ const STACK_PAYLOAD_SIZE: usize = 128;
 /// so userspace cannot widen the copy past what the handler declares.
 ///
 /// `handler` runs only after a successful copy-in and only sees initialized
-/// bytes. It cannot reach the session or user memory, which keeps the envelope
-/// reusable for the remaining DRM requests.
+/// bytes aligned for the registered UAPI types.
 pub(super) fn with_ioctl_payload(
     user_cmd: u32,
     canonical_cmd: u32,
@@ -54,17 +53,21 @@ pub(super) fn with_ioctl_payload(
 
     // Zeroing the whole payload covers Linux's `memset` of `ksize - in_size`,
     // which runs before the handler and after the copy-in.
-    let mut stack = [0u8; STACK_PAYLOAD_SIZE];
-    let mut heap = Vec::new();
-    let payload: &mut [u8] = if size <= STACK_PAYLOAD_SIZE {
-        &mut stack[..size]
+    // Registered handlers may borrow a UAPI structure in place. Both the
+    // inline and heap buffers need to be aligned for its widest field.
+    let mut stack = [0u128; STACK_PAYLOAD_SIZE / size_of::<u128>()];
+    let mut heap = Vec::<u128>::new();
+    let words = if size <= STACK_PAYLOAD_SIZE {
+        &mut stack[..]
     } else {
-        if heap.try_reserve_exact(size).is_err() {
+        let count = size.div_ceil(size_of::<u128>());
+        if heap.try_reserve_exact(count).is_err() {
             return -Errno::ENOMEM.into_raw();
         }
-        heap.resize(size, 0);
+        heap.resize(count, 0);
         &mut heap[..]
     };
+    let payload = &mut bytemuck::cast_slice_mut::<_, u8>(words)[..size];
 
     // A faulting copy-in aborts before the handler and before any copy-out.
     if in_size != 0 && !read(&mut payload[..in_size]) {

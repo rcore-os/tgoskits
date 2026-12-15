@@ -88,15 +88,7 @@ struct ExecOutputSyncobj {
     point: u64,
 }
 
-// `drm_ioctl()` indexes driver ioctls by `nr - DRM_COMMAND_BASE`. Keep the
-// unused slot 0 so the Linux command number is also the descriptor index.
-pub(crate) static IOCTLS: [DrmIoctlDesc; 12] = [
-    DrmIoctlDesc {
-        cmd: 0,
-        flags: 0,
-        func: ptr::null_mut(),
-        name: ptr::null_mut(),
-    },
+pub(crate) static IOCTLS: &[DrmIoctlDesc] = &[
     desc(DRM_IOCTL_VIRTGPU_MAP, ioctl_map),
     desc(DRM_IOCTL_VIRTGPU_EXECBUFFER, ioctl_execbuffer),
     desc(DRM_IOCTL_VIRTGPU_GETPARAM, ioctl_getparam),
@@ -120,8 +112,7 @@ const fn desc(
     DrmIoctlDesc {
         cmd,
         flags: DRM_RENDER_ALLOW,
-        func: function as *const () as *mut c_void,
-        name: ptr::null_mut(),
+        func: function,
     }
 }
 
