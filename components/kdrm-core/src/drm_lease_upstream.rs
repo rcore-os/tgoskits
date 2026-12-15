@@ -21,7 +21,7 @@ use drm_kapi::{
     kernel_services::ProviderSlot,
     list::{list_add_tail, list_del},
     memory::{kfree, kmalloc},
-    types::{File, ListHead},
+    types::ListHead,
     usercopy::{copy_from_user, copy_to_user},
 };
 #[cfg(test)]
@@ -57,7 +57,7 @@ pub type LesseeFileSetup = unsafe extern "C" fn(file_priv: *mut DrmFile, ctx: *m
 /// Operating-system service that gives a lessee its own DRM file description.
 #[repr(C)]
 pub struct LeaseFileOps {
-    /// Opens a new file description on the DRM minor behind `lessor_filp` and
+    /// Opens a new file description on the DRM minor behind `host_file` and
     /// returns its descriptor, or a negative errno.
     ///
     /// The provider must finish every fallible step (descriptor reservation
@@ -65,7 +65,7 @@ pub struct LeaseFileOps {
     /// `drm_file`, and then install the descriptor with `O_CLOEXEC` taken from
     /// `flags`. On failure it must not call `setup`.
     pub open_lessee_fd: unsafe extern "C" fn(
-        lessor_filp: *mut File,
+        host_file: *const c_void,
         flags: c_int,
         setup: LesseeFileSetup,
         ctx: *mut c_void,
@@ -658,7 +658,7 @@ pub unsafe extern "C" fn drm_mode_create_lease_ioctl(
         let lessee_id = (*lessee).lessee_id as u32;
         let fd = match LEASE_FILES.get() {
             Some(ops) => (ops.open_lessee_fd)(
-                (*lessor_priv).filp,
+                (*lessor_priv).host_file,
                 flags as c_int,
                 adopt_lessee_master,
                 lessee.cast::<c_void>(),

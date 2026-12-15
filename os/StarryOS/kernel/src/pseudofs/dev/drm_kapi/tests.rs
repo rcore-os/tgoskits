@@ -7,7 +7,7 @@ use drm_kapi::anon_file::FileOperations;
 use kdrm_core::{
     drm_drv_types::DrmDriver,
     drm_drv_upstream::{drm_dev_alloc, drm_dev_get, drm_dev_put, drm_dev_register, drm_dev_unplug, drm_dev_unregister},
-    drm_file_upstream::{drm_open_minor_index, drm_poll, drm_release},
+    drm_file_upstream::{OpenFile, drm_poll},
     drm_syncobj_upstream::{drm_syncobj_fence_create, drm_syncobj_fence_put, drm_syncobj_fence_signal},
 };
 use starry_signal::{SignalDisposition, SignalInfo, Signo};
@@ -99,27 +99,22 @@ fn pending_input_fence_is_interrupted_by_a_real_starry_signal() {
 }
 
 unsafe fn drm_queue(file: *mut LinuxKpiFile) -> *mut drm_kapi::types::WaitQueueHead {
-    // SAFETY: The test file owns the open DRM payload until release_drm.
+    // SAFETY: The test file owns the session until release_drm.
     unsafe {
-        let core = (*file)._private_data.cast::<drm_kapi::types::File>();
-        let private = (*core).private_data.cast::<kdrm_core::drm_file_types::DrmFile>();
-        ptr::addr_of_mut!((*private).event_wait)
+        let client = (*(*file)._private_data.cast::<OpenFile>()).as_ptr();
+        &raw mut (*client).event_wait
     }
 }
 
 unsafe fn poll_drm(file: *mut LinuxKpiFile) -> u32 {
-    // SAFETY: The test file owns the open DRM payload until release_drm.
-    unsafe { drm_poll((*file)._private_data.cast()) }
+    // SAFETY: The test file owns the session until release_drm.
+    unsafe { drm_poll((*(*file)._private_data.cast::<OpenFile>()).as_ptr()) }
 }
 
 unsafe extern "C" fn release_drm(file: *mut LinuxKpiFile) -> c_int {
-    // SAFETY: Final fput owns the separately allocated DRM core file payload.
-    unsafe {
-        let core = (*file)._private_data.cast::<drm_kapi::types::File>();
-        let result = drm_release(ptr::null_mut(), core);
-        drop(Box::from_raw(core));
-        result
-    }
+    // SAFETY: Final release takes back the uniquely owned session.
+    unsafe { drop(Box::from_raw((*file)._private_data.cast::<OpenFile>())) };
+    0
 }
 
 #[axtest::axtest]
@@ -141,8 +136,7 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                 let dev = drm_dev_alloc(&*driver, ptr::null_mut());
                 assert!(!dev.is_null());
                 assert_eq!(drm_dev_register(dev, 0), 0);
-                let core = Box::into_raw(Box::new(mem::zeroed::<drm_kapi::types::File>()));
-                assert_eq!(drm_open_minor_index((*(*dev).primary).index as u32, core), 0);
+                let core = Box::into_raw(Box::new(OpenFile::open((*(*dev).primary).index as u32).unwrap()));
                 let raw = drm_kapi::kernel_services::anon_inode_getfile(c"drm-test".as_ptr(), (&fops as *const FileOperations).cast(), core.cast(), 0);
                 assert!(!raw.is_null() && !drm_kapi::config::is_err(raw));
                 let slot = reserve_fd(0).unwrap();

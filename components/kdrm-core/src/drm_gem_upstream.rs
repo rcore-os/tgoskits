@@ -90,7 +90,6 @@ pub unsafe extern "C" fn drm_gem_private_object_init(
     // SAFETY: `obj` is checked non-null and caller guarantees exclusive ownership during object initialization; `dev` outlives this object.
     unsafe {
         (*obj).dev = dev;
-        (*obj).filp = core::ptr::null_mut();
         kref_init(core::ptr::addr_of_mut!((*obj).refcount));
         (*obj).handle_count = 0;
         (*obj).size = size;

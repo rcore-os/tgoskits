@@ -6,7 +6,7 @@ use core::{
     mem::{align_of, size_of},
 };
 
-use drm_kapi::types::{File, Kref, ListHead, Mutex};
+use drm_kapi::types::{Kref, ListHead, Mutex};
 
 use crate::{
     dma_resv_types::DmaResv, drm_device_types::DrmDevice, drm_file_types::DrmFile,
@@ -53,7 +53,6 @@ pub struct DrmGemObject {
     pub refcount: Kref,
     pub handle_count: u32,
     pub dev: *mut DrmDevice,
-    pub filp: *mut File,
     pub(crate) mmap_page: core::sync::atomic::AtomicU64,
     pub size: usize,
     pub name: i32,

@@ -9,7 +9,7 @@ use core::{
     cell::UnsafeCell,
     ffi::{c_int, c_void},
     mem, ptr,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use ax_fs_ng::vfs::{OpenOptions, OpenResult};
@@ -19,12 +19,11 @@ use axpoll_set::PollSet;
 use drm_kapi::{
     config::EFAULT,
     list::init_list_head,
-    types::{File as LinuxFile, WaitQueueEntry, WaitQueueHead},
+    types::{WaitQueueEntry, WaitQueueHead},
     wait::{add_wait_queue, remove_wait_queue},
 };
 use kdrm_core::{
-    drm_file_types::DrmFile,
-    drm_file_upstream::{drm_open_minor_index, drm_poll, drm_read_kernel_to, drm_release},
+    drm_file_upstream::{OpenFile, drm_poll, drm_read_kernel_to},
     drm_lease_upstream::{LeaseFileOps, LesseeFileSetup, install_lease_file_ops},
 };
 use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
@@ -78,22 +77,12 @@ fn open_card0_file(
         _ => return Err(StarryError::NoSuchDevice),
     };
 
-    // Allocate the adapter first: kdrm-core stores `filp` inside `drm_file`,
-    // so the embedded Linux file must not move after `drm_open_minor_index`.
-    let mut opened = Arc::new(Card0File::new(
+    let opened = Card0File::open(
         KernelFile::open_device(file, open_flags)?,
         card.device.clone(),
         open_flags,
-    ));
-    let opened_mut = Arc::get_mut(&mut opened).ok_or(StarryError::NoSuchDevice)?;
-    // SAFETY: 'opened_mut.raw()' points to the newly allocated LinuxFile pinned inside Arc<Card0File>.
-    // It is zero-initialized and valid for drm_open_minor_index to populate private_data.
-    let ret = unsafe { drm_open_minor_index(minor_index, opened_mut.raw()) };
-    if ret != 0 {
-        return Err(errno_from_linux(ret));
-    }
-    opened_mut.register_event_waiter()?;
-    let opened: Arc<dyn FileLike> = opened;
+        minor_index,
+    )?;
     Ok(opened)
 }
 
@@ -106,18 +95,17 @@ pub(crate) fn init() {
 }
 
 /// # Safety
-/// `lessor_filp` must be the Linux file embedded in a live [`Card0File`]
+/// `host_file` must point to a live [`Card0File`]
 /// whose ioctl is running; `setup` and `ctx` follow the [`LeaseFileOps`]
 /// contract.
 unsafe extern "C" fn open_lessee_fd(
-    lessor_filp: *mut LinuxFile,
+    host_file: *const c_void,
     flags: c_int,
     setup: LesseeFileSetup,
     ctx: *mut c_void,
 ) -> c_int {
-    // SAFETY: Starry only passes DRM files embedded in `Card0File::raw` to
-    // kdrm-core, and the lessor's ioctl borrows that `Card0File` for this call.
-    let lessor = unsafe { &*Card0File::from_raw(lessor_filp) };
+    // SAFETY: The ioctl borrows the same pinned owner supplied at open.
+    let lessor = unsafe { &*host_file.cast::<Card0File>() };
     // SAFETY: forwarded caller contract for `setup` and `ctx`.
     match unsafe { lessor.open_lessee(flags as u32, setup, ctx) } {
         Ok(fd) => fd,
@@ -161,53 +149,47 @@ impl DeviceDriver for Card0 {
 struct Card0File {
     base: KernelFile,
     device: Arc<drm::DeviceOwner>,
-    raw: UnsafeCell<LinuxFile>,
+    session: OpenFile,
     wait: DrmWait,
     open_flags: AtomicU32,
-    nonblocking: AtomicBool,
     flags_lock: Mutex<()>,
 }
 
-// SAFETY: The raw Linux file is initialized before publication and remains
-// pinned in this `Arc`. DRM serializes mutable private state internally; the
-// VFS-owned wait entry is detached before the DRM core releases that state.
+// SAFETY: The pinned file owns one transferable DRM session. The event
+// waiter is detached before the session can be released.
 unsafe impl Send for Card0File {}
-// SAFETY: `open_flags`/`nonblocking` are atomic, flag mutation is serialized,
-// and every access to the shared DRM file follows its LinuxKPI synchronization
-// contract. The intrusive wait entry is only changed by open/drop.
+// SAFETY: DRM serializes its client state. The VFS flag mirror is atomic,
+// and the intrusive wait entry is changed only at open and final drop.
 unsafe impl Sync for Card0File {}
 
 impl Card0File {
-    fn new(base: KernelFile, device: Arc<drm::DeviceOwner>, flags: u32) -> Self {
-        // SAFETY: The Linux file prefix is zero-initialized before DRM open,
-        // matching the kernel's initial `struct file` state used by this
-        // adapter. The raw LinuxKPI side is kept nonblocking permanently;
-        // Starry's poll_io layer owns blocking/nonblocking semantics and
-        // updates only the synchronized adapter state.
-        let mut raw: LinuxFile = unsafe { mem::zeroed() };
-        raw.f_flags = flags | O_NONBLOCK;
-        Self {
+    fn open(
+        base: KernelFile,
+        device: Arc<drm::DeviceOwner>,
+        flags: u32,
+        index: u32,
+    ) -> StarryResult<Arc<Self>> {
+        let session = OpenFile::open(index).map_err(errno_from_linux)?;
+        let mut opened = Arc::try_new(Self {
             base,
             device,
-            raw: UnsafeCell::new(raw),
+            session,
             wait: DrmWait::new(),
             open_flags: AtomicU32::new(flags),
-            nonblocking: AtomicBool::new(flags & O_NONBLOCK != 0),
             flags_lock: Mutex::new(()),
+        })
+        .map_err(|_| StarryError::NoMemory)?;
+        let host = Arc::as_ptr(&opened).cast();
+        let owner = Arc::get_mut(&mut opened).expect("unpublished DRM file");
+        let client = owner.session.as_ptr();
+        // SAFETY: The Arc pins the owner before the first ioctl. Only a
+        // synchronous lease ioctl borrows host_file. Drop removes the
+        // waiter while the session still owns its queue.
+        unsafe {
+            (*client).host_file = host;
+            owner.wait.attach(&raw mut (*client).event_wait);
         }
-    }
-
-    fn raw(&self) -> *mut LinuxFile {
-        self.raw.get()
-    }
-
-    /// Recover the adapter that embeds `raw`.
-    fn from_raw(raw: *mut LinuxFile) -> *const Self {
-        // `UnsafeCell` is `repr(transparent)`, so the Linux file sits at the
-        // offset of the `raw` field.
-        raw.cast::<u8>()
-            .wrapping_sub(mem::offset_of!(Self, raw))
-            .cast::<Self>()
+        Ok(opened)
     }
 
     /// Linux `file_clone_open()` for a lessee: a new open file description of
@@ -224,10 +206,7 @@ impl Card0File {
         let reservation = FileDescriptorReservation::new()?;
         // SAFETY: this file's `drm_file` and its minor stay live while its
         // ioctl, which called us, is running.
-        let minor_index = unsafe {
-            let private = (*self.raw()).private_data.cast::<DrmFile>();
-            (*(*private).minor).index
-        };
+        let minor_index = unsafe { (*(*self.session.as_ptr()).minor).index };
         let open_flags = self.open_flags() & !O_CLOEXEC;
         let access = open_flags & O_ACCMODE;
         let mut options = OpenOptions::new();
@@ -236,28 +215,21 @@ impl Card0File {
             return Err(StarryError::NoSuchDevice);
         };
 
-        let mut opened = Arc::new(Card0File::new(
+        let opened = Self::open(
             KernelFile::open_device(file, open_flags)?,
             self.device.clone(),
             open_flags,
-        ));
-        let opened_mut = Arc::get_mut(&mut opened).ok_or(StarryError::NoSuchDevice)?;
-        // SAFETY: the new LinuxFile is zero-initialized and pinned inside the
-        // Arc, as in `open_card0_file`.
-        let ret = unsafe { drm_open_minor_index(minor_index as u32, opened_mut.raw()) };
-        if ret != 0 {
-            return Err(errno_from_linux(ret));
-        }
-        opened_mut.register_event_waiter()?;
+            minor_index as u32,
+        )?;
         if open_flags & O_NONBLOCK != 0 {
             opened.set_nonblocking(true)?;
         }
 
         // Every fallible step is done: hand the unpublished drm_file to the
         // DRM core, then publish the descriptor.
-        // SAFETY: the open above initialized `private_data`; no descriptor
-        // refers to `opened` yet, and the caller vouches for `setup`/`ctx`.
-        unsafe { setup((*opened.raw()).private_data.cast::<DrmFile>(), ctx) };
+        // SAFETY: The new session is still private. The caller guarantees
+        // the setup callback and its context remain valid.
+        unsafe { setup(opened.session.as_ptr(), ctx) };
         let fd = reservation.fd();
         reservation.install(FileDescriptor {
             inner: opened,
@@ -266,32 +238,17 @@ impl Card0File {
         Ok(fd)
     }
 
-    fn register_event_waiter(&mut self) -> StarryResult {
-        // SAFETY: `drm_open_minor_index()` initialized `private_data` and its
-        // event queue. The file is pinned inside the returned Arc before any
-        // operation can access the embedded wait entry.
-        unsafe {
-            let private = (*self.raw()).private_data.cast::<DrmFile>();
-            if private.is_null() {
-                return Err(StarryError::NoSuchDevice);
-            }
-            self.wait.attach(ptr::addr_of_mut!((*private).event_wait));
-        }
-        Ok(())
-    }
-
     fn read_events(&self, dst: &mut IoDst) -> StarryResult<usize> {
-        let remaining = dst.remaining_mut();
-        let mut sink = IoDstSink { dst, remaining };
-        // SAFETY: `raw` is a live DRM file. `sink` remains valid for this
-        // synchronous call, and its callback only consumes initialized event
-        // bytes supplied by kdrm-core.
+        // SAFETY: The session retains the event queue. DRM supplies complete
+        // initialized events and commits only after a successful write.
         let result = unsafe {
             drm_read_kernel_to(
-                self.raw(),
-                sink.remaining,
-                (&mut sink as *mut IoDstSink<'_>).cast(),
-                copy_event_to_io_dst,
+                self.session.as_ptr(),
+                dst.remaining_mut(),
+                |bytes| match dst.write_all(bytes) {
+                    Ok(()) => bytes.len() as isize,
+                    Err(_) => -(EFAULT as isize),
+                },
             )
         };
         if result < 0 {
@@ -303,41 +260,7 @@ impl Card0File {
 
     fn poll_events(&self) -> IoEvents {
         // SAFETY: The open file retains its event queue and device.
-        linux_poll_events(unsafe { drm_poll(self.raw()) })
-    }
-}
-
-struct IoDstSink<'a> {
-    dst: &'a mut IoDst<'a>,
-    remaining: usize,
-}
-
-/// # Safety
-/// If non-null, `context` must point to a live `IoDstSink` valid for mutable reference creation.
-/// If non-null, `bytes` must point to an initialized byte buffer of at least `len` bytes.
-unsafe extern "C" fn copy_event_to_io_dst(
-    context: *mut c_void,
-    bytes: *const c_void,
-    len: usize,
-) -> isize {
-    if context.is_null() || bytes.is_null() {
-        return -(EFAULT as isize);
-    }
-    // SAFETY: `context` points to the caller's stack `IoDstSink`, which is
-    // live until the synchronous `drm_read_kernel_to` callback returns.
-    let sink = unsafe { &mut *context.cast::<IoDstSink<'_>>() };
-    if len > sink.remaining {
-        return -(EFAULT as isize);
-    }
-    // SAFETY: kdrm-core supplies a contiguous, initialized DRM event of length
-    // `len` for the duration of this callback.
-    let source = unsafe { core::slice::from_raw_parts(bytes.cast::<u8>(), len) };
-    match sink.dst.write_all(source) {
-        Ok(()) => {
-            sink.remaining -= len;
-            len as isize
-        }
-        Err(_) => -(EFAULT as isize),
+        linux_poll_events(unsafe { drm_poll(self.session.as_ptr()) })
     }
 }
 
@@ -512,27 +435,13 @@ impl FileLike for Card0File {
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
         // SAFETY: The open file owns its DRM session until Drop, and the VFS
         // supplies the currently executing user task for this syscall.
-        unsafe {
-            drm::ioctl(
-                current,
-                (*self.raw()).private_data.cast::<DrmFile>(),
-                cmd,
-                arg,
-            )
-        }
+        unsafe { drm::ioctl(current, self.session.as_ptr(), cmd, arg) }
     }
 
     fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
-        // SAFETY: `private_data` is the live per-open drm_file installed by
-        // the successful open path and is released only in this object's Drop.
-        let private = unsafe { (*self.raw()).private_data.cast::<DrmFile>() };
-        if private.is_null() {
-            return Err(StarryError::NoSuchDevice);
-        }
-        // SAFETY: `private` is the live per-open drm_file for this borrowed
-        // Card0File. The adapter retains its raw Linux file until Drop, and
-        // this method keeps the FileLike borrow alive for the whole call.
-        let lease = unsafe { drm::mmap(private, offset, length) }.map_err(errno_from_linux)?;
+        // SAFETY: The borrowed session pins the client throughout lookup.
+        let lease = unsafe { drm::mmap(self.session.as_ptr(), offset, length) }
+            .map_err(errno_from_linux)?;
         let range = lease.physical();
         let cached = lease.cached();
         let retainer = Some(Arc::new(lease) as Arc<dyn core::any::Any + Send + Sync>);
@@ -558,7 +467,7 @@ impl FileLike for Card0File {
     }
 
     fn nonblocking(&self) -> bool {
-        self.nonblocking.load(Ordering::Acquire)
+        self.open_flags() & O_NONBLOCK != 0
     }
 
     fn set_nonblocking(&self, nonblocking: bool) -> StarryResult {
@@ -570,23 +479,13 @@ impl FileLike for Card0File {
             self.open_flags() & !O_NONBLOCK
         };
         self.open_flags.store(flags, Ordering::Release);
-        self.nonblocking.store(nonblocking, Ordering::Release);
         Ok(())
     }
 }
 
 impl Drop for Card0File {
     fn drop(&mut self) {
-        // SAFETY: this file owns its drm_file until `drm_release`; detach the
-        // embedded waiter first so wakeups cannot touch freed PollSet storage.
-        unsafe {
-            let private = (*self.raw()).private_data.cast::<DrmFile>();
-            if !private.is_null() {
-                self.wait.detach();
-                drm_release(ptr::null_mut(), self.raw());
-            }
-        }
-        let _ = &self.device;
+        self.wait.detach();
     }
 }
 

@@ -10,7 +10,7 @@ use core::{ffi::c_void, mem::size_of, sync::atomic::AtomicBool};
 
 use drm_kapi::{
     completion::Completion,
-    types::{DmaFence, File, ListHead, Mutex, Spinlock, WaitQueueHead},
+    types::{DmaFence, ListHead, Mutex, Spinlock, WaitQueueHead},
 };
 
 use crate::{
@@ -63,7 +63,8 @@ pub struct DrmFile {
     pub minor: *mut DrmMinor,
     pub(crate) gem_handles: crate::handles::Handles<crate::drm_gem_upstream::GemHandle>,
     pub(crate) syncobj_handles: Option<crate::drm_syncobj_upstream::SyncobjHandles>,
-    pub filp: *mut File,
+    /// Borrowed only during a lease ioctl on the owning VFS file.
+    pub host_file: *const c_void,
     pub driver_priv: *mut c_void,
     pub fbs: ListHead,
     pub fbs_lock: Mutex,
@@ -107,15 +108,6 @@ impl ClientName {
     }
 }
 
-#[repr(C)]
-pub struct DrmMemoryStats {
-    pub shared: u64,
-    pub private: u64,
-    pub resident: u64,
-    pub purgeable: u64,
-    pub active: u64,
-}
-
 const _: () = assert!(size_of::<DrmMinor>() == 40);
 const _: () = assert!(core::mem::offset_of!(DrmMinor, index) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmMinor, r#type) == 4);
@@ -133,9 +125,3 @@ const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, link) == 40);
 const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, pending_link) == 56);
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(size_of::<DrmMemoryStats>() == 40);
-const _: () = assert!(core::mem::offset_of!(DrmMemoryStats, shared) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmMemoryStats, private) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmMemoryStats, resident) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmMemoryStats, purgeable) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmMemoryStats, active) == 32);

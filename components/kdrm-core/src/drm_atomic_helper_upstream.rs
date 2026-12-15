@@ -4525,16 +4525,6 @@ mod pre_swap_tests {
         }
     }
 
-    /// # Safety
-    /// `_bytes` if non-null must point to readable memory of at least `_len` bytes.
-    unsafe extern "C" fn discard_event_bytes(
-        _context: *mut core::ffi::c_void,
-        _bytes: *const core::ffi::c_void,
-        _len: usize,
-    ) -> isize {
-        0
-    }
-
     #[test]
     fn async_commit_error_cancels_event_fails_out_fence_and_unplugs_file() {
         use core::mem::ManuallyDrop;
@@ -4551,8 +4541,6 @@ mod pre_swap_tests {
         let mut file = DrmFile::default();
         // SAFETY: DrmMinor mock initialized with all-zeroes pattern for unit test.
         let mut minor: DrmMinor = unsafe { zeroed() };
-        // SAFETY: File mock initialized with all-zeroes pattern for unit test.
-        let mut filp: drm_kapi::types::File = unsafe { zeroed() };
         // SAFETY: Initializing mutexes, spinlocks, waitqueues, and linking mock file into device filelist.
         unsafe {
             drm_kapi::mutex::mutex_init(core::ptr::addr_of_mut!((*dev).filelist_mutex));
@@ -4566,8 +4554,6 @@ mod pre_swap_tests {
             file.event_space = 4096;
             minor.dev = dev;
             file.minor = &mut minor;
-            file.filp = &mut filp;
-            filp.private_data = (&mut file as *mut DrmFile).cast();
             drm_kapi::list::list_add(
                 core::ptr::addr_of_mut!(file.lhead),
                 core::ptr::addr_of_mut!((*dev).filelist),
@@ -4653,19 +4639,14 @@ mod pre_swap_tests {
         // SAFETY: Querying if the test out_fence is signaled after commit error.
         assert!(unsafe { drm_kapi::dma_fence::dma_fence_is_signaled(&mut out_fence) });
         // SAFETY: Polling file descriptor for events on the unplugged file.
-        let poll = unsafe { crate::drm_file_upstream::drm_poll(&mut filp) };
+        let poll = unsafe { crate::drm_file_upstream::drm_poll(&mut file) };
         assert_ne!(poll & 0x0008, 0); // EPOLLERR
         assert_ne!(poll & 0x0010, 0); // EPOLLHUP
         assert_eq!(poll & 0x0041, 0); // no EPOLLIN/RDNORM without a success event
         assert_eq!(
             // SAFETY: Reading kernel event data to verify EOF / error on unplugged file.
             unsafe {
-                crate::drm_file_upstream::drm_read_kernel_to(
-                    &mut filp,
-                    4096,
-                    core::ptr::null_mut(),
-                    discard_event_bytes,
-                )
+                crate::drm_file_upstream::drm_read_kernel_to(&mut file, 4096, |_| unreachable!())
             },
             -(crate::drm_drv_upstream::ENODEV as isize)
         );

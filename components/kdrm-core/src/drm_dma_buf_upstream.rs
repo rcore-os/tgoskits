@@ -88,7 +88,7 @@ pub unsafe fn get_dma_buf(dmabuf: *mut DmaBuf) {
     }
     // SAFETY: `dmabuf` is verified non-null and not err_ptr; the caller holds an active
     // reference to the DMA-BUF, so `(*dmabuf).file` is valid and safely readable.
-    let file = unsafe { (*dmabuf).file.cast::<AnonFile>() };
+    let file = unsafe { (*dmabuf).file };
     if !file.is_null() && !is_err(file) {
         // SAFETY: `file` was read from the live DMA-BUF; incrementing its reference count via get_file_file.
         unsafe { get_file_file(file) };
@@ -219,7 +219,7 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
     }
     // SAFETY: `dmabuf` points to the newly allocated DmaBuf and `file` is the valid AnonFile
     // returned by anon_inode_getfile; no other thread has access to `dmabuf` yet.
-    unsafe { (*dmabuf).file = file.cast() };
+    unsafe { (*dmabuf).file = file };
     dmabuf
 }
 
@@ -265,7 +265,7 @@ pub unsafe extern "C" fn dma_buf_put(dmabuf: *mut DmaBuf) {
     }
     // SAFETY: `dmabuf` is verified non-null and not err_ptr; the caller holds an active
     // reference to the buffer, ensuring `(*dmabuf).file` can be safely read.
-    let file = unsafe { (*dmabuf).file.cast::<AnonFile>() };
+    let file = unsafe { (*dmabuf).file };
     if !file.is_null() && !is_err(file) {
         // SAFETY: `file` is the backing anon file of `dmabuf`; dropping one acquired reference.
         unsafe { fput_file(file) };
@@ -640,7 +640,7 @@ mod tests {
         let dmabuf = unsafe { dma_buf_export(&info) };
         assert!(!is_err(dmabuf));
         // SAFETY: `dmabuf` is non-null and holds a valid backing file.
-        let file = unsafe { (*dmabuf).file.cast::<AnonFile>() };
+        let file = unsafe { (*dmabuf).file };
         // SAFETY: `file` is valid AnonFile for `dmabuf`.
         assert_eq!(unsafe { drm_dma_buf_from_file(file) }, Some(dmabuf));
 

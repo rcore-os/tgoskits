@@ -11,10 +11,11 @@ use core::{
 };
 
 use drm_kapi::{
+    anon_file::File,
     config::{EINVAL, ENOMEM, err_ptr, is_err},
     kernel_services::reserve_fd,
     mutex::{mutex_lock, mutex_unlock},
-    types::{File, ListHead, Spinlock},
+    types::{ListHead, Spinlock},
 };
 
 use crate::{
@@ -432,7 +433,7 @@ pub unsafe extern "C" fn drm_gem_prime_handle_to_fd(
     }
     let fd = slot.fd();
     // SAFETY: A successful export transfers one live DMA-BUF file reference.
-    unsafe { slot.install((*dmabuf).file.cast()) };
+    unsafe { slot.install((*dmabuf).file) };
     if !prime_fd.is_null() {
         // SAFETY: `prime_fd` is non-null and caller guarantees writable `i32`; writing `fd`.
         unsafe {
