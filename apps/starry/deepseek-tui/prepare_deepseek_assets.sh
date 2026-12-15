@@ -3,7 +3,8 @@ set -euo pipefail
 
 workspace="${STARRY_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 asset_dir="$workspace/target/deepseek/assets"
-src_dir="$workspace/target/deepseek/build/deepseek-tui"
+build_dir="$workspace/target/deepseek/build"
+src_dir="$build_dir/deepseek-tui"
 repo="https://github.com/Hmbown/DeepSeek-TUI.git"
 tag="v0.8.18"
 
@@ -17,23 +18,22 @@ need_cmd() {
 need_cmd install
 
 rust_musl_target="x86_64-unknown-linux-musl"
+# Match Dockerfile.build for the dependencies locked by DeepSeek TUI v0.8.18.
+rust_toolchain="nightly-2026-04-27"
 
 ensure_rust_musl_target() {
     need_cmd rustup
 
-    local toolchain
-    toolchain="$(rustup show active-toolchain)"
-    toolchain="${toolchain%% *}"
-    if rustup target list --installed --toolchain "$toolchain" | grep -qx "$rust_musl_target"; then
+    if rustup target list --installed --toolchain "$rust_toolchain" 2>/dev/null |
+        grep -Fxq "$rust_musl_target"; then
         return
     fi
 
     if [[ "${TGOSKITS_PREBUILT_CONTAINER:-}" = 1 ]]; then
-        echo "error: prepared container is missing Rust target $rust_musl_target for $toolchain" >&2
+        echo "error: prepared container needs $rust_toolchain with target $rust_musl_target" >&2
         exit 1
     fi
-    echo "Installing Rust target $rust_musl_target for toolchain $toolchain..."
-    rustup target add --toolchain "$toolchain" "$rust_musl_target"
+    rustup toolchain install "$rust_toolchain" --profile minimal --target "$rust_musl_target"
 }
 
 if [ -x "$asset_dir/deepseek" ] && [ -x "$asset_dir/deepseek-tui" ]; then
@@ -77,45 +77,91 @@ docker_build() {
     exit 0
 }
 
-direct_build() {
+prepare_dbus_sysroot() {
+    local sysroot="$1" package checksum archive
+    local alpine_main="${ALPINE_CDN:-https://dl-cdn.alpinelinux.org/alpine}/v3.23/main/x86_64"
+
+    mkdir -p "$sysroot"
+    # Use matching Alpine packages and verify the bytes before extracting them.
+    while read -r package checksum; do
+        archive="$sysroot/$package"
+        if [[ ! -f "$archive" ]] || ! printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status; then
+            curl --fail --silent --show-error --location --retry 2 \
+                "$alpine_main/$package" --output "$archive.tmp"
+            printf '%s  %s\n' "$checksum" "$archive.tmp" | sha256sum --check
+            mv -f "$archive.tmp" "$archive"
+        fi
+        tar --warning=no-unknown-keyword -xzf "$archive" -C "$sysroot" usr
+    done <<'PACKAGES'
+dbus-dev-1.16.6-r0.apk d1fdd7938a600a5e561444cfc832e645458e0d21db461b9062b160c4bd708f8a
+dbus-libs-1.16.6-r0.apk 3cafdaf4a106d502c11c5a3c9571be91a931637753507d5f28a9481207ebf7fa
+PACKAGES
+}
+
+direct_build() (
     need_cmd git
     need_cmd cargo
+    need_cmd rustc
     need_cmd strip
+    need_cmd flock
+    need_cmd pkg-config
+    need_cmd curl
+    need_cmd sha256sum
+    need_cmd tar
+    need_cmd x86_64-linux-musl-gcc
 
-    echo "Cloning DeepSeek TUI $tag..."
-    if [ -d "$src_dir/.git" ]; then
-        echo "  Updating existing clone..."
-        cd "$src_dir" && git fetch --tags --depth 1 origin "$tag" && git checkout -f "$tag"
-    else
-        git clone --depth 1 --branch "$tag" "$repo" "$src_dir"
+    # Source, sysroot and staged binaries are shared by all runs in this checkout.
+    exec 9>"$build_dir/prepare-assets.lock"
+    flock 9
+    if [[ -x "$asset_dir/deepseek" && -x "$asset_dir/deepseek-tui" ]]; then
+        echo "DeepSeek TUI assets already staged in $asset_dir"
+        return
     fi
 
-    echo ""
-    echo "Building deepseek ($tag)..."
+    if [[ ! -d "$src_dir/.git" ]]; then
+        git clone --depth 1 --branch "$tag" "$repo" "$src_dir"
+    elif ! git -C "$src_dir" show-ref --verify --quiet "refs/tags/$tag"; then
+        git -C "$src_dir" fetch --depth 1 origin "tag" "$tag"
+    fi
+    git -C "$src_dir" checkout --detach --force "refs/tags/$tag"
     cd "$src_dir"
     ensure_rust_musl_target
 
-    echo "  Building deepseek (crates/cli) with musl target..."
-    cargo build --release --locked --target x86_64-unknown-linux-musl --bin deepseek
+    local sysroot="$build_dir/alpine-v3.23-dbus" gcc_runtime rust_linker
+    prepare_dbus_sysroot "$sysroot"
+    gcc_runtime="$(x86_64-linux-musl-gcc -print-file-name=libgcc_s.so.1)"
+    if [[ ! -f "$gcc_runtime" ]]; then
+        echo "error: the musl cross toolchain is missing libgcc_s.so.1" >&2
+        exit 1
+    fi
 
-    echo "  Building deepseek-tui (crates/tui) with musl target..."
-    cargo build --release --locked --target x86_64-unknown-linux-musl --bin deepseek-tui
+    export PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_linux_musl="$sysroot"
+    export PKG_CONFIG_LIBDIR_x86_64_unknown_linux_musl="$sysroot/usr/lib/pkgconfig"
+    export PKG_CONFIG_PATH_x86_64_unknown_linux_musl=''
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc
+    export CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc
+    # Alpine's D-Bus is a shared library with RELR relocations. Use the Rust
+    # toolchain's LLD even when the musl GCC toolchain bundles an older ld.
+    rust_linker="$(rustc +"$rust_toolchain" --print target-libdir)/../bin/gcc-ld"
+    local rust_flags="${RUSTFLAGS:-}"
+    rust_flags="${CARGO_ENCODED_RUSTFLAGS-${rust_flags// /$'\x1f'}}"
+    local -a link_flags=(-Ctarget-feature=-crt-static "-Clink-arg=-B$rust_linker" -Clink-arg=-fuse-ld=lld)
+    local encoded_link_flags
+    encoded_link_flags="$(IFS=$'\x1f'; printf '%s' "${link_flags[*]}")"
+    export CARGO_ENCODED_RUSTFLAGS="${rust_flags:+$rust_flags$'\x1f'}$encoded_link_flags"
 
-    echo ""
-    echo "Stripping and staging binaries..."
-    install -m 0755 "$src_dir/target/x86_64-unknown-linux-musl/release/deepseek" "$asset_dir/deepseek"
-    install -m 0755 "$src_dir/target/x86_64-unknown-linux-musl/release/deepseek-tui" "$asset_dir/deepseek-tui"
-    strip "$asset_dir/deepseek" "$asset_dir/deepseek-tui"
+    echo "Building DeepSeek TUI $tag with the Alpine musl D-Bus sysroot..."
+    cargo +"$rust_toolchain" build --release --locked --target "$rust_musl_target" \
+        --target-dir "$src_dir/target" --bin deepseek --bin deepseek-tui
 
-    echo ""
-    file "$asset_dir/deepseek"
-    "$asset_dir/deepseek" --version
-    "$asset_dir/deepseek-tui" --version
-
-    echo ""
+    local output="$src_dir/target/$rust_musl_target/release"
+    strip "$output/deepseek" "$output/deepseek-tui"
+    install -Dm0644 "$sysroot/usr/lib/libdbus-1.so.3" "$asset_dir/lib/libdbus-1.so.3"
+    install -Dm0644 "$gcc_runtime" "$asset_dir/lib/libgcc_s.so.1"
+    install -m 0755 "$output/deepseek" "$asset_dir/deepseek"
+    install -m 0755 "$output/deepseek-tui" "$asset_dir/deepseek-tui"
     echo "DeepSeek TUI assets ready in $asset_dir"
-    ls -lh "$asset_dir/"
-}
+)
 
 if command -v docker >/dev/null 2>&1; then
     docker_build
