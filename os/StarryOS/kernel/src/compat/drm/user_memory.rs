@@ -3,8 +3,42 @@
 
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
 use ax_runtime::hal::{paging::MappingFlags, trap::PageFaultFlags};
+use drm_kapi::config::EFAULT;
 
-use crate::mm::{MmPin, MmState};
+use crate::{
+    mm::{MmPin, MmState},
+    task::UserTaskRef,
+};
+
+/// Sequential user output. Each successful write is visible even if a
+/// subsequent field faults. A single process MM is pinned for the array.
+pub(super) struct Output {
+    mm: MmPin,
+    cursor: usize,
+}
+
+impl Output {
+    pub(super) fn new(current: &UserTaskRef, address: u64) -> Result<Self, i32> {
+        let mm = current
+            .as_thread()
+            .proc_data
+            .pin_aspace()
+            .map_err(|_| -EFAULT)?;
+        Ok(Self {
+            mm,
+            cursor: address as usize,
+        })
+    }
+
+    pub(super) fn push<T: bytemuck::Pod>(&mut self, value: &T) -> Result<(), i32> {
+        let end = self.cursor.checked_add(size_of::<T>()).ok_or(-EFAULT)?;
+        if !write(&self.mm, self.cursor, bytemuck::bytes_of(value)) {
+            return Err(-EFAULT);
+        }
+        self.cursor = end;
+        Ok(())
+    }
+}
 
 pub(crate) fn read(mm: &MmPin, addr: usize, dst: &mut [u8]) -> bool {
     if dst.is_empty() {

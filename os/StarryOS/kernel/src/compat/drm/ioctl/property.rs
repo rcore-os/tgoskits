@@ -1,12 +1,15 @@
-//! Property blob records and user copies for the calling process.
+//! Property metadata, blob records and user copies for the calling process.
 
 use drm_kapi::config::{EFAULT, EINVAL, EOPNOTSUPP};
 use kdrm_core::drm_mode_object_upstream::DRIVER_MODESET;
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_IOCTL_MODE_CREATEPROPBLOB, DRM_IOCTL_MODE_DESTROYPROPBLOB, DRM_IOCTL_MODE_GETPROPBLOB,
+        DRM_IOCTL_MODE_GETPROPERTY, DRM_MODE_PROP_BITMASK, DRM_MODE_PROP_BLOB, DRM_MODE_PROP_ENUM,
     },
-    uapi_drm_mode_types::{DrmModeCreateBlob, DrmModeDestroyBlob, DrmModeGetBlob},
+    uapi_drm_mode_types::{
+        DrmModeCreateBlob, DrmModeDestroyBlob, DrmModeGetBlob, DrmModeGetProperty,
+    },
 };
 
 use super::{Client, record, user_memory};
@@ -29,6 +32,7 @@ pub(super) fn handle(
             .map_err(|_| -EFAULT)
     };
     match cmd {
+        DRM_IOCTL_MODE_GETPROPERTY => metadata(current, open, record(payload)?),
         DRM_IOCTL_MODE_CREATEPROPBLOB => {
             let args = record::<DrmModeCreateBlob>(payload)?;
             args.blob_id = open.core.create_blob(args.length as usize, |bytes| {
@@ -56,4 +60,36 @@ pub(super) fn handle(
             .destroy_blob(record::<DrmModeDestroyBlob>(payload)?.blob_id),
         _ => Err(-EINVAL),
     }
+}
+
+fn metadata(
+    current: &UserTaskRef,
+    open: &Client,
+    args: &mut DrmModeGetProperty,
+) -> Result<(), i32> {
+    let info = open.core.property(args.prop_id)?;
+    args.name = info.name;
+    args.flags = info.flags;
+    if args.count_values != 0 && !info.values.is_empty() {
+        let mut output = user_memory::Output::new(current, args.values_ptr)?;
+        for value in info.values.iter().take(args.count_values as usize) {
+            output.push(value)?;
+        }
+    }
+    args.count_values = info.values.len() as u32;
+    if info.flags & (DRM_MODE_PROP_ENUM | DRM_MODE_PROP_BITMASK) != 0 {
+        if args.count_enum_blobs != 0 && !info.enum_names.is_empty() {
+            let mut output = user_memory::Output::new(current, args.enum_blob_ptr)?;
+            let entries = info.values.iter().zip(info.enum_names);
+            for (value, name) in entries.take(args.count_enum_blobs as usize) {
+                // Linux writes the numeric value and fixed-size name separately.
+                output.push(value)?;
+                output.push(name)?;
+            }
+        }
+        args.count_enum_blobs = info.enum_names.len() as u32;
+    } else if info.flags & DRM_MODE_PROP_BLOB != 0 {
+        args.count_enum_blobs = 0;
+    }
+    Ok(())
 }

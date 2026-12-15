@@ -3,32 +3,42 @@
 //! Property descriptors and internal storage for immutable property data.
 //! A file retains its own blob references separately from the device list.
 
+use alloc::vec::Vec;
 use core::{
     ffi::{c_char, c_void},
-    mem::{align_of, size_of},
+    mem::size_of,
 };
 
 use drm_kapi::types::ListHead;
 
 use crate::{drm_device_types::DrmDevice, drm_mode_object_types::DrmModeObject};
 
-#[repr(C)]
-pub struct DrmPropertyEnum {
-    pub value: u64,
-    pub head: ListHead,
-    pub name: [c_char; 32],
-}
-
-#[repr(C, align(8))]
+/// Display metadata is built before the device becomes visible. Enum
+/// names correspond to a prefix of the value table in insertion order.
 pub struct DrmProperty {
     pub head: ListHead,
     pub base: DrmModeObject,
     pub flags: u32,
     pub name: [c_char; 32],
-    pub num_values: u32,
-    pub values: *mut u64,
+    pub(crate) values: Vec<u64>,
     pub dev: *mut DrmDevice,
-    pub enum_list: ListHead,
+    pub(crate) enum_names: Vec<[c_char; 32]>,
+}
+
+impl Default for DrmProperty {
+    fn default() -> Self {
+        Self {
+            head: ListHead::default(),
+            // SAFETY: The unregistered base contains only integer fields,
+            // null pointers, an inactive reference count and no callback.
+            base: unsafe { core::mem::zeroed() },
+            flags: 0,
+            name: [0; 32],
+            values: Vec::new(),
+            dev: core::ptr::null_mut(),
+            enum_names: Vec::new(),
+        }
+    }
 }
 
 /// The trailing payload begins at an eight-byte boundary so it can also
@@ -48,26 +58,6 @@ pub struct DrmPropEnumList {
     pub name: *mut c_char,
 }
 
-const _: () = assert!(size_of::<DrmPropertyEnum>() == 56);
-const _: () = assert!(core::mem::offset_of!(DrmPropertyEnum, value) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmPropertyEnum, head) == 8);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmPropertyEnum, name) == 24);
-const _: () = assert!(size_of::<[c_char; 32]>() == 32);
-const _: () = assert!(size_of::<DrmProperty>() == 120);
-const _: () = assert!(align_of::<DrmProperty>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmProperty, head) == 0);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmProperty, base) == 16);
-const _: () = assert!(size_of::<DrmModeObject>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmProperty, flags) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmProperty, name) == 52);
-const _: () = assert!(size_of::<[c_char; 32]>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmProperty, num_values) == 84);
-const _: () = assert!(core::mem::offset_of!(DrmProperty, values) == 88);
-const _: () = assert!(core::mem::offset_of!(DrmProperty, dev) == 96);
-const _: () = assert!(core::mem::offset_of!(DrmProperty, enum_list) == 104);
-const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(size_of::<DrmPropEnumList>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmPropEnumList, r#type) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmPropEnumList, name) == 8);

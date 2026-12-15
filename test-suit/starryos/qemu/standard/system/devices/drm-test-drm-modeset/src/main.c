@@ -572,12 +572,20 @@ int main(void)
     struct drm_property_enum enums[3] = {0};
     struct drm_mode_get_property prop = {0};
     prop.prop_id = type_prop_id;
+    uint64_t type_values[3] = {0};
+    prop.values_ptr = (uint64_t)(uintptr_t)type_values;
+    prop.count_values = 3;
     prop.count_enum_blobs = 3;
     prop.enum_blob_ptr = (uint64_t)(uintptr_t)enums;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop), 0,
               "GETPROPERTY type");
     CHECK((prop.flags & DRM_MODE_PROP_ENUM) != 0, "type prop is ENUM");
-    CHECK(prop.count_enum_blobs == 3, "type prop has 3 enum entries");
+    CHECK(prop.count_values == 3 && prop.count_enum_blobs == 3,
+          "type prop has three value/name pairs");
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(type_values[i] == i && enums[i].value == type_values[i],
+              "plane types retain the advertised order in both arrays");
+    }
     CHECK(strcmp(enums[1].name, "Primary") == 0,
           "type enum[1].name == 'Primary'");
 

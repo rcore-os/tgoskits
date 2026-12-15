@@ -129,6 +129,7 @@ pub struct DrmModePropertyEnum {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeGetProperty {
     pub values_ptr: u64,
     pub enum_blob_ptr: u64,

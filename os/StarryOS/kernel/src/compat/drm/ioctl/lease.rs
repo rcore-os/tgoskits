@@ -80,22 +80,12 @@ pub(super) fn handle(
     require_modeset()?;
     let (total, ids) = open.core.lease_ids(query, *count)?;
     if !ids.is_empty() {
-        let mm = current
-            .as_thread()
-            .proc_data
-            .pin_aspace()
-            .map_err(|_| -EFAULT)?;
-        // Linux preserves completed IDs on a later fault, but publishes the
-        // new count only after the whole requested prefix has been copied.
-        let mut cursor = address as usize;
+        let mut output = user_memory::Output::new(current, address)?;
         for id in ids {
-            let end = cursor.checked_add(size_of::<u32>()).ok_or(-EFAULT)?;
-            if !user_memory::write(&mm, cursor, &id.to_ne_bytes()) {
-                return Err(-EFAULT);
-            }
-            cursor = end;
+            output.push(&id)?;
         }
     }
+    // Publish the count only once the whole requested prefix is visible.
     *count = total;
     Ok(())
 }

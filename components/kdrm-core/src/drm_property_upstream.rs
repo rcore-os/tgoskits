@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//! Port of Linux `drivers/gpu/drm/drm_property.c`.
-//!
-//! Property creation (plain, enum, bitmask, range, object, bool), enum value
-//! registration, property ioctl (`GETPROPERTY`), refcounted property blobs
-//! (create, lookup, replace, get/put, `GETBLOB`/`CREATEBLOB`/`DESTROYBLOB`),
-//! and the atomic-free `drm_property_change_valid_get()` / `_put()` pair.
+//! Display property descriptors, value validation and immutable blobs.
 
+use alloc::boxed::Box;
 use core::{
     ffi::{c_char, c_void},
     mem::{offset_of, size_of},
@@ -14,11 +10,10 @@ use core::{
 
 use drm_kapi::{
     assert::warn_on,
-    config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, EPERM, GFP_KERNEL},
-    list::{init_list_head, list_add_tail, list_del},
-    memory::{kfree, kvfree, kzalloc},
-    types::{Kref, ListHead},
-    usercopy::copy_to_user,
+    config::{EINVAL, ENOENT, ENOMEM, EPERM, GFP_KERNEL},
+    list::{list_add_tail, list_del},
+    memory::{kvfree, kzalloc},
+    types::Kref,
 };
 
 use crate::{
@@ -27,25 +22,21 @@ use crate::{
     drm_file_upstream::OpenFile,
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
-        __drm_mode_object_add, __drm_mode_object_find, DRIVER_MODESET, drm_core_check_feature,
-        drm_mode_object_add, drm_mode_object_find, drm_mode_object_get, drm_mode_object_put,
-        drm_mode_object_unregister, drm_object_property_set_value, mutex_lock, mutex_unlock,
+        __drm_mode_object_add, __drm_mode_object_find, drm_mode_object_add, drm_mode_object_find,
+        drm_mode_object_get, drm_mode_object_put, drm_mode_object_unregister,
+        drm_object_property_set_value, mutex_lock, mutex_unlock,
     },
-    drm_property_types::{DrmPropEnumList, DrmProperty, DrmPropertyBlob, DrmPropertyEnum},
+    drm_property_types::{DrmPropEnumList, DrmProperty, DrmPropertyBlob},
     uapi_drm_consts::{
         DRM_MODE_OBJECT_BLOB, DRM_MODE_OBJECT_PROPERTY, DRM_MODE_PROP_ATOMIC,
         DRM_MODE_PROP_BITMASK, DRM_MODE_PROP_BLOB, DRM_MODE_PROP_ENUM, DRM_MODE_PROP_EXTENDED_TYPE,
         DRM_MODE_PROP_IMMUTABLE, DRM_MODE_PROP_LEGACY_TYPE, DRM_MODE_PROP_OBJECT,
         DRM_MODE_PROP_RANGE, DRM_MODE_PROP_SIGNED_RANGE,
     },
-    uapi_drm_mode_types::{DrmModeGetProperty, DrmModePropertyEnum},
 };
 
 /// `DRM_PROP_NAME_LEN` (include/drm/drm_property.h).
 pub const DRM_PROP_NAME_LEN: usize = 32;
-
-/// Size of `struct drm_mode_property_enum` in user space (uapi/drm/drm_mode.h).
-const USER_PROPERTY_ENUM_SIZE: usize = size_of::<DrmModePropertyEnum>();
 
 // upstream: include/drm/drm_property.h drm_property_type_is()
 /// # Safety
@@ -159,24 +150,6 @@ unsafe fn strscpy_pad(dst: *mut c_char, src: *const c_char, size: usize) {
     }
 }
 
-/// `put_user()` for a single scalar: returns 0 or -EFAULT.
-// upstream: include/linux/uaccess.h put_user()
-/// # Safety
-///
-/// `dst` must point to user-space memory destination capable of receiving `size_of::<T>()` bytes
-/// via `copy_to_user`.
-unsafe fn put_user<T: Copy>(dst: *mut T, value: T) -> i32 {
-    // SAFETY: per the function's safety contract, `dst` is a valid userspace location for `size_of::<T>()` bytes; the source is a local `value` of that size.
-    let rest = unsafe {
-        copy_to_user(
-            dst.cast::<c_void>(),
-            core::ptr::addr_of!(value).cast::<c_void>(),
-            size_of::<T>(),
-        )
-    };
-    if rest == 0 { 0 } else { -EFAULT }
-}
-
 /// `container_of(kref, struct drm_property_blob, base.refcount)`.
 ///
 /// # Safety
@@ -236,79 +209,38 @@ pub unsafe extern "C" fn drm_property_create(
     name: *const c_char,
     num_values: i32,
 ) -> *mut DrmProperty {
-    // SAFETY: `dev` is a live `DrmDevice`; `name` is checked for NUL-termination and length < `DRM_PROP_NAME_LEN`; `property` and `values` allocations are checked for null and fully initialized before registering with `drm_mode_object_add_property` and linking into `dev->mode_config.property_list`.
+    let Ok(count) = usize::try_from(num_values) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: The caller supplies a terminated name and exclusive access to
+    // the device configuration. The box has a stable address before linking.
     unsafe {
-        if warn_on(!drm_property_flags_valid(flags)) {
+        if warn_on(!drm_property_flags_valid(flags)) || warn_on(c_strlen(name) >= DRM_PROP_NAME_LEN)
+        {
             return core::ptr::null_mut();
         }
-        if warn_on(c_strlen(name) >= DRM_PROP_NAME_LEN) {
-            return core::ptr::null_mut();
-        }
-
-        let property = drm_kapi::memory::kzalloc_obj::<DrmProperty>();
-        if property.is_null() {
-            return core::ptr::null_mut();
-        }
-
-        (*property).dev = dev;
-
-        if num_values != 0 {
-            (*property).values =
-                kzalloc(num_values as usize * size_of::<u64>(), GFP_KERNEL).cast::<u64>();
-            if (*property).values.is_null() {
-                return fail_property(property);
-            }
-        }
-
-        let ret = drm_mode_object_add_property(dev, property);
-        if ret != 0 {
-            return fail_property(property);
-        }
-
-        (*property).flags = flags;
-        (*property).num_values = num_values as u32;
-        init_list_head(core::ptr::addr_of_mut!((*property).enum_list));
-
-        strscpy_pad((*property).name.as_mut_ptr(), name, DRM_PROP_NAME_LEN);
-
-        list_add_tail(
-            core::ptr::addr_of_mut!((*property).head),
-            core::ptr::addr_of_mut!((*dev).mode_config.property_list),
-        );
-
-        property
-    }
-}
-
-/// `fail:` label of `drm_property_create()`.
-///
-/// # Safety
-///
-/// `property` must be non-null and point to a heap-allocated `DrmProperty` being torn down upon creation failure;
-/// its `values` pointer must be either null or allocated via `kzalloc`. Neither pointer has been registered or freed.
-unsafe fn fail_property(property: *mut DrmProperty) -> *mut DrmProperty {
-    // SAFETY: `property` and `(*property).values` are unaliased heap allocations created by `kzalloc` in `drm_property_create` and reclaimed via `kfree`.
-    unsafe {
-        kfree((*property).values);
-        kfree(property);
-        core::ptr::null_mut()
-    }
-}
-
-/// `drm_mode_object_add(dev, &property->base, DRM_MODE_OBJECT_PROPERTY)`.
-///
-/// # Safety
-///
-/// `dev` must point to a live `DrmDevice`, and `property` must point to an allocated `DrmProperty`
-/// whose `base` field is ready to be initialized as a `DRM_MODE_OBJECT_PROPERTY`.
-unsafe fn drm_mode_object_add_property(dev: *mut DrmDevice, property: *mut DrmProperty) -> i32 {
-    // SAFETY: `dev` is a live `DrmDevice` and `property` is an allocated `DrmProperty` whose embedded `base` field is accessible via `addr_of_mut!` for mode object registration.
-    unsafe {
-        drm_mode_object_add(
+        let Ok(mut property) = Box::try_new(DrmProperty {
             dev,
-            core::ptr::addr_of_mut!((*property).base),
-            DRM_MODE_OBJECT_PROPERTY,
-        )
+            flags,
+            ..DrmProperty::default()
+        }) else {
+            return core::ptr::null_mut();
+        };
+        if property.values.try_reserve_exact(count).is_err() {
+            return core::ptr::null_mut();
+        }
+        property.values.resize(count, 0);
+        strscpy_pad(property.name.as_mut_ptr(), name, DRM_PROP_NAME_LEN);
+        let property = Box::into_raw(property);
+        if drm_mode_object_add(dev, &raw mut (*property).base, DRM_MODE_OBJECT_PROPERTY) != 0 {
+            drop(Box::from_raw(property));
+            return core::ptr::null_mut();
+        }
+        list_add_tail(
+            &raw mut (*property).head,
+            &raw mut (*dev).mode_config.property_list,
+        );
+        property
     }
 }
 
@@ -421,8 +353,7 @@ unsafe fn property_create_range(
             return core::ptr::null_mut();
         }
 
-        *(*property).values.add(0) = min;
-        *(*property).values.add(1) = max;
+        (*property).values.copy_from_slice(&[min, max]);
 
         property
     }
@@ -498,7 +429,7 @@ pub unsafe extern "C" fn drm_property_create_object(
             return core::ptr::null_mut();
         }
 
-        *(*property).values.add(0) = r#type as u64;
+        (*property).values.copy_from_slice(&[u64::from(r#type)]);
 
         property
     }
@@ -526,204 +457,72 @@ pub unsafe extern "C" fn drm_property_create_bool(
 ///
 /// - `property` must be non-null and point to an initialized, live `DrmProperty` of type ENUM or BITMASK.
 /// - `name` must be non-null and point to a readable NUL-terminated C string.
-/// - Caller must ensure exclusive mutable access to `property->enum_list` and `property->values`.
+/// - The property must still be under construction with no concurrent readers.
 pub unsafe extern "C" fn drm_property_add_enum(
     property: *mut DrmProperty,
     value: u64,
     name: *const c_char,
 ) -> i32 {
-    // SAFETY: `name` is verified to have length < `DRM_PROP_NAME_LEN`; `property` is verified to be ENUM/BITMASK; circular list `enum_list` is walked under caller exclusivity; `index` is bounds-checked against `(*property).num_values` before writing `*(*property).values.add(index)`; new enum object is allocated and linked via `list_add_tail`.
+    // SAFETY: The caller owns the descriptor during setup. The terminated
+    // name is copied into fixed storage only after validating its length.
     unsafe {
-        let mut index: i32 = 0;
-
-        if warn_on(c_strlen(name) >= DRM_PROP_NAME_LEN) {
+        let bitmask = drm_property_type_is(property, DRM_MODE_PROP_BITMASK);
+        if warn_on(c_strlen(name) >= DRM_PROP_NAME_LEN)
+            || warn_on(!bitmask && !drm_property_type_is(property, DRM_MODE_PROP_ENUM))
+            || warn_on(bitmask && value > 63)
+        {
             return -EINVAL;
         }
-
-        if warn_on(
-            !drm_property_type_is(property, DRM_MODE_PROP_ENUM)
-                && !drm_property_type_is(property, DRM_MODE_PROP_BITMASK),
-        ) {
+        let property = &mut *property;
+        let index = property.enum_names.len();
+        if warn_on(index >= property.values.len() || property.values[..index].contains(&value)) {
             return -EINVAL;
         }
-
-        // Bitmask bit positions are limited to the 64-bit mask.
-        if warn_on(drm_property_type_is(property, DRM_MODE_PROP_BITMASK) && value > 63) {
-            return -EINVAL;
-        }
-
-        let head = core::ptr::addr_of_mut!((*property).enum_list);
-        let mut cur = (*head).next;
-        while cur != head {
-            let prop_enum = enum_from_link(cur);
-            if warn_on((*prop_enum).value == value) {
-                return -EINVAL;
-            }
-            index += 1;
-            cur = (*cur).next;
-        }
-
-        if warn_on(index >= (*property).num_values as i32) {
-            return -EINVAL;
-        }
-
-        let prop_enum = drm_kapi::memory::kzalloc_obj::<DrmPropertyEnum>();
-        if prop_enum.is_null() {
+        if property.enum_names.try_reserve(1).is_err() {
             return -ENOMEM;
         }
-
-        strscpy_pad((*prop_enum).name.as_mut_ptr(), name, DRM_PROP_NAME_LEN);
-        (*prop_enum).value = value;
-        *(*property).values.add(index as usize) = value;
-        list_add_tail(core::ptr::addr_of_mut!((*prop_enum).head), head);
-
+        let mut label = [0; DRM_PROP_NAME_LEN];
+        strscpy_pad(label.as_mut_ptr(), name, label.len());
+        property.values[index] = value;
+        property.enum_names.push(label);
         0
     }
 }
 
-/// `list_entry(link, struct drm_property_enum, head)`.
-///
 /// # Safety
-///
-/// `link` must be a non-null pointer to the `head` field of an allocated `DrmPropertyEnum` struct
-/// so that subtracting `offset_of!(DrmPropertyEnum, head)` yields a valid pointer within the same allocation.
-unsafe fn enum_from_link(link: *mut ListHead) -> *mut DrmPropertyEnum {
-    // SAFETY: per the function's safety contract, `link` is the `head` member of a live `DrmPropertyEnum`, so stepping back by its offset stays within that object.
-    unsafe {
-        link.cast::<u8>()
-            .sub(offset_of!(DrmPropertyEnum, head))
-            .cast::<DrmPropertyEnum>()
-    }
-}
-
-// upstream: drm_property.c drm_property_destroy()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must point to the live `DrmDevice` that owns `property`.
-/// - `property` must point to a live `DrmProperty` previously created by `drm_property_create`.
-/// - Caller must hold `dev->mode_config.mutex` and ensure no concurrent reader or writer accesses `property`.
-/// - This function consumes and frees `property` and all its attached enum values.
+/// The caller exclusively owns a registered property created by
+/// `drm_property_create`. All display users must have released it.
 pub unsafe extern "C" fn drm_property_destroy(dev: *mut DrmDevice, property: *mut DrmProperty) {
-    // SAFETY: `property` is unshared per contract; enum list elements are unlinked and freed via `kfree`; `values` array is freed if `num_values != 0`; `property->base` is unregistered from `dev` mode objects; `property->head` is unlinked from `dev->mode_config.property_list` and `property` is freed via `kfree`.
+    // SAFETY: Unlink both indexes before reclaiming the descriptor and its vectors.
     unsafe {
-        let head = core::ptr::addr_of_mut!((*property).enum_list);
-        let mut cur = (*head).next;
-        while cur != head {
-            // list_for_each_entry_safe(): grab the successor before freeing.
-            let next = (*cur).next;
-            let prop_enum = enum_from_link(cur);
-            list_del(cur);
-            kfree(prop_enum);
-            cur = next;
-        }
-
-        if (*property).num_values != 0 {
-            kfree((*property).values);
-        }
-
-        drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*property).base));
-        list_del(core::ptr::addr_of_mut!((*property).head));
-        kfree(property);
+        drm_mode_object_unregister(dev, &raw mut (*property).base);
+        list_del(&raw mut (*property).head);
+        drop(Box::from_raw(property));
     }
 }
 
-// upstream: drm_property.c drm_mode_getproperty_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
-/// - `data` must be non-null, properly aligned, and point to a readable and writable `DrmModeGetProperty` ioctl buffer.
-/// - If `file_priv` is non-null, it must point to an initialized, live `DrmFile`.
-/// - User pointers inside `data` (`values_ptr`, `enum_blob_ptr`) are written via `put_user` / `copy_to_user`, returning `-EFAULT` on failure.
-pub unsafe extern "C" fn drm_mode_getproperty_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `data` is checked non-null and cast to `*mut DrmModeGetProperty` per contract; `dev` and `file_priv` are passed to `drm_property_find`; property fields are read and user-space buffers are populated using fault-checked `put_user` and `copy_to_user`.
-    unsafe {
-        let out_resp = data.cast::<DrmModeGetProperty>();
-        let mut enum_count: u32 = 0;
-        let mut copied: u32 = 0;
+/// Immutable metadata borrowed from an open display device.
+pub struct PropertyInfo<'a> {
+    pub flags: u32,
+    pub name: [c_char; DRM_PROP_NAME_LEN],
+    pub values: &'a [u64],
+    pub enum_names: &'a [[c_char; DRM_PROP_NAME_LEN]],
+}
 
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
-
-        let property = drm_property_find(dev, file_priv, (*out_resp).prop_id);
-        if property.is_null() {
-            return -ENOENT;
-        }
-
-        strscpy_pad(
-            (*out_resp).name.as_mut_ptr(),
-            (*property).name.as_ptr(),
-            DRM_PROP_NAME_LEN,
-        );
-        (*out_resp).flags = (*property).flags;
-
-        let value_count = (*property).num_values;
-        // User addresses are computed as integers: the base may be null or
-        // bogus, and only the copy helpers may decide that it faults.
-        let values_addr = (*out_resp).values_ptr as usize;
-        for i in 0..value_count {
-            if i < (*out_resp).count_values
-                && put_user(
-                    values_addr.wrapping_add(i as usize * size_of::<u64>()) as *mut u64,
-                    *(*property).values.add(i as usize),
-                ) != 0
-            {
-                return -EFAULT;
-            }
-        }
-        (*out_resp).count_values = value_count;
-
-        let enum_addr = (*out_resp).enum_blob_ptr as usize;
-        if drm_property_type_is(property, DRM_MODE_PROP_ENUM)
-            || drm_property_type_is(property, DRM_MODE_PROP_BITMASK)
-        {
-            let head = core::ptr::addr_of_mut!((*property).enum_list);
-            let mut cur = (*head).next;
-            while cur != head {
-                let prop_enum = enum_from_link(cur);
-                enum_count += 1;
-                if (*out_resp).count_enum_blobs < enum_count {
-                    cur = (*cur).next;
-                    continue;
-                }
-
-                // Each user entry is a `struct drm_mode_property_enum`
-                // (value at offset 0, name following it).
-                let user = enum_addr.wrapping_add(copied as usize * USER_PROPERTY_ENUM_SIZE);
-                let value = (*prop_enum).value;
-                if copy_to_user(
-                    user.wrapping_add(offset_of!(DrmModePropertyEnum, value)) as *mut c_void,
-                    core::ptr::addr_of!(value).cast::<c_void>(),
-                    size_of::<u64>(),
-                ) != 0
-                {
-                    return -EFAULT;
-                }
-                if copy_to_user(
-                    user.wrapping_add(offset_of!(DrmModePropertyEnum, name)) as *mut c_void,
-                    (*prop_enum).name.as_ptr().cast::<c_void>(),
-                    DRM_PROP_NAME_LEN,
-                ) != 0
-                {
-                    return -EFAULT;
-                }
-                copied += 1;
-                cur = (*cur).next;
-            }
-            (*out_resp).count_enum_blobs = enum_count;
-        }
-
-        if drm_property_type_is(property, DRM_MODE_PROP_BLOB) {
-            (*out_resp).count_enum_blobs = 0;
-        }
-
-        0
+impl OpenFile {
+    /// Look up a registered property using this file's object visibility.
+    pub fn property(&self, id: u32) -> Result<PropertyInfo<'_>, i32> {
+        let file = self.as_ptr();
+        // SAFETY: Published properties are immutable. The session pins the
+        // device until after the view expires, including across user copies.
+        let property =
+            unsafe { drm_property_find((*(*file).minor).dev, file, id).as_ref() }.ok_or(-ENOENT)?;
+        Ok(PropertyInfo {
+            flags: property.flags,
+            name: property.name,
+            values: &property.values,
+            enum_names: &property.enum_names,
+        })
     }
 }
 
@@ -1154,24 +953,13 @@ pub unsafe extern "C" fn drm_property_change_valid_get(
 
         *r#ref = core::ptr::null_mut();
 
+        let values = (*property).values.as_slice();
         if drm_property_type_is(property, DRM_MODE_PROP_RANGE) {
-            if value < *(*property).values.add(0) || value > *(*property).values.add(1) {
-                return false;
-            }
-            return true;
+            return matches!(values, &[min, max] if (min..=max).contains(&value));
         } else if drm_property_type_is(property, DRM_MODE_PROP_SIGNED_RANGE) {
-            let svalue = value as i64;
-            if svalue < *(*property).values.add(0) as i64
-                || svalue > *(*property).values.add(1) as i64
-            {
-                return false;
-            }
-            return true;
+            return matches!(values, &[min, max] if (min as i64..=max as i64).contains(&(value as i64)));
         } else if drm_property_type_is(property, DRM_MODE_PROP_BITMASK) {
-            let mut valid_mask: u64 = 0;
-            for i in 0..(*property).num_values as usize {
-                valid_mask |= 1u64 << *(*property).values.add(i);
-            }
+            let valid_mask = values.iter().fold(0u64, |mask, bit| mask | (1u64 << bit));
             return value & !valid_mask == 0;
         } else if drm_property_type_is(property, DRM_MODE_PROP_BLOB) {
             if value == 0 {
@@ -1190,21 +978,19 @@ pub unsafe extern "C" fn drm_property_change_valid_get(
                 return true;
             }
 
+            let Some(&object_type) = values.first() else {
+                return false;
+            };
             *r#ref = __drm_mode_object_find(
                 (*property).dev,
                 core::ptr::null_mut(),
                 value as u32,
-                *(*property).values.add(0) as u32,
+                object_type as u32,
             );
             return !(*r#ref).is_null();
         }
 
-        for i in 0..(*property).num_values as usize {
-            if *(*property).values.add(i) == value {
-                return true;
-            }
-        }
-        false
+        values.contains(&value)
     }
 }
 
@@ -1236,27 +1022,25 @@ pub unsafe extern "C" fn drm_property_change_valid_put(
 mod tests {
     use super::*;
     use crate::{
-        drm_mode_object_upstream::drm_mode_object_find, test_support::TestDrm,
+        drm_mode_object_upstream::{DRIVER_MODESET, drm_mode_object_find},
+        test_support::TestDrm,
         uapi_drm_consts::DRM_MODE_OBJECT_PROPERTY,
     };
 
     #[test]
-    fn enum_property_has_values_in_insertion_order() {
+    fn enum_property_rejects_duplicate_values() {
         let mut t = TestDrm::new(DRIVER_MODESET);
         t.init_registry();
         let dev = t.ptr();
         // SAFETY: `t` provides a valid stack-allocated `TestDrm` fixture whose pointer `dev` remains live for the test; calls exercise enum property creation, addition, lookup, and destruction.
         unsafe {
-            let prop = drm_property_create(dev, DRM_MODE_PROP_ENUM, b"mode\0".as_ptr().cast(), 2);
+            let prop = drm_property_create(dev, DRM_MODE_PROP_ENUM, b"mode\0".as_ptr().cast(), 3);
             assert!(!prop.is_null());
-            assert_eq!((*prop).num_values, 2);
             assert_eq!(
                 drm_property_add_enum(prop, 7, b"seven\0".as_ptr().cast()),
                 0
             );
             assert_eq!(drm_property_add_enum(prop, 9, b"nine\0".as_ptr().cast()), 0);
-            assert_eq!(*(*prop).values.add(0), 7);
-            assert_eq!(*(*prop).values.add(1), 9);
             // A duplicate value is rejected (the C WARN_ON path).
             assert_eq!(
                 drm_property_add_enum(prop, 7, b"again\0".as_ptr().cast()),
@@ -1318,7 +1102,7 @@ mod tests {
                 0b101,
             );
             assert!(!prop.is_null());
-            assert_eq!((*prop).num_values, 2);
+            assert_eq!((*prop).values.len(), 2);
             assert_ne!((*prop).flags & DRM_MODE_PROP_BITMASK, 0);
             drm_property_destroy(dev, prop);
         }

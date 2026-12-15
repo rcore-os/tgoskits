@@ -478,7 +478,7 @@ mod tests {
             let dev = drm.ptr();
             // SAFETY: Allocates mock heap objects for test fixture with zeroed initial state.
             unsafe {
-                let prop: &'static mut DrmProperty = Box::leak(Box::new(zeroed()));
+                let prop = Box::leak(Box::<DrmProperty>::default());
                 (*dev).mode_config.prop_fb_damage_clips = prop;
                 let plane: *mut DrmPlane = Box::into_raw(Box::new(zeroed()));
                 (*plane).dev = dev;

@@ -114,20 +114,9 @@ impl Session<'_> {
         if args.points == 0 {
             return Err(-EFAULT);
         }
-        let mm = self
-            .current
-            .as_thread()
-            .proc_data
-            .pin_aspace()
-            .map_err(|_| -EFAULT)?;
-        for (index, object) in objects.iter().enumerate() {
-            let point = object.query_point(args.flags != 0);
-            let address = (args.points as usize)
-                .checked_add(index * size_of::<u64>())
-                .ok_or(-EFAULT)?;
-            if !user_memory::write(&mm, address, &point.to_ne_bytes()) {
-                return Err(-EFAULT);
-            }
+        let mut output = user_memory::Output::new(self.current, args.points)?;
+        for object in objects {
+            output.push(&object.query_point(args.flags != 0))?;
         }
         Ok(())
     }
