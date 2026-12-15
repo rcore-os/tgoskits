@@ -21,7 +21,7 @@ use core::{
 };
 use std::sync::Mutex;
 
-use rdif_display::transaction::{DisplayController, DisplayError, Submission};
+use rdif_display::transaction::{DisplayError, Submission};
 use rdif_image::{FourCc, ImageFormat, ImageLayout, PlaneLayout, Size};
 use virtio_drivers::{
     BufferDirection, Hal, PAGE_SIZE, PhysAddr, Result as VirtIoResult,
@@ -632,7 +632,7 @@ fn scanout_view_checks_texture_layout_and_holds_the_resource_until_release() {
     let image = device.display_image_from_resource(handle, &layout).unwrap();
     assert_eq!(device.release_buffer(handle), Err(GpuError::Busy));
     assert!(matches!(
-        device.release_image(image),
+        rdif_display::transaction::DisplayController::release_image(&mut device, image),
         Ok(Submission::Complete(()))
     ));
     device.release_buffer(handle).unwrap();
