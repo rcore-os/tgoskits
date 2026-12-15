@@ -10,9 +10,6 @@
 //! Deviations:
 //! - The `CONFIG_LOCKDEP` self-test block of `drmm_mode_config_init()` is
 //!   omitted (lockdep is off on this target).
-//! - The colorop list (`drm_colorop.c`, optional and not yet ported) is never
-//!   populated, so its iteration in `drm_mode_config_reset()` and
-//!   `drm_mode_config_cleanup()` is omitted.
 
 use core::{
     ffi::{c_char, c_void},
@@ -659,8 +656,6 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
         init_list_head(core::ptr::addr_of_mut!((*mc).property_list));
         init_list_head(core::ptr::addr_of_mut!((*mc).property_blob_list));
         init_list_head(core::ptr::addr_of_mut!((*mc).plane_list));
-        init_list_head(core::ptr::addr_of_mut!((*mc).colorop_list));
-        init_list_head(core::ptr::addr_of_mut!((*mc).privobj_list));
 
         (*mc).connector_indices = core::sync::atomic::AtomicU32::new(0);
 
@@ -679,7 +674,6 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
         (*mc).num_crtc = 0;
         (*mc).num_encoder = 0;
         (*mc).num_total_plane = 0;
-        (*mc).num_colorop = 0;
 
         // CONFIG_LOCKDEP self-test block omitted; see the module comment.
 

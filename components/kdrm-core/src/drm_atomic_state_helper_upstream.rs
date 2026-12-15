@@ -11,7 +11,7 @@ use core::mem::size_of;
 use drm_kapi::{assert::warn_on, config::GFP_KERNEL, dma_fence::dma_fence_put};
 
 use crate::{
-    drm_atomic_types::{DrmCrtcCommit, DrmPrivateObj, DrmPrivateState},
+    drm_atomic_types::DrmCrtcCommit,
     drm_atomic_upstream::__drm_crtc_commit_free,
     drm_connector_types::{DrmConnector, DrmConnectorState},
     drm_connector_upstream::{drm_connector_get, drm_connector_put},
@@ -588,38 +588,5 @@ pub unsafe extern "C" fn drm_atomic_helper_connector_destroy_state(
     unsafe {
         __drm_atomic_helper_connector_destroy_state(state);
         drm_kapi::memory::kfree(state);
-    }
-}
-
-// upstream: drm_atomic_state_helper.c __drm_atomic_helper_private_obj_create_state()
-/// # Safety
-///
-/// `obj` must point to a valid `DrmPrivateObj`, and `state` must be null or point to valid `DrmPrivateState`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __drm_atomic_helper_private_obj_create_state(
-    obj: *mut DrmPrivateObj,
-    state: *mut DrmPrivateState,
-) {
-    // SAFETY: caller guarantees `obj` is valid; `state` if non-null is linked to `obj`.
-    unsafe {
-        if !state.is_null() {
-            (*state).obj = obj;
-        }
-        (*obj).state = state;
-    }
-}
-
-// upstream: drm_atomic_state_helper.c __drm_atomic_helper_private_obj_duplicate_state()
-/// # Safety
-///
-/// `obj` must point to a valid `DrmPrivateObj` with non-null `state`, and `state` must point to valid allocated `DrmPrivateState` storage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __drm_atomic_helper_private_obj_duplicate_state(
-    obj: *mut DrmPrivateObj,
-    state: *mut DrmPrivateState,
-) {
-    // SAFETY: caller guarantees `(*obj).state` and `state` are valid, non-overlapping pointers.
-    unsafe {
-        core::ptr::copy_nonoverlapping((*obj).state, state, 1);
     }
 }

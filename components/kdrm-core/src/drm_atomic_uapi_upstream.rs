@@ -404,18 +404,6 @@ pub unsafe extern "C" fn drm_atomic_set_fb_for_plane(
     }
 }
 
-// upstream: drivers/gpu/drm/drm_atomic_uapi.c drm_atomic_set_colorop_for_plane()
-/// # Safety
-///
-/// Unused stub. Any non-null pointers must satisfy basic pointer alignment and validity.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_set_colorop_for_plane(
-    _plane_state: *mut DrmPlaneState,
-    _colorop: *mut c_void,
-) -> bool {
-    false
-}
-
 // upstream: drivers/gpu/drm/drm_atomic_uapi.c drm_atomic_set_crtc_for_connector()
 /// # Safety
 ///

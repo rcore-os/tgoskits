@@ -6,7 +6,7 @@
 //! default implementations of check and commit functions, legacy helper
 //! emulations, nonblocking commit sequencing, suspend/resume helpers, etc.
 
-use core::{ffi::c_void, mem::offset_of};
+use core::mem::offset_of;
 
 use drm_kapi::{
     completion::Completion,
@@ -14,7 +14,6 @@ use drm_kapi::{
     dma_fence::{dma_fence_put, dma_fence_set_deadline, dma_fence_wait},
     locks::{spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irqrestore_raw, spin_unlock_raw},
     memory::{kref_get, kref_init, kref_put},
-    types::ListHead,
     workqueue::WorkItem,
 };
 
@@ -35,32 +34,9 @@ use crate::{
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::{DRM_PLANE_TYPE_PRIMARY, DrmPlane, DrmPlaneState},
     drm_probe_helper_upstream::drm_connector_get_single_encoder,
-    drm_property_types::DrmPropertyBlob,
     drm_rect_types::DrmRect,
     drm_vblank_types::DrmPendingVblankEvent,
 };
-
-#[repr(C)]
-pub struct DrmColorop {
-    pub dev: *mut DrmDevice,
-    pub head: ListHead,
-    pub index: u32,
-    pub _pad: u32,
-    pub base: crate::drm_mode_object_types::DrmModeObject,
-    pub plane: *mut DrmPlane,
-    pub state: *mut DrmColoropState,
-}
-#[repr(C)]
-pub struct DrmColoropState {
-    pub colorop: *mut DrmColorop,
-    pub bypass: bool,
-    pub curve_1d_type: u32,
-    pub multiplier: u64,
-    pub data: *mut DrmPropertyBlob,
-    pub lut1d_interpolation: u32,
-    pub lut3d_interpolation: u32,
-    pub state: *mut DrmAtomicCommit,
-}
 
 pub const DRM_PLANE_COMMIT_ACTIVE_ONLY: u32 = 1 << 0;
 pub const DRM_PLANE_COMMIT_NO_DISABLE_AFTER_MODESET: u32 = 1 << 1;
@@ -3363,28 +3339,6 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
             }
         }
 
-        let num_colorops = if (*state).colorops.is_null() {
-            0
-        } else {
-            (*(*state).dev).mode_config.num_colorop as usize
-        };
-        for i in 0..num_colorops {
-            let entry = (*state).colorops.add(i);
-            let colorop = (*entry).ptr as *mut DrmColorop;
-            let old_colorop_state = (*entry).old_state as *mut DrmColoropState;
-            let new_colorop_state = (*entry).new_state as *mut DrmColoropState;
-            if colorop.is_null() || old_colorop_state.is_null() || new_colorop_state.is_null() {
-                continue;
-            }
-
-            (*old_colorop_state).state = state;
-            (*new_colorop_state).state = core::ptr::null_mut();
-
-            (*entry).state = old_colorop_state as *mut c_void;
-            (*colorop).state = new_colorop_state;
-        }
-
-        // Skip drm_panic_lock / unlock: CONFIG_DRM_PANIC is disabled in 7.2.3-q35-graphics.config
         for i in 0..num_planes {
             let entry = (*state).planes.add(i);
             let plane = (*entry).ptr;
@@ -3399,23 +3353,6 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
 
             (*entry).state_to_destroy = old_plane_state;
             (*plane).state = new_plane_state;
-        }
-
-        let num_priv = (*state).num_private_objs as usize;
-        for i in 0..num_priv {
-            let entry = (*state).private_objs.add(i);
-            let obj = (*entry).ptr;
-            let old_obj_state = (*entry).old_state;
-            let new_obj_state = (*entry).new_state;
-            if obj.is_null() || old_obj_state.is_null() || new_obj_state.is_null() {
-                continue;
-            }
-
-            (*old_obj_state).state = state;
-            (*new_obj_state).state = core::ptr::null_mut();
-
-            (*entry).state_to_destroy = old_obj_state;
-            (*obj).state = new_obj_state;
         }
     }
 }
@@ -3800,14 +3737,6 @@ pub unsafe extern "C" fn drm_atomic_helper_duplicate_state(
                 return err_ptr(err);
             }
 
-            if !(*plane_state).color_pipeline.is_null() {
-                let err =
-                    crate::drm_atomic_upstream::drm_atomic_add_affected_colorops(state, plane);
-                if err != 0 {
-                    drm_atomic_commit_put(state);
-                    return err_ptr(err);
-                }
-            }
             plane_cur = (*plane_cur).next;
         }
 
@@ -3899,19 +3828,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_duplicated_state(
         (*state).acquire_ctx = ctx;
 
         let dev = (*state).dev;
-        let num_colorops = if (*state).colorops.is_null() {
-            0
-        } else {
-            (*dev).mode_config.num_colorop as usize
-        };
-        for i in 0..num_colorops {
-            let entry = (*state).colorops.add(i);
-            let colorop = (*entry).ptr as *mut DrmColorop;
-            if !colorop.is_null() {
-                (*entry).old_state = (*colorop).state as *mut c_void;
-            }
-        }
-
         let num_planes = (*dev).mode_config.num_total_plane as usize;
         for i in 0..num_planes {
             let entry = (*state).planes.add(i);

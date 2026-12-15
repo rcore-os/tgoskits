@@ -28,7 +28,6 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_atomic_types::DrmPrivateObj,
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_mode_object_upstream::drm_drv_uses_atomic_modeset,
@@ -491,23 +490,6 @@ pub unsafe extern "C" fn drm_modeset_lock_all_ctx(
             return ret;
         }
         // SAFETY: Advancing to next plane node.
-        link = unsafe { (*link).next };
-    }
-
-    // drm_for_each_privobj()
-    // SAFETY: 'dev' points to an initialized DrmDevice; taking privobj_list address within mode_config.
-    let head = unsafe { core::ptr::addr_of_mut!((*dev).mode_config.privobj_list) };
-    // SAFETY: 'head' points to the circular privobj_list.
-    let mut link = unsafe { (*head).next };
-    while link != head {
-        // SAFETY: 'link' is embedded at offset_of!(DrmPrivateObj, head) within a valid DrmPrivateObj.
-        let privobj = unsafe { entry_of::<DrmPrivateObj>(link, offset_of!(DrmPrivateObj, head)) };
-        // SAFETY: Locking privobj.lock under ctx.
-        let ret = unsafe { drm_modeset_lock(core::ptr::addr_of_mut!((*privobj).lock), ctx) };
-        if ret != 0 {
-            return ret;
-        }
-        // SAFETY: Advancing to next privobj node.
         link = unsafe { (*link).next };
     }
 

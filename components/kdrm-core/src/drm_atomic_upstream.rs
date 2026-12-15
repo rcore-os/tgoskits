@@ -8,15 +8,13 @@ use drm_kapi::{
     config::{
         EINVAL, ENOMEM, ENOSPC, EOPNOTSUPP, ERANGE, ETIMEDOUT, GFP_KERNEL, HZ, is_err, ptr_err,
     },
-    list::{list_add_tail, list_del},
     memory::{kfree, krealloc, kref_init, kzalloc, kzalloc_objs},
     types::Kref,
 };
 
 use crate::{
     drm_atomic_types::{
-        DrmAtomicCommit, DrmColoropsState, DrmConnnectorsState, DrmCrtcCommit, DrmCrtcsState,
-        DrmPlanesState, DrmPrivateObj, DrmPrivateObjsState, DrmPrivateState, DrmPrivateStateFuncs,
+        DrmAtomicCommit, DrmConnnectorsState, DrmCrtcCommit, DrmCrtcsState, DrmPlanesState,
     },
     drm_connector_types::{
         DRM_LINK_STATUS_GOOD, DrmConnector, DrmConnectorListIter, DrmConnectorState,
@@ -489,7 +487,7 @@ pub unsafe extern "C" fn drm_crtc_commit_wait(commit: *mut DrmCrtcCommit) -> i32
 /// # Safety
 ///
 /// If non-null, `state` must point to an initialized `DrmAtomicCommit` whose array pointers
-/// (`connectors`, `crtcs`, `planes`, `colorops`, `private_objs`), if non-null, were allocated
+/// (`connectors`, `crtcs`, `planes`), if non-null, were allocated
 /// by the kernel allocator and are not aliased or concurrently accessed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn drm_atomic_commit_default_release(state: *mut DrmAtomicCommit) {
@@ -502,8 +500,6 @@ pub unsafe extern "C" fn drm_atomic_commit_default_release(state: *mut DrmAtomic
         kfree((*state).connectors);
         kfree((*state).crtcs);
         kfree((*state).planes);
-        kfree((*state).colorops);
-        kfree((*state).private_objs);
     }
 }
 
@@ -541,15 +537,6 @@ pub unsafe extern "C" fn drm_atomic_commit_init(
         if num_planes > 0 {
             (*state).planes = kzalloc_objs::<DrmPlanesState, i32>(num_planes);
             if (*state).planes.is_null() {
-                drm_atomic_commit_default_release(state);
-                return -ENOMEM;
-            }
-        }
-
-        let num_colorops = (*dev).mode_config.num_colorop;
-        if num_colorops > 0 {
-            (*state).colorops = kzalloc_objs::<DrmColoropsState, i32>(num_colorops);
-            if (*state).colorops.is_null() {
                 drm_atomic_commit_default_release(state);
                 return -ENOMEM;
             }
@@ -686,31 +673,6 @@ pub unsafe extern "C" fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit) {
             (*plane_entry).old_state = core::ptr::null_mut();
             (*plane_entry).new_state = core::ptr::null_mut();
         }
-
-        let num_priv = (*state).num_private_objs as usize;
-        for i in 0..num_priv {
-            if (*state).private_objs.is_null() {
-                break;
-            }
-            let priv_entry = (*state).private_objs.add(i);
-            let obj = (*priv_entry).ptr;
-            if obj.is_null() {
-                continue;
-            }
-
-            let funcs = (*obj).funcs;
-            if !funcs.is_null()
-                && let Some(destroy_fn) = (*funcs).atomic_destroy_state
-            {
-                destroy_fn(obj, (*priv_entry).state_to_destroy);
-            }
-
-            (*priv_entry).ptr = core::ptr::null_mut();
-            (*priv_entry).state_to_destroy = core::ptr::null_mut();
-            (*priv_entry).old_state = core::ptr::null_mut();
-            (*priv_entry).new_state = core::ptr::null_mut();
-        }
-        (*state).num_private_objs = 0;
 
         if !(*state).fake_commit.is_null() {
             drm_crtc_commit_put((*state).fake_commit);
@@ -944,48 +906,6 @@ pub unsafe extern "C" fn drm_atomic_get_plane_state(
     plane_state
 }
 
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_colorop_state()
-/// Stub for colorop state retrieval.
-///
-/// # Safety
-///
-/// No caller preconditions; always returns null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_get_colorop_state(
-    _state: *mut DrmAtomicCommit,
-    _colorop: *mut c_void,
-) -> *mut c_void {
-    core::ptr::null_mut()
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_old_colorop_state()
-/// Stub for old colorop state retrieval.
-///
-/// # Safety
-///
-/// No caller preconditions; always returns null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_get_old_colorop_state(
-    _state: *mut DrmAtomicCommit,
-    _colorop: *mut c_void,
-) -> *mut c_void {
-    core::ptr::null_mut()
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_new_colorop_state()
-/// Stub for new colorop state retrieval.
-///
-/// # Safety
-///
-/// No caller preconditions; always returns null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_get_new_colorop_state(
-    _state: *mut DrmAtomicCommit,
-    _colorop: *mut c_void,
-) -> *mut c_void {
-    core::ptr::null_mut()
-}
-
 // upstream: drivers/gpu/drm/drm_atomic.c plane_switching_crtc()
 /// Checks whether a plane is transitioning between two different non-null CRTCs.
 ///
@@ -1178,224 +1098,6 @@ unsafe fn drm_atomic_plane_check(
     }
 
     0
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_private_obj_init()
-/// Initializes a private DRM object and registers it in the device's private object list.
-///
-/// # Safety
-///
-/// - `dev` must point to an initialized `DrmDevice` with an initialized `mode_config.privobj_list`.
-/// - `obj` must point to allocated, unaliased memory suitable for `DrmPrivateObj`.
-/// - `funcs` must point to an initialized `DrmPrivateStateFuncs` table that outlives `obj`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_private_obj_init(
-    dev: *mut DrmDevice,
-    obj: *mut DrmPrivateObj,
-    funcs: *const DrmPrivateStateFuncs,
-) -> i32 {
-    if dev.is_null() || obj.is_null() || funcs.is_null() {
-        return -EINVAL;
-    }
-
-    unsafe {
-        // SAFETY: `obj` is unaliased and writable for `size_of::<DrmPrivateObj>()`.
-        core::ptr::write_bytes(obj, 0, 1);
-        // SAFETY: `obj.lock` is an unaliased `DrmModesetLock` field being initialized.
-        crate::drm_modeset_lock_upstream::drm_modeset_lock_init(core::ptr::addr_of_mut!(
-            (*obj).lock
-        ));
-
-        (*obj).dev = dev;
-        (*obj).funcs = funcs as *mut DrmPrivateStateFuncs;
-
-        // SAFETY: `dev.mode_config.privobj_list` is a valid list head, and `obj.head` is initialized.
-        let priv_list = core::ptr::addr_of_mut!((*dev).mode_config.privobj_list);
-        list_add_tail(core::ptr::addr_of_mut!((*obj).head), priv_list);
-
-        // SAFETY: `funcs` was checked non-null above.
-        if let Some(create_fn) = (*funcs).atomic_create_state {
-            let state = create_fn(obj);
-            if is_err(state) {
-                return ptr_err(state);
-            }
-            (*obj).state = state;
-        }
-    }
-
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_private_obj_fini()
-/// Finalizes a private DRM object and unlinks it from the device's private object list.
-///
-/// # Safety
-///
-/// If non-null, `obj` must point to an initialized `DrmPrivateObj` currently linked in a list.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_private_obj_fini(obj: *mut DrmPrivateObj) {
-    if obj.is_null() {
-        return;
-    }
-    unsafe {
-        // SAFETY: `obj` was verified non-null above and is linked in `privobj_list`.
-        list_del(core::ptr::addr_of_mut!((*obj).head));
-        let funcs = (*obj).funcs;
-        if !funcs.is_null()
-            && let Some(destroy_fn) = (*funcs).atomic_destroy_state
-        {
-            // SAFETY: Destroy hook is called to deallocate `obj.state`.
-            destroy_fn(obj, (*obj).state);
-        }
-        // drm_modeset_lock_fini is not needed
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_private_obj_state()
-/// Retrieves or duplicates the state for a private object in `state`, locking its modeset lock.
-///
-/// # Safety
-///
-/// - `state` must point to an initialized `DrmAtomicCommit` with a valid `acquire_ctx`.
-/// - `obj` must point to a live `DrmPrivateObj` with initialized `lock` and `funcs`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_get_private_obj_state(
-    state: *mut DrmAtomicCommit,
-    obj: *mut DrmPrivateObj,
-) -> *mut DrmPrivateState {
-    if state.is_null() || obj.is_null() {
-        return drm_kapi::config::err_ptr(-EINVAL);
-    }
-
-    // SAFETY: `state` and `obj` are verified non-null above.
-    let obj_state = unsafe { drm_atomic_get_new_private_obj_state(state, obj) };
-    if !obj_state.is_null() {
-        return obj_state;
-    }
-
-    let ret =
-        // SAFETY: `obj.lock` is an initialized `DrmModesetLock` and `state.acquire_ctx` is valid.
-        unsafe { drm_modeset_lock(core::ptr::addr_of_mut!((*obj).lock), (*state).acquire_ctx) };
-    if ret != 0 {
-        return drm_kapi::config::err_ptr(ret);
-    }
-
-    // SAFETY: `state` is a valid `DrmAtomicCommit` pointer.
-    let num_objs = unsafe { (*state).num_private_objs + 1 } as usize;
-    let size = size_of::<DrmPrivateObjsState>() * num_objs;
-    let arr = unsafe {
-        // SAFETY: `state.private_objs` is either null or an allocation from `krealloc`/`kzalloc`.
-        krealloc((*state).private_objs as *mut c_void, size, GFP_KERNEL) as *mut DrmPrivateObjsState
-    };
-    if arr.is_null() {
-        return drm_kapi::config::err_ptr(-ENOMEM);
-    }
-
-    unsafe {
-        // SAFETY: `arr` is a newly reallocated buffer of size `size` with capacity for `num_objs`.
-        (*state).private_objs = arr;
-        let index = (*state).num_private_objs as usize;
-        core::ptr::write_bytes((*state).private_objs.add(index), 0, 1);
-
-        let funcs = (*obj).funcs;
-        if funcs.is_null() || (*funcs).atomic_duplicate_state.is_none() {
-            return drm_kapi::config::err_ptr(-EINVAL);
-        }
-
-        let obj_state = ((*funcs).atomic_duplicate_state.unwrap())(obj);
-        if obj_state.is_null() {
-            return drm_kapi::config::err_ptr(-ENOMEM);
-        }
-
-        let entry = (*state).private_objs.add(index);
-        (*entry).state_to_destroy = obj_state;
-        (*entry).old_state = (*obj).state;
-        (*entry).new_state = obj_state;
-        (*entry).ptr = obj;
-        (*obj_state).state = state;
-
-        (*state).num_private_objs = num_objs as i32;
-
-        obj_state
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_old_private_obj_state()
-/// Searches `state` for the old private state corresponding to `obj`.
-///
-/// # Safety
-///
-/// If non-null, `state` must point to a valid `DrmAtomicCommit`, and `obj` to a valid `DrmPrivateObj`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_get_old_private_obj_state(
-    state: *const DrmAtomicCommit,
-    obj: *mut DrmPrivateObj,
-) -> *mut DrmPrivateState {
-    if state.is_null()
-        || obj.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).private_objs.is_null()
-        }
-    {
-        return core::ptr::null_mut();
-    }
-
-    for i in 0..(unsafe {
-        // SAFETY: `state` was verified non-null above, pointing to an initialized `DrmAtomicCommit`.
-        (*state).num_private_objs as usize
-    }) {
-        if unsafe {
-            // SAFETY: `i` is strictly less than `(*state).num_private_objs`, within allocated array bounds.
-            (*(*state).private_objs.add(i)).ptr == obj
-        } {
-            return unsafe {
-                // SAFETY: `i` is strictly less than `(*state).num_private_objs`, within allocated array bounds.
-                (*(*state).private_objs.add(i)).old_state
-            };
-        }
-    }
-
-    core::ptr::null_mut()
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_new_private_obj_state()
-/// Searches `state` for the new private state corresponding to `obj`.
-///
-/// # Safety
-///
-/// If non-null, `state` must point to a valid `DrmAtomicCommit`, and `obj` to a valid `DrmPrivateObj`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_get_new_private_obj_state(
-    state: *const DrmAtomicCommit,
-    obj: *mut DrmPrivateObj,
-) -> *mut DrmPrivateState {
-    if state.is_null()
-        || obj.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).private_objs.is_null()
-        }
-    {
-        return core::ptr::null_mut();
-    }
-
-    for i in 0..(unsafe {
-        // SAFETY: `state` was verified non-null above, pointing to an initialized `DrmAtomicCommit`.
-        (*state).num_private_objs as usize
-    }) {
-        if unsafe {
-            // SAFETY: `i` is strictly less than `(*state).num_private_objs`, within allocated array bounds.
-            (*(*state).private_objs.add(i)).ptr == obj
-        } {
-            return unsafe {
-                // SAFETY: `i` is strictly less than `(*state).num_private_objs`, within allocated array bounds.
-                (*(*state).private_objs.add(i)).new_state
-            };
-        }
-    }
-
-    core::ptr::null_mut()
 }
 
 // upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_old_connector_for_encoder()
@@ -1829,20 +1531,6 @@ pub unsafe extern "C" fn drm_atomic_add_affected_planes(
         }
     }
 
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_add_affected_colorops()
-/// Stub to add affected colorop states.
-///
-/// # Safety
-///
-/// No caller preconditions; always returns 0.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_add_affected_colorops(
-    _state: *mut DrmAtomicCommit,
-    _plane: *mut DrmPlane,
-) -> i32 {
     0
 }
 
