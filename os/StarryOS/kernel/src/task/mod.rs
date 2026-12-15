@@ -376,7 +376,6 @@ pub(crate) fn new_test_process_data(
                 Arc::default(),
                 Default::default(),
                 Default::default(),
-                Default::default(),
             ),
             MmHandle::from_arc(Arc::new(Mutex::new(
                 crate::mm::AddrSpace::new_empty(0x10000.into(), 0x10000).unwrap(),

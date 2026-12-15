@@ -19,7 +19,7 @@ use ax_std::os::arceos::task::{
     sched::{CpuId, CpuSet},
     thread::ThreadState,
 };
-use axfs_ng_vfs::{DeviceId, Filesystem, NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Filesystem, Location, NodePermission, VfsError, VfsResult};
 use kernel_elf_parser::{AuxEntry, AuxType};
 use zerocopy::IntoBytes;
 
@@ -43,6 +43,26 @@ fn mount_table_node(
     format: MountTableFormat,
 ) -> Arc<SimpleFile> {
     SimpleFile::new_regular_with_data(fs, || Ok(""), MountTableSource { task, format })
+}
+
+/// Formats a task's live working directory for `/proc/<pid>/cwd`, mirroring
+/// Linux `fs/proc/base.c::proc_cwd_link` + `fs/d_path.c::d_path`.
+fn format_proc_cwd(target_cwd: &Location, reader_root: Option<&Location>) -> VfsResult<String> {
+    let path = match reader_root {
+        Some(root) => match target_cwd.path_from(root) {
+            Ok(path) => path,
+            Err(VfsError::InvalidInput) => target_cwd.absolute_path()?,
+            Err(error) => return Err(error),
+        },
+        None => target_cwd.absolute_path()?,
+    };
+    let is_deleted =
+        target_cwd.is_unlinked() || target_cwd.metadata().is_ok_and(|meta| meta.nlink == 0);
+    if is_deleted {
+        Ok(format!("{path} (deleted)"))
+    } else {
+        Ok(path.to_string())
+    }
 }
 
 /// Linux `new_idmap_permitted`: without the capability in the initial user
@@ -1702,7 +1722,14 @@ impl SimpleDirOps for ThreadDir {
                 })
                 .into(),
                 ThreadEntry::Cwd => SimpleSymlink::new(fs, move || {
-                    Ok(task.as_thread().proc_data.cwd_path().to_string())
+                    let context = task.as_thread().fs_context().ok_or(VfsError::NotFound)?;
+                    let target_cwd = context.lock().current_dir().clone();
+                    let reader_root = crate::task::try_current_user_task()
+                        .ok()
+                        .flatten()
+                        .and_then(|current| current.as_thread().fs_context())
+                        .map(|ctx| ctx.lock().root_dir().clone());
+                    format_proc_cwd(&target_cwd, reader_root.as_ref())
                 })
                 .into(),
                 ThreadEntry::Fd => SimpleDir::new_maker(

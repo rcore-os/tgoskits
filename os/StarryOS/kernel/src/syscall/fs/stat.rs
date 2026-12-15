@@ -3,7 +3,6 @@ use core::{
     mem::{offset_of, size_of},
 };
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_memory_addr::PAGE_SIZE_4K;
 use axfs_ng_vfs::{AtimePolicy, Location, MountFlags};
 use linux_raw_sys::general::{
@@ -367,7 +366,7 @@ pub fn sys_statfs(
     let path = vm_load_path_string(current, path)?;
     debug!("sys_statfs <= path: {path:?}");
 
-    let location = current_fs_context().lock().resolve(path)?;
+    let location = crate::file::current_fs_context_snapshot().resolve(path)?;
     write_statfs(
         current,
         buf,

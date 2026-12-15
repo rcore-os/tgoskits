@@ -2374,7 +2374,6 @@ mod reap_tests {
                     Arc::default(),
                     Default::default(),
                     Default::default(),
-                    Default::default(),
                 ),
                 mm,
                 Arc::default(),

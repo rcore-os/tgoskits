@@ -15,7 +15,6 @@ pub struct ProcessImage {
     envp: Arc<Vec<String>>,
     auxv: Vec<AuxEntry>,
     root_path: String,
-    cwd_path: String,
 }
 
 impl ProcessImage {
@@ -25,7 +24,6 @@ impl ProcessImage {
         envp: Arc<Vec<String>>,
         auxv: Vec<AuxEntry>,
         root_path: String,
-        cwd_path: String,
     ) -> Self {
         Self {
             exe_path,
@@ -33,7 +31,6 @@ impl ProcessImage {
             envp,
             auxv,
             root_path,
-            cwd_path,
         }
     }
 }
@@ -45,7 +42,6 @@ pub(super) struct ProcessImageState {
     envp: Mutex<Arc<Vec<String>>>,
     auxv: Mutex<Arc<Vec<AuxEntry>>>,
     root_path: Mutex<Arc<String>>,
-    cwd_path: Mutex<Arc<String>>,
 }
 
 impl ProcessImageState {
@@ -56,7 +52,6 @@ impl ProcessImageState {
             envp: Mutex::new(image.envp),
             auxv: Mutex::new(Arc::new(image.auxv)),
             root_path: Mutex::new(Arc::new(image.root_path)),
-            cwd_path: Mutex::new(Arc::new(image.cwd_path)),
         }
     }
 }
@@ -114,14 +109,6 @@ impl ProcessData {
     pub fn set_root_path(&self, path: String) {
         replace_snapshot(&self.image.root_path, Arc::new(path));
     }
-
-    pub fn cwd_path(&self) -> Arc<String> {
-        snapshot(&self.image.cwd_path)
-    }
-
-    pub fn set_cwd_path(&self, path: String) {
-        replace_snapshot(&self.image.cwd_path, Arc::new(path));
-    }
 }
 
 #[cfg(all(test, not(axtest)))]
@@ -138,7 +125,6 @@ mod tests {
             assert_pi_mutex(&image.envp);
             assert_pi_mutex(&image.auxv);
             assert_pi_mutex(&image.root_path);
-            assert_pi_mutex(&image.cwd_path);
         }
 
         let _ = assert_image_lock_types as fn(&ProcessImageState);

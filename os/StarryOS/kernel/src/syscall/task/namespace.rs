@@ -44,7 +44,6 @@ fn join_mount_namespace(
         .lock()
         .set_mount_namespace(namespace)?;
     thread.proc_data.set_root_path("/".into());
-    thread.proc_data.set_cwd_path("/".into());
     Ok(())
 }
 

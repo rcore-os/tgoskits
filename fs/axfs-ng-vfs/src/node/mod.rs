@@ -12,6 +12,7 @@ use core::{
     any::{Any, TypeId},
     fmt, iter,
     ops::Deref,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use bitflags::bitflags;
@@ -286,6 +287,7 @@ impl TypeMap {
 struct Inner {
     node: NodeBody,
     reference: Reference,
+    unlinked: AtomicBool,
     user_data: RawSpinLock<TypeMap>,
 }
 
@@ -347,6 +349,7 @@ impl DirEntry {
         Self(Arc::new(Inner {
             node,
             reference,
+            unlinked: AtomicBool::new(false),
             user_data: RawSpinLock::new(TypeMap::default()),
         }))
     }
@@ -360,6 +363,7 @@ impl DirEntry {
         Self(Arc::new_cyclic(|this| Inner {
             node: NodeBody::Directory(node_fn(WeakDirEntry(this.clone()))),
             reference,
+            unlinked: AtomicBool::new(false),
             user_data: RawSpinLock::new(TypeMap::default()),
         }))
     }
@@ -403,6 +407,16 @@ impl DirEntry {
     /// Checks if the entry is a root of a mount point.
     pub fn is_root_of_mount(&self) -> bool {
         self.0.reference.parent.is_none()
+    }
+
+    /// Marks this directory entry as unlinked from its parent namespace.
+    pub(crate) fn mark_unlinked(&self) {
+        self.0.unlinked.store(true, Ordering::Release);
+    }
+
+    /// Returns whether this directory entry has been unlinked from its parent.
+    pub fn is_unlinked(&self) -> bool {
+        self.0.unlinked.load(Ordering::Acquire)
     }
 
     pub fn is_ancestor_of(&self, other: &Self) -> VfsResult<bool> {
