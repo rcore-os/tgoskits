@@ -721,11 +721,8 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
         }
         drm_connector_list_iter_end(conn_iter);
 
-        // flush_work(&connector_free_work): waiting needs a blocking context. When
-        // the executor cannot be bound (host tests), no work was ever queued.
-        if crate::compat::drm::runtime::workqueue::init_workqueue_executor().is_ok() {
-            flush_work(core::ptr::addr_of_mut!((*mc).connector_free_work));
-        }
+        // The executor is running before the device becomes visible.
+        flush_work(core::ptr::addr_of_mut!((*mc).connector_free_work));
 
         if warn_on(!list_empty(&(*mc).connector_list)) {
             drm_connector_list_iter_begin(dev, conn_iter);

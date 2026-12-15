@@ -11,7 +11,7 @@ use core::{
     hint::spin_loop,
     ops::{Deref, DerefMut},
     ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
 use crate::compat::drm::runtime::locks::NoPreemptIrqSave;
@@ -51,6 +51,8 @@ impl WorkItem {
 struct WorkList {
     head: *mut WorkItem,
     tail: *mut WorkItem,
+    // Compared only by address. A callback may free its own storage.
+    active: [*mut WorkItem; MAX_WORKERS],
 }
 
 impl WorkList {
@@ -58,6 +60,7 @@ impl WorkList {
         Self {
             head: ptr::null_mut(),
             tail: ptr::null_mut(),
+            active: [ptr::null_mut(); MAX_WORKERS],
         }
     }
 
@@ -86,7 +89,7 @@ impl WorkList {
         let mut previous = ptr::null_mut();
         let mut work = self.head;
         while !work.is_null() {
-            if !running_anywhere(work) {
+            if !self.active.contains(&work) {
                 return Some((previous, work));
             }
             previous = work;
@@ -96,7 +99,7 @@ impl WorkList {
         None
     }
 
-    fn pop(&mut self) -> Option<*mut WorkItem> {
+    fn take(&mut self, index: usize) -> Option<*mut WorkItem> {
         let (previous, work) = self.runnable()?;
         // SAFETY: Both links came from this queue under the same lock.
         let next = unsafe { ptr::replace(ptr::addr_of_mut!((*work).next), ptr::null_mut()) };
@@ -109,7 +112,24 @@ impl WorkList {
         if self.tail == work {
             self.tail = previous;
         }
+        assert!(self.active[index].is_null());
+        self.active[index] = work;
         Some(work)
+    }
+
+    fn finish(&mut self, index: usize, work: *mut WorkItem) {
+        assert_eq!(
+            self.active[index], work,
+            "work callback completed without ownership"
+        );
+        self.active[index] = ptr::null_mut();
+    }
+
+    /// # Safety
+    /// The caller holds a live reference to the item.
+    unsafe fn busy(&self, work: *mut WorkItem) -> bool {
+        // SAFETY: The caller retains the item and this list protects its link.
+        self.tail == work || !unsafe { (*work).next }.is_null() || self.active.contains(&work)
     }
 }
 // Queue pointers are accessed only while WORK_QUEUE is locked, and the caller
@@ -201,26 +221,8 @@ const INITIAL_WORKERS: usize = 2;
 /// adds one: long enough that ordinary busy workers pick it up first.
 const STARVATION_GRACE_NS: u64 = 10_000_000;
 
-struct WorkerSlot {
-    current: AtomicPtr<WorkItem>,
-}
-
-impl WorkerSlot {
-    const fn new() -> Self {
-        Self {
-            current: AtomicPtr::new(ptr::null_mut()),
-        }
-    }
-}
-
-static WORKERS: [WorkerSlot; MAX_WORKERS] = [const { WorkerSlot::new() }; MAX_WORKERS];
-/// Claimed prefix of `WORKERS`.
 static NR_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-
-fn workers() -> &'static [WorkerSlot] {
-    &WORKERS[..NR_WORKERS.load(Ordering::Acquire).min(MAX_WORKERS)]
-}
 
 fn notify_workers() {
     WORK_GENERATION.fetch_add(1, Ordering::Release);
@@ -335,12 +337,6 @@ pub unsafe fn queue_work(work: *mut WorkItem) -> bool {
     true
 }
 
-fn running_anywhere(work: *mut WorkItem) -> bool {
-    workers()
-        .iter()
-        .any(|slot| slot.current.load(Ordering::Acquire) == work)
-}
-
 fn has_runnable_work() -> bool {
     let queue = WORK_QUEUE.lock();
     queue.runnable().is_some()
@@ -349,11 +345,10 @@ fn has_runnable_work() -> bool {
 fn take_work(index: usize) -> *mut WorkItem {
     let taken = {
         let mut queue = WORK_QUEUE.lock();
-        let Some(work) = queue.pop() else {
+        let Some(work) = queue.take(index) else {
             return ptr::null_mut();
         };
         QUEUED.fetch_sub(1, Ordering::AcqRel);
-        WORKERS[index].current.store(work, Ordering::Release);
         work
     };
     kick_manager_if_starved();
@@ -361,12 +356,7 @@ fn take_work(index: usize) -> *mut WorkItem {
 }
 
 fn finish_work(index: usize, work: *mut WorkItem) {
-    {
-        let _queue = WORK_QUEUE.lock();
-        let slot = &WORKERS[index];
-        let active = slot.current.swap(ptr::null_mut(), Ordering::AcqRel);
-        assert_eq!(active, work, "work callback completed without ownership");
-    }
+    WORK_QUEUE.lock().finish(index, work);
     crate::compat::drm::runtime::wait::wake_all();
     if QUEUED.load(Ordering::Acquire) != 0 {
         notify_workers();
@@ -376,9 +366,8 @@ fn finish_work(index: usize, work: *mut WorkItem) {
 /// # Safety
 /// The caller keeps the item live across the check, even if its callback returns.
 unsafe fn work_busy(work: *mut WorkItem) -> bool {
-    let queue = WORK_QUEUE.lock();
-    // SAFETY: The caller retains the item and the queue lock protects its link.
-    queue.tail == work || !unsafe { (*work).next }.is_null() || running_anywhere(work)
+    // SAFETY: The caller retains the item across the locked lookup.
+    unsafe { WORK_QUEUE.lock().busy(work) }
 }
 
 fn workqueue_worker(index: usize) {
@@ -489,17 +478,6 @@ pub unsafe fn flush_work(work: *mut WorkItem) {
 mod tests {
 
     use super::*;
-    use crate::compat::drm::runtime::worker::test_serial_runtime;
-
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        test_serial_runtime()
-    }
-
-    /// The host fixture rejects task creation; the tests drive worker slots by hand.
-    fn claim_test_slots() {
-        NR_WORKERS.fetch_max(2, Ordering::AcqRel);
-    }
-
     fn new_work() -> Box<WorkItem> {
         Box::new(WorkItem::new(test_callback))
     }
@@ -532,10 +510,27 @@ mod tests {
             set_deadline: None,
         };
 
-        let _serial = serial();
-        claim_test_slots();
-        // SAFETY: Both allocations transfer to the chain. Its head stays
-        // live until the last callback owns the only remaining reference.
+        use core::sync::atomic::AtomicPtr;
+        use std::sync::OnceLock;
+
+        static CALLBACK: OnceLock<unsafe fn(*mut WorkItem)> = OnceLock::new();
+        static NEXT: AtomicPtr<DmaFence> = AtomicPtr::new(ptr::null_mut());
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe fn drive_chain(item: *mut WorkItem) {
+            // SAFETY: The installed callback is the chain's original worker.
+            unsafe { CALLBACK.get().unwrap()(item) };
+            RUNS.fetch_add(1, Ordering::Release);
+            let next = NEXT.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !next.is_null() {
+                // SAFETY: The test retains the chain through flush_work.
+                unsafe { dma_fence_signal(next) };
+            }
+        }
+
+        init_workqueue_executor().unwrap();
+        // SAFETY: Both children transfer to the chain. The head remains
+        // live until both deliveries have retired.
         unsafe {
             let child = || {
                 let fence = kzalloc_obj::<DmaFence>();
@@ -549,72 +544,66 @@ mod tests {
             assert!(!chain.is_null());
             dma_fence_chain_init(chain, first, second, 2);
             let head = &raw mut (*chain).base;
+            let item = &raw mut (*chain).work;
+            CALLBACK
+                .set((*item).function.replace(drive_chain).unwrap())
+                .unwrap();
+            NEXT.store(first, Ordering::Release);
             dma_fence_enable_sw_signaling(head);
             dma_fence_signal(second);
-            let item = take_work(0);
-            assert_eq!(item, &raw mut (*chain).work);
-            (*item).function.unwrap()(item);
-            assert!(!dma_fence_is_signaled(head));
-
-            // A second edge arrives before this worker retires the first.
-            dma_fence_signal(first);
-            assert!(take_work(1).is_null());
-            finish_work(0, item);
-            assert_eq!(take_work(1), item);
+            // The first dispatch signals the older point after rearming,
+            // before its own slot can retire.
+            flush_work(item);
+            assert_eq!(RUNS.load(Ordering::Acquire), 2);
+            assert!(dma_fence_is_signaled(head));
             dma_fence_put(head);
-            (*item).function.unwrap()(item);
-            // The callback released the owner. Retirement uses only its address.
-            finish_work(1, item);
-            assert!(take_work(0).is_null());
         }
     }
 
     #[test]
     fn pending_items_coalesce_without_serializing_distinct_work() {
-        let _serial = serial();
-        claim_test_slots();
+        let mut queue = WorkList::new();
         let mut first = new_work();
         let mut second = new_work();
         let (first, second) = (&mut *first as *mut WorkItem, &mut *second as *mut WorkItem);
         // SAFETY: `first` and `second` are live valid `WorkItem`s.
         unsafe {
-            assert!(queue_work(first));
-            assert!(!queue_work(first));
-            assert!(queue_work(second));
-            assert!(!queue_work(first));
+            assert!(queue.push(first));
+            assert!(!queue.push(first));
+            assert!(queue.push(second));
+            assert!(!queue.push(first));
         }
-        assert_eq!(take_work(0), first);
-        assert_eq!(take_work(1), second);
-        finish_work(0, first);
-        finish_work(1, second);
+        assert_eq!(queue.take(0).unwrap(), first);
+        assert_eq!(queue.take(1).unwrap(), second);
+        queue.finish(0, first);
+        queue.finish(1, second);
     }
 
     #[test]
     fn requeued_running_item_waits_for_its_running_instance() {
-        let _serial = serial();
-        claim_test_slots();
+        let mut queue = WorkList::new();
         let mut work = new_work();
         let work = &mut *work as *mut WorkItem;
         // SAFETY: `work` is a live valid `WorkItem`.
-        unsafe { assert!(queue_work(work)) };
-        assert_eq!(take_work(0), work);
+        unsafe { assert!(queue.push(work)) };
+        assert_eq!(queue.take(0).unwrap(), work);
 
         // SAFETY: `work` is a live valid `WorkItem`.
-        unsafe { assert!(queue_work(work)) };
+        unsafe { assert!(queue.push(work)) };
         assert!(
-            take_work(1).is_null(),
+            queue.take(1).is_none(),
             "work item ran on two workers at once"
         );
         let mut other = new_work();
         let other = &mut *other as *mut WorkItem;
         // SAFETY: The box stays alive while the second worker runs the item.
-        unsafe { assert!(queue_work(other)) };
-        assert_eq!(take_work(1), other);
-        finish_work(1, other);
-        finish_work(0, work);
-        assert_eq!(take_work(1), work);
-        finish_work(1, work);
+        unsafe { assert!(queue.push(other)) };
+        assert_eq!(queue.take(1).unwrap(), other);
+        queue.finish(1, other);
+        queue.finish(0, work);
+        assert_eq!(queue.take(1).unwrap(), work);
+        queue.finish(1, work);
         // SAFETY: The owning box remains live until the end of the test.
-        assert!(!unsafe { work_busy(work) });
+        assert!(!unsafe { queue.busy(work) });
     }
 }

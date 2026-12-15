@@ -237,6 +237,7 @@ pub struct TestDrm {
 impl TestDrm {
     /// A device whose driver advertises `driver_features` (`DRIVER_*` bits).
     pub fn new(driver_features: u32) -> Self {
+        crate::compat::drm::runtime::workqueue::init_workqueue_executor().unwrap();
         // SAFETY: `DrmDriver` consists solely of primitive integers, flags, and nullable function/data pointers.
         // All-zero bytes represent a valid uninitialized driver struct as allocated by kernel `kzalloc()`.
         let mut driver: Box<DrmDriver> = Box::new(unsafe { core::mem::zeroed() });

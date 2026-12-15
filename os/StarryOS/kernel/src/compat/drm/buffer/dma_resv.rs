@@ -176,7 +176,6 @@ mod tests {
 
     #[test]
     fn fence_callbacks_and_reservation_references_have_real_lifetimes() {
-        let _runtime = crate::compat::drm::runtime::worker::test_serial_runtime();
         // SAFETY: Test operates on stack-allocated fences, locks, and reservations initialized
         // and torn down within this test function.
         unsafe {
@@ -223,7 +222,6 @@ mod tests {
 
     #[test]
     fn completed_reservation_slots_release_old_fences_without_losing_pending_ones() {
-        let _runtime = crate::compat::drm::runtime::worker::test_serial_runtime();
         // SAFETY: Every fence/lock remains on this stack until the reservation
         // and its iterator references are released; the test retains one ref.
         unsafe {
@@ -260,7 +258,6 @@ mod tests {
 
     #[test]
     fn singleton_multi_fence_array_owns_kernel_allocated_member_buffer() {
-        let _runtime = crate::compat::drm::runtime::worker::test_serial_runtime();
         // SAFETY: Test exercises `DmaResv::singleton` with stack-allocated and initialized test fences.
         unsafe {
             let mut lock: Spinlock = core::mem::zeroed();
