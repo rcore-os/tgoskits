@@ -596,12 +596,16 @@ pub(crate) fn calculate_dtb_load_addr(vm: &mut AxVM, fdt_size: usize) -> AxVmRes
 #[cfg(any(test, target_arch = "aarch64", target_arch = "riscv64"))]
 fn auto_dtb_address(base: usize, size: usize, fdt_size: usize) -> AxVmResult<usize> {
     const MB: usize = 1024 * 1024;
-    let window = size.min(512 * MB);
-    let address = (base + window - fdt_size) & !(2 * MB - 1);
-    if fdt_size > window {
-        error!("DTB size is larger than available memory");
-    }
-    Ok(address)
+    let end = base.checked_add(size.min(512 * MB)).ok_or_else(|| {
+        ax_err_type!(
+            InvalidInput,
+            "DTB boot window wraps the guest address space"
+        )
+    })?;
+    end.checked_sub(fdt_size)
+        .map(|last| last & !(2 * MB - 1))
+        .filter(|&address| address >= base)
+        .ok_or_else(|| ax_err_type!(InvalidInput, "no aligned DTB placement in guest RAM"))
 }
 
 #[cfg(test)]
