@@ -51,7 +51,7 @@ use crate::compat::drm::{
     session::auth::drm_is_current_master,
 };
 
-// upstream: include/uapi/asm-generic/errno-base.h (not exported by tk-linux-kapi config)
+// upstream: include/uapi/asm-generic/errno-base.h
 const ENOSYS: i32 = 38;
 use linux_drm_uapi::{
     uapi_drm_consts::*,

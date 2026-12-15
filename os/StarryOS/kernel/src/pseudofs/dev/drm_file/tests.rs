@@ -1,5 +1,6 @@
 //! Shared DRM waits exercised with real Starry threads, signals and epoll.
 
+use alloc::boxed::Box;
 use core::{mem, sync::atomic::AtomicUsize, task::Poll};
 
 use ax_std::os::arceos::task::thread::ThreadState;
@@ -185,13 +186,13 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
             // scalar fields. It stays pinned until after device destruction.
             let mut driver = Box::new(unsafe { mem::zeroed::<DrmDriver>() });
             driver.name = c"drm-unplug-test".as_ptr().cast_mut().cast();
-            let fops = FileOperations {
+            static OPS: FileOperations = FileOperations {
                 poll: Some(crate::compat::drm::session::anon_file::PollOps {
                     events: drm_events,
                     readiness: poll_drm,
                 }),
                 release: Some(release_drm),
-                ..FileOperations::empty()
+                ..FileOperations::new("anon_inode:drm-test")
             };
             // SAFETY: The driver and fops remain live through all fd owners.
             unsafe {
@@ -201,12 +202,7 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                 let core = Box::into_raw(Box::new(
                     OpenFile::open((*(*dev).primary).index as u32).unwrap(),
                 ));
-                let raw = crate::compat::drm::session::descriptor::anon_inode_getfile(
-                    c"drm-test".as_ptr(),
-                    (&fops as *const FileOperations).cast(),
-                    core.cast(),
-                    0,
-                );
+                let raw = crate::compat::drm::session::anon_file::new_file(&OPS, core.cast(), 0);
                 assert!(!raw.is_null() && !crate::compat::drm::runtime::config::is_err(raw));
                 let slot = reserve_fd(0).unwrap();
                 let fd = slot.fd();

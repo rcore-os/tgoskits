@@ -28,7 +28,7 @@ Linux 7.1（`8cd9520d35a6c38db6567e97dd93b1f11f185dc6`）用于核对用户可�
 ### 1.2 文件描述符发布
 
 PRIME 或同步文件导出时，`pseudofs::dev::drm_file::reserve_fd` 从调用进程的文件表预留编号。
-`PendingFd` 持有预留槽位，只有 `ReservedFd::install` 才会发布可查找的文件。
+`PendingFd` 持有预留槽位，只有 `PendingFd::install` 才会发布可查找的文件。
 中途失败会随预留对象的释放归还编号，后续导入通过 `fget` 取得独立引用。
 内核直接访问 Starry 的文件表和当前地址空间。用于宿主单元测试的文件表只在宿主测试中编译。
 

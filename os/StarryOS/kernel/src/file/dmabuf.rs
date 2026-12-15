@@ -22,7 +22,7 @@ use crate::{
                 DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps, MappedSegments, unmap_direct,
             },
         },
-        session::anon_file::File as LinuxKpiFile,
+        session::anon_file::File as AnonymousFile,
     },
     mm::SharedMapping,
     sync::Mutex,
@@ -137,7 +137,7 @@ impl DmaBufFile {
     }
 
     /// Transfer a new reference to the descriptor lookup caller.
-    pub(crate) fn get_drm_file(&self) -> *mut LinuxKpiFile {
+    pub(crate) fn get_drm_file(&self) -> *mut AnonymousFile {
         self.export_buffer()
             .map_or(ptr::null_mut(), BufferRef::into_file)
     }

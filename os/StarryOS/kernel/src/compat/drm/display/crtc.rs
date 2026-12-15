@@ -43,7 +43,7 @@ use crate::compat::drm::{
     sync::dma_fence::{dma_fence_context_alloc, dma_fence_init},
 };
 
-/// `EACCES` (errno 13; not present in the kapi errno table).
+/// `EACCES` (errno 13).
 const EACCES: i32 = 13;
 use linux_drm_uapi::{
     uapi_drm_consts::{
@@ -80,7 +80,7 @@ use crate::compat::drm::{
 const DRM_PLANE_TYPE_PRIMARY: u32 = 1;
 const DRM_PLANE_TYPE_CURSOR: u32 = 2;
 
-/// `struct dma_fence_ops` (include/linux/dma-fence.h), canonical in tk-linux-kapi
+/// `struct dma_fence_ops` (include/linux/dma-fence.h), used by the display runtime
 /// next to the fence core that dispatches through it.
 pub use crate::compat::drm::runtime::types::DmaFenceOps;
 

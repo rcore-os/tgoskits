@@ -25,8 +25,8 @@ use crate::compat::drm::{
         memory::{kfree, kmalloc},
     },
     session::{
-        anon_file::{File as AnonFile, FileOperations, fput_file, get_file_file},
-        descriptor::{anon_inode_getfile, fget},
+        anon_file::{File as AnonFile, FileOperations, fput_file, get_file_file, new_file},
+        descriptor::fget,
     },
 };
 
@@ -114,7 +114,7 @@ impl Drop for BufferRef {
 /// dup/close semantics through the actual DRM file reference count.
 static DMA_BUF_FOPS: FileOperations = FileOperations {
     release: Some(dma_buf_file_release),
-    ..FileOperations::empty()
+    ..FileOperations::new("/dmabuf:")
 };
 
 /// Resolve a file reference to its DMA-BUF object only when it is owned by the
@@ -133,7 +133,7 @@ pub unsafe fn drm_dma_buf_from_file(file: *mut AnonFile) -> Option<*mut DmaBuf> 
     // SAFETY: `file` is confirmed non-null and not an error pointer; the caller holds an open
     // reference to the AnonFile across this call, making immutable shared dereference sound.
     let file_ref = unsafe { file.as_ref() }?;
-    if file_ref.f_op != ptr::addr_of!(DMA_BUF_FOPS) {
+    if !ptr::eq(file_ref.ops, &DMA_BUF_FOPS) {
         return None;
     }
 
@@ -141,7 +141,7 @@ pub unsafe fn drm_dma_buf_from_file(file: *mut AnonFile) -> Option<*mut DmaBuf> 
     if dmabuf.is_null() || is_err(dmabuf) {
         return None;
     }
-    // SAFETY: `file.f_op` matched `DMA_BUF_FOPS`, so `_private_data` points to the `DmaBuf`
+    // SAFETY: `file.ops` matched `DMA_BUF_FOPS`, so `_private_data` points to the `DmaBuf`
     // allocated during export whose lifetime is tied to `file`.
     let dmabuf_ref = unsafe { &*dmabuf };
     if dmabuf_ref.file.cast::<AnonFile>() != file {
@@ -178,8 +178,8 @@ pub unsafe fn get_dma_buf(dmabuf: *mut DmaBuf) {
 /// `file` must be null or point to a live `AnonFile` entering release whose reference count
 /// has dropped to zero.
 unsafe extern "C" fn dma_buf_file_release(file: *mut AnonFile) -> c_int {
-    // SAFETY: `file` is checked for null before dereferencing `(*file).f_op`.
-    if file.is_null() || unsafe { (*file).f_op } != ptr::addr_of!(DMA_BUF_FOPS) {
+    // SAFETY: `file` is checked for null before dereferencing `(*file).ops`.
+    if file.is_null() || !ptr::eq(unsafe { (*file).ops }, &DMA_BUF_FOPS) {
         return -EINVAL;
     }
     // SAFETY: `file` is confirmed non-null and backed by DMA_BUF_FOPS, so `_private_data`
@@ -270,20 +270,8 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
         spin_lock_init(&mut (*dmabuf).name_lock);
     }
 
-    let name = if info.exp_name.is_null() {
-        c"dma_buf".as_ptr()
-    } else {
-        info.exp_name
-    };
-    // SAFETY: `dmabuf` is initialized and `DMA_BUF_FOPS` is a static operations table.
-    let file = unsafe {
-        anon_inode_getfile(
-            name,
-            ptr::addr_of!(DMA_BUF_FOPS).cast(),
-            dmabuf.cast(),
-            info.flags,
-        )
-    };
+    // SAFETY: The file owns the initialized payload on success.
+    let file = unsafe { new_file(&DMA_BUF_FOPS, dmabuf.cast(), info.flags) };
     if is_err(file) {
         let error = ptr_err(file);
         // SAFETY: `file` creation failed, clean up the allocated `dmabuf`.
@@ -296,7 +284,7 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
         return err_ptr(error);
     }
     // SAFETY: `dmabuf` points to the newly allocated DmaBuf and `file` is the valid AnonFile
-    // returned by anon_inode_getfile; no other thread has access to `dmabuf` yet.
+    // returned by new_file; no other thread has access to `dmabuf` yet.
     unsafe { (*dmabuf).file = file };
     dmabuf
 }

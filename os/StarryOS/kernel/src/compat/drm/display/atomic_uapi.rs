@@ -2,7 +2,7 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Port of Linux `drivers/gpu/drm/drm_atomic_uapi.c`.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::{ffi::c_void, mem::size_of};
 
 use linux_drm_uapi::{
@@ -46,7 +46,7 @@ use crate::compat::drm::{
     },
     session::{
         anon_file::{File, fput_file},
-        descriptor::{ReservedFd, reserve_fd},
+        descriptor::{PendingFd, reserve_fd},
         device_types::DrmDevice,
         file::{drm_event_cancel_free, drm_event_reserve_init},
         file_types::{ClientCapability, DrmFile},
@@ -1618,7 +1618,7 @@ pub unsafe extern "C" fn drm_atomic_set_property(
 /// succeeds. On failure, restore the user's sentinel and release both.
 struct OutFence {
     output: *mut i32,
-    slot: Box<dyn ReservedFd>,
+    slot: PendingFd,
     file: *mut File,
 }
 

@@ -6,14 +6,14 @@
 use alloc::alloc::{alloc, dealloc};
 use core::{
     alloc::Layout,
-    ffi::{c_char, c_int, c_long, c_void},
+    ffi::{c_int, c_long, c_void},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::compat::drm::runtime::config::{EINVAL, ENOMEM, err_ptr, is_err};
+use crate::compat::drm::runtime::config::{ENOMEM, err_ptr, is_err};
 
 pub struct File {
-    pub f_op: *const FileOperations,
+    pub ops: &'static FileOperations,
     pub _private_data: *mut c_void,
     pub f_flags: u32,
     refs: AtomicUsize,
@@ -26,14 +26,17 @@ pub struct PollOps {
 }
 
 pub struct FileOperations {
+    /// Name reported by `/proc/<pid>/fd` for this file type.
+    pub path: &'static str,
     pub poll: Option<PollOps>,
     pub unlocked_ioctl: Option<unsafe extern "C" fn(*mut File, u32, usize) -> c_long>,
     pub release: Option<unsafe extern "C" fn(*mut File) -> c_int>,
 }
 
 impl FileOperations {
-    pub const fn empty() -> Self {
+    pub const fn new(path: &'static str) -> Self {
         Self {
+            path,
             poll: None,
             unlocked_ioctl: None,
             release: None,
@@ -44,17 +47,8 @@ impl FileOperations {
 /// Allocate a single reference or return an error pointer without taking the payload.
 ///
 /// # Safety
-/// `ops` must point to an immutable operations table that outlives all references.
 /// The caller must keep `data` valid for its callbacks, including final release.
-pub unsafe fn new_file(
-    name: *const c_char,
-    ops: *const c_void,
-    data: *mut c_void,
-    flags: c_int,
-) -> *mut File {
-    if name.is_null() || ops.is_null() {
-        return err_ptr(-EINVAL);
-    }
+pub unsafe fn new_file(ops: &'static FileOperations, data: *mut c_void, flags: c_int) -> *mut File {
     // SAFETY: File has nonzero size and a fixed layout shared with fput_file.
     let raw = unsafe { alloc(Layout::new::<File>()) }.cast::<File>();
     if raw.is_null() {
@@ -63,7 +57,7 @@ pub unsafe fn new_file(
     // SAFETY: The allocation is exclusive and unpublished.
     unsafe {
         raw.write(File {
-            f_op: ops.cast(),
+            ops,
             _private_data: data,
             f_flags: flags as u32,
             refs: AtomicUsize::new(1),
@@ -102,7 +96,7 @@ pub unsafe fn fput_file(file: *mut File) {
     // SAFETY: The last owner invokes the immutable operations table exactly
     // once. File has no drop glue and was allocated with this layout.
     unsafe {
-        if let Some(release) = (*(*file).f_op).release {
+        if let Some(release) = (*file).ops.release {
             release(file);
         }
         dealloc(file.cast(), Layout::new::<File>());

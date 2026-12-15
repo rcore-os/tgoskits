@@ -7,7 +7,7 @@
 #[cfg(all(test, axtest))]
 mod tests;
 
-use alloc::{borrow::Cow, boxed::Box, sync::Arc};
+use alloc::{borrow::Cow, sync::Arc};
 use core::{
     ffi::{c_char, c_int, c_long, c_void},
     ptr,
@@ -23,10 +23,7 @@ use crate::{
     StarryError, StarryResult,
     compat::drm::{
         runtime::config::{EIO, ENOMEM},
-        session::{
-            anon_file::{self, File as AnonymousFile},
-            descriptor::ReservedFd,
-        },
+        session::anon_file::{self, File as AnonymousFile},
     },
     file::{
         FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
@@ -36,7 +33,8 @@ use crate::{
     task::{UserTaskRef, try_current_user_task},
 };
 
-struct PendingFd {
+/// A number reserved in the calling process. Drop rolls back unpublished slots.
+pub(crate) struct PendingFd {
     reservation: FileDescriptorReservation,
     file: Arc<DrmFileDescription>,
     cloexec: bool,
@@ -129,28 +127,29 @@ pub(crate) unsafe extern "C" fn capable(capability: c_int) -> bool {
 
 /// # Safety
 /// Must be called in a valid task execution context.
-pub(crate) fn reserve_fd(flags: c_int) -> Result<Box<dyn ReservedFd>, c_int> {
+pub(crate) fn reserve_fd(flags: c_int) -> Result<PendingFd, c_int> {
     let reservation = FileDescriptorReservation::new().map_err(|e| -e.linux_errno().into_raw())?;
     let file = Arc::try_new(DrmFileDescription::pending()).map_err(|_| -ENOMEM)?;
-    let pending = PendingFd {
+    Ok(PendingFd {
         reservation,
         file,
         cloexec: flags as u32 & O_CLOEXEC != 0,
-    };
-    Ok(Box::try_new(pending).map_err(|_| -ENOMEM)?)
+    })
 }
 
-impl ReservedFd for PendingFd {
-    fn fd(&self) -> c_int {
+impl PendingFd {
+    pub(crate) fn fd(&self) -> c_int {
         self.reservation.fd()
     }
 
-    unsafe fn install(self: Box<Self>, raw: *mut AnonymousFile) {
+    /// # Safety
+    /// Transfer one live anonymous file reference into this reserved slot.
+    pub(crate) unsafe fn install(self, raw: *mut AnonymousFile) {
         let Self {
             reservation,
             mut file,
             cloexec,
-        } = *self;
+        } = self;
         // SAFETY: The reservation exclusively owns the pinned wrapper.
         // The transferred file reference retains the payload.
         unsafe {
@@ -165,19 +164,17 @@ impl ReservedFd for PendingFd {
     }
 }
 
-/// # Safety
-/// `name` must be a valid NUL-terminated C string. `fops` must point to a live `FileOperations`
-/// table. `private_data` must remain valid for the lifetime of the returned file.
+/// Return a retained DRM file, or null for an unrelated descriptor.
 pub(crate) unsafe extern "C" fn fget(fd: c_int) -> *mut AnonymousFile {
     let Ok(file) = get_file_like(fd) else {
         return ptr::null_mut();
     };
-    if let Some(kapi) = file.downcast_ref::<DrmFileDescription>() {
-        let raw = kapi.raw;
+    if let Some(description) = file.downcast_ref::<DrmFileDescription>() {
+        let raw = description.raw;
         if raw.is_null() {
             return ptr::null_mut();
         }
-        // SAFETY: `raw` is verified non-null and points to a live `AnonymousFile` owned by `kapi`.
+        // SAFETY: `raw` is verified non-null and points to a live `AnonymousFile` owned by the descriptor.
         return unsafe { anon_file::get_file_file(raw) };
     }
     if let Some(dma_buf) = file.downcast_ref::<crate::file::dmabuf::DmaBufFile>() {
@@ -217,7 +214,7 @@ impl DrmFileDescription {
         // SAFETY: The wrapper retains the file, its operations and its payload.
         unsafe {
             let file = self.raw.as_ref()?;
-            let poll = file.f_op.as_ref()?.poll.as_ref()?;
+            let poll = file.ops.poll.as_ref()?;
             Some((poll.events)(file))
         }
     }
@@ -298,7 +295,8 @@ impl FileLike for DrmFileDescription {
     }
 
     fn path(&self) -> Cow<'_, str> {
-        "anon_inode:drm-kapi".into()
+        // SAFETY: Only installed descriptions are published in the file table.
+        Cow::Borrowed(unsafe { (*self.raw).ops.path })
     }
 
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
@@ -307,12 +305,7 @@ impl FileLike for DrmFileDescription {
             return Err(StarryError::BadFileDescriptor);
         }
         // SAFETY: `raw` is checked non-null and points to a valid `AnonymousFile`.
-        let fops = unsafe { (*raw).f_op };
-        if fops.is_null() {
-            return Err(StarryError::NotATty);
-        }
-        // SAFETY: `fops` is non-null and points to valid `FileOperations`.
-        let Some(ioctl) = (unsafe { (*fops).unlocked_ioctl }) else {
+        let Some(ioctl) = (unsafe { (*raw).ops.unlocked_ioctl }) else {
             return Err(StarryError::NotATty);
         };
         // SAFETY: Calls the driver's ioctl function with valid parameters.
@@ -420,12 +413,7 @@ impl Pollable for DrmFileDescription {
             return IoEvents::ERR | IoEvents::HUP;
         }
         // SAFETY: `raw` is checked non-null and points to a valid `AnonymousFile`.
-        let fops = unsafe { (*raw).f_op };
-        if fops.is_null() {
-            return IoEvents::IN | IoEvents::OUT;
-        }
-        // SAFETY: The wrapper retains the immutable operations and payload.
-        let Some(poll) = (unsafe { &(*fops).poll }) else {
+        let Some(poll) = (unsafe { (*raw).ops.poll.as_ref() }) else {
             return IoEvents::IN | IoEvents::OUT;
         };
         // SAFETY: The wrapper retains the payload until the final release.

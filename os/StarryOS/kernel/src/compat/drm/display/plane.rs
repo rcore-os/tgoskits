@@ -49,7 +49,7 @@ use crate::compat::drm::{
     },
 };
 
-/// `EACCES` (errno 13; not present in the kapi errno table).
+/// `EACCES` (errno 13).
 const EACCES: i32 = 13;
 use linux_drm_uapi::{
     uapi_drm_consts::{

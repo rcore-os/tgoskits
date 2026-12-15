@@ -27,8 +27,8 @@ use crate::compat::drm::{
         usercopy::{copy_from_user, copy_to_user},
     },
     session::{
-        anon_file::{File, FileOperations, fput_file},
-        descriptor::{anon_inode_getfile, fget, reserve_fd},
+        anon_file::{File, FileOperations, fput_file, new_file},
+        descriptor::{fget, reserve_fd},
     },
     sync::{
         dma_fence::{
@@ -69,6 +69,7 @@ pub struct SyncFile {
 /// File operations shared by every sync_file. Poll and ioctl are dispatched
 /// by this module; `release` runs when the last reference is dropped.
 pub static SYNC_FILE_FOPS: FileOperations = FileOperations {
+    path: "anon_inode:sync_file",
     poll: Some(crate::compat::drm::session::anon_file::PollOps {
         events: sync_file_events,
         readiness: sync_file_poll,
@@ -152,7 +153,7 @@ const _: () = {
 /// `file` must be null or a live file.
 pub unsafe fn is_sync_file_file(file: *const File) -> bool {
     // SAFETY: `file` is live or null, so the null check guards the read.
-    !file.is_null() && ptr::eq(unsafe { (*file).f_op }, ptr::addr_of!(SYNC_FILE_FOPS))
+    !file.is_null() && ptr::eq(unsafe { (*file).ops }, &SYNC_FILE_FOPS)
 }
 
 /// The sync_file stored in a sync_file file's private data.
@@ -181,16 +182,8 @@ unsafe fn allocate_sync_file() -> *mut SyncFile {
     if sync_file.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: `sync_file` is a fresh allocation whose address is handed to the
-    // file as its private data; the static name and ops table outlive it.
-    let file = unsafe {
-        anon_inode_getfile(
-            c"sync_file".as_ptr(),
-            ptr::addr_of!(SYNC_FILE_FOPS).cast(),
-            sync_file.cast(),
-            0,
-        )
-    };
+    // SAFETY: The file owns the new sync payload on success.
+    let file = unsafe { new_file(&SYNC_FILE_FOPS, sync_file.cast(), 0) };
     if is_err(file) {
         // SAFETY: nothing else references the allocation yet.
         unsafe { kfree(sync_file) };

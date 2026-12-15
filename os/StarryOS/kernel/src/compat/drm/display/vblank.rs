@@ -13,7 +13,7 @@
 //! - Module parameters (`vblankoffdelay`, `timestamp_precision_usec`) are
 //!   compiled to their default values (5000 ms, 20 us).
 //! - Debug logging (`drm_dbg_vbl`, `drm_dbg_core`) is dropped; `drm_WARN_ONCE`
-//!   reports through the kapi warning helper without the "once" throttle.
+//!   reports through the DRM warning helper without the "once" throttle.
 
 // The Linux ports state the invariant of each C-ABI call once in the module
 // header, as the GT ports do; per-block SAFETY prose is not repeated.
@@ -66,7 +66,7 @@ const _DRM_VBLANK_TYPES_MASK: u32 = _DRM_VBLANK_ABSOLUTE | _DRM_VBLANK_RELATIVE;
 const _DRM_VBLANK_FLAGS_MASK: u32 =
     _DRM_VBLANK_EVENT | _DRM_VBLANK_SIGNAL | _DRM_VBLANK_SECONDARY | _DRM_VBLANK_NEXTONMISS;
 const _DRM_VBLANK_HIGH_CRTC_SHIFT: u32 = 1;
-/// `EACCES`/`ENOENT`: errno values not all present in the kapi errno table.
+/// `EACCES`/`ENOENT` are Linux error numbers.
 const ENOENT: i32 = 2;
 use linux_drm_uapi::uapi_drm_consts::{
     DRM_CRTC_SEQUENCE_NEXT_ON_MISS, DRM_CRTC_SEQUENCE_RELATIVE, DRM_MODE_FLAG_INTERLACE,

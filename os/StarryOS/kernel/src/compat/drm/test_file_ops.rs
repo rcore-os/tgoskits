@@ -11,25 +11,22 @@ use spin::{Mutex, MutexGuard};
 
 use crate::compat::drm::{
     runtime::config::is_err,
-    session::{
-        anon_file::{File, FileOperations, fput_file, get_file_file, new_file},
-        descriptor::ReservedFd,
-    },
+    session::anon_file::{File, FileOperations, fput_file, get_file_file, new_file},
 };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static FD_TABLE: Mutex<Vec<(c_int, usize)>> = Mutex::new(Vec::new());
 static NEXT_FD: AtomicI32 = AtomicI32::new(10);
-static PLAIN_FILE_OPS: FileOperations = FileOperations::empty();
+static PLAIN_FILE_OPS: FileOperations = FileOperations::new("anon_inode:plain");
 
-struct TestFd(c_int);
+pub(crate) struct PendingFd(c_int);
 
-impl crate::compat::drm::session::descriptor::ReservedFd for TestFd {
-    fn fd(&self) -> c_int {
+impl PendingFd {
+    pub(crate) fn fd(&self) -> c_int {
         self.0
     }
 
-    unsafe fn install(self: alloc::boxed::Box<Self>, file: *mut File) {
+    pub(crate) unsafe fn install(self, file: *mut File) {
         FD_TABLE.lock().push((self.0, file as usize));
     }
 }
@@ -45,10 +42,8 @@ pub(crate) unsafe extern "C" fn fget(fd: c_int) -> *mut File {
     }
 }
 
-pub(crate) fn reserve_fd(_: c_int) -> Result<alloc::boxed::Box<dyn ReservedFd>, c_int> {
-    Ok(alloc::boxed::Box::new(TestFd(
-        NEXT_FD.fetch_add(1, Ordering::SeqCst),
-    )))
+pub(crate) fn reserve_fd(_: c_int) -> Result<PendingFd, c_int> {
+    Ok(PendingFd(NEXT_FD.fetch_add(1, Ordering::Relaxed)))
 }
 
 pub(crate) fn serial() -> MutexGuard<'static, ()> {
@@ -59,14 +54,7 @@ pub(crate) fn install_plain_file() -> c_int {
     let slot = crate::compat::drm::session::descriptor::reserve_fd(0).unwrap();
     let fd = slot.fd();
     // SAFETY: The operations table is static and needs no payload.
-    let file = unsafe {
-        new_file(
-            c"plain-test-file".as_ptr(),
-            ptr::addr_of!(PLAIN_FILE_OPS).cast(),
-            ptr::null_mut(),
-            0,
-        )
-    };
+    let file = unsafe { new_file(&PLAIN_FILE_OPS, ptr::null_mut(), 0) };
     assert!(!file.is_null() && !is_err(file));
     // SAFETY: Transfer the newly allocated file into the reserved slot.
     unsafe { slot.install(file) };

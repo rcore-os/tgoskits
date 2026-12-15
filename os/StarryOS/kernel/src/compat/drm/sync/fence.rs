@@ -17,7 +17,7 @@ use crate::compat::drm::{
         memory::{kfree, kmalloc},
         types::{DmaFence, DmaFenceCb, DmaFenceChain, DmaFenceOps, ListHead},
     },
-    session::descriptor::ReservedFd,
+    session::descriptor::PendingFd,
     sync::{
         dma_fence::{
             dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_get,
@@ -26,8 +26,8 @@ use crate::compat::drm::{
         },
         dma_fence_array::dma_fence_array_create_owned,
         dma_fence_chain::{
-            dma_fence_chain_alloc, dma_fence_chain_find_seqno, dma_fence_chain_init,
-            DMA_FENCE_CHAIN_OPS, dma_fence_chain_walk,
+            DMA_FENCE_CHAIN_OPS, dma_fence_chain_alloc, dma_fence_chain_find_seqno,
+            dma_fence_chain_init, dma_fence_chain_walk,
         },
         sync_file::{sync_file_create, sync_file_get_fence},
     },
@@ -93,7 +93,7 @@ impl FenceRef {
     }
 
     /// Publish a sync file in a slot reserved before driver submission.
-    pub fn install(&self, slot: Box<dyn ReservedFd>) -> Option<c_int> {
+    pub fn install(&self, slot: PendingFd) -> Option<c_int> {
         // SAFETY: The reference pins the fence until the sync file retains it.
         let sync_file = unsafe { sync_file_create(self.0) };
         if sync_file.is_null() {
