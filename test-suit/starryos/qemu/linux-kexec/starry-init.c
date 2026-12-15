@@ -21,6 +21,6 @@ int main(int argc, char **argv)
     puts("STARRY_LINUX_KEXEC_PASSED");
     fflush(stdout);
     reboot(RB_POWER_OFF);
-    perror("Starry poweroff returned");
+    perror("STARRY_LINUX_KEXEC_FAILED: poweroff returned");
     return 1;
 }
