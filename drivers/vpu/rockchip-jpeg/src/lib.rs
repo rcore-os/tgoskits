@@ -410,11 +410,20 @@ mod tests {
     }
 
     #[test]
-    fn soft_reset_succeeds_when_ready_bit_set() {
-        let fake = FakeMmio::new(std::vec![INT_SOFTRESET_RDY]);
-        let mut core = JpuCore::new(fake);
-        let mut clock = ticking_clock();
-        assert_eq!(core.soft_reset(&mut clock, 1000), Ok(()));
+    fn soft_reset_forces_idle_hardware_and_preserves_an_active_command() {
+        for status in [0, INT_DEC_E | INT_IRQ_DIS] {
+            let fake = FakeMmio::new(std::vec![status, INT_SOFTRESET_RDY]);
+            let mut core = JpuCore::new(fake);
+            assert_eq!(core.soft_reset(&mut ticking_clock(), 10), Ok(()));
+            let writes = core.mmio.writes.borrow();
+            if status == 0 {
+                assert_eq!(writes.as_slice(), &[REG_SYS, REG_INT]);
+                assert_eq!(core.mmio.reg(REG_SYS), 1 << 17);
+            } else {
+                assert_eq!(writes.as_slice(), &[REG_INT]);
+            }
+            assert_eq!(core.mmio.reg(REG_INT), status | INT_SOFTRESET);
+        }
     }
 
     #[test]
