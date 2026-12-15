@@ -49,7 +49,7 @@ pub const RGA_PHYSICAL_ADDRESS: u32 = 2;
 
 /// Kernel `rga_img_info_t` (rga.h). arm64/LP64 sizeof == 56 (verified via C probe).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct RgaImgInfo {
     pub yrgb_addr: u64,     // offset 0
     pub uv_addr: u64,       // offset 8
@@ -71,7 +71,7 @@ pub struct RgaImgInfo {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct RectT {
     pub xmin: u16,
     pub xmax: u16,
@@ -80,7 +80,7 @@ pub struct RectT {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct ColorFill {
     pub gr_x_a: i16,
     pub gr_y_a: i16,
@@ -93,14 +93,14 @@ pub struct ColorFill {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct PointT {
     pub x: u16,
     pub y: u16,
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct LineDraw {
     pub start_point: PointT,
     pub end_point: PointT,
@@ -110,7 +110,7 @@ pub struct LineDraw {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct Fading {
     pub b: u8,
     pub g: u8,
@@ -120,7 +120,7 @@ pub struct Fading {
 
 /// Kernel `struct rga_mmu_t` (rga.h). arm64/LP64 sizeof == 24.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct MmuInfo {
     pub mmu_en: u8,
     /// 7 bytes implicit padding to align base_addr at offset 8.
@@ -130,7 +130,7 @@ pub struct MmuInfo {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct CscCoe {
     pub r_v: i16,
     pub g_y: i16,
@@ -139,7 +139,7 @@ pub struct CscCoe {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct FullCsc {
     pub flag: u8,
     pub coe_y: CscCoe,
@@ -148,28 +148,28 @@ pub struct FullCsc {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct CscRange {
     pub max: u16,
     pub min: u16,
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct CscClip {
     pub y: CscRange,
     pub uv: CscRange,
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct MosaicInfo {
     pub enable: u8,
     pub mode: u8,
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct OsdInvertFactor {
     pub alpha_max: u8,
     pub alpha_min: u8,
@@ -180,13 +180,13 @@ pub struct OsdInvertFactor {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct RgaColor {
     pub value: u32,
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct OsdBpp2 {
     pub ac_swap: u8,
     pub endian_swap: u8,
@@ -196,7 +196,7 @@ pub struct OsdBpp2 {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct OsdModeCtrl {
     pub mode: u8,              // offset 0
     pub direction_mode: u8,    // offset 1
@@ -217,7 +217,7 @@ pub struct OsdModeCtrl {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct OsdInfo {
     pub enable: u8,
     pub _pad0: u8,                   // align mode_ctrl to 2
@@ -232,7 +232,7 @@ pub struct OsdInfo {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct PreIntrInfo {
     pub enable: u8,
     pub read_intr_en: u8,
@@ -245,7 +245,7 @@ pub struct PreIntrInfo {
 
 /// Kernel `struct rga_feature` — bitfield u32.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct RgaFeature {
     pub bits: u32,
 }
@@ -291,7 +291,7 @@ impl Default for RgaExternalBuffer {
 /// Kernel `struct rga_buffer_pool` (rga.h). sizeof == 16 on LP64.
 /// Passed as the ioctl argument for IMPORT/RELEASE_BUFFER.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::AnyBitPattern)]
 pub struct RgaBufferPool {
     pub buffers_ptr: u64, // userspace pointer to RgaExternalBuffer array
     pub size: u32,        // number of buffers
@@ -321,7 +321,7 @@ pub struct RgaHwVersions {
 /// RGA_IOC_REQUEST_SUBMIT / RGA_IOC_REQUEST_CONFIG. `task_ptr` points to a `task_num`-long
 /// array of `RgaReq`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::AnyBitPattern)]
 pub struct RgaUserRequest {
     pub task_ptr: u64,
     pub task_num: u32,
@@ -335,8 +335,7 @@ pub struct RgaUserRequest {
 
 impl Default for RgaUserRequest {
     fn default() -> Self {
-        // SAFETY: all-zero is valid for this repr(C) struct (no pointers/invariants).
-        unsafe { core::mem::zeroed() }
+        bytemuck::Zeroable::zeroed()
     }
 }
 
@@ -373,7 +372,7 @@ const _: () = assert!(core::mem::size_of::<RgaBufferPool>() == 16);
 /// Default is implemented manually because several fields are arrays larger than 32 elements
 /// (Rust's Default blanket only covers [T; N] for N ≤ 32).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bytemuck::AnyBitPattern)]
 pub struct RgaReq {
     pub render_mode: u8,
     pub _pad0: [u8; 7],             // align rga_img_info_t to 8
@@ -435,8 +434,7 @@ const _: () = assert!(core::mem::size_of::<RgaReq>() == 504);
 
 impl Default for RgaReq {
     fn default() -> Self {
-        // SAFETY: all-zero is valid for this repr(C) struct (no pointers/invariants).
-        unsafe { core::mem::zeroed() }
+        bytemuck::Zeroable::zeroed()
     }
 }
 

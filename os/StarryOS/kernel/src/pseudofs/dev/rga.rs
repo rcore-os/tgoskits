@@ -26,8 +26,8 @@ use crate::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
         dmabuf::{DmaBufFile, resolve_contiguous_dmabuf},
     },
-    mm::{VmMutPtr, VmPtr},
-    sync::RawSpinLock,
+    mm::{UserConstPtr, UserPtr, VmMutPtr},
+    sync::Mutex,
     task::UserTaskRef,
 };
 
@@ -104,48 +104,43 @@ fn open_rga_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dyn 
     )?)))
 }
 
-/// One open file description of `/dev/rga`. Owns this open's handle and request tables;
-/// shared by `dup`/`fork` via its `Arc` and dropped exactly once at last close, which frees
-/// the tables (and the dma-buf `Arc`s they hold) — the `release()` analogue. No pid/tgid.
-/// Only ever surfaced as `Arc<dyn FileLike>` (see [`open_rga_file`]).
+/// IDs are scoped to an open file description. Never recycle an ID while
+/// another thread may still be copying it to user memory.
+struct IdTable<T> {
+    last: u32,
+    entries: BTreeMap<u32, T>,
+}
+
+impl<T> IdTable<T> {
+    fn new() -> Self {
+        Self {
+            last: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, entry: T) -> StarryResult<u32> {
+        let id = self.last.checked_add(1).ok_or(StarryError::NoMemory)?;
+        self.entries.insert(id, entry);
+        self.last = id;
+        Ok(id)
+    }
+}
+
+/// Duplicated descriptors share these tables until the final close.
 struct RgaFile {
-    /// Backing file: keeps the node alive and serves the trivial `FileLike` methods.
     base: KernelFile,
-    /// Handles assigned by `RGA_IOC_IMPORT_BUFFER`, keyed by handle id (this open's namespace).
-    handle_table: RawSpinLock<BTreeMap<u32, Arc<DmaBufFile>>>,
-    next_handle: RawSpinLock<u32>,
-    /// Requests created by `RGA_IOC_REQUEST_CREATE`, keyed by request id. An entry's presence
-    /// marks the id as live; the `Vec` holds tasks staged via `RGA_IOC_REQUEST_CONFIG`.
-    requests: RawSpinLock<BTreeMap<u32, Vec<librga_abi::RgaReq>>>,
-    next_request_id: RawSpinLock<u32>,
+    handles: Mutex<IdTable<Arc<DmaBufFile>>>,
+    requests: Mutex<IdTable<Vec<librga_abi::RgaReq>>>,
 }
 
 impl RgaFile {
     fn new(base: KernelFile) -> Self {
         Self {
             base,
-            handle_table: RawSpinLock::new(BTreeMap::new()),
-            next_handle: RawSpinLock::new(1),
-            requests: RawSpinLock::new(BTreeMap::new()),
-            next_request_id: RawSpinLock::new(1),
+            handles: Mutex::new(IdTable::new()),
+            requests: Mutex::new(IdTable::new()),
         }
-    }
-
-    /// Allocate a unique non-zero handle for this open and insert the entry in one critical
-    /// section.
-    fn alloc_handle(&self, entry: Arc<DmaBufFile>) -> StarryResult<u32> {
-        let mut table = self.handle_table.lock();
-        let mut next = self.next_handle.lock();
-        for _ in 0..=u32::MAX {
-            let h = *next;
-            *next = h.wrapping_add(1);
-            if h == 0 || table.contains_key(&h) {
-                continue;
-            }
-            table.insert(h, entry);
-            return Ok(h);
-        }
-        Err(StarryError::NoMemory)
     }
 
     /// Resolve a file or imported handle to owned backing for the duration
@@ -153,7 +148,7 @@ impl RgaFile {
     fn resolve_buf(&self, raw: u64, handle_flag: bool) -> StarryResult<Arc<DmaBufFile>> {
         let file = if handle_flag {
             let handle = u32::try_from(raw).map_err(|_| StarryError::BadFileDescriptor)?;
-            self.handle_table.lock().get(&handle).cloned()
+            self.handles.lock().entries.get(&handle).cloned()
         } else {
             let fd = c_int::try_from(raw).map_err(|_| StarryError::BadFileDescriptor)?;
             resolve_contiguous_dmabuf(fd)
@@ -162,13 +157,7 @@ impl RgaFile {
     }
 
     fn handle_blit_sync(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
-        // SAFETY: `arg` is a userspace pointer to a `RgaReq` (#[repr(C)]);
-        // `vm_read_uninit` faults safely on a bad address.
-        let req: librga_abi::RgaReq = unsafe {
-            (arg as *const librga_abi::RgaReq)
-                .vm_read_uninit(current)?
-                .assume_init()
-        };
+        let req = UserConstPtr::<librga_abi::RgaReq>::from(arg).read(current)?;
         self.execute_blit(&req)
     }
 
@@ -236,96 +225,63 @@ impl RgaFile {
             .map_err(blit_error)
     }
 
-    /// Retain imported dma-buf files in this open session's handle table.
-    fn handle_import_buffer(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
-        let pool: librga_abi::RgaBufferPool = unsafe {
-            (arg as *const librga_abi::RgaBufferPool)
-                .vm_read_uninit(current)?
-                .assume_init()
-        };
-
-        if pool.size == 0 || pool.size > RGA_BUFFER_POOL_SIZE_MAX || pool.buffers_ptr == 0 {
+    fn read_pool(
+        current: &UserTaskRef,
+        arg: usize,
+    ) -> StarryResult<(
+        UserPtr<librga_abi::RgaExternalBuffer>,
+        Vec<librga_abi::RgaExternalBuffer>,
+    )> {
+        let pool = UserConstPtr::<librga_abi::RgaBufferPool>::from(arg).read(current)?;
+        if !(1..=RGA_BUFFER_POOL_SIZE_MAX).contains(&pool.size) || pool.buffers_ptr == 0 {
             return Err(StarryError::InvalidInput);
         }
+        let addr = usize::try_from(pool.buffers_ptr).map_err(|_| StarryError::InvalidInput)?;
+        let buffers = UserConstPtr::from(addr).read_slice(current, pool.size as usize)?;
+        Ok((UserPtr::from(addr), buffers))
+    }
 
-        let elem_size = core::mem::size_of::<librga_abi::RgaExternalBuffer>(); // 288
-        let base = pool.buffers_ptr as usize;
-
-        // For each element: insert the handle, then write it back to userspace and roll the
-        // insertion back if that write faults, so a bad user pointer can't strand an unreachable
-        // handle in the table for the fd's lifetime.
-        for i in 0..pool.size as usize {
-            let ptr = base + i * elem_size;
-            let mut ext: librga_abi::RgaExternalBuffer = unsafe {
-                (ptr as *const librga_abi::RgaExternalBuffer)
-                    .vm_read_uninit(current)?
-                    .assume_init()
-            };
-
-            let entry = match ext.r#type {
-                librga_abi::RGA_DMA_BUFFER => {
-                    let fd =
-                        c_int::try_from(ext.memory).map_err(|_| StarryError::BadFileDescriptor)?;
-                    resolve_contiguous_dmabuf(fd).ok_or(StarryError::BadFileDescriptor)?
-                }
-                // CAP_SYS_RAWIO does not establish an allocation owner,
-                // bounds, or a lifetime for a raw address.
-                librga_abi::RGA_PHYSICAL_ADDRESS => {
-                    return Err(StarryError::OperationNotPermitted);
-                }
+    fn handle_import_buffer(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
+        let (dst, mut buffers) = Self::read_pool(current, arg)?;
+        let mut files = Vec::new();
+        files
+            .try_reserve_exact(buffers.len())
+            .map_err(|_| StarryError::NoMemory)?;
+        for entry in &buffers {
+            match entry.r#type {
+                librga_abi::RGA_DMA_BUFFER => files.push(self.resolve_buf(entry.memory, false)?),
+                // Raw addresses carry neither an owner nor allocation bounds.
+                librga_abi::RGA_PHYSICAL_ADDRESS => return Err(StarryError::OperationNotPermitted),
                 _ => return Err(StarryError::Unsupported),
-            };
-
-            let handle = self.alloc_handle(entry)?;
-            ext.handle = handle;
-
-            // Write-back must succeed for userspace to learn (and later release) the handle. A
-            // fault here returns EFAULT and the process keeps running, so a stranded entry would
-            // leak for the fd's lifetime — roll the just-inserted handle back before propagating.
-            let res = (ptr as *mut librga_abi::RgaExternalBuffer).vm_write(current, ext);
-            if res.is_err() {
-                self.handle_table.lock().remove(&handle);
             }
-            res?;
+        }
+
+        {
+            let mut table = self.handles.lock();
+            table
+                .last
+                .checked_add(buffers.len() as u32)
+                .ok_or(StarryError::NoMemory)?;
+            for (entry, file) in buffers.iter_mut().zip(files) {
+                entry.handle = table.insert(file)?;
+            }
+        }
+        // No user copy or last buffer release runs under the session lock.
+        if let Err(error) = dst.write_slice(current, &buffers) {
+            for entry in buffers {
+                let removed = self.handles.lock().entries.remove(&entry.handle);
+                drop(removed);
+            }
+            return Err(error);
         }
         Ok(0)
     }
 
-    /// Handle `RGA_IOC_RELEASE_BUFFER`: remove handles from the table, freeing the backing
-    /// dma-buf references. An unknown handle fails with `ENOENT` (matching the Linux driver's
-    /// `rga_mm_release_buffer`).
     fn handle_release_buffer(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
-        let pool: librga_abi::RgaBufferPool = unsafe {
-            (arg as *const librga_abi::RgaBufferPool)
-                .vm_read_uninit(current)?
-                .assume_init()
-        };
-
-        if pool.size == 0 || pool.size > RGA_BUFFER_POOL_SIZE_MAX || pool.buffers_ptr == 0 {
-            return Err(StarryError::InvalidInput);
-        }
-
-        let elem_size = core::mem::size_of::<librga_abi::RgaExternalBuffer>();
-        let base = pool.buffers_ptr as usize;
-        let mut handles = Vec::new();
-        handles
-            .try_reserve(pool.size as usize)
-            .map_err(|_| StarryError::NoMemory)?;
-        for i in 0..pool.size as usize {
-            let ptr = base + i * elem_size;
-            let ext: librga_abi::RgaExternalBuffer = unsafe {
-                (ptr as *const librga_abi::RgaExternalBuffer)
-                    .vm_read_uninit(current)?
-                    .assume_init()
-            };
-            handles.push(ext.handle);
-        }
-
-        let mut table = self.handle_table.lock();
-        for handle in handles {
-            if table.remove(&handle).is_none() {
-                return Err(StarryError::NotFound);
-            }
+        let (_, buffers) = Self::read_pool(current, arg)?;
+        for entry in buffers {
+            let removed = self.handles.lock().entries.remove(&entry.handle);
+            removed.ok_or(StarryError::NotFound)?;
         }
         Ok(0)
     }
@@ -369,26 +325,11 @@ impl RgaFile {
     /// `RGA_IOC_REQUEST_CREATE` — allocate a request id (written back to userspace). The
     /// created id must exist for CONFIG/SUBMIT/CANCEL to accept it.
     fn handle_request_create(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
-        let mut next = self.next_request_id.lock();
-        let mut requests = self.requests.lock();
-        // Pick a non-zero id not already live for this open.
-        let id = loop {
-            let id = *next;
-            *next = id.wrapping_add(1);
-            if id != 0 && !requests.contains_key(&id) {
-                break id;
-            }
-        };
-        requests.insert(id, Vec::new());
-        drop(requests);
-        drop(next);
-        // Roll the inserted id back if the write-back faults: a bad user pointer returns EFAULT
-        // (the process keeps running) and must not strand a request the user never learns the id of.
-        let res = (arg as *mut u32).vm_write(current, id);
-        if res.is_err() {
-            self.requests.lock().remove(&id);
+        let id = self.requests.lock().insert(Vec::new())?;
+        if let Err(error) = UserPtr::from(arg).write(current, id) {
+            self.requests.lock().entries.remove(&id);
+            return Err(error);
         }
-        res?;
         Ok(0)
     }
 
@@ -400,33 +341,19 @@ impl RgaFile {
         if req.task_num == 0 || req.task_num > RGA_TASK_NUM_MAX || req.task_ptr == 0 {
             return Err(StarryError::InvalidInput);
         }
-        let elem = core::mem::size_of::<librga_abi::RgaReq>();
-        let base = req.task_ptr as usize;
-        let mut tasks = Vec::with_capacity(req.task_num as usize);
-        for i in 0..req.task_num as usize {
-            let p = base + i * elem;
-            let t: librga_abi::RgaReq = unsafe {
-                (p as *const librga_abi::RgaReq)
-                    .vm_read_uninit(current)?
-                    .assume_init()
-            };
-            tasks.push(t);
-        }
-        Ok(tasks)
+        let addr = usize::try_from(req.task_ptr).map_err(|_| StarryError::InvalidInput)?;
+        UserConstPtr::from(addr).read_slice(current, req.task_num as usize)
     }
 
     /// `RGA_IOC_REQUEST_CONFIG` — stage a created request's tasks without running them.
     /// The request id must already exist (Linux returns `-EINVAL` otherwise).
     fn handle_request_config(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
-        let ureq: librga_abi::RgaUserRequest = unsafe {
-            (arg as *const librga_abi::RgaUserRequest)
-                .vm_read_uninit(current)?
-                .assume_init()
-        };
+        let ureq = UserConstPtr::<librga_abi::RgaUserRequest>::from(arg).read(current)?;
         let tasks = Self::read_request_tasks(current, &ureq)?;
         let mut requests = self.requests.lock();
         // The id must have been created via REQUEST_CREATE.
         let slot = requests
+            .entries
             .get_mut(&ureq.id)
             .ok_or(StarryError::InvalidInput)?;
         *slot = tasks;
@@ -437,11 +364,7 @@ impl RgaFile {
     /// staged via CONFIG) and block until each completes. We are always synchronous; async and
     /// fence modes are not implemented and are rejected explicitly.
     fn handle_request_submit(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
-        let ureq: librga_abi::RgaUserRequest = unsafe {
-            (arg as *const librga_abi::RgaUserRequest)
-                .vm_read_uninit(current)?
-                .assume_init()
-        };
+        let ureq = UserConstPtr::<librga_abi::RgaUserRequest>::from(arg).read(current)?;
         // Only synchronous submission is implemented. `sync_mode == RGA_BLIT_ASYNC` is the
         // unambiguous async request (it is what carries the acquire/release fences); reject it
         // explicitly rather than silently running it synchronously. The fence fd fields are not
@@ -463,6 +386,7 @@ impl RgaFile {
         let staged = self
             .requests
             .lock()
+            .entries
             .remove(&ureq.id)
             .ok_or(StarryError::InvalidInput)?;
         // Inline tasks (common im2d single-blit) take precedence over a prior CONFIG's tasks.
@@ -476,8 +400,8 @@ impl RgaFile {
     /// `RGA_IOC_REQUEST_CANCEL` — drop a created request. Cancelling an id that does not exist
     /// fails with `-EINVAL` (matching Linux), rather than silently succeeding.
     fn handle_request_cancel(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
-        let id: u32 = unsafe { (arg as *const u32).vm_read_uninit(current)?.assume_init() };
-        if self.requests.lock().remove(&id).is_none() {
+        let id = UserConstPtr::<u32>::from(arg).read(current)?;
+        if self.requests.lock().entries.remove(&id).is_none() {
             return Err(StarryError::InvalidInput);
         }
         Ok(0)
