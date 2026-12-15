@@ -413,8 +413,8 @@ fn should_skip_passthrough_node(
 ) -> bool {
     is_memory_like_compatible(node)
         && node_regs(fdt, node_id).iter().any(|reg| {
-            let start = reg.address as u64;
-            let size = reg.size.unwrap_or(0) as u64;
+            let start = reg.address;
+            let size = reg.size.unwrap_or(0);
             size != 0
                 && config
                     .kernel

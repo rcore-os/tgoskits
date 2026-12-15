@@ -9,20 +9,14 @@ use super::device::node_enabled;
 use crate::{AxVmResult, VMMemoryRegion, ax_err_type};
 
 pub(super) fn validate_configured(fdt: &Fdt, config: &GuestConfig) -> AxVmResult {
-    let mut regions = Vec::new();
-    for region in &config.kernel.memory_regions {
-        let range = region.fixed_range();
-        if let Some((base, end)) = range {
-            regions.push(checked_range(base, end - base)?);
-        }
-    }
     // Identity allocations acquire their GPA from the allocator. Only the
     // runtime check can decide coverage, but malformed reservations fail now.
-    let deferred = config
-        .kernel
-        .memory_regions
+    let requests = &config.kernel.memory_regions;
+    let regions: Vec<_> = requests
         .iter()
-        .any(|region| region.fixed_gpa().is_none());
+        .filter_map(|request| request.fixed_range())
+        .collect();
+    let deferred = regions.len() != requests.len();
     validate(fdt, &regions, deferred)
 }
 

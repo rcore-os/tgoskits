@@ -29,8 +29,7 @@ kernel_path = "/path/to/zephyr.bin"
 dtb_load_addr = 0x6000_0000
 
 memory_regions = [
-    { gpa = 0x4000_0000, size = 0x2000_0000, physical_range = [0x4000_0000, 0x6000_0000] },
-    { gpa = 0x6000_0000, size = 0x1000_0000, physical_range = [0x6000_0000, 0x7000_0000] },
+    { gpa = 0x4000_0000, size = 0x3000_0000, physical_range = [0x4000_0000, 0x7000_0000] },
 ]
 
 #

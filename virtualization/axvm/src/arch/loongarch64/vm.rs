@@ -41,7 +41,7 @@ impl LoongArch64Arch {
     ) -> AxVmResult<AxVMResources> {
         // Firmware flash sizing and ACPI passthrough occupancy need a
         // configured GPA, so reject an identity placement before the plan.
-        crate::vm::memory::validate_named_ram_support(config.memory_regions(), false, "LoongArch")?;
+        crate::vm::memory::require_fixed_ram(config.memory_regions(), "LoongArch")?;
         super::boot::probe::apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
         let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();

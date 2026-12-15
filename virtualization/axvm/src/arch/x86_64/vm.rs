@@ -34,7 +34,7 @@ impl X86_64Arch {
     ) -> AxVmResult<AxVMResources> {
         // Reject a placement this target cannot describe before the device plan
         // or any firmware artifact embeds a different memory picture.
-        crate::vm::memory::validate_named_ram_support(config.memory_regions(), false, "x86_64")?;
+        crate::vm::memory::require_fixed_ram(config.memory_regions(), "x86_64")?;
         #[cfg(feature = "host-fs")]
         apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;

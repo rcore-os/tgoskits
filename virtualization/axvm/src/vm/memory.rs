@@ -46,16 +46,12 @@ impl PreparedMemoryLayout {
 /// firmware, the device plan and the committed stage-two mappings describing
 /// different memory. The configuration is rejected instead.
 #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
-pub(crate) fn validate_named_ram_support(
+pub(crate) fn require_fixed_ram(
     regions: &[GuestRamRequest],
-    allow_identity: bool,
     target: &'static str,
 ) -> AxVmResult<()> {
     use axvm_types::GuestPlacement;
 
-    if allow_identity {
-        return Ok(());
-    }
     for region in regions {
         if region.placement() == GuestPlacement::Identity {
             return Err(ax_err_type!(
@@ -92,17 +88,12 @@ mod tests {
         use axvm_types::GuestPlacement;
 
         let fixed = request_with(GuestPlacement::Fixed(GuestPhysAddr::from(0x4000_0000)));
-        assert!(validate_named_ram_support(&[fixed], false, "test-target").is_ok());
+        assert!(require_fixed_ram(&[fixed], "test-target").is_ok());
 
         let identity = request_with(GuestPlacement::Identity);
         assert!(
-            validate_named_ram_support(std::slice::from_ref(&identity), false, "test-target")
-                .is_err(),
+            require_fixed_ram(std::slice::from_ref(&identity), "test-target").is_err(),
             "a target without identity support must reject the named identity placement"
-        );
-        assert!(
-            validate_named_ram_support(&[identity], true, "test-target").is_ok(),
-            "a target with identity support accepts it"
         );
     }
 }
