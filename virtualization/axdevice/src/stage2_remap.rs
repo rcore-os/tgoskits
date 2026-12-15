@@ -32,7 +32,7 @@ impl DirectMapping {
     /// # Errors
     ///
     /// Returns `DeviceError::InvalidInput` when `gpa_base`, `hpa_base` or
-    /// `size` is not 4 KiB aligned, or `size` is zero.
+    /// `size` is not 4 KiB aligned, the extent wraps, or `size` is zero.
     pub fn new(
         gpa_base: u64,
         hpa_base: u64,
@@ -47,6 +47,11 @@ impl DirectMapping {
         };
         if size == 0 {
             return Err(reject("mapping size is zero".into()));
+        }
+        if gpa_base.checked_add(size).is_none() || hpa_base.checked_add(size).is_none() {
+            return Err(reject(
+                "direct mapping end exceeds the address space".into(),
+            ));
         }
         if !gpa_base.is_multiple_of(PAGE)
             || !hpa_base.is_multiple_of(PAGE)

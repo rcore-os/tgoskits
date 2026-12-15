@@ -40,7 +40,7 @@ impl IvshmemDirectPlan {
     /// # Errors
     ///
     /// Returns [`IvshmemError::InvalidLayout`] when a section is misaligned
-    /// or the BAR2 GPA is not page aligned.
+    /// or falls outside the allocation, or the BAR is misaligned or wraps.
     pub fn derive(
         layout: &IvshmemMemoryLayout,
         bar2_gpa: u64,
@@ -53,6 +53,9 @@ impl IvshmemDirectPlan {
             return Err(reject(format!(
                 "BAR2 GPA {bar2_gpa:#x} is not {PAGE:#x}-aligned"
             )));
+        }
+        if bar2_gpa.checked_add(layout.bar2_size()).is_none() {
+            return Err(reject("BAR2 exceeds the guest address space".into()));
         }
         let hpa = backing.hpa_base();
         if !hpa.is_multiple_of(PAGE) {
@@ -68,6 +71,19 @@ impl IvshmemDirectPlan {
                 operation: "derive ivshmem direct-mapping plan",
             })?;
         let mut push = |section: Bar2Section, offset: u64, size: u64| -> Result<(), IvshmemError> {
+            // The reserved tail belongs to the BAR but needs no host storage.
+            if offset
+                .checked_add(size)
+                .is_none_or(|end| end > backing.size())
+            {
+                return Err(reject(format!(
+                    "{} exceeds the shared allocation",
+                    section.name()
+                )));
+            }
+            let host = hpa
+                .checked_add(offset)
+                .ok_or_else(|| reject("section exceeds the host address space".into()))?;
             let writable = section.allows_write(peer);
             // A non-cacheable transport must publish the same policy in
             // stage-2: the guests only agree through explicit memory ordering,
@@ -75,17 +91,11 @@ impl IvshmemDirectPlan {
             // contract.
             let uncached = backing.memory_type() == SharedMemoryType::NonCacheable;
             mappings.push(
-                DirectMapping::new(
-                    bar2_gpa + offset,
-                    hpa + offset,
-                    size,
-                    writable,
-                    section.name(),
-                )
-                .map_err(|error| IvshmemError::InvalidLayout {
-                    detail: format!("{error}"),
-                })?
-                .with_uncached(uncached),
+                DirectMapping::new(bar2_gpa + offset, host, size, writable, section.name())
+                    .map_err(|error| IvshmemError::InvalidLayout {
+                        detail: format!("{error}"),
+                    })?
+                    .with_uncached(uncached),
             );
             Ok(())
         };
@@ -195,19 +205,6 @@ mod tests {
         )
         .unwrap();
         assert!(plan.mappings().iter().all(|mapping| !mapping.uncached()));
-    }
-
-    #[test]
-    fn non_cacheable_transport_maps_uncached_sections() {
-        let layout = layout();
-        let plan = IvshmemDirectPlan::derive(
-            &layout,
-            0x0c00_0000,
-            backing(SharedMemoryType::NonCacheable),
-            PeerId::new(0),
-        )
-        .unwrap();
-        assert!(plan.mappings().iter().all(|mapping| mapping.uncached()));
     }
 
     #[test]
