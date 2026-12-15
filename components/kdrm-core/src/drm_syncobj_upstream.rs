@@ -926,30 +926,26 @@ pub fn wait_syncobjs(
     entries
         .try_reserve_exact(objects.len())
         .map_err(|_| -ENOMEM)?;
-    for (object, &point) in objects.iter().zip(points) {
-        entries.push(WaitEntry {
-            point: WaitPoint::new(object, point, relaxed)?,
-            callback: None,
-            done: false,
-        });
+    // New subscriptions go to the front. Drop them in reverse registration
+    // order so cancelling repeated waits on one object takes linear time.
+    for (object, &point) in objects.iter().zip(points).rev() {
+        entries.push(WaitEntry::Point(WaitPoint::new(object, point, relaxed)?));
     }
     let deadline =
         (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE != 0).then_some(deadline_nsec as i64);
     loop {
-        let mut first = None;
         let mut all = true;
-        for (index, entry) in entries.iter_mut().enumerate() {
-            if entry.done || entry.check(wait_available, deadline)? {
-                entry.done = true;
-                first.get_or_insert(index as u32);
+        for (index, entry) in entries.iter_mut().rev().enumerate() {
+            if entry.check(wait_available, deadline)? {
+                if !wait_all {
+                    return Ok(index as u32);
+                }
             } else {
                 all = false;
             }
         }
-        if let Some(index) = first
-            && (!wait_all || all)
-        {
-            return Ok(index);
+        if all {
+            return Ok(0);
         }
         let remaining = timeout_nsec.saturating_sub(drm_kapi::primitives::ktime_get());
         if remaining <= 0 {
@@ -966,40 +962,50 @@ pub fn wait_syncobjs(
     }
 }
 
-struct WaitEntry<'a> {
-    point: WaitPoint<'a>,
-    callback: Option<FenceCallbackRegistration>,
-    done: bool,
+enum WaitEntry<'a> {
+    Point(WaitPoint<'a>),
+    Completion(FenceCallbackRegistration),
+    Ready,
 }
 
 impl WaitEntry<'_> {
     fn check(&mut self, available: bool, deadline: Option<i64>) -> Result<bool, i32> {
-        let Some(point) = self.point.get() else {
-            return Ok(false);
-        };
-        let SubmittedPoint::Fence(fence) = point else {
-            return Ok(true);
-        };
-        // SAFETY: The bound point owns the fence through registration.
-        if available || unsafe { dma_fence_is_signaled(fence.0) } {
-            self.callback = None;
-            return Ok(true);
-        }
-        if self.callback.is_none() {
-            if let Some(deadline) = deadline {
-                // SAFETY: The point keeps the fence alive.
-                unsafe { dma_fence_set_deadline(fence.0, deadline) };
+        match self {
+            Self::Ready => return Ok(true),
+            Self::Completion(callback) => {
+                if !callback.waiter.woken.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
             }
-            self.callback = FenceCallbackRegistration::new(fence)?;
+            Self::Point(entry) => {
+                let Some(point) = entry.get() else {
+                    return Ok(false);
+                };
+                if let SubmittedPoint::Fence(fence) = point
+                    && !available
+                    // SAFETY: The bound point owns the fence through registration.
+                    && !unsafe { dma_fence_is_signaled(fence.0) }
+                {
+                    if let Some(deadline) = deadline {
+                        // SAFETY: The point keeps the fence alive.
+                        unsafe { dma_fence_set_deadline(fence.0, deadline) };
+                    }
+                    if let Some(callback) = FenceCallbackRegistration::new(fence)? {
+                        *self = Self::Completion(callback);
+                        return Ok(false);
+                    }
+                }
+            }
         }
-        Ok(self.callback.is_none())
+        *self = Self::Ready;
+        Ok(true)
     }
 
     fn changed(&self) -> bool {
-        if let Some(callback) = &self.callback {
-            callback.waiter.woken.load(Ordering::Acquire)
-        } else {
-            !self.done && self.point.get().is_some()
+        match self {
+            Self::Point(entry) => entry.get().is_some(),
+            Self::Completion(callback) => callback.waiter.woken.load(Ordering::Acquire),
+            Self::Ready => false,
         }
     }
 }
