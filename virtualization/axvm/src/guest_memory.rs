@@ -350,7 +350,7 @@ fn spans_overlap(left: &core::ops::Range<usize>, right: &core::ops::Range<usize>
 #[derive(Clone)]
 pub(crate) struct CommittedRam {
     revision: MemoryRevision,
-    grants: Vec<OwnedRamGrant>,
+    grants: Arc<[OwnedRamGrant]>,
 }
 
 impl CommittedRam {
@@ -393,7 +393,10 @@ impl CommittedRam {
                 ));
             }
         }
-        Ok(Self { revision, grants })
+        Ok(Self {
+            revision,
+            grants: grants.into(),
+        })
     }
 
     /// Returns the revision these grants describe.
@@ -415,6 +418,15 @@ impl CommittedRam {
             .collect()
     }
 
+    /// A BAR-only change advances the translation revision while retaining
+    /// exactly the same verified RAM grants.
+    pub(crate) fn with_revision(&self, revision: MemoryRevision) -> Self {
+        Self {
+            revision,
+            grants: self.grants.clone(),
+        }
+    }
+
     /// Applies one update and returns the exact snapshot it produces.
     ///
     /// # Errors
@@ -423,7 +435,7 @@ impl CommittedRam {
     /// committed guest or host range, or when a removal is not fully covered by
     /// committed grants. The caller keeps its previous snapshot in every case.
     pub(crate) fn commit(&self, update: &MemoryUpdate, next: MemoryRevision) -> AxVmResult<Self> {
-        let mut grants = self.grants.clone();
+        let mut grants = self.grants.to_vec();
         match update {
             MemoryUpdate::Map(lease) => {
                 let grant = OwnedRamGrant::from_lease(lease.clone())?;
@@ -495,7 +507,7 @@ impl CommittedRam {
         }
         Ok(Self {
             revision: next,
-            grants,
+            grants: grants.into(),
         })
     }
 }

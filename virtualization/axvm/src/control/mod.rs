@@ -13,7 +13,7 @@ use crate::{
     arch::current::CurrentArch,
     architecture::ArchOps,
     boot::{BootImageProvider, PreparedGuestBoot},
-    guest_memory::{CommittedRam, DecodeMemory, MemoryRevision},
+    guest_memory::{CommittedRam, DecodeMemory},
     identity::VcpuInstance,
     manager::{Command, ControlExit, ControlMessage, ControlShared, VmCreatePlan, VmHandle},
     operation::OperationCompletion,
@@ -64,8 +64,7 @@ struct RunState {
     services: Arc<RunServices>,
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
     admission: Arc<AtomicBool>,
-    revision: MemoryRevision,
-    /// Owned-RAM snapshot of this run, absent while any lease is not owned RAM.
+    /// Sole source of RAM grants and the published translation revision.
     committed: CommittedRam,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
@@ -338,14 +337,14 @@ impl Owner {
             Command::UpdateOwnedRam { update, completion } => {
                 let expected = update.expected();
                 match self.run.as_ref() {
-                    Some(run) if run.id == expected.run && run.revision == expected => {
+                    Some(run) if run.id == expected.run && run.committed.revision() == expected => {
                         completion.accept();
                         let result = self.update_owned_ram(operation, update);
                         self.finish(result, completion);
                     }
                     Some(run) => completion.reject(AxVmError::StaleRevision {
                         expected,
-                        current: run.revision,
+                        current: run.committed.revision(),
                     }),
                     None => completion.reject(AxVmError::StaleRun {
                         expected: expected.run,

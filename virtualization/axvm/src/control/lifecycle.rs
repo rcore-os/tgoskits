@@ -79,7 +79,6 @@ impl Owner {
             services,
             architecture,
             admission: Arc::new(AtomicBool::new(false)),
-            revision,
             committed,
             decode: Arc::new(DecodeMemory::new(self.vm.resources.boot_leases.clone())),
             participants: BTreeMap::new(),

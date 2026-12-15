@@ -67,7 +67,7 @@ impl Owner {
         }
         let entry = ExecutionEntry::<CurrentArch> {
             root: self.vm.resources.nested_paging,
-            revision: run.revision,
+            revision: run.committed.revision(),
             decode: run.decode.clone(),
             architecture: run.architecture.clone(),
             signals: run.signals.clone(),

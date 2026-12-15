@@ -11,8 +11,8 @@ use crate::{
     arch::current::{ArchNestedPageTable, CurrentArch},
     architecture::ArchOps,
     guest_memory::{
-        CommittedRam, DecodeMemory, GuestRange, MappingLease, MemoryRevision, MemoryUpdate,
-        OwnedRamGrant, OwnedRamUpdate,
+        CommittedRam, DecodeMemory, GuestRange, MemoryRevision, MemoryUpdate, OwnedRamGrant,
+        OwnedRamUpdate,
     },
     runtime::vcpus::VcpuCommand,
     vm::stage2::{AxStage2Remap, FrozenBars},
@@ -22,9 +22,7 @@ use crate::{
 /// remains attached to the run, preserving its root and all new backing leases.
 pub(super) struct PreparedMemoryUpdate {
     space: AddrSpace<ArchNestedPageTable>,
-    leases: Vec<MappingLease>,
     decode: Arc<DecodeMemory>,
-    revision: MemoryRevision,
     root: NestedPagingConfig,
     owner: CommittedRam,
     // A partially installed root can outlive the update gate after failure.
@@ -50,28 +48,20 @@ impl Owner {
         }
         // Replay guard: the request must describe the run's published revision.
         // A rejected request never reaches the translation table.
-        if run.revision != expected {
-            return Err(AxVmError::StaleRevision {
-                expected,
-                current: run.revision,
-            });
+        let committed = &run.committed;
+        let current = committed.revision();
+        if current != expected {
+            return Err(AxVmError::StaleRevision { expected, current });
         }
         let revision = MemoryRevision {
             run: run.id,
-            sequence: run.revision.sequence.checked_add(1).ok_or_else(|| {
+            sequence: current.sequence.checked_add(1).ok_or_else(|| {
                 AxVmError::resource_unavailable("memory revision", "revision generation exhausted")
             })?,
         };
-        let committed = &run.committed;
-        if committed.revision() != run.revision {
-            return Err(AxVmError::StaleRevision {
-                expected: committed.revision(),
-                current: run.revision,
-            });
-        }
         let owner = match update {
             Some(update) => committed.commit(update, revision)?,
-            None => CommittedRam::from_leases(revision, &committed.leases())?,
+            None => committed.with_revision(revision),
         };
         let resources = &self.vm.resources;
         let mut devices = Vec::new();
@@ -116,12 +106,9 @@ impl Owner {
             root_paddr: space.page_table_root(),
             ..old
         };
-        let leases = owner.leases();
         Ok(PreparedMemoryUpdate {
             space,
-            decode: Arc::new(DecodeMemory::new(leases.clone())),
-            leases,
-            revision,
+            decode: Arc::new(DecodeMemory::new(owner.leases())),
             root,
             owner,
             _bars: bars.candidate.values().cloned().collect(),
@@ -195,7 +182,7 @@ impl Owner {
                 // address. The live root and RAM revision remain valid.
                 return bars.publish();
             }
-            let prepared = self.prepare_memory_update(None, run.revision, &bars)?;
+            let prepared = self.prepare_memory_update(None, run.committed.revision(), &bars)?;
             self.install_memory_update(operation, prepared, bars)?;
             Ok(())
         })();
@@ -316,7 +303,7 @@ impl Owner {
                 participant.port.send(VcpuCommand::InstallRoot {
                     operation,
                     root: prepared.root,
-                    revision: prepared.revision,
+                    revision: prepared.owner.revision(),
                     decode: prepared.decode.clone(),
                 })?;
             }
@@ -330,7 +317,7 @@ impl Owner {
                 .expect("translation installation confirmed");
             run.services
                 .memory()
-                .publish(prepared.revision, prepared.leases.clone())?;
+                .publish(prepared.owner.revision(), prepared.owner.leases())?;
             let prepared = run
                 .pending_memory
                 .take()
@@ -340,16 +327,15 @@ impl Owner {
                 std::mem::replace(&mut *address_space, prepared.space)
             };
             self.vm.resources.nested_paging = prepared.root;
-            run.revision = prepared.revision;
             let old_owner = std::mem::replace(&mut run.committed, prepared.owner);
             let old_decode = std::mem::replace(&mut run.decode, prepared.decode);
             // All owners use the new root and every enabled host CPU retired its
             // old translations. The old decode views retired with owner acks.
             drop((old_space, old_owner, old_decode));
             if !stopping {
-                run.services.memory().reopen(run.revision)?;
+                run.services.memory().reopen(run.committed.revision())?;
             }
-            Ok(run.revision)
+            Ok(run.committed.revision())
         })();
         drop(bars);
         match result {
