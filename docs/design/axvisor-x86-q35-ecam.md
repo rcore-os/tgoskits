@@ -32,9 +32,9 @@ flowchart LR
 
 ## 3. 地址布局与配置寄存器
 
-Q35 ECAM 固定为 `0xb000_0000..0xc000_0000`，PCI BAR aperture 仍为 `0xc000_0000..0xd000_0000`。256 MiB ECAM 包含 256 个 1 MiB bus window；x86 自动 MMIO 池在 ECAM 基址处结束，因而自动分配不能落入 ECAM。若 ECAM 与 guest RAM 或其他已分配 MMIO 冲突，VM 规划阶段失败，不允许静默重叠。
+Q35 ECAM 固定为 `0xe000_0000..0xf000_0000`，PCI BAR aperture 仍为 `0xc000_0000..0xd000_0000`。256 MiB ECAM 包含 256 个 1 MiB bus window；x86 自动 MMIO 池在 PCI BAR 窗口起点结束，避免与两个固定窗口重叠。[OVMF 的 X64 配置](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) 使用 `PcdPciExpressBaseAddress = 0xe0000000`，固件在操作系统读取 MCFG 之前就会访问该地址。所有启动方式共用同一个虚拟根桥和配置空间。若 ECAM 与 guest RAM 或其他已分配 MMIO 冲突，VM 规划阶段失败，不允许静默重叠。
 
-PCI host 的 PCIEXBAR 位于 config offset `0x60..0x67`。该设备图始终映射固定 ECAM，因而根桥只读回 `0x0000_0000_b000_0001`；写入不改变映射。QEMU 9.2 的 `MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT` 是 `0xb0000000`，其 enable 位清零，QEMU 通过该位控制映射。本模拟器采用固定、始终启用的策略，故该寄存器读回与 QEMU reset readback 有意不同；迁移到动态 PCIEXBAR 前必须同时设计运行时 MMIO 重定位、资源冲突处理和 firmware table 更新。
+PCI host 的 PCIEXBAR 位于 config offset `0x60..0x67`。该设备图始终映射固定 ECAM，因而根桥只读回 `0x0000_0000_e000_0001`；写入不改变映射。QEMU 9.2 的 `MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT` 是 `0xb0000000`，其 enable 位清零，QEMU 通过该位控制映射。本模拟器采用固定、始终启用的策略，故该寄存器读回与 QEMU reset readback 有意不同；迁移到动态 PCIEXBAR 前必须同时设计运行时 MMIO 重定位、资源冲突处理和 firmware table 更新。
 
 ## 4. 固件描述与启动方式
 
@@ -52,7 +52,7 @@ DSDT 的 `PCI0._CRS` 描述 bus range、CF8/CFC 和 PCI forwarding windows，但
 
 ## 6. 验证与审查门槛
 
-`axdevice` 的 root 与 frontend 单元测试覆盖 offset `0x100`、可写的扩展配置字节 `0x104`、镜像末尾 `0xffc` 和 function 边界 `0x1000`，并确认写掩码与 absent BDF 语义保持一致；capability 测试继续验证传统 capability 不越过 `0xff`。`pci_config` provider 单元测试验证 fixed resource、PCIEXBAR 只读语义以及 runtime 实际 ECAM 读写；ACPI 单元测试验证直接镜像 XSDT/MCFG 指针、geometry 与 checksum，fw_cfg 测试验证 loader pointer/checksum 命令和 MCFG 内容。Axbuild BusyBox 的 PCI 枚举检查要求 MCFG 可读、`/proc/iomem` 包含 `b0000000-bfffffff : PCI ECAM 0000 [bus 00-ff]`，并通过 `/sys/bus/pci/devices/0000:00:00.0/config` 读取 offset `0x100` 的零值，以证明来宾访问没有在传统空间边界被截断。既有 `pci-enumeration-vmx` CI 继续证明客户机端到端枚举和扩展空间读取。
+`axdevice` 的 root 与 frontend 单元测试覆盖 offset `0x100`、可写的扩展配置字节 `0x104`、镜像末尾 `0xffc` 和 function 边界 `0x1000`，并确认写掩码与 absent BDF 语义保持一致；capability 测试继续验证传统 capability 不越过 `0xff`。`pci_config` provider 单元测试验证 fixed resource、PCIEXBAR 只读语义以及 runtime 实际 ECAM 读写；ACPI 单元测试验证直接镜像 XSDT/MCFG 指针、geometry 与 checksum，fw_cfg 测试验证 loader pointer/checksum 命令和 MCFG 内容。Axbuild BusyBox 的 PCI 枚举检查要求 MCFG 可读、`/proc/iomem` 包含 `e0000000-efffffff : PCI ECAM 0000 [bus 00-ff]`，并通过 `/sys/bus/pci/devices/0000:00:00.0/config` 读取 offset `0x100` 的零值，以证明来宾访问没有在传统空间边界被截断。既有 `pci-enumeration-vmx` CI 继续证明客户机端到端枚举和扩展空间读取。
 
 合入前必须确认 PCIEXBAR 的固定启用/只读策略与 QEMU reset 差异、PNP0C02 resource descriptor 的 Linux/OVMF 解释，以及 direct/OVMF 两条启动路径。必要证据由 VMX 与 SVM PCI 枚举 CI 及 OVMF ACPI CI 提供。
 

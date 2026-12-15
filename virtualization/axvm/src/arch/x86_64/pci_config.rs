@@ -6,7 +6,9 @@ use axdevice::*;
 use axdevice_base::{ControllerInputId, InterruptControllerId, InterruptSharing, InterruptTrigger};
 
 pub(super) const PCI_HOST_NODE: &str = "pci-host";
-pub(super) const PCI_ECAM_BASE: u64 = 0xb000_0000;
+// OVMF uses PcdPciExpressBaseAddress before a guest OS can read MCFG.
+// Keep the sole virtual ECAM frontend at that address for every boot mode.
+pub(super) const PCI_ECAM_BASE: u64 = 0xe000_0000;
 pub(super) const PCI_ECAM_SIZE: u64 = 0x1000_0000;
 pub(super) const PCI_MEMORY_BASE: u64 = 0xc000_0000;
 pub(super) const PCI_MEMORY_SIZE: u64 = 0x1000_0000;
