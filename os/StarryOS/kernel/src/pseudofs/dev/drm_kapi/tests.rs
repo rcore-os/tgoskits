@@ -8,7 +8,7 @@ use kdrm_core::{
     drm_drv_types::DrmDriver,
     drm_drv_upstream::{drm_dev_alloc, drm_dev_get, drm_dev_put, drm_dev_register, drm_dev_unplug, drm_dev_unregister},
     drm_file_upstream::{OpenFile, drm_poll},
-    drm_syncobj_upstream::{drm_syncobj_fence_create, drm_syncobj_fence_put, drm_syncobj_fence_signal},
+    fence::{drm_syncobj_fence_create, drm_syncobj_fence_put, drm_syncobj_fence_signal},
 };
 use starry_signal::{SignalDisposition, SignalInfo, Signo};
 

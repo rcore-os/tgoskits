@@ -9,7 +9,6 @@ use core::sync::atomic::Ordering;
 use drm_kapi::config::{EFAULT, EINVAL, ENODEV, ENOTTY};
 use kdrm_core::{
     drm_file_types::ClientName,
-    drm_file_upstream::OpenFile,
     drm_ioctl_upstream::drm_ioctl_permit,
     drm_lease_upstream::{PendingLease, prepare_lease},
 };
@@ -19,7 +18,7 @@ use linux_drm_uapi::{
 };
 
 use self::table::Handler;
-use super::{errno_from_linux, user_memory};
+use super::{Client, errno_from_linux, user_memory};
 use crate::{StarryResult, task::UserTaskRef};
 
 /// Run an ioctl using the calling thread's actual process address space.
@@ -29,7 +28,7 @@ use crate::{StarryResult, task::UserTaskRef};
 /// credentials and nested pointers through the calling thread.
 pub(crate) unsafe fn ioctl(
     current: &UserTaskRef,
-    open: &OpenFile,
+    open: &Client,
     cmd: u32,
     arg: usize,
     open_lessee: impl FnOnce(u32, PendingLease) -> StarryResult<i32>,
@@ -59,13 +58,13 @@ pub(crate) unsafe fn ioctl(
 /// The supplied copy operations must use the current task's address space.
 unsafe fn dispatch(
     current: &UserTaskRef,
-    open: &OpenFile,
+    open: &Client,
     cmd: u32,
     read: impl FnOnce(&mut [u8]) -> bool,
     write: impl FnOnce(&[u8]) -> bool,
     open_lessee: impl FnOnce(u32, PendingLease) -> StarryResult<i32>,
 ) -> i32 {
-    let session = open.as_ptr();
+    let session = open.core.as_ptr();
     // SAFETY: The open session owns both backpointers for this dispatch.
     let dev = unsafe { (*(*session).minor).dev };
     // SAFETY: Only borrow the atomic, which may change during user copies.

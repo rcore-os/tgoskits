@@ -27,10 +27,8 @@ use crate::{
     drm_drv_upstream::{drm_minor_acquire, drm_minor_release},
     drm_file_types::{DrmFile, DrmMinor, DrmPendingEvent},
     drm_framebuffer_upstream::drm_fb_release,
-    drm_ioctl_upstream::DRIVER_SYNCOBJ,
     drm_mode_object_upstream::DRIVER_MODESET,
     drm_property_upstream::drm_property_destroy_user_blobs,
-    drm_syncobj_upstream::SyncobjHandles,
     uapi_drm_types::DrmEvent,
 };
 
@@ -93,16 +91,11 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
         (*file_priv).event_space = 4096;
         mutex_init(core::ptr::addr_of_mut!((*file_priv).event_read_lock));
 
-        if ((*dev).driver_features & DRIVER_SYNCOBJ) != 0 {
-            (*file_priv).syncobj_handles = Some(Default::default());
-        }
-
         if let Some(driver) = (*dev).driver.as_ref()
             && let Some(open_cb) = driver.open
         {
             let ret = open_cb(dev, file_priv);
             if ret < 0 {
-                drop((*file_priv).syncobj_handles.take());
                 crate::drm_gem_upstream::release_handles(file_priv);
                 drop(Box::from_raw(file_priv));
                 return core::ptr::null_mut();
@@ -170,9 +163,6 @@ pub unsafe extern "C" fn drm_file_free(file_priv: *mut DrmFile) {
             drm_fb_release(file_priv);
             drm_property_destroy_user_blobs(dev, file_priv);
         }
-
-        // Detach before dropping references: final fence callbacks may run here.
-        drop((*file_priv).syncobj_handles.take());
 
         crate::drm_gem_upstream::release_handles(file_priv);
 
@@ -243,12 +233,6 @@ impl OpenFile {
     pub fn driver_features(&self) -> u32 {
         // SAFETY: The open client retains its minor and the parent device.
         unsafe { (*(*(*self.as_ptr()).minor).dev).driver_features }
-    }
-
-    /// The table is initialized before publication and detached only on final close.
-    pub fn syncobjs(&self) -> Option<&SyncobjHandles> {
-        // SAFETY: Borrow only the immutable table field. Its entries synchronize internally.
-        unsafe { (*self.as_ptr()).syncobj_handles.as_ref() }
     }
 
     /// Borrow the client for a synchronous DRM operation.

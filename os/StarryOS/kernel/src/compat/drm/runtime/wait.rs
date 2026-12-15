@@ -25,7 +25,10 @@ pub(super) static OPS: WaitOps = WaitOps {
     wake_all,
 };
 
-fn wait_timeout_until(timeout_ns: Option<u64>, predicate: &dyn Fn() -> bool) -> bool {
+pub(in crate::compat::drm) fn wait_timeout_until(
+    timeout_ns: Option<u64>,
+    predicate: &dyn Fn() -> bool,
+) -> bool {
     // The native queue checks its notification generation around parking.
     // KAPI publishes `ready` before notification, so a wake between the
     // predicate check and task parking cannot disappear.
@@ -37,7 +40,7 @@ fn wait_timeout_until(timeout_ns: Option<u64>, predicate: &dyn Fn() -> bool) -> 
     }
 }
 
-fn wake_all() {
+pub(in crate::compat::drm) fn wake_all() {
     if task_runtime::in_hard_irq() {
         // A hard IRQ must not iterate or allocate ordinary task wait nodes.
         // The cell publishes one pending bit and wakes its fixed owner only.

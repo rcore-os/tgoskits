@@ -10,7 +10,7 @@ use drm_kapi::clock::{ClockOps, install_clock_ops};
 
 mod locks;
 mod task;
-mod wait;
+pub(super) mod wait;
 
 static CLOCK_OPS: ClockOps = ClockOps {
     now_ns: ax_hal::time::monotonic_time_nanos,

@@ -23,7 +23,7 @@ use drm_kapi::{
     wait::{add_wait_queue, remove_wait_queue},
 };
 use kdrm_core::{
-    drm_file_upstream::{OpenFile, drm_poll, drm_read_kernel_to},
+    drm_file_upstream::{drm_poll, drm_read_kernel_to},
     drm_lease_upstream::PendingLease,
 };
 use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
@@ -122,7 +122,7 @@ impl DeviceDriver for Card0 {
 struct Card0File {
     base: KernelFile,
     device: Arc<drm::DeviceOwner>,
-    session: OpenFile,
+    session: drm::Client,
     wait: DrmWait,
     open_flags: AtomicU32,
     flags_lock: Mutex<()>,
@@ -142,7 +142,7 @@ impl Card0File {
         flags: u32,
         index: u32,
     ) -> StarryResult<Arc<Self>> {
-        let session = OpenFile::open(index).map_err(errno_from_linux)?;
+        let session = drm::Client::open(index).map_err(errno_from_linux)?;
         let mut opened = Arc::try_new(Self {
             base,
             device,
@@ -153,7 +153,7 @@ impl Card0File {
         })
         .map_err(|_| StarryError::NoMemory)?;
         let owner = Arc::get_mut(&mut opened).expect("unpublished DRM file");
-        let client = owner.session.as_ptr();
+        let client = owner.session.core.as_ptr();
         // SAFETY: The Arc pins the waiter until detach, and the session
         // retains the queue throughout the lifetime of the file.
         unsafe {
@@ -168,7 +168,7 @@ impl Card0File {
         let reservation = FileDescriptorReservation::new()?;
         // SAFETY: this file's `drm_file` and its minor stay live while its
         // ioctl, which called us, is running.
-        let minor_index = unsafe { (*(*self.session.as_ptr()).minor).index };
+        let minor_index = unsafe { (*(*self.session.core.as_ptr()).minor).index };
         let open_flags = self.open_flags() & !O_CLOEXEC;
         let access = open_flags & O_ACCMODE;
         let mut options = OpenOptions::new();
@@ -190,7 +190,7 @@ impl Card0File {
         let owner = Arc::get_mut(&mut opened).expect("unpublished lessee");
         // SAFETY: This fresh session belongs to the lessor's minor and
         // cannot be observed through the descriptor table until install.
-        unsafe { lease.attach(&mut owner.session) };
+        unsafe { lease.attach(&mut owner.session.core) };
         let fd = reservation.fd();
         reservation.install(FileDescriptor {
             inner: opened,
@@ -202,16 +202,15 @@ impl Card0File {
     fn read_events(&self, dst: &mut IoDst) -> StarryResult<usize> {
         // SAFETY: The session retains the event queue. DRM supplies complete
         // initialized events and commits only after a successful write.
-        let result = unsafe {
-            drm_read_kernel_to(
-                self.session.as_ptr(),
-                dst.remaining_mut(),
-                |bytes| match dst.write_all(bytes) {
-                    Ok(()) => bytes.len() as isize,
-                    Err(_) => -(EFAULT as isize),
-                },
-            )
-        };
+        let result =
+            unsafe {
+                drm_read_kernel_to(self.session.core.as_ptr(), dst.remaining_mut(), |bytes| {
+                    match dst.write_all(bytes) {
+                        Ok(()) => bytes.len() as isize,
+                        Err(_) => -(EFAULT as isize),
+                    }
+                })
+            };
         if result < 0 {
             Err(errno_from_linux(result as i32))
         } else {
@@ -221,7 +220,7 @@ impl Card0File {
 
     fn poll_events(&self) -> IoEvents {
         // SAFETY: The open file retains its event queue and device.
-        linux_poll_events(unsafe { drm_poll(self.session.as_ptr()) })
+        linux_poll_events(unsafe { drm_poll(self.session.core.as_ptr()) })
     }
 }
 
@@ -405,7 +404,7 @@ impl FileLike for Card0File {
 
     fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
         // SAFETY: The borrowed session pins the client throughout lookup.
-        let lease = unsafe { drm::mmap(self.session.as_ptr(), offset, length) }
+        let lease = unsafe { drm::mmap(self.session.core.as_ptr(), offset, length) }
             .map_err(errno_from_linux)?;
         let range = lease.physical();
         let cached = lease.cached();

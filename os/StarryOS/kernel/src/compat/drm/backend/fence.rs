@@ -37,8 +37,8 @@ use kdrm_core::{
     drm_framebuffer_upstream::{drm_framebuffer_get, drm_framebuffer_put},
     drm_gem_types::DrmGemObject,
     drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put},
-    drm_syncobj_upstream::FenceRef,
     drm_vblank_types::DrmPendingVblankEvent,
+    fence::FenceRef,
 };
 
 use super::presentation::send_event;

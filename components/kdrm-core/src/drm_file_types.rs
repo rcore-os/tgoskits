@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //
-// Most types follow the reference Linux layout. DrmFile is internal;
-// its syncobj storage is owned by Rust and has no external layout contract.
+// DrmFile is internal and has no external layout contract.
 //! Linux DRM type definitions. Source headers:
 //! `include/drm/drm_file.h`
 
@@ -62,7 +61,6 @@ pub struct DrmFile {
     pub lhead: ListHead,
     pub minor: *mut DrmMinor,
     pub(crate) gem_handles: crate::handles::Handles<crate::drm_gem_upstream::GemHandle>,
-    pub(crate) syncobj_handles: Option<crate::drm_syncobj_upstream::SyncobjHandles>,
     pub driver_priv: *mut c_void,
     pub fbs: ListHead,
     pub fbs_lock: Mutex,

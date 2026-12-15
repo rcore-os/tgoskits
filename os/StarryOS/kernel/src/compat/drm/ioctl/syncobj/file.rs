@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use drm_kapi::config::{EINVAL, ENOMEM};
-use kdrm_core::drm_syncobj_upstream::{DrmSyncobj, FenceRef};
+use kdrm_core::fence::FenceRef;
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
@@ -15,7 +15,7 @@ use linux_drm_uapi::{
 };
 use linux_raw_sys::general::{ANON_INODE_FS_MAGIC, O_NONBLOCK};
 
-use super::Session;
+use super::{DrmSyncobj, Session};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{

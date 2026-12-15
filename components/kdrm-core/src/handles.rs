@@ -6,7 +6,8 @@ use core::mem;
 
 use drm_kapi::config::{EBUSY, ENOMEM};
 
-pub(crate) struct Handles<T>(spin::Mutex<Slots<T>>);
+/// Per-client, one-based handles with lowest-free-number reuse.
+pub struct Handles<T>(spin::Mutex<Slots<T>>);
 
 struct Slots<T> {
     entries: Vec<Option<T>>,
@@ -27,7 +28,7 @@ impl<T> Handles<T> {
         }))
     }
 
-    pub(crate) fn insert(&self, value: T) -> Result<u32, i32> {
+    pub fn insert(&self, value: T) -> Result<u32, i32> {
         // Allocate outside the lock. Another opener may have filled the table
         // or freed a slot while we were allocating, so recheck on each pass.
         let mut spare = Vec::new();
@@ -63,7 +64,7 @@ impl<T> Handles<T> {
         }
     }
 
-    pub(crate) fn remove(&self, handle: u32) -> Option<T> {
+    pub fn remove(&self, handle: u32) -> Option<T> {
         let index = handle.checked_sub(1)? as usize;
         let mut slots = self.0.lock();
         let value = slots.entries.get_mut(index)?.take()?;
@@ -71,7 +72,7 @@ impl<T> Handles<T> {
         Some(value)
     }
 
-    pub(crate) fn get(&self, handle: u32) -> Option<T>
+    pub fn get(&self, handle: u32) -> Option<T>
     where
         T: Clone,
     {

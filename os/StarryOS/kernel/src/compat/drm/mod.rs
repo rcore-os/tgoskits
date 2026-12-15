@@ -5,16 +5,34 @@ mod device;
 mod ioctl;
 mod mapping;
 pub(crate) mod runtime;
+mod syncobj;
 pub(crate) mod user_memory;
 mod version;
 
 pub(crate) use device::{DeviceOwner, device, init_device, prime_dma_segments};
 use drm_kapi::config::ERESTARTSYS;
 pub(crate) use ioctl::ioctl;
+use kdrm_core::drm_file_upstream::OpenFile;
 pub(crate) use mapping::{mmap, mmap_gem_object};
 pub(crate) use version::DriverVersion;
 
 use crate::{Errno, StarryError};
+
+/// One VFS open description owns its handles until final close. Release
+/// references that can deliver callbacks before closing the device client.
+pub(crate) struct Client {
+    syncobjs: syncobj::SyncobjHandles,
+    pub(crate) core: OpenFile,
+}
+
+impl Client {
+    pub(crate) fn open(index: u32) -> Result<Self, i32> {
+        Ok(Self {
+            syncobjs: Default::default(),
+            core: OpenFile::open(index)?,
+        })
+    }
+}
 
 pub(crate) fn errno_from_linux(result: i32) -> StarryError {
     let errno = result.saturating_neg();

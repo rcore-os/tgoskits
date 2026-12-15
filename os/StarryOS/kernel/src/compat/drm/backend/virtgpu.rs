@@ -23,17 +23,19 @@ use drm_kapi::{
 use kdrm_core::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
-    drm_file_upstream::OpenFile,
     drm_gem_types::DrmGemObject,
     drm_gem_upstream::{
         drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_lookup, drm_gem_object_put,
     },
-    drm_syncobj_upstream::{DrmSyncobj, FenceRef},
+    fence::FenceRef,
     gem_mapping::GemPin,
 };
 use linux_drm_uapi::virtgpu::*;
 
-use super::{fence, gem};
+use super::{
+    super::{Client, syncobj::DrmSyncobj},
+    fence, gem,
+};
 
 const MAX_COMMAND: usize = 16 * 1024 * 1024;
 const MAX_HANDLES: usize = 4096;
@@ -1225,10 +1227,10 @@ fn copy_bytes(pointer: u64, size: usize, limit: usize) -> Result<Vec<u8>, i32> {
 }
 
 pub(in crate::compat::drm) fn execbuffer(
-    open: &OpenFile,
+    open: &Client,
     request: &mut DrmVirtgpuExecbuffer,
 ) -> Result<(), i32> {
-    let file = open.as_ptr();
+    let file = open.core.as_ptr();
     if request.flags & !VIRTGPU_EXECBUF_FLAGS != 0
         || request.size as usize > MAX_COMMAND
         || request.num_bo_handles as usize > MAX_HANDLES
@@ -1280,7 +1282,7 @@ pub(in crate::compat::drm) fn execbuffer(
         .try_reserve_exact(handles.len())
         .map_err(|_| NEG_ENOMEM)?;
     for handle in handles {
-        let pin = GemPin::lookup(open, handle).ok_or(NEG_ENOENT)?;
+        let pin = GemPin::lookup(&open.core, handle).ok_or(NEG_ENOENT)?;
         let (resource, ..) = gem::virgl_resource_info(pin.as_ptr()).ok_or(NEG_EINVAL)?;
         resources.push((pin, resource));
     }
@@ -1331,7 +1333,7 @@ pub(in crate::compat::drm) fn execbuffer(
     Ok(())
 }
 
-fn wait_input_syncobjs(open: &OpenFile, request: &DrmVirtgpuExecbuffer) -> Result<(), i32> {
+fn wait_input_syncobjs(open: &Client, request: &DrmVirtgpuExecbuffer) -> Result<(), i32> {
     let descriptors = copy_strided_syncobjs(
         request.in_syncobjs,
         request.syncobj_stride,
@@ -1341,10 +1343,7 @@ fn wait_input_syncobjs(open: &OpenFile, request: &DrmVirtgpuExecbuffer) -> Resul
         if descriptor.flags & !VIRTGPU_EXECBUF_SYNCOBJ_FLAGS != 0 {
             return Err(NEG_EINVAL);
         }
-        let object = open
-            .syncobjs()
-            .ok_or(NEG_ENOENT)?
-            .lookup(descriptor.handle)?;
+        let object = open.syncobjs.lookup(descriptor.handle)?;
         object.wait_input(
             descriptor.point,
             descriptor.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0,
@@ -1354,7 +1353,7 @@ fn wait_input_syncobjs(open: &OpenFile, request: &DrmVirtgpuExecbuffer) -> Resul
 }
 
 fn collect_output_syncobjs(
-    open: &OpenFile,
+    open: &Client,
     request: &DrmVirtgpuExecbuffer,
 ) -> Result<Vec<ExecOutputSyncobj>, i32> {
     let descriptors = copy_strided_syncobjs(
@@ -1370,10 +1369,7 @@ fn collect_output_syncobjs(
         if descriptor.flags != 0 {
             return Err(NEG_EINVAL);
         }
-        let object = open
-            .syncobjs()
-            .ok_or(NEG_ENOENT)?
-            .lookup(descriptor.handle)?;
+        let object = open.syncobjs.lookup(descriptor.handle)?;
         output.push(ExecOutputSyncobj {
             object,
             point: descriptor.point,

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//! Linux DRM syncobj core used by render drivers.
-//!
-//! Syncobjs own ordinary Linux `dma_fence` references and timeline payloads
-//! are Linux `dma_fence_chain` nodes. VirtGPU and other drivers therefore use
-//! the same fence/sync-file representation as the rest of the DRM core.
+//! Owned DMA fences, timeline chains and completion callbacks.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -16,7 +12,7 @@ use core::{
 };
 
 use drm_kapi::{
-    config::{EINVAL, ENOENT, ENOMEM, ERESTARTSYS, ETIME, GFP_KERNEL},
+    config::{EINVAL, ENOENT, ENOMEM, GFP_KERNEL},
     dma_fence::{
         dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
         dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
@@ -24,21 +20,11 @@ use drm_kapi::{
     },
     dma_fence_array::dma_fence_array_create_owned,
     dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
-    kernel_services::{ReservedFd, reserve_fd},
+    kernel_services::ReservedFd,
     memory::{kfree, kmalloc},
     sync_file::{sync_file_create, sync_file_get_fence},
-    types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead},
+    types::{DmaFence, DmaFenceCb, DmaFenceChain, DmaFenceOps, ListHead},
 };
-
-use crate::{
-    drm_crtc_upstream::DmaFenceOps,
-    uapi_drm_consts::{
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-    },
-};
-const WAIT_FOR_SUBMIT_NS: u64 = 5_000_000_000;
-const O_CLOEXEC: c_int = 0x80000;
 
 /// An owned reference to the Linux `dma_fence` ABI.
 pub struct FenceRef(*mut DmaFence);
@@ -52,6 +38,23 @@ unsafe impl Send for FenceRef {}
 unsafe impl Sync for FenceRef {}
 
 impl FenceRef {
+    pub fn watch(&self, deadline: Option<i64>) -> Result<Option<FenceCallbackRegistration>, i32> {
+        // SAFETY: This reference pins the fence through registration.
+        if unsafe { dma_fence_is_signaled(self.0) } {
+            return Ok(None);
+        }
+        if let Some(deadline) = deadline {
+            // SAFETY: The fence remains live while its deadline is set.
+            unsafe { dma_fence_set_deadline(self.0, deadline) };
+        }
+        FenceCallbackRegistration::new(self)
+    }
+
+    /// A chain cannot be embedded as a child of another timeline chain.
+    pub fn flatten(&self) -> Result<Self, i32> {
+        unwrap_merge_fence(self.0)
+    }
+
     /// Take ownership of one reference, or return None for a null allocation.
     ///
     /// # Safety
@@ -132,12 +135,6 @@ pub trait EventSignal: Send + Sync {
     fn signal(&self);
 }
 
-struct SyncobjState {
-    fence: Option<FenceRef>,
-    pending_eventfds: Option<Box<EventWaiter>>,
-    subscriptions: Option<Box<Subscription>>,
-}
-
 // A registration owns one allocation from ioctl until notification or
 // cancellation. Only the pending list or the fence can own it at a time.
 #[repr(C)]
@@ -150,14 +147,51 @@ struct EventWaiter {
     fence: Option<FenceRef>,
 }
 
-impl SyncobjState {
+// SAFETY: Only unlinked event records can be stored in the mutex. Once linked
+// to a fence, ownership transfers to its callback and the record leaves the list.
+unsafe impl Send for EventWaiter {}
+
+/// A batch of one-shot notifications, prepared before taking the publisher lock.
+#[derive(Default)]
+pub struct FenceEvents(Option<Box<EventWaiter>>);
+
+/// One notification allocated before taking the publisher lock.
+pub struct FenceEvent(Box<EventWaiter>);
+
+impl FenceEvent {
+    pub fn new(target: Arc<dyn EventSignal>, point: u64, available: bool) -> Result<Self, i32> {
+        EventWaiter::new(target, point, available).map(Self)
+    }
+}
+
+impl FenceEvents {
+    /// Bind to the current point or enqueue until it is submitted.
+    #[must_use = "deliver ready events after releasing the publisher lock"]
+    pub fn register(&mut self, event: FenceEvent, head: Option<FenceRef>) -> Self {
+        let mut waiter = event.0;
+        if waiter.bind(head) {
+            Self(Some(waiter))
+        } else {
+            waiter.next = self.0.take();
+            self.0 = Some(waiter);
+            Self::default()
+        }
+    }
+
+    pub fn deliver(mut self) {
+        while let Some(mut waiter) = self.0.take() {
+            self.0 = waiter.next.take();
+            waiter.schedule();
+        }
+    }
+
     // Bind every reached point while publishing the new fence. A concurrent
     // reset must not change which submission a pending notification observes.
-    fn take_ready(&mut self) -> Option<Box<EventWaiter>> {
+    pub fn take_ready(&mut self, head: Option<FenceRef>) -> Self {
         let mut ready = None;
-        let mut link = &mut self.pending_eventfds;
+        let mut link = &mut self.0;
         while let Some(mut waiter) = link.take() {
-            if waiter.bind(self.fence.clone()) {
+            if waiter.bind(head.clone()) {
                 *link = waiter.next.take();
                 waiter.next = ready;
                 ready = Some(waiter);
@@ -165,134 +199,50 @@ impl SyncobjState {
                 link = &mut link.insert(waiter).next;
             }
         }
-        ready
+        Self(ready)
     }
 }
 
-impl Drop for SyncobjState {
+impl Drop for FenceEvents {
     fn drop(&mut self) {
         // A user-controlled number of pending notifications must not recurse.
-        while let Some(mut waiter) = self.pending_eventfds.take() {
-            self.pending_eventfds = waiter.next.take();
+        while let Some(mut waiter) = self.0.take() {
+            self.0 = waiter.next.take();
         }
     }
 }
 
-enum SubmittedPoint {
+pub enum SubmittedPoint {
     Fence(FenceRef),
     AlreadySignaled,
 }
 
-/// A wait chooses its fence once. A later reset or replacement must not
-/// redirect the waiter to a different submission.
-enum WaitPoint<'a> {
-    Bound(SubmittedPoint),
-    Future {
-        object: &'a DrmSyncobj,
-        result: Arc<spin::Once<SubmittedPoint>>,
-    },
-}
-
-struct Subscription {
-    point: u64,
-    result: Arc<spin::Once<SubmittedPoint>>,
-    next: Option<Box<Subscription>>,
-}
-
-impl<'a> WaitPoint<'a> {
-    fn new(object: &'a DrmSyncobj, point: u64, allow_future: bool) -> Result<Self, i32> {
-        if let Some(bound) = resolve_point(object.fence(), point) {
-            return Ok(Self::Bound(bound));
-        }
-        if !allow_future {
-            return Err(-EINVAL);
-        }
-        let result = Arc::try_new(spin::Once::new()).map_err(|_| -ENOMEM)?;
-        let mut node = Box::try_new(Subscription {
-            point,
-            result: result.clone(),
-            next: None,
-        })
-        .map_err(|_| -ENOMEM)?;
-        let mut state = object.state.lock();
-        // Close the gap between the first lookup and allocating the subscription.
-        if let Some(bound) = resolve_point(state.fence.clone(), point) {
-            return Ok(Self::Bound(bound));
-        }
-        node.next = state.subscriptions.take();
-        state.subscriptions = Some(node);
-        Ok(Self::Future { object, result })
-    }
-
-    fn get(&self) -> Option<&SubmittedPoint> {
-        match self {
-            Self::Bound(point) => Some(point),
-            Self::Future { result, .. } => result.get(),
-        }
-    }
-}
-
-impl Drop for WaitPoint<'_> {
-    fn drop(&mut self) {
-        let Self::Future { object, result } = self else {
-            return;
-        };
-        if result.get().is_some() {
-            return;
-        }
-        let mut state = object.state.lock();
-        let mut link = &mut state.subscriptions;
-        while let Some(mut node) = link.take() {
-            if Arc::ptr_eq(&node.result, result) {
-                *link = node.next.take();
-                drop(state);
-                return;
-            }
-            link = &mut link.insert(node).next;
-        }
-    }
-}
-
-impl SyncobjState {
-    fn bind_subscriptions(&mut self) -> Option<Box<Subscription>> {
-        let mut ready = None;
-        let mut link = &mut self.subscriptions;
-        while let Some(mut node) = link.take() {
-            if let Some(point) = resolve_point(self.fence.clone(), node.point) {
-                node.result.call_once(|| point);
-                *link = node.next.take();
-                node.next = ready;
-                ready = Some(node);
-            } else {
-                link = &mut link.insert(node).next;
-            }
-        }
-        ready
-    }
-}
-
 #[repr(C)]
-struct SyncobjFenceWaiter {
+struct FenceWaiter {
     callback: UnsafeCell<DmaFenceCb>,
     woken: AtomicBool,
 }
 
 // SAFETY: the callback list is protected by the owning fence lock; the wake
 // flag is atomic and notification uses the shared scheduler queue.
-unsafe impl Send for SyncobjFenceWaiter {}
+unsafe impl Send for FenceWaiter {}
 // SAFETY: concurrent access is limited to the fence-locked callback record,
 // and the atomic wake flag.
-unsafe impl Sync for SyncobjFenceWaiter {}
+unsafe impl Sync for FenceWaiter {}
 
-struct FenceCallbackRegistration {
+pub struct FenceCallbackRegistration {
     fence: FenceRef,
-    waiter: Arc<SyncobjFenceWaiter>,
-    callback_owner: *const SyncobjFenceWaiter,
+    waiter: Arc<FenceWaiter>,
+    callback_owner: *const FenceWaiter,
 }
 
 impl FenceCallbackRegistration {
+    pub fn completed(&self) -> bool {
+        self.waiter.woken.load(Ordering::Acquire)
+    }
+
     fn new(fence: &FenceRef) -> Result<Option<Self>, i32> {
-        let waiter = Arc::try_new(SyncobjFenceWaiter {
+        let waiter = Arc::try_new(FenceWaiter {
             callback: UnsafeCell::new(DmaFenceCb {
                 node: ListHead {
                     next: ptr::null_mut(),
@@ -306,13 +256,9 @@ impl FenceCallbackRegistration {
         let callback_owner = Arc::into_raw(Arc::clone(&waiter));
         let callback = waiter.callback.get();
         // SAFETY: `fence.0` is a valid DmaFence; `callback` is a valid pointer to waiter.callback;
-        // `syncobj_fence_waiter_callback` is an extern C callback expecting a SyncobjFenceWaiter.
+        // `fence_waiter_callback` is an extern C callback expecting a FenceWaiter.
         let result = unsafe {
-            drm_kapi::dma_fence::dma_fence_add_callback(
-                fence.0,
-                callback,
-                syncobj_fence_waiter_callback,
-            )
+            drm_kapi::dma_fence::dma_fence_add_callback(fence.0, callback, fence_waiter_callback)
         };
         if result == 0 {
             Ok(Some(Self {
@@ -347,111 +293,17 @@ impl Drop for FenceCallbackRegistration {
 /// Fence signaling callback invoked by the Linux dma-fence subsystem when a fence signals.
 ///
 /// # Safety
-/// `callback` must point to the `DmaFenceCb` embedded as the first field of a live `SyncobjFenceWaiter`,
+/// `callback` must point to the `DmaFenceCb` embedded as the first field of a live `FenceWaiter`,
 /// for which one retained `Arc` reference was given to `dma_fence_add_callback`.
-unsafe extern "C" fn syncobj_fence_waiter_callback(
-    _fence: *mut DmaFence,
-    callback: *mut DmaFenceCb,
-) {
+unsafe extern "C" fn fence_waiter_callback(_fence: *mut DmaFence, callback: *mut DmaFenceCb) {
     // SAFETY: callback records are the first repr(C) field and dma_fence_add_callback
     // retains exactly one Arc reference for this callback invocation.
-    let waiter = unsafe { Arc::from_raw(callback.cast::<SyncobjFenceWaiter>()) };
+    let waiter = unsafe { Arc::from_raw(callback.cast::<FenceWaiter>()) };
     waiter.woken.store(true, Ordering::Release);
     drm_kapi::wait::wake_all();
 }
 
-/// Each published handle and driver lookup owns an independent reference.
-pub struct DrmSyncobj {
-    state: spin::Mutex<SyncobjState>,
-}
-
-// SAFETY: Only unlinked event records can be stored in the mutex. Once linked
-// to a fence, ownership transfers to its callback and the record leaves the list.
-unsafe impl Send for EventWaiter {}
-
-impl DrmSyncobj {
-    fn new() -> Result<Arc<Self>, i32> {
-        Arc::try_new(Self {
-            state: spin::Mutex::new(SyncobjState {
-                fence: None,
-                pending_eventfds: None,
-                subscriptions: None,
-            }),
-        })
-        .map_err(|_| -ENOMEM)
-    }
-
-    fn fence(&self) -> Option<FenceRef> {
-        self.state.lock().fence.clone()
-    }
-
-    fn replace_fence(&self, fence: Option<FenceRef>) {
-        let (retired, ready, bound) = {
-            let mut state = self.state.lock();
-            let retired = core::mem::replace(&mut state.fence, fence);
-            (retired, state.take_ready(), state.bind_subscriptions())
-        };
-        Self::notify(ready, bound);
-        drop(retired);
-    }
-
-    fn notify(mut ready: Option<Box<EventWaiter>>, mut bound: Option<Box<Subscription>>) {
-        if bound.is_some() {
-            drm_kapi::wait::wake_all();
-        }
-        while let Some(mut node) = bound {
-            bound = node.next.take();
-        }
-        // Notifications can immediately reenter the object. Run them unlocked.
-        while let Some(mut waiter) = ready {
-            ready = waiter.next.take();
-            waiter.schedule();
-        }
-    }
-
-    /// Notify once when the point is submitted (available) or completed.
-    pub fn register_eventfd(
-        &self,
-        target: Arc<dyn EventSignal>,
-        point: u64,
-        available: bool,
-    ) -> Result<(), i32> {
-        let mut waiter = EventWaiter::new(target, point, available)?;
-        let mut state = self.state.lock();
-        if waiter.bind(state.fence.clone()) {
-            drop(state);
-            waiter.schedule();
-        } else {
-            waiter.next = state.pending_eventfds.take();
-            state.pending_eventfds = Some(waiter);
-        }
-        Ok(())
-    }
-
-    fn add_point(&self, chain: *mut DmaFenceChain, fence: *mut DmaFence, point: u64) -> i32 {
-        if chain.is_null() || fence.is_null() {
-            return -EINVAL;
-        }
-        let (retired, ready, bound) = {
-            let mut state = self.state.lock();
-            let previous = state.fence.as_ref().map(|old| old.0);
-            // SAFETY: `chain` is non-null and allocated for `DmaFenceChain`; `fence` is checked non-null and valid;
-            // `previous` is either null or a valid fence pointer from `state.fence`.
-            if unsafe { init_chain(chain, previous, fence, point) } != 0 {
-                return -EINVAL;
-            }
-            // SAFETY: `chain` was initialized as a valid `DmaFenceChain` by `init_chain`.
-            let base = unsafe { ptr::addr_of_mut!((*chain).base) };
-            let retired = state.fence.replace(FenceRef(base));
-            (retired, state.take_ready(), state.bind_subscriptions())
-        };
-        Self::notify(ready, bound);
-        drop(retired);
-        0
-    }
-}
-
-fn resolve_point(head: Option<FenceRef>, point: u64) -> Option<SubmittedPoint> {
+pub fn resolve_point(head: Option<FenceRef>, point: u64) -> Option<SubmittedPoint> {
     let head = head?;
     if point == 0 {
         return Some(SubmittedPoint::Fence(head));
@@ -607,10 +459,7 @@ unsafe fn init_chain(
     previous: Option<*mut DmaFence>,
     fence: *mut DmaFence,
     point: u64,
-) -> i32 {
-    if chain.is_null() || fence.is_null() {
-        return -EINVAL;
-    }
+) {
     // SAFETY: `chain` is non-null and satisfies DmaFenceChain size and alignment from caller's precondition.
     unsafe { ptr::write_bytes(chain.cast::<u8>(), 0, size_of::<DmaFenceChain>()) };
     let previous = previous.unwrap_or_default();
@@ -648,7 +497,6 @@ unsafe fn init_chain(
         (*chain).prev_seqno = previous_point;
         (*chain).fence = dma_fence_get(fence);
     }
-    0
 }
 
 /// Allocate a timeline node on behalf of driver submit paths.
@@ -699,74 +547,8 @@ pub unsafe fn drm_syncobj_fence_put(fence: *mut DmaFence) {
     unsafe { dma_fence_put(fence) };
 }
 
-/// Handle namespace of one DRM open description. Each lookup retains the object
-/// independently of subsequent handle removal or reuse.
-#[derive(Default)]
-pub struct SyncobjHandles(crate::handles::Handles<Arc<DrmSyncobj>>);
-
-impl SyncobjHandles {
-    pub fn lookup(&self, handle: u32) -> Result<Arc<DrmSyncobj>, i32> {
-        self.0.get(handle).ok_or(-ENOENT)
-    }
-
-    pub fn insert(&self, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
-        self.0.insert(object)
-    }
-
-    pub fn create(&self, signaled: bool) -> Result<u32, i32> {
-        self.insert(create_syncobj(signaled)?)
-    }
-
-    pub fn destroy(&self, handle: u32) -> Result<(), i32> {
-        self.0.remove(handle).map(drop).ok_or(-EINVAL)
-    }
-
-    /// Linux reserves the descriptor before validating the source handle.
-    pub fn export_sync_file(&self, handle: u32, point: u64) -> Result<c_int, i32> {
-        let slot = reserve_fd(O_CLOEXEC)?;
-        let fence = self.lookup(handle)?.submitted_fence(point, false)?;
-        fence.install(slot).ok_or(-EINVAL)
-    }
-}
-
-impl DrmSyncobj {
-    fn submitted_fence(&self, point: u64, wait_for_submit: bool) -> Result<FenceRef, i32> {
-        let entry = WaitPoint::new(self, point, wait_for_submit)?;
-        if entry.get().is_none() {
-            drm_kapi::wait::wait_timeout_until(Some(WAIT_FOR_SUBMIT_NS), &|| {
-                entry.get().is_some() || drm_kapi::signal::signal_pending_current()
-            });
-        }
-        match entry.get() {
-            Some(SubmittedPoint::Fence(fence)) => Ok(fence.clone()),
-            Some(SubmittedPoint::AlreadySignaled) => signaled_stub(),
-            None if drm_kapi::signal::signal_pending_current() => Err(-ERESTARTSYS),
-            None => Err(-ETIME),
-        }
-    }
-
-    /// Wait interruptibly for a submitted point and optionally clear this
-    /// same object, even if its original handle was recycled during the wait.
-    pub fn wait_input(&self, point: u64, reset: bool) -> Result<(), i32> {
-        self.submitted_fence(point, false)?.wait()?;
-        if reset {
-            self.replace_fence(None);
-        }
-        Ok(())
-    }
-
-    /// Replace the binary payload or append a timeline point.
-    pub fn submit(&self, fence: FenceRef, point: u64) -> Result<(), i32> {
-        if point == 0 {
-            self.replace_fence(Some(fence));
-            return Ok(());
-        }
-        PendingChain::new()?.publish(self, &fence, point)
-    }
-}
-
 /// Create a new signaled Linux fence for DRM's signaled-stub semantics.
-fn signaled_stub() -> Result<FenceRef, i32> {
+pub fn signaled_stub() -> Result<FenceRef, i32> {
     create_software_fence(true).map(FenceRef).ok_or(-ENOMEM)
 }
 
@@ -850,15 +632,7 @@ fn unwrap_merge_fence(fence: *mut DmaFence) -> Result<FenceRef, i32> {
     }
 }
 
-fn create_syncobj(signaled: bool) -> Result<Arc<DrmSyncobj>, i32> {
-    let object = DrmSyncobj::new()?;
-    if signaled {
-        object.replace_fence(Some(signaled_stub()?));
-    }
-    Ok(object)
-}
-
-fn chain_query_point(fence: Option<FenceRef>, last_submitted: bool) -> u64 {
+pub fn chain_query_point(fence: Option<FenceRef>, last_submitted: bool) -> u64 {
     let Some(head) = fence else {
         return 0;
     };
@@ -901,147 +675,11 @@ fn chain_query_point(fence: Option<FenceRef>, last_submitted: bool) -> u64 {
     }
 }
 
-/// Wait for a snapshot of already resolved objects without borrowing the
-/// handle table or the calling process address space across a sleep.
-pub fn wait_syncobjs(
-    objects: &[Arc<DrmSyncobj>],
-    points: &[u64],
-    flags: u32,
-    timeout_nsec: i64,
-    deadline_nsec: u64,
-) -> Result<u32, i32> {
-    if objects.is_empty() || points.len() != objects.len() {
-        return Err(-EINVAL);
-    }
-    let wait_all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL != 0;
-    let relaxed = flags
-        & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
-        != 0;
-    let wait_available = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
-    let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(objects.len())
-        .map_err(|_| -ENOMEM)?;
-    // New subscriptions go to the front. Drop them in reverse registration
-    // order so cancelling repeated waits on one object takes linear time.
-    for (object, &point) in objects.iter().zip(points).rev() {
-        entries.push(WaitEntry::Point(WaitPoint::new(object, point, relaxed)?));
-    }
-    let deadline =
-        (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE != 0).then_some(deadline_nsec as i64);
-    loop {
-        let mut all = true;
-        for (index, entry) in entries.iter_mut().rev().enumerate() {
-            if entry.check(wait_available, deadline)? {
-                if !wait_all {
-                    return Ok(index as u32);
-                }
-            } else {
-                all = false;
-            }
-        }
-        if all {
-            return Ok(0);
-        }
-        let remaining = timeout_nsec.saturating_sub(drm_kapi::primitives::ktime_get());
-        if remaining <= 0 {
-            return Err(-ETIME);
-        }
-        if drm_kapi::signal::signal_pending_current() {
-            return Err(-ERESTARTSYS);
-        }
-        // The native wait queue checks the predicate again while preparing to
-        // park. Both submission and completion publish before notifying it.
-        drm_kapi::wait::wait_timeout_until(Some(remaining as u64), &|| {
-            drm_kapi::signal::signal_pending_current() || entries.iter().any(WaitEntry::changed)
-        });
-    }
-}
-
-enum WaitEntry<'a> {
-    Point(WaitPoint<'a>),
-    Completion(FenceCallbackRegistration),
-    Ready,
-}
-
-impl WaitEntry<'_> {
-    fn check(&mut self, available: bool, deadline: Option<i64>) -> Result<bool, i32> {
-        match self {
-            Self::Ready => return Ok(true),
-            Self::Completion(callback) => {
-                if !callback.waiter.woken.load(Ordering::Acquire) {
-                    return Ok(false);
-                }
-            }
-            Self::Point(entry) => {
-                let Some(point) = entry.get() else {
-                    return Ok(false);
-                };
-                if let SubmittedPoint::Fence(fence) = point
-                    && !available
-                    // SAFETY: The bound point owns the fence through registration.
-                    && !unsafe { dma_fence_is_signaled(fence.0) }
-                {
-                    if let Some(deadline) = deadline {
-                        // SAFETY: The point keeps the fence alive.
-                        unsafe { dma_fence_set_deadline(fence.0, deadline) };
-                    }
-                    if let Some(callback) = FenceCallbackRegistration::new(fence)? {
-                        *self = Self::Completion(callback);
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        *self = Self::Ready;
-        Ok(true)
-    }
-
-    fn changed(&self) -> bool {
-        match self {
-            Self::Point(entry) => entry.get().is_some(),
-            Self::Completion(callback) => callback.waiter.woken.load(Ordering::Acquire),
-            Self::Ready => false,
-        }
-    }
-}
-
-impl DrmSyncobj {
-    /// Return the latest submitted or completed timeline point.
-    pub fn query_point(&self, last_submitted: bool) -> u64 {
-        chain_query_point(self.fence(), last_submitted)
-    }
-
-    /// Copy a submitted fence, flattening chains before appending to a timeline.
-    pub fn transfer_from(
-        &self,
-        source: &Self,
-        source_point: u64,
-        destination_point: u64,
-        wait_for_submit: bool,
-    ) -> Result<(), i32> {
-        let mut fence = source.submitted_fence(source_point, wait_for_submit)?;
-        if destination_point != 0 {
-            fence = unwrap_merge_fence(fence.0)?;
-        }
-        self.submit(fence, destination_point)
-    }
-}
-
-/// Replace all binary payloads only after allocating the shared signaled fence.
-pub fn set_binary_state(objects: &[Arc<DrmSyncobj>], signaled: bool) -> Result<(), i32> {
-    let fence = signaled.then(signaled_stub).transpose()?;
-    for object in objects {
-        object.replace_fence(fence.clone());
-    }
-    Ok(())
-}
-
 /// Owns an unpublished chain allocation until the timeline takes it.
-struct PendingChain(*mut DmaFenceChain);
+pub struct PendingChain(*mut DmaFenceChain);
 
 impl PendingChain {
-    fn new() -> Result<Self, i32> {
+    pub fn new() -> Result<Self, i32> {
         let chain = drm_syncobj_chain_alloc();
         if chain.is_null() {
             Err(-ENOMEM)
@@ -1050,41 +688,29 @@ impl PendingChain {
         }
     }
 
-    fn publish(self, object: &DrmSyncobj, fence: &FenceRef, point: u64) -> Result<(), i32> {
-        let status = object.add_point(self.0, fence.0, point);
-        if status != 0 {
-            return Err(status);
-        }
-        // The timeline now owns the initialized chain, including its base fence.
+    /// Link a prepared node to a stable predecessor without allocating.
+    pub fn link(self, previous: Option<&FenceRef>, fence: &FenceRef, point: u64) -> FenceRef {
+        // SAFETY: This node is uninitialized and both inputs are retained until
+        // init_chain acquires its own references.
+        unsafe {
+            init_chain(
+                self.0,
+                previous.map(FenceRef::as_ptr),
+                fence.as_ptr(),
+                point,
+            )
+        };
+        // SAFETY: Initialization produced an owned base fence at this address.
+        let base = unsafe { &raw mut (*self.0).base };
         core::mem::forget(self);
-        Ok(())
+        FenceRef(base)
     }
 }
-
 impl Drop for PendingChain {
     fn drop(&mut self) {
         // SAFETY: successful publication consumes this owner without running Drop.
         unsafe { drm_syncobj_chain_free(self.0) };
     }
-}
-
-/// Prepare every node before publishing the first point, so an allocation
-/// failure cannot leave only a prefix of the timelines signaled.
-pub fn signal_points(objects: &[Arc<DrmSyncobj>], points: &[u64]) -> Result<(), i32> {
-    if points.len() != objects.len() {
-        return Err(-EINVAL);
-    }
-    let mut pending = Vec::new();
-    pending
-        .try_reserve_exact(objects.len())
-        .map_err(|_| -ENOMEM)?;
-    for _ in objects {
-        pending.push((signaled_stub()?, PendingChain::new()?));
-    }
-    for ((object, &point), (fence, chain)) in objects.iter().zip(points).zip(pending) {
-        chain.publish(object, &fence, point)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1129,7 +755,7 @@ mod tests {
         assert!(!chain.is_null());
         // SAFETY: `chain` is allocated via drm_syncobj_chain_alloc; `child` is a live software fence.
         unsafe {
-            assert_eq!(init_chain(chain, None, child, 1), 0);
+            init_chain(chain, None, child, 1);
             let base = ptr::addr_of_mut!((*chain).base);
             assert_native_inline_fence_lock(base);
             drm_kapi::dma_fence::dma_fence_signal(base);
@@ -1137,55 +763,5 @@ mod tests {
             drm_kapi::dma_fence::dma_fence_put(base);
             drm_kapi::dma_fence::dma_fence_put(child);
         }
-    }
-
-    #[test]
-    fn reset_after_first_wakeup_preserves_all_notifications_for_the_submission() {
-        struct Reader {
-            object: alloc::sync::Weak<DrmSyncobj>,
-            count: AtomicU32,
-        }
-        impl EventSignal for Reader {
-            fn signal(&self) {
-                if self.count.fetch_add(1, Ordering::Relaxed) == 0 {
-                    self.object.upgrade().unwrap().replace_fence(None);
-                }
-            }
-        }
-
-        crate::test_support::init_runtime();
-        let object = DrmSyncobj::new().unwrap();
-        let reader = Arc::new(Reader {
-            object: Arc::downgrade(&object),
-            count: AtomicU32::new(0),
-        });
-        let pending = WaitPoint::new(&object, 0, true).unwrap();
-        for _ in 0..2 {
-            object.register_eventfd(reader.clone(), 0, false).unwrap();
-        }
-        object.replace_fence(Some(FenceRef(create_software_fence(true).unwrap())));
-        assert_eq!(reader.count.load(Ordering::Relaxed), 2);
-        assert!(object.fence().is_none());
-        assert!(matches!(pending.get(), Some(SubmittedPoint::Fence(_))));
-    }
-
-    #[test]
-    fn timeline_signaled_point_is_waitable_and_query_returns_its_point() {
-        crate::test_support::init_runtime();
-        let objects = [create_syncobj(false).unwrap()];
-        let points = [17];
-        assert_eq!(wait_syncobjs(&objects, &points, 0, 0, 0), Err(-EINVAL));
-        signal_points(&objects, &points).unwrap();
-        assert_eq!(wait_syncobjs(&objects, &points, 0, 0, 0), Ok(0));
-        assert_eq!(objects[0].query_point(false), points[0]);
-
-        // WAIT_ANY validates every requested point before returning a ready index.
-        let pair = [objects[0].clone(), create_syncobj(false).unwrap()];
-        let points = [17, 19];
-        assert_eq!(wait_syncobjs(&pair, &points, 0, 0, 0), Err(-EINVAL));
-        assert_eq!(
-            wait_syncobjs(&pair, &points, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, 0, 0),
-            Ok(0)
-        );
     }
 }

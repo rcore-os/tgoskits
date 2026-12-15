@@ -5,11 +5,8 @@ use alloc::{sync::Arc, vec::Vec};
 
 use drm_kapi::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
 use kdrm_core::{
-    drm_file_upstream::OpenFile,
     drm_ioctl_upstream::{DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE},
-    drm_syncobj_upstream::{
-        DrmSyncobj, EventSignal, SyncobjHandles, set_binary_state, signal_points, wait_syncobjs,
-    },
+    fence::EventSignal,
 };
 use linux_drm_uapi::{
     uapi_drm_consts::{
@@ -27,7 +24,13 @@ use linux_drm_uapi::{
     },
 };
 
-use super::{record, user_memory};
+use super::{
+    super::{
+        Client,
+        syncobj::{DrmSyncobj, SyncobjHandles, set_binary_state, signal_points, wait_syncobjs},
+    },
+    record, user_memory,
+};
 use crate::{
     file::{event::EventFd, get_file_like},
     task::UserTaskRef,
@@ -156,11 +159,11 @@ struct Wait<'a> {
 
 pub(super) fn handle(
     current: &UserTaskRef,
-    file: &OpenFile,
+    file: &Client,
     cmd: u32,
     payload: &mut [u8],
 ) -> Result<(), i32> {
-    let features = file.driver_features();
+    let features = file.core.driver_features();
     let required = match cmd {
         DRM_IOCTL_SYNCOBJ_CREATE
         | DRM_IOCTL_SYNCOBJ_DESTROY
@@ -174,7 +177,7 @@ pub(super) fn handle(
     if features & required == 0 {
         return Err(-EOPNOTSUPP);
     }
-    let handles = file.syncobjs().ok_or(-EOPNOTSUPP)?;
+    let handles = &file.syncobjs;
     let session = Session { current, handles };
     match cmd {
         DRM_IOCTL_SYNCOBJ_CREATE => {

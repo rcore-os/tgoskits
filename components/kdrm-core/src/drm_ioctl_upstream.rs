@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn pending_signal_interrupts_input_fence_wait_without_signaling_it() {
         crate::test_support::init_runtime();
-        let fence = crate::drm_syncobj_upstream::drm_syncobj_fence_create();
+        let fence = crate::fence::drm_syncobj_fence_create();
         assert!(!fence.is_null());
         crate::test_support::with_task_policy(false, true, || {
             // SAFETY: The test holds the fence reference until after both waits.
@@ -540,7 +540,7 @@ mod tests {
         // SAFETY: The test still retains its software fence; completion must
         // win over a zero timeout in both the wrapper and direct default op.
         unsafe {
-            crate::drm_syncobj_upstream::drm_syncobj_fence_signal(fence, 0);
+            crate::fence::drm_syncobj_fence_signal(fence, 0);
             assert_eq!(
                 drm_kapi::dma_fence::dma_fence_wait_timeout(fence, false, 0),
                 1
@@ -549,7 +549,7 @@ mod tests {
                 drm_kapi::dma_fence::dma_fence_default_wait(fence, false, 0),
                 1
             );
-            crate::drm_syncobj_upstream::drm_syncobj_fence_put(fence);
+            crate::fence::drm_syncobj_fence_put(fence);
         }
     }
 
