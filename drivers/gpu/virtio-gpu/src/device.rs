@@ -111,16 +111,11 @@ pub enum DisplayControl {
 ///
 /// # Submission model
 ///
-/// The control queue runs in the Linux virtio_gpu style (see [`crate::ctrl`]):
-/// the async commands enqueue and return immediately without kicking, and
-/// report device-side errors via the log rather than their return value.
-/// Delivery happens when the consumer calls [`VirtIoGpu::ctrl_notify`] at its
-/// transaction boundary (Linux `virtio_gpu_notify()`); a transaction that
-/// never calls it leaves its commands undelivered. The blocking commands
-/// (`GET_DISPLAY_INFO`, `GET_CAPSET_INFO`, `GET_CAPSET`) keep their historical
-/// semantics through [`ControlQueue::request_sync`]: they wait for the
-/// device's answer and can be freely mixed with async ones (the used ring is
-/// FIFO, so ordering is preserved end to end).
+/// Asynchronous commands batch until [`Self::ctrl_notify`]. Display tokens
+/// retain their individual results. A render ticket completes only on a
+/// matching successful response. A failed untracked command stops the
+/// stream because later commands can depend on it. Blocking queries use
+/// dedicated storage and may complete out of order with rendering.
 pub struct VirtIoGpu<T: Transport> {
     transport: T,
     dma: dma_api::DeviceDma,
@@ -129,8 +124,8 @@ pub struct VirtIoGpu<T: Transport> {
     cursor: Option<CursorQueue>,
     /// Next per-device fence ID for the wire, shared by all control paths.
     next_wire_fence: u64,
-    /// Driver-local completion tickets, issued only for accepted legacy async work.
-    next_legacy_completion: u64,
+    /// Driver-local completion tickets, issued only for accepted render work.
+    next_render_ticket: u64,
     /// Whether the VIRGL 3D feature was negotiated.
     has_virgl: bool,
     /// Whether `VIRTIO_GPU_F_RESOURCE_BLOB` was negotiated.
@@ -251,7 +246,7 @@ impl<T: Transport> VirtIoGpu<T> {
             ctrl,
             cursor,
             next_wire_fence: 1,
-            next_legacy_completion: 1,
+            next_render_ticket: 1,
             has_virgl,
             has_resource_blob,
             has_context_init,
@@ -494,8 +489,7 @@ impl<T: Transport> VirtIoGpu<T> {
 
     /// Creates a 2D resource in the requested device format. Fire-and-forget
     /// (Linux `virtio_gpu_cmd_resource_create_2d` doesn't wait); see the
-    /// [`VirtIoGpu`] submission-model docs. Device errors are logged, not
-    /// returned.
+    /// [`VirtIoGpu`] submission-model docs.
     pub fn resource_create_2d(
         &mut self,
         resource_id: u32,
@@ -512,111 +506,6 @@ impl<T: Transport> VirtIoGpu<T> {
                     format,
                     width,
                     height,
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
-    }
-
-    /// Binds `resource_id` to `scanout_id` for the given display area.
-    /// Fire-and-forget (Linux `virtio_gpu_primary_plane_update` doesn't wait);
-    /// see the [`VirtIoGpu`] submission-model docs. Device errors are logged,
-    /// not returned.
-    pub fn set_scanout(
-        &mut self,
-        rect: Rect,
-        scanout_id: u32,
-        resource_id: u32,
-    ) -> Result<(), Error> {
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &SetScanout {
-                    header: CtrlHeader::with_type(Command::SET_SCANOUT),
-                    rect,
-                    scanout_id,
-                    resource_id,
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
-    }
-
-    /// Binds a blob resource to a scanout with one packed pixel plane.
-    /// Fire-and-forget, like the other scanout commands. Device errors are
-    /// logged, not returned.
-    pub fn set_scanout_blob(
-        &mut self,
-        rect: Rect,
-        scanout_id: u32,
-        resource_id: u32,
-        format: u32,
-        stride: u32,
-        offset: u32,
-    ) -> Result<(), Error> {
-        if !self.has_resource_blob {
-            return Err(Error::Unsupported);
-        }
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &SetScanoutBlob {
-                    header: CtrlHeader::with_type(Command::SET_SCANOUT_BLOB),
-                    rect,
-                    scanout_id,
-                    resource_id,
-                    width: rect.width,
-                    height: rect.height,
-                    format,
-                    _padding: 0,
-                    strides: [stride, 0, 0, 0],
-                    offsets: [offset, 0, 0, 0],
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
-    }
-
-    /// Refreshes `rect` of `resource_id` on the display. Fire-and-forget
-    /// (Linux `virtio_gpu_cmd_resource_flush` doesn't wait). Device errors are
-    /// logged by the completion pump, not returned.
-    pub fn resource_flush(&mut self, rect: Rect, resource_id: u32) -> Result<(), Error> {
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &ResourceFlush {
-                    header: CtrlHeader::with_type(Command::RESOURCE_FLUSH),
-                    rect,
-                    resource_id,
-                    _padding: 0,
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
-    }
-
-    /// Transfers `rect` of a 2D resource from guest memory to the host.
-    /// Fire-and-forget; see the [`VirtIoGpu`] submission-model docs for the
-    /// ordering argument. Device errors are logged, not returned.
-    pub fn transfer_to_host_2d(
-        &mut self,
-        rect: Rect,
-        offset: u64,
-        resource_id: u32,
-    ) -> Result<(), Error> {
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &TransferToHost2D {
-                    header: CtrlHeader::with_type(Command::TRANSFER_TO_HOST_2D),
-                    rect,
-                    offset,
-                    resource_id,
-                    _padding: 0,
                 },
                 None,
                 0,
@@ -695,7 +584,7 @@ impl<T: Transport> VirtIoGpu<T> {
         }
     }
 
-    /// Tracked commands use matching wire responses, not the legacy watermark.
+    /// Each token retains the result of its own wire command.
     fn enqueue_display_fenced<Req: IntoBytes + Immutable>(
         &mut self,
         command: Command,
@@ -713,32 +602,6 @@ impl<T: Transport> VirtIoGpu<T> {
     /// Failure does not establish that the device stopped accessing memory.
     pub fn take_display_result(&mut self, token: crate::ControlToken) -> Result<Option<()>, Error> {
         self.ctrl.take_control_result(token)
-    }
-
-    /// Attaches one guest-physical memory range to a resource.
-    ///
-    /// The device reads and writes `paddr..paddr + length` directly for as long
-    /// as the resource exists, so the caller must guarantee that the range is
-    /// device-accessible guest memory and stays allocated, unaliased and free of
-    /// concurrent access until confirmed detach, resource retirement or reset.
-    ///
-    /// # Safety
-    ///
-    /// `paddr..paddr + length` must be valid device-accessible memory that
-    /// outlives this mapping and is not accessed by anyone else while the device
-    /// may touch it. `length` must not exceed the region actually owned by the
-    /// caller.
-    pub unsafe fn resource_attach_backing(
-        &mut self,
-        resource_id: u32,
-        paddr: u64,
-        length: u32,
-    ) -> Result<(), Error> {
-        // SAFETY: the caller promises this one range remains valid until
-        // detach or unref, exactly as required by the multi-entry method.
-        unsafe {
-            self.resource_attach_backing_segments(resource_id, &[BlobMemory { paddr, length }])
-        }
     }
 
     /// Attaches device-visible ranges to a resource in their supplied order.
@@ -903,20 +766,18 @@ impl<T: Transport> VirtIoGpu<T> {
     /// Issues a local ticket only after acceptance. Commands with a wire
     /// fence also consume the ID used to build the request, including when
     /// accepted into the parking FIFO. Neither counter advances on rejection.
-    fn enqueue_legacy<Req: IntoBytes + Immutable>(
+    fn enqueue_render<Req: IntoBytes + Immutable>(
         &mut self,
         req: &Req,
         data: Option<&[u8]>,
-        wire: Option<u64>,
+        wire: u64,
     ) -> Result<u64, Error> {
-        let completion = self.next_legacy_completion;
+        let completion = self.next_render_ticket;
         let next = completion.checked_add(1).ok_or(Error::Overflow)?;
         self.ctrl
             .enqueue(&mut self.transport, req, data, completion)?;
-        self.next_legacy_completion = next;
-        if let Some(wire) = wire {
-            self.next_wire_fence = wire + 1;
-        }
+        self.next_render_ticket = next;
+        self.next_wire_fence = wire + 1;
         Ok(completion)
     }
 
@@ -1014,8 +875,7 @@ impl<T: Transport> VirtIoGpu<T> {
     /// (0 for virgl1, 2 for virgl2). `name` is a debug label the host may show;
     /// it is truncated to 64 bytes. Fire-and-forget (Linux
     /// `virtio_gpu_cmd_context_create` doesn't wait): every later command for
-    /// this context is enqueued after it on the same ring. Device errors are
-    /// logged, not returned.
+    /// this context is enqueued after it on the same ring.
     ///
     /// The context-init protocol is only available when the device negotiated
     /// `VIRTIO_GPU_F_CONTEXT_INIT`, so a non-zero `context_init` on a device
@@ -1043,8 +903,7 @@ impl<T: Transport> VirtIoGpu<T> {
     }
 
     /// Destroys a 3D rendering context. Fire-and-forget (Linux
-    /// `virtio_gpu_cmd_context_destroy` doesn't wait). Device errors are
-    /// logged, not returned.
+    /// `virtio_gpu_cmd_context_destroy` doesn't wait).
     pub fn ctx_destroy(&mut self, ctx_id: u32) -> Result<(), Error> {
         self.require_virgl()?;
         self.ctrl
@@ -1059,8 +918,7 @@ impl<T: Transport> VirtIoGpu<T> {
 
     /// Attaches a resource to a rendering context. Fire-and-forget (Linux
     /// `virtio_gpu_cmd_ctx_attach_resource` doesn't wait); see the
-    /// [`VirtIoGpu`] submission-model docs for the ordering argument. Device
-    /// errors are logged, not returned.
+    /// [`VirtIoGpu`] submission-model docs for the ordering argument.
     pub fn ctx_attach_resource(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Error> {
         self.require_virgl()?;
         self.ctrl
@@ -1078,8 +936,7 @@ impl<T: Transport> VirtIoGpu<T> {
     }
 
     /// Detaches a resource from a rendering context. Fire-and-forget (Linux
-    /// `virtio_gpu_cmd_ctx_detach_resource` doesn't wait). Device errors are
-    /// logged, not returned.
+    /// `virtio_gpu_cmd_ctx_detach_resource` doesn't wait).
     pub fn ctx_detach_resource(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Error> {
         self.require_virgl()?;
         self.ctrl
@@ -1099,7 +956,7 @@ impl<T: Transport> VirtIoGpu<T> {
     /// Creates a 3D resource such as a texture, render target or buffer.
     /// Fire-and-forget (Linux `virtio_gpu_cmd_resource_create_3d` doesn't
     /// wait); see the [`VirtIoGpu`] submission-model docs for the ordering
-    /// argument. Device errors are logged, not returned.
+    /// argument.
     pub fn resource_create_3d(&mut self, params: ResourceCreate3d) -> Result<(), Error> {
         self.require_virgl()?;
         self.ctrl
@@ -1131,8 +988,7 @@ impl<T: Transport> VirtIoGpu<T> {
 
     /// Transfers a 3D resource from guest memory to the host. Fire-and-forget
     /// (Linux `virtio_gpu_cmd_transfer_to_host_3d` doesn't wait): the host
-    /// applies it in ring order, before anything enqueued later. Device errors
-    /// are logged, not returned.
+    /// applies it in ring order, before anything enqueued later.
     pub fn transfer_to_host_3d(&mut self, params: Transfer3d) -> Result<(), Error> {
         self.require_virgl()?;
         self.ctrl
@@ -1156,18 +1012,12 @@ impl<T: Transport> VirtIoGpu<T> {
             .map(|_| ())
     }
 
-    /// Transfers a 3D resource from the host to guest memory. The command is
-    /// submitted fire-and-forget **with a fence** and returns the fence id:
-    /// the fence's completion proves the host applied the transfer (the used
-    /// ring is FIFO, so its pop implies the pop of every earlier command),
-    /// which is what makes the guest memory valid to read. The OS layer
-    /// observes that fence outside the device lock and syncs the backing for
-    /// the CPU before letting its caller read back (Linux instead relies on
-    /// dma_resv deferred destruction and returns without waiting).
+    /// Returns a ticket for a fenced host-to-guest transfer. The caller
+    /// waits for this ticket and synchronizes the backing before reading it.
     pub fn transfer_from_host_3d(&mut self, params: Transfer3d) -> Result<u64, Error> {
         self.require_virgl()?;
         let wire = self.wire_fence()?;
-        let completion = self.enqueue_legacy(
+        let completion = self.enqueue_render(
             &CmdTransferHost3D {
                 header: CtrlHeader::with_fence(Command::TRANSFER_FROM_HOST_3D, params.ctx_id, wire),
                 box_: params.box_,
@@ -1178,7 +1028,7 @@ impl<T: Transport> VirtIoGpu<T> {
                 layer_stride: params.layer_stride,
             },
             None,
-            Some(wire),
+            wire,
         )?;
         self.ctrl_notify();
         Ok(completion)
@@ -1211,10 +1061,7 @@ impl<T: Transport> VirtIoGpu<T> {
             size,
             _padding: 0,
         };
-        // Fire-and-forget: the popped response is dropped (the fence is the
-        // completion signal), and the command stream is copied into a heap
-        // box by the queue.
-        self.enqueue_legacy(&req, Some(cmds), Some(wire))
+        self.enqueue_render(&req, Some(cmds), wire)
     }
 
     /// Ring-aware variant of [`VirtIoGpu::submit_3d`] for contexts that
@@ -1236,7 +1083,7 @@ impl<T: Transport> VirtIoGpu<T> {
             size,
             _padding: 0,
         };
-        self.enqueue_legacy(&req, Some(cmds), Some(wire))
+        self.enqueue_render(&req, Some(cmds), wire)
     }
 
     /// Maps a host-3D blob resource into the shared-memory window at
@@ -1272,7 +1119,7 @@ impl<T: Transport> VirtIoGpu<T> {
 
     /// Creates a blob resource such as host-visible memory or a dma-buf.
     /// Fire-and-forget (Linux `virtio_gpu_cmd_resource_create_blob` doesn't
-    /// wait). Device errors are logged, not returned.
+    /// wait).
     ///
     /// The parameters are validated before anything is sent:
     ///

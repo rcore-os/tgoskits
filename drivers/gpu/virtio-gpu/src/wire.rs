@@ -251,7 +251,7 @@ impl CtrlHeader {
     }
 
     pub(crate) fn rejection(&self) -> Option<Error> {
-        (0x1200..=0x12ff)
+        (Command::ERR_UNSPEC.0..=0x12ff)
             .contains(&self.hdr_type.0)
             .then_some(Error::DeviceRejected(self.hdr_type.0))
     }

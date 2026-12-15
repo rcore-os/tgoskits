@@ -18,7 +18,7 @@ use dma_api::{ContiguousArray, DeviceDma, DmaDirection};
 use virtio_drivers::{PAGE_SIZE, transport::Transport};
 use zerocopy::FromBytes;
 
-use super::wire::{Command, CtrlHeader};
+use super::wire::CtrlHeader;
 use crate::Error;
 
 /// Number of descriptors on the control virtqueue.
@@ -556,35 +556,29 @@ impl ControlQueue {
             let request = CtrlHeader::read_from_bytes(&bytes[..RESP_SIZE]).expect("command header");
             let response = CtrlHeader::read_from_bytes(&bytes[RESPONSE..RESPONSE + RESP_SIZE])
                 .expect("response header");
+            let result = if used_len as usize == RESP_SIZE {
+                response.check_nodata_response(&request)
+            } else {
+                Err(Error::InvalidResponse)
+            };
+            self.vbuf_free.push(entry.slot);
             if let Some(slot) = entry.tracked_slot {
-                let result = if used_len as usize == RESP_SIZE {
-                    response.check_nodata_response(&request)
-                } else {
-                    Err(Error::InvalidResponse)
-                };
                 let malformed = matches!(result, Err(Error::InvalidResponse));
                 self.tracked[slot].as_mut().expect("reserved result").result = Some(result);
-                self.vbuf_free.push(entry.slot);
                 if malformed {
                     return Err(self.mark_broken(Error::InvalidResponse));
                 }
-                continue;
+            } else {
+                // A render ticket has no separate error channel. A failed
+                // command invalidates the stream, including any dependent
+                // work already queued. Never signal success for that ticket.
+                if let Err(error) = result {
+                    return Err(self.mark_broken(error));
+                }
+                if entry.fence_id != 0 {
+                    self.record_completion(entry.fence_id);
+                }
             }
-            if entry.fence_id != 0 {
-                self.record_completion(entry.fence_id);
-            }
-            // Fire-and-forget: the response is dropped here (no waiter), but
-            // surface device-side errors on the log.
-            if response.hdr_type.0 >= Command::ERR_UNSPEC.0 {
-                log::warn!(
-                    "virtio-gpu: control command 0x{:x} (token {}) failed with error response \
-                     0x{:x}",
-                    request.hdr_type.0,
-                    token,
-                    response.hdr_type.0
-                );
-            }
-            self.vbuf_free.push(entry.slot);
         }
         let now = (self.clock)();
         if self
@@ -722,21 +716,8 @@ impl ControlQueue {
         Ok(())
     }
 
-    /// Blocks until every enqueued command — fire-and-forget and synchronous
-    /// alike — has been popped from the ring. Used by teardown paths that
-    /// hand device-accessible memory back to their owner right after issuing
-    /// the commands that stop the device from touching it (unref, detach,
-    /// scanout-off): the pop is the proof the host is done.
-    ///
-    /// Delivers the accumulated batch first (a never-notified command would
-    /// otherwise spin here forever), then pumps; the busy-wait is bounded by
-    /// the host actually draining, which every preceding kick guarantees.
-    ///
-    /// The wait is additionally bounded by [`WAIT_TIMEOUT_NS`]: a stalled
-    /// host returns [`Error::TimedOut`] instead of wedging the caller forever.
-    /// A caller that releases device-accessible memory after this error may
-    /// race a device that is still (or was never) done — only reachable when
-    /// the host is unrecoverably stalled, where guest recovery beats waiting.
+    /// Waits for every submitted reply, bounded by the queue deadline.
+    /// A drain alone cannot establish that device DMA has stopped.
     pub(crate) fn wait_idle(&mut self, transport: &mut impl Transport) -> Result<(), Error> {
         let deadline = (self.clock)().saturating_add(WAIT_TIMEOUT_NS);
         loop {
@@ -801,6 +782,7 @@ mod tests {
     use zerocopy::{Immutable, IntoBytes};
 
     use super::*;
+    use crate::wire::Command;
 
     const Q: u16 = 0;
     const QSIZE: usize = CTRL_QUEUE_SIZE as usize;
