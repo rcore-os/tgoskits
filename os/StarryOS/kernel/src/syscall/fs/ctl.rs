@@ -1,16 +1,11 @@
-use alloc::{
-    ffi::CString,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{ffi::CString, string::ToString, vec, vec::Vec};
 use core::{
     ffi::{c_char, c_int},
     mem::{offset_of, size_of},
     time::Duration,
 };
 
-use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
+use ax_fs_ng::vfs::{current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
@@ -21,7 +16,6 @@ use linux_raw_sys::{
     ioctl::{FIOASYNC, FIONBIO, FS_IOC_FIEMAP},
 };
 
-use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
@@ -79,14 +73,6 @@ const _: () = {
     assert!(size_of::<FiemapExtent>() == 56);
     assert!(offset_of!(FiemapExtent, flags) == 40);
 };
-
-fn path_info_at(dirfd: i32, path: &str) -> StarryResult<(String, bool)> {
-    with_fs_snapshot(dirfd, |fs| {
-        let loc = fs.resolve_no_follow(path)?;
-        let is_dir = loc.metadata()?.node_type == NodeType::Directory;
-        Ok((loc.absolute_path()?.to_string(), is_dir))
-    })
-}
 
 /// The ioctl() system call manipulates the underlying device parameters
 /// of special files.
@@ -245,10 +231,7 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
     let context = current_fs_context();
     let snapshot = fs_snapshot(AT_FDCWD)?;
     let cred = current.as_thread().cred();
-    let policy = PosixCredPolicy(&cred);
-    let search = |dir: &axfs_ng_vfs::Location| {
-        FsContext::check_permission(dir, &policy, NodePermission::OTHER_EXEC)
-    };
+    let search = |dir: &axfs_ng_vfs::Location| cred.check_search(dir);
     let entry = snapshot.resolve_checked(path, search)?;
     entry.check_is_dir()?;
     search(&entry)?;
@@ -291,12 +274,9 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
 
     let thread = current.as_thread();
     let credentials = thread.cred();
-    let mutation = PosixCredPolicy(&credentials);
     let context = current_fs_context();
     let snapshot = fs_snapshot(AT_FDCWD)?;
-    let check_search = |dir: &axfs_ng_vfs::Location| {
-        FsContext::check_permission(dir, &mutation, NodePermission::OTHER_EXEC)
-    };
+    let check_search = |dir: &axfs_ng_vfs::Location| credentials.check_search(dir);
     let loc = snapshot.resolve_checked(path, check_search)?;
     loc.check_is_dir()?;
     check_search(&loc)?;
@@ -365,7 +345,6 @@ pub fn sys_mkdirat(
     let cred = thread.cred();
     let uid = cred.fsuid;
     let gid = cred.fsgid;
-    let mutation_cred = PosixCredPolicy(&cred);
 
     // call tp:trace_sys_mkdirat
     trace_sys_mkdirat(&path, mode.bits());
@@ -375,26 +354,11 @@ pub fn sys_mkdirat(
     } else {
         dirfd
     };
-    let result = with_fs_snapshot(resolve_dirfd, |fs| {
-        match fs.create_dir(&path, mode, uid, gid, &mutation_cred) {
-            Ok(_) => Ok(0),
-            // mkdir on an existing path should report EEXIST.
-            // Use no-follow lookup so dangling symlinks are treated as existing
-            // entries, and avoid converting empty-path invalid input.
-            Err(VfsError::InvalidInput)
-                if !path.is_empty() && fs.resolve_no_follow(&path).is_ok() =>
-            {
-                Err(StarryError::AlreadyExists)
-            }
-            Err(err) => Err(err.into()),
-        }
-    });
-    if result.is_ok()
-        && let Ok((path, _)) = path_info_at(dirfd, &path)
-    {
-        crate::file::inotify::notify_create_path(&path, true);
+    let created = fs_snapshot(resolve_dirfd)?.create_dir(&path, mode, uid, gid, cred.as_ref())?;
+    if let Ok(path) = created.absolute_path() {
+        crate::file::inotify::notify_create_path(path.as_str(), true);
     }
-    result
+    Ok(0)
 }
 
 pub fn sys_mknodat(
@@ -438,14 +402,13 @@ pub fn sys_mknodat(
         cred.fsuid,
         cred.fsgid,
     );
-    let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
     } else {
         dirfd
     };
     with_fs_snapshot(resolve_dirfd, |fs| {
-        fs.create_node(Path::new(&path), spec, attr, &mutation_cred)?;
+        fs.create_node(Path::new(&path), spec, attr, cred.as_ref())?;
         Ok(0)
     })
 }
@@ -582,7 +545,6 @@ pub fn sys_linkat(
     );
 
     let cred = current.as_thread().cred();
-    let policy = PosixCredPolicy(&cred);
     let old = old_path.as_deref().filter(|path| !path.is_empty());
     let new_dirfd = if new_path.starts_with('/') {
         AT_FDCWD
@@ -602,7 +564,7 @@ pub fn sys_linkat(
             Path::new(old),
             flags & AT_SYMLINK_FOLLOW != 0,
             destination_path,
-            &policy,
+            cred.as_ref(),
         )?;
     } else {
         // AT_EMPTY_PATH uses the actual fd only when the pathname is empty.
@@ -615,7 +577,7 @@ pub fn sys_linkat(
         if source.is_dir() {
             return Err(StarryError::OperationNotPermitted);
         }
-        fs_snapshot(new_dirfd)?.link_from_location(&source, destination_path, &policy)?;
+        fs_snapshot(new_dirfd)?.link_from_location(&source, destination_path, cred.as_ref())?;
     }
     Ok(0)
 }
@@ -642,7 +604,6 @@ pub fn sys_unlinkat(
 ) -> StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
     let cred = current.as_thread().cred();
-    let mutation_cred = PosixCredPolicy(&cred);
 
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
@@ -662,7 +623,7 @@ pub fn sys_unlinkat(
     let (outcome, spelling) = fs_snapshot(resolve_dirfd)?.remove_path_with_effect(
         Path::new(&path),
         is_dir,
-        &mutation_cred,
+        cred.as_ref(),
     )?;
     if matches!(outcome.effect, RemoveEffect::Removed)
         && let Some(path) = spelling
@@ -731,14 +692,13 @@ pub fn sys_symlinkat(
     let cred = current.as_thread().cred();
     let uid = cred.fsuid;
     let gid = cred.fsgid;
-    let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if linkpath.starts_with('/') {
         AT_FDCWD
     } else {
         new_dirfd
     };
     with_fs_snapshot(resolve_dirfd, |fs| {
-        fs.symlink(target, linkpath, uid, gid, &mutation_cred)?;
+        fs.symlink(target, linkpath, uid, gid, cred.as_ref())?;
         Ok(0)
     })
 }
@@ -786,10 +746,7 @@ pub fn sys_readlinkat(
             dirfd
         };
         let cred = current.as_thread().cred();
-        let policy = PosixCredPolicy(&cred);
-        fs_snapshot(dirfd)?.resolve_no_follow_checked(path, |dir| {
-            FsContext::check_permission(dir, &policy, NodePermission::OTHER_EXEC)
-        })?
+        fs_snapshot(dirfd)?.resolve_no_follow_checked(path, |dir| cred.check_search(dir))?
     };
     let link = entry.read_link()?;
     let read = size.min(link.len());
@@ -1195,7 +1152,7 @@ pub fn sys_renameat2(
             Path::new(&old_path),
             (&destination, Path::new(&new_path)),
             options,
-            &PosixCredPolicy(&cred),
+            cred.as_ref(),
         )?
         .status?;
     Ok(0)

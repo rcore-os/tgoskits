@@ -152,13 +152,7 @@ fn resolve_at_with_search(
                 dirfd
             };
             with_fs_snapshot(dirfd, |fs| {
-                let check_search = |dir: &Location| {
-                    axfs_ng_vfs::AccessPolicy::check_access(
-                        cred,
-                        dir,
-                        axfs_ng_vfs::NodePermission::OTHER_EXEC,
-                    )
-                };
+                let check_search = |dir: &Location| cred.check_search(dir);
                 let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
                 if matches!(target, AtTarget::Metadata) {
                     return Ok(

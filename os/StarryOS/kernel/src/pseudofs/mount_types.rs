@@ -77,11 +77,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         create_context: || {
             Ok(Box::new(OverlayMount::new(
                 ax_fs_ng::filesystem_domain().clone(),
-                |path| {
-                    crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)
-                        .map_err(VfsError::from)?
-                        .resolve(path)
-                },
+                resolve_mount_path,
             )))
         },
     },
@@ -99,6 +95,11 @@ static DEVTMPFS: LazyInit<Filesystem> = LazyInit::new();
 static SYSFS: LazyInit<Filesystem> = LazyInit::new();
 static MQUEUE: LazyInit<Filesystem> = LazyInit::new();
 static DEBUGFS: LazyInit<Filesystem> = LazyInit::new();
+
+fn resolve_mount_path(path: &str) -> VfsResult<axfs_ng_vfs::Location> {
+    let cred = current_user_task().as_thread().cred();
+    crate::file::current_fs_snapshot().resolve_checked(path, |dir| cred.check_search(dir))
+}
 
 pub(super) fn register(
     devtmpfs: Filesystem,
@@ -173,9 +174,7 @@ impl MountConfigContext for BlockMount {
             .source
             .filter(|path| !path.is_empty())
             .ok_or(VfsError::InvalidInput)?;
-        let source = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)
-            .map_err(VfsError::from)?
-            .resolve(path)?;
+        let source = resolve_mount_path(path)?;
         let metadata = source.metadata()?;
         if metadata.node_type != NodeType::BlockDevice {
             return Err(VfsError::NotABlockDevice);

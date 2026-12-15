@@ -410,7 +410,8 @@ pub fn sys_move_mount(
     if flags != MOVE_MOUNT_F_EMPTY_PATH || !vm_load_string(current, from_path)?.is_empty() {
         return Err(crate::StarryError::InvalidInput);
     }
-    if !current.as_thread().cred().has_cap_sys_admin() {
+    let cred = current.as_thread().cred();
+    if !cred.has_cap_sys_admin() {
         return Err(crate::StarryError::OperationNotPermitted);
     }
 
@@ -426,7 +427,8 @@ pub fn sys_move_mount(
     } else {
         to_dirfd
     };
-    let target = crate::file::fs_snapshot(dirfd)?.resolve(&path)?;
+    let target =
+        crate::file::fs_snapshot(dirfd)?.resolve_checked(&path, |dir| cred.check_search(dir))?;
     mount.attach(&target)?;
     Ok(0)
 }
@@ -545,7 +547,8 @@ pub fn sys_mount(
     };
     debug!("sys_mount <= source: {source:?}, target: {target:?}, fs_type: {fs_type:?}");
 
-    if !current.as_thread().cred().has_cap_sys_admin() {
+    let cred = current.as_thread().cred();
+    if !cred.has_cap_sys_admin() {
         return Err(crate::StarryError::OperationNotPermitted);
     }
 
@@ -561,7 +564,8 @@ pub fn sys_mount(
             return Err(StarryError::InvalidInput);
         }
 
-        let target = crate::file::fs_snapshot(AT_FDCWD)?.resolve(target)?;
+        let target = crate::file::current_fs_snapshot()
+            .resolve_checked(target, |dir| cred.check_search(dir))?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
@@ -587,7 +591,8 @@ pub fn sys_mount(
     }
 
     if (flags & MS_REMOUNT) != 0 {
-        let target = crate::file::fs_snapshot(AT_FDCWD)?.resolve(target)?;
+        let target = crate::file::current_fs_snapshot()
+            .resolve_checked(target, |dir| cred.check_search(dir))?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
@@ -596,17 +601,17 @@ pub fn sys_mount(
     }
 
     if (flags & MS_MOVE) != 0 {
-        let ctx = crate::file::fs_snapshot(AT_FDCWD)?;
-        let source = ctx.resolve(source)?;
-        let target = ctx.resolve(target)?;
+        let ctx = crate::file::current_fs_snapshot();
+        let source = ctx.resolve_checked(source, |dir| cred.check_search(dir))?;
+        let target = ctx.resolve_checked(target, |dir| cred.check_search(dir))?;
         source.move_mount(&target)?;
         return Ok(0);
     }
 
     if (flags & MS_BIND) != 0 {
-        let ctx = crate::file::fs_snapshot(AT_FDCWD)?;
-        let source = ctx.resolve(source)?;
-        let target = ctx.resolve(target)?;
+        let ctx = crate::file::current_fs_snapshot();
+        let source = ctx.resolve_checked(source, |dir| cred.check_search(dir))?;
+        let target = ctx.resolve_checked(target, |dir| cred.check_search(dir))?;
         target.bind_mount(&source, (flags & MS_REC) != 0)?;
         return Ok(0);
     }
@@ -615,7 +620,8 @@ pub fn sys_mount(
         .filesystem_types()
         .find(&fs_type)
         .ok_or(StarryError::NoSuchDevice)?;
-    let target = crate::file::fs_snapshot(AT_FDCWD)?.resolve(target)?;
+    let target =
+        crate::file::current_fs_snapshot().resolve_checked(target, |dir| cred.check_search(dir))?;
     let mut backend = filesystem.create_context()?;
     if !data.is_null() {
         let parameters = vm_load_string(current, data.cast())?;
@@ -653,18 +659,19 @@ pub fn sys_umount2(
         return Err(StarryError::NotFound);
     }
 
-    let fs_context = crate::file::fs_snapshot(AT_FDCWD)?;
+    let cred = current.as_thread().cred();
+    let fs_context = crate::file::current_fs_snapshot();
     let target = if (flags & UMOUNT_NOFOLLOW) != 0 {
-        fs_context.resolve_no_follow(target)?
+        fs_context.resolve_no_follow_checked(target, |dir| cred.check_search(dir))?
     } else {
-        fs_context.resolve(target)?
+        fs_context.resolve_checked(target, |dir| cred.check_search(dir))?
     };
     // LOOKUP_MOUNTPOINT follows covering mounts even when the last
     // component is ".". After pivot_root(".", "."), this selects the
     // old root stacked over the caller's cwd rather than the new root.
     let target = target.resolve_mountpoint();
 
-    if !current.as_thread().cred().has_cap_sys_admin() {
+    if !cred.has_cap_sys_admin() {
         return Err(crate::StarryError::OperationNotPermitted);
     }
 
@@ -710,12 +717,13 @@ pub fn sys_pivot_root(
         new_root, put_old
     );
 
-    if !current.as_thread().cred().has_cap_sys_admin() {
+    let cred = current.as_thread().cred();
+    if !cred.has_cap_sys_admin() {
         return Err(crate::StarryError::OperationNotPermitted);
     }
 
     let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let snapshot = crate::file::fs_snapshot(AT_FDCWD)?;
+    let snapshot = crate::file::current_fs_snapshot();
 
     // The caller's current root must itself be a mount point (Linux
     // EINVAL if e.g. the process chroot'd into a subdirectory).
@@ -725,9 +733,9 @@ pub fn sys_pivot_root(
 
     // Resolve both paths before checking their VFS relationship. Linux permits
     // callers to enter new_root and use pivot_root(".", "old").
-    let new_root_loc = snapshot.resolve(&new_root)?;
+    let new_root_loc = snapshot.resolve_checked(&new_root, |dir| cred.check_search(dir))?;
     new_root_loc.check_is_dir()?;
-    let put_old_loc = snapshot.resolve(&put_old)?;
+    let put_old_loc = snapshot.resolve_checked(&put_old, |dir| cred.check_search(dir))?;
     put_old_loc.check_is_dir()?;
 
     if !put_old_loc.is_descendant_of(&new_root_loc) {

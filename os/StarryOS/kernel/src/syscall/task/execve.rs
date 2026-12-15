@@ -12,12 +12,12 @@ use core::{
 use ax_runtime::hal::cpu::user::UserContext;
 use axfs_ng_vfs::Location;
 use kernel_elf_parser::AuxType;
-use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use linux_raw_sys::general::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
 use starry_vm::VmError;
 
 use crate::{
     StarryError, StarryResult,
-    file::{ResolveAtResult, memfd::Memfd, resolve_at, resolve_fd},
+    file::{ResolveAtResult, memfd::Memfd, resolve_at},
     mm::{
         MAX_EXEC_ARG_BYTES, MmHandle, load_user_app, new_user_image_builder,
         validate_exec_arg_size, vm_load_string, vm_load_until_nul,
@@ -95,29 +95,10 @@ pub fn sys_execve(
     envp: *const *const c_char,
 ) -> crate::StarryResult<isize> {
     let path = vm_load_string(current, path)?;
-    let loc = if let Some(fd) = self_fd_number(&path) {
-        match resolve_fd(fd)? {
-            ResolveAtResult::File(loc) => loc,
-            ResolveAtResult::Other(file) => file
-                .downcast_ref::<Memfd>()
-                .ok_or(StarryError::PermissionDenied)?
-                .inner()
-                .inner()
-                .location()
-                .clone(),
-        }
-    } else {
-        crate::file::fs_snapshot(AT_FDCWD)?.resolve(&path)?
-    };
+    let cred = current.as_thread().cred();
+    let loc =
+        crate::file::current_fs_snapshot().resolve_checked(&path, |dir| cred.check_search(dir))?;
     do_execve(current, uctx, loc, path, argv, envp)
-}
-
-fn self_fd_number(path: &str) -> Option<c_int> {
-    ["/proc/self/fd/", "/dev/fd/"]
-        .into_iter()
-        .find_map(|prefix| path.strip_prefix(prefix))?
-        .parse()
-        .ok()
 }
 
 /// execveat(2) — like execve, but the program is identified by `dirfd` plus

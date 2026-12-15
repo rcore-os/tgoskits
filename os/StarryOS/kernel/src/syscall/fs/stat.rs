@@ -364,7 +364,9 @@ pub fn sys_statfs(
     let path = vm_load_path_string(current, path)?;
     debug!("sys_statfs <= path: {path:?}");
 
-    let location = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?.resolve(path)?;
+    let cred = current.as_thread().cred();
+    let location =
+        crate::file::current_fs_snapshot().resolve_checked(path, |dir| cred.check_search(dir))?;
     write_statfs(
         current,
         buf,

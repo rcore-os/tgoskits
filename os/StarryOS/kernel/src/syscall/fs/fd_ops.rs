@@ -10,7 +10,6 @@ use ax_memory_addr::PAGE_SIZE_4K;
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
-use super::PosixCredPolicy;
 use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, DeviceOpenAction, driver_at},
@@ -295,7 +294,7 @@ fn reopen_proc_pipe(
     };
     let stat = pipe.stat();
     let cred = current.as_thread().cred();
-    PosixCredPolicy(&cred).check_inode(
+    cred.check_inode(
         stat.uid,
         stat.gid,
         Perm::from_bits_truncate(stat.mode as u16),
@@ -464,13 +463,12 @@ fn open_path(
 
     let mode = mode & !thread.proc_data.umask();
     let cred = thread.cred();
-    let mutation_cred = PosixCredPolicy(&cred);
     let options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
     let result = with_fs_snapshot(dirfd, |fs| {
         Ok(options.open_with_options_and_status(
             fs,
             path,
-            &mutation_cred,
+            cred.as_ref(),
             resolve,
             &mut StarryLinkResolver,
         )?)
