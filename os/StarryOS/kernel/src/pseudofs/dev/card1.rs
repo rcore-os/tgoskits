@@ -645,43 +645,7 @@ impl Card1File {
                 copy_to_user(current, arg, bytemuck::bytes_of(&submit_args))?;
                 submit_result?;
             }
-            RknpuCmd::MemCreate => {
-                let mut mem_create_args = RknpuMemCreate::default();
-                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_create_args), arg)?;
-                const RKNPU_MEM_CACHEABLE: u32 = 1 << 1;
-                const RKNPU_MEM_WRITE_COMBINE: u32 = 1 << 2;
-                let memory_type =
-                    match mem_create_args.flags & (RKNPU_MEM_CACHEABLE | RKNPU_MEM_WRITE_COMBINE) {
-                        RKNPU_MEM_CACHEABLE => CpuMemoryType::WriteBack,
-                        0 | RKNPU_MEM_WRITE_COMBINE => CpuMemoryType::NonCacheable,
-                        _ => return Err(VfsError::InvalidInput),
-                    };
-                let size =
-                    usize::try_from(mem_create_args.size).map_err(|_| VfsError::InvalidInput)?;
-                let quota = rknpu::reserve_gem(&self.owner, size).map_err(map_rknpu_err)?;
-                let buffer = Arc::try_new(DmaBufFile::for_npu(quota, memory_type)?)
-                    .map_err(|_| VfsError::NoMemory)?;
-                let info = buffer.info();
-                mem_create_args.handle = rknpu::mem_import(buffer).map_err(map_rknpu_err)?;
-                mem_create_args.sram_size = info.size as u64;
-                mem_create_args.obj_addr = info.obj_addr as u64;
-                mem_create_args.dma_addr = info.dma_addr;
-                let global_handle = mem_create_args.handle;
-                let local_handle = match self.add_handle(global_handle) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        destroy_gem_or_defer(global_handle);
-                        return Err(error);
-                    }
-                };
-                mem_create_args.handle = local_handle;
-                if let Err(error) = copy_to_user(current, arg, bytemuck::bytes_of(&mem_create_args))
-                {
-                    let global_handle = self.remove_handle(local_handle)?;
-                    destroy_gem_or_defer(global_handle);
-                    return Err(error);
-                }
-            }
+            RknpuCmd::MemCreate => self.create_or_query_gem(current, arg)?,
             RknpuCmd::MemMap => {
                 let mut mem_map = RknpuMemMap::default();
                 copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_map), arg)?;
@@ -716,59 +680,99 @@ impl Card1File {
         Ok(0)
     }
 
-    fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
+    /// Rockchip's MEM_CREATE also resolves a handle obtained through PRIME.
+    /// Lookup keeps both the exporting owner's quota and the existing mapping.
+    fn create_or_query_gem(&self, current: &UserTaskRef, arg: usize) -> VfsResult<()> {
+        let mut request = RknpuMemCreate::default();
+        copy_from_user(current, bytemuck::bytes_of_mut(&mut request), arg)?;
+        let (info, pending) = if request.handle == 0 {
+            const CACHEABLE: u32 = 1 << 1;
+            const WRITE_COMBINE: u32 = 1 << 2;
+            let memory_type = match request.flags & (CACHEABLE | WRITE_COMBINE) {
+                CACHEABLE => CpuMemoryType::WriteBack,
+                0 | WRITE_COMBINE => CpuMemoryType::NonCacheable,
+                _ => return Err(VfsError::InvalidInput),
+            };
+            let size = usize::try_from(request.size).map_err(|_| VfsError::InvalidInput)?;
+            let quota = rknpu::reserve_gem(&self.owner, size).map_err(map_rknpu_err)?;
+            let buffer = Arc::try_new(DmaBufFile::for_npu(quota, memory_type)?)
+                .map_err(|_| VfsError::NoMemory)?;
+            let info = buffer.info();
+            let rollback = self.install_gem(buffer, &mut request.handle)?;
+            (info, Some(rollback))
+        } else {
+            let handle = self.global_handle(request.handle)?;
+            (rknpu::buffer_info(handle).map_err(map_rknpu_err)?, None)
+        };
+        request.size = info.size as u64;
+        // These buffers are backed by system RAM, without on-chip SRAM.
+        request.sram_size = 0;
+        request.obj_addr = info.obj_addr as u64;
+        request.dma_addr = info.dma_addr;
+        copy_to_user(current, arg, bytemuck::bytes_of(&request))?;
+        if let Some(pending) = pending {
+            pending.commit();
+        }
+        Ok(())
+    }
+
+    fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<GemRollback<'_>> {
         let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let exported: Arc<dyn FileLike> = self
             .exported_gem_buffer(data.handle)
             .map_err(|_| VfsError::NotFound)?;
         data.fd = add_file_like(exported.clone(), prime_fd_cloexec(data.flags))
             .map_err(|_| VfsError::NoMemory)?;
-        Ok(PrimeRollback::new_fd(data.fd, exported))
+        Ok(GemRollback::new_fd(data.fd, exported))
     }
 
-    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
+    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<GemRollback<'_>> {
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
-        let global_handle = rknpu::mem_import(buf).map_err(map_rknpu_err)?;
-        req.handle = match self.add_handle(global_handle) {
-            Ok(handle) => handle,
+        self.install_gem(buf, &mut req.handle)
+    }
+
+    fn install_gem(&self, buffer: Arc<DmaBufFile>, handle: &mut u32) -> VfsResult<GemRollback<'_>> {
+        let global_handle = rknpu::mem_import(buffer).map_err(map_rknpu_err)?;
+        *handle = match self.add_handle(global_handle) {
+            Ok(local) => local,
             Err(error) => {
                 destroy_gem_or_defer(global_handle);
                 return Err(error);
             }
         };
-        Ok(PrimeRollback::new_import(self, req.handle, global_handle))
+        Ok(GemRollback::new_handle(self, *handle, global_handle))
     }
 }
 
-enum PrimeRollbackAction<'a> {
+enum GemRollbackAction<'a> {
     CloseFd {
         fd: i32,
         file: Arc<dyn FileLike>,
     },
-    DestroyImportedGem {
+    DestroyGem {
         file: &'a Card1File,
         local_handle: u32,
         global_handle: u32,
     },
 }
 
-struct PrimeRollback<'a> {
-    action: PrimeRollbackAction<'a>,
+struct GemRollback<'a> {
+    action: GemRollbackAction<'a>,
     committed: bool,
 }
 
-impl<'a> PrimeRollback<'a> {
+impl<'a> GemRollback<'a> {
     fn new_fd(fd: i32, file: Arc<dyn FileLike>) -> Self {
         Self {
-            action: PrimeRollbackAction::CloseFd { fd, file },
+            action: GemRollbackAction::CloseFd { fd, file },
             committed: false,
         }
     }
 
-    fn new_import(file: &'a Card1File, local_handle: u32, global_handle: u32) -> Self {
+    fn new_handle(file: &'a Card1File, local_handle: u32, global_handle: u32) -> Self {
         Self {
-            action: PrimeRollbackAction::DestroyImportedGem {
+            action: GemRollbackAction::DestroyGem {
                 file,
                 local_handle,
                 global_handle,
@@ -782,14 +786,14 @@ impl<'a> PrimeRollback<'a> {
     }
 }
 
-impl Drop for PrimeRollback<'_> {
+impl Drop for GemRollback<'_> {
     fn drop(&mut self) {
         if self.committed {
             return;
         }
         match &self.action {
-            PrimeRollbackAction::CloseFd { fd, file } => close_exported_fd(*fd, file),
-            PrimeRollbackAction::DestroyImportedGem {
+            GemRollbackAction::CloseFd { fd, file } => close_exported_fd(*fd, file),
+            GemRollbackAction::DestroyGem {
                 file,
                 local_handle,
                 global_handle,
@@ -797,7 +801,7 @@ impl Drop for PrimeRollback<'_> {
                 Ok(removed) if removed == *global_handle => destroy_gem_or_defer(*global_handle),
                 Ok(removed) => {
                     warn!(
-                        "rknpu: PRIME rollback handle mismatch: local={local_handle}, \
+                        "rknpu: GEM rollback handle mismatch: local={local_handle}, \
                          expected={global_handle}, actual={removed}"
                     );
                     destroy_gem_or_defer(removed);
@@ -807,7 +811,7 @@ impl Drop for PrimeRollback<'_> {
                     // Keep the global allocation recoverable even if local
                     // bookkeeping has already been changed unexpectedly.
                     warn!(
-                        "rknpu: PRIME rollback could not remove local handle {local_handle}: \
+                        "rknpu: GEM rollback could not remove local handle {local_handle}: \
                          {error:?}"
                     );
                     defer_gem_destroy(*global_handle);
