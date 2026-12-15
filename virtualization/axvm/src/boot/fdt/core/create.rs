@@ -16,8 +16,6 @@
 use std::ptr::NonNull;
 use std::{string::String, vec::Vec};
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-use ax_memory_addr::MemoryAddr;
 use axdevice_base::InterruptTrigger;
 use axvmconfig::GuestConfig;
 use fdt_edit::{Fdt, Node, NodeId, Property};
@@ -579,37 +577,31 @@ fn fdt_interrupt_binding(
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) fn calculate_dtb_load_addr(vm: &mut AxVM, fdt_size: usize) -> AxVmResult<GuestPhysAddr> {
-    const MB: usize = 1024 * 1024;
-
-    let main_memory =
-        vm.memory_regions().first().cloned().ok_or_else(|| {
+    let main =
+        vm.resources.memory_regions.first().ok_or_else(|| {
             ax_err_type!(InvalidInput, "VM has no memory region for DTB placement")
         })?;
-
-    let dtb_addr = {
-        let config = vm.config_mut();
-        let use_configured_dtb_addr =
-            config.image_config.dtb_load_gpa.is_some() && !main_memory.is_identical();
-
-        let dtb_addr = if let Some(configured) = config
-            .image_config
-            .dtb_load_gpa
-            .filter(|_| use_configured_dtb_addr)
-        {
-            configured
-        } else {
-            let main_memory_size = main_memory.size().min(512 * MB);
-            let addr = (main_memory.gpa + main_memory_size - fdt_size).align_down(2 * MB);
-            if fdt_size > main_memory_size {
-                error!("DTB size is larger than available memory");
-            }
-            addr
-        };
-        config.image_config.dtb_load_gpa = Some(dtb_addr);
-        dtb_addr
+    let address = match vm.config().image_config.dtb_load_gpa {
+        Some(configured) if !main.is_identical() => configured,
+        _ => GuestPhysAddr::from(auto_dtb_address(
+            main.gpa.as_usize(),
+            main.size(),
+            fdt_size,
+        )?),
     };
+    vm.config_mut().image_config.dtb_load_gpa = Some(address);
+    Ok(address)
+}
 
-    Ok(dtb_addr)
+#[cfg(any(test, target_arch = "aarch64", target_arch = "riscv64"))]
+fn auto_dtb_address(base: usize, size: usize, fdt_size: usize) -> AxVmResult<usize> {
+    const MB: usize = 1024 * 1024;
+    let window = size.min(512 * MB);
+    let address = (base + window - fdt_size) & !(2 * MB - 1);
+    if fdt_size > window {
+        error!("DTB size is larger than available memory");
+    }
+    Ok(address)
 }
 
 #[cfg(test)]
@@ -636,6 +628,14 @@ mod tests {
         config::{AxVMConfig, AxVMConfigParams, HostDeviceAssignment, PhysCpuList, RamdiskInfo},
         machine::{GuestGicCpuRegion, GuestGicProfile, GuestMmioRegion, GuestPlicProfile},
     };
+
+    #[test]
+    fn automatic_dtb_placement_stays_inside_the_boot_window_after_alignment() {
+        let place = super::auto_dtb_address;
+        assert_eq!(place(0x4000_0000, 0x4000_0000, 4096).unwrap(), 0x5fe0_0000);
+        assert!(place(0x4000_1000, 0x10_0000, 4096).is_err());
+        assert!(place(0x4000_0000, 4096, 8192).is_err());
+    }
 
     fn prop_u32(name: &str, value: u32) -> Property {
         let mut prop = Property::new(name, std::vec![]);
