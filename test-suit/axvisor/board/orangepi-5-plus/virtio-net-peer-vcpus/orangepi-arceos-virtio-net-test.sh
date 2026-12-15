@@ -67,7 +67,7 @@ vm_count=24
 host_cpu_count=8
 vms_per_cpu=$(( vm_count / host_cpu_count ))
 # 24 x 128 MiB = 3 GiB of the 8 GiB board.
-guest_memory_region="[0x8000_0000, 0x0800_0000, 0x7, 0]"
+guest_memory_region="{ gpa = 0x8000_0000, size = 0x0800_0000 }"
 guest_memory_mib=128
 board_memory_mib=8192
 # Guest N owns 10.0.2.<first_local_octet + N - 1> and talks to its own address
