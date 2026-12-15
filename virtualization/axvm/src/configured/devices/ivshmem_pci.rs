@@ -478,7 +478,7 @@ impl DirectPlanManager {
         let bound_gpa = new_plan.bar2_gpa();
         let _transition = self.transition.lock_irqsave();
         self.ensure_online()?;
-        self.reconcile(Some(new_plan))?;
+        self.reconcile(Some(new_plan), None)?;
         let mut state = self.state.lock_irqsave();
         state.latest_revision = Some(PciBarRevision::initial());
         state.bound_gpa = Some(bound_gpa);
@@ -501,7 +501,7 @@ impl DirectPlanManager {
         {
             return Ok(());
         }
-        self.reconcile(Some(new_plan))?;
+        self.reconcile(Some(new_plan), None)?;
         self.state.lock_irqsave().latest_revision = Some(revision);
         Ok(())
     }
@@ -516,16 +516,7 @@ impl DirectPlanManager {
     fn reset(&self, new_plan: IvshmemDirectPlan, command: PciCommandState) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
         self.ensure_online()?;
-        let previous_gate = {
-            let mut state = self.state.lock_irqsave();
-            let previous = state.memory_space_enabled;
-            state.memory_space_enabled = command.memory_space_enable();
-            previous
-        };
-        if let Err(error) = self.reconcile(Some(new_plan)) {
-            self.state.lock_irqsave().memory_space_enabled = previous_gate;
-            return Err(error);
-        }
+        self.reconcile(Some(new_plan), Some(command.memory_space_enable()))?;
         self.state.lock_irqsave().latest_command_revision = Some(command.revision());
         Ok(())
     }
@@ -538,30 +529,17 @@ impl DirectPlanManager {
     ) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
         self.ensure_online()?;
-        let previous_gate = {
-            let mut state = self.state.lock_irqsave();
-            if state
-                .latest_command_revision
-                .is_some_and(|latest| revision <= latest)
-            {
-                return Ok(());
-            }
-            let previous = state.memory_space_enabled;
-            state.memory_space_enabled = memory_space_enabled;
-            previous
-        };
-        match self.reconcile(None) {
-            Ok(()) => {
-                self.state.lock_irqsave().latest_command_revision = Some(revision);
-                Ok(())
-            }
-            Err(error) => {
-                // A rejected stage-2 update must not leave the gate claiming a
-                // state the guest stage-2 does not implement.
-                self.state.lock_irqsave().memory_space_enabled = previous_gate;
-                Err(error)
-            }
+        if self
+            .state
+            .lock_irqsave()
+            .latest_command_revision
+            .is_some_and(|latest| revision <= latest)
+        {
+            return Ok(());
         }
+        self.reconcile(None, Some(memory_space_enabled))?;
+        self.state.lock_irqsave().latest_command_revision = Some(revision);
+        Ok(())
     }
 
     /// Reconciles the guest stage-2 with the recorded plan and gate.
@@ -569,11 +547,16 @@ impl DirectPlanManager {
     /// Runs with `transition` held. `next_plan` replaces the recorded plan; the
     /// ranges of the previously installed plan are revoked in the same update,
     /// so a relocation never exposes a window with no mapping.
-    fn reconcile(&self, next_plan: Option<IvshmemDirectPlan>) -> DeviceResult {
-        let (revoke, commit, installed) = {
+    fn reconcile(
+        &self,
+        next_plan: Option<IvshmemDirectPlan>,
+        next_gate: Option<bool>,
+    ) -> DeviceResult {
+        let (revoke, commit, enabled, installed) = {
             let state = self.state.lock_irqsave();
             let effective = next_plan.as_ref().or(state.plan.as_ref());
-            let desired = state.memory_space_enabled && effective.is_some();
+            let enabled = next_gate.unwrap_or(state.memory_space_enabled);
+            let desired = enabled && effective.is_some();
             let replacing = state.installed
                 && next_plan.as_ref().is_some_and(|next| {
                     state
@@ -597,24 +580,24 @@ impl DirectPlanManager {
             } else {
                 Vec::new()
             };
-            (revoke, commit, desired)
+            (revoke, commit, enabled, desired)
         };
-        if revoke.is_empty() && commit.is_empty() {
-            let mut state = self.state.lock_irqsave();
-            if let Some(plan) = next_plan {
-                state.plan = Some(plan);
+        if !revoke.is_empty() || !commit.is_empty() {
+            // Stop closes admission first. A failed revoke may still be
+            // retried, but no new mappings may be installed after closure.
+            if !commit.is_empty() {
+                self.ensure_online()?;
             }
-            state.installed = installed;
-            return Ok(());
+            self.stage2_remap
+                .update(&self.owner, &revoke, &commit)
+                .map_err(|error| DeviceError::Backend {
+                    operation: "commit ivshmem direct mappings",
+                    detail: error.to_string(),
+                })?;
         }
-        self.ensure_online()?;
-        self.stage2_remap
-            .update(&self.owner, &revoke, &commit)
-            .map_err(|error| DeviceError::Backend {
-                operation: "commit ivshmem direct mappings",
-                detail: error.to_string(),
-            })?;
+        // Publish the gate and plan together only after stage-2 accepted both.
         let mut state = self.state.lock_irqsave();
+        state.memory_space_enabled = enabled;
         if let Some(plan) = next_plan {
             state.plan = Some(plan);
         }
@@ -629,35 +612,9 @@ impl DirectPlanManager {
     /// keeps the plan recorded for lifecycle teardown to retry.
     fn close(&self) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
-        // Closing is final: the gate stays shut so no later callback can
-        // reinstall the mapping.
-        let revoke = {
-            let mut state = self.state.lock_irqsave();
-            state.memory_space_enabled = false;
-            if state.installed {
-                state
-                    .plan
-                    .as_ref()
-                    .map(|plan| std::vec![plan.revocation_range()])
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        };
-        if !revoke.is_empty() {
-            self.stage2_remap
-                .update(&self.owner, &revoke, &[])
-                .map_err(|error| DeviceError::Backend {
-                    operation: "revoke ivshmem direct mappings",
-                    detail: error.to_string(),
-                })?;
-        }
-        {
-            let mut state = self.state.lock_irqsave();
-            state.installed = false;
-            state.plan = None;
-        }
         self.online.store(false, Ordering::Release);
+        self.reconcile(None, Some(false))?;
+        self.state.lock_irqsave().plan = None;
         Ok(())
     }
 
@@ -1340,8 +1297,7 @@ mod tests {
         /// plan-manager unit test drives the gate directly.
         fn open_memory_space_for_test(&self) {
             let _transition = self.transition.lock_irqsave();
-            self.state.lock_irqsave().memory_space_enabled = true;
-            self.reconcile(None).unwrap();
+            self.reconcile(None, Some(true)).unwrap();
         }
     }
 
