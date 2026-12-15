@@ -252,6 +252,7 @@ static void check_cursor(int fd, uint32_t crtc, uint32_t plane)
     cursor.x = 37;
     cursor.y = 53;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "move cursor");
+    state = (struct drm_mode_get_plane){ .plane_id = plane };
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get moved cursor");
     CHECK(state.fb_id == original && state.crtc_id == crtc, "move preserves cursor image");
     CHECK(object_property_value(fd, plane, DRM_MODE_OBJECT_PLANE, x) == 37 &&
@@ -260,6 +261,7 @@ static void check_cursor(int fd, uint32_t crtc, uint32_t plane)
     cursor.flags = DRM_MODE_CURSOR_BO;
     cursor.handle = 0;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "hide cursor");
+    state = (struct drm_mode_get_plane){ .plane_id = plane };
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get hidden cursor");
     CHECK(state.crtc_id == 0 && state.fb_id == 0, "hide detaches the cursor plane");
 }
