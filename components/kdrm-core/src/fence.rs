@@ -723,6 +723,18 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn restarting_a_timeline_does_not_report_unfinished_work_as_complete() {
+        crate::test_support::init_runtime();
+        let first = FenceRef::software().unwrap();
+        let head = PendingChain::new().unwrap().link(None, &first, 10);
+        let second = FenceRef::software().unwrap();
+        let restarted = PendingChain::new().unwrap().link(Some(&head), &second, 5);
+        assert_eq!(chain_query_point(Some(restarted.clone()), true), 10);
+        assert_eq!(chain_query_point(Some(restarted), false), 0);
+    }
+
     #[test]
     fn pending_signal_interrupts_input_fence_wait_without_signaling_it() {
         crate::test_support::init_runtime();

@@ -637,8 +637,13 @@ mod tests {
 
     /// # Safety
     /// Valid C-ABI callback for unit tests.
-    unsafe extern "C" fn test_irq_callback(_work: *mut IrqWork) {
-        IRQ_CALLBACK_CALLED.fetch_add(1, Ordering::SeqCst);
+    unsafe extern "C" fn test_irq_callback(work: *mut IrqWork) {
+        if IRQ_CALLBACK_CALLED.fetch_add(1, Ordering::SeqCst) == 0 {
+            // A timeline member can finish as soon as the chain rearms it.
+            // Model its callback taking back the embedded slot for the next edge.
+            crate::irq_work::init_irq_work(work, test_irq_callback);
+            crate::irq_work::irq_work_queue(work);
+        }
     }
 
     #[test]
@@ -662,12 +667,18 @@ mod tests {
         // SAFETY: `queued` is a valid `IrqWork` pointer from `take_irq_work`.
         unsafe { crate::irq_work::run_irq_work(queued) };
         assert_eq!(IRQ_CALLBACK_CALLED.load(Ordering::SeqCst), 1);
-        // SAFETY: `queued` points to the live test `IrqWork`.
-        let flags = unsafe {
-            &*ptr::addr_of_mut!((*queued).node.flags.counter)
-                .cast::<core::sync::atomic::AtomicU32>()
-        };
-        assert_eq!(flags.load(Ordering::Acquire), 0);
+        assert_eq!(IRQ_QUEUED.load(Ordering::Acquire), 1);
+        let pending = work.node.flags.counter.load(Ordering::Acquire);
+        let next = take_irq_work();
+        assert_eq!(next, queued);
+        // SAFETY: The fixture retains both invocations until they finish.
+        unsafe { crate::irq_work::run_irq_work(next) };
+        assert_eq!(IRQ_CALLBACK_CALLED.load(Ordering::Acquire), 2);
+        assert_ne!(
+            pending & crate::irq_work::IRQ_WORK_PENDING as i32,
+            0,
+            "finishing the first callback cleared the next pending invocation"
+        );
     }
 
     #[test]
