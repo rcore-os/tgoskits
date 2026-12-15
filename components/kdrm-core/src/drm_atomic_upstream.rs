@@ -22,10 +22,15 @@ use crate::{
     drm_connector_types::{
         DRM_LINK_STATUS_GOOD, DrmConnector, DrmConnectorListIter, DrmConnectorState,
     },
+    drm_connector_upstream::{
+        drm_connector_list_iter_begin, drm_connector_list_iter_end, drm_connector_list_iter_next,
+    },
     drm_crtc_types::{DrmCrtc, DrmCrtcState, DrmModeSet},
     drm_device_types::DrmDevice,
+    drm_drv_upstream::{drm_dev_get, drm_dev_put},
     drm_encoder_types::DrmEncoder,
     drm_mode_object_upstream::DRIVER_ATOMIC,
+    drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock},
     drm_plane_types::{DrmPlane, DrmPlaneState},
     drm_print_types::DrmPrinter,
     uapi_drm_consts::*,
@@ -55,25 +60,8 @@ pub unsafe fn drm_atomic_crtc_needs_modeset(state: *const DrmCrtcState) -> bool 
     })
 }
 
-// # Safety
-//
-// External C declarations for DRM core runtime functions.
-// Callers must satisfy individual C API preconditions:
-// - `drm_dev_get` / `drm_dev_put`: `dev` must point to a valid `DrmDevice`.
-// - `drm_modeset_lock` / `drm_modeset_unlock`: `lock` must point to an initialized `DrmModesetLock`.
-// - `drm_connector_list_iter_*`: pointers must reference valid, initialized iterator structures.
 // - `krealloc`: `p` must be null or an existing kernel heap allocation from the same allocator.
 unsafe extern "C" {
-    fn drm_dev_get(dev: *mut DrmDevice) -> *mut DrmDevice;
-    fn drm_dev_put(dev: *mut DrmDevice);
-    fn drm_modeset_lock(
-        lock: *mut crate::drm_modeset_lock_types::DrmModesetLock,
-        ctx: *mut crate::drm_modeset_lock_types::DrmModesetAcquireCtx,
-    ) -> i32;
-    fn drm_modeset_unlock(lock: *mut crate::drm_modeset_lock_types::DrmModesetLock);
-    fn drm_connector_list_iter_begin(dev: *mut DrmDevice, iter: *mut DrmConnectorListIter);
-    fn drm_connector_list_iter_next(iter: *mut DrmConnectorListIter) -> *mut DrmConnector;
-    fn drm_connector_list_iter_end(iter: *mut DrmConnectorListIter);
     fn krealloc(p: *mut c_void, new_size: usize, flags: u32) -> *mut c_void;
 }
 

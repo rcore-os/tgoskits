@@ -29,8 +29,19 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_connector_upstream::drm_connector_lookup, drm_framebuffer_upstream::drm_framebuffer_lookup,
-    drm_lease_upstream::drm_lease_held, drm_mode_object_upstream::drm_mode_object_find,
+    drm_connector_upstream::drm_connector_lookup,
+    drm_framebuffer_upstream::{drm_framebuffer_check_src_coords, drm_framebuffer_lookup},
+    drm_lease_upstream::drm_lease_held,
+    drm_mode_object_upstream::{
+        drm_mode_object_add, drm_mode_object_find, drm_mode_object_get, drm_mode_object_put,
+        drm_mode_object_unregister, drm_object_attach_property, drm_object_property_set_value,
+    },
+    drm_modes_upstream::{
+        drm_mode_convert_to_umode, drm_mode_convert_umode, drm_mode_create, drm_mode_destroy,
+        drm_mode_get_hv_timing,
+    },
+    drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_lock_init, drm_modeset_unlock},
+    drm_property_upstream::drm_property_create_range,
 };
 
 /// `EACCES` (errno 13; not present in the kapi errno table).
@@ -53,14 +64,14 @@ use crate::{
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
     drm_modes_types::DrmDisplayMode,
-    drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
+    drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::DrmPlane,
     drm_property_types::DrmProperty,
     uapi_drm_consts::{
         DRM_MODE_FLAG_PIC_AR_MASK, DRM_MODE_FLAG_PIC_AR_NONE, DRM_MODE_OBJECT_CRTC,
         DRM_MODE_ROTATE_90, DRM_MODE_ROTATE_270,
     },
-    uapi_drm_mode_types::{DrmModeCrtc, DrmModeModeinfo},
+    uapi_drm_mode_types::DrmModeCrtc,
 };
 
 /// `DRM_SCALING_FILTER_DEFAULT` (include/drm/drm_plane.h).
@@ -75,50 +86,10 @@ pub use drm_kapi::types::DmaFenceOps;
 
 unsafe extern "C" {
     // upstream: drm_mode_object.c
-    fn drm_mode_object_add(dev: *mut DrmDevice, obj: *mut DrmModeObject, obj_type: u32) -> i32;
-    fn drm_mode_object_unregister(dev: *mut DrmDevice, obj: *mut DrmModeObject);
-    fn drm_mode_object_get(obj: *mut DrmModeObject);
-    fn drm_mode_object_put(obj: *mut DrmModeObject);
-    fn drm_object_attach_property(
-        obj: *mut DrmModeObject,
-        property: *mut DrmProperty,
-        init_val: u64,
-    );
-    fn drm_object_property_set_value(
-        obj: *mut DrmModeObject,
-        property: *mut DrmProperty,
-        val: u64,
-    ) -> i32;
     // upstream: drm_property.c
-    fn drm_property_create_range(
-        dev: *mut DrmDevice,
-        flags: u32,
-        name: *const c_char,
-        min: u64,
-        max: u64,
-    ) -> *mut DrmProperty;
     // upstream: drm_modeset_lock.c
-    fn drm_modeset_lock_init(lock: *mut DrmModesetLock);
-    fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAcquireCtx) -> i32;
-    fn drm_modeset_unlock(lock: *mut DrmModesetLock);
     // upstream: drm_framebuffer.c
-    fn drm_framebuffer_check_src_coords(
-        src_x: u32,
-        src_y: u32,
-        src_w: u32,
-        src_h: u32,
-        fb: *const DrmFramebuffer,
-    ) -> i32;
     // upstream: drm_modes.c
-    fn drm_mode_create(dev: *mut DrmDevice) -> *mut DrmDisplayMode;
-    fn drm_mode_destroy(dev: *mut DrmDevice, mode: *mut DrmDisplayMode);
-    fn drm_mode_convert_umode(
-        dev: *mut DrmDevice,
-        out: *mut DrmDisplayMode,
-        in_: *const DrmModeModeinfo,
-    ) -> i32;
-    fn drm_mode_convert_to_umode(out: *mut DrmModeModeinfo, in_: *const DrmDisplayMode);
-    fn drm_mode_get_hv_timing(mode: *const DrmDisplayMode, hdisplay: *mut i32, vdisplay: *mut i32);
     // upstream: drm_connector.c
     // upstream: drm_lease.c
     // upstream: kernel/locking/ww_mutex.c ww_mutex_destroy() not used; drm_modeset_lock_fini() only warns

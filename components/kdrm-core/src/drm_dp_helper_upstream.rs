@@ -15,6 +15,11 @@ use core::{
 };
 
 use drm_kapi::config::{EBUSY, EINVAL, EIO, ENODEV, EOPNOTSUPP, EPROTO, ERANGE, ETIMEDOUT};
+
+use crate::{
+    drm_edid_upstream::{drm_display_mode_from_cea_vic, drm_edid_raw},
+    drm_mode_object_upstream::drm_object_property_set_value,
+};
 pub const EREMOTEIO: i32 = 121;
 
 use drm_kapi::{
@@ -41,13 +46,10 @@ use crate::{
         DP_PIXELFORMAT_RGB, DP_PIXELFORMAT_Y_ONLY, DP_PIXELFORMAT_YUV420, DP_PIXELFORMAT_YUV422,
         DP_PIXELFORMAT_YUV444, DpColorimetry, DpContentType, DpDynamicRange, DpPixelformat, DpSdp,
     },
-    drm_edid_types::Edid,
     drm_edid_upstream::DrmEdid,
-    drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{mutex_lock, mutex_unlock},
     drm_modes_types::DrmDisplayMode,
     drm_print_types::DrmPrinter,
-    drm_property_types::DrmProperty,
     uapi_drm_consts::*,
     uapi_drm_mode_types::*,
 };
@@ -554,21 +556,6 @@ pub const fn dp_lane0_1_status_phy_repeater(dp_phy: DrmDpPhy) -> u32 {
 #[inline]
 pub const fn dp_oui_phy_repeater(dp_phy: DrmDpPhy) -> u32 {
     dp_lttpr_reg(dp_phy, DP_OUI_PHY_REPEATER1)
-}
-
-// ---------------------------------------------------------------------------
-// External declarations for pending / peer batch symbols
-// ---------------------------------------------------------------------------
-
-unsafe extern "C" {
-    fn drm_display_mode_from_cea_vic(dev: *mut DrmDevice, vic: u8) -> *mut DrmDisplayMode;
-    fn drm_edid_raw(drm_edid: *const DrmEdid) -> *const Edid;
-    fn drm_object_property_set_value(
-        obj: *mut DrmModeObject,
-        property: *mut DrmProperty,
-        val: u64,
-    ) -> i32;
-
 }
 
 // ---------------------------------------------------------------------------

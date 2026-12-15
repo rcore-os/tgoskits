@@ -22,7 +22,9 @@ use crate::{
         __drm_atomic_helper_plane_destroy_state, __drm_atomic_helper_plane_duplicate_state,
         __drm_atomic_helper_plane_reset,
     },
-    drm_format_helper_types::DrmFormatConvState,
+    drm_format_helper_upstream::{
+        drm_format_conv_state_copy, drm_format_conv_state_init, drm_format_conv_state_release,
+    },
     drm_framebuffer_types::DrmFramebuffer,
     drm_gem_atomic_helper_types::{DrmShadowPlaneState, DrmSimpleDisplayPipe},
     drm_gem_framebuffer_helper_upstream::{drm_gem_fb_get_obj, drm_gem_fb_vmap, drm_gem_fb_vunmap},
@@ -34,12 +36,6 @@ unsafe extern "C" {
     fn dma_fence_put(fence: *mut DmaFence);
     fn dma_resv_get_singleton(resv: *mut DmaResv, usage: i32, fence: *mut *mut DmaFence) -> i32;
 
-    fn drm_format_conv_state_init(state: *mut DrmFormatConvState);
-    fn drm_format_conv_state_copy(
-        state: *mut DrmFormatConvState,
-        old_state: *const DrmFormatConvState,
-    );
-    fn drm_format_conv_state_release(state: *mut DrmFormatConvState);
 }
 
 /// Reservation usage that covers every fence on the object (used when the

@@ -8,7 +8,10 @@
 
 use drm_kapi::config::EINVAL;
 
-use crate::drm_edid_types::CeaSad;
+use crate::{
+    drm_edid_types::CeaSad,
+    drm_edid_upstream::{drm_edid_cta_sad_get, drm_edid_cta_sad_set},
+};
 
 // upstream: include/drm/drm_eld.h
 const DRM_ELD_CEA_EDID_VER_MNL: usize = 4;
@@ -39,12 +42,6 @@ fn drm_eld_sad_count(eld: *const u8) -> i32 {
     // Offset 5 is within the ELD baseline header (bytes 0..20) and reading 1 byte has no alignment requirement.
     ((unsafe { *eld.add(DRM_ELD_SAD_COUNT_CONN_TYPE) } & DRM_ELD_SAD_COUNT_MASK)
         >> DRM_ELD_SAD_COUNT_SHIFT) as i32
-}
-
-// CTA SAD serialization is implemented by the sibling EDID module.
-unsafe extern "C" {
-    fn drm_edid_cta_sad_get(cta_sad: *const CeaSad, sad: *mut u8);
-    fn drm_edid_cta_sad_set(cta_sad: *mut CeaSad, sad: *const u8);
 }
 
 // upstream: drm_eld.c drm_eld_sad_get()

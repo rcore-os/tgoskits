@@ -30,9 +30,23 @@ use drm_kapi::{
 
 use crate::{
     drm_file_upstream::{drm_event_cancel_free, drm_event_reserve_init},
-    drm_framebuffer_upstream::{drm_framebuffer_lookup, drm_internal_framebuffer_create},
+    drm_framebuffer_upstream::{
+        drm_framebuffer_check_src_coords, drm_framebuffer_lookup, drm_internal_framebuffer_create,
+    },
     drm_lease_upstream::{drm_lease_filter_crtcs, drm_lease_held},
-    drm_mode_object_upstream::drm_mode_object_find,
+    drm_mode_object_upstream::{
+        drm_mode_obj_find_prop_id, drm_mode_object_add, drm_mode_object_find, drm_mode_object_get,
+        drm_mode_object_put, drm_mode_object_unregister, drm_object_attach_property,
+        drm_object_property_set_value,
+    },
+    drm_modeset_lock_upstream::{
+        drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
+        drm_modeset_drop_locks, drm_modeset_lock, drm_modeset_lock_init, drm_modeset_unlock,
+    },
+    drm_property_upstream::{
+        drm_property_add_enum, drm_property_create, drm_property_create_blob,
+        drm_property_create_enum, drm_property_create_signed_range, drm_property_destroy,
+    },
 };
 
 /// `EACCES` (errno 13; not present in the kapi errno table).
@@ -48,7 +62,6 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_framebuffer_types::DrmFramebuffer,
-    drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::{
@@ -72,35 +85,6 @@ use crate::{
     uapi_drm_types::{DrmEvent, DrmEventVblank},
 };
 
-unsafe extern "C" {
-    // upstream: drm_mode_object.c
-    fn drm_mode_object_get(obj: *mut DrmModeObject);
-    fn drm_mode_object_put(obj: *mut DrmModeObject);
-    // upstream: drm_framebuffer.c
-    fn drm_framebuffer_check_src_coords(
-        src_x: u32,
-        src_y: u32,
-        src_w: u32,
-        src_h: u32,
-        fb: *const DrmFramebuffer,
-    ) -> i32;
-    // upstream: drm_modeset_lock.c
-    fn drm_modeset_acquire_init(ctx: *mut DrmModesetAcquireCtx, flags: u32);
-    fn drm_modeset_acquire_fini(ctx: *mut DrmModesetAcquireCtx);
-    fn drm_modeset_drop_locks(ctx: *mut DrmModesetAcquireCtx);
-    fn drm_modeset_backoff(ctx: *mut DrmModesetAcquireCtx) -> i32;
-    // upstream: drm_lease.c
-    // upstream: drm_file.c
-    // upstream: drm_property.c
-    fn drm_property_create(
-        dev: *mut DrmDevice,
-        flags: u32,
-        name: *const c_char,
-        num_values: i32,
-    ) -> *mut DrmProperty;
-    fn drm_property_add_enum(property: *mut DrmProperty, value: u64, name: *const c_char) -> i32;
-}
-
 // upstream: include/uapi/drm/drm.h event-union accessors (ManuallyDrop union fields)
 /// # Safety
 ///
@@ -121,51 +105,6 @@ unsafe fn ev_vbl(e: *mut DrmPendingVblankEvent) -> *mut DrmEventVblank {
 }
 /// `FORMAT_BLOB_CURRENT` (include/drm/drm_plane.h).
 const FORMAT_BLOB_CURRENT: u32 = 1;
-
-unsafe extern "C" {
-    // upstream: drm_mode_object.c
-    fn drm_mode_object_add(dev: *mut DrmDevice, obj: *mut DrmModeObject, obj_type: u32) -> i32;
-    fn drm_mode_object_unregister(dev: *mut DrmDevice, obj: *mut DrmModeObject);
-    fn drm_object_attach_property(
-        obj: *mut DrmModeObject,
-        property: *mut DrmProperty,
-        init_val: u64,
-    );
-    fn drm_object_property_set_value(
-        obj: *mut DrmModeObject,
-        property: *mut DrmProperty,
-        val: u64,
-    ) -> i32;
-    fn drm_mode_obj_find_prop_id(obj: *mut DrmModeObject, prop_id: u32) -> *mut DrmProperty;
-    // upstream: drm_property.c
-    fn drm_property_create_blob(
-        dev: *mut DrmDevice,
-        length: usize,
-        data: *const c_void,
-    ) -> *mut DrmPropertyBlob;
-    fn drm_property_create_signed_range(
-        dev: *mut DrmDevice,
-        flags: u32,
-        name: *const c_char,
-        min: i64,
-        max: i64,
-    ) -> *mut DrmProperty;
-    fn drm_property_create_enum(
-        dev: *mut DrmDevice,
-        flags: u32,
-        name: *const c_char,
-        props: *const crate::drm_property_types::DrmPropEnumList,
-        num_values: i32,
-    ) -> *mut DrmProperty;
-    fn drm_property_destroy(dev: *mut DrmDevice, property: *mut DrmProperty);
-    // upstream: drm_modeset_lock.c
-    fn drm_modeset_lock_init(lock: *mut crate::drm_modeset_lock_types::DrmModesetLock);
-    fn drm_modeset_lock(
-        lock: *mut crate::drm_modeset_lock_types::DrmModesetLock,
-        ctx: *mut DrmModesetAcquireCtx,
-    ) -> i32;
-    fn drm_modeset_unlock(lock: *mut crate::drm_modeset_lock_types::DrmModesetLock);
-}
 
 /// Copies a NUL-terminated plane name into a fresh kernel allocation.
 // upstream: drm_plane.c kvasprintf()/kstrdup() result for the plane name

@@ -17,11 +17,17 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
+    drm_atomic_upstream::drm_atomic_get_plane_state,
     drm_crtc_types::{DrmCrtc, DrmCrtcState},
     drm_device_types::DrmDevice,
     drm_mode_object_types::DrmModeObject,
+    drm_mode_object_upstream::drm_object_attach_property,
     drm_plane_types::{DrmPlane, DrmPlaneState},
-    drm_property_types::{DrmPropEnumList, DrmProperty},
+    drm_property_types::DrmPropEnumList,
+    drm_property_upstream::{
+        drm_property_add_enum, drm_property_create, drm_property_create_bitmask,
+        drm_property_create_range, drm_property_destroy,
+    },
     uapi_drm_consts::*,
 };
 
@@ -30,42 +36,6 @@ pub const DRM_BLEND_ALPHA_OPAQUE: u32 = 0xffff;
 pub const DRM_MODE_BLEND_PREMULTI: u32 = 0;
 pub const DRM_MODE_BLEND_COVERAGE: u32 = 1;
 pub const DRM_MODE_BLEND_PIXEL_NONE: u32 = 2;
-
-// Property and atomic helpers are implemented by sibling DRM modules.
-unsafe extern "C" {
-    fn drm_property_create_range(
-        dev: *mut DrmDevice,
-        flags: u32,
-        name: *const c_char,
-        min: u64,
-        max: u64,
-    ) -> *mut DrmProperty;
-    fn drm_property_create(
-        dev: *mut DrmDevice,
-        flags: u32,
-        name: *const c_char,
-        num_values: i32,
-    ) -> *mut DrmProperty;
-    fn drm_property_create_bitmask(
-        dev: *mut DrmDevice,
-        flags: u32,
-        name: *const c_char,
-        props: *const DrmPropEnumList,
-        num_props: i32,
-        supported_bits: u64,
-    ) -> *mut DrmProperty;
-    fn drm_property_add_enum(property: *mut DrmProperty, value: u64, name: *const c_char) -> i32;
-    fn drm_property_destroy(dev: *mut DrmDevice, property: *mut DrmProperty);
-    fn drm_object_attach_property(
-        obj: *mut DrmModeObject,
-        property: *mut DrmProperty,
-        init_val: u64,
-    );
-    fn drm_atomic_get_plane_state(
-        state: *mut DrmAtomicCommit,
-        plane: *mut DrmPlane,
-    ) -> *mut DrmPlaneState;
-}
 
 // `drm_dbg_atomic()` routed to the kernel log.
 fn drm_dbg_atomic(dev: *mut DrmDevice, msg: &str) {

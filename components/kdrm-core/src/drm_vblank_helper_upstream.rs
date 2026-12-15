@@ -8,18 +8,12 @@ use crate::{
     drm_atomic_types::DrmAtomicCommit,
     drm_atomic_upstream::drm_atomic_get_new_crtc_state,
     drm_crtc_types::DrmCrtc,
-    drm_vblank_upstream::{drm_crtc_arm_vblank_event, drm_crtc_send_vblank_event},
+    drm_vblank_upstream::{
+        drm_crtc_arm_vblank_event, drm_crtc_send_vblank_event, drm_crtc_vblank_cancel_timer,
+        drm_crtc_vblank_get, drm_crtc_vblank_get_vblank_timeout, drm_crtc_vblank_off,
+        drm_crtc_vblank_on, drm_crtc_vblank_start_timer,
+    },
 };
-
-// upstream: drivers/gpu/drm/drm_vblank.c
-unsafe extern "C" {
-    fn drm_crtc_vblank_get(crtc: *mut DrmCrtc) -> i32;
-    fn drm_crtc_vblank_on(crtc: *mut DrmCrtc);
-    fn drm_crtc_vblank_off(crtc: *mut DrmCrtc);
-    fn drm_crtc_vblank_start_timer(crtc: *mut DrmCrtc) -> i32;
-    fn drm_crtc_vblank_cancel_timer(crtc: *mut DrmCrtc);
-    fn drm_crtc_vblank_get_vblank_timeout(crtc: *mut DrmCrtc, timestamp: *mut i64);
-}
 
 // upstream: drivers/gpu/drm/drm_vblank_helper.c drm_crtc_vblank_atomic_flush()
 #[unsafe(no_mangle)]

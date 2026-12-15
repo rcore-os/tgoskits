@@ -42,7 +42,8 @@ use crate::{
     drm_lease_upstream::drm_lease_held,
     drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
     drm_modes_types::DrmDisplayMode,
-    drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
+    drm_modes_upstream::drm_mode_copy,
+    drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock},
     drm_vblank_types::{
         DrmPendingVblankEvent, DrmVblankCrtc, DrmVblankCrtcConfig, DrmVblankCrtcTimer,
     },
@@ -82,16 +83,6 @@ const HRTIMER_RESTART: i32 = 1;
 static DRM_VBLANK_OFFDELAY: AtomicI32 = AtomicI32::new(5000);
 /// Module parameter `timestamp_precision_usec` (default 20 us).
 static DRM_TIMESTAMP_PRECISION: AtomicI32 = AtomicI32::new(20);
-
-unsafe extern "C" {
-    // upstream: drm_file.c
-    // upstream: drm_lease.c
-    // upstream: drm_modeset_lock.c
-    fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAcquireCtx) -> i32;
-    fn drm_modeset_unlock(lock: *mut DrmModesetLock);
-    // upstream: drm_modes.c
-    fn drm_mode_copy(dst: *mut DrmDisplayMode, src: *const DrmDisplayMode);
-}
 
 /// `struct timespec64` (include/linux/time64.h).
 #[repr(C)]

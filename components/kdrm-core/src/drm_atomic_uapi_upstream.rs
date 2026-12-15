@@ -24,15 +24,26 @@ use crate::{
     drm_framebuffer_types::DrmFramebuffer,
     drm_framebuffer_upstream::drm_framebuffer_lookup,
     drm_mode_object_types::DrmModeObject,
-    drm_mode_object_upstream::{DRIVER_ATOMIC, drm_mode_object_find},
+    drm_mode_object_upstream::{
+        DRIVER_ATOMIC, drm_mode_object_find, drm_mode_object_put,
+        drm_object_immutable_property_get_value,
+    },
     drm_modes_types::DrmDisplayMode,
+    drm_modes_upstream::{drm_mode_convert_to_umode, drm_mode_convert_umode},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_modeset_lock_upstream::drm_modeset_lock,
     drm_plane_types::{DRM_PLANE_TYPE_CURSOR, DrmPlane, DrmPlaneState},
     drm_property_types::{DrmProperty, DrmPropertyBlob},
+    drm_property_upstream::{
+        drm_property_blob_get, drm_property_blob_put, drm_property_change_valid_get,
+        drm_property_change_valid_put, drm_property_create_blob, drm_property_lookup_blob,
+        drm_property_replace_blob_from_id,
+    },
     drm_vblank_types::DrmPendingVblankEvent,
     uapi_drm_consts::*,
-    uapi_drm_mode_types::{DrmColorLut, DrmModeAtomic, DrmModeModeinfo, DrmModeRect},
+    uapi_drm_mode_types::{
+        DrmColorCtm, DrmColorLut, DrmModeAtomic, DrmModeModeinfo, DrmModeRect, HdrOutputMetadata,
+    },
     uapi_drm_types::{DrmEvent, DrmEventVblank},
 };
 
@@ -40,42 +51,7 @@ const EACCES: i32 = 13;
 const O_CLOEXEC: i32 = 0x80000;
 const DRM_MODESET_ACQUIRE_INTERRUPTIBLE: u32 = 0x1;
 
-// SAFETY: Foreign C declarations linked from peer DRM modules or kernel core.
 unsafe extern "C" {
-    fn drm_property_create_blob(
-        dev: *mut DrmDevice,
-        length: usize,
-        data: *const c_void,
-    ) -> *mut DrmPropertyBlob;
-    fn drm_property_blob_put(blob: *mut DrmPropertyBlob);
-    fn drm_property_blob_get(blob: *mut DrmPropertyBlob) -> *mut DrmPropertyBlob;
-    fn drm_property_lookup_blob(dev: *mut DrmDevice, id: u32) -> *mut DrmPropertyBlob;
-    fn drm_property_replace_blob_from_id(
-        dev: *mut DrmDevice,
-        blob: *mut *mut DrmPropertyBlob,
-        blob_id: u64,
-        expected_size: isize,
-        expected_elem_size: isize,
-        replaced: *mut bool,
-    ) -> i32;
-    fn drm_property_change_valid_get(
-        prop: *mut DrmProperty,
-        value: u64,
-        ref_obj: *mut *mut DrmModeObject,
-    ) -> bool;
-    fn drm_property_change_valid_put(prop: *mut DrmProperty, ref_obj: *mut DrmModeObject);
-    fn drm_object_immutable_property_get_value(
-        obj: *mut DrmModeObject,
-        prop: *mut DrmProperty,
-        val: *mut u64,
-    ) -> i32;
-    fn drm_mode_convert_to_umode(out: *mut DrmModeModeinfo, in_: *const DrmDisplayMode);
-    fn drm_mode_convert_umode(
-        dev: *mut DrmDevice,
-        out: *mut DrmDisplayMode,
-        in_: *const DrmModeModeinfo,
-    ) -> i32;
-    fn drm_mode_object_put(obj: *mut DrmModeObject);
     fn dma_fence_put(fence: *mut DmaFence);
     fn get_unused_fd_flags(flags: c_int) -> c_int;
     fn put_unused_fd(fd: c_int);
@@ -587,6 +563,7 @@ unsafe fn drm_atomic_crtc_set_property(
                 core::ptr::addr_of_mut!((*state).degamma_lut),
                 val,
                 (elem_size * lut_size as usize) as isize,
+                -1,
                 elem_size as isize,
                 &mut replaced,
             )
@@ -602,7 +579,8 @@ unsafe fn drm_atomic_crtc_set_property(
                 dev,
                 core::ptr::addr_of_mut!((*state).ctm),
                 val,
-                40, // sizeof(struct drm_color_ctm)
+                -1,
+                size_of::<DrmColorCtm>() as isize,
                 -1,
                 &mut replaced,
             )
@@ -633,6 +611,7 @@ unsafe fn drm_atomic_crtc_set_property(
                 core::ptr::addr_of_mut!((*state).gamma_lut),
                 val,
                 (elem_size * lut_size as usize) as isize,
+                -1,
                 elem_size as isize,
                 &mut replaced,
             )
@@ -902,6 +881,7 @@ unsafe fn drm_atomic_plane_set_property(
                 core::ptr::addr_of_mut!((*state).fb_damage_clips),
                 val,
                 -1,
+                -1,
                 size_of::<DrmModeRect>() as isize,
                 &mut replaced,
             )
@@ -1129,6 +1109,7 @@ unsafe fn drm_atomic_connector_set_property(
                 core::ptr::addr_of_mut!((*state).hdr_output_metadata),
                 val,
                 -1,
+                size_of::<HdrOutputMetadata>() as isize,
                 -1,
                 &mut replaced,
             )

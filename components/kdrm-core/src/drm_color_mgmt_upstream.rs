@@ -20,6 +20,22 @@ use drm_kapi::{
     config::{EDEADLK, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
 };
 
+use crate::{
+    drm_atomic_upstream::{
+        __drm_atomic_commit_free, drm_atomic_commit, drm_atomic_commit_alloc,
+        drm_atomic_get_crtc_state,
+    },
+    drm_mode_object_upstream::{drm_mode_obj_find_prop_id, drm_object_attach_property},
+    drm_modeset_lock_upstream::{
+        drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
+        drm_modeset_drop_locks, drm_modeset_lock, drm_modeset_lock_all_ctx, drm_modeset_unlock,
+    },
+    drm_property_upstream::{
+        drm_property_blob_put, drm_property_create_blob, drm_property_create_enum,
+        drm_property_replace_blob,
+    },
+};
+
 /// `ENOSYS` (errno 38; not present in the kapi errno table).
 const ENOSYS: i32 = 38;
 use drm_kapi::mutex::{mutex_lock, mutex_unlock};
@@ -29,14 +45,13 @@ use crate::{
     drm_color_mgmt_types::{
         DRM_COLOR_ENCODING_MAX, DRM_COLOR_RANGE_MAX, DrmColorEncoding, DrmColorRange,
     },
-    drm_crtc_types::{DrmCrtc, DrmCrtcState},
+    drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
-    drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::DrmPlane,
-    drm_property_types::{DrmPropEnumList, DrmProperty, DrmPropertyBlob},
+    drm_property_types::{DrmPropEnumList, DrmPropertyBlob},
     uapi_drm_mode_types::{DrmColorLut, DrmColorLut32, DrmModeCrtcLut},
 };
 
@@ -52,66 +67,6 @@ pub const DRM_COLOR_LUT_NON_DECREASING: u32 = 1 << 1;
 /// Callers must ensure `crtc` points to a live, valid `DrmCrtc` and that
 /// channel values are appropriate for the hardware's lookup table format.
 pub type DrmCrtcSetLutFunc = unsafe extern "C" fn(*mut DrmCrtc, u32, u16, u16, u16);
-
-// # Safety
-//
-// Foreign C functions linked from the DRM core runtime.
-unsafe extern "C" {
-    // upstream: drm_mode_object.c drm_object_attach_property()
-    fn drm_object_attach_property(
-        obj: *mut DrmModeObject,
-        property: *mut DrmProperty,
-        init_val: u64,
-    );
-    // upstream: drm_mode_object.c drm_mode_obj_find_prop_id()
-    fn drm_mode_obj_find_prop_id(obj: *mut DrmModeObject, prop_id: u32) -> *mut DrmProperty;
-    // upstream: drm_property.c drm_property_create_enum()
-    fn drm_property_create_enum(
-        dev: *mut DrmDevice,
-        flags: u32,
-        name: *const c_char,
-        props: *const DrmPropEnumList,
-        num_values: i32,
-    ) -> *mut DrmProperty;
-    // upstream: drm_property.c drm_property_create_blob()
-    fn drm_property_create_blob(
-        dev: *mut DrmDevice,
-        length: usize,
-        data: *const c_void,
-    ) -> *mut DrmPropertyBlob;
-    // upstream: drm_property.c drm_property_replace_blob()
-    fn drm_property_replace_blob(
-        blob: *mut *mut DrmPropertyBlob,
-        new_blob: *mut DrmPropertyBlob,
-    ) -> bool;
-    // upstream: drm_property.c drm_property_blob_put()
-    fn drm_property_blob_put(blob: *mut DrmPropertyBlob);
-    // upstream: drm_atomic.c drm_atomic_commit_alloc()
-    fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut DrmAtomicCommit;
-    // upstream: drm_atomic.c drm_atomic_get_crtc_state()
-    fn drm_atomic_get_crtc_state(
-        state: *mut DrmAtomicCommit,
-        crtc: *mut DrmCrtc,
-    ) -> *mut DrmCrtcState;
-    // upstream: drm_atomic.c drm_atomic_commit()
-    fn drm_atomic_commit(state: *mut DrmAtomicCommit) -> i32;
-    // upstream: drm_atomic.c __drm_atomic_commit_free()
-    fn __drm_atomic_commit_free(kref: *mut drm_kapi::types::Kref);
-    // upstream: drm_modeset_lock.c drm_modeset_acquire_init() / drm_modeset_acquire_fini()
-    fn drm_modeset_acquire_init(ctx: *mut DrmModesetAcquireCtx, flags: u32);
-    fn drm_modeset_acquire_fini(ctx: *mut DrmModesetAcquireCtx);
-    // upstream: drm_modeset_lock.c drm_modeset_drop_locks() / drm_modeset_backoff()
-    fn drm_modeset_drop_locks(ctx: *mut DrmModesetAcquireCtx);
-    fn drm_modeset_backoff(ctx: *mut DrmModesetAcquireCtx) -> i32;
-    // upstream: drm_modeset_lock.c drm_modeset_lock_all_ctx()
-    fn drm_modeset_lock_all_ctx(dev: *mut DrmDevice, ctx: *mut DrmModesetAcquireCtx) -> i32;
-    // upstream: drm_modeset_lock.c drm_modeset_lock() / drm_modeset_unlock()
-    fn drm_modeset_lock(
-        lock: *mut crate::drm_modeset_lock_types::DrmModesetLock,
-        ctx: *mut DrmModesetAcquireCtx,
-    ) -> i32;
-    fn drm_modeset_unlock(lock: *mut crate::drm_modeset_lock_types::DrmModesetLock);
-}
 
 // upstream: include/drm/drm_drv.h drm_core_check_feature()
 /// # Safety

@@ -12,13 +12,19 @@ use drm_kapi::{assert::warn_on, config::GFP_KERNEL, types::DmaFence};
 
 use crate::{
     drm_atomic_types::{DrmAtomicCommit, DrmCrtcCommit, DrmPrivateObj, DrmPrivateState},
+    drm_atomic_upstream::{
+        __drm_crtc_commit_free, drm_atomic_get_new_connector_state, drm_atomic_get_new_crtc_state,
+        drm_atomic_get_old_connector_state,
+    },
     drm_connector_types::{DrmConnector, DrmConnectorState},
     drm_connector_upstream::{drm_connector_get, drm_connector_put},
     drm_crtc_types::{DrmCrtc, DrmCrtcState},
     drm_framebuffer_types::DrmFramebuffer,
-    drm_mode_object_upstream::drm_object_property_get_default_value,
+    drm_mode_object_upstream::{
+        drm_mode_object_get, drm_mode_object_put, drm_object_property_get_default_value,
+    },
     drm_plane_types::{DrmPlane, DrmPlaneState},
-    drm_property_types::DrmPropertyBlob,
+    drm_property_upstream::{drm_property_blob_get, drm_property_blob_put},
     drm_vblank_upstream::{drm_crtc_vblank_reset, drm_dev_has_vblank},
     uapi_drm_consts::DRM_MODE_ROTATE_0,
 };
@@ -27,24 +33,7 @@ pub const DRM_BLEND_ALPHA_OPAQUE: u16 = 0xffff;
 pub const DRM_MODE_BLEND_PREMULTI: u16 = 0;
 
 unsafe extern "C" {
-    fn drm_property_blob_get(blob: *mut DrmPropertyBlob) -> *mut DrmPropertyBlob;
-    fn drm_property_blob_put(blob: *mut DrmPropertyBlob);
-    fn drm_mode_object_get(obj: *mut crate::drm_mode_object_types::DrmModeObject);
-    fn drm_mode_object_put(obj: *mut crate::drm_mode_object_types::DrmModeObject);
     fn dma_fence_put(fence: *mut DmaFence);
-    fn __drm_crtc_commit_free(kref: *mut drm_kapi::types::Kref);
-    fn drm_atomic_get_old_connector_state(
-        state: *const DrmAtomicCommit,
-        connector: *const DrmConnector,
-    ) -> *mut DrmConnectorState;
-    fn drm_atomic_get_new_connector_state(
-        state: *const DrmAtomicCommit,
-        connector: *const DrmConnector,
-    ) -> *mut DrmConnectorState;
-    fn drm_atomic_get_new_crtc_state(
-        state: *const DrmAtomicCommit,
-        crtc: *const DrmCrtc,
-    ) -> *mut DrmCrtcState;
 }
 
 /// # Safety

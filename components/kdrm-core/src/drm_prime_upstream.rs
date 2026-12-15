@@ -21,8 +21,16 @@ use drm_kapi::{
 };
 
 use crate::{
-    dma_resv_types::DmaResv, drm_device_types::DrmDevice, drm_file_types::DrmFile,
-    drm_gem_types::DrmGemObject, drm_prime_types::DrmPrimeFilePrivate, iosys_map_types::IosysMap,
+    dma_resv_types::DmaResv,
+    drm_device_types::DrmDevice,
+    drm_dma_buf_upstream::{
+        dma_buf_attach, dma_buf_detach, dma_buf_export, dma_buf_get,
+        dma_buf_map_attachment_unlocked, dma_buf_put, dma_buf_unmap_attachment_unlocked,
+    },
+    drm_file_types::DrmFile,
+    drm_gem_types::DrmGemObject,
+    drm_prime_types::DrmPrimeFilePrivate,
+    iosys_map_types::IosysMap,
     uapi_drm_types::DrmPrimeHandle,
 };
 
@@ -36,20 +44,6 @@ unsafe extern "C" {
     fn get_unused_fd_flags(flags: c_int) -> c_int;
     fn put_unused_fd(fd: c_int);
     fn fd_install(fd: c_int, file: *mut c_void);
-    fn dma_buf_get(fd: c_int) -> *mut DmaBuf;
-    fn dma_buf_put(dmabuf: *mut DmaBuf);
-    fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *mut DmaBuf;
-    fn dma_buf_attach(dmabuf: *mut DmaBuf, dev: *mut c_void) -> *mut DmaBufAttachment;
-    fn dma_buf_detach(dmabuf: *mut DmaBuf, attach: *mut DmaBufAttachment);
-    fn dma_buf_map_attachment_unlocked(
-        attach: *mut DmaBufAttachment,
-        direction: c_int,
-    ) -> *mut SgTable;
-    fn dma_buf_unmap_attachment_unlocked(
-        attach: *mut DmaBufAttachment,
-        sgt: *mut SgTable,
-        direction: c_int,
-    );
 }
 
 #[repr(C)]

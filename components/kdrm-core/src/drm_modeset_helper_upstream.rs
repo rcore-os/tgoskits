@@ -6,10 +6,7 @@
 //! and atomic-helper callees are declared as C ABI references and resolved by
 //! sibling modules in this shared crate.
 
-use core::{
-    ffi::{c_char, c_void},
-    mem::{offset_of, size_of},
-};
+use core::mem::{offset_of, size_of};
 
 use drm_kapi::{
     assert::warn_on,
@@ -22,13 +19,20 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_atomic_types::DrmAtomicCommit,
+    drm_atomic_helper_upstream::{drm_atomic_helper_resume, drm_atomic_helper_suspend},
+    drm_client_event_upstream::{drm_client_dev_resume, drm_client_dev_suspend},
     drm_connector_types::DrmConnector,
     drm_crtc_types::{DrmCrtc, DrmCrtcFuncs},
+    drm_crtc_upstream::drm_crtc_init_with_planes,
     drm_device_types::DrmDevice,
     drm_fourcc_types::DrmFormatInfo,
     drm_framebuffer_types::DrmFramebuffer,
+    drm_plane_helper_upstream::{
+        drm_plane_helper_destroy, drm_plane_helper_disable_primary, drm_plane_helper_update_primary,
+    },
     drm_plane_types::{DrmPlane, DrmPlaneFuncs},
+    drm_plane_upstream::{__drm_universal_plane_alloc, drm_plane_cleanup},
+    drm_probe_helper_upstream::{drm_kms_helper_poll_disable, drm_kms_helper_poll_enable},
     uapi_drm_consts::{
         DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_MODE_CONNECTOR_DSI, DRM_MODE_CONNECTOR_EDP,
         DRM_MODE_CONNECTOR_LVDS,
@@ -38,59 +42,6 @@ use crate::{
 
 // upstream: include/drm/drm_plane.h enum drm_plane_type: DRM_PLANE_TYPE_PRIMARY
 const DRM_PLANE_TYPE_PRIMARY: u32 = 1;
-
-// Plane, CRTC, probe, client and atomic-helper callees are implemented by
-// sibling DRM modules.
-unsafe extern "C" {
-    fn drm_plane_helper_update_primary(
-        plane: *mut DrmPlane,
-        crtc: *mut DrmCrtc,
-        fb: *mut DrmFramebuffer,
-        crtc_x: i32,
-        crtc_y: i32,
-        crtc_w: u32,
-        crtc_h: u32,
-        src_x: u32,
-        src_y: u32,
-        src_w: u32,
-        src_h: u32,
-        ctx: *mut crate::drm_modeset_lock_types::DrmModesetAcquireCtx,
-    ) -> i32;
-    fn drm_plane_helper_disable_primary(
-        plane: *mut DrmPlane,
-        ctx: *mut crate::drm_modeset_lock_types::DrmModesetAcquireCtx,
-    ) -> i32;
-    fn drm_plane_helper_destroy(plane: *mut DrmPlane);
-    fn __drm_universal_plane_alloc(
-        dev: *mut DrmDevice,
-        size: usize,
-        offset: usize,
-        possible_crtcs: u32,
-        funcs: *const DrmPlaneFuncs,
-        formats: *const u32,
-        format_count: u32,
-        format_modifiers: *const u64,
-        plane_type: u32,
-        name: *const c_char,
-        ...
-    ) -> *mut c_void;
-    fn drm_plane_cleanup(plane: *mut DrmPlane);
-    fn drm_crtc_init_with_planes(
-        dev: *mut DrmDevice,
-        crtc: *mut DrmCrtc,
-        primary: *mut DrmPlane,
-        cursor: *mut DrmPlane,
-        funcs: *const DrmCrtcFuncs,
-        name: *const c_char,
-        ...
-    ) -> i32;
-    fn drm_kms_helper_poll_disable(dev: *mut DrmDevice);
-    fn drm_kms_helper_poll_enable(dev: *mut DrmDevice);
-    fn drm_client_dev_suspend(dev: *mut DrmDevice);
-    fn drm_client_dev_resume(dev: *mut DrmDevice);
-    fn drm_atomic_helper_suspend(dev: *mut DrmDevice) -> *mut DrmAtomicCommit;
-    fn drm_atomic_helper_resume(dev: *mut DrmDevice, state: *mut DrmAtomicCommit) -> i32;
-}
 
 // upstream: drm_modeset_helper.c safe_modeset_formats[]
 static SAFE_MODESET_FORMATS: [u32; 2] = [DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888];

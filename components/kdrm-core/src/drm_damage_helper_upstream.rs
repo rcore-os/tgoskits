@@ -21,15 +21,27 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
+    drm_atomic_upstream::{
+        __drm_atomic_commit_free, drm_atomic_commit, drm_atomic_commit_alloc,
+        drm_atomic_commit_clear, drm_atomic_get_plane_state,
+    },
     drm_crtc_types::DrmCrtcState,
     drm_damage_helper_types::DrmAtomicHelperDamageIter,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_framebuffer_types::DrmFramebuffer,
     drm_modeset_lock_types::DrmModesetAcquireCtx,
+    drm_modeset_lock_upstream::{
+        drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
+        drm_modeset_drop_locks, drm_modeset_lock, drm_modeset_unlock,
+    },
     drm_plane_types::{DrmPlane, DrmPlaneState},
     drm_property_types::DrmPropertyBlob,
+    drm_property_upstream::{
+        drm_property_blob_put, drm_property_create_blob, drm_property_replace_blob,
+    },
     drm_rect_types::DrmRect,
+    drm_rect_upstream::drm_rect_intersect,
     uapi_drm_consts::DRM_MODE_FB_DIRTY_ANNOTATE_COPY,
     uapi_drm_mode_types::DrmModeRect,
     uapi_drm_types::DrmClipRect,
@@ -37,45 +49,6 @@ use crate::{
 
 /// `DRM_MODESET_ACQUIRE_INTERRUPTIBLE` (include/drm/drm_modeset_lock.h).
 const DRM_MODESET_ACQUIRE_INTERRUPTIBLE: u32 = 1 << 0;
-
-unsafe extern "C" {
-    // upstream: drm_modeset_lock.c drm_modeset_acquire_init() / drm_modeset_acquire_fini()
-    fn drm_modeset_acquire_init(ctx: *mut DrmModesetAcquireCtx, flags: u32);
-    fn drm_modeset_acquire_fini(ctx: *mut DrmModesetAcquireCtx);
-    // upstream: drm_modeset_lock.c drm_modeset_drop_locks() / drm_modeset_backoff()
-    fn drm_modeset_drop_locks(ctx: *mut DrmModesetAcquireCtx);
-    fn drm_modeset_backoff(ctx: *mut DrmModesetAcquireCtx) -> i32;
-    // upstream: drm_modeset_lock.c drm_modeset_lock() / drm_modeset_unlock()
-    fn drm_modeset_lock(
-        lock: *mut crate::drm_modeset_lock_types::DrmModesetLock,
-        ctx: *mut DrmModesetAcquireCtx,
-    ) -> i32;
-    fn drm_modeset_unlock(lock: *mut crate::drm_modeset_lock_types::DrmModesetLock);
-    // upstream: drm_atomic.c drm_atomic_commit_alloc() / drm_atomic_commit() / drm_atomic_commit_clear()
-    fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut DrmAtomicCommit;
-    fn drm_atomic_commit(state: *mut DrmAtomicCommit) -> i32;
-    fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit);
-    // upstream: drm_atomic.c __drm_atomic_commit_free()
-    fn __drm_atomic_commit_free(kref: *mut drm_kapi::types::Kref);
-    // upstream: drm_atomic.c drm_atomic_get_plane_state()
-    fn drm_atomic_get_plane_state(
-        state: *mut DrmAtomicCommit,
-        plane: *mut DrmPlane,
-    ) -> *mut DrmPlaneState;
-    // upstream: drm_property.c drm_property_create_blob() / drm_property_replace_blob() / drm_property_blob_put()
-    fn drm_property_create_blob(
-        dev: *mut DrmDevice,
-        length: usize,
-        data: *const c_void,
-    ) -> *mut DrmPropertyBlob;
-    fn drm_property_replace_blob(
-        blob: *mut *mut DrmPropertyBlob,
-        new_blob: *mut DrmPropertyBlob,
-    ) -> bool;
-    fn drm_property_blob_put(blob: *mut DrmPropertyBlob);
-    // upstream: drm_rect.c drm_rect_intersect()
-    fn drm_rect_intersect(r: *mut DrmRect, clip: *const DrmRect) -> bool;
-}
 
 // upstream: include/drm/drm_atomic.h drm_atomic_commit_put()
 /// # Safety

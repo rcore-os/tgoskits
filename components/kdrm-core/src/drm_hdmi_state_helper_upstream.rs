@@ -18,6 +18,7 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
+    drm_atomic_upstream::drm_atomic_get_crtc_state,
     drm_connector_types::{
         CONNECTOR_STATUS_CONNECTED, CONNECTOR_STATUS_DISCONNECTED, DRM_HDMI_BROADCAST_RGB_AUTO,
         DRM_HDMI_BROADCAST_RGB_FULL, DRM_HDMI_BROADCAST_RGB_LIMITED,
@@ -55,21 +56,6 @@ macro_rules! drm_warn {
     ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {
         drm_kapi::drm_dbg!($device, $format $(, $argument)*)
     };
-}
-
-// Provided by drm_atomic_upstream.
-unsafe extern "C" {
-    /// Returns the atomic CRTC state for the specified CRTC.
-    ///
-    /// # Safety
-    ///
-    /// If non-null, `state` and `crtc` must point to valid, initialized `DrmAtomicCommit`
-    /// and `DrmCrtc` structures. The caller must verify the returned pointer with `is_err`
-    /// before dereferencing.
-    fn drm_atomic_get_crtc_state(
-        state: *mut DrmAtomicCommit,
-        crtc: *mut DrmCrtc,
-    ) -> *mut DrmCrtcState;
 }
 
 // Inlined atomic state getters (mirrors include/drm/drm_atomic.h)

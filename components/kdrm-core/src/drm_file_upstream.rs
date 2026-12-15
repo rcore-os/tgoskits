@@ -21,12 +21,14 @@ use drm_kapi::{
     memory::{atomic_dec, atomic_dec_and_test, atomic_inc, kfree},
     mm_native::copy_to_user,
     mutex::{mutex_init, mutex_lock, mutex_lock_interruptible, mutex_unlock},
-    types::{File, Mutex, XArray},
+    types::{File, Mutex},
     wait::{init_waitqueue_head, poll_wait, wake_up, wake_up_interruptible_poll},
     wait_event_interruptible,
 };
 
 use crate::{
+    drm_client_event_upstream::drm_client_dev_restore,
+    drm_drv_upstream::{drm_minor_acquire, drm_minor_release, drm_minors_xa},
     drm_framebuffer_upstream::drm_fb_release,
     drm_property_upstream::drm_property_destroy_user_blobs,
     drm_syncobj_upstream::{drm_syncobj_open, drm_syncobj_release},
@@ -57,16 +59,6 @@ static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[unsafe(no_mangle)]
 // SAFETY: Zeroed memory represents a valid, unlocked Mutex state.
 pub static mut drm_global_mutex: Mutex = unsafe { core::mem::zeroed() };
-
-// # Safety
-//
-// External C ABI symbol declarations linked from kernel or runtime modules.
-unsafe extern "C" {
-    fn drm_minor_acquire(minor_xa: *mut XArray, minor_id: c_uint) -> *mut DrmMinor;
-    fn drm_minor_release(minor: *mut DrmMinor);
-    fn drm_client_dev_restore(dev: *mut DrmDevice, restore: bool);
-    static mut drm_minors_xa: XArray;
-}
 
 // upstream: drivers/gpu/drm/drm_file.c drm_dev_needs_global_mutex()
 /// # Safety

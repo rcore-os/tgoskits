@@ -17,10 +17,13 @@ use drm_kapi::{
 };
 
 use crate::{
+    drm_atomic_helper_upstream::drm_atomic_helper_check_plane_state,
     drm_color_mgmt_upstream::drm_drv_uses_atomic_modeset,
     drm_connector_types::{DrmConnector, DrmConnectorListIter},
+    drm_connector_upstream::{
+        drm_connector_list_iter_begin, drm_connector_list_iter_end, drm_connector_list_iter_next,
+    },
     drm_crtc_types::{DrmCrtc, DrmCrtcState, DrmModeSet},
-    drm_device_types::DrmDevice,
     drm_framebuffer_types::DrmFramebuffer,
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::{DrmPlane, DrmPlaneState},
@@ -34,18 +37,7 @@ const DRM_PLANE_NO_SCALING: i32 = 1 << 16;
 
 unsafe extern "C" {
     // upstream: drm_atomic_helper.c drm_atomic_helper_check_plane_state()
-    fn drm_atomic_helper_check_plane_state(
-        plane_state: *mut DrmPlaneState,
-        crtc_state: *const DrmCrtcState,
-        min_scale: i32,
-        max_scale: i32,
-        can_position: bool,
-        can_update_disabled: bool,
-    ) -> i32;
     // upstream: drm_connector.c drm_connector_list_iter_begin/next/end()
-    fn drm_connector_list_iter_begin(dev: *mut DrmDevice, iter: *mut DrmConnectorListIter);
-    fn drm_connector_list_iter_next(iter: *mut DrmConnectorListIter) -> *mut DrmConnector;
-    fn drm_connector_list_iter_end(iter: *mut DrmConnectorListIter);
     // upstream: kernel/locking/ww_mutex.c ww_mutex_is_locked() (via drm_modeset_is_locked)
     fn ww_mutex_is_locked(lock: *mut drm_kapi::ww_mutex::WwMutex) -> bool;
 }

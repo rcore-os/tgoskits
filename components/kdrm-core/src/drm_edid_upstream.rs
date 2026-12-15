@@ -52,6 +52,7 @@ use crate::{
     drm_modes_types::*,
     drm_print_types::DrmPrinter,
     hdmi_types::*,
+    hdmi_upstream::{hdmi_avi_infoframe_init, hdmi_vendor_infoframe_init},
     uapi_drm_consts::*,
 };
 
@@ -9583,14 +9584,6 @@ unsafe fn vic_for_avi_infoframe(connector: *const DrmConnector, vic: u8) -> u8 {
     }
 
     vic
-}
-
-// upstream: drivers/video/hdmi.c (implemented by the sibling HDMI-infoframe module)
-// SAFETY: Foreign symbols declared here match the C ABI and prototypes in Linux
-// drivers/video/hdmi.c. Pointers passed to these functions are validated by callers.
-unsafe extern "C" {
-    fn hdmi_avi_infoframe_init(frame: *mut HdmiAviInfoframe);
-    fn hdmi_vendor_infoframe_init(frame: *mut HdmiVendorInfoframe) -> i32;
 }
 
 /// Fill an HDMI AVI infoframe with data from a DRM display mode.

@@ -25,6 +25,7 @@ use crate::{
     drm_color_mgmt_upstream::drm_drv_uses_atomic_modeset,
     drm_damage_helper_upstream::drm_atomic_helper_dirtyfb,
     drm_device_types::DrmDevice,
+    drm_dma_buf_upstream::{dma_buf_begin_cpu_access, dma_buf_end_cpu_access},
     drm_file_types::DrmFile,
     drm_fourcc_types::DrmFormatInfo,
     drm_fourcc_upstream::{drm_format_info_bpp, drm_format_info_min_pitch},
@@ -39,17 +40,12 @@ use crate::{
     },
     drm_modeset_helper_upstream::drm_helper_mode_fill_fb_struct,
     drm_plane_upstream::drm_any_plane_has_format,
-    drm_prime_upstream::{DmaBuf, DmaBufAttachment},
+    drm_prime_upstream::DmaBufAttachment,
     iosys_map_types::IosysMap,
     uapi_drm_consts::*,
     uapi_drm_mode_types::DrmModeFbCmd2,
     uapi_drm_types::DrmClipRect,
 };
-
-unsafe extern "C" {
-    fn dma_buf_begin_cpu_access(dmabuf: *mut DmaBuf, direction: c_int) -> c_int;
-    fn dma_buf_end_cpu_access(dmabuf: *mut DmaBuf, direction: c_int) -> c_int;
-}
 
 const LOG_TAG: &str = "drm";
 

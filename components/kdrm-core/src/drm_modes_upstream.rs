@@ -37,7 +37,9 @@ use crate::{
         DRM_MODE_TV_MODE_PAL_M, DRM_MODE_TV_MODE_PAL_N, DRM_MODE_TV_MODE_SECAM, DrmCmdlineMode,
         DrmConnector, DrmConnectorTvMode, DrmDisplayInfo,
     },
+    drm_connector_upstream::drm_get_tv_mode_from_name,
     drm_device_types::DrmDevice,
+    drm_edid_upstream::{drm_match_cea_mode, drm_mode_fixup_1366x768},
     drm_modes_types::*,
     hdmi_types::{
         HDMI_PICTURE_ASPECT_4_3, HDMI_PICTURE_ASPECT_16_9, HDMI_PICTURE_ASPECT_64_27,
@@ -1904,13 +1906,6 @@ fn drm_mode_parse_panel_orientation(s: Cs<'_>, delim: isize, mode: &mut DrmCmdli
         return -EINVAL;
     }
     0
-}
-
-// upstream: drm_connector.c drm_get_tv_mode_from_name() (connector batch)
-unsafe extern "C" {
-    fn drm_get_tv_mode_from_name(name: *const c_char, len: usize) -> i32;
-    fn drm_mode_fixup_1366x768(mode: *mut DrmDisplayMode);
-    fn drm_match_cea_mode(mode: *const DrmDisplayMode) -> u8;
 }
 
 // upstream: drm_modes.c drm_mode_parse_tv_mode()

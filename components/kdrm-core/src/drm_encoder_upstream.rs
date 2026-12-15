@@ -39,31 +39,16 @@ use crate::{
     drm_encoder_types::{DrmEncoder, DrmEncoderFuncs},
     drm_file_types::DrmFile,
     drm_lease_upstream::{drm_lease_filter_crtcs, drm_lease_held},
+    drm_managed_upstream::{__drmm_add_action_or_reset, drmm_kmalloc},
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, drm_mode_object_add, drm_mode_object_find,
         drm_mode_object_unregister, mutex_lock, mutex_unlock,
     },
-    drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
+    drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock},
     uapi_drm_consts::DRM_MODE_OBJECT_ENCODER,
     uapi_drm_mode_types::DrmModeGetEncoder,
 };
-
-// Cross-batch callees: managed resources (drm_managed.c), modeset lock
-// # Safety
-//
-// Foreign declarations of managed resource and modeset locking helpers linked from DRM core.
-unsafe extern "C" {
-    fn drmm_kmalloc(dev: *mut DrmDevice, size: usize, gfp: u32) -> *mut c_void;
-    fn __drmm_add_action_or_reset(
-        dev: *mut DrmDevice,
-        action: unsafe extern "C" fn(*mut DrmDevice, *mut c_void),
-        data: *mut c_void,
-        name: *const c_char,
-    ) -> i32;
-    fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAcquireCtx) -> i32;
-    fn drm_modeset_unlock(lock: *mut DrmModesetLock);
-}
 
 /// Linux `DRM_MODE_OBJECT_*` string names for the default encoder name.
 // upstream: drm_encoder.c drm_encoder_enum_list[]
@@ -86,7 +71,14 @@ unsafe fn drmm_add_action_or_reset(
     data: *mut c_void,
 ) -> i32 {
     // SAFETY: `dev`, `action`, and `data` satisfy the function's safety contract; the name is a static C string literal.
-    unsafe { __drmm_add_action_or_reset(dev, action, data, c"drmm_encoder_alloc_release".as_ptr()) }
+    unsafe {
+        __drmm_add_action_or_reset(
+            dev,
+            Some(action),
+            data,
+            c"drmm_encoder_alloc_release".as_ptr(),
+        )
+    }
 }
 
 /// `drm_encoder_find()` (drm_encoder.h): object lookup for an encoder id.

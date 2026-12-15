@@ -31,6 +31,7 @@ use crate::{
     },
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::{DRM_PLANE_TYPE_PRIMARY, DrmPlane, DrmPlaneState},
+    drm_probe_helper_upstream::drm_connector_get_single_encoder,
     drm_property_types::DrmPropertyBlob,
     drm_rect_types::DrmRect,
     drm_vblank_types::DrmPendingVblankEvent,
@@ -243,11 +244,8 @@ unsafe fn init_work(work: *mut WorkStruct, func: unsafe extern "C" fn(*mut WorkS
 
 // # Safety
 //
-// Each declaration is an external C API with its own preconditions:
-// - `drm_connector_get_single_encoder`: `connector` must point to an initialized `DrmConnector`.
 // - `dma_fence_wait` / `dma_fence_set_deadline` / `dma_fence_put`: `fence` must point to a live `DmaFence`.
 unsafe extern "C" {
-    fn drm_connector_get_single_encoder(connector: *mut DrmConnector) -> *mut DrmEncoder;
     fn dma_fence_wait(fence: *mut drm_kapi::types::DmaFence, intr: bool) -> i32;
     fn dma_fence_set_deadline(fence: *mut drm_kapi::types::DmaFence, deadline: i64);
     fn dma_fence_put(fence: *mut drm_kapi::types::DmaFence);

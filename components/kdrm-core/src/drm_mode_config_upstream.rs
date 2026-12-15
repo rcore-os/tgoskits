@@ -26,7 +26,7 @@ use drm_kapi::{
     config::{EFAULT, ENOMEM, EOPNOTSUPP},
     list::{init_list_head, list_empty},
     mutex::mutex_init,
-    types::{Kref, ListHead},
+    types::ListHead,
     workqueue::{c_flush_work, init_work_c},
 };
 
@@ -38,18 +38,22 @@ use crate::{
         drm_connector_put, drm_connector_register_all, drm_connector_unregister_all,
     },
     drm_crtc_types::DrmCrtc,
+    drm_crtc_upstream::{drm_crtc_register_all, drm_crtc_unregister_all},
     drm_device_types::DrmDevice,
     drm_encoder_types::DrmEncoder,
     drm_encoder_upstream::{drm_encoder_register_all, drm_encoder_unregister_all},
     drm_file_types::DrmFile,
     drm_framebuffer_types::DrmFramebuffer,
+    drm_framebuffer_upstream::drm_framebuffer_free,
     drm_lease_upstream::drm_lease_held,
+    drm_managed_upstream::__drmm_add_action_or_reset,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, idr_destroy, idr_init_base, mutex_lock,
         mutex_unlock,
     },
-    drm_modeset_lock_types::DrmModesetLock,
+    drm_modeset_lock_upstream::drm_modeset_lock_init,
     drm_plane_types::{DRM_PLANE_TYPE_PRIMARY, DrmPlane},
+    drm_plane_upstream::{drm_plane_register_all, drm_plane_unregister_all},
     drm_property_types::{DrmPropEnumList, DrmProperty},
     drm_property_upstream::{
         drm_property_blob_put, drm_property_create, drm_property_create_bool,
@@ -62,24 +66,6 @@ use crate::{
     },
     uapi_drm_mode_types::DrmModeCardRes,
 };
-
-// Cross-batch callees: plane/CRTC registration (drm_plane.c, drm_crtc.c),
-// modeset lock (drm_modeset_lock.c), leases (drm_lease.c), framebuffer
-// release (drm_framebuffer.c), and the managed-release hook (drm_managed.c).
-unsafe extern "C" {
-    fn drm_plane_register_all(dev: *mut DrmDevice) -> i32;
-    fn drm_plane_unregister_all(dev: *mut DrmDevice);
-    fn drm_crtc_register_all(dev: *mut DrmDevice) -> i32;
-    fn drm_crtc_unregister_all(dev: *mut DrmDevice);
-    fn drm_modeset_lock_init(lock: *mut DrmModesetLock);
-    fn drm_framebuffer_free(kref: *mut Kref);
-    fn __drmm_add_action_or_reset(
-        dev: *mut DrmDevice,
-        action: unsafe extern "C" fn(*mut DrmDevice, *mut c_void),
-        data: *mut c_void,
-        name: *const c_char,
-    ) -> i32;
-}
 
 /// `WARN(cond, fmt, ...)`: logs the message when `cond` holds and yields `cond`.
 macro_rules! warn_if {
@@ -729,7 +715,7 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
 
         __drmm_add_action_or_reset(
             dev,
-            drm_mode_config_init_release,
+            Some(drm_mode_config_init_release),
             core::ptr::null_mut(),
             c"drm_mode_config_init_release".as_ptr().cast(),
         )

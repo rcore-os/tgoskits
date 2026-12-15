@@ -22,6 +22,7 @@ use drm_kapi::{
 use crate::{
     dma_resv_types::DmaResv,
     drm_device_types::DrmDevice,
+    drm_dma_buf_upstream::dma_buf_put,
     drm_file_types::DrmFile,
     drm_gem_types::{DrmGemLru, DrmGemObject},
     drm_mode_object_upstream::{idr_alloc, idr_destroy, idr_find, idr_remove, idr_replace},
@@ -175,14 +176,6 @@ pub unsafe extern "C" fn drm_gem_object_handle_get_if_exists_unlocked(
         drm_kapi::memory::kref_get(core::ptr::addr_of_mut!((*obj).refcount));
         true
     }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_handle_free()
-// # Safety
-//
-// External C ABI symbol declarations linked from kernel or runtime modules.
-unsafe extern "C" {
-    fn dma_buf_put(dmabuf: *mut crate::drm_prime_upstream::DmaBuf);
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_handle_free()

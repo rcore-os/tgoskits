@@ -31,9 +31,25 @@ use drm_kapi::{
 };
 
 use crate::{
+    drm_atomic_uapi_upstream::{
+        drm_atomic_set_crtc_for_connector, drm_atomic_set_crtc_for_plane,
+        drm_atomic_set_fb_for_plane, drm_atomic_set_mode_for_crtc,
+    },
+    drm_atomic_upstream::{
+        drm_atomic_add_affected_connectors, drm_atomic_commit, drm_atomic_commit_alloc,
+        drm_atomic_commit_clear, drm_atomic_get_plane_state,
+    },
     drm_auth_upstream::drm_is_current_master,
-    drm_gem_upstream::{drm_gem_handle_create, drm_gem_handle_delete},
-    drm_mode_object_upstream::__drm_mode_object_find,
+    drm_crtc_upstream::drm_crtc_force_disable,
+    drm_gem_upstream::{
+        drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_handle_get_if_exists_unlocked,
+        drm_gem_object_handle_put_unlocked, drm_gem_print_info,
+    },
+    drm_mode_object_upstream::{
+        __drm_mode_object_add, __drm_mode_object_find, drm_mode_object_register,
+        drm_mode_object_unregister,
+    },
+    drm_plane_upstream::drm_plane_force_disable,
 };
 
 // upstream: include/uapi/asm-generic/errno-base.h (not exported by tk-linux-kapi config)
@@ -48,7 +64,6 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
-    drm_connector_types::DrmConnectorState,
     drm_crtc_types::{DrmCrtc, DrmCrtcState},
     drm_damage_helper_upstream::drm_atomic_commit_put,
     drm_device_types::DrmDevice,
@@ -61,14 +76,13 @@ use crate::{
     drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
-    drm_modes_types::DrmDisplayMode,
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_modeset_lock_upstream::{
         drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
         drm_modeset_drop_locks, drm_modeset_lock_all, drm_modeset_lock_all_ctx,
         drm_modeset_unlock_all,
     },
-    drm_plane_types::{DrmPlane, DrmPlaneState},
+    drm_plane_types::DrmPlane,
     drm_print_types::DrmPrinter,
     uapi_drm_consts::*,
     uapi_drm_mode_types::{DrmModeClosefb, DrmModeFbCmd, DrmModeFbCmd2, DrmModeFbDirtyCmd},
@@ -181,46 +195,6 @@ pub unsafe fn drm_framebuffer_put(fb: *mut DrmFramebuffer) {
 unsafe fn obj_to_fb(obj: *mut DrmModeObject) -> *mut DrmFramebuffer {
     // SAFETY: `obj` points to the `base` member of `DrmFramebuffer`; compute enclosing pointer.
     unsafe { (obj as *mut u8).sub(offset_of!(DrmFramebuffer, base)) as *mut DrmFramebuffer }
-}
-
-// Cross-module callees (mode objects, GEM handles, atomic, CRTC/plane
-// force-disable, DRM auth) provided by sibling DRM modules.
-// # Safety
-//
-// External C ABI symbol declarations linked from kernel or runtime modules.
-unsafe extern "C" {
-    fn __drm_mode_object_add(
-        dev: *mut DrmDevice,
-        obj: *mut DrmModeObject,
-        obj_type: u32,
-        register: bool,
-        free_cb: Option<unsafe extern "C" fn(*mut Kref)>,
-    ) -> i32;
-    fn drm_mode_object_register(dev: *mut DrmDevice, obj: *mut DrmModeObject);
-    fn drm_mode_object_unregister(dev: *mut DrmDevice, obj: *mut DrmModeObject);
-    fn drm_gem_object_handle_get_if_exists_unlocked(obj: *mut c_void) -> bool;
-    fn drm_gem_object_handle_put_unlocked(obj: *mut c_void);
-    fn drm_gem_print_info(p: *mut DrmPrinter, indent: u32, obj: *const c_void);
-    fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut DrmAtomicCommit;
-    fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit);
-    fn drm_atomic_add_affected_connectors(state: *mut DrmAtomicCommit, crtc: *mut DrmCrtc) -> i32;
-    fn drm_atomic_set_mode_for_crtc(
-        crtc_state: *mut DrmCrtcState,
-        mode: *const DrmDisplayMode,
-    ) -> i32;
-    fn drm_atomic_set_fb_for_plane(plane_state: *mut DrmPlaneState, fb: *mut DrmFramebuffer);
-    fn drm_atomic_set_crtc_for_plane(plane_state: *mut DrmPlaneState, crtc: *mut DrmCrtc) -> i32;
-    fn drm_atomic_set_crtc_for_connector(
-        conn_state: *mut DrmConnectorState,
-        crtc: *mut DrmCrtc,
-    ) -> i32;
-    fn drm_atomic_commit(state: *mut DrmAtomicCommit) -> i32;
-    fn drm_atomic_get_plane_state(
-        state: *mut DrmAtomicCommit,
-        plane: *mut DrmPlane,
-    ) -> *mut DrmPlaneState;
-    fn drm_crtc_force_disable(crtc: *mut DrmCrtc) -> i32;
-    fn drm_plane_force_disable(plane: *mut DrmPlane);
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_check_src_coords()
@@ -1245,7 +1219,7 @@ pub unsafe extern "C" fn drm_framebuffer_init(
         if !obj.is_null() {
             let exists =
                 // SAFETY: Acquire reference on backing GEM object if it exists.
-                unsafe { drm_gem_object_handle_get_if_exists_unlocked(obj as *mut c_void) };
+                unsafe { drm_gem_object_handle_get_if_exists_unlocked(obj) };
             if exists {
                 // SAFETY: Set internal flag indicating handle reference is held.
                 unsafe { (*fb).internal_flags |= flag };
@@ -1304,7 +1278,7 @@ unsafe fn drm_framebuffer_init_err(fb: *mut DrmFramebuffer, num_planes: u32, ret
         if unsafe { (*fb).internal_flags } & flag != 0 {
             // SAFETY: Release acquired GEM object reference.
             unsafe {
-                drm_gem_object_handle_put_unlocked((*fb).obj[i as usize] as *mut c_void);
+                drm_gem_object_handle_put_unlocked((*fb).obj[i as usize]);
                 (*fb).internal_flags &= !flag;
             }
         }
@@ -1391,7 +1365,7 @@ pub unsafe extern "C" fn drm_framebuffer_cleanup(fb: *mut DrmFramebuffer) {
         // SAFETY: Check if handle reference is held for plane `i`.
         if unsafe { (*fb).internal_flags } & drm_framebuffer_has_handle_ref(i) != 0 {
             // SAFETY: Release handle reference on backing GEM object.
-            unsafe { drm_gem_object_handle_put_unlocked((*fb).obj[i as usize] as *mut c_void) };
+            unsafe { drm_gem_object_handle_put_unlocked((*fb).obj[i as usize]) };
         }
     }
 
@@ -1771,7 +1745,7 @@ pub unsafe extern "C" fn drm_framebuffer_print_info(
         );
         if !obj.is_null() {
             // SAFETY: Print GEM object information for backing plane buffer.
-            unsafe { drm_gem_print_info(p, indent + 2, obj as *const c_void) };
+            unsafe { drm_gem_print_info(p, indent + 2, obj) };
         }
     }
 }

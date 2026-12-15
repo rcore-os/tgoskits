@@ -38,7 +38,11 @@ use drm_kapi::{
 use crate::{
     dma_resv_types::DmaResv,
     drm_device_types::DrmDevice,
+    drm_dma_buf_upstream::{
+        dma_buf_attach, dma_buf_detach, dma_buf_put, dma_buf_unmap_attachment_unlocked,
+    },
     drm_drv_types::DrmDriver,
+    drm_dumb_buffers_upstream::drm_mode_size_dumb,
     drm_file_types::DrmFile,
     drm_gem_shmem_helper_types_upstream::{
         DRM_GEM_SHMEM_MAP_WC, DRM_GEM_SHMEM_PAGES_MARK_ACCESSED_ON_PUT,
@@ -58,20 +62,6 @@ const SHMEM_ALLOC_FLAGS: u32 =
 
 unsafe extern "C" {
     fn dma_map_sgtable(dev: *mut c_void, sgt: *mut SgTable, direction: i32, attrs: u64) -> i32;
-    fn dma_buf_attach(dmabuf: *mut DmaBuf, dev: *mut c_void) -> *mut DmaBufAttachment;
-    fn dma_buf_detach(dmabuf: *mut DmaBuf, attach: *mut DmaBufAttachment);
-    fn dma_buf_unmap_attachment_unlocked(
-        attach: *mut DmaBufAttachment,
-        sgt: *mut SgTable,
-        direction: c_int,
-    );
-    fn dma_buf_put(dmabuf: *mut DmaBuf);
-    fn drm_mode_size_dumb(
-        dev: *mut DrmDevice,
-        args: *mut DrmModeCreateDumb,
-        hw_pitch_align: usize,
-        hw_size_align: usize,
-    ) -> i32;
     fn vmf_insert_pfn(vma: *mut VmAreaStruct, address: usize, pfn: usize) -> u32;
 }
 

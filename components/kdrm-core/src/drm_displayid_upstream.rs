@@ -19,6 +19,7 @@ use drm_kapi::{
 use crate::{
     drm_displayid_internal_types::{DisplayidBlock, DisplayidHeader, DisplayidIter},
     drm_edid_types::DrmEdidIdent,
+    drm_edid_upstream::{drm_edid_find_extension, drm_edid_match},
 };
 
 // upstream: include/drm/drm_edid.h
@@ -52,23 +53,13 @@ const QUIRKS: [DisplayidQuirk; 1] = [DisplayidQuirk {
     quirks: 1 << QUIRK_IGNORE_CHECKSUM,
 }];
 
-// EDID helpers implemented by the sibling EDID module.
-unsafe extern "C" {
-    fn drm_edid_match(drm_edid: *const c_void, ident: *const DrmEdidIdent) -> bool;
-    fn drm_edid_find_extension(
-        drm_edid: *const c_void,
-        ext_id: i32,
-        ext_index: *mut i32,
-    ) -> *const u8;
-}
-
 // upstream: drm_displayid.c get_quirks()
 /// # Safety
 /// `drm_edid` must be a valid pointer to a live EDID data block or null.
 unsafe fn get_quirks(drm_edid: *const c_void) -> u8 {
     for q in QUIRKS.iter() {
         // SAFETY: `drm_edid` is valid or null per caller contract, and `q.ident` points to static quirk data.
-        if unsafe { drm_edid_match(drm_edid, &q.ident) } {
+        if unsafe { drm_edid_match(drm_edid.cast(), &q.ident) } {
             return q.quirks;
         }
     }
@@ -148,8 +139,9 @@ unsafe fn find_next_displayid_extension(iter: *mut DisplayidIter) -> *const u8 {
     let ignore_checksum = iter.quirks & (1 << QUIRK_IGNORE_CHECKSUM) != 0;
 
     // SAFETY: `iter.drm_edid` is a live EDID pointer, and `&mut iter.ext_index` is a valid pointer for index state.
-    let displayid =
-        unsafe { drm_edid_find_extension(iter.drm_edid, DISPLAYID_EXT, &mut iter.ext_index) };
+    let displayid = unsafe {
+        drm_edid_find_extension(iter.drm_edid.cast(), DISPLAYID_EXT, &mut iter.ext_index)
+    };
     if displayid.is_null() {
         return core::ptr::null();
     }

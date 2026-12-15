@@ -30,15 +30,27 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
-    drm_atomic_uapi_upstream::drm_atomic_set_property,
+    drm_atomic_uapi_upstream::{
+        drm_atomic_connector_commit_dpms, drm_atomic_get_property, drm_atomic_set_property,
+    },
+    drm_atomic_upstream::{
+        __drm_atomic_commit_free, drm_atomic_commit, drm_atomic_commit_alloc,
+        drm_atomic_commit_clear,
+    },
     drm_connector_types::{DRM_CONNECTOR_REGISTERED, DrmConnector},
     drm_connector_upstream::drm_connector_set_obj_prop,
+    drm_crtc_upstream::drm_mode_crtc_set_obj_prop,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_lease_upstream::_drm_lease_held,
     drm_mode_object_types::{DrmModeObject, DrmObjectProperties},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
+    drm_modeset_lock_upstream::{
+        drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
+        drm_modeset_drop_locks, drm_modeset_lock_all_ctx,
+    },
     drm_plane_types::DrmPlane,
+    drm_plane_upstream::drm_mode_plane_set_obj_prop,
     drm_property_types::DrmProperty,
     drm_property_upstream::{drm_property_change_valid_get, drm_property_change_valid_put},
     uapi_drm_consts::{
@@ -77,38 +89,6 @@ pub const DRIVER_CURSOR_HOTSPOT: u32 = 1 << 9;
 pub const DRIVER_GEM: u32 = 1 << 0;
 /// `DRIVER_RENDER` (include/drm/drm_drv.h).
 pub const DRIVER_RENDER: u32 = 1 << 3;
-
-// Cross-batch callees: modeset locking (drm_modeset_lock.c), atomic uapi
-// (drm_atomic_uapi.c), CRTC/plane property setters (drm_crtc.c, drm_plane.c),
-// and drm_lease.c.
-unsafe extern "C" {
-    fn drm_modeset_acquire_init(ctx: *mut DrmModesetAcquireCtx, flags: u32);
-    fn drm_modeset_acquire_fini(ctx: *mut DrmModesetAcquireCtx);
-    fn drm_modeset_drop_locks(ctx: *mut DrmModesetAcquireCtx);
-    fn drm_modeset_backoff(ctx: *mut DrmModesetAcquireCtx) -> i32;
-    fn drm_modeset_lock_all_ctx(dev: *mut DrmDevice, ctx: *mut DrmModesetAcquireCtx) -> i32;
-    fn drm_mode_crtc_set_obj_prop(
-        obj: *mut DrmModeObject,
-        prop: *mut DrmProperty,
-        value: u64,
-    ) -> i32;
-    fn drm_mode_plane_set_obj_prop(plane: *mut DrmPlane, prop: *mut DrmProperty, value: u64)
-    -> i32;
-    fn drm_atomic_get_property(
-        obj: *mut DrmModeObject,
-        prop: *mut DrmProperty,
-        val: *mut u64,
-    ) -> i32;
-    fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut DrmAtomicCommit;
-    fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit);
-    fn drm_atomic_commit(state: *mut DrmAtomicCommit) -> i32;
-    fn drm_atomic_connector_commit_dpms(
-        state: *mut DrmAtomicCommit,
-        connector: *mut DrmConnector,
-        mode: i32,
-    ) -> i32;
-    fn __drm_atomic_commit_free(kref: *mut Kref);
-}
 
 /// Logs a DRM KMS debug message (`drm_dbg_kms()`), via the kapi DRM logger.
 macro_rules! drm_dbg_kms {
