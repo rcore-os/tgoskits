@@ -949,38 +949,16 @@ pub unsafe extern "C" fn drm_atomic_get_old_connector_for_encoder(
     state: *const DrmAtomicCommit,
     encoder: *mut DrmEncoder,
 ) -> *mut DrmConnector {
-    if state.is_null()
-        || encoder.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).connectors.is_empty()
-        }
-    {
+    if state.is_null() || encoder.is_null() {
         return core::ptr::null_mut();
     }
-
-    for i in 0..(unsafe {
-        // SAFETY: `state` was verified non-null above, pointing to an initialized `DrmAtomicCommit`.
-        (*state).connectors.len()
-    }) {
-        let conn = unsafe {
-            // SAFETY: `i` is strictly less than `(*state).connectors.len()`, within allocated bounds.
-            (*(*state).connectors.as_mut_ptr().add(i)).ptr
-        };
-        let conn_state = unsafe {
-            // SAFETY: `i` is strictly less than `(*state).connectors.len()`, within allocated bounds.
-            (*(*state).connectors.as_mut_ptr().add(i)).old_state
-        };
-        if !conn_state.is_null()
-            && unsafe {
-                // SAFETY: `conn_state` was checked non-null above, pointing to a valid `DrmConnectorState`.
-                (*conn_state).best_encoder == encoder
-            }
-        {
-            return conn;
+    // SAFETY: The commit retains the connectors and their states during lookup.
+    for slot in unsafe { &(*state).connectors } {
+        // SAFETY: An unpopulated slot has a null state.
+        if unsafe { slot.old_state.as_ref() }.is_some_and(|state| state.best_encoder == encoder) {
+            return slot.ptr;
         }
     }
-
     core::ptr::null_mut()
 }
 
@@ -995,38 +973,16 @@ pub unsafe extern "C" fn drm_atomic_get_new_connector_for_encoder(
     state: *const DrmAtomicCommit,
     encoder: *mut DrmEncoder,
 ) -> *mut DrmConnector {
-    if state.is_null()
-        || encoder.is_null()
-        || unsafe {
-            // SAFETY: `state` was verified non-null above, pointing to an aligned `DrmAtomicCommit`.
-            (*state).connectors.is_empty()
-        }
-    {
+    if state.is_null() || encoder.is_null() {
         return core::ptr::null_mut();
     }
-
-    for i in 0..(unsafe {
-        // SAFETY: `state` was verified non-null above, pointing to an initialized `DrmAtomicCommit`.
-        (*state).connectors.len()
-    }) {
-        let conn = unsafe {
-            // SAFETY: `i` is strictly less than `(*state).connectors.len()`, within allocated bounds.
-            (*(*state).connectors.as_mut_ptr().add(i)).ptr
-        };
-        let conn_state = unsafe {
-            // SAFETY: `i` is strictly less than `(*state).connectors.len()`, within allocated bounds.
-            (*(*state).connectors.as_mut_ptr().add(i)).new_state
-        };
-        if !conn_state.is_null()
-            && unsafe {
-                // SAFETY: `conn_state` was checked non-null above, pointing to a valid `DrmConnectorState`.
-                (*conn_state).best_encoder == encoder
-            }
-        {
-            return conn;
+    // SAFETY: The commit retains the connectors and their states during lookup.
+    for slot in unsafe { &(*state).connectors } {
+        // SAFETY: An unpopulated slot has a null state.
+        if unsafe { slot.new_state.as_ref() }.is_some_and(|state| state.best_encoder == encoder) {
+            return slot.ptr;
         }
     }
-
     core::ptr::null_mut()
 }
 
@@ -1383,47 +1339,32 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
     unsafe {
         // SAFETY: `config` is valid; iterating over plane entries within allocated bounds.
         let mut requested = 0u32;
-        let num_planes = (*config).num_total_plane as usize;
-        for i in 0..num_planes {
-            if (*state).planes.is_empty() {
-                break;
-            }
-            let entry = (*state).planes.as_mut_ptr().add(i);
-            if (*entry).ptr.is_null() {
+        for (i, entry) in (*state).planes.iter().enumerate() {
+            if entry.ptr.is_null() {
                 continue;
             }
             requested |= 1 << i;
-            let ret = drm_atomic_plane_check((*entry).old_state, (*entry).new_state);
+            let ret = drm_atomic_plane_check(entry.old_state, entry.new_state);
             if ret != 0 {
                 return ret;
             }
         }
 
-        let num_crtcs = (*config).num_crtc as usize;
-        for i in 0..num_crtcs {
-            if (*state).crtcs.is_empty() {
-                break;
-            }
-            let entry = (*state).crtcs.as_mut_ptr().add(i);
-            if (*entry).ptr.is_null() {
+        for entry in &(*state).crtcs {
+            if entry.ptr.is_null() {
                 continue;
             }
-            let ret = drm_atomic_crtc_check((*entry).old_state, (*entry).new_state);
+            let ret = drm_atomic_crtc_check(entry.old_state, entry.new_state);
             if ret != 0 {
                 return ret;
             }
         }
 
-        let num_conns = (*state).connectors.len();
-        for i in 0..num_conns {
-            if (*state).connectors.is_empty() {
-                break;
-            }
-            let entry = (*state).connectors.as_mut_ptr().add(i);
-            if (*entry).ptr.is_null() {
+        for entry in &(*state).connectors {
+            if entry.ptr.is_null() {
                 continue;
             }
-            let ret = drm_atomic_connector_check((*entry).ptr, (*entry).new_state);
+            let ret = drm_atomic_connector_check(entry.ptr, entry.new_state);
             if ret != 0 {
                 return ret;
             }
@@ -1443,15 +1384,11 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
         }
 
         if !(*state).allow_modeset {
-            for i in 0..num_crtcs {
-                if (*state).crtcs.is_empty() {
-                    break;
-                }
-                let entry = (*state).crtcs.as_mut_ptr().add(i);
-                if (*entry).ptr.is_null() {
+            for entry in &(*state).crtcs {
+                if entry.ptr.is_null() {
                     continue;
                 }
-                let new_state = (*entry).new_state;
+                let new_state = entry.new_state;
                 if drm_atomic_crtc_needs_modeset(new_state) {
                     return -EINVAL;
                 }

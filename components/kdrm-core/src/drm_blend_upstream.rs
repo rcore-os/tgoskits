@@ -386,26 +386,13 @@ pub unsafe extern "C" fn drm_atomic_normalize_zpos(
     _dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) -> i32 {
-    // SAFETY: `state` is a valid non-null pointer to DrmAtomicCommit with initialized `dev`.
-    let state_ref = unsafe { &*state };
-    let sdev = state_ref.dev;
-    // SAFETY: reading total registered plane count from (*sdev).mode_config under modeset locks.
-    let num_total_plane = unsafe { (*sdev).mode_config.num_total_plane };
-    // SAFETY: reading total registered CRTC count from (*sdev).mode_config under modeset locks.
-    let num_crtc = unsafe { (*sdev).mode_config.num_crtc };
-    let ret = 0;
-
-    // for_each_oldnew_plane_in_state()
-    for i in 0..num_total_plane.max(0) as usize {
-        // SAFETY: `state_ref.planes` contains `num_total_plane` entries.
-        let entry = unsafe { &*state_ref.planes.add(i) };
+    // SAFETY: The commit owns both slot arrays for the duration of validation.
+    for entry in unsafe { &(*state).planes } {
         if entry.ptr.is_null() {
             continue;
         }
-        let plane = entry.ptr;
         let old_plane_state = entry.old_state;
         let new_plane_state = entry.new_state;
-        let _ = plane;
         // SAFETY: `new_plane_state` is a valid pointer to DrmPlaneState.
         let crtc = unsafe { (*new_plane_state).crtc };
         if crtc.is_null() {
@@ -419,10 +406,8 @@ pub unsafe extern "C" fn drm_atomic_normalize_zpos(
         }
     }
 
-    // for_each_oldnew_crtc_in_state()
-    for i in 0..num_crtc.max(0) as usize {
-        // SAFETY: `state_ref.crtcs` contains `num_crtc` entries.
-        let entry = unsafe { &*state_ref.crtcs.add(i) };
+    // SAFETY: Normalization can add planes but cannot resize the CRTC array.
+    for entry in unsafe { &(*state).crtcs } {
         if entry.ptr.is_null() {
             continue;
         }
@@ -441,7 +426,7 @@ pub unsafe extern "C" fn drm_atomic_normalize_zpos(
         }
     }
 
-    ret
+    0
 }
 
 // upstream: drm_atomic.h drm_atomic_get_new_crtc_state() (header inline,
