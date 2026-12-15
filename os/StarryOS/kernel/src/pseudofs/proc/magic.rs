@@ -14,17 +14,13 @@ use inherit_methods_macro::inherit_methods;
 use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_RDONLY, O_RDWR, O_WRONLY};
 
 use super::{
-    SimpleFs,
-    proc::{
-        ProcBinding, ProcInodeKind, ProcInodes, ProcNode, ThreadDirectoryKind, ThreadEntry,
-        require_lookup_task, require_proc_task,
-    },
-    static_dir::mode,
+    directory::{ProcBinding, require_lookup_task, require_proc_task},
+    inode::{ProcInodeKind, ProcInodes, ProcNode},
+    task::{ThreadDirectoryKind, ThreadEntry},
 };
 use crate::{
-    file::{
-        Directory, FD_TABLE, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd,
-    },
+    file::{Directory, FD_TABLE, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd},
+    pseudofs::{SimpleFs, static_dir::mode},
     task::{UserTaskRef, WeakUserTaskRef, try_current_user_task},
 };
 
