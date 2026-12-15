@@ -1,5 +1,5 @@
 use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
-use core::{convert::TryFrom, ffi::CStr, mem};
+use core::{convert::TryFrom, mem};
 
 use ax_driver::rknpu::{
     self, GemImport, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RknpuAction,
@@ -11,9 +11,9 @@ use bytemuck::{AnyBitPattern, NoUninit};
 use dma_api::CpuMemoryType;
 use linux_raw_sys::general::O_CLOEXEC;
 
-use super::drm::{DrmUnique, DrmVersion};
 use crate::{
     StarryError, StarryResult,
+    compat::drm::DriverVersion,
     device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, add_file_like,
@@ -27,12 +27,12 @@ use crate::{
     task::UserTaskRef,
 };
 
-/// Driver name for DRM device
-const DRM1_NAME: &CStr = c"rknpu";
-/// Driver date for DRM device
-const DRM1_DATE: &CStr = c"20240828";
-/// Driver description for DRM device
-const DRM1_DESC: &CStr = c"RKNPU driver";
+const VERSION: DriverVersion = DriverVersion {
+    numbers: [0, 9, 8],
+    name: c"rknpu",
+    date: c"20240828",
+    description: c"RKNPU driver",
+};
 
 /// Device ID for /dev/dri/card1
 pub const CARD1_SYSTEM_DEVICE_ID: DeviceId = DeviceId::new(0xe2, 1);
@@ -571,8 +571,11 @@ impl FileLike for Card1File {
         copy_from_user(current, &mut stack_data.0[..in_size], arg)?;
         let mut prime_rollback = None;
         match nr {
-            DRM_IOCTL_VERSION_NR => drm_version(current, &mut stack_data.0)?,
-            DRM_IOCTL_GET_UNIQUE_NR => drm_get_unique(&mut stack_data.0)?,
+            DRM_IOCTL_VERSION_NR => VERSION
+                .query(current, &mut stack_data.0)
+                .map_err(StarryError::from)?,
+            // This platform device has no bus ID. Only unique_len is output.
+            DRM_IOCTL_GET_UNIQUE_NR => stack_data.0[..size_of::<usize>()].fill(0),
             DRM_IOCTL_GEM_FLINK_NR => {
                 drm_gem_flink_ioctl(&mut stack_data.0)?;
             }
@@ -968,133 +971,6 @@ struct DrmPrimeHande {
     flags: u32,
     /// File descriptor
     fd: i32,
-}
-
-/// Rust implementation of Linux kernel's drm_copy_field function
-///
-/// This function safely copies a string value to user space buffer,
-/// similar to the Linux kernel implementation with proper error handling.
-///
-/// # Safety
-///
-/// The caller must provide a valid mutable kernel reference for `buf_len` and
-/// a valid, initialized, NUL-terminated kernel string at `value`. `buf` is a
-/// user address and is only passed to the checked user-memory writer.
-unsafe fn drm_copy_field(
-    current: &UserTaskRef,
-    buf: *mut u8,
-    buf_len: &mut usize,
-    value: *const u8,
-) -> Result<(), VfsError> {
-    // Handle NULL value case - same as kernel's WARN_ONCE check
-    if value.is_null() {
-        warn!("[drm_copy_field] BUG: the value to copy was not set!");
-        *buf_len = 0;
-        return Ok(());
-    }
-
-    // Calculate actual string length using C string semantics
-    let mut len = 0;
-    unsafe {
-        let mut ptr = value;
-        while *ptr != 0 {
-            len += 1;
-            ptr = ptr.add(1);
-        }
-    }
-
-    // Get the original buffer size
-    let original_buf_len = *buf_len;
-
-    // Update user's buffer length with actual string length (same as kernel)
-    *buf_len = len;
-
-    // Don't overflow user buffer - limit copy to available space
-    let copy_len = if len > original_buf_len {
-        original_buf_len
-    } else {
-        len
-    };
-
-    // Finally, try filling in the userbuf (same logic as kernel)
-    if copy_len > 0 && !buf.is_null() {
-        // SAFETY: `value` points to a NUL-terminated kernel string and the scan
-        // above established that `copy_len` bytes are within that string.
-        let value = unsafe { core::slice::from_raw_parts(value, copy_len) };
-        copy_to_user(current, buf as usize, value)?;
-    }
-
-    Ok(())
-}
-
-/// Sets the DRM version information for the device
-pub fn drm_version(current: &UserTaskRef, data: &mut [u8]) -> VfsResult<()> {
-    let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmVersion) };
-    info!("drm_version called: {:?}", data);
-
-    // Set version information
-    data.version_major = 0;
-    data.version_minor = 9;
-    data.version_patchlevel = 8;
-
-    // Use drm_copy_field to handle string copying properly
-    unsafe {
-        // Copy driver name
-        let ret = drm_copy_field(
-            current,
-            data.name as *mut u8,
-            &mut data.name_len,
-            DRM1_NAME.as_ptr().cast(),
-        );
-        if let Err(e) = ret {
-            warn!("[drm_version] Failed to copy driver name: {:?}", e);
-            return Err(VfsError::InvalidData);
-        }
-
-        // Copy driver date
-        let ret = drm_copy_field(
-            current,
-            data.date as *mut u8,
-            &mut data.date_len,
-            DRM1_DATE.as_ptr().cast(),
-        );
-        if let Err(e) = ret {
-            warn!("[drm_version] Failed to copy driver date: {:?}", e);
-            return Err(VfsError::InvalidData);
-        }
-
-        // Copy driver description
-        let ret = drm_copy_field(
-            current,
-            data.desc as *mut u8,
-            &mut data.desc_len,
-            DRM1_DESC.as_ptr().cast(),
-        );
-        if let Err(e) = ret {
-            warn!("[drm_version] Failed to copy driver description: {:?}", e);
-            return Err(VfsError::InvalidData);
-        }
-    }
-
-    info!(
-        "[drm_version] Set driver info: name_len={}, date_len={}, desc_len={}",
-        data.name_len, data.date_len, data.desc_len
-    );
-
-    Ok(())
-}
-
-/// DRM_GET_UNIQUE ioctl handler
-///
-/// This function handles DRM_IOCTL_GET_UNIQUE requests, returning the unique
-/// identifier for the DRM device (typically a bus ID or similar identifier).
-pub fn drm_get_unique(data: &mut [u8]) -> VfsResult<()> {
-    let unique_data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmUnique) };
-    info!("drm_get_unique called: {:?}", unique_data);
-
-    unique_data.unique_len = 0;
-
-    Ok(())
 }
 
 #[cfg(all(test, not(axtest)))]

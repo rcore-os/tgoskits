@@ -23,8 +23,8 @@ use kdrm_core::{
     drm_gem_upstream::{drm_gem_close_ioctl, drm_gem_flink_ioctl, drm_gem_open_ioctl},
     drm_ioctl_types::{DRM_AUTH, DRM_MASTER, DRM_RENDER_ALLOW, DRM_ROOT_ONLY},
     drm_ioctl_upstream::{
-        drm_getcap, drm_getclient, drm_getstats, drm_getunique, drm_invalid_op, drm_noop,
-        drm_set_client_name, drm_setclientcap, drm_setversion, drm_version,
+        drm_getcap, drm_getclient, drm_getunique, drm_set_client_name, drm_setclientcap,
+        drm_setversion,
     },
     drm_lease_upstream::{
         drm_mode_create_lease_ioctl, drm_mode_get_lease_ioctl, drm_mode_list_lessees_ioctl,
@@ -61,6 +61,10 @@ type Callback = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) 
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
+    Version,
+    Stats,
+    Noop,
+    Invalid,
     Syncobj,
     Registered(Callback),
 }
@@ -73,10 +77,14 @@ pub(super) struct Request {
 }
 
 const fn registered(cmd: u32, callback: Callback, flags: u32) -> Request {
+    request(cmd, Handler::Registered(callback), flags)
+}
+
+const fn request(cmd: u32, handler: Handler, flags: u32) -> Request {
     Request {
         cmd,
         flags,
-        handler: Handler::Registered(callback),
+        handler,
     }
 }
 
@@ -108,55 +116,55 @@ pub(super) fn lookup(cmd: u32) -> Option<Request> {
 }
 
 const REQUESTS: &[Request] = &[
-    registered(DRM_IOCTL_VERSION, drm_version, DRM_RENDER_ALLOW),
+    request(DRM_IOCTL_VERSION, Handler::Version, DRM_RENDER_ALLOW),
     registered(DRM_IOCTL_GET_UNIQUE, drm_getunique, 0),
     registered(DRM_IOCTL_GET_MAGIC, drm_getmagic, 0),
     registered(DRM_IOCTL_GET_CLIENT, drm_getclient, 0),
-    registered(DRM_IOCTL_GET_STATS, drm_getstats, 0),
+    request(DRM_IOCTL_GET_STATS, Handler::Stats, 0),
     registered(DRM_IOCTL_GET_CAP, drm_getcap, DRM_RENDER_ALLOW),
     registered(DRM_IOCTL_SET_CLIENT_CAP, drm_setclientcap, 0),
     registered(DRM_IOCTL_SET_VERSION, drm_setversion, DRM_MASTER),
-    registered(
+    request(
         DRM_IOCTL_SET_UNIQUE,
-        drm_invalid_op,
+        Handler::Invalid,
         DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY,
     ),
-    registered(
+    request(
         DRM_IOCTL_BLOCK,
-        drm_noop,
+        Handler::Noop,
         DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY,
     ),
-    registered(
+    request(
         DRM_IOCTL_UNBLOCK,
-        drm_noop,
+        Handler::Noop,
         DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY,
     ),
     registered(DRM_IOCTL_AUTH_MAGIC, drm_authmagic, DRM_MASTER),
     registered(DRM_IOCTL_SET_MASTER, drm_setmaster_ioctl, 0),
     registered(DRM_IOCTL_DROP_MASTER, drm_dropmaster_ioctl, 0),
-    registered(
+    request(
         DRM_IOCTL_ADD_DRAW,
-        drm_noop,
+        Handler::Noop,
         DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY,
     ),
-    registered(
+    request(
         DRM_IOCTL_RM_DRAW,
-        drm_noop,
+        Handler::Noop,
         DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY,
     ),
-    registered(DRM_IOCTL_FINISH, drm_noop, DRM_AUTH),
+    request(DRM_IOCTL_FINISH, Handler::Noop, DRM_AUTH),
     registered(DRM_IOCTL_WAIT_VBLANK, drm_wait_vblank_ioctl, 0),
-    registered(
+    request(
         DRM_IOCTL_UPDATE_DRAW,
-        drm_noop,
+        Handler::Noop,
         DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY,
     ),
     registered(DRM_IOCTL_GEM_CLOSE, drm_gem_close_ioctl, DRM_RENDER_ALLOW),
     registered(DRM_IOCTL_GEM_FLINK, drm_gem_flink_ioctl, DRM_AUTH),
     registered(DRM_IOCTL_GEM_OPEN, drm_gem_open_ioctl, DRM_AUTH),
-    registered(
+    request(
         DRM_IOCTL_GEM_CHANGE_HANDLE,
-        drm_invalid_op,
+        Handler::Invalid,
         DRM_RENDER_ALLOW,
     ),
     registered(DRM_IOCTL_MODE_GETRESOURCES, drm_mode_getresources, 0),
@@ -189,8 +197,8 @@ const REQUESTS: &[Request] = &[
     ),
     registered(DRM_IOCTL_MODE_GETENCODER, drm_mode_getencoder, 0),
     registered(DRM_IOCTL_MODE_GETCONNECTOR, drm_mode_getconnector, 0),
-    registered(DRM_IOCTL_MODE_ATTACHMODE, drm_noop, DRM_MASTER),
-    registered(DRM_IOCTL_MODE_DETACHMODE, drm_noop, DRM_MASTER),
+    request(DRM_IOCTL_MODE_ATTACHMODE, Handler::Noop, DRM_MASTER),
+    request(DRM_IOCTL_MODE_DETACHMODE, Handler::Noop, DRM_MASTER),
     registered(DRM_IOCTL_MODE_GETPROPERTY, drm_mode_getproperty_ioctl, 0),
     registered(
         DRM_IOCTL_MODE_SETPROPERTY,

@@ -3,12 +3,7 @@
 //! Registered DRM device and its lifetime-owned RDIF adapter state.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    ffi::{c_char, c_void},
-    ptr,
-    sync::atomic::AtomicBool,
-};
+use core::{cell::UnsafeCell, ffi::c_void, ptr, sync::atomic::AtomicBool};
 
 use ax_graphics::{
     DisplaySession,
@@ -39,8 +34,12 @@ use linux_drm_uapi::uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL;
 
 use crate::compat::drm::backend::{fence, gem, kms, virtgpu};
 
-const DRIVER_NAME: &[u8] = b"virtio_gpu\0";
-const DRIVER_DESC: &[u8] = b"VirtIO GPU\0";
+pub(super) const VERSION: super::DriverVersion = super::DriverVersion {
+    numbers: [0, 1, 0],
+    name: c"virtio_gpu",
+    date: c"0",
+    description: c"VirtIO GPU",
+};
 const MIN_MODE: u32 = 32;
 const MAX_MODE: u32 = 8192;
 const DRIVER_GEM: u32 = 1 << 0;
@@ -194,11 +193,11 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     dumb_map_offset: Some(gem::dumb_map_offset),
     fbdev_probe: None,
     show_fdinfo: None,
-    major: 0,
-    minor: 1,
-    patchlevel: 0,
-    name: DRIVER_NAME.as_ptr() as *mut c_char,
-    desc: DRIVER_DESC.as_ptr() as *mut c_char,
+    major: VERSION.numbers[0],
+    minor: VERSION.numbers[1],
+    patchlevel: VERSION.numbers[2],
+    name: VERSION.name.as_ptr().cast_mut(),
+    desc: VERSION.description.as_ptr().cast_mut(),
     driver_features: DRIVER_GEM
         | DRIVER_MODESET
         | DRIVER_RENDER

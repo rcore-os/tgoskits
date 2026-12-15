@@ -25,141 +25,12 @@ use crate::{
         DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET, drm_core_check_feature,
     },
     uapi_drm_consts::*,
-    uapi_drm_types::{
-        DrmClient, DrmGetCap, DrmSetClientCap, DrmSetVersion, DrmStats, DrmUnique, DrmVersion,
-    },
+    uapi_drm_types::{DrmClient, DrmGetCap, DrmSetClientCap, DrmSetVersion, DrmUnique},
 };
 
 const EACCES: i32 = 13;
 pub const DRIVER_SYNCOBJ: u32 = 1 << 5;
 pub const DRIVER_SYNCOBJ_TIMELINE: u32 = 1 << 6;
-
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_noop()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// This callback ignores all arguments and performs no memory operations.
-/// Any pointer values (including null or dangling pointers) may be passed safely.
-pub unsafe extern "C" fn drm_noop(
-    _dev: *mut DrmDevice,
-    _data: *mut c_void,
-    _file_priv: *mut DrmFile,
-) -> i32 {
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_invalid_op()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// This callback ignores all arguments and performs no memory operations.
-/// Any pointer values (including null or dangling pointers) may be passed safely.
-pub unsafe extern "C" fn drm_invalid_op(
-    _dev: *mut DrmDevice,
-    _data: *mut c_void,
-    _file_priv: *mut DrmFile,
-) -> i32 {
-    -EINVAL
-}
-
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_copy_field()
-/// # Safety
-///
-/// - If `value` is non-null, it must point to a valid, live, NUL-terminated C string that remains
-///   immutable and readable for the duration of the call.
-/// - If `buf_len` is non-null, it must be properly aligned and valid for reading and writing a
-///   `usize` value, with no concurrent aliases.
-/// - If `buf` is non-null, it must point to destination user-space memory of at least `*buf_len`
-///   bytes accessible to `copy_to_user`.
-unsafe fn drm_copy_field(buf: *mut c_char, buf_len: *mut usize, value: *const c_char) -> i32 {
-    if value.is_null() {
-        if !buf_len.is_null() {
-            // SAFETY: `buf_len` is checked non-null, properly aligned, and valid for writing `usize`
-            // with no conflicting borrows per caller contract.
-            unsafe {
-                *buf_len = 0;
-            }
-        }
-        return 0;
-    }
-    let mut len = 0;
-    // SAFETY:
-    // - `value` is verified non-null and caller guarantees it points to a valid NUL-terminated C string,
-    //   making pointer additions up to the NUL byte safe.
-    // - `buf_len` is null-checked before reading or writing `*buf_len`.
-    // - `copy_to_user` writes up to `copy_len` bytes (bounded by the caller-provided `*buf_len`)
-    //   from `value` into `buf`, which caller guarantees is accessible user memory.
-    unsafe {
-        while *value.add(len) != 0 {
-            len += 1;
-        }
-        if !buf_len.is_null() {
-            let copy_len = (*buf_len).min(len);
-            *buf_len = len;
-            if !buf.is_null()
-                && copy_len > 0
-                && copy_to_user(buf.cast(), value.cast(), copy_len) != 0
-            {
-                return -EFAULT;
-            }
-        }
-    }
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_version()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - If `dev` or `data` is null, returns `-EINVAL`.
-/// - If non-null, `dev` must point to an initialized, live `DrmDevice`.
-/// - If non-null, `data` must be properly aligned for `DrmVersion` and point to writable
-///   `DrmVersion` memory. Any user buffer pointers inside (`name`, `date`, `desc`) must either
-///   be null or point to user-space memory of at least `name_len`, `date_len`, and `desc_len`
-///   bytes accessible via `copy_to_user`.
-/// - `_file_priv` is unused and may be any pointer or null.
-pub unsafe extern "C" fn drm_version(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    _file_priv: *mut DrmFile,
-) -> i32 {
-    let v = data.cast::<DrmVersion>();
-    if dev.is_null() || data.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `dev` and `data` are verified non-null above.
-    // - `v` points to properly aligned, writable `DrmVersion` memory as guaranteed by caller contract.
-    // - `(*dev).driver` references static or device-lifetime driver metadata (`major`, `minor`, `patchlevel`,
-    //   `name`, `desc`).
-    // - `drm_copy_field` safely handles copying driver info into the user buffers specified in `*v`.
-    unsafe {
-        if let Some(driver) = (*dev).driver.as_ref() {
-            (*v).version_major = driver.major;
-            (*v).version_minor = driver.minor;
-            (*v).version_patchlevel = driver.patchlevel;
-            let mut name_len = (*v).name_len;
-            let mut ret = drm_copy_field((*v).name, &mut name_len, driver.name);
-            (*v).name_len = name_len;
-            if ret != 0 {
-                return ret;
-            }
-            let mut date_len = (*v).date_len;
-            let date_str = c"0".as_ptr().cast();
-            ret = drm_copy_field((*v).date, &mut date_len, date_str);
-            (*v).date_len = date_len;
-            if ret != 0 {
-                return ret;
-            }
-            let mut desc_len = (*v).desc_len;
-            ret = drm_copy_field((*v).desc, &mut desc_len, driver.desc);
-            (*v).desc_len = desc_len;
-            if ret != 0 {
-                return ret;
-            }
-        }
-        0
-    }
-}
 
 // upstream: drivers/gpu/drm/drm_ioctl.c drm_getunique()
 #[unsafe(no_mangle)]
@@ -247,30 +118,6 @@ pub unsafe extern "C" fn drm_getclient(
         } else {
             -EINVAL
         }
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_getstats()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - If `data` is null, returns `-EINVAL`.
-/// - If non-null, `data` must point to writable memory of at least `size_of::<DrmStats>()` bytes
-///   with no conflicting active borrows.
-/// - `_dev` and `_file_priv` are unused and may be any pointer or null.
-pub unsafe extern "C" fn drm_getstats(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    _file_priv: *mut DrmFile,
-) -> i32 {
-    if data.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is verified non-null above and caller guarantees it points to writable memory
-    // of at least `size_of::<DrmStats>()` bytes with no overlapping references.
-    unsafe {
-        core::ptr::write_bytes(data.cast::<u8>(), 0, core::mem::size_of::<DrmStats>());
-        0
     }
 }
 

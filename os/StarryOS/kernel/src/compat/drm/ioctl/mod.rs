@@ -39,7 +39,7 @@ pub(crate) unsafe fn ioctl(
             .is_ok_and(|mm| user_memory::write(&mm, arg, data))
     };
     // SAFETY: The caller retains the open file, minor and device.
-    let result = unsafe { dispatch(session, cmd, read, write) };
+    let result = unsafe { dispatch(current, session, cmd, read, write) };
     if result < 0 {
         Err(errno_from_linux(result))
     } else {
@@ -51,6 +51,7 @@ pub(crate) unsafe fn ioctl(
 /// A non-null session, its minor and its device must remain live through
 /// both user copies and the registered callback.
 unsafe fn dispatch(
+    current: &UserTaskRef,
     session: *mut DrmFile,
     cmd: u32,
     read: impl FnOnce(&mut [u8]) -> bool,
@@ -81,13 +82,21 @@ unsafe fn dispatch(
         if error != 0 {
             return error;
         }
-        // SAFETY: The descriptor supplies both the canonical size and handler.
-        // The envelope provides aligned, initialized bytes for that size.
-        unsafe {
-            match request.handler {
-                Handler::Syncobj => syncobj::handle(session, request.cmd, payload),
-                Handler::Registered(func) => func(dev, payload.as_mut_ptr().cast(), session),
+        match request.handler {
+            Handler::Version => super::device::VERSION
+                .query(current, payload)
+                .map_or_else(|err| -err.into_raw(), |()| 0),
+            Handler::Stats => {
+                payload[..size_of::<linux_drm_uapi::uapi_drm_types::DrmStats>()].fill(0);
+                0
             }
+            Handler::Noop => 0,
+            Handler::Invalid => -EINVAL,
+            // SAFETY: The checked session stays live through the operation.
+            Handler::Syncobj => unsafe { syncobj::handle(session, request.cmd, payload) },
+            // SAFETY: The descriptor supplies the canonical size and callback.
+            // The envelope provides aligned, initialized bytes for that size.
+            Handler::Registered(func) => unsafe { func(dev, payload.as_mut_ptr().cast(), session) },
         }
     })
 }
