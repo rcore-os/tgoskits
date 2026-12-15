@@ -409,6 +409,7 @@ mod tests {
                 read_only: false,
             }),
             region,
+            ax_fs_ng::block_filesystem::page_cache_host(),
             None,
         )
         .unwrap();
@@ -453,6 +454,7 @@ mod tests {
                     read_only,
                 }),
                 region,
+                ax_fs_ng::block_filesystem::page_cache_host(),
                 None,
             )
             .unwrap();

@@ -380,7 +380,7 @@ impl NamespaceDirMutOps for FatDirNode {
                 return Err(VfsError::ReadOnlyFilesystem);
             }
             let parent = self.inner.borrow(&fs)?;
-            let victim = Cursor::for_removal(slot, &fs)?;
+            let victim = Cursor::for_removal(txn, slot, &fs)?;
             effect = RemoveEffect::Indeterminate;
             victim.replace(&fs, None)?;
             parent.remove(slot.key().as_str()).map_err(into_vfs_err)?;
@@ -430,7 +430,7 @@ impl NamespaceDirMutOps for FatDirNode {
             let to = destination.inner.borrow(&fs)?;
             let moving = Cursor::prepare(entry, &fs)?;
             if target.entry().is_some() {
-                let victim = Cursor::for_removal(target, &fs)?;
+                let victim = Cursor::for_removal(txn, target, &fs)?;
                 effect.target = SlotAfter::Indeterminate;
                 victim.replace(&fs, None)?;
                 to.remove(target.key().as_str()).map_err(into_vfs_err)?;
@@ -479,10 +479,18 @@ impl Cursor {
         }
     }
 
-    fn for_removal(slot: &CanonicalSlot<'_>, fs: &super::FatFilesystemInner) -> VfsResult<Self> {
+    fn for_removal(
+        txn: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
+        fs: &super::FatFilesystemInner,
+    ) -> VfsResult<Self> {
         let entry = slot.entry().ok_or(VfsError::NotFound)?;
         entry.exclude_users_for_removal()?;
-        Self::prepare(entry, fs)
+        let cursor = Self::prepare(entry, fs)?;
+        if let Self::File(file) = &cursor {
+            file.fs.retire_file(txn, entry.clone());
+        }
+        Ok(cursor)
     }
 
     fn replace(

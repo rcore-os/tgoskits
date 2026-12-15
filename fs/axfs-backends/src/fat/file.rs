@@ -14,7 +14,7 @@ use super::{
 };
 
 pub struct FatFileNode {
-    fs: Arc<FatFilesystem>,
+    pub(super) fs: Arc<FatFilesystem>,
     pub(super) inner: FsRef<ff::File<'static>>,
     inode: u64,
 }

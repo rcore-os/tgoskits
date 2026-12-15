@@ -7,8 +7,9 @@ use core::marker::PhantomPinned;
 use ax_block::{BlockDevice, block::BlockRegion};
 use ax_sync::{Mutex, MutexGuard};
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsDomain, VfsError, VfsResult,
-    WeakDirEntry, path::MAX_NAME_LEN,
+    CacheHost, DirEntry, Filesystem, FilesystemCapabilities, FilesystemId, FilesystemOps, InodeId,
+    NamespaceWrite, Reference, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    path::MAX_NAME_LEN,
 };
 use slab::Slab;
 
@@ -51,6 +52,8 @@ impl FatFilesystemInner {
 }
 
 pub struct FatFilesystem {
+    id: FilesystemId,
+    cache: Arc<dyn CacheHost>,
     domain: Arc<VfsDomain>,
     inner: Mutex<FatFilesystemInner>,
     disk_flusher: SeekableDiskFlusher,
@@ -65,6 +68,7 @@ impl FatFilesystem {
         domain: &Arc<VfsDomain>,
         dev: Box<dyn BlockDevice>,
         region: BlockRegion,
+        cache: Arc<dyn CacheHost>,
         permissions: Option<ax_block::VolumePermissions>,
     ) -> VfsResult<Filesystem> {
         let disk = SeekableDisk::new(dev, region);
@@ -75,19 +79,32 @@ impl FatFilesystem {
             namespace_uncertain: false,
             _pinned: PhantomPinned,
         };
-        let result = Arc::new_cyclic(|self_ref| Self {
-            domain: domain.clone(),
-            inner: Mutex::new(inner),
-            disk_flusher,
-            self_ref: self_ref.clone(),
-            root_dir: Mutex::new(None),
-            permissions,
-        });
-        Ok(Filesystem::new(domain, result))
+        Filesystem::try_new_with(domain, |id| {
+            Ok(Arc::new_cyclic(|self_ref| Self {
+                id,
+                cache,
+                domain: domain.clone(),
+                inner: Mutex::new(inner),
+                disk_flusher,
+                self_ref: self_ref.clone(),
+                root_dir: Mutex::new(None),
+                permissions,
+            }))
+        })
     }
 }
 
 impl FatFilesystem {
+    /// A removed FAT record has no orphan storage. Its closed, dirty pages
+    /// must leave the writeback registry before the inode number is reused.
+    pub(super) fn retire_file(&self, txn: &mut NamespaceWrite<'_>, entry: DirEntry) {
+        let cache = self.cache.clone();
+        let id = self.id;
+        // Cache I/O can acquire the FAT mutex. Keep the node alive and
+        // release both the native and namespace locks before draining it.
+        txn.defer(move || cache.forget_inode(id, InodeId::new(entry.inode())));
+    }
+
     /// Locks the shared FAT state.
     ///
     /// FAT operations may block on channel-backed block completion while this
@@ -106,6 +123,10 @@ impl FatFilesystem {
 impl FilesystemOps for FatFilesystem {
     fn domain(&self) -> &Arc<VfsDomain> {
         &self.domain
+    }
+
+    fn capabilities(&self) -> FilesystemCapabilities {
+        FilesystemCapabilities::SHARED_INODE_CACHE
     }
 
     fn name(&self) -> &str {
