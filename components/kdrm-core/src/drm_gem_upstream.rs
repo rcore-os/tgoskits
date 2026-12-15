@@ -643,7 +643,10 @@ unsafe fn flink_name(obj: *mut DrmGemObject) -> Result<u32, i32> {
         let dev = (*obj).dev;
         let lock = &raw mut (*dev).object_name_lock;
         mutex_lock(lock);
-        let result = if (*obj).name != 0 {
+        // The last CLOSE may have won the lock after our lookup.
+        let result = if (*obj).handle_count == 0 {
+            Err(-ENOENT)
+        } else if (*obj).name != 0 {
             Ok((*obj).name as u32)
         } else {
             (*dev).object_names.insert(obj).map(|name| {
@@ -681,10 +684,12 @@ pub unsafe extern "C" fn drm_gem_open_ioctl(
             return -ENOENT;
         }
         drm_gem_object_get(obj);
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).object_name_lock));
-
-        let ret = drm_gem_handle_create(file_priv, obj, core::ptr::addr_of_mut!((*args).handle));
-        (*args).size = (*obj).size as u64;
+        // Transfer the name lock into handle creation so the last CLOSE
+        // cannot retire the name before this handle takes its reference.
+        let ret = drm_gem_handle_create_tail(file_priv, obj, &raw mut (*args).handle);
+        if ret == 0 {
+            (*args).size = (*obj).size as u64;
+        }
         drm_gem_object_put(obj);
         ret
     }
