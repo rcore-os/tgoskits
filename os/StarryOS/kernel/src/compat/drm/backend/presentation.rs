@@ -112,6 +112,7 @@ pub(crate) mod tests {
             let mut file = DrmFile::default();
             let hw = AtomicU32::new(0);
             dev.driver = ptr::addr_of!(driver).cast_mut();
+            dev.driver_features = driver.driver_features;
             dev.dev_private = ptr::addr_of!(hw).cast_mut().cast();
             dev.num_crtcs = 1;
             dev.mode_config.num_crtc = 1;
