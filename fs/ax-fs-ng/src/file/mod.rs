@@ -21,7 +21,7 @@ pub use cache::{
 #[cfg(feature = "vfs")]
 pub use cache::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
 pub use handle::{
-    File, FileBackend, FileDataBinding, FileDataHandle, MAX_PACKET_RECORD, OpenedFileIo,
+    File, FileBackend, FileCursor, FileDataBinding, FileDataHandle, MAX_PACKET_RECORD, OpenedFileIo,
 };
 #[cfg(feature = "native-resident")]
 pub use native_resident::resident_file;
