@@ -1488,6 +1488,8 @@ mod tests {
                 file_priv,
             ));
             assert_eq!((*obj).handle_count, 0);
+            // Both files closed their handles. Only the creator still owns the object.
+            assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 1);
 
             drm_file_free(file_priv2);
             drm_file_free(file_priv);
