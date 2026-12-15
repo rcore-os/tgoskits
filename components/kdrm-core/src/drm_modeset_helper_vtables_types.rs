@@ -49,18 +49,6 @@ pub struct DrmCrtcHelperFuncs {
     pub atomic_flush: Option<unsafe extern "C" fn(*mut DrmCrtc, *mut DrmAtomicCommit)>,
     pub atomic_enable: Option<unsafe extern "C" fn(*mut DrmCrtc, *mut DrmAtomicCommit)>,
     pub atomic_disable: Option<unsafe extern "C" fn(*mut DrmCrtc, *mut DrmAtomicCommit)>,
-    pub get_scanout_position: Option<
-        unsafe extern "C" fn(
-            *mut DrmCrtc,
-            bool,
-            *mut i32,
-            *mut i32,
-            *mut i64,
-            *mut i64,
-            *mut DrmDisplayMode,
-        ) -> bool,
-    >,
-    pub handle_vblank_timeout: Option<unsafe extern "C" fn(*mut DrmCrtc) -> bool>,
 }
 
 #[repr(C)]
@@ -136,23 +124,6 @@ pub struct DrmModeConfigHelperFuncs {
     pub atomic_commit_tail: Option<unsafe extern "C" fn(*mut DrmAtomicCommit)>,
 }
 
-const _: () = assert!(size_of::<DrmCrtcHelperFuncs>() == 128);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, dpms) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, prepare) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, commit) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_valid) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_fixup) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_set) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_set_nofb) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, mode_set_base) == 56);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, disable) == 64);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_check) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_begin) == 80);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_flush) == 88);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_enable) == 96);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, atomic_disable) == 104);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, get_scanout_position) == 112);
-const _: () = assert!(core::mem::offset_of!(DrmCrtcHelperFuncs, handle_vblank_timeout) == 120);
 const _: () = assert!(size_of::<DrmEncoderHelperFuncs>() == 104);
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, dpms) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmEncoderHelperFuncs, mode_valid) == 8);

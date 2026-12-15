@@ -36,7 +36,6 @@ pub mod rcu;
 pub mod signal;
 pub mod sync_file;
 pub mod task_runtime;
-pub mod timer;
 pub mod types;
 pub mod usercopy;
 pub mod wait;

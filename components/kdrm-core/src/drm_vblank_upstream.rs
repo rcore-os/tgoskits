@@ -26,10 +26,12 @@ use core::{
 
 use drm_kapi::{
     assert::warn_on,
-    config::{EBUSY, EINTR, EINVAL, ENOMEM, EOPNOTSUPP, ETIMEDOUT, GFP_KERNEL, HZ},
+    config::{EBUSY, EINTR, EINVAL, ENOMEM, EOPNOTSUPP, ETIMEDOUT, GFP_KERNEL},
     list::{list_add_tail, list_del, list_empty},
-    locks::{spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irqrestore_raw, spin_unlock_raw},
-    timer::HRTIMER_MODE_REL,
+    locks::{
+        spin_lock_irq, spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irq,
+        spin_unlock_irqrestore_raw, spin_unlock_raw,
+    },
     types::{AtomicT, AtomicT64, ListHead, Seqlock},
 };
 
@@ -39,15 +41,11 @@ use crate::{
     drm_file_types::{DrmFile, DrmPendingEvent},
     drm_file_upstream::{drm_event_reserve_init_locked, drm_send_event_timestamp_locked},
     drm_lease_upstream::drm_lease_held,
-    drm_mode_object_upstream::{
-        DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature, drm_drv_uses_atomic_modeset,
-    },
+    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature},
     drm_modes_types::DrmDisplayMode,
     drm_modes_upstream::drm_mode_copy,
     drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock},
-    drm_vblank_types::{
-        DrmPendingVblankEvent, DrmVblankCrtc, DrmVblankCrtcConfig, DrmVblankCrtcTimer,
-    },
+    drm_vblank_types::{DrmPendingVblankEvent, DrmVblankCrtc, DrmVblankCrtcConfig},
     uapi_drm_consts::{DRM_EVENT_CRTC_SEQUENCE, DRM_EVENT_FLIP_COMPLETE, DRM_EVENT_VBLANK},
     uapi_drm_types::{
         _DRM_VBLANK_ABSOLUTE, _DRM_VBLANK_EVENT, _DRM_VBLANK_HIGH_CRTC_MASK,
@@ -64,22 +62,17 @@ const _DRM_VBLANK_FLAGS_MASK: u32 =
 const _DRM_VBLANK_HIGH_CRTC_SHIFT: u32 = 1;
 /// `EACCES`/`ENOENT`: errno values not all present in the kapi errno table.
 const ENOENT: i32 = 2;
-use drm_kapi::types::Hrtimer;
-
 use crate::{
-    drm_modeset_helper_vtables_types::DrmCrtcHelperFuncs,
+    drm_atomic_types::DrmAtomicCommit,
+    drm_atomic_upstream::drm_atomic_get_new_crtc_state,
     uapi_drm_consts::{
         DRM_CRTC_SEQUENCE_NEXT_ON_MISS, DRM_CRTC_SEQUENCE_RELATIVE, DRM_MODE_FLAG_INTERLACE,
     },
+    vblank_timer::{self, Timer},
 };
 
 /// `DRM_TIMESTAMP_MAXRETRIES` (drm_vblank.c).
 const DRM_TIMESTAMP_MAXRETRIES: i32 = 3;
-/// `CLOCK_MONOTONIC` / `HRTIMER_MODE_REL` (include/uapi/linux/time.h, hrtimer.h).
-const CLOCK_MONOTONIC: i32 = 1;
-const HRTIMER_NORESTART: i32 = 0;
-const HRTIMER_RESTART: i32 = 1;
-
 /// Module parameter `vblankoffdelay` (default 5000 ms).
 static DRM_VBLANK_OFFDELAY: AtomicI32 = AtomicI32::new(5000);
 /// Module parameter `timestamp_precision_usec` (default 20 us).
@@ -659,7 +652,7 @@ unsafe fn wv_reply(p: *mut DrmWaitVblank) -> *mut DrmWaitVblankReply {
 ///
 /// `t` must be the `disable_timer` member embedded within a live `DrmVblankCrtc`.
 #[inline]
-unsafe fn vblank_from_timer(t: *mut drm_kapi::types::TimerList) -> *mut DrmVblankCrtc {
+unsafe fn vblank_from_timer(t: *mut Timer) -> *mut DrmVblankCrtc {
     // SAFETY: `t` points to `disable_timer` within a live `DrmVblankCrtc`. Offset subtraction
     // via `offset_of!(DrmVblankCrtc, disable_timer)` correctly recovers the enclosing struct.
     unsafe { (t as *mut u8).sub(offset_of!(DrmVblankCrtc, disable_timer)) as *mut DrmVblankCrtc }
@@ -711,7 +704,7 @@ pub unsafe extern "C" fn drm_vblank_disable_and_save(dev: *mut DrmDevice, pipe: 
 ///
 /// `t` must be a valid pointer to the `disable_timer` member embedded inside an allocated, live
 /// `DrmVblankCrtc`. This function is the callback invoked by the kernel timer subsystem upon timer expiration.
-pub unsafe extern "C" fn vblank_disable_fn(t: *mut drm_kapi::types::TimerList) {
+unsafe fn vblank_disable_fn(t: *mut Timer) -> bool {
     // SAFETY: `vblank` is recovered from `t` via `vblank_from_timer`. `dev->vbl_lock` is acquired
     // with irqsave; if refcount is 0 and enabled, `drm_vblank_disable_and_save` is called.
     unsafe {
@@ -729,6 +722,7 @@ pub unsafe extern "C" fn vblank_disable_fn(t: *mut drm_kapi::types::TimerList) {
         }
         spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).vbl_lock), irqflags);
     }
+    false
 }
 
 /// Managed-release action for one vblank CRTC.
@@ -738,7 +732,7 @@ pub unsafe extern "C" fn vblank_disable_fn(t: *mut drm_kapi::types::TimerList) {
 /// `dev` must point to a live `DrmDevice` and `ptr` must point to a `DrmVblankCrtc` initialized by `drm_vblank_init`.
 unsafe extern "C" fn drm_vblank_init_release(dev: *mut DrmDevice, ptr: *mut c_void) {
     // SAFETY: `dev` and `vblank` are valid pointers registered during `drm_vblank_init`.
-    // Any active hrtimer is cancelled, and disable timer deleted synchronously.
+    // Stop frame dispatch before draining any shutdown requested by its last callback.
     unsafe {
         let vblank = ptr as *mut DrmVblankCrtc;
 
@@ -747,11 +741,8 @@ unsafe extern "C" fn drm_vblank_init_release(dev: *mut DrmDevice, ptr: *mut c_vo
                 && drm_core_check_feature(dev, DRIVER_MODESET),
         );
 
-        if !(*vblank).vblank_timer.crtc.is_null() {
-            drm_kapi::timer::hrtimer_cancel(core::ptr::addr_of_mut!((*vblank).vblank_timer.timer));
-        }
-
-        drm_kapi::timer::timer_delete_sync(core::ptr::addr_of_mut!((*vblank).disable_timer));
+        vblank_timer::drain(&raw mut (*vblank).vblank_timer);
+        vblank_timer::drain(&raw mut (*vblank).disable_timer);
     }
 }
 
@@ -786,12 +777,6 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
             let vblank = drm_vblank_crtc(dev, i);
             (*vblank).dev = dev;
             (*vblank).pipe = i;
-            drm_kapi::timer::timer_setup(
-                core::ptr::addr_of_mut!((*vblank).disable_timer),
-                vblank_disable_fn,
-                0,
-            );
-            // seqlock_init()
             spin_lock_init_ptr(core::ptr::addr_of_mut!((*vblank).seqlock.lock));
             (*vblank).seqlock.seqcount.sequence = 0;
 
@@ -912,149 +897,6 @@ pub unsafe extern "C" fn drm_calc_timestamping_constants(
         (*vblank).linedur_ns = linedur_ns;
         (*vblank).framedur_ns = framedur_ns;
         drm_mode_copy(core::ptr::addr_of_mut!((*vblank).hwmode), mode);
-    }
-}
-
-/// Core of the driver timestamp query: samples the scanout position and
-/// converts it into the vblank start time.
-// upstream: drm_vblank.c drm_crtc_vblank_helper_get_vblank_timestamp_internal()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `crtc` must point to an initialized `DrmCrtc` whose `dev` has vblank support.
-/// `max_error` and `vblank_time` must be valid, aligned, non-null pointers to writable `i32` and `i64` locations.
-/// If `get_scanout_position` is provided, it must be safe to call with `crtc`, scanout coordinate pointers, and timing pointers.
-pub unsafe extern "C" fn drm_crtc_vblank_helper_get_vblank_timestamp_internal(
-    crtc: *mut DrmCrtc,
-    max_error: *mut i32,
-    vblank_time: *mut i64,
-    in_vblank_irq: bool,
-    get_scanout_position: Option<
-        unsafe extern "C" fn(
-            *mut DrmCrtc,
-            bool,
-            *mut i32,
-            *mut i32,
-            *mut i64,
-            *mut i64,
-            *mut DrmDisplayMode,
-        ) -> bool,
-    >,
-) -> bool {
-    // SAFETY: `crtc` is valid and `pipe < dev->num_crtcs`. Scanout position is queried via
-    // `get_scanout_position` callback and converted into calibrated vblank timestamp.
-    unsafe {
-        let dev = (*crtc).dev;
-        let pipe = (*crtc).index;
-
-        if pipe >= (*dev).num_crtcs {
-            // drm_err(dev, "Invalid crtc %u\n", pipe)
-            return false;
-        }
-
-        // Scanout position query not supported? Should not happen.
-        let get_scanout_position = match get_scanout_position {
-            Some(f) => f,
-            None => return false,
-        };
-
-        let mode: *mut DrmDisplayMode = if drm_drv_uses_atomic_modeset(dev) {
-            core::ptr::addr_of_mut!((*drm_crtc_vblank_crtc(crtc)).hwmode)
-        } else {
-            core::ptr::addr_of_mut!((*crtc).hwmode)
-        };
-
-        // If mode timing undefined, just return as no-op: Happens during initial
-        // modesetting of a crtc.
-        if (*mode).crtc_clock == 0 {
-            // drm_dbg_core(dev, "crtc %u: Noop due to uninitialized mode.\n", pipe)
-            warn_on(drm_drv_uses_atomic_modeset(dev));
-            return false;
-        }
-
-        // Get current scanout position with system timestamp. Repeat query up to
-        // DRM_TIMESTAMP_MAXRETRIES times if single query takes longer than
-        // max_error nanoseconds. This guarantees a tight bound on maximum error if
-        // code gets preempted or delayed for some reason.
-        let mut vpos: i32 = 0;
-        let mut hpos: i32 = 0;
-        let mut stime: i64 = 0;
-        let mut etime: i64 = 0;
-        let mut duration_ns: i32 = 0;
-        let mut i: i32 = 0;
-        while i < DRM_TIMESTAMP_MAXRETRIES {
-            // Get vertical and horizontal scanout position vpos, hpos, and bounding
-            // timestamps stime, etime, pre/post query.
-            let vbl_status = get_scanout_position(
-                crtc,
-                in_vblank_irq,
-                &mut vpos,
-                &mut hpos,
-                &mut stime,
-                &mut etime,
-                mode,
-            );
-
-            // Return as no-op if scanout query unsupported or failed.
-            if !vbl_status {
-                // drm_dbg_core(dev, "crtc %u : scanoutpos query failed.\n", pipe)
-                return false;
-            }
-
-            // Compute uncertainty in timestamp of scanout position query.
-            duration_ns = (etime - stime) as i32;
-
-            // Accept result with < max_error nsecs timing uncertainty.
-            if duration_ns <= *max_error {
-                break;
-            }
-            i += 1;
-        }
-
-        // Noisy system timing? (debug report dropped)
-
-        // Return upper bound of timestamp precision error.
-        *max_error = duration_ns;
-
-        // Convert scanout position into elapsed time at raw_time query since start
-        // of scanout at first display scanline. delta_ns can be negative if start of
-        // scanout hasn't happened yet.
-        let delta_ns = (1_000_000i64 * (vpos as i64 * (*mode).crtc_htotal as i64 + hpos as i64))
-            / (*mode).crtc_clock as i64;
-
-        // Subtract time delta from raw timestamp to get final vblank_time timestamp
-        // for end of vblank.
-        *vblank_time = etime - delta_ns;
-        true
-    }
-}
-
-/// `drm_crtc_vblank_helper_get_vblank_timestamp()`: the helper with the
-/// CRTC helper's scanout-position hook.
-// upstream: drm_vblank.c drm_crtc_vblank_helper_get_vblank_timestamp()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `crtc` must point to an initialized `DrmCrtc`. `max_error` and `vblank_time` must point to valid,
-/// aligned, writable `i32` and `i64` memory locations. Caller must ensure `crtc->helper_private` (if present)
-/// contains a valid helper vtable.
-pub unsafe extern "C" fn drm_crtc_vblank_helper_get_vblank_timestamp(
-    crtc: *mut DrmCrtc,
-    max_error: *mut i32,
-    vblank_time: *mut i64,
-    in_vblank_irq: bool,
-) -> bool {
-    // SAFETY: Delegates to `drm_crtc_vblank_helper_get_vblank_timestamp_internal` using
-    // `get_scanout_position` from `crtc->helper_private`.
-    unsafe {
-        let helper: *mut DrmCrtcHelperFuncs = (*crtc).helper_private;
-        drm_crtc_vblank_helper_get_vblank_timestamp_internal(
-            crtc,
-            max_error,
-            vblank_time,
-            in_vblank_irq,
-            (*helper).get_scanout_position,
-        )
     }
 }
 
@@ -1329,11 +1171,12 @@ pub unsafe extern "C" fn drm_vblank_put(dev: *mut DrmDevice, pipe: u32) {
             } else if vblank_offdelay < 0 {
                 vblank_disable_fn(core::ptr::addr_of_mut!((*vblank).disable_timer));
             } else if !(*vblank).config.disable_immediate {
-                // jiffies + ((vblank_offdelay * HZ) / 1000)
-                let delay = (vblank_offdelay as u64 * HZ as u64) / 1000;
-                drm_kapi::timer::mod_timer(
-                    core::ptr::addr_of_mut!((*vblank).disable_timer),
-                    drm_kapi::primitives::jiffies() + delay,
+                let delay = vblank_offdelay as u64 * 1_000_000;
+                vblank_timer::arm(
+                    &raw mut (*vblank).disable_timer,
+                    drm_kapi::clock::now_ns().saturating_add(delay),
+                    0,
+                    vblank_disable_fn,
                 );
             }
         }
@@ -2328,49 +2171,61 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
     }
 }
 
-/// Hrtimer callback that emulates vblank interrupts for drivers without one.
-// upstream: drm_vblank.c drm_vblank_timer_function()
 /// # Safety
-///
-/// `timer` must point to the `timer` field of `DrmVblankCrtcTimer` embedded in `DrmVblankCrtc`.
-unsafe extern "C" fn drm_vblank_timer_function(timer: *mut Hrtimer) -> i32 {
-    // SAFETY: Casts `timer` to enclosing `DrmVblankCrtcTimer`, reads `crtc`, and calls `drm_handle_vblank`.
+/// The timer queue retains the parent controller until completion.
+unsafe fn frame_tick(timer: *mut Timer) -> bool {
+    // SAFETY: Only the embedded frame timer is armed with this callback.
+    // Registered CRTCs stay live while their vblank source is active.
     unsafe {
-        let vtimer = timer as *mut DrmVblankCrtcTimer; // timer is the first member
-        let crtc = (*vtimer).crtc;
-        let crtc_funcs: *mut DrmCrtcHelperFuncs = (*crtc).helper_private;
-        let mut irqflags: core::ffi::c_ulong = 0;
-
-        spin_lock_irqsave_raw(
-            core::ptr::addr_of_mut!((*vtimer).interval_lock),
-            &mut irqflags,
-        );
-        let interval = (*vtimer).interval;
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*vtimer).interval_lock), irqflags);
-
-        if interval == 0 {
-            return HRTIMER_NORESTART;
+        let vblank = timer
+            .byte_sub(offset_of!(DrmVblankCrtc, vblank_timer))
+            .cast::<DrmVblankCrtc>();
+        let crtc = drm_crtc_from_index((*vblank).dev, (*vblank).pipe);
+        if crtc.is_null() {
+            return false;
         }
-
-        let ret_overrun = drm_kapi::timer::hrtimer_forward_now(timer, interval);
-        if ret_overrun != 1 {
-            // drm_dbg_vbl(dev, "vblank timer overrun\n"): dropped
-        }
-
-        let succ = if let Some(handle_vblank_timeout) = (*crtc_funcs).handle_vblank_timeout {
-            handle_vblank_timeout(crtc)
-        } else {
-            drm_crtc_handle_vblank(crtc)
-        };
-
-        if !succ {
-            return HRTIMER_NORESTART;
-        }
-        HRTIMER_RESTART
+        drm_crtc_handle_vblank(crtc)
     }
 }
 
-/// Starts the emulated vblank hrtimer for a CRTC at its frame duration.
+// upstream: drivers/gpu/drm/drm_vblank_helper.c drm_crtc_vblank_atomic_flush()
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// - `crtc` must be non-null, properly aligned, and point to an initialized `DrmCrtc` whose `dev`
+///   field points to a live `DrmDevice` with an initialized `event_lock`.
+/// - `state` must point to a live `DrmAtomicCommit` that contains an active `new_crtc_state` for `crtc`.
+/// - Caller must hold the modeset commit lock or ensure no concurrent modifications to `state` and `crtc`.
+pub unsafe extern "C" fn drm_crtc_vblank_atomic_flush(
+    crtc: *mut DrmCrtc,
+    state: *mut DrmAtomicCommit,
+) {
+    // SAFETY:
+    // - `crtc` points to an initialized `DrmCrtc` and `(*crtc).dev` points to an initialized `DrmDevice`
+    //   per caller contract.
+    // - `drm_atomic_get_new_crtc_state` retrieves the new CRTC state for `crtc` from `state`.
+    // - Caller guarantees that `state` contains `crtc`, so `crtc_state` is non-null.
+    // - `spin_lock_irq` / `spin_unlock_irq` protect access to `(*dev).event_lock` and the event pointer.
+    // - If `event` is non-null, it is consumed and armed/sent via `drm_crtc_arm_vblank_event` or
+    //   `drm_crtc_send_vblank_event`.
+    unsafe {
+        let dev = (*crtc).dev;
+        let crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+        let event = (*crtc_state).event;
+        spin_lock_irq(&mut (*dev).event_lock);
+        (*crtc_state).event = core::ptr::null_mut();
+        if !event.is_null() {
+            if drm_crtc_vblank_get(crtc) == 0 {
+                drm_crtc_arm_vblank_event(crtc, event.cast());
+            } else {
+                drm_crtc_send_vblank_event(crtc, event.cast());
+            }
+        }
+        spin_unlock_irq(&mut (*dev).event_lock);
+    }
+}
+
+/// Starts the emulated vblank timer for a CRTC at its frame duration.
 // upstream: drm_vblank.c drm_crtc_vblank_start_timer()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -2378,84 +2233,52 @@ unsafe extern "C" fn drm_vblank_timer_function(timer: *mut Hrtimer) -> i32 {
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` with calculated frame duration
 /// (`framedur_ns > 0`). Must not be called concurrently with timer destruction.
 pub unsafe extern "C" fn drm_crtc_vblank_start_timer(crtc: *mut DrmCrtc) -> i32 {
-    // SAFETY: Initializes and starts fake vblank hrtimer for `crtc`.
+    // SAFETY: The caller retains the initialized CRTC and its timing mode.
     unsafe {
         let vblank = drm_crtc_vblank_crtc(crtc);
-        let vtimer = core::ptr::addr_of_mut!((*vblank).vblank_timer);
-        let mut flags: core::ffi::c_ulong = 0;
-
-        if (*vtimer).crtc.is_null() {
-            // Set up the data structures on the first invocation.
-            (*vtimer).crtc = crtc;
-            spin_lock_init_ptr(core::ptr::addr_of_mut!((*vtimer).interval_lock));
-            drm_kapi::timer::hrtimer_setup(
-                core::ptr::addr_of_mut!((*vtimer).timer),
-                Some(drm_vblank_timer_function),
-                CLOCK_MONOTONIC,
-                HRTIMER_MODE_REL,
-            );
-        } else {
-            // Timer should not be active. If it is, wait for the previous cancel
-            // operations to finish.
-            while drm_kapi::timer::hrtimer_active(core::ptr::addr_of!((*vtimer).timer)) {
-                drm_kapi::timer::hrtimer_try_to_cancel(core::ptr::addr_of_mut!((*vtimer).timer));
-            }
+        drm_calc_timestamping_constants(crtc, &raw const (*crtc).mode);
+        let duration = (*vblank).framedur_ns;
+        if duration <= 0 {
+            return -EINVAL;
         }
-
-        drm_calc_timestamping_constants(crtc, core::ptr::addr_of!((*crtc).mode));
-
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*vtimer).interval_lock), &mut flags);
-        (*vtimer).interval = (*vblank).framedur_ns as i64; // ns_to_ktime(framedur_ns)
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*vtimer).interval_lock), flags);
-
-        drm_kapi::timer::hrtimer_start_range_ns(
-            core::ptr::addr_of_mut!((*vtimer).timer),
-            (*vtimer).interval,
-            0,
-            HRTIMER_MODE_REL,
+        let period = duration as u64;
+        vblank_timer::arm(
+            &raw mut (*vblank).vblank_timer,
+            drm_kapi::clock::now_ns().saturating_add(period),
+            period,
+            frame_tick,
         );
-        0
     }
+    0
 }
 
-/// Stops the emulated vblank hrtimer without waiting for a running callback.
+/// Stops the emulated vblank timer without waiting for a running callback.
 // upstream: drm_vblank.c drm_crtc_vblank_cancel_timer()
 #[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` with an emulated vblank timer.
 pub unsafe extern "C" fn drm_crtc_vblank_cancel_timer(crtc: *mut DrmCrtc) {
-    // SAFETY: Clears timer interval under `vtimer->interval_lock` and attempts hrtimer cancellation.
+    // SAFETY: The controller remains live through nonblocking cancellation.
     unsafe {
         let vblank = drm_crtc_vblank_crtc(crtc);
-        let vtimer = core::ptr::addr_of_mut!((*vblank).vblank_timer);
-        let mut flags: core::ffi::c_ulong = 0;
-
-        // Calling hrtimer_cancel() can result in a deadlock with DRM's
-        // vblank_time_lime_lock and hrtimers' softirq_expiry_lock. So clear interval
-        // and indicate cancellation. The timer function will cancel itself on the
-        // next invocation.
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*vtimer).interval_lock), &mut flags);
-        (*vtimer).interval = 0;
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*vtimer).interval_lock), flags);
-
-        drm_kapi::timer::hrtimer_try_to_cancel(core::ptr::addr_of_mut!((*vtimer).timer));
+        vblank_timer::cancel(&raw mut (*vblank).vblank_timer);
     }
 }
 
-/// Time of the next vblank, taken from the emulated timer's expiry rolled back
-/// by one frame.
-// upstream: drm_vblank.c drm_crtc_vblank_get_vblank_timeout()
-#[unsafe(no_mangle)]
+/// Return the most recent frame edge from the emulated timer.
+// upstream: drm_vblank.c timer_timestamp()
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` using the emulated vblank timer.
 /// `vblank_time` must be a valid, aligned, writable pointer to an `i64` destination.
-pub unsafe extern "C" fn drm_crtc_vblank_get_vblank_timeout(
+pub unsafe extern "C" fn timer_timestamp(
     crtc: *mut DrmCrtc,
+    _max_error: *mut i32,
     vblank_time: *mut i64,
-) {
-    // SAFETY: Reads timer expiry from `vtimer->timer` and writes adjusted vblank time to `*vblank_time`.
+    _in_vblank_irq: bool,
+) -> bool {
+    // SAFETY: Reads timer expiry from the live CRTC and writes adjusted vblank time to `*vblank_time`.
     unsafe {
         let vblank = drm_crtc_vblank_crtc(crtc);
         let vtimer = core::ptr::addr_of_mut!((*vblank).vblank_timer);
@@ -2464,7 +2287,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_get_vblank_timeout(
 
         if !(*vblank).enabled.load(Ordering::Acquire) {
             *vblank_time = drm_kapi::primitives::ktime_get();
-            return;
+            return true;
         }
 
         // A concurrent vblank timeout could update the expires field before we
@@ -2473,22 +2296,17 @@ pub unsafe extern "C" fn drm_crtc_vblank_get_vblank_timeout(
         // we get consistent values from both fields.
         loop {
             let cur_count = drm_crtc_vblank_count_and_time(crtc, &mut cur_time);
-            let mut flags: core::ffi::c_ulong = 0;
-            spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*vtimer).interval_lock), &mut flags);
-            interval = (*vtimer).interval;
-            *vblank_time =
-                drm_kapi::timer::hrtimer_get_expires(core::ptr::addr_of!((*vtimer).timer));
-            spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*vtimer).interval_lock), flags);
+            (*vblank_time, interval) = vblank_timer::timing(vtimer);
             if cur_count == drm_crtc_vblank_count_and_time(crtc, &mut cur_time) {
                 break;
             }
         }
 
         if warn_on(*vblank_time == cur_time) {
-            return; // Already expired
+            return true; // Already expired
         }
 
-        // To prevent races we roll the hrtimer forward before we do any interrupt
+        // To prevent races we roll the timer forward before we do any interrupt
         // processing - this is how real hw works (the interrupt is only generated
         // after all the vblank registers are updated) and what the vblank core
         // expects. Therefore we need to always correct the timestamp by one frame.
@@ -2497,6 +2315,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_get_vblank_timeout(
         // exists: a negative delta would become a huge unsigned frame count.
         *vblank_time = (*vblank_time).saturating_sub(interval).max(cur_time);
     }
+    true
 }
 
 #[cfg(test)]
@@ -2802,7 +2621,7 @@ mod tests {
         let dev = fx.dev();
         const FRAME_NS: i64 = 4_000_000;
         // SAFETY: The fixture owns the CRTC, locks and vblank state. The
-        // hrtimer has no callback and is synchronously cancelled before each
+        // host fixture has no worker and drains the timer before each
         // observation, retaining its deadline without asynchronous mutation.
         unsafe {
             let crtc = fx.crtc(0);
@@ -2810,20 +2629,10 @@ mod tests {
             (*v).enabled.store(true, Ordering::Release);
             (*v).refcount.counter.store(1, Ordering::SeqCst);
             (*v).framedur_ns = FRAME_NS as i32;
-            (*(*crtc).funcs).get_vblank_timestamp = Some(
-                crate::drm_vblank_helper_upstream::drm_crtc_vblank_helper_get_vblank_timestamp_from_timer,
-            );
-            let vtimer = core::ptr::addr_of_mut!((*v).vblank_timer);
-            (*vtimer).crtc = crtc;
-            (*vtimer).interval = FRAME_NS;
-            spin_lock_init_ptr(core::ptr::addr_of_mut!((*vtimer).interval_lock));
-            let timer = core::ptr::addr_of_mut!((*vtimer).timer);
-            drm_kapi::timer::hrtimer_setup(timer, None, CLOCK_MONOTONIC, 0);
-            drm_kapi::timer::hrtimer_start_range_ns(timer, FRAME_NS, 0, 0);
-            drm_kapi::timer::hrtimer_cancel(timer);
-
-            // Enabling publishes a clock sample after the timer was armed.
-            // Until its first expiry, expiry - interval precedes that sample.
+            (*(*crtc).funcs).get_vblank_timestamp = Some(super::timer_timestamp);
+            let timer = &raw mut (*v).vblank_timer;
+            vblank_timer::arm(timer, FRAME_NS as u64, FRAME_NS as u64, frame_tick);
+            vblank_timer::drain(timer);
             spin_lock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
             store_vblank(dev, 0, 0, 3 * FRAME_NS / 4, 0);
             spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
@@ -2833,8 +2642,8 @@ mod tests {
             assert_eq!(timestamp, 3 * FRAME_NS / 4);
 
             // A forwarded deadline contributes its real completed edge once.
-            drm_kapi::timer::hrtimer_start_range_ns(timer, 3 * FRAME_NS, 0, 0);
-            drm_kapi::timer::hrtimer_cancel(timer);
+            vblank_timer::arm(timer, 3 * FRAME_NS as u64, FRAME_NS as u64, frame_tick);
+            vblank_timer::drain(timer);
             assert!(drm_handle_vblank(dev, 0));
             assert_eq!(drm_crtc_vblank_count_and_time(crtc, &mut timestamp), 1);
             assert_eq!(timestamp, 2 * FRAME_NS);

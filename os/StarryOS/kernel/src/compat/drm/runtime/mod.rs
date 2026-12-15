@@ -50,6 +50,6 @@ pub fn init() -> Result<(), i32> {
         .map_err(|_| -drm_kapi::config::EINVAL)?;
     drm_kapi::wait::install_wait_ops(&wait::OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
     wait::init()?;
-    drm_kapi::timer::init_timer_executor().map_err(|_| -drm_kapi::config::EAGAIN)?;
+    kdrm_core::vblank_timer::init()?;
     drm_kapi::workqueue::init_workqueue_executor().map_err(|_| -drm_kapi::config::EAGAIN)
 }

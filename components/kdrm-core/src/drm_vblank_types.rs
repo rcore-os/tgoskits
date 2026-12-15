@@ -3,18 +3,18 @@
 //! Vblank state and timing for a display controller.
 
 use core::{
-    mem::{ManuallyDrop, align_of, size_of},
+    mem::{ManuallyDrop, size_of},
     sync::atomic::AtomicBool,
 };
 
-use drm_kapi::types::{AtomicT, AtomicT64, Hrtimer, Seqlock, Spinlock, TimerList};
+use drm_kapi::types::{AtomicT, AtomicT64, Seqlock};
 
 use crate::{
-    drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_file_types::DrmPendingEvent,
     drm_modes_types::DrmDisplayMode,
     uapi_drm_types::{DrmEvent, DrmEventCrtcSequence, DrmEventVblank},
+    vblank_timer::Timer,
 };
 
 #[repr(C)]
@@ -39,18 +39,10 @@ pub struct DrmVblankCrtcConfig {
 }
 
 #[repr(C, align(8))]
-pub struct DrmVblankCrtcTimer {
-    pub timer: Hrtimer,
-    pub interval_lock: Spinlock,
-    pub interval: i64,
-    pub crtc: *mut DrmCrtc,
-}
-
-#[repr(C, align(8))]
 pub struct DrmVblankCrtc {
     pub dev: *mut DrmDevice,
     pub(crate) wait_armed: AtomicBool,
-    pub disable_timer: TimerList,
+    pub(crate) disable_timer: Timer,
     pub seqlock: Seqlock,
     pub count: AtomicT64,
     pub time: i64,
@@ -65,7 +57,7 @@ pub struct DrmVblankCrtc {
     pub config: DrmVblankCrtcConfig,
     // Waiters observe this without taking the vblank lock.
     pub enabled: AtomicBool,
-    pub vblank_timer: DrmVblankCrtcTimer,
+    pub(crate) vblank_timer: Timer,
 }
 
 const _: () = assert!(size_of::<DrmPendingVblankEventEvent>() == 32);
@@ -78,11 +70,3 @@ const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, event) == 88)
 const _: () = assert!(size_of::<DrmVblankCrtcConfig>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcConfig, offdelay_ms) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcConfig, disable_immediate) == 4);
-const _: () = assert!(size_of::<DrmVblankCrtcTimer>() == 104);
-const _: () = assert!(align_of::<DrmVblankCrtcTimer>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcTimer, timer) == 0);
-const _: () = assert!(size_of::<Hrtimer>() == 80);
-const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcTimer, interval_lock) == 80);
-const _: () = assert!(size_of::<Spinlock>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcTimer, interval) == 88);
-const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcTimer, crtc) == 96);

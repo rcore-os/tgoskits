@@ -90,8 +90,8 @@ pub mod drm_property_upstream;
 pub mod drm_rect_upstream;
 pub mod fence;
 pub use handles::Handles;
-pub mod drm_vblank_helper_upstream;
 pub mod drm_vblank_upstream;
+pub mod vblank_timer;
 
 pub use drm_device_types::DrmDevice;
 pub use drm_drv_types::DrmDriver;

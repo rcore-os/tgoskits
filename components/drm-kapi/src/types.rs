@@ -39,28 +39,6 @@ pub struct LlistHead {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct HlistNode {
-    pub next: *mut HlistNode,
-    pub pprev: *mut *mut HlistNode,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct HlistHead {
-    pub first: *mut HlistNode,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TimerList {
-    pub entry: HlistNode,
-    pub expires: c_ulong,
-    pub function: Option<unsafe extern "C" fn(*mut TimerList)>,
-    pub flags: u32,
-}
-
-#[repr(C)]
 #[derive(Default)]
 pub struct AtomicT {
     pub counter: AtomicI32,
@@ -229,11 +207,6 @@ pub struct IrqWorkNode {
     pub flags: AtomicT,
     pub src: u16,
     pub dst: u16,
-}
-
-#[repr(C, align(8))]
-pub struct Hrtimer {
-    _opaque: [u8; 80],
 }
 
 #[repr(C)]

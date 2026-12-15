@@ -19,9 +19,7 @@ use kdrm_core::{
     drm_encoder_types::{DrmEncoder, DrmEncoderFuncs},
     drm_modeset_helper_vtables_types::{DrmCrtcHelperFuncs, DrmPlaneHelperFuncs},
     drm_plane_types::{DRM_PLANE_TYPE_PRIMARY, DrmPlane, DrmPlaneFuncs},
-    drm_vblank_helper_upstream::{
-        drm_crtc_vblank_helper_disable_vblank_timer, drm_crtc_vblank_helper_enable_vblank_timer,
-    },
+    drm_vblank_upstream::{drm_crtc_vblank_cancel_timer, drm_crtc_vblank_start_timer},
 };
 use linux_drm_uapi::uapi_drm_consts::{DRM_FORMAT_MOD_LINEAR, DRM_MODE_ENCODER_NONE};
 
@@ -154,11 +152,9 @@ static CRTC_HELPER_FUNCS: DrmCrtcHelperFuncs = DrmCrtcHelperFuncs {
     disable: None,
     atomic_check: Some(kms::crtc_atomic_check),
     atomic_begin: None,
-    atomic_flush: Some(kdrm_core::drm_vblank_helper_upstream::drm_crtc_vblank_atomic_flush),
+    atomic_flush: Some(kdrm_core::drm_vblank_upstream::drm_crtc_vblank_atomic_flush),
     atomic_enable: Some(crtc_atomic_enable),
     atomic_disable: Some(crtc_atomic_disable),
-    get_scanout_position: None,
-    handle_vblank_timeout: None,
 };
 
 static CRTC_FUNCS: DrmCrtcFuncs = DrmCrtcFuncs {
@@ -182,11 +178,9 @@ static CRTC_FUNCS: DrmCrtcFuncs = DrmCrtcFuncs {
     verify_crc_source: None,
     get_crc_sources: None,
     get_vblank_counter: None,
-    enable_vblank: Some(drm_crtc_vblank_helper_enable_vblank_timer),
-    disable_vblank: Some(drm_crtc_vblank_helper_disable_vblank_timer),
-    get_vblank_timestamp: Some(
-        kdrm_core::drm_vblank_helper_upstream::drm_crtc_vblank_helper_get_vblank_timestamp_from_timer,
-    ),
+    enable_vblank: Some(drm_crtc_vblank_start_timer),
+    disable_vblank: Some(drm_crtc_vblank_cancel_timer),
+    get_vblank_timestamp: Some(kdrm_core::drm_vblank_upstream::timer_timestamp),
 };
 
 static PRIMARY_HELPERS: DrmPlaneHelperFuncs = PLANE_HELPER_FUNCS;
