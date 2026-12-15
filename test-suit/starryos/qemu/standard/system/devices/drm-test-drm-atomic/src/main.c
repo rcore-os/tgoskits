@@ -21,6 +21,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
@@ -133,6 +135,15 @@ struct sync_file_info {
 #define DRM_CLIENT_CAP_ATOMIC       3
 #define DRM_FORMAT_XRGB8888         0x34325258
 #define DRM_EVENT_FLIP_COMPLETE     0x02
+
+static void check_fd_link(int fd, const char *expected)
+{
+    char path[48], target[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, target, sizeof(target));
+    CHECK(n == (ssize_t)strlen(expected) && memcmp(target, expected, n) == 0,
+          expected);
+}
 
 /* 在对象上按名字找属性 id。找不到返回 0。 */
 static uint32_t find_prop(int fd, uint32_t obj_id, uint32_t obj_type,
@@ -368,6 +379,7 @@ int main(void)
         CHECK_RET(ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph), 0,
                   "PRIME_HANDLE_TO_FD");
         CHECK(ph.fd >= 0, "PRIME export returns an fd");
+        check_fd_link(ph.fd, "/dmabuf:");
         off_t sz = syscall(SYS_lseek, ph.fd, 0, SEEK_END);
         CHECK(sz == (off_t)cd.size, "dmabuf lseek SEEK_END == buffer size");
         CHECK_RET(syscall(SYS_lseek, ph.fd, 0, SEEK_SET), 0, "dmabuf SEEK_SET(0)");
@@ -669,6 +681,7 @@ int main(void)
     CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &flip), 0,
               "NONBLOCK atomic flip exports an out-fence");
     CHECK(out_fd >= 0, "OUT_FENCE_PTR installs a real descriptor");
+    check_fd_link(out_fd, "anon_inode:sync_file");
     struct pollfd fence_poll = {.fd = out_fd, .events = POLLIN};
     CHECK(poll(&fence_poll, 1, 2000) == 1 && (fence_poll.revents & POLLIN),
           "display out-fence becomes readable");
