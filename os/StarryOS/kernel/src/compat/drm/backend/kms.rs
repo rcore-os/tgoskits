@@ -40,18 +40,13 @@ use kdrm_core::{
     drm_connector_types::{
         CONNECTOR_STATUS_CONNECTED, CONNECTOR_STATUS_DISCONNECTED, DrmConnector,
     },
-    drm_crtc_types::{DrmCrtc, DrmCrtcState},
+    drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_framebuffer_types::DrmFramebuffer,
     drm_gem_types::DrmGemObject,
     drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put},
     drm_modes_types::{DrmDisplayMode, DrmModeStatus, MODE_OK, MODE_VIRTUAL_X, MODE_VIRTUAL_Y},
     drm_modes_upstream::{drm_cvt_mode, drm_mode_probed_add},
-    drm_plane_types::DrmPlaneState,
-    drm_simple_kms_helper_types_upstream::DrmSimpleDisplayPipe,
-    drm_vblank_helper_upstream::{
-        drm_crtc_vblank_helper_disable_vblank_timer, drm_crtc_vblank_helper_enable_vblank_timer,
-    },
     drm_vblank_types::DrmPendingVblankEvent,
 };
 use linux_drm_uapi::uapi_drm_consts::*;
@@ -61,6 +56,7 @@ use crate::compat::drm::{
         atomic,
         fence::{self, NativeReservation},
         gem,
+        output::OutputObjects,
     },
     device::{DriverPrivate, private_from_device},
 };
@@ -272,9 +268,6 @@ pub(crate) unsafe extern "C" fn connector_detect(
         return CONNECTOR_STATUS_DISCONNECTED;
     };
     let connected = output_modes(private).is_some_and(|(connected, _)| connected);
-    private
-        .connected
-        .store(connected, core::sync::atomic::Ordering::Release);
     if connected {
         CONNECTOR_STATUS_CONNECTED
     } else {
@@ -298,14 +291,8 @@ pub(crate) unsafe extern "C" fn connector_get_modes(connector: *mut DrmConnector
         return 0;
     };
     let Some((_, modes)) = output_modes(private).filter(|(connected, _)| *connected) else {
-        private
-            .connected
-            .store(false, core::sync::atomic::Ordering::Release);
         return 0;
     };
-    private
-        .connected
-        .store(true, core::sync::atomic::Ordering::Release);
     let mut count = 0;
     for info in modes {
         let Some((width, height)) = mode_dimensions(info.mode) else {
@@ -355,14 +342,14 @@ pub(crate) unsafe extern "C" fn connector_mode_valid(
     mode: *mut DrmDisplayMode,
 ) -> DrmModeStatus {
     // SAFETY: the same validation handles null and uses only bounded mode fields.
-    unsafe { pipe_mode_valid(ptr::null_mut(), mode) }
+    unsafe { crtc_mode_valid(ptr::null_mut(), mode) }
 }
 
 /// # Safety
 ///
 /// `connector` may be null (returns null). If non-null, it must point to an initialized
 /// `DrmConnector` whose `dev` points to this driver's `DrmDevice`. Returns a pointer
-/// to the encoder embedded in the device's simple display pipe.
+/// to the encoder embedded in the registered output.
 pub(crate) unsafe extern "C" fn best_encoder(
     connector: *mut DrmConnector,
 ) -> *mut kdrm_core::drm_encoder_types::DrmEncoder {
@@ -387,17 +374,17 @@ pub(crate) unsafe extern "C" fn mode_valid(
     _dev: *mut DrmDevice,
     mode: *mut DrmDisplayMode,
 ) -> DrmModeStatus {
-    // SAFETY: mode validation is shared with the pipe callback.
-    unsafe { pipe_mode_valid(ptr::null_mut(), mode) }
+    // SAFETY: mode validation is shared with the CRTC callback.
+    unsafe { crtc_mode_valid(ptr::null_mut(), mode) }
 }
 
 /// # Safety
 ///
 /// `mode` may be null (returns `MODE_VIRTUAL_X`). If non-null, it must point to
-/// an aligned, readable `DrmDisplayMode`. `_pipe` is unused and may be null.
-pub(crate) unsafe extern "C" fn pipe_mode_valid(
-    _pipe: *mut DrmSimpleDisplayPipe,
-    mode: *const DrmDisplayMode,
+/// an aligned, readable `DrmDisplayMode`. `_crtc` is unused and may be null.
+pub(crate) unsafe extern "C" fn crtc_mode_valid(
+    _crtc: *mut DrmCrtc,
+    mode: *mut DrmDisplayMode,
 ) -> DrmModeStatus {
     if mode.is_null() {
         return MODE_VIRTUAL_X;
@@ -410,28 +397,6 @@ pub(crate) unsafe extern "C" fn pipe_mode_valid(
         MODE_VIRTUAL_Y
     } else {
         MODE_OK
-    }
-}
-
-/// # Safety
-///
-/// `pipe` may be null (in which case this function does nothing). If non-null, it must point
-/// to an initialized `DrmSimpleDisplayPipe` whose `crtc.dev` points to this driver's `DrmDevice`.
-pub(crate) unsafe extern "C" fn pipe_enable(
-    pipe: *mut DrmSimpleDisplayPipe,
-    _crtc_state: *mut DrmCrtcState,
-    _plane_state: *mut DrmPlaneState,
-) {
-    if pipe.is_null() {
-        return;
-    }
-    // SAFETY: pipe was checked non-null above; reading (*pipe).crtc.dev to resolve device private state.
-    let dev = unsafe { (*pipe).crtc.dev };
-    // SAFETY: DRM retains the associated device private state.
-    if let Some(private) = unsafe { private_from_device(dev) } {
-        private
-            .connected
-            .store(true, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -448,30 +413,6 @@ pub(crate) struct Binding {
 /// the same object continues that read, so it publishes no new boundary.
 fn requires_read_fence(displaced: *mut DrmGemObject, incoming: *mut DrmGemObject) -> bool {
     !displaced.is_null() && displaced != incoming
-}
-
-/// # Safety
-///
-/// `pipe` may be null (returns `-EINVAL`). If non-null, it must point to an initialized
-/// `DrmSimpleDisplayPipe` containing an initialized `crtc`.
-pub(crate) unsafe extern "C" fn pipe_enable_vblank(pipe: *mut DrmSimpleDisplayPipe) -> i32 {
-    if pipe.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: pipe was checked non-null above; enabling vblank timer on (*pipe).crtc.
-    unsafe { drm_crtc_vblank_helper_enable_vblank_timer(ptr::addr_of_mut!((*pipe).crtc)) }
-}
-
-/// # Safety
-///
-/// `pipe` may be null (in which case this function does nothing). If non-null, it must point
-/// to an initialized `DrmSimpleDisplayPipe` containing an initialized `crtc`.
-pub(crate) unsafe extern "C" fn pipe_disable_vblank(pipe: *mut DrmSimpleDisplayPipe) {
-    if pipe.is_null() {
-        return;
-    }
-    // SAFETY: pipe was checked non-null above; disabling vblank timer on (*pipe).crtc.
-    unsafe { drm_crtc_vblank_helper_disable_vblank_timer(ptr::addr_of_mut!((*pipe).crtc)) };
 }
 
 /// Scanout state this commit resolves to, expressed in native display terms.
@@ -527,7 +468,7 @@ fn valid_dimensions(width: u32, height: u32) -> bool {
 /// retains the transaction's new state for the duration of the callback.
 unsafe fn resolve(
     private: &DriverPrivate,
-    pipe: *mut DrmSimpleDisplayPipe,
+    pipe: *mut OutputObjects,
     atomic: *mut DrmAtomicCommit,
 ) -> Result<Resolved, i32> {
     if pipe.is_null() || atomic.is_null() {
@@ -882,10 +823,8 @@ pub(crate) unsafe extern "C" fn atomic_check(
     }
 }
 
-/// simple-KMS's default CRTC check additionally requires the primary plane to
-/// be present whenever the CRTC is enabled. VirtGPU supports an active CRTC
-/// with a detached/blank primary plane, so retain the helper's affected-plane
-/// expansion without imposing that driver-specific restriction.
+/// VirtGPU accepts an active CRTC with a blank primary plane. Include all
+/// affected planes so a modeset still validates their geometry.
 ///
 /// # Safety
 ///
@@ -940,7 +879,7 @@ struct AcceptedDisplay {
 ///
 /// `pipe` and `atomic` must be live for this commit.
 unsafe fn take_event(
-    pipe: *mut DrmSimpleDisplayPipe,
+    pipe: *mut OutputObjects,
     atomic: *mut DrmAtomicCommit,
 ) -> (*mut DrmCrtc, *mut DrmPendingVblankEvent) {
     // SAFETY: the commit retains the pipe's CRTC and its atomic state.
@@ -1149,7 +1088,7 @@ unsafe fn finish_display_tail(
 
 /// # Safety
 /// Both records belong to the same live checked transaction.
-unsafe fn primary_requested(atomic: *mut DrmAtomicCommit, pipe: *mut DrmSimpleDisplayPipe) -> bool {
+unsafe fn primary_requested(atomic: *mut DrmAtomicCommit, pipe: *mut OutputObjects) -> bool {
     // SAFETY: Core retains this transaction and the pinned pipe through staging.
     unsafe {
         atomic::needs_primary_commit(
@@ -1216,6 +1155,8 @@ fn session_errno(error: tx::DisplayError) -> i32 {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
+    use kdrm_core::{drm_crtc_types::DrmCrtcState, drm_plane_types::DrmPlaneState};
+
     use super::*;
 
     #[test]
@@ -1226,7 +1167,7 @@ mod tests {
         // dereferencing any uninitialized object or invoking the device.
         // SAFETY: All-zero is valid for these C-layout DRM storage records;
         // the test only reads their null pointers and zero-valued bool fields.
-        let mut pipe = unsafe { core::mem::zeroed::<DrmSimpleDisplayPipe>() };
+        let mut pipe = OutputObjects::new();
         // SAFETY: Zeroing DrmCrtcState creates an inactive CRTC with null pointer fields.
         let mut committed_crtc = unsafe { core::mem::zeroed::<DrmCrtcState>() };
         // SAFETY: Zeroing DrmPlaneState creates an inactive plane with null buffer pointers.

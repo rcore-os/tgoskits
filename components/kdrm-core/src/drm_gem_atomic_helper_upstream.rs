@@ -27,7 +27,7 @@ use crate::{
         drm_format_conv_state_copy, drm_format_conv_state_init, drm_format_conv_state_release,
     },
     drm_framebuffer_types::DrmFramebuffer,
-    drm_gem_atomic_helper_types::{DrmShadowPlaneState, DrmSimpleDisplayPipe},
+    drm_gem_atomic_helper_types::DrmShadowPlaneState,
     drm_gem_framebuffer_helper_upstream::{drm_gem_fb_get_obj, drm_gem_fb_vmap, drm_gem_fb_vunmap},
     drm_plane_types::{DrmPlane, DrmPlaneState},
 };
@@ -332,66 +332,4 @@ pub unsafe extern "C" fn drm_gem_end_shadow_fb_access(
         let shadow = to_drm_shadow_plane_state(plane_state);
         drm_gem_fb_vunmap(fb, (*shadow).map.as_mut_ptr());
     }
-}
-
-/// Simple-KMS wrapper of [`drm_gem_begin_shadow_fb_access`] for the pipe's plane.
-///
-/// # Safety
-/// `pipe` must be a valid display pipe and `plane_state` a valid shadow state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_simple_kms_begin_shadow_fb_access(
-    pipe: *mut DrmSimpleDisplayPipe,
-    plane_state: *mut DrmPlaneState,
-) -> i32 {
-    // SAFETY: the pipe and state are valid per the caller contract; the plane is a field of the pipe.
-    unsafe { drm_gem_begin_shadow_fb_access(&mut (*pipe).plane, plane_state) }
-}
-
-/// Simple-KMS wrapper of [`drm_gem_end_shadow_fb_access`] for the pipe's plane.
-///
-/// # Safety
-/// `pipe` must be a valid display pipe and `plane_state` a valid shadow state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_simple_kms_end_shadow_fb_access(
-    pipe: *mut DrmSimpleDisplayPipe,
-    plane_state: *mut DrmPlaneState,
-) {
-    // SAFETY: the pipe and state are valid per the caller contract; the plane is a field of the pipe.
-    unsafe { drm_gem_end_shadow_fb_access(&mut (*pipe).plane, plane_state) };
-}
-
-/// Simple-KMS wrapper of [`drm_gem_reset_shadow_plane`] for the pipe's plane.
-///
-/// # Safety
-/// `pipe` must be a valid display pipe.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_simple_kms_reset_shadow_plane(pipe: *mut DrmSimpleDisplayPipe) {
-    // SAFETY: `pipe` is valid per the caller contract; the plane is a field of the pipe.
-    unsafe { drm_gem_reset_shadow_plane(&mut (*pipe).plane) };
-}
-
-/// Simple-KMS wrapper of [`drm_gem_duplicate_shadow_plane_state`] for the pipe's plane.
-///
-/// # Safety
-/// `pipe` must be a valid display pipe.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_simple_kms_duplicate_shadow_plane_state(
-    pipe: *mut DrmSimpleDisplayPipe,
-) -> *mut DrmPlaneState {
-    // SAFETY: `pipe` is valid per the caller contract; the plane is a field of the pipe.
-    unsafe { drm_gem_duplicate_shadow_plane_state(&mut (*pipe).plane) }
-}
-
-/// Simple-KMS wrapper of [`drm_gem_destroy_shadow_plane_state`] for the pipe's plane.
-///
-/// # Safety
-/// `pipe` must be a valid display pipe and `plane_state` a shadow state the
-/// plane no longer references.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_simple_kms_destroy_shadow_plane_state(
-    pipe: *mut DrmSimpleDisplayPipe,
-    plane_state: *mut DrmPlaneState,
-) {
-    // SAFETY: the pipe and state are valid per the caller contract; the plane is a field of the pipe.
-    unsafe { drm_gem_destroy_shadow_plane_state(&mut (*pipe).plane, plane_state) };
 }

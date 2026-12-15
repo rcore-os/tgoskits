@@ -40,25 +40,22 @@ use kdrm_core::{
     drm_mode_config_types::DrmModeConfigFuncs,
     drm_mode_config_upstream::{drm_mode_config_reset, drmm_mode_config_init},
     drm_modes_upstream::{drm_cvt_mode, drm_mode_destroy},
-    drm_modeset_helper_vtables_types::{
-        DrmConnectorHelperFuncs, DrmCrtcHelperFuncs, DrmModeConfigHelperFuncs,
-    },
+    drm_modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_modeset_lock_upstream::{
         drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_drop_locks,
     },
     drm_plane_types::{DRM_PLANE_TYPE_OVERLAY, DrmPlane, DrmPlaneFuncs},
     drm_plane_upstream::{drm_plane_cleanup, drm_universal_plane_init},
-    drm_simple_kms_helper_types_upstream::{DrmSimpleDisplayPipe, DrmSimpleDisplayPipeFuncs},
-    drm_simple_kms_helper_upstream::drm_simple_display_pipe_init,
 };
 use linux_drm_uapi::{uapi_drm_consts::*, uapi_drm_types::*};
 
 use super as atomic;
 use super::DrmAtomicCommit;
+use crate::compat::drm::backend::output::OutputObjects;
 
 struct Scene {
-    pipe: UnsafeCell<DrmSimpleDisplayPipe>,
+    pipe: UnsafeCell<OutputObjects>,
     connector: UnsafeCell<DrmConnector>,
     submissions: UnsafeCell<Vec<bool>>,
     dev: Box<UnsafeCell<DrmDevice>>,
@@ -67,8 +64,6 @@ struct Scene {
     _helpers: Box<DrmModeConfigHelperFuncs>,
     _connector_helpers: Box<DrmConnectorHelperFuncs>,
     _connector_funcs: Box<DrmConnectorFuncs>,
-    _crtc_helpers: Box<DrmCrtcHelperFuncs>,
-    _pipe_funcs: Box<DrmSimpleDisplayPipeFuncs>,
     _overlay_funcs: Box<DrmPlaneFuncs>,
     _fb_funcs: Box<DrmFramebufferFuncs>,
     overlay: Box<UnsafeCell<DrmPlane>>,
@@ -156,7 +151,7 @@ impl Scene {
             spin_lock_init(&mut (*dev.get()).event_lock);
             kref_init(ptr::addr_of_mut!((*dev.get()).r#ref));
             let mut scene = Box::new(Self {
-                pipe: UnsafeCell::new(core::mem::zeroed()),
+                pipe: UnsafeCell::new(OutputObjects::new()),
                 connector: UnsafeCell::new(core::mem::zeroed()),
                 submissions: UnsafeCell::new(Vec::new()),
                 dev,
@@ -165,8 +160,6 @@ impl Scene {
                 _helpers: Box::new(core::mem::zeroed()),
                 _connector_helpers: Box::new(core::mem::zeroed()),
                 _connector_funcs: Box::new(core::mem::zeroed()),
-                _crtc_helpers: Box::new(core::mem::zeroed()),
-                _pipe_funcs: Box::new(core::mem::zeroed()),
                 _overlay_funcs: Box::new(core::mem::zeroed()),
                 _fb_funcs: Box::new(core::mem::zeroed()),
                 overlay: Box::new(UnsafeCell::new(core::mem::zeroed())),
@@ -204,22 +197,7 @@ impl Scene {
             scene._connector_helpers.best_encoder = Some(best_encoder);
             (*connector).helper_private = ptr::addr_of_mut!(*scene._connector_helpers).cast();
             let pipe = scene.pipe.get();
-            assert_eq!(
-                drm_simple_display_pipe_init(
-                    dev,
-                    pipe,
-                    &*scene._pipe_funcs,
-                    [DRM_FORMAT_XRGB8888].as_ptr(),
-                    1,
-                    ptr::null(),
-                    connector
-                ),
-                0
-            );
-            *scene._crtc_helpers = ptr::read((*pipe).crtc.helper_private.cast());
-            scene._crtc_helpers.atomic_check =
-                Some(crate::compat::drm::backend::kms::crtc_atomic_check);
-            (*pipe).crtc.helper_private = ptr::addr_of_mut!(*scene._crtc_helpers).cast();
+            assert_eq!((*pipe).register(dev, connector, &[DRM_FORMAT_XRGB8888]), 0);
             scene._overlay_funcs.reset = Some(drm_atomic_helper_plane_reset);
             scene._overlay_funcs.atomic_duplicate_state =
                 Some(drm_atomic_helper_plane_duplicate_state);

@@ -118,8 +118,6 @@ pub mod drm_probe_helper_upstream;
 pub mod drm_property_upstream;
 pub mod drm_rect_upstream;
 pub mod drm_scdc_helper_upstream;
-pub mod drm_simple_kms_helper_types_upstream;
-pub mod drm_simple_kms_helper_upstream;
 pub mod drm_syncobj_upstream;
 pub mod drm_vblank_helper_upstream;
 pub mod drm_vblank_upstream;
@@ -132,7 +130,6 @@ pub use drm_atomic_types::DrmAtomicCommit as DrmAtomicState;
 pub use drm_device_types::DrmDevice;
 pub use drm_drv_types::DrmDriver;
 pub use drm_file_types::DrmFile;
-pub use drm_simple_kms_helper_types_upstream::{DrmSimpleDisplayPipe, DrmSimpleDisplayPipeFuncs};
 
 #[cfg(test)]
 mod test_support;

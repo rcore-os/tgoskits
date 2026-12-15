@@ -3,7 +3,7 @@
 //! Registered DRM device and its lifetime-owned RDIF adapter state.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{cell::UnsafeCell, ffi::c_void, ptr, sync::atomic::AtomicBool};
+use core::{cell::UnsafeCell, ffi::c_void, ptr};
 
 use ax_graphics::{
     DisplaySession,
@@ -23,16 +23,12 @@ use kdrm_core::{
     drm_drv_upstream::{drm_dev_alloc, drm_dev_put, drm_dev_register, drm_dev_unregister},
     drm_mode_config_types::DrmModeConfigFuncs,
     drm_mode_config_upstream::drmm_mode_config_init,
-    drm_modeset_helper_vtables_types::{
-        DrmConnectorHelperFuncs, DrmCrtcHelperFuncs, DrmModeConfigHelperFuncs,
-    },
-    drm_simple_kms_helper_types_upstream::{DrmSimpleDisplayPipe, DrmSimpleDisplayPipeFuncs},
-    drm_simple_kms_helper_upstream::drm_simple_display_pipe_init,
+    drm_modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
     drm_vblank_upstream::drm_vblank_init,
 };
 use linux_drm_uapi::uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL;
 
-use crate::compat::drm::backend::{fence, gem, kms, virtgpu};
+use crate::compat::drm::backend::{fence, gem, kms, output::OutputObjects, virtgpu};
 
 pub(super) const VERSION: super::DriverVersion = super::DriverVersion {
     numbers: [0, 1, 0],
@@ -149,21 +145,18 @@ fn direct_dma_iommu_mapped(dev: *mut c_void) -> bool {
 pub(crate) struct DriverPrivate {
     prime: PrimeDevice,
     pub(crate) output: OutputId,
-    pub(crate) connected: AtomicBool,
     /// Native display session of the same registration, opened once at
     /// initialization. All display queries, admission and retirement travel
     /// through it; there is no second display interface on this owner.
     pub(crate) session: DisplaySession,
     pub(crate) cursor: Option<kms::CursorPlane>,
     pub(crate) scanout: spin::Mutex<[kms::Binding; 2]>,
-    pub(crate) pipe: UnsafeCell<DrmSimpleDisplayPipe>,
-    pub(crate) crtc_helper: UnsafeCell<DrmCrtcHelperFuncs>,
+    pub(crate) pipe: UnsafeCell<OutputObjects>,
     pub(crate) connector: UnsafeCell<DrmConnector>,
 }
 
-// SAFETY: `pipe` and `connector` are initialized before the device is
-// published; the per-CRTC helper table is initialized before registration and
-// remains immutable afterward. KMS callbacks are serialized by DRM.
+// SAFETY: The output and connector are initialized before publication. DRM
+// serializes modesets and every callback table has static storage.
 unsafe impl Send for DriverPrivate {}
 // SAFETY: See the `Send` proof; shared callbacks do not mutate the KMS objects
 // or helper table outside DRM modeset serialization.
@@ -254,26 +247,6 @@ static CONNECTOR_HELPER_FUNCS: DrmConnectorHelperFuncs = DrmConnectorHelperFuncs
     cleanup_writeback_job: None,
     enable_hpd: None,
     disable_hpd: None,
-};
-
-static PIPE_FUNCS: DrmSimpleDisplayPipeFuncs = DrmSimpleDisplayPipeFuncs {
-    mode_valid: Some(kms::pipe_mode_valid),
-    enable: Some(kms::pipe_enable),
-    disable: None,
-    check: None,
-    update: None,
-    prepare_fb: None,
-    cleanup_fb: None,
-    begin_fb_access: None,
-    end_fb_access: None,
-    enable_vblank: Some(kms::pipe_enable_vblank),
-    disable_vblank: Some(kms::pipe_disable_vblank),
-    reset_crtc: None,
-    duplicate_crtc_state: None,
-    destroy_crtc_state: None,
-    reset_plane: None,
-    duplicate_plane_state: None,
-    destroy_plane_state: None,
 };
 
 /// Retained owner of the common DRM device registered for the active RDIF GPU.
@@ -375,16 +348,10 @@ pub(crate) fn init_device() -> Result<(), i32> {
             mappings: spin::Mutex::new(Vec::new()),
         },
         output,
-        connected: AtomicBool::new(true),
         cursor: kms::CursorPlane::discover(&session, output),
         session,
         scanout: spin::Mutex::new([kms::Binding::default(); 2]),
-        // SAFETY: The simple-KMS C records are initialized to zero before
-        // their individual DRM constructors fill every field they expose. All-zeroes is a valid bit pattern for this uninit buffer.
-        pipe: UnsafeCell::new(unsafe { core::mem::zeroed() }),
-        // SAFETY: The table is copied from simple-KMS after pipe initialization
-        // and before DRM registration publishes any CRTC callback; all-zeroes represents nullable function pointers.
-        crtc_helper: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+        pipe: UnsafeCell::new(OutputObjects::new()),
         // SAFETY: The connector record follows the same C zero-init contract before `drm_connector_init`.
         connector: UnsafeCell::new(unsafe { core::mem::zeroed() }),
     });
@@ -520,23 +487,11 @@ unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
         }
         (*connector).helper_private = ptr::addr_of!(CONNECTOR_HELPER_FUNCS) as *mut _;
 
-        let ret = drm_simple_display_pipe_init(
-            drm,
-            private.pipe.get(),
-            ptr::addr_of!(PIPE_FUNCS),
-            formats.as_ptr(),
-            formats.len() as u32,
-            ptr::null(),
-            connector,
-        );
+        let ret = (*private.pipe.get()).register(drm, connector, &formats);
         if ret != 0 {
             drm_connector_cleanup(connector);
             return ret;
         }
-        // Keep the upstream simple-KMS CRTC helper behavior except for its
-        // driver-specific primary-plane-required check. The common atomic
-        // helper still validates modesets and each attached plane; a CRTC may
-        // remain active with no primary framebuffer, as VirtGPU permits.
         let pipe = private.pipe.get();
         if let Some(cursor) = &private.cursor {
             let status = cursor.register(drm, ptr::addr_of_mut!((*pipe).crtc));
@@ -544,15 +499,6 @@ unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
                 return status;
             }
         }
-        let helpers = (*pipe).crtc.helper_private.cast::<DrmCrtcHelperFuncs>();
-        if helpers.is_null() {
-            return -drm_kapi::config::EINVAL;
-        }
-        let driver_helpers = private.crtc_helper.get();
-        ptr::copy_nonoverlapping(helpers, driver_helpers, 1);
-        (*driver_helpers).atomic_check = Some(kms::crtc_atomic_check);
-        (*pipe).crtc.helper_private = driver_helpers.cast();
-
         kdrm_core::drm_mode_config_upstream::drm_mode_config_reset(drm);
         0
     }
