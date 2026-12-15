@@ -401,6 +401,8 @@ impl WaitQueue {
             park
         };
         let thread = park.thread_id();
+        #[cfg(feature = "fault-injection")]
+        crate::diagnostics::park_wake_race::receiver_registered(thread);
 
         if let Err(error) = park.commit() {
             remove_waiter(&mut self.waiters.lock(), thread);
