@@ -90,6 +90,9 @@ unsafe fn dispatch(
             Handler::Version => super::device::VERSION
                 .query(current, payload)
                 .map_or_else(|err| -err.into_raw(), |()| 0),
+            Handler::Master => {
+                master(current, open, request.cmd, payload).map_or_else(|error| error, |()| 0)
+            }
             Handler::Unique => {
                 // Starry exposes no bus ID for this virtual display. An empty
                 // ID is a length-only reply and never touches the user pointer.
@@ -195,4 +198,31 @@ unsafe fn dispatch(
 pub(super) fn record<T: bytemuck::Pod>(payload: &mut [u8]) -> Result<&mut T, i32> {
     let prefix = payload.get_mut(..size_of::<T>()).ok_or(-EINVAL)?;
     bytemuck::try_from_bytes_mut(prefix).map_err(|_| -EINVAL)
+}
+
+fn master(current: &UserTaskRef, open: &Client, cmd: u32, payload: &mut [u8]) -> Result<(), i32> {
+    use linux_drm_uapi::{
+        uapi_drm_consts::{
+            DRM_IOCTL_AUTH_MAGIC, DRM_IOCTL_DROP_MASTER, DRM_IOCTL_GET_MAGIC, DRM_IOCTL_SET_MASTER,
+        },
+        uapi_drm_types::DrmAuth,
+    };
+    let admin = || {
+        current
+            .as_thread()
+            .cred()
+            .has_cap(linux_raw_sys::general::CAP_SYS_ADMIN)
+    };
+    match cmd {
+        DRM_IOCTL_GET_MAGIC => {
+            let args = record::<DrmAuth>(payload)?;
+            args.magic = 0;
+            args.magic = open.core.magic()?;
+            Ok(())
+        }
+        DRM_IOCTL_AUTH_MAGIC => open.core.authenticate(record::<DrmAuth>(payload)?.magic),
+        DRM_IOCTL_SET_MASTER => open.core.set_master(admin()),
+        DRM_IOCTL_DROP_MASTER => open.core.drop_master(admin()),
+        _ => Err(-EINVAL),
+    }
 }

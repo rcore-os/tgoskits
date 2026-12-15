@@ -19,8 +19,6 @@ pub struct DrmDriver {
     pub postclose: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile)>,
     pub unload: Option<unsafe extern "C" fn(*mut DrmDevice)>,
     pub release: Option<unsafe extern "C" fn(*mut DrmDevice)>,
-    pub master_set: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile, bool)>,
-    pub master_drop: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile)>,
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmMinor)>,
     pub gem_prime_import:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut c_void) -> *mut DrmGemObject>,

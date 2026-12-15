@@ -111,8 +111,6 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     postclose: Some(virtgpu::postclose),
     unload: None,
     release: Some(drm_release),
-    master_set: None,
-    master_drop: None,
     debugfs_init: None,
     gem_prime_import: None,
     gem_prime_import_segments: Some(gem::prime_import_segments),

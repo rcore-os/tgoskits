@@ -6,7 +6,6 @@ use core::ffi::c_void;
 
 use kdrm_core::{
     drm_atomic_uapi_upstream::drm_mode_atomic_ioctl,
-    drm_auth_upstream::{drm_authmagic, drm_dropmaster_ioctl, drm_getmagic, drm_setmaster_ioctl},
     drm_color_mgmt_upstream::{drm_mode_gamma_get_ioctl, drm_mode_gamma_set_ioctl},
     drm_connector_upstream::{drm_connector_property_set_ioctl, drm_mode_getconnector},
     drm_crtc_upstream::{drm_mode_getcrtc, drm_mode_setcrtc},
@@ -54,6 +53,7 @@ pub(super) enum Handler {
     Version,
     SetVersion,
     Unique,
+    Master,
     Client,
     Capabilities,
     SetClientName,
@@ -151,7 +151,7 @@ pub(super) fn lookup(cmd: u32) -> Option<Request> {
 const REQUESTS: &[Request] = &[
     request(DRM_IOCTL_VERSION, Handler::Version, DRM_RENDER_ALLOW),
     request(DRM_IOCTL_GET_UNIQUE, Handler::Unique, 0),
-    registered(DRM_IOCTL_GET_MAGIC, drm_getmagic, 0),
+    request(DRM_IOCTL_GET_MAGIC, Handler::Master, 0),
     request(DRM_IOCTL_GET_CLIENT, Handler::Client, 0),
     request(DRM_IOCTL_GET_STATS, Handler::Stats, 0),
     request(DRM_IOCTL_GET_CAP, Handler::Capabilities, DRM_RENDER_ALLOW),
@@ -172,9 +172,9 @@ const REQUESTS: &[Request] = &[
         Handler::Noop,
         DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY,
     ),
-    registered(DRM_IOCTL_AUTH_MAGIC, drm_authmagic, DRM_MASTER),
-    registered(DRM_IOCTL_SET_MASTER, drm_setmaster_ioctl, 0),
-    registered(DRM_IOCTL_DROP_MASTER, drm_dropmaster_ioctl, 0),
+    request(DRM_IOCTL_AUTH_MAGIC, Handler::Master, DRM_MASTER),
+    request(DRM_IOCTL_SET_MASTER, Handler::Master, 0),
+    request(DRM_IOCTL_DROP_MASTER, Handler::Master, 0),
     request(
         DRM_IOCTL_ADD_DRAW,
         Handler::Noop,

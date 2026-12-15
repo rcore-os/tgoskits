@@ -200,6 +200,7 @@ pub struct DrmUpdateDraw {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmAuth {
     pub magic: u32,
 }
