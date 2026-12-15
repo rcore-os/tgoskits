@@ -16,9 +16,9 @@ use drm_kapi::{
     list::{init_list_head, list_add, list_add_tail, list_del, list_del_init, list_empty},
     locks::{spin_lock_init, spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
     memory::{atomic_dec, atomic_dec_and_test, atomic_inc, kfree},
-    mm_native::copy_to_user,
     mutex::{mutex_init, mutex_lock, mutex_lock_interruptible, mutex_unlock},
     types::{File, Mutex},
+    usercopy::copy_to_user,
     wait::{init_waitqueue_head, poll_wait, wake_up, wake_up_interruptible_poll},
     wait_event_interruptible,
 };

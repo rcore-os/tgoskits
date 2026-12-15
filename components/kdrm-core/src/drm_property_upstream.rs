@@ -17,8 +17,8 @@ use drm_kapi::{
     config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, EPERM, GFP_KERNEL},
     list::{init_list_head, list_add_tail, list_del, list_del_init},
     memory::{kfree, kvfree, kzalloc},
-    mm_native::{copy_from_user_c, copy_to_user_c},
     types::{Kref, ListHead},
+    usercopy::{copy_from_user, copy_to_user},
 };
 
 use crate::{
@@ -166,11 +166,11 @@ unsafe fn strscpy_pad(dst: *mut c_char, src: *const c_char, size: usize) {
 /// # Safety
 ///
 /// `dst` must point to user-space memory destination capable of receiving `size_of::<T>()` bytes
-/// via `copy_to_user_c`.
+/// via `copy_to_user`.
 unsafe fn put_user<T: Copy>(dst: *mut T, value: T) -> i32 {
     // SAFETY: per the function's safety contract, `dst` is a valid userspace location for `size_of::<T>()` bytes; the source is a local `value` of that size.
     let rest = unsafe {
-        copy_to_user_c(
+        copy_to_user(
             dst.cast::<c_void>(),
             core::ptr::addr_of!(value).cast::<c_void>(),
             size_of::<T>(),
@@ -637,13 +637,13 @@ pub unsafe extern "C" fn drm_property_destroy(dev: *mut DrmDevice, property: *mu
 /// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
 /// - `data` must be non-null, properly aligned, and point to a readable and writable `DrmModeGetProperty` ioctl buffer.
 /// - If `file_priv` is non-null, it must point to an initialized, live `DrmFile`.
-/// - User pointers inside `data` (`values_ptr`, `enum_blob_ptr`) are written via `put_user` / `copy_to_user_c`, returning `-EFAULT` on failure.
+/// - User pointers inside `data` (`values_ptr`, `enum_blob_ptr`) are written via `put_user` / `copy_to_user`, returning `-EFAULT` on failure.
 pub unsafe extern "C" fn drm_mode_getproperty_ioctl(
     dev: *mut DrmDevice,
     data: *mut c_void,
     file_priv: *mut DrmFile,
 ) -> i32 {
-    // SAFETY: `data` is checked non-null and cast to `*mut DrmModeGetProperty` per contract; `dev` and `file_priv` are passed to `drm_property_find`; property fields are read and user-space buffers are populated using fault-checked `put_user` and `copy_to_user_c`.
+    // SAFETY: `data` is checked non-null and cast to `*mut DrmModeGetProperty` per contract; `dev` and `file_priv` are passed to `drm_property_find`; property fields are read and user-space buffers are populated using fault-checked `put_user` and `copy_to_user`.
     unsafe {
         let out_resp = data.cast::<DrmModeGetProperty>();
         let mut enum_count: u32 = 0;
@@ -699,7 +699,7 @@ pub unsafe extern "C" fn drm_mode_getproperty_ioctl(
                 // (value at offset 0, name following it).
                 let user = enum_addr.wrapping_add(copied as usize * USER_PROPERTY_ENUM_SIZE);
                 let value = (*prop_enum).value;
-                if copy_to_user_c(
+                if copy_to_user(
                     user.wrapping_add(offset_of!(DrmModePropertyEnum, value)) as *mut c_void,
                     core::ptr::addr_of!(value).cast::<c_void>(),
                     size_of::<u64>(),
@@ -707,7 +707,7 @@ pub unsafe extern "C" fn drm_mode_getproperty_ioctl(
                 {
                     return -EFAULT;
                 }
-                if copy_to_user_c(
+                if copy_to_user(
                     user.wrapping_add(offset_of!(DrmModePropertyEnum, name)) as *mut c_void,
                     (*prop_enum).name.as_ptr().cast::<c_void>(),
                     DRM_PROP_NAME_LEN,
@@ -1069,13 +1069,13 @@ pub unsafe extern "C" fn drm_property_replace_blob_from_id(
 ///
 /// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
 /// - `data` must be non-null, properly aligned, and point to a readable and writable `DrmModeGetBlob` ioctl structure.
-/// - The user-space destination buffer referenced by `data` is written via `copy_to_user_c` and returns `-EFAULT` if inaccessible.
+/// - The user-space destination buffer referenced by `data` is written via `copy_to_user` and returns `-EFAULT` if inaccessible.
 pub unsafe extern "C" fn drm_mode_getblob_ioctl(
     dev: *mut DrmDevice,
     data: *mut c_void,
     _file_priv: *mut DrmFile,
 ) -> i32 {
-    // SAFETY: `data` is cast to `*mut DrmModeGetBlob` per contract; `drm_property_lookup_blob` acquires a reference to the blob matching `blob_id`; payload bytes are safely copied to user space via fault-checked `copy_to_user_c`, and the lookup reference is released with `drm_property_blob_put`.
+    // SAFETY: `data` is cast to `*mut DrmModeGetBlob` per contract; `drm_property_lookup_blob` acquires a reference to the blob matching `blob_id`; payload bytes are safely copied to user space via fault-checked `copy_to_user`, and the lookup reference is released with `drm_property_blob_put`.
     unsafe {
         let out_resp = data.cast::<DrmModeGetBlob>();
         let mut ret = 0;
@@ -1091,7 +1091,7 @@ pub unsafe extern "C" fn drm_mode_getblob_ioctl(
 
         'unref: {
             if (*out_resp).length as usize == (*blob).length
-                && copy_to_user_c(
+                && copy_to_user(
                     ((*out_resp).data as usize) as *mut c_void,
                     (*blob).data,
                     (*blob).length,
@@ -1115,13 +1115,13 @@ pub unsafe extern "C" fn drm_mode_getblob_ioctl(
 /// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
 /// - `data` must be non-null, properly aligned, and point to a readable and writable `DrmModeCreateBlob` ioctl structure.
 /// - `file_priv` must be non-null and point to a live `DrmFile` structure.
-/// - User payload referenced by `data` is read via `copy_from_user_c` and returns `-EFAULT` if inaccessible.
+/// - User payload referenced by `data` is read via `copy_from_user` and returns `-EFAULT` if inaccessible.
 pub unsafe extern "C" fn drm_mode_createblob_ioctl(
     dev: *mut DrmDevice,
     data: *mut c_void,
     file_priv: *mut DrmFile,
 ) -> i32 {
-    // SAFETY: `data` is cast to `*mut DrmModeCreateBlob` per contract; `drm_property_create_blob` allocates a new blob with refcount 1; `copy_from_user_c` copies `length` bytes from user space into `(*blob).data`; `blob->head_file` is appended to `(*file_priv).blobs` under `blob_lock`.
+    // SAFETY: `data` is cast to `*mut DrmModeCreateBlob` per contract; `drm_property_create_blob` allocates a new blob with refcount 1; `copy_from_user` copies `length` bytes from user space into `(*blob).data`; `blob->head_file` is appended to `(*file_priv).blobs` under `blob_lock`.
     unsafe {
         let out_resp = data.cast::<DrmModeCreateBlob>();
 
@@ -1134,7 +1134,7 @@ pub unsafe extern "C" fn drm_mode_createblob_ioctl(
             return ptr_err_c(blob);
         }
 
-        if copy_from_user_c(
+        if copy_from_user(
             (*blob).data,
             ((*out_resp).data as usize) as *const c_void,
             (*out_resp).length as usize,

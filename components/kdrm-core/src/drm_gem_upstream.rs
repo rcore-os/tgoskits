@@ -96,7 +96,6 @@ pub unsafe extern "C" fn drm_gem_private_object_init(
         (*obj).handle_count = 0;
         (*obj).size = size;
         (*obj).mmap_page = core::sync::atomic::AtomicU64::new(0);
-        (*obj).driver_private = core::ptr::null_mut();
         init_list_head(core::ptr::addr_of_mut!((*obj).gpuva.list));
         mutex_init(core::ptr::addr_of_mut!((*obj).gpuva.lock));
         init_list_head(core::ptr::addr_of_mut!((*obj).lru_node));

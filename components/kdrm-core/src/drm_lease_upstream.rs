@@ -21,8 +21,8 @@ use drm_kapi::{
     kernel_services::ProviderSlot,
     list::{list_add_tail, list_del},
     memory::{kfree, kmalloc},
-    mm_native::{copy_from_user, copy_to_user},
     types::{File, ListHead},
+    usercopy::{copy_from_user, copy_to_user},
 };
 #[cfg(test)]
 unsafe fn mutex_lock<M>(_mutex: M) {}

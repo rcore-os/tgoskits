@@ -31,9 +31,9 @@ use drm_kapi::{
     list::{init_list_head, list_add_tail, list_del, list_del_init, list_empty},
     locks::{spin_lock_irq, spin_lock_irqsave, spin_unlock_irq, spin_unlock_irqrestore},
     memory::{kfree, kzalloc},
-    mm_native::copy_to_user_c,
     mutex::mutex_init,
     types::{ListHead, LlistNode, Mutex, WorkStruct},
+    usercopy::copy_to_user,
 };
 
 use crate::{
@@ -2970,7 +2970,7 @@ pub unsafe extern "C" fn drm_mode_getconnector(
                     {
                         u_mode.flags &= !DRM_MODE_FLAG_PIC_AR_MASK;
                     }
-                    if copy_to_user_c(
+                    if copy_to_user(
                         mode_ptr.add(copied as usize).cast(),
                         core::ptr::addr_of!(u_mode).cast(),
                         size_of::<DrmModeModeinfo>(),

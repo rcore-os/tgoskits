@@ -451,21 +451,21 @@ pub unsafe extern "C" fn drm_mode_gamma_set_ioctl(
         with_modeset_lock_all(dev, 0, |ctx| {
             let size = ((*crtc_lut).gamma_size as usize) * size_of::<u16>();
             let r_base = (*crtc).gamma_store as *mut c_void;
-            if drm_kapi::mm_native::copy_from_user(r_base, (*crtc_lut).red as *const c_void, size)
+            if drm_kapi::usercopy::copy_from_user(r_base, (*crtc_lut).red as *const c_void, size)
                 != 0
             {
                 return -EFAULT;
             }
 
             let g_base = (r_base as *mut u8).add(size) as *mut c_void;
-            if drm_kapi::mm_native::copy_from_user(g_base, (*crtc_lut).green as *const c_void, size)
+            if drm_kapi::usercopy::copy_from_user(g_base, (*crtc_lut).green as *const c_void, size)
                 != 0
             {
                 return -EFAULT;
             }
 
             let b_base = (g_base as *mut u8).add(size) as *mut c_void;
-            if drm_kapi::mm_native::copy_from_user(b_base, (*crtc_lut).blue as *const c_void, size)
+            if drm_kapi::usercopy::copy_from_user(b_base, (*crtc_lut).blue as *const c_void, size)
                 != 0
             {
                 return -EFAULT;
@@ -523,7 +523,7 @@ pub unsafe extern "C" fn drm_mode_gamma_get_ioctl(
 
         let size = ((*crtc_lut).gamma_size as usize) * size_of::<u16>();
         let r_base = (*crtc).gamma_store as *const c_void;
-        if drm_kapi::mm_native::copy_to_user((*crtc_lut).red as *mut c_void, r_base, size) != 0 {
+        if drm_kapi::usercopy::copy_to_user((*crtc_lut).red as *mut c_void, r_base, size) != 0 {
             ret = -EFAULT;
             // goto out
             drm_modeset_unlock(core::ptr::addr_of_mut!((*crtc).mutex));
@@ -531,14 +531,14 @@ pub unsafe extern "C" fn drm_mode_gamma_get_ioctl(
         }
 
         let g_base = (r_base as *const u8).add(size) as *const c_void;
-        if drm_kapi::mm_native::copy_to_user((*crtc_lut).green as *mut c_void, g_base, size) != 0 {
+        if drm_kapi::usercopy::copy_to_user((*crtc_lut).green as *mut c_void, g_base, size) != 0 {
             ret = -EFAULT;
             drm_modeset_unlock(core::ptr::addr_of_mut!((*crtc).mutex));
             return ret;
         }
 
         let b_base = (g_base as *const u8).add(size) as *const c_void;
-        if drm_kapi::mm_native::copy_to_user((*crtc_lut).blue as *mut c_void, b_base, size) != 0 {
+        if drm_kapi::usercopy::copy_to_user((*crtc_lut).blue as *mut c_void, b_base, size) != 0 {
             ret = -EFAULT;
             drm_modeset_unlock(core::ptr::addr_of_mut!((*crtc).mutex));
             return ret;

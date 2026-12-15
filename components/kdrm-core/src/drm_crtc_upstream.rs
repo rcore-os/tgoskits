@@ -941,7 +941,7 @@ unsafe fn get_user_u32(ptr: *const u32) -> Result<u32, i32> {
     // when reading `size_of::<u32>()` bytes into local stack variable `value`.
     unsafe {
         let mut value: u32 = 0;
-        if drm_kapi::mm_native::copy_from_user(
+        if drm_kapi::usercopy::copy_from_user(
             core::ptr::addr_of_mut!(value) as *mut c_void,
             ptr as *const c_void,
             size_of::<u32>(),

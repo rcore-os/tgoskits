@@ -24,8 +24,8 @@ use drm_kapi::{
     assert::warn_on,
     config::{EDEADLK, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP},
     memory::{kref_get, kref_get_unless_zero, kref_put, kref_read},
-    mm_native::copy_to_user_c,
     types::{Kref, Mutex},
+    usercopy::copy_to_user,
 };
 
 use crate::{
@@ -168,7 +168,7 @@ pub(crate) unsafe fn obj_to_plane(obj: *mut DrmModeObject) -> *mut DrmPlane {
 pub(crate) unsafe fn put_user<T: Copy>(dst: *mut T, value: T) -> i32 {
     // SAFETY: per the function's safety contract, `dst` is a valid userspace location for `size_of::<T>()` bytes; the source is a local `value` of that size.
     let rest = unsafe {
-        copy_to_user_c(
+        copy_to_user(
             dst.cast::<c_void>(),
             core::ptr::addr_of!(value).cast::<c_void>(),
             size_of::<T>(),

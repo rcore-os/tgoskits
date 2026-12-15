@@ -9,8 +9,8 @@ use core::ffi::c_void;
 use drm_kapi::{
     config::{CAP_SYS_ADMIN, EFAULT, EINVAL, EOPNOTSUPP},
     kernel_services::capable,
-    mm_native::copy_to_user,
     mutex::{mutex_lock, mutex_unlock},
+    usercopy::copy_to_user,
 };
 
 use crate::{

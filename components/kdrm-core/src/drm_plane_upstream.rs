@@ -981,7 +981,7 @@ pub unsafe extern "C" fn drm_mode_getplane_res(
             if drm_lease_held(file_priv, (*plane).base.id as i32) {
                 if count < (*plane_resp).count_planes {
                     let id = (*plane).base.id;
-                    if drm_kapi::mm_native::copy_to_user(
+                    if drm_kapi::usercopy::copy_to_user(
                         plane_ptr.add(count as usize) as *mut c_void,
                         core::ptr::addr_of!(id) as *const c_void,
                         size_of::<u32>(),
@@ -1067,7 +1067,7 @@ pub unsafe extern "C" fn drm_mode_getplane(
         // and the 2nd time to fill it.
         if (*plane).format_count != 0 && (*plane_resp).count_format_types >= (*plane).format_count {
             let format_ptr = (*plane_resp).format_type_ptr as usize as *mut c_void;
-            if drm_kapi::mm_native::copy_to_user(
+            if drm_kapi::usercopy::copy_to_user(
                 format_ptr,
                 (*plane).format_types as *const c_void,
                 size_of::<u32>() * (*plane).format_count as usize,

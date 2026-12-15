@@ -168,7 +168,7 @@ unsafe fn fb_from_head(link: *mut ListHead) -> *mut DrmFramebuffer {
 unsafe fn put_user<T: Copy>(dst: *mut T, value: T) -> i32 {
     // SAFETY: per the function's safety contract, `dst` is a valid userspace location for `size_of::<T>()` bytes; the source is a local `value` of that size.
     let rest = unsafe {
-        drm_kapi::mm_native::copy_to_user_c(
+        drm_kapi::usercopy::copy_to_user(
             dst.cast::<c_void>(),
             core::ptr::addr_of!(value).cast::<c_void>(),
             size_of::<T>(),

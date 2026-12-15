@@ -170,8 +170,8 @@ pub unsafe extern "C" fn memdup_user(src: *const c_void, len: usize) -> *mut c_v
     if copy.is_null() {
         return crate::config::err_ptr(-crate::config::ENOMEM);
     }
-    // SAFETY: `copy` points to `len` allocated bytes from `kmalloc`, and `crate::mm_native::copy_from_user` performs bounded copy with kernel fault handling.
-    if len != 0 && unsafe { crate::mm_native::copy_from_user(copy, src, len) } != 0 {
+    // SAFETY: `copy` points to `len` allocated bytes from `kmalloc`, and `crate::usercopy::copy_from_user` performs bounded copy with kernel fault handling.
+    if len != 0 && unsafe { crate::usercopy::copy_from_user(copy, src, len) } != 0 {
         // SAFETY: `copy` was allocated by `kmalloc` above and is freed on failure.
         unsafe { kfree(copy) };
         return crate::config::err_ptr(-crate::config::EFAULT);

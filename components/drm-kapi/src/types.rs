@@ -53,27 +53,6 @@ pub struct HlistHead {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct RbNode {
-    pub parent_color: usize,
-    pub right: *mut RbNode,
-    pub left: *mut RbNode,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct RbRoot {
-    pub node: *mut RbNode,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RbRootCached {
-    pub root: RbRoot,
-    pub leftmost: *mut RbNode,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct TimerList {
     pub entry: HlistNode,
     pub expires: c_ulong,

@@ -196,8 +196,8 @@ unsafe fn obj_to_plane(obj: *mut DrmModeObject) -> *mut DrmPlane {
 /// `ptr` must be a user-space address valid for reading `size_of::<T>()` bytes. `val` must be a valid reference.
 #[inline]
 unsafe fn get_user<T: Copy>(val: &mut T, ptr: *const T) -> bool {
-    // SAFETY: `ptr` is a user-space address safely validated and read by `__get_user`; `val` is a valid kernel reference.
-    unsafe { drm_kapi::mm_native::__get_user(val, ptr) == 0 }
+    // SAFETY: `ptr` is a user-space address safely validated and read by `copy_from_user`; `val` is a valid kernel reference.
+    unsafe { copy_from_user(core::ptr::from_mut(val).cast(), ptr.cast(), size_of::<T>()) }
 }
 
 /// # Safety
@@ -205,8 +205,14 @@ unsafe fn get_user<T: Copy>(val: &mut T, ptr: *const T) -> bool {
 /// `ptr` must be a user-space address valid for writing `size_of::<T>()` bytes.
 #[inline]
 unsafe fn put_user<T: Copy>(val: T, ptr: *mut T) -> bool {
-    // SAFETY: `ptr` is a user-space address safely validated and written by `__put_user`.
-    unsafe { drm_kapi::mm_native::__put_user(val, ptr) == 0 }
+    // SAFETY: `ptr` is a user-space address safely validated and written by `copy_to_user`.
+    unsafe {
+        drm_kapi::usercopy::copy_to_user(
+            ptr.cast(),
+            core::ptr::from_ref(&val).cast(),
+            size_of::<T>(),
+        ) == 0
+    }
 }
 
 /// # Safety
@@ -216,7 +222,7 @@ unsafe fn put_user<T: Copy>(val: T, ptr: *mut T) -> bool {
 #[inline]
 unsafe fn copy_from_user(dst: *mut c_void, src: *const c_void, size: usize) -> bool {
     // SAFETY: `dst` is a writable kernel buffer of `size` bytes; `src` is a user address safely read by `copy_from_user`.
-    unsafe { drm_kapi::mm_native::copy_from_user(dst, src, size) == 0 }
+    unsafe { drm_kapi::usercopy::copy_from_user(dst, src, size) == 0 }
 }
 
 // upstream: drivers/gpu/drm/drm_atomic_uapi.c drm_atomic_set_mode_for_crtc()

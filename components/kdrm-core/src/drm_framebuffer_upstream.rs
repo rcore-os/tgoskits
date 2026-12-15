@@ -1061,7 +1061,7 @@ pub unsafe extern "C" fn drm_mode_dirtyfb_ioctl(
 
             // SAFETY: Copy clip rectangles from user space buffer into allocated kernel memory.
             let left = unsafe {
-                drm_kapi::mm_native::copy_from_user(
+                drm_kapi::usercopy::copy_from_user(
                     clips as *mut c_void,
                     clips_ptr as *const c_void,
                     num_clips as usize * size_of::<DrmClipRect>(),

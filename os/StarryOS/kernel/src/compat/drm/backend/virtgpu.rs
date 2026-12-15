@@ -19,8 +19,8 @@ use drm_kapi::{
     config::{EBUSY, EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
     dma_fence::dma_fence_put,
     kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
-    mm_native::{copy_from_user, copy_to_user},
     types::DmaFence,
+    usercopy::{copy_from_user, copy_to_user},
 };
 use kdrm_core::{
     drm_device_types::DrmDevice,

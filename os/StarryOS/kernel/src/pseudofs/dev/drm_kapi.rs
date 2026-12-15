@@ -21,7 +21,6 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
 };
 
-use ax_runtime::hal::paging::MappingFlags;
 use axfs_ng_vfs::DeviceId;
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -30,9 +29,9 @@ use drm_kapi::{
     kernel_services::{
         EventfdOps, FileOps, TaskOps, install_eventfd_ops, install_file_ops, install_task_ops,
     },
-    mm_native::{UserAddressSpace, VmFlags, install_current_user_address_space},
     shmem::{self, File as LinuxKpiFile, FileOperations},
     types::{WaitQueueEntry, WaitQueueHead},
+    usercopy::{self, UserCopy},
     wait::{PollTable, add_wait_queue, remove_wait_queue},
 };
 use linux_raw_sys::general::{
@@ -96,8 +95,7 @@ pub(crate) fn init() {
     install_file_ops(&FILE_OPS).expect("DRM file provider already belongs to another kernel");
     install_eventfd_ops(&EVENTFD_OPS)
         .expect("DRM eventfd provider already belongs to another kernel");
-    install_current_user_address_space(current_user_address_space)
-        .expect("DRM current-mm provider already belongs to another kernel");
+    usercopy::install(&USER_COPY).expect("DRM user copy provider already installed");
     drm_kapi::signal::install_signal_pending_state(starry_signal_pending_state)
         .expect("DRM signal provider already belongs to another kernel");
     super::card0::init();
@@ -745,141 +743,14 @@ fn linux_poll_events(mask: u32) -> IoEvents {
     events
 }
 
-fn current_user_address_space() -> Option<Arc<dyn UserAddressSpace>> {
+// Pin the calling process only for this copy. Starry handles faults, access
+// checks and copy-on-write under its native address-space synchronization.
+fn current_mm() -> Option<crate::mm::MmPin> {
     let task = try_current_user_task().ok().flatten()?;
-    let mm = task.as_thread().proc_data.pin_aspace().ok()?;
-    Some(Arc::new(StarryAddressSpace { mm }))
+    task.as_thread().proc_data.pin_aspace().ok()
 }
 
-struct StarryAddressSpace {
-    mm: crate::mm::MmPin,
-}
-
-impl UserAddressSpace for StarryAddressSpace {
-    fn id(&self) -> u64 {
-        self.mm.id().get()
-    }
-
-    fn alive(&self) -> bool {
-        self.mm.state() == crate::mm::MmState::Live
-    }
-
-    fn bounds(&self) -> (usize, usize) {
-        let aspace = self.mm.lock();
-        (aspace.base().as_usize(), aspace.end().as_usize())
-    }
-
-    fn contains_range(&self, addr: usize, size: usize) -> bool {
-        self.alive()
-            && self
-                .mm
-                .lock()
-                .contains_range(ax_memory_addr::VirtAddr::from(addr), size)
-    }
-
-    fn find_free_area(&self, hint: usize, size: usize) -> Option<usize> {
-        if !self.alive() || size == 0 {
-            return None;
-        }
-        let aspace = self.mm.lock();
-        let range_size = aspace
-            .end()
-            .as_usize()
-            .saturating_sub(aspace.base().as_usize());
-        aspace
-            .find_free_area(
-                ax_memory_addr::VirtAddr::from(hint),
-                size,
-                ax_memory_addr::VirtAddrRange::from_start_size(aspace.base(), range_size),
-                4096,
-            )
-            .map(|address| address.as_usize())
-    }
-
-    fn query(&self, addr: usize) -> Option<(usize, VmFlags)> {
-        let (physical, flags) = self
-            .mm
-            .lock()
-            .query_mapping(ax_memory_addr::VirtAddr::from(addr))?;
-        Some((physical, vm_flags(flags)))
-    }
-
-    fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
-        user_memory::read(&self.mm, addr, dst)
-    }
-
-    fn write(&self, addr: usize, src: &[u8]) -> bool {
-        user_memory::write(&self.mm, addr, src)
-    }
-
-    fn map_linear(&self, addr: usize, paddr: usize, size: usize, flags: VmFlags) -> bool {
-        let native_flags = native_mapping_flags(flags);
-        self.alive()
-            && self
-                .mm
-                .lock()
-                .map_linear(
-                    ax_memory_addr::VirtAddr::from(addr),
-                    ax_memory_addr::PhysAddr::from(paddr),
-                    size,
-                    native_flags | MappingFlags::USER,
-                )
-                .is_ok()
-    }
-
-    fn unmap(&self, addr: usize, size: usize) -> bool {
-        self.alive()
-            && self
-                .mm
-                .lock()
-                .unmap(ax_memory_addr::VirtAddr::from(addr), size)
-                .is_ok()
-    }
-
-    fn pin(
-        &self,
-        _addr: usize,
-        _size: usize,
-        _write: bool,
-    ) -> Result<drm_kapi::mm_native::PinnedFrames, c_int> {
-        // Starry has no long-term user-page pin contract for this DRM path.
-        Err(-drm_kapi::config::EOPNOTSUPP)
-    }
-}
-
-fn vm_flags(flags: MappingFlags) -> VmFlags {
-    let mut result = VmFlags::default();
-    if flags.contains(MappingFlags::USER) {
-        result |= VmFlags::USER;
-    }
-    if flags.contains(MappingFlags::READ) {
-        result |= VmFlags::READ;
-    }
-    if flags.contains(MappingFlags::WRITE) {
-        result |= VmFlags::WRITE;
-    }
-    if flags.contains(MappingFlags::EXECUTE) {
-        result |= VmFlags::EXECUTE;
-    }
-    if flags.contains(MappingFlags::UNCACHED) {
-        result |= VmFlags::UNCACHED;
-    }
-    result
-}
-
-fn native_mapping_flags(flags: VmFlags) -> MappingFlags {
-    let mut result = MappingFlags::empty();
-    if flags.contains(VmFlags::READ) {
-        result |= MappingFlags::READ;
-    }
-    if flags.contains(VmFlags::WRITE) {
-        result |= MappingFlags::WRITE;
-    }
-    if flags.contains(VmFlags::EXECUTE) {
-        result |= MappingFlags::EXECUTE;
-    }
-    if flags.contains(VmFlags::UNCACHED) {
-        result |= MappingFlags::UNCACHED;
-    }
-    result
-}
+static USER_COPY: UserCopy = UserCopy {
+    read: |address, dst| current_mm().is_some_and(|mm| user_memory::read(&mm, address, dst)),
+    write: |address, src| current_mm().is_some_and(|mm| user_memory::write(&mm, address, src)),
+};

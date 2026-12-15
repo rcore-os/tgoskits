@@ -29,10 +29,10 @@ use drm_kapi::{
         get_unused_fd_flags, put_unused_fd,
     },
     memory::{kfree, kmalloc},
-    mm_native::{copy_from_user, copy_to_user},
     shmem::{File, FileOperations, Inode, fput, fput_file},
     sync_file::{sync_file_create, sync_file_get_fence},
     types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead, WaitQueueEntry, WaitQueueHead},
+    usercopy::{copy_from_user, copy_to_user},
     wait::{add_wait_queue, init_waitqueue_head, remove_wait_queue, wake_up_all},
 };
 #[cfg(test)]

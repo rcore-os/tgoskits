@@ -178,7 +178,6 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     master_set: None,
     master_drop: None,
     debugfs_init: None,
-    gem_create_object: Some(gem::create_object),
     prime_handle_to_fd: None,
     prime_fd_to_handle: None,
     gem_prime_import: None,

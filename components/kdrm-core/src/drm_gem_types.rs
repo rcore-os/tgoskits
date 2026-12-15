@@ -51,7 +51,6 @@ pub struct DrmGemObject {
     pub dev: *mut DrmDevice,
     pub filp: *mut File,
     pub(crate) mmap_page: core::sync::atomic::AtomicU64,
-    pub driver_private: *mut c_void,
     pub size: usize,
     pub name: i32,
     pub dma_buf: *mut c_void,

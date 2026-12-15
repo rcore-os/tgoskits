@@ -30,9 +30,9 @@ use crate::{
     kernel_services::{anon_inode_getfile, fd_install, fget, get_unused_fd_flags, put_unused_fd},
     list::init_list_head,
     memory::{kfree, kzalloc_obj},
-    mm_native::{copy_from_user, copy_to_user},
     shmem::{File, FileOperations, Inode, fput_file},
     types::{DmaFence, DmaFenceCb, WaitQueueHead},
+    usercopy::{copy_from_user, copy_to_user},
     wait::{PollTable, init_waitqueue_head, poll_wait, wake_up_all},
 };
 

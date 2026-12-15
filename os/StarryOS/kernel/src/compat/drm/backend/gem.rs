@@ -14,7 +14,7 @@ use ax_graphics::{
 };
 use drm_kapi::{
     config::{GFP_KERNEL, PAGE_SIZE, err_ptr, is_err},
-    memory::{kfree, kmalloc, kzalloc},
+    memory::{kfree, kzalloc},
     scatterlist::{sg_dma_address, sg_dma_len, sg_next},
     types::SgTable,
 };
@@ -29,8 +29,6 @@ use kdrm_core::{
         drm_format_info_plane_height, drm_format_info_plane_width, drm_gem_fb_create_handle,
         drm_gem_fb_destroy,
     },
-    drm_gem_shmem_helper_types_upstream::DrmGemShmemObject,
-    drm_gem_shmem_helper_upstream::drm_gem_shmem_release,
     drm_gem_types::{DrmGemObject, DrmGemObjectFuncs},
     drm_gem_upstream::{
         drm_gem_dumb_map_offset, drm_gem_handle_create, drm_gem_object_init, drm_gem_object_lookup,
@@ -38,7 +36,7 @@ use kdrm_core::{
     },
     drm_modeset_helper_upstream::drm_helper_mode_fill_fb_struct,
     drm_plane_upstream::drm_any_plane_has_format,
-    drm_prime_upstream::{DmaBuf, DmaBufAttachment, drm_gem_prime_export},
+    drm_prime_upstream::{DmaBuf, DmaBufAttachment, drm_gem_prime_export, drm_prime_gem_destroy},
 };
 use linux_drm_uapi::uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeFbCmd2};
 
@@ -95,8 +93,16 @@ static AX_FRAMEBUFFER_FUNCS: SyncFramebufferFuncs = SyncFramebufferFuncs(DrmFram
     dirty: Some(ax_framebuffer_dirtyfb),
 });
 
+/// The core owns the reference count. Only GEM_FUNCS objects have this layout.
+#[repr(C)]
+struct GemAllocation {
+    base: DrmGemObject,
+    private: ObjectPrivate,
+}
+
 struct ObjectPrivate {
-    shmem_object: bool,
+    // Imported mappings are released with their attachment on the last put.
+    imported_sg: Option<core::ptr::NonNull<SgTable>>,
     state: spin::Mutex<ObjectState>,
 }
 
@@ -177,100 +183,46 @@ impl Drop for PinnedPages {
     }
 }
 
-fn allocate_private(shmem_object: bool, size: usize) -> *mut ObjectPrivate {
-    let storage = kmalloc(size_of::<ObjectPrivate>(), GFP_KERNEL).cast::<ObjectPrivate>();
-    if storage.is_null() {
-        return ptr::null_mut();
-    }
-    // SAFETY: `storage` is a fresh allocation large enough for ObjectPrivate;
-    // ptr::write initializes the mutex and all owned fields exactly once.
-    unsafe {
-        ptr::write(
-            storage,
-            ObjectPrivate {
-                shmem_object,
-                state: spin::Mutex::new(ObjectState::new(size)),
-            },
-        );
-    }
-    storage
-}
-
 /// # Safety
-///
-/// `obj` must be null or point to a live, properly aligned `DrmGemObject` whose reference is held by the caller.
+/// The caller pins the object throughout the borrow.
 unsafe fn private_from_object<'a>(obj: *mut DrmGemObject) -> Option<&'a ObjectPrivate> {
-    if obj.is_null() {
-        return None;
+    // SAFETY: Only allocate_gem_object installs this table. The private
+    // field is initialized before publication and lives until the last put.
+    unsafe {
+        if obj.is_null() || !ptr::eq((*obj).funcs, ptr::addr_of!(GEM_FUNCS.0)) {
+            return None;
+        }
+        Some(&(*obj.cast::<GemAllocation>()).private)
     }
-    // SAFETY: Every caller must hold a live GEM object reference. The private
-    // pointer is assigned before publication and cleared at final release.
-    unsafe { (*obj).driver_private.cast::<ObjectPrivate>().as_ref() }
-}
-
-/// Driver hook for Linux shmem helper allocations. Those allocations are
-/// shells owned by kdrm-core; the public dumb path below uses the RDIF backing
-/// directly and does not allocate an unrelated shmem page set.
-///
-/// # Safety
-///
-/// `_dev` must be a live `DrmDevice`. The returned object will be initialized by the core shmem helper.
-pub(crate) unsafe extern "C" fn create_object(
-    _dev: *mut DrmDevice,
-    _size: usize,
-) -> *mut DrmGemObject {
-    let shmem = kzalloc(size_of::<DrmGemShmemObject>(), GFP_KERNEL).cast::<DrmGemShmemObject>();
-    if shmem.is_null() {
-        return err_ptr::<DrmGemObject>(NEG_ENOMEM);
-    }
-    // The shmem initializer fills the base fields and uses our free callback.
-    // SAFETY: `shmem` is non-null and points to a newly allocated `DrmGemShmemObject`.
-    unsafe { (*shmem).base.funcs = ptr::addr_of!(GEM_FUNCS.0) as *mut _ };
-    shmem.cast()
 }
 
 /// # Safety
-///
-/// `dev` must point to a live, valid `DrmDevice`.
+/// The device must be live. A successful import takes ownership of the
+/// attachment mapping. On failure the PRIME caller still owns that mapping.
 unsafe fn allocate_gem_object(
     dev: *mut DrmDevice,
     size: usize,
-    shmem_object: bool,
+    imported_sg: Option<core::ptr::NonNull<SgTable>>,
     state: ObjectState,
 ) -> Result<*mut DrmGemObject, i32> {
-    let allocation_size = if shmem_object {
-        size_of::<DrmGemShmemObject>()
-    } else {
-        size_of::<DrmGemObject>()
-    };
-    let obj = kzalloc(allocation_size, GFP_KERNEL).cast::<DrmGemObject>();
-    if obj.is_null() {
+    let allocation = kzalloc(size_of::<GemAllocation>(), GFP_KERNEL).cast::<GemAllocation>();
+    if allocation.is_null() {
         return Err(NEG_ENOMEM);
     }
-    // SAFETY: The zeroed GEM allocation has the correct C layout; the core
-    // initializer constructs locks/refcounts, and this driver then installs
-    // its immutable callback table and private state before publication.
-    let ret = unsafe { drm_gem_object_init(dev, obj, size) };
-    if ret != 0 {
-        // SAFETY: `obj` was allocated by kzalloc and is freed on init failure.
-        unsafe { kfree(obj.cast::<c_void>()) };
-        return Err(ret);
-    }
-    let private = allocate_private(shmem_object, size);
-    if private.is_null() {
-        // SAFETY: Releases GEM object fields and frees the allocation on private creation failure.
-        unsafe {
-            drm_gem_object_release(obj);
-            kfree(obj.cast::<c_void>());
-        }
-        return Err(NEG_ENOMEM);
-    }
-    // SAFETY: private was freshly allocated; the caller supplied a valid
-    // ObjectState value that is moved into the mutex before publication.
+    let obj = allocation.cast::<DrmGemObject>();
+    // SAFETY: The zeroed base is the first field. Initialize private Rust
+    // state in place only after the GEM initialization has succeeded.
     unsafe {
-        (*private).state = spin::Mutex::new(state);
-        (*obj).funcs = ptr::addr_of!(GEM_FUNCS.0) as *mut _;
-        (*obj).driver_private = private.cast();
+        let ret = drm_gem_object_init(dev, obj, size);
+        if ret != 0 {
+            kfree(allocation.cast::<c_void>());
+            return Err(ret);
+        }
+        ptr::addr_of_mut!((*allocation).private).write(ObjectPrivate {
+            imported_sg,
+            state: spin::Mutex::new(state),
+        });
+        (*obj).funcs = ptr::addr_of!(GEM_FUNCS.0).cast_mut();
     }
     Ok(obj)
 }
@@ -355,7 +307,7 @@ pub(crate) unsafe extern "C" fn dumb_create(
     state.backing = Some(backing);
     state.resource = resource;
     // SAFETY: `dev` is a live `DrmDevice`; `state` contains initialized fields and Arc references.
-    let obj = match unsafe { allocate_gem_object(dev, size, false, state) } {
+    let obj = match unsafe { allocate_gem_object(dev, size, None, state) } {
         Ok(obj) => obj,
         Err(error) => return error,
     };
@@ -718,7 +670,7 @@ pub(crate) fn create_virgl_object(
         return Err(NEG_EINVAL);
     }
     // SAFETY: `dev` is a live `DrmDevice` pointer.
-    unsafe { allocate_gem_object(dev, info.size, false, state) }
+    unsafe { allocate_gem_object(dev, info.size, None, state) }
 }
 
 /// Metadata needed by the VirtGPU ioctl adapter while the caller owns a GEM
@@ -796,49 +748,22 @@ pub(crate) unsafe extern "C" fn prime_import_sg_table(
         Ok(backing) => Arc::new(backing),
         Err(error) => return err_ptr::<DrmGemObject>(error),
     };
-    // SAFETY: Core helper allocates a `DrmGemShmemObject` shell for the imported attachment.
-    let obj = unsafe {
-        kdrm_core::drm_gem_shmem_helper_upstream::drm_gem_shmem_prime_import_sg_table(
-            dev, attachment, sgt,
-        )
+    let Some(size) = backing.len().checked_add(PAGE_SIZE - 1) else {
+        return err_ptr(-drm_kapi::config::EOVERFLOW);
     };
-    if obj.is_null() || is_err(obj) {
-        return obj;
-    }
-    let private = allocate_private(true, backing.len());
-    if private.is_null() {
-        // Leave attachment unmapping to drm_gem_prime_import_dev's error path.
-        // SAFETY: `obj` was returned by `drm_gem_shmem_prime_import_sg_table` above.
-        unsafe { (*obj.cast::<DrmGemShmemObject>()).sgt = ptr::null_mut() };
-        // SAFETY: Release the newly allocated GEM object on private allocation failure.
-        unsafe { drm_gem_object_put(obj) };
-        return err_ptr::<DrmGemObject>(NEG_ENOMEM);
-    }
-    // SAFETY: `private` and `obj` are freshly allocated and exclusively owned here.
+    let mut state = ObjectState::new(backing.len());
+    state.backing = Some(backing);
+    // SAFETY: PRIME retains the validated attachment and its mapping through
+    // this callback and installs import_attach on the returned object.
     unsafe {
-        (*private).state = spin::Mutex::new(ObjectState {
-            size: backing.len(),
-            export_pages: None,
-            width: 0,
-            height: 0,
-            stride: 0,
-            format: None,
-            mapping: None,
-            backing: Some(backing),
-            host_mapping: None,
-            resource: None,
-            resource_3d: None,
-            context: None,
-            last_completion: None,
-            resource_id: 0,
-            blob_mem: 0,
-            blob_flags: 0,
-            is_blob: false,
-        });
-        (*obj).funcs = ptr::addr_of!(GEM_FUNCS.0) as *mut _;
-        (*obj).driver_private = private.cast();
+        allocate_gem_object(
+            dev,
+            size & !(PAGE_SIZE - 1),
+            core::ptr::NonNull::new(sgt),
+            state,
+        )
+        .unwrap_or_else(err_ptr)
     }
-    obj
 }
 
 fn imported_backing(
@@ -1014,74 +939,19 @@ unsafe extern "C" fn gem_free(obj: *mut DrmGemObject) {
     if obj.is_null() {
         return;
     }
-    // SAFETY: `obj` is non-null and being freed; reads `driver_private` pointer.
-    let private_ptr = unsafe { (*obj).driver_private.cast::<ObjectPrivate>() };
-    // SAFETY: Clear `driver_private` before teardown to avoid dangling references.
-    unsafe { (*obj).driver_private = ptr::null_mut() };
-    if !private_ptr.is_null() {
-        // SAFETY: Metadata has a unique owner in `driver_private` and final
-        // GEM release guarantees no callback still holds it.
-        let private = unsafe { BoxedPrivate::from_raw(private_ptr) };
-        let state = core::mem::replace(&mut *private.state.lock(), ObjectState::new(0));
-        drop(state);
-        if private.shmem_object {
-            // SAFETY: Imported and helper-created objects have a full
-            // DrmGemShmemObject allocation with the common GEM object at 0.
-            unsafe { drm_gem_shmem_release(obj.cast::<DrmGemShmemObject>()) };
-        } else {
-            // SAFETY: Dumb objects use only the common GEM allocation and were
-            // initialized by drm_gem_object_init above.
-            unsafe { drm_gem_object_release(obj) };
-        }
-        drop(private);
-        // SAFETY: Free the allocated GEM object memory block.
-        unsafe { kfree(obj.cast::<c_void>()) };
-        return;
-    }
-    // The generic shmem helper may allocate a shell before attaching our
-    // private metadata. Such objects are still core-owned shmem GEM objects.
-    // SAFETY: Releases shmem GEM object shell and frees the allocation.
+    let allocation = obj.cast::<GemAllocation>();
+    // SAFETY: Only GemAllocation installs this callback. The final put
+    // exclusively owns its private state. Retire the device resource before
+    // unmapping the imported attachment, then release the common GEM base.
     unsafe {
-        drm_gem_shmem_release(obj.cast::<DrmGemShmemObject>());
-        kfree(obj.cast::<c_void>());
-    }
-}
-
-struct BoxedPrivate(*mut ObjectPrivate);
-
-impl BoxedPrivate {
-    /// # Safety
-    ///
-    /// `ptr` must be non-null and point to an exclusively owned, live `ObjectPrivate` allocation.
-    unsafe fn from_raw(ptr: *mut ObjectPrivate) -> Self {
-        Self(ptr)
-    }
-}
-
-impl core::ops::Deref for BoxedPrivate {
-    type Target = ObjectPrivate;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: `BoxedPrivate` uniquely owns the initialized pointer.
-        unsafe { &*self.0 }
-    }
-}
-
-impl core::ops::DerefMut for BoxedPrivate {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: `BoxedPrivate` uniquely owns the initialized pointer.
-        unsafe { &mut *self.0 }
-    }
-}
-
-impl Drop for BoxedPrivate {
-    fn drop(&mut self) {
-        // SAFETY: This wrapper is the unique owner; drop fields before freeing
-        // the KAPI allocation so Arc and mutex resources are released once.
-        unsafe {
-            ptr::drop_in_place(self.0);
-            kfree(self.0.cast::<c_void>());
+        let private = ptr::addr_of_mut!((*allocation).private);
+        let imported_sg = (*private).imported_sg;
+        ptr::drop_in_place(private);
+        if let Some(sg) = imported_sg {
+            drm_prime_gem_destroy(obj, sg.as_ptr());
         }
+        drm_gem_object_release(obj);
+        kfree(allocation.cast::<c_void>());
     }
 }
 
