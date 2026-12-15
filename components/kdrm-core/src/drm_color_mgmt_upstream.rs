@@ -17,7 +17,7 @@ use core::{
 
 use drm_kapi::{
     assert::warn_on,
-    config::{EDEADLK, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
+    config::{EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
 };
 
 use crate::{
@@ -26,10 +26,7 @@ use crate::{
         drm_atomic_get_crtc_state,
     },
     drm_mode_object_upstream::{drm_mode_obj_find_prop_id, drm_object_attach_property},
-    drm_modeset_lock_upstream::{
-        drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
-        drm_modeset_drop_locks, drm_modeset_lock, drm_modeset_lock_all_ctx, drm_modeset_unlock,
-    },
+    drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock, with_modeset_lock_all},
     drm_property_upstream::{
         build_blob, drm_property_blob_put, drm_property_create_enum, drm_property_replace_blob,
     },
@@ -37,7 +34,6 @@ use crate::{
 
 /// `ENOSYS` (errno 38; not present in the kapi errno table).
 const ENOSYS: i32 = 38;
-use drm_kapi::mutex::{mutex_lock, mutex_unlock};
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
@@ -47,7 +43,7 @@ use crate::{
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
+    drm_mode_object_upstream::{DRIVER_MODESET, drm_core_check_feature},
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::DrmPlane,
     drm_property_types::{DrmPropEnumList, DrmPropertyBlob},
@@ -66,29 +62,6 @@ pub const DRM_COLOR_LUT_NON_DECREASING: u32 = 1 << 1;
 /// Callers must ensure `crtc` points to a live, valid `DrmCrtc` and that
 /// channel values are appropriate for the hardware's lookup table format.
 pub type DrmCrtcSetLutFunc = unsafe extern "C" fn(*mut DrmCrtc, u32, u16, u16, u16);
-
-// upstream: include/drm/drm_drv.h drm_core_check_feature()
-/// # Safety
-/// `dev` must be non-null and point to an initialized `DrmDevice` with a valid, non-null `driver` pointer.
-#[inline]
-pub(crate) unsafe fn drm_core_check_feature(dev: *mut DrmDevice, feature: u32) -> bool {
-    // SAFETY: `dev` and its `driver` field are guaranteed valid, initialized, and readable per preconditions.
-    unsafe { ((*(*dev).driver).driver_features & feature) != 0 }
-}
-
-// upstream: include/drm/drm_drv.h drm_drv_uses_atomic_modeset()
-/// # Safety
-/// `dev` must be non-null and point to an initialized `DrmDevice`.
-#[inline]
-pub(crate) unsafe fn drm_drv_uses_atomic_modeset(dev: *mut DrmDevice) -> bool {
-    // SAFETY: `dev` is valid and non-null per caller contract. Dereferencing `dev.mode_config.funcs`
-    // and calling `drm_core_check_feature` is safe while `dev` remains live.
-    unsafe {
-        drm_core_check_feature(dev, DRIVER_ATOMIC)
-            || (!(*dev).mode_config.funcs.is_null()
-                && (*(*dev).mode_config.funcs).atomic_commit.is_some())
-    }
-}
 
 // upstream: include/drm/drm_atomic.h drm_atomic_commit_put()
 /// # Safety
@@ -123,53 +96,6 @@ unsafe fn drm_color_lut32_size(blob: *const DrmPropertyBlob) -> i32 {
     unsafe { ((*blob).length / size_of::<DrmColorLut32>()) as i32 }
 }
 
-/// `DRM_MODESET_LOCK_ALL_BEGIN()` / `DRM_MODESET_LOCK_ALL_END()` (drm_modeset_lock.h).
-/// The C macros bracket a `goto`-based retry loop; `body` runs the code between
-/// BEGIN and END and returns the value of `ret` it would leave behind.
-// upstream: include/drm/drm_modeset_lock.h DRM_MODESET_LOCK_ALL_BEGIN/END
-/// # Safety
-/// `dev` must point to an initialized `DrmDevice` configured for modesetting.
-pub(crate) unsafe fn with_modeset_lock_all(
-    dev: *mut DrmDevice,
-    flags: u32,
-    mut body: impl FnMut(*mut DrmModesetAcquireCtx) -> i32,
-) -> i32 {
-    // SAFETY: Stack-allocated `ctx` is initialized via `drm_modeset_acquire_init`. `dev` is valid
-    // and live. Modeset locks are acquired and safely dropped/cleaned up via `drm_modeset_drop_locks`
-    // and `drm_modeset_acquire_fini` before returning, matching the DRM locking unwind protocol.
-    unsafe {
-        let mut ctx: DrmModesetAcquireCtx = core::mem::zeroed();
-        let ctx_ptr: *mut DrmModesetAcquireCtx = &mut ctx;
-        let uses_atomic = drm_drv_uses_atomic_modeset(dev);
-        if !uses_atomic {
-            mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.mutex));
-        }
-        drm_modeset_acquire_init(ctx_ptr, flags);
-        let mut ret;
-        loop {
-            ret = drm_modeset_lock_all_ctx(dev, ctx_ptr);
-            if ret == 0 {
-                ret = body(ctx_ptr);
-            }
-            // modeset_lock_fail:
-            if ret == -EDEADLK {
-                ret = drm_modeset_backoff(ctx_ptr);
-                if ret == 0 {
-                    continue;
-                }
-            }
-            break;
-        }
-        drm_modeset_drop_locks(ctx_ptr);
-        drm_modeset_acquire_fini(ctx_ptr);
-        if !uses_atomic {
-            mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.mutex));
-        }
-        ret
-    }
-}
-
-/// Converts a u64 S31.32 fixed-point value to a signed Q(m).(n) value.
 // upstream: drm_color_mgmt.c drm_color_ctm_s31_32_to_qm_n()
 pub fn drm_color_ctm_s31_32_to_qm_n(user_input: u64, m: u32, n: u32) -> u64 {
     let mag = (user_input & !(1u64 << 63)) >> (32 - n);

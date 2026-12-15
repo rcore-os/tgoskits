@@ -72,7 +72,9 @@ use crate::{
     drm_fourcc_upstream::{drm_driver_legacy_fb_format, drm_format_info},
     drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
     drm_mode_object_types::DrmModeObject,
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
+    drm_mode_object_upstream::{
+        DRIVER_MODESET, drm_core_check_feature, drm_drv_uses_atomic_modeset,
+    },
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_modeset_lock_upstream::{
         drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff,
@@ -93,19 +95,6 @@ const CAP_SYS_ADMIN: i32 = 21;
 #[inline]
 const fn drm_framebuffer_has_handle_ref(idx: u32) -> u32 {
     1 << idx
-}
-
-// upstream: include/drm/drm_device.h drm_core_check_feature()
-#[inline]
-fn drm_core_check_feature(dev: *const DrmDevice, feature: u32) -> bool {
-    // SAFETY: `dev` is valid and live; read `driver_features`.
-    (unsafe { (*dev).driver_features }) & feature != 0
-}
-
-// upstream: include/drm/drm_drv.h drm_drv_uses_atomic_modeset()
-#[inline]
-fn drm_drv_uses_atomic_modeset(dev: *const DrmDevice) -> bool {
-    drm_core_check_feature(dev, DRIVER_ATOMIC)
 }
 
 // upstream: include/drm/drm_framebuffer.h drm_framebuffer_read_refcount()
@@ -224,7 +213,8 @@ pub unsafe extern "C" fn drm_mode_addfb(
     or_: *mut DrmModeFbCmd,
     file_priv: *mut DrmFile,
 ) -> i32 {
-    if !drm_core_check_feature(dev, DRIVER_MODESET) {
+    // SAFETY: The ioctl retains its device and driver during dispatch.
+    if !unsafe { drm_core_check_feature(dev, DRIVER_MODESET) } {
         return -EOPNOTSUPP;
     }
     // SAFETY: `or_` points to valid, mutable `DrmModeFbCmd` buffer passed from caller.
@@ -500,7 +490,8 @@ pub unsafe extern "C" fn drm_mode_addfb2(
     data: *mut c_void,
     file_priv: *mut DrmFile,
 ) -> i32 {
-    if !drm_core_check_feature(dev, DRIVER_MODESET) {
+    // SAFETY: The ioctl retains its device and driver during dispatch.
+    if !unsafe { drm_core_check_feature(dev, DRIVER_MODESET) } {
         return -EOPNOTSUPP;
     }
 
@@ -644,7 +635,8 @@ pub unsafe extern "C" fn drm_mode_rmfb(
     fb_id: u32,
     file_priv: *mut DrmFile,
 ) -> i32 {
-    if !drm_core_check_feature(dev, DRIVER_MODESET) {
+    // SAFETY: The ioctl retains its device and driver during dispatch.
+    if !unsafe { drm_core_check_feature(dev, DRIVER_MODESET) } {
         return -EOPNOTSUPP;
     }
 
@@ -723,7 +715,8 @@ pub unsafe extern "C" fn drm_mode_closefb_ioctl(
 ) -> i32 {
     let r = data as *mut DrmModeClosefb;
 
-    if !drm_core_check_feature(dev, DRIVER_MODESET) {
+    // SAFETY: The ioctl retains its device and driver during dispatch.
+    if !unsafe { drm_core_check_feature(dev, DRIVER_MODESET) } {
         return -EOPNOTSUPP;
     }
 
@@ -759,7 +752,8 @@ pub unsafe extern "C" fn drm_mode_getfb(
 ) -> i32 {
     let r = data as *mut DrmModeFbCmd;
 
-    if !drm_core_check_feature(dev, DRIVER_MODESET) {
+    // SAFETY: The ioctl retains its device and driver during dispatch.
+    if !unsafe { drm_core_check_feature(dev, DRIVER_MODESET) } {
         return -EOPNOTSUPP;
     }
 
@@ -831,7 +825,8 @@ pub unsafe extern "C" fn drm_mode_getfb2_ioctl(
     let r = data as *mut DrmModeFbCmd2;
     let mut ret: i32 = 0;
 
-    if !drm_core_check_feature(dev, DRIVER_MODESET) {
+    // SAFETY: The ioctl retains its device and driver during dispatch.
+    if !unsafe { drm_core_check_feature(dev, DRIVER_MODESET) } {
         return -EINVAL;
     }
 
@@ -968,7 +963,8 @@ pub unsafe extern "C" fn drm_mode_dirtyfb_ioctl(
 ) -> i32 {
     let r = data as *mut DrmModeFbDirtyCmd;
 
-    if !drm_core_check_feature(dev, DRIVER_MODESET) {
+    // SAFETY: The ioctl retains its device and driver during dispatch.
+    if !unsafe { drm_core_check_feature(dev, DRIVER_MODESET) } {
         return -EOPNOTSUPP;
     }
 
@@ -1611,7 +1607,8 @@ pub unsafe extern "C" fn drm_framebuffer_remove(fb: *mut DrmFramebuffer) {
 
     // SAFETY: Check if framebuffer refcount is greater than 1.
     if unsafe { drm_framebuffer_read_refcount(fb) } > 1 {
-        if drm_drv_uses_atomic_modeset(dev) {
+        // SAFETY: The framebuffer pins the device and its mode callbacks.
+        if unsafe { drm_drv_uses_atomic_modeset(dev) } {
             // SAFETY: Remove framebuffer via atomic modeset pipeline.
             let ret = unsafe { atomic_remove_fb(fb) };
             warn_on(ret != 0);

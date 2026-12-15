@@ -19,13 +19,13 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_helper_upstream::drm_atomic_helper_check_plane_state,
-    drm_color_mgmt_upstream::drm_drv_uses_atomic_modeset,
     drm_connector_types::{DrmConnector, DrmConnectorListIter},
     drm_connector_upstream::{
         drm_connector_list_iter_begin, drm_connector_list_iter_end, drm_connector_list_iter_next,
     },
     drm_crtc_types::{DrmCrtc, DrmCrtcState, DrmModeSet},
     drm_framebuffer_types::DrmFramebuffer,
+    drm_mode_object_upstream::drm_drv_uses_atomic_modeset,
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::{DrmPlane, DrmPlaneState},
     drm_rect_types::DrmRect,

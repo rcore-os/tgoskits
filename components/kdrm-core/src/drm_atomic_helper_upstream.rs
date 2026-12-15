@@ -24,7 +24,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_encoder_types::DrmEncoder,
     drm_framebuffer_types::DrmFramebuffer,
-    drm_mode_object_upstream::DRIVER_GEM,
+    drm_mode_object_upstream::{DRIVER_GEM, drm_core_check_feature},
     drm_modes_types::{DrmDisplayMode, DrmModeStatus},
     drm_modeset_helper_vtables_types::{
         DrmConnectorHelperFuncs, DrmCrtcHelperFuncs, DrmEncoderHelperFuncs,
@@ -65,23 +65,6 @@ pub const DRM_PLANE_COMMIT_NO_DISABLE_AFTER_MODESET: u32 = 1 << 1;
 pub const DRM_MODE_DPMS_ON: i32 = 0;
 pub const DRM_MODE_DPMS_OFF: i32 = 3;
 pub const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
-
-/// # Safety
-/// If non-null, `dev` must point to an initialized, readable `DrmDevice` whose `driver`
-/// field (if non-null) points to a valid `DrmDriver` structure.
-#[inline]
-unsafe fn drm_core_check_feature(dev: *const DrmDevice, feature: u32) -> bool {
-    // SAFETY: `dev` if non-null points to an initialized `DrmDevice`. Reading `(*dev).driver`
-    // loads an immutable pointer to static `DrmDriver` metadata, and accessing `driver_features`
-    // is a single aligned read of `u32`.
-    // point to valid, aligned, readable memory for `DrmDevice` and `DrmDriver`.
-    unsafe {
-        if dev.is_null() || (*dev).driver.is_null() {
-            return false;
-        }
-        ((*(*dev).driver).driver_features & feature) != 0
-    }
-}
 
 /// # Safety
 /// `r1` and `r2` must point to valid, initialized, properly aligned, readable `DrmRect` structures.

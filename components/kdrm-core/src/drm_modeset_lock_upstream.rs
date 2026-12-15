@@ -31,6 +31,7 @@ use crate::{
     drm_atomic_types::DrmPrivateObj,
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
+    drm_mode_object_upstream::drm_drv_uses_atomic_modeset,
     drm_modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
     drm_plane_types::DrmPlane,
 };
@@ -52,6 +53,53 @@ fn drm_stack_depot_print(_stack_depot: u32) {}
 #[inline]
 fn drm_stack_depot_init() {}
 
+/// `DRM_MODESET_LOCK_ALL_BEGIN()` / `DRM_MODESET_LOCK_ALL_END()` (drm_modeset_lock.h).
+/// The C macros bracket a `goto`-based retry loop; `body` runs the code between
+/// BEGIN and END and returns the value of `ret` it would leave behind.
+// upstream: include/drm/drm_modeset_lock.h DRM_MODESET_LOCK_ALL_BEGIN/END
+/// # Safety
+/// `dev` must point to an initialized `DrmDevice` configured for modesetting.
+pub(crate) unsafe fn with_modeset_lock_all(
+    dev: *mut DrmDevice,
+    flags: u32,
+    mut body: impl FnMut(*mut DrmModesetAcquireCtx) -> i32,
+) -> i32 {
+    // SAFETY: Stack-allocated `ctx` is initialized via `drm_modeset_acquire_init`. `dev` is valid
+    // and live. Modeset locks are acquired and safely dropped/cleaned up via `drm_modeset_drop_locks`
+    // and `drm_modeset_acquire_fini` before returning, matching the DRM locking unwind protocol.
+    unsafe {
+        let mut ctx: DrmModesetAcquireCtx = core::mem::zeroed();
+        let ctx_ptr: *mut DrmModesetAcquireCtx = &mut ctx;
+        let uses_atomic = drm_drv_uses_atomic_modeset(dev);
+        if !uses_atomic {
+            mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.mutex));
+        }
+        drm_modeset_acquire_init(ctx_ptr, flags);
+        let mut ret;
+        loop {
+            ret = drm_modeset_lock_all_ctx(dev, ctx_ptr);
+            if ret == 0 {
+                ret = body(ctx_ptr);
+            }
+            // modeset_lock_fail:
+            if ret == -EDEADLK {
+                ret = drm_modeset_backoff(ctx_ptr);
+                if ret == 0 {
+                    continue;
+                }
+            }
+            break;
+        }
+        drm_modeset_drop_locks(ctx_ptr);
+        drm_modeset_acquire_fini(ctx_ptr);
+        if !uses_atomic {
+            mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.mutex));
+        }
+        ret
+    }
+}
+
+/// Converts a u64 S31.32 fixed-point value to a signed Q(m).(n) value.
 // upstream: drm_modeset_lock.c drm_modeset_lock_all()
 #[unsafe(no_mangle)]
 /// # Safety

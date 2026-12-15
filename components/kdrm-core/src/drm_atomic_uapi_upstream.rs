@@ -1823,7 +1823,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
     }
 
     // SAFETY: `dev` was verified non-null above and points to live `DrmDevice`.
-    if unsafe { !crate::drm_color_mgmt_upstream::drm_core_check_feature(dev, DRIVER_ATOMIC) } {
+    if unsafe { !crate::drm_mode_object_upstream::drm_core_check_feature(dev, DRIVER_ATOMIC) } {
         return -EOPNOTSUPP;
     }
 

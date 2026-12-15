@@ -58,12 +58,14 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_color_mgmt_upstream::{drm_core_check_feature, drm_drv_uses_atomic_modeset},
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_framebuffer_types::DrmFramebuffer,
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET},
+    drm_mode_object_upstream::{
+        DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET, drm_core_check_feature,
+        drm_drv_uses_atomic_modeset,
+    },
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::{
         DRM_PLANE_TYPE_CURSOR, DRM_PLANE_TYPE_OVERLAY, DRM_SCALING_FILTER_DEFAULT,
@@ -1384,7 +1386,7 @@ unsafe fn setplane_internal(
     // SAFETY: `plane` is a valid pointer with valid `dev`. `with_modeset_lock_all` acquires the
     // necessary modeset locks on `dev` before calling the atomic or legacy plane update helpers.
     unsafe {
-        crate::drm_color_mgmt_upstream::with_modeset_lock_all(
+        crate::drm_modeset_lock_upstream::with_modeset_lock_all(
             (*plane).dev,
             1, // INTERRUPTIBLE
             |ctx| {

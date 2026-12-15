@@ -29,7 +29,9 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_drv_upstream::{drm_dev_get, drm_dev_put},
     drm_encoder_types::DrmEncoder,
-    drm_mode_object_upstream::DRIVER_ATOMIC,
+    drm_mode_object_upstream::{
+        DRIVER_ATOMIC, drm_core_check_feature, drm_drv_uses_atomic_modeset,
+    },
     drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock},
     drm_plane_types::{DrmPlane, DrmPlaneState},
     drm_print_types::DrmPrinter,
@@ -431,44 +433,6 @@ pub unsafe fn drm_atomic_get_new_connector_state(
 #[inline]
 fn drm_rotation_90_or_270(rotation: u32) -> bool {
     (rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) != 0
-}
-
-/// Checks whether the device's driver specifies a feature flag.
-///
-/// # Safety
-///
-/// If non-null, `dev` must point to an initialized `DrmDevice`. If `(*dev).driver` is non-null,
-/// it must point to an initialized `DrmDriver` readable for the duration of this call.
-#[inline]
-unsafe fn drm_core_check_feature(dev: *const DrmDevice, feature: u32) -> bool {
-    if dev.is_null() {
-        return false;
-    }
-    let drv = unsafe {
-        // SAFETY: `dev` was verified non-null above, pointing to an initialized `DrmDevice`.
-        (*dev).driver
-    };
-    if drv.is_null() {
-        return false;
-    }
-    (unsafe {
-        // SAFETY: `drv` was verified non-null above, pointing to an initialized `DrmDriver`.
-        (*drv).driver_features & feature
-    }) != 0
-}
-
-/// Checks whether the device driver uses atomic modesetting.
-///
-/// # Safety
-///
-/// If non-null, `dev` must point to an initialized `DrmDevice`.
-#[inline]
-unsafe fn drm_drv_uses_atomic_modeset(dev: *const DrmDevice) -> bool {
-    unsafe {
-        // SAFETY: `dev` is passed to `drm_core_check_feature` which safely handles null checks
-        // and reads feature bits per caller preconditions.
-        drm_core_check_feature(dev, DRIVER_ATOMIC)
-    }
 }
 
 // upstream: drivers/gpu/drm/drm_atomic.c __drm_crtc_commit_free()

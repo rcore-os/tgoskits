@@ -34,13 +34,14 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_color_mgmt_upstream::drm_drv_uses_atomic_modeset,
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
     drm_file_types::{DrmFile, DrmPendingEvent},
     drm_file_upstream::{drm_event_reserve_init_locked, drm_send_event_timestamp_locked},
     drm_lease_upstream::drm_lease_held,
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
+    drm_mode_object_upstream::{
+        DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature, drm_drv_uses_atomic_modeset,
+    },
     drm_modes_types::DrmDisplayMode,
     drm_modes_upstream::drm_mode_copy,
     drm_modeset_lock_upstream::{drm_modeset_lock, drm_modeset_unlock},
@@ -111,17 +112,6 @@ pub(crate) fn drm_vblank_passed(seq: u64, ref_: u64) -> bool {
 unsafe fn drm_crtc_index(crtc: *const DrmCrtc) -> u32 {
     // SAFETY: `crtc` is valid and readable per caller preconditions; reading `index` does not alias mutably.
     unsafe { (*crtc).index }
-}
-
-/// `drm_core_check_feature()` (include/drm/drm_drv.h).
-#[inline]
-/// # Safety
-///
-/// `dev` must be a valid, live pointer to `DrmDevice` whose `driver` points to an initialized `DrmDriver`.
-unsafe fn drm_core_check_feature(dev: *mut DrmDevice, feature: u32) -> bool {
-    // SAFETY: `dev` and its `driver` vtable pointer are valid and live per caller preconditions;
-    // reading `driver_features` is safe and non-mutating.
-    unsafe { ((*(*dev).driver).driver_features & feature) != 0 }
 }
 
 /// `drm_vblank_crtc()` (static, drm_vblank.c).

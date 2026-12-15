@@ -55,18 +55,18 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_color_mgmt_upstream::{
-        drm_core_check_feature, drm_drv_uses_atomic_modeset, with_modeset_lock_all,
-    },
     drm_connector_types::DrmConnector,
     drm_crtc_types::{DrmCrtc, DrmCrtcFuncs, DrmCrtcState, DrmModeSet},
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_framebuffer_types::DrmFramebuffer,
     drm_mode_object_types::DrmModeObject,
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
+    drm_mode_object_upstream::{
+        DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature, drm_drv_uses_atomic_modeset,
+    },
     drm_modes_types::DrmDisplayMode,
     drm_modeset_lock_types::DrmModesetAcquireCtx,
+    drm_modeset_lock_upstream::with_modeset_lock_all,
     drm_plane_types::DrmPlane,
     drm_property_types::DrmProperty,
     uapi_drm_consts::{

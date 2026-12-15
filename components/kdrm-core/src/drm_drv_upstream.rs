@@ -25,6 +25,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_drv_types::DrmDriver,
     drm_file_types::{DrmFile, DrmMinor},
+    drm_mode_object_upstream::{DRIVER_GEM, DRIVER_MODESET, drm_core_check_feature},
 };
 
 pub const DRM_MINOR_PRIMARY: c_int = 0;
@@ -277,7 +278,7 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
             return error;
         }
         (*dev).offsets = Some(alloc::boxed::Box::default());
-        if ((*dev).driver_features & (1 << 0)) != 0 {
+        if drm_core_check_feature(dev, DRIVER_GEM) {
             crate::drm_gem_upstream::drm_gem_init(dev);
         }
 
@@ -492,7 +493,7 @@ pub unsafe extern "C" fn drm_dev_register(dev: *mut DrmDevice, flags: c_ulong) -
             // until both the driver and all modeset objects are ready.
             (*dev).registered = true;
             let mut result = (*driver).load.map_or(0, |load| load(dev, flags));
-            if result == 0 && ((*dev).driver_features & (1 << 1)) != 0 {
+            if result == 0 && drm_core_check_feature(dev, DRIVER_MODESET) {
                 result = crate::drm_mode_config_upstream::drm_modeset_register_all(dev);
                 if result != 0
                     && let Some(unload) = (*driver).unload
@@ -533,7 +534,7 @@ pub unsafe extern "C" fn drm_dev_unregister(dev: *mut DrmDevice) {
         set_visible(dev, false);
         (*dev).registered = false;
 
-        if ((*dev).driver_features & (1 << 1)) != 0 {
+        if drm_core_check_feature(dev, DRIVER_MODESET) {
             crate::drm_mode_config_upstream::drm_modeset_unregister_all(dev);
         }
 

@@ -100,28 +100,40 @@ macro_rules! WARN_ON_C {
     };
 }
 
-/// `to_drm_device()`-style helper: `drm_core_check_feature()` from drm_drv.h.
-// upstream: include/drm/drm_drv.h drm_core_check_feature()
-/// # Safety
+/// Device configuration may disable features advertised by the driver.
 ///
-/// `dev` must point to an active, valid `DrmDevice` with an initialized `driver`.
+/// # Safety
+/// Non-null device and driver pointers must be live and initialized.
+pub(crate) unsafe fn device_features(dev: *const DrmDevice) -> u32 {
+    // SAFETY: The caller retains the device. Only immutable capability
+    // fields are accessed, and an absent driver advertises no features.
+    unsafe {
+        if dev.is_null() || (*dev).driver.is_null() {
+            return 0;
+        }
+        (*(*dev).driver).driver_features & (*dev).driver_features
+    }
+}
+
+/// # Safety
+/// Non-null device and driver pointers must be live and initialized.
 pub(crate) unsafe fn drm_core_check_feature(dev: *const DrmDevice, feature: u32) -> bool {
-    // SAFETY: `dev` is live with an initialized `driver` per the function's safety contract.
-    let supported = unsafe { (*(*dev).driver).driver_features & (*dev).driver_features };
+    // SAFETY: The device and its immutable driver table are retained by the caller.
+    let supported = unsafe { device_features(dev) };
     feature != 0 && (supported & feature) == feature
 }
 
-/// `drm_drv_uses_atomic_modeset()` from drm_drv.h.
-// upstream: include/drm/drm_drv.h drm_drv_uses_atomic_modeset()
-/// # Safety
+/// A driver can use atomic commits internally without exposing the atomic ioctl.
 ///
-/// `dev` must point to an active, valid `DrmDevice`.
-pub(crate) unsafe fn drm_drv_uses_atomic_modeset(dev: *mut DrmDevice) -> bool {
-    // SAFETY: `dev` is live per the function's safety contract; `mode_config.funcs` is checked non-null before it is dereferenced.
+/// # Safety
+/// Non-null pointers must identify a live device and its driver and mode tables.
+pub(crate) unsafe fn drm_drv_uses_atomic_modeset(dev: *const DrmDevice) -> bool {
+    // SAFETY: The device and callback table remain live during this check.
     unsafe {
-        drm_core_check_feature(dev, DRIVER_ATOMIC)
-            || (!(*dev).mode_config.funcs.is_null()
-                && (*(*dev).mode_config.funcs).atomic_commit.is_some())
+        !dev.is_null()
+            && (drm_core_check_feature(dev, DRIVER_ATOMIC)
+                || (!(*dev).mode_config.funcs.is_null()
+                    && (*(*dev).mode_config.funcs).atomic_commit.is_some()))
     }
 }
 

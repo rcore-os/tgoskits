@@ -27,7 +27,7 @@ use crate::{
     drm_drv_upstream::{drm_minor_acquire, drm_minor_release},
     drm_file_types::{DrmFile, DrmMinor, DrmPendingEvent},
     drm_framebuffer_upstream::drm_fb_release,
-    drm_mode_object_upstream::DRIVER_MODESET,
+    drm_mode_object_upstream::{DRIVER_MODESET, drm_core_check_feature},
     uapi_drm_types::DrmEvent,
 };
 
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn drm_dev_needs_global_mutex(dev: *mut DrmDevice) -> bool
         return false;
     }
     // SAFETY: dev and dev.driver are non-null and point to valid driver memory.
-    unsafe { ((*(*dev).driver).driver_features & DRIVER_LEGACY) != 0 }
+    unsafe { drm_core_check_feature(dev, DRIVER_LEGACY) }
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_file_alloc()
@@ -157,7 +157,7 @@ pub unsafe extern "C" fn drm_file_free(file_priv: *mut DrmFile) {
 
         drm_events_release(file_priv);
 
-        if ((*dev).driver_features & DRIVER_MODESET) != 0 {
+        if drm_core_check_feature(dev, DRIVER_MODESET) {
             drm_fb_release(file_priv);
             (*file_priv).blobs.clear();
         }
@@ -230,7 +230,7 @@ impl OpenFile {
     /// The device feature set is fixed before publication.
     pub fn driver_features(&self) -> u32 {
         // SAFETY: The open client retains its minor and the parent device.
-        unsafe { (*(*(*self.as_ptr()).minor).dev).driver_features }
+        unsafe { crate::drm_mode_object_upstream::device_features((*(*self.as_ptr()).minor).dev) }
     }
 
     /// Borrow the client for a synchronous DRM operation.
