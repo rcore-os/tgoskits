@@ -266,11 +266,11 @@ impl PagePlan {
         // residue must report "no candidate" instead of wrapping around.
         let candidate = match preference {
             PlacementPreference::LowestPhysical => {
-                let step = (residue + modulus - min_pfn % modulus) % modulus;
+                let step = residue_frame(residue, min_pfn, modulus);
                 min_pfn.checked_add(step)
             }
             PlacementPreference::HighestPhysical => {
-                let step = (max_pfn % modulus + modulus - residue) % modulus;
+                let step = residue_frame(max_pfn, residue, modulus);
                 max_pfn.checked_sub(step)
             }
         }?;
@@ -423,10 +423,9 @@ impl SectionPlan {
             return None;
         }
 
-        let mut modulus = 1usize;
+        // A free block already starts on its own order's grid.
+        let mut modulus = plan.block_pages;
         let mut residue = 0usize;
-        // A free block of the requested order always starts on its own size.
-        fold_congruence(&mut modulus, &mut residue, plan.block_pages, 0)?;
         // The physical start has to land on the requested grid at the requested
         // whole-page remainder, so the section contributes the page frame whose
         // own physical start is that remainder past a multiple of the alignment.
@@ -491,12 +490,12 @@ fn fold_congruence(
     add_residue: usize,
 ) -> Option<()> {
     if add_modulus > *modulus {
-        if add_residue % *modulus != *residue {
+        if add_residue & (*modulus - 1) != *residue {
             return None;
         }
         *modulus = add_modulus;
         *residue = add_residue;
-    } else if *residue % add_modulus != add_residue {
+    } else if *residue & (add_modulus - 1) != add_residue {
         return None;
     }
     Some(())

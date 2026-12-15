@@ -686,6 +686,7 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
     ///   transfer is longer than the period or the allocated block.
     /// - [`AllocError::NoMemory`] when no free block satisfies the request,
     ///   including requests whose range and alignments cannot overlap.
+    #[inline]
     pub fn alloc_block(
         &mut self,
         order: usize,
@@ -738,6 +739,7 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
     }
 
     /// Serve `plan` from one section, splitting a larger free block if needed.
+    #[inline]
     fn alloc_from_section(
         section: &mut BuddySection,
         plan: &PagePlan,
