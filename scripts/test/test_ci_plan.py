@@ -440,6 +440,41 @@ command = "cargo xtask clippy --all"
                     commands,
                 )
 
+    def test_linux_kexec_paths_resolve_to_registered_check(self) -> None:
+        catalog = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        for path, expected_ids in (
+            (
+                "test-suit/starryos/qemu/linux-kexec/ci.sh",
+                {"test-starry-riscv64-linux-kexec"},
+            ),
+            (
+                "test-suit/starryos/qemu/linux-kexec/linux-riscv64.config",
+                {"test-starry-riscv64-linux-kexec"},
+            ),
+        ):
+            with self.subTest(path=path):
+                selections = ci_plan.resolve_suite_selections(
+                    ci_plan.WORKSPACE_ROOT, catalog, [path]
+                )
+                if path.endswith("ci.sh"):
+                    self.assertIn(
+                        "test-starry-riscv64-linux-kexec",
+                        {selection.template_id for selection in selections},
+                    )
+                else:
+                    self.assertEqual(
+                        {selection.template_id for selection in selections},
+                        expected_ids,
+                    )
+                riscv = [
+                    selection
+                    for selection in selections
+                    if selection.template_id
+                    == "test-starry-riscv64-linux-kexec"
+                ]
+                self.assertEqual(len(riscv), 1)
+                self.assertIn("linux-kexec/ci.sh", riscv[0].command)
+
     def test_benchmark_suite_path_resolves_to_registered_axvisor_check(self) -> None:
         path = (
             "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/"

@@ -630,6 +630,83 @@ class ExternalSuitePathTests(unittest.TestCase):
                 ["check-aarch64"],
             )
 
+    def test_external_parent_cannot_shadow_an_ordinary_runtime_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checks, _suite = self.workspace(root)
+            wrapper = root / "test-suit/starryos/qemu/standard"
+            wrapper.mkdir(parents=True)
+            (wrapper / "build-aarch64-unknown-none-softfloat.toml").write_text(
+                'target = "aarch64-unknown-none-softfloat"\n', encoding="utf-8"
+            )
+            case = wrapper / "openrc/qemu-aarch64.toml"
+            case.parent.mkdir()
+            case.write_text("args = []\n", encoding="utf-8")
+            runtime_check = {
+                "id": "check-runtime-aarch64",
+                "name": "Runtime aarch64",
+                "command": "cargo xtask starry test qemu --arch aarch64",
+                "suite": [{"kind": "starry-qemu", "arch": "aarch64"}],
+            }
+            catalog = [runtime_check, *checks]
+            ci_suite.validate_suite_catalog(root, catalog)
+            ordinary_path = case.relative_to(root).as_posix()
+            rows = ci_suite.resolve_suite_selections(root, catalog, [ordinary_path])
+            self.assertEqual(
+                [row.template_id for row in rows], ["check-runtime-aarch64"]
+            )
+
+            shadow = {
+                "id": "check-kexec-shadow",
+                "name": "Kexec shadow",
+                "command": "run kexec",
+                "suite": [
+                    {
+                        "kind": "starry-qemu",
+                        "arch": "riscv64",
+                        "paths": ["test-suit/starryos/qemu"],
+                    }
+                ],
+            }
+            with self.assertRaises(ci_suite.SuiteRouteError) as caught:
+                ci_suite.validate_suite_catalog(root, [runtime_check, shadow])
+            message = str(caught.exception)
+            self.assertIn("check-kexec-shadow", message)
+            self.assertIn("test-suit/starryos/qemu", message)
+
+    def test_external_suite_paths_reject_outside_roots_and_manual_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "components/demo").mkdir(parents=True)
+            (root / "test-suit/starryos/nixos").mkdir(parents=True)
+            for name, value, expected in (
+                ("outside", "components/demo", "outside CI test suite roots"),
+                (
+                    "manual",
+                    "test-suit/starryos/nixos",
+                    "manually excluded suite directory",
+                ),
+            ):
+                with self.subTest(path=value):
+                    check = {
+                        "id": f"check-{name}",
+                        "name": f"Check {name}",
+                        "command": "true",
+                        "suite": [
+                            {
+                                "kind": "starry-qemu",
+                                "arch": "aarch64",
+                                "paths": [value],
+                            }
+                        ],
+                    }
+                    with self.assertRaises(ci_suite.SuiteRouteError) as caught:
+                        ci_suite.validate_suite_catalog(root, [check])
+                    message = str(caught.exception)
+                    self.assertIn(f"check-{name}", message)
+                    self.assertIn(value, message)
+                    self.assertIn(expected, message)
+
     def test_external_suite_paths_reject_invalid_missing_and_overlapping_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

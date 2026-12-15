@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ci_impact import ARCH_TARGETS
+from ci_impact import ARCH_TARGETS, test_suite_os
 
 KTEST_QEMU_KIND = "ktest-qemu"
 KTEST_BOARD_KIND = "ktest-board"
@@ -48,6 +48,8 @@ SUITE_ROOTS = {
     "starry": Path("test-suit/starryos"),
     "axvisor": Path("test-suit/axvisor"),
 }
+# The Starry NixOS flake has its own manual runner.
+MANUAL_SUITE_ROOTS = (SUITE_ROOTS["starry"] / "nixos",)
 AXVISOR_APP_SUITE_ROOT = Path("apps/axvisor")
 EXTRA_SUITE_ROOTS = {
     # AxVisor nightly cases were migrated out of `test-suit/axvisor` into
@@ -200,8 +202,7 @@ def resolve_suite_selections(
 
     for rendered_path in sorted(set(changed_paths)):
         path = Path(rendered_path)
-        # The Starry NixOS flake has its own manual runner.
-        if _is_prefix(path, SUITE_ROOTS["starry"] / "nixos"):
+        if _is_manual_suite_path(path):
             continue
         path_selections = _external_suite_selections(registrations, path)
         if not path_selections:
@@ -301,6 +302,82 @@ def _validate_external_suite_registration(
             raise SuiteRouteError(
                 f"check '{check['id']}' registers missing suite path `{value}`"
             )
+        if test_suite_os(path) is None:
+            raise SuiteRouteError(
+                f"check '{check['id']}' suite path `{value}` is outside CI test suite roots"
+            )
+        if _is_manual_suite_path(path):
+            raise SuiteRouteError(
+                f"check '{check['id']}' suite path `{value}` is a manually excluded suite directory"
+            )
+
+
+def _is_manual_suite_path(path: Path) -> bool:
+    return any(_is_prefix(path, root) for root in MANUAL_SUITE_ROOTS)
+
+
+def _ordinary_suite_paths(
+    workspace_root: Path,
+    registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    runtime_cases: Sequence[_RuntimeCase],
+) -> list[Path]:
+    """Paths whose changes already route through ordinary suite discovery."""
+    owned: list[Path] = []
+
+    def add(path: Path) -> None:
+        try:
+            owned.append(path.relative_to(workspace_root))
+        except ValueError:
+            pass
+
+    for runtime_case in runtime_cases:
+        for path in (
+            runtime_case.case_dir,
+            runtime_case.wrapper_dir,
+            runtime_case.runtime_config,
+            runtime_case.build_config,
+        ):
+            add(path)
+    for group, marker in (
+        ("cpu", "normal/suite.toml"),
+        ("drivers", "suite.toml"),
+    ):
+        relative = SUITE_ROOTS["arceos"] / group
+        if (workspace_root / relative / marker).is_file():
+            owned.append(relative)
+    for suite_manifest in sorted(
+        (workspace_root / SUITE_ROOTS["arceos"]).glob("board-*/suite.toml")
+    ):
+        owned.append(suite_manifest.parent.relative_to(workspace_root))
+    starry_common = SUITE_ROOTS["starry"] / "common"
+    if (workspace_root / starry_common).is_dir():
+        owned.append(starry_common)
+    for _check, registration in registrations:
+        if registration["kind"] in STARRY_APP_SUITE_KINDS:
+            for case in registration.get("cases", ()):
+                owned.append(STARRY_APP_SUITE_ROOT / case)
+        if registration["kind"] in KTEST_SUITE_KINDS:
+            for config in _ktest_declared_paths(registration):
+                if config.is_absolute() or ".." in config.parts:
+                    continue
+                owned.append(config)
+                owned.append(config.parent)
+    return owned
+
+
+def _validate_external_suite_paths_do_not_shadow(
+    check: dict[str, Any],
+    registration: dict[str, Any],
+    ordinary_paths: Sequence[Path],
+) -> None:
+    for value in registration["paths"]:
+        path = Path(value)
+        for owned in ordinary_paths:
+            if _is_prefix(path, owned) or _is_prefix(owned, path):
+                raise SuiteRouteError(
+                    f"check '{check['id']}' suite path `{value}` overlaps "
+                    f"ordinary suite path `{owned.as_posix()}`"
+                )
 
 
 def validate_suite_catalog(
@@ -312,16 +389,31 @@ def validate_suite_catalog(
         if "paths" in registration:
             _validate_external_suite_registration(workspace_root, check, registration)
     _validate_starry_app_registrations(workspace_root, registrations)
+    arceos_runtime_cases = _discover_runtime_cases(
+        workspace_root / SUITE_ROOTS["arceos"], "arceos"
+    )
     discovered = {
-        "arceos": [case for case in _discover_runtime_cases(workspace_root / SUITE_ROOTS["arceos"], "arceos") if case.kind == "arceos-board"],
+        "arceos": [case for case in arceos_runtime_cases if case.kind == "arceos-board"],
         "starry": _discover_runtime_cases(
             workspace_root / SUITE_ROOTS["starry"],
             "starry",
         ),
         "axvisor": _discover_os_runtime_cases(workspace_root, "axvisor"),
     }
+    ordinary_paths = _ordinary_suite_paths(
+        workspace_root,
+        registrations,
+        [
+            *arceos_runtime_cases,
+            *discovered["starry"],
+            *discovered["axvisor"],
+        ],
+    )
     for check, registration in registrations:
         if "paths" in registration:
+            _validate_external_suite_paths_do_not_shadow(
+                check, registration, ordinary_paths
+            )
             continue
         kind = registration["kind"]
         if kind in STARRY_APP_SUITE_KINDS:

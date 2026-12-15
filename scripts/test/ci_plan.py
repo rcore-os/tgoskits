@@ -15,7 +15,13 @@ if sys.version_info < (3, 11):
     raise SystemExit("ci_plan.py requires Python 3.11 or newer")
 
 import tomllib
-from ci_impact import ARCH_TARGETS, CiImpact, analyze_pull_request, render_summary
+from ci_impact import (
+    ARCH_TARGETS,
+    CiImpact,
+    analyze_pull_request,
+    render_summary,
+    test_suite_os,
+)
 from ci_runner_profiles import (
     GLOBAL_DEFAULT_RUNNER,
     RunnerProfileError,
@@ -785,7 +791,7 @@ def _plan_suite_rows(
     suite_paths = tuple(
         path
         for path in impact.test_suite_paths
-        if _suite_path_os(path) not in impact.affected_oses
+        if test_suite_os(Path(path)) not in impact.affected_oses
     )
     if not suite_paths:
         return []
@@ -947,22 +953,6 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
         impact_targets.intersection(impact.targets)
         or impact_packages.intersection(impact.affected_packages)
     )
-
-
-def _suite_path_os(path: str) -> str | None:
-    normalized = Path(path)
-    prefixes = {
-        Path("test-suit/arceos"): "arceos",
-        Path("test-suit/starryos"): "starry",
-        Path("test-suit/axvisor"): "axvisor",
-        Path("apps/axvisor"): "axvisor",
-        Path("benchmarks/axvisor"): "axvisor",
-        Path("benchmarks/starry"): "starry",
-    }
-    for prefix, os_name in prefixes.items():
-        if normalized == prefix or prefix in normalized.parents:
-            return os_name
-    return None
 
 
 def _incremental_command_override(
