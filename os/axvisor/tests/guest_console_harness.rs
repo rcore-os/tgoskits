@@ -12,7 +12,11 @@ pub(crate) mod host {
 }
 
 pub(crate) fn drain_output() {
-    while mux::service_serial_output(|_| Ok(())).expect("service virtual serial output") {}
+    let mut worker = mux::SerialOutputWorker::default();
+    while worker
+        .service(|_| Ok(()))
+        .expect("service virtual serial output")
+    {}
 }
 
 #[path = "../src/guest_console/mux/mod.rs"]

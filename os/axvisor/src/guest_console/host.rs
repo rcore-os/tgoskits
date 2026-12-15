@@ -191,6 +191,7 @@ pub(super) fn notify_serial_worker() {
 
 fn run_host_output_worker(output: TaskConsoleOutput) {
     let mut terminal = TerminalNewlineNormalizer::new();
+    let mut serial = super::mux::SerialOutputWorker::default();
     loop {
         if let Err(error) = HOST_OUTPUT.ready.wait() {
             HOST_OUTPUT.failed.store(true, Ordering::Release);
@@ -205,7 +206,7 @@ fn run_host_output_worker(output: TaskConsoleOutput) {
         loop {
             let batch = HOST_OUTPUT.take_batch();
             let work = write_host_output_batch(&output, &mut terminal, &batch).and_then(|()| {
-                super::mux::service_serial_output(|bytes| {
+                serial.service(|bytes| {
                     terminal.write(bytes, |bytes| output.write_all(bytes).map(|_| ()))
                 })
             });

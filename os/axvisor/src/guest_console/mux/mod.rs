@@ -167,8 +167,11 @@ impl Default for GuestSerialTransport {
 
 impl GuestSerialTransport {
     fn notify(&self) {
-        self.pending.store(true, Ordering::Release);
-        notify_serial_worker();
+        // The worker clears pending before polling. A producer racing with
+        // the poll therefore either joins that batch or rings the next one.
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            notify_serial_worker();
+        }
     }
 
     fn has_output(&self) -> bool {
@@ -669,37 +672,32 @@ impl ConsoleCore {
         Some(state.output.format(vm_id, multiple_running, bytes))
     }
 
-    /// Formats only the bytes admitted by this guest's stream. Producer tasks
-    /// never enter this lock or invoke the output formatter.
+    /// Replay storage is a bounded history, not a live output consumer.
+    /// Its overwrite accounting must never block another sink or the UART.
     fn format_output(
         &self,
         vm_id: VMId,
         generation: BackendGeneration,
         bytes: &[u8],
         output: &mut Vec<u8>,
-    ) -> usize {
+    ) -> bool {
         let _output_guard = self.lock_output();
         let mut state = self.lock_state();
-        let Some(guest) = state.guests.get(&vm_id) else {
-            return 0;
-        };
-        if guest.backend_identity != Some(generation) {
-            return 0;
+        if state
+            .guests
+            .get(&vm_id)
+            .and_then(|guest| guest.backend_identity)
+            != Some(generation)
+        {
+            return false;
         }
         let multiple_running = state.running.len() > 1;
         state.output.register_guest(vm_id);
-        let accepted = state.output.accepted_prefix(vm_id, bytes);
-        if accepted != 0 {
-            state.output.format_registered_into(
-                vm_id,
-                multiple_running,
-                &bytes[..accepted],
-                &mut |bytes| {
-                    output.extend_from_slice(bytes);
-                },
-            );
-        }
-        accepted
+        state
+            .output
+            .format_registered_into(vm_id, multiple_running, bytes, &mut |chunk| {
+                output.extend_from_slice(chunk)
+            })
     }
 
     #[cfg(any(feature = "web", test, axtest))]
@@ -761,56 +759,64 @@ impl SerialBackend for GuestSerialBackend {
     }
 }
 
-/// Drains at most one batch from each UART per worker sweep.
-pub(super) fn service_serial_output(
-    mut emit: impl FnMut(&[u8]) -> RuntimeResult,
-) -> RuntimeResult<bool> {
-    let core = &GUEST_CONSOLE_MUX.core;
-    let streams: Vec<_> = core
-        .lock_state()
-        .guests
-        .iter()
-        .filter_map(|(&id, guest)| Some((id, guest.backend_identity?, guest.transport.clone())))
-        .collect();
-    let mut progress = false;
-    let mut bytes = [0u8; SERIAL_BATCH];
-    let mut formatted = Vec::new();
-    for (vm_id, generation, transport) in streams {
-        if transport.pending.swap(false, Ordering::AcqRel)
-            && let Some(poller) = transport.poller.get().and_then(Weak::upgrade)
-            && let Err(error) = poller.poll(0)
-        {
-            warn!("failed to service virtual serial device for VM[{vm_id}]: {error}");
-        }
-        let count = {
-            let queues = transport.queues.lock_irqsave();
-            let count = queues.tx.len().min(bytes.len());
-            for (byte, queued) in bytes[..count].iter_mut().zip(&queues.tx) {
-                *byte = *queued;
+/// Scratch storage stays with the sole output worker. A sweep owns the
+/// transport references only until it finishes, including on write error.
+#[derive(Default)]
+pub(super) struct SerialOutputWorker {
+    streams: Vec<(VMId, BackendGeneration, Arc<GuestSerialTransport>)>,
+    formatted: Vec<u8>,
+}
+
+impl SerialOutputWorker {
+    /// Drains at most one batch from each UART per worker sweep.
+    pub(super) fn service(
+        &mut self,
+        mut emit: impl FnMut(&[u8]) -> RuntimeResult,
+    ) -> RuntimeResult<bool> {
+        let core = &GUEST_CONSOLE_MUX.core;
+        self.streams
+            .extend(core.lock_state().guests.iter().filter_map(|(&id, guest)| {
+                Some((id, guest.backend_identity?, guest.transport.clone()))
+            }));
+        let mut progress = false;
+        let mut bytes = [0u8; SERIAL_BATCH];
+        let formatted = &mut self.formatted;
+        for (vm_id, generation, transport) in self.streams.drain(..) {
+            if transport.pending.swap(false, Ordering::AcqRel)
+                && let Some(poller) = transport.poller.get().and_then(Weak::upgrade)
+                && let Err(error) = poller.poll(0)
+            {
+                warn!("failed to service virtual serial device for VM[{vm_id}]: {error}");
             }
-            count
-        };
-        if count == 0 {
-            continue;
+            let count = {
+                let queues = transport.queues.lock_irqsave();
+                let count = queues.tx.len().min(bytes.len());
+                for (byte, queued) in bytes[..count].iter_mut().zip(&queues.tx) {
+                    *byte = *queued;
+                }
+                count
+            };
+            if count == 0 {
+                continue;
+            }
+            formatted.clear();
+            if !core.format_output(vm_id, generation, &bytes[..count], formatted) {
+                continue;
+            }
+            #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+            {
+                use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+                record(Event::UartBatch, vm_id as u64, count as u64);
+            }
+            emit(formatted)?;
+            #[cfg(any(feature = "web", all(test, axtest)))]
+            crate::control::network_console::submit_guest_output(vm_id, &bytes[..count]);
+            transport.queues.lock_irqsave().tx.drain(..count);
+            transport.pending.store(true, Ordering::Release);
+            progress = true;
         }
-        formatted.clear();
-        let accepted = core.format_output(vm_id, generation, &bytes[..count], &mut formatted);
-        if accepted == 0 {
-            continue;
-        }
-        #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
-        {
-            use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
-            record(Event::UartBatch, vm_id as u64, accepted as u64);
-        }
-        emit(&formatted)?;
-        #[cfg(any(feature = "web", all(test, axtest)))]
-        crate::control::network_console::submit_guest_output(vm_id, &bytes[..accepted]);
-        transport.queues.lock_irqsave().tx.drain(..accepted);
-        transport.pending.store(true, Ordering::Release);
-        progress = true;
+        Ok(progress)
     }
-    Ok(progress)
 }
 
 impl SerialBackendFactory for GuestSerialBackendFactory {
@@ -821,18 +827,17 @@ impl SerialBackendFactory for GuestSerialBackendFactory {
 
 fn enqueue_guest_input(state: &mut ConsoleState, vm_id: VMId, bytes: &[u8]) -> bool {
     let guest = state.guests.entry(vm_id).or_default();
-    let (accepted, empty) = {
+    let (accepted, had_capacity) = {
         let mut queues = guest.transport.queues.lock_irqsave();
         if !queues.alive {
             return false;
         }
-        let empty = queues.rx.is_empty();
         let available = INPUT_QUEUE_CAPACITY - queues.rx.len();
         let accepted = bytes.len().min(available);
         queues.rx.extend(bytes[..accepted].iter().copied());
-        (accepted, empty)
+        (accepted, available != 0)
     };
-    if empty {
+    if had_capacity {
         guest.input_overflow_reported = false;
     }
     if accepted != 0 {

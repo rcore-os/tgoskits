@@ -405,6 +405,16 @@ mod tests {
         ax_assert_eq!(network_console::take_guest_output(1), b"starry output\n");
         ax_assert_eq!(network_console::take_guest_output(2), b"zephyr output\n");
         ax_assert!(network_console::take_guest_output(3).is_empty());
+
+        // A detached physical console retains only a bounded tail. Filling
+        // that log must never apply backpressure to the live browser stream.
+        let chunk = [b'x'; 128];
+        for _ in 0..256 {
+            ax_assert_eq!(backend_1.try_write(&chunk), chunk.len());
+            drain_output();
+            ax_assert_eq!(network_console::take_guest_output(1).as_slice(), &chunk);
+        }
+        ax_assert!(network_console::take_guest_output(2).is_empty());
         remove_guest_console(1);
         remove_guest_console(2);
     }
