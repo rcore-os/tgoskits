@@ -3516,13 +3516,9 @@ mod pre_swap_tests {
         assert!(unsafe { (*(*state).planes.as_ptr()).state_to_destroy.is_null() });
         assert!(core::ptr::eq(new_state.state, state));
 
-        // setup_commit gave the plane and the atomic state one reference each
-        // to its fake CRTC commit; release both because this fixture is stack-owned.
-        // SAFETY: Releases references to the fake CRTC commits allocated during the test.
-        unsafe {
-            drm_crtc_commit_put(new_state.commit);
-            drm_crtc_commit_put(state.fake_commit);
-        }
+        drop(owner);
+        // SAFETY: The stack-backed plane state owns the remaining reference.
+        unsafe { drm_crtc_commit_put(new_state.commit) };
     }
 
     #[test]
