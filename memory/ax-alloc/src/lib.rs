@@ -99,9 +99,14 @@ pub(crate) fn retry_after_page_reclaim<T>(
 }
 
 impl ReclaimPolicy {
-    fn run<T>(self, pages: usize, mut attempt: impl FnMut() -> AllocResult<T>) -> AllocResult<T> {
+    fn run<T>(
+        self,
+        pages: usize,
+        mut attempt: impl FnMut() -> AllocResult<T>,
+        reclaim: impl FnMut(usize) -> usize,
+    ) -> AllocResult<T> {
         match self {
-            Self::OnFailure => retry_after_page_reclaim(pages, attempt, try_page_reclaim),
+            Self::OnFailure => retry_after_page_reclaim(pages, attempt, reclaim),
             Self::Never => attempt(),
         }
     }
@@ -130,7 +135,18 @@ pub use page::{OwnedPages, PageLayout, PageRequest, PageSegment, Placement, Recl
 /// supplies the reclaim policy and target. An empty search never runs reclaim.
 pub fn allocate_from_candidates<I, T>(
     candidates: impl Fn() -> I,
+    attempt: impl FnMut(PageRequest) -> Option<T>,
+) -> Option<T>
+where
+    I: IntoIterator<Item = PageRequest>,
+{
+    search_candidates(candidates, attempt, try_page_reclaim)
+}
+
+fn search_candidates<I, T>(
+    candidates: impl Fn() -> I,
     mut attempt: impl FnMut(PageRequest) -> Option<T>,
+    reclaim: impl FnMut(usize) -> usize,
 ) -> Option<T>
 where
     I: IntoIterator<Item = PageRequest>,
@@ -140,16 +156,20 @@ where
     let mut first = Some(initial);
     request
         .reclaim
-        .run(request.count.get(), || {
-            first
-                .take()
-                .unwrap_or_else(|| candidates().into_iter().peekable())
-                .find_map(|mut candidate| {
-                    candidate.reclaim = ReclaimPolicy::Never;
-                    attempt(candidate)
-                })
-                .ok_or(AllocError::NoMemory)
-        })
+        .run(
+            request.count.get(),
+            || {
+                first
+                    .take()
+                    .unwrap_or_else(|| candidates().into_iter().peekable())
+                    .find_map(|mut candidate| {
+                        candidate.reclaim = ReclaimPolicy::Never;
+                        attempt(candidate)
+                    })
+                    .ok_or(AllocError::NoMemory)
+            },
+            reclaim,
+        )
         .ok()
 }
 
@@ -293,6 +313,42 @@ pub unsafe fn global_add_memory_compact(_start_vaddr: usize, _size: usize) -> Al
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_follows_a_complete_placement_search() {
+        use core::{cell::Cell, num::NonZeroUsize};
+
+        use ax_memory_addr::{PhysAddr, PhysAddrRange};
+
+        let windows = [1, 2].map(|page| PageRequest {
+            placement: Placement::Within(PhysAddrRange::new(
+                PhysAddr::from_usize(page * PAGE_SIZE),
+                PhysAddr::from_usize((page + 1) * PAGE_SIZE),
+            )),
+            ..PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Dma)
+        });
+        for required_reclaims in [0, 1] {
+            let reclaims = Cell::new(0);
+            let attempts = Cell::new(0);
+            let choice = search_candidates(
+                || windows,
+                |request| {
+                    assert_eq!(request.reclaim, ReclaimPolicy::Never);
+                    let index = attempts.get() % windows.len();
+                    assert_eq!(request.placement, windows[index].placement);
+                    attempts.set(attempts.get() + 1);
+                    (index == 1 && reclaims.get() == required_reclaims).then_some(index)
+                },
+                |_| {
+                    assert_eq!(attempts.get(), windows.len());
+                    reclaims.set(reclaims.get() + 1);
+                    1
+                },
+            );
+            assert_eq!(choice, Some(1));
+            assert_eq!(reclaims.get(), required_reclaims);
+        }
+    }
 
     #[test]
     fn no_memory_retries_after_reclaim_progress() {

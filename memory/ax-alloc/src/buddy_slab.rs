@@ -220,11 +220,14 @@ impl GlobalAllocator {
     /// Allocate arbitrary number of bytes. Returns the left bound of the
     /// allocated region.
     pub fn alloc(&self, layout: Layout) -> AllocResult<NonNull<u8>> {
-        let result =
-            crate::ReclaimPolicy::OnFailure.run(crate::layout_reclaim_pages(layout), || {
+        let result = crate::ReclaimPolicy::OnFailure.run(
+            crate::layout_reclaim_pages(layout),
+            || {
                 let _heap = self.heap_gate.lock_irqsave();
                 self.inner.alloc(layout).map_err(AllocError::from)
-            });
+            },
+            crate::try_page_reclaim,
+        );
         if result.is_ok() {
             self.usages
                 .lock_irqsave()
@@ -257,9 +260,11 @@ impl GlobalAllocator {
         let requested_pages = request.count.get();
         // Each attempt hands back the blocks it already took, without holding
         // the backend lock, before the reclaim callback runs.
-        let storage = request
-            .reclaim
-            .run(requested_pages, || self.attempt_pages(&request))?;
+        let storage = request.reclaim.run(
+            requested_pages,
+            || self.attempt_pages(&request),
+            crate::try_page_reclaim,
+        )?;
         Ok(OwnedPages::new(
             self,
             request.usage,

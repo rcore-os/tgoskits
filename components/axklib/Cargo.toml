@@ -23,6 +23,3 @@ thiserror.workspace = true
 [features]
 default = []
 buddy-slab = ["ax-alloc/buddy-slab"]
-
-[dev-dependencies]
-ax-sync = { workspace = true, features = ["host-test"] }

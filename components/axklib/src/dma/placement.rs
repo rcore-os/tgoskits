@@ -380,17 +380,6 @@ mod tests {
             "a window whose residue is not a whole page cannot serve a page block"
         );
 
-        // A placement miss in the first window must not evict clean pages
-        // while the second window can still satisfy this transfer.
-        let selected = ax_alloc::allocate_from_candidates(
-            || plan.page_requests(),
-            |candidate| {
-                assert_eq!(candidate.reclaim, ax_alloc::ReclaimPolicy::Never);
-                (candidate.placement == requests[1].placement).then_some(candidate.placement)
-            },
-        );
-        assert_eq!(selected, Some(requests[1].placement));
-
         let first = requests[0];
         assert_eq!(first.count, nz(1));
         assert_eq!(
