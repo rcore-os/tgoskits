@@ -16,11 +16,9 @@ impl TaskSystem {
             Err(error) => return Err(error),
         };
         let completed = handle.core.complete_sleep_timer(event.token().generation());
-        let park_matches = event.kind().is_some_and(|kind| {
-            kind.park_generation() == Some(handle.core.ordinary_park_generation())
-        });
-        if completed && park_matches {
-            let _wake_result = handle.wake_handle().wake();
+        if completed && let Some(generation) = event.kind().and_then(|kind| kind.park_generation())
+        {
+            let _wake_result = self.wake_park_generation(handle.runtime_core_arc(), generation);
         }
         Ok(())
     }
@@ -79,10 +77,9 @@ impl TaskSystem {
                 HardTimerServiceClaim::Scheduler(event) => {
                     self.service_expired_scheduler_deadline(cpu.as_mut(), event)?;
                 }
-                HardTimerServiceClaim::Park(thread) => {
-                    if let Some(thread) = thread {
-                        let _wake_result =
-                            self.wake_thread_from_current_cpu(&thread, WakeIntent::Normal);
+                HardTimerServiceClaim::Park(wake) => {
+                    if let Some((thread, generation)) = wake {
+                        let _wake_result = self.wake_park_generation(&thread, generation);
                     }
                 }
                 HardTimerServiceClaim::Kernel(mut execution) => {

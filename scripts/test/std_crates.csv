@@ -18,6 +18,7 @@ ahci-driver
 rdif-block
 aic8800
 rdif-eth
+ax-task
 ax-runtime
 ax-block
 ax-fs-ng
