@@ -436,7 +436,7 @@ pub unsafe fn retire_buffer(mut request: render::ResourceTeardownRequest) {
                     session::kick_worker(&owner);
                 } else {
                     // Registration rollback can run before the task worker.
-                    while service_native_display() {
+                    while service_owner(&owner) {
                         GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
                     }
                 }
@@ -455,7 +455,7 @@ pub unsafe fn retire_buffer(mut request: render::ResourceTeardownRequest) {
         drop(runtime);
         // Keep the worker available for a full queue even if this final
         // reference was itself dropped by the completion worker.
-        service_native_display();
+        service_owner(&owner);
         GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
     }
 }
@@ -730,35 +730,36 @@ pub fn service_native_display() -> bool {
         return false;
     };
     let mut timer_needed = false;
-    let mut serviced = false;
     for (_, owner) in graphics.devices.iter() {
-        if let Some(pending) = service_native_owner(&owner) {
-            serviced = true;
-            timer_needed |= pending;
-        }
-        // A BAR guard or imported backing can release other graphics
-        // objects. Never run its destructor under the device lock.
-        let mut runtime = owner.control.lock();
-        if let Some(gpu) = runtime.device.gpu() {
-            timer_needed |= gpu.service_retirements();
-        }
-        loop {
-            let Some(resource) = runtime
-                .device
-                .gpu()
-                .and_then(|gpu| gpu.take_reclaimed_resource())
-            else {
-                break;
-            };
-            drop(runtime);
-            drop(resource);
-            runtime = owner.control.lock();
-        }
-    }
-    if serviced {
-        notify_completions();
+        timer_needed |= service_owner(&owner);
     }
     timer_needed
+}
+
+// A synchronous close must make progress on its own device even if another
+// device has pending work or is waiting indefinitely for reset confirmation.
+fn service_owner(owner: &RegisteredGpu) -> bool {
+    let display = service_native_owner(owner);
+    let mut runtime = owner.control.lock();
+    let retiring = runtime
+        .device
+        .gpu()
+        .is_some_and(|gpu| gpu.service_retirements());
+    while let Some(resource) = runtime
+        .device
+        .gpu()
+        .and_then(|gpu| gpu.take_reclaimed_resource())
+    {
+        // Dropping an imported backing can release another graphics object.
+        drop(runtime);
+        drop(resource);
+        runtime = owner.control.lock();
+    }
+    drop(runtime);
+    if display.is_some() {
+        notify_completions();
+    }
+    retiring || display.unwrap_or(false)
 }
 
 /// Returns `None` when no native owner work ran, or whether service needs a
