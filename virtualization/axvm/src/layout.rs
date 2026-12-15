@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_policy_punches_memory_and_emulated_mmio_holes() {
+    fn only_assigned_device_pages_survive_memory_and_emulated_holes() {
         let owned = [GuestOwnedRegion::new(0x2000, 0x2000, VmRegionKind::Memory)];
         let emu = [Resource::MmioRange {
             base: 0x8000,
@@ -691,7 +691,10 @@ mod tests {
             GUEST_BASE,
             GUEST_SIZE,
             &[],
-            &[],
+            &[HostAddressAssignment {
+                base_gpa: 0x1000,
+                length: 0x9000,
+            }],
             &owned,
             &emu,
         )
@@ -699,14 +702,17 @@ mod tests {
 
         let mappings = layout.mappings();
         assert_eq!(mappings.len(), 3);
-        assert_eq!((mappings[0].gpa.as_usize(), mappings[0].size), (0, 0x2000));
+        assert_eq!(
+            (mappings[0].gpa.as_usize(), mappings[0].size),
+            (0x1000, 0x1000)
+        );
         assert_eq!(
             (mappings[1].gpa.as_usize(), mappings[1].size),
             (0x4000, 0x4000)
         );
         assert_eq!(
             (mappings[2].gpa.as_usize(), mappings[2].size),
-            (0x9000, 0x7000)
+            (0x9000, 0x1000)
         );
         let owned_regions = layout.owned_regions().collect::<Vec<_>>();
         assert_eq!(owned_regions.len(), 2);
@@ -752,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_policy_punches_reserved_regions() {
+    fn passthrough_without_assignments_maps_no_host_pages() {
         let owned = [GuestOwnedRegion::new(
             0x3000,
             0x2000,
@@ -770,16 +776,7 @@ mod tests {
         )
         .unwrap();
 
-        let mappings = layout.mappings();
-        assert_eq!(mappings.len(), 2);
-        assert_eq!((mappings[0].gpa.as_usize(), mappings[0].size), (0, 0x3000));
-        assert_eq!(
-            (mappings[1].gpa.as_usize(), mappings[1].size),
-            (0x5000, 0xb000)
-        );
-        assert!(mappings.iter().all(|mapping| {
-            !ranges_overlap(mapping.gpa.as_usize(), mapping.size, 0x3000, 0x2000)
-        }));
+        assert!(layout.mappings().is_empty());
         let owned_regions = layout.owned_regions().collect::<Vec<_>>();
         assert_eq!(owned_regions.len(), 1);
         assert_eq!(owned_regions[0].kind, VmRegionKind::Reserved);
