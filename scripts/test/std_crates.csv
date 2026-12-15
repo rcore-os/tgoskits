@@ -19,6 +19,7 @@ dma-api
 rdif-block
 aic8800
 rdif-eth
+ax-task
 ax-runtime
 ax-block
 ax-fs-ng
@@ -58,6 +59,7 @@ some-serial
 riscv-aia-driver
 virtio-snd
 ax-arm-pl031
+efi-boot
 someboot
 ranges-ext
 somehal

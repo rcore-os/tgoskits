@@ -49,9 +49,9 @@ flowchart TB
     Firmware["U-Boot / firmware\nDTB pointer"] --> Fdt["someboot::fdt\nRAM + reservations"]
     Fdt --> BootMap["someboot::mem fixed-capacity MemoryMap\n(kernutil 描述符 + ranges-ext 合并)"]
     Image["kernel image / arch ranges"] --> BootMap
-    BootMap --> Bump["someboot::mem::ram\nearly bump"]
-    Bump --> BootObjects["boot page tables / saved 设备树二进制对象 /\nper-CPU meta + stacks + data"]
-    BootObjects --> Handoff["memory_map_setup\nmark used range Reserved"]
+    BootMap --> BootObjects["登记 DTB 和逐核区域"]
+    BootObjects --> Bump["按预算建表"]
+    Bump --> Handoff["登记已用页表页并排序"]
     Handoff --> Platform["axplat-dyn / ax-hal\nnormalized memory_regions"]
     Platform --> Alloc["ax-runtime::init_allocator\nax-alloc"]
     Alloc --> Buddy["multi-section Buddy"]
@@ -61,7 +61,7 @@ flowchart TB
     Alloc --> Dma["axklib::dma / dma-api"]
 ```
 
-启动 bump 已使用的前缀由 `memory_map_setup()` 重新标记为 `Reserved`，因此不会再次进入 Buddy。运行期每个 `Free` 物理段作为独立 section 加入分配器，连续页分配不能跨越段边界。
+DTB 副本和已用页表页标记为 `BootData`，逐核区域标记为 `PerCpuData`，均不进入 Buddy。运行期每个 `Free` 物理段作为独立 section 加入分配器，连续页分配不能跨越段边界。
 
 ### 2.2 运行期请求路径
 
@@ -139,7 +139,7 @@ Buddy 采用单个非抢占自旋锁，per-CPU Slab 将小对象热路径留在�
                                          0x8800_0000  0x8820_0000
 ```
 
-假设 boot 页表、设备树二进制对象副本和四个 CPU 区域共占用 `0x40c0_0000..0x4100_0000`，`memory_map_setup()` 会把这一前缀发布为 `Reserved`，此后 early bump 不再使用。运行时最终看到三个 Free 描述符，而不是一个伪连续 heap。
+假设 boot 页表、设备树二进制对象副本和四个 CPU 区域共占用 `0x40c0_0000..0x4100_0000`，主核按各自用途登记这段内存。运行时最终看到三个独立的 `Free` 描述符。
 
 | 运行时 Free section 候选 | 大小 | 处理方式 |
 | --- | ---: | --- |

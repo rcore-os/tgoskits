@@ -10,7 +10,7 @@
 
 ## RAM owner 与有效属性
 
-`GuestRamRequest` 以纯数据描述来源、放置、大小与权限。`RamSource::Allocate` 通过 host provider 转为 `PageRequest` 并持有 `OwnedPages`；现有连续路径仍连续，identity 取实际 HPA，fixed GPA 不等于 HPA；请求物理范围、对齐和实际块必须满足约束，rounded padding 不对 Guest 公布。`RamSource::Assigned` 要求启动/平台交接中的真实命名保留 owner：已排除分配器、无冲突且生命周期覆盖整个 VM，由 owner 独占签发 `AssignedRamLease`。普通 Reserved、ReservedNoMap、内核和可回收区均不隐式授权。镜像与 DTB 按最终 RAM 布局校验。页表专用 raw frame provider 不授予 Guest RAM 访问。
+`GuestRamRequest` 以纯数据描述来源、放置、大小与权限。`RamSource::Allocate` 通过 host provider 转为 `PageRequest` 并持有 `OwnedPages`；现有连续路径仍连续，identity 取实际 HPA，fixed GPA 不等于 HPA；请求物理范围、对齐和实际块必须满足约束，rounded padding 不对 Guest 公布。`RamSource::Assigned` 要求启动/平台交接中的真实命名保留 owner：已排除分配器、无冲突且生命周期覆盖整个 VM，由 owner 独占签发 `AssignedRamLease`。普通保留区、标有 `MemoryMapping::NoMap` 的区间、内核和可回收区均不隐式授权。镜像与 DTB 按最终 RAM 布局校验。页表专用 raw frame provider 不授予 Guest RAM 访问。
 
 `GuestRamAccess` 与来源、放置及 profile 独立，由已选设备的实际访问需求和架构能力决定，可在一个 VM 混用：
 

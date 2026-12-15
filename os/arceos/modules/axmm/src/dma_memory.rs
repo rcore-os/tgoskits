@@ -694,10 +694,10 @@ fn verify_free_ram_run(start: PhysAddr, size: usize) -> MmResult {
 
 /// Whether a region is memory the allocator may hand out.
 fn allocatable_ram(flags: MemRegionFlags) -> bool {
-    flags.contains(MemRegionFlags::FREE)
-        && !flags.intersects(
-            MemRegionFlags::DEVICE | MemRegionFlags::UNCACHED | MemRegionFlags::RESERVED,
-        )
+    (flags.contains(MemRegionFlags::RECLAIMABLE)
+        || (flags.contains(MemRegionFlags::FREE) && !flags.contains(MemRegionFlags::RESERVED)))
+        && !flags
+            .intersects(MemRegionFlags::DEVICE | MemRegionFlags::UNCACHED | MemRegionFlags::NO_MAP)
 }
 
 /// Maps a page-table failure onto the address-space error type.

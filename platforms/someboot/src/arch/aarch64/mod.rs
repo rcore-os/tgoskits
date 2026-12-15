@@ -11,6 +11,8 @@ mod elx;
 mod elx;
 
 mod addrspace;
+#[cfg(efi)]
+mod efi;
 mod entry;
 mod head;
 pub(crate) mod irq;
@@ -27,8 +29,7 @@ pub(crate) use entry::_secondary_entry;
 #[cfg(efi)]
 pub(crate) use entry::primary_info;
 pub use paging::Entry;
-#[cfg(efi)]
-pub(crate) use relocate::apply as relocate;
+pub(crate) use paging::visit_boot_mappings;
 
 use crate::{
     ArchTrait, SystimerArch,
@@ -38,6 +39,9 @@ use crate::{
     smp::cpu_area_virtual_region,
     timer::{self, ArchTimerMode},
 };
+
+#[cfg(efi)]
+pub(crate) const SUPPORTS_UNCACHED_RAM: bool = true;
 
 pub struct Arch;
 

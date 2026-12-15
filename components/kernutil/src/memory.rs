@@ -2,11 +2,14 @@ use core::fmt::{Debug, Display};
 
 use num_align::NumAlign;
 
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryDescriptor {
     pub physical_start: usize,
     pub size_in_bytes: usize,
+    /// Ownership and backing type of this interval.
     pub memory_type: MemoryType,
+    /// Mapping policy independent of allocation ownership.
+    pub mapping: MemoryMapping,
 }
 
 impl MemoryDescriptor {
@@ -15,6 +18,7 @@ impl MemoryDescriptor {
             physical_start: range.start,
             size_in_bytes: range.end - range.start,
             memory_type,
+            mapping: memory_type.default_mapping(),
         }
     }
 
@@ -29,6 +33,7 @@ impl MemoryDescriptor {
             physical_start: start,
             size_in_bytes: end - start,
             memory_type,
+            mapping: memory_type.default_mapping(),
         }
     }
 
@@ -44,6 +49,42 @@ impl MemoryDescriptor {
             physical_start: start,
             size_in_bytes: end - start,
             memory_type,
+            mapping: memory_type.default_mapping(),
+        }
+    }
+}
+
+impl Default for MemoryDescriptor {
+    fn default() -> Self {
+        Self::new_with_range(0..0, MemoryType::Free)
+    }
+}
+
+/// Cache policy required for a physical mapping.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemoryCache {
+    #[default]
+    Normal,
+    Uncached,
+    Device,
+}
+
+/// Permissions and cache policy for mappings of a physical resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryMapping {
+    NoMap,
+    Mapped {
+        cache: MemoryCache,
+        writable: bool,
+        executable: bool,
+    },
+}
+
+impl MemoryMapping {
+    pub const fn cache(self) -> Option<MemoryCache> {
+        match self {
+            Self::NoMap => None,
+            Self::Mapped { cache, .. } => Some(cache),
         }
     }
 }
@@ -55,18 +96,32 @@ pub enum MemoryType {
     Ram,
     KImage,
     Reserved,
+    /// RAM or device memory owned by EFI Runtime Services.
+    FirmwareRuntime,
     Mmio,
     PerCpuData,
     /// Memory owned by this boot stage, distinct from firmware reservations.
     BootData,
+    /// Archive pages returned to the allocator after consuming the initramfs.
+    ReclaimableInitramfs,
     /// Previous execution context, unavailable until the receiver takes over.
     BootReclaimable,
-    /// Firmware reservation that must stay outside every mapping.
-    ///
-    /// Device-tree `no-map` reservations describe memory the operating system
-    /// must neither allocate nor reach through a direct map. It is stricter
-    /// than [`MemoryType::Reserved`], which is reserved but still mapped.
-    ReservedNoMap,
+}
+
+impl MemoryType {
+    /// Default mapping used by boot sources without explicit attributes.
+    pub const fn default_mapping(self) -> MemoryMapping {
+        let device = matches!(self, Self::Mmio);
+        MemoryMapping::Mapped {
+            cache: if device {
+                MemoryCache::Device
+            } else {
+                MemoryCache::Normal
+            },
+            writable: true,
+            executable: !matches!(self, Self::Free | Self::Mmio),
+        }
+    }
 }
 
 impl Display for MemoryType {
@@ -76,18 +131,19 @@ impl Display for MemoryType {
             MemoryType::Ram => "RAM   ",
             MemoryType::KImage => "KImg  ",
             MemoryType::Reserved => "Rsv   ",
+            MemoryType::FirmwareRuntime => "EFI RT",
             MemoryType::Mmio => "MMIO  ",
             MemoryType::PerCpuData => "PerCPU",
             MemoryType::BootData => "Boot  ",
+            MemoryType::ReclaimableInitramfs => "Initrd",
             MemoryType::BootReclaimable => "Retire",
-            MemoryType::ReservedNoMap => "NoMap ",
         };
         write!(f, "{}", s)
     }
 }
 
 impl ranges_ext::RangeOp for MemoryDescriptor {
-    type Kind = MemoryType;
+    type Kind = (MemoryType, MemoryMapping);
 
     type Type = usize;
 
@@ -96,18 +152,11 @@ impl ranges_ext::RangeOp for MemoryDescriptor {
     }
 
     fn kind(&self) -> Self::Kind {
-        self.memory_type
+        (self.memory_type, self.mapping)
     }
 
-    fn overwritable(&self, other: &Self) -> bool {
-        match self.memory_type {
-            // Free RAM is the only kind a later owner may claim outright.
-            MemoryType::Free => true,
-            // A firmware `no-map` claim narrows an ordinary reservation, so the
-            // same range can move to the stricter kind but never back again.
-            MemoryType::Reserved => other.memory_type == MemoryType::ReservedNoMap,
-            _ => false,
-        }
+    fn overwritable(&self, _other: &Self) -> bool {
+        matches!(self.memory_type, MemoryType::Free)
     }
 
     fn clone_with_range(&self, range: core::ops::Range<Self::Type>) -> Self {
@@ -115,6 +164,7 @@ impl ranges_ext::RangeOp for MemoryDescriptor {
             physical_start: range.start,
             size_in_bytes: range.end - range.start,
             memory_type: self.memory_type,
+            mapping: self.mapping,
         }
     }
 }

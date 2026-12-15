@@ -125,18 +125,6 @@ impl<const N: usize> BootMap<N> {
         }
         self.len = out;
     }
-    #[cfg(any(test, all(efi, target_arch = "loongarch64", not(target_os = "uefi"))))]
-    pub fn complete_takeover(&mut self) -> u64 {
-        let mut bytes = 0;
-        for region in &mut self.regions[..self.len] {
-            if region.kind == memory_kind::RECLAIMABLE {
-                bytes += region.range.len;
-                region.kind = FREE;
-            }
-        }
-        self.coalesce();
-        bytes
-    }
 }
 
 #[cfg(test)]
@@ -176,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn takeover_excludes_survivors_and_firmware_and_is_transactional() {
+    fn assignment_preserves_survivors_and_firmware_on_failure() {
         let mut map = BootMap::<MAX_REGIONS>::from_regions(&[
             MemoryRegion {
                 range: PhysicalRange::new(4096, 8 * 4096),
@@ -199,8 +187,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(map.len, before);
-        assert_eq!(map.complete_takeover(), 6 * 4096);
-        assert_eq!(map.complete_takeover(), 0);
+        assert_eq!(map.regions[0].kind, RECLAIMABLE);
+        assert_eq!(map.regions[2].kind, RECLAIMABLE);
         assert_eq!(map.regions[1].kind, BOOT_DATA);
         assert_eq!(map.regions[3].kind, RESERVED);
         // Too many splits fail without publishing a partially modified map.

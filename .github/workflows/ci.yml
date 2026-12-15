@@ -538,4 +538,3 @@ jobs:
         ${{ github.event_name == 'push' &&
             (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:

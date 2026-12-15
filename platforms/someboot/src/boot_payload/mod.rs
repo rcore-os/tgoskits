@@ -1,10 +1,5 @@
 //! Shared initramfs publication and ownership transfer.
 
-#[cfg(efi)]
-use ranges_ext::RangeError;
-
-#[cfg(efi)]
-use crate::mem::{MemoryDescriptor, MemoryType, add_memory_descriptor};
 use crate::{boot_cell::BootCell, boot_resources::PhysicalRange};
 
 static PUBLISHED: BootCell<Option<InitramfsRange>> = BootCell::new(None);
@@ -69,7 +64,7 @@ impl Initramfs {
     }
 }
 
-fn complete_archive_pages(
+pub(crate) fn complete_archive_pages(
     range: InitramfsRange,
     owned: Option<PhysicalRange>,
 ) -> Option<PhysicalRange> {
@@ -85,10 +80,13 @@ fn complete_archive_pages(
     (start < end).then(|| PhysicalRange::new(start, end - start))
 }
 
-/// Complete pages backed by the archive captured during this image's boot.
-#[cfg(all(efi, target_arch = "loongarch64", feature = "efi-handoff"))]
+pub(crate) fn archive_pages(range: InitramfsRange) -> Option<PhysicalRange> {
+    complete_archive_pages(range, *OWNED)
+}
+
+#[cfg(all(feature = "efi-handoff", target_arch = "loongarch64"))]
 pub(crate) fn reclaimable_archive_pages() -> Option<PhysicalRange> {
-    complete_archive_pages(boot_range()?, *OWNED)
+    archive_pages(boot_range()?)
 }
 
 /// Complete archive pages and the original inherited arena allocation, if any.
@@ -99,28 +97,37 @@ pub struct InitramfsPages {
 }
 
 #[cfg(all(efi, target_arch = "loongarch64"))]
-pub(crate) fn publish_inherited(start: usize, end: usize, allocation: PhysicalRange) {
+pub(crate) fn stage_inherited(start: usize, end: usize, allocation: PhysicalRange) {
     // SAFETY: the boot CPU records the validated allocation before publishing the archive.
     unsafe { OWNED.update(|owned| *owned = Some(allocation)) };
-    publish(start, end, true);
+    stage_uefi(start, end);
 }
 
-pub(crate) fn publish(start: usize, end: usize, reclaimable: bool) {
-    assert!(start < end && PUBLISHED.is_none());
-    // SAFETY: the boot CPU initializes the descriptor before any consumer can run.
-    unsafe {
-        PUBLISHED.update(|range| {
-            *range = Some(InitramfsRange {
-                start,
-                end,
-                reclaimable,
-            });
+/// Commit only the accepted plan, after acquiring its backing memory.
+pub(crate) fn publish(archive: InitramfsRange) {
+    assert!(archive.start < archive.end && PUBLISHED.is_none());
+    #[cfg(efi)]
+    if let Some(bytes) = take_staged_uefi() {
+        assert_eq!(bytes, (archive.start, archive.end));
+    }
+    // SAFETY: the boot CPU publishes exactly once before any consumer can run.
+    unsafe { PUBLISHED.update(|range| *range = Some(archive)) };
+}
+
+pub(crate) fn pending_archive() -> Option<InitramfsRange> {
+    #[cfg(efi)]
+    if let Some((start, end)) = staged_uefi() {
+        return Some(InitramfsRange {
+            start,
+            end,
+            reclaimable: true,
         });
     }
+    None
 }
 
-/// Registers a UEFI loader allocation before ExitBootServices. It remains
-/// invisible to the runtime until the final firmware map has reserved it.
+/// Stage the bytes supplied by EFI or an inherited handoff. The accepted
+/// memory plan determines whether any complete pages can be released.
 #[cfg(efi)]
 pub(crate) fn stage_uefi(start: usize, end: usize) {
     assert!(start < end && PENDING.is_none());
@@ -129,38 +136,43 @@ pub(crate) fn stage_uefi(start: usize, end: usize) {
 }
 
 #[cfg(efi)]
-pub(crate) fn reserve_staged_uefi() -> Result<(), RangeError<MemoryDescriptor>> {
-    let Some((start, end)) = staged_uefi() else {
-        return Ok(());
-    };
-    let reservation = MemoryDescriptor::new_aligned(
-        start,
-        end - start,
-        MemoryType::BootData,
-        crate::consts::PAGE_SIZE,
-    );
-    add_memory_descriptor(reservation)?;
-    publish(start, end, true);
-    Ok(())
+pub(crate) fn staged_uefi() -> Option<(usize, usize)> {
+    *PENDING
 }
 
 #[cfg(efi)]
-pub(crate) fn staged_uefi() -> Option<(usize, usize)> {
-    *PENDING
+pub(crate) fn take_staged_uefi() -> Option<(usize, usize)> {
+    // SAFETY: only the boot CPU may transfer or discard a staged archive.
+    unsafe { PENDING.update(Option::take) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn archive_claim_is_unique_and_only_returns_complete_owned_pages() {
+    fn archive_only_returns_complete_owned_pages() {
         let start = 4097;
         let end = 16383;
-        publish(start, end, true);
-        // SAFETY: this test is the sole initializer and consumer of the archive.
-        let archive = unsafe { take_boot_initramfs() }.unwrap();
-        assert_eq!(archive.range().start, start);
-        assert!(unsafe { take_boot_initramfs() }.is_none());
+        let archive = Initramfs {
+            range: InitramfsRange {
+                start,
+                end,
+                reclaimable: true,
+            },
+            owned: None,
+        };
+        let allocation = PhysicalRange::new(4096, 3 * 4096);
+        let inherited = Initramfs {
+            range: archive.range(),
+            owned: Some(allocation),
+        };
+        assert_eq!(
+            inherited.finish(),
+            Some(InitramfsPages {
+                range: allocation,
+                inherited_allocation: Some(allocation),
+            })
+        );
         assert_eq!(
             archive.finish(),
             Some(InitramfsPages {

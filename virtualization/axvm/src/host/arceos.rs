@@ -46,16 +46,13 @@ pub(crate) fn arceos_host() -> &'static ArceOsHost {
 /// enter the allocator, including the boot archive after reclamation.
 pub(crate) fn exclude_allocator_ram(base: usize, size: usize) -> AxVmResult<()> {
     #[cfg(all(feature = "host-test", not(target_os = "none")))]
-    let ranges: &[(usize, usize)] = &[];
+    let mut ranges = core::iter::empty::<(usize, usize)>();
     #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
-    let ranges = modules::ax_hal::mem::phys_ram_ranges();
+    let mut ranges = modules::ax_hal::mem::phys_ram_ranges();
     let end = base
         .checked_add(size)
         .ok_or_else(|| AxVmError::invalid_config("host range wraps"))?;
-    if ranges
-        .iter()
-        .any(|&(start, length)| start < end && base < start.saturating_add(length))
-    {
+    if ranges.any(|(start, length)| start < end && base < start.saturating_add(length)) {
         return Err(AxVmError::resource_conflict(
             "host RAM",
             "device or reserved mapping intersects allocator memory",

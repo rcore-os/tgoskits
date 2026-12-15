@@ -81,7 +81,7 @@ fn reg_flag_to_map_flag(f: MemRegionFlags) -> MappingFlags {
 /// this granule.
 fn boot_direct_map_max_leaf_size(flags: MemRegionFlags) -> Option<usize> {
     #[cfg(target_arch = "aarch64")]
-    if flags.contains(MemRegionFlags::FREE)
+    if flags.intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
         && <ax_hal::paging::ArchPagingMeta as ax_hal::paging::TableMeta>::PAGE_SIZE == PAGE_SIZE_4K
     {
         return Some(ax_memory_addr::PAGE_SIZE_2M);
@@ -117,7 +117,7 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
         PageTableRef::from_paddr(ax_hal::KernelMmu::read_kernel_page_table(), PagingAllocator)
     };
     let mut aspace = AddrSpace::new_empty(base, size)?;
-    for r in ax_hal::mem::memory_regions() {
+    for r in ax_hal::mem::memory_regions().filter(|r| !r.flags.contains(MemRegionFlags::NO_MAP)) {
         // mapped range should contain the whole region if it is not aligned.
         let start = r.paddr.align_down_4k();
         let end = (r.paddr + r.size).align_up_4k();

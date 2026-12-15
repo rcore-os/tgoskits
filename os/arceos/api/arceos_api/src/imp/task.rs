@@ -1,11 +1,12 @@
 #[track_caller]
-pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) {
-    ax_runtime::task::thread::current::sleep_until(
-        u64::try_from(deadline.as_nanos())
-            .ok()
-            .and_then(ax_runtime::task::time::MonotonicDeadline::from_nanos)
-            .expect("absolute sleep deadline exceeds the kernel monotonic time domain"),
-    );
+pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) -> crate::ApiResult<bool> {
+    let deadline = u64::try_from(deadline.as_nanos())
+        .ok()
+        .and_then(ax_runtime::task::time::MonotonicDeadline::from_nanos)
+        .ok_or(crate::ApiError::InvalidInput)?;
+    Ok(ax_runtime::task::thread::current::try_sleep_until(
+        deadline,
+    )?)
 }
 
 #[track_caller]

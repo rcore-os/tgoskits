@@ -1,5 +1,3 @@
-use core::ops::Range;
-
 use page_table_generic::{MapConfig, PagingResult, VirtAddr};
 use ranges_ext::RangeOp;
 
@@ -7,31 +5,21 @@ use ranges_ext::RangeOp;
 use crate::arch::elx::set_user_table;
 use crate::{
     arch::elx::{flush_tlb, set_kernal_table, setup_sctlr, setup_table_regs},
-    console::print_mapping,
     entry::abort_boot,
     mem::{
-        __io, __kimage_va, __va, MemAttributes, MemoryDescriptor, MemoryType, PageTableInfo,
-        PteConfig, cpu_area_phys_to_virt, mmu::verify_uart_mapping,
+        __io, __kimage_va, BootMapView, BootMappingMemory, MemoryCache, MemoryType, NoMapError,
+        PageTableInfo, PteConfig, cpu_area_phys_to_virt, mmu::verify_uart_mapping,
     },
     smp::PerCpuMeta,
 };
 
 mod pte;
-pub(super) mod secondary;
+pub(crate) mod secondary;
 
 pub use pte::{Entry, Generic};
 
-/// Largest leaf installed for allocatable boot RAM.
-///
-/// The runtime replaces and removes single direct-map translations of
-/// allocatable RAM. On a 4 KiB granule that needs a leaf no larger than the
-/// 2 MiB block level; an architected 1 GiB block cannot be split from this
-/// path. Ranges the firmware, the loader or this boot stage already own are
-/// mapped as before, because nothing rewrites them after the handoff.
-const BOOT_RAM_MAX_LEAF: usize = 2 * crate::mem::MB;
-
-pub fn enable_mmu(early_mmio: Option<MemoryDescriptor>) -> ! {
-    let uart_mapping = setup_page_table(early_mmio).unwrap_or_else(|error| {
+pub(crate) fn enable_mmu(memory: BootMappingMemory) -> ! {
+    let uart_mapping = setup_page_table(memory).unwrap_or_else(|error| {
         abort_boot(format_args!(
             "failed to set up the AArch64 boot page table: {error}"
         ))
@@ -79,121 +67,93 @@ pub fn init_mmu_secondary(cpu_meta_paddr: usize) -> usize {
     cpu_meta_paddr
 }
 
-fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<PagingResult> {
-    println!("Mapping early memory regions...");
-
-    // Map only image-owned pages: the 2 MiB mapping cover can run past the
-    // page-aligned KImage reservation into firmware `no-map` padding.
-    let kimage = crate::mem::kimage_range();
-    let k_start = kimage.start;
-
-    let mut table = crate::mem::mmu::new_boot_table();
-
+pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
+    map: BootMapView<'_>,
+    inputs: &crate::mem::mmu::MappingInputs<'_>,
+    mut visit: impl FnMut(crate::mem::mmu::MappingPurpose, MapConfig<PteConfig>) -> Result<(), E>,
+) -> Result<(), E> {
+    use crate::mem::mmu::MappingPurpose;
+    let excluded = inputs.excluded;
+    let kernel = inputs.kernel.clone();
+    let percpu = inputs.percpu.clone();
+    let uart = inputs.uart;
     let pte = PteConfig {
         read: true,
         writable: true,
         executable: true,
-        mem_attr: MemAttributes::Normal,
+        cache: MemoryCache::Normal,
         ..Default::default()
     };
-
-    let mut fdt_ram = crate::fdt::memories().peekable();
-    let use_boot_map = fdt_ram.peek().is_none();
-    // ACPI-only EFI boot still needs the running image, stack and retained
-    // firmware tables mapped while TTBR0 and TTBR1 change. The normalized
-    // boot map already separates known device pages from these regions.
-    let boot_ram = crate::mem::memory_map()
-        .iter()
-        .filter(|region| use_boot_map && region.memory_type != MemoryType::Mmio)
-        .map(RangeOp::range);
-    for memory in crate::mem::ram_without_mmio(fdt_ram.chain(boot_ram), early_mmio.as_ref()) {
-        for_each_boot_ram_segment(memory, |segment, owner| {
-            let start = segment.start;
-            print_mapping("Ram", __va(start) as _, start, segment.len());
-            let config = MapConfig {
-                vaddr: start.into(),
-                paddr: start.into(),
-                size: segment.len(),
-                pte,
-                allow_huge: true,
-                flush: false,
-            };
-            match owner {
-                BootRamOwner::Allocatable => table.map_with_leaf_limit(&config, BOOT_RAM_MAX_LEAF),
-                BootRamOwner::BootOwned => table.map(&config),
-            }
-        })?;
-    }
-    let v_start = __kimage_va(k_start);
-    let size = kimage.len();
-
-    print_mapping("KImage", v_start as _, k_start, size);
-
-    table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(v_start as usize),
-        paddr: k_start.into(),
-        size,
+    let request = |vaddr, range: core::ops::Range<usize>, pte, allow_huge| MapConfig {
+        vaddr: VirtAddr::from_usize(vaddr),
+        paddr: range.start.into(),
+        size: range.len(),
         pte,
-        allow_huge: true,
+        allow_huge,
         flush: false,
+    };
+    crate::mem::visit_boot_ram::<E>(map.iter(), |range, policy| {
+        let mut pte = pte;
+        crate::mem::mmu::apply_mapping_policy(&mut pte, policy)?;
+        visit(
+            MappingPurpose::Memory(crate::mem::MemoryType::Ram),
+            request(range.start, range, pte, true),
+        )
     })?;
-
-    let cpu_area_region = crate::smp::cpu_area_region();
-    print_mapping(
-        "PerCpu",
-        cpu_area_phys_to_virt(cpu_area_region.start) as _,
-        cpu_area_region.start,
-        cpu_area_region.len(),
-    );
-
-    table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(cpu_area_phys_to_virt(cpu_area_region.start) as usize),
-        paddr: cpu_area_region.start.into(),
-        size: cpu_area_region.len(),
-        pte: PteConfig {
-            read: true,
-            writable: true,
-            executable: true,
-            mem_attr: MemAttributes::PerCpu,
-            ..Default::default()
-        },
-        allow_huge: true,
-        flush: false,
-    })?;
-
-    let uart_mapping = early_mmio.map_or(Ok(()), |region| {
-        let start = region.physical_start;
-        let size = region.size_in_bytes;
-        let pte = PteConfig {
-            read: true,
-            writable: true,
-            executable: false,
-            mem_attr: MemAttributes::Device,
-            ..Default::default()
-        };
-
-        // EL1 uses the same root for TTBR0 and TTBR1 during boot. The identity
-        // window and the kernel I/O alias therefore share these table entries.
-        table.map(&MapConfig {
-            vaddr: start.into(),
-            paddr: start.into(),
-            size,
+    for device in map.iter().filter(|region| {
+        region.memory_type == MemoryType::FirmwareRuntime
+            && region.mapping.cache() == Some(MemoryCache::Device)
+    }) {
+        let range = device.range();
+        excluded.ensure_mappable(range.clone())?;
+        let mut pte = pte;
+        crate::mem::mmu::apply_mapping_policy(&mut pte, device.mapping)?;
+        visit(
+            MappingPurpose::RuntimeDevice,
+            request(range.start, range, pte, false),
+        )?;
+    }
+    visit(
+        MappingPurpose::Memory(crate::mem::MemoryType::KImage),
+        request(inputs.kernel_va, kernel, pte, true),
+    )?;
+    visit(
+        MappingPurpose::Memory(crate::mem::MemoryType::PerCpuData),
+        request(
+            cpu_area_phys_to_virt(percpu.start) as usize,
+            percpu,
             pte,
-            allow_huge: false,
-            flush: false,
-        })?;
-        let virt = __io(start) as usize;
-        verify_uart_mapping(&table, &region, virt)?;
-        print_mapping("Debug serial", virt, start, size);
-        Ok(())
+            true,
+        ),
+    )?;
+
+    if let Some(uart) = uart {
+        // EL1 shares the root between TTBR0 and TTBR1 during boot. The UART's
+        // identity and I/O aliases use the same entries.
+        visit(
+            MappingPurpose::Console,
+            request(
+                uart.physical_start,
+                uart.range(),
+                PteConfig {
+                    executable: false,
+                    cache: MemoryCache::Device,
+                    ..pte
+                },
+                false,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn setup_page_table(memory: BootMappingMemory) -> PagingResult<PagingResult> {
+    println!("Mapping early memory regions...");
+    let table = memory.mappings.build()?;
+    let uart_mapping = memory.uart.as_ref().map_or(Ok(()), |uart| {
+        verify_uart_mapping(&table, uart, __io(uart.physical_start) as usize)
     });
-
     let tb_addr = table.root_paddr();
-
-    // The retained transition roots are allocated here: the boot RAM allocator
-    // is still the only allocator and `memory_map_setup` has not booked the
-    // boot data yet, so their frames stay reserved for the whole boot.
-    secondary::reserve_transition_roots()?;
 
     println!("Boot page table at physical address: {:#x}", tb_addr);
     crate::mem::mmu::set_boot_table(table);
@@ -210,114 +170,4 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
     flush_tlb(None);
 
     Ok(uart_mapping)
-}
-
-/// Who owns one sub-range of boot RAM.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BootRamOwner {
-    /// Free RAM the runtime may later allocate, remap or unmap per page.
-    Allocatable,
-    /// Range owned by the firmware, the loader or this boot stage.
-    BootOwned,
-}
-
-/// Splits one boot RAM range into allocatable and boot-owned segments.
-///
-/// `crate::mem::memory_map()` already separates firmware reservations, the
-/// kernel image and the ranges this boot stage owns from free RAM before the
-/// MMU is enabled, so the split needs no allocation. The segments exactly
-/// cover `range`: the first segment keeps the range's own start, the last one
-/// its own end (the mapper accepts a partial trailing page), and only the
-/// allocatable part uses the smaller leaf. Interior segment starts stay page
-/// aligned because [`owned_pages`] rounds boot-owned boundaries to whole pages.
-fn for_each_boot_ram_segment(
-    range: Range<usize>,
-    mut map_segment: impl FnMut(Range<usize>, BootRamOwner) -> PagingResult,
-) -> PagingResult {
-    let page_size = crate::mem::page_size();
-    let mut cursor = range.start;
-    while cursor < range.end {
-        let Some(owned) = next_owned_pages(cursor, &range, page_size) else {
-            return map_segment(cursor..range.end, BootRamOwner::Allocatable);
-        };
-        debug_assert!(owned.start >= cursor && owned.end > cursor);
-        if owned.start > cursor {
-            map_segment(cursor..owned.start, BootRamOwner::Allocatable)?;
-        }
-        let owned_end = owned_run_end(owned.start, &range, page_size);
-        map_segment(owned.start..owned_end, BootRamOwner::BootOwned)?;
-        cursor = owned_end;
-    }
-    Ok(())
-}
-
-/// Boot-owned pages of one descriptor, rounded to whole pages and clipped.
-///
-/// The memory map records reservations at byte granularity: a `/reserved-memory`
-/// child node is inserted through `MemoryDescriptor::new_with_range`, which
-/// neither aligns the range nor promises page-aligned firmware input. The boot
-/// mapper may only start on a page boundary, so a boot-owned segment covers
-/// every page that touches the descriptor: rounded down, rounded up with
-/// checked arithmetic, then clipped to `range` so the outer RAM boundaries and
-/// the coverage of the previous whole-range mapping stay exactly as they were. This
-/// normalizes only the ownership boundary used by this classification. The
-/// recorded descriptor is untouched, and excluding no-map or device windows is
-/// the caller's responsibility: this helper only sees the reduced `range`.
-fn owned_pages(
-    descriptor: &MemoryDescriptor,
-    range: &Range<usize>,
-    page_size: usize,
-) -> Option<Range<usize>> {
-    if descriptor.memory_type == MemoryType::Free {
-        return None;
-    }
-    let owned = descriptor.range();
-    // An empty or inverted descriptor owns no page, even when either rounding
-    // direction would otherwise expand it into one.
-    if owned.is_empty() {
-        return None;
-    }
-    // Rounding down cannot overflow; clipping keeps the outer start.
-    let start = (owned.start / page_size * page_size).max(range.start);
-    // Rounding up is checked, and the outer range wins at the tail: an end that
-    // cannot be rounded still claims the rest of `range`, because the outer
-    // bound already limits every page this classification may map.
-    let end = owned
-        .end
-        .checked_next_multiple_of(page_size)
-        .map_or(range.end, |end| end.min(range.end));
-    (start < end).then_some(start..end)
-}
-
-/// Returns the first boot-owned page range that ends after `cursor`.
-fn next_owned_pages(cursor: usize, range: &Range<usize>, page_size: usize) -> Option<Range<usize>> {
-    crate::mem::memory_map()
-        .iter()
-        .filter_map(|descriptor| owned_pages(descriptor, range, page_size))
-        .filter(|owned| owned.end > cursor)
-        .min_by_key(|owned| owned.start)
-        .map(|owned| owned.start.max(cursor)..owned.end)
-}
-
-/// Returns the end of the continuous boot-owned run that starts at `start`.
-///
-/// Adjacent and overlapping page ranges are merged here, so a boot-owned
-/// segment always covers the whole pages of every reservation it touches.
-fn owned_run_end(start: usize, range: &Range<usize>, page_size: usize) -> usize {
-    let mut cursor = start;
-    loop {
-        let mut extended = false;
-        for descriptor in crate::mem::memory_map() {
-            let Some(owned) = owned_pages(descriptor, range, page_size) else {
-                continue;
-            };
-            if owned.start <= cursor && cursor < owned.end {
-                cursor = owned.end;
-                extended = true;
-            }
-        }
-        if !extended {
-            return cursor;
-        }
-    }
 }

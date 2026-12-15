@@ -105,8 +105,8 @@ use crate::{
         ParkPrepare, ParkTicket, PiDonation, PiWaitKey, PiWaitRegistration, REALTIME_CLASS_RANK,
         SchedulingUrgency, SwitchReason, TaskError, ThreadCore, ThreadCoreInit, ThreadExtension,
         ThreadExtensionBorrow, ThreadExtensionLease, ThreadExtensionView, ThreadHandle, ThreadId,
-        ThreadRuntimeSnapshot, ThreadSpec, ThreadState, ThreadWakeHandle, WaitWakeClaim,
-        WaitWakeDelivery, WakeIntent, WakeResult,
+        ThreadRuntimeSnapshot, ThreadSpec, ThreadState, WaitWakeClaim, WaitWakeDelivery,
+        WakeIntent, WakeResult,
     },
     time::{
         MonotonicDeadline, MonotonicInstant,
@@ -364,6 +364,7 @@ impl TaskSystem {
             deferred_thread_cancellations: SchedulerInbox::new(InboxKind::Reclaim),
             deferred_deadline_callbacks: SchedulerInbox::new(InboxKind::TaskWork),
             deferred_scheduler_ticks: SchedulerInbox::new(InboxKind::TaskWork),
+            retired_waiters: crate::sync::wait::RetiredWaiters::new(),
             task_work,
         })
     }

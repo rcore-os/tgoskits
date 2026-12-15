@@ -129,7 +129,6 @@ use rdrive::{
     },
     register::FdtInfo,
 };
-use somehal::mem::MemoryType;
 
 /// `compatible` value of a VirtIO MMIO transport node.
 const VIRTIO_MMIO_COMPATIBLE: &str = "virtio,mmio";
@@ -334,8 +333,8 @@ struct TransportIdentity {
 /// device tree by then, and the post-kernel probes that may ask for DMA start
 /// afterwards.
 pub(crate) fn install_builtin_direct_dma() {
-    // SAFETY: identity_windows intersects the boot firmware's free RAM with
-    // the platform RAM map. Both descriptions are immutable after handoff.
+    // SAFETY: The immutable platform inventory is the authoritative projection
+    // of boot RAM, including initramfs storage that may later be reclaimed.
     if let Err(error) = unsafe { install_guest_ram_windows(identity_windows) } {
         warn!("axplat-dyn: cannot install guest RAM windows: {error}");
     }
@@ -636,7 +635,7 @@ fn bind_slot(
         let windows = identity_windows(requester)?;
         let constraints = DmaConstraints::new(live.address_limit());
         // SAFETY: all three arguments were proven here. `windows` holds the
-        // firmware's own free RAM as identity windows, each one inside the
+        // allocator's RAM as identity windows, each one inside the
         // platform's published RAM ranges, so every window is reachable by this
         // transport with exactly the given translation and no window is invented
         // or widened. `Coherent` is the real behaviour of the requester: the
@@ -957,53 +956,19 @@ fn probe_transport(path: &str, slot: u64) -> Result<LiveTransport, OnProbeError>
     }
 }
 
-/// Builds the identity window set from the firmware's own free RAM.
-///
-/// The windows are the firmware's `Free` regions — the same list the page
-/// allocator hands out — because those are exactly the bytes a requester can be
-/// given. Reclaimable initramfs stays out: it is still reserved or reclaimable
-/// until unpacking finishes, so leaving it out only costs capacity and hides
-/// nothing. Reserved, firmware `no-map` and MMIO regions never enter at all, so
-/// they can never become DMA RAM.
-///
-/// Every region is also required to lie inside the platform's published RAM
-/// ranges. Two descriptions of the same machine that disagree are reported
-/// instead of being averaged, because either one could then be the wrong one.
-///
-/// The set is a reachability bound, not an allocation promise: it says which
-/// physical bytes this transport can address, while what a requester actually
-/// receives is decided later by the page allocator. Later memory-map changes
-/// therefore only affect availability, and an earlier result is never treated as
-/// a lease on memory.
+/// The platform projects free and reclaimable RAM from the boot inventory.
+/// The window describes reachability only. Ownership still requires allocation.
 fn identity_windows(requester: &str) -> Result<DirectWindows, OnProbeError> {
-    let reachable = ax_plat::mem::phys_ram_ranges();
     let mut windows = Vec::new();
-    for region in somehal::mem::memory_map() {
-        if !matches!(region.memory_type, MemoryType::Free) {
-            continue;
-        }
-        let Some(len) = NonZeroU64::new(region.size_in_bytes as u64) else {
+    for (start, size) in ax_plat::mem::phys_ram_ranges() {
+        let Some(len) = NonZeroU64::new(size as u64) else {
             continue;
         };
-        let start = region.physical_start as u64;
-        if !reachable.iter().any(|&(range_start, range_size)| {
-            let range_start = range_start as u64;
-            start >= range_start
-                && start.checked_add(len.get()).is_some_and(|end| {
-                    range_start
-                        .checked_add(range_size as u64)
-                        .is_some_and(|limit| end <= limit)
-                })
-        }) {
-            return Err(OnProbeError::other(format!(
-                "[{requester}] firmware free RAM {start:#x}+{len:#x} lies outside the platform \
-                 RAM ranges, so the machine's two memory descriptions disagree"
-            )));
-        }
+        let start = start as u64;
         let window = DirectWindow::new(DmaPhysAddr::new(start), DmaAddr::from(start), len)
             .map_err(|error| {
                 OnProbeError::other(format!(
-                    "[{requester}] free RAM {start:#x} of {:#x} bytes is not an identity DMA \
+                    "[{requester}] allocator RAM {start:#x} of {:#x} bytes is not an identity DMA \
                      window: {error}",
                     len.get()
                 ))
@@ -1012,7 +977,7 @@ fn identity_windows(requester: &str) -> Result<DirectWindows, OnProbeError> {
     }
     DirectWindows::new(windows).map_err(|error| {
         OnProbeError::other(format!(
-            "[{requester}] the firmware free RAM ranges do not form a usable direct window set: \
+            "[{requester}] the allocator RAM ranges do not form a usable direct window set: \
              {error}"
         ))
     })

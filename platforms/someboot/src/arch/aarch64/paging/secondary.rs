@@ -1,15 +1,15 @@
 //! Permanent roots retained for the AArch64 address-space transitions.
 //!
-//! `super::setup_page_table` builds one wide boot root. It covers every boot
+//! `MappingPlan::build` builds one wide boot root. It covers every boot
 //! RAM range, the kernel image in both address forms, the optional debug UART
 //! and the CPU-local areas, and nothing rewrites those mappings afterwards, so
 //! the frames stay reserved for the whole boot. That root is a boot-time
 //! statement about what the boot CPU had to touch; it is not a licence for a
 //! later CPU to inherit the same view.
 //!
-//! This module keeps two further roots. `reserve_transition_roots` builds them
+//! This module keeps two further roots. `TransitionPlan::install` builds them
 //! once on the boot CPU while the boot RAM allocator is the only allocator and
-//! before `crate::mem::memory_map_setup` books the boot data, so the frames it
+//! before the boot table arena is finalized, so the frames it
 //! allocates become reserved boot data and survive the whole boot:
 //!
 //! * an empty EL1 lower-half root. Every EL1 CPU installs it in `TTBR0_EL1`
@@ -44,12 +44,12 @@ use crate::{
     arch::elx::{flush_tlb, set_kernal_table},
     boot_cell::BootCell,
     mem::{
-        __kimage_va, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt, kimage_range,
+        MemoryCache, PageTableInfo, PteConfig, cpu_area_phys_to_virt,
         mmu::{ArchPageTable, new_boot_table},
         phys_to_virt,
         ram::Ram,
     },
-    smp::{PerCpuMeta, cpu_area_region},
+    smp::PerCpuMeta,
 };
 
 /// Ordinary coherent boot memory, matching the boot root's RAM leaves.
@@ -60,18 +60,7 @@ const NORMAL: PteConfig = PteConfig {
     lower: false,
     dirty: false,
     global: false,
-    mem_attr: MemAttributes::Normal,
-};
-
-/// CPU-local alias, matching the boot root's per-CPU high mapping.
-const PER_CPU: PteConfig = PteConfig {
-    read: true,
-    writable: true,
-    executable: true,
-    lower: false,
-    dirty: false,
-    global: false,
-    mem_attr: MemAttributes::PerCpu,
+    cache: MemoryCache::Normal,
 };
 
 /// Owns the dedicated empty lower-half root installed on every EL1 CPU.
@@ -86,19 +75,32 @@ static EMPTY_LOWER_ROOT: BootCell<Option<ArchPageTable<Ram>>> = BootCell::new(No
 /// Owns the minimal root a secondary CPU starts on.
 static TRANSITION_ROOT: BootCell<Option<ArchPageTable<Ram>>> = BootCell::new(None);
 
-/// Allocates the retained transition roots.
-///
-/// Called once on the boot CPU from `super::setup_page_table`, while the
-/// boot RAM allocator is still the only allocator, so the frames it takes
-/// become reserved boot data.
-pub(super) fn reserve_transition_roots() -> PagingResult {
-    #[cfg(not(feature = "hv"))]
-    publish_root(&EMPTY_LOWER_ROOT, new_boot_table());
+/// Freeze the same four windows for boot arena sizing and installation.
+#[derive(Debug)]
+pub(crate) struct TransitionPlan([MapConfig<PteConfig>; 4]);
 
-    let mut transition = new_boot_table();
-    map_transition_windows(&mut transition)?;
-    publish_root(&TRANSITION_ROOT, transition);
-    Ok(())
+impl TransitionPlan {
+    pub(crate) fn frames(&self) -> PagingResult<usize> {
+        // The transition root is permanent. EL1 also needs an empty TTBR0.
+        let roots = 1usize + usize::from(!cfg!(feature = "hv"));
+        self.0.iter().try_fold(roots, |total, config| {
+            let children = ArchPageTable::<Ram>::mapping_table_frames(config)?;
+            total
+                .checked_add(children)
+                .ok_or_else(|| PagingError::address_overflow("secondary table budget"))
+        })
+    }
+
+    pub(crate) fn install(self) -> PagingResult {
+        #[cfg(not(feature = "hv"))]
+        publish_root(&EMPTY_LOWER_ROOT, new_boot_table());
+        let mut table = new_boot_table();
+        for config in &self.0 {
+            table.map(config)?;
+        }
+        publish_root(&TRANSITION_ROOT, table);
+        Ok(())
+    }
 }
 
 /// Physical address of the empty EL1 lower-half root.
@@ -172,13 +174,13 @@ fn root_paddr(slot: &BootCell<Option<ArchPageTable<Ram>>>) -> usize {
         .map_or(0, |table| table.root_paddr().as_usize())
 }
 
-/// Maps the permanently reserved windows a secondary CPU needs.
-fn map_transition_windows(table: &mut ArchPageTable<Ram>) -> PagingResult {
-    let image = kimage_range();
-    let cpu_area = cpu_area_region();
+/// Only the kernel image and CPU-local data can be touched by the trampoline.
+pub(crate) fn plan(inputs: &crate::mem::mmu::MappingInputs<'_>) -> PagingResult<TransitionPlan> {
+    let image = inputs.kernel.clone();
+    let cpu_area = inputs.percpu.clone();
     let image_alias = alias_range(
         "secondary kernel image alias",
-        __kimage_va(image.start) as usize,
+        inputs.kernel_va,
         image.len(),
     )?;
     let cpu_alias = alias_range(
@@ -202,14 +204,21 @@ fn map_transition_windows(table: &mut ArchPageTable<Ram>) -> PagingResult {
         (&cpu_alias, alias_selector),
     ])?;
 
-    // Identity leaves keep the low program counter, the low boot stack and the
-    // low metadata reads valid until the terminal jump to the high entry.
-    map_permanent(table, image.clone(), image.start, NORMAL)?;
-    map_permanent(table, cpu_area.clone(), cpu_area.start, NORMAL)?;
-    // High leaves carry the terminal jump: the kernel image in its final form
-    // and the CPU-local alias the trampoline loads as its final stack.
-    map_permanent(table, image_alias, image.start, NORMAL)?;
-    map_permanent(table, cpu_alias, cpu_area.start, PER_CPU)
+    // Use the same normal memory attributes as the wide boot root.
+    let window = |vaddr: Range<usize>, paddr: usize| MapConfig {
+        vaddr: VirtAddr::from_usize(vaddr.start),
+        paddr: paddr.into(),
+        size: vaddr.len(),
+        pte: NORMAL,
+        allow_huge: true,
+        flush: false,
+    };
+    Ok(TransitionPlan([
+        window(image.clone(), image.start),
+        window(cpu_area.clone(), cpu_area.start),
+        window(image_alias, image.start),
+        window(cpu_alias, cpu_area.start),
+    ]))
 }
 
 fn alias_range(what: &'static str, start: usize, size: usize) -> PagingResult<Range<usize>> {
@@ -217,24 +226,6 @@ fn alias_range(what: &'static str, start: usize, size: usize) -> PagingResult<Ra
         .checked_add(size)
         .ok_or_else(|| PagingError::address_overflow(what))?;
     Ok(start..end)
-}
-
-fn map_permanent(
-    table: &mut ArchPageTable<Ram>,
-    vaddr: Range<usize>,
-    paddr: usize,
-    pte: PteConfig,
-) -> PagingResult {
-    // Every window belongs to a range nothing rewrites after the handoff, so a
-    // block descriptor never has to be split before it is retired.
-    table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(vaddr.start),
-        paddr: paddr.into(),
-        size: vaddr.len(),
-        pte,
-        allow_huge: true,
-        flush: false,
-    })
 }
 
 /// Stage-one table selector carried by the top sixteen virtual-address bits.

@@ -52,7 +52,7 @@ early bump allocator 没有锁：`ram.rs` 用三个 `static mut`（`RAM_START`�
 
 ### 2.1 单写者流程
 
-启动内存的所有更新都发生在引导处理器单一调用链上。`alloc()` 完成对齐和边界检查后推进 `RAM_CURRENT`；失败不修改状态。`memory_map_setup()` 把尚未发布的已用区间以 `Reserved` 合入内存图，此后 early bump 不再使用（当前没有冻结机制，靠调用顺序保证）。
+启动内存由引导主核独占更新。`MappingPlan` 在建表或丢弃后释放静态工作区。`ram::alloc()` 仅在预算内推进 `RAM_CURRENT`，失败时保持游标不变。建表结束后，`finish_table_allocation()` 登记已用前缀并排序，在启动其他处理器前完成清单发布。
 
 ```mermaid
 sequenceDiagram
