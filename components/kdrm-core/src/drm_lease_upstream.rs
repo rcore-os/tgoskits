@@ -56,7 +56,7 @@ impl PendingLease {
         // place of its initial master before the VFS publishes the fd.
         unsafe {
             drm_master_put(&raw mut (*file).master);
-            (*file).master = core::mem::replace(&mut self.0, core::ptr::null_mut());
+            (*file).master = core::mem::take(&mut self.0);
             (*file).is_master.store(true, Ordering::Relaxed);
             (*file).authenticated.store(true, Ordering::Relaxed);
         }
