@@ -98,36 +98,6 @@ const fn drm_framebuffer_has_handle_ref(idx: u32) -> u32 {
     1 << idx
 }
 
-// upstream: include/drm/drm_fourcc.h drm_format_info_plane_width()
-#[inline]
-fn drm_format_info_plane_width(info: *const DrmFormatInfo, width: i32, plane: i32) -> i32 {
-    // SAFETY: `info` is checked non-null by the short-circuiting check; read `num_planes`.
-    if info.is_null() || plane >= unsafe { (*info).num_planes } as i32 {
-        return 0;
-    }
-    if plane == 0 {
-        return width;
-    }
-    // SAFETY: `info` was checked non-null above; read horizontal subsampling factor `hsub`.
-    let hsub = unsafe { (*info).hsub } as i32;
-    (width + hsub - 1) / hsub
-}
-
-// upstream: include/drm/drm_fourcc.h drm_format_info_plane_height()
-#[inline]
-fn drm_format_info_plane_height(info: *const DrmFormatInfo, height: i32, plane: i32) -> i32 {
-    // SAFETY: `info` is checked non-null by the short-circuiting check; read `num_planes`.
-    if info.is_null() || plane >= unsafe { (*info).num_planes } as i32 {
-        return 0;
-    }
-    if plane == 0 {
-        return height;
-    }
-    // SAFETY: `info` was checked non-null above; read vertical subsampling factor `vsub`.
-    let vsub = unsafe { (*info).vsub } as i32;
-    (height + vsub - 1) / vsub
-}
-
 // upstream: include/drm/drm_device.h drm_core_check_feature()
 #[inline]
 fn drm_core_check_feature(dev: *const DrmDevice, feature: u32) -> bool {
@@ -345,8 +315,7 @@ unsafe fn framebuffer_check(
     }
 
     for i in 0..info_ref.num_planes as usize {
-        let width = drm_format_info_plane_width(info, r.width as i32, i as i32) as u32;
-        let height = drm_format_info_plane_height(info, r.height as i32, i as i32) as u32;
+        let (width, height) = info_ref.plane_size(r.width, r.height, i);
         // SAFETY: `i` is within `0..info_ref.num_planes`; read `char_per_block[i]`.
         let block_size = unsafe { info_ref._anon_6.char_per_block[i] };
         // SAFETY: `info` is valid; compute minimum pitch for plane `i`.
@@ -1715,18 +1684,11 @@ pub unsafe extern "C" fn drm_framebuffer_print_info(
     );
     printf_indent(p, indent, "layers:\n");
 
-    // SAFETY: Read number of planes from format info.
-    for i in 0..unsafe { (*format).num_planes } as usize {
-        printf_indent(
-            p,
-            indent + 1,
-            &format!(
-                "size[{}]={}x{}\n",
-                i,
-                drm_format_info_plane_width(format, fb_ref.width as i32, i as i32),
-                drm_format_info_plane_height(format, fb_ref.height as i32, i as i32)
-            ),
-        );
+    // SAFETY: The framebuffer retains the format throughout the dump.
+    let info = unsafe { &*format };
+    for i in 0..usize::from(info.num_planes) {
+        let (width, height) = info.plane_size(fb_ref.width, fb_ref.height, i);
+        printf_indent(p, indent + 1, &format!("size[{i}]={width}x{height}\n"));
         printf_indent(
             p,
             indent + 1,

@@ -104,23 +104,14 @@ pub(crate) unsafe extern "C" fn fb_create(
     cmd: *mut linux_drm_uapi::uapi_drm_mode_types::DrmModeFbCmd2,
 ) -> *mut DrmFramebuffer {
     // SAFETY: The DRM core passes live pointers for the duration of the
-    // callback; drm_gem_fb_create only reads both argument structures.
+    // callback. The format is immutable during creation.
     let Some(format_info) = (unsafe { format.as_ref() }) else {
         return err_ptr::<DrmFramebuffer>(NEG_EINVAL);
     };
-    let pixel_format = match pixel_format_from_fourcc(format_info.format) {
-        Some(format) => format,
-        None => {
-            // SAFETY: unsupported pixel format fallback; delegating to drm_gem_fb_create with caller-supplied dev, file, format info, and mode command.
-            return unsafe {
-                kdrm_core::drm_gem_framebuffer_helper_upstream::drm_gem_fb_create(
-                    dev,
-                    file,
-                    format.cast_const(),
-                    cmd.cast_const(),
-                )
-            };
-        }
+    // Every advertised plane format comes from DRM_PIXEL_FORMATS. All
+    // accepted framebuffers must have the driver's AxFramebuffer layout.
+    let Some(pixel_format) = pixel_format_from_fourcc(format_info.format) else {
+        return err_ptr::<DrmFramebuffer>(NEG_EINVAL);
     };
     // SAFETY: format matched a supported PixelFormat; delegating to gem::create_framebuffer with caller-supplied device and mode command pointers.
     unsafe {

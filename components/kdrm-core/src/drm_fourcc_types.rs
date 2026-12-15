@@ -30,6 +30,23 @@ pub struct DrmFormatInfo {
     pub is_color_indexed: bool,
 }
 
+impl DrmFormatInfo {
+    /// Pixel dimensions of a plane, rounding subsampled chroma up at odd edges.
+    /// An absent plane has no pixels.
+    pub fn plane_size(&self, width: u32, height: u32, plane: usize) -> (u32, u32) {
+        if plane >= usize::from(self.num_planes) {
+            return (0, 0);
+        }
+        if plane == 0 {
+            return (width, height);
+        }
+        (
+            width.div_ceil(u32::from(self.hsub.max(1))),
+            height.div_ceil(u32::from(self.vsub.max(1))),
+        )
+    }
+}
+
 const _: () = assert!(size_of::<DrmFormatInfoAnon6>() == 4);
 const _: () = assert!(size_of::<DrmFormatInfo>() == 24);
 const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, format) == 0);

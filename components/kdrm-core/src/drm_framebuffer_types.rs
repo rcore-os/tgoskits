@@ -56,17 +56,6 @@ pub struct DrmFramebuffer {
     pub obj: [*mut DrmGemObject; 4],
 }
 
-#[repr(C, align(8))]
-pub struct DrmAfbcFramebuffer {
-    pub base: DrmFramebuffer,
-    pub block_width: u32,
-    pub block_height: u32,
-    pub aligned_width: u32,
-    pub aligned_height: u32,
-    pub offset: u32,
-    pub afbc_size: u32,
-}
-
 const _: () = assert!(size_of::<DrmFramebufferFuncs>() == 24);
 const _: () = assert!(core::mem::offset_of!(DrmFramebufferFuncs, destroy) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmFramebufferFuncs, create_handle) == 8);
@@ -95,13 +84,4 @@ const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, filp_head) == 144);
 const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, obj) == 160);
 const _: () = assert!(size_of::<[*mut DrmGemObject; 4]>() == 32);
-const _: () = assert!(size_of::<DrmAfbcFramebuffer>() == 216);
-const _: () = assert!(align_of::<DrmAfbcFramebuffer>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, base) == 0);
 const _: () = assert!(size_of::<DrmFramebuffer>() == 192);
-const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, block_width) == 192);
-const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, block_height) == 196);
-const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, aligned_width) == 200);
-const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, aligned_height) == 204);
-const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, offset) == 208);
-const _: () = assert!(core::mem::offset_of!(DrmAfbcFramebuffer, afbc_size) == 212);

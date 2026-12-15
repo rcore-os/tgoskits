@@ -14,7 +14,7 @@ use crate::{
     drm_crtc_types::DrmCrtc,
     drm_encoder_types::DrmEncoder,
     drm_modes_types::{
-        DrmDisplayMode, DrmModeStatus, MODE_BAD, MODE_ERROR, MODE_NO_DBLESCAN, MODE_NO_INTERLACE,
+        DrmDisplayMode, DrmModeStatus, MODE_ERROR, MODE_NO_DBLESCAN, MODE_NO_INTERLACE,
         MODE_NO_STEREO, MODE_OK, MODE_STALE,
     },
     drm_modeset_helper_vtables_types::{

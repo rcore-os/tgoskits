@@ -26,8 +26,7 @@ use kdrm_core::{
     drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
     drm_framebuffer_upstream::{drm_framebuffer_init, drm_framebuffer_put},
     drm_gem_framebuffer_helper_upstream::{
-        drm_format_info_plane_height, drm_format_info_plane_width, drm_gem_fb_create_handle,
-        drm_gem_fb_destroy, drm_helper_mode_fill_fb_struct,
+        drm_gem_fb_create_handle, drm_gem_fb_destroy, drm_helper_mode_fill_fb_struct,
     },
     drm_gem_types::{DrmGemObject, DrmGemObjectFuncs},
     drm_gem_upstream::{
@@ -450,10 +449,8 @@ pub(crate) fn framebuffer_handle(framebuffer: *const DrmFramebuffer) -> Option<B
     private.state.lock().resource
 }
 
-/// The upstream generic FB helper rejects host3D GEMs whose userspace shadow
-/// allocation is smaller than the image. Match its lookup/format/FB init path
-/// while applying a resource-metadata check for host3D and strict byte bounds
-/// for all guest-backed/imported allocations.
+/// Validate host 3D images against resource geometry because their shadow
+/// allocations may be smaller. Guest and imported buffers require byte bounds.
 ///
 /// # Safety
 ///
@@ -489,10 +486,7 @@ unsafe fn ax_gem_fb_init(
     let mut acquired = 0usize;
     let mut error = 0;
     for (plane, object_slot) in objects.iter_mut().enumerate().take(num_planes) {
-        // SAFETY: `format` is valid and plane index is checked < num_planes <= 4.
-        let width = unsafe { drm_format_info_plane_width(format, request.width, plane as u32) };
-        // SAFETY: `format` is valid and plane index is checked < num_planes <= 4.
-        let height = unsafe { drm_format_info_plane_height(format, request.height, plane as u32) };
+        let (width, height) = info.plane_size(request.width, request.height, plane);
         // SAFETY: `file` is valid; looks up GEM object handle, returning a new reference if found.
         let object = unsafe { drm_gem_object_lookup(file, request.handles[plane]) };
         if object.is_null() {
