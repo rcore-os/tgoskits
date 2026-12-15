@@ -18,7 +18,7 @@ use super::{
 
 pub struct FatDirNode {
     fs: Arc<FatFilesystem>,
-    pub(crate) inner: FsRef<ff::Dir<'static>>,
+    inner: FsRef<ff::Dir<'static>>,
     inode: u64,
     this: WeakDirEntry,
 }
@@ -32,7 +32,8 @@ impl FatDirNode {
     ) -> DirNode {
         DirNode::new(Arc::new(Self {
             fs,
-            // SAFETY: FsRef guarantees correct lifetime
+            // SAFETY: The node owns the pinned filesystem through its Arc.
+            // Drop clears the cursor under the filesystem lock before releasing that Arc.
             inner: FsRef::new(unsafe { mem::transmute::<ff::Dir, ff::Dir>(dir) }),
             inode,
             this,
@@ -65,8 +66,11 @@ impl FatDirNode {
     }
 }
 
+// SAFETY: All cursor and disk operations, including drop, are serialized
+// by the owning filesystem mutex. No cursor escapes that guard.
 unsafe impl Send for FatDirNode {}
 
+// SAFETY: Shared access follows the same filesystem lock protocol.
 unsafe impl Sync for FatDirNode {}
 
 impl NodeOps for FatDirNode {
@@ -76,7 +80,7 @@ impl NodeOps for FatDirNode {
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let fs = self.fs.lock();
-        let dir = self.inner.borrow(&fs);
+        let dir = self.inner.borrow(&fs)?;
         if let Some(file) = dir.as_file() {
             return Ok(file_metadata(&fs, file, NodeType::Directory, self.inode));
         }
@@ -132,8 +136,8 @@ impl DirNodeOps for FatDirNode {
         self.check_access(access)?;
         let fs = self.fs.lock();
         fs.check_namespace()?;
-        let dir = self.inner.borrow(&fs);
-        let Some(entry) = find_unique_entry(dir, name.as_str())? else {
+        let dir = self.inner.borrow(&fs)?;
+        let Some(entry) = find_unique_entry(&dir, name.as_str())? else {
             // There is no negative caching for transaction names. With LFN
             // support, a successful create preserves this spelling exactly.
             return Ok(NameKey::exact(name));
@@ -143,7 +147,7 @@ impl DirNodeOps for FatDirNode {
         if canonical != name.as_str() {
             // The found entry matches the canonical key by construction.
             // Refuse media on which another entry matches that key as well.
-            find_unique_entry(dir, &canonical)?;
+            find_unique_entry(&dir, &canonical)?;
         }
         Ok(NameKey::exact(ValidatedName::parse(&canonical)?))
     }
@@ -153,11 +157,12 @@ impl DirNodeOps for FatDirNode {
         let parent = self.this.upgrade().ok_or(VfsError::BadState)?;
         let mut fs = self.fs.lock();
         fs.check_namespace()?;
-        let dir = self.inner.borrow(&fs);
-        let entry = find_unique_entry(dir, key.as_str())?.ok_or(VfsError::NotFound)?;
+        let dir = self.inner.borrow(&fs)?;
+        let entry = find_unique_entry(&dir, key.as_str())?.ok_or(VfsError::NotFound)?;
         if entry.file_name() != key.as_str() {
             return Err(VfsError::InvalidData);
         }
+        drop(dir);
         let inode = fs.alloc_inode();
         Ok(self.create_entry(entry, parent, key.as_str().into(), inode))
     }
@@ -175,7 +180,7 @@ impl DirNodeOps for FatDirNode {
         // Do not run readdir's standalone lookup path inside that writer.
         let fs = self.fs.lock();
         fs.check_namespace()?;
-        for entry in self.inner.borrow(&fs).iter() {
+        for entry in self.inner.borrow(&fs)?.iter() {
             let name = entry.map_err(into_vfs_err)?.file_name();
             if name != "." && name != ".." {
                 return Ok(true);
@@ -201,7 +206,8 @@ impl DirNodeOps for FatDirNode {
                 let names = {
                     let fs = self.fs.lock();
                     fs.check_namespace()?;
-                    let mut entries = self.inner.borrow(&fs).iter();
+                    let dir = self.inner.borrow(&fs)?;
+                    let mut entries = dir.iter();
                     for entry in entries.by_ref().take(offset) {
                         entry.map_err(into_vfs_err)?;
                     }
@@ -272,7 +278,10 @@ impl NamespaceDirMutOps for FatDirNode {
 
         let mut fs = self.fs.lock();
         let name = slot.key().as_str();
-        let dir = self.inner.borrow(&fs);
+        let dir = match self.inner.borrow(&fs) {
+            Ok(dir) => dir,
+            Err(error) => return NamespaceOutcome::rejected(InstallEffect::Unchanged, error),
+        };
         let preflight = || {
             fs.check_namespace()?;
             if self.fs.is_readonly() {
@@ -280,7 +289,7 @@ impl NamespaceDirMutOps for FatDirNode {
             }
             // The upstream operations are create-or-open. Exclude another
             // alias under this same native lock before trusting their result.
-            if slot.entry().is_some() || find_unique_entry(dir, name)?.is_some() {
+            if slot.entry().is_some() || find_unique_entry(&dir, name)?.is_some() {
                 return Err(VfsError::AlreadyExists);
             }
             Ok(())
@@ -304,9 +313,10 @@ impl NamespaceDirMutOps for FatDirNode {
             // this attempt. Re-read only to verify both names, never to
             // manufacture a substitute for the returned cursor.
             self.fs.flush_metadata_buffer(&fs)?;
-            verify_created_name(dir, name)?;
+            verify_created_name(&dir, name)?;
             Ok(cursor)
         });
+        drop(dir);
         let cursor = match creation {
             Ok(cursor) => cursor,
             Err(error) => {
@@ -343,35 +353,153 @@ impl NamespaceDirMutOps for FatDirNode {
 
     fn unlink_in(
         &self,
-        _txn: &mut NamespaceWrite<'_>,
-        _slot: &CanonicalSlot<'_>,
+        txn: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
     ) -> NamespaceOutcome<RemoveEffect> {
-        // remove frees clusters first. The chosen node may still hold a
-        // cursor/editor, and the library has no detach/orphan operation.
-        NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::OperationNotSupported)
+        if let Some(entry) = slot.entry().filter(|entry| entry.is_dir()) {
+            match entry
+                .as_dir()
+                .and_then(|dir| dir.has_children_in(txn.access()))
+            {
+                Ok(false) => {}
+                Ok(true) => {
+                    return NamespaceOutcome::rejected(
+                        RemoveEffect::Unchanged,
+                        VfsError::DirectoryNotEmpty,
+                    );
+                }
+                Err(error) => return NamespaceOutcome::rejected(RemoveEffect::Unchanged, error),
+            }
+        }
+        let mut fs = self.fs.lock();
+        let mut effect = RemoveEffect::Unchanged;
+        let status = (|| {
+            self.check_access(txn.access())?;
+            fs.check_namespace()?;
+            if self.fs.is_readonly() {
+                return Err(VfsError::ReadOnlyFilesystem);
+            }
+            let parent = self.inner.borrow(&fs)?;
+            let victim = Cursor::for_removal(slot, &fs)?;
+            effect = RemoveEffect::Indeterminate;
+            victim.replace(&fs, None)?;
+            parent.remove(slot.key().as_str()).map_err(into_vfs_err)?;
+            effect = RemoveEffect::Removed;
+            self.fs.flush_metadata_buffer(&fs)
+        })();
+        if matches!(effect, RemoveEffect::Indeterminate) {
+            fs.quarantine_namespace();
+        }
+        NamespaceOutcome { effect, status }
     }
 
     fn rename_in(
         &self,
-        _txn: &mut NamespaceWrite<'_>,
-        _source: &CanonicalSlot<'_>,
+        txn: &mut NamespaceWrite<'_>,
+        source: &CanonicalSlot<'_>,
         target: &CanonicalSlot<'_>,
-        _options: RenameOptions,
+        options: RenameOptions,
     ) -> NamespaceOutcome<RenameEffect> {
-        // A move invalidates the source cursor's editor offset, including
-        // editors held by a live directory or its descendants. The native
-        // operation cannot rebind it and may delete the source before failing.
-        NamespaceOutcome::rejected(
-            RenameEffect {
-                source: SlotAfter::Source,
-                target: if target.entry().is_some() {
-                    SlotAfter::Target
-                } else {
-                    SlotAfter::Absent
-                },
+        let mut fs = self.fs.lock();
+        let mut effect = RenameEffect {
+            source: SlotAfter::Source,
+            target: if target.entry().is_some() {
+                SlotAfter::Target
+            } else {
+                SlotAfter::Absent
             },
-            VfsError::OperationNotSupported,
-        )
+        };
+        let status = (|| {
+            self.check_access(txn.access())?;
+            fs.check_namespace()?;
+            if self.fs.is_readonly() {
+                return Err(VfsError::ReadOnlyFilesystem);
+            }
+            if options.exchange() || options.whiteout() {
+                return Err(VfsError::OperationNotSupported);
+            }
+            let entry = source.entry().ok_or(VfsError::NotFound)?;
+            if target.entry().is_some_and(|to| entry.ptr_eq(to)) {
+                // fatfs treats alternate spellings of one record as a no-op.
+                effect.target = SlotAfter::Source;
+                return Ok(());
+            }
+            validate_create_name(target.spelling())?;
+            let destination = target.parent().downcast::<Self>()?;
+            let from = self.inner.borrow(&fs)?;
+            let to = destination.inner.borrow(&fs)?;
+            let moving = Cursor::prepare(entry, &fs)?;
+            if target.entry().is_some() {
+                let victim = Cursor::for_removal(target, &fs)?;
+                effect.target = SlotAfter::Indeterminate;
+                victim.replace(&fs, None)?;
+                to.remove(target.key().as_str()).map_err(into_vfs_err)?;
+                effect.target = SlotAfter::Absent;
+                self.fs.flush_metadata_buffer(&fs)?;
+            }
+            let name = target.key().as_str();
+            // Drop the clean editor before its on-disk slot can be reused.
+            // No concurrent data operation can observe this gap.
+            moving.replace(&fs, None)?;
+            effect.source = SlotAfter::Indeterminate;
+            effect.target = SlotAfter::Indeterminate;
+            from.rename(source.key().as_str(), &to, name)
+                .map_err(into_vfs_err)?;
+            let installed = find_unique_entry(&to, name)?.ok_or(VfsError::Io)?;
+            if installed.file_name() != name {
+                return Err(VfsError::Io);
+            }
+            moving.replace(&fs, Some(installed))?;
+            effect.source = SlotAfter::Absent;
+            effect.target = SlotAfter::Source;
+            self.fs.flush_metadata_buffer(&fs)
+        })();
+        if matches!(effect.target, SlotAfter::Indeterminate) {
+            fs.quarantine_namespace();
+        }
+        NamespaceOutcome { effect, status }
+    }
+}
+
+/// A native editor belongs to a node, not to the pathname used to open it.
+enum Cursor {
+    File(Arc<FatFileNode>),
+    Directory(Arc<FatDirNode>),
+}
+
+impl Cursor {
+    fn prepare(entry: &DirEntry, fs: &super::FatFilesystemInner) -> VfsResult<Self> {
+        use fatfs::Write;
+        if entry.is_dir() {
+            Ok(Self::Directory(entry.downcast()?))
+        } else {
+            let node = entry.downcast::<FatFileNode>()?;
+            node.inner.borrow_mut(fs)?.flush().map_err(into_vfs_err)?;
+            Ok(Self::File(node))
+        }
+    }
+
+    fn for_removal(slot: &CanonicalSlot<'_>, fs: &super::FatFilesystemInner) -> VfsResult<Self> {
+        let entry = slot.entry().ok_or(VfsError::NotFound)?;
+        entry.exclude_users_for_removal()?;
+        Self::prepare(entry, fs)
+    }
+
+    fn replace(
+        &self,
+        fs: &super::FatFilesystemInner,
+        next: Option<ff::DirEntry<'static>>,
+    ) -> VfsResult<()> {
+        match self {
+            Self::File(node) if next.as_ref().is_none_or(ff::DirEntry::is_file) => {
+                node.inner.replace(fs, next.map(|entry| entry.to_file()))
+            }
+            Self::Directory(node) if next.as_ref().is_none_or(ff::DirEntry::is_dir) => {
+                node.inner.replace(fs, next.map(|entry| entry.to_dir()))
+            }
+            _ => return Err(VfsError::Io),
+        }
+        Ok(())
     }
 }
 
@@ -428,7 +556,7 @@ impl Drop for FatDirNode {
         let mut filesystem = self.fs.lock();
         // fatfs can flush a file-backed cursor during drop. Keep the owner
         // alive and serialize the flush with all other FAT operations.
-        drop(self.inner.take());
+        self.inner.replace(&filesystem, None);
         filesystem.release_inode(self.inode);
     }
 }

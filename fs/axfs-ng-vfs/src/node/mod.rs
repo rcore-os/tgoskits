@@ -409,6 +409,8 @@ impl TypeMap {
 
 #[derive(Default)]
 struct NameUse {
+    users: usize,
+    retiring: bool,
     attachments: usize,
     changing: bool,
 }
@@ -432,7 +434,9 @@ pub(crate) struct NameChange<'a>(&'a DirEntry);
 
 impl Drop for NameChange<'_> {
     fn drop(&mut self) {
-        self.0.0.name_use.lock().changing = false;
+        let mut state = self.0.0.name_use.lock();
+        state.changing = false;
+        state.retiring = false;
     }
 }
 
@@ -634,6 +638,33 @@ impl DirEntry {
         // A location held across eviction must not attach to a hidden slot.
         self.disconnect();
         true
+    }
+
+    pub(crate) fn acquire_user(&self) -> VfsResult<()> {
+        let mut state = self.0.name_use.lock();
+        if state.retiring {
+            return Err(VfsError::ResourceBusy);
+        }
+        state.users += 1;
+        Ok(())
+    }
+
+    pub(crate) fn release_user(&self) {
+        self.0.name_use.lock().users -= 1;
+    }
+
+    /// Excludes new pins until the current name change finishes. Backends
+    /// without orphan storage must call this before freeing an object's data.
+    pub fn exclude_users_for_removal(&self) -> VfsResult<()> {
+        let mut state = self.0.name_use.lock();
+        if !state.changing {
+            return Err(VfsError::BadState);
+        }
+        if state.users != 0 {
+            return Err(VfsError::ResourceBusy);
+        }
+        state.retiring = true;
+        Ok(())
     }
 
     pub(crate) fn begin_name_change(&self) -> VfsResult<Option<NameChange<'_>>> {

@@ -204,7 +204,7 @@ impl Drop for MountUseGuard {
 }
 
 /// A path retained by an open handle or another active VFS consumer.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PinnedLocation {
     location: Location,
     _mount_use: Arc<MountUseGuard>,
@@ -214,19 +214,20 @@ impl PinnedLocation {
     /// Retains the location and prevents normal unmount of its mount.
     pub fn new(location: Location) -> VfsResult<Self> {
         let mount_use = location.mountpoint().acquire_use()?;
-        Ok(Self::with_mount_use(location, mount_use))
+        Self::with_mount_use(location, Arc::new(mount_use))
     }
 
     fn new_locked(location: Location) -> VfsResult<Self> {
         let mount_use = location.mountpoint().acquire_use_locked()?;
-        Ok(Self::with_mount_use(location, mount_use))
+        Self::with_mount_use(location, Arc::new(mount_use))
     }
 
-    fn with_mount_use(location: Location, mount_use: MountUseGuard) -> Self {
-        Self {
+    fn with_mount_use(location: Location, mount_use: Arc<MountUseGuard>) -> VfsResult<Self> {
+        location.entry.acquire_user()?;
+        Ok(Self {
             location,
-            _mount_use: Arc::new(mount_use),
-        }
+            _mount_use: mount_use,
+        })
     }
 
     /// Shares this existing mount-use lease with another location on the
@@ -236,14 +237,25 @@ impl PinnedLocation {
         if !Arc::ptr_eq(self.location.mountpoint(), location.mountpoint()) {
             return Err(VfsError::CrossesDevices);
         }
-        Ok(Self {
-            location,
-            _mount_use: self._mount_use.clone(),
-        })
+        Self::with_mount_use(location, self._mount_use.clone())
     }
 
     pub fn location(&self) -> &Location {
         &self.location
+    }
+}
+
+impl Clone for PinnedLocation {
+    fn clone(&self) -> Self {
+        // An existing pin prevents entry into the retiring state.
+        Self::with_mount_use(self.location.clone(), self._mount_use.clone())
+            .expect("a pinned object cannot be retiring")
+    }
+}
+
+impl Drop for PinnedLocation {
+    fn drop(&mut self) {
+        self.location.entry.release_user();
     }
 }
 
