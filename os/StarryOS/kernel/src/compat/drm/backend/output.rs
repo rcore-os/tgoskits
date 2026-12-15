@@ -195,7 +195,8 @@ static PRIMARY_HELPERS: DrmPlaneHelperFuncs = PLANE_HELPER_FUNCS;
 static PRIMARY_FUNCTIONS: DrmPlaneFuncs = PLANE_FUNCS;
 
 pub(super) const PLANE_HELPER_FUNCS: DrmPlaneHelperFuncs = DrmPlaneHelperFuncs {
-    prepare_fb: Some(kdrm_core::drm_gem_atomic_helper_upstream::drm_gem_plane_helper_prepare_fb),
+    // The core prepares implicit fences for GEM devices when this hook is absent.
+    prepare_fb: None,
     cleanup_fb: None,
     begin_fb_access: None,
     end_fb_access: None,
