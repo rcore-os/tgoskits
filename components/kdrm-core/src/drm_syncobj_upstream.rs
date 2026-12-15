@@ -1081,23 +1081,18 @@ impl DrmSyncobj {
     /// # Safety
     /// The caller must retain a live, initialized fence until return.
     pub unsafe fn submit_point(&self, fence: *mut DmaFence, point: u64) -> i32 {
-        if fence.is_null() {
+        let Some(fence) = FenceRef::get(fence) else {
             return -EINVAL;
-        }
+        };
+        self.submit(fence, point).map_or_else(|error| error, |()| 0)
+    }
+
+    fn submit(&self, fence: FenceRef, point: u64) -> Result<(), i32> {
         if point == 0 {
-            self.replace_fence(FenceRef::get(fence));
-            return 0;
+            self.replace_fence(Some(fence));
+            return Ok(());
         }
-        let chain = drm_syncobj_chain_alloc();
-        if chain.is_null() {
-            return -ENOMEM;
-        }
-        let ret = self.add_point(chain, fence, point);
-        if ret != 0 {
-            // SAFETY: A failed append leaves the chain unpublished.
-            unsafe { drm_syncobj_chain_free(chain) };
-        }
-        ret
+        PendingChain::new()?.publish(self, &fence, point)
     }
 }
 
@@ -1578,8 +1573,9 @@ pub unsafe extern "C" fn drm_syncobj_fd_to_handle_ioctl(
     } else {
         0
     };
-    // SAFETY: The local reference pins the imported fence through publication.
-    unsafe { syncobj.submit_point(fence.0, point) }
+    syncobj
+        .submit(fence, point)
+        .map_or_else(|error| error, |()| 0)
 }
 
 impl DrmSyncobj {
@@ -1600,9 +1596,7 @@ impl DrmSyncobj {
         if destination_point != 0 {
             fence = unwrap_merge_fence(fence.0)?;
         }
-        // SAFETY: the owned fence stays live until the destination takes a reference.
-        let status = unsafe { self.submit_point(fence.0, destination_point) };
-        if status == 0 { Ok(()) } else { Err(status) }
+        self.submit(fence, destination_point)
     }
 }
 

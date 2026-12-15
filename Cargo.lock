@@ -5159,6 +5159,9 @@ dependencies = [
 [[package]]
 name = "linux-drm-uapi"
 version = "0.1.0"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "linux-ivshmem-subscriber"

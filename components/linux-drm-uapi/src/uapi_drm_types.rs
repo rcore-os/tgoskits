@@ -328,18 +328,21 @@ pub struct DrmPrimeHandle {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjCreate {
     pub handle: u32,
     pub flags: u32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjDestroy {
     pub handle: u32,
     pub pad: u32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjHandle {
     pub handle: u32,
     pub flags: u32,
@@ -349,6 +352,7 @@ pub struct DrmSyncobjHandle {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjTransfer {
     pub src_handle: u32,
     pub dst_handle: u32,
@@ -359,6 +363,7 @@ pub struct DrmSyncobjTransfer {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjWait {
     pub handles: u64,
     pub timeout_nsec: i64,
@@ -370,6 +375,7 @@ pub struct DrmSyncobjWait {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjTimelineWait {
     pub handles: u64,
     pub points: u64,
@@ -382,6 +388,7 @@ pub struct DrmSyncobjTimelineWait {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjEventfd {
     pub handle: u32,
     pub flags: u32,
@@ -391,6 +398,7 @@ pub struct DrmSyncobjEventfd {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjArray {
     pub handles: u64,
     pub count_handles: u32,
@@ -398,6 +406,7 @@ pub struct DrmSyncobjArray {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmSyncobjTimelineArray {
     pub handles: u64,
     pub points: u64,
