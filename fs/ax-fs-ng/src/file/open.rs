@@ -414,7 +414,7 @@ impl OpenOptions {
             allow_terminal: (!self.create_new || self.path) && !self.directory,
         };
         context.prepare_path(path, flags, intent, resolver, |directory| {
-            FsContext::check_permission(directory, credentials, NodePermission::OTHER_EXEC)
+            credentials.check_access(directory, NodePermission::OTHER_EXEC)
         })
     }
 
@@ -448,8 +448,8 @@ impl OpenOptions {
             WalkTarget::Missing { parent, name } => {
                 // Search was checked at each real component during prepare.
                 // Check the actual held parent, never its untraversed ancestors.
-                FsContext::check_permission(parent, credentials, NodePermission::OTHER_EXEC)?;
-                FsContext::check_permission(parent, credentials, NodePermission::OTHER_WRITE)?;
+                credentials.check_access(parent, NodePermission::OTHER_EXEC)?;
+                credentials.check_access(parent, NodePermission::OTHER_WRITE)?;
                 let mut write = domain
                     .write_if_epoch(prepared.epoch)
                     .map_err(WalkError::epoch)?;
@@ -538,7 +538,7 @@ impl OpenOptions {
             required.insert(NodePermission::OTHER_WRITE);
         }
         if !required.is_empty() {
-            FsContext::check_permission(location, credentials, required)?;
+            credentials.check_access(location, required)?;
         }
         Ok(())
     }

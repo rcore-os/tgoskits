@@ -1,4 +1,5 @@
 mod context;
+mod mutation;
 pub(crate) mod walk;
 
 pub use context::*;

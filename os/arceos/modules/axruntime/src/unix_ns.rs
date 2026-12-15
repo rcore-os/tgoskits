@@ -60,7 +60,8 @@ impl UnixNamespace for AxFsUnixNamespace {
             return Err(NetError::NotASocket);
         }
         if let Some(credentials) = credentials {
-            FsContext::check_permission(&location, credentials, NodePermission::OTHER_WRITE)
+            credentials
+                .check_access(&location, NodePermission::OTHER_WRITE)
                 .map_err(namespace_vfs_error)?;
         }
         location
@@ -97,7 +98,7 @@ impl UnixNamespace for AxFsUnixNamespace {
 }
 
 fn check_search(dir: &Location, credentials: &dyn AccessPolicy) -> VfsResult<()> {
-    FsContext::check_permission(dir, credentials, NodePermission::OTHER_EXEC)
+    credentials.check_access(dir, NodePermission::OTHER_EXEC)
 }
 
 fn bind_user(
