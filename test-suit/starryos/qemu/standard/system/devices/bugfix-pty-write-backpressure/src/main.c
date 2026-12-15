@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -804,6 +805,264 @@ static void test_partial_write_eintr_preserves_progress(void) {
     close(m);
 }
 
+/*
+ * Case 9: Concurrent large blocking writes on the same PTY slave are serialized
+ * (Linux tty_write_lock semantics) so payloads never interleave mid-write across
+ * multi-chunk backpressure waits.
+ */
+static void test_concurrent_large_writes_serialized(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) < 0) {
+        check(0, "case9_concurrent_large_writes_serialized", "open_raw_pty failed");
+        return;
+    }
+
+    const size_t chunk_len = 32768;
+    const size_t total = chunk_len * 2;
+    unsigned char *buf_a = malloc(chunk_len);
+    unsigned char *buf_b = malloc(chunk_len);
+    unsigned char *recv_buf = calloc(1, total);
+    if (!buf_a || !buf_b || !recv_buf) {
+        free(buf_a);
+        free(buf_b);
+        free(recv_buf);
+        close(s);
+        close(m);
+        check(0, "case9_concurrent_large_writes_serialized", "malloc failed");
+        return;
+    }
+    memset(buf_a, 'A', chunk_len);
+    memset(buf_b, 'B', chunk_len);
+
+    int rep_a[2], rep_b[2];
+    if (pipe(rep_a) < 0 || pipe(rep_b) < 0) {
+        free(buf_a);
+        free(buf_b);
+        free(recv_buf);
+        close(s);
+        close(m);
+        check(0, "case9_concurrent_large_writes_serialized", "pipe failed");
+        return;
+    }
+
+    pid_t ca = fork();
+    if (ca == 0) {
+        close(m);
+        close(rep_a[0]);
+        close(rep_b[0]);
+        close(rep_b[1]);
+        ssize_t w = write(s, buf_a, chunk_len);
+        if (write(rep_a[1], &w, sizeof(w)) != (ssize_t)sizeof(w)) _exit(2);
+        close(rep_a[1]);
+        close(s);
+        _exit(0);
+    }
+
+    /* Wait until writer A has started committing data and is blocked mid-write. */
+    struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
+    int a_started = (poll(&mpfd, 1, 3000) == 1 && (mpfd.revents & POLLIN) != 0);
+    int a_slept = (wait_child_sleeping(ca, 3000) == 0);
+
+    pid_t cb = fork();
+    if (cb == 0) {
+        close(m);
+        close(rep_a[0]);
+        close(rep_a[1]);
+        close(rep_b[0]);
+        ssize_t w = write(s, buf_b, chunk_len);
+        if (write(rep_b[1], &w, sizeof(w)) != (ssize_t)sizeof(w)) _exit(2);
+        close(rep_b[1]);
+        close(s);
+        _exit(0);
+    }
+
+    close(rep_a[1]);
+    close(rep_b[1]);
+
+    /* Wait until writer B is also sleeping on the same slave write path. */
+    int b_slept = (wait_child_sleeping(cb, 3000) == 0);
+
+    /* Drain master in small 512-byte chunks to trigger many TX wakeups while
+     * both writers are active. */
+    size_t got = 0;
+    int read_ok = 1;
+    while (got < total) {
+        struct pollfd pfd = {.fd = m, .events = POLLIN, .revents = 0};
+        int pr = poll(&pfd, 1, 5000);
+        if (pr <= 0) {
+            read_ok = 0;
+            break;
+        }
+        size_t want = total - got;
+        if (want > 512) want = 512;
+        ssize_t n = read(m, recv_buf + got, want);
+        if (n <= 0) {
+            read_ok = 0;
+            break;
+        }
+        got += (size_t)n;
+    }
+
+    ssize_t wa = -1, wb = -1;
+    ssize_t rra = read(rep_a[0], &wa, sizeof(wa));
+    ssize_t rrb = read(rep_b[0], &wb, sizeof(wb));
+    close(rep_a[0]);
+    close(rep_b[0]);
+    int sta = 0, stb = 0;
+    waitpid(ca, &sta, 0);
+    waitpid(cb, &stb, 0);
+
+    int ab_order = (got == total &&
+                    memcmp(recv_buf, buf_a, chunk_len) == 0 &&
+                    memcmp(recv_buf + chunk_len, buf_b, chunk_len) == 0);
+    int ba_order = (got == total &&
+                    memcmp(recv_buf, buf_b, chunk_len) == 0 &&
+                    memcmp(recv_buf + chunk_len, buf_a, chunk_len) == 0);
+    int contiguous = (ab_order || ba_order);
+    int ok = (a_started && a_slept && b_slept && read_ok &&
+              rra == (ssize_t)sizeof(wa) && rrb == (ssize_t)sizeof(wb) &&
+              wa == (ssize_t)chunk_len && wb == (ssize_t)chunk_len &&
+              contiguous);
+    char msg[240];
+    snprintf(msg, sizeof(msg),
+             "a_start=%d a_sleep=%d b_sleep=%d read_ok=%d got=%zu wa=%zd wb=%zd contiguous=%d",
+             a_started, a_slept, b_slept, read_ok, got, wa, wb, contiguous);
+    check(ok, "case9_concurrent_large_writes_serialized", msg);
+
+    free(buf_a);
+    free(buf_b);
+    free(recv_buf);
+    close(s);
+    close(m);
+}
+
+/*
+ * Case 10: ioctl(TCFLSH, TCOFLUSH / TCIOFLUSH) on a full PTY with an active TX
+ * poll waiter discards queued output and notifies TX readiness without
+ * re-entrant lock deadlock on producer or ldisc locks.
+ */
+static void test_tcoflush_wakes_blocked_writer(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) < 0) {
+        check(0, "case10_tcoflush_wakes_blocked_writer", "open_raw_pty failed");
+        return;
+    }
+
+    /* Fill slave -> master buffer completely using non-blocking writes. */
+    int sflags = fcntl(s, F_GETFL);
+    fcntl(s, F_SETFL, sflags | O_NONBLOCK);
+    unsigned char fill[1024];
+    memset(fill, 'F', sizeof(fill));
+    size_t filled = 0;
+    for (int i = 0; i < 256; i++) {
+        ssize_t n = write(s, fill, sizeof(fill));
+        if (n > 0) {
+            filled += (size_t)n;
+        } else if (errno == EAGAIN) {
+            break;
+        } else {
+            break;
+        }
+    }
+
+    struct pollfd spfd = {.fd = s, .events = POLLOUT, .revents = 0};
+    int full_before = (poll(&spfd, 1, 0) == 0);
+
+    int rep_pipe[2];
+    if (pipe(rep_pipe) < 0) {
+        close(s);
+        close(m);
+        check(0, "case10_tcoflush_wakes_blocked_writer", "pipe failed");
+        return;
+    }
+
+    /* Register an active poll(POLLOUT) waiter on slave before TCOFLUSH so the
+     * wake path re-enters Tty::poll (ldisc + producer) concurrently. */
+    pid_t child = fork();
+    if (child == 0) {
+        close(m);
+        close(rep_pipe[0]);
+        struct pollfd cpfd = {.fd = s, .events = POLLOUT, .revents = 0};
+        int pr = poll(&cpfd, 1, 400);
+        int res = (pr == 1 && (cpfd.revents & POLLOUT) != 0) ? 1 : 0;
+        if (write(rep_pipe[1], &res, sizeof(res)) != (ssize_t)sizeof(res)) _exit(2);
+        close(rep_pipe[1]);
+        close(s);
+        _exit(0);
+    }
+    close(rep_pipe[1]);
+
+    int child_slept = (wait_child_sleeping(child, 3000) == 0);
+
+    /* Flush slave output queue (TCOFLUSH), then exercise master TCIOFLUSH too. */
+    int fl_s = ioctl(s, TCFLSH, TCOFLUSH);
+    int fl_m = ioctl(m, TCFLSH, TCIOFLUSH);
+
+    int child_poll_ok = 0;
+    struct pollfd rpfd = {.fd = rep_pipe[0], .events = POLLIN, .revents = 0};
+    int woke = (poll(&rpfd, 1, 3000) == 1 && (rpfd.revents & POLLIN) != 0);
+    if (woke) {
+        if (read(rep_pipe[0], &child_poll_ok, sizeof(child_poll_ok)) !=
+            (ssize_t)sizeof(child_poll_ok)) {
+            child_poll_ok = 0;
+        }
+    } else {
+        kill(child, SIGKILL);
+    }
+    close(rep_pipe[0]);
+    int st = 0;
+    waitpid(child, &st, 0);
+
+    spfd.revents = 0;
+    int ready_after = (poll(&spfd, 1, 0) == 1 && (spfd.revents & POLLOUT) != 0);
+
+    const char *marker = "FLUSH_OK";
+    const size_t marker_len = 8;
+    ssize_t w_res = write(s, marker, marker_len);
+
+    /* Drain master until marker bytes appear at the tail. */
+    unsigned char mbuf[4096];
+    unsigned char tail[8];
+    memset(tail, 0, sizeof(tail));
+    size_t tail_len = 0;
+    size_t mgot = 0;
+    fcntl(m, F_SETFL, O_NONBLOCK);
+    for (;;) {
+        struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
+        if (poll(&mpfd, 1, 500) <= 0) break;
+        ssize_t n = read(m, mbuf, sizeof(mbuf));
+        if (n <= 0) break;
+        mgot += (size_t)n;
+        if ((size_t)n >= marker_len) {
+            memcpy(tail, mbuf + n - marker_len, marker_len);
+            tail_len = marker_len;
+        } else {
+            size_t keep = (tail_len + (size_t)n > marker_len)
+                              ? (marker_len - (size_t)n)
+                              : tail_len;
+            memmove(tail, tail + (tail_len - keep), keep);
+            memcpy(tail + keep, mbuf, (size_t)n);
+            tail_len = keep + (size_t)n;
+        }
+        if (tail_len == marker_len && memcmp(tail, marker, marker_len) == 0) {
+            break;
+        }
+    }
+    int got_marker = (tail_len == marker_len && memcmp(tail, marker, marker_len) == 0);
+    int ok = (filled > 0 && full_before && child_slept && fl_s == 0 && fl_m == 0 &&
+              woke && child_poll_ok && ready_after &&
+              w_res == (ssize_t)marker_len && got_marker);
+    char msg[240];
+    snprintf(msg, sizeof(msg),
+             "filled=%zu full=%d slept=%d fl_s=%d fl_m=%d woke=%d cpoll=%d ready=%d w=%zd mgot=%zu marker=%d",
+             filled, full_before, child_slept, fl_s, fl_m, woke, child_poll_ok,
+             ready_after, w_res, mgot, got_marker);
+    check(ok, "case10_tcoflush_tx_readiness", msg);
+
+    close(s);
+    close(m);
+}
+
 int main(void) {
     test_slave_blocking_large_write();
     test_master_blocking_large_write();
@@ -813,6 +1072,8 @@ int main(void) {
     test_multi_blocked_writers_wake_on_master_close();
     test_termios_onlcr_toggle_tx_readiness();
     test_partial_write_eintr_preserves_progress();
+    test_concurrent_large_writes_serialized();
+    test_tcoflush_wakes_blocked_writer();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);

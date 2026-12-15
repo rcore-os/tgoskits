@@ -338,13 +338,13 @@ impl File {
         self.node_flags().contains(NodeFlags::BLOCKING)
     }
 
-    fn supports_stream_write_retry(&self) -> bool {
-        !self.is_blocking()
-            && !self.node_flags().contains(NodeFlags::PACKET)
-            && self
-                .device
-                .as_ref()
-                .is_some_and(|device| device.driver.supports_stream_write_retry())
+    fn stream_write_lock(&self) -> Option<&crate::device::StreamWriteLock> {
+        if self.is_blocking() || self.node_flags().contains(NodeFlags::PACKET) {
+            return None;
+        }
+        self.device
+            .as_ref()
+            .and_then(|device| device.driver.stream_write_lock())
     }
 
     /// Use the borrowed writer for an ordered transfer, including poll retries.
@@ -376,10 +376,11 @@ impl File {
                 }),
             )
             .into_result()?
-        } else if self.supports_stream_write_retry() {
+        } else if let Some(write_lock) = self.stream_write_lock() {
             inner.access(FileFlags::WRITE)?;
             let task = current_user_task();
             let nonblocking = self.nonblocking();
+            let _write_guard = write_lock.lock_user(&task, nonblocking)?;
             let device = self
                 .device
                 .as_ref()

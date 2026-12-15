@@ -361,9 +361,12 @@ impl TtyWrite for PtyWriter {
     }
 
     fn discard_output(&self) -> crate::StarryResult<()> {
-        let _producer = self.producer.lock();
-        self.consumer.lock().clear();
-        unsafe { self.poll_tx_self.wake(IoEvents::OUT) };
+        {
+            let _producer = self.producer.lock();
+            self.consumer.lock().clear();
+        }
+        // `Tty::ioctl` wakes `tx_poll_source` after dropping both this lock
+        // scope and its enclosing `ldisc` lock.
         Ok(())
     }
 

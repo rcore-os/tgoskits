@@ -34,7 +34,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    device::DeviceDriver,
+    device::{DeviceDriver, StreamWriteLock},
     mm::{VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinLock},
     task::{
@@ -93,6 +93,7 @@ pub struct Tty<R, W> {
     terminal: Arc<Terminal>,
     ldisc: Mutex<LineDiscipline<R, W>>,
     writer: W,
+    write_lock: StreamWriteLock,
     is_ptm: bool,
     origin: TtyOrigin,
     open_count: AtomicUsize,
@@ -109,6 +110,7 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             terminal,
             ldisc,
             writer,
+            write_lock: StreamWriteLock::new(),
             is_ptm,
             origin,
             open_count: AtomicUsize::new(0),
@@ -362,16 +364,31 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     self.writer.drain()?;
                     return Err(StarryError::Unsupported);
                 }
-                TCFLSH => match arg {
-                    TCIFLUSH => self.ldisc.lock().drain_input()?,
-                    TCOFLUSH => self.ldisc.lock().discard_output(&self.writer)?,
-                    TCIOFLUSH => {
-                        let mut ldisc = self.ldisc.lock();
-                        ldisc.discard_output(&self.writer)?;
-                        ldisc.drain_input()?;
+                TCFLSH => {
+                    let wake_tx = match arg {
+                        TCIFLUSH => {
+                            self.ldisc.lock().drain_input()?;
+                            false
+                        }
+                        TCOFLUSH => {
+                            self.ldisc.lock().discard_output(&self.writer)?;
+                            true
+                        }
+                        TCIOFLUSH => {
+                            let mut ldisc = self.ldisc.lock();
+                            ldisc.discard_output(&self.writer)?;
+                            ldisc.drain_input()?;
+                            true
+                        }
+                        _ => return Err(StarryError::InvalidInput),
+                    };
+                    if wake_tx && let Some(source) = self.writer.tx_poll_source() {
+                        // Both `ldisc` and backend output locks have been
+                        // released, satisfying `PollSet::wake`'s re-entrancy
+                        // safety contract.
+                        unsafe { source.wake(IoEvents::OUT) };
                     }
-                    _ => return Err(StarryError::InvalidInput),
-                },
+                }
                 TIOCSPTLCK => {}
                 TIOCGPTN => {
                     (arg as *mut u32).vm_write(current, self.pty_number())?;
@@ -444,8 +461,11 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
 
-    fn supports_stream_write_retry(&self) -> bool {
-        self.writer.tx_poll_source().is_some()
+    fn stream_write_lock(&self) -> Option<&StreamWriteLock> {
+        self.writer
+            .tx_poll_source()
+            .is_some()
+            .then_some(&self.write_lock)
     }
 }
 
