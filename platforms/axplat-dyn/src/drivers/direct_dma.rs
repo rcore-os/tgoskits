@@ -339,20 +339,57 @@ pub(crate) fn install_builtin_direct_dma() {
     if let Err(error) = unsafe { install_guest_ram_windows(identity_windows) } {
         warn!("axplat-dyn: cannot install guest RAM windows: {error}");
     }
-    if machine_model().is_none() {
-        debug!("axplat-dyn: this architecture has no verified built-in VirtIO MMIO transports");
-        return;
-    }
     match install_fdt_direct_dma(provider) {
-        Ok(()) => info!("axplat-dyn: installed the built-in VirtIO MMIO direct DMA provider"),
+        Ok(()) => info!("axplat-dyn: installed the platform direct DMA provider"),
         Err(error) => {
             warn!("axplat-dyn: cannot install the built-in direct DMA provider: {error}");
         }
     }
 }
 
-/// Answers one requesting device tree node.
+/// The RK3588 multimedia masters use the SoC physical bus after the
+/// driver has verified bypass. Only bind the documented root-bus instances.
+fn bind_rk3588_master(info: &FdtInfo<'_>) -> Result<Option<DeviceDma>, OnProbeError> {
+    let Some((_, base)) = [
+        ("rockchip,rga2_core0", 0xfdb8_0000_u64),
+        ("rockchip,rkv-jpeg-decoder-v1", 0xfdb9_0000),
+        ("rockchip,rk3588-rknpu", 0xfdab_0000),
+    ]
+    .into_iter()
+    .find(|(compatible, _)| declares_compatible(info.node, compatible)) else {
+        return Ok(None);
+    };
+    let path = info.node.path();
+    let root = root_of(info.node);
+    if info.node.parent().map(|node| node.id()) != Some(root.id())
+        || info.node.regs().first().map(|reg| reg.address as u64) != Some(base)
+    {
+        return Err(OnProbeError::other(format!(
+            "[{path}] unrecognized RK3588 DMA master"
+        )));
+    }
+    for node in [root, info.node] {
+        reject_translation(node, &path, &["dma-ranges", "interconnects", "iommu-map"])?;
+    }
+    let windows = identity_windows(&path)?;
+    // SAFETY: these bypass ports reach system RAM through the physical bus.
+    // Restrict all three to their common low 32 bits and require cache
+    // maintenance. A driver must establish bypass before requesting this port.
+    unsafe {
+        axklib::dma::bind_direct(
+            windows,
+            DmaCoherency::NonCoherent,
+            DmaConstraints::new(u32::MAX as u64),
+        )
+    }
+    .map(Some)
+    .map_err(|error| OnProbeError::other(format!("[{path}] DMA binding failed: {error}")))
+}
+
 fn provider(info: &FdtInfo<'_>) -> Result<Option<DeviceDma>, OnProbeError> {
+    if declares_compatible(root_of(info.node), "rockchip,rk3588") {
+        return bind_rk3588_master(info);
+    }
     let Some(model) = machine_model() else {
         return Ok(None);
     };

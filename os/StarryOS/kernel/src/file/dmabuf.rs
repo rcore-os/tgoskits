@@ -34,7 +34,7 @@ use super::{FileLike, Kstat, StatfsIdentity, dma_buf_seek};
 use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
 
 struct DmaBufAlloc {
-    buffer: ManuallyDrop<SharedBuffer>,
+    buffer: ManuallyDrop<Arc<SharedBuffer>>,
     segment: PageSegment,
 }
 
@@ -50,6 +50,11 @@ impl Drop for DmaBufAlloc {
         // and accelerator job until its mappings and accesses are retired.
         // Only the final Arc runs Drop, and the field is taken exactly once.
         let buffer = unsafe { ManuallyDrop::take(&mut self.buffer) };
+        let Ok(buffer) = Arc::try_unwrap(buffer) else {
+            // An unretired attachment still owns this run. Its last drop
+            // quarantines NC memory instead of restoring active translations.
+            return;
+        };
         // SAFETY: same final-owner invariant. ax-mm quarantines failed restores.
         if let Err(error) = unsafe { buffer.release_after_retirement() } {
             error!("dma-buf retirement failed: {error}");
@@ -94,7 +99,7 @@ impl DmaBufFile {
             return Err(StarryError::BadState);
         };
         let alloc = Arc::try_new(DmaBufAlloc {
-            buffer: ManuallyDrop::new(buffer),
+            buffer: ManuallyDrop::new(Arc::new(buffer)),
             segment,
         })
         .map_err(|_| StarryError::NoMemory)?;
@@ -167,6 +172,100 @@ impl DmaBufFile {
     #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
     pub fn size(&self) -> usize {
         self.alloc.buffer.mapped_len()
+    }
+}
+
+#[cfg(any(feature = "jpeg", feature = "rga"))]
+pub(crate) use access::DmaBufAccess;
+
+#[cfg(any(feature = "jpeg", feature = "rga"))]
+mod access {
+    use alloc::vec::Vec;
+
+    use dma_api::{DeviceDma, DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection};
+
+    use super::*;
+
+    /// One hardware submission. The controller retains this object until
+    /// completion or a confirmed reset, including after the waiting fd closes.
+    pub(crate) struct DmaBufAccess {
+        dma: DeviceDma,
+        pool: DmaAccessPool,
+        owners: Vec<(Arc<DmaBufAlloc>, DmaAccessId)>,
+    }
+
+    impl DmaBufAccess {
+        pub(crate) fn new(dma: &DeviceDma, capacity: usize) -> StarryResult<Self> {
+            let capacity = NonZeroUsize::new(capacity).ok_or(StarryError::InvalidInput)?;
+            let pool =
+                DmaAccessPool::new(dma.clone(), capacity).map_err(|_| StarryError::NoMemory)?;
+            let mut owners = Vec::new();
+            owners
+                .try_reserve_exact(capacity.get())
+                .map_err(|_| StarryError::NoMemory)?;
+            Ok(Self {
+                dma: dma.clone(),
+                pool,
+                owners,
+            })
+        }
+
+        /// Multiple planes or registers may name the same backing. Reserve
+        /// it once for the whole command, including in-place operations.
+        pub(crate) fn attach(&mut self, file: &DmaBufFile) -> StarryResult<u64> {
+            let id = if let Some((_, id)) = self
+                .owners
+                .iter()
+                .find(|(owner, _)| Arc::ptr_eq(owner, &file.alloc))
+            {
+                id
+            } else {
+                let direction = DmaDirection::Bidirectional;
+                let backing = file
+                    .alloc
+                    .buffer
+                    .direct_attachment(&self.dma, direction)
+                    .map_err(access_error)?;
+                // SAFETY: ax-mm translated the real owner for this device.
+                // The same gate covers every import. Nothing has started yet.
+                let mapping =
+                    unsafe { self.pool.import_shared_mapping(backing) }.map_err(access_error)?;
+                let id = self
+                    .pool
+                    .begin_access(&mapping, direction)
+                    .map_err(access_error)?;
+                self.owners.push((file.alloc.clone(), id));
+                &self.owners.last().expect("just reserved access").1
+            };
+            let [segment] = self.pool.segments(id).map_err(access_error)? else {
+                return Err(StarryError::InvalidInput);
+            };
+            if segment.len.get() != file.size() {
+                return Err(StarryError::InvalidInput);
+            }
+            Ok(segment.addr.as_u64())
+        }
+    }
+
+    fn access_error(error: DmaAccessError) -> StarryError {
+        match error {
+            DmaAccessError::Busy | DmaAccessError::Full => StarryError::ResourceBusy,
+            DmaAccessError::Dma(dma_api::DmaError::NoMemory) => StarryError::NoMemory,
+            _ => StarryError::InvalidInput,
+        }
+    }
+
+    impl Drop for DmaBufAccess {
+        fn drop(&mut self) {
+            for (_, id) in &self.owners {
+                // SAFETY: before publication the device cannot see these
+                // addresses. After publication the controller owns the batch
+                // until hardware completion or a verified stop.
+                if let Err(error) = unsafe { self.pool.retire_after_stop(id) } {
+                    error!("dma-buf access retirement failed: {error}");
+                }
+            }
+        }
     }
 }
 

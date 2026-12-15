@@ -153,11 +153,31 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         base_regs.push(unsafe { iomap(start, size)?.add(offset) });
     }
 
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    ));
+    // RK3588 exposes four MMU banks inside the three NPU register
+    // windows. An inherited translation must not be treated as bypass.
+    if regs.len() != 3
+        || regs.iter().enumerate().any(|(i, reg)| {
+            reg.address as usize != 0xfdab_0000 + i * 0x10000 || reg.size.unwrap_or(0) < 0x10000
+        })
+    {
+        return Err(OnProbeError::other("unexpected RK3588 NPU register layout"));
+    }
+    for (core, offset) in [(0, 0x9000), (0, 0xa000), (1, 0xa000), (2, 0xa000)] {
+        // SAFETY: the powered, mapped register windows were checked above.
+        // RK_MMU_STATUS is a read-only 32-bit register at bank offset 4.
+        let status = unsafe {
+            base_regs[core]
+                .as_ptr()
+                .add(offset + 4)
+                .cast::<u32>()
+                .read_volatile()
+        };
+        if status & 1 != 0 {
+            return Err(OnProbeError::other("NPU MMU paging remains enabled"));
+        }
+    }
+    let dma = crate::platform_dma::fdt_direct_dma(&info)?
+        .ok_or_else(|| OnProbeError::other("no verified RK3588 DMA window"))?;
     let resets = info.reset_lines()?;
     if resets.is_empty() {
         return Err(OnProbeError::other("RKNPU node has no reset line"));

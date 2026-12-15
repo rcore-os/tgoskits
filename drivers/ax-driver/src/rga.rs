@@ -75,11 +75,8 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         });
     }
 
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    ));
+    let dma = crate::platform_dma::fdt_direct_dma(&info)?
+        .ok_or_else(|| OnProbeError::other("no verified RK3588 DMA window"))?;
     // SAFETY: these powered, clocked MMIO windows are registered once for
     // this FDT node. The platform mapping, clocks and direct DMA are retained.
     let rga = unsafe { RockchipRga::new(&resources, dma) };

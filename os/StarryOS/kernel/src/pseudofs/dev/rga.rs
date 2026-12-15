@@ -28,7 +28,7 @@ use crate::{
     device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
-        dmabuf::{DmaBufFile, resolve_contiguous_dmabuf},
+        dmabuf::{DmaBufAccess, DmaBufFile, resolve_contiguous_dmabuf},
     },
     mm::{VmMutPtr, VmPtr},
     sync::RawSpinLock,
@@ -269,6 +269,7 @@ impl RgaFile {
         };
         let rga = &mut *guard;
 
+        let dma = rga.dma().clone();
         let core = rga
             .cores_mut()
             .iter_mut()
@@ -279,12 +280,20 @@ impl RgaFile {
             info!("RGA_BLIT: reaped timed-out command after RGA2 completion");
         }
 
-        let owners: LegacyImageOwners =
-            [src_keep, src_uv_keep, dst_keep, dst_uv_keep]
-                .map(|owner| owner.map(|buf| buf as Arc<dyn Send + Sync>));
-        // SAFETY: the ranges were resolved and checked against the same coherent
-        // heap allocations whose owners are transferred here. The existing
-        // DMA-BUF protocol governs access by userspace and other devices.
+        let planes = [src_keep, src_uv_keep, dst_keep, dst_uv_keep];
+        let mut access = DmaBufAccess::new(&dma, planes.len())?;
+        for file in planes.iter().flatten() {
+            // This ABI has already lowered and bounds-checked the operation
+            // against physical offsets. Only the bypass binding is valid.
+            if access.attach(file)? != file.phys_base() as u64 {
+                return Err(StarryError::OperationNotSupported);
+            }
+        }
+        let access: Arc<dyn Send + Sync> =
+            Arc::try_new(access).map_err(|_| StarryError::NoMemory)?;
+        let owners: LegacyImageOwners = planes.map(|file| file.map(|_| access.clone()));
+        // SAFETY: all checked ranges belong to the attached runs. A failed
+        // command retains the same access leases until RGA2 confirms stop.
         match unsafe { core.start_legacy_with_owners(&op, owners) } {
             Ok(()) => Self::wait_for_blit(core),
             Err(RgaError::Hardware) => Err(StarryError::Io),
@@ -420,8 +429,8 @@ impl RgaFile {
 
             let entry = match ext.r#type {
                 librga_abi::RGA_DMA_BUFFER => {
-                    let fd = c_int::try_from(ext.memory)
-                        .map_err(|_| StarryError::BadFileDescriptor)?;
+                    let fd =
+                        c_int::try_from(ext.memory).map_err(|_| StarryError::BadFileDescriptor)?;
                     resolve_contiguous_dmabuf(fd).ok_or(StarryError::BadFileDescriptor)?
                 }
                 // CAP_SYS_RAWIO does not establish an allocation owner,

@@ -61,13 +61,10 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let resets = info.reset_lines()?;
 
     bring_up_clocks_and_resets(&clocks, &resets);
-    bypass_iommu(base);
+    bypass_iommu(base)?;
 
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    ));
+    let dma = crate::platform_dma::fdt_direct_dma(&info)?
+        .ok_or_else(|| OnProbeError::other("no verified RK3588 DMA window"))?;
     let jpeg = RockchipJpeg::new(base, dma);
 
     info!(
@@ -116,7 +113,9 @@ fn bring_up_clocks_and_resets(clocks: &[ClockLine], resets: &[ResetLine]) {
 /// Put the per-block IOMMU into pass-through: force-reset to clear any stale page
 /// table a prior OS left, keep paging disabled, and mask its interrupts. The
 /// engine then accesses contiguous buffers by physical address.
-fn bypass_iommu(base: NonNull<u8>) {
+fn bypass_iommu(base: NonNull<u8>) -> Result<(), OnProbeError> {
+    // SAFETY: the RK3588 decoder and its MMU share the mapped register
+    // page. Probe owns the powered device before publishing it.
     unsafe {
         let mmu = base.as_ptr().add(IOMMU_OFFSET);
         mmu.add(RK_MMU_COMMAND)
@@ -132,12 +131,19 @@ fn bypass_iommu(base: NonNull<u8>) {
             }
             core::hint::spin_loop();
         }
+        if mmu.add(RK_MMU_STATUS).cast::<u32>().read_volatile() != 0 {
+            return Err(OnProbeError::other("JPEG MMU reset did not complete"));
+        }
         mmu.add(RK_MMU_DTE_ADDR).cast::<u32>().write_volatile(0);
         mmu.add(RK_MMU_COMMAND)
             .cast::<u32>()
             .write_volatile(RK_MMU_CMD_DISABLE_PAGING);
         mmu.add(RK_MMU_INT_MASK).cast::<u32>().write_volatile(0);
+        if mmu.add(RK_MMU_STATUS).cast::<u32>().read_volatile() & 1 != 0 {
+            return Err(OnProbeError::other("JPEG MMU paging remains enabled"));
+        }
     }
+    Ok(())
 }
 
 #[cfg(feature = "jpu-selftest")]
@@ -181,6 +187,8 @@ pub enum Error {
     Busy,
     /// The decode timed out.
     Timeout,
+    /// Reset completion was not observed. The command still owns its buffers.
+    StopUnconfirmed,
     /// The hardware reported a decode error.
     Decode,
 }
@@ -199,9 +207,19 @@ pub fn read_id() -> Result<u32, Error> {
     Ok(dev.read_id())
 }
 
+/// Obtain the exact device binding used to translate MPP buffers.
+pub fn dma() -> Result<dma_api::DeviceDma, Error> {
+    let dev = rdrive::get_one::<RockchipJpeg>()
+        .ok_or(Error::NotFound)?
+        .try_lock()
+        .map_err(|_| Error::Busy)?;
+    Ok(dev.dma().clone())
+}
+
 /// Program a resolved MPP register array, run the decode, and copy the register
 /// file back into `readback`. `timeout_ns` bounds the polled wait.
 pub fn run_raw(
+    dma: &dma_api::DeviceDma,
     regs: &[u32; registers::REG_COUNT],
     readback: &mut [u32; registers::REG_COUNT],
     timeout_ns: u64,
@@ -210,12 +228,29 @@ pub fn run_raw(
         .ok_or(Error::NotFound)?
         .try_lock()
         .map_err(|_| Error::Busy)?;
+    if !dev.dma().same_scope(dma) {
+        return Err(Error::NotFound);
+    }
     let mut clock = axklib::time::monotonic_nanos;
+    let outcome = dev.core().run_raw(regs, readback, &mut clock, timeout_ns);
+    match outcome {
+        Ok(status) if status.is_success() => Ok(()),
+        Err(JpuError::ResetTimeout) => Err(Error::StopUnconfirmed),
+        Err(JpuError::DecodeTimeout) => Err(Error::Timeout),
+        _ => Err(Error::Decode),
+    }
+}
+
+/// Retry retirement of the command retained by the MPP session.
+pub fn confirm_stop(dma: &dma_api::DeviceDma, timeout_ns: u64) -> Result<(), Error> {
+    let mut dev = rdrive::get_one::<RockchipJpeg>()
+        .ok_or(Error::NotFound)?
+        .try_lock()
+        .map_err(|_| Error::Busy)?;
+    if !dev.dma().same_scope(dma) {
+        return Err(Error::StopUnconfirmed);
+    }
     dev.core()
-        .run_raw(regs, readback, &mut clock, timeout_ns)
-        .map(|_| ())
-        .map_err(|e| match e {
-            JpuError::DecodeTimeout => Error::Timeout,
-            _ => Error::Decode,
-        })
+        .soft_reset(&mut axklib::time::monotonic_nanos, timeout_ns)
+        .map_err(|_| Error::StopUnconfirmed)
 }

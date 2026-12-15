@@ -12,15 +12,17 @@
 //! → physical-address resolution (via the /dev/dma_heap DmaBufFile), and the
 //! hardware run.
 
-use alloc::{sync::Arc, vec::Vec};
-use core::{ffi::c_int, mem::size_of};
+use core::{
+    ffi::c_int,
+    mem::{ManuallyDrop, size_of},
+};
 
 use ax_driver::jpeg::{self, ResolvedDmaBuf, mpp, registers};
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
 
 use crate::{
     device::DeviceDriver,
-    file::dmabuf::resolve_contiguous_dmabuf,
+    file::dmabuf::{DmaBufAccess, resolve_contiguous_dmabuf},
     mm::{UserConstPtr, UserPtr},
     sync::Mutex,
 };
@@ -34,6 +36,8 @@ const DECODE_TIMEOUT_NS: u64 = 100_000_000;
 
 struct TaskState {
     session: mpp::MppSession,
+    // Closing the file is not evidence that the decoder has stopped.
+    pending: Option<ManuallyDrop<(dma_api::DeviceDma, DmaBufAccess)>>,
     /// User pointer from `SET_REG_READ` to copy the register file back into.
     read_dst: usize,
 }
@@ -49,6 +53,7 @@ impl MppService {
         Self {
             state: Mutex::new(TaskState {
                 session: mpp::MppSession::new(),
+                pending: None,
                 read_dst: 0,
             }),
         }
@@ -177,17 +182,36 @@ fn handle_request(
 }
 
 fn run_decode(current: &crate::task::UserTaskRef, state: &mut TaskState) -> VfsResult<()> {
-    // Keep every imported allocation alive until the synchronous hardware run
-    // has completed. Resolving only to a physical number would allow a concurrent
-    // close of the dma-buf fd to free pages while the JPEG block still owns them.
-    let mut imported = Vec::with_capacity(registers::ADDR_REG_INDICES.len());
-    state
-        .session
-        .resolve_addresses(|fd| resolve_fd(fd, &mut imported))
+    if let Some(pending) = &state.pending {
+        jpeg::confirm_stop(&pending.0, DECODE_TIMEOUT_NS).map_err(map_jpeg_err)?;
+        if let Some(retired) = state.pending.take() {
+            drop(ManuallyDrop::into_inner(retired));
+        }
+    }
+    let dma = jpeg::dma().map_err(map_jpeg_err)?;
+    let mut access = DmaBufAccess::new(&dma, registers::ADDR_REG_INDICES.len())?;
+    // Resolve a snapshot. A rejected submission must never turn device
+    // addresses into file descriptors on a subsequent retry.
+    let mut command = state.session.clone();
+    command
+        .resolve_addresses(|fd| {
+            let file = resolve_contiguous_dmabuf(c_int::try_from(fd).ok()?)?;
+            let address = u32::try_from(access.attach(&file).ok()?).ok()?;
+            Some(ResolvedDmaBuf {
+                address,
+                size: file.size(),
+            })
+        })
         .map_err(|_| VfsError::InvalidInput)?;
-
     let mut readback = [0u32; registers::REG_COUNT];
-    jpeg::run_raw(state.session.regs(), &mut readback, DECODE_TIMEOUT_NS).map_err(map_jpeg_err)?;
+    let result = jpeg::run_raw(&dma, command.regs(), &mut readback, DECODE_TIMEOUT_NS);
+    if matches!(result, Err(jpeg::Error::StopUnconfirmed)) {
+        // Keep the access gates and pages pinned while stop is uncertain.
+        state.pending = Some(ManuallyDrop::new((dma, access)));
+        return Err(VfsError::TimedOut);
+    }
+    drop(access);
+    result.map_err(map_jpeg_err)?;
 
     // Copy the requested register window back to the SET_REG_READ destination.
     let (first, count) = state.session.read_window();
@@ -203,37 +227,9 @@ fn run_decode(current: &crate::task::UserTaskRef, state: &mut TaskState) -> VfsR
     Ok(())
 }
 
-/// Resolve a dma-buf fd (as MPP places it in an address register) to the
-/// physical base of its contiguous buffer. MPP allocates these from our
-/// `/dev/dma_heap` ([`DmaBufFile`]).
-fn resolve_fd(
-    fd: u32,
-    imported: &mut Vec<Arc<crate::file::dmabuf::DmaBufFile>>,
-) -> Option<ResolvedDmaBuf> {
-    let Some(buf) = resolve_contiguous_dmabuf(fd as c_int) else {
-        warn!("mpp_service: register fd {fd} is not a resolvable dma-buf");
-        return None;
-    };
-    // The decoder is limited to 32-bit device addresses; reject buffers above
-    // 4 GiB rather than silently truncating the address. /dev/dma_heap buffers
-    // are allocated below 4 GiB (dma32), so this should not trigger.
-    let phys = buf.phys_base();
-    match u32::try_from(phys) {
-        Ok(address) => {
-            let size = buf.size();
-            imported.push(buf);
-            Some(ResolvedDmaBuf { address, size })
-        }
-        Err(_) => {
-            warn!("mpp_service: dma-buf fd {fd} phys {phys:#x} exceeds 32-bit JPU range");
-            None
-        }
-    }
-}
-
 fn map_jpeg_err(err: jpeg::Error) -> VfsError {
     match err {
-        jpeg::Error::Timeout => VfsError::TimedOut,
+        jpeg::Error::Timeout | jpeg::Error::StopUnconfirmed => VfsError::TimedOut,
         _ => VfsError::InvalidData,
     }
 }
