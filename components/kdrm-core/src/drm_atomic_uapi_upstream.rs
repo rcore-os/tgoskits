@@ -1875,8 +1875,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
             DRM_MODESET_ACQUIRE_INTERRUPTIBLE,
         );
         (*state).acquire_ctx = ctx.as_mut_ptr();
-        (*state).set_allow_modeset(((*arg).flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
-        (*state).set_plane_color_pipeline(view.has(ClientCapability::ColorPipeline));
+        (*state).allow_modeset = ((*arg).flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0;
     }
 
     // SAFETY: `arg` points to caller-supplied `DrmModeAtomic`.

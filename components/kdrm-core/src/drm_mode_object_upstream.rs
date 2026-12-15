@@ -25,13 +25,11 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_atomic_types::DrmAtomicCommit,
     drm_atomic_uapi_upstream::{
         drm_atomic_connector_commit_dpms, drm_atomic_get_property, drm_atomic_set_property,
     },
     drm_atomic_upstream::{
-        __drm_atomic_commit_free, drm_atomic_commit, drm_atomic_commit_alloc,
-        drm_atomic_commit_clear,
+        drm_atomic_commit, drm_atomic_commit_alloc, drm_atomic_commit_clear, drm_atomic_commit_put,
     },
     drm_connector_types::{DRM_CONNECTOR_REGISTERED, DrmConnector},
     drm_connector_upstream::drm_connector_set_obj_prop,
@@ -820,20 +818,6 @@ unsafe fn set_property_atomic(
         drm_modeset_drop_locks(ctx);
         drm_modeset_acquire_fini(ctx);
         ret
-    }
-}
-
-// upstream: include/drm/drm_atomic.h drm_atomic_commit_put()
-/// # Safety
-///
-/// `state` must point to a valid `DrmAtomicCommit` with an active reference count.
-unsafe fn drm_atomic_commit_put(state: *mut DrmAtomicCommit) {
-    // SAFETY: `state` is a valid pointer; `kref_put` atomically decrements the reference count.
-    unsafe {
-        kref_put(
-            core::ptr::addr_of_mut!((*state).r#ref),
-            __drm_atomic_commit_free,
-        );
     }
 }
 

@@ -133,9 +133,6 @@ static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {
     mode_valid: Some(kms::mode_valid),
     atomic_check: Some(kms::atomic_check),
     atomic_commit: Some(kms::atomic_commit),
-    atomic_state_alloc: Some(crate::compat::drm::backend::atomic::allocate),
-    atomic_state_clear: Some(crate::compat::drm::backend::atomic::clear),
-    atomic_state_free: Some(crate::compat::drm::backend::atomic::free),
 };
 
 static MODE_HELPER_FUNCS: DrmModeConfigHelperFuncs = DrmModeConfigHelperFuncs {

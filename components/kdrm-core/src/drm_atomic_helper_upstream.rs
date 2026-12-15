@@ -20,6 +20,7 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::{DrmAtomicCommit, DrmCrtcCommit},
+    drm_atomic_upstream::{drm_atomic_commit_get, drm_atomic_commit_put},
     drm_connector_types::{DrmConnector, DrmConnectorListIter, DrmConnectorState},
     drm_crtc_types::{DrmCrtc, DrmCrtcState, DrmModeSet},
     drm_device_types::DrmDevice,
@@ -147,36 +148,6 @@ unsafe fn drm_crtc_commit_put(commit: *mut DrmCrtcCommit) {
             kref_put(
                 core::ptr::addr_of_mut!((*commit).r#ref),
                 crate::drm_atomic_upstream::__drm_crtc_commit_free,
-            );
-        }
-    }
-}
-
-/// # Safety
-/// If non-null, `state` must point to an initialized, live `DrmAtomicCommit` with an
-/// active reference count (> 0).
-unsafe fn drm_atomic_commit_get(state: *mut DrmAtomicCommit) -> *mut DrmAtomicCommit {
-    // SAFETY: If `state` is non-null, it points to a live `DrmAtomicCommit` with a positive
-    // reference count; `kref_get` atomically increments its `ref` counter.
-    unsafe {
-        if !state.is_null() {
-            kref_get(core::ptr::addr_of_mut!((*state).r#ref));
-        }
-        state
-    }
-}
-
-/// # Safety
-/// If non-null, `state` must point to a valid `DrmAtomicCommit` whose reference count
-/// can be decremented and freed if it drops to zero.
-unsafe fn drm_atomic_commit_put(state: *mut DrmAtomicCommit) {
-    // SAFETY: If `state` is non-null, it points to a valid `DrmAtomicCommit`; `kref_put`
-    // atomically decrements `ref` and invokes the free callback upon reaching zero.
-    unsafe {
-        if !state.is_null() {
-            kref_put(
-                core::ptr::addr_of_mut!((*state).r#ref),
-                crate::drm_atomic_upstream::__drm_atomic_commit_free,
             );
         }
     }
@@ -489,7 +460,7 @@ unsafe fn update_connector_routing(
 
         let is_unregistered = (*connector).registration_state
             == crate::drm_connector_types::DRM_CONNECTOR_UNREGISTERED;
-        if !(*state).duplicated()
+        if !(*state).duplicated
             && is_unregistered
             && added_by_user
             && !crtc_state.is_null()
@@ -1290,9 +1261,9 @@ pub unsafe extern "C" fn drm_atomic_helper_check(
             return ret;
         }
 
-        if (*state).legacy_cursor_update() {
+        if (*state).legacy_cursor_update {
             let async_ok = drm_atomic_helper_async_check(dev, state) == 0;
-            (*state).set_async_update(async_ok);
+            (*state).async_update = async_ok;
         }
 
         ret
@@ -1914,7 +1885,7 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
     // active CRTCs occurs in sleepable task context after hardware state programming.
     // on CRTCs with active commit states using driver vblank APIs.
     unsafe {
-        if (*state).legacy_cursor_update() {
+        if (*state).legacy_cursor_update {
             return;
         }
 
@@ -2199,7 +2170,7 @@ pub unsafe fn drm_atomic_helper_commit<T>(
     // SAFETY: In `drm_atomic_helper_commit`, `state` is a validated atomic commit.
     // For nonblocking commits, queuing `commit_work` transfers state ownership to the worker thread.
     unsafe {
-        if (*state).async_update() {
+        if (*state).async_update {
             let ret = drm_atomic_helper_prepare_planes(dev, state);
             if ret != 0 {
                 return ret;
@@ -2397,7 +2368,7 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
                 continue;
             }
 
-            if (*state).legacy_cursor_update() {
+            if (*state).legacy_cursor_update {
                 (*commit).flip_done.complete_all();
                 continue;
             }
@@ -3487,14 +3458,14 @@ pub unsafe extern "C" fn drm_atomic_helper_update_plane(
         let plane_state = crate::drm_atomic_upstream::drm_atomic_get_plane_state(state, plane);
         if is_err(plane_state) {
             let ret = ptr_err(plane_state);
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
         let mut ret =
             crate::drm_atomic_uapi_upstream::drm_atomic_set_crtc_for_plane(plane_state, crtc);
         if ret != 0 {
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
@@ -3509,11 +3480,11 @@ pub unsafe extern "C" fn drm_atomic_helper_update_plane(
         (*plane_state).src_h = src_h;
 
         if !crtc.is_null() && plane == (*crtc).cursor {
-            (*state).set_legacy_cursor_update(true);
+            (*state).legacy_cursor_update = true;
         }
 
         ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drm_atomic_commit_put(state);
         ret
     }
 }
@@ -3541,23 +3512,23 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_plane(
         let plane_state = crate::drm_atomic_upstream::drm_atomic_get_plane_state(state, plane);
         if is_err(plane_state) {
             let ret = ptr_err(plane_state);
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
         if !(*plane_state).crtc.is_null() && (*(*plane_state).crtc).cursor == plane {
-            (*(*plane_state).state).set_legacy_cursor_update(true);
+            (*(*plane_state).state).legacy_cursor_update = true;
         }
 
         let mut ret =
             crate::drm_atomic_upstream::__drm_atomic_helper_disable_plane(plane, plane_state);
         if ret != 0 {
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
         ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drm_atomic_commit_put(state);
         ret
     }
 }
@@ -3587,18 +3558,18 @@ pub unsafe extern "C" fn drm_atomic_helper_set_config(
         (*state).acquire_ctx = ctx;
         let mut ret = crate::drm_atomic_upstream::__drm_atomic_helper_set_config(set, state);
         if ret != 0 {
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
         ret = handle_conflicting_encoders(state, true);
         if ret != 0 {
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
         ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drm_atomic_commit_put(state);
         ret
     }
 }
@@ -3634,7 +3605,7 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_all(
             let crtc_state = crate::drm_atomic_upstream::drm_atomic_get_crtc_state(state, crtc);
             if is_err(crtc_state) {
                 ret = ptr_err(crtc_state);
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return ret;
             }
 
@@ -3645,19 +3616,19 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_all(
                 core::ptr::null_mut(),
             );
             if ret < 0 {
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return ret;
             }
 
             ret = crate::drm_atomic_upstream::drm_atomic_add_affected_planes(state, crtc);
             if ret < 0 {
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return ret;
             }
 
             ret = crate::drm_atomic_upstream::drm_atomic_add_affected_connectors(state, crtc);
             if ret < 0 {
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return ret;
             }
 
@@ -3676,7 +3647,7 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_all(
                 core::ptr::null_mut(),
             );
             if ret < 0 {
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return ret;
             }
         }
@@ -3694,7 +3665,7 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_all(
                 core::ptr::null_mut(),
             );
             if ret < 0 {
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return ret;
             }
 
@@ -3705,7 +3676,7 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_all(
         }
 
         ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drm_atomic_commit_put(state);
         ret
     }
 }
@@ -3733,13 +3704,13 @@ pub unsafe extern "C" fn drm_atomic_helper_reset_crtc(
         let crtc_state = crate::drm_atomic_upstream::drm_atomic_get_crtc_state(state, crtc);
         if is_err(crtc_state) {
             let ret = ptr_err(crtc_state);
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
         (*crtc_state).set_connectors_changed(true);
         let ret = crate::drm_atomic_upstream::drm_atomic_commit(state);
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drm_atomic_commit_put(state);
         ret
     }
 }
@@ -3800,7 +3771,7 @@ pub unsafe extern "C" fn drm_atomic_helper_duplicate_state(
         }
 
         (*state).acquire_ctx = ctx;
-        (*state).set_duplicated(true);
+        (*state).duplicated = true;
 
         let head = core::ptr::addr_of_mut!((*dev).mode_config.crtc_list);
         let mut cur = (*head).next;
@@ -3812,7 +3783,7 @@ pub unsafe extern "C" fn drm_atomic_helper_duplicate_state(
             let crtc_state = crate::drm_atomic_upstream::drm_atomic_get_crtc_state(state, crtc);
             if is_err(crtc_state) {
                 let err = ptr_err(crtc_state);
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return err_ptr(err);
             }
             cur = (*cur).next;
@@ -3825,7 +3796,7 @@ pub unsafe extern "C" fn drm_atomic_helper_duplicate_state(
             let plane_state = crate::drm_atomic_upstream::drm_atomic_get_plane_state(state, plane);
             if is_err(plane_state) {
                 let err = ptr_err(plane_state);
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return err_ptr(err);
             }
 
@@ -3833,7 +3804,7 @@ pub unsafe extern "C" fn drm_atomic_helper_duplicate_state(
                 let err =
                     crate::drm_atomic_upstream::drm_atomic_add_affected_colorops(state, plane);
                 if err != 0 {
-                    crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                    drm_atomic_commit_put(state);
                     return err_ptr(err);
                 }
             }
@@ -3853,7 +3824,7 @@ pub unsafe extern "C" fn drm_atomic_helper_duplicate_state(
             if is_err(conn_state) {
                 let err = ptr_err(conn_state);
                 crate::drm_connector_upstream::drm_connector_list_iter_end(&mut conn_iter);
-                crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                drm_atomic_commit_put(state);
                 return err_ptr(err);
             }
         }
@@ -3887,7 +3858,7 @@ pub unsafe extern "C" fn drm_atomic_helper_suspend(dev: *mut DrmDevice) -> *mut 
                 if !is_err(state) {
                     ret = drm_atomic_helper_disable_all(dev, &mut ctx);
                     if ret < 0 {
-                        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+                        drm_atomic_commit_put(state);
                         state = err_ptr(ret);
                     }
                 } else {
@@ -4011,7 +3982,7 @@ pub unsafe extern "C" fn drm_atomic_helper_resume(
         crate::drm_modeset_lock_upstream::drm_modeset_drop_locks(&mut ctx);
         crate::drm_modeset_lock_upstream::drm_modeset_acquire_fini(&mut ctx);
 
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drm_atomic_commit_put(state);
         err
     }
 }
@@ -4050,7 +4021,7 @@ unsafe fn page_flip_common(
         }
         crate::drm_atomic_uapi_upstream::drm_atomic_set_fb_for_plane(plane_state, fb);
 
-        (*state).set_allow_modeset(false);
+        (*state).allow_modeset = false;
         if !(*crtc_state).active {
             return -EINVAL;
         }
@@ -4088,12 +4059,12 @@ pub unsafe extern "C" fn drm_atomic_helper_page_flip(
         (*state).acquire_ctx = ctx;
         let mut ret = page_flip_common(state, crtc, fb, event, flags);
         if ret != 0 {
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
         ret = crate::drm_atomic_upstream::drm_atomic_nonblocking_commit(state);
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drm_atomic_commit_put(state);
         ret
     }
 }
@@ -4129,19 +4100,19 @@ pub unsafe extern "C" fn drm_atomic_helper_page_flip_target(
         (*state).acquire_ctx = ctx;
         let mut ret = page_flip_common(state, crtc, fb, event, flags);
         if ret != 0 {
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return ret;
         }
 
         let crtc_state = crate::drm_atomic_upstream::drm_atomic_get_new_crtc_state(state, crtc);
         if crtc_state.is_null() {
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             return -EINVAL;
         }
         (*crtc_state).target_vblank = target;
 
         ret = crate::drm_atomic_upstream::drm_atomic_nonblocking_commit(state);
-        crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+        drm_atomic_commit_put(state);
         ret
     }
 }
@@ -4479,7 +4450,7 @@ mod pre_swap_tests {
 
         // SAFETY: Dropping references to the committed state and plane commit allocated during the test.
         unsafe {
-            crate::drm_atomic_upstream::drm_atomic_commit_put(state);
+            drm_atomic_commit_put(state);
             drm_crtc_commit_put(new_state.commit);
         }
     }

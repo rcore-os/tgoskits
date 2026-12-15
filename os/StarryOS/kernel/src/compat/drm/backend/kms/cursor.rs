@@ -138,7 +138,7 @@ pub(super) unsafe fn resolve(
             drm_atomic_get_new_plane_state(atomic, plane).as_ref(),
             drm_atomic_get_old_plane_state(atomic, plane).as_ref(),
             drm_atomic_crtc_needs_modeset(crtc),
-            atomic::cursor_requested(atomic),
+            (*atomic).plane_requested((*plane).index),
         )
     };
     if !requested && !modeset {

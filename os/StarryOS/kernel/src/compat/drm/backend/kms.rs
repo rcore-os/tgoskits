@@ -26,7 +26,7 @@ pub(crate) use cursor::CursorPlane;
 use drm_kapi::config::err_ptr;
 use kdrm_core::{
     drm_atomic_helper_upstream::{
-        drm_atomic_helper_cleanup_planes, drm_atomic_helper_commit_error,
+        drm_atomic_helper_check, drm_atomic_helper_cleanup_planes, drm_atomic_helper_commit_error,
         drm_atomic_helper_commit_hw_done, drm_atomic_helper_commit_modeset_disables,
         drm_atomic_helper_commit_modeset_enables, drm_atomic_helper_commit_planes,
         drm_atomic_helper_commit_tail, drm_atomic_helper_fake_vblank,
@@ -753,16 +753,8 @@ pub(crate) unsafe extern "C" fn atomic_check(
     let Some(private) = (unsafe { private_from_device(dev) }) else {
         return NEG_ENODEV;
     };
-    // SAFETY: Capture/check occurs under the core's modeset locks before
-    // helper expansion can add an unchanged primary plane to the transaction.
-    let ret = unsafe {
-        atomic::check(
-            dev,
-            state,
-            ptr::addr_of_mut!((*private.pipe.get()).plane),
-            (*private.pipe.get()).crtc.cursor,
-        )
-    };
+    // SAFETY: The core retains the transaction under the modeset locks.
+    let ret = unsafe { drm_atomic_helper_check(dev, state) };
     if ret != 0 {
         return ret;
     }
@@ -1064,7 +1056,15 @@ unsafe fn primary_requested(atomic: *mut DrmAtomicCommit, pipe: *mut OutputObjec
 
 fn atomic_affects_pipe(atomic: *mut DrmAtomicCommit, private: &DriverPrivate) -> bool {
     // SAFETY: The commit worker retains the checked state and the registered pipe.
-    unsafe { primary_requested(atomic, private.pipe.get()) || atomic::cursor_requested(atomic) }
+    unsafe {
+        let pipe = private.pipe.get();
+        primary_requested(atomic, pipe)
+            || (*pipe)
+                .crtc
+                .cursor
+                .as_ref()
+                .is_some_and(|plane| (*atomic).plane_requested(plane.index))
+    }
 }
 
 fn publish_planes(private: &DriverPrivate, staged: AcceptedDisplay) {

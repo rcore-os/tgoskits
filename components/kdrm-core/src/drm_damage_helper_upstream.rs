@@ -22,10 +22,9 @@ use drm_kapi::{
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
     drm_atomic_upstream::{
-        __drm_atomic_commit_free, drm_atomic_commit, drm_atomic_commit_alloc,
-        drm_atomic_commit_clear, drm_atomic_get_plane_state,
+        drm_atomic_commit, drm_atomic_commit_alloc, drm_atomic_commit_clear, drm_atomic_commit_put,
+        drm_atomic_crtc_needs_modeset, drm_atomic_get_new_crtc_state, drm_atomic_get_plane_state,
     },
-    drm_crtc_types::DrmCrtcState,
     drm_damage_helper_types::DrmAtomicHelperDamageIter,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
@@ -49,48 +48,6 @@ use crate::{
 
 /// `DRM_MODESET_ACQUIRE_INTERRUPTIBLE` (include/drm/drm_modeset_lock.h).
 const DRM_MODESET_ACQUIRE_INTERRUPTIBLE: u32 = 1 << 0;
-
-// upstream: include/drm/drm_atomic.h drm_atomic_commit_put()
-/// # Safety
-/// `state` must be non-null, properly aligned, and point to a live `DrmAtomicCommit`
-/// whose embedded `r#ref` kref is initialized.
-#[inline]
-pub(crate) unsafe fn drm_atomic_commit_put(state: *mut DrmAtomicCommit) {
-    // SAFETY: `state` is a live, aligned pointer to `DrmAtomicCommit`. Taking `addr_of_mut!((*state).r#ref)`
-    // accesses the embedded `kref` field for atomic decrement. If the reference count drops to zero,
-    // `__drm_atomic_commit_free` safely releases the commit state.
-    unsafe {
-        drm_kapi::primitives::kref_put(
-            core::ptr::addr_of_mut!((*state).r#ref),
-            Some(__drm_atomic_commit_free),
-        );
-    }
-}
-
-// upstream: include/drm/drm_atomic.h drm_atomic_get_new_crtc_state()
-/// # Safety
-/// `state` must point to a live `DrmAtomicCommit`. `crtc` must point to a live `DrmCrtc`
-/// whose `index` is within the allocated bounds of `(*state).crtcs`.
-#[inline]
-unsafe fn drm_atomic_get_new_crtc_state(
-    state: *mut DrmAtomicCommit,
-    crtc: *mut crate::drm_crtc_types::DrmCrtc,
-) -> *mut DrmCrtcState {
-    // SAFETY: The caller guarantees `state` and `crtc` are live and `(*crtc).index` is a valid
-    // index into the `(*state).crtcs` array allocated for the modeset commit.
-    unsafe { (*(*state).crtcs.add((*crtc).index as usize)).new_state }
-}
-
-// upstream: include/drm/drm_atomic.h drm_atomic_crtc_needs_modeset()
-/// # Safety
-/// `state` must be non-null, aligned, and point to a valid, live `DrmCrtcState`.
-#[inline]
-unsafe fn drm_atomic_crtc_needs_modeset(state: *const DrmCrtcState) -> bool {
-    // SAFETY: `state` is valid and readable. Bits 1..=3 of `_bitfields_10[0]` contain
-    // the mode_changed, active_changed, and connectors_changed flags.
-    // bit-fields: mode_changed:1 (bit 1), active_changed:1 (bit 2), connectors_changed:1 (bit 3)
-    unsafe { ((*state)._bitfields_10[0] & 0b1110) != 0 }
-}
 
 // upstream: include/drm/drm_plane.h drm_plane_state_src()
 /// # Safety

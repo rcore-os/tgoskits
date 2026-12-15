@@ -203,8 +203,6 @@ pub unsafe fn drm_atomic_commit_get(state: *mut DrmAtomicCommit) {
     }
 }
 
-pub use drm_atomic_commit_get as drm_atomic_state_get;
-
 /// Drops a reference to the atomic commit / state object if non-null.
 ///
 /// # Safety
@@ -223,8 +221,6 @@ pub unsafe fn drm_atomic_commit_put(state: *mut DrmAtomicCommit) {
         };
     }
 }
-
-pub use drm_atomic_commit_put as drm_atomic_state_put;
 
 /// Returns the old CRTC state for `crtc` in `state`, or null if not found or invalid.
 ///
@@ -530,7 +526,7 @@ pub unsafe extern "C" fn drm_atomic_commit_init(
     unsafe {
         // SAFETY: `state` is non-null, properly aligned, and unaliased per caller preconditions.
         kref_init(core::ptr::addr_of_mut!((*state).r#ref));
-        (*state).set_allow_modeset(true);
+        (*state).allow_modeset = true;
 
         let num_crtc = (*dev).mode_config.num_crtc;
         if num_crtc > 0 {
@@ -577,33 +573,20 @@ pub unsafe extern "C" fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut Dr
     if dev.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `dev` was verified non-null above, pointing to an initialized `DrmDevice`.
-    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
-    // SAFETY: `config` is a valid pointer to `dev.mode_config`.
-    let funcs = unsafe { (*config).funcs };
-
-    // SAFETY: `funcs` is checked non-null or its `atomic_state_alloc` hook checked.
-    if funcs.is_null() || unsafe { (*funcs).atomic_state_alloc.is_none() } {
-        let state = kzalloc(size_of::<DrmAtomicCommit>(), GFP_KERNEL) as *mut DrmAtomicCommit;
-        if state.is_null() {
-            return core::ptr::null_mut();
-        }
-        // SAFETY: `state` was just allocated non-null and unaliased from `kzalloc`, and `dev` is valid.
-        if unsafe { drm_atomic_commit_init(dev, state) } < 0 {
-            unsafe {
-                // SAFETY: Initialization failed; free the allocated memory.
-                kfree(state);
-            }
-            return core::ptr::null_mut();
-        }
+    let state = kzalloc(size_of::<DrmAtomicCommit>(), GFP_KERNEL).cast::<DrmAtomicCommit>();
+    if state.is_null() {
         return state;
     }
-
-    // SAFETY: `funcs` is non-null, `atomic_state_alloc` is verified `Some`, and `dev` is valid.
-    unsafe { ((*funcs).atomic_state_alloc.unwrap())(dev) }
+    // SAFETY: The commit is exclusively owned until all arrays are ready.
+    if unsafe { drm_atomic_commit_init(dev, state) } < 0 {
+        // SAFETY: Initialization already released any allocated arrays.
+        unsafe { kfree(state) };
+        return core::ptr::null_mut();
+    }
+    state
 }
 
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_default_clear()
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_clear()
 /// Clears all tracked object states and destroys duplicated states in an atomic commit.
 ///
 /// # Safety
@@ -611,7 +594,7 @@ pub unsafe extern "C" fn drm_atomic_commit_alloc(dev: *mut DrmDevice) -> *mut Dr
 /// `state` must point to an initialized `DrmAtomicCommit` with valid `dev` and state arrays.
 /// The caller must ensure no concurrent readers or writers access `state` during clearing.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_commit_default_clear(state: *mut DrmAtomicCommit) {
+pub unsafe extern "C" fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit) {
     if state.is_null() {
         return;
     }
@@ -627,7 +610,7 @@ pub unsafe extern "C" fn drm_atomic_commit_default_clear(state: *mut DrmAtomicCo
         // SAFETY: `state`, `dev`, and `config` are non-null and exclusively owned by the caller.
         // We iterate through valid allocated entries and invoke corresponding `atomic_destroy_state`
         // function pointers, dropping references via `drm_connector_put` and `drm_crtc_commit_put`.
-        (*state).set_checked(false);
+        (*state).requested_planes = None;
 
         let num_conn = (*state).num_connector as usize;
         for i in 0..num_conn {
@@ -736,107 +719,21 @@ pub unsafe extern "C" fn drm_atomic_commit_default_clear(state: *mut DrmAtomicCo
     }
 }
 
-// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_clear()
-/// Clears the atomic commit, calling the driver's `atomic_state_clear` hook if provided.
-///
 /// # Safety
-///
-/// `state` must point to an initialized `DrmAtomicCommit`. The caller must ensure no concurrent
-/// access during the clear operation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit) {
-    if state.is_null() {
-        return;
-    }
-    // SAFETY: `state` is checked non-null above.
-    let dev = unsafe { (*state).dev };
-    if dev.is_null() {
-        return;
-    }
-    // SAFETY: `dev` is verified non-null above.
-    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
-    // SAFETY: `config` is a valid pointer to `dev.mode_config`.
-    let funcs = unsafe { (*config).funcs };
-
-    if !funcs.is_null()
-        // SAFETY: `funcs` is verified non-null.
-        && let Some(clear_fn) = unsafe { (*funcs).atomic_state_clear }
-    {
-        unsafe {
-            // SAFETY: `clear_fn` is a valid function pointer from driver `funcs`, and `state` is valid.
-            clear_fn(state);
-        }
-        return;
-    }
-
+/// The final reference belongs to an allocated, initialized commit.
+unsafe extern "C" fn __drm_atomic_commit_free(reference: *mut Kref) {
+    // SAFETY: The final put owns the enclosing commit. Keep the device alive
+    // until all per-object destructors have finished.
     unsafe {
-        // SAFETY: Fall back to default clearing for the valid `state`.
-        drm_atomic_commit_default_clear(state);
+        let state = reference
+            .byte_sub(core::mem::offset_of!(DrmAtomicCommit, r#ref))
+            .cast::<DrmAtomicCommit>();
+        let dev = (*state).dev;
+        drm_atomic_commit_clear(state);
+        drm_atomic_commit_default_release(state);
+        kfree(state);
+        drm_dev_put(dev);
     }
-}
-
-// upstream: drivers/gpu/drm/drm_atomic.c __drm_atomic_commit_free()
-/// Destructor callback invoked when a `DrmAtomicCommit` reference count drops to 0.
-///
-/// # Safety
-///
-/// `ref_` must point to the embedded `r#ref` member of a heap-allocated `DrmAtomicCommit`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __drm_atomic_commit_free(ref_: *mut Kref) {
-    if ref_.is_null() {
-        return;
-    }
-    let state = unsafe {
-        // SAFETY: `ref_` is verified non-null above and per caller preconditions points to the embedded
-        // `r#ref` of a heap-allocated `DrmAtomicCommit`. Subtracting the member offset yields the container.
-        (ref_ as *mut u8).sub(core::mem::offset_of!(DrmAtomicCommit, r#ref))
-    } as *mut DrmAtomicCommit;
-    let dev = unsafe {
-        // SAFETY: `state` was reconstructed from `ref_` and is an initialized `DrmAtomicCommit`.
-        (*state).dev
-    };
-    if dev.is_null() {
-        return;
-    }
-    let config = unsafe {
-        // SAFETY: `dev` is verified non-null above, pointing to an initialized `DrmDevice`.
-        core::ptr::addr_of_mut!((*dev).mode_config)
-    };
-
-    unsafe {
-        // SAFETY: `state` reached refcount zero; clearing tracked object states before deallocation.
-        drm_atomic_commit_clear(state)
-    };
-
-    let funcs = unsafe {
-        // SAFETY: `config` points to `dev.mode_config`.
-        (*config).funcs
-    };
-    if !funcs.is_null()
-        && unsafe {
-            // SAFETY: `funcs` is verified non-null.
-            (*funcs).atomic_state_free.is_some()
-        }
-    {
-        unsafe {
-            // SAFETY: Driver-specific deallocation hook is non-null; `state` is passed for release.
-            ((*funcs).atomic_state_free.unwrap())(state)
-        };
-    } else {
-        unsafe {
-            // SAFETY: Default release frees embedded pointer arrays for `state`.
-            drm_atomic_commit_default_release(state)
-        };
-        unsafe {
-            // SAFETY: `state` was allocated from kernel heap (`kzalloc`) and its arrays are freed.
-            kfree(state)
-        };
-    }
-
-    unsafe {
-        // SAFETY: Drop the device reference that was acquired in `drm_atomic_commit_init`.
-        drm_dev_put(dev)
-    };
 }
 
 // upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_crtc_state()
@@ -1970,6 +1867,7 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
 
     unsafe {
         // SAFETY: `config` is valid; iterating over plane entries within allocated bounds.
+        let mut requested = 0u32;
         let num_planes = (*config).num_total_plane as usize;
         for i in 0..num_planes {
             if (*state).planes.is_null() {
@@ -1979,6 +1877,7 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
             if (*entry).ptr.is_null() {
                 continue;
             }
+            requested |= 1 << i;
             let ret = drm_atomic_plane_check((*entry).old_state, (*entry).new_state);
             if ret != 0 {
                 return ret;
@@ -2015,6 +1914,9 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
             }
         }
 
+        // Helpers add unchanged planes to satisfy modeset dependencies. A
+        // second check must preserve the first request until the commit clears.
+        (*state).requested_planes.get_or_insert(requested);
         let funcs = (*config).funcs;
         if !funcs.is_null()
             && let Some(check_fn) = (*funcs).atomic_check
@@ -2025,7 +1927,7 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
             }
         }
 
-        if !(*state).allow_modeset() {
+        if !(*state).allow_modeset {
             for i in 0..num_crtcs {
                 if (*state).crtcs.is_null() {
                     break;
@@ -2040,8 +1942,6 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
                 }
             }
         }
-
-        (*state).set_checked(true);
     }
 
     0

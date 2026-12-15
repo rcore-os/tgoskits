@@ -11,7 +11,9 @@ use drm_kapi::{
     memory::{kfree, kref_init, kzalloc},
 };
 use kdrm_core::{
-    drm_atomic_helper_upstream::{drm_atomic_helper_commit, drm_atomic_helper_commit_tail},
+    drm_atomic_helper_upstream::{
+        drm_atomic_helper_check, drm_atomic_helper_commit, drm_atomic_helper_commit_tail,
+    },
     drm_atomic_state_helper_upstream::{
         drm_atomic_helper_connector_destroy_state, drm_atomic_helper_connector_duplicate_state,
         drm_atomic_helper_connector_reset, drm_atomic_helper_plane_destroy_state,
@@ -69,21 +71,6 @@ struct Scene {
     _fb_funcs: Box<DrmFramebufferFuncs>,
     overlay: Box<UnsafeCell<DrmPlane>>,
     framebuffer: *mut DrmFramebuffer,
-}
-
-unsafe extern "C" fn check(dev: *mut DrmDevice, state: *mut DrmAtomicCommit) -> i32 {
-    // SAFETY: dev_private points to this stable Scene; mutable DRM records
-    // are held in UnsafeCell and serialized by the real core modeset locks.
-    let scene = unsafe { &*((*dev).dev_private.cast::<Scene>()) };
-    // SAFETY: Core retains the device, transaction and embedded primary.
-    unsafe {
-        atomic::check(
-            dev,
-            state,
-            ptr::addr_of_mut!((*scene.pipe.get()).plane),
-            ptr::null_mut(),
-        )
-    }
 }
 
 unsafe extern "C" fn commit(
@@ -171,10 +158,7 @@ impl Scene {
             assert_eq!(drmm_mode_config_init(dev), 0);
             (*dev).mode_config.max_width = 8192;
             (*dev).mode_config.max_height = 8192;
-            scene._funcs.atomic_state_alloc = Some(atomic::allocate);
-            scene._funcs.atomic_state_clear = Some(atomic::clear);
-            scene._funcs.atomic_state_free = Some(atomic::free);
-            scene._funcs.atomic_check = Some(check);
+            scene._funcs.atomic_check = Some(drm_atomic_helper_check);
             scene._funcs.atomic_commit = Some(commit);
             (*dev).mode_config.funcs = &mut *scene._funcs;
             scene._helpers.atomic_commit_tail = Some(drm_atomic_helper_commit_tail);

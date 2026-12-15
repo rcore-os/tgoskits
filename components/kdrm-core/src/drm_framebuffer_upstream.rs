@@ -62,8 +62,8 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
+    drm_atomic_upstream::drm_atomic_commit_put,
     drm_crtc_types::{DrmCrtc, DrmCrtcState},
-    drm_damage_helper_upstream::drm_atomic_commit_put,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_fourcc_types::DrmFormatInfo,

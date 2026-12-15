@@ -107,8 +107,11 @@ pub struct DrmPrivateObjsState {
 pub struct DrmAtomicCommit {
     pub r#ref: Kref,
     pub dev: *mut DrmDevice,
-    /// bit-fields allow_modeset:1, legacy_cursor_update:1, async_update:1, duplicated:1, checked:1, plane_color_pipeline:1
-    pub _bitfields_16: [u8; 1],
+    pub(crate) allow_modeset: bool,
+    pub(crate) legacy_cursor_update: bool,
+    pub(crate) async_update: bool,
+    pub(crate) duplicated: bool,
+    pub(crate) requested_planes: Option<u32>,
     pub colorops: *mut DrmColoropsState,
     pub planes: *mut DrmPlanesState,
     pub crtcs: *mut DrmCrtcsState,
@@ -122,88 +125,11 @@ pub struct DrmAtomicCommit {
 }
 
 impl DrmAtomicCommit {
-    #[inline]
-    pub fn allow_modeset(&self) -> bool {
-        (self._bitfields_16[0] & 1) != 0
-    }
-
-    #[inline]
-    pub fn set_allow_modeset(&mut self, val: bool) {
-        if val {
-            self._bitfields_16[0] |= 1;
-        } else {
-            self._bitfields_16[0] &= !1;
-        }
-    }
-
-    #[inline]
-    pub fn legacy_cursor_update(&self) -> bool {
-        (self._bitfields_16[0] & (1 << 1)) != 0
-    }
-
-    #[inline]
-    pub fn set_legacy_cursor_update(&mut self, val: bool) {
-        if val {
-            self._bitfields_16[0] |= 1 << 1;
-        } else {
-            self._bitfields_16[0] &= !(1 << 1);
-        }
-    }
-
-    #[inline]
-    pub fn async_update(&self) -> bool {
-        (self._bitfields_16[0] & (1 << 2)) != 0
-    }
-
-    #[inline]
-    pub fn set_async_update(&mut self, val: bool) {
-        if val {
-            self._bitfields_16[0] |= 1 << 2;
-        } else {
-            self._bitfields_16[0] &= !(1 << 2);
-        }
-    }
-
-    #[inline]
-    pub fn duplicated(&self) -> bool {
-        (self._bitfields_16[0] & (1 << 3)) != 0
-    }
-
-    #[inline]
-    pub fn set_duplicated(&mut self, val: bool) {
-        if val {
-            self._bitfields_16[0] |= 1 << 3;
-        } else {
-            self._bitfields_16[0] &= !(1 << 3);
-        }
-    }
-
-    #[inline]
-    pub fn checked(&self) -> bool {
-        (self._bitfields_16[0] & (1 << 4)) != 0
-    }
-
-    #[inline]
-    pub fn set_checked(&mut self, val: bool) {
-        if val {
-            self._bitfields_16[0] |= 1 << 4;
-        } else {
-            self._bitfields_16[0] &= !(1 << 4);
-        }
-    }
-
-    #[inline]
-    pub fn plane_color_pipeline(&self) -> bool {
-        (self._bitfields_16[0] & (1 << 5)) != 0
-    }
-
-    #[inline]
-    pub fn set_plane_color_pipeline(&mut self, val: bool) {
-        if val {
-            self._bitfields_16[0] |= 1 << 5;
-        } else {
-            self._bitfields_16[0] &= !(1 << 5);
-        }
+    /// Report the original request, excluding planes added by validation.
+    /// Plane registration is limited to the 32 bits of a DRM plane mask.
+    pub fn plane_requested(&self, index: u32) -> bool {
+        self.requested_planes
+            .is_some_and(|mask| index < u32::BITS && mask & (1 << index) != 0)
     }
 }
 
@@ -277,21 +203,7 @@ const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, ptr) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, state_to_destroy) == 8);
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, old_state) == 16);
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, new_state) == 24);
-const _: () = assert!(align_of::<DrmAtomicCommit>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, r#ref) == 0);
 const _: () = assert!(size_of::<Kref>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, dev) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, _bitfields_16) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, colorops) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, planes) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, crtcs) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, num_connector) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, connectors) == 56);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, num_private_objs) == 64);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, private_objs) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, acquire_ctx) == 80);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, fake_commit) == 88);
-const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, commit_work) == 96);
 const _: () = assert!(size_of::<DrmBusCfg>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmBusCfg, format) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmBusCfg, flags) == 4);

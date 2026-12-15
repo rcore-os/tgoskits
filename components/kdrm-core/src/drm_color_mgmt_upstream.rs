@@ -12,7 +12,7 @@ use drm_kapi::{
 
 use crate::{
     drm_atomic_upstream::{
-        __drm_atomic_commit_free, drm_atomic_commit, drm_atomic_commit_alloc,
+        drm_atomic_commit, drm_atomic_commit_alloc, drm_atomic_commit_put,
         drm_atomic_get_crtc_state,
     },
     drm_mode_object_upstream::{drm_mode_obj_find_prop_id, drm_object_attach_property},
@@ -26,7 +26,6 @@ use crate::{
 const ENOSYS: i32 = 38;
 
 use crate::{
-    drm_atomic_types::DrmAtomicCommit,
     drm_color_mgmt_types::{
         DRM_COLOR_ENCODING_MAX, DRM_COLOR_RANGE_MAX, DrmColorEncoding, DrmColorRange,
     },
@@ -50,21 +49,6 @@ pub const DRM_COLOR_LUT_NON_DECREASING: u32 = 1 << 1;
 /// Callers must ensure `crtc` points to a live, valid `DrmCrtc` and that
 /// channel values are appropriate for the hardware's lookup table format.
 pub type DrmCrtcSetLutFunc = unsafe extern "C" fn(*mut DrmCrtc, u32, u16, u16, u16);
-
-// upstream: include/drm/drm_atomic.h drm_atomic_commit_put()
-/// # Safety
-/// `state` must point to an initialized `DrmAtomicCommit` whose `ref` counter is active.
-#[inline]
-unsafe fn drm_atomic_commit_put(state: *mut DrmAtomicCommit) {
-    // SAFETY: `state` points to a valid `DrmAtomicCommit`. Taking a mutable pointer to its `ref`
-    // and calling `kref_put` decrements the reference count and invokes `__drm_atomic_commit_free` on release.
-    unsafe {
-        drm_kapi::primitives::kref_put(
-            core::ptr::addr_of_mut!((*state).r#ref),
-            Some(__drm_atomic_commit_free),
-        );
-    }
-}
 
 // upstream: include/drm/drm_color_mgmt.h drm_color_lut_size()
 /// # Safety
