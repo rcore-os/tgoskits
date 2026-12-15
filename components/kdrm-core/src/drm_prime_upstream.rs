@@ -1141,8 +1141,8 @@ mod tests {
         drm_drv_upstream::{drm_dev_alloc, drm_dev_put},
         drm_file_upstream::{drm_file_alloc, drm_file_free},
         drm_gem_upstream::{
-            drm_gem_handle_create, drm_gem_object_lookup, drm_gem_object_put,
-            drm_gem_private_object_init,
+            drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_lookup,
+            drm_gem_object_put, drm_gem_private_object_init,
         },
         drm_syncobj_upstream::test_file_ops,
     };
@@ -1239,6 +1239,7 @@ mod tests {
                 0
             );
             assert!(args_cached.fd >= 0);
+            assert_ne!(args.fd, args_cached.fd);
 
             // Import fd in second file
             let file_priv2 = drm_file_alloc((*dev).primary);
@@ -1253,7 +1254,29 @@ mod tests {
             );
             assert_ne!(args2.handle, 0);
 
-            // Look up imported object and verify it matches original
+            // A second fd for the same buffer must resolve to the existing handle.
+            let mut alias = DrmPrimeHandle {
+                handle: 0,
+                flags: 0,
+                fd: args_cached.fd,
+            };
+            assert_eq!(
+                drm_prime_fd_to_handle_ioctl(dev, &mut alias as *mut _ as *mut _, file_priv2),
+                0
+            );
+            assert_eq!(alias.handle, args2.handle);
+
+            // Closing the original handle must leave the importer and both fds live.
+            assert_eq!(drm_gem_handle_delete(file_priv, orig_handle), 0);
+            assert!(!crate::drm_vma_manager_upstream::drm_vma_node_is_allowed(
+                &raw mut (*obj).vma_node,
+                file_priv,
+            ));
+            assert_eq!(
+                drm_prime_handle_to_fd_ioctl(dev, &mut args as *mut _ as *mut _, file_priv),
+                -ENOENT
+            );
+
             let imported_obj = drm_gem_object_lookup(file_priv2, args2.handle);
             assert_eq!(imported_obj, obj);
             drm_gem_object_put(imported_obj);
@@ -1262,8 +1285,11 @@ mod tests {
             drm_file_free(file_priv);
             // The two exported fd references retain the GEM object after all
             // handles are gone. Close both, then consume the original object pin.
+            assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 2);
             test_file_ops::close_fd(args.fd);
+            assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 2);
             test_file_ops::close_fd(args_cached.fd);
+            assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 1);
             drm_gem_object_put(obj);
             drm_dev_put(dev);
         }
