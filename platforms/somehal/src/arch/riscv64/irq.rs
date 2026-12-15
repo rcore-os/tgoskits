@@ -4,9 +4,9 @@ use rdrive::probe::OnProbeError;
 use riscv::register::{sie, sip};
 use sbi_rt::HartMask;
 
-use super::{aia::AplicController, plic::RiscvPlicIrqHandler};
+use super::{aia::AplicController, plic};
 use crate::{
-    irq::{HwIrq, IrqDomainId, IrqError, IrqId},
+    irq::{CpuBootRole, IrqDomainId, IrqDomainKind, IrqError, IrqId},
     irq_routing::{
         RISCV_S_SOFT_IRQ, RISCV_S_TIMER_IRQ, RiscvTrapIrq, classify_riscv_trap,
         publish_riscv_external_backend, riscv_cpu_local_irq_from_raw,
@@ -14,18 +14,19 @@ use crate::{
 };
 
 pub(super) enum ExternalIrqBackend {
-    Plic(RiscvPlicIrqHandler),
+    Plic,
     AplicImsic(&'static AplicController),
 }
 
 static EXTERNAL_IRQ: OnceLock<ExternalIrqBackend> = OnceLock::new();
 
-impl ExternalIrqBackend {
-    pub(super) fn domain(&self) -> IrqDomainId {
-        match self {
-            Self::Plic(controller) => controller.domain(),
-            Self::AplicImsic(controller) => controller.domain(),
+pub(super) fn is_external_domain(domain: IrqDomainId) -> bool {
+    match external_backend() {
+        Some(ExternalIrqBackend::Plic) => {
+            crate::irq::domain_is_kind(domain, IrqDomainKind::RiscvPlic)
         }
+        Some(ExternalIrqBackend::AplicImsic(controller)) => controller.domain() == domain,
+        None => false,
     }
 }
 
@@ -57,21 +58,27 @@ impl ActiveIrq {
         self.id
     }
 
-    pub(super) fn take_plic_claim(&mut self) -> Option<super::plic::PlicClaim> {
-        let Completion::Plic(claim) = self.completion else {
-            return None;
-        };
-        self.completion = Completion::None;
-        Some(claim)
+    pub(super) fn has_plic_claim(&self) -> bool {
+        matches!(self.completion, Completion::Plic(_))
+    }
+
+    pub(super) fn take_plic_claim(&mut self) -> Option<plic::PlicClaim> {
+        match core::mem::replace(&mut self.completion, Completion::None) {
+            Completion::Plic(claim) => Some(claim),
+            other => {
+                self.completion = other;
+                None
+            }
+        }
     }
 }
 
 impl Drop for ActiveIrq {
     fn drop(&mut self) {
-        match core::mem::replace(&mut self.completion, Completion::None) {
-            Completion::None => {}
-            Completion::Plic(claim) => claim.complete(),
-            Completion::Aplic(claim) => claim.complete(),
+        // PlicClaim completes itself unless ownership moved to the guest EOI path.
+        if let Completion::Aplic(claim) = core::mem::replace(&mut self.completion, Completion::None)
+        {
+            claim.complete();
         }
     }
 }
@@ -149,7 +156,7 @@ pub(super) fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
 
 /// Initialize this hart's selected external controller before enabling SEIE.
 /// Called once on each hart with global supervisor interrupts still disabled.
-pub(super) fn init_cpu(cpu_idx: usize) {
+pub(super) fn init_cpu(cpu_idx: usize, role: CpuBootRole) -> Result<(), IrqError> {
     // SAFETY: only changes local supervisor IRQ inputs during boot.
     unsafe {
         sie::clear_sext();
@@ -157,7 +164,7 @@ pub(super) fn init_cpu(cpu_idx: usize) {
         sie::set_stimer();
     }
     let ready = match external_backend() {
-        Some(ExternalIrqBackend::Plic(controller)) => controller.init_context(cpu_idx),
+        Some(ExternalIrqBackend::Plic) => plic::init_cpu(cpu_idx, role)?,
         Some(ExternalIrqBackend::AplicImsic(controller)) => controller.init_current_imsic(cpu_idx),
         None => false,
     };
@@ -166,6 +173,7 @@ pub(super) fn init_cpu(cpu_idx: usize) {
         // opens the local external input without changing global SIE.
         unsafe { sie::set_sext() };
     }
+    Ok(())
 }
 
 fn begin_external_irq() -> Option<ActiveIrq> {
@@ -174,11 +182,10 @@ fn begin_external_irq() -> Option<ActiveIrq> {
         return None;
     }
     match external_backend()? {
-        ExternalIrqBackend::Plic(controller) => {
-            let claim = controller.claim_current()?;
-            let (_, source) = claim.into_parts();
+        ExternalIrqBackend::Plic => {
+            let claim = plic::claim_external_irq()?;
             Some(ActiveIrq {
-                id: IrqId::new(controller.domain(), HwIrq(source.get())),
+                id: claim.id(),
                 completion: Completion::Plic(claim),
             })
         }

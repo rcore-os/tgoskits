@@ -916,8 +916,10 @@ struct RiscvPhysicalPlicIngress;
 
 #[ax_crate_interface::impl_interface]
 impl ax_plat::irq::riscv64_hv::RiscvHvIrqSink for RiscvPhysicalPlicIngress {
-    fn publish_physical_plic_claim(source: u32) -> bool {
-        physical::publish_physical_claim_from_irq(source)
+    fn publish_physical_plic_claim(
+        token: ax_plat::irq::riscv64_hv::RiscvPlicClaimToken,
+    ) -> Result<(), ax_plat::irq::riscv64_hv::RiscvPlicClaimToken> {
+        physical::publish_physical_claim_from_irq(token)
     }
 }
 

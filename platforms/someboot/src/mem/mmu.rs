@@ -74,7 +74,7 @@ pub(crate) struct MappingInputs<'a> {
     pub(crate) excluded: &'a super::NoMapRegions,
     pub(crate) kernel: Range<usize>,
     pub(crate) kernel_va: usize,
-    #[cfg(not(target_arch = "loongarch64"))]
+    #[cfg(target_arch = "aarch64")]
     pub(crate) percpu: Range<usize>,
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     pub(crate) uart: Option<&'a super::MemoryDescriptor>,
@@ -148,18 +148,25 @@ fn record_boot_mapping(
 }
 
 struct MappingWorkspace {
+    #[cfg(not(target_arch = "loongarch64"))]
+    ram: heapless::Vec<Range<usize>, { super::MEMORY_MAP_CAPACITY }>,
     occupied: bool,
     requests: MappingRequests,
 }
 
 static WORKSPACE: BootCell<MappingWorkspace> = BootCell::new(MappingWorkspace {
+    #[cfg(not(target_arch = "loongarch64"))]
+    ram: heapless::Vec::new(),
     occupied: false,
     requests: MappingRequests::new(),
 });
 
 /// Exclusive ownership of the boot CPU's mapping request workspace.
 #[derive(Debug)]
-pub(crate) struct MappingPlan(());
+pub(crate) struct MappingPlan {
+    #[cfg(not(target_arch = "loongarch64"))]
+    layout: Option<super::BootLayout>,
+}
 
 impl MappingPlan {
     /// # Safety
@@ -172,7 +179,10 @@ impl MappingPlan {
                     return Err(super::NoMapError::MappingPlanBusy);
                 }
                 workspace.occupied = true;
-                Ok(Self(()))
+                Ok(Self {
+                    #[cfg(not(target_arch = "loongarch64"))]
+                    layout: None,
+                })
             })
         }
     }
@@ -187,23 +197,63 @@ impl MappingPlan {
         _uart: Option<&super::MemoryDescriptor>,
     ) -> Result<super::ram::BootAllocations, super::NoMapError> {
         let kernel_va = super::__kimage_va(kernel.start) as usize;
+        #[cfg(not(target_arch = "loongarch64"))]
+        let constraints = {
+            // SAFETY: this plan owns the workspace. Rebuild the RAM projection
+            // for each EFI map or console candidate without using the boot stack.
+            unsafe {
+                WORKSPACE.update(|workspace| {
+                    workspace.ram.clear();
+                    super::visit_boot_ram::<super::NoMapError>(map.iter(), |range, _| {
+                        workspace
+                            .ram
+                            .push(range)
+                            .map_err(|_| super::NoMapError::Capacity)
+                    })
+                })
+            }?;
+            let direct = super::__va(0) as usize;
+            let cpu = super::cpu_area_phys_to_virt(0) as usize;
+            super::ArchLayoutConstraints {
+                address_space: super::virtual_address_space()
+                    .map_err(|_| super::NoMapError::InvalidRange)?,
+                page_size: super::page_size(),
+                canonical_half_bits: crate::arch::CANONICAL_HALF_BITS,
+                direct_map_virt_start: Some(direct),
+                image_virt_start: kernel_va,
+                cpu_area_virt_offset: (cpu != direct).then_some(cpu),
+            }
+        };
         super::ram::select_boot_allocations(map.iter(), excluded, fdt, platform.cpus, |plan| {
+            #[cfg(not(target_arch = "loongarch64"))]
+            let layout = super::plan_layout(
+                &constraints,
+                &WORKSPACE.ram,
+                kernel.clone(),
+                plan.percpu.clone(),
+            )
+            .map_err(|_| super::NoMapError::InvalidRange)?;
             let inputs = MappingInputs {
                 excluded,
                 kernel: kernel.clone(),
                 kernel_va,
-                #[cfg(not(target_arch = "loongarch64"))]
+                #[cfg(target_arch = "aarch64")]
                 percpu: plan.percpu.clone(),
                 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
                 uart: _uart,
                 #[cfg(target_arch = "loongarch64")]
                 native_stack: platform.inputs.native_stack.clone(),
             };
-            self.fit(plan, |requests| {
+            let selected = self.fit(plan, |requests| {
                 crate::arch::visit_boot_mappings(map, &inputs, |purpose, mapping| {
                     record_boot_mapping(requests, purpose, mapping)
                 })
-            })
+            })?;
+            #[cfg(not(target_arch = "loongarch64"))]
+            {
+                self.layout = Some(layout);
+            }
+            Ok(selected)
         })
     }
 
@@ -277,6 +327,15 @@ impl MappingPlan {
     }
 
     pub(crate) fn build(self) -> PagingResult<ArchPageTable<Ram>> {
+        // SAFETY: only the boot CPU builds the accepted plan. Rejected
+        // firmware map candidates have been dropped and no secondary runs yet.
+        #[cfg(not(target_arch = "loongarch64"))]
+        unsafe {
+            super::publish_boot_layout(
+                self.layout.expect("missing selected layout"),
+                &WORKSPACE.ram,
+            );
+        }
         let mut table = new_boot_table();
         self.install(&mut table, |request| {
             let config = &request.config;

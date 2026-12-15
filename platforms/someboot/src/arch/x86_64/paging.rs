@@ -4,10 +4,10 @@ use ranges_ext::RangeOp;
 use x86::msr::rdmsr;
 
 use crate::{
-    arch::addrspace::{KERNEL_BASE, PERCPU_BASE, PHYS_VIRT_OFFSET},
+    arch::addrspace::PHYS_VIRT_OFFSET,
     mem::{
         __kimage_va, BootMapView, BootMappingMemory, MemoryCache, MemoryDescriptor, NoMapError,
-        NoMapRegions, PageTableInfo, PteConfig, cpu_area_phys_to_virt, page_size,
+        NoMapRegions, PageTableInfo, PteConfig, page_size,
     },
 };
 
@@ -138,7 +138,6 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
     use crate::mem::mmu::MappingPurpose;
     let excluded = inputs.excluded;
     let kernel = inputs.kernel.clone();
-    let percpu = inputs.percpu.clone();
     let mut request = |name, vaddr, paddr, size, pte, allow_huge| {
         visit(
             MappingPurpose::Memory(name),
@@ -195,14 +194,6 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
         inputs.kernel_va,
         kernel.start,
         kernel.len(),
-        pte,
-        true,
-    )?;
-    request(
-        crate::mem::MemoryType::PerCpuData,
-        cpu_area_phys_to_virt(percpu.start) as usize,
-        percpu.start,
-        percpu.len(),
         pte,
         true,
     )
@@ -302,12 +293,8 @@ pub fn set_table(info: PageTableInfo) {
 
 pub fn virt_to_phys(vaddr: *const u8) -> usize {
     let vaddr = vaddr as usize;
-    if crate::smp::cpu_area_virtual_region().contains(&vaddr) {
-        vaddr - PERCPU_BASE
-    } else if vaddr >= KERNEL_BASE {
+    if crate::mem::kimage_va_range().contains(&vaddr) {
         crate::mem::__kimage_va_to_pa(vaddr as *const u8)
-    } else if vaddr >= PHYS_VIRT_OFFSET {
-        vaddr - PHYS_VIRT_OFFSET
     } else {
         vaddr
     }

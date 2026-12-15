@@ -44,7 +44,19 @@ pub(crate) fn apply_smp_qemu_arg(qemu: &mut QemuConfig, smp: Option<usize>) {
         return;
     };
 
-    QemuArgsMut::new(&mut qemu.args).set_option_value("-smp", cpu_num.to_string());
+    let value = smp_qemu_value(cpu_num, QemuArgs::new(&qemu.args).option_value("-smp"));
+    QemuArgsMut::new(&mut qemu.args).set_option_value("-smp", value);
+}
+
+fn smp_qemu_value(cpu_num: usize, existing: Option<&str>) -> String {
+    let mut value = cpu_num.to_string();
+    for field in existing.unwrap_or_default().split(',') {
+        if field.contains('=') && !field.starts_with("cpus=") {
+            value.push(',');
+            value.push_str(field);
+        }
+    }
+    value
 }
 
 pub(crate) fn smp_from_qemu_arg(qemu: &QemuConfig) -> Option<usize> {
@@ -96,5 +108,29 @@ pub(crate) fn qemu_timeout_summary(qemu: &QemuConfig) -> String {
     match qemu.timeout {
         Some(0) | None => "disabled".to_string(),
         Some(timeout) => format!("{timeout}s"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smp_qemu_value;
+
+    #[test]
+    fn smp_override_preserves_socket_topology() {
+        for topology in [
+            "2,sockets=2,cores=2,threads=1",
+            "sockets=2,cores=2,threads=1",
+            "sockets=2,cpus=2,cores=2,threads=1",
+        ] {
+            assert_eq!(
+                smp_qemu_value(4, Some(topology)),
+                "4,sockets=2,cores=2,threads=1"
+            );
+        }
+    }
+
+    #[test]
+    fn smp_override_replaces_count_without_topology() {
+        assert_eq!(smp_qemu_value(4, Some("2")), "4");
     }
 }

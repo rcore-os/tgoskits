@@ -121,36 +121,46 @@ pub fn rdrive_setup() {
 - x86 ACPI IOAPIC：`AcpiId { hid: "ACPIIOAP", ... }`，见 `platforms/somehal/src/arch/x86_64/mod.rs`。
 - AArch64 GIC：通过 `arm_gic_driver` crate 注册，见下文。
 
-## irq.rs — IRQ domain 注册表
+## irq — IRQ domain 注册表
 
-`platforms/somehal/src/irq.rs` 维护运行时 IRQ domain 表：
+`platforms/somehal/src/irq/domain.rs` 维护 IRQ domain 控制面表，`irq/mod.rs` 保持对外入口，`irq/endpoint.rs` 保存共享 CPU 入口表。固定身份只有 `0`（legacy 兼容）、`1`（x86 LAPIC）和 `u16::MAX`（CPU-local trap cause）；控制器域从 `2` 起单调分配，启动到关机不复用。
 
 ```rust
-static IRQ_DOMAINS: Mutex<Vec<IrqDomain>> = Mutex::new(Vec::new());
-static X86_IOAPIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
-// ...每种 kind 一个 atomic 槽
+static IRQ_DOMAINS: RawSpinLock<IrqDomainTable> = RawSpinLock::new(IrqDomainTable::new());
 
 pub enum IrqDomainKind {
-    X86IoApic, AArch64Gic, RiscvPlic, LoongArchEioIntc, LoongArchPchPic,
+    X86IoApic, X86Msi, AArch64Gic, RiscvPlic,
+    LoongArchEioIntc, LoongArchPchPic, LoongArchLioIntc, MsiParent, PciMsix,
 }
 
 pub struct IrqDomain {
-    pub id:    IrqDomainId,
-    pub owner: DeviceId,
-    pub kind:  IrqDomainKind,
+    pub id:     IrqDomainId,
+    pub owner:  DeviceId,
+    pub parent: Option<IrqDomainId>,
+    pub kind:   IrqDomainKind,
 }
 ```
+
+`IrqDomainKind` 只用于控制面分类，不再作为 singleton 索引；同 kind 多实例由 `(owner, parent, kind, instance)` 区分。只在 owner 不足以区分实例时使用额外的固件 ID，例如 ACPI PCH-PIC 的控制器编号。
 
 ### 注册 API
 
 | 函数 | 作用 |
 | --- | --- |
-| `alloc_irq_domain(owner, kind)` | 在 `7..u16::MAX` 区间分配新 id |
-| `register_irq_domain(owner, preferred, kind)` | 显式指定 id，校验 reserved 段不冲突 |
-| `domain_by_id` / `domain_by_owner` / `domain_by_kind` | O(n) 查询 |
-| `domain_by_kind_fast` | 使用 per-kind atomic slot，O(1) |
-| `intc_by_domain(domain)` | 解析持有该 domain 的 `rdrive` `Device<Intc>` |
-| `set_controller_irq_enabled` | 通过 driver 接口开关 IRQ |
+| `register_root(owner, kind, instance)` | 注册根域并返回动态分配的 id；同一注册键重试返回原 id |
+| `register_child(owner, parent, kind, instance)` | 注册子域，父域必须已登记 |
+| `domain_by_id` | 按运行期身份查询单个域 |
+| `domains_by_owner` / `domains_by_kind` | 返回匹配域快照，允许多实例 |
+| `unique_domain(kind)` | 仅用于确实要求唯一实例的控制面；多个匹配返回 `Ambiguous` |
+| `domain_is_kind` | 控制面分类辅助，硬中断入口不得调用 |
+| `intc_by_domain(domain)` | 解析 `rdrive` `Device<Intc>` 并核对 `Intc::domain()` |
+| `set_controller_irq_enabled` | 在控制器锁内核对域身份后通过 `Intc` 能力开关 IRQ |
+| `set_controller_irq_affinity` | 通过 `Intc::set_affinity` 迁移路由；后端不能自行编码目标时返回 `Unsupported` |
+| `validate_controller_irq` | 只读校验本地来源，不访问寄存器 |
+
+PreKernel 探测完成后封住静态根域注册，运行期 MSI/级联路由保留各自的发布机制，不另存一份启动域快照。硬中断只使用 claim 或预先发布的 CPU endpoint、向量携带的身份，不查询控制面表。级联路由仍使用它自己的 IRQ-save 锁。
+
+控制面统一使用 `irq_framework::IrqAffinity`（`somehal`、`ax_plat`、`axplat-dyn` 有意重新导出同一类型），不再维护 `Fixed { cpu_id }` 之类的本地副本。`rdif-intc::Interface` 提供 `validate_irq`（纯本地范围校验，不写寄存器）和可选的 `set_affinity`；`Intc::validate_irq` / `set_enabled` / `set_affinity` 先核对 `IrqId::domain` 再交给驱动，因此普通控制调用不会因为同 owner 的另一能力而误操作其他控制器实例。目标编码依赖平台 CPU 身份表的后端（GIC CPU interface、x86 APIC、LoongArch 级联）保持架构 glue，驱动返回 `Unsupported`。
 
 ### `PlatOp` 契约
 
@@ -177,7 +187,7 @@ pub trait PlatOp {
 }
 ```
 
-外层包装 `ActiveIrq`（`irq.rs`）持有架构特定的 `Plat::ActiveIrq`，`Drop` 时调用控制器的 complete/EOI。
+`irq/mod.rs` 的外层 `ActiveIrq` 持有架构特定的 `Plat::ActiveIrq`；普通宿主路径结束时由该事务完成中断。
 
 ### 公共 IRQ free functions
 
@@ -189,6 +199,12 @@ pub trait PlatOp {
 
 - **LoongArch**：`classify_cpu_irq`、`cpu_local_hwirq_is_runtime_irq`、`AcpiControllerRoutes`（记录 `AcpiGsiRoute` ↔ `IrqId`，供 `controller_input` 反向查找）。
 - **RISC-V**：`RISCV_S_*_CAUSE` 常量、`classify_riscv_trap`、`riscv_cpu_local_hwirq_is_runtime_irq`、`riscv_cpu_local_irq_from_raw`、`riscv_local_irq_raw`、`riscv_plic_hwirq_from_source`、`riscv_resolve_controller_line`。
+
+## plic_control.rs — RISC-V PLIC 控制事务
+
+`PlicControl` 直接用已冻结的 `CpuEndpoints<PlicContextId>` 选目标，不复制 context 表，也不为每次操作分配。探测时验证 MMIO 映射能覆盖全部来源和目标 context；启用或切换亲和性时先验证请求，再写寄存器。没有可用 context 或指定了别的控制器的 CPU 就返回错误；禁用状态下改亲和性不启用硬件。
+
+`PlicGates` 先锁来源，再在修改 enable word 时锁对应字，防止完成操作与亲和性切换交错或破坏同字相邻来源。`SourceGate::complete()` 使用原 claim 的 context；若该来源已被屏蔽，先把优先级设为 0，再临时使能、完成并恢复。测试用寄存器模型验证这些写入的可观察结果，真实投递与连续完成则由双 PLIC QEMU 用例验证。
 
 ## boot_console.rs — 控制台解析
 
@@ -250,5 +266,5 @@ pub trait PlatOp {
 ## 扩展接口
 
 - **新增架构**：创建 `src/arch/<arch>/`，定义 `pub struct Plat;` 并实现 `PlatOp`；按需在 `irq_routing.rs` 添加架构无关 helper；通过 `module_driver!` 注册中断控制器。
-- **新增 IRQ domain**：在 `IrqDomainKind` 加枚举值，给 arch 后端在合适时机调用 `register_irq_domain` / `alloc_irq_domain`；添加 per-kind atomic slot 以走 fast path。
+- **新增 IRQ domain**：在 `IrqDomainKind` 加枚举值，由 arch 后端在控制器注册时调用 `register_root` / `register_child` 并保存返回的 `IrqDomainId`；硬中断路径从 claim endpoint 取得身份，不增加 per-kind singleton 槽。
 - **新增 console 解析路径**：在 `boot_console.rs` 的 `device_id()` 中按优先级追加；按 [test-quality](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md) 优先复用或增强完整解析与选择验证，不为每个控制台名称或参数取值新增用例。

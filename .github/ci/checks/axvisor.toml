@@ -151,6 +151,19 @@ echo "==> axvisor riscv64 IPI cross-test"
 cargo xtask cross-test --arch riscv64 \
   --package axvm \
   --features axvm/host-test --no-default-features --lib ipi
+echo "==> axvm riscv64 guest EOI during PLIC injection"
+eoi_test=eoi_during_injection_is_retained_by_the_worker
+output="$(cargo xtask cross-test --arch riscv64 --package axvm \
+  --features axvm/host-test --no-default-features --lib "$eoi_test" 2>&1)" || {
+  printf '%s\n' "$output"
+  exit 1
+}
+printf '%s\n' "$output"
+# A filter that matches no tests still exits successfully.
+if ! grep -Fq "::$eoi_test ... ok" <<< "$output"; then
+  echo "Missing passing RISC-V regression: $eoi_test" >&2
+  exit 1
+fi
 '''
 
 [[check.suite]]

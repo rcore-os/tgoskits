@@ -9,6 +9,8 @@ pub(crate) mod entry;
 mod head;
 pub(crate) mod irq;
 mod paging;
+
+pub(crate) const CANONICAL_HALF_BITS: usize = 47;
 pub(crate) mod power;
 pub(crate) mod relocate;
 pub(crate) mod trap;
@@ -41,8 +43,13 @@ impl ArchTrait for Arch {
         Self::_va(paddr)
     }
 
+    /// Maps one reserved per-CPU byte through the kernel direct map.
+    ///
+    /// The boot table maps every RAM region at `PHYS_VIRT_OFFSET + PA`, so a
+    /// separate fixed per-CPU window would only duplicate an existing mapping
+    /// and add a second reverse-conversion rule.
     fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
-        (paddr + addrspace::PERCPU_BASE) as *mut u8
+        paddr.wrapping_add(addrspace::PHYS_VIRT_OFFSET) as *mut u8
     }
 
     fn cpu_current_hartid() -> usize {

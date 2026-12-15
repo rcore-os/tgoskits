@@ -3,14 +3,16 @@
 use std::{
     boxed::Box,
     hint::spin_loop,
-    ptr,
+    mem, ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
     },
     vec::Vec,
 };
 
+use ax_plat::irq::riscv64_hv::{HostPlicBinding, RiscvPlicClaimToken};
+use ax_std::os::arceos::sync::RawSpinLock;
 use axvm_types::InterruptTriggerMode;
 use riscv_vplic::{PLIC_NUM_SOURCES, VPlicGlobal};
 
@@ -20,19 +22,104 @@ use crate::{
 };
 
 const PHYSICAL_IRQ_WORKER_STACK_SIZE: usize = 0x20_000;
-const CLAIM_IDLE: u8 = 0;
-const CLAIM_INGRESS: u8 = 1;
-const CLAIM_ACTIVE: u8 = 2;
 
 static PHYSICAL_PLIC_ROUTES: [PhysicalRouteSlot; PLIC_NUM_SOURCES] =
     [const { PhysicalRouteSlot::new() }; PLIC_NUM_SOURCES];
 
-pub(super) fn publish_physical_claim_from_irq(source: u32) -> bool {
-    let source = source as usize;
-    if source == 0 || source >= PLIC_NUM_SOURCES {
-        return false;
+/// Offers one host claim token to the bridge registered for its host line.
+///
+/// The dynamic platform calls this from hard-IRQ context. A missing route, a
+/// mismatched binding, or an occupied claim phase returns
+/// the original token so the platform keeps and completes its own claim.
+pub(super) fn publish_physical_claim_from_irq(
+    token: RiscvPlicClaimToken,
+) -> Result<(), RiscvPlicClaimToken> {
+    let index = token.irq().hwirq.0 as usize;
+    let Some(route) = PHYSICAL_PLIC_ROUTES
+        .get(index)
+        .and_then(PhysicalRouteSlot::read)
+    else {
+        return Err(token);
+    };
+    route.binding.publish_from_irq(token)
+}
+
+/// One source's host-claim ownership.
+///
+/// The token moves `Ingress -> Injecting -> Delivered -> Completing -> Idle`. Teardown can
+/// take either `Ingress` or `Delivered`; `Completing` belongs to the one path
+/// currently completing the host claim, so a concurrent guest EOI or stop
+/// drain cannot take the same token twice.
+enum ClaimPhase {
+    /// No host claim is owned.
+    Idle,
+    /// The platform token was accepted from hard IRQ context; the vPLIC input
+    /// is not visible to the guest yet.
+    Ingress(RiscvPlicClaimToken),
+    /// The worker owns the token while it updates the sleepable vPLIC.
+    /// A running vCPU can complete the input before that update returns.
+    Injecting { eoi: bool },
+    /// The vPLIC input is visible; the guest owns the completion path.
+    Delivered(RiscvPlicClaimToken),
+    /// One task-context path has taken the token to complete the host claim.
+    Completing,
+}
+
+impl ClaimPhase {
+    #[cfg(test)]
+    fn is_ingress(&self) -> bool {
+        matches!(self, Self::Ingress(_))
     }
-    PHYSICAL_PLIC_ROUTES[source].with_binding(PhysicalSourceBinding::publish_from_irq)
+
+    #[cfg(test)]
+    fn is_delivered(&self) -> bool {
+        matches!(self, Self::Delivered(_))
+    }
+}
+
+/// A token taken out of a [`ClaimPhase`] for one completion path.
+struct ClaimOwner {
+    token: RiscvPlicClaimToken,
+    delivered: bool,
+}
+
+/// Control and claim ownership of one guest physical source.
+///
+/// The IRQ-save lock protects only token transfers and the final non-sleeping
+/// hardware completion. Never acquire the sleepable vPLIC mutex under it.
+struct SourceState {
+    host: Option<HostPlicBinding>,
+    accepting: bool,
+    claim: ClaimPhase,
+}
+
+impl SourceState {
+    const fn new() -> Self {
+        Self {
+            host: None,
+            accepting: false,
+            claim: ClaimPhase::Idle,
+        }
+    }
+
+    /// Moves a token out of the phase when the requested owner path may take
+    /// it, and leaves `Completing` in place until the caller finishes.
+    fn take_claim(&mut self, from_ingress: bool, from_delivered: bool) -> Option<ClaimOwner> {
+        match mem::replace(&mut self.claim, ClaimPhase::Completing) {
+            ClaimPhase::Ingress(token) if from_ingress => Some(ClaimOwner {
+                token,
+                delivered: false,
+            }),
+            ClaimPhase::Delivered(token) if from_delivered => Some(ClaimOwner {
+                token,
+                delivered: true,
+            }),
+            other => {
+                self.claim = other;
+                None
+            }
+        }
+    }
 }
 
 pub(super) struct PhysicalIrqBridge {
@@ -41,6 +128,7 @@ pub(super) struct PhysicalIrqBridge {
     registrations: Mutex<Vec<PhysicalRouteRegistration>>,
     worker: Mutex<Option<ThreadHandle>>,
     running: AtomicBool,
+    stopping: AtomicBool,
 }
 
 impl PhysicalIrqBridge {
@@ -74,7 +162,7 @@ impl PhysicalIrqBridge {
             }
             if bindings
                 .iter()
-                .any(|binding: &Arc<PhysicalSourceBinding>| binding.source == source)
+                .any(|binding: &Arc<PhysicalSourceBinding>| binding.guest_source == source)
             {
                 return ax_err!(
                     AlreadyExists,
@@ -82,12 +170,11 @@ impl PhysicalIrqBridge {
                 );
             }
             bindings.push(Arc::new(PhysicalSourceBinding {
-                source,
+                guest_source: source,
                 trigger: route.trigger,
                 target_cpu,
                 shared: shared.clone(),
-                accepting: AtomicBool::new(false),
-                claim_state: AtomicU8::new(CLAIM_IDLE),
+                state: RawSpinLock::new(SourceState::new()),
             }));
         }
         Ok(Arc::new(Self {
@@ -96,19 +183,41 @@ impl PhysicalIrqBridge {
             registrations: Mutex::new(Vec::new()),
             worker: Mutex::new(None),
             running: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
         }))
     }
 
+    /// Starts one execution period's physical IRQ bridge.
+    ///
+    /// A successful stop returns the bridge to the startable state, so a VM
+    /// reset (stop followed by start) can install the next run's routes. An
+    /// empty passthrough list needs no worker because no physical claim can
+    /// enter the bridge.
     pub(super) fn start(self: &Arc<Self>) -> AxVmResult {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(AxVmError::resource_conflict(
+                "RISC-V physical IRQ bridge",
+                "start conflicts with an in-progress stop",
+            ));
+        }
         if self.running.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        if let Err(error) = self.start_worker() {
+        if let Err(error) = self.start_once() {
             self.running.store(false, Ordering::Release);
             return Err(error);
         }
+        Ok(())
+    }
+
+    fn start_once(self: &Arc<Self>) -> AxVmResult {
+        if !self.bindings.is_empty() {
+            self.start_worker()?;
+        }
         if let Err(error) = self.install_and_activate_routes() {
-            return match self.rollback_start() {
+            // A failed start retires exactly the routes it installed. This is
+            // the same retirement a stop runs, so a retry sees one state path.
+            return match self.retire_once() {
                 Ok(()) => Err(error),
                 Err(rollback) => Err(AxVmError::lifecycle_rollback(
                     "start RISC-V physical IRQ bridge",
@@ -121,17 +230,44 @@ impl PhysicalIrqBridge {
     }
 
     pub(super) fn stop(&self) -> AxVmResult {
-        if !self.running.swap(false, Ordering::AcqRel) {
-            return Ok(());
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return Err(AxVmError::resource_conflict(
+                "RISC-V physical IRQ bridge",
+                "stop is already in progress",
+            ));
         }
+        let result = self.retire_once();
+        // Publish `running = false` before reopening the stopping gate: a
+        // concurrent start either sees the in-progress stop or the retired
+        // bridge, never a stale running snapshot.
+        if result.is_ok() {
+            self.running.store(false, Ordering::Release);
+        }
+        self.stopping.store(false, Ordering::Release);
+        result
+    }
+
+    /// Runs the retirement steps; `running` is cleared only when every step
+    /// succeeded, so a failed stop stays retryable instead of reporting a
+    /// second call as a successful no-op.
+    ///
+    /// Only bindings whose route this bridge installed are masked. A source
+    /// that conflicted with another VM was resolved and registered (slot
+    /// registration is idempotent and shared by host identity), but this
+    /// bridge never owned its route or enabled it, so disabling it would stop
+    /// the other VM's source.
+    fn retire_once(&self) -> AxVmResult {
         for binding in &self.bindings {
-            binding.accepting.store(false, Ordering::Release);
+            binding.set_accepting(false);
         }
 
+        let owned = self.registrations.lock_unpoisoned().len();
         let mut first_error = None;
-        for binding in &self.bindings {
-            if let Err(error) =
-                ax_plat::irq::riscv64_hv::deactivate_guest_plic_source(binding.source as u32)
+        for binding in &self.bindings[..owned] {
+            let Some(host) = binding.host_binding() else {
+                continue;
+            };
+            if let Err(error) = ax_plat::irq::riscv64_hv::deactivate_guest_plic_irq(host)
                 && first_error.is_none()
             {
                 first_error = Some(AxVmError::interrupt(
@@ -140,44 +276,39 @@ impl PhysicalIrqBridge {
                 ));
             }
         }
-        self.registrations.lock_unpoisoned().clear();
-        if let Err(error) = self.stop_worker()
+        // New ingress is rejected above and every owned physical source is
+        // masked, so the worker can be joined before outstanding claims are
+        // drained.
+        if let Err(error) = self.stop_worker() {
+            // The worker may still be running; do not race it with the claim
+            // drain. Keep routes, tokens and phases for a retry.
+            return Err(first_error.unwrap_or(error));
+        }
+        if let Err(error) = self.release_outstanding_claims()
             && first_error.is_none()
         {
             first_error = Some(error);
         }
-        self.release_outstanding_claims();
-
-        first_error.map_or(Ok(()), Err)
+        if let Some(error) = first_error {
+            // A failed retirement keeps the route and claim state reachable so
+            // the management owner can retry instead of seeing a successful
+            // no-op. The retained route registrations keep the same owned
+            // prefix for that retry.
+            return Err(error);
+        }
+        self.registrations.lock_unpoisoned().clear();
+        Ok(())
     }
 
     pub(super) fn complete_source(&self, source: usize) {
         let Some(binding) = self
             .bindings
             .iter()
-            .find(|binding| binding.source == source)
+            .find(|binding| binding.guest_source == source)
         else {
             return;
         };
-        if binding
-            .claim_state
-            .compare_exchange(
-                CLAIM_ACTIVE,
-                CLAIM_IDLE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return;
-        }
-        binding.lower_virtual_input();
-        if !ax_plat::irq::riscv64_hv::complete_guest_plic_source(source as u32) {
-            warn!(
-                "VM[{}] completed physical PLIC source {source} without a retained host claim",
-                self.shared.vm_id
-            );
-        }
+        binding.complete_source();
     }
 
     fn start_worker(self: &Arc<Self>) -> AxVmResult {
@@ -196,20 +327,50 @@ impl PhysicalIrqBridge {
     }
 
     fn install_and_activate_routes(&self) -> AxVmResult {
+        // Resolve and register every host slot before any route is published
+        // or any physical source is enabled, so an early edge cannot arrive
+        // without a binding.
+        for binding in &self.bindings {
+            let irq =
+                ax_plat::irq::riscv64_hv::resolve_guest_plic_source(binding.guest_source as u32)
+                    .map_err(|error| {
+                        AxVmError::interrupt(
+                            "resolve RISC-V guest PLIC source",
+                            std::format!("{error:?}"),
+                        )
+                    })?;
+            let lease =
+                ax_plat::irq::riscv64_hv::register_guest_plic_irq(irq).map_err(|error| {
+                    AxVmError::interrupt(
+                        "register RISC-V guest PLIC source",
+                        std::format!("{error:?}"),
+                    )
+                })?;
+            binding.set_host(lease)?;
+        }
+
         {
             let mut registrations = self.registrations.lock_unpoisoned();
             for binding in &self.bindings {
-                registrations.push(PhysicalRouteRegistration::install(binding)?);
+                let host = binding
+                    .host_binding()
+                    .expect("every binding has a host slot before route install");
+                registrations.push(PhysicalRouteRegistration::install(
+                    binding,
+                    host.irq().hwirq.0 as usize,
+                )?);
             }
         }
 
         for binding in &self.bindings {
-            binding.accepting.store(true, Ordering::Release);
-            if let Err(error) = ax_plat::irq::riscv64_hv::activate_guest_plic_source(
-                binding.source as u32,
-                binding.target_cpu,
-            ) {
-                binding.accepting.store(false, Ordering::Release);
+            let host = binding
+                .host_binding()
+                .expect("every binding has a host slot before activation");
+            binding.set_accepting(true);
+            if let Err(error) =
+                ax_plat::irq::riscv64_hv::activate_guest_plic_irq(host, binding.target_cpu)
+            {
+                binding.set_accepting(false);
                 return Err(AxVmError::interrupt(
                     "activate RISC-V guest PLIC source",
                     std::format!("{error:?}"),
@@ -217,18 +378,6 @@ impl PhysicalIrqBridge {
             }
         }
         Ok(())
-    }
-
-    fn rollback_start(&self) -> AxVmResult {
-        for binding in &self.bindings {
-            binding.accepting.store(false, Ordering::Release);
-            let _ = ax_plat::irq::riscv64_hv::deactivate_guest_plic_source(binding.source as u32);
-        }
-        self.registrations.lock_unpoisoned().clear();
-        let stop_result = self.stop_worker();
-        self.release_outstanding_claims();
-        self.running.store(false, Ordering::Release);
-        stop_result
     }
 
     fn stop_worker(&self) -> AxVmResult {
@@ -253,20 +402,22 @@ impl PhysicalIrqBridge {
         }
     }
 
-    fn release_outstanding_claims(&self) {
+    /// Drains every claim the platform still owns for this bridge.
+    ///
+    /// A claim can only be released through its token; the bare guest source
+    /// number never identifies a host claim. A claim already owned by another
+    /// completion path makes the stop fail and retry instead of reporting a
+    /// completed retirement.
+    fn release_outstanding_claims(&self) -> AxVmResult {
+        let mut first_error = None;
         for binding in &self.bindings {
-            let previous = binding.claim_state.swap(CLAIM_IDLE, Ordering::AcqRel);
-            if previous == CLAIM_IDLE {
-                continue;
-            }
-            binding.clear_virtual_input();
-            if !ax_plat::irq::riscv64_hv::complete_guest_plic_source(binding.source as u32) {
-                trace!(
-                    "VM[{}] found no retained host claim while releasing PLIC source {}",
-                    self.shared.vm_id, binding.source
-                );
+            if let Err(error) = binding.drain_for_stop()
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
+        first_error.map_or(Ok(()), Err)
     }
 
     #[cfg(test)]
@@ -298,100 +449,248 @@ struct PhysicalBridgeShared {
 }
 
 struct PhysicalSourceBinding {
-    source: usize,
+    /// Guest PLIC source this binding injects and completes.
+    guest_source: usize,
     trigger: InterruptTriggerMode,
     target_cpu: usize,
     shared: Arc<PhysicalBridgeShared>,
-    accepting: AtomicBool,
-    claim_state: AtomicU8,
+    state: RawSpinLock<SourceState>,
 }
 
 impl PhysicalSourceBinding {
-    fn publish_from_irq(&self) -> bool {
-        if !self.accepting.load(Ordering::Acquire)
-            || self
-                .claim_state
-                .compare_exchange(
-                    CLAIM_IDLE,
-                    CLAIM_INGRESS,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-        {
-            return false;
+    /// Accepts one host claim token into this binding.
+    ///
+    /// A transient control-side borrow must not discard an edge.
+    fn publish_from_irq(&self, token: RiscvPlicClaimToken) -> Result<(), RiscvPlicClaimToken> {
+        let mut state = self.state.lock_irqsave();
+        if !state.accepting || state.host != Some(token.binding()) {
+            return Err(token);
         }
+        if !matches!(state.claim, ClaimPhase::Idle) {
+            return Err(token);
+        }
+        state.claim = ClaimPhase::Ingress(token);
+        drop(state);
         self.shared.notify.notify();
-        true
+        Ok(())
     }
 
-    fn drain_ingress(&self) {
-        if self
-            .claim_state
-            .compare_exchange(
-                CLAIM_INGRESS,
-                CLAIM_ACTIVE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return;
+    fn set_accepting(&self, accepting: bool) {
+        self.state.lock_irqsave().accepting = accepting;
+    }
+
+    fn set_host(&self, host: HostPlicBinding) -> AxVmResult {
+        let mut state = self.state.lock_irqsave();
+        if !matches!(state.claim, ClaimPhase::Idle) {
+            return Err(AxVmError::resource_conflict(
+                "start RISC-V physical IRQ bridge",
+                "a host claim from the previous run is still owned",
+            ));
         }
-        let inject_result = match self.trigger {
-            InterruptTriggerMode::EdgeTriggered => self.shared.vplic.set_pending(self.source),
+        state.host = Some(host);
+        Ok(())
+    }
+
+    fn host_binding(&self) -> Option<HostPlicBinding> {
+        self.state.lock_irqsave().host
+    }
+
+    fn begin_injection(&self) -> Option<ClaimOwner> {
+        let mut state = self.state.lock_irqsave();
+        let owner = state.take_claim(true, false)?;
+        state.claim = ClaimPhase::Injecting { eoi: false };
+        Some(owner)
+    }
+
+    /// Publishes a deferred claim to the guest as its vPLIC input.
+    fn drain_ingress(&self) {
+        let Some(owner) = self.begin_injection() else {
+            return;
+        };
+        let inject = match self.trigger {
+            InterruptTriggerMode::EdgeTriggered => self.shared.vplic.set_pending(self.guest_source),
             InterruptTriggerMode::LevelTriggered => self
                 .shared
                 .vplic
-                .set_irq_line_level(self.source, true)
+                .set_irq_line_level(self.guest_source, true)
                 .map(|_| ()),
         };
-        if let Err(error) = inject_result {
-            self.claim_state.store(CLAIM_IDLE, Ordering::Release);
-            let _ = ax_plat::irq::riscv64_hv::complete_guest_plic_source(self.source as u32);
+        if let Err(error) = inject {
+            // The claim never became visible to the guest. Complete it now;
+            // if the host completion also fails, `finish_claim` restores the
+            // claim to `Ingress` so teardown can retry it.
+            if let Err(completion) = self.finish_claim(owner) {
+                warn!(
+                    "VM[{}] failed to complete physical PLIC source {} after a vPLIC injection \
+                     failure: {completion}",
+                    self.shared.vm_id, self.guest_source
+                );
+            }
             warn!(
                 "VM[{}] failed to publish physical PLIC source {} into vPLIC: {error}",
-                self.shared.vm_id, self.source
+                self.shared.vm_id, self.guest_source
             );
             return;
+        }
+
+        self.finish_injection(owner);
+    }
+
+    fn finish_injection(&self, mut owner: ClaimOwner) {
+        owner.delivered = true;
+        {
+            let mut state = self.state.lock_irqsave();
+            if matches!(state.claim, ClaimPhase::Injecting { eoi: true }) {
+                state.claim = ClaimPhase::Completing;
+                drop(state);
+                self.finish_delivery(owner);
+                return;
+            }
+            state.claim = ClaimPhase::Delivered(owner.token);
         }
         for vcpu_id in 0..self.shared.vcpu_count {
             // The vPLIC pending state is visible before this task-context wake.
             if let Err(error) = self.shared.kick.kick(vcpu_id) {
                 warn!(
                     "VM[{}] failed to wake vCPU {vcpu_id} for physical PLIC source {}: {error:?}",
-                    self.shared.vm_id, self.source
+                    self.shared.vm_id, self.guest_source
                 );
             }
         }
     }
 
-    fn lower_virtual_input(&self) {
-        if self.trigger == InterruptTriggerMode::LevelTriggered
-            && let Err(error) = self.shared.vplic.set_irq_line_level(self.source, false)
-        {
+    /// Finishes the one claim the guest completed through the vPLIC.
+    fn complete_source(&self) {
+        let owner = {
+            let mut state = self.state.lock_irqsave();
+            if let ClaimPhase::Injecting { eoi } = &mut state.claim {
+                *eoi = true;
+                return;
+            }
+            state.take_claim(false, true)
+        };
+        let Some(owner) = owner else {
+            return;
+        };
+        self.finish_delivery(owner);
+    }
+
+    fn finish_delivery(&self, owner: ClaimOwner) {
+        // A retired level source must not keep the vPLIC line asserted while
+        // the host claim is being completed.
+        self.lower_virtual_input();
+        if let Err(error) = self.finish_claim(owner) {
             warn!(
-                "VM[{}] failed to lower completed physical PLIC source {}: {error}",
-                self.shared.vm_id, self.source
+                "VM[{}] failed to complete the host claim of physical PLIC source {}: {error}",
+                self.shared.vm_id, self.guest_source
             );
         }
     }
 
-    fn clear_virtual_input(&self) {
+    /// Takes and completes any claim teardown still owns.
+    fn drain_for_stop(&self) -> AxVmResult {
+        let owner = {
+            let mut state = self.state.lock_irqsave();
+            if matches!(
+                state.claim,
+                ClaimPhase::Completing | ClaimPhase::Injecting { .. }
+            ) {
+                return Err(AxVmError::resource_conflict(
+                    "drain RISC-V guest PLIC claim",
+                    "another completion path still owns the host claim",
+                ));
+            }
+            state.take_claim(true, true)
+        };
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+
+        if owner.delivered
+            && let Err(error) = self.clear_virtual_input()
+        {
+            self.restore_claim(owner);
+            return Err(error);
+        }
+        self.finish_claim(owner).map_err(|error| {
+            AxVmError::interrupt(
+                "drain RISC-V guest PLIC claim",
+                std::format!("physical PLIC source {}: {error}", self.guest_source),
+            )
+        })
+    }
+
+    /// Completes the host claim and publishes `Idle` only after success.
+    ///
+    /// On failure the original phase and token are restored, so the next stop
+    /// retries the same host transaction instead of observing a successful
+    /// no-op or dropping the only completion owner.
+    fn finish_claim(&self, owner: ClaimOwner) -> AxVmResult {
+        // Publish Idle before a new physical edge can enter this binding.
+        // Ingress drops the platform slot lock before acquiring this lock.
+        let mut state = self.state.lock_irqsave();
+        match ax_plat::irq::riscv64_hv::complete_guest_plic_claim(owner.token) {
+            Ok(()) => {
+                state.claim = ClaimPhase::Idle;
+                Ok(())
+            }
+            Err(failure) => {
+                let (token, error) = failure.into_parts();
+                state.claim = if owner.delivered {
+                    ClaimPhase::Delivered(token)
+                } else {
+                    ClaimPhase::Ingress(token)
+                };
+                drop(state);
+                Err(AxVmError::interrupt(
+                    "complete RISC-V guest PLIC claim",
+                    std::format!("{error:?}"),
+                ))
+            }
+        }
+    }
+
+    fn restore_claim(&self, owner: ClaimOwner) {
+        let mut state = self.state.lock_irqsave();
+        debug_assert!(matches!(state.claim, ClaimPhase::Completing));
+        state.claim = if owner.delivered {
+            ClaimPhase::Delivered(owner.token)
+        } else {
+            ClaimPhase::Ingress(owner.token)
+        };
+    }
+
+    fn lower_virtual_input(&self) {
+        if self.trigger == InterruptTriggerMode::LevelTriggered
+            && let Err(error) = self
+                .shared
+                .vplic
+                .set_irq_line_level(self.guest_source, false)
+        {
+            warn!(
+                "VM[{}] failed to lower completed physical PLIC source {}: {error}",
+                self.shared.vm_id, self.guest_source
+            );
+        }
+    }
+
+    fn clear_virtual_input(&self) -> AxVmResult {
         let result = match self.trigger {
-            InterruptTriggerMode::EdgeTriggered => self.shared.vplic.clear_pending(self.source),
+            InterruptTriggerMode::EdgeTriggered => {
+                self.shared.vplic.clear_pending(self.guest_source)
+            }
             InterruptTriggerMode::LevelTriggered => self
                 .shared
                 .vplic
-                .set_irq_line_level(self.source, false)
+                .set_irq_line_level(self.guest_source, false)
                 .map(|_| ()),
         };
-        if let Err(error) = result {
-            warn!(
-                "VM[{}] failed to clear physical PLIC source {} during teardown: {error}",
-                self.shared.vm_id, self.source
-            );
-        }
+        result.map_err(|error| {
+            AxVmError::interrupt(
+                "clear virtual PLIC input during teardown",
+                std::format!("physical source {}: {error}", self.guest_source),
+            )
+        })
     }
 }
 
@@ -408,31 +707,50 @@ impl PhysicalRouteSlot {
         }
     }
 
-    fn with_binding(&self, publish: impl FnOnce(&PhysicalSourceBinding) -> bool) -> bool {
+    /// Borrows the published binding while keeping its route-owned reference
+    /// alive.
+    fn read(&self) -> Option<RouteReadGuard<'_>> {
         self.readers.fetch_add(1, Ordering::Acquire);
         let binding = self.binding.load(Ordering::Acquire);
-        let published = if binding.is_null() {
-            false
-        } else {
-            // SAFETY: route removal first clears `binding`, then waits for this
-            // reader count to reach zero before dropping the route-owned Arc.
-            publish(unsafe { &*binding })
-        };
-        self.readers.fetch_sub(1, Ordering::Release);
-        published
+        if binding.is_null() {
+            self.readers.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        // SAFETY: route removal first clears `binding`, then waits for this
+        // reader count to reach zero before dropping the route-owned Arc.
+        Some(RouteReadGuard {
+            slot: self,
+            binding: unsafe { &*binding },
+        })
+    }
+}
+
+struct RouteReadGuard<'a> {
+    slot: &'a PhysicalRouteSlot,
+    binding: &'a PhysicalSourceBinding,
+}
+
+impl Drop for RouteReadGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.readers.fetch_sub(1, Ordering::Release);
     }
 }
 
 struct PhysicalRouteRegistration {
-    source: usize,
+    host_hwirq: usize,
     binding: usize,
 }
 
 impl PhysicalRouteRegistration {
-    fn install(binding: &Arc<PhysicalSourceBinding>) -> AxVmResult<Self> {
-        let source = binding.source;
+    fn install(binding: &Arc<PhysicalSourceBinding>, host_hwirq: usize) -> AxVmResult<Self> {
+        if host_hwirq == 0 || host_hwirq >= PLIC_NUM_SOURCES {
+            return Err(AxVmError::invalid_input(
+                "install RISC-V physical PLIC route",
+                std::format!("host line {host_hwirq} is outside the PLIC source range"),
+            ));
+        }
         let raw = Arc::into_raw(binding.clone()) as *mut PhysicalSourceBinding;
-        if PHYSICAL_PLIC_ROUTES[source]
+        if PHYSICAL_PLIC_ROUTES[host_hwirq]
             .binding
             .compare_exchange(ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -442,11 +760,11 @@ impl PhysicalRouteRegistration {
             drop(unsafe { Arc::from_raw(raw) });
             return Err(AxVmError::resource_conflict(
                 "RISC-V physical PLIC route",
-                std::format!("source {source} is already assigned to another VM"),
+                std::format!("host line {host_hwirq} is already assigned to another VM"),
             ));
         }
         Ok(Self {
-            source,
+            host_hwirq,
             binding: raw as usize,
         })
     }
@@ -454,7 +772,7 @@ impl PhysicalRouteRegistration {
 
 impl Drop for PhysicalRouteRegistration {
     fn drop(&mut self) {
-        let route = &PHYSICAL_PLIC_ROUTES[self.source];
+        let route = &PHYSICAL_PLIC_ROUTES[self.host_hwirq];
         let expected = self.binding as *mut PhysicalSourceBinding;
         if route
             .binding
@@ -468,7 +786,7 @@ impl Drop for PhysicalRouteRegistration {
         {
             warn!(
                 "RISC-V physical PLIC route {} changed before its owner released it",
-                self.source
+                self.host_hwirq
             );
             return;
         }
@@ -502,30 +820,203 @@ mod tests {
         .unwrap()
     }
 
+    fn bridge_without_routes() -> Arc<PhysicalIrqBridge> {
+        let vplic = Arc::new(
+            VPlicGlobal::new(GuestPhysAddr::from(0x0c00_0000), Some(0x60_0000), 2).unwrap(),
+        );
+        PhysicalIrqBridge::new(7, vplic, Arc::new(RunKickBinding::new()), 1, &[], 0).unwrap()
+    }
+
+    fn has_ingress_claim(binding: &PhysicalSourceBinding) -> bool {
+        binding.state.lock_irqsave().claim.is_ingress()
+    }
+
+    fn has_delivered_claim(binding: &PhysicalSourceBinding) -> bool {
+        binding.state.lock_irqsave().claim.is_delivered()
+    }
+
+    #[test]
+    fn a_completed_stop_does_not_permanently_close_the_bridge() {
+        let bridge = bridge_without_routes();
+
+        // Retiring an idle bridge has no worker or claim to stop. The same
+        // lifecycle object must still accept the next run afterwards.
+        bridge.stop().unwrap();
+        bridge.start().unwrap();
+        bridge.stop().unwrap();
+    }
+
     #[test]
     fn hard_irq_publication_only_sets_preallocated_ingress_state() {
         let bridge = bridge(InterruptTriggerMode::EdgeTriggered);
         let binding = &bridge.bindings[0];
-        binding.accepting.store(true, Ordering::Release);
+        let lease = test_lease(8);
+        binding.set_host(lease).unwrap();
+        binding.set_accepting(true);
 
-        assert!(binding.publish_from_irq());
+        assert!(binding.publish_from_irq(test_token(lease)).is_ok());
         assert!(!bridge.shared.vplic.is_pending(8).unwrap());
-        assert_eq!(binding.claim_state.load(Ordering::Acquire), CLAIM_INGRESS);
+        assert!(has_ingress_claim(binding));
+
+        // The binding owns one claim at a time: a second token is refused and
+        // returned to the platform.
+        assert!(binding.publish_from_irq(test_token(lease)).is_err());
 
         bridge.drain_ingress_for_test();
         assert!(bridge.shared.vplic.is_pending(8).unwrap());
-        assert_eq!(binding.claim_state.load(Ordering::Acquire), CLAIM_ACTIVE);
+        assert!(has_delivered_claim(binding));
+    }
+
+    #[test]
+    fn eoi_during_injection_is_retained_by_the_worker() {
+        let bridge = bridge(InterruptTriggerMode::LevelTriggered);
+        let binding = &bridge.bindings[0];
+        let lease = test_lease(8);
+        binding.set_host(lease).unwrap();
+        binding.set_accepting(true);
+        binding.publish_from_irq(test_token(lease)).unwrap();
+        let owner = binding.begin_injection().unwrap();
+        bridge.shared.vplic.set_irq_line_level(8, true).unwrap();
+        bridge.complete_source(8);
+        assert!(bridge.shared.vplic.is_pending(8).unwrap());
+        assert!(binding.drain_for_stop().is_err());
+        binding.finish_injection(owner);
+        assert!(!bridge.shared.vplic.is_pending(8).unwrap());
+        // The host-test platform refuses completion. Preserve the token for stop.
+        assert!(has_delivered_claim(binding));
+    }
+
+    #[test]
+    fn a_completion_in_progress_refuses_new_ingress_and_stop() {
+        let bridge = bridge(InterruptTriggerMode::EdgeTriggered);
+        let binding = &bridge.bindings[0];
+        let lease = test_lease(8);
+        binding.set_host(lease).unwrap();
+        binding.set_accepting(true);
+        assert!(binding.publish_from_irq(test_token(lease)).is_ok());
+        bridge.drain_ingress_for_test();
+
+        let owner = {
+            let mut state = binding.state.lock_irqsave();
+            state
+                .take_claim(false, true)
+                .expect("the delivered claim has one owner")
+        };
+        // A token arriving while the host completion owns the claim must go
+        // back to the platform; it cannot be cached behind the completion.
+        assert!(binding.publish_from_irq(test_token(lease)).is_err());
+        // Teardown must report a retryable stop, not a completed retirement.
+        assert!(binding.drain_for_stop().is_err());
+
+        binding.restore_claim(owner);
+        assert!(has_delivered_claim(binding));
+    }
+
+    #[test]
+    fn stop_after_partial_start_does_not_report_success() {
+        let bridge = bridge(InterruptTriggerMode::EdgeTriggered);
+        let binding = &bridge.bindings[0];
+        // Simulate a start that installed the route and enabled the source but
+        // never reached `running = true` because a later step failed.
+        binding.set_host(test_lease(8)).unwrap();
+        bridge
+            .registrations
+            .lock_unpoisoned()
+            .push(PhysicalRouteRegistration::install(binding, 12).unwrap());
+
+        assert!(bridge.stop().is_err());
+        assert!(!bridge.running.load(Ordering::Acquire));
+
+        bridge.registrations.lock_unpoisoned().clear();
+        assert!(PHYSICAL_PLIC_ROUTES[12].read().is_none());
+    }
+
+    #[test]
+    fn failed_completion_keeps_the_token_for_a_retried_stop() {
+        let bridge = bridge(InterruptTriggerMode::EdgeTriggered);
+        let binding = &bridge.bindings[0];
+        let lease = test_lease(8);
+        binding.set_host(lease).unwrap();
+        binding.set_accepting(true);
+        assert!(binding.publish_from_irq(test_token(lease)).is_ok());
+        bridge.drain_ingress_for_test();
+        assert!(has_delivered_claim(binding));
+
+        // The test platform interface rejects completion, so guest EOI must
+        // keep the token and the delivered phase instead of dropping the only
+        // completion owner.
+        bridge.complete_source(8);
+        assert!(has_delivered_claim(binding));
+
+        // A drain attempt fails too, but the token remains for a later stop;
+        // the failed drain must not look like a successful retirement.
+        assert!(bridge.release_outstanding_claims().is_err());
+        assert!(has_delivered_claim(binding));
+
+        // The management owner retries the whole stop: completion still fails,
+        // so the retry must report an error again instead of turning the failed
+        // first attempt into a successful no-op.
+        assert!(bridge.stop().is_err());
+        assert!(!bridge.running.load(Ordering::Acquire));
+        assert!(has_delivered_claim(binding));
+    }
+
+    #[test]
+    fn route_publication_requires_a_matching_host_lease() {
+        let bridge = bridge(InterruptTriggerMode::LevelTriggered);
+        let binding = &bridge.bindings[0];
+        binding.set_accepting(true);
+
+        // No host lease yet: the claim stays with the platform.
+        assert!(binding.publish_from_irq(test_token(test_lease(8))).is_err());
+
+        let lease = test_lease(8);
+        binding.set_host(lease).unwrap();
+        let other = test_lease(9);
+        assert!(binding.publish_from_irq(test_token(other)).is_err());
+        assert!(binding.publish_from_irq(test_token(lease)).is_ok());
     }
 
     #[test]
     fn route_slot_waits_for_readers_and_releases_the_exact_binding() {
         let bridge = bridge(InterruptTriggerMode::LevelTriggered);
         let binding = bridge.bindings[0].clone();
-        binding.accepting.store(true, Ordering::Release);
-        let registration = PhysicalRouteRegistration::install(&binding).unwrap();
+        let registration = PhysicalRouteRegistration::install(&binding, 8).unwrap();
 
-        assert!(PHYSICAL_PLIC_ROUTES[8].with_binding(PhysicalSourceBinding::publish_from_irq));
+        assert!(PHYSICAL_PLIC_ROUTES[8].read().is_some());
         drop(registration);
-        assert!(!PHYSICAL_PLIC_ROUTES[8].with_binding(PhysicalSourceBinding::publish_from_irq));
+        assert!(PHYSICAL_PLIC_ROUTES[8].read().is_none());
+    }
+
+    #[test]
+    fn failed_retirement_keeps_the_installed_route_for_retry() {
+        let bridge = bridge(InterruptTriggerMode::LevelTriggered);
+        let binding = bridge.bindings[0].clone();
+        binding.set_host(test_lease(8)).unwrap();
+        let registration = PhysicalRouteRegistration::install(&binding, 11).unwrap();
+        bridge.registrations.lock_unpoisoned().push(registration);
+
+        // The test platform interface rejects deactivation, so the retirement
+        // cannot finish. The route must stay published: clearing it first would
+        // leave an enabled physical source whose IRQ can no longer find the
+        // binding, turning every retry into a successful-looking no-op. The
+        // retained registration also keeps this binding in the owned prefix
+        // that the retried retirement may mask.
+        assert!(bridge.stop().is_err());
+        assert!(PHYSICAL_PLIC_ROUTES[11].read().is_some());
+
+        bridge.registrations.lock_unpoisoned().clear();
+        assert!(PHYSICAL_PLIC_ROUTES[11].read().is_none());
+    }
+
+    fn test_lease(hwirq: u32) -> HostPlicBinding {
+        HostPlicBinding::new(ax_plat::irq::IrqId::new(
+            ax_plat::irq::IrqDomainId(2),
+            ax_plat::irq::HwIrq(hwirq),
+        ))
+    }
+
+    fn test_token(lease: HostPlicBinding) -> RiscvPlicClaimToken {
+        RiscvPlicClaimToken::new(lease, 1)
     }
 }

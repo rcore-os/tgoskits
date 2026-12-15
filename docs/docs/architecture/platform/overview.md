@@ -71,7 +71,7 @@ flowchart TD
 2. **链接期 trait 实现** — `ax-plat::*If` trait 由 `#[def_plat_interface]` 装饰（在 `platforms/ax-plat/src/lib.rs` 的 `__priv` 模块展开为 `ax_crate_interface::def_interface`），每个 trait 只允许一个全局实现槽。平台 crate 用 `#[impl_plat_interface] impl FooIf for FooImpl` 填充该槽。
 3. **入口符号导出** — `#[ax_plat::main]` 校验签名 `fn(cpu_id: usize, arg: usize) -> !` 并通过 `#[unsafe(export_name = "__axplat_main")]` 暴露 Rust ABI 符号；内核侧 `platforms/ax-plat/src/lib.rs` 的 `call_main` 调用之。SMP 路径同理使用 `__axplat_secondary_main`。
 4. **运行时设备发现** — `platforms/somehal/src/driver.rs` 的 `rdrive_setup()` 根据 `someboot::fdt_addr()` 或 `someboot::rsdp_addr_phys()` 决定走 FDT 还是 ACPI 路径初始化 `rdrive::Platform`；随后各架构模块用 `rdrive::module_driver!` 声明 driver（如 `arm,armv8-timer`、`ACPIIOAP`）；最终由 `platforms/axplat-dyn/src/drivers/mod.rs` 的 `probe_all_devices()` 调用 `rdrive::probe_all(false)` 枚举硬件。
-5. **IRQ domain 注册表** — `platforms/somehal/src/irq.rs` 维护 `IRQ_DOMAINS: Mutex<Vec<IrqDomain>>` 静态表，通过 `alloc_irq_domain` / `register_irq_domain` 把 `(DeviceId, IrqDomainKind)` 映射到 `IrqDomainId`，各架构后端用 `domain_by_kind_fast` O(1) 查询并完成硬件 IRQ 与 `ax_plat::irq::IrqId` 之间的双向转换。
+5. **IRQ domain 注册表** — `platforms/somehal/src/irq/domain.rs` 通过 `register_root` / `register_child` 为控制器分配 `IrqDomainId`。各架构在 probe 阶段把 ID 发布到控制器或 claim endpoint；硬中断直接使用该身份，不回查控制面注册表。
 6. **MMIO capability 边界** — `somehal::init(kernel)` 把 `&'static dyn KernelOp` 写入全局，同时调用 `mmio_api::init(op)`，让所有 driver 中的 `mmio_api::ioremap` 请求回流到内核地址空间管理器（`axplat-dyn` 的 `Kernel` 结构体把 ioremap 委托给 `axklib::mmio::op()`）。
 
 ## 设计原则

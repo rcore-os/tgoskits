@@ -64,10 +64,15 @@ pub enum VirtualAddressSpaceError {
 /// `user` describes the lower range available to an OS user address space;
 /// `kernel` describes the range available to the generic kernel virtual
 /// allocator. Architecture direct-map windows are intentionally excluded.
+/// The optional boot windows describe the final kernel-image and CPU-area
+/// mappings, so a runtime page-table takeover can preserve those leaves
+/// explicitly instead of relying on whole root entries being absent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VirtualAddressSpaceLayout {
     user: VirtAddrRange,
     kernel: VirtAddrRange,
+    boot_image: Option<VirtAddrRange>,
+    boot_cpu_area: Option<VirtAddrRange>,
 }
 
 impl VirtualAddressSpaceLayout {
@@ -76,10 +81,35 @@ impl VirtualAddressSpaceLayout {
         user: VirtAddrRange,
         kernel: VirtAddrRange,
     ) -> Result<Self, VirtualAddressSpaceError> {
+        Self::try_new_with_boot_windows(user, kernel, None, None)
+    }
+
+    /// Validates a layout that also names the kernel-image and CPU-area
+    /// mappings created during boot.
+    ///
+    /// Both windows must be contained in the kernel range. They are optional
+    /// because platforms without a page-table-backed boot layout do not have
+    /// such mappings.
+    pub fn try_new_with_boot_windows(
+        user: VirtAddrRange,
+        kernel: VirtAddrRange,
+        boot_image: Option<VirtAddrRange>,
+        boot_cpu_area: Option<VirtAddrRange>,
+    ) -> Result<Self, VirtualAddressSpaceError> {
         if user.overlaps(kernel) {
             return Err(VirtualAddressSpaceError::OverlappingRanges);
         }
-        Ok(Self { user, kernel })
+        for window in [boot_image, boot_cpu_area].into_iter().flatten() {
+            if !window.contained_in(kernel) {
+                return Err(VirtualAddressSpaceError::InvalidRange);
+            }
+        }
+        Ok(Self {
+            user,
+            kernel,
+            boot_image,
+            boot_cpu_area,
+        })
     }
 
     /// Returns the lower range available to user page tables.
@@ -90,6 +120,16 @@ impl VirtualAddressSpaceLayout {
     /// Returns the page-table-backed kernel allocation range.
     pub const fn kernel(self) -> VirtAddrRange {
         self.kernel
+    }
+
+    /// Returns the final kernel-image mapping, when the platform planned one.
+    pub const fn boot_image(self) -> Option<VirtAddrRange> {
+        self.boot_image
+    }
+
+    /// Returns the final CPU-area mapping, when the platform planned one.
+    pub const fn boot_cpu_area(self) -> Option<VirtAddrRange> {
+        self.boot_cpu_area
     }
 }
 
@@ -421,6 +461,37 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boot_windows_must_stay_inside_the_kernel_range() {
+        use super::{VirtualAddressSpaceError, VirtualAddressSpaceLayout};
+        use crate::mem::VirtAddrRange;
+
+        let user = VirtAddrRange::try_from(0..0x1000).unwrap();
+        let kernel = VirtAddrRange::try_from(0xffff_8000_0000_0000..usize::MAX).unwrap();
+        let inside = VirtAddrRange::try_from(0xffff_ffff_8000_0000..0xffff_ffff_8020_0000).unwrap();
+        let outside = VirtAddrRange::try_from(0..0x1000).unwrap();
+
+        let layout = VirtualAddressSpaceLayout::try_new_with_boot_windows(
+            user,
+            kernel,
+            Some(inside),
+            Some(inside),
+        )
+        .unwrap();
+        assert_eq!(layout.boot_image(), Some(inside));
+        assert_eq!(layout.boot_cpu_area(), Some(inside));
+        assert_eq!(
+            VirtualAddressSpaceLayout::try_new_with_boot_windows(user, kernel, Some(outside), None,),
+            Err(VirtualAddressSpaceError::InvalidRange)
+        );
+        assert_eq!(
+            VirtualAddressSpaceLayout::try_new(user, kernel)
+                .unwrap()
+                .boot_image(),
+            None
+        );
+    }
+
     #[test]
     fn check_sorted_ranges_overlap() {
         use super::check_sorted_ranges_overlap as f;

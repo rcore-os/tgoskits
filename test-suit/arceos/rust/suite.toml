@@ -10,6 +10,8 @@ run_order = [
     "x86-devices",
     "serial-rx",
     "virtio-block-lifecycle",
+    "virtio-plic-routing",
+    "plic0-uart-rx",
     "net-unix-path",
     "debug-panic-path",
     "lockdep-detect",
@@ -256,6 +258,24 @@ id = "virtio-block-lifecycle"
 name = "confirmed reset and DMA ownership"
 entry = "crate::virtio_block_lifecycle::run"
 category = "virtio_block_lifecycle"
+
+[batches.virtio-plic-routing]
+arches = ["riscv64"]
+
+[[batches.virtio-plic-routing.tests]]
+id = "virtio-plic-routing"
+name = "RISC-V dual PLIC VirtIO-MMIO IRQ routing"
+entry = "crate::virtio_plic_routing::run"
+category = "irq"
+
+[batches.plic0-uart-rx]
+arches = ["riscv64"]
+
+[[batches.plic0-uart-rx.tests]]
+id = "plic0-uart-rx"
+name = "RISC-V first PLIC NS16550 RX routing"
+entry = "crate::plic0_uart_rx::run"
+category = "irq"
 
 [batches.net-unix-path]
 

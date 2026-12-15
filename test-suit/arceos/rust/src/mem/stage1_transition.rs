@@ -211,6 +211,18 @@ pub fn run() -> crate::TestResult {
     let original_frame = OwnedTestFrame::allocate();
     let replacement_frame = OwnedTestFrame::allocate();
     assert_ne!(original_frame.paddr(), replacement_frame.paddr());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // The shared boot root exposes RAM at the TTBR1 base plus PA. After
+        // takeover this must be the allocator's direct map, not a second alias.
+        let direct = kernel_range.start + original_frame.paddr().as_usize();
+        query_kernel_mapping(direct).expect("missing TTBR1 RAM mapping");
+        assert_eq!(
+            VirtAddr::from_usize(original_frame.pointer.as_ptr() as usize),
+            direct,
+            "unexpected second TTBR1 RAM alias"
+        );
+    }
     let mapping = map_kernel_pages(mapping_hint, &[original_frame.paddr()], flags)
         .expect("failed to map the original test frame");
     let mapping_ptr = mapping.as_mut_ptr();

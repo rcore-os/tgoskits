@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, format};
+use alloc::format;
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicU64, Ordering},
@@ -6,14 +6,17 @@ use core::{
 
 use aarch64_cpu::{asm::barrier, registers::ID_AA64PFR0_EL1};
 use arm_gic_driver::{checked_intid, v3::*};
+use ax_lazyinit::OnceLock;
 use irq_framework::IrqId;
-use kernutil::StaticCell;
 use rdrive::{module_driver, probe::OnProbeError, register::ProbeFdt};
 
-use crate::common::ioremap;
+use crate::{
+    common::ioremap,
+    irq::endpoint::{CpuEndpoints, CpuEndpointsBuilder},
+};
 
-static CPU_IF_INIT: StaticCell<CpuInterfaceInit> = StaticCell::uninit();
-static CPU_IF: StaticCell<BTreeMap<usize, CpuInterfaceSlot>> = StaticCell::uninit();
+static CPU_IF_INIT: OnceLock<CpuInterfaceInit> = OnceLock::new();
+static CPU_IF: OnceLock<CpuEndpoints<CpuInterfaceSlot>> = OnceLock::new();
 static PRIMARY_GICR_PHYS_BASE: AtomicU64 = AtomicU64::new(0);
 
 struct CpuInterfaceSlot {
@@ -21,9 +24,9 @@ struct CpuInterfaceSlot {
 }
 
 // SAFETY: CPU_IF is initialized once by the BSP with all logical CPU slots
-// preallocated, so the BTreeMap structure is immutable afterwards. Each CPU
-// writes only its own slot during interrupt-controller initialization, and
-// private interrupt configuration reads only the initialized current CPU slot.
+// preallocated, so the frozen CpuEndpoints table is immutable afterwards. Each
+// CPU writes only its own slot during interrupt-controller initialization, and
+// private interrupt configuration only reads the initialized current CPU slot.
 unsafe impl Sync for CpuInterfaceSlot {}
 
 impl CpuInterfaceSlot {
@@ -86,18 +89,26 @@ fn probe_gic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     gic.init();
     super::set_backend(super::GicBackend::V3);
 
-    CPU_IF_INIT.init(gic.cpu_interface_init());
-    init_cpu_interface_map();
+    CPU_IF_INIT.call_once(|| gic.cpu_interface_init());
+    init_cpu_interface_map()?;
     let cpu_idx =
         crate::cpu::current_cpu_idx().unwrap_or_else(someboot::smp::early_current_cpu_idx);
-    init_cpu(cpu_idx);
 
-    let domain = crate::irq::alloc_irq_domain(
+    let domain = crate::irq::register_root(
         dev.descriptor.device_id(),
         crate::irq::IrqDomainKind::AArch64Gic,
+        None,
     )
     .map_err(|err| OnProbeError::other(format!("failed to register GICv3 domain: {err:?}")))?;
     dev.register(rdif_intc::Intc::new(domain, gic));
+    super::publish_domain(domain).map_err(|existing| {
+        OnProbeError::other(format!(
+            "AArch64 GIC domain is already published as {existing:?}"
+        ))
+    })?;
+    // Enable this CPU's GIC interface only after the controller identity and
+    // rdrive registration are visible.
+    init_cpu(cpu_idx);
 
     Ok(())
 }
@@ -207,8 +218,8 @@ pub fn irq_set_affinity(
     }
     let target = match affinity {
         crate::irq::IrqAffinity::Any => None,
-        crate::irq::IrqAffinity::Fixed { cpu_id } => {
-            Some(affinity_from_mpidr(super::hardware_cpu_id(cpu_id)?))
+        crate::irq::IrqAffinity::Fixed(cpu) => {
+            Some(affinity_from_mpidr(super::hardware_cpu_id(cpu.0)?))
         }
     };
     super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
@@ -260,28 +271,45 @@ pub(super) fn primary_gicr_phys_base() -> Option<u64> {
 }
 
 pub fn init_cpu(cpu_idx: usize) {
-    if !CPU_IF_INIT.is_init() {
+    let Some(cpu_interface_init) = CPU_IF_INIT.get() else {
         warn!("failed to initialize GICv3 CPU interface for CPU {cpu_idx}: missing GICv3 state");
         return;
-    }
+    };
 
-    if let Err(err) = init_cpu_interface(cpu_idx) {
+    if let Err(err) = init_cpu_interface(cpu_interface_init, cpu_idx) {
         warn!("failed to initialize GICv3 CPU interface for CPU {cpu_idx}: {err:?}");
     }
 
     debug!("GICCv3 initialized");
 }
 
-fn init_cpu_interface_map() {
-    let mut cpu_if = BTreeMap::new();
-    for cpu_idx in 0..someboot::smp::cpu_count() {
-        cpu_if.insert(cpu_idx, CpuInterfaceSlot::empty());
+fn init_cpu_interface_map() -> Result<(), OnProbeError> {
+    let cpu_count = someboot::smp::cpu_count();
+    if cpu_count == 0 {
+        return Err(OnProbeError::other(
+            "GICv3 cannot publish CPU interfaces without logical CPUs",
+        ));
     }
-    CPU_IF.init(cpu_if);
+
+    let mut builder = CpuEndpointsBuilder::new(cpu_count);
+    for cpu_idx in 0..cpu_count {
+        builder
+            .bind(cpu_idx, CpuInterfaceSlot::empty())
+            .map_err(|error| {
+                OnProbeError::other(format!(
+                    "failed to bind GICv3 CPU interface slot {cpu_idx}: {error:?}"
+                ))
+            })?;
+    }
+    CPU_IF.call_once(|| builder.freeze());
+    Ok(())
 }
 
-fn init_cpu_interface(cpu_idx: usize) -> Result<(), &'static str> {
-    let mut cpu = CPU_IF_INIT.cpu_interface();
+fn init_cpu_interface(
+    cpu_interface_init: &CpuInterfaceInit,
+    cpu_idx: usize,
+) -> Result<(), &'static str> {
+    let mut cpu = cpu_interface_init.cpu_interface();
     cpu.init_current_cpu()?;
     #[cfg(feature = "hv")]
     {
@@ -307,7 +335,10 @@ fn current_cpu_interface() -> &'static CpuInterface {
 }
 
 fn cpu_interface_slot(cpu_idx: usize) -> &'static CpuInterfaceSlot {
-    CPU_IF
-        .get(&cpu_idx)
+    let Some(cpu_interfaces) = CPU_IF.get() else {
+        panic!("GICv3 CPU interface table is not initialized");
+    };
+    cpu_interfaces
+        .get(cpu_idx)
         .unwrap_or_else(|| panic!("GICv3 CPU interface slot for CPU {cpu_idx} is not registered"))
 }

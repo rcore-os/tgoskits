@@ -131,7 +131,7 @@ pub(crate) fn publish_riscv_external_backend<T>(
     })?;
     if !installed {
         return Err(OnProbeError::Unsupported(
-            "multiple RISC-V supervisor external interrupt controllers",
+            "conflicting RISC-V supervisor external interrupt backends",
         ));
     }
     Ok(())
@@ -200,6 +200,11 @@ pub(crate) fn riscv_local_irq_raw(irq: IrqId) -> Result<usize, IrqError> {
 }
 
 #[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) fn valid_plic_window(address: u64, size: usize) -> bool {
+    address.is_multiple_of(4) && size != 0 && address.checked_add(size as u64).is_some()
+}
+
+#[cfg(any(test, target_arch = "riscv64"))]
 pub(crate) fn riscv_plic_hwirq_from_source(
     source: usize,
     source_count: usize,
@@ -226,7 +231,7 @@ pub(crate) fn riscv_source_from_plic_hwirq(
 #[cfg(any(test, target_arch = "riscv64"))]
 pub(crate) fn riscv_resolve_controller_line(
     source: IrqSource,
-    is_plic_domain: impl FnOnce() -> bool,
+    is_external_domain: impl FnOnce() -> bool,
 ) -> Result<(), IrqError> {
     match source {
         IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
@@ -236,14 +241,238 @@ pub(crate) fn riscv_resolve_controller_line(
                 Err(IrqError::InvalidIrq)
             }
         }
-        IrqSource::ControllerLine { .. } if is_plic_domain() => Ok(()),
+        IrqSource::ControllerLine { .. } if is_external_domain() => Ok(()),
         IrqSource::ControllerLine { .. } => Err(IrqError::InvalidIrq),
         IrqSource::AcpiGsi(_) | IrqSource::AcpiGsiRoute(_) => Err(IrqError::Unsupported),
     }
 }
 
+/// RISC-V interrupt cause value selecting the supervisor external interrupt.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) const PLIC_SUPERVISOR_EXTERNAL_CAUSE: u32 = 9;
+
+/// Largest source ID representable by the PLIC register layout.
+///
+/// Source 0 is reserved by the specification; `riscv,ndev` counts implemented
+/// sources starting at source 1.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) const PLIC_SOURCE_ID_MAX: usize = 1023;
+
+/// Number of context register blocks in the PLIC layout.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) const PLIC_CONTEXT_COUNT: usize = 15872;
+
+#[cfg(any(test, target_arch = "riscv64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PlicTopologyError {
+    /// `riscv,ndev` is zero or exceeds the represented layout.
+    InvalidSourceCount { declared: usize },
+    /// A pair ordinal does not fit the context register layout.
+    ContextOutOfRange { pair: usize },
+    /// The pair references a phandle that does not exist in the FDT.
+    UnknownPhandle { phandle: u32 },
+    /// The pair references an interrupt controller that does not describe a CPU.
+    NonCpuInterruptController { phandle: u32 },
+    /// The pair stream is not a sequence of complete phandle/specifier pairs.
+    MalformedContexts,
+    /// One logical CPU is bound more than once by the same controller.
+    DuplicateCpu { cpu_idx: usize },
+    /// A resolved logical CPU is outside the configured CPU capacity.
+    CpuOutOfRange { cpu_idx: usize },
+    /// The controller describes no supervisor external context at all.
+    NoSupervisorContext,
+}
+
+#[cfg(any(test, target_arch = "riscv64"))]
+impl core::fmt::Display for PlicTopologyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidSourceCount { declared } => {
+                write!(f, "invalid riscv,ndev value {declared}")
+            }
+            Self::ContextOutOfRange { pair } => {
+                write!(f, "context ordinal {pair} exceeds the PLIC layout")
+            }
+            Self::UnknownPhandle { phandle } => {
+                write!(f, "unknown interrupt-controller phandle {phandle:#x}")
+            }
+            Self::NonCpuInterruptController { phandle } => {
+                write!(
+                    f,
+                    "phandle {phandle:#x} does not resolve to a CPU interrupt controller"
+                )
+            }
+            Self::MalformedContexts => write!(f, "malformed interrupts-extended pair stream"),
+            Self::DuplicateCpu { cpu_idx } => {
+                write!(f, "logical CPU {cpu_idx} is bound more than once")
+            }
+            Self::CpuOutOfRange { cpu_idx } => {
+                write!(f, "logical CPU {cpu_idx} is outside the CPU capacity")
+            }
+            Self::NoSupervisorContext => {
+                write!(f, "no supervisor external interrupt context")
+            }
+        }
+    }
+}
+
+/// Parses raw `interrupts-extended` bytes into complete phandle/specifier pairs.
+///
+/// The property is a flat sequence of 32-bit cells: one phandle followed by one
+/// interrupt specifier word. A trailing cell or a byte count that is not a
+/// multiple of a pair is malformed, not a partial list.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) fn parse_interrupt_pairs(
+    data: &[u8],
+) -> Result<alloc::vec::Vec<(u32, u32)>, PlicTopologyError> {
+    let pair_bytes = 2 * core::mem::size_of::<u32>();
+    if !data.len().is_multiple_of(pair_bytes) {
+        return Err(PlicTopologyError::MalformedContexts);
+    }
+    Ok(data
+        .chunks_exact(pair_bytes)
+        .map(|pair| {
+            let phandle = u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]);
+            let interrupt = u32::from_be_bytes([pair[4], pair[5], pair[6], pair[7]]);
+            (phandle, interrupt)
+        })
+        .collect())
+}
+
+/// Validated `riscv,ndev` value: the largest implemented source ID.
+#[cfg(any(test, target_arch = "riscv64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlicSourceCount(usize);
+
+#[cfg(any(test, target_arch = "riscv64"))]
+impl PlicSourceCount {
+    /// Validates the device-tree `riscv,ndev` count.
+    pub(crate) fn new(ndev: u32) -> Result<Self, PlicTopologyError> {
+        let declared = ndev as usize;
+        if declared == 0 || declared > PLIC_SOURCE_ID_MAX {
+            return Err(PlicTopologyError::InvalidSourceCount { declared });
+        }
+        Ok(Self(declared))
+    }
+
+    /// Returns the largest addressable source ID.
+    pub(crate) const fn max_source_id(self) -> usize {
+        self.0
+    }
+}
+
+/// One PLIC hardware context ordinal, validated against the register layout.
+#[cfg(any(test, target_arch = "riscv64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlicContextId(u16);
+
+#[cfg(any(test, target_arch = "riscv64"))]
+impl PlicContextId {
+    /// Converts a zero-based pair ordinal into a hardware context ID.
+    pub(crate) fn new(ordinal: usize) -> Result<Self, PlicTopologyError> {
+        if ordinal >= PLIC_CONTEXT_COUNT {
+            return Err(PlicTopologyError::ContextOutOfRange { pair: ordinal });
+        }
+        Ok(Self(ordinal as u16))
+    }
+
+    /// Returns the zero-based hardware context ordinal.
+    pub(crate) const fn ordinal(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Logical-CPU to PLIC-context mapping derived from `interrupts-extended`.
+#[cfg(any(test, target_arch = "riscv64"))]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct PlicContextPlan {
+    contexts: alloc::vec::Vec<Option<PlicContextId>>,
+    supervisor_pairs: usize,
+    max_bound_context: Option<PlicContextId>,
+}
+
+#[cfg(any(test, target_arch = "riscv64"))]
+impl PlicContextPlan {
+    /// Returns the per-logical-CPU context slots.
+    pub(crate) fn contexts(&self) -> &[Option<PlicContextId>] {
+        &self.contexts
+    }
+
+    /// Returns how many pairs describe a supervisor external interrupt.
+    ///
+    /// Only topology tests need the raw count; production code consumes the
+    /// planner's `NoSupervisorContext` error instead.
+    #[cfg(test)]
+    pub(crate) fn supervisor_pairs(&self) -> usize {
+        self.supervisor_pairs
+    }
+
+    /// Returns the highest context ordinal that produced a CPU endpoint.
+    pub(crate) fn max_bound_context(&self) -> Option<PlicContextId> {
+        self.max_bound_context
+    }
+
+    /// Returns the number of logical CPU slots.
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn cpu_capacity(&self) -> usize {
+        self.contexts.len()
+    }
+}
+
+/// Plans one PLIC instance's CPU contexts.
+///
+/// Every complete pair occupies an ordinal slot, including M-mode, non-external
+/// and boot-excluded contexts. `resolve_cpu` returns `Ok(None)` for a valid CPU
+/// interrupt controller whose CPU is not part of this boot's logical CPU set,
+/// and an error for a pair that cannot be interpreted. A controller with no
+/// supervisor external pair at all is rejected.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) fn plan_plic_contexts(
+    pairs: impl IntoIterator<Item = (u32, u32)>,
+    cpu_capacity: usize,
+    mut resolve_cpu: impl FnMut(u32) -> Result<Option<usize>, PlicTopologyError>,
+) -> Result<PlicContextPlan, PlicTopologyError> {
+    let mut contexts = alloc::vec![None; cpu_capacity];
+    let mut supervisor_pairs = 0;
+    let mut max_bound_context = None;
+
+    for (pair, (phandle, interrupt)) in pairs.into_iter().enumerate() {
+        let context = PlicContextId::new(pair)?;
+        let cpu_idx = resolve_cpu(phandle)?;
+        if interrupt != PLIC_SUPERVISOR_EXTERNAL_CAUSE {
+            continue;
+        }
+        supervisor_pairs += 1;
+
+        let Some(cpu_idx) = cpu_idx else {
+            // A valid CPU that is not part of this boot's logical CPU set has
+            // a hardware context but no endpoint in this run.
+            continue;
+        };
+        let Some(slot) = contexts.get_mut(cpu_idx) else {
+            return Err(PlicTopologyError::CpuOutOfRange { cpu_idx });
+        };
+        if slot.replace(context).is_some() {
+            return Err(PlicTopologyError::DuplicateCpu { cpu_idx });
+        }
+        max_bound_context = Some(context);
+    }
+
+    if supervisor_pairs == 0 {
+        return Err(PlicTopologyError::NoSupervisorContext);
+    }
+
+    Ok(PlicContextPlan {
+        contexts,
+        supervisor_pairs,
+        max_bound_context,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqDomainId, IrqError, IrqId, IrqSource};
 
@@ -396,6 +625,14 @@ mod tests {
     }
 
     #[test]
+    fn plic_window_requires_aligned_nonempty_mmio() {
+        assert!(valid_plic_window(0xc00_0000, 0x400_0000));
+        assert!(!valid_plic_window(0xc00_0002, 0x400_0000));
+        assert!(!valid_plic_window(0, 0));
+        assert!(!valid_plic_window(u64::MAX - 3, 8));
+    }
+
+    #[test]
     fn riscv_plic_sources_are_nonzero_and_bounded() {
         assert_eq!(riscv_plic_hwirq_from_source(1, 8), Ok(HwIrq(1)));
         assert_eq!(riscv_plic_hwirq_from_source(8, 8), Ok(HwIrq(8)));
@@ -414,6 +651,53 @@ mod tests {
         assert_eq!(
             riscv_source_from_plic_hwirq(HwIrq(9), 8),
             Err(IrqError::InvalidIrq)
+        );
+        // The register layout addresses source 1023; 1024 is outside it even
+        // though `riscv,ndev` itself accepts up to 1023.
+        assert_eq!(
+            riscv_plic_hwirq_from_source(PLIC_SOURCE_ID_MAX, PLIC_SOURCE_ID_MAX),
+            Ok(HwIrq(PLIC_SOURCE_ID_MAX as u32))
+        );
+        assert_eq!(
+            riscv_plic_hwirq_from_source(PLIC_SOURCE_ID_MAX + 1, PLIC_SOURCE_ID_MAX),
+            Err(IrqError::InvalidIrq)
+        );
+        assert_eq!(
+            riscv_source_from_plic_hwirq(HwIrq(PLIC_SOURCE_ID_MAX as u32), PLIC_SOURCE_ID_MAX),
+            Ok(PLIC_SOURCE_ID_MAX)
+        );
+        assert_eq!(
+            riscv_source_from_plic_hwirq(HwIrq(PLIC_SOURCE_ID_MAX as u32 + 1), PLIC_SOURCE_ID_MAX),
+            Err(IrqError::InvalidIrq)
+        );
+    }
+
+    #[test]
+    fn interrupt_pairs_are_big_endian_and_keep_pair_order() {
+        let mut data = Vec::new();
+        for (phandle, interrupt) in [(0x08u32, 0x0bu32), (0x06, 0x09)] {
+            data.extend_from_slice(&phandle.to_be_bytes());
+            data.extend_from_slice(&interrupt.to_be_bytes());
+        }
+
+        assert_eq!(
+            parse_interrupt_pairs(&data),
+            Ok(alloc::vec![(0x08, 0x0b), (0x06, 0x09)])
+        );
+    }
+
+    #[test]
+    fn interrupt_pairs_reject_a_partial_pair() {
+        // One complete pair followed by a lone phandle cell is malformed, not
+        // a truncated-but-valid list.
+        let mut data = Vec::new();
+        data.extend_from_slice(&0x08u32.to_be_bytes());
+        data.extend_from_slice(&0x09u32.to_be_bytes());
+        data.extend_from_slice(&0x06u32.to_be_bytes());
+
+        assert_eq!(
+            parse_interrupt_pairs(&data),
+            Err(PlicTopologyError::MalformedContexts)
         );
     }
 
@@ -466,6 +750,114 @@ mod tests {
         assert_eq!(
             riscv_resolve_controller_line(other, || false),
             Err(IrqError::InvalidIrq)
+        );
+    }
+
+    #[test]
+    fn plic_context_plan_preserves_pair_ordinals_across_non_supervisor_pairs() {
+        let pairs = [(10, u32::MAX), (10, 9), (11, 11), (11, 9)];
+        let plan = plan_plic_contexts(pairs, 2, |phandle| match phandle {
+            10 => Ok(Some(0)),
+            11 => Ok(Some(1)),
+            _ => Err(PlicTopologyError::UnknownPhandle { phandle }),
+        })
+        .unwrap();
+
+        assert_eq!(
+            plan.contexts(),
+            &[
+                Some(PlicContextId::new(1).unwrap()),
+                Some(PlicContextId::new(3).unwrap()),
+            ][..]
+        );
+        assert_eq!(plan.supervisor_pairs(), 2);
+        assert_eq!(plan.max_bound_context().unwrap().ordinal(), 3);
+    }
+
+    #[test]
+    fn plic_context_plan_rejects_unknown_and_non_cpu_phandles() {
+        assert_eq!(
+            plan_plic_contexts([(10, 9)], 1, |phandle| {
+                Err(PlicTopologyError::UnknownPhandle { phandle })
+            }),
+            Err(PlicTopologyError::UnknownPhandle { phandle: 10 })
+        );
+        assert_eq!(
+            plan_plic_contexts([(10, 9)], 1, |phandle| {
+                Err(PlicTopologyError::NonCpuInterruptController { phandle })
+            }),
+            Err(PlicTopologyError::NonCpuInterruptController { phandle: 10 })
+        );
+    }
+
+    #[test]
+    fn plic_context_plan_rejects_duplicate_cpu_bindings() {
+        let result = plan_plic_contexts([(10, 9), (10, 9)], 1, |_| Ok(Some(0)));
+
+        assert_eq!(result, Err(PlicTopologyError::DuplicateCpu { cpu_idx: 0 }));
+    }
+
+    #[test]
+    fn plic_context_plan_rejects_out_of_range_cpu_index() {
+        let result = plan_plic_contexts([(10, 9)], 1, |_| Ok(Some(1)));
+
+        assert_eq!(result, Err(PlicTopologyError::CpuOutOfRange { cpu_idx: 1 }));
+    }
+
+    #[test]
+    fn plic_context_plan_allows_supervisor_contexts_for_boot_excluded_cpus() {
+        let plan = plan_plic_contexts([(10, 9)], 1, |_| Ok(None)).unwrap();
+
+        assert_eq!(plan.supervisor_pairs(), 1);
+        assert_eq!(plan.contexts(), &[None][..]);
+        assert_eq!(plan.max_bound_context(), None);
+    }
+
+    #[test]
+    fn plic_context_plan_requires_a_supervisor_external_pair() {
+        assert_eq!(
+            plan_plic_contexts([(10, u32::MAX), (11, 11)], 2, |phandle| {
+                Ok(Some(phandle as usize - 10))
+            }),
+            Err(PlicTopologyError::NoSupervisorContext)
+        );
+    }
+
+    #[test]
+    fn plic_context_ordinals_are_validated_at_the_layout_boundary() {
+        assert_eq!(PlicContextId::new(0).unwrap().ordinal(), 0);
+        assert_eq!(
+            PlicContextId::new(PLIC_CONTEXT_COUNT - 1)
+                .unwrap()
+                .ordinal(),
+            PLIC_CONTEXT_COUNT - 1
+        );
+        assert_eq!(
+            PlicContextId::new(PLIC_CONTEXT_COUNT),
+            Err(PlicTopologyError::ContextOutOfRange {
+                pair: PLIC_CONTEXT_COUNT,
+            })
+        );
+    }
+
+    #[test]
+    fn plic_source_count_uses_the_largest_addressable_source_id() {
+        assert_eq!(
+            PlicSourceCount::new(0),
+            Err(PlicTopologyError::InvalidSourceCount { declared: 0 })
+        );
+        assert_eq!(PlicSourceCount::new(95).unwrap().max_source_id(), 95);
+        assert_eq!(
+            PlicSourceCount::new(PLIC_SOURCE_ID_MAX as u32)
+                .unwrap()
+                .max_source_id(),
+            PLIC_SOURCE_ID_MAX
+        );
+        assert_eq!(
+            PlicSourceCount::new(PLIC_SOURCE_ID_MAX as u32 + 1),
+            Err(PlicTopologyError::InvalidSourceCount {
+                declared: PLIC_SOURCE_ID_MAX + 1,
+            })
         );
     }
 }

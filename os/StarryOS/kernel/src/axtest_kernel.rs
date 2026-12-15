@@ -25,9 +25,10 @@ mod tests {}
 #[cfg(target_arch = "x86_64")]
 #[axtest::axtest]
 fn ioapic_masking_does_not_wait_for_task_registries() {
-    use somehal::irq::{HwIrq, IrqDomainKind, IrqError, IrqId, domain_by_kind, intc_by_domain};
+    use somehal::irq::{HwIrq, IrqDomainKind, IrqError, IrqId, intc_by_domain, unique_domain};
 
-    let domain = domain_by_kind(IrqDomainKind::X86IoApic)
+    let domain = unique_domain(IrqDomainKind::X86IoApic)
+        .expect("the x86 test platform must register exactly one IOAPIC")
         .expect("the x86 test platform must register an IOAPIC");
     // Keep the controller busy so the call cannot modify a live IRQ line.
     let controller = intc_by_domain(domain.id).unwrap().try_lock().unwrap();
@@ -46,10 +47,11 @@ fn ioapic_masking_does_not_wait_for_task_registries() {
 fn pch_route_lookup_ignores_unrelated_controller_borrows() {
     use somehal::irq::{
         AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, IrqDomainKind, IrqError,
-        IrqSource, domain_by_kind, intc_by_domain, resolve_irq_source,
+        IrqSource, intc_by_domain, resolve_irq_source, unique_domain,
     };
 
-    let pch = domain_by_kind(IrqDomainKind::LoongArchPchPic)
+    let pch = unique_domain(IrqDomainKind::LoongArchPchPic)
+        .expect("the LoongArch test platform must register exactly one PCH-PIC")
         .expect("the LoongArch test platform must register PCH-PIC");
     // An unmatched identity exercises controller selection without changing
     // a live interrupt input's trigger or polarity.
@@ -63,7 +65,8 @@ fn pch_route_lookup_ignores_unrelated_controller_borrows() {
         trigger: AcpiIrqTrigger::Level,
         polarity: AcpiIrqPolarity::ActiveHigh,
     });
-    let unrelated = domain_by_kind(IrqDomainKind::LoongArchEioIntc)
+    let unrelated = unique_domain(IrqDomainKind::LoongArchEioIntc)
+        .expect("the LoongArch test platform must register exactly one EIOINTC")
         .expect("the LoongArch test platform must register EIOINTC");
     let unrelated_guard = intc_by_domain(unrelated.id).unwrap().try_lock().unwrap();
     assert_eq!(resolve_irq_source(route), Err(IrqError::Unsupported));

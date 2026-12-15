@@ -8,7 +8,9 @@ mod trigger;
 mod v2;
 mod v3;
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+
+const UNPUBLISHED_DOMAIN: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum GicBackend {
@@ -18,6 +20,9 @@ enum GicBackend {
 }
 
 static GIC_BACKEND: AtomicU8 = AtomicU8::new(GicBackend::None as u8);
+// The single boot GIC identity, published once the controller is registered.
+// Hard-IRQ dispatch reads this endpoint identity instead of the domain registry.
+static GIC_DOMAIN: AtomicU16 = AtomicU16::new(UNPUBLISHED_DOMAIN);
 
 fn set_backend(backend: GicBackend) {
     GIC_BACKEND.store(backend as u8, Ordering::Release);
@@ -51,9 +56,32 @@ pub fn init_cpu(cpu_idx: usize) {
     }
 }
 
+pub(super) fn publish_domain(domain: IrqDomainId) -> Result<(), IrqDomainId> {
+    match GIC_DOMAIN.compare_exchange(
+        UNPUBLISHED_DOMAIN,
+        domain.0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => Ok(()),
+        Err(existing) if existing == domain.0 => Ok(()),
+        Err(existing) => Err(IrqDomainId(existing)),
+    }
+}
+
+pub(crate) fn published_domain() -> Option<IrqDomainId> {
+    match GIC_DOMAIN.load(Ordering::Acquire) {
+        UNPUBLISHED_DOMAIN => None,
+        id => Some(IrqDomainId(id)),
+    }
+}
+
+pub(crate) fn owns_domain(domain: IrqDomainId) -> bool {
+    published_domain() == Some(domain)
+}
+
 fn get_primary_gicd() -> Result<Device<Intc>, crate::irq::IrqError> {
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
-        .ok_or(crate::irq::IrqError::Unsupported)?;
+    let domain = published_domain().ok_or(crate::irq::IrqError::Unsupported)?;
     crate::irq::intc_by_domain(domain)
 }
 

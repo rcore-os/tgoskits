@@ -31,11 +31,13 @@ pub(super) struct X86MsiProvider {
 
 impl X86MsiProvider {
     pub(super) fn new(owner: DeviceId) -> Result<Self, IrqError> {
-        let parent_domain = crate::irq::alloc_irq_domain(owner, crate::irq::IrqDomainKind::X86Msi)?;
-        let msix_domain = crate::irq::alloc_child_irq_domain(
+        let parent_domain =
+            crate::irq::register_root(owner, crate::irq::IrqDomainKind::X86Msi, None)?;
+        let msix_domain = crate::irq::register_child(
             owner,
             parent_domain,
             crate::irq::IrqDomainKind::PciMsix,
+            None,
         )?;
         Ok(Self {
             owner,
@@ -92,12 +94,7 @@ impl X86MsiProvider {
             return Err(IrqError::InvalidIrq);
         }
         let vector = u8::try_from(parent_irq.hwirq.0).map_err(|_| IrqError::InvalidIrq)?;
-        let destination = Self::destination(match affinity {
-            crate::irq::IrqAffinity::Any => IrqAffinity::Any,
-            crate::irq::IrqAffinity::Fixed { cpu_id } => {
-                IrqAffinity::Fixed(irq_framework::CpuId(cpu_id))
-            }
-        })?;
+        let destination = Self::destination(affinity)?;
         self.routes
             .get_mut(&vector)
             .ok_or(IrqError::InvalidIrq)?

@@ -5,7 +5,7 @@ use ax_plat::irq::{
 
 #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
 mod loongarch64_hv;
-#[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
+#[cfg(all(target_arch = "riscv64", feature = "hv"))]
 mod riscv64_hv;
 #[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
 const RISCV_PLIC_SOURCE_COUNT: usize = 1024;
@@ -22,8 +22,7 @@ impl IrqIf for IrqIfImpl {
 
     #[cfg(feature = "smp")]
     fn init_secondary_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
-        somehal::irq::init_secondary_boot_irqs(cpu_id);
-        Ok(())
+        somehal::irq::init_secondary_boot_irqs(cpu_id)
     }
 
     /// Enables or disables the given IRQ.
@@ -48,10 +47,6 @@ impl IrqIf for IrqIfImpl {
     }
 
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-        let affinity = match affinity {
-            IrqAffinity::Any => somehal::irq::IrqAffinity::Any,
-            IrqAffinity::Fixed(cpu) => somehal::irq::IrqAffinity::Fixed { cpu_id: cpu.0 },
-        };
         somehal::irq::irq_set_affinity(irq, affinity)
     }
 
@@ -60,18 +55,24 @@ impl IrqIf for IrqIfImpl {
         let irq = {
             let mut active = somehal::irq::begin_irq(vector.0)?;
             let irq = active.id();
+            #[cfg(any(
+                all(target_arch = "riscv64", feature = "hv"),
+                all(target_arch = "loongarch64", feature = "hv")
+            ))]
+            let guest_forwardable = active.is_guest_forwardable();
 
             #[cfg(all(target_arch = "riscv64", feature = "hv"))]
-            let mut guest_claim = is_guest_forwardable(irq)
-                .then(|| riscv64_hv::GuestPlicClaim::detach(&mut active, irq))
-                .flatten();
+            let mut deferred_claim = None;
 
             #[cfg(all(target_arch = "riscv64", feature = "hv"))]
-            if guest_claim
-                .as_mut()
-                .is_some_and(riscv64_hv::GuestPlicClaim::publish_to_guest)
-            {
-                return Some(irq);
+            if guest_forwardable && let Some(claim) = active.defer_riscv_plic_completion() {
+                // Either the guest binding took over the one real claim, or
+                // the claim is kept here and completed when this handler
+                // returns.
+                match riscv64_hv::publish_claim(claim) {
+                    Ok(()) => return Some(irq),
+                    Err(claim) => deferred_claim = Some(claim),
+                }
             }
 
             let cpu = current_irq_cpu();
@@ -82,9 +83,7 @@ impl IrqIf for IrqIfImpl {
             };
             if !outcome.handled {
                 #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
-                if is_loongarch_guest_forwardable(irq)
-                    && loongarch64_hv::inject_virtual_irq(irq.hwirq.0 as usize)
-                {
+                if guest_forwardable && loongarch64_hv::inject_virtual_irq(irq.hwirq.0 as usize) {
                     return Some(irq);
                 }
 
@@ -94,6 +93,12 @@ impl IrqIf for IrqIfImpl {
                     debug!("Spurious IRQ {irq:?}");
                 }
             }
+
+            // The hypervisor ingress refused the claim, so host dispatch runs
+            // first and the original PLIC context is completed afterwards.
+            #[cfg(all(target_arch = "riscv64", feature = "hv"))]
+            drop(deferred_claim);
+
             irq
         };
         Some(irq)
@@ -144,7 +149,7 @@ fn current_irq_cpu() -> CpuId {
     CpuId(ax_plat::percpu::this_cpu_id())
 }
 
-#[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
+#[cfg(test)]
 fn is_guest_forwardable(irq: IrqId) -> bool {
     somehal::irq::domain_is_kind(irq.domain, somehal::irq::IrqDomainKind::RiscvPlic)
 }
@@ -160,12 +165,6 @@ fn riscv_plic_source_index(irq: IrqId) -> Option<usize> {
         .then_some(source)
 }
 
-#[cfg(all(target_arch = "loongarch64", feature = "hv"))]
-fn is_loongarch_guest_forwardable(irq: IrqId) -> bool {
-    somehal::irq::domain_is_kind(irq.domain, somehal::irq::IrqDomainKind::LoongArchEioIntc)
-        || somehal::irq::domain_is_kind(irq.domain, somehal::irq::IrqDomainKind::LoongArchPchPic)
-}
-
 #[cfg(test)]
 mod tests {
     use ax_lazyinit::OnceLock;
@@ -175,12 +174,14 @@ mod tests {
         static PLIC_DOMAIN: OnceLock<somehal::irq::IrqDomainId> = OnceLock::new();
 
         let domain = *PLIC_DOMAIN.call_once(|| {
-            somehal::irq::domain_by_kind(somehal::irq::IrqDomainKind::RiscvPlic)
+            somehal::irq::domains_by_kind(somehal::irq::IrqDomainKind::RiscvPlic)
+                .first()
                 .map(|domain| domain.id)
                 .unwrap_or_else(|| {
-                    somehal::irq::alloc_irq_domain(
+                    somehal::irq::register_root(
                         rdrive::DeviceId::new(),
                         somehal::irq::IrqDomainKind::RiscvPlic,
+                        None,
                     )
                     .unwrap()
                 })

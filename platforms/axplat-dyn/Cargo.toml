@@ -9,6 +9,11 @@ keywords.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[package.metadata.clippy.configurations]]
+name = "riscv64-hv"
+target = "riscv64gc-unknown-none-elf"
+features = ["hv"]
+
 [features]
 default = ["smp"]
 smp = ["ax-plat/smp"]
@@ -40,6 +45,9 @@ rdrive.workspace = true
 someboot.workspace = true
 somehal.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+ax-sync.workspace = true
 
 [package.metadata.axplat]
 platform = "dyn"

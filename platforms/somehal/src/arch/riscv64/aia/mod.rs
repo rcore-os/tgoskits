@@ -2,4 +2,4 @@
 mod aplic;
 mod imsic;
 
-pub(super) use aplic::{AplicClaim, AplicController, irq_set_affinity};
+pub(super) use aplic::{AplicClaim, AplicController};

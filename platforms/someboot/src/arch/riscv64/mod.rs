@@ -9,6 +9,8 @@ mod efi;
 mod entry;
 pub(crate) mod irq;
 mod paging;
+
+pub(crate) const CANONICAL_HALF_BITS: usize = 38;
 mod pte;
 pub use pte::{Entry, Generic};
 mod relocate;
@@ -21,14 +23,14 @@ pub(crate) use entry::_secondary_entry;
 pub(crate) use paging::visit_boot_mappings;
 pub use relocate::apply as relocate;
 
+#[cfg(any(uspace, hv))]
+use crate::mem::__kimage_va_to_pa;
 use crate::{
     ArchTrait, DCacheOp, SystimerArch,
     boot_cell::BootCell,
     mem::{PageTableInfo, mmu},
     power::CpuOnError,
 };
-#[cfg(any(uspace, hv))]
-use crate::{mem::__kimage_va_to_pa, smp::cpu_area_virtual_region};
 
 const DEFAULT_TIMEBASE_FREQ: usize = 10_000_000;
 static TIMEBASE_FREQ: BootCell<usize> = BootCell::new(DEFAULT_TIMEBASE_FREQ);
@@ -54,8 +56,14 @@ impl ArchTrait for Arch {
         (paddr + addrspace::PAGE_OFFSET) as *mut u8
     }
 
+    /// Maps one reserved per-CPU byte through the existing RAM direct map.
+    ///
+    /// CPU areas are allocated from RAM, so the boot page table already
+    /// contains the identity and `PAGE_OFFSET + PA` aliases of every byte they
+    /// cover. A second, absolute-PA-derived window would only add a mapping
+    /// that has to be kept consistent with the RAM layout.
     fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
-        (paddr + addrspace::PERCPU_BASE) as *mut u8
+        (paddr + addrspace::PAGE_OFFSET) as *mut u8
     }
 
     fn cpu_current_hartid() -> usize {
@@ -79,18 +87,13 @@ impl ArchTrait for Arch {
         let vaddr = vaddr as usize;
         #[cfg(any(uspace, hv))]
         {
-            if mmu::is_kernel_relocated() {
-                if cpu_area_virtual_region().contains(&vaddr) {
-                    return vaddr - addrspace::PERCPU_BASE;
-                }
-                if vaddr >= crate::consts::VM_LOAD_ADDRESS {
-                    return __kimage_va_to_pa(vaddr as *const u8);
-                }
-                if vaddr >= addrspace::PAGE_OFFSET {
-                    return vaddr - addrspace::PAGE_OFFSET;
-                }
+            if mmu::is_kernel_relocated() && crate::mem::kimage_va_range().contains(&vaddr) {
+                return __kimage_va_to_pa(vaddr as *const u8);
             }
         }
+        // Direct-map and CPU-area reverse conversions come from the published
+        // boot layout. This fallback is only the pre-MMU identity rule; it must
+        // not subtract the direct-map offset from any high address.
         vaddr
     }
 
@@ -241,7 +244,7 @@ impl SystimerArch for Arch {
 #[cfg(feature = "thead-mae")]
 fn thead_dcache_range(op: DCacheOp, vaddr: usize, size: usize) {
     use ax_cpu::cache::{PhysicalCacheRange, TheadDataCacheOperation};
-    let paddr = Arch::virt_to_phys(vaddr as *const u8);
+    let paddr = crate::mem::virt_to_phys(vaddr as *const u8);
     let range = PhysicalCacheRange::new(paddr.into(), size).expect("DMA physical range wraps");
     if matches!(op, DCacheOp::Clean | DCacheOp::CleanInvalidate) {
         riscv_dma_fence();

@@ -771,6 +771,70 @@ where
         }
         Ok(())
     }
+
+    /// Copy only the requested bytes (relative to this entry), rounded out
+    /// to base pages. Split a source block logically, never in the boot table.
+    pub(crate) fn copy_missing_leaves_from(
+        &mut self,
+        source: &Self,
+        entry: T::P,
+        index: usize,
+        level: usize,
+        range: core::ops::Range<usize>,
+    ) -> PagingResult<bool> {
+        let target = self.as_slice()[index];
+        if entry.unused()
+            || (!target.unused() && (level == 1 || !target.present() || target.huge(true)))
+        {
+            return Ok(false);
+        }
+        let block = entry.huge(level > 1);
+        if level == 1 || (block && target.unused() && range == (0..Self::level_size(level))) {
+            self.as_slice_mut()[index] = entry;
+            return Ok(true);
+        }
+        if !entry.present() {
+            return Err(PagingError::hierarchy_error(
+                "Non-present intermediate entry is not a leaf",
+            ));
+        }
+
+        let source_child =
+            (!block).then(|| Self::from_pte(&entry, level, source.allocator.clone()));
+        let mut child = if target.unused() {
+            Self::new(self.allocator.clone())?
+        } else {
+            Self::from_pte(&target, level, self.allocator.clone())
+        };
+        let stride = Self::level_size(level - 1);
+        let result = (|| {
+            let mut changed = false;
+            for slot in range.start / stride..range.end.div_ceil(stride) {
+                let offset = slot * stride;
+                let part = range.start.saturating_sub(offset)..(range.end - offset).min(stride);
+                let leaf = if let Some(table) = &source_child {
+                    table.as_slice()[slot]
+                } else {
+                    let addr = entry
+                        .paddr(true)
+                        .as_usize()
+                        .checked_add(offset)
+                        .ok_or_else(|| PagingError::address_overflow("source block offset"))?;
+                    T::P::new_page(PhysAddr::from_usize(addr), entry.config(true), level > 2)
+                };
+                changed |= child.copy_missing_leaves_from(source, leaf, slot, level - 1, part)?;
+            }
+            Ok(changed)
+        })();
+        if target.unused() {
+            if matches!(result, Ok(true)) {
+                self.as_slice_mut()[index] = T::P::new_table(child.paddr);
+            } else {
+                child.deallocate_recursive(level - 1);
+            }
+        }
+        result
+    }
 }
 
 const fn cal_index_bits<T: TableMeta>() -> usize {

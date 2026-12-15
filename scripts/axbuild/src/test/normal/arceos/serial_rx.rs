@@ -1,5 +1,6 @@
-//! Host peer for the PL011 RX regression. QEMU read watchpoints control the
-//! late arrival; the second burst waits for the guest to consume the first.
+//! Host peer for UART RX regressions. The PL011 case uses QEMU read watchpoints
+//! to control a late byte; the simple case only needs one byte after the guest
+//! announces that it is ready to receive.
 
 use anyhow::{Context, bail};
 use ostool::run::qemu::QemuConfig;
@@ -9,12 +10,20 @@ use tokio::{
     task::JoinHandle,
 };
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SerialRxMode {
+    /// PL011 late arrival controlled through QEMU MMIO read watchpoints.
+    Pl011LateByte,
+    /// One byte after the guest prints its ready marker.
+    SimpleInput,
+}
+
 pub(crate) struct SerialRxFixture {
     task: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
 impl SerialRxFixture {
-    pub(crate) async fn start(qemu: &mut QemuConfig) -> anyhow::Result<Self> {
+    pub(crate) async fn start(qemu: &mut QemuConfig, mode: SerialRxMode) -> anyhow::Result<Self> {
         if !cfg!(target_os = "linux") {
             bail!("serial RX fixture requires Linux QEMU chardev logging to /dev/stdout");
         }
@@ -34,23 +43,32 @@ impl SerialRxFixture {
             "-chardev".into(),
             format!("socket,id=serial-rx,host=127.0.0.1,port={port},logfile=/dev/stdout"),
         ]);
-        let debugger = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        qemu.args.extend([
-            "-chardev".into(),
-            format!(
-                "socket,id=serial-rx-debugger,host=127.0.0.1,port={},nodelay=on",
-                debugger.local_addr()?.port()
-            ),
-            "-gdb".into(),
-            "chardev:serial-rx-debugger".into(),
-        ]);
         let timeout =
             std::time::Duration::from_secs(qemu.timeout.context("serial RX requires a timeout")?);
-        let task = tokio::spawn(async move {
-            tokio::time::timeout(timeout, exchange(listener, debugger))
-                .await
-                .context("serial RX host exchange timed out")?
-        });
+        let task = match mode {
+            SerialRxMode::Pl011LateByte => {
+                let debugger = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+                qemu.args.extend([
+                    "-chardev".into(),
+                    format!(
+                        "socket,id=serial-rx-debugger,host=127.0.0.1,port={},nodelay=on",
+                        debugger.local_addr()?.port()
+                    ),
+                    "-gdb".into(),
+                    "chardev:serial-rx-debugger".into(),
+                ]);
+                tokio::spawn(async move {
+                    tokio::time::timeout(timeout, exchange(listener, debugger))
+                        .await
+                        .context("serial RX host exchange timed out")?
+                })
+            }
+            SerialRxMode::SimpleInput => tokio::spawn(async move {
+                tokio::time::timeout(timeout, exchange_simple(listener))
+                    .await
+                    .context("PLIC0 UART RX host exchange timed out")?
+            }),
+        };
         Ok(Self { task: Some(task) })
     }
 
@@ -117,6 +135,46 @@ async fn exchange(listener: TcpListener, debugger: TcpListener) -> anyhow::Resul
             phase += 1;
             tail.clear();
         } else if tail.len() > 4096 {
+            tail.drain(..tail.len() - 2048);
+        }
+    }
+}
+
+async fn exchange_simple(listener: TcpListener) -> anyhow::Result<()> {
+    let (mut stream, _) = listener.accept().await?;
+    stream.set_nodelay(true)?;
+    let mut tail = Vec::new();
+    let mut chunk = [0; 1024];
+    let phases = [
+        ("PLIC0_SERIAL_RX_READY", b"Z".as_slice()),
+        ("PLIC0_SERIAL_RX_READY_2", b"Y".as_slice()),
+    ];
+    let mut phase = 0;
+    loop {
+        let count = stream.read(&mut chunk).await?;
+        if count == 0 {
+            bail!("serial disconnected before the UART RX phases completed");
+        }
+        tail.extend_from_slice(&chunk[..count]);
+        let output = String::from_utf8_lossy(&tail);
+        if output.contains("ARCEOS_TEST_FAIL") || output.contains("panicked") {
+            bail!("PLIC0 UART guest failed: {output}");
+        }
+        if let Some((marker, payload)) = phases.get(phase)
+            && output.contains(*marker)
+        {
+            // The guest blocks in its console receive; each byte must arrive
+            // through a fresh PLIC0 claim, which also proves that the previous
+            // claim was completed instead of staying claimed forever.
+            stream.write_all(payload).await?;
+            phase += 1;
+            tail.clear();
+            continue;
+        }
+        if output.contains("ARCEOS_RISCV_PLIC0_UART_PASSED") {
+            return Ok(());
+        }
+        if tail.len() > 4096 {
             tail.drain(..tail.len() - 2048);
         }
     }

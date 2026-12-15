@@ -63,7 +63,7 @@ impl<'a> AplicMsiRoutes<'a> {
 fn logical_cpu(affinity: IrqAffinity) -> usize {
     match affinity {
         IrqAffinity::Any => 0,
-        IrqAffinity::Fixed { cpu_id } => cpu_id,
+        IrqAffinity::Fixed(cpu) => cpu.0,
     }
 }
 
@@ -285,6 +285,7 @@ mod tests {
     use core::ptr::NonNull;
 
     use super::*;
+    use crate::irq::CpuId;
 
     const WINDOW_WORDS: usize = 0x4000 / 4;
     const SETIENUM: usize = 0x1edc / 4;
@@ -292,7 +293,7 @@ mod tests {
     const SETIPNUM: usize = 0x2000 / 4;
     const TARGET_1: usize = 0x3004 / 4;
     const MARKER: u32 = 0xfeed_beef;
-    const CPU_1: IrqAffinity = IrqAffinity::Fixed { cpu_id: 1 };
+    const CPU_1: IrqAffinity = IrqAffinity::Fixed(CpuId(1));
 
     fn files() -> ImsicTopology {
         ImsicTopology {

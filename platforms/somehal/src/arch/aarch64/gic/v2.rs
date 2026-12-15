@@ -121,11 +121,6 @@ fn register_gic(
             "failed to discover boot GICv2 CPU target: {error:?}"
         ))
     })?;
-    let domain = crate::irq::alloc_irq_domain(
-        dev.descriptor.device_id(),
-        crate::irq::IrqDomainKind::AArch64Gic,
-    )
-    .map_err(|err| OnProbeError::other(format!("failed to register GICv2 domain: {err:?}")))?;
     let cpu = gic.cpu_interface();
     let trap = cpu.trap_operations();
     CPU_IF.init(cpu);
@@ -134,9 +129,22 @@ fn register_gic(
 
     let cpu_idx = crate::cpu::current_cpu_idx()
         .unwrap_or_else(|| panic!("current logical CPU index is not available for GICv2 init"));
-    init_cpu(cpu_idx);
 
+    let domain = crate::irq::register_root(
+        dev.descriptor.device_id(),
+        crate::irq::IrqDomainKind::AArch64Gic,
+        None,
+    )
+    .map_err(|err| OnProbeError::other(format!("failed to register GICv2 domain: {err:?}")))?;
     dev.register(rdif_intc::Intc::new(domain, gic));
+    super::publish_domain(domain).map_err(|existing| {
+        OnProbeError::other(format!(
+            "AArch64 GIC domain is already published as {existing:?}"
+        ))
+    })?;
+    // Enable this CPU's GIC interface only after the controller identity and
+    // rdrive registration are visible.
+    init_cpu(cpu_idx);
 
     Ok(())
 }
@@ -263,10 +271,10 @@ pub fn irq_set_affinity(
     if irq.hwirq.0 < 32 {
         return Err(crate::irq::IrqError::Unsupported);
     }
-    let crate::irq::IrqAffinity::Fixed { cpu_id } = affinity else {
+    let crate::irq::IrqAffinity::Fixed(cpu) = affinity else {
         return Ok(());
     };
-    let target_cpu = cpu_target(cpu_id).ok_or(crate::irq::IrqError::InvalidIrq)?;
+    let target_cpu = cpu_target(cpu.0).ok_or(crate::irq::IrqError::InvalidIrq)?;
     super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
         let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
         gic.route_interrupt_to_cpu(intid, target_cpu);

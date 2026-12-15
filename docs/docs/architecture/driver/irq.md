@@ -88,7 +88,7 @@ ACPI PCI INTx 同样保留 `AcpiGsiRoute` 中的触发方式和极性。将 rout
 
 ### 2.4 解析与注册时序
 
-来源解析解决“哪一个域中的中断”，注册解决“哪一个 callback 在什么上下文执行”。二者之间还有领域端点校验，不能解析成功后就直接宣称设备可运行。
+来源解析解决“哪一个控制器的哪一条线”，注册解决“哪一个 callback 在什么上下文执行”。`IrqId` 由控制器实例的 `IrqDomainId` 和本地 `HwIrq` 组成；即使两台 PLIC 上的来源号相同，也是两个 IRQ。控制面通过 `somehal::irq::intc_by_domain()` 找到对应的 `rdif_intc::Intc` 能力，按 kind 查询不能替代 FDT interrupt-parent 或 ACPI 控制器与 GSI 路由。二者之间还有领域端点校验，不能解析成功后就直接宣称设备可运行。
 
 ```mermaid
 sequenceDiagram

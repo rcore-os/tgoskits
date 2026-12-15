@@ -71,7 +71,9 @@ __x86_ap_trampoline_start:
 
     movl $0xC0000080, %ecx
     rdmsr
-    orl $0x00000100, %eax
+    # Enable EFER.LME and EFER.NXE before paging. The first push uses
+    # the RAM direct map, whose stack leaf already has the NX bit set.
+    orl $0x00000900, %eax
     wrmsr
 
     # Install the same complete kernel CR0 state as the boot CPU. WP makes

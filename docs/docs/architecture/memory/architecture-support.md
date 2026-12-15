@@ -18,7 +18,7 @@ TGOSKits 在 x86_64、AArch64、RISC-V 64 和 LoongArch64 上共享内存图、�
 | 能力 | x86_64 | AArch64 | RISC-V 64 | LoongArch64 |
 | --- | --- | --- | --- | --- |
 | 启动 RAM 来源 | UEFI memory map，动态平台也可接固件表 | UEFI 或 U-Boot 传递的设备树 | U-Boot/OpenSBI 传递的设备树 | UEFI 或固件传递的设备树 |
-| 启动物理到虚拟 | 重定位前恒等，重定位后加 `PHYS_VIRT_OFFSET` | 加 `PAGE_OFFSET` | 加 `PAGE_OFFSET` | RAM 加 `PAGE_OFFSET`，输入输出内存使用 `IO_BASE` |
+| 启动物理到虚拟 | 重定位前恒等，重定位后加 `PHYS_VIRT_OFFSET` | 加 `PAGE_OFFSET`；EL1 启动时与恒等映射共享表项 | 加 `PAGE_OFFSET` | RAM 加 `PAGE_OFFSET`，输入输出内存使用 `IO_BASE` |
 | 第一阶段页表 | 4 级，48 位虚拟地址 | 4 级，48 位虚拟地址 | 仅 Sv39（3 级）；Sv48x4 只用于第二阶段 | 4 级，48 位虚拟地址 |
 | 页表根 | `CR3` | `TTBRx_EL1` 或 EL2 对应寄存器 | `satp` | 内核 `PGDH`、用户 `PGDL` |
 | 本地页失效 | `invlpg`/全量刷新 | 单地址 `tlbi vaae1`/`vae2`，全量 `tlbi vmalle1`/`alle2` | `sfence.vma` | `invtlb` |
@@ -50,7 +50,7 @@ x86_64 的特殊约束集中在应用处理器早期启动和本地地址转换�
 
 应用处理器 trampoline 位于 `AP_TRAMPOLINE_PADDR`（低地址 0x8000），在 32 位启动阶段用 `movl` 装载 `CR3`；该页由启动内存图单独保留，与 early arena 的位置无关。4 GiB 以上的 `Free` 描述符照常进入最终内存图。
 
-`platforms/someboot/src/arch/x86_64/mod.rs::Arch::_va()` 在内核重定位前返回恒等地址，重定位后增加 `PHYS_VIRT_OFFSET`。`cpu_area_phys_to_virt()` 使用独立的 `PERCPU_BASE`，因此每 CPU 区域不能通过普通内核镜像地址公式反推物理地址。
+`platforms/someboot/src/arch/x86_64/mod.rs::Arch::_va()` 给出加上 `PHYS_VIRT_OFFSET` 的最终直映地址。重定位前，`someboot::mem::phys_to_virt()` 仍返回恒等地址。`cpu_area_phys_to_virt()` 直接把物理地址映射到 `PHYS_VIRT_OFFSET + PA` 的内核 RAM 直映，启动页表已覆盖该区间，因此不再维护独立的 `PERCPU_BASE` 窗口和反向转换特判。启动建表会拒绝 CPU 区未落入 RAM 描述的配置。
 
 ```text
 early arena = first sorted Free region > 8 MiB (address-agnostic)
@@ -72,7 +72,7 @@ AArch64 同时存在异常级别和内存属性寄存器差异。启动页表和
 
 ### 3.1 地址空间与页表根
 
-`Arch::_va()` 对普通 RAM 增加 `PAGE_OFFSET`，每 CPU 区域再增加独立的高地址偏移。`virt_to_phys()` 分别识别每 CPU 区、重定位后的内核镜像和普通线性映射，避免用单一减法处理不同虚拟窗口。
+`Arch::_va()` 对普通 RAM 增加 `PAGE_OFFSET`，每 CPU 区域再增加独立的高地址偏移。EL1 启动时 TTBR0 和 TTBR1 共用根表，低地址恒等映射与 `PAGE_OFFSET + PA` 直映使用相同的低 48 位索引，只需建立一次映射；`phys_to_virt()` 在启动布局发布后使用同一份 `BootLayout` 直映描述。`virt_to_phys()` 分别识别每 CPU 区、重定位后的内核镜像和普通线性映射，避免用单一减法处理不同虚拟窗口。
 
 `someboot` 通过编译期 `hv` feature 选择 EL1（`TTBR0/1_EL1`）或 EL2（`TTBR0_EL2`）页表寄存器模块，并在切换页表根后失效地址转换缓存。用户页表不需要复制全部内核映射，`user_aspace_needs_kernel_mappings()` 返回 false。
 
@@ -90,7 +90,7 @@ RISC-V 将页表模式编码在 `satp`。当前 someboot 与运行时都只使�
 
 ### 4.1 启动地址与模式
 
-`Arch::_va()` 对物理地址增加 `PAGE_OFFSET`。在用户空间或虚拟化构建中，`virt_to_phys()` 依次识别每 CPU 区、重定位后的内核镜像和普通线性映射；未启用重定位时保留恒等转换。
+开启高地址 RAM 直映时，`Arch::_va()` 按 `PAGE_OFFSET` 转换，CPU area 复用这段直映，不再占用独立的虚拟窗口。`virt_to_phys()` 按精确的内核映像区间区分镜像和直映；恒等启动配置保留恒等转换。动态映射的地址要查页表，不能按直映公式反算。
 
 `write_satp()` 写入 `SATP_MODE_SV39 | (root_paddr >> 12)`，紧接着执行 `sfence.vma zero, zero`。启动或切换根页表时不能只更新软件保存的地址而遗漏硬件寄存器和 fence。
 
