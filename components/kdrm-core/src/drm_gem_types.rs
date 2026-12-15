@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//
-// Field-for-field mirror of the Linux v7.2.3 x86_64 definitions below,
-// generated from the configured reference build's DWARF layout (pahole). Every
-// size and field offset is pinned by a compile-time assertion.
-//! Linux DRM type definitions. Source headers:
-//! `include/drm/drm_gem.h`
-
+//! Internal GEM objects and driver callbacks.
 use core::{
     ffi::c_void,
     mem::{align_of, size_of},
@@ -101,24 +95,7 @@ const _: () = assert!(core::mem::offset_of!(DrmGemObjectGpuva, list) == 0);
 const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectGpuva, lock) == 16);
 const _: () = assert!(size_of::<Mutex>() == 24);
-const _: () = assert!(size_of::<DrmGemObject>() == 368);
 const _: () = assert!(align_of::<DrmGemObject>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, refcount) == 0);
 const _: () = assert!(size_of::<Kref>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, handle_count) == 4);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, dev) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, filp) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, vma_node) == 24);
-const _: () = assert!(size_of::<DrmVmaOffsetNode>() == 192);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, size) == 216);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, name) == 224);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, dma_buf) == 232);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, import_attach) == 240);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, resv) == 248);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, _resv) == 256);
 const _: () = assert!(size_of::<DmaResv>() == 40);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, gpuva) == 296);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, funcs) == 336);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, lru_node) == 344);
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmGemObject, lru) == 360);

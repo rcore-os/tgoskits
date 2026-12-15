@@ -1258,10 +1258,7 @@ mod tests {
 
             // Closing the original handle must leave the importer and both fds live.
             assert_eq!(drm_gem_handle_delete(file_priv, orig_handle), 0);
-            assert!(!crate::drm_vma_manager_upstream::drm_vma_node_is_allowed(
-                &raw mut (*obj).vma_node,
-                file_priv,
-            ));
+            assert!(!crate::drm_gem_upstream::has_gem_handle(file_priv, obj));
             assert_eq!(
                 drm_prime_handle_to_fd_ioctl(dev, &mut args as *mut _ as *mut _, file_priv),
                 -ENOENT

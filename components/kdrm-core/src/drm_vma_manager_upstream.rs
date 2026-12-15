@@ -3,24 +3,17 @@
 //! Port of Linux `drivers/gpu/drm/drm_vma_manager.c`.
 //!
 //! VMA offset manager for GPU memory mappings into user-space linear VMs.
-//! Uses `drm_mm` to allocate page-aligned offsets and an rb-tree of
-//! `drm_vma_offset_file` entries keyed by the file pointer to track mapping permissions.
+//! GEM handles determine mapping permissions.
 
-use alloc::boxed::Box;
 use core::ffi::{c_int, c_ulong};
 
 use drm_kapi::{
     drm_mm::{drm_mm_init, drm_mm_insert_node_in_range, drm_mm_remove_node, drm_mm_takedown},
     gem_memory::drm_mm_node_allocated,
-    locks::{read_lock, read_unlock, write_lock, write_unlock},
-    rbtree::{rb_erase, rb_insert_color, rb_link_node},
-    types::RbNode,
+    locks::{write_lock, write_unlock},
 };
 
-use crate::{
-    drm_file_types::DrmFile,
-    drm_vma_manager_types::{DrmVmaOffsetFile, DrmVmaOffsetManager, DrmVmaOffsetNode},
-};
+use crate::drm_vma_manager_types::{DrmVmaOffsetManager, DrmVmaOffsetNode};
 
 /// `DRM_FILE_PAGE_OFFSET_START` (include/drm/drm_vma_manager.h, 64-bit): the
 /// first fake page offset GEM mmap offsets are handed out from.
@@ -204,195 +197,6 @@ pub unsafe extern "C" fn drm_vma_offset_remove(
     }
 }
 
-// upstream: drivers/gpu/drm/drm_vma_manager.c vma_node_allow()
-/// # Safety
-///
-/// - `node` must be non-null, properly aligned, and point to an initialized `DrmVmaOffsetNode`.
-/// - `tag` is used as an opaque lookup key; it is not dereferenced, but must remain consistent
-///   across matching `allow` and `revoke` calls.
-unsafe fn vma_node_allow(
-    node: *mut DrmVmaOffsetNode,
-    tag: *mut DrmFile,
-    ref_counted: bool,
-) -> c_int {
-    // SAFETY: `node` is guaranteed non-null, aligned, and live by the caller.
-    // - `write_lock` on `(*node).vm_lock` protects the rb-tree `(*node).vm_files` during search and insertion.
-    // - `offset_of!(DrmVmaOffsetFile, vm_rb)` recovers the enclosing `DrmVmaOffsetFile` from each `RbNode`.
-    // - If no matching tag entry exists, `Box::new` allocates a heap-backed `DrmVmaOffsetFile` and
-    //   `Box::into_raw` hands ownership of the node to the rb-tree.
-    // - `rb_link_node` and `rb_insert_color` link the new entry into `(*node).vm_files`.
-    // - `write_unlock` releases `(*node).vm_lock`.
-    unsafe {
-        let ret = 0;
-        let mut parent: *mut RbNode = core::ptr::null_mut();
-        let mut found = false;
-
-        write_lock(core::ptr::addr_of_mut!((*node).vm_lock).cast());
-        let mut link = core::ptr::addr_of_mut!((*node).vm_files.node);
-
-        while !(*link).is_null() {
-            parent = *link;
-            let entry = parent
-                .cast::<u8>()
-                .wrapping_sub(core::mem::offset_of!(DrmVmaOffsetFile, vm_rb))
-                .cast::<DrmVmaOffsetFile>();
-            if tag == (*entry).vm_tag {
-                if ref_counted {
-                    (*entry).vm_count += 1;
-                }
-                found = true;
-                break;
-            } else if (tag as usize) > ((*entry).vm_tag as usize) {
-                link = core::ptr::addr_of_mut!((*parent).right);
-            } else {
-                link = core::ptr::addr_of_mut!((*parent).left);
-            }
-        }
-
-        if !found {
-            let new_entry = Box::into_raw(Box::new(DrmVmaOffsetFile {
-                vm_rb: RbNode {
-                    parent_color: 0,
-                    right: core::ptr::null_mut(),
-                    left: core::ptr::null_mut(),
-                },
-                vm_tag: tag,
-                vm_count: 1,
-            }));
-            rb_link_node(core::ptr::addr_of_mut!((*new_entry).vm_rb), parent, link);
-            rb_insert_color(
-                core::ptr::addr_of_mut!((*new_entry).vm_rb),
-                core::ptr::addr_of_mut!((*node).vm_files),
-            );
-        }
-
-        write_unlock(core::ptr::addr_of_mut!((*node).vm_lock).cast());
-        ret
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_vma_manager.c drm_vma_node_allow()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - If `node` is null, returns `-EINVAL`.
-/// - If non-null, `node` must point to an initialized, live `DrmVmaOffsetNode`.
-/// - `tag` represents the file identity key; it is used only as an address tag and is not dereferenced.
-pub unsafe extern "C" fn drm_vma_node_allow(
-    node: *mut DrmVmaOffsetNode,
-    tag: *mut DrmFile,
-) -> c_int {
-    if node.is_null() {
-        return -drm_kapi::config::EINVAL;
-    }
-    // SAFETY: `node` was checked non-null above and caller contract ensures it points to an
-    // initialized `DrmVmaOffsetNode`. `vma_node_allow` safely acquires `(*node).vm_lock`.
-    unsafe { vma_node_allow(node, tag, true) }
-}
-
-// upstream: drivers/gpu/drm/drm_vma_manager.c drm_vma_node_allow_once()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - If `node` is null, returns `-EINVAL`.
-/// - If non-null, `node` must point to an initialized, live `DrmVmaOffsetNode`.
-/// - `tag` represents the file identity key; it is used only as an address tag and is not dereferenced.
-pub unsafe extern "C" fn drm_vma_node_allow_once(
-    node: *mut DrmVmaOffsetNode,
-    tag: *mut DrmFile,
-) -> c_int {
-    if node.is_null() {
-        return -drm_kapi::config::EINVAL;
-    }
-    // SAFETY: `node` was checked non-null above and caller contract ensures it points to an
-    // initialized `DrmVmaOffsetNode`. `vma_node_allow` safely acquires `(*node).vm_lock`.
-    unsafe { vma_node_allow(node, tag, false) }
-}
-
-// upstream: drivers/gpu/drm/drm_vma_manager.c drm_vma_node_revoke()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - If `node` is null, this function does nothing.
-/// - If non-null, `node` must point to an initialized, live `DrmVmaOffsetNode`.
-/// - `tag` is matched by address equality against tags previously added by `drm_vma_node_allow`.
-pub unsafe extern "C" fn drm_vma_node_revoke(node: *mut DrmVmaOffsetNode, tag: *mut DrmFile) {
-    if node.is_null() {
-        return;
-    }
-    // SAFETY: `node` is verified non-null above and points to an initialized `DrmVmaOffsetNode`.
-    // - `write_lock` on `(*node).vm_lock` protects rb-tree traversal and deletion.
-    // - `offset_of!(DrmVmaOffsetFile, vm_rb)` safely recovers the enclosing `DrmVmaOffsetFile` pointer.
-    // - When `vm_count` drops to 0, `rb_erase` unlinks the node, and `Box::from_raw` reclaims the heap memory
-    //   originally allocated by `Box::into_raw` in `vma_node_allow`.
-    // - `write_unlock` releases `(*node).vm_lock`.
-    unsafe {
-        write_lock(core::ptr::addr_of_mut!((*node).vm_lock).cast());
-        let mut iter = (*node).vm_files.node;
-        while !iter.is_null() {
-            let entry = iter
-                .cast::<u8>()
-                .wrapping_sub(core::mem::offset_of!(DrmVmaOffsetFile, vm_rb))
-                .cast::<DrmVmaOffsetFile>();
-            if tag == (*entry).vm_tag {
-                (*entry).vm_count -= 1;
-                if (*entry).vm_count == 0 {
-                    rb_erase(
-                        core::ptr::addr_of_mut!((*entry).vm_rb),
-                        core::ptr::addr_of_mut!((*node).vm_files),
-                    );
-                    drop(Box::from_raw(entry));
-                }
-                break;
-            } else if (tag as usize) > ((*entry).vm_tag as usize) {
-                iter = (*iter).right;
-            } else {
-                iter = (*iter).left;
-            }
-        }
-        write_unlock(core::ptr::addr_of_mut!((*node).vm_lock).cast());
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_vma_manager.c drm_vma_node_is_allowed()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - If `node` is null, returns false.
-/// - If non-null, `node` must point to an initialized, live `DrmVmaOffsetNode`.
-/// - `tag` is matched by address equality against tags previously added to `node`.
-pub unsafe extern "C" fn drm_vma_node_is_allowed(
-    node: *mut DrmVmaOffsetNode,
-    tag: *mut DrmFile,
-) -> bool {
-    if node.is_null() {
-        return false;
-    }
-    // SAFETY: `node` is checked non-null above and points to an initialized `DrmVmaOffsetNode`.
-    // - `read_lock` on `(*node).vm_lock` permits concurrent rb-tree reads.
-    // - `offset_of!(DrmVmaOffsetFile, vm_rb)` safely recovers `DrmVmaOffsetFile` pointers from tree nodes.
-    // - `read_unlock` releases `(*node).vm_lock`.
-    unsafe {
-        read_lock(core::ptr::addr_of_mut!((*node).vm_lock).cast());
-        let mut iter = (*node).vm_files.node;
-        while !iter.is_null() {
-            let entry = iter
-                .cast::<u8>()
-                .wrapping_sub(core::mem::offset_of!(DrmVmaOffsetFile, vm_rb))
-                .cast::<DrmVmaOffsetFile>();
-            if tag == (*entry).vm_tag {
-                break;
-            } else if (tag as usize) > ((*entry).vm_tag as usize) {
-                iter = (*iter).right;
-            } else {
-                iter = (*iter).left;
-            }
-        }
-        read_unlock(core::ptr::addr_of_mut!((*node).vm_lock).cast());
-        !iter.is_null()
-    }
-}
-
 // upstream: include/drm/drm_vma_manager.h drm_vma_node_has_offset()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -428,7 +232,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_vma_manager_allocation_and_permissions() {
+    fn test_vma_offset_allocation_and_lookup() {
         // SAFETY: Stack-allocated test variables `mgr` and `node` are properly initialized and discarded at test end.
         unsafe {
             let mut mgr: DrmVmaOffsetManager = core::mem::zeroed();
@@ -445,14 +249,6 @@ mod tests {
             // Lookup
             let found = drm_vma_offset_lookup_locked(&mut mgr, start, 4);
             assert_eq!(found, &mut node as *mut _);
-
-            // Permissions
-            let dummy_file = 0x5555usize as *mut DrmFile;
-            assert!(!drm_vma_node_is_allowed(&mut node, dummy_file));
-            assert_eq!(drm_vma_node_allow(&mut node, dummy_file), 0);
-            assert!(drm_vma_node_is_allowed(&mut node, dummy_file));
-            drm_vma_node_revoke(&mut node, dummy_file);
-            assert!(!drm_vma_node_is_allowed(&mut node, dummy_file));
 
             // Remove
             drm_vma_offset_remove(&mut mgr, &mut node);

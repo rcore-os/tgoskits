@@ -13,8 +13,8 @@ use drm_kapi::{
 use kdrm_core::{
     drm_file_types::DrmFile,
     drm_gem_types::DrmGemObject,
-    drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put},
-    drm_vma_manager_upstream::{drm_vma_node_is_allowed, drm_vma_offset_lookup_locked},
+    drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put, has_gem_handle},
+    drm_vma_manager_upstream::drm_vma_offset_lookup_locked,
 };
 
 use super::{backend::gem, device};
@@ -108,7 +108,7 @@ pub unsafe fn mmap(file: *mut DrmFile, offset: u64, length: u64) -> Result<MmapL
     // - `drm_vma_offset_lookup_locked` searches nodes within `vma_manager` under `vm_lock`.
     // - If found, `node` is embedded within `DrmGemObject` at `offset_of!(DrmGemObject, vma_node)`.
     // - `kref_get_unless_zero` safely attempts to increment the refcount only if the object is still alive.
-    let node = unsafe {
+    let (obj, node_start) = unsafe {
         read_lock(ptr::addr_of_mut!((*vma_manager).vm_lock).cast::<AtomicU32>());
         let node = drm_vma_offset_lookup_locked(vma_manager, start_page as _, pages as _);
         if node.is_null() {
@@ -126,14 +126,12 @@ pub unsafe fn mmap(file: *mut DrmFile, offset: u64, length: u64) -> Result<MmapL
             read_unlock(ptr::addr_of_mut!((*vma_manager).vm_lock).cast::<AtomicU32>());
             return Err(NEG_EINVAL);
         }
+        let start = (*node).vm_node.start;
         read_unlock(ptr::addr_of_mut!((*vma_manager).vm_lock).cast::<AtomicU32>());
-        (node, obj)
+        (obj, start)
     };
-    let (node, obj) = node;
-    // Permission is per DrmFile, not per GEM handle. The node remains alive
-    // because the object reference is held; the helper takes its own node lock.
-    // SAFETY: `node` and `file` are valid pointers; `obj` has a live GEM reference acquired above, keeping `node` allocated.
-    if !unsafe { drm_vma_node_is_allowed(node, file) } {
+    // SAFETY: The open file and the lookup reference pin both objects.
+    if !unsafe { has_gem_handle(file, obj) } {
         // SAFETY: `obj` holds the GEM reference acquired during lookup; release it on error.
         unsafe { drm_gem_object_put(obj) };
         return Err(NEG_EACCES);
@@ -152,8 +150,6 @@ pub unsafe fn mmap(file: *mut DrmFile, offset: u64, length: u64) -> Result<MmapL
         unsafe { drm_gem_object_put(obj) };
         return Err(NEG_ENODEV);
     };
-    // SAFETY: `node` is embedded within `obj`, which is kept alive by the held GEM reference.
-    let node_start = unsafe { (*node).vm_node.start };
     let relative_pages = start_page.checked_sub(node_start).ok_or_else(|| {
         // SAFETY: Releases the GEM reference acquired during lookup on this error path.
         unsafe { drm_gem_object_put(obj) };

@@ -29,9 +29,7 @@ use crate::{
     drm_gem_types::{DrmGemLru, DrmGemObject},
     drm_mode_object_upstream::{idr_alloc, idr_find, idr_remove},
     drm_print_types::DrmPrinter,
-    drm_vma_manager_upstream::{
-        drm_vma_node_allow, drm_vma_node_revoke, drm_vma_offset_add, drm_vma_offset_remove,
-    },
+    drm_vma_manager_upstream::{drm_vma_offset_add, drm_vma_offset_remove},
     uapi_drm_types::{DrmGemClose, DrmGemFlink, DrmGemOpen},
 };
 
@@ -99,8 +97,6 @@ pub unsafe extern "C" fn drm_gem_private_object_init(
         kref_init(core::ptr::addr_of_mut!((*obj).refcount));
         (*obj).handle_count = 0;
         (*obj).size = size;
-        core::ptr::write_bytes(core::ptr::addr_of_mut!((*obj).vma_node.vm_lock), 0, 1);
-        (*obj).vma_node.vm_files.node = core::ptr::null_mut();
         (*obj).vma_node.driver_private = core::ptr::null_mut();
         init_list_head(core::ptr::addr_of_mut!((*obj).gpuva.list));
         mutex_init(core::ptr::addr_of_mut!((*obj).gpuva.lock));
@@ -246,7 +242,7 @@ pub(crate) enum GemHandle {
 
 /// # Safety
 /// The caller transfers one live handle reference and pins its file until
-/// the driver, PRIME and VMA bookkeeping have all been unwound.
+/// the driver and PRIME bookkeeping have all been unwound.
 unsafe fn release_handle(id: u32, object: NonNull<DrmGemObject>, file_priv: *mut DrmFile) {
     let obj = object.as_ptr();
     // SAFETY: The transferred reference keeps the object and its functions live.
@@ -259,9 +255,6 @@ unsafe fn release_handle(id: u32, object: NonNull<DrmGemObject>, file_priv: *mut
 
     // SAFETY: The caller pins the file while the cache detaches its reference.
     unsafe { (*file_priv).prime.remove(id) };
-
-    // SAFETY: `obj` is live through its handle reference, and `vma_node` is its embedded node; revoking drops this file's mmap permission for it.
-    unsafe { drm_vma_node_revoke(core::ptr::addr_of_mut!((*obj).vma_node), file_priv) };
 
     // SAFETY: Drops the handle's reference on `obj`; this is the last use of `obj` in the release path.
     unsafe { drm_gem_object_handle_put_unlocked(obj) };
@@ -337,7 +330,7 @@ pub unsafe extern "C" fn drm_gem_handle_create_tail(
         return -EINVAL;
     }
     // SAFETY: The caller pins both objects and transfers object_name_lock.
-    // The handle reference spans the unlocked driver and VMA operations.
+    // The handle reference spans the unlocked driver callback.
     unsafe {
         drm_gem_object_handle_get(obj);
         mutex_unlock(core::ptr::addr_of_mut!((*(*obj).dev).object_name_lock));
@@ -355,20 +348,13 @@ pub unsafe extern "C" fn drm_gem_handle_create_tail(
             }
         };
 
-        let node = core::ptr::addr_of_mut!((*obj).vma_node);
-        let mut ret = drm_vma_node_allow(node, file_priv);
-        if ret == 0
-            && let Some(open) = (*obj).funcs.as_ref().and_then(|funcs| funcs.open)
-        {
-            ret = open(obj, file_priv);
+        if let Some(open) = (*obj).funcs.as_ref().and_then(|funcs| funcs.open) {
+            let ret = open(obj, file_priv);
             if ret != 0 {
-                drm_vma_node_revoke(node, file_priv);
+                table.remove(handle);
+                drm_gem_object_handle_put_unlocked(obj);
+                return ret;
             }
-        }
-        if ret != 0 {
-            table.remove(handle);
-            drm_gem_object_handle_put_unlocked(obj);
-            return ret;
         }
 
         // Only this opener can publish or remove its reservation.
@@ -551,6 +537,19 @@ unsafe fn objects_lookup(
         return -ENOENT;
     }
     0
+}
+
+/// A mapping may start only while this file owns a published handle.
+/// Reservations for driver open and close never grant access.
+///
+/// # Safety
+/// The caller pins the open file and the GEM object throughout the check.
+pub unsafe fn has_gem_handle(file: *const DrmFile, object: *const DrmGemObject) -> bool {
+    // SAFETY: The file is pinned. The table lock excludes removal while
+    // comparing pointers, and each live slot holds a reference to its object.
+    unsafe { &(*file).gem_handles }.read(|slots| {
+        slots.iter().any(|slot| matches!(slot, Some(GemHandle::Live(obj)) if core::ptr::eq(obj.as_ptr(), object)))
+    })
 }
 
 fn lookup(slots: &[Option<GemHandle>], handle: u32) -> Option<NonNull<DrmGemObject>> {
@@ -1403,10 +1402,7 @@ mod tests {
             assert_eq!(drm_gem_handle_create(file_priv, obj, &mut handle), 0);
             assert_ne!(handle, 0);
             assert_eq!((*obj).handle_count, 1);
-            assert!(crate::drm_vma_manager_upstream::drm_vma_node_is_allowed(
-                core::ptr::addr_of_mut!((*obj).vma_node),
-                file_priv,
-            ));
+            assert!(has_gem_handle(file_priv, obj));
 
             let looked_up = drm_gem_object_lookup(file_priv, handle);
             assert_eq!(looked_up, obj);
@@ -1433,10 +1429,7 @@ mod tests {
             assert_ne!(open_args.handle, 0);
             assert_eq!(open_args.size, 4096);
             assert_eq!((*obj).handle_count, 2);
-            assert!(crate::drm_vma_manager_upstream::drm_vma_node_is_allowed(
-                core::ptr::addr_of_mut!((*obj).vma_node),
-                file_priv2,
-            ));
+            assert!(has_gem_handle(file_priv2, obj));
 
             // 3. Mmap offset creation
             assert_eq!(drm_gem_create_mmap_offset(obj), 0);
@@ -1451,21 +1444,19 @@ mod tests {
             drm_gem_lru_remove(obj);
             assert_eq!(lru.count, 0);
 
+            // Closing one alias leaves the other handle's mapping permission intact.
+            let mut alias = 0;
+            assert_eq!(drm_gem_handle_create(file_priv2, obj, &mut alias), 0);
+            assert_ne!(alias, open_args.handle);
+            assert_eq!(drm_gem_handle_delete(file_priv2, alias), 0);
+            assert!(has_gem_handle(file_priv2, obj));
+
             // 5. Cleanup
             assert_eq!(drm_gem_handle_delete(file_priv2, open_args.handle), 0);
-            assert!(!crate::drm_vma_manager_upstream::drm_vma_node_is_allowed(
-                core::ptr::addr_of_mut!((*obj).vma_node),
-                file_priv2,
-            ));
-            assert!(crate::drm_vma_manager_upstream::drm_vma_node_is_allowed(
-                core::ptr::addr_of_mut!((*obj).vma_node),
-                file_priv,
-            ));
+            assert!(!has_gem_handle(file_priv2, obj));
+            assert!(has_gem_handle(file_priv, obj));
             assert_eq!(drm_gem_handle_delete(file_priv, handle), 0);
-            assert!(!crate::drm_vma_manager_upstream::drm_vma_node_is_allowed(
-                core::ptr::addr_of_mut!((*obj).vma_node),
-                file_priv,
-            ));
+            assert!(!has_gem_handle(file_priv, obj));
             assert_eq!((*obj).handle_count, 0);
             // Both files closed their handles. Only the creator still owns the object.
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 1);
