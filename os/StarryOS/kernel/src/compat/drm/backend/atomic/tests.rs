@@ -2,7 +2,6 @@
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{cell::UnsafeCell, ptr};
-use std::{process::Command, string::String};
 
 use linux_drm_uapi::{uapi_drm_consts::*, uapi_drm_types::*};
 
@@ -307,26 +306,7 @@ impl Drop for Scene {
 
 #[test]
 fn atomic_primary_intent_survives_helper_expansion_and_clear() {
-    const CHILD: &str = "AX_DRM_TRANSACTION_TEST_CHILD";
-    const DONE: &str = "atomic primary transaction flow completed";
-    if std::env::var_os(CHILD).is_none() {
-        // Kernel-service providers are process-wide/install-once. Isolate
-        // this real modeset-lock context from tests of provider absence.
-        let current = std::thread::current();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", current.name().unwrap(), "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains(DONE),
-            "{stdout}
-{stderr}"
-        );
-        return;
-    }
+    crate::compat::drm::runtime::workqueue::init_workqueue_executor().unwrap();
     let scene = Scene::new();
     scene.initialize_scanout();
     assert_eq!(scene.count(), 1);
@@ -514,11 +494,7 @@ fn atomic_primary_intent_survives_helper_expansion_and_clear() {
         scene.count() - before,
         0,
     ));
-    for (reason, actual, expected) in &observed {
-        std::println!("{reason}: {actual}, expected {expected}");
-    }
     for (reason, actual, expected) in observed {
         assert_eq!(actual, expected, "{reason}");
     }
-    std::println!("{DONE}");
 }

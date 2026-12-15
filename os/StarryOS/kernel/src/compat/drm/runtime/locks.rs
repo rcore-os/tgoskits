@@ -9,35 +9,16 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use crate::compat::drm::runtime::types::Spinlock;
-
-pub struct LockContextOps {
-    pub preempt_disable: fn(),
-    pub preempt_enable: fn(),
-    pub irq_save_disable: fn() -> c_ulong,
-    /// # Safety
-    /// `flags` must be returned by the matching save callback on this CPU.
-    pub irq_restore: unsafe fn(flags: c_ulong),
-    pub irq_disable: fn(),
-    pub irq_enable: fn(),
-    pub irqs_disabled: fn() -> bool,
-}
-
-#[cfg(all(test, not(axtest)))]
-std::thread_local! {
-    pub(crate) static TEST_LOCK_CONTEXT: core::cell::Cell<Option<&'static LockContextOps>> = const { core::cell::Cell::new(None) };
-}
-
 #[cfg(any(not(test), axtest))]
-fn lock_context() -> &'static LockContextOps {
-    &super::irq::OPS
-}
-
+use super::irq;
+use crate::compat::drm::runtime::types::Spinlock;
 #[cfg(all(test, not(axtest)))]
-fn lock_context() -> &'static LockContextOps {
-    TEST_LOCK_CONTEXT
-        .get()
-        .unwrap_or(&crate::compat::drm::test_support::HOST_LOCK_CONTEXT_OPS)
+mod irq {
+    pub(super) use crate::compat::drm::test_support::{
+        host_irq_disable as irq_disable, host_irq_enable as irq_enable,
+        host_irq_restore as irq_restore, host_irq_save_disable as irq_save_disable,
+        host_preempt_disable as preempt_disable, host_preempt_enable as preempt_enable,
+    };
 }
 
 /// RAII preemption guard used by timers, wait/wound locks and deferred work.
@@ -93,24 +74,24 @@ const _: [(); align_of::<AtomicU32>()] = [(); align_of::<Spinlock>()];
 
 #[inline]
 fn irq_save_flags() -> c_ulong {
-    (lock_context().irq_save_disable)()
+    irq::irq_save_disable()
 }
 
 #[inline]
 fn irq_restore_flags(flags: c_ulong) {
     // SAFETY: `flags` was returned by a matching prior `irq_save_disable()` call on the
-    // current CPU, and `irq_restore` is a valid function pointer registered in `lock_context`.
-    unsafe { (lock_context().irq_restore)(flags) };
+    // current CPU.
+    unsafe { irq::irq_restore(flags) };
 }
 
 #[inline]
 pub fn preempt_disable() {
-    (lock_context().preempt_disable)();
+    irq::preempt_disable();
 }
 
 #[inline]
 pub fn preempt_enable() {
-    (lock_context().preempt_enable)();
+    irq::preempt_enable();
 }
 
 /// # Safety
@@ -164,7 +145,7 @@ fn lock_ptr(lock: &mut Spinlock) -> *mut Spinlock {
     lock as *mut Spinlock
 }
 
-/// Initialize a Linux x86 raw spin lock before sharing it with other CPUs.
+/// Initialize the lock word before sharing it with other CPUs.
 ///
 /// This corresponds to Linux `spin_lock_init()`: the four-byte raw lock word
 /// is reset to its unlocked state. The caller must ensure no CPU currently
@@ -277,19 +258,13 @@ pub fn spin_trylock_irqsave(lock: &mut Spinlock, flags: &mut c_ulong) -> bool {
 /// Disable local interrupts without changing their saved state.
 #[inline]
 pub fn local_irq_disable() {
-    (lock_context().irq_disable)();
+    irq::irq_disable();
 }
 
 /// Enable local interrupts unconditionally, as Linux local_irq_enable does.
 #[inline]
 pub fn local_irq_enable() {
-    (lock_context().irq_enable)();
-}
-
-/// Query x86's IF bit without changing interrupt state.
-#[inline]
-pub fn irqs_disabled() -> bool {
-    (lock_context().irqs_disabled)()
+    irq::irq_enable();
 }
 
 /// Acquire a spin lock through a Linux-style raw pointer.

@@ -95,21 +95,6 @@ pub(crate) fn host_irq_disable() {}
 
 pub(crate) fn host_irq_enable() {}
 
-pub(crate) fn host_irqs_disabled() -> bool {
-    false
-}
-
-pub(crate) static HOST_LOCK_CONTEXT_OPS: crate::compat::drm::runtime::locks::LockContextOps =
-    crate::compat::drm::runtime::locks::LockContextOps {
-        preempt_disable: host_preempt_disable,
-        preempt_enable: host_preempt_enable,
-        irq_save_disable: host_irq_save_disable,
-        irq_restore: host_irq_restore,
-        irq_disable: host_irq_disable,
-        irq_enable: host_irq_enable,
-        irqs_disabled: host_irqs_disabled,
-    };
-
 /// # Safety
 ///
 /// `buf` must point to a writable, non-null buffer with capacity of at least 16 bytes (`TASK_COMM_LEN`).

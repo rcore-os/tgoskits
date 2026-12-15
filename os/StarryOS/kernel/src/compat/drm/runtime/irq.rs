@@ -12,8 +12,6 @@ use ax_task::runtime::{
     task_runtime,
 };
 
-use crate::compat::drm::runtime::locks::LockContextOps;
-
 #[derive(Clone, Copy)]
 struct LockScopes {
     depth: u32,
@@ -26,15 +24,7 @@ static DRM_LOCK_SCOPES: LockScopes = LockScopes {
     token: PreemptGuardToken::NONE,
 };
 
-pub(super) static OPS: LockContextOps = LockContextOps {
-    preempt_disable,
-    preempt_enable,
-    irq_save_disable,
-    irq_restore,
-    irq_disable: ax_hal::cpu::interrupt::disable_irqs,
-    irq_enable: ax_hal::cpu::interrupt::enable_irqs,
-    irqs_disabled: || !ax_hal::cpu::interrupt::irqs_enabled(),
-};
+pub(super) use ax_hal::cpu::interrupt::{disable_irqs as irq_disable, enable_irqs as irq_enable};
 
 /// The caller retains raw local IRQ exclusion throughout this operation.
 fn read_scopes() -> LockScopes {
@@ -59,7 +49,7 @@ fn write_scopes(state: LockScopes) {
     .expect("DRM locks require an initialized CPU area");
 }
 
-fn preempt_disable() {
+pub(super) fn preempt_disable() {
     let irq = task_runtime::local_irq_save_and_disable();
     let mut state = read_scopes();
     if state.depth == 0 {
@@ -76,7 +66,7 @@ fn preempt_disable() {
     unsafe { task_runtime::local_irq_restore(irq) };
 }
 
-fn preempt_enable() {
+pub(super) fn preempt_enable() {
     let irq = task_runtime::local_irq_save_and_disable();
     let mut state = read_scopes();
     state.depth = state
@@ -99,7 +89,7 @@ fn preempt_enable() {
     }
 }
 
-fn irq_save_disable() -> core::ffi::c_ulong {
+pub(super) fn irq_save_disable() -> core::ffi::c_ulong {
     task_runtime::local_irq_save_and_disable().into_raw() as core::ffi::c_ulong
 }
 
@@ -110,7 +100,7 @@ fn irq_save_disable() -> core::ffi::c_ulong {
 /// `flags` must be a raw state value previously returned by a matching call to
 /// `irq_save_disable` on the current CPU, called within the corresponding nested
 /// IRQ scope without intervening migration or unbalanced restorations.
-unsafe fn irq_restore(flags: core::ffi::c_ulong) {
+pub(super) unsafe fn irq_restore(flags: core::ffi::c_ulong) {
     // SAFETY: the DRM irqsave lock contract returns this original state
     // once, on the same CPU and in the matching nested IRQ scope.
     unsafe { task_runtime::local_irq_restore(LocalIrqState::from_raw(flags as usize)) };

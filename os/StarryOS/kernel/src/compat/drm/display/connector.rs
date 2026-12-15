@@ -1195,7 +1195,6 @@ pub unsafe extern "C" fn drm_mode_getconnector(
 ///
 /// `connector` must point to an initialized, live `DrmConnector` with a non-zero reference count.
 // upstream: include/drm/drm_connector.h drm_connector_get()
-
 pub(crate) unsafe extern "C" fn drm_connector_get(connector: *mut DrmConnector) {
     // SAFETY: `connector` is valid; increment reference count on mode object base.
     unsafe { drm_mode_object_get(core::ptr::addr_of_mut!((*connector).base)) }
@@ -1207,7 +1206,6 @@ pub(crate) unsafe extern "C" fn drm_connector_get(connector: *mut DrmConnector) 
 ///
 /// `connector` must be null or point to an initialized, live `DrmConnector` with at least one reference owned by caller.
 // upstream: include/drm/drm_connector.h drm_connector_put()
-
 pub(crate) unsafe extern "C" fn drm_connector_put(connector: *mut DrmConnector) {
     // SAFETY: `connector` is valid; drop reference count on mode object base.
     unsafe { drm_mode_object_put(core::ptr::addr_of_mut!((*connector).base)) }
