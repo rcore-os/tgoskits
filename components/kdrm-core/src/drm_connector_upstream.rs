@@ -2,19 +2,7 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Port of Linux `drivers/gpu/drm/drm_connector.c`.
 //!
-//! Connector lifecycle (`__drm_mode_object_add` based init, dynamic and
-//! managed variants, deferred free through `connector_free_work`), registration
-//! state machine, the connector type/status/force/subpixel name tables, the
-//! connector list iterator, and the standard, DVI-I, DP, TV, scaling, VRR,
-//! colorspace and HDR property sets, plus the connector and
-//! tile-group ioctls.
-//!
-//! Deviations (see also the notes at each affected function):
-//! - Variadic format helpers are not expanded; plain names are duplicated.
-//! - The debugfs and sysfs hooks are omitted (CONFIG_DEBUG_FS / sysfs off).
-//! - Linux `video=` boot-option discovery is not part of this component.
-//!   Hosts may use the shared mode parser before publishing connector policy.
-//! - `i2c_adapter` arguments are passed as opaque `*mut c_void`.
+//! Virtual connector registration, properties, mode enumeration and cleanup.
 
 use core::{
     ffi::{c_char, c_void},
@@ -41,7 +29,6 @@ use crate::{
     drm_encoder_types::DrmEncoder,
     drm_encoder_upstream::{drm_encoder_mask, kasprintf_name_id},
     drm_file_types::DrmFile,
-    drm_managed_upstream::drmm_add_action_or_reset,
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         __drm_mode_object_add, DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature,
@@ -76,10 +63,6 @@ unsafe fn encoder_from_head(link: *mut ListHead) -> *mut DrmEncoder {
             .cast::<DrmEncoder>()
     }
 }
-
-/// `DRM_CONNECTOR_HDMI_VENDOR_LEN` / `_PRODUCT_LEN` (drm_connector.h).
-const DRM_CONNECTOR_HDMI_VENDOR_LEN: usize = 8;
-const DRM_CONNECTOR_HDMI_PRODUCT_LEN: usize = 16;
 
 /// Logs a DRM KMS debug message (`DRM_DEBUG_KMS()`) through the kapi logger.
 macro_rules! drm_dbg_kms {
@@ -256,21 +239,22 @@ pub unsafe extern "C" fn drm_connector_free_work_fn(work: *mut WorkStruct) {
     }
 }
 
-/// Linux `drm_connector_init_only()`: object, IDs, names and default
-/// properties, without linking the connector into the device list.
-// upstream: drm_connector.c drm_connector_init_only()
-/// # Safety
+/// Initialize a connector and publish it once the default properties are ready.
 ///
-/// `dev`, `connector`, and `funcs` must point to valid, live memory for their respective types.
-unsafe fn drm_connector_init_only(
+/// # Safety
+/// The caller exclusively owns unregistered connector storage. The live
+/// device and immutable callbacks must outlive the connector.
+pub unsafe fn drm_connector_init(
     dev: *mut DrmDevice,
     connector: *mut DrmConnector,
     funcs: *const DrmConnectorFuncs,
     connector_type: i32,
-    ddc: *mut c_void,
 ) -> i32 {
     // SAFETY: Initialize connector mode object, mutexes, lists, and properties under caller ownership.
     unsafe {
+        if funcs.as_ref().is_none_or(|ops| ops.destroy.is_none()) {
+            return -EINVAL;
+        }
         if connector_type == DRM_MODE_CONNECTOR_WRITEBACK as i32 {
             return -drm_kapi::config::EOPNOTSUPP;
         }
@@ -331,15 +315,10 @@ unsafe fn drm_connector_init_only(
             return -ENOMEM;
         }
 
-        (*connector).ddc = ddc;
         init_list_head(core::ptr::addr_of_mut!((*connector).head));
         init_list_head(core::ptr::addr_of_mut!((*connector).probed_modes));
         init_list_head(core::ptr::addr_of_mut!((*connector).modes));
         mutex_init(core::ptr::addr_of_mut!((*connector).mutex));
-        mutex_init(core::ptr::addr_of_mut!((*connector).cec.mutex));
-        mutex_init(core::ptr::addr_of_mut!((*connector).eld_mutex));
-        mutex_init(core::ptr::addr_of_mut!((*connector).hdmi.infoframes.lock));
-        mutex_init(core::ptr::addr_of_mut!((*connector).hdmi_audio.lock));
 
         (*connector).epoch_counter = 0;
         (*connector).tile_blob_ptr = core::ptr::null_mut();
@@ -380,7 +359,7 @@ unsafe fn drm_connector_init_only(
             );
         }
 
-        (*connector).debugfs_entry = core::ptr::null_mut();
+        drm_connector_add(connector);
 
         0
     }
@@ -430,164 +409,6 @@ unsafe fn drm_connector_remove(connector: *mut DrmConnector) {
     }
 }
 
-// upstream: drm_connector.c drm_connector_init_and_add()
-/// # Safety
-///
-/// `dev`, `connector`, and `funcs` must be valid, live pointers.
-unsafe fn drm_connector_init_and_add(
-    dev: *mut DrmDevice,
-    connector: *mut DrmConnector,
-    funcs: *const DrmConnectorFuncs,
-    connector_type: i32,
-    ddc: *mut c_void,
-) -> i32 {
-    // SAFETY: Initialize connector fields and register into device mode_config.
-    unsafe {
-        let ret = drm_connector_init_only(dev, connector, funcs, connector_type, ddc);
-        if ret != 0 {
-            return ret;
-        }
-        drm_connector_add(connector);
-        0
-    }
-}
-
-// upstream: drm_connector.c drm_connector_init()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` must be a live `DrmDevice` and `connector` writable storage for a `DrmConnector`
-/// that the caller owns and that is not yet registered. `funcs` must be non-null with a
-/// `destroy` callback set; no DDC adapter is attached.
-pub unsafe extern "C" fn drm_connector_init(
-    dev: *mut DrmDevice,
-    connector: *mut DrmConnector,
-    funcs: *const DrmConnectorFuncs,
-    connector_type: i32,
-) -> i32 {
-    // SAFETY: Validate callbacks and initialize connector with dynamic registration flag set.
-    unsafe {
-        if warn_on(!(!funcs.is_null() && (*funcs).destroy.is_some())) {
-            return -EINVAL;
-        }
-        drm_connector_init_and_add(dev, connector, funcs, connector_type, core::ptr::null_mut())
-    }
-}
-
-// upstream: drm_connector.c drm_connector_dynamic_init()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` must be live, `connector` must be writable and unregistered, and `funcs` must be
-/// non-null with `destroy` set. `ddc` may be NULL; when non-null it is stored in
-/// `connector.ddc` without being owned, so the adapter must outlive the connector.
-pub unsafe extern "C" fn drm_connector_dynamic_init(
-    dev: *mut DrmDevice,
-    connector: *mut DrmConnector,
-    funcs: *const DrmConnectorFuncs,
-    connector_type: i32,
-    ddc: *mut c_void,
-) -> i32 {
-    // SAFETY: Validate callbacks and initialize connector with dynamic registration flag set.
-    unsafe {
-        if warn_on(!(!funcs.is_null() && (*funcs).destroy.is_some())) {
-            return -EINVAL;
-        }
-        drm_connector_init_only(dev, connector, funcs, connector_type, ddc)
-    }
-}
-
-// upstream: drm_connector.c drm_connector_init_with_ddc()
-#[unsafe(no_mangle)]
-/// # Safety
-/// Same requirements for `dev`, `connector` and `funcs` as `drm_connector_init`.
-/// `ddc` may be NULL; when non-null it is stored unowned in `connector.ddc` and must stay
-/// valid until `drm_connector_cleanup` runs.
-pub unsafe extern "C" fn drm_connector_init_with_ddc(
-    dev: *mut DrmDevice,
-    connector: *mut DrmConnector,
-    funcs: *const DrmConnectorFuncs,
-    connector_type: i32,
-    ddc: *mut c_void,
-) -> i32 {
-    // SAFETY: Validate callbacks and initialize connector with optional DDC adapter.
-    unsafe {
-        if warn_on(!(!funcs.is_null() && (*funcs).destroy.is_some())) {
-            return -EINVAL;
-        }
-        drm_connector_init_and_add(dev, connector, funcs, connector_type, ddc)
-    }
-}
-
-// upstream: drm_connector.c drm_connector_cleanup_action()
-/// # Safety
-///
-/// `ptr` must point to an initialized `DrmConnector` registered with devm.
-unsafe extern "C" fn drm_connector_cleanup_action(_dev: *mut DrmDevice, ptr: *mut c_void) {
-    // SAFETY: Devres cleanup action callback; clean up connector resources.
-    unsafe {
-        drm_connector_cleanup(ptr.cast::<DrmConnector>());
-    }
-}
-
-// upstream: drm_connector.c drmm_connector_init()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` must be live and `connector` writable storage owned by the caller. `funcs` may be
-/// NULL, but if non-null its `destroy` callback must be unset, because the device-managed
-/// cleanup action replaces it. On success that action is registered on `dev` with
-/// `connector` as its argument, so `connector` must stay allocated until `dev` is released.
-/// `ddc` may be NULL.
-pub unsafe extern "C" fn drmm_connector_init(
-    dev: *mut DrmDevice,
-    connector: *mut DrmConnector,
-    funcs: *const DrmConnectorFuncs,
-    connector_type: i32,
-    ddc: *mut c_void,
-) -> i32 {
-    // SAFETY: Managed connector initialization; registers cleanup action with device.
-    unsafe {
-        if warn_on(!funcs.is_null() && (*funcs).destroy.is_some()) {
-            return -EINVAL;
-        }
-
-        let ret = drm_connector_init_and_add(dev, connector, funcs, connector_type, ddc);
-        if ret != 0 {
-            return ret;
-        }
-
-        let ret = drmm_add_action_or_reset(dev, drm_connector_cleanup_action, connector.cast());
-        if ret != 0 {
-            return ret;
-        }
-
-        0
-    }
-}
-
-/// `strtomem_pad()`: copies `src` into a fixed byte array, zero padding.
-// upstream: include/linux/string.h strtomem_pad()
-/// # Safety
-///
-/// `dst` must point to writable memory of at least `len` bytes; `src` must point to a valid null-terminated string or be null.
-unsafe fn strtomem_pad(dst: *mut u8, len: usize, src: *const c_char) {
-    let src = src.cast::<u8>();
-    // SAFETY: `dst` points to writable buffer of `len` bytes; copy string bytes and zero-pad remainder.
-    unsafe {
-        let mut i = 0usize;
-        while i < len {
-            let c = *src.add(i);
-            if c == 0 {
-                break;
-            }
-            *dst.add(i) = c;
-            i += 1;
-        }
-        while i < len {
-            *dst.add(i) = 0;
-            i += 1;
-        }
-    }
-}
-
 /// `strlen()` on a NUL-terminated C string.
 /// # Safety
 ///
@@ -600,101 +421,6 @@ unsafe fn c_strlen(s: *const c_char) -> usize {
             len += 1;
         }
         len
-    }
-}
-
-// upstream: drm_connector.c drmm_connector_hdmi_init()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev`, `connector` and `hdmi_funcs` must be live. `vendor` and `product` must be
-/// NUL-terminated strings, and are rejected with -EINVAL if NULL or longer than the
-/// HDMI vendor/product limits; they are copied into the connector's HDMI state. `funcs`
-/// and `ddc` follow the same rules as in `drmm_connector_init`.
-pub unsafe extern "C" fn drmm_connector_hdmi_init(
-    dev: *mut DrmDevice,
-    connector: *mut DrmConnector,
-    vendor: *const c_char,
-    product: *const c_char,
-    funcs: *const DrmConnectorFuncs,
-    hdmi_funcs: *const DrmConnectorHdmiFuncs,
-    connector_type: i32,
-    ddc: *mut c_void,
-    supported_formats: u64,
-    max_bpc: u32,
-) -> i32 {
-    // SAFETY: Initialize HDMI connector properties, color spaces, and audio capabilities.
-    unsafe {
-        if vendor.is_null() || product.is_null() {
-            return -EINVAL;
-        }
-
-        if c_strlen(vendor) > DRM_CONNECTOR_HDMI_VENDOR_LEN
-            || c_strlen(product) > DRM_CONNECTOR_HDMI_PRODUCT_LEN
-        {
-            return -EINVAL;
-        }
-
-        if !(connector_type == DRM_MODE_CONNECTOR_HDMIA as i32
-            || connector_type == DRM_MODE_CONNECTOR_HDMIB as i32)
-        {
-            return -EINVAL;
-        }
-
-        if supported_formats == 0
-            || supported_formats & (1u64 << DRM_OUTPUT_COLOR_FORMAT_RGB444) == 0
-        {
-            return -EINVAL;
-        }
-
-        if (*connector).ycbcr_420_allowed
-            != (supported_formats & (1u64 << DRM_OUTPUT_COLOR_FORMAT_YCBCR420) != 0)
-        {
-            return -EINVAL;
-        }
-
-        if !(max_bpc == 8 || max_bpc == 10 || max_bpc == 12) {
-            return -EINVAL;
-        }
-
-        if (*hdmi_funcs).avi.clear_infoframe.is_none()
-            || (*hdmi_funcs).avi.write_infoframe.is_none()
-            || (*hdmi_funcs).hdmi.clear_infoframe.is_none()
-            || (*hdmi_funcs).hdmi.write_infoframe.is_none()
-        {
-            return -EINVAL;
-        }
-
-        let ret = drmm_connector_init(dev, connector, funcs, connector_type, ddc);
-        if ret != 0 {
-            return ret;
-        }
-
-        (*connector).hdmi.supported_formats = supported_formats;
-        strtomem_pad(
-            (*connector).hdmi.vendor.as_mut_ptr(),
-            DRM_CONNECTOR_HDMI_VENDOR_LEN,
-            vendor,
-        );
-        strtomem_pad(
-            (*connector).hdmi.product.as_mut_ptr(),
-            DRM_CONNECTOR_HDMI_PRODUCT_LEN,
-            product,
-        );
-
-        if let Some(reset) = (*(*connector).funcs).reset {
-            reset(connector);
-        }
-
-        drm_connector_attach_max_bpc_property(connector, 8, max_bpc as i32);
-        (*connector).max_bpc = max_bpc;
-
-        if max_bpc > 8 {
-            drm_connector_attach_hdr_output_metadata_property(connector);
-        }
-
-        (*connector).hdmi.funcs = hdmi_funcs.cast_mut();
-
-        0
     }
 }
 
@@ -765,45 +491,6 @@ unsafe fn drm_mode_remove(connector: *mut DrmConnector, mode: *mut DrmDisplayMod
     }
 }
 
-// upstream: drm_connector.c drm_connector_cec_phys_addr_invalidate()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector` must be live and its `cec.mutex` must be initialised. The function takes
-/// `cec.mutex` itself and calls the driver's `phys_addr_invalidate` callback, if any, with
-/// the same connector pointer while holding that lock.
-pub unsafe extern "C" fn drm_connector_cec_phys_addr_invalidate(connector: *mut DrmConnector) {
-    // SAFETY: `connector` is live; `cec.mutex` is held around the read of `cec.funcs` and the callback, which receives the same connector pointer.
-    unsafe {
-        mutex_lock(core::ptr::addr_of_mut!((*connector).cec.mutex));
-        if !(*connector).cec.funcs.is_null()
-            && let Some(phys_addr_invalidate) = (*(*connector).cec.funcs).phys_addr_invalidate
-        {
-            phys_addr_invalidate(connector);
-        }
-        mutex_unlock(core::ptr::addr_of_mut!((*connector).cec.mutex));
-    }
-}
-
-// upstream: drm_connector.c drm_connector_cec_phys_addr_set()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector` must be live with an initialised `cec.mutex`. The physical address is read
-/// from `display_info` under `cec.mutex`, and the driver's `phys_addr_set` callback is
-/// invoked while that lock is held; the caller must not hold `cec.mutex` beforehand.
-pub unsafe extern "C" fn drm_connector_cec_phys_addr_set(connector: *mut DrmConnector) {
-    // SAFETY: `connector` is live; `source_physical_address` is read under `cec.mutex`, which also guards the `phys_addr_set` callback.
-    unsafe {
-        mutex_lock(core::ptr::addr_of_mut!((*connector).cec.mutex));
-        let addr = (*connector).display_info.source_physical_address;
-        if !(*connector).cec.funcs.is_null()
-            && let Some(phys_addr_set) = (*(*connector).cec.funcs).phys_addr_set
-        {
-            phys_addr_set(connector, addr);
-        }
-        mutex_unlock(core::ptr::addr_of_mut!((*connector).cec.mutex));
-    }
-}
-
 // upstream: drm_connector.c drm_connector_cleanup()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -859,9 +546,6 @@ pub unsafe extern "C" fn drm_connector_cleanup(connector: *mut DrmConnector) {
             .remove((*connector).connector_type_id as u32);
         release_index(&(*dev).mode_config.connector_indices, (*connector).index);
 
-        kfree((*connector).display_info.bus_formats);
-        kfree((*connector).display_info.vics);
-
         drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*connector).base));
 
         kfree((*connector).name);
@@ -878,8 +562,6 @@ pub unsafe extern "C" fn drm_connector_cleanup(connector: *mut DrmConnector) {
             atomic_destroy_state(connector, (*connector).state);
         }
 
-        mutex_destroy_c(core::ptr::addr_of_mut!((*connector).hdmi_audio.lock));
-        mutex_destroy_c(core::ptr::addr_of_mut!((*connector).hdmi.infoframes.lock));
         mutex_destroy_c(core::ptr::addr_of_mut!((*connector).mutex));
 
         core::ptr::write_bytes(connector.cast::<u8>(), 0, size_of::<DrmConnector>());
@@ -934,24 +616,6 @@ pub unsafe extern "C" fn drm_connector_register(connector: *mut DrmConnector) ->
         }
         mutex_unlock(core::ptr::addr_of_mut!((*connector).mutex));
         ret
-    }
-}
-
-// upstream: drm_connector.c drm_connector_dynamic_register()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector` must be live and must have `funcs` set with a `destroy` callback, since
-/// the connector is added to the global list before registration. The caller must not
-/// hold `list_lock` or the connector mutex.
-pub unsafe extern "C" fn drm_connector_dynamic_register(connector: *mut DrmConnector) -> i32 {
-    // SAFETY: `connector` is live; `funcs` is checked non-null before `destroy` is inspected, and the add/register helpers take their own locks.
-    unsafe {
-        let ok = !(*connector).funcs.is_null() && (*(*connector).funcs).destroy.is_some();
-        if warn_on(!ok) {
-            return -EINVAL;
-        }
-        drm_connector_add(connector);
-        drm_connector_register(connector)
     }
 }
 
@@ -1227,43 +891,6 @@ static DRM_PANEL_TYPE_ENUM_LIST: [EnumEntry; 2] = [
     (DRM_MODE_PANEL_TYPE_UNKNOWN as i32, b"unknown\0"),
     (DRM_MODE_PANEL_TYPE_OLED as i32, b"OLED\0"),
 ];
-
-// upstream: drm_connector.c drm_display_info_set_bus_formats()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `info` must be a live `DrmDisplayInfo`. `formats` may be NULL only when `num_formats`
-/// is 0; otherwise it must point to `num_formats` readable `u32` values, which are copied
-/// into a new allocation. The previous `info.bus_formats` buffer is freed and replaced,
-/// so the caller must not keep references to the old array.
-pub unsafe extern "C" fn drm_display_info_set_bus_formats(
-    info: *mut DrmDisplayInfo,
-    formats: *const u32,
-    num_formats: u32,
-) -> i32 {
-    // SAFETY: Allocate kernel buffer and update supported bus formats array on display info.
-    unsafe {
-        let mut fmts: *mut u32 = core::ptr::null_mut();
-
-        if formats.is_null() && num_formats != 0 {
-            return -EINVAL;
-        }
-
-        if !formats.is_null() && num_formats != 0 {
-            let bytes = size_of::<u32>() * num_formats as usize;
-            fmts = drm_kapi::memory::kmalloc(bytes, GFP_KERNEL).cast::<u32>();
-            if fmts.is_null() {
-                return -ENOMEM;
-            }
-            core::ptr::copy_nonoverlapping(formats, fmts, num_formats as usize);
-        }
-
-        kfree((*info).bus_formats);
-        (*info).bus_formats = fmts;
-        (*info).num_bus_formats = num_formats;
-
-        0
-    }
-}
 
 // upstream: drm_connector.c scaling/aspect/content/orientation tables
 static DRM_SCALING_MODE_ENUM_LIST: [EnumEntry; 4] = [

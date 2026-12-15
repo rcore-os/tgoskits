@@ -1158,8 +1158,8 @@ unsafe fn drm_atomic_connector_set_property(
         unsafe { (*state).privacy_screen_sw_state = val as u32 };
     // SAFETY: `connector` points to live object; reading `broadcast_rgb_property` is aligned and valid.
     } else if property == unsafe { (*connector).broadcast_rgb_property } {
-        // SAFETY: `state` points to caller-supplied mutable atomic state; `hdmi.broadcast_rgb` write is aligned and within bounds.
-        unsafe { (*state).hdmi.broadcast_rgb = val as u32 };
+        // SAFETY: `state` points to caller-supplied mutable atomic state; `broadcast_rgb` write is aligned and within bounds.
+        unsafe { (*state).broadcast_rgb = val as u32 };
     } else {
         // SAFETY: `connector` points to live object; reading `funcs` table pointer is aligned and valid.
         let funcs = unsafe { (*connector).funcs };
@@ -1269,8 +1269,8 @@ unsafe fn drm_atomic_connector_get_property(
         unsafe { *val = (*state).privacy_screen_sw_state as u64 };
     // SAFETY: `connector` points to live object; reading `broadcast_rgb_property` is aligned and valid.
     } else if property == unsafe { (*connector).broadcast_rgb_property } {
-        // SAFETY: `state` points to valid state; reading `hdmi.broadcast_rgb` and writing to caller-supplied aligned `val` is valid.
-        unsafe { *val = (*state).hdmi.broadcast_rgb as u64 };
+        // SAFETY: `state` points to valid state; reading `broadcast_rgb` and writing to caller-supplied aligned `val` is valid.
+        unsafe { *val = (*state).broadcast_rgb as u64 };
     } else {
         // SAFETY: `connector` points to live object; reading `funcs` table pointer is aligned and valid.
         let funcs = unsafe { (*connector).funcs };

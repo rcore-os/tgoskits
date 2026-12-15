@@ -11,18 +11,13 @@
 //! than silently blocking in an IRQ/atomic context.  Sleepable allocations
 //! (`GFP_KERNEL` and modifiers) use the kernel global allocator.
 
-use alloc::{
-    alloc::{Layout, alloc, alloc_zeroed, dealloc},
-    vec::Vec,
-};
+use alloc::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use core::{
-    ffi::{c_int, c_void},
+    ffi::c_void,
     mem::{align_of, size_of},
     ptr,
     sync::atomic::{AtomicBool, AtomicI32, Ordering, fence},
 };
-
-use spin::Mutex;
 
 use crate::{
     config::{GFP_ATOMIC, GFP_KERNEL},
@@ -177,137 +172,6 @@ pub unsafe extern "C" fn memdup_user(src: *const c_void, len: usize) -> *mut c_v
         return crate::config::err_ptr(-crate::config::EFAULT);
     }
     copy
-}
-
-/// Registered `struct shrinker` objects. The hosting kernel has no reclaim pass that
-/// calls `scan_objects`: the global allocator never reports pressure, so a
-/// registered shrinker is retained and never invoked, as Linux does with no
-/// memory pressure.
-static SHRINKERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-
-/// Linux `shrinker_alloc(flags, fmt, ...)`: a zeroed `struct shrinker`. The
-/// name format is only used by Linux's debugfs/sysfs naming and is ignored.
-///
-/// # Safety
-///
-/// The returned object is released with [`shrinker_free`].
-#[unsafe(export_name = "shrinker_alloc")]
-pub unsafe extern "C" fn shrinker_alloc(
-    _flags: u32,
-    _fmt: *const core::ffi::c_char,
-    mut _args: ...
-) -> *mut crate::gem_memory::Shrinker {
-    kzalloc(size_of::<crate::gem_memory::Shrinker>(), GFP_KERNEL).cast()
-}
-
-/// Linux `shrinker_register(shrinker)`.
-///
-/// # Safety
-///
-/// `shrinker` must come from [`shrinker_alloc`] and be initialized.
-#[unsafe(export_name = "shrinker_register")]
-pub unsafe extern "C" fn shrinker_register(shrinker: *mut crate::gem_memory::Shrinker) {
-    let mut registered = SHRINKERS.lock();
-    assert!(
-        !registered.contains(&(shrinker as usize)),
-        "shrinker registered twice"
-    );
-    registered.push(shrinker as usize);
-}
-
-/// Linux `shrinker_free(shrinker)`: unregisters if needed and frees the object.
-///
-/// # Safety
-///
-/// `shrinker` must come from [`shrinker_alloc`] and not be used afterwards.
-#[unsafe(export_name = "shrinker_free")]
-pub unsafe extern "C" fn shrinker_free(shrinker: *mut crate::gem_memory::Shrinker) {
-    if shrinker.is_null() {
-        return;
-    }
-    SHRINKERS.lock().retain(|&entry| entry != shrinker as usize);
-    // SAFETY: `shrinker` was allocated by `kzalloc` in `shrinker_alloc`, is unregistered from `SHRINKERS`, and is freed exactly once here.
-    unsafe { kfree(shrinker) };
-}
-
-/// Notifier chains that the hosting kernel never fires: no OOM killer and no lazy
-/// vmap purge exist in this kernel. Registration is kept so a later event
-/// source sees the same chain Linux would.
-static OOM_NOTIFIERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-static VMAP_PURGE_NOTIFIERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-
-fn notifier_register(
-    chain: &Mutex<Vec<usize>>,
-    nb: *mut crate::gem_memory::NotifierBlock,
-) -> c_int {
-    if nb.is_null() {
-        return -crate::config::EINVAL;
-    }
-    let mut chain = chain.lock();
-    if !chain.contains(&(nb as usize)) {
-        chain.push(nb as usize);
-    }
-    0
-}
-
-fn notifier_unregister(
-    chain: &Mutex<Vec<usize>>,
-    nb: *mut crate::gem_memory::NotifierBlock,
-) -> c_int {
-    let mut chain = chain.lock();
-    let before = chain.len();
-    chain.retain(|&entry| entry != nb as usize);
-    if chain.len() == before {
-        -crate::config::ENOENT
-    } else {
-        0
-    }
-}
-
-/// Linux `register_oom_notifier(nb)`.
-///
-/// # Safety
-///
-/// `nb` must point to a live, properly aligned `NotifierBlock` that remains valid until unregistered.
-#[unsafe(export_name = "register_oom_notifier")]
-pub unsafe extern "C" fn register_oom_notifier(nb: *mut crate::gem_memory::NotifierBlock) -> c_int {
-    notifier_register(&OOM_NOTIFIERS, nb)
-}
-
-/// Linux `unregister_oom_notifier(nb)`: `-ENOENT` if `nb` was not registered.
-///
-/// # Safety
-///
-/// `nb` must be a block previously passed to `register_oom_notifier`.
-#[unsafe(export_name = "unregister_oom_notifier")]
-pub unsafe extern "C" fn unregister_oom_notifier(
-    nb: *mut crate::gem_memory::NotifierBlock,
-) -> c_int {
-    notifier_unregister(&OOM_NOTIFIERS, nb)
-}
-
-/// Linux `register_vmap_purge_notifier(nb)`.
-///
-/// # Safety
-///
-/// `nb` must point to a live, properly aligned `NotifierBlock` that remains valid until unregistered.
-#[unsafe(export_name = "register_vmap_purge_notifier")]
-pub unsafe extern "C" fn register_vmap_purge_notifier(
-    nb: *mut crate::gem_memory::NotifierBlock,
-) -> c_int {
-    notifier_register(&VMAP_PURGE_NOTIFIERS, nb)
-}
-
-/// Linux `unregister_vmap_purge_notifier(nb)`.
-///
-/// # Safety
-///
-/// `nb` must be a block previously passed to `register_vmap_purge_notifier`.
-#[unsafe(export_name = "unregister_vmap_purge_notifier")]
-pub unsafe extern "C" fn unregister_vmap_purge_notifier(
-    nb: *mut crate::gem_memory::NotifierBlock,
-) -> c_int {
-    notifier_unregister(&VMAP_PURGE_NOTIFIERS, nb)
 }
 
 /// Linux `kvmalloc_array()` for CPU-only buffers. The kernel allocator supplies
@@ -1016,39 +880,5 @@ mod tests {
         assert!(!refcount_dec_and_test(&reference));
         assert!(refcount_dec_and_test(&reference));
         assert!(!refcount_inc_not_zero(&reference));
-    }
-}
-
-#[cfg(test)]
-mod kernel_service_tests {
-    use super::*;
-    use crate::{config::ENOENT, gem_memory::NotifierBlock};
-
-    #[test]
-    fn oom_and_vmap_purge_chains_track_registration() {
-        // SAFETY: Uses dummy non-null pointers as opaque keys for notifier registration tests.
-        unsafe {
-            let oom = 0x5100_0000usize as *mut NotifierBlock;
-            assert_eq!(register_oom_notifier(oom), 0);
-            assert_eq!(unregister_oom_notifier(oom), 0);
-            assert_eq!(unregister_oom_notifier(oom), -ENOENT);
-
-            let purge = 0x5200_0000usize as *mut NotifierBlock;
-            assert_eq!(register_vmap_purge_notifier(purge), 0);
-            assert_eq!(unregister_vmap_purge_notifier(purge), 0);
-            assert_eq!(unregister_vmap_purge_notifier(purge), -ENOENT);
-        }
-    }
-
-    #[test]
-    fn shrinker_objects_round_trip_through_register_and_free() {
-        // SAFETY: Exercises allocation, registration, and freeing of a Shrinker object with a static CStr format.
-        unsafe {
-            let shrinker = shrinker_alloc(0, c"test".as_ptr());
-            assert!(!shrinker.is_null());
-            shrinker_register(shrinker);
-            shrinker_free(shrinker);
-            assert!(SHRINKERS.lock().is_empty());
-        }
     }
 }

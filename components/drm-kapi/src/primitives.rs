@@ -818,46 +818,6 @@ pub unsafe extern "C" fn stack_depot_snprint(
     0
 }
 
-/// Linux `atomic_notifier_call_chain()`: call each notifier in priority order
-/// until one returns `NOTIFY_STOP_MASK`, and return the last result. `head`
-/// is a `struct atomic_notifier_head` whose chain pointer follows its lock.
-///
-/// # Safety
-/// `head` must point to a live initialized notifier head and each linked block
-/// and callback must remain valid while the chain is traversed. Callback data
-/// must satisfy those callbacks' contracts.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn atomic_notifier_call_chain(
-    head: *mut c_void,
-    value: c_ulong,
-    data: *mut c_void,
-) -> c_int {
-    use crate::{gem_memory::NotifierBlock, types::AtomicNotifierHead};
-    const NOTIFY_DONE: c_int = 0;
-    const NOTIFY_STOP_MASK: c_int = 0x8000;
-    assert!(!head.is_null());
-    let mut ret = NOTIFY_DONE;
-    // SAFETY: head is non-null, aligned, and points to a live AtomicNotifierHead.
-    let mut block = unsafe {
-        (*head.cast::<AtomicNotifierHead>())
-            .head
-            .cast::<NotifierBlock>()
-    };
-    while !block.is_null() {
-        // SAFETY: block is non-null and points to a valid NotifierBlock in the chain.
-        let call = unsafe { (*block).notifier_call }
-            .expect("notifier block without a notifier_call function");
-        // SAFETY: calling notifier_call callback with valid block, value, and data parameters per caller contract.
-        ret = unsafe { call(block, value, data) };
-        if ret & NOTIFY_STOP_MASK != 0 {
-            break;
-        }
-        // SAFETY: block is valid; traversing to next NotifierBlock in the chain.
-        block = unsafe { (*block).next };
-    }
-    ret
-}
-
 /// Linux `memcpy_fromio()`: copy from device memory one volatile byte at a
 /// time, so each read reaches the device exactly once.
 ///

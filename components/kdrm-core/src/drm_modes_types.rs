@@ -11,7 +11,12 @@ use core::{ffi::c_char, mem::size_of};
 
 use drm_kapi::types::ListHead;
 
-use crate::hdmi_types::HdmiPictureAspect;
+pub type HdmiPictureAspect = u32;
+pub const HDMI_PICTURE_ASPECT_NONE: HdmiPictureAspect = 0;
+pub const HDMI_PICTURE_ASPECT_4_3: HdmiPictureAspect = 1;
+pub const HDMI_PICTURE_ASPECT_16_9: HdmiPictureAspect = 2;
+pub const HDMI_PICTURE_ASPECT_64_27: HdmiPictureAspect = 3;
+pub const HDMI_PICTURE_ASPECT_256_135: HdmiPictureAspect = 4;
 
 #[repr(C)]
 pub struct DrmDisplayMode {

@@ -40,10 +40,6 @@ use crate::{
     drm_connector_upstream::drm_get_tv_mode_from_name,
     drm_device_types::DrmDevice,
     drm_modes_types::*,
-    hdmi_types::{
-        HDMI_PICTURE_ASPECT_4_3, HDMI_PICTURE_ASPECT_16_9, HDMI_PICTURE_ASPECT_64_27,
-        HDMI_PICTURE_ASPECT_256_135, HDMI_PICTURE_ASPECT_NONE,
-    },
     uapi_drm_consts::*,
     uapi_drm_mode_types::DrmModeModeinfo,
 };

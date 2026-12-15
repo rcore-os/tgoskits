@@ -136,13 +136,6 @@ impl Default for Spinlock {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct AtomicNotifierHead {
-    pub lock: Spinlock,
-    pub head: *mut c_void,
-}
-
-#[repr(C)]
 pub struct RefcountT {
     pub refs: AtomicT,
 }
