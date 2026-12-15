@@ -368,7 +368,11 @@ pub fn sys_openat(
     };
     if should_notify_create {
         let file = get_file_like(fd)?;
-        crate::file::inotify::notify_create_path(file.path().as_ref(), false);
+        if let Some(file) = file.downcast_ref::<File>() {
+            crate::file::inotify::notify_create_location(file.inner().location(), false);
+        } else {
+            crate::file::inotify::notify_create_path(file.path().as_ref(), false);
+        }
     }
     Ok(fd as isize)
 }

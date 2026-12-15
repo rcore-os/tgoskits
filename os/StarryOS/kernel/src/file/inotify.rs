@@ -1,7 +1,7 @@
 use alloc::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
-    string::String,
+    string::{String, ToString},
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -11,19 +11,20 @@ use core::{
 };
 
 use ax_lazyinit::LazyLock;
+use axfs_ng_vfs::Location;
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
-        IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
-        IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
+        IN_ALL_EVENTS, IN_ATTRIB, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED,
+        IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
     },
     ioctl::FIONREAD,
 };
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, StatfsIdentity},
+    file::{FileLike, InodeKey, IoDst, IoSrc, StatfsIdentity},
     mm::VmMutPtr,
     sync::Mutex,
     task::{
@@ -37,6 +38,7 @@ const MAX_QUEUED_EVENTS: usize = 1024;
 
 #[derive(Clone)]
 struct Watch {
+    inode: InodeKey,
     path: String,
     mask: u32,
 }
@@ -71,7 +73,7 @@ impl Inotify {
         inotify
     }
 
-    pub fn add_watch(&self, path: String, mask: u32) -> StarryResult<i32> {
+    pub fn add_watch(&self, inode: InodeKey, path: String, mask: u32) -> StarryResult<i32> {
         if mask == 0 || (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0) {
             return Err(StarryError::InvalidInput);
         }
@@ -81,7 +83,7 @@ impl Inotify {
         if let Some((wd, watch)) = state
             .watches
             .iter_mut()
-            .find(|(_, watch)| watch.path == path)
+            .find(|(_, watch)| watch.inode == inode)
         {
             if mask & IN_MASK_CREATE != 0 {
                 return Err(StarryError::AlreadyExists);
@@ -91,6 +93,7 @@ impl Inotify {
             } else {
                 watch.mask = stored_mask;
             }
+            watch.path = path;
             return Ok(*wd);
         }
 
@@ -99,6 +102,7 @@ impl Inotify {
         state.watches.insert(
             wd,
             Watch {
+                inode,
                 path,
                 mask: stored_mask,
             },
@@ -118,7 +122,15 @@ impl Inotify {
         Ok(())
     }
 
-    fn notify_path(&self, path: &str, exact_mask: u32, parent_mask: u32) {
+    fn notify_path(
+        &self,
+        target_inode: Option<InodeKey>,
+        parent_inode: Option<InodeKey>,
+        name: Option<&str>,
+        path: &str,
+        exact_mask: u32,
+        parent_mask: u32,
+    ) {
         let mut state = self.state.lock();
         let parent = parent_and_name(path);
         let events = state
@@ -126,22 +138,21 @@ impl Inotify {
             .iter()
             .filter_map(|(wd, watch)| {
                 let oneshot = watch.mask & IN_ONESHOT != 0;
-                match parent {
-                    _ if exact_mask != 0
-                        && watch.path == path
-                        && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0 =>
-                    {
-                        Some((*wd, exact_mask, None, oneshot))
-                    }
-                    Some((parent, name))
-                        if parent_mask != 0
-                            && watch.path == parent
-                            && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0 =>
-                    {
-                        Some((*wd, parent_mask, Some(String::from(name)), oneshot))
-                    }
-                    _ => None,
+                let target_match = exact_mask != 0
+                    && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0
+                    && (target_inode.is_some_and(|ino| watch.inode == ino)
+                        || (target_inode.is_none() && watch.path == path));
+                if target_match {
+                    return Some((*wd, exact_mask, None, oneshot));
                 }
+                if parent_mask == 0 || watch.mask & (parent_mask & IN_ALL_EVENTS) == 0 {
+                    return None;
+                }
+                let event_name = match (parent_inode, name) {
+                    (Some(pino), Some(n)) if !n.is_empty() => (watch.inode == pino).then_some(n),
+                    _ => parent.and_then(|(parent, n)| (watch.path == parent).then_some(n)),
+                }?;
+                Some((*wd, parent_mask, Some(String::from(event_name)), oneshot))
             })
             .collect::<Vec<_>>();
 
@@ -164,36 +175,66 @@ impl Inotify {
         unsafe { self.poll_rx.wake(IoEvents::IN) };
     }
 
-    fn notify_delete(&self, path: &str, is_dir: bool) {
+    fn notify_delete(
+        &self,
+        target_inode: Option<InodeKey>,
+        parent_inode: Option<InodeKey>,
+        name: Option<&str>,
+        path: &str,
+        is_dir: bool,
+        target_destroyed: bool,
+    ) {
         let dir_mask = if is_dir { IN_ISDIR } else { 0 };
         let mut state = self.state.lock();
         let parent = parent_and_name(path);
-        let mut events = Vec::new();
+        let mut target_events = Vec::new();
+        let mut parent_events = Vec::new();
         let mut removed = Vec::new();
 
         for (wd, watch) in &state.watches {
-            if watch.path == path {
-                if watch.mask & IN_DELETE_SELF != 0 {
-                    events.push((*wd, IN_DELETE_SELF, None));
+            let target_match = target_inode.is_some_and(|ino| watch.inode == ino)
+                || (target_inode.is_none() && watch.path == path);
+            if target_match {
+                if !is_dir && watch.mask & IN_ATTRIB != 0 {
+                    target_events.push((*wd, IN_ATTRIB, None));
+                    if watch.mask & IN_ONESHOT != 0 {
+                        target_events.push((*wd, IN_IGNORED, None));
+                        removed.push(*wd);
+                        continue;
+                    }
                 }
-                events.push((*wd, IN_IGNORED, None));
-                removed.push(*wd);
-            } else if let Some((parent, name)) = parent
-                && watch.path == parent
-                && watch.mask & IN_DELETE != 0
-            {
-                events.push((*wd, IN_DELETE | dir_mask, Some(String::from(name))));
+                if target_destroyed {
+                    if watch.mask & IN_DELETE_SELF != 0 {
+                        target_events.push((*wd, IN_DELETE_SELF, None));
+                    }
+                    target_events.push((*wd, IN_IGNORED, None));
+                    removed.push(*wd);
+                }
+                continue;
+            }
+            if watch.mask & IN_DELETE == 0 {
+                continue;
+            }
+            let entry_name = match (parent_inode, name) {
+                (Some(pino), Some(n)) if !n.is_empty() => (watch.inode == pino).then_some(n),
+                _ if parent_inode.is_none() => {
+                    parent.and_then(|(parent, n)| (watch.path == parent).then_some(n))
+                }
+                _ => None,
+            };
+            if let Some(entry_name) = entry_name {
+                parent_events.push((*wd, IN_DELETE | dir_mask, Some(String::from(entry_name))));
                 if watch.mask & IN_ONESHOT != 0 {
-                    events.push((*wd, IN_IGNORED, None));
+                    parent_events.push((*wd, IN_IGNORED, None));
                     removed.push(*wd);
                 }
             }
         }
 
-        if events.is_empty() {
+        if target_events.is_empty() && parent_events.is_empty() {
             return;
         }
-        for (wd, mask, name) in events {
+        for (wd, mask, name) in target_events.into_iter().chain(parent_events) {
             Self::push_event(&mut state.queue, wd, mask, name.as_deref());
         }
         for wd in removed {
@@ -367,42 +408,110 @@ fn snapshot_live_instances<T>(instances: &mut Vec<Weak<T>>) -> Vec<Arc<T>> {
     live
 }
 
-fn notify_instances(path: &str, notify: impl Fn(&Inotify, &str)) {
-    if path == "<error>" {
-        return;
-    }
+pub(crate) fn location_info(
+    loc: &Location,
+) -> (InodeKey, Option<InodeKey>, Option<String>, String) {
+    let inode = InodeKey::for_location(loc);
+    let parent_inode = loc.parent().map(|parent| InodeKey::for_location(&parent));
+    let name = {
+        let name = loc.name();
+        if name.is_empty() || name.as_ref() == "/" {
+            None
+        } else {
+            Some(String::from(name.as_ref()))
+        }
+    };
+    let path = loc
+        .absolute_path()
+        .map(|path| path.to_string())
+        .unwrap_or_default();
+    (inode, parent_inode, name, path)
+}
 
+fn notify_instances(notify: impl Fn(&Inotify)) {
     let instances = {
         let mut registry = INOTIFY_INSTANCES.lock();
         snapshot_live_instances(&mut registry)
     };
     for inotify in instances {
-        notify(&inotify, path);
+        notify(&inotify);
     }
 }
 
-pub fn notify_modify_path(path: &str) {
-    notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, IN_MODIFY, IN_MODIFY);
+fn notify_path_instances(path: &str, notify: impl Fn(&Inotify, &str)) {
+    if path == "<error>" {
+        return;
+    }
+    notify_instances(|inotify| notify(inotify, path));
+}
+
+pub fn notify_modify_location(loc: &Location) {
+    let (inode, parent_inode, name, path) = location_info(loc);
+    notify_instances(|inotify| {
+        inotify.notify_path(
+            Some(inode),
+            parent_inode,
+            name.as_deref(),
+            &path,
+            IN_MODIFY,
+            IN_MODIFY,
+        );
     });
 }
 
-pub fn notify_close_write_path(path: &str) {
-    notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+pub fn notify_close_write_location(loc: &Location) {
+    let (inode, parent_inode, name, path) = location_info(loc);
+    notify_instances(|inotify| {
+        inotify.notify_path(
+            Some(inode),
+            parent_inode,
+            name.as_deref(),
+            &path,
+            IN_CLOSE_WRITE,
+            IN_CLOSE_WRITE,
+        );
+    });
+}
+
+pub fn notify_create_location(loc: &Location, is_dir: bool) {
+    let (inode, parent_inode, name, path) = location_info(loc);
+    let parent_mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
+    notify_instances(|inotify| {
+        inotify.notify_path(
+            Some(inode),
+            parent_inode,
+            name.as_deref(),
+            &path,
+            0,
+            parent_mask,
+        );
+    });
+}
+
+pub fn notify_delete_location(
+    target_inode: InodeKey,
+    parent_inode: Option<InodeKey>,
+    name: Option<&str>,
+    path: &str,
+    is_dir: bool,
+    target_destroyed: bool,
+) {
+    notify_instances(|inotify| {
+        inotify.notify_delete(
+            Some(target_inode),
+            parent_inode,
+            name,
+            path,
+            is_dir,
+            target_destroyed,
+        );
     });
 }
 
 pub fn notify_create_path(path: &str, is_dir: bool) {
     let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
-    notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, 0, mask);
-    });
-}
-
-pub fn notify_delete_path(path: &str, is_dir: bool) {
-    notify_instances(path, |inotify, path| {
-        inotify.notify_delete(path, is_dir);
+    notify_path_instances(path, |inotify, path| {
+        inotify.notify_path(None, None, None, path, 0, mask);
     });
 }
 

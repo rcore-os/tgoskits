@@ -9,7 +9,7 @@ use linux_raw_sys::general::{
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, add_file_like, get_file_like, inotify::Inotify, resolve_at},
+    file::{FileLike, InodeKey, add_file_like, get_file_like, inotify::Inotify, resolve_at},
     mm::vm_load_path_string,
 };
 
@@ -44,7 +44,7 @@ pub fn sys_inotify_add_watch(
     path: *const c_char,
     mask: u32,
 ) -> crate::StarryResult<isize> {
-    if mask & ALL_INOTIFY_BITS == 0 {
+    if (mask & !ALL_INOTIFY_BITS) != 0 || (mask & ALL_INOTIFY_BITS) == 0 {
         return Err(StarryError::InvalidInput);
     }
 
@@ -70,12 +70,15 @@ pub fn sys_inotify_add_watch(
     if mask & IN_ONLYDIR != 0 {
         loc.check_is_dir()?;
     }
+    let inode = InodeKey::for_location(&loc);
     let resolved_path = loc
         .absolute_path()
         .map(|path| path.to_string())
-        .map_err(|_| StarryError::InvalidInput)?;
+        .unwrap_or_default();
 
-    inotify.add_watch(resolved_path, mask).map(|wd| wd as isize)
+    inotify
+        .add_watch(inode, resolved_path, mask)
+        .map(|wd| wd as isize)
 }
 
 pub fn sys_inotify_rm_watch(fd: c_int, wd: c_int) -> StarryResult<isize> {
