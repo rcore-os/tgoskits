@@ -598,7 +598,7 @@ pub unsafe extern "C" fn drm_crtc_init_with_planes(
 // upstream: drm_crtc.c drmm_crtc_init_with_planes_cleanup()
 /// # Safety
 /// `ptr` must point to a `DrmCrtc` initialized via `__drmm_crtc_init_with_planes`.
-unsafe extern "C" fn drmm_crtc_init_with_planes_cleanup(_dev: *mut c_void, ptr: *mut c_void) {
+unsafe extern "C" fn drmm_crtc_init_with_planes_cleanup(_dev: *mut DrmDevice, ptr: *mut c_void) {
     // SAFETY: `ptr` was passed as `crtc as *mut c_void` during action registration, so casting back
     // to `*mut DrmCrtc` and invoking `drm_crtc_cleanup` is valid.
     unsafe { drm_crtc_cleanup(ptr as *mut DrmCrtc) }
@@ -625,8 +625,8 @@ unsafe fn __drmm_crtc_init_with_planes(
             return ret;
         }
 
-        let ret = drm_kapi::kernel_core::drmm_add_action_or_reset(
-            dev as *mut c_void,
+        let ret = crate::drm_managed_upstream::drmm_add_action_or_reset(
+            dev,
             drmm_crtc_init_with_planes_cleanup,
             crtc as *mut c_void,
         );
@@ -684,7 +684,7 @@ pub unsafe extern "C" fn __drmm_crtc_alloc_with_planes(
             return err_ptr::<c_void>(-EINVAL);
         }
 
-        let container = drm_kapi::memory::drmm_kzalloc_c(dev as *mut c_void, size, GFP_KERNEL);
+        let container = crate::drm_managed_upstream::drmm_kzalloc(dev, size);
         if container.is_null() {
             return err_ptr::<c_void>(-ENOMEM);
         }

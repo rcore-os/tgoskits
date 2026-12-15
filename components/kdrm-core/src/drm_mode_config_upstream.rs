@@ -46,7 +46,7 @@ use crate::{
     drm_framebuffer_types::DrmFramebuffer,
     drm_framebuffer_upstream::drm_framebuffer_free,
     drm_lease_upstream::drm_lease_held,
-    drm_managed_upstream::__drmm_add_action_or_reset,
+    drm_managed_upstream::drmm_add_action_or_reset,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, idr_destroy, idr_init_base, mutex_lock,
         mutex_unlock,
@@ -713,12 +713,7 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
 
         // CONFIG_LOCKDEP self-test block omitted; see the module comment.
 
-        __drmm_add_action_or_reset(
-            dev,
-            Some(drm_mode_config_init_release),
-            core::ptr::null_mut(),
-            c"drm_mode_config_init_release".as_ptr().cast(),
-        )
+        drmm_add_action_or_reset(dev, drm_mode_config_init_release, core::ptr::null_mut())
     }
 }
 

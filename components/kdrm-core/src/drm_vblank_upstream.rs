@@ -746,12 +746,11 @@ pub unsafe extern "C" fn vblank_disable_fn(t: *mut drm_kapi::types::TimerList) {
 /// # Safety
 ///
 /// `dev` must point to a live `DrmDevice` and `ptr` must point to a `DrmVblankCrtc` initialized by `drm_vblank_init`.
-unsafe extern "C" fn drm_vblank_init_release(dev: *mut c_void, ptr: *mut c_void) {
+unsafe extern "C" fn drm_vblank_init_release(dev: *mut DrmDevice, ptr: *mut c_void) {
     // SAFETY: `dev` and `vblank` are valid pointers registered during `drm_vblank_init`.
     // Any active hrtimer is cancelled, worker thread destroyed, and disable timer deleted synchronously.
     unsafe {
         let vblank = ptr as *mut DrmVblankCrtc;
-        let dev = dev as *mut DrmDevice;
 
         warn_on(
             (*vblank).enabled.load(Ordering::Acquire)
@@ -781,7 +780,7 @@ unsafe extern "C" fn drm_vblank_init_release(dev: *mut c_void, ptr: *mut c_void)
 /// concurrently with other vblank operations on `dev`.
 pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) -> i32 {
     // SAFETY: `dev` is valid. `vbl_lock` and `vblank_time_lock` are initialized. Memory for `num_crtcs`
-    // `DrmVblankCrtc` structs is allocated via `drmm_kzalloc_c` and initialized, release action registered,
+    // `DrmVblankCrtc` structs is allocated via `drmm_kzalloc` and initialized, release action registered,
     // and worker thread initialized.
     unsafe {
         spin_lock_init_ptr(core::ptr::addr_of_mut!((*dev).vbl_lock));
@@ -792,8 +791,7 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
             Some(b) => b,
             None => return -ENOMEM,
         };
-        (*dev).vblank = drm_kapi::memory::drmm_kzalloc_c(dev as *mut c_void, bytes, GFP_KERNEL)
-            as *mut DrmVblankCrtc;
+        (*dev).vblank = crate::drm_managed_upstream::drmm_kzalloc(dev, bytes) as *mut DrmVblankCrtc;
         if (*dev).vblank.is_null() {
             return -ENOMEM;
         }
@@ -814,8 +812,8 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
             spin_lock_init_ptr(core::ptr::addr_of_mut!((*vblank).seqlock.lock));
             (*vblank).seqlock.seqcount.sequence = 0;
 
-            let ret = drm_kapi::kernel_core::drmm_add_action_or_reset(
-                dev as *mut c_void,
+            let ret = crate::drm_managed_upstream::drmm_add_action_or_reset(
+                dev,
                 drm_vblank_init_release,
                 vblank as *mut c_void,
             );
@@ -1818,7 +1816,6 @@ unsafe fn drm_wait_vblank_supported(dev: *const DrmDevice) -> bool {
     unsafe { drm_dev_has_vblank(dev) }
 }
 
-/// Legacy WAIT_VBLANK ioctl: blocks until a sequence, or queues an event.
 /// A wakeup requests a fresh observation. A modeset completed before the
 /// waiter runs is not itself a reason to complete a future sequence.
 ///
@@ -1832,6 +1829,7 @@ unsafe fn vblank_wait_ready(vblank: *mut DrmVblankCrtc, target: u64) -> bool {
     }
 }
 
+/// Legacy WAIT_VBLANK ioctl: blocks until a sequence, or queues an event.
 // upstream: drm_vblank.c drm_wait_vblank_ioctl()
 #[unsafe(no_mangle)]
 /// # Safety

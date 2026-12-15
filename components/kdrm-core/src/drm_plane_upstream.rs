@@ -580,7 +580,7 @@ pub unsafe extern "C" fn drm_universal_plane_init(
 /// # Safety
 ///
 /// `ptr` must point to a `DrmPlane` managed by `drmm_universal_plane_alloc`.
-unsafe extern "C" fn drmm_universal_plane_alloc_release(_dev: *mut c_void, ptr: *mut c_void) {
+unsafe extern "C" fn drmm_universal_plane_alloc_release(_dev: *mut DrmDevice, ptr: *mut c_void) {
     // SAFETY: `ptr` points to the `DrmPlane` registered with drmm action.
     unsafe {
         let plane = ptr as *mut DrmPlane;
@@ -620,7 +620,7 @@ pub unsafe extern "C" fn __drmm_universal_plane_alloc(
             return drm_kapi::config::err_ptr::<c_void>(-EINVAL);
         }
 
-        let container = drm_kapi::memory::drmm_kzalloc_c(dev as *mut c_void, size, GFP_KERNEL);
+        let container = crate::drm_managed_upstream::drmm_kzalloc(dev, size);
         if container.is_null() {
             return drm_kapi::config::err_ptr::<c_void>(-ENOMEM);
         }
@@ -643,8 +643,8 @@ pub unsafe extern "C" fn __drmm_universal_plane_alloc(
             return drm_kapi::config::err_ptr::<c_void>(ret);
         }
 
-        let ret = drm_kapi::kernel_core::drmm_add_action_or_reset(
-            dev as *mut c_void,
+        let ret = crate::drm_managed_upstream::drmm_add_action_or_reset(
+            dev,
             drmm_universal_plane_alloc_release,
             plane as *mut c_void,
         );

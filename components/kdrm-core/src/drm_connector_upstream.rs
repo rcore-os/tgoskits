@@ -43,7 +43,7 @@ use crate::{
     drm_encoder_types::DrmEncoder,
     drm_encoder_upstream::{drm_encoder_mask, kasprintf_name_id},
     drm_file_types::DrmFile,
-    drm_managed_upstream::__drmm_add_action_or_reset,
+    drm_managed_upstream::drmm_add_action_or_reset,
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         __drm_mode_object_add, DRIVER_ATOMIC, DRIVER_MODESET, drm_core_check_feature,
@@ -653,12 +653,7 @@ pub unsafe extern "C" fn drmm_connector_init(
             return ret;
         }
 
-        let ret = __drmm_add_action_or_reset(
-            dev,
-            Some(drm_connector_cleanup_action),
-            connector.cast(),
-            c"drm_connector_cleanup_action".as_ptr().cast(),
-        );
+        let ret = drmm_add_action_or_reset(dev, drm_connector_cleanup_action, connector.cast());
         if ret != 0 {
             return ret;
         }

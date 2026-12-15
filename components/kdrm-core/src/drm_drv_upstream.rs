@@ -558,6 +558,9 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
     // SAFETY: `dev` was derived via `container_of` from its embedded `r#ref` field;
     // this callback is invoked only when the last reference is dropped.
     unsafe {
+        // Managed callbacks may access embedded modeset objects owned by
+        // the driver's private state. Drain them before releasing that state.
+        crate::drm_managed_upstream::drm_managed_release(dev);
         if let Some(driver) = (*dev).driver.as_ref()
             && let Some(release) = driver.release
         {
@@ -820,11 +823,10 @@ mod tests {
 
             let mut cleaned = 0u32;
             assert_eq!(
-                crate::drm_managed_upstream::__drmm_add_action_or_reset(
+                crate::drm_managed_upstream::drmm_add_action_or_reset(
                     dev,
-                    Some(record_cleanup),
-                    (&raw mut cleaned).cast(),
-                    c"test_cleanup".as_ptr(),
+                    record_cleanup,
+                    (&raw mut cleaned).cast()
                 ),
                 0
             );

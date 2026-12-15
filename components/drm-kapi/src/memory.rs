@@ -13,7 +13,6 @@
 
 use alloc::{
     alloc::{Layout, alloc, alloc_zeroed, dealloc},
-    collections::BTreeMap,
     vec::Vec,
 };
 use core::{
@@ -178,52 +177,6 @@ pub unsafe extern "C" fn memdup_user(src: *const c_void, len: usize) -> *mut c_v
         return crate::config::err_ptr(-crate::config::EFAULT);
     }
     copy
-}
-
-/// Linux `drmm_kzalloc()` bookkeeping: each allocation is owned by the DRM
-/// device it was requested for and is released by [`drmm_release_all`].
-static DRMM_ALLOCATIONS: Mutex<BTreeMap<usize, Vec<usize>>> = Mutex::new(BTreeMap::new());
-
-/// Linux `drmm_kzalloc(drm, size, flags)`. Returns NULL on failure. The
-/// allocation lives until the DRM device's managed resources are released.
-///
-/// # Safety
-///
-/// `drm` must be a live DRM device identity that outlives this allocation until [`drmm_release_all`].
-#[unsafe(export_name = "drmm_kzalloc")]
-pub unsafe extern "C" fn drmm_kzalloc_c(drm: *mut c_void, size: usize, flags: u32) -> *mut c_void {
-    if drm.is_null() {
-        return ptr::null_mut();
-    }
-    let object = kzalloc(size, flags);
-    if object.is_null() {
-        return object;
-    }
-    DRMM_ALLOCATIONS
-        .lock()
-        .entry(drm as usize)
-        .or_default()
-        .push(object as usize);
-    object
-}
-
-/// Release every `drmm_kzalloc()` allocation owned by `drm`, as Linux does
-/// when the DRM device's managed-resource list is finalized.
-///
-/// # Safety
-///
-/// `drm` must be the device passed to earlier `drmm_kzalloc_c` calls and no
-/// returned object may be used after this call.
-pub unsafe fn drmm_release_all(drm: *mut c_void) {
-    // drmm actions run before the managed allocations are freed, as in Linux's
-    // drm_managed_release().
-    // SAFETY: `drm` is a valid DRM device pointer per caller contract.
-    unsafe { crate::kernel_core::drmm_run_actions(drm) };
-    let owned = DRMM_ALLOCATIONS.lock().remove(&(drm as usize));
-    for object in owned.into_iter().flatten() {
-        // SAFETY: `object` was allocated via `kzalloc` in `drmm_kzalloc_c` and is freed exactly once here upon device finalization.
-        unsafe { kfree(object as *mut c_void) };
-    }
 }
 
 /// Registered `struct shrinker` objects. The hosting kernel has no reclaim pass that
@@ -1070,20 +1023,6 @@ mod tests {
 mod kernel_service_tests {
     use super::*;
     use crate::{config::ENOENT, gem_memory::NotifierBlock};
-
-    #[test]
-    fn drmm_allocations_are_zeroed_and_released_per_device() {
-        // SAFETY: Uses a dummy device pointer address to exercise drmm allocation tracking and release.
-        unsafe {
-            let drm = 0x5000_0000usize as *mut c_void;
-            let first = drmm_kzalloc_c(drm, 64, GFP_KERNEL).cast::<u8>();
-            assert!(!first.is_null());
-            assert!((0..64).all(|offset| *first.add(offset) == 0));
-            assert!(drmm_kzalloc_c(ptr::null_mut(), 8, GFP_KERNEL).is_null());
-            drmm_release_all(drm);
-            assert!(DRMM_ALLOCATIONS.lock().get(&(drm as usize)).is_none());
-        }
-    }
 
     #[test]
     fn oom_and_vmap_purge_chains_track_registration() {

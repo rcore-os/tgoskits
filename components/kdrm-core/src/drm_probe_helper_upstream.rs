@@ -1118,14 +1118,13 @@ pub unsafe extern "C" fn drmm_kms_helper_poll_init(dev: *mut DrmDevice) {
         return;
     }
     // SAFETY: `dev` is verified non-null and points to a live `DrmDevice` per caller preconditions.
-    // `__drmm_add_action_or_reset` registers `drm_kms_helper_poll_init_release` to clean up on device release.
+    // `drmm_add_action_or_reset` registers `drm_kms_helper_poll_init_release` to clean up on device release.
     unsafe {
         drm_kms_helper_poll_init(dev);
-        let ret = crate::drm_managed_upstream::__drmm_add_action_or_reset(
+        let ret = crate::drm_managed_upstream::drmm_add_action_or_reset(
             dev,
-            Some(drm_kms_helper_poll_init_release),
+            drm_kms_helper_poll_init_release,
             dev.cast(),
-            c"drm_kms_helper_poll_fini".as_ptr(),
         );
         if ret != 0 {
             drm_kapi::print::drm_log_at(

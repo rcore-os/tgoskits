@@ -39,7 +39,7 @@ use crate::{
     drm_encoder_types::{DrmEncoder, DrmEncoderFuncs},
     drm_file_types::DrmFile,
     drm_lease_upstream::{drm_lease_filter_crtcs, drm_lease_held},
-    drm_managed_upstream::{__drmm_add_action_or_reset, drmm_kmalloc},
+    drm_managed_upstream::{drmm_add_action_or_reset, drmm_kzalloc},
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         DRIVER_MODESET, drm_core_check_feature, drm_mode_object_add, drm_mode_object_find,
@@ -55,31 +55,6 @@ use crate::{
 static DRM_ENCODER_ENUM_NAMES: [&[u8]; 9] = [
     b"None", b"DAC", b"TMDS", b"LVDS", b"TV", b"Virtual", b"DSI", b"DP MST", b"DPI",
 ];
-
-/// `__drmm_add_action_or_reset()` through the `drmm_add_action_or_reset()`
-/// macro (drm_managed.h), which passes the action name as a string.
-///
-/// # Safety
-///
-/// - `dev` must point to an initialized, live `DrmDevice`.
-/// - `action` must be a safe release callback for `data` when `dev` is released.
-/// - `data` must remain valid until `action` is invoked by the DRM managed resource tracker,
-///   or if registration fails, `action` will be invoked immediately on `data`.
-unsafe fn drmm_add_action_or_reset(
-    dev: *mut DrmDevice,
-    action: unsafe extern "C" fn(*mut DrmDevice, *mut c_void),
-    data: *mut c_void,
-) -> i32 {
-    // SAFETY: `dev`, `action`, and `data` satisfy the function's safety contract; the name is a static C string literal.
-    unsafe {
-        __drmm_add_action_or_reset(
-            dev,
-            Some(action),
-            data,
-            c"drmm_encoder_alloc_release".as_ptr(),
-        )
-    }
-}
 
 /// `drm_encoder_find()` (drm_encoder.h): object lookup for an encoder id.
 // upstream: include/drm/drm_encoder.h drm_encoder_find()
@@ -411,7 +386,7 @@ pub unsafe extern "C" fn drm_encoder_cleanup(encoder: *mut DrmEncoder) {
 // upstream: drm_encoder.c drmm_encoder_alloc_release()
 /// # Safety
 ///
-/// `ptr` must point to a `DrmEncoder` embedded in a container allocated via `drmm_kmalloc` and
+/// `ptr` must point to a `DrmEncoder` embedded in a container allocated via `drmm_kzalloc` and
 /// initialized with managed encoder initialization.
 unsafe extern "C" fn drmm_encoder_alloc_release(_dev: *mut DrmDevice, ptr: *mut c_void) {
     // SAFETY: `ptr` points to the managed `DrmEncoder` whose `dev` field is validated non-null before
@@ -485,11 +460,11 @@ pub unsafe extern "C" fn __drmm_encoder_alloc(
     name: *const c_char,
 ) -> *mut c_void {
     // SAFETY:
-    // - `drmm_kmalloc` allocates `size` bytes zeroed and tracks them under `dev`.
+    // - `drmm_kzalloc` allocates `size` bytes zeroed and tracks them under `dev`.
     // - If allocation succeeds, `container.add(offset)` is in-bounds and aligned for `DrmEncoder` per caller contract.
     // - `__drmm_encoder_init` initializes the encoder and registers managed destruction.
     unsafe {
-        let container = drmm_kmalloc(dev, size, GFP_KERNEL | 0x100 /* __GFP_ZERO */);
+        let container = drmm_kzalloc(dev, size);
         if container.is_null() {
             return drm_kapi::config::err_ptr::<c_void>(-ENOMEM);
         }
