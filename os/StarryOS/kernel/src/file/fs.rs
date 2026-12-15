@@ -473,13 +473,26 @@ impl File {
             Ok(taken) => {
                 // One partial copy stops at the fault point and reports its
                 // prefix; only a fault before the first byte fails the read,
-                // because no count is observable then.
-                let copied = dst.write(&buf[..taken])?;
-                Ok(TtyChunk {
-                    taken,
-                    copied,
-                    canonical,
-                })
+                // because no count is observable then. Either way the bytes
+                // that never reached the user buffer go back to the tty
+                // queue: Linux's do_tty_read advances the read buffer only
+                // past the bytes copy_to_iter actually copied.
+                match dst.write(&buf[..taken]) {
+                    Ok(copied) => {
+                        if copied < taken {
+                            device.driver.push_back_tty_bytes(&buf[copied..taken]);
+                        }
+                        Ok(TtyChunk {
+                            taken,
+                            copied,
+                            canonical,
+                        })
+                    }
+                    Err(err) => {
+                        device.driver.push_back_tty_bytes(&buf[..taken]);
+                        Err(StarryError::from(err))
+                    }
+                }
             }
             Err(err) => Err(err),
         };

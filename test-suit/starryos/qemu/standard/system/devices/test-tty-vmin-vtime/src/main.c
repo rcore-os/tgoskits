@@ -1293,6 +1293,68 @@ int main(void)
         }
     }
 
+    // 18. A short copy must not consume tty input that never reached the
+    //     user buffer.  3000 bytes (below the 4096-byte line-discipline
+    //     buffer) are queued and the request crosses into a PROT_NONE page
+    //     after six writable bytes: the read returns 6, and a follow-up
+    //     read must recover the remaining 2994 bytes.  Linux's do_tty_read
+    //     advances the read buffer only past the bytes actually copied, so
+    //     popping the whole chunk before copying silently drops the
+    //     un-copied suffix.
+    drain();
+    {
+        enum { TOTAL = 3000, PREFIX = 6 };
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        char *sent = malloc(TOTAL);
+        char *back = malloc(TOTAL);
+        if (set_cc(8, 5) != 0) {
+            check("tty_short_copy_keeps_unconsumed_input", 0,
+                  "tcsetattr failed");
+        } else if (area == MAP_FAILED || sent == NULL || back == NULL) {
+            check("tty_short_copy_keeps_unconsumed_input", 0,
+                  "allocation failed");
+        } else if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+            check("tty_short_copy_keeps_unconsumed_input", 0,
+                  "mprotect failed");
+        } else {
+            for (int i = 0; i < TOTAL; i++)
+                sent[i] = (char)('A' + i % 26);
+            ssize_t wrote = 0;
+            while (wrote < TOTAL) {
+                ssize_t w = write(master_fd, sent + wrote, TOTAL - wrote);
+                if (w <= 0)
+                    break;
+                wrote += w;
+            }
+            // Let the pty reader queue the bytes before reading.
+            usleep(100 * 1000);
+            char *end = area + page - PREFIX;
+            ssize_t ret = timed_read(TOTAL, end, &elapsed, &interrupted);
+            ssize_t drained = 0;
+            for (int i = 0; i < 16 && drained < TOTAL - PREFIX; i++) {
+                ssize_t r = timed_read(TOTAL - PREFIX - drained,
+                                       back + drained, &elapsed, &interrupted);
+                if (r <= 0)
+                    break;
+                drained += r;
+            }
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "wrote=%zd ret=%zd drained=%zd", wrote, ret, drained);
+            check("tty_short_copy_keeps_unconsumed_input",
+                  wrote == TOTAL && ret == PREFIX && drained == TOTAL - PREFIX &&
+                      memcmp(end, sent, PREFIX) == 0 &&
+                      memcmp(back, sent + PREFIX, TOTAL - PREFIX) == 0,
+                  detail);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+        free(sent);
+        free(back);
+    }
+
     if (set_cc(1, 0) != 0)
         printf("test-tty-vmin-vtime: WARN could not restore termios\n");
 

@@ -592,6 +592,11 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         };
         Some((current, result))
     }
+
+    fn push_back_tty_bytes(&self, bytes: &[u8]) {
+        let mut ldisc = self.ldisc.lock();
+        ldisc.push_back_rx(bytes);
+    }
 }
 
 fn apply_termios_update<W: TtyWrite>(
