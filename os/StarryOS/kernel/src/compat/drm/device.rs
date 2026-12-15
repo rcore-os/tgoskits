@@ -3,7 +3,11 @@
 //! Registered DRM device and its lifetime-owned RDIF adapter state.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{cell::UnsafeCell, ffi::c_void, ptr};
+use core::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    ptr::{self, NonNull},
+};
 
 use ax_graphics::{
     DisplaySession,
@@ -246,13 +250,41 @@ static CONNECTOR_HELPER_FUNCS: DrmConnectorHelperFuncs = DrmConnectorHelperFuncs
     disable_hpd: None,
 };
 
+/// The allocation reference exists even if probing or registration fails.
+struct DeviceRef(NonNull<DrmDevice>);
+
+impl DeviceRef {
+    fn allocate(private: &Arc<DriverPrivate>) -> Result<Self, i32> {
+        let parent = ptr::from_ref(&private.prime).cast_mut().cast();
+        // SAFETY: The driver is static. The core retains the parent through
+        // the private reference transferred below until its release callback.
+        let drm = unsafe { drm_dev_alloc(&DRM_DRIVER.0, parent) };
+        let device = Self(NonNull::new(drm).ok_or(-drm_kapi::config::ENOMEM)?);
+        // SAFETY: Initialization is exclusive until the device is registered.
+        unsafe {
+            if private.cursor.is_none() {
+                (*drm).driver_features &= !DRIVER_CURSOR_HOTSPOT;
+            }
+            (*drm).dev_private = Arc::into_raw(private.clone()).cast_mut().cast();
+        }
+        Ok(device)
+    }
+}
+
+impl Drop for DeviceRef {
+    fn drop(&mut self) {
+        // SAFETY: This is the unique allocation reference from drm_dev_alloc.
+        unsafe { drm_dev_put(self.0.as_ptr()) };
+    }
+}
+
 /// Retained owner of the common DRM device registered for the active RDIF GPU.
 ///
 /// The DRM core keeps an additional owner reference in `dev_private`; this
 /// wrapper keeps the public device handle and RDIF adapter state alive for
 /// Starry file and mapping objects.
 pub struct DeviceOwner {
-    drm: *mut DrmDevice,
+    drm: DeviceRef,
     private: Arc<DriverPrivate>,
 }
 
@@ -267,17 +299,14 @@ unsafe impl Sync for DeviceOwner {}
 impl DeviceOwner {
     /// Raw core device pointer. It remains valid while this owner is retained.
     pub fn raw(&self) -> *mut DrmDevice {
-        self.drm
+        self.drm.0.as_ptr()
     }
 
     /// DRM minor selected by the core for the primary node.
     pub fn primary_minor_index(&self) -> Option<u32> {
-        if self.drm.is_null() {
-            return None;
-        }
         // SAFETY: `self.drm` is kept alive by this owner and core release is
         // prevented until this owner drops.
-        let minor = unsafe { (*self.drm).primary };
+        let minor = unsafe { (*self.raw()).primary };
         // SAFETY: A registered primary node, when present, points to a core-
         // owned DrmMinor that lives at least as long as the device reference.
         unsafe { minor.as_ref() }.map(|minor| minor.index as u32)
@@ -285,12 +314,9 @@ impl DeviceOwner {
 
     /// DRM minor selected by the core for the render node.
     pub fn render_minor_index(&self) -> Option<u32> {
-        if self.drm.is_null() {
-            return None;
-        }
         // SAFETY: `self.drm` is kept alive by this owner and core release is
         // prevented until this owner drops.
-        let minor = unsafe { (*self.drm).render };
+        let minor = unsafe { (*self.raw()).render };
         // SAFETY: A registered render node, when present, points to a core-
         // owned DrmMinor that lives at least as long as the device reference.
         unsafe { minor.as_ref() }.map(|minor| minor.index as u32)
@@ -299,16 +325,9 @@ impl DeviceOwner {
 
 impl Drop for DeviceOwner {
     fn drop(&mut self) {
-        if self.drm.is_null() {
-            return;
-        }
-        // SAFETY: `self.drm` is the registered reference owned by this
-        // wrapper. Unregister prevents new node opens before the final put.
-        unsafe {
-            drm_dev_unregister(self.drm);
-            drm_dev_put(self.drm);
-        }
-        self.drm = ptr::null_mut();
+        // SAFETY: Only a registered device is published. Unregister it
+        // before DeviceRef drops the allocation reference.
+        unsafe { drm_dev_unregister(self.raw()) };
     }
 }
 
@@ -353,57 +372,31 @@ pub(crate) fn init_device() -> Result<(), i32> {
         connector: UnsafeCell::new(unsafe { core::mem::zeroed() }),
     });
 
-    let parent = ptr::from_ref(&private.prime).cast_mut().cast();
-    // SAFETY: The static driver and the Arc-owned parent live through
-    // drm_dev_put, including the failure paths before registration.
-    let drm = unsafe { drm_dev_alloc(&DRM_DRIVER.0, parent) };
-    if drm.is_null() {
-        return Err(-drm_kapi::config::ENOMEM);
-    }
-    // Transfer a strong Arc to the core release callback. The local Arc is
-    // also retained by DeviceOwner after registration succeeds.
-    // SAFETY: `drm` is non-null from `drm_dev_alloc` above. `Arc::into_raw` creates a raw pointer transferring ownership of one strong reference to `dev_private`.
-    unsafe {
-        if private.cursor.is_none() {
-            (*drm).driver_features &= !DRIVER_CURSOR_HOTSPOT;
-        }
-        (*drm).dev_private = Arc::into_raw(private.clone()) as *mut DriverPrivate as *mut c_void;
-    }
-
-    // SAFETY: `drm` was returned by `drm_dev_alloc` and is non-null; `private` has stable addresses.
+    let device = DeviceRef::allocate(&private)?;
+    let drm = device.0.as_ptr();
+    // SAFETY: The device has not been published and both owners are live.
     let init_result = unsafe { init_drm_device(drm, &private) };
     if init_result != 0 {
-        // SAFETY: `drm` was allocated above and must be freed via `drm_dev_put` on initialization error.
-        unsafe { drm_dev_put(drm) };
         return Err(init_result);
     }
 
-    // Start the completion pump and install the only GPU completion notifier
-    // BEFORE registering the DRM node: on a platform whose GPU delivers no
-    // interrupt, a registered node without the pump parks fence waiters
-    // forever, so a spawn failure must fail this probe and roll the device
-    // back instead of publishing the node. The notifier is strictly
-    // wake/enqueue only; the work item inspects RDIF tokens after ax-graphics
-    // releases its lock, and no userspace can arm fences before
-    // registration.
-    if let Err(error) = fence::init() {
-        // SAFETY: `drm` was allocated above and must be freed via `drm_dev_put` on initialization error.
-        unsafe { drm_dev_put(drm) };
-        return Err(error);
-    }
+    // Interruptless devices depend on this pump. Start it before userspace
+    // can open the node and arm its first fence.
+    fence::init()?;
     ax_graphics::set_completion_notifier(fence::on_gpu_completion);
 
     // SAFETY: `drm` is fully initialized and ready to be registered with the system.
     let register_result = unsafe { drm_dev_register(drm, 0) };
     if register_result != 0 {
-        // SAFETY: `drm` was allocated above and must be freed via `drm_dev_put` on registration error.
-        unsafe { drm_dev_put(drm) };
         return Err(register_result);
     }
     // SAFETY: `drm` is registered and `init_drm_device` initialized the connector.
     unsafe { probe_initial_modes(drm, private.connector.get()) };
 
-    DEVICE.init_once(Arc::new(DeviceOwner { drm, private }));
+    DEVICE.init_once(Arc::new(DeviceOwner {
+        drm: device,
+        private,
+    }));
     Ok(())
 }
 
