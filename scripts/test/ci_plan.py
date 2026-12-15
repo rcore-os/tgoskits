@@ -861,6 +861,17 @@ def _allows_self_hosted(check: dict[str, Any], context: PlanContext) -> bool:
     )
 
 
+def _matches_impact_os_fallback(check: dict[str, Any], selection: str) -> bool:
+    """Match an OS-wide input fallback to a check with impact targets only."""
+    os_name, separator, remainder = selection.partition(":")
+    if not separator or remainder != "all":
+        return False
+    return any(
+        target.partition(":")[0] == os_name
+        for target in check.get("impact_targets", ())
+    )
+
+
 def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     impact = context.impact
     if not context.uses_change_verification or impact is None or impact.full:
@@ -881,6 +892,11 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     if input_matches:
         return True
     if impact.input_selections:
+        if any(
+            _matches_impact_os_fallback(check, selection)
+            for selection in impact.input_selections
+        ):
+            return True
         return bool(impact_packages.intersection(impact.affected_packages))
 
     return bool(

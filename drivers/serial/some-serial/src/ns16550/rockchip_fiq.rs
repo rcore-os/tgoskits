@@ -447,7 +447,7 @@ impl RockchipFiqPort {
         unsafe { (self.reg_addr(reg) as *mut u32).write_volatile(value) }
     }
 
-    fn init_debug_port(&self, baudrate: u32) {
+    fn init_debug_port(&self, baudrate: u32, interrupt_enable: u8) {
         if self.read_reg(UART_LSR) & UART_LSR_DR != 0 {
             let _ = self.read_reg(UART_RBR);
         }
@@ -466,7 +466,7 @@ impl RockchipFiqPort {
         self.write_reg(UART_DLL, dll);
         self.write_reg(UART_DLH, 0);
         self.write_reg(UART_LCR, UART_LCR_WLEN8);
-        self.write_reg(UART_IER, UART_IER_RDI);
+        self.write_reg(UART_IER, interrupt_enable);
         self.write_reg(UART_FCR, 0x01);
         self.write_reg(UART_MCR, 0);
     }
@@ -495,13 +495,18 @@ impl Kind for RockchipFiqPort {
         if !matches!(baudrate, 115_200 | 1_500_000) {
             return Err(ConfigError::InvalidBaudrate);
         }
-        self.init_debug_port(baudrate);
+        super::select_data_registers(self);
+        let interrupt_enable = self.read_reg(UART_IER);
+        self.init_debug_port(baudrate, interrupt_enable);
         Ok(())
     }
 
     fn baudrate(&self, _clock_freq: u32) -> u32 {
         let lcr = self.read_reg(UART_LCR);
         self.write_reg(UART_LCR, lcr | UART_LCR_DLAB);
+        if self.read_reg(UART_LCR) & UART_LCR_DLAB == 0 {
+            return 0;
+        }
         let dll = self.read_reg(UART_DLL);
         let dlh = self.read_reg(UART_DLH);
         self.write_reg(UART_LCR, lcr);
@@ -533,10 +538,18 @@ pub struct RockchipFiqSerial {
 }
 
 impl RockchipFiqSerial {
+    /// Creates an initialized FIQ UART for an exclusive hardware owner.
     pub fn new(base: NonNull<u8>, config: RockchipFiqConfig) -> Self {
+        let uart = Self::new_raw(base, config);
+        uart.serial
+            .base
+            .init_debug_port(uart.config.baudrate, UART_IER_RDI);
+        uart
+    }
+
+    /// Creates a FIQ runtime candidate without accessing UART registers.
+    pub fn new_raw(base: NonNull<u8>, config: RockchipFiqConfig) -> Self {
         let config = config.normalised();
-        let port = RockchipFiqPort::new(base.as_ptr() as usize);
-        port.init_debug_port(config.baudrate);
         let serial = Ns16550::new_rockchip_fiq(base, config.clock_hz);
         Self {
             serial,
@@ -563,8 +576,23 @@ impl RockchipFiqSerial {
 }
 
 impl UartPort for RockchipFiqSerial {
+    fn adopt_firmware_console(&mut self) -> Result<(), ConfigError> {
+        self.serial.adopt_firmware_console()?;
+        // Clear a firmware-latched busy-detect interrupt before IRQ delivery.
+        // Reading USR preserves the inherited line settings and FIFO contents.
+        let _ = self.serial.base.read_u32(UART_USR);
+        Ok(())
+    }
+
+    fn read_baudrate(&mut self) -> Result<Option<core::num::NonZeroU32>, ConfigError> {
+        self.serial.read_baudrate()
+    }
+
     fn startup(&mut self, config: &Config) -> Result<(), ConfigError> {
-        self.serial.startup(config)
+        let config = config
+            .clone()
+            .baudrate(config.baudrate.unwrap_or(self.config.baudrate));
+        self.serial.startup(&config)
     }
 
     fn shutdown(&mut self) {
@@ -621,8 +649,7 @@ impl SplitUart for RockchipFiqSerial {
         }
     }
 
-    fn split(mut self) -> SerialParts<Self::Control, Self::Irq, Self::EmergencyTx> {
-        self.serial.refresh_tx_load_size();
+    fn split(self) -> SerialParts<Self::Control, Self::Irq, Self::EmergencyTx> {
         let irq = Ns16550Irq {
             base: self.serial.base,
             saved_lsr: LineStatusFlags::empty(),
@@ -677,7 +704,30 @@ fn normalise_baudrate(baudrate: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::UnsafeCell;
+
     use super::*;
+
+    #[test]
+    fn fiq_runtime_candidate_defers_initialization_until_startup() {
+        let registers = UnsafeCell::new([0u32; UART_SRR as usize + 1]);
+        let base = NonNull::new(registers.get().cast()).unwrap();
+        let uart = RockchipFiqSerial::new_raw(base, RockchipFiqConfig::default());
+        let info = uart.runtime_info();
+        let mut parts = uart.split();
+
+        // SAFETY: the register window is live, aligned and accessed only by this thread.
+        assert_eq!(unsafe { *registers.get() }, [0; UART_SRR as usize + 1]);
+        assert_eq!(info.initial_baudrate, ROCKCHIP_FIQ_DEFAULT_BAUDRATE);
+
+        parts.control.startup(&Config::new()).unwrap();
+
+        // SAFETY: the register window remains live and exclusive to this thread.
+        let registers = unsafe { *registers.get() };
+        assert_eq!(registers[UART_SRR as usize], 0x07);
+        assert_eq!(registers[UART_LCR as usize], u32::from(UART_LCR_WLEN8));
+        assert_eq!(registers[UART_IER as usize], 0);
+    }
 
     fn feed(debugger: &mut FiqDebugger, bytes: &[u8]) -> heapless::Vec<FiqDebuggerEvent, 64> {
         let mut out = heapless::Vec::new();

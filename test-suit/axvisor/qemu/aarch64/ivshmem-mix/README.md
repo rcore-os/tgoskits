@@ -2,8 +2,7 @@
 
 本用例在一次 AxVisor 宿主启动中运行四个异构客户机，验证每个客户机都能通过同一
 ivshmem link 向另外三个 peer 发布 DATA、接收 DATA、返回 ACK 并收到 ACK。用例不在
-客户机之间建立中心转发节点，也不把 ArceOS、StarryOS、Zephyr 或 Linux 互相当作启动
-依赖；四端必须在同一轮 QEMU 运行内完成消息交换。
+客户机之间建立中心转发节点，四端在同一轮 QEMU 运行内完成消息交换。
 
 ## 1. 用例组成
 
@@ -28,8 +27,9 @@ ivshmem link 向另外三个 peer 发布 DATA、接收 DATA、返回 ACK 并收�
 lanes 并选择 Write-Back。每个 owner output 为 `0x18000`，按三个远端 lane
 划分后，每个 lane 为 `0x8000` 字节。
 
-ArceOS 在交换数据前丢弃一个尚未握手的会话，再在同一设备上重新打开该通道。
-随后的 DATA 和 ACK 交换也验证了该通道可重新使用。
+ArceOS peer 0 在交换数据前丢弃一个尚未握手的会话，再在同一设备上重新打开该通道。
+VM 2 在 `IVSHMEM_PAIRWISE_START peer=0 peers=4 handles=3` 标记出现后才启动，避免
+Zephyr 订阅被 peer 0 丢弃的临时通道。随后的 DATA 和 ACK 交换也验证了该通道可重新使用。
 
 ### 1.2 成功判定
 
@@ -190,9 +190,11 @@ Zephyr 编译期设备树。
 
 ### 4.2 运行期检查
 
-测试启动后逐个接入四个客户机 console。VM 1 至 VM 3 在完整 PASS 行出现后等待一次
-READY，再发送 `Ctrl-X h` 返回 AxVisor prompt；VM 4 作为最后一台检查对象，只需要
-完整的 PASS 行。
+宿主先启动 VM 1、VM 3 和 VM 4，并只准备 VM 2。测试先接入 VM 1 console，确认
+`IVSHMEM_PAIRWISE_START peer=0 peers=4 handles=3` 标记后发送 `Ctrl-X h` 返回 AxVisor
+prompt，再执行 `vm start 2` 并确认 `✓ VM[2] started successfully`。之后按下列顺序
+逐个接入客户机 console。VM 1 至 VM 3 在完整 PASS 行出现后等待一次 READY，再发送
+`Ctrl-X h`。VM 4 作为最后一台检查对象，只需要完整的 PASS 行。
 
 | VM | 精确成功条件 | 后续动作 |
 | ---: | --- | --- |
