@@ -24,6 +24,9 @@
 #ifndef IN_MASK_CREATE
 #define IN_MASK_CREATE 0x10000000U
 #endif
+#ifndef IN_EXCL_UNLINK
+#define IN_EXCL_UNLINK 0x04000000U
+#endif
 
 static char temporary[] = "/tmp/bugfix-inotify-add-watch-flags-XXXXXX";
 static char file_path[256];
@@ -32,8 +35,18 @@ static char link_path[256];
 static char hardlink_a_path[256];
 static char hardlink_b_path[256];
 static char unlinked_path[256];
+static char excl_dir_path[256];
+static char excl_sub_path[256];
+static char excl_sub2_path[256];
+static char excl_sub3_path[256];
+static char excl_hl1_path[256];
+static char excl_hl2_path[256];
 static int monitor_fd = -1;
 static int ordinary_fd = -1;
+static int excl_plain_fd = -1;
+static int excl_watch_fd = -1;
+static int excl_file_fd = -1;
+static int excl_open_fd = -1;
 static int temporary_created;
 
 static void fail(const char *operation)
@@ -61,8 +74,23 @@ static void cleanup(void)
     if (ordinary_fd >= 0 && close(ordinary_fd) < 0) {
         failed = 1;
     }
-    const char *paths[] = {link_path, file_path, hardlink_a_path, hardlink_b_path,
-                           unlinked_path};
+    if (excl_plain_fd >= 0 && close(excl_plain_fd) < 0) {
+        failed = 1;
+    }
+    if (excl_watch_fd >= 0 && close(excl_watch_fd) < 0) {
+        failed = 1;
+    }
+    if (excl_file_fd >= 0 && close(excl_file_fd) < 0) {
+        failed = 1;
+    }
+    if (excl_open_fd >= 0 && close(excl_open_fd) < 0) {
+        failed = 1;
+    }
+    const char *paths[] = {
+        link_path,        file_path,       hardlink_a_path, hardlink_b_path,
+        unlinked_path,    excl_sub_path,   excl_sub2_path,  excl_sub3_path,
+        excl_hl1_path,    excl_hl2_path,
+    };
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
         if (paths[i][0] && unlink(paths[i]) < 0 && errno != ENOENT) {
             perror("cleanup unlink");
@@ -71,6 +99,10 @@ static void cleanup(void)
     }
     if (dir_path[0] && rmdir(dir_path) < 0 && errno != ENOENT) {
         perror("cleanup directory");
+        failed = 1;
+    }
+    if (excl_dir_path[0] && rmdir(excl_dir_path) < 0 && errno != ENOENT) {
+        perror("cleanup exclusive directory");
         failed = 1;
     }
     if (temporary_created && rmdir(temporary) < 0) {
@@ -88,6 +120,15 @@ static void make_path(char *buffer, size_t size, const char *name)
     require(length >= 0 && (size_t)length < size, "temporary path fits");
 }
 
+static int new_inotify_fd(void)
+{
+    int fd = (int)syscall(SYS_inotify_init1, IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) {
+        fail("inotify_init1");
+    }
+    return fd;
+}
+
 static void new_monitor(void)
 {
     if (monitor_fd >= 0) {
@@ -97,19 +138,21 @@ static void new_monitor(void)
             fail("close previous inotify instance");
         }
     }
-    monitor_fd = (int)syscall(SYS_inotify_init1, IN_NONBLOCK | IN_CLOEXEC);
-    if (monitor_fd < 0) {
-        fail("inotify_init1");
-    }
+    monitor_fd = new_inotify_fd();
 }
 
-static int add_watch(const char *path, uint32_t mask)
+static int add_watch_fd(int fd, const char *path, uint32_t mask)
 {
-    int wd = (int)syscall(SYS_inotify_add_watch, monitor_fd, path, mask);
+    int wd = (int)syscall(SYS_inotify_add_watch, fd, path, mask);
     if (wd < 0) {
         fail("inotify_add_watch");
     }
     return wd;
+}
+
+static int add_watch(const char *path, uint32_t mask)
+{
+    return add_watch_fd(monitor_fd, path, mask);
 }
 
 static void expect_error(int fd, const char *path, uint32_t mask,
@@ -178,8 +221,9 @@ struct expected_event {
     const char *name;
 };
 
-static void expect_event_set(const struct expected_event *expected,
-                             size_t expected_count, const char *operation)
+static void expect_fd_event_set(int fd,
+                                const struct expected_event *expected,
+                                size_t expected_count, const char *operation)
 {
     char buffer[4096];
     unsigned char matched[16];
@@ -189,7 +233,7 @@ static void expect_event_set(const struct expected_event *expected,
     size_t observed_count = 0;
 
     for (;;) {
-        ssize_t count = read(monitor_fd, buffer, sizeof(buffer));
+        ssize_t count = read(fd, buffer, sizeof(buffer));
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -245,6 +289,17 @@ static void expect_event_set(const struct expected_event *expected,
         }
     }
     require(observed_count == expected_count, operation);
+}
+
+static void expect_event_set(const struct expected_event *expected,
+                             size_t expected_count, const char *operation)
+{
+    expect_fd_event_set(monitor_fd, expected, expected_count, operation);
+}
+
+static void expect_no_events(int fd, const char *operation)
+{
+    expect_fd_event_set(fd, NULL, 0, operation);
 }
 
 static void write_and_close_path(const char *path, int flags,
@@ -508,6 +563,145 @@ static void test_unlinked_open_file_write(void)
     }
 }
 
+static int open_excl_entry(const char *path, const char *operation)
+{
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        fail(operation);
+    }
+    return fd;
+}
+
+static void write_and_close_open_fd(int *fd, const char *operation)
+{
+    ssize_t count;
+    do {
+        count = write(*fd, "x", 1);
+    } while (count < 0 && errno == EINTR);
+    int saved_errno = errno;
+    int result = close(*fd);
+    *fd = -1;
+    if (count != 1) {
+        errno = count < 0 ? saved_errno : EIO;
+        fail(operation);
+    }
+    if (result < 0) {
+        fail(operation);
+    }
+}
+
+static void test_excl_unlink(void)
+{
+    if (mkdir(excl_dir_path, 0700) < 0) {
+        fail("create exclusive directory");
+    }
+
+    excl_plain_fd = new_inotify_fd();
+    excl_watch_fd = new_inotify_fd();
+    int wd_plain = add_watch_fd(excl_plain_fd, excl_dir_path,
+                                IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE);
+    int wd_excl = add_watch_fd(
+        excl_watch_fd, excl_dir_path,
+        IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | IN_EXCL_UNLINK);
+
+    excl_open_fd = open_excl_entry(excl_sub_path, "create sub");
+    if (unlink(excl_sub_path) < 0) {
+        fail("unlink sub");
+    }
+    const struct expected_event sub_delete_plain[] = {
+        { .wd = wd_plain, .mask = IN_DELETE, .name = "sub" },
+    };
+    const struct expected_event sub_delete_excl[] = {
+        { .wd = wd_excl, .mask = IN_DELETE, .name = "sub" },
+    };
+    expect_fd_event_set(excl_plain_fd, sub_delete_plain, 1,
+                        "plain watch receives delete for unlinked sub");
+    expect_fd_event_set(excl_watch_fd, sub_delete_excl, 1,
+                        "excl watch receives delete for unlinked sub");
+
+    write_and_close_open_fd(&excl_open_fd, "write and close unlinked sub");
+    const struct expected_event sub_write_plain[] = {
+        { .wd = wd_plain, .mask = IN_MODIFY, .name = "sub" },
+        { .wd = wd_plain, .mask = IN_CLOSE_WRITE, .name = "sub" },
+    };
+    expect_fd_event_set(excl_plain_fd, sub_write_plain, 2,
+                        "plain watch receives unlinked write events");
+    expect_no_events(excl_watch_fd,
+                     "excl watch suppresses unlinked write events");
+
+    int replaced_wd = add_watch_fd(excl_watch_fd, excl_dir_path,
+                                   IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE);
+    require(replaced_wd == wd_excl, "mask replacement preserves wd");
+
+    excl_open_fd = open_excl_entry(excl_sub2_path, "create sub2");
+    if (unlink(excl_sub2_path) < 0) {
+        fail("unlink sub2");
+    }
+    const struct expected_event sub2_delete[] = {
+        { .wd = wd_excl, .mask = IN_DELETE, .name = "sub2" },
+    };
+    expect_fd_event_set(excl_watch_fd, sub2_delete, 1,
+                        "replaced watch receives unlink delete");
+    write_and_close_open_fd(&excl_open_fd, "write and close unlinked sub2");
+    const struct expected_event sub2_write[] = {
+        { .wd = wd_excl, .mask = IN_MODIFY, .name = "sub2" },
+        { .wd = wd_excl, .mask = IN_CLOSE_WRITE, .name = "sub2" },
+    };
+    expect_fd_event_set(excl_watch_fd, sub2_write, 2,
+                        "replacement clears IN_EXCL_UNLINK");
+
+    int added_wd = add_watch_fd(excl_watch_fd, excl_dir_path,
+                                IN_MASK_ADD | IN_EXCL_UNLINK);
+    require(added_wd == wd_excl, "IN_MASK_ADD preserves wd");
+
+    excl_open_fd = open_excl_entry(excl_sub3_path, "create sub3");
+    if (unlink(excl_sub3_path) < 0) {
+        fail("unlink sub3");
+    }
+    const struct expected_event sub3_delete[] = {
+        { .wd = wd_excl, .mask = IN_DELETE, .name = "sub3" },
+    };
+    expect_fd_event_set(excl_watch_fd, sub3_delete, 1,
+                        "IN_MASK_ADD preserves event bits");
+    write_and_close_open_fd(&excl_open_fd, "write and close unlinked sub3");
+    expect_no_events(excl_watch_fd, "IN_MASK_ADD enables IN_EXCL_UNLINK");
+
+    excl_open_fd = open_excl_entry(excl_hl1_path, "create hl1");
+    if (link(excl_hl1_path, excl_hl2_path) < 0) {
+        fail("create hl2");
+    }
+    excl_file_fd = new_inotify_fd();
+    int wd_file = add_watch_fd(excl_file_fd, excl_hl1_path,
+                               IN_MODIFY | IN_CLOSE_WRITE | IN_EXCL_UNLINK);
+
+    if (unlink(excl_hl1_path) < 0) {
+        fail("unlink hl1");
+    }
+    const struct expected_event hl1_delete[] = {
+        { .wd = wd_excl, .mask = IN_DELETE, .name = "hl1" },
+    };
+    expect_fd_event_set(excl_watch_fd, hl1_delete, 1,
+                        "directory watch receives hl1 delete");
+
+    write_and_close_open_fd(&excl_open_fd, "write and close unlinked hl1");
+    expect_no_events(excl_watch_fd,
+                     "directory watch suppresses unlinked hl1 write");
+    expect_no_events(excl_file_fd,
+                     "direct watch suppresses unlinked hl1 write");
+
+    excl_open_fd = open(excl_hl2_path, O_WRONLY | O_CLOEXEC);
+    if (excl_open_fd < 0) {
+        fail("open hl2");
+    }
+    write_and_close_open_fd(&excl_open_fd, "write and close hl2");
+    const struct expected_event hl2_write[] = {
+        { .wd = wd_file, .mask = IN_MODIFY, .name = "" },
+        { .wd = wd_file, .mask = IN_CLOSE_WRITE, .name = "" },
+    };
+    expect_fd_event_set(excl_file_fd, hl2_write, 2,
+                        "direct watch receives surviving hard link events");
+}
+
 int main(void)
 {
     if (atexit(cleanup) != 0) {
@@ -523,6 +717,12 @@ int main(void)
     make_path(hardlink_a_path, sizeof(hardlink_a_path), "hardlink_a");
     make_path(hardlink_b_path, sizeof(hardlink_b_path), "hardlink_b");
     make_path(unlinked_path, sizeof(unlinked_path), "unlinked");
+    make_path(excl_dir_path, sizeof(excl_dir_path), "excl_dir");
+    make_path(excl_sub_path, sizeof(excl_sub_path), "excl_dir/sub");
+    make_path(excl_sub2_path, sizeof(excl_sub2_path), "excl_dir/sub2");
+    make_path(excl_sub3_path, sizeof(excl_sub3_path), "excl_dir/sub3");
+    make_path(excl_hl1_path, sizeof(excl_hl1_path), "excl_dir/hl1");
+    make_path(excl_hl2_path, sizeof(excl_hl2_path), "excl_dir/hl2");
     ordinary_fd = open(file_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     if (ordinary_fd < 0) {
         fail("create regular file");
@@ -538,6 +738,7 @@ int main(void)
     test_hardlink_lifecycle();
     test_memfd_no_panic();
     test_unlinked_open_file_write();
+    test_excl_unlink();
     puts("PASS: inotify_add_watch flags, error ordering and event semantics");
     return EXIT_SUCCESS;
 }

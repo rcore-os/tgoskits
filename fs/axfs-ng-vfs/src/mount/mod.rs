@@ -920,6 +920,10 @@ impl Location {
         self.mountpoint.is_readonly() || self.mountpoint.is_filesystem_readonly()
     }
 
+    pub fn is_unlinked(&self) -> bool {
+        self.entry.is_unlinked()
+    }
+
     pub fn entry(&self) -> &DirEntry {
         &self.entry
     }

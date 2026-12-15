@@ -16,8 +16,8 @@ use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
-        IN_ALL_EVENTS, IN_ATTRIB, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED,
-        IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
+        IN_ALL_EVENTS, IN_ATTRIB, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF,
+        IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
     },
     ioctl::FIONREAD,
 };
@@ -41,6 +41,17 @@ struct Watch {
     inode: InodeKey,
     path: String,
     mask: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PathEvent<'a> {
+    target_inode: Option<InodeKey>,
+    parent_inode: Option<InodeKey>,
+    name: Option<&'a str>,
+    path: &'a str,
+    exact_mask: u32,
+    parent_mask: u32,
+    unlinked: bool,
 }
 
 #[derive(Default)]
@@ -78,7 +89,7 @@ impl Inotify {
             return Err(StarryError::InvalidInput);
         }
 
-        let stored_mask = mask & (IN_ALL_EVENTS | IN_ONESHOT);
+        let stored_mask = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
         let mut state = self.state.lock();
         if let Some((wd, watch)) = state
             .watches
@@ -122,21 +133,25 @@ impl Inotify {
         Ok(())
     }
 
-    fn notify_path(
-        &self,
-        target_inode: Option<InodeKey>,
-        parent_inode: Option<InodeKey>,
-        name: Option<&str>,
-        path: &str,
-        exact_mask: u32,
-        parent_mask: u32,
-    ) {
+    fn notify_path(&self, event: &PathEvent<'_>) {
+        let PathEvent {
+            target_inode,
+            parent_inode,
+            name,
+            path,
+            exact_mask,
+            parent_mask,
+            unlinked,
+        } = *event;
         let mut state = self.state.lock();
         let parent = parent_and_name(path);
         let events = state
             .watches
             .iter()
             .filter_map(|(wd, watch)| {
+                if unlinked && watch.mask & IN_EXCL_UNLINK != 0 {
+                    return None;
+                }
                 let oneshot = watch.mask & IN_ONESHOT != 0;
                 let target_match = exact_mask != 0
                     && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0
@@ -449,21 +464,29 @@ fn notify_path_instances(path: &str, notify: impl Fn(&Inotify, &str)) {
     notify_instances(|inotify| notify(inotify, path));
 }
 
+fn is_unlinked_location(loc: &Location) -> bool {
+    loc.is_unlinked()
+        || (loc.parent().is_some()
+            && loc.metadata().is_ok_and(|meta| meta.nlink == 0))
+}
+
 pub fn notify_modify_location(loc: &Location) {
     let instances = live_instances();
     if instances.is_empty() {
         return;
     }
     let (inode, parent_inode, name, path) = location_info(loc);
+    let unlinked = is_unlinked_location(loc);
     for inotify in instances {
-        inotify.notify_path(
-            Some(inode),
+        inotify.notify_path(&PathEvent {
+            target_inode: Some(inode),
             parent_inode,
-            name.as_deref(),
-            &path,
-            IN_MODIFY,
-            IN_MODIFY,
-        );
+            name: name.as_deref(),
+            path: &path,
+            exact_mask: IN_MODIFY,
+            parent_mask: IN_MODIFY,
+            unlinked,
+        });
     }
 }
 
@@ -473,15 +496,17 @@ pub fn notify_close_write_location(loc: &Location) {
         return;
     }
     let (inode, parent_inode, name, path) = location_info(loc);
+    let unlinked = is_unlinked_location(loc);
     for inotify in instances {
-        inotify.notify_path(
-            Some(inode),
+        inotify.notify_path(&PathEvent {
+            target_inode: Some(inode),
             parent_inode,
-            name.as_deref(),
-            &path,
-            IN_CLOSE_WRITE,
-            IN_CLOSE_WRITE,
-        );
+            name: name.as_deref(),
+            path: &path,
+            exact_mask: IN_CLOSE_WRITE,
+            parent_mask: IN_CLOSE_WRITE,
+            unlinked,
+        });
     }
 }
 
@@ -493,14 +518,15 @@ pub fn notify_create_location(loc: &Location, is_dir: bool) {
     let (inode, parent_inode, name, path) = location_info(loc);
     let parent_mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
     for inotify in instances {
-        inotify.notify_path(
-            Some(inode),
+        inotify.notify_path(&PathEvent {
+            target_inode: Some(inode),
             parent_inode,
-            name.as_deref(),
-            &path,
-            0,
+            name: name.as_deref(),
+            path: &path,
+            exact_mask: 0,
             parent_mask,
-        );
+            unlinked: false,
+        });
     }
 }
 
@@ -527,7 +553,15 @@ pub fn notify_delete_location(
 pub fn notify_create_path(path: &str, is_dir: bool) {
     let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
     notify_path_instances(path, |inotify, path| {
-        inotify.notify_path(None, None, None, path, 0, mask);
+        inotify.notify_path(&PathEvent {
+            target_inode: None,
+            parent_inode: None,
+            name: None,
+            path,
+            exact_mask: 0,
+            parent_mask: mask,
+            unlinked: false,
+        });
     });
 }
 
