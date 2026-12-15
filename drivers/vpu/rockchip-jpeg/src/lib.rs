@@ -456,18 +456,19 @@ mod tests {
         );
     }
 
+    const TEST_ADDRS: DecodeAddrs = DecodeAddrs {
+        table_phys: 0x1000_0000,
+        stream_phys: 0x2000_0000,
+        output_phys: 0x3000_0000,
+    };
+
     #[test]
     fn decode_patches_addresses_and_starts_last() {
         let fake = FakeMmio::new(std::vec![INT_IRQ | INT_RDY_STA]);
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
-        let addrs = DecodeAddrs {
-            table_phys: 0x1000_0000,
-            stream_phys: 0x2000_0000,
-            output_phys: 0x3000_0000,
-        };
         let st = core
-            .decode(&fixture_420(), addrs, &mut clock, 1000)
+            .decode(&fixture_420(), TEST_ADDRS, &mut clock, 1000)
             .unwrap();
         assert!(st.is_success());
         // Address registers patched (stream gets the 16-byte-floored offset of 44 -> 32).
@@ -523,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn run_raw_distinguishes_unconfirmed_reset_after_timeout() {
+    fn decoder_reports_unconfirmed_reset_after_timeout() {
         // After a timeout the recovery path pulses a soft-reset, so the final
         // SWREG1 write is the soft-reset bit.
         let fake = FakeMmio::new(std::vec![0]);
@@ -535,6 +536,12 @@ mod tests {
             Err(JpuError::ResetTimeout)
         );
         assert_eq!(core.mmio.reg(REG_INT), INT_SOFTRESET);
+
+        let mut core = JpuCore::new(FakeMmio::new(std::vec![0]));
+        assert_eq!(
+            core.decode(&fixture_420(), TEST_ADDRS, &mut clock, 5),
+            Err(JpuError::ResetTimeout)
+        );
     }
 
     #[test]
