@@ -737,6 +737,12 @@ mod tests {
             .unwrap();
         assert!(parent.ptr_eq(&target));
         assert_eq!(name, "new");
+
+        target.unlink("file", false).unwrap();
+        assert!(fs.resolve_with_options("file-link", flags, &mut magic).unwrap().ptr_eq(&file));
+        for path in ["file-link/", "file-link/child"] {
+            assert_eq!(fs.resolve_with_options(path, flags, &mut magic).unwrap_err(), VfsError::NotADirectory);
+        }
     }
 
     #[test]
