@@ -7,7 +7,7 @@
 //! `task_runtime`; hardware, memory mapping, and other kernel policy stay
 //! outside this component.
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     ffi::{c_char, c_int, c_void},
     ptr,
@@ -109,6 +109,8 @@ pub struct FileOps {
         private_data: *mut c_void,
         flags: c_int,
     ) -> *mut File,
+    /// Resolve an eventfd once, retaining the object across descriptor reuse.
+    pub eventfd: fn(c_int) -> Result<Arc<dyn EventSignal>, c_int>,
     pub reserve: fn(c_int) -> Result<Box<dyn ReservedFd>, c_int>,
     /// Linux `fget()`: a new reference to the anonymous file behind `fd`,
     /// or null when `fd` is not open or is not backed by such a file. The
@@ -116,20 +118,14 @@ pub struct FileOps {
     pub fget: unsafe extern "C" fn(fd: c_int) -> *mut File,
 }
 
-/// Eventfd context operations used for DRM syncobj notifications.
-#[repr(C)]
-pub struct EventfdOps {
-    /// Linux `eventfd_ctx_fdget()`: referenced context or `err_ptr(-errno)`.
-    pub ctx_fdget: unsafe extern "C" fn(fd: c_int) -> *mut c_void,
-    /// Linux eventfd signal operation. `count` is added to the counter.
-    pub signal: unsafe extern "C" fn(ctx: *mut c_void, count: u64) -> c_int,
-    /// Drop the reference returned by `ctx_fdget()`.
-    pub ctx_put: unsafe extern "C" fn(ctx: *mut c_void),
+/// A retained eventfd target for one-shot syncobj notifications.
+pub trait EventSignal: Send + Sync {
+    /// Increment the counter once and wake its readers.
+    fn signal(&self);
 }
 
 pub static TASK: ProviderSlot<TaskOps> = ProviderSlot::new();
 pub static FILES: ProviderSlot<FileOps> = ProviderSlot::new();
-pub static EVENTFD: ProviderSlot<EventfdOps> = ProviderSlot::new();
 
 // ---------------------------------------------------------------------------
 // Task identity and credentials
@@ -228,54 +224,11 @@ pub unsafe extern "C" fn fget(fd: c_int) -> *mut File {
 }
 
 // ---------------------------------------------------------------------------
-// Eventfd contexts
+// Eventfd lookup
 // ---------------------------------------------------------------------------
 
-/// `eventfd_ctx_fdget()`: returns `err_ptr(-ENODEV)` without an OS provider.
-///
-/// # Safety
-/// Any installed eventfd provider must remain live and obey the `EventfdOps`
-/// callback contract; release a successful context with `eventfd_ctx_put`.
-#[unsafe(export_name = "drm_kapi_eventfd_ctx_fdget")]
-pub unsafe extern "C" fn eventfd_ctx_fdget(fd: c_int) -> *mut c_void {
-    match EVENTFD.get() {
-        Some(ops) => {
-            // SAFETY: `ops` is an installed static eventfd ops table whose `ctx_fdget` function pointer is valid.
-            unsafe { (ops.ctx_fdget)(fd) }
-        }
-        None => err_ptr(-ENODEV),
-    }
-}
-
-/// Signal an eventfd context. Returns `-ENODEV` without an OS provider.
-///
-/// # Safety
-/// `ctx` must be a live reference returned by `eventfd_ctx_fdget` and must
-/// remain referenced for the duration of the operation.
-#[unsafe(export_name = "drm_kapi_eventfd_signal")]
-pub unsafe extern "C" fn eventfd_signal(ctx: *mut c_void, count: u64) -> c_int {
-    match EVENTFD.get() {
-        Some(ops) => {
-            // SAFETY: Caller guarantees `ctx` is a live reference returned by `eventfd_ctx_fdget`
-            // and remains referenced for the call duration.
-            unsafe { (ops.signal)(ctx, count) }
-        }
-        None => -ENODEV,
-    }
-}
-
-/// Drop the context reference returned by `eventfd_ctx_fdget()`.
-///
-/// # Safety
-/// `ctx` must be a live referenced context returned by `eventfd_ctx_fdget`
-/// and must not be released more than once.
-#[unsafe(export_name = "drm_kapi_eventfd_ctx_put")]
-pub unsafe extern "C" fn eventfd_ctx_put(ctx: *mut c_void) {
-    if let Some(ops) = EVENTFD.get() {
-        // SAFETY: Caller guarantees `ctx` is a live referenced context returned by `eventfd_ctx_fdget`
-        // and is not released more than once.
-        unsafe { (ops.ctx_put)(ctx) };
-    }
+pub fn eventfd(fd: c_int) -> Result<Arc<dyn EventSignal>, c_int> {
+    (FILES.get().ok_or(-ENODEV)?.eventfd)(fd)
 }
 
 // ---------------------------------------------------------------------------
@@ -288,10 +241,6 @@ pub fn install_task_ops(ops: &'static TaskOps) -> Result<(), &'static str> {
 
 pub fn install_file_ops(ops: &'static FileOps) -> Result<(), &'static str> {
     FILES.install(ops)
-}
-
-pub fn install_eventfd_ops(ops: &'static EventfdOps) -> Result<(), &'static str> {
-    EVENTFD.install(ops)
 }
 
 #[cfg(test)]

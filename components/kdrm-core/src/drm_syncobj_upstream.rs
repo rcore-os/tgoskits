@@ -6,7 +6,7 @@
 //! are Linux `dma_fence_chain` nodes. VirtGPU and other drivers therefore use
 //! the same fence/sync-file representation as the rest of the DRM core.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     ffi::{c_int, c_long, c_void},
@@ -25,9 +25,7 @@ use drm_kapi::{
     },
     dma_fence_array::dma_fence_array_create_owned,
     dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
-    kernel_services::{
-        anon_inode_getfile, eventfd_ctx_fdget, eventfd_ctx_put, eventfd_signal, fget, reserve_fd,
-    },
+    kernel_services::{EventSignal, anon_inode_getfile, eventfd, fget, reserve_fd},
     memory::{kfree, kmalloc},
     sync_file::{sync_file_create, sync_file_get_fence},
     types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead, WaitQueueEntry, WaitQueueHead},
@@ -141,6 +139,7 @@ pub(crate) mod test_file_ops {
     }
 
     static TEST_FILE_OPS: FileOps = FileOps {
+        eventfd: |_| Err(-drm_kapi::config::EINVAL),
         anon_inode_getfile,
         reserve: |_| {
             let error = NEXT_FD_ERROR.swap(0, Ordering::SeqCst);
@@ -248,17 +247,28 @@ impl Drop for FenceRef {
 
 struct SyncobjState {
     fence: Option<FenceRef>,
-    pending_eventfds: drm_kapi::types::ListHead,
+    pending_eventfds: Option<Box<EventWaiter>>,
 }
 
+// A registration owns one allocation from ioctl until notification or
+// cancellation. Only the pending list or the fence can own it at a time.
 #[repr(C)]
-struct SyncobjEventfdWaiter {
-    pending_node: drm_kapi::types::ListHead,
-    callback: drm_kapi::types::DmaFenceCb,
-    fence: *mut DmaFence,
-    eventfd_ctx: *mut c_void,
+struct EventWaiter {
+    callback: DmaFenceCb,
+    target: Arc<dyn EventSignal>,
     point: u64,
-    flags: u32,
+    available: bool,
+    next: Option<Box<EventWaiter>>,
+    fence: Option<FenceRef>,
+}
+
+impl Drop for SyncobjState {
+    fn drop(&mut self) {
+        // A user-controlled number of pending notifications must not recurse.
+        while let Some(mut waiter) = self.pending_eventfds.take() {
+            self.pending_eventfds = waiter.next.take();
+        }
+    }
 }
 
 enum EventfdReady {
@@ -508,22 +518,11 @@ impl DrmSyncobj {
         let mut object = Arc::new(Self {
             state: spin::Mutex::new(SyncobjState {
                 fence: None,
-                // SAFETY: Zeroed MaybeUninit satisfies ListHead layout, and is immediately initialized by init_list_head below.
-                pending_eventfds: unsafe { MaybeUninit::zeroed().assume_init() },
+                pending_eventfds: None,
             }),
             // SAFETY: Zeroed MaybeUninit satisfies WaitQueueHead layout, and is immediately initialized by init_waitqueue_head below.
             wait: UnsafeCell::new(unsafe { MaybeUninit::zeroed().assume_init() }),
         });
-        // SAFETY: We have unique access to `object` via Arc::get_mut; pending_eventfds is properly aligned and allocated.
-        unsafe {
-            drm_kapi::list::init_list_head(ptr::addr_of_mut!(
-                Arc::get_mut(&mut object)
-                    .unwrap()
-                    .state
-                    .get_mut()
-                    .pending_eventfds
-            ));
-        }
         // SAFETY: We have unique access to `object` via Arc::get_mut; wait is properly aligned and allocated.
         init_waitqueue_head(unsafe { &mut *Arc::get_mut(&mut object).unwrap().wait.get() });
         Ok(object)
@@ -589,54 +588,39 @@ impl DrmSyncobj {
         Ok(Some(FenceRef(raw)))
     }
 
-    fn register_eventfd(&self, waiter: *mut SyncobjEventfdWaiter) {
-        // SAFETY: `waiter` is a valid, live `SyncobjEventfdWaiter` allocated in drm_syncobj_eventfd_ioctl.
-        let point = unsafe { (*waiter).point };
-        let ready = {
-            let mut state = self.state.lock();
-            match eventfd_point(state.fence.clone(), point) {
-                Some(ready) => Some(ready),
-                None => {
-                    // SAFETY: `state.lock()` ensures exclusive access to `state.pending_eventfds`.
-                    // `waiter.pending_node` is a valid unlinked ListHead.
-                    unsafe {
-                        drm_kapi::list::list_add_tail(
-                            ptr::addr_of_mut!((*waiter).pending_node),
-                            ptr::addr_of_mut!(state.pending_eventfds),
-                        );
-                    }
-                    None
-                }
-            }
-        };
-        if let Some(ready) = ready {
-            schedule_eventfd(waiter, ready);
+    fn register_eventfd(&self, mut waiter: Box<EventWaiter>) {
+        let mut state = self.state.lock();
+        if let Some(ready) = eventfd_point(state.fence.clone(), waiter.point) {
+            drop(state);
+            waiter.schedule(ready);
+        } else {
+            waiter.next = state.pending_eventfds.take();
+            state.pending_eventfds = Some(waiter);
         }
     }
 
-    fn take_ready_eventfd(&self) -> Option<(*mut SyncobjEventfdWaiter, EventfdReady)> {
+    fn take_ready_eventfd(&self) -> Option<(Box<EventWaiter>, EventfdReady)> {
         let mut state = self.state.lock();
-        let head = ptr::addr_of_mut!(state.pending_eventfds);
-        // SAFETY: `state.lock()` is held; `head` is the initialized `pending_eventfds` list head.
-        let mut node = unsafe { (*head).next };
-        while node != head {
-            let waiter = node.cast::<SyncobjEventfdWaiter>();
-            // SAFETY: `node` is an entry linked in `pending_eventfds` protected by `state.lock()`.
-            let next = unsafe { (*node).next };
-            // SAFETY: `waiter` points to the `SyncobjEventfdWaiter` whose first field is `pending_node`.
-            if let Some(ready) = eventfd_point(state.fence.clone(), unsafe { (*waiter).point }) {
-                // SAFETY: `node` is an entry in `pending_eventfds` under `state.lock()`.
-                unsafe { drm_kapi::list::list_del_init(node) };
+        let SyncobjState {
+            fence,
+            pending_eventfds,
+        } = &mut *state;
+        let mut link = pending_eventfds;
+        loop {
+            let point = link.as_ref()?.point;
+            if let Some(ready) = eventfd_point(fence.clone(), point) {
+                let mut waiter = link.take()?;
+                *link = waiter.next.take();
                 return Some((waiter, ready));
             }
-            node = next;
+            link = &mut link.as_mut()?.next;
         }
-        None
     }
 
     fn notify_pending_eventfds(&self) {
+        // Signaling can wake a caller that immediately reenters the syncobj.
         while let Some((waiter, ready)) = self.take_ready_eventfd() {
-            schedule_eventfd(waiter, ready);
+            waiter.schedule(ready);
         }
     }
 
@@ -664,23 +648,6 @@ impl DrmSyncobj {
     }
 }
 
-impl Drop for DrmSyncobj {
-    fn drop(&mut self) {
-        let state = self.state.get_mut();
-        let head = ptr::addr_of_mut!(state.pending_eventfds);
-        loop {
-            // SAFETY: In `drop()`, we have exclusive mutable access to `self`; `head` is the initialized `pending_eventfds` list head.
-            let node = unsafe { (*head).next };
-            if node == head {
-                break;
-            }
-            // SAFETY: `node` is linked into `pending_eventfds` and unlinked here.
-            unsafe { drm_kapi::list::list_del_init(node) };
-            destroy_eventfd_waiter(node.cast::<SyncobjEventfdWaiter>());
-        }
-    }
-}
-
 fn eventfd_point(head: Option<FenceRef>, point: u64) -> Option<EventfdReady> {
     let head = head?;
     if point == 0 {
@@ -703,79 +670,37 @@ fn eventfd_point(head: Option<FenceRef>, point: u64) -> Option<EventfdReady> {
     }
 }
 
-fn destroy_eventfd_waiter(waiter: *mut SyncobjEventfdWaiter) {
-    if waiter.is_null() {
-        return;
-    }
-    // SAFETY: `waiter` is verified non-null and was allocated via kmalloc in drm_syncobj_eventfd_ioctl.
-    // Its fields eventfd_ctx and fence hold owned references to release before freeing the waiter struct.
-    unsafe {
-        eventfd_ctx_put((*waiter).eventfd_ctx);
-        if !(*waiter).fence.is_null() {
-            dma_fence_put((*waiter).fence);
+impl EventWaiter {
+    fn schedule(mut self: Box<Self>, ready: EventfdReady) {
+        let EventfdReady::Fence(fence) = ready else {
+            return self.target.signal();
+        };
+        if self.available {
+            return self.target.signal();
         }
-        kfree(waiter.cast::<c_void>());
+        let raw = fence.0;
+        self.fence = Some(fence);
+        let completion = Box::into_raw(self);
+        // SAFETY: The box retains the fence and has an unlinked callback as
+        // its first field. Success transfers sole ownership to the callback.
+        let ret = unsafe { dma_fence_add_callback(raw, completion.cast(), eventfd_fence_callback) };
+        if ret != 0 {
+            // SAFETY: A completed fence rejects registration without linking
+            // the callback, leaving us the unique owner of the allocation.
+            let completion = unsafe { Box::from_raw(completion) };
+            completion.target.signal();
+        }
     }
 }
 
-fn signal_eventfd_waiter(waiter: *mut SyncobjEventfdWaiter) {
-    if waiter.is_null() {
-        return;
-    }
-    // SAFETY: `waiter` is verified non-null; `eventfd_ctx` is a valid eventfd context obtained via eventfd_ctx_fdget.
-    unsafe {
-        let _ = eventfd_signal((*waiter).eventfd_ctx, 1);
-    }
-    destroy_eventfd_waiter(waiter);
-}
-
-/// Eventfd fence completion callback invoked by the Linux dma-fence signaling subsystem.
-///
 /// # Safety
-/// `callback` must point to the `DmaFenceCb` embedded in a live `SyncobjEventfdWaiter`,
-/// positioned immediately following its `pending_node: ListHead`.
-unsafe extern "C" fn eventfd_fence_callback(
-    _fence: *mut DmaFence,
-    callback: *mut drm_kapi::types::DmaFenceCb,
-) {
-    // SAFETY: `callback` is the address of `waiter.callback`, which immediately follows `waiter.pending_node` (ListHead)
-    // in `SyncobjEventfdWaiter`'s repr(C) layout.
-    let waiter = unsafe {
-        callback
-            .cast::<u8>()
-            .sub(size_of::<drm_kapi::types::ListHead>())
-            .cast::<SyncobjEventfdWaiter>()
-    };
-    signal_eventfd_waiter(waiter);
-}
-
-fn schedule_eventfd(waiter: *mut SyncobjEventfdWaiter, ready: EventfdReady) {
-    // SAFETY: `waiter` is non-null and points to a valid `SyncobjEventfdWaiter`.
-    if unsafe { (*waiter).flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE } != 0
-        || matches!(&ready, EventfdReady::AlreadySignaled)
-    {
-        signal_eventfd_waiter(waiter);
-        return;
-    }
-    let EventfdReady::Fence(fence) = ready else {
-        unreachable!();
-    };
-    let fence = fence.into_raw();
-    // SAFETY: `waiter` is valid; assigning the transferred raw fence ownership.
-    unsafe { (*waiter).fence = fence };
-    // SAFETY: `fence` is an owned `DmaFence`; `waiter.callback` is valid and aligned; `eventfd_fence_callback` is a valid C callback.
-    let ret = unsafe {
-        dma_fence_add_callback(
-            fence,
-            ptr::addr_of_mut!((*waiter).callback),
-            eventfd_fence_callback,
-        )
-    };
-    // Linux's -ENOENT means the fence raced to signaled before callback
-    // registration; the eventfd must still be signaled exactly once.
-    if ret != 0 {
-        signal_eventfd_waiter(waiter);
-    }
+/// The fence must invoke this once after unlinking the callback registered
+/// by `EventWaiter::schedule`.
+unsafe extern "C" fn eventfd_fence_callback(_fence: *mut DmaFence, callback: *mut DmaFenceCb) {
+    // SAFETY: The first repr(C) field shares the allocation address. Successful
+    // registration transferred the box to this one-shot callback.
+    let completion = unsafe { Box::from_raw(callback.cast::<EventWaiter>()) };
+    completion.target.signal();
 }
 
 pub(crate) type SyncobjHandles = crate::handles::Handles<Arc<DrmSyncobj>>;
@@ -2137,46 +2062,32 @@ pub unsafe extern "C" fn drm_syncobj_eventfd_ioctl(
     if args.flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0 || args.pad != 0 {
         return -EINVAL;
     }
-    // SAFETY: `file` is a valid DrmFile pointer.
-    let syncobj = unsafe { drm_syncobj_find(file, args.handle) };
-    if syncobj.is_null() {
+    // SAFETY: The caller retains the live DRM session throughout lookup.
+    let handles = unsafe { (*file).syncobj_handles.as_ref() };
+    let Some(syncobj) = handles.and_then(|table| table.get(args.handle)) else {
         return -ENOENT;
-    }
-    // SAFETY: `eventfd_ctx_fdget` safely looks up `args.fd` in the calling process file table.
-    let eventfd_ctx = unsafe { eventfd_ctx_fdget(args.fd) };
-    if drm_kapi::config::is_err(eventfd_ctx) {
-        let error = drm_kapi::config::ptr_err(eventfd_ctx);
-        // SAFETY: releasing acquired syncobj reference when eventfd_ctx lookup returns an error pointer.
-        unsafe { drm_syncobj_put(syncobj) };
-        return error;
-    }
-    if eventfd_ctx.is_null() {
-        // SAFETY: releasing acquired syncobj reference when eventfd_ctx is null.
-        unsafe { drm_syncobj_put(syncobj) };
-        return -EINVAL;
-    }
-    let waiter =
-        kmalloc(size_of::<SyncobjEventfdWaiter>(), GFP_KERNEL).cast::<SyncobjEventfdWaiter>();
-    if waiter.is_null() {
-        // SAFETY: `waiter` allocation failed; clean up acquired `eventfd_ctx` and `syncobj` references.
-        unsafe {
-            eventfd_ctx_put(eventfd_ctx);
-            drm_syncobj_put(syncobj);
-        }
+    };
+    let target = match eventfd(args.fd) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let Ok(waiter) = Box::try_new(EventWaiter {
+        callback: DmaFenceCb {
+            node: ListHead {
+                next: ptr::null_mut(),
+                prev: ptr::null_mut(),
+            },
+            func: None,
+        },
+        target,
+        point: args.point,
+        available: args.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0,
+        next: None,
+        fence: None,
+    }) else {
         return -ENOMEM;
-    }
-    // SAFETY: `waiter` is non-null and allocated for `SyncobjEventfdWaiter`; `ptr::write_bytes` zero-initializes it;
-    // `init_list_head` initializes `pending_node`; fields are populated with acquired references;
-    // `register_eventfd` takes ownership of `waiter`; and `drm_syncobj_put` drops the local syncobj reference.
-    unsafe {
-        ptr::write_bytes(waiter, 0, 1);
-        drm_kapi::list::init_list_head(ptr::addr_of_mut!((*waiter).pending_node));
-        (*waiter).eventfd_ctx = eventfd_ctx;
-        (*waiter).point = args.point;
-        (*waiter).flags = args.flags;
-        (*syncobj).register_eventfd(waiter);
-        drm_syncobj_put(syncobj);
-    }
+    };
+    syncobj.register_eventfd(waiter);
     0
 }
 

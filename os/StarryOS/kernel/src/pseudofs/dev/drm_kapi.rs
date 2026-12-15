@@ -18,10 +18,9 @@ use axfs_ng_vfs::DeviceId;
 use axpoll::{IoEvents, Pollable};
 use drm_kapi::{
     anon_file::{self, File as LinuxKpiFile},
-    config::{EINVAL, EIO, ENOMEM, err_ptr},
+    config::{EINVAL, EIO, ENOMEM},
     kernel_services::{
-        EventfdOps, FileOps, ReservedFd, TaskOps, install_eventfd_ops, install_file_ops,
-        install_task_ops,
+        EventSignal, FileOps, ReservedFd, TaskOps, install_file_ops, install_task_ops,
     },
     usercopy::{self, UserCopy},
 };
@@ -49,14 +48,9 @@ static TASK_OPS: TaskOps = TaskOps {
 
 static FILE_OPS: FileOps = FileOps {
     anon_inode_getfile,
+    eventfd,
     reserve: reserve_fd,
     fget,
-};
-
-static EVENTFD_OPS: EventfdOps = EventfdOps {
-    ctx_fdget: eventfd_ctx_fdget,
-    signal: eventfd_signal,
-    ctx_put: eventfd_ctx_put,
 };
 
 struct PendingFd {
@@ -69,8 +63,6 @@ struct PendingFd {
 pub(crate) fn init() {
     install_task_ops(&TASK_OPS).expect("DRM task provider already belongs to another kernel");
     install_file_ops(&FILE_OPS).expect("DRM file provider already belongs to another kernel");
-    install_eventfd_ops(&EVENTFD_OPS)
-        .expect("DRM eventfd provider already belongs to another kernel");
     usercopy::install(&USER_COPY).expect("DRM user copy provider already installed");
     drm_kapi::signal::install_signal_pending_state(starry_signal_pending_state)
         .expect("DRM signal provider already belongs to another kernel");
@@ -235,38 +227,17 @@ unsafe extern "C" fn fget(fd: c_int) -> *mut LinuxKpiFile {
     ptr::null_mut()
 }
 
-/// # Safety
-/// `fd` must be a valid descriptor in the current task.
-unsafe extern "C" fn eventfd_ctx_fdget(fd: c_int) -> *mut c_void {
-    let Ok(file) = get_file_like(fd) else {
-        return err_ptr(-crate::Errno::EBADF.into_raw());
-    };
-    let Ok(eventfd) = file.downcast_arc::<crate::file::event::EventFd>() else {
-        return err_ptr(-crate::Errno::EINVAL.into_raw());
-    };
-    Arc::into_raw(eventfd).cast_mut().cast()
+fn eventfd(fd: c_int) -> Result<Arc<dyn EventSignal>, c_int> {
+    let file = get_file_like(fd).map_err(|_| -crate::Errno::EBADF.into_raw())?;
+    let target = file
+        .downcast_arc::<crate::file::event::EventFd>()
+        .map_err(|_| -EINVAL)?;
+    Ok(target)
 }
 
-/// # Safety
-/// `ctx`, if non-null, must be an `Arc<EventFd>` raw pointer returned by `eventfd_ctx_fdget`.
-unsafe extern "C" fn eventfd_signal(ctx: *mut c_void, count: u64) -> c_int {
-    if ctx.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `ctx` was checked non-null and was obtained from `Arc::into_raw` in `eventfd_ctx_fdget`.
-    let eventfd = unsafe { &*ctx.cast::<crate::file::event::EventFd>() };
-    eventfd.signal_kernel_saturating(count);
-    0
-}
-
-/// # Safety
-/// `ctx`, if non-null, must be an `Arc<EventFd>` raw pointer returned by `eventfd_ctx_fdget`
-/// and must not be released more than once.
-unsafe extern "C" fn eventfd_ctx_put(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        // SAFETY: `ctx` was non-null and created via `Arc::into_raw` in `eventfd_ctx_fdget`.
-        // Dropping reconstructs the Arc to decrement its reference count exactly once.
-        unsafe { drop(Arc::from_raw(ctx.cast::<crate::file::event::EventFd>())) };
+impl EventSignal for crate::file::event::EventFd {
+    fn signal(&self) {
+        self.signal_kernel_saturating(1);
     }
 }
 

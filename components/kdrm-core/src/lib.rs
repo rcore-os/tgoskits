@@ -18,6 +18,7 @@
 //! established DRM callback tables without introducing a second object model.
 
 #![no_std]
+#![feature(allocator_ext)]
 
 extern crate alloc;
 
