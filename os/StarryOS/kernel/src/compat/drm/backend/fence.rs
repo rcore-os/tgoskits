@@ -37,6 +37,7 @@ use kdrm_core::{
     drm_framebuffer_upstream::{drm_framebuffer_get, drm_framebuffer_put},
     drm_gem_types::DrmGemObject,
     drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put},
+    drm_syncobj_upstream::FenceRef,
     drm_vblank_types::DrmPendingVblankEvent,
 };
 
@@ -326,14 +327,16 @@ pub(crate) fn on_gpu_completion() {
     schedule_completion_worker();
 }
 
-pub(crate) fn new_completion(completion: Completion) -> *mut DmaFence {
-    new_completion_with_owners(
+pub(crate) fn new_completion(completion: Completion) -> Option<FenceRef> {
+    let fence = new_completion_with_owners(
         completion,
         ptr::null_mut(),
         ptr::null_mut(),
         ptr::null_mut(),
         ptr::null_mut(),
-    )
+    );
+    // SAFETY: The constructor transfers its initial reference or returns null.
+    unsafe { FenceRef::from_owned(fence) }
 }
 
 /// Create a completion fence whose pending queue item owns `keepalive_object`

@@ -16,10 +16,7 @@ use ax_graphics::render::{
     Transfer3d, TransferBox, VirtGpuRender,
 };
 use drm_kapi::{
-    config::{EBUSY, EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
-    dma_fence::dma_fence_put,
-    kernel_services::reserve_fd,
-    types::DmaFence,
+    config::{EBUSY, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
     usercopy::{copy_from_user, copy_to_user},
 };
 use kdrm_core::{
@@ -30,10 +27,7 @@ use kdrm_core::{
         drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_get, drm_gem_object_lookup,
         drm_gem_object_put,
     },
-    drm_syncobj_upstream::{
-        DrmSyncobj, drm_syncobj_sync_file_create, drm_syncobj_sync_file_file,
-        drm_syncobj_sync_file_get_fence, drm_syncobj_wait_fence, lookup_syncobj,
-    },
+    drm_syncobj_upstream::{DrmSyncobj, FenceRef, lookup_syncobj},
 };
 use linux_drm_uapi::virtgpu::*;
 
@@ -46,7 +40,6 @@ const MAX_CAPSET_ENUM: u32 = 64;
 const NEG_EFAULT: i32 = -EFAULT;
 const NEG_EINVAL: i32 = -EINVAL;
 const NEG_EBUSY: i32 = -EBUSY;
-const NEG_EIO: i32 = -EIO;
 const NEG_ENODEV: i32 = -ENODEV;
 const NEG_ENOENT: i32 = -ENOENT;
 const NEG_ENOMEM: i32 = -ENOMEM;
@@ -987,16 +980,11 @@ fn track_gem_completion(obj: *mut DrmGemObject, completion: Completion, usage: u
     if completion == Completion::Complete {
         return 0;
     }
-    let fence = fence::new_completion(completion);
-    if fence.is_null() {
+    let Some(fence) = fence::new_completion(completion) else {
         return NEG_ENOMEM;
-    }
-    // SAFETY: `obj` is a valid GEM object held live by caller, and `fence` is a newly created
-    // fence with reference count 1.
-    let ret = unsafe { fence::add_to_object_resv(obj, fence, usage) };
-    // SAFETY: `add_to_object_resv` acquires its own reference if stored; releasing the caller's initial reference.
-    unsafe { dma_fence_put(fence) };
-    ret
+    };
+    // SAFETY: The caller retains the GEM object and the fence lives through insertion.
+    unsafe { fence::add_to_object_resv(obj, fence.as_ptr(), usage) }
 }
 
 /// # Safety
@@ -1302,20 +1290,11 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
     if request.size == 0 && capset_id != 4 {
         return NEG_EINVAL;
     }
-    if request.flags & VIRTGPU_EXECBUF_FENCE_FD_IN != 0 {
-        // SAFETY: `request.fence_fd` is checked >= 0; `drm_syncobj_sync_file_get_fence`
-        // returns a referenced fence or null.
-        let fence = unsafe { drm_syncobj_sync_file_get_fence(request.fence_fd) };
-        if fence.is_null() {
-            return NEG_EINVAL;
-        }
-        // SAFETY: `fence` was verified non-null.
-        let wait = unsafe { drm_syncobj_wait_fence(fence, true) };
-        // SAFETY: Releasing reference acquired from `drm_syncobj_sync_file_get_fence`.
-        unsafe { dma_fence_put(fence) };
-        if wait != 0 {
-            return wait;
-        }
+    if request.flags & VIRTGPU_EXECBUF_FENCE_FD_IN != 0
+        && let Err(error) =
+            FenceRef::from_sync_file(request.fence_fd).and_then(|fence| fence.wait())
+    {
+        return error;
     }
 
     let command = match copy_bytes(request.command, request.size as usize, MAX_COMMAND) {
@@ -1387,11 +1366,10 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
             return error;
         }
     };
-    let fence = fence::new_completion(completion);
-    if fence.is_null() {
+    let Some(fence) = fence::new_completion(completion) else {
         release_objects(objects);
         return NEG_ENOMEM;
-    }
+    };
     let mut reservation_error = 0;
     for object in &objects {
         gem::record_completion(*object, completion);
@@ -1399,7 +1377,7 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
         let ret = unsafe {
             fence::add_to_object_resv(
                 *object,
-                fence,
+                fence.as_ptr(),
                 kdrm_core::drm_gem_atomic_helper_upstream::DMA_RESV_USAGE_WRITE as u32,
             )
         };
@@ -1410,19 +1388,23 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
 
     let mut output_error = 0;
     for output in &output_syncobjs {
-        // SAFETY: The submission owns its fence through output publication.
-        let ret = unsafe { output.object.submit_point(fence, output.point) };
-        if ret != 0 && output_error == 0 {
-            output_error = ret;
+        if let Err(error) = output.object.submit(fence.clone(), output.point)
+            && output_error == 0
+        {
+            output_error = error;
         }
     }
     let fd_error = if request.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0 {
-        export_fence_fd(fence, &mut request.fence_fd)
+        match fence.export() {
+            Ok(fd) => {
+                request.fence_fd = fd;
+                0
+            }
+            Err(error) => error,
+        }
     } else {
         0
     };
-    // SAFETY: Releasing initial reference of `fence` created by `fence::new_completion`.
-    unsafe { dma_fence_put(fence) };
     release_objects(objects);
     if fd_error != 0 {
         return fd_error;
@@ -1529,28 +1511,6 @@ fn release_objects(objects: Vec<*mut DrmGemObject>) {
         // SAFETY: `object` holds a reference acquired via `drm_gem_object_lookup`.
         unsafe { drm_gem_object_put(object) };
     }
-}
-
-fn export_fence_fd(fence: *mut DmaFence, output: &mut i32) -> i32 {
-    let slot = match reserve_fd(linux_raw_sys::general::O_CLOEXEC as i32) {
-        Ok(slot) => slot,
-        Err(error) => return error,
-    };
-    // SAFETY: `fence` is a valid fence pointer; `drm_syncobj_sync_file_create`
-    // creates a sync_file holding a reference to `fence`.
-    let sync_file = unsafe { drm_syncobj_sync_file_create(fence) };
-    if sync_file.is_null() {
-        return NEG_ENOMEM;
-    }
-    // SAFETY: `sync_file` was returned non-null and points to a valid sync file.
-    let file = unsafe { drm_syncobj_sync_file_file(sync_file) };
-    if file.is_null() {
-        return NEG_EIO;
-    }
-    // SAFETY: Installs `file` into the file descriptor table at `fd`.
-    *output = slot.fd();
-    unsafe { slot.install(file.cast()) };
-    0
 }
 
 #[cfg(all(test, not(axtest)))]

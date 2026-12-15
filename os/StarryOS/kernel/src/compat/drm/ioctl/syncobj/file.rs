@@ -5,9 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use drm_kapi::config::{EINVAL, ENOMEM};
-use kdrm_core::drm_syncobj_upstream::{
-    DrmSyncobj, export_sync_file, import_sync_file, insert_syncobj,
-};
+use kdrm_core::drm_syncobj_upstream::{DrmSyncobj, FenceRef, export_sync_file, insert_syncobj};
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
@@ -108,8 +106,8 @@ impl Session<'_> {
         const TIMELINE: u32 = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE;
         let point = validate(args, SYNC_FILE, TIMELINE)?;
         if args.flags & SYNC_FILE != 0 {
-            // SAFETY: The ioctl keeps this DRM session live through import.
-            return unsafe { import_sync_file(self.file, args.handle, args.fd, point) };
+            let fence = FenceRef::from_sync_file(args.fd)?;
+            return self.lookup(args.handle)?.submit(fence, point);
         }
         let file = get_file_like(args.fd).map_err(|_| -EINVAL)?;
         let source = file.downcast_arc::<SyncobjFile>().map_err(|_| -EINVAL)?;

@@ -16,7 +16,6 @@ use core::{
 };
 
 use drm_kapi::{
-    anon_file::fput,
     config::{EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
     dma_fence::{
         dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
@@ -25,7 +24,7 @@ use drm_kapi::{
     },
     dma_fence_array::dma_fence_array_create_owned,
     dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
-    kernel_services::reserve_fd,
+    kernel_services::{ReservedFd, reserve_fd},
     memory::{kfree, kmalloc},
     sync_file::{sync_file_create, sync_file_get_fence},
     types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead, WaitQueueEntry, WaitQueueHead},
@@ -44,7 +43,7 @@ const WAIT_FOR_SUBMIT_TIMEOUT_JIFFIES: u64 = 5000;
 const O_CLOEXEC: c_int = 0x80000;
 
 /// An owned reference to the Linux `dma_fence` ABI.
-struct FenceRef(*mut DmaFence);
+pub struct FenceRef(*mut DmaFence);
 
 // SAFETY: FenceRef owns a strong reference count on a `DmaFence`. In the Linux/drm-kapi model,
 // `DmaFence` is thread-safe and protected by an internal spinlock and atomic reference counts,
@@ -55,6 +54,53 @@ unsafe impl Send for FenceRef {}
 unsafe impl Sync for FenceRef {}
 
 impl FenceRef {
+    /// Take ownership of one reference, or return None for a null allocation.
+    ///
+    /// # Safety
+    /// A non-null pointer must transfer a live, initialized fence reference.
+    pub unsafe fn from_owned(fence: *mut DmaFence) -> Option<Self> {
+        if fence.is_null() {
+            None
+        } else {
+            Some(Self(fence))
+        }
+    }
+
+    /// Borrow the underlying fence for a driver call.
+    pub fn as_ptr(&self) -> *mut DmaFence {
+        self.0
+    }
+
+    /// Retain the input fence even if another thread closes the descriptor.
+    pub fn from_sync_file(fd: c_int) -> Result<Self, i32> {
+        // SAFETY: The provider validates the fd and returns one owned reference or null.
+        unsafe { Self::from_owned(sync_file_get_fence(fd)) }.ok_or(-EINVAL)
+    }
+
+    /// Wait interruptibly for completion.
+    pub fn wait(&self) -> Result<(), i32> {
+        // SAFETY: This reference pins the fence through the wait.
+        let status = unsafe { dma_fence_wait(self.0, true) };
+        if status == 0 { Ok(()) } else { Err(status) }
+    }
+
+    /// Publish a driver completion as a close-on-exec sync file.
+    pub fn export(&self) -> Result<c_int, i32> {
+        self.install(reserve_fd(O_CLOEXEC)?).ok_or(-ENOMEM)
+    }
+
+    fn install(&self, slot: Box<dyn ReservedFd>) -> Option<c_int> {
+        // SAFETY: The reference pins the fence until the sync file retains it.
+        let sync_file = unsafe { sync_file_create(self.0) };
+        if sync_file.is_null() {
+            return None;
+        }
+        let fd = slot.fd();
+        // SAFETY: Installation consumes the newly created file reference.
+        unsafe { slot.install((*sync_file).file) };
+        Some(fd)
+    }
+
     fn get(fence: *mut DmaFence) -> Option<Self> {
         if fence.is_null() {
             None
@@ -749,57 +795,6 @@ pub unsafe fn drm_syncobj_fence_put(fence: *mut DmaFence) {
     unsafe { dma_fence_put(fence) };
 }
 
-/// Wait on an owned dma-fence dependency from a render submit.
-///
-/// # Safety
-/// `fence` must be null or point to a live, initialized `DmaFence`.
-pub unsafe fn drm_syncobj_wait_fence(fence: *mut DmaFence, interruptible: bool) -> i32 {
-    if fence.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `fence` is verified non-null and points to a valid DmaFence.
-    unsafe { dma_fence_wait(fence, interruptible) }
-}
-
-/// Resolve an input sync-file descriptor to an owned dma-fence reference.
-///
-/// # Safety
-/// `fd` is a file descriptor passed by value.
-pub unsafe fn drm_syncobj_sync_file_get_fence(fd: c_int) -> *mut DmaFence {
-    // SAFETY: sync_file_get_fence looks up `fd` in the process file table safely and returns a fence reference or null.
-    unsafe { sync_file_get_fence(fd) }
-}
-
-/// Create a sync-file wrapper retaining the supplied dma-fence.
-///
-/// # Safety
-/// `fence` must be null or point to a live, initialized `DmaFence`.
-pub unsafe fn drm_syncobj_sync_file_create(fence: *mut DmaFence) -> *mut c_void {
-    // SAFETY: Caller guarantees `fence` is null or a valid DmaFence reference; sync_file_create wraps it in a sync_file.
-    unsafe { sync_file_create(fence) }.cast()
-}
-
-/// Return the Linux file pointer at the head of an upstream sync-file wrapper.
-///
-/// # Safety
-/// `sync_file` must be null or point to a live sync_file structure whose first pointer field is `*mut File`.
-pub unsafe fn drm_syncobj_sync_file_file(sync_file: *mut c_void) -> *mut c_void {
-    if sync_file.is_null() {
-        return ptr::null_mut();
-    }
-    // SAFETY: `sync_file` is confirmed non-null; sync_file struct layout begins with the `*mut File` pointer.
-    unsafe { *sync_file.cast::<*mut c_void>() }
-}
-
-/// Release an unpublished sync-file wrapper.
-///
-/// # Safety
-/// `file` must be null or point to a live `File` object whose reference should be dropped.
-pub unsafe fn drm_syncobj_sync_file_fput(file: *mut c_void) {
-    // SAFETY: `file` is passed to fput to release one file reference count.
-    unsafe { fput(file) };
-}
-
 /// Retain the object independently of subsequent handle removal.
 ///
 /// # Safety
@@ -872,12 +867,7 @@ impl DrmSyncobj {
     /// Wait interruptibly for a submitted point and optionally clear this
     /// same object, even if its original handle was recycled during the wait.
     pub fn wait_input(&self, point: u64, reset: bool) -> Result<(), i32> {
-        let fence = self.submitted_fence(point, false)?;
-        // SAFETY: The reference pins the fence across the interruptible wait.
-        let status = unsafe { dma_fence_wait(fence.0, true) };
-        if status != 0 {
-            return Err(status);
-        }
+        self.submitted_fence(point, false)?.wait()?;
         if reset {
             self.replace_fence(None);
         }
@@ -885,17 +875,7 @@ impl DrmSyncobj {
     }
 
     /// Replace the binary payload or append a timeline point.
-    ///
-    /// # Safety
-    /// The caller must retain a live, initialized fence until return.
-    pub unsafe fn submit_point(&self, fence: *mut DmaFence, point: u64) -> i32 {
-        let Some(fence) = FenceRef::get(fence) else {
-            return -EINVAL;
-        };
-        self.submit(fence, point).map_or_else(|error| error, |()| 0)
-    }
-
-    fn submit(&self, fence: FenceRef, point: u64) -> Result<(), i32> {
+    pub fn submit(&self, fence: FenceRef, point: u64) -> Result<(), i32> {
         if point == 0 {
             self.replace_fence(Some(fence));
             return Ok(());
@@ -1229,35 +1209,7 @@ pub unsafe fn export_sync_file(file: *mut DrmFile, handle: u32, point: u64) -> R
     let slot = reserve_fd(O_CLOEXEC)?;
     // SAFETY: The session remains live while acquiring an owned fence.
     let fence = unsafe { lookup_syncobj(file, handle) }?.submitted_fence(point, false)?;
-    // SAFETY: The local reference pins the fence through creation.
-    let sync_file = unsafe { sync_file_create(fence.0) };
-    if sync_file.is_null() {
-        return Err(-EINVAL);
-    }
-    let fd = slot.fd();
-    // SAFETY: Installation consumes the newly created file reference.
-    unsafe { slot.install((*sync_file).file) };
-    Ok(fd)
-}
-
-/// Import a sync-file fence into an existing object.
-///
-/// # Safety
-/// The caller retains the open DRM session throughout the lookup.
-pub unsafe fn import_sync_file(
-    file: *mut DrmFile,
-    handle: u32,
-    fd: c_int,
-    point: u64,
-) -> Result<(), i32> {
-    // SAFETY: The provider validates the descriptor and returns an owned fence.
-    let fence = unsafe { sync_file_get_fence(fd) };
-    if fence.is_null() {
-        return Err(-EINVAL);
-    }
-    let fence = FenceRef(fence);
-    // SAFETY: The session remains live while acquiring the object.
-    unsafe { lookup_syncobj(file, handle) }?.submit(fence, point)
+    fence.install(slot).ok_or(-EINVAL)
 }
 
 impl DrmSyncobj {
