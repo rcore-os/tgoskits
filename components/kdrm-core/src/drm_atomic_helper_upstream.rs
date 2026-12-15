@@ -781,11 +781,14 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
     // and clone constraints under the caller-held modeset locks.
     unsafe {
         let mut connectors_mask = 0u64;
-        let mut user_connectors_mask = 0u64;
-
+        // A lookup can grow the vector past unrequested outputs. Record only
+        // the connectors already present before routing expands the commit.
         let num_connectors = (*state).connectors.len();
-        for i in 0..num_connectors {
-            user_connectors_mask |= 1u64 << i;
+        let mut user_connectors_mask = 0u64;
+        for (index, slot) in (*state).connectors.iter().enumerate() {
+            if !slot.ptr.is_null() {
+                user_connectors_mask |= 1u64 << index;
+            }
         }
 
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
@@ -914,7 +917,7 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
             let conn_entry = (*state).connectors.as_mut_ptr().add(i);
             let connector = (*conn_entry).ptr;
 
-            if (connectors_mask & (1u64 << i)) != 0 {
+            if connector.is_null() || (connectors_mask & (1u64 << i)) != 0 {
                 continue;
             }
 
