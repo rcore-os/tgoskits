@@ -54,6 +54,13 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "virtio-blk"],
     },
+    // Exercises the VirtIO network consumer and its protocol
+    // tests.
+    PackageFeatureProfile {
+        name: "host-test+virtio-net",
+        no_default_features: false,
+        features: &["host-test", "virtio-net"],
+    },
 ];
 
 // Exercise the managed VirtIO GPU implementation under its real feature profile.

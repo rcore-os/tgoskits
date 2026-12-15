@@ -56,6 +56,10 @@ pub(super) const DESC_F_WRITE: u16 = 2;
 /// Device flag asking the driver to stop sending used-buffer notifications.
 const USED_F_NO_NOTIFY: u16 = 1;
 
+/// Driver flag asking the device to stop sending used-buffer notifications.
+#[cfg(feature = "virtio-net")]
+const AVAIL_F_NO_INTERRUPT: u16 = 1;
+
 /// Guest page size the legacy MMIO interface expresses queue placement in.
 pub(super) const LEGACY_PAGE_SIZE: usize = 4096;
 
@@ -63,6 +67,8 @@ pub(super) const LEGACY_PAGE_SIZE: usize = 4096;
 pub(super) const USED_ELEMENT_LEN: usize = 8;
 
 /// Byte offsets inside the driver area.
+#[cfg(feature = "virtio-net")]
+const AVAIL_FLAGS: usize = 0;
 pub(super) const AVAIL_IDX: usize = 2;
 pub(super) const AVAIL_RING: usize = 4;
 
@@ -204,6 +210,11 @@ pub(super) struct SplitRing<const SIZE: usize> {
     /// Owner of the device area allocation of a modern ring.
     _device: Option<ContiguousArray<u8>>,
     /// Whether this ring follows the legacy transport contract.
+    ///
+    /// Only the block queue reads it, because only that device class reports a
+    /// used length no driver may trust; a network-only build carries no such
+    /// caller and therefore no unused field.
+    #[cfg(feature = "virtio-blk")]
     legacy: bool,
     /// Base of the descriptor table inside `_driver`.
     desc: *mut u8,
@@ -231,6 +242,37 @@ pub(super) struct SplitRing<const SIZE: usize> {
 // device reaches the same bytes through the device addresses recorded in the
 // rings, which this structure never rewrites on move.
 unsafe impl<const SIZE: usize> Send for SplitRing<SIZE> {}
+
+/// One queue's allocated regions and the addresses that describe them.
+///
+/// A value of this type holds memory the device will reach as soon as it is
+/// programmed, so it is only produced by [`SplitRing::allocate`] and consumed by
+/// [`SplitRing::program`]: no register names these bytes before both are done.
+pub(super) struct RingRegions {
+    /// Owner of the descriptor table and driver area allocation.
+    driver: ContiguousArray<u8>,
+    /// Owner of the device area allocation of a modern ring.
+    device: Option<ContiguousArray<u8>>,
+    /// Base of the descriptor table inside `driver`.
+    desc: *mut u8,
+    /// Base of the available ring inside `driver`.
+    avail: *mut u8,
+    /// Base of the used ring inside `device` or, for a legacy ring, `driver`.
+    used: *mut u8,
+    /// Device address of the descriptor table.
+    desc_addr: u64,
+    /// Device address of the driver area.
+    driver_area: u64,
+    /// Device address of the device area.
+    used_area: u64,
+    /// Whether this ring follows the legacy transport contract.
+    #[cfg(feature = "virtio-blk")]
+    legacy: bool,
+}
+
+// SAFETY: the region values own their allocations and only carry the addresses
+// that describe them, so moving one between owners moves no device-visible byte.
+unsafe impl Send for RingRegions {}
 
 impl<const SIZE: usize> SplitRing<SIZE> {
     /// Bytes of the complete descriptor table.
@@ -261,11 +303,26 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// requester is accepted, because the rings and every request backing are
     /// cacheable allocations whose ownership transitions carry no cache
     /// maintenance.
+    #[cfg(feature = "virtio-blk")]
     pub(super) fn new(
         transport: &mut impl Transport,
         index: u16,
         dma: &DeviceDma,
     ) -> Result<Self, VirtIoError> {
+        let regions = Self::allocate(transport, index, dma)?;
+        Ok(Self::program(transport, index, regions))
+    }
+
+    /// Allocates one queue's regions and validates its geometry.
+    ///
+    /// Nothing is programmed here, so an owner that brings up more than one queue
+    /// can finish every fallible step before the first register write and never
+    /// leaves a queue the device can reach without its owner.
+    pub(super) fn allocate(
+        transport: &mut impl Transport,
+        index: u16,
+        dma: &DeviceDma,
+    ) -> Result<RingRegions, VirtIoError> {
         // A ring addresses its slots with a `u16` index it masks with `SIZE - 1`,
         // so only a power-of-two count the wire format can index is accepted.
         if !SIZE.is_power_of_two() || SIZE > u16::MAX as usize {
@@ -319,7 +376,36 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         check_alignment(avail, size_of::<u16>())?;
         check_alignment(used_base, size_of::<u32>())?;
 
-        transport.queue_set(index, SIZE as u32, desc_addr, driver_area, used_area);
+        Ok(RingRegions {
+            driver,
+            device,
+            desc,
+            avail,
+            used: used_base,
+            desc_addr,
+            driver_area,
+            used_area,
+            #[cfg(feature = "virtio-blk")]
+            legacy: layout.legacy,
+        })
+    }
+
+    /// Programs one queue with the regions [`Self::allocate`] produced.
+    ///
+    /// Every check that can fail ran in `allocate`, so the register write this
+    /// performs is the last step of creating the queue.
+    pub(super) fn program(
+        transport: &mut impl Transport,
+        index: u16,
+        regions: RingRegions,
+    ) -> Self {
+        transport.queue_set(
+            index,
+            SIZE as u32,
+            regions.desc_addr,
+            regions.driver_area,
+            regions.used_area,
+        );
 
         // The free list starts as one chain over the complete table; publishing a
         // chain only links the descriptors it uses.
@@ -327,20 +413,21 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         for (slot, descriptor) in shadow.iter_mut().enumerate() {
             descriptor.next = ((slot + 1) % SIZE) as u16;
         }
-        Ok(Self {
-            _driver: driver,
-            _device: device,
-            legacy: layout.legacy,
-            desc,
-            avail,
-            used: used_base,
+        Self {
+            _driver: regions.driver,
+            _device: regions.device,
+            #[cfg(feature = "virtio-blk")]
+            legacy: regions.legacy,
+            desc: regions.desc,
+            avail: regions.avail,
+            used: regions.used,
             slot_mask: SIZE as u16 - 1,
             shadow,
             free_head: 0,
             num_used: 0,
             avail_idx: 0,
             last_used_idx: 0,
-        })
+        }
     }
 
     /// Number of descriptors that can still be published.
@@ -349,24 +436,25 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     }
 
     /// Whether this ring follows the legacy transport contract.
+    #[cfg(feature = "virtio-blk")]
     pub(super) fn legacy(&self) -> bool {
         self.legacy
     }
 
     /// Byte address of the descriptor table, for a test that plays the device.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "virtio-blk"))]
     pub(super) fn descriptor_table(&self) -> *mut u8 {
         self.desc
     }
 
     /// Byte address of the driver area, for a test that plays the device.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "virtio-blk"))]
     pub(super) fn driver_area(&self) -> *mut u8 {
         self.avail
     }
 
     /// Byte address of the device area, for a test that plays the device.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "virtio-blk"))]
     pub(super) fn device_area(&self) -> *mut u8 {
         self.used
     }
@@ -456,7 +544,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// has not consumed yet.
     ///
     /// Reading the entry neither consumes it nor retires anything, and the value
-    /// never leaves this module: [`Self::reclaim`] is the only consumer, so an
+    /// never leaves this module: [`Self::reclaim_next`] is the only consumer, so an
     /// observation cannot be replayed against a later ring state. An entry this
     /// ring has not consumed cannot be overwritten either: the device publishes
     /// one entry per chain it returns, and no more chains are in flight than the
@@ -474,43 +562,30 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         Some(UsedEntry { id, len })
     }
 
-    /// Recycles the chain the device returned under `token`, consumes that
-    /// used-ring entry and reports the used length.
-    ///
-    /// `token` is the chain the caller still has outstanding. `writable` is the
-    /// number of bytes the device may write into that chain's writable buffers, or
-    /// `None` for a legacy transport whose reported length carries no contract and
-    /// is therefore ignored.
-    ///
-    /// Every check runs before anything changes: the used entry has to name
-    /// `token`, a binding length bound has to hold, and `token` has to be the head
-    /// of a chain whose continuation descriptors are all still published. Any
-    /// rejection consumes no used entry, recycles no descriptor and leaves the
-    /// publication untouched, so the caller can retry once the device (or the
-    /// caller's own bookkeeping) is consistent again.
-    ///
-    /// The identifier check cannot separate a device that returned a chain it
-    /// already returned, after that identifier was published again for a new chain,
-    /// from one returning the new chain: the wire carries nothing that tells the
-    /// two events apart. A successful reclaim therefore states what the identifier
-    /// names and never that the device stopped accessing those buffers.
+    /// A block request has one expected chain and, on modern transports,
+    /// a writable status byte covered by the used length.
+    #[cfg(feature = "virtio-blk")]
     pub(super) fn reclaim(
         &mut self,
         token: u16,
         writable: Option<u32>,
     ) -> Result<u32, VirtIoError> {
-        let Some(entry) = self.used_entry() else {
-            return Err(VirtIoError::NotReady);
-        };
-        // The device may only return a chain this ring published, and the caller
-        // may only retire the chain it still has outstanding.
-        if u16::try_from(entry.id).ok() != Some(token) {
+        self.reclaim_next(writable, |id| id == token)
+            .map(|(_, len)| len)
+    }
+
+    /// Snapshot the used entry once. Reject a foreign head or invalid length
+    /// before recycling any descriptor or advancing the consumer index.
+    pub(super) fn reclaim_next(
+        &mut self,
+        writable: Option<u32>,
+        owned: impl FnOnce(u16) -> bool,
+    ) -> Result<(u16, u32), VirtIoError> {
+        let entry = self.used_entry().ok_or(VirtIoError::NotReady)?;
+        let token = u16::try_from(entry.id).map_err(|_| VirtIoError::WrongToken)?;
+        if !owned(token) {
             return Err(VirtIoError::WrongToken);
         }
-        // A modern device reports how much of the writable part it wrote, so the
-        // status byte has to be inside that report and the report cannot exceed
-        // the chain. A legacy device reports a value drivers must ignore, so this
-        // check applies only when the caller passes a binding bound.
         if let Some(writable) = writable
             && (entry.len == 0 || entry.len > writable)
         {
@@ -519,7 +594,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         self.check_chain(token)?;
         self.release_chain(token);
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
-        Ok(entry.len)
+        Ok((token, entry.len))
     }
 
     /// Checks, without writing anything, that `token` is the head of one fully
@@ -606,6 +681,28 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             AtomicU16::from_ptr(self.used.add(USED_FLAGS).cast::<u16>()).load(Ordering::Acquire)
         };
         u16::from_le(flags) & USED_F_NO_NOTIFY == 0
+    }
+
+    /// Asks the device to suppress, or to resume, used-buffer notifications.
+    ///
+    /// VirtIO 1.2 section 2.6.13: while the available-ring flag is set the
+    /// device must not send a notification for this queue. Only the driver writes
+    /// that word, so the read-modify-write below cannot lose an update the device
+    /// would have made, and every other bit of it is preserved.
+    #[cfg(feature = "virtio-net")]
+    pub(super) fn set_driver_notify(&self, enabled: bool) {
+        // SAFETY: the flags word is the first entry of the driver area this ring
+        // owns and is aligned for a `u16`.
+        let flags = unsafe { self.avail.add(AVAIL_FLAGS).cast::<u16>() };
+        // SAFETY: as above; the read and the write name the same owned word.
+        let current = u16::from_le(unsafe { ptr::read_volatile(flags) });
+        let updated = if enabled {
+            current & !AVAIL_F_NO_INTERRUPT
+        } else {
+            current | AVAIL_F_NO_INTERRUPT
+        };
+        // SAFETY: as above.
+        unsafe { ptr::write_volatile(flags, updated.to_le()) };
     }
 
     /// Orders the published available index before the notification write.

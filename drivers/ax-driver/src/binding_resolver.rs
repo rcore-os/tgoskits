@@ -18,6 +18,7 @@ use alloc::{format, vec::Vec};
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
+    feature = "virtio-net",
     feature = "xhci-mmio"
 ))]
 use dma_api::DmaCoherency;
@@ -75,6 +76,7 @@ pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
+    feature = "virtio-net",
     feature = "xhci-mmio",
 ))]
 pub(crate) fn next_dma_parent<'a>(
@@ -121,6 +123,7 @@ pub(crate) fn next_dma_parent<'a>(
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
+    feature = "virtio-net",
     feature = "xhci-mmio",
 ))]
 pub(crate) fn dma_mem_interconnect_phandle<'a>(
@@ -231,6 +234,7 @@ pub(crate) fn chain_coherency<'a>(
     feature = "nvme",
     feature = "realtek-rtl8125",
     feature = "virtio-blk",
+    feature = "virtio-net",
     feature = "virtio-gpu",
     feature = "xhci-pci",
 ))]
@@ -260,10 +264,10 @@ pub(crate) fn window_constraint_ceiling(
 /// tagged PCI bus is refused here, because this entry reads the chain of a
 /// transport that carries no PCI requester identity; the PCI requester path reads
 /// that shape through its own entry instead.
-#[cfg(any(test, feature = "virtio-blk"))]
+#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 pub(crate) use crate::dma_windows::dma_windows_from_fdt;
 
-/// Binds the direct DMA capability of one VirtIO MMIO block device.
+/// Binds the direct DMA capability of one VirtIO MMIO device.
 ///
 /// The decision follows the order the device tree can actually support:
 ///
@@ -278,7 +282,7 @@ pub(crate) use crate::dma_windows::dma_windows_from_fdt;
 ///    coherency and the range it can reach, as RISC-V QEMU does. A platform
 ///    refusal is propagated and an absent answer is refused; neither is ever
 ///    replaced by an identity window covering the whole address space.
-#[cfg(feature = "virtio-blk")]
+#[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
 pub(crate) fn bind_virtio_mmio_dma(info: &FdtInfo<'_>) -> Result<dma_api::DeviceDma, OnProbeError> {
     let coherency = walk_dma_path(info)?;
     if let Some(windows) = dma_windows_from_fdt(info)? {
@@ -306,7 +310,7 @@ pub(crate) fn bind_virtio_mmio_dma(info: &FdtInfo<'_>) -> Result<dma_api::Device
     };
     if dma.info().coherency() != DmaCoherency::Coherent {
         return Err(OnProbeError::other(format!(
-            "[{}] was bound by the platform as cache-incoherent, and this block path carries no \
+            "[{}] was bound by the platform as cache-incoherent, and this VirtIO path carries no \
              cache maintenance for its rings or request backing",
             info.node.path()
         )));
@@ -315,7 +319,7 @@ pub(crate) fn bind_virtio_mmio_dma(info: &FdtInfo<'_>) -> Result<dma_api::Device
 }
 
 /// Binds the proven window set of one explicitly coherent requester.
-#[cfg(feature = "virtio-blk")]
+#[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
 fn bind_windows(
     info: &FdtInfo<'_>,
     windows: dma_api::DirectWindows,
@@ -328,7 +332,7 @@ fn bind_windows(
     unsafe { axklib::dma::bind_direct(windows, DmaCoherency::Coherent, constraints) }.map_err(
         |error| {
             OnProbeError::other(format!(
-                "[{}] virtio-blk direct DMA binding failed: {error}",
+                "[{}] VirtIO direct DMA binding failed: {error}",
                 info.node.path()
             ))
         },
@@ -336,7 +340,7 @@ fn bind_windows(
 }
 
 /// What the device tree proves about coherency along one DMA path.
-#[cfg(feature = "virtio-blk")]
+#[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PathCoherency {
     /// An explicit `dma-coherent` declaration sits on the path.
@@ -355,7 +359,7 @@ enum PathCoherency {
 /// `Undeclared` reports a path without any declaration, which is not the same as
 /// a coherent one: the architecture default describes the kernel's usual bus, not
 /// this requester, so it can never stand in for a declaration.
-#[cfg(feature = "virtio-blk")]
+#[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
 fn walk_dma_path(info: &FdtInfo<'_>) -> Result<PathCoherency, OnProbeError> {
     let mut visited = Vec::new();
     let mut coherent = false;
@@ -381,7 +385,7 @@ fn walk_dma_path(info: &FdtInfo<'_>) -> Result<PathCoherency, OnProbeError> {
         }
         if node.as_node().get_property("dma-noncoherent").is_some() {
             return Err(OnProbeError::other(format!(
-                "[{}] declares dma-noncoherent on {}, and this block path carries no cache \
+                "[{}] declares dma-noncoherent on {}, and this VirtIO path carries no cache \
                  maintenance for its rings or request backing",
                 info.node.path(),
                 node.path()
@@ -408,7 +412,7 @@ fn walk_dma_path(info: &FdtInfo<'_>) -> Result<PathCoherency, OnProbeError> {
 /// this resolver cannot: binding the coherency and windows of a different path
 /// would make every device address it programs wrong, so an unresolvable
 /// declaration and a half-declared one are both refused.
-#[cfg(feature = "virtio-blk")]
+#[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
 fn strict_dma_parent<'a>(
     info: &FdtInfo<'a>,
     node: rdrive::probe::fdt::NodeType<'a>,
@@ -729,7 +733,7 @@ mod dma_coherency_fdt_tests {
         // initialization in this test binary.
         let mut fdt = dma_coherency_fdt();
         add_dma_window_nodes(&mut fdt);
-        #[cfg(feature = "virtio-blk")]
+        #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
         add_virtio_bind_nodes(&mut fdt);
         let encoded = fdt.encode();
         let dtb = std::boxed::Box::leak(encoded.as_ref().to_vec().into_boxed_slice());
@@ -755,9 +759,9 @@ mod dma_coherency_fdt_tests {
             priority: ProbePriority::DEFAULT,
             probe_kinds: PCI_GENERIC_PROBE_KINDS,
         });
-        #[cfg(feature = "virtio-blk")]
+        #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
         rdrive::register_add(DriverRegister {
-            name: "ax-driver virtio-blk DMA binding FDT test",
+            name: "ax-driver VirtIO DMA binding FDT test",
             level: ProbeLevel::PostKernel,
             priority: ProbePriority::DEFAULT,
             probe_kinds: VIRTIO_BIND_PROBE_KINDS,
@@ -865,7 +869,7 @@ mod dma_coherency_fdt_tests {
         );
         drop(windows);
 
-        #[cfg(feature = "virtio-blk")]
+        #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
         {
             let bindings = CAPTURED_BINDINGS.lock().unwrap();
             // A coherent device with one proven window is the only shape this
@@ -997,20 +1001,20 @@ mod dma_coherency_fdt_tests {
             .set_property(u32_property("interconnects", &[phandle, 0]));
     }
 
-    /// Result of the virtio-blk binder for one probed device.
-    #[cfg(feature = "virtio-blk")]
+    /// Result of the VirtIO MMIO binder for one probed device.
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     type CapturedBinding = (String, Result<(DmaCoherency, u64), String>);
 
-    #[cfg(feature = "virtio-blk")]
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     static CAPTURED_BINDINGS: Mutex<Vec<CapturedBinding>> = Mutex::new(Vec::new());
 
-    #[cfg(feature = "virtio-blk")]
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     static VIRTIO_BIND_PROBE_KINDS: &[ProbeKind] = &[ProbeKind::Fdt {
         compatibles: &["test,virtio-bind"],
         on_probe: capture_virtio_binding,
     }];
 
-    #[cfg(feature = "virtio-blk")]
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn capture_virtio_binding(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         let binding = super::bind_virtio_mmio_dma(probe.info())
             .map(|dma| (dma.info().coherency(), dma.info().constraints().addr_mask))
@@ -1022,8 +1026,8 @@ mod dma_coherency_fdt_tests {
         Ok(())
     }
 
-    /// Adds the devices the virtio-blk binder has to accept or refuse.
-    #[cfg(feature = "virtio-blk")]
+    /// Adds the devices the VirtIO MMIO binder has to accept or refuse.
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn add_virtio_bind_nodes(fdt: &mut Fdt) {
         let root = fdt.root_id();
         let bus = fdt.add_node(root, Node::new("virtio-bind-bus"));
@@ -1073,14 +1077,14 @@ mod dma_coherency_fdt_tests {
         set_dma_mem_path(fdt, unresolved, 7);
     }
 
-    #[cfg(feature = "virtio-blk")]
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn bind_device(name: &str) -> Node {
         let mut node = Node::new(name);
         node.set_property(string_list_property("compatible", &["test,virtio-bind"]));
         node
     }
 
-    #[cfg(feature = "virtio-blk")]
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn captured_binding<'a>(
         bindings: &'a [CapturedBinding],
         name: &str,
@@ -1090,7 +1094,7 @@ mod dma_coherency_fdt_tests {
             .find_map(|(node, binding)| (node == name).then_some(binding))
     }
 
-    #[cfg(feature = "virtio-blk")]
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn assert_binding_mask(bindings: &[CapturedBinding], name: &str, expected_mask: u64) {
         match captured_binding(bindings, name) {
             Some(Ok((DmaCoherency::Coherent, mask))) => {
@@ -1100,7 +1104,7 @@ mod dma_coherency_fdt_tests {
         }
     }
 
-    #[cfg(feature = "virtio-blk")]
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn assert_binding_rejected(bindings: &[CapturedBinding], name: &str, expected: &[&str]) {
         match captured_binding(bindings, name) {
             Some(Err(error)) => {
@@ -1120,7 +1124,7 @@ mod dma_coherency_fdt_tests {
     /// The platform provider answers only for paths that prove nothing, so an error
     /// mentioning its refusal would mean the tagged window was ignored instead of
     /// being refused on its own.
-    #[cfg(feature = "virtio-blk")]
+    #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn assert_binding_refused_by_windows(bindings: &[CapturedBinding], name: &str, expected: &str) {
         match captured_binding(bindings, name) {
             Some(Err(error)) => {
@@ -1405,7 +1409,7 @@ mod dma_coherency_fdt_tests {
 
         // A tagged bus forces its own widths, so this root declares none and its
         // entry is still read as three address cells and two size cells. The
-        // device also asks the virtio-blk binder, and the root is coherent, so the
+        // device also asks the VirtIO MMIO binder, and the root is coherent, so the
         // fixture is the shape that binder would accept if it read a tagged window.
         let pci_ranged = fdt.add_node(root, Node::new("pci-ranged-bus"));
         set_strings(fdt, pci_ranged, "device_type", &["pci"]);
@@ -1427,9 +1431,9 @@ mod dma_coherency_fdt_tests {
             ],
         );
         fdt.add_node(pci_ranged, candidate_device("windows-pci-root32"));
-        // The same shape, asked of the virtio-blk binder: it must refuse the hop
+        // The same shape, asked of the VirtIO MMIO binder: it must refuse the hop
         // instead of binding a PCI root's translation to a memory-mapped transport.
-        #[cfg(feature = "virtio-blk")]
+        #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
         fdt.add_node(pci_ranged, bind_device("windows-pci-root32-bind"));
 
         // One child address cell cannot describe a range that ends above

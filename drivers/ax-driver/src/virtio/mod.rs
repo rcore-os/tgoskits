@@ -21,7 +21,7 @@ pub mod net;
 pub mod vsock;
 
 /// Split virtqueue rings that own the DMA allocations the device reaches.
-#[cfg(feature = "virtio-blk")]
+#[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
 mod ring;
 
 pub const MMIO_DEVICE_NAME: &str = "virtio-mmio";
@@ -230,7 +230,9 @@ pub fn register_static_transport<T: Transport + Send + 'static>(
             "virtio-blk requires a resolved FDT IRQ binding",
         )),
         #[cfg(feature = "virtio-net")]
-        DeviceType::Network => net::register_transport(_plat_dev, _transport),
+        DeviceType::Network => Err(rdrive::probe::OnProbeError::other(
+            "virtio-net requires a resolved IRQ binding",
+        )),
         #[cfg(feature = "virtio-gpu")]
         DeviceType::GPU => display::register_transport(_plat_dev, _transport),
         #[cfg(feature = "virtio-input")]
@@ -294,8 +296,14 @@ pub fn map_virtio_error(err: VirtIoError) -> &'static str {
     }
 }
 
-#[cfg(feature = "virtio-net")]
-pub trait VirtIoTransport: Transport + 'static {}
-
-#[cfg(feature = "virtio-net")]
-impl<T: Transport + 'static> VirtIoTransport for T {}
+/// Binds a coherent VirtIO device after it has declined ACCESS_PLATFORM.
+/// Callers must reject conflicting firmware routes and noncoherent devices.
+#[cfg(any(feature = "virtio-net", feature = "virtio-gpu"))]
+fn bind_guest_dma(name: &str) -> Result<dma_api::DeviceDma, rdrive::probe::OnProbeError> {
+    let windows = crate::platform_dma::guest_ram_windows(name)?;
+    let constraints = crate::binding_resolver::window_constraint_ceiling(&windows);
+    // SAFETY: without ACCESS_PLATFORM, VirtIO 1.2 section 6.1 guarantees
+    // untranslated access to guest physical RAM. Only bind that RAM.
+    unsafe { axklib::dma::bind_direct(windows, dma_api::DmaCoherency::Coherent, constraints) }
+        .map_err(|error| rdrive::probe::OnProbeError::other(alloc::format!("{name} DMA: {error}")))
+}

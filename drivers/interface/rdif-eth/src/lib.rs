@@ -252,6 +252,17 @@ impl DmaBuffer {
         self.buffer.dma_addr().as_u64()
     }
 
+    /// Reports whether this token was allocated from `device`'s scope.
+    ///
+    /// A queue may only publish a buffer whose device address was produced by the
+    /// same capability it programmed its rings with; any other address names
+    /// memory the device never agreed to reach. The answer is the owning
+    /// allocation's own scope comparison, so a caller does not need the raw
+    /// allocation to ask.
+    pub fn belongs_to(&self, device: &dma_api::DeviceDma) -> bool {
+        self.buffer.belongs_to(device)
+    }
+
     /// Returns the mapped range length.
     pub const fn len(&self) -> usize {
         self.len

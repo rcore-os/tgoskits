@@ -278,8 +278,6 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
             "VirtIO GPU queues require coherent DMA",
         ));
     }
-    let windows = crate::platform_dma::guest_ram_windows("virtio-gpu")?;
-    let constraints = crate::binding_resolver::window_constraint_ceiling(&windows);
     let (transport, irq_endpoint) = SharedGpuTransport::new(transport);
     // The monotonic clock bounds the driver's blocking waits (`wait_fence`,
     // teardown drains), so a stalled host unwedges the holder of the GPU lock
@@ -293,11 +291,8 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
         axklib::time::monotonic_nanos,
         cursor.doorbell && info.irq().is_some(),
         || {
-            // SAFETY: the driver rejected ACCESS_PLATFORM before calling us.
-            // VirtIO 1.2 section 6.1 guarantees untranslated guest RAM access,
-            // and this probe checked coherency for this specific transport.
-            unsafe { axklib::dma::bind_direct(windows, coherency, constraints) }.map_err(|error| {
-                log::error!("virtio-gpu DMA: {error}");
+            super::bind_guest_dma("virtio-gpu").map_err(|error| {
+                log::error!("virtio-gpu DMA: {error:?}");
                 virtio_gpu::Error::DmaError
             })
         },

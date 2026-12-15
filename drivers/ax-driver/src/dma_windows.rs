@@ -134,7 +134,7 @@ use rdrive::probe::{
     OnProbeError,
     fdt::{NodeId, NodeType, Phandle},
 };
-#[cfg(any(test, feature = "virtio-blk"))]
+#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 use rdrive::register::FdtInfo;
 
 use crate::binding_resolver::next_dma_parent;
@@ -449,7 +449,7 @@ impl<'a> TranslationStep<'a> {
 /// not read as proof of an identity-mapped bus. A tagged PCI bus is refused,
 /// because its child addresses are not plain cells; the PCI requester path reads
 /// that shape through [`endpoint_dma_windows`] instead.
-#[cfg(any(test, feature = "virtio-blk"))]
+#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 pub(crate) fn dma_windows_from_fdt(
     info: &FdtInfo<'_>,
 ) -> Result<Option<DirectWindows>, OnProbeError> {
@@ -514,7 +514,7 @@ fn windows_from_steps(
 /// tagged PCI bus is never an identity link: a window it declares cannot be read
 /// as plain cells, and a hop that declares none proves nothing about how its
 /// clients reach the CPU.
-#[cfg(any(test, feature = "virtio-blk"))]
+#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 fn declared_translation_steps<'a>(
     requester: NodeType<'a>,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
