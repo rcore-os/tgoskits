@@ -85,8 +85,8 @@ struct FixScreenInfo {
 async fn refresh_task() {
     let delay = core::time::Duration::from_secs_f32(1. / 60.);
     loop {
-        if ax_display::framebuffer_flush().is_err() {
-            warn!("Failed to refresh framebuffer");
+        if let Err(error) = ax_display::framebuffer_flush() {
+            warn!("Failed to refresh framebuffer: {error}");
         }
         crate::task::future::sleep(delay).await;
     }
