@@ -1982,7 +1982,8 @@ mod tests {
 
     #[test]
     fn a_finished_lifecycle_zeroes_its_backing_and_reallocates_it() {
-        let registry = registry();
+        let provider = Arc::new(TestMemoryProvider::default());
+        let registry = IvshmemLinkRegistry::new(provider.clone());
         let peer = registry.reserve(1, 0).unwrap();
         let stale = peer.link().backing().unwrap();
         stale.write(0, 4, 0xa5a5_a5a5).unwrap();
@@ -1996,6 +1997,13 @@ mod tests {
         assert_eq!(fresh.read(0x40, 8).unwrap(), 0);
         fresh.write(0x80, 8, 0x5555_6666_7777_8888).unwrap();
         assert_eq!(stale.read(0x80, 8).unwrap(), 0);
+        assert_eq!(provider.live_allocations(), 2);
+        drop(stale);
+        assert_eq!(provider.live_allocations(), 1);
+        drop(recreated);
+        assert_eq!(provider.live_allocations(), 1);
+        drop(fresh);
+        assert_eq!(provider.live_allocations(), 0);
     }
 
     #[test]
