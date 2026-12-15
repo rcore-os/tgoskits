@@ -1,6 +1,6 @@
 //! Task-context wait queues built on the generation-checked park handshake.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence},
     time::Duration,
@@ -277,19 +277,19 @@ impl WaitQueue {
             let boundary = broadcast.then(|| self.waiters.frontier());
             (boundary, self.waiters.pop(boundary))
         };
+        // Keep unavailable entries out of the index until the sweep ends.
+        // Otherwise the same highest-priority entry could be selected forever.
+        // Only failed task-context deliveries allocate, outside all guards.
+        let mut retry = Vec::new();
+        let mut delivered = false;
         while let Some(node) = selected {
             if node.claim.select() {
                 match node.wake.deliver_wait_claim_from_task(&node.claim, intent) {
-                    WaitWakeDelivery::Delivered if !broadcast => return true,
-                    WaitWakeDelivery::Unavailable => {
-                        // Re-registration is serialized against task cleanup.
-                        // A new arrival sequence excludes this attempt from
-                        // the current broadcast.
-                        node.publish(&self.publication, |_| node.claim.requeue_cancelled());
-                        if !broadcast {
-                            return false;
-                        }
+                    WaitWakeDelivery::Delivered if !broadcast => {
+                        delivered = true;
+                        break;
                     }
+                    WaitWakeDelivery::Unavailable => retry.push(node),
                     WaitWakeDelivery::Delivered
                     | WaitWakeDelivery::Cancelled
                     | WaitWakeDelivery::Exited => {}
@@ -297,7 +297,16 @@ impl WaitQueue {
             }
             selected = self.waiters.pop(boundary);
         }
-        false
+        for node in retry {
+            // A retired task may no longer have a schedulable wait key.
+            if node
+                .publish(&self.publication, |_| node.claim.requeue_cancelled())
+                .is_err()
+            {
+                node.claim.deactivate();
+            }
+        }
+        delivered
     }
 
     fn wait_once(&self, deadline: Option<MonotonicDeadline>) -> Result<WaitOutcome, TaskError> {
@@ -337,7 +346,7 @@ impl WaitQueue {
         node.start(&park);
         if !node.publish(&self.publication, |_| {
             self.notification_generation.load(Ordering::Acquire) == observed
-        }) {
+        })? {
             park.cancel()?;
             return Ok(WaitOutcome::OtherWake);
         }

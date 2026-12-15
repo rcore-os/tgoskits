@@ -15,7 +15,9 @@ use super::{
 use crate::{
     runtime::lock::RawTicketLock,
     sync::RawSpinLock,
-    thread::{SchedulingUrgency, ThreadWakeHandle, WaitWakeClaim, current::PreparedCurrentPark},
+    thread::{
+        SchedulingUrgency, TaskError, ThreadWakeHandle, WaitWakeClaim, current::PreparedCurrentPark,
+    },
 };
 
 type Owner = Arc<RawTicketLock<Index>>;
@@ -134,16 +136,23 @@ impl WaitRegistration {
         self: &Arc<Self>,
         object: &RawSpinLock<T>,
         accept: impl FnOnce(&mut T) -> bool,
-    ) -> bool {
+    ) -> Result<bool, TaskError> {
         let core = &self.wake.core;
         let mut binding = (self.order == WaitOrder::Priority).then(|| {
             core.wait_binding
                 .lock(crate::runtime::IrqGuardSource::ExplicitScope)
         });
-        let urgency = binding.as_ref().map(|_| core.effective_pi_wait_urgency());
+        let urgency = if binding.is_some() {
+            Some(
+                core.bound_wait_urgency()
+                    .ok_or(TaskError::InvalidConfiguration)?,
+            )
+        } else {
+            None
+        };
         let mut state = object.lock_irqsave();
         if !accept(&mut state) {
-            return false;
+            return Ok(false);
         }
         if let Some(binding) = binding.as_mut() {
             assert!(
@@ -155,7 +164,7 @@ impl WaitRegistration {
             binding.0 = Some(Arc::downgrade(self));
         }
         self.owner.lock().insert(self, urgency);
-        true
+        Ok(true)
     }
     /// Caller holds the object lock with interrupts disabled.
     pub(in crate::sync) fn unlink(self: &Arc<Self>) {

@@ -20,7 +20,7 @@ impl ThreadCore {
     ) {
         let absolute_deadline_ns = entity
             .deadline()
-            .and_then(crate::thread::DeadlineEntity::absolute_deadline_ns);
+            .and_then(crate::thread::DeadlineEntity::ordering_deadline_ns);
         if self.effective_schedule_matches(policy, absolute_deadline_ns) {
             return;
         }
@@ -78,6 +78,16 @@ impl ThreadCore {
 
     pub(crate) fn effective_policy_snapshot(&self) -> SchedulePolicy {
         self.effective_policy.load()
+    }
+
+    /// The caller holds wait_binding, so the writer cannot be between fields.
+    pub(crate) fn bound_wait_urgency(&self) -> Option<SchedulingUrgency> {
+        let policy = self.effective_policy.load_serialized();
+        let deadline = self
+            .effective_deadline_active
+            .load(Ordering::Relaxed)
+            .then(|| self.effective_deadline_ns.load(Ordering::Relaxed));
+        policy.wait_urgency(deadline)
     }
 
     fn effective_scheduling_key(&self) -> SchedulingKey {

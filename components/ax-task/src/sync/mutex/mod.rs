@@ -218,27 +218,12 @@ impl<'lock> PiMutexAlgorithm<'lock> {
         deadline: Option<MonotonicDeadline>,
         mut should_interrupt: impl FnMut() -> bool,
     ) -> Result<(), PiWaitError> {
-        task_result(
-            crate::thread::current::validate_sleeping_lock_context(),
-            "validate interruptible sleeping lock context",
-        );
-        match capture_current_and_prepare_slow(
-            || {
-                task_result(
-                    crate::thread::current::current_thread_token(),
-                    "capture current PI mutex task",
-                )
-            },
-            |current| self.try_or_observe_current_token(current.id().into()),
-            || {
-                task_result(
-                    crate::thread::current::validate_blocking_context(),
-                    "validate PI mutex blocking context",
-                );
-            },
-        ) {
-            LockEntry::Acquired => Ok(()),
-            LockEntry::Contended(current) => {
+        crate::thread::current::validate_sleeping_lock_context()?;
+        let current = crate::thread::current::current_thread_token()?;
+        match self.try_or_observe_current_token(current.id().into()) {
+            FastLockAttempt::Acquired => Ok(()),
+            FastLockAttempt::Contended => {
+                crate::thread::current::validate_blocking_context()?;
                 self.lock_contended_interruptible(current, deadline, &mut should_interrupt)
             }
         }

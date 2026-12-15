@@ -154,7 +154,7 @@ impl Semaphore {
         let mut node = self
             .waiters
             .prepare(current::current_thread_handle()?.into_wake_handle());
-        let mut park = loop {
+        let park = loop {
             if let Some(error) = cancellation(deadline, interrupted()) {
                 return Err(error);
             }
@@ -166,21 +166,41 @@ impl Semaphore {
             }
         };
         node.start(&park);
-        if !node.publish(&self.state, |permits| !permits.take()) {
-            park.cancel()?;
-            return Ok(());
-        }
+        let queued = node.publish(&self.state, |permits| {
+            if !permits.take() {
+                return true;
+            }
+            // An up raced park preparation. Reserve until cancellation of
+            // the now-unnecessary park succeeds, just like a direct grant.
+            permits.reserved += 1;
+            false
+        })?;
         let mut registration = Acquisition {
             semaphore: self,
             node,
             finished: false,
         };
+        if !queued {
+            park.cancel()?;
+            return registration.finish(None).expect("reserved grant");
+        }
+        registration.wait(park, deadline, interrupted)
+    }
+}
+
+impl Acquisition<'_> {
+    fn wait(
+        &mut self,
+        mut park: current::PreparedCurrentPark,
+        deadline: Option<MonotonicDeadline>,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<(), SemaphoreError> {
         loop {
             if let Some(end) = deadline
                 && let Err(error) = park.arm_deadline(end)
             {
                 let error = park.cancel().err().unwrap_or(error);
-                return registration
+                return self
                     .finish(Some(error.into()))
                     .expect("timer failure resolves wait");
             }
@@ -190,7 +210,7 @@ impl Semaphore {
                     Err(error) => Some(error.into()),
                     Ok(_) => cancellation(deadline, interrupted()),
                 };
-                if let Some(outcome) = registration.finish(failure) {
+                if let Some(outcome) = self.finish(failure) {
                     return outcome;
                 }
                 match current::begin_current_park() {
@@ -200,7 +220,7 @@ impl Semaphore {
                         break;
                     }
                     Err(error) => {
-                        return registration
+                        return self
                             .finish(Some(error.into()))
                             .expect("park failure resolves wait");
                     }
@@ -209,9 +229,9 @@ impl Semaphore {
             // Keep the original sequence across unrelated wakes. A grant in
             // the gap targets the retired generation and is consumed here.
             let queued = {
-                let _state = self.state.lock_irqsave();
-                if registration.node.queued() {
-                    registration.node.rearm(park.generation());
+                let _state = self.semaphore.state.lock_irqsave();
+                if self.node.queued() {
+                    self.node.rearm(park.generation());
                     true
                 } else {
                     false
@@ -219,7 +239,7 @@ impl Semaphore {
             };
             if !queued {
                 park.cancel()?;
-                return registration.finish(None).expect("selected grant");
+                return self.finish(None).expect("selected grant");
             }
         }
     }
