@@ -798,7 +798,7 @@ mod tests {
         PhysAddr,
         transport::{DeviceStatus, DeviceType, InterruptStatus},
     };
-    use zerocopy::{FromBytes, Immutable, IntoBytes};
+    use zerocopy::{Immutable, IntoBytes};
 
     use super::*;
 
@@ -806,15 +806,9 @@ mod tests {
     const QSIZE: usize = CTRL_QUEUE_SIZE as usize;
     const RSP: u32 = RESP_SIZE as u32;
 
-    #[repr(C)]
-    #[derive(Clone, Copy, FromBytes, Immutable, IntoBytes)]
-    struct TestCmd {
-        kind: u32,
-        seq: u32,
+    fn command(sequence: u32) -> CtrlHeader {
+        CtrlHeader::with_type_and_ctx(Command::CTX_DESTROY, sequence)
     }
-
-    /// A command code the completion pump classifies as an error response.
-    const ERR_KIND: u32 = Command::ERR_UNSPEC.0;
 
     // --- Fake device plumbing (virtio-drivers 0.13.0 keeps its own fakes
     // behind `#[cfg(test)]`, so this crate ships a minimal equivalent). ---
@@ -1071,9 +1065,9 @@ mod tests {
                 }
             }
 
-            if input.len() >= size_of::<TestCmd>() {
-                let cmd = TestCmd::read_from_bytes(&input[..size_of::<TestCmd>()]).unwrap();
-                st.processed.push(cmd.seq);
+            if input.len() >= size_of::<CtrlHeader>() {
+                let cmd = CtrlHeader::read_from_bytes(&input[..size_of::<CtrlHeader>()]).unwrap();
+                st.processed.push(cmd.ctx_id);
             }
             st.last_input = input.clone();
 
@@ -1100,11 +1094,10 @@ mod tests {
         }
     }
 
-    /// Standard OK response echoing the command type.
-    fn ok_responder(input: &[u8]) -> Vec<u8> {
-        let mut out = vec![0u8; RESP_SIZE];
-        out[..4].copy_from_slice(&input[..4]);
-        out
+    fn ok_responder(_: &[u8]) -> Vec<u8> {
+        CtrlHeader::with_type(Command::OK_NODATA)
+            .as_bytes()
+            .to_vec()
     }
 
     fn poll_queue_notified(state: &Mutex<State>) -> bool {
@@ -1123,8 +1116,7 @@ mod tests {
         let (mut ctrl, state, mut transport) = make_ctrl();
 
         for i in 0..8 {
-            ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: i }, None, 0)
-                .unwrap();
+            ctrl.enqueue(&mut transport, &command(i), None, 0).unwrap();
         }
         assert!(!poll_queue_notified(&state));
 
@@ -1151,8 +1143,7 @@ mod tests {
         let (mut ctrl, state, mut transport) = make_ctrl();
 
         for i in 0..3 {
-            ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: i }, None, 0)
-                .unwrap();
+            ctrl.enqueue(&mut transport, &command(i), None, 0).unwrap();
         }
         assert!(!poll_queue_notified(&state));
         ctrl.notify(&mut transport);
@@ -1168,7 +1159,7 @@ mod tests {
         // lost with its fence never retiring.
         let (mut ctrl, state, mut transport) = make_ctrl();
 
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 0 }, Some(&[]), 1)
+        ctrl.enqueue(&mut transport, &command(0), Some(&[]), 1)
             .unwrap();
         ctrl.notify(&mut transport);
 
@@ -1234,13 +1225,8 @@ mod tests {
 
         // A missed completion separates two runs until its own used entry.
         for id in [1, 3, 4, 2] {
-            ctrl.enqueue(
-                &mut transport,
-                &TestCmd { kind: 0, seq: id },
-                None,
-                u64::from(id),
-            )
-            .unwrap();
+            ctrl.enqueue(&mut transport, &command(id), None, u64::from(id))
+                .unwrap();
             assert!(!ctrl.fence_completed(u64::from(id)));
             assert!(complete_one(&state, ok_responder));
             ctrl.pump_completions(&mut transport).unwrap();
@@ -1255,36 +1241,25 @@ mod tests {
     fn wait_fence_returns_once_the_host_completes_the_entry() {
         let (mut ctrl, state, mut transport) = make_ctrl();
 
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 1 }, None, 9)
-            .unwrap();
+        ctrl.enqueue(&mut transport, &command(1), None, 9).unwrap();
         assert!(complete_one(&state, ok_responder));
         ctrl.wait_fence(&mut transport, 9).unwrap();
         assert!(ctrl.fence_completed(9));
     }
 
     #[test]
-    fn error_response_pop_does_not_wedge_the_queue() {
-        // The pump has no caller to return an error response to; it logs one
-        // (not observable here) but must pop cleanly and keep the queue
-        // usable.
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 1 }, None, 0)
-            .unwrap();
-        assert!(complete_one(&state, |_input| {
-            let mut out = vec![0u8; RESP_SIZE];
-            out[..4].copy_from_slice(&ERR_KIND.to_ne_bytes());
-            out
-        }));
-        ctrl.pump_completions(&mut transport).unwrap();
-        assert_eq!(state.lock().unwrap().processed, vec![1]);
-
-        // The queue is reusable afterwards.
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 2 }, None, 0)
-            .unwrap();
-        assert!(complete_one(&state, ok_responder));
-        ctrl.pump_completions(&mut transport).unwrap();
-        assert_eq!(state.lock().unwrap().processed, vec![1, 2]);
+    fn rejected_or_mismatched_reply_never_completes_a_render_ticket() {
+        for reply in [
+            CtrlHeader::with_fence(Command::ERR_UNSPEC, 1, 7),
+            CtrlHeader::with_fence(Command::OK_NODATA, 1, 8),
+        ] {
+            let (mut ctrl, state, mut transport) = make_ctrl();
+            let request = CtrlHeader::with_fence(Command::SUBMIT_3D, 1, 7);
+            ctrl.enqueue(&mut transport, &request, None, 9).unwrap();
+            assert!(complete_one(&state, |_| reply.as_bytes().to_vec()));
+            assert!(ctrl.wait_fence(&mut transport, 9).is_err());
+            assert!(!ctrl.fence_completed(9));
+        }
     }
 
     #[test]
@@ -1294,14 +1269,11 @@ mod tests {
         // Fill the whole ring; none delivered yet (below the kick threshold
         // and the host has not drained).
         for i in 0..(CTRL_QUEUE_SIZE as u32) {
-            ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: i }, None, 0)
-                .unwrap();
+            ctrl.enqueue(&mut transport, &command(i), None, 0).unwrap();
         }
         // The ring is full: these two park in the FIFO.
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 64 }, None, 0)
-            .unwrap();
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 65 }, None, 0)
-            .unwrap();
+        ctrl.enqueue(&mut transport, &command(64), None, 0).unwrap();
+        ctrl.enqueue(&mut transport, &command(65), None, 0).unwrap();
 
         // Drain the ring; each pump re-adds parked commands in order.
         for _ in 0..(CTRL_QUEUE_SIZE + 2) {
@@ -1328,22 +1300,14 @@ mod tests {
         // Saturate the ring, then the parking FIFO. The fake device never
         // completes anything, so no slot is reclaimed along the way.
         for seq in 0..capacity {
-            ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq }, None, 0)
+            ctrl.enqueue(&mut transport, &command(seq), None, 0)
                 .unwrap();
         }
 
         // One past total capacity with a stalled host: a bounded, typed
         // failure — never an infinite spin.
         let err = ctrl
-            .enqueue(
-                &mut transport,
-                &TestCmd {
-                    kind: 0,
-                    seq: capacity,
-                },
-                None,
-                0,
-            )
+            .enqueue(&mut transport, &command(capacity), None, 0)
             .unwrap_err();
         assert!(
             matches!(err, Error::QueueBusy),
@@ -1363,16 +1327,8 @@ mod tests {
             (0..capacity).collect::<Vec<u32>>()
         );
 
-        ctrl.enqueue(
-            &mut transport,
-            &TestCmd {
-                kind: 0,
-                seq: capacity,
-            },
-            None,
-            0,
-        )
-        .unwrap();
+        ctrl.enqueue(&mut transport, &command(capacity), None, 0)
+            .unwrap();
         assert!(complete_one(&state, ok_responder));
         ctrl.pump_completions(&mut transport).unwrap();
         assert_eq!(
@@ -1388,8 +1344,7 @@ mod tests {
     fn wait_fence_times_out_when_the_host_never_completes() {
         let (mut ctrl, state, mut transport) = make_ctrl_with(ticking_clock);
 
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 1 }, None, 9)
-            .unwrap();
+        ctrl.enqueue(&mut transport, &command(1), None, 9).unwrap();
 
         let err = ctrl.wait_fence(&mut transport, 9).unwrap_err();
         assert!(
@@ -1403,8 +1358,7 @@ mod tests {
         ctrl.pump_completions(&mut transport).unwrap();
         assert!(ctrl.fence_completed(9));
 
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 2 }, None, 0)
-            .unwrap();
+        ctrl.enqueue(&mut transport, &command(2), None, 0).unwrap();
         assert!(complete_one(&state, ok_responder));
         ctrl.pump_completions(&mut transport).unwrap();
         assert_eq!(state.lock().unwrap().processed, vec![1, 2]);
@@ -1430,7 +1384,7 @@ mod tests {
 
         // Every further operation fails fast instead of trusting the ring.
         assert!(matches!(
-            ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 1 }, None, 0),
+            ctrl.enqueue(&mut transport, &command(1), None, 0),
             Err(Error::QueueBroken)
         ));
     }
@@ -1445,7 +1399,7 @@ mod tests {
 
         // Saturate the ring and the parking FIFO with a stalled host.
         for seq in 0..capacity {
-            ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq }, None, 0)
+            ctrl.enqueue(&mut transport, &command(seq), None, 0)
                 .unwrap();
         }
 
@@ -1481,7 +1435,7 @@ mod tests {
             Err(Error::QueueBroken)
         ));
         assert!(matches!(
-            ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 1 }, None, 0),
+            ctrl.enqueue(&mut transport, &command(1), None, 0),
             Err(Error::QueueBroken)
         ));
     }
@@ -1514,8 +1468,7 @@ mod tests {
 
         // A fire-and-forget command, then a blocking request whose entry sits
         // behind it on the used ring.
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 1 }, None, 0)
-            .unwrap();
+        ctrl.enqueue(&mut transport, &command(1), None, 0).unwrap();
         let token = ctrl.add_sync(&mut transport, req.len()).unwrap();
         // The fake device completes both entries in order.
         assert!(complete_one(&state, ok_responder));
@@ -1538,13 +1491,12 @@ mod tests {
     #[test]
     fn invalidated_queue_fails_every_operation_fast() {
         let (mut ctrl, state, mut transport) = make_ctrl();
-        ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 1 }, None, 3)
-            .unwrap();
+        ctrl.enqueue(&mut transport, &command(1), None, 3).unwrap();
 
         ctrl.invalidate();
 
         assert!(matches!(
-            ctrl.enqueue(&mut transport, &TestCmd { kind: 0, seq: 2 }, None, 0),
+            ctrl.enqueue(&mut transport, &command(2), None, 0),
             Err(Error::QueueBroken)
         ));
         assert!(matches!(
