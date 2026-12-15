@@ -29,7 +29,7 @@ use core::{
 use ax_driver::display::GraphicsOwner;
 use ax_lazyinit::LazyInit;
 use ax_task::sync::{Mutex, WaitQueue};
-use backing::DmaFramebuffer;
+pub use backing::MappableBacking;
 pub use boot_framebuffer::{
     DisplayInfo, boot_framebuffer_info, shared_boot_framebuffer, with_boot_framebuffer,
 };
@@ -42,7 +42,7 @@ pub use session::{DisplayOperation, DisplayPresentation, DisplayRetirement, Disp
 pub use shared_framebuffer::SharedFramebuffer;
 pub use virtio_gpu::render;
 use virtio_gpu::render::{
-    Backing, Completion, CompletionStatus, GpuCapabilities, GpuError, GpuIdentity, GpuIrqEndpoint,
+    Completion, CompletionStatus, GpuCapabilities, GpuError, GpuIdentity, GpuIrqEndpoint,
     PixelFormat, RenderDevice,
 };
 
@@ -91,44 +91,6 @@ impl GpuRuntime {
             BootPath::Stopping | BootPath::Stopped => Err(GpuError::DeviceLost),
             _ => Ok(()),
         }
-    }
-}
-
-/// OS mapping information for an allocation from the registered GPU's DMA
-/// domain. `physical` names CPU physical pages; the RDIF backing's segments
-/// may instead contain translated device addresses.
-pub struct MappableBacking {
-    backing: Arc<DmaFramebuffer>,
-    physical: ax_memory_addr::PhysAddrRange,
-}
-
-impl MappableBacking {
-    fn new(backing: Arc<DmaFramebuffer>) -> Self {
-        let physical = backing.physical_range();
-        Self { backing, physical }
-    }
-
-    /// Share the DMA allocation with a device resource. A caller that
-    /// submitted a device-to-guest write waits for its completion before
-    /// requesting CPU access to these bytes.
-    pub fn backing(&self) -> Arc<dyn Backing> {
-        self.backing.clone()
-    }
-
-    pub fn physical(&self) -> ax_memory_addr::PhysAddrRange {
-        self.physical
-    }
-
-    /// Copies bytes from a CPU-mappable backing under the GPU control lock.
-    /// A prior device write must have reached its completion token first.
-    pub fn read_at(&self, output: &mut [u8], offset: usize) -> Result<usize, GpuError> {
-        with_gpu(|_| self.backing.read_at(output, offset))
-    }
-
-    /// Copies bytes to a CPU-mappable backing under the GPU control lock.
-    /// It may race with userspace's own mmap writes, as framebuffer writes do.
-    pub fn write_at(&self, input: &[u8], offset: usize) -> Result<usize, GpuError> {
-        with_gpu(|_| self.backing.write_at(input, offset))?
     }
 }
 
@@ -348,22 +310,15 @@ pub fn with_registered_gpu<R>(
     Ok(result)
 }
 
-/// Allocates a CPU-mappable buffer in the active GPU's DMA domain.
-/// Its ownership can be shared with a GPU resource or a userspace mapping.
-pub fn allocate_backing(len: NonZeroUsize) -> Result<Arc<dyn Backing>, GpuError> {
-    Ok(allocate_mappable_backing(len)?.backing())
-}
-
-/// Allocates a DMA backing and retains its CPU physical mapping for mmap.
+/// Allocate shared pages within the selected rendering device's DMA windows.
 pub fn allocate_mappable_backing(len: NonZeroUsize) -> Result<Arc<MappableBacking>, GpuError> {
-    if !has_gpu() {
-        return Err(GpuError::NotAvailable);
-    }
-    let owner = default_render().expect("default graphics owner is registered");
-    let runtime = owner.control.lock();
-    runtime.ensure_running()?;
-    let backing = Arc::new(DmaFramebuffer::allocate(&runtime.dma, len)?);
-    Ok(Arc::new(MappableBacking::new(backing)))
+    let owner = default_render().ok_or(GpuError::NotAvailable)?;
+    let dma = {
+        let runtime = owner.control.lock();
+        runtime.ensure_running()?;
+        runtime.dma.clone()
+    };
+    MappableBacking::allocate(&dma, len)
 }
 
 /// Accesses GPU resources under the default rendering device lock.

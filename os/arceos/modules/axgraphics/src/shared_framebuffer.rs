@@ -1,4 +1,4 @@
-//! CPU-mappable storage for a hardware-coherent native boot display.
+//! Shared write-back storage for coherent display and render devices.
 
 use alloc::sync::Arc;
 use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
@@ -34,6 +34,28 @@ impl SharedFramebuffer {
         dma: &DeviceDma,
         bytes: NonZeroUsize,
     ) -> Result<(Arc<Self>, DmaMapping), DisplayError> {
+        let framebuffer = Self::allocate_storage(dma, bytes)?;
+        let storage = &framebuffer.storage;
+        // The attachment is built by the owner of the same pages, so it reports
+        // this exact capability and the sole storage gate. The display pool
+        // therefore imports one registration scope, not a re-derived one.
+        let backing = storage
+            .direct_attachment(dma, DmaDirection::ToDevice)
+            .map_err(|error| match error {
+                DmaAccessError::Dma(DmaError::NoMemory) => DisplayError::OutOfMemory,
+                _ => DisplayError::Unsupported,
+            })?;
+        // SAFETY: `dma` is the capability of this exact graphics registration,
+        // its own windows place the checked physical run, these pages are
+        // ordinary write-back frames, and no mapping of them exists yet.
+        let mapping = unsafe { owner.import_shared_display_mapping(backing) }?;
+        Ok((framebuffer, mapping))
+    }
+
+    pub(super) fn allocate_storage(
+        dma: &DeviceDma,
+        bytes: NonZeroUsize,
+    ) -> Result<Arc<Self>, DisplayError> {
         let info = dma.info();
         // Scanout of write-back pages needs a coherent direct device: no
         // streaming ownership transition covers it, and a non-cacheable or
@@ -73,26 +95,12 @@ impl SharedFramebuffer {
         let segment = storage
             .contiguous_segment()
             .ok_or(DisplayError::OutOfMemory)?;
-        let framebuffer = Arc::try_new(Self {
+        Arc::try_new(Self {
             physical_start: segment.physical_start,
             cpu: segment.virtual_start,
-            storage: Arc::clone(&storage),
+            storage,
         })
-        .map_err(|_| DisplayError::OutOfMemory)?;
-        // The attachment is built by the owner of the same pages, so it reports
-        // this exact capability and the sole storage gate. The display pool
-        // therefore imports one registration scope, not a re-derived one.
-        let backing = storage
-            .direct_attachment(dma, DmaDirection::ToDevice)
-            .map_err(|error| match error {
-                DmaAccessError::Dma(DmaError::NoMemory) => DisplayError::OutOfMemory,
-                _ => DisplayError::Unsupported,
-            })?;
-        // SAFETY: `dma` is the capability of this exact graphics registration,
-        // its own windows place the checked physical run, these pages are
-        // ordinary write-back frames, and no mapping of them exists yet.
-        let mapping = unsafe { owner.import_shared_display_mapping(backing) }?;
-        Ok((framebuffer, mapping))
+        .map_err(|_| DisplayError::OutOfMemory)
     }
 
     /// The range to map with normal cacheable CPU attributes. Keep an owner

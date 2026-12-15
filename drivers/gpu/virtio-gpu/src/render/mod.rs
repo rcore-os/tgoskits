@@ -43,18 +43,6 @@ pub unsafe trait Backing: Send + Sync {
     fn sync_for_device(&self, range: Range<usize>) -> Result<(), GpuError>;
     /// Synchronize a byte range before access by the CPU.
     fn sync_for_cpu(&self, range: Range<usize>) -> Result<(), GpuError>;
-
-    /// Provide exclusive CPU access to a mappable allocation.
-    ///
-    /// # Safety
-    ///
-    /// The caller must confirm completion of every GPU operation that may
-    /// write this backing, prevent new device writes for the callback's entire
-    /// duration, and exclude all other CPU aliases, including user mappings,
-    /// that could access the bytes while the mutable slice exists.
-    unsafe fn with_cpu_bytes(&self, _access: &mut dyn FnMut(&mut [u8])) -> Result<(), GpuError> {
-        Err(GpuError::Unsupported)
-    }
 }
 
 /// Packed pixel formats accepted by the resource interface.
