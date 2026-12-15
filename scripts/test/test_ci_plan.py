@@ -1726,10 +1726,12 @@ command = "true"
             self.assertNotIn(check_id, starry_rows)
             if check_id == promoted:
                 self.assertNotIn(check_id, nightly_rows)
-                command = axvisor_rows[check_id]["command"]
+                row = axvisor_rows[check_id]
             else:
                 self.assertNotIn(check_id, axvisor_rows)
-                command = nightly_rows[check_id]["command"]
+                row = nightly_rows[check_id]
+            self.assertEqual(row["resource_group"], "orangepi-5-plus-robot-uart6")
+            command = row["command"]
             self.assertEqual(command.count("cargo xtask"), 1)
             self.assertEqual(command.count("--board "), 1)
 
