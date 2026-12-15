@@ -31,6 +31,15 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+struct drm_mode_cursor {
+    uint32_t flags, crtc_id;
+    int32_t x, y;
+    uint32_t width, height, handle;
+};
+#define DRM_MODE_CURSOR_BO 1
+#define DRM_MODE_CURSOR_MOVE 2
+#define DRM_IOCTL_MODE_CURSOR _IOWR('d', 0xA3, struct drm_mode_cursor)
+
 struct drm_mode_create_dumb {
     uint32_t height; uint32_t width; uint32_t bpp; uint32_t flags;
     uint32_t handle; uint32_t pitch; uint64_t size;
@@ -136,6 +145,7 @@ struct drm_event_vblank {
 #define DRM_MODE_OBJECT_CRTC        0xcccccccc
 #define DRM_MODE_OBJECT_CONNECTOR   0xc0c0c0c0
 #define DRM_PLANE_TYPE_PRIMARY      1
+#define DRM_PLANE_TYPE_CURSOR       2
 #define DRM_CLIENT_CAP_UNIVERSAL_PLANES 2
 #define DRM_CLIENT_CAP_ATOMIC        3
 #define DRM_MODE_PAGE_FLIP_EVENT    0x01
@@ -221,26 +231,36 @@ static uint64_t object_property_value(int fd, uint32_t obj_id,
     return ~0ULL;
 }
 
-static int is_primary_plane(int fd, uint32_t plane_id)
+/* Linux exposes the same cursor through the legacy and universal plane APIs. */
+static void check_cursor(int fd, uint32_t crtc, uint32_t plane)
 {
-    uint32_t ids[32] = {0};
-    uint64_t values[32] = {0};
-    struct drm_mode_obj_get_properties props = {
-        .props_ptr = (uint64_t)(uintptr_t)ids,
-        .prop_values_ptr = (uint64_t)(uintptr_t)values,
-        .count_props = 32,
-        .obj_id = plane_id,
-        .obj_type = DRM_MODE_OBJECT_PLANE,
+    struct drm_mode_create_dumb image = { .width = 64, .height = 64, .bpp = 32 };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &image), 0, "create cursor buffer");
+    struct drm_mode_cursor cursor = {
+        .flags = DRM_MODE_CURSOR_BO, .crtc_id = crtc, .width = image.width,
+        .height = image.height, .handle = image.handle,
     };
-    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
-        return 0;
-    for (uint32_t i = 0; i < props.count_props; i++) {
-        struct drm_mode_get_property property = { .prop_id = ids[i] };
-        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &property) == 0 &&
-            strcmp(property.name, "type") == 0)
-            return values[i] == DRM_PLANE_TYPE_PRIMARY;
-    }
-    return 0;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "set cursor");
+    struct drm_mode_get_plane state = { .plane_id = plane };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get cursor binding");
+    CHECK(state.crtc_id == crtc && state.fb_id != 0, "cursor plane is attached");
+    uint32_t original = state.fb_id;
+    uint32_t x = find_object_property(fd, plane, DRM_MODE_OBJECT_PLANE, "CRTC_X");
+    uint32_t y = find_object_property(fd, plane, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
+    cursor.flags = DRM_MODE_CURSOR_MOVE;
+    cursor.x = 37;
+    cursor.y = 53;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "move cursor");
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get moved cursor");
+    CHECK(state.fb_id == original && state.crtc_id == crtc, "move preserves cursor image");
+    CHECK(object_property_value(fd, plane, DRM_MODE_OBJECT_PLANE, x) == 37 &&
+          object_property_value(fd, plane, DRM_MODE_OBJECT_PLANE, y) == 53,
+          "universal cursor position matches legacy move");
+    cursor.flags = DRM_MODE_CURSOR_BO;
+    cursor.handle = 0;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "hide cursor");
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get hidden cursor");
+    CHECK(state.crtc_id == 0 && state.fb_id == 0, "hide detaches the cursor plane");
 }
 
 static volatile sig_atomic_t vblank_signal_seen;
@@ -544,13 +564,17 @@ int main(void)
     pres.plane_id_ptr = (uint64_t)(uintptr_t)plane_ids;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres), 0,
               "GETPLANERESOURCES fetch");
-    uint32_t primary_plane_id = 0;
+    uint32_t primary_plane_id = 0, cursor_plane_id = 0;
     for (uint32_t i = 0; i < pres.count_planes && i < 2; i++) {
-        if (is_primary_plane(fd, plane_ids[i])) {
-            primary_plane_id = plane_ids[i];
-            break;
-        }
+        uint32_t id = plane_ids[i];
+        uint32_t type = find_object_property(fd, id, DRM_MODE_OBJECT_PLANE, "type");
+        uint64_t value = object_property_value(fd, id, DRM_MODE_OBJECT_PLANE, type);
+        if (value == DRM_PLANE_TYPE_PRIMARY)
+            primary_plane_id = id;
+        if (value == DRM_PLANE_TYPE_CURSOR)
+            cursor_plane_id = id;
     }
+    CHECK(pres.count_planes == 1 || cursor_plane_id != 0, "identify optional cursor plane");
     CHECK(primary_plane_id != 0, "find primary plane by its KMS type property");
     plane_ids[0] = primary_plane_id;
 
@@ -685,6 +709,8 @@ int main(void)
     };
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &setcrtc), 0, "SETCRTC");
 
+    if (cursor_plane_id)
+        check_cursor(fd, crtc_ids[0], cursor_plane_id);
     check_binding(fd, plane_ids[0], crtc_ids[0], fb.fb_id);
 
     /* A different FB ID is essential: flipping to the original buffer cannot

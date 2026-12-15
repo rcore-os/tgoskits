@@ -12,6 +12,7 @@
 //! this owner. Presentation stays a compat vblank event: the device advertises
 //! no scan-edge capability, so nothing here claims physical scan timing.
 
+mod cursor;
 use alloc::{vec, vec::Vec};
 use core::ptr;
 
@@ -21,6 +22,7 @@ use ax_graphics::{
     rdif_image::{FourCc, PlaneLayout},
     render::{BufferHandle, PixelFormat},
 };
+pub(crate) use cursor::CursorPlane;
 use drm_kapi::config::err_ptr;
 use kdrm_core::{
     drm_atomic_helper_upstream::{
@@ -460,22 +462,13 @@ pub(crate) unsafe extern "C" fn pipe_enable(
     }
 }
 
-/// Replace the retained scanout pair, returning the one this commit displaces.
-/// The caller owns one reference on each returned value.
-fn replace_last_scanout(
-    private: &DriverPrivate,
-    new_object: *mut DrmGemObject,
-    new_framebuffer: *mut DrmFramebuffer,
-) -> (*mut DrmGemObject, *mut DrmFramebuffer) {
-    // The framebuffer's atomic state pins the incoming object while its GEM
-    // reference is acquired; the commit serialization keeps this swap ordered.
-    // SAFETY: `new_object` is a live GEM object pinned by the atomic transaction.
-    unsafe { drm_gem_object_get(new_object) };
-    // SAFETY: `new_framebuffer` is a live framebuffer pinned by the atomic transaction.
-    unsafe { kdrm_core::drm_framebuffer_upstream::drm_framebuffer_get(new_framebuffer) };
-    let old_object = core::mem::replace(&mut *private.last_scanout.lock(), new_object);
-    let old_framebuffer = core::mem::replace(&mut *private.last_scanout_fb.lock(), new_framebuffer);
-    (old_object, old_framebuffer)
+/// One retained view and its matching DRM references. The two planes
+/// advance independently, even when a transaction changes both at once.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Binding {
+    object: *mut DrmGemObject,
+    framebuffer: *mut DrmFramebuffer,
+    image: Option<tx::DisplayImageId>,
 }
 
 /// Whether this commit ends a display read of a different object. Re-binding
@@ -520,7 +513,9 @@ struct Resolved {
     mode_size: tx::Size,
     /// Plane source crop in 16.16 image pixels.
     source: tx::Crop,
+    primary_update: bool,
     surface: Option<Surface>,
+    cursor: Option<(tx::LayerId, cursor::Update)>,
 }
 
 struct Surface {
@@ -612,7 +607,18 @@ unsafe fn resolve(
     // A logical framebuffer binding survives power saving. Only an enabled,
     // active CRTC with a bound primary plane contributes to the applied scanout.
     let active = crtc.enable && crtc.active && !plane.crtc.is_null();
+    // SAFETY: Both intent queries use this transaction's retained plane states.
+    let primary_update = unsafe { primary_requested(atomic, pipe) };
+    let cursor = match &private.cursor {
+        // SAFETY: The cursor belongs to this CRTC and is pinned with the pipe.
+        Some(cursor) => {
+            unsafe { cursor::resolve(cursor, atomic, crtc)? }.map(|update| (cursor.layer, update))
+        }
+        None => None,
+    };
     let mut resolved = Resolved {
+        primary_update,
+        cursor,
         output: private.output,
         pipeline,
         layer,
@@ -628,6 +634,9 @@ unsafe fn resolve(
         },
         surface: None,
     };
+    if !primary_update {
+        return Ok(resolved);
+    }
     let framebuffer = if active { plane.fb } else { ptr::null_mut() };
     if framebuffer.is_null() {
         // Nothing is scanned out. A disabled CRTC carries no usable timing, so
@@ -745,7 +754,10 @@ unsafe fn resolve(
 /// Lower one resolved commit into display intent. `image` is the view a commit
 /// binds; a pure check passes a placeholder because the driver substitutes the
 /// unpublished candidate while planning.
-fn transaction(resolved: &Resolved, image: Option<tx::DisplayImageId>) -> tx::DisplayTransaction {
+fn primary_transaction(
+    resolved: &Resolved,
+    image: Option<tx::DisplayImageId>,
+) -> tx::DisplayTransaction {
     let policy = tx::CommitPolicy::Ordered;
     if !resolved.active {
         return tx::DisplayTransaction {
@@ -800,6 +812,61 @@ fn transaction(resolved: &Resolved, image: Option<tx::DisplayImageId>) -> tx::Di
     }
 }
 
+impl Resolved {
+    fn transaction(&self, images: [Option<tx::DisplayImageId>; 2]) -> tx::DisplayTransaction {
+        let mut request = if self.primary_update {
+            primary_transaction(self, images[0])
+        } else {
+            tx::DisplayTransaction {
+                outputs: Vec::new(),
+                pipelines: Vec::new(),
+                layers: Vec::new(),
+                policy: tx::CommitPolicy::Ordered,
+            }
+        };
+        if let Some((layer, update)) = &self.cursor {
+            request.layers.push(tx::LayerChange::Cursor {
+                layer: *layer,
+                change: update.change(self.pipeline, images[1]),
+            });
+        }
+        request
+    }
+
+    fn surfaces(&self) -> [Option<&Surface>; 2] {
+        let cursor = match &self.cursor {
+            Some((_, cursor::Update::Set(surface, ..))) => Some(surface),
+            _ => None,
+        };
+        [self.surface.as_ref(), cursor]
+    }
+
+    fn replacements(&self) -> [bool; 2] {
+        [
+            self.primary_update,
+            matches!(
+                &self.cursor,
+                Some((_, cursor::Update::Set(..) | cursor::Update::Hide))
+            ),
+        ]
+    }
+
+    fn check(&self, session: &DisplaySession) -> Result<(), tx::DisplayError> {
+        if !self.primary_update && self.cursor.is_none() {
+            return Ok(());
+        }
+        let mut candidates = Vec::new();
+        if let Some(surface) = &self.surface {
+            candidates.push(surface.candidate(self.layer));
+        }
+        if let Some((layer, cursor::Update::Set(surface, ..))) = &self.cursor {
+            candidates.push(surface.candidate(*layer));
+        }
+        let request = self.transaction(self.surfaces().map(|surface| surface.map(|_| CHECK_IMAGE)));
+        session.check(&request, &candidates)
+    }
+}
+
 /// # Safety
 ///
 /// `dev` must point to an initialized `DrmDevice` associated with this driver.
@@ -814,7 +881,14 @@ pub(crate) unsafe extern "C" fn atomic_check(
     };
     // SAFETY: Capture/check occurs under the core's modeset locks before
     // helper expansion can add an unchanged primary plane to the transaction.
-    let ret = unsafe { atomic::check(dev, state, ptr::addr_of_mut!((*private.pipe.get()).plane)) };
+    let ret = unsafe {
+        atomic::check(
+            dev,
+            state,
+            ptr::addr_of_mut!((*private.pipe.get()).plane),
+            (*private.pipe.get()).crtc.cursor,
+        )
+    };
     if ret != 0 {
         return ret;
     }
@@ -829,14 +903,7 @@ pub(crate) unsafe extern "C" fn atomic_check(
     // Validate exactly what a commit would bind. A bound framebuffer is checked
     // as an unpublished candidate, so TEST_ONLY reaches the same planner verdict
     // as the pre-swap hook while no view is created or retained.
-    let checked = match &resolved.surface {
-        Some(surface) => private.session.check(
-            &transaction(&resolved, Some(CHECK_IMAGE)),
-            &[surface.candidate(resolved.layer)],
-        ),
-        None => private.session.check(&transaction(&resolved, None), &[]),
-    };
-    match checked {
+    match resolved.check(&private.session) {
         Ok(()) => 0,
         Err(error) => session_errno(error),
     }
@@ -903,12 +970,14 @@ fn clear_stage(private: &DriverPrivate, atomic: *mut DrmAtomicCommit) {
     }
 }
 
+struct PlaneCommit {
+    reservation: NativeReservation,
+    replacement: Option<Binding>,
+}
+
 struct AcceptedDisplay {
     operation: DisplayOperation<tx::CommitId>,
-    reservation: NativeReservation,
-    image: Option<tx::DisplayImageId>,
-    object: *mut DrmGemObject,
-    framebuffer: *mut DrmFramebuffer,
+    planes: [Option<PlaneCommit>; 2],
     crtc: *mut DrmCrtc,
     event: *mut DrmPendingVblankEvent,
 }
@@ -978,46 +1047,23 @@ unsafe fn stage_display_commit(atomic: *mut DrmAtomicCommit) -> Result<(), i32> 
     }
     // SAFETY: `pipe` and `atomic` are live structures for the duration of this commit.
     let resolved = unsafe { resolve(private, pipe, atomic)? };
-    let (object, framebuffer) = resolved
-        .surface
-        .as_ref()
-        .map_or((ptr::null_mut(), ptr::null_mut()), |surface| {
-            (surface.object, surface.framebuffer)
-        });
-    // Bookkeeping the completion queue needs is reserved before admission, so
-    // acceptance has no fallible step left and a failure here stays a
-    // rejection before the swap.
-    let displaced_object = *private.last_scanout.lock();
-    let displaced_framebuffer = *private.last_scanout_fb.lock();
-    let reservation = fence::reserve_native_completion(
-        displaced_object,
-        displaced_framebuffer,
-        requires_read_fence(displaced_object, object),
-    )?;
+    if !resolved.primary_update && resolved.cursor.is_none() {
+        return Ok(());
+    }
     if !reserve_stage(private, atomic) {
-        reservation.cancel();
         return Err(NEG_EBUSY);
     }
-    let image = match &resolved.surface {
-        Some(surface) => match private
-            .session
-            .render_image_view(surface.buffer, &surface.layout)
-        {
-            Ok(image) => Some(image),
-            Err(error) => {
-                clear_stage(private, atomic);
-                reservation.cancel();
-                return Err(session_errno(error));
-            }
-        },
-        None => None,
-    };
-    let request = transaction(&resolved, image);
-    let operation = match submit_display(&private.session, request) {
+    let mut planes = [None, None];
+    let operation = match prepare_planes(private, &resolved, &mut planes) {
         Ok(operation) => operation,
         Err(errno) => {
             clear_stage(private, atomic);
-            reservation.reject(&private.session, image);
+            for plane in planes.into_iter().flatten() {
+                plane.reservation.reject(
+                    &private.session,
+                    plane.replacement.and_then(|binding| binding.image),
+                );
+            }
             return Err(errno);
         }
     };
@@ -1028,15 +1074,64 @@ unsafe fn stage_display_commit(atomic: *mut DrmAtomicCommit) -> Result<(), i32> 
         atomic,
         AcceptedDisplay {
             operation,
-            reservation,
-            image,
-            object,
-            framebuffer,
+            planes,
             crtc,
             event,
         },
     );
     Ok(())
+}
+
+/// Reserve rollback storage before creating each view. A move has no
+/// replacement, but still needs one completion node for the transaction.
+fn prepare_planes(
+    private: &DriverPrivate,
+    resolved: &Resolved,
+    planes: &mut [Option<PlaneCommit>; 2],
+) -> Result<DisplayOperation<tx::CommitId>, i32> {
+    let previous = *private.scanout.lock();
+    let replacements = resolved.replacements();
+    let mut images = [None; 2];
+    for (index, surface) in resolved.surfaces().into_iter().enumerate() {
+        if !replacements[index] {
+            if index == 1 && planes[0].is_none() {
+                planes[index] = Some(PlaneCommit {
+                    reservation: fence::reserve_native_completion(
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        false,
+                    )?,
+                    replacement: None,
+                });
+            }
+            continue;
+        }
+        let old = previous[index];
+        let object = surface.map_or(ptr::null_mut(), |s| s.object);
+        let reservation = fence::reserve_native_completion(
+            old.object,
+            old.framebuffer,
+            requires_read_fence(old.object, object),
+        )?;
+        let entry = planes[index].insert(PlaneCommit {
+            reservation,
+            replacement: None,
+        });
+        if let Some(surface) = surface {
+            images[index] = Some(
+                private
+                    .session
+                    .render_image_view(surface.buffer, &surface.layout)
+                    .map_err(session_errno)?,
+            );
+        }
+        entry.replacement = Some(Binding {
+            object,
+            framebuffer: surface.map_or(ptr::null_mut(), |s| s.framebuffer),
+            image: images[index],
+        });
+    }
+    submit_display(&private.session, resolved.transaction(images))
 }
 
 /// Retry only a request returned intact by the device. The stage and all
@@ -1164,8 +1259,9 @@ unsafe fn finish_display_tail(
     }
 }
 
-fn atomic_affects_pipe(atomic: *mut DrmAtomicCommit, private: &DriverPrivate) -> bool {
-    let pipe = private.pipe.get();
+/// # Safety
+/// Both records belong to the same live checked transaction.
+unsafe fn primary_requested(atomic: *mut DrmAtomicCommit, pipe: *mut DrmSimpleDisplayPipe) -> bool {
     // SAFETY: Core retains this transaction and the pinned pipe through staging.
     unsafe {
         atomic::needs_primary_commit(
@@ -1174,6 +1270,11 @@ fn atomic_affects_pipe(atomic: *mut DrmAtomicCommit, private: &DriverPrivate) ->
             ptr::addr_of_mut!((*pipe).plane),
         )
     }
+}
+
+fn atomic_affects_pipe(atomic: *mut DrmAtomicCommit, private: &DriverPrivate) -> bool {
+    // SAFETY: The commit worker retains the checked state and the registered pipe.
+    unsafe { primary_requested(atomic, private.pipe.get()) || atomic::cursor_requested(atomic) }
 }
 
 fn fail_async_commit(atomic: *mut DrmAtomicCommit, errno: i32) {
@@ -1201,31 +1302,38 @@ fn take_ready_precommitted(
 }
 
 fn apply_precommitted(private: &DriverPrivate, staged: AcceptedDisplay) {
-    let (old_object, old_framebuffer) =
-        replace_last_scanout(private, staged.object, staged.framebuffer);
-    let previous = core::mem::replace(&mut *private.last_image.lock(), staged.image);
-    let reservation = staged.reservation;
-    // The reservation holds the same replaced pair, so the bookkeeping
-    // references of the previous commit are released here, not the last ones.
-    debug_assert!(reservation.replaces(old_object, old_framebuffer));
-    // SAFETY: `old_object`/`old_framebuffer` are the references this commit
-    // displaced; the reservation owns an equivalent reference on each.
-    unsafe {
-        drm_gem_object_put(old_object);
-        kdrm_core::drm_framebuffer_upstream::drm_framebuffer_put(old_framebuffer);
-    }
-    // The queue owns the replaced scanout, its view and the event until their
-    // own observations publish them; the read fence resolves only after the
-    // replaced view is confirmed unused or the device stopped.
-    // SAFETY: the transferred event and CRTC are live DRM pointers, consumed once.
-    unsafe {
-        reservation.publish(
-            private.session.clone(),
-            Some(staged.operation),
-            previous,
-            staged.crtc,
-            staged.event,
-        );
+    let mut event = staged.event;
+    for (index, plane) in staged.planes.into_iter().enumerate() {
+        let Some(plane) = plane else { continue };
+        let previous = if let Some(binding) = plane.replacement {
+            // SAFETY: New plane state pins the incoming pair until cleanup.
+            unsafe {
+                drm_gem_object_get(binding.object);
+                kdrm_core::drm_framebuffer_upstream::drm_framebuffer_get(binding.framebuffer);
+            }
+            let old = core::mem::replace(&mut private.scanout.lock()[index], binding);
+            debug_assert!(plane.reservation.replaces(old.object, old.framebuffer));
+            // SAFETY: The reservation retains equivalent references until
+            // the old view is retired. Release only our bookkeeping pair.
+            unsafe {
+                drm_gem_object_put(old.object);
+                kdrm_core::drm_framebuffer_upstream::drm_framebuffer_put(old.framebuffer);
+            }
+            old.image
+        } else {
+            None
+        };
+        // SAFETY: Every node observes the same accepted operation. Only the
+        // first node consumes the single CRTC event, even on a two-plane flip.
+        unsafe {
+            plane.reservation.publish(
+                private.session.clone(),
+                Some(staged.operation.clone()),
+                previous,
+                staged.crtc,
+                core::mem::take(&mut event),
+            );
+        }
     }
 }
 

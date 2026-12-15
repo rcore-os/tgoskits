@@ -80,7 +80,14 @@ unsafe extern "C" fn check(dev: *mut DrmDevice, state: *mut DrmAtomicCommit) -> 
     // are held in UnsafeCell and serialized by the real core modeset locks.
     let scene = unsafe { &*((*dev).dev_private.cast::<Scene>()) };
     // SAFETY: Core retains the device, transaction and embedded primary.
-    unsafe { atomic::check(dev, state, ptr::addr_of_mut!((*scene.pipe.get()).plane)) }
+    unsafe {
+        atomic::check(
+            dev,
+            state,
+            ptr::addr_of_mut!((*scene.pipe.get()).plane),
+            ptr::null_mut(),
+        )
+    }
 }
 
 unsafe extern "C" fn pre_swap(state: *mut DrmAtomicCommit) -> i32 {

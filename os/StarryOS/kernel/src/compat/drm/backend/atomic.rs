@@ -33,6 +33,7 @@ enum PrimaryIntent {
 struct AtomicState {
     base: DrmAtomicCommit,
     primary: PrimaryIntent,
+    cursor_requested: bool,
 }
 
 const _: () = assert!(core::mem::offset_of!(AtomicState, base) == 0);
@@ -92,12 +93,15 @@ pub(super) unsafe fn check(
     dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
     primary: *mut DrmPlane,
+    cursor: *mut DrmPlane,
 ) -> i32 {
     // SAFETY: This device's hooks allocated the base prefix. Core's modeset
     // locks serialize validation; no commit worker can observe it yet.
     unsafe {
         let driver_state = state.cast::<AtomicState>();
         if (*driver_state).primary == PrimaryIntent::Uncaptured {
+            (*driver_state).cursor_requested =
+                !drm_atomic_get_new_plane_state(state, cursor).is_null();
             (*driver_state).primary = if drm_atomic_get_new_plane_state(state, primary).is_null() {
                 PrimaryIntent::Preserve
             } else {
@@ -135,6 +139,13 @@ pub(super) unsafe fn needs_primary_commit(
         old.as_ref().is_some_and(|plane| plane.crtc == crtc)
             || new.as_ref().is_some_and(|plane| plane.crtc == crtc)
     }
+}
+
+/// # Safety
+/// The driver allocated and checked this still-live atomic state.
+pub(super) unsafe fn cursor_requested(state: *mut DrmAtomicCommit) -> bool {
+    // SAFETY: The base prefix belongs to the checked driver state.
+    unsafe { (*state.cast::<AtomicState>()).cursor_requested }
 }
 
 #[cfg(all(test, not(axtest)))]

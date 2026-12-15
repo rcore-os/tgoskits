@@ -27,8 +27,6 @@ use kdrm_core::{
     drm_device_types::DrmDevice,
     drm_drv_types::DrmDriver,
     drm_drv_upstream::{drm_dev_alloc, drm_dev_put, drm_dev_register, drm_dev_unregister},
-    drm_framebuffer_types::DrmFramebuffer,
-    drm_gem_types::DrmGemObject,
     drm_mode_config_types::DrmModeConfigFuncs,
     drm_mode_config_upstream::drmm_mode_config_init,
     drm_modeset_helper_vtables_types::{
@@ -162,11 +160,8 @@ pub(crate) struct DriverPrivate {
     /// initialization. All display queries, admission and retirement travel
     /// through it; there is no second display interface on this owner.
     pub(crate) session: DisplaySession,
-    pub(crate) last_scanout: spin::Mutex<*mut DrmGemObject>,
-    pub(crate) last_scanout_fb: spin::Mutex<*mut DrmFramebuffer>,
-    /// Display view bound by the last accepted commit. Only the commit path
-    /// writes it, and only under the modeset commit serialization.
-    pub(crate) last_image: spin::Mutex<Option<transaction::DisplayImageId>>,
+    pub(crate) cursor: Option<kms::CursorPlane>,
+    pub(crate) scanout: spin::Mutex<[kms::Binding; 2]>,
     pub(crate) precommitted: spin::Mutex<Option<kms::PrecommittedDisplay>>,
     pub(crate) pipe: UnsafeCell<DrmSimpleDisplayPipe>,
     pub(crate) crtc_helper: UnsafeCell<DrmCrtcHelperFuncs>,
@@ -387,10 +382,9 @@ pub(crate) fn init() -> Result<(), i32> {
     let private = Arc::new(DriverPrivate {
         output,
         connected: AtomicBool::new(true),
+        cursor: kms::CursorPlane::discover(&session, output),
         session,
-        last_scanout: spin::Mutex::new(ptr::null_mut()),
-        last_scanout_fb: spin::Mutex::new(ptr::null_mut()),
-        last_image: spin::Mutex::new(None),
+        scanout: spin::Mutex::new([kms::Binding::default(); 2]),
         precommitted: spin::Mutex::new(None),
         // SAFETY: The simple-KMS C records are initialized to zero before
         // their individual DRM constructors fill every field they expose. All-zeroes is a valid bit pattern for this uninit buffer.
@@ -549,6 +543,12 @@ unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
         // helper still validates modesets and each attached plane; a CRTC may
         // remain active with no primary framebuffer, as VirtGPU permits.
         let pipe = private.pipe.get();
+        if let Some(cursor) = &private.cursor {
+            let status = cursor.register(drm, ptr::addr_of_mut!((*pipe).crtc));
+            if status != 0 {
+                return status;
+            }
+        }
         let helpers = (*pipe).crtc.helper_private.cast::<DrmCrtcHelperFuncs>();
         if helpers.is_null() {
             return -drm_kapi::config::EINVAL;

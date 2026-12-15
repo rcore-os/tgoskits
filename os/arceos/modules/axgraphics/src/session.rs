@@ -34,6 +34,7 @@ type ResultCell<T> = OnceLock<Result<T, DisplayError>>;
 
 /// Result of one accepted operation, independent of wait timeouts.
 #[must_use = "an accepted display operation must be observed by its caller"]
+#[derive(Clone)]
 pub struct DisplayOperation<T> {
     result: Arc<ResultCell<T>>,
 }
