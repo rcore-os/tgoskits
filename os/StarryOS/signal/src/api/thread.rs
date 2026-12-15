@@ -553,19 +553,26 @@ impl ThreadSignalManager {
         // copy the saved frame back from uspace
         let frame: SignalFrame = unsafe { frame_ptr.vm_read_uninit(vm)?.assume_init() };
 
-        // aarch64 validates the complete user return state and the Linux
-        // FPSIMD record before any part of the frame is committed; a frame
-        // that fails validation is reported as `BadFrame` for the kernel's
-        // synchronous SIGSEGV path.
+        // aarch64 treats the frame as untrusted input: assemble the final
+        // user return state as a kernel candidate (snapshot overlaid with the
+        // user-writable mcontext), validate that candidate, and only then
+        // commit every piece of live state as one unit. A frame that fails
+        // validation is reported as `BadFrame` for the kernel's synchronous
+        // SIGSEGV path, with no partial commit and no internal assertion.
         #[cfg(target_arch = "aarch64")]
         {
-            if !frame.uctx.has_interruptible_user_return_mode() {
+            let mut candidate = frame.uctx;
+            frame.ucontext.mcontext.restore(&mut candidate);
+            if !candidate.has_interruptible_user_return_mode() {
                 return Err(crate::SignalError::BadFrame);
             }
             let restored_fpstate = frame.ucontext.parse_fpsimd()?;
-            *uctx = frame.uctx;
-            frame.ucontext.mcontext.restore(uctx);
-            *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
+            *uctx = candidate;
+            // Keep unmaskable signals deliverable, matching `set_blocked`.
+            let mut blocked = frame.ucontext.sigmask;
+            blocked.remove(Signo::SIGKILL);
+            blocked.remove(Signo::SIGSTOP);
+            *self.blocked.lock_irqsave() = blocked;
             if frame.used_sigaltstack != 0 {
                 self.leave_stack();
             }

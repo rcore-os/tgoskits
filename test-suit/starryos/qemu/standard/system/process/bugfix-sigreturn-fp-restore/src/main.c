@@ -1,16 +1,24 @@
 /* bugfix-sigreturn-fp-restore — aarch64 sigreturn must restore FP/SIMD state
  * per the Linux arm64 FPSIMD UABI.
  *
- * Method notes (determinism per review feedback):
+ * Method notes (per round-2 review):
  * - The critical path (load V0-V31/FPCR/FPSR -> tgkill -> read back) lives in
- *   ONE standalone assembly function with no libc calls in between, so
- *   AAPCS64 caller-saved registers can never perturb the observed state.
+ *   ONE standalone assembly function with no libc calls in between. It saves
+ *   and restores the AAPCS64 callee-saved d8-d15 and the caller's FPCR/FPSR
+ *   around the measurement, so C callers never observe clobbered state.
+ * - The full-register clobbering handler is a dedicated assembly handler with
+ *   no C call contract: the kernel restores every register from the frame at
+ *   sigreturn, so the handler may freely overwrite all of V0-V31. C handlers
+ *   only parse records or use the ABI-preserving clobber helper.
+ * - Success paths print nothing; diagnostics appear only on failure.
  * - Coverage: V0-V31 + FPCR + FPSR roundtrip, SA_SIGINFO record parsing and
- *   user modification, nested signals, SA_ONSTACK, threaded preemption, six
- *   malformed-record variants that must kill the child with SIGSEGV (never a
- *   kernel panic), and the execve initial FP state.
+ *   user modification, nested signals, SA_ONSTACK, concurrent threads
+ *   (sched_yield only requests preemption; actual cross-CPU migration is not
+ *   asserted), six malformed-record variants that must kill the child with
+ *   SIGSEGV (never a kernel panic), and the execve initial FP state.
  * - The same C passes under Linux (aarch64-linux-musl + qemu-user) and
- *   StarryOS; red on the unfixed kernel, green after the fix.
+ *   StarryOS; red on the unfixed kernel, green after the fix. qemu-user
+ *   limitations are reported as SKIP, never counted as a pass.
  */
 #include "test_framework.h"
 
@@ -80,14 +88,25 @@ _Static_assert(offsetof(struct t_sigcontext, __reserved) == 288,
  * stack-buffer tail-poisoning anomaly observed on StarryOS cannot influence
  * the armed state), issues a raw tgkill syscall, then stores the post-signal
  * registers into `post`. Nothing between the load and the store may clobber
- * architectural state. */
+ * architectural state. AAPCS64 callee-saved d8-d15 and the caller's
+ * FPCR/FPSR are saved on entry and restored after the post sample, so this
+ * helper keeps its C call contract. */
 __asm__(
     ".text\n"
     ".balign 4\n"
     ".global fp_sig_roundtrip\n"
     "fp_sig_roundtrip:\n"
-    "str  x1, [sp, #-16]!\n"
-    "str  x2, [sp, #8]\n"
+    "sub  sp, sp, #96\n"
+    "str  x1, [sp, #80]\n"   /* post pointer */
+    "str  x2, [sp, #88]\n"   /* signal number */
+    "stp  d8, d9, [sp, #0]\n"
+    "stp  d10, d11, [sp, #16]\n"
+    "stp  d12, d13, [sp, #32]\n"
+    "stp  d14, d15, [sp, #48]\n"
+    "mrs  x9, fpcr\n"
+    "str  w9, [sp, #64]\n"
+    "mrs  x10, fpsr\n"
+    "str  w10, [sp, #68]\n"
     "ldp  q0, q1, [x0, #0]\n"
     "ldp  q2, q3, [x0, #32]\n"
     "ldp  q4, q5, [x0, #64]\n"
@@ -113,9 +132,9 @@ __asm__(
     "mov  x8, #131\n" /* __NR_tgkill */
     "mov  x0, x3\n"
     "mov  x1, x4\n"
-    "ldr  x2, [sp, #8]\n"
+    "ldr  x2, [sp, #88]\n"
     "svc  #0\n"
-    "ldr  x1, [sp]\n"
+    "ldr  x1, [sp, #80]\n"
     "stp  q0, q1, [x1, #0]\n"
     "stp  q2, q3, [x1, #32]\n"
     "stp  q4, q5, [x1, #64]\n"
@@ -136,16 +155,37 @@ __asm__(
     "str  w9, [x1, #512]\n"
     "mrs  x10, fpsr\n"
     "str  w10, [x1, #516]\n"
-    "add  sp, sp, #16\n"
+    "ldr  w9, [sp, #64]\n"
+    "msr  fpcr, x9\n"
+    "isb\n"
+    "ldr  w10, [sp, #68]\n"
+    "msr  fpsr, x10\n"
+    "isb\n"
+    "ldp  d8, d9, [sp, #0]\n"
+    "ldp  d10, d11, [sp, #16]\n"
+    "ldp  d12, d13, [sp, #32]\n"
+    "ldp  d14, d15, [sp, #48]\n"
+    "add  sp, sp, #96\n"
     "ret\n");
 
 /* void clobber_with(const unsigned char *pat, uint32_t fpcr, uint32_t fpsr);
- * Overwrites V0-V31 and FPCR/FPSR so a skipped restore is observable. */
+ * Overwrites V0-V31 and FPCR/FPSR so a skipped restore is observable.
+ * AAPCS64 requires the callee to preserve d8-d15, so their lower halves are
+ * saved and restored here; the upper halves of q8-q15 and all of
+ * q0-q7/q16-q31 plus FPCR/FPSR are caller-saved and stay clobbered. The
+ * full-coverage variant without any preservation is the assembly handler
+ * `fp_clobber_handler`, which runs on a kernel signal frame instead of a C
+ * call boundary. */
 __asm__(
     ".text\n"
     ".balign 4\n"
     ".global clobber_with\n"
     "clobber_with:\n"
+    "sub  sp, sp, #64\n"
+    "stp  d8, d9, [sp, #0]\n"
+    "stp  d10, d11, [sp, #16]\n"
+    "stp  d12, d13, [sp, #32]\n"
+    "stp  d14, d15, [sp, #48]\n"
     "ldp  q0, q1, [x0, #0]\n"
     "ldp  q2, q3, [x0, #32]\n"
     "ldp  q4, q5, [x0, #64]\n"
@@ -168,9 +208,16 @@ __asm__(
     "mov  w10, w2\n"
     "msr  fpsr, x10\n"
     "isb\n"
+    "ldp  d14, d15, [sp, #48]\n"
+    "ldp  d12, d13, [sp, #32]\n"
+    "ldp  d10, d11, [sp, #16]\n"
+    "ldp  d8, d9, [sp, #0]\n"
+    "add  sp, sp, #64\n"
     "ret\n");
 
-/* void fp_read_all(unsigned char *buf); — snapshot V0-V31/FPCR/FPSR. */
+/* void fp_read_all(unsigned char *buf); — snapshot V0-V31/FPCR/FPSR.
+ * Read-only: it modifies no architectural register, so the AAPCS64
+ * callee-saved requirement does not apply and no save/restore is needed. */
 __asm__(
     ".text\n"
     ".balign 4\n"
@@ -202,14 +249,18 @@ void fp_sig_roundtrip(const unsigned char *pre, unsigned char *post, int sig,
                       int pid, int tid, uint32_t fpcr, uint32_t fpsr);
 void clobber_with(const unsigned char *pat, uint32_t fpcr, uint32_t fpsr);
 void fp_read_all(unsigned char *buf);
+void fp_clobber_handler(int sig);
 
-/* ---- shared patterns ---- */
+/* ---- shared patterns (16-byte aligned for NEON loads) ---- */
 
-static unsigned char pattern_a[FPBUF_BYTES];
-static unsigned char pattern_b[FPBUF_BYTES];
-static unsigned char pattern_c[FPBUF_BYTES];
-static unsigned char pattern_d[FPBUF_BYTES];
-static unsigned char pattern_e[FPBUF_BYTES];
+static unsigned char pattern_a[FPBUF_BYTES] __attribute__((aligned(16)));
+/* Referenced by the assembly handler below; kept at external linkage so the
+ * GOT-indirect addressing in `fp_clobber_handler` resolves reliably (LLVM
+ * renames internal-linkage symbols that module-level asm references). */
+unsigned char pattern_b[FPBUF_BYTES] __attribute__((aligned(16)));
+static unsigned char pattern_c[FPBUF_BYTES] __attribute__((aligned(16)));
+static unsigned char pattern_d[FPBUF_BYTES] __attribute__((aligned(16)));
+static unsigned char pattern_e[FPBUF_BYTES] __attribute__((aligned(16)));
 
 static void fill_pattern(unsigned char *buf, unsigned char seed)
 {
@@ -221,11 +272,55 @@ static void fill_pattern(unsigned char *buf, unsigned char seed)
     memcpy(buf + 32 * 16 + 4, &fpsr, sizeof(fpsr));
 }
 
-static volatile sig_atomic_t handler_ran;
+/* Written by the assembly handler; external linkage for the same GOT reason
+ * as `pattern_b` above. */
+volatile sig_atomic_t handler_ran;
 static volatile sig_atomic_t siginfo_parsed;
 static volatile sig_atomic_t siginfo_content_ok;
 static volatile sig_atomic_t siginfo_modified;
 static const unsigned char *siginfo_expected;
+
+/* void fp_clobber_handler(int sig) — dedicated assembly signal-handler
+ * boundary with no C call contract: the kernel restores every register from
+ * the signal frame at sigreturn, so this handler may overwrite all of
+ * V0-V31 plus FPCR/FPSR and clobber the GPRs freely. It sets `handler_ran`
+ * and loads the clobber pattern from `pattern_b`. Both data symbols are
+ * addressed GOT-indirectly: a plain adrp against a symbol the assembler may
+ * still treat as preemptible is rejected when the test links as a -fPIC
+ * shared object. */
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".global fp_clobber_handler\n"
+    "fp_clobber_handler:\n"
+    "adrp x9, :got:handler_ran\n"
+    "ldr  x9, [x9, #:got_lo12:handler_ran]\n"
+    "mov  w10, #1\n"
+    "str  w10, [x9]\n"
+    "adrp x0, :got:pattern_b\n"
+    "ldr  x0, [x0, #:got_lo12:pattern_b]\n"
+    "ldp  q0, q1, [x0, #0]\n"
+    "ldp  q2, q3, [x0, #32]\n"
+    "ldp  q4, q5, [x0, #64]\n"
+    "ldp  q6, q7, [x0, #96]\n"
+    "ldp  q8, q9, [x0, #128]\n"
+    "ldp  q10, q11, [x0, #160]\n"
+    "ldp  q12, q13, [x0, #192]\n"
+    "ldp  q14, q15, [x0, #224]\n"
+    "ldp  q16, q17, [x0, #256]\n"
+    "ldp  q18, q19, [x0, #288]\n"
+    "ldp  q20, q21, [x0, #320]\n"
+    "ldp  q22, q23, [x0, #352]\n"
+    "ldp  q24, q25, [x0, #384]\n"
+    "ldp  q26, q27, [x0, #416]\n"
+    "ldp  q28, q29, [x0, #448]\n"
+    "ldp  q30, q31, [x0, #480]\n"
+    "mov  x9, #0\n"
+    "msr  fpcr, x9\n"
+    "isb\n"
+    "msr  fpsr, x9\n"
+    "isb\n"
+    "ret\n");
 
 /* StarryOS reports UTS release "10.x"; qemu-user reports the host kernel. */
 static int running_on_starry(void)
@@ -268,15 +363,6 @@ static void fill_and_check_record(struct t_sigcontext *sc)
         off += size;
         off = (off + 15u) & ~15u;
     }
-}
-
-static void clobber_handler(int sig)
-{
-    (void)sig;
-    handler_ran = 1;
-    /* Deliberately different legal values from the pattern so a skipped
-     * restore is observable in FPCR/FPSR as well as in V0-V31. */
-    clobber_with(pattern_b, 0x0u, 0x0u);
 }
 
 static void siginfo_handler(int sig, siginfo_t *info, void *uctx)
@@ -378,13 +464,52 @@ static int run_corrupt_child(enum corrupt_mode mode)
     return status;
 }
 
+/* ---- return-state validation children ---- */
+
+static void legal_state_handler(int sig, siginfo_t *info, void *uctx)
+{
+    (void)sig;
+    (void)info;
+    (void)uctx;
+}
+
+static void tamper_pstate_handler(int sig, siginfo_t *info, void *uctx)
+{
+    (void)sig;
+    (void)info;
+    struct t_sigcontext *sc = &((struct t_ucontext *)uctx)->uc_mcontext;
+    /* Force the SPSR M field to EL1h: a mode no user return may take. */
+    sc->pstate = (sc->pstate & ~0x1Full) | 0x9ull;
+}
+
+static int run_state_child(int tamper)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = tamper ? tamper_pstate_handler : legal_state_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGUSR1, &sa, NULL) != 0)
+            _exit(90);
+        raise(SIGUSR1);
+        /* The legal child resumes here; a wrongly accepted tampered frame
+         * would also land here and fail the exit-status check. */
+        _exit(tamper ? 98 : 0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return status;
+}
+
 /* ---- threaded preemption hammer ---- */
 
 static void *thread_roundtrip(void *arg)
 {
     long id = (long)arg;
-    unsigned char pre[FPBUF_BYTES];
-    unsigned char post[FPBUF_BYTES];
+    unsigned char pre[FPBUF_BYTES] __attribute__((aligned(16)));
+    unsigned char post[FPBUF_BYTES] __attribute__((aligned(16)));
     for (int iter = 0; iter < 50; iter++) {
         fill_pattern(pre, (unsigned char)(0x20 + id * 16 + iter));
         fp_sig_roundtrip(pre, post, SIGUSR1, getpid(),
@@ -409,68 +534,37 @@ static void *thread_roundtrip(void *arg)
                    *(uint32_t *)(post + 32 * 16 + 4));
             return (void *)1;
         }
+        /* sched_yield only requests preemption; this test asserts per-thread
+         * restore correctness under concurrency, not actual cross-CPU
+         * migration. */
         sched_yield();
     }
     return NULL;
 }
 
 /* Sequential control: the same loop without concurrency, to separate
- * iteration-state pollution from a genuine cross-thread race. */
+ * iteration-state pollution from a genuine cross-thread race. Success paths
+ * are silent; diagnostics print only on failure. */
 static int sequential_roundtrips(void)
 {
-    unsigned char pre[FPBUF_BYTES];
-    unsigned char post[FPBUF_BYTES];
+    unsigned char pre[FPBUF_BYTES] __attribute__((aligned(16)));
+    unsigned char post[FPBUF_BYTES] __attribute__((aligned(16)));
     for (int iter = 0; iter < 30; iter++) {
         fill_pattern(pre, (unsigned char)(0xC0 + iter));
-        /* Integrity BEFORE any output: isolates fill vs printf vs async. */
-        int intact = (pre[512] == 0x00 && pre[513] == 0x00 &&
-                      pre[514] == 0x00 && pre[515] == 0x03 &&
-                      pre[516] == 0x01 && pre[517] == 0x00 &&
-                      pre[518] == 0x00 && pre[519] == 0x00);
-        unsigned long cur_sp;
-        __asm__ volatile("mov %0, sp" : "=r"(cur_sp));
-        /* Format WITHOUT newline first: line-buffered stdout performs no
-         * write() until flush, splitting "printf formatting" from "syscall". */
-        printf("  INFO | seq iter %d addrs: pre=%p post=%p sp=%lx intact=%d",
-               iter, (void *)pre, (void *)post, cur_sp, intact);
-        int intact_fmt = (pre[512] == 0x00 && pre[515] == 0x03 && pre[516] == 0x01);
-        fflush(stdout);
-        int intact_flush = (pre[512] == 0x00 && pre[515] == 0x03 && pre[516] == 0x01);
-        printf("\n  INFO | seq iter %d intact_after_format=%d intact_after_flush=%d\n",
-               iter, intact_fmt, intact_flush);
-        printf("  INFO | seq iter %d after fill: pre[480..519]=", iter);
-        for (int i = 480; i < 520; i++)
-            printf("%02x", pre[i]);
-        printf("\n");
-        int intact3 = (pre[512] == 0x00 && pre[515] == 0x03 && pre[516] == 0x01);
-        printf("  INFO | seq iter %d intact_after_hex_printf=%d\n", iter, intact3);
         fp_sig_roundtrip(pre, post, SIGUSR1, getpid(),
                          (int)syscall(SYS_gettid), FPCR_PATTERN, FPSR_PATTERN);
-        printf("  INFO | seq iter %d after trip: pre[480..519]=", iter);
-        for (int i = 480; i < 520; i++)
-            printf("%02x", pre[i]);
-        printf(" post[480..519]=");
-        for (int i = 480; i < 520; i++)
-            printf("%02x", post[i]);
-        printf("\n");
-        if (memcmp(pre, post, 32 * 16) != 0 ||
-            *(uint32_t *)(post + 32 * 16) != FPCR_PATTERN ||
-            *(uint32_t *)(post + 32 * 16 + 4) != FPSR_PATTERN) {
+        if (memcmp(pre, post, FPBUF_BYTES) != 0) {
             int diff = -1;
-            for (int i = 0; i < 32 * 16; i++) {
+            for (size_t i = 0; i < FPBUF_BYTES; i++) {
                 if (pre[i] != post[i]) {
-                    diff = i;
+                    diff = (int)i;
                     break;
                 }
             }
-            if (diff < 0 && *(uint32_t *)(post + 32 * 16) != FPCR_PATTERN)
-                diff = 32 * 16;
-            if (diff < 0 && *(uint32_t *)(post + 32 * 16 + 4) != FPSR_PATTERN)
-                diff = 32 * 16 + 4;
             printf("  FAIL | sequential iter %d: mismatch at byte %d "
                    "(reg %d) pre=%02x post=%02x post_fpcr=%08x post_fpsr=%08x\n",
                    iter, diff, diff >= 0 ? diff / 16 : -1,
-                   diff >= 0 && diff < 32 * 16 ? pre[diff] : 0,
+                   diff >= 0 && diff < (int)FPBUF_BYTES ? pre[diff] : 0,
                    diff >= 0 ? post[diff] : 0,
                    *(uint32_t *)(post + 32 * 16),
                    *(uint32_t *)(post + 32 * 16 + 4));
@@ -515,13 +609,13 @@ int main(int argc, char **argv)
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = clobber_handler;
+    sa.sa_handler = fp_clobber_handler;
     sigemptyset(&sa.sa_mask);
     CHECK_RET(sigaction(SIGUSR1, &sa, NULL), 0,
-              "SIGUSR1 clobbering handler installed");
+              "SIGUSR1 full-clobber asm handler installed");
 
     /* 1. Full V0-V31 + FPCR/FPSR roundtrip through one signal. */
-    unsigned char post[FPBUF_BYTES];
+    unsigned char post[FPBUF_BYTES] __attribute__((aligned(16)));
     memset(post, 0, sizeof(post));
     fp_sig_roundtrip(pattern_a, post, SIGUSR1, getpid(),
                      (int)syscall(SYS_gettid), FPCR_PATTERN, FPSR_PATTERN);
@@ -613,9 +707,10 @@ int main(int argc, char **argv)
           "FP state restored for a handler on the alternate stack");
     free(ss.ss_sp);
 
-    /* restore the plain clobbering handler for the threaded phase */
+    /* restore the full-clobber assembly handler for the sequential/threaded
+     * phases */
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = clobber_handler;
+    sa.sa_handler = fp_clobber_handler;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGUSR1, &sa, NULL);
 
@@ -677,6 +772,30 @@ int main(int argc, char **argv)
         waitpid(pid, &status, 0);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
               "execve child starts with zeroed FP/SIMD + FPCR/FPSR");
+    }
+
+    /* 8. Return-state validation in isolated subprocesses: an untouched
+     *    frame must resume normally, while a pstate tampered to EL1 must
+     *    kill the child with SIGSEGV (the synchronous bad-frame path) and
+     *    must never panic the kernel. */
+    {
+        int legal = run_state_child(0);
+        CHECK(WIFEXITED(legal) && WEXITSTATUS(legal) == 0,
+              "untampered return state passes sigreturn (isolated child)");
+        int illegal = run_state_child(1);
+        if (WIFSIGNALED(illegal) && WTERMSIG(illegal) == SIGSEGV) {
+            CHECK(1, "EL1-tampered pstate dies with SIGSEGV, kernel keeps running");
+        } else if (running_on_starry()) {
+            CHECK(0, "EL1-tampered pstate dies with SIGSEGV, kernel keeps running");
+        } else {
+            /* qemu-user's linux-user rt_sigreturn does not validate the
+             * restored pstate, so a tampered frame resumes instead of dying.
+             * Reported as SKIP (never a pass); enforcement is proven by the
+             * StarryOS run above. */
+            printf("  SKIP | qemu-user does not validate rt_sigreturn pstate "
+                   "(child status=0x%x); enforcement verified on StarryOS\n",
+                   (unsigned)illegal);
+        }
     }
 
     TEST_DONE();

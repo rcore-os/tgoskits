@@ -71,10 +71,9 @@ impl MContext {
             let start = FPSIMD_VREGS_OFFSET + index * size_of::<u128>();
             buf[start..start + size_of::<u128>()].copy_from_slice(&reg.to_ne_bytes());
         }
-        // Terminating empty record (magic = 0, size = 0) follows the payload
-        // at the already 16-byte-aligned offset `FPSIMD_SIZE`.
-        buf[FPSIMD_SIZE as usize..FPSIMD_SIZE as usize + 8]
-            .copy_from_slice(&[0u32.to_ne_bytes(), 0u32.to_ne_bytes()].concat());
+        // The terminating empty record (magic = 0, size = 0) at the
+        // 16-byte-aligned offset `FPSIMD_SIZE` is already zero from
+        // `buf.fill(0)` above; no explicit write is needed.
     }
 
     fn parse_fpsimd(&self) -> SignalResult<FpState> {
