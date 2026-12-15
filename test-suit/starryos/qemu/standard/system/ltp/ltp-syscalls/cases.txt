@@ -176,6 +176,7 @@ pwritev201
 read04
 readdir01
 readlinkat01
+readlinkat02
 recvmsg02
 rename03
 rename04
@@ -226,6 +227,7 @@ socketpair02
 splice01
 stat02
 statfs02
+statfs03
 statx12
 sync_file_range01
 sysinfo01
