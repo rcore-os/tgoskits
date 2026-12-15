@@ -229,7 +229,7 @@ impl Scene {
             (*fb).height = 480;
             (*fb).pitches[0] = 640 * 4;
             (*fb).format =
-                kdrm_core::drm_fourcc_upstream::drm_format_info(DRM_FORMAT_XRGB8888).cast_mut();
+                kdrm_core::drm_fourcc_upstream::drm_format_info(DRM_FORMAT_XRGB8888).unwrap();
             scene._fb_funcs.destroy = Some(destroy_framebuffer);
             assert_eq!(drm_framebuffer_init(dev, fb, &*scene._fb_funcs), 0);
             scene.framebuffer = fb;

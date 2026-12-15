@@ -37,7 +37,7 @@ unsafe fn format_plane_count(fb: *mut DrmFramebuffer) -> usize {
         return 0;
     }
     // SAFETY: a non-null format pointer refers to a live format description.
-    unsafe { usize::from((*format).num_planes) }
+    unsafe { (*format).plane_count() }
 }
 
 /// Folds the implicit fences of every plane's GEM object into `acc`.

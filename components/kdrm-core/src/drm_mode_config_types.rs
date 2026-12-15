@@ -26,11 +26,10 @@ pub struct DrmModeConfigFuncs {
         unsafe extern "C" fn(
             *mut DrmDevice,
             *mut DrmFile,
-            *mut DrmFormatInfo,
+            *const DrmFormatInfo,
             *mut DrmModeFbCmd2,
         ) -> *mut DrmFramebuffer,
     >,
-    pub get_format_info: Option<unsafe extern "C" fn(u32, u64) -> *mut DrmFormatInfo>,
     pub mode_valid:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmDisplayMode) -> DrmModeStatus>,
     pub atomic_check: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmAtomicCommit) -> i32>,
@@ -149,16 +148,6 @@ pub struct DrmModeConfig {
     pub cursor_height: u32,
     pub helper_private: *mut DrmModeConfigHelperFuncs,
 }
-
-const _: () = assert!(size_of::<DrmModeConfigFuncs>() == 64);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigFuncs, fb_create) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigFuncs, get_format_info) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigFuncs, mode_valid) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigFuncs, atomic_check) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigFuncs, atomic_commit) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigFuncs, atomic_state_alloc) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigFuncs, atomic_state_clear) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigFuncs, atomic_state_free) == 56);
 
 const _: () = assert!(size_of::<Mutex>() == 24);
 

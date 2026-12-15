@@ -43,7 +43,7 @@ pub struct DrmFramebuffer {
     pub head: ListHead,
     pub base: DrmModeObject,
     pub comm: [c_char; 16],
-    pub format: *mut DrmFormatInfo,
+    pub format: *const DrmFormatInfo,
     pub funcs: *mut DrmFramebufferFuncs,
     pub pitches: [u32; 4],
     pub offsets: [u32; 4],

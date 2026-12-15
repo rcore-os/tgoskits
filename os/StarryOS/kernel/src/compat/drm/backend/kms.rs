@@ -100,7 +100,7 @@ pub(crate) unsafe extern "C" fn connector_destroy(connector: *mut DrmConnector) 
 pub(crate) unsafe extern "C" fn fb_create(
     dev: *mut DrmDevice,
     file: *mut kdrm_core::drm_file_types::DrmFile,
-    format: *mut kdrm_core::drm_fourcc_types::DrmFormatInfo,
+    format: *const kdrm_core::drm_fourcc_types::DrmFormatInfo,
     cmd: *mut linux_drm_uapi::uapi_drm_mode_types::DrmModeFbCmd2,
 ) -> *mut DrmFramebuffer {
     // SAFETY: The DRM core passes live pointers for the duration of the
@@ -114,15 +114,7 @@ pub(crate) unsafe extern "C" fn fb_create(
         return err_ptr::<DrmFramebuffer>(NEG_EINVAL);
     };
     // SAFETY: format matched a supported PixelFormat; delegating to gem::create_framebuffer with caller-supplied device and mode command pointers.
-    unsafe {
-        gem::create_framebuffer(
-            dev,
-            file,
-            format.cast_const(),
-            cmd.cast_const(),
-            pixel_format,
-        )
-    }
+    unsafe { gem::create_framebuffer(dev, file, format, cmd.cast_const(), pixel_format) }
 }
 
 const DRM_PIXEL_FORMATS: [(u32, PixelFormat); 6] = [

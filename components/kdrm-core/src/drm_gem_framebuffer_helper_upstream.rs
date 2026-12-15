@@ -29,7 +29,7 @@ unsafe fn fb_plane_count(fb: *const DrmFramebuffer) -> usize {
         return 0;
     }
     // SAFETY: a non-null format pointer refers to a live format description.
-    let planes = unsafe { usize::from((*format).num_planes) };
+    let planes = unsafe { (*format).plane_count() };
     planes.min(DRM_FORMAT_MAX_PLANES)
 }
 
@@ -115,7 +115,7 @@ pub unsafe fn drm_helper_mode_fill_fb_struct(
     let mode_cmd = unsafe { &*mode_cmd };
 
     fb.dev = dev;
-    fb.format = info as *mut DrmFormatInfo;
+    fb.format = info;
     fb.width = mode_cmd.width;
     fb.height = mode_cmd.height;
     fb.pitches = mode_cmd.pitches;

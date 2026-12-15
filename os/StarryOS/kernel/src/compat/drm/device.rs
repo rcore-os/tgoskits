@@ -137,7 +137,6 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
 
 static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {
     fb_create: Some(kms::fb_create),
-    get_format_info: None,
     mode_valid: Some(kms::mode_valid),
     atomic_check: Some(kms::atomic_check),
     atomic_commit: Some(kms::atomic_commit),

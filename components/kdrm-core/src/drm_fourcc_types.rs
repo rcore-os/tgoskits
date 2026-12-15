@@ -1,64 +1,82 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//
-// Field-for-field mirror of the Linux v7.2.3 x86_64 definitions below,
-// generated from the configured reference build's DWARF layout (pahole). Every
-// size and field offset is pinned by a compile-time assertion.
-//! Linux DRM type definitions. Source headers:
-//! `include/drm/drm_fourcc.h`
+//! Storage geometry shared by DRM validation and native framebuffer creation.
 
-use core::mem::size_of;
-
-#[repr(C)]
-pub union DrmFormatInfoAnon6 {
-    pub cpp: [u8; 4],
-    pub char_per_block: [u8; 4],
+pub(crate) struct Block {
+    pub(crate) bytes: u8,
+    pixels: u16,
 }
 
-#[repr(C)]
+pub(crate) const fn block(bytes: u8, width: u8, height: u8) -> Block {
+    assert!(width > 0 && height > 0);
+    Block {
+        bytes,
+        pixels: width as u16 * height as u16,
+    }
+}
+
+pub(crate) const fn pixel(bytes: u8) -> Block {
+    block(bytes, 1, 1)
+}
+
 pub struct DrmFormatInfo {
     pub format: u32,
     pub depth: u8,
-    pub num_planes: u8,
-    pub _anon_6: DrmFormatInfoAnon6,
-    pub block_w: [u8; 4],
-    pub block_h: [u8; 4],
-    pub hsub: u8,
-    pub vsub: u8,
-    pub has_alpha: bool,
-    pub is_yuv: bool,
-    pub is_color_indexed: bool,
+    subsampling: (u8, u8),
+    pub(crate) planes: &'static [Block],
+}
+
+pub(crate) const fn layout(
+    format: u32,
+    depth: u8,
+    subsampling: (u8, u8),
+    planes: &'static [Block],
+) -> DrmFormatInfo {
+    assert!(subsampling.0 > 0 && subsampling.1 > 0);
+    assert!(!planes.is_empty() && planes.len() <= 4);
+    DrmFormatInfo {
+        format,
+        depth,
+        subsampling,
+        planes,
+    }
 }
 
 impl DrmFormatInfo {
-    /// Pixel dimensions of a plane, rounding subsampled chroma up at odd edges.
-    /// An absent plane has no pixels.
+    pub fn plane_count(&self) -> usize {
+        self.planes.len()
+    }
+
+    /// Pixel dimensions after rounding subsampled chroma up at odd edges.
     pub fn plane_size(&self, width: u32, height: u32, plane: usize) -> (u32, u32) {
-        if plane >= usize::from(self.num_planes) {
+        if plane >= self.plane_count() {
             return (0, 0);
         }
         if plane == 0 {
             return (width, height);
         }
         (
-            width.div_ceil(u32::from(self.hsub.max(1))),
-            height.div_ceil(u32::from(self.vsub.max(1))),
+            width.div_ceil(self.subsampling.0.into()),
+            height.div_ceil(self.subsampling.1.into()),
         )
     }
-}
 
-const _: () = assert!(size_of::<DrmFormatInfoAnon6>() == 4);
-const _: () = assert!(size_of::<DrmFormatInfo>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, format) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, depth) == 4);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, num_planes) == 5);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, _anon_6) == 6);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, block_w) == 10);
-const _: () = assert!(size_of::<[u8; 4]>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, block_h) == 14);
-const _: () = assert!(size_of::<[u8; 4]>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, hsub) == 18);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, vsub) == 19);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, has_alpha) == 20);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, is_yuv) == 21);
-const _: () = assert!(core::mem::offset_of!(DrmFormatInfo, is_color_indexed) == 22);
+    /// Minimum bytes per row for a width already expressed in plane pixels.
+    pub fn min_pitch(&self, plane: usize, width: u32) -> u64 {
+        self.planes.get(plane).map_or(0, |block| {
+            (u64::from(width) * u64::from(block.bytes)).div_ceil(u64::from(block.pixels))
+        })
+    }
+
+    /// Legacy GETFB has one integer bpp field and accepts single-plane images.
+    pub(crate) fn bits_per_pixel(&self) -> u32 {
+        let block = &self.planes[0];
+        let bits = u32::from(block.bytes) * 8;
+        let pixels = u32::from(block.pixels);
+        if bits.is_multiple_of(pixels) {
+            bits / pixels
+        } else {
+            0
+        }
+    }
+}

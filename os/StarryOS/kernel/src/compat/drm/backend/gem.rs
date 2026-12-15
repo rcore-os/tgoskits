@@ -20,7 +20,6 @@ use kdrm_core::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_fourcc_types::DrmFormatInfo,
-    drm_fourcc_upstream::drm_format_info_min_pitch,
     drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
     drm_framebuffer_upstream::{drm_framebuffer_init, drm_framebuffer_put},
     drm_gem_framebuffer_helper_upstream::{
@@ -446,13 +445,10 @@ unsafe fn ax_gem_fb_init(
     // SAFETY: `command` is non-null and points to a valid `DrmModeFbCmd2` per caller preconditions.
     let request = unsafe { &*command };
     // SAFETY: `dev` is valid; checks if any plane on the device supports this format.
-    if info.num_planes == 0
-        || info.num_planes as usize > kdrm_core::drm_framebuffer_types::DRM_FORMAT_MAX_PLANES
-        || !unsafe { drm_any_plane_has_format(dev, request.pixel_format, request.modifier[0]) }
-    {
+    if !unsafe { drm_any_plane_has_format(dev, request.pixel_format, request.modifier[0]) } {
         return NEG_EINVAL;
     }
-    let num_planes = info.num_planes as usize;
+    let num_planes = info.plane_count();
     let mut objects = [ptr::null_mut::<DrmGemObject>(); 4];
     let mut acquired = 0usize;
     let mut error = 0;
@@ -466,10 +462,7 @@ unsafe fn ax_gem_fb_init(
         }
         *object_slot = object;
         acquired += 1;
-        // SAFETY: `format` is valid and plane index is in bounds.
-        let Ok(min_pitch) =
-            usize::try_from(unsafe { drm_format_info_min_pitch(format, plane as i32, width) })
-        else {
+        let Ok(min_pitch) = usize::try_from(info.min_pitch(plane, width)) else {
             error = -drm_kapi::config::EOVERFLOW;
             break;
         };

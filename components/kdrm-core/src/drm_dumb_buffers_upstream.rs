@@ -9,7 +9,6 @@ use drm_kapi::config::{EINVAL, PAGE_SIZE};
 use crate::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
-    drm_fourcc_types::DrmFormatInfo,
     uapi_drm_consts::DRM_FORMAT_INVALID,
     uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeDestroyDumb, DrmModeMapDumb},
 };
@@ -85,11 +84,10 @@ pub unsafe extern "C" fn drm_mode_size_dumb(
     unsafe {
         let format = crate::drm_fourcc_upstream::drm_driver_color_mode_format(dev, (*args).bpp);
         let pitch = if format != DRM_FORMAT_INVALID {
-            let info: *const DrmFormatInfo = crate::drm_fourcc_upstream::drm_format_info(format);
-            if info.is_null() {
+            let Some(info) = crate::drm_fourcc_upstream::drm_format_info(format) else {
                 return -EINVAL;
-            }
-            crate::drm_fourcc_upstream::drm_format_info_min_pitch(info, 0, (*args).width)
+            };
+            info.min_pitch(0, (*args).width)
         } else if (*args).bpp != 0 {
             let bytes = (*args).bpp.div_ceil(8);
             (*args).width as u64 * bytes as u64

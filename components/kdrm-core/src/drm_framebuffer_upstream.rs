@@ -69,10 +69,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_fourcc_types::DrmFormatInfo,
-    drm_fourcc_upstream::{
-        __drm_format_info, drm_driver_legacy_fb_format, drm_format_info_bpp,
-        drm_format_info_min_pitch, drm_get_format_info,
-    },
+    drm_fourcc_upstream::{drm_driver_legacy_fb_format, drm_format_info},
     drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
@@ -296,14 +293,11 @@ pub unsafe extern "C" fn drm_mode_addfb_ioctl(
 /// `dev`, `info`, and `r` must be valid, live pointers.
 unsafe fn framebuffer_check(
     dev: *mut DrmDevice,
-    info: *const DrmFormatInfo,
+    info_ref: &DrmFormatInfo,
     r: *const DrmModeFbCmd2,
 ) -> i32 {
     // SAFETY: `r` points to valid, caller-owned `DrmModeFbCmd2`.
     let r = unsafe { &*r };
-    // SAFETY: `info` points to valid `DrmFormatInfo`.
-    let info_ref = unsafe { &*info };
-
     if r.width == 0 {
         dbg_kms(dev, &format!("bad framebuffer width {}", r.width));
         return -EINVAL;
@@ -314,12 +308,10 @@ unsafe fn framebuffer_check(
         return -EINVAL;
     }
 
-    for i in 0..info_ref.num_planes as usize {
+    for (i, block) in info_ref.planes.iter().enumerate() {
         let (width, height) = info_ref.plane_size(r.width, r.height, i);
-        // SAFETY: `i` is within `0..info_ref.num_planes`; read `char_per_block[i]`.
-        let block_size = unsafe { info_ref._anon_6.char_per_block[i] };
-        // SAFETY: `info` is valid; compute minimum pitch for plane `i`.
-        let min_pitch = unsafe { drm_format_info_min_pitch(info, i as i32, width) };
+        let block_size = block.bytes;
+        let min_pitch = info_ref.min_pitch(i, width);
 
         if block_size == 0 && r.modifier[i] == DRM_FORMAT_MOD_LINEAR {
             dbg_kms(
@@ -377,7 +369,7 @@ unsafe fn framebuffer_check(
         }
     }
 
-    for i in info_ref.num_planes as usize..4 {
+    for i in info_ref.plane_count()..4 {
         if r.modifier[i] != 0 {
             dbg_kms(dev, &format!("non-zero modifier for unused plane {}", i));
             return -EINVAL;
@@ -470,16 +462,14 @@ pub unsafe extern "C" fn drm_internal_framebuffer_create(
         return err_ptr(-EINVAL);
     }
 
-    if __drm_format_info(rr.pixel_format).is_null() {
+    let Some(info) = drm_format_info(rr.pixel_format) else {
         dbg_kms(
             dev,
             &format!("bad framebuffer format {:#010x}", rr.pixel_format),
         );
         return err_ptr(-EINVAL);
-    }
+    };
 
-    // SAFETY: `dev` is valid; look up format info for pixel format and modifier.
-    let info = unsafe { drm_get_format_info(dev, rr.pixel_format, rr.modifier[0]) };
     // SAFETY: Validate framebuffer dimensions, pitches, and modifiers against format info.
     let ret = unsafe { framebuffer_check(dev, info, r) };
     if ret != 0 {
@@ -489,14 +479,7 @@ pub unsafe extern "C" fn drm_internal_framebuffer_create(
     // SAFETY: `config` is valid; read driver `fb_create` function pointer.
     let fb_create = unsafe { (*(*config).funcs).fb_create }.expect("fb_create");
     // SAFETY: Invoke driver's `fb_create` callback with verified arguments.
-    let fb = unsafe {
-        fb_create(
-            dev,
-            file_priv,
-            info as *mut DrmFormatInfo,
-            r as *mut DrmModeFbCmd2,
-        )
-    };
+    let fb = unsafe { fb_create(dev, file_priv, info, r as *mut DrmModeFbCmd2) };
     if is_err(fb) {
         dbg_kms(dev, "could not create framebuffer");
         return fb;
@@ -791,7 +774,7 @@ pub unsafe extern "C" fn drm_mode_getfb(
         // SAFETY: `fb` is valid; read format pointer.
         let format = unsafe { (*fb).format };
         // SAFETY: `format` is valid; check if number of planes exceeds 1.
-        if unsafe { (*format).num_planes } > 1 {
+        if unsafe { (*format).plane_count() } > 1 {
             ret = -EINVAL;
             break 'out;
         }
@@ -807,7 +790,7 @@ pub unsafe extern "C" fn drm_mode_getfb(
             (*r).height = (*fb).height;
             (*r).width = (*fb).width;
             (*r).depth = (*format).depth as u32;
-            (*r).bpp = drm_format_info_bpp(format, 0);
+            (*r).bpp = (*format).bits_per_pixel();
             (*r).pitch = (*fb).pitches[0];
         }
 
@@ -863,7 +846,7 @@ pub unsafe extern "C" fn drm_mode_getfb2_ioctl(
     // SAFETY: `fb` is valid; read format pointer.
     let format = unsafe { (*fb).format };
     // SAFETY: `format` is valid; read number of planes.
-    let num_planes = unsafe { (*format).num_planes } as usize;
+    let num_planes = unsafe { (*format).plane_count() };
     // SAFETY: `fb` is valid; check if driver provides `create_handle` callback.
     let have_create_handle = unsafe { (*(*fb).funcs).create_handle }.is_some();
 
@@ -1175,7 +1158,7 @@ pub unsafe extern "C" fn drm_framebuffer_init(
     // SAFETY: `fb` is valid; read format pointer.
     let format = unsafe { (*fb).format };
     // SAFETY: `format` is valid; read number of planes.
-    let num_planes = unsafe { (*format).num_planes } as u32;
+    let num_planes = unsafe { (*format).plane_count() } as u32;
     for i in 0..num_planes {
         let flag = drm_framebuffer_has_handle_ref(i);
         // SAFETY: Check internal flags for existing handle reference.
@@ -1329,7 +1312,7 @@ pub unsafe extern "C" fn drm_framebuffer_cleanup(fb: *mut DrmFramebuffer) {
     // SAFETY: `fb` is valid; read its device pointer.
     let dev = unsafe { (*fb).dev };
     // SAFETY: `fb` is valid; read number of planes.
-    let num_planes = unsafe { (*(*fb).format).num_planes } as u32;
+    let num_planes = unsafe { (*(*fb).format).plane_count() } as u32;
     for i in 0..num_planes {
         // SAFETY: Check if handle reference is held for plane `i`.
         if unsafe { (*fb).internal_flags } & drm_framebuffer_has_handle_ref(i) != 0 {
@@ -1686,7 +1669,7 @@ pub unsafe extern "C" fn drm_framebuffer_print_info(
 
     // SAFETY: The framebuffer retains the format throughout the dump.
     let info = unsafe { &*format };
-    for i in 0..usize::from(info.num_planes) {
+    for i in 0..info.plane_count() {
         let (width, height) = info.plane_size(fb_ref.width, fb_ref.height, i);
         printf_indent(p, indent + 1, &format!("size[{i}]={width}x{height}\n"));
         printf_indent(
