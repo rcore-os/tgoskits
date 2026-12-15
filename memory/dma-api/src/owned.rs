@@ -20,8 +20,6 @@ impl DmaSegment {
 /// CPU-owned contiguous DMA buffer that can be prepared for one async request.
 pub struct CpuDmaBuffer {
     backing: ContiguousArray<u8>,
-    direction: DmaDirection,
-    domain: DmaDomainId,
 }
 
 impl CpuDmaBuffer {
@@ -41,13 +39,7 @@ impl CpuDmaBuffer {
             !backing.is_empty(),
             "CpuDmaBuffer backing must be non-empty"
         );
-        let direction = backing.direction();
-        let domain = backing.domain_id();
-        Self {
-            backing,
-            direction,
-            domain,
-        }
+        Self { backing }
     }
 
     pub fn len(&self) -> NonZeroUsize {
@@ -60,11 +52,11 @@ impl CpuDmaBuffer {
     }
 
     pub const fn direction(&self) -> DmaDirection {
-        self.direction
+        self.backing.direction()
     }
 
     pub const fn domain_id(&self) -> DmaDomainId {
-        self.domain
+        self.backing.domain_id()
     }
 
     pub fn coherency(&self) -> DmaCoherency {

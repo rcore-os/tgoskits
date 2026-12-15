@@ -145,7 +145,7 @@ impl<T: DmaPod> ContiguousArray<T> {
         self.data.handle().size()
     }
 
-    pub fn domain_id(&self) -> DmaDomainId {
+    pub const fn domain_id(&self) -> DmaDomainId {
         self.data.device.info().domain()
     }
 
@@ -162,10 +162,10 @@ impl<T: DmaPod> ContiguousArray<T> {
         self.data.device.same_scope(device)
     }
 
-    pub fn direction(&self) -> DmaDirection {
+    pub const fn direction(&self) -> DmaDirection {
         match self.data.kind {
             AllocationKind::Contiguous { direction } => direction,
-            AllocationKind::Coherent => unreachable!("ContiguousArray cannot hold coherent DMA"),
+            AllocationKind::Coherent => panic!("ContiguousArray cannot hold coherent DMA"),
         }
     }
 
