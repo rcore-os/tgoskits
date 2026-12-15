@@ -10,4 +10,16 @@ version = "0.5.11"
 [target.'cfg(any(windows, unix))'.dependencies]
 anyhow = { workspace = true }
 axbuild.workspace = true
+cargo_metadata = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+quote = { workspace = true }
+serde = { workspace = true }
+serde_json = { version = "1" }
+syn = { workspace = true, features = ["full", "visit"] }
+tar = "0.4"
+tempfile = "3"
 tokio = { version = "1.0", features = ["full"] }
+toml = { workspace = true, features = ["serde", "parse", "display"] }
+walkdir = "2"

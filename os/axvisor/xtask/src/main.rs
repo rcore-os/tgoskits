@@ -15,29 +15,8 @@
 //! Build tool for Axvisor hypervisor.
 //!
 //! This xtask delegates all logic to the shared [`axbuild`] library, keeping
-//! this binary as a thin CLI shim. Two kinds of commands are supported:
-//!
-//! * **Axvisor commands** (`build`, `qemu`, `board`, `test`, `uboot`,
-//!   `defconfig`, `config`) — parsed directly into [`axbuild::axvisor::Command`]
-//!   and executed via [`axbuild::axvisor::Axvisor`].
-//! * **Image commands** (`ls`, `pull`, `resize`, `check`, optionally prefixed
-//!   with `image`) — an `image` prefix is inserted if missing, then forwarded
-//!   to [`axbuild::run_from`] so axbuild's own CLI dispatches them as
-//!   `axbuild::Commands::Image(...)`.
-//!
-//! # Release / standalone distribution
-//!
-//! Inside the tgoskits workspace the dependency `axbuild = { workspace = true }`
-//! resolves via the workspace root. When `os/axvisor` is published or synced
-//! outside this workspace (e.g. as `arceos-hypervisor/axvisor`), one of the
-//! following must be done before `cargo run --bin xtask` will work:
-//!
-//! 1. Publish the `axbuild` crate to crates.io and change this dependency to
-//!    `axbuild = { version = "..." }` — keeps sharing a single implementation.
-//! 2. Extract an `axvisor-build` crate from `axbuild` and depend on that
-//!    instead — narrower dependency, more extraction work.
-//! 3. Vendor the needed build logic directly into this xtask (not recommended;
-//!    duplicates code and drifts over time).
+//! this binary as a thin CLI shim supporting both Axvisor commands and image
+//! management commands (with or without an explicit `image` prefix).
 
 #![cfg_attr(not(any(windows, all(unix, not(target_env = "musl")))), no_main)]
 #![cfg_attr(not(any(windows, all(unix, not(target_env = "musl")))), no_std)]
@@ -47,9 +26,23 @@ mod lang;
 
 #[cfg(any(windows, all(unix, not(target_env = "musl"))))]
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     path::{Path, PathBuf},
 };
+
+#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
+#[derive(clap::Parser)]
+struct AxvisorOnlyCli {
+    #[command(subcommand)]
+    command: axbuild::axvisor::Command,
+}
+
+#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
+#[derive(clap::Parser)]
+struct ImageCli {
+    #[command(flatten)]
+    args: axbuild::image::ImageArgs,
+}
 
 #[cfg(any(windows, all(unix, not(target_env = "musl"))))]
 #[tokio::main]
@@ -61,10 +54,10 @@ async fn main() -> anyhow::Result<()> {
     let workspace_root = workspace_root();
 
     if is_image_subcommand(&raw_args) {
-        let mut ax_args = ensure_image_prefix(raw_args);
-        normalize_image_paths(&mut ax_args, &invocation_dir);
+        let mut cli = ImageCli::parse_from(strip_optional_image_prefix(raw_args));
+        normalize_image_args(&mut cli.args, &invocation_dir);
         std::env::set_current_dir(&workspace_root)?;
-        axbuild::run_from(ax_args).await?;
+        axbuild::image::run(cli.args).await?;
     } else {
         let mut cli = AxvisorOnlyCli::parse_from(raw_args);
         normalize_command_paths(&mut cli.command, &invocation_dir, &workspace_root);
@@ -75,176 +68,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-/// Resolve relative paths in image command arguments against the invocation
-/// directory. This must happen *before* `set_current_dir(workspace_root)`,
-/// because axbuild's image logic calls `to_absolute_path()` which resolves
-/// relative paths against `std::env::current_dir()`.
-///
-/// Path-valued flags that are normalised:
-/// - `-D` / `--download-dir` (image global override)
-/// - `-E` / `--extract-dir`  (image global override)
-/// - `--output`              (resize subcommand)
-#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
-fn normalize_image_paths(args: &mut [OsString], invocation_dir: &Path) {
-    const PATH_FLAGS: &[&str] = &["-D", "--download-dir", "-E", "--extract-dir", "--output"];
-
-    let mut i = 1; // skip binary name
-    while i < args.len() {
-        // Handle --flag=<value> / -D=<value> form.
-        // Match the ASCII flag prefix at the byte level via try_strip_prefix so
-        // that non-UTF-8 path values (valid on POSIX) are not silently dropped.
-        let mut matched = false;
-        for flag in PATH_FLAGS {
-            let prefix = format!("{flag}=");
-            if let Some(rest) = try_strip_prefix(&args[i], &prefix) {
-                let path = Path::new(rest);
-                if path.is_relative() {
-                    let abs = invocation_dir.join(path);
-                    args[i] = prepend_flag(flag, &abs);
-                }
-                matched = true;
-                break;
-            }
-
-            // Handle attached short options: -Dvalue / -Evalue (no =, no space).
-            // Must come AFTER the =<value> check so -D=cache is still handled
-            // by that branch.
-            if flag.len() == 2
-                && let Some(rest) = try_strip_prefix(&args[i], flag)
-            {
-                // Skip empty (bare -D falls through to space form) and
-                // = prefixed (already handled by the = form above).
-                if !rest.is_empty() && !starts_with_equals(rest) {
-                    let path = Path::new(rest);
-                    if path.is_relative() {
-                        let abs = invocation_dir.join(path);
-                        // Reconstruct as -D/path (no =, preserving attached form)
-                        let mut new_arg = OsString::from(flag);
-                        new_arg.push(abs);
-                        args[i] = new_arg;
-                    }
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if matched {
-            i += 1;
-            continue;
-        }
-
-        // Handle -D <value> / --flag <value> form.
-        // Flag tokens are always ASCII so to_str() is safe for the flag check;
-        // the path value is handled as OsStr to preserve non-UTF-8 bytes.
-        if let Some(current_str) = args[i].to_str()
-            && PATH_FLAGS.contains(&current_str)
-            && i + 1 < args.len()
-        {
-            let val = &args[i + 1];
-            if !looks_like_flag(val) {
-                let path = Path::new(val);
-                if path.is_relative() {
-                    args[i + 1] = invocation_dir.join(path).into_os_string();
-                }
-            }
-            i += 2;
-            continue;
-        }
-
-        i += 1;
-    }
-}
-
-/// Strip `prefix` (which must be ASCII) from an `OsStr`.
-///
-/// On Unix this operates at the byte level so non-UTF-8 path content is
-/// preserved; on Windows it falls back to string matching.
-#[cfg(unix)]
-fn try_strip_prefix<'a>(os: &'a OsStr, prefix: &str) -> Option<&'a OsStr> {
-    use std::os::unix::ffi::OsStrExt;
-    os.as_bytes()
-        .strip_prefix(prefix.as_bytes())
-        .map(OsStr::from_bytes)
-}
-
-#[cfg(not(unix))]
-fn try_strip_prefix<'a>(os: &'a OsStr, prefix: &str) -> Option<&'a OsStr> {
-    os.to_str()
-        .and_then(|s| s.strip_prefix(prefix))
-        .map(OsStr::new)
-}
-
-/// Returns `true` when `os` starts with a `-` byte (i.e. looks like a flag).
-#[cfg(unix)]
-fn looks_like_flag(os: &OsStr) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    os.as_bytes().first() == Some(&b'-')
-}
-
-#[cfg(not(unix))]
-fn looks_like_flag(os: &OsStr) -> bool {
-    os.to_str().map_or(false, |s| s.starts_with('-'))
-}
-
-/// Returns `true` when `os` starts with an `=` byte.
-#[cfg(unix)]
-fn starts_with_equals(os: &OsStr) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    os.as_bytes().first() == Some(&b'=')
-}
-
-#[cfg(not(unix))]
-fn starts_with_equals(os: &OsStr) -> bool {
-    os.to_str().map_or(false, |s| s.starts_with('='))
-}
-
-/// Reconstruct `flag=absolute_path` as an `OsString`, preserving non-UTF-8
-/// bytes in `abs` on Unix.
-#[cfg(unix)]
-fn prepend_flag(flag: &str, abs: &Path) -> OsString {
-    let mut os = OsString::from(flag);
-    os.push("=");
-    os.push(abs);
-    os
-}
-
-#[cfg(not(unix))]
-fn prepend_flag(flag: &str, abs: &Path) -> OsString {
-    OsString::from(format!("{flag}={}", abs.display()))
-}
-
-/// Detect whether the first positional argument after the binary name is an
-/// image subcommand or the `image` keyword itself.
-#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
-fn is_image_subcommand(args: &[OsString]) -> bool {
-    const IMAGE_SUBCOMMANDS: &[&str] = &["ls", "pull", "resize", "check"];
-    let first = args.iter().skip(1).find_map(|a| a.to_str());
-    match first {
-        Some("image") => true,
-        Some(cmd) => IMAGE_SUBCOMMANDS.contains(&cmd),
-        None => false,
-    }
-}
-
-/// Ensure the argument list contains `image` as the first subcommand so
-/// axbuild's own `Cli` dispatches it as `Commands::Image(...)`.
-#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
-fn ensure_image_prefix(mut args: Vec<OsString>) -> Vec<OsString> {
-    if args.get(1).and_then(|a| a.to_str()) == Some("image") {
-        return args;
-    }
-    args.insert(1, OsString::from("image"));
-    args
-}
-
-/// Parser that only recognises Axvisor subcommands.
-#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
-#[derive(clap::Parser)]
-struct AxvisorOnlyCli {
-    #[command(subcommand)]
-    command: axbuild::axvisor::Command,
 }
 
 #[cfg(not(any(windows, all(unix, not(target_env = "musl")))))]
@@ -267,6 +90,61 @@ extern "C" fn _head() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn kernel_entry() -> ! {
     main()
+}
+
+#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
+fn is_image_subcommand(args: &[OsString]) -> bool {
+    const IMAGE_SUBCOMMANDS: &[&str] = &["ls", "pull", "resize", "check", "pack-initramfs"];
+    match args.iter().skip(1).find_map(|a| a.to_str()) {
+        Some("image") => true,
+        Some(cmd) => IMAGE_SUBCOMMANDS.contains(&cmd),
+        None => false,
+    }
+}
+
+#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
+fn strip_optional_image_prefix(mut args: Vec<OsString>) -> Vec<OsString> {
+    if args.get(1).and_then(|a| a.to_str()) == Some("image") {
+        args.remove(1);
+    }
+    args
+}
+
+#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
+fn normalize_image_args(args: &mut axbuild::image::ImageArgs, invocation_dir: &Path) {
+    resolve_relative_in_place(&mut args.overrides.download_dir, invocation_dir);
+    resolve_relative_in_place(&mut args.overrides.extract_dir, invocation_dir);
+    match &mut args.command {
+        axbuild::image::Command::Resize(resize) => {
+            if resize.image.is_relative() {
+                resize.image = invocation_dir.join(&resize.image);
+            }
+            resolve_relative_in_place(&mut resize.output, invocation_dir);
+        }
+        axbuild::image::Command::Check(check) => {
+            if check.image.is_relative() {
+                check.image = invocation_dir.join(&check.image);
+            }
+        }
+        axbuild::image::Command::PackInitramfs(pack) => {
+            if pack.source.is_relative() {
+                pack.source = invocation_dir.join(&pack.source);
+            }
+            if pack.output.is_relative() {
+                pack.output = invocation_dir.join(&pack.output);
+            }
+        }
+        axbuild::image::Command::Ls(_) | axbuild::image::Command::Pull(_) => {}
+    }
+}
+
+#[cfg(any(windows, all(unix, not(target_env = "musl"))))]
+fn resolve_relative_in_place(path: &mut Option<PathBuf>, base: &Path) {
+    if let Some(p) = path
+        && p.is_relative()
+    {
+        *p = base.join(&*p);
+    }
 }
 
 #[cfg(any(windows, all(unix, not(target_env = "musl"))))]
@@ -331,7 +209,7 @@ fn normalize_build_paths(
     invocation_dir: &Path,
     workspace_root: &Path,
 ) {
-    normalize_existing_path(&mut args.config, invocation_dir, workspace_root);
+    normalize_existing_path(&mut args.common.config, invocation_dir, workspace_root);
     for path in &mut args.vmconfigs {
         *path = resolve_existing_path(path, invocation_dir, workspace_root);
     }
@@ -365,270 +243,80 @@ fn resolve_existing_path(path: &Path, invocation_dir: &Path, workspace_root: &Pa
 
 #[cfg(all(test, any(windows, all(unix, not(target_env = "musl")))))]
 mod tests {
-    use std::{
-        ffi::{OsStr, OsString},
-        path::Path,
-    };
+    use std::path::Path;
 
-    use super::normalize_image_paths;
+    use clap::Parser;
 
-    fn os(s: &str) -> OsString {
-        OsString::from(s)
-    }
+    use super::{ImageCli, normalize_image_args, strip_optional_image_prefix};
 
-    fn assert_path_eq(actual: &OsString, expected: &str) {
-        assert_eq!(actual.to_str().unwrap(), expected, "path mismatch");
+    fn parse_and_normalize(argv: &[&str], invocation_dir: &Path) -> axbuild::image::ImageArgs {
+        let raw = argv.iter().map(Into::into).collect();
+        let mut cli = ImageCli::parse_from(strip_optional_image_prefix(raw));
+        normalize_image_args(&mut cli.args, invocation_dir);
+        cli.args
     }
 
     #[test]
-    fn relative_extract_dir_is_resolved() {
+    fn image_paths_resolve_relative_to_invocation_dir_and_preserve_absolute() {
         let inv = Path::new("/home/user/project");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("pull"),
-            os("--extract-dir"),
-            os("out/images"),
-            os("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        assert_path_eq(&args[4], "/home/user/project/out/images");
-    }
+        let pulled = parse_and_normalize(
+            &[
+                "xtask",
+                "image",
+                "-Dcache/img",
+                "pull",
+                "--extract-dir=../staging",
+                "qemu-aarch64",
+            ],
+            inv,
+        );
+        assert_eq!(
+            pulled.overrides.download_dir.as_deref(),
+            Some(Path::new("/home/user/project/cache/img"))
+        );
+        assert_eq!(
+            pulled.overrides.extract_dir.as_deref(),
+            Some(Path::new("/home/user/project/../staging"))
+        );
 
-    #[test]
-    fn relative_extract_dir_equals_form() {
-        let inv = Path::new("/home/user/project");
-        let mut args = vec![os("xtask"), os("pull"), os("--extract-dir=../staging")];
-        normalize_image_paths(&mut args, inv);
-        // Path::join preserves `..` components (matching `to_absolute_path` in
-        // axbuild); the filesystem resolves them equivalently.
-        assert_path_eq(&args[2], "--extract-dir=/home/user/project/../staging");
-    }
+        let absolute = parse_and_normalize(
+            &[
+                "xtask",
+                "pull",
+                "-D/usr/local",
+                "-E=/abs/out",
+                "qemu-aarch64",
+            ],
+            inv,
+        );
+        assert_eq!(
+            absolute.overrides.download_dir.as_deref(),
+            Some(Path::new("/usr/local"))
+        );
+        assert_eq!(
+            absolute.overrides.extract_dir.as_deref(),
+            Some(Path::new("/abs/out"))
+        );
 
-    #[test]
-    fn relative_download_dir_short_flag() {
-        let inv = Path::new("/tmp/work");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("-D"),
-            os("my-store"),
-            os("pull"),
-            os("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        assert_path_eq(&args[3], "/tmp/work/my-store");
-    }
-
-    #[test]
-    fn relative_download_dir_equals_form() {
-        let inv = Path::new("/tmp/work");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("--download-dir=cache/img"),
-            os("pull"),
-            os("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        assert_path_eq(&args[2], "--download-dir=/tmp/work/cache/img");
-    }
-
-    #[test]
-    fn absolute_path_untouched() {
-        let inv = Path::new("/home/user/project");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("pull"),
-            os("--extract-dir"),
-            os("/absolute/path"),
-            os("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        // absolute path unchanged
-        assert_path_eq(&args[4], "/absolute/path");
-    }
-
-    #[test]
-    fn output_flag_for_resize() {
-        let inv = Path::new("/home/user/project");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("resize"),
-            os("rootfs.img"),
-            os("--output"),
-            os("resized.img"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        assert_path_eq(&args[5], "/home/user/project/resized.img");
-    }
-
-    #[test]
-    fn short_e_flag_with_equals_is_normalised() {
-        // `-E=<value>` is valid clap syntax (clap accepts `=` form for short flags too).
-        let inv = Path::new("/home/user/project");
-        let mut args = vec![os("xtask"), os("image"), os("pull"), os("-E=tmp/out")];
-        normalize_image_paths(&mut args, inv);
-        assert_path_eq(&args[3], "-E=/home/user/project/tmp/out");
-    }
-
-    #[test]
-    fn non_path_value_not_starts_with_dash() {
-        // -D followed by a flag-like value should not be treated as a path
-        let inv = Path::new("/home/user/project");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("pull"),
-            os("-D"),
-            os("--another-flag"),
-        ];
-        let expected = args.clone();
-        normalize_image_paths(&mut args, inv);
-        assert_eq!(args, expected);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn non_utf8_download_dir_short_flag() {
-        use std::os::unix::ffi::OsStrExt;
-        let inv = Path::new("/tmp/work");
-        let val = OsString::from(OsStr::from_bytes(b"cache-\xff"));
-        let mut args = vec![
-            OsString::from("xtask"),
-            OsString::from("image"),
-            OsString::from("-D"),
-            val,
-            OsString::from("pull"),
-            OsString::from("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        let mut expected = Vec::from(b"/tmp/work/cache-");
-        expected.push(0xff);
-        assert_eq!(args[3].as_bytes(), expected.as_slice());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn non_utf8_download_dir_equals_form() {
-        use std::os::unix::ffi::OsStrExt;
-        let inv = Path::new("/tmp/work");
-        let arg = OsString::from(OsStr::from_bytes(b"--download-dir=cache-\xff"));
-        let mut args = vec![
-            OsString::from("xtask"),
-            OsString::from("image"),
-            arg,
-            OsString::from("pull"),
-            OsString::from("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        let mut expected = Vec::from(b"--download-dir=/tmp/work/cache-");
-        expected.push(0xff);
-        assert_eq!(args[2].as_bytes(), expected.as_slice());
-    }
-
-    #[test]
-    fn attached_short_d_form_is_normalised() {
-        // -Dcache → -D/tmp/work/cache (no = sign, attached form preserved)
-        let inv = Path::new("/tmp/work");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("-Dcache"),
-            os("pull"),
-            os("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        assert_path_eq(&args[2], "-D/tmp/work/cache");
-    }
-
-    #[test]
-    fn attached_short_e_form_is_normalised() {
-        // -Eout → -E/home/user/project/out
-        let inv = Path::new("/home/user/project");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("pull"),
-            os("-Eout"),
-            os("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        assert_path_eq(&args[3], "-E/home/user/project/out");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn attached_short_d_form_non_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        let inv = Path::new("/tmp/work");
-        let mut arg_bytes = Vec::from(b"-Dcache-");
-        arg_bytes.push(0xff);
-        let arg = OsString::from(OsStr::from_bytes(&arg_bytes));
-        let mut args = vec![
-            OsString::from("xtask"),
-            OsString::from("image"),
-            arg,
-            OsString::from("pull"),
-            OsString::from("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        let mut expected = Vec::from(b"-D/tmp/work/cache-");
-        expected.push(0xff);
-        assert_eq!(args[2].as_bytes(), expected.as_slice());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn attached_short_e_form_non_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        let inv = Path::new("/home/user/project");
-        let mut arg_bytes = Vec::from(b"-Eout-");
-        arg_bytes.push(0xff);
-        let arg = OsString::from(OsStr::from_bytes(&arg_bytes));
-        let mut args = vec![
-            OsString::from("xtask"),
-            OsString::from("image"),
-            OsString::from("pull"),
-            arg,
-            OsString::from("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        let mut expected = Vec::from(b"-E/home/user/project/out-");
-        expected.push(0xff);
-        assert_eq!(args[3].as_bytes(), expected.as_slice());
-    }
-
-    #[test]
-    fn attached_short_absolute_path_unchanged() {
-        // -D/absolute should not be touched
-        let inv = Path::new("/tmp/work");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("-D/usr/local"),
-            os("pull"),
-            os("qemu-aarch64"),
-        ];
-        let expected = args.clone();
-        normalize_image_paths(&mut args, inv);
-        assert_eq!(args, expected);
-    }
-
-    #[test]
-    fn attached_short_equals_form_still_works() {
-        // -D=rel must still be handled by the = form (regression guard)
-        let inv = Path::new("/tmp/work");
-        let mut args = vec![
-            os("xtask"),
-            os("image"),
-            os("-D=rel"),
-            os("pull"),
-            os("qemu-aarch64"),
-        ];
-        normalize_image_paths(&mut args, inv);
-        assert_path_eq(&args[2], "-D=/tmp/work/rel");
+        let resized = parse_and_normalize(
+            &[
+                "xtask",
+                "resize",
+                "rootfs.img",
+                "--output",
+                "resized.img",
+                "--size-mib",
+                "64",
+            ],
+            inv,
+        );
+        let axbuild::image::Command::Resize(resize) = resized.command else {
+            panic!("expected resize subcommand");
+        };
+        assert_eq!(resize.image, Path::new("/home/user/project/rootfs.img"));
+        assert_eq!(
+            resize.output.as_deref(),
+            Some(Path::new("/home/user/project/resized.img"))
+        );
     }
 }

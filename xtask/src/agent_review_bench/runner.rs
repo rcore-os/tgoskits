@@ -6,12 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, bail};
+use axbuild::context::retry_text_file_busy;
 use clap::ValueEnum;
 use tempfile::tempdir;
 use tokio::{process::Command, time::timeout};
 
 use super::{cases::BenchCase, sandbox::ReviewSandbox, scoring::ReviewFinding};
-use crate::support::process::retry_text_file_busy;
 
 const CODEX_REVIEW_PROMPT: &str = "$review-single-pr offline-benchmark";
 const CLAUDE_REVIEW_PROMPT: &str = "/review-single-pr offline-benchmark";

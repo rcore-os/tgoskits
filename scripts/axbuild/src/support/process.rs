@@ -23,9 +23,7 @@ pub trait ProcessExt {
 /// Retry the Linux executable-publication race without changing other process
 /// errors. Callers should use this only when the program may have just been
 /// materialized or replaced.
-pub(crate) fn retry_text_file_busy<T>(
-    mut operation: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
+pub fn retry_text_file_busy<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut retries_remaining = TEXT_FILE_BUSY_RETRY_LIMIT;
     loop {
         match operation() {

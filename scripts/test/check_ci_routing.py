@@ -15,6 +15,7 @@ REUSABLE_CHECK_MATRIX = (
 PR_CLEANUP_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci-pr-cleanup.yml"
 LEGACY_BRANCH_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci-branch-push.yml"
 CI_PERF_PAGES_SCRIPT = WORKSPACE_ROOT / "scripts/test/ci_perf_pages.py"
+CI_WORKFLOW_GATE_SCRIPT = WORKSPACE_ROOT / "scripts/test/ci_workflow_gate.py"
 CI_PLAN_ACTION = WORKSPACE_ROOT / ".github/actions/ci-plan/action.yml"
 CI_RESULT_ACTION = WORKSPACE_ROOT / ".github/actions/ci-result/action.yml"
 
@@ -34,6 +35,8 @@ def main() -> int:
         errors.append("missing workflow: .github/workflows/docs.yml")
     if not CI_PERF_PAGES_SCRIPT.is_file():
         errors.append("missing script: scripts/test/ci_perf_pages.py")
+    if not CI_WORKFLOW_GATE_SCRIPT.is_file():
+        errors.append("missing script: scripts/test/ci_workflow_gate.py")
     if not CI_PLAN_ACTION.is_file():
         errors.append("missing action: .github/actions/ci-plan/action.yml")
     if not CI_RESULT_ACTION.is_file():
@@ -161,13 +164,8 @@ def main() -> int:
             runner_trust_step,
         ),
         (
-            'checkout_sha="$(git rev-parse HEAD)"',
-            "runner trust evidence must record the actual checkout revision",
-            runner_trust_step,
-        ),
-        (
-            "Runner allocation and exclusions are recorded by the CI planner below.",
-            "runner trust evidence must defer allocation decisions to the planner",
+            "python3 scripts/test/ci_workflow_gate.py record-trust",
+            "runner trust step must delegate to ci_workflow_gate.py",
             runner_trust_step,
         ),
     ):
@@ -178,111 +176,55 @@ def main() -> int:
     if not route_step:
         errors.append("Plan CI must have a duplicate-event routing step")
     else:
-        pull_request_route = shell_if_block(
-            route_step, '"$EVENT_NAME" = "pull_request"'
-        )
-        if not pull_request_route:
-            errors.append("duplicate routing must identify pull request events")
         for fragment, message in (
             (
-                '[ "$HEAD_REPOSITORY" = "$GITHUB_REPOSITORY" ]',
-                "pull request routing must identify same-repository branches",
+                "EVENT_NAME: ${{ github.event_name }}",
+                "duplicate routing must receive the event name",
             ),
             (
-                "actions/workflows/ci.yml/runs",
-                "pull request routing must query runs from the same CI workflow",
+                "HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || '' }}",
+                "duplicate routing must receive the PR head repository",
             ),
             (
-                "-f event=push",
-                "pull request routing must only reuse push runs",
+                "HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}",
+                "duplicate routing must receive the head commit SHA",
             ),
             (
-                '-f branch="$PR_HEAD_REF"',
-                "pull request routing must match the head branch",
+                "PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}",
+                "duplicate routing must receive the PR head branch",
             ),
             (
-                '-f head_sha="$HEAD_SHA"',
-                "pull request routing must match the head commit",
-            ),
-            (
-                "for ((attempt = 1; attempt <= 10; attempt++))",
-                "pull request routing must retry while its push run becomes visible",
-            ),
-            (
-                "sleep 2",
-                "push run discovery retries must remain bounded and observable",
-            ),
-            (
-                'actions/runs/${run_id}/jobs',
-                "completed push routing must inspect the push run matrix jobs",
-            ),
-            (
-                "--paginate",
-                "push matrix inspection must include every jobs page",
-            ),
-            (
-                '.name != "Plan CI"',
-                "a completed Plan-only push run must not suppress pull request CI",
-            ),
-            (
-                '.conclusion != "skipped"',
-                "a skipped push matrix must not suppress pull request CI",
-            ),
-            (
-                '.conclusion != "cancelled"',
-                "a cancelled push matrix must not suppress pull request CI",
-            ),
-            (
-                '"repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}"',
-                "pull request routing must recheck the push run before skipping",
-            ),
-            (
-                '[.status, (.conclusion != "cancelled")] | @tsv',
-                "push run recheck must return its current lifecycle state",
-            ),
-            (
-                "queued|pending|in_progress|waiting|requested)",
-                "only known unfinished push states may suppress pull request CI",
-            ),
-            (
-                "completed)",
-                "completed push runs must prove that matrix jobs exist",
-            ),
-            (
-                "*)",
-                "unknown push states must fail open",
-            ),
-            (
-                "should_run=false",
-                "a matching canonical push run must skip duplicate pull request CI",
+                "python3 scripts/test/ci_workflow_gate.py route",
+                "duplicate routing must delegate to ci_workflow_gate.py",
             ),
         ):
-            require_contains(errors, pull_request_route, fragment, message)
-        if pull_request_route.count("should_run=false") != 1:
-            errors.append(
-                "only a pull request backed by a canonical push run may disable CI"
-            )
-        if pull_request_route.count("--paginate") != 2:
-            errors.append("both push runs and push jobs queries must paginate")
-        query_failure_check = pull_request_route.find(
-            'if [ "$route_query_failed" = "true" ]'
-        )
-        reusable_run_check = pull_request_route.rfind(
-            'if [ -n "$reusable_push_runs" ]'
-        )
-        if (
-            query_failure_check == -1
-            or reusable_run_check == -1
-            or query_failure_check > reusable_run_check
-        ):
-            errors.append(
-                "any push run query failure must fail open before reusing another run"
-            )
-        for fragment in ('"$EVENT_NAME" = "push"', "gh pr list"):
-            if fragment in route_step:
+            require_contains(errors, route_step, fragment, message)
+        for forbidden in ("gh api", "gh pr list"):
+            if forbidden in route_step:
                 errors.append(
-                    "push events must remain canonical and must not be disabled by PR state"
+                    f"duplicate routing must live in ci_workflow_gate.py, not inline YAML ({forbidden})"
                 )
+
+    since_step = named_step_block(plan_ci, "Resolve incremental base revision")
+    for fragment, message in (
+        (
+            "python3 scripts/test/ci_workflow_gate.py resolve-since",
+            "incremental base resolution must delegate to ci_workflow_gate.py",
+        ),
+        (
+            "DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}",
+            "incremental base resolution must receive the default branch",
+        ),
+        (
+            "PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}",
+            "incremental base resolution must receive the PR base SHA",
+        ),
+    ):
+        require_contains(errors, since_step, fragment, message)
+    if "gh api" in since_step:
+        errors.append(
+            "incremental base resolution must live in ci_workflow_gate.py, not inline YAML"
+        )
 
     for fragment, message in (
         (
@@ -341,16 +283,6 @@ def main() -> int:
             f"github.ref != 'refs/heads/{protected_ref}'",
             f"stale-run cleanup must preserve every {protected_ref} push run",
         )
-    normal_cancel = cancel_step.find(
-        '"repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/cancel"'
-    )
-    force_cancel = cancel_step.find(
-        '"repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/force-cancel"'
-    )
-    if normal_cancel == -1 or force_cancel == -1 or normal_cancel > force_cancel:
-        errors.append(
-            "stale-run cleanup must force-cancel runs that ignore normal cancellation"
-        )
     require_contains(
         errors,
         cancel_step,
@@ -363,65 +295,25 @@ def main() -> int:
         "github.event_name != 'pull_request'",
         "the non-protected ref branch must not re-enable fork PR cleanup",
     )
-
-    pull_request_selector, push_selector = shell_if_else_branches(
-        ci_workflow,
-        '"$EVENT_NAME" = "pull_request"',
-    )
-    if not pull_request_selector or not push_selector:
-        errors.append("missing event-specific stale-run selectors")
-    else:
-        for fragment, message in (
-            (
-                "PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}",
-                "PR cleanup must receive the pull request head branch",
-            ),
-            (
-                "PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || '' }}",
-                "PR cleanup must receive the pull request head repository ID",
-            ),
-        ):
-            require_contains(errors, cancel_step, fragment, message)
-        for fragment, message in (
-            (
-                '.event == "pull_request"',
-                "PR cleanup must only select pull request runs",
-            ),
-            (
-                ".pull_requests[]?",
-                "PR cleanup must select runs for the same pull request",
-            ),
-            (
-                "(.pull_requests | length) == 0",
-                "PR cleanup must detect runs without pull request links",
-            ),
-            (
-                'env.PR_HEAD_REF != ""',
-                "PR cleanup must reject an empty head branch",
-            ),
-            (
-                'env.PR_HEAD_REPOSITORY_ID != ""',
-                "PR cleanup must reject an empty head repository ID",
-            ),
-            (
-                ".head_branch == env.PR_HEAD_REF",
-                "PR cleanup must match the head branch",
-            ),
-            (
-                ".head_repository.id == (env.PR_HEAD_REPOSITORY_ID | tonumber)",
-                "PR cleanup must match the stable head repository ID",
-            ),
-        ):
-            require_contains(errors, pull_request_selector, fragment, message)
-        if '.event == "push"' in pull_request_selector:
-            errors.append("PR cleanup must not cancel matching push runs")
-        for fragment, message in (
-            (
-                ".event == env.EVENT_NAME",
-                "non-PR cleanup must only cancel runs from the same event",
-            ),
-        ):
-            require_contains(errors, push_selector, fragment, message)
+    for fragment, message in (
+        (
+            "PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}",
+            "PR cleanup must receive the pull request head branch",
+        ),
+        (
+            "PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || '' }}",
+            "PR cleanup must receive the pull request head repository ID",
+        ),
+        (
+            "python3 scripts/test/ci_workflow_gate.py cancel-stale",
+            "stale-run cleanup must delegate to ci_workflow_gate.py",
+        ),
+    ):
+        require_contains(errors, cancel_step, fragment, message)
+    if "gh api" in cancel_step:
+        errors.append(
+            "stale-run cleanup must live in ci_workflow_gate.py, not inline YAML"
+        )
 
     if mapping_block(jobs, "test_checks", 2):
         errors.append("the legacy Verification caller must be removed")

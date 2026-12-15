@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::Context;
-use ostool::board::{BoardRunRequest, RunBoardOptions};
+use ostool::board::BoardRunRequest;
 
 use super::{
     ArgsTestBoard, StarryBoardTestGroup,
@@ -16,19 +16,12 @@ use crate::{
         RequestEnvironment, SnapshotPersistence, StarryCliArgs, arch_for_target_checked,
         board_run_request,
     },
-    execution::{board as board_test, qemu as qemu_test},
+    execution::{
+        board::{self as board_test, PreparedBoardBuild, PreparedBoardBuildGroup},
+        qemu as qemu_test,
+    },
     starry::{Starry, build},
 };
-
-struct PreparedBoardBuild {
-    cargo: ostool::build::config::Cargo,
-    elf_path: PathBuf,
-}
-
-struct PreparedBoardBuildGroup {
-    cargo: ostool::build::config::Cargo,
-    result: Result<PreparedBoardBuild, String>,
-}
 
 pub(crate) fn collect_board_test_groups(
     _workspace_root: &Path,
@@ -308,11 +301,7 @@ impl Starry {
                 let mut config = super::board_batch::combined_config(&batch)?;
                 let _boot_entropy =
                     crate::starry::boot_entropy::prepare_for_secure_wifi(&mut config)?;
-                let options = RunBoardOptions {
-                    board_type: args.board_type.clone(),
-                    server: args.server.clone(),
-                    port: args.port,
-                };
+                let options = args.endpoint.clone().into_run_options();
                 let board_request = if batch.members.len() == 1 {
                     match &first.assets {
                         Some(assets) => BoardRunRequest::new(config, options)

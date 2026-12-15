@@ -209,6 +209,20 @@ jobs:
           test -f "${xtask_path}"
           chmod +x "${xtask_path}"
           test -x "${xtask_path}"
+          real_cargo="$(command -v cargo)"
+          shim_dir="${RUNNER_TEMP}/xtask-bin/shim"
+          mkdir -p "${shim_dir}"
+          cat > "${shim_dir}/cargo" <<EOF
+          #!/usr/bin/env bash
+          if [[ "\${1:-}" == "xtask" ]]; then
+            shift
+            exec "${xtask_path}" "\$@"
+          fi
+          exec "${real_cargo}" "\$@"
+          EOF
+          chmod +x "${shim_dir}/cargo"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
+          echo "XTASK_BIN=${xtask_path}" >> "${GITHUB_ENV}"
 
       - name: Set up Node
         if: matrix.node_version != '' && matrix.container_image == ''
@@ -259,12 +273,6 @@ jobs:
           fi
 
           command_text="${REUSABLE_COMMAND}"
-          if [ "${USE_XTASK_BIN}" = "true" ] && [[ "${command_text}" != *$'\n'* ]]; then
-            if [[ "${command_text}" == "cargo xtask" || "${command_text}" == cargo\ xtask\ * ]]; then
-              command_text="target/debug/tg-xtask${command_text#cargo xtask}"
-            fi
-          fi
-
           command_file="${RUNNER_TEMP}/reusable-command.sh"
           printf '%s\n' "${command_text}" > "${command_file}"
           if [ "${PERFORMANCE_REPORT}" = "true" ]; then

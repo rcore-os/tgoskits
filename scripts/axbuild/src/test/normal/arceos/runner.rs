@@ -4,7 +4,7 @@ use anyhow::{Context, bail};
 
 use super::{
     ARCEOS_TEST_SUITE_OS,
-    args::{ArgsTestQemu, reject_missing_qemu_target, reject_removed_rust_package_filter},
+    args::{ArgsTestQemu, reject_missing_qemu_target},
     c_suite::test_c_qemu,
     directory::test_generic_qemu,
     discovery::selected_qemu_test_groups,
@@ -18,8 +18,6 @@ use super::{
 use crate::{arceos::ArceOS, execution::qemu as qemu_test};
 
 pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow::Result<()> {
-    reject_removed_rust_package_filter(&args)?;
-
     if args.list && args.arch.is_none() && args.target.is_none() && args.test_group.is_none() {
         let groups = all_qemu_case_groups(arceos, args.test_case.as_deref())?;
         if groups.is_empty() {
@@ -39,7 +37,7 @@ pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow
 
     if args.list && args.arch.is_none() && args.target.is_none() {
         let groups = selected_qemu_test_groups(arceos.app.workspace_root(), &args)?;
-        let allow_rust_case_miss = args.test_group.is_none() && !args.only_rust;
+        let allow_rust_case_miss = args.test_group.is_none();
         let mut trees = Vec::new();
         for group in groups {
             match group {
@@ -96,7 +94,7 @@ pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow
             _ => bail!("--plan requires one test group"),
         };
     }
-    let allow_rust_case_miss = args.test_group.is_none() && !args.only_rust;
+    let allow_rust_case_miss = args.test_group.is_none();
     if args.list {
         let mut trees = Vec::new();
         for group in groups {

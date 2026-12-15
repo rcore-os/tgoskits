@@ -18,5 +18,9 @@ mod support;
 mod test;
 mod tools;
 
-pub(crate) use cli::{ClippyArgs, SyncLintArgs};
-pub use cli::{run, run_from};
+pub(crate) use cli::ClippyArgs;
+pub use cli::{
+    Command,
+    args::{ArgsDefconfig, BoardEndpointArgs, CommonBuildArgs},
+    run, run_command, run_from,
+};

@@ -95,4 +95,5 @@ ax-drm
 starry-signal
 starry-vm
 axbuild
+tg-xtask
 arceos-test-build

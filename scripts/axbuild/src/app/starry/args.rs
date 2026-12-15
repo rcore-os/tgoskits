@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 
 use super::StarryAppKind;
+use crate::BoardEndpointArgs;
 
 #[derive(Args, Debug, Clone)]
 pub struct ArgsApp {
@@ -71,14 +72,8 @@ pub struct ArgsAppBoard {
     #[arg(long = "board-config")]
     pub board_config: Option<PathBuf>,
 
-    #[arg(short = 'b', long)]
-    pub board_type: Option<String>,
-
-    #[arg(long)]
-    pub server: Option<String>,
-
-    #[arg(long)]
-    pub port: Option<u16>,
+    #[command(flatten)]
+    pub endpoint: BoardEndpointArgs,
 
     #[arg(long)]
     pub debug: bool,

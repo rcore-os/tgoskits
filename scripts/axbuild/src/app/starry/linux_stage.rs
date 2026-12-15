@@ -35,16 +35,22 @@ pub(crate) async fn stage_in_default_linux(
         .collect::<anyhow::Result<Vec<_>>>()?;
     let global_config = ostool::board::load_board_global_config_with_notice()?;
     let server = args
+        .endpoint
         .server
         .as_deref()
         .or(board_config.server.as_deref())
         .unwrap_or(&global_config.board.server);
-    let port = args.port.or(board_config.port).or(global_config.board.port);
+    let port = args
+        .endpoint
+        .port
+        .or(board_config.port)
+        .or(global_config.board.port);
     let auth_mode = board_config
         .auth_mode
         .unwrap_or(global_config.board.auth_mode);
     let endpoint = ostool::board::global_config::BoardEndpoint::new(server, port, auth_mode)?;
     let board_type = args
+        .endpoint
         .board_type
         .as_deref()
         .unwrap_or(&board_config.board_type);

@@ -3,7 +3,7 @@ use std::{fmt, path::PathBuf};
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::{app, kmod, quick_start, rootfs, test};
-use crate::context::StarryCliArgs;
+use crate::{ArgsDefconfig, BoardEndpointArgs, CommonBuildArgs, context::StarryCliArgs};
 
 /// StarryOS subcommands
 #[derive(Subcommand)]
@@ -37,21 +37,8 @@ pub enum Command {
 
 #[derive(Args, Clone)]
 pub struct ArgsBuild {
-    /// Built-in Rust compilation recipe; may be combined with a sparse TOML.
-    #[arg(long, value_name = "NAME")]
-    pub preset: Option<String>,
-    #[arg(short, long)]
-    pub config: Option<PathBuf>,
-    #[arg(long)]
-    pub arch: Option<String>,
-    #[arg(short, long)]
-    pub target: Option<String>,
-
-    #[arg(long, value_name = "CPUS")]
-    pub smp: Option<usize>,
-
-    #[arg(long)]
-    pub debug: bool,
+    #[command(flatten)]
+    pub common: CommonBuildArgs,
 }
 
 #[derive(Args)]
@@ -284,19 +271,8 @@ pub struct ArgsBoard {
     #[arg(long = "board-config")]
     pub board_config: Option<PathBuf>,
 
-    #[arg(short = 'b', long)]
-    pub board_type: Option<String>,
-
-    #[arg(long)]
-    pub server: Option<String>,
-
-    #[arg(long)]
-    pub port: Option<u16>,
-}
-
-#[derive(Args)]
-pub struct ArgsDefconfig {
-    pub board: String,
+    #[command(flatten)]
+    pub endpoint: BoardEndpointArgs,
 }
 
 #[derive(Args)]
@@ -316,12 +292,12 @@ pub enum ConfigCommand {
 impl From<&ArgsBuild> for StarryCliArgs {
     fn from(args: &ArgsBuild) -> Self {
         Self {
-            preset: args.preset.clone(),
-            config: args.config.clone(),
-            arch: args.arch.clone(),
-            target: args.target.clone(),
-            smp: args.smp,
-            debug: args.debug,
+            preset: args.common.preset.clone(),
+            config: args.common.config.clone(),
+            arch: args.common.arch.clone(),
+            target: args.common.target.clone(),
+            smp: args.common.smp,
+            debug: args.common.debug,
         }
     }
 }

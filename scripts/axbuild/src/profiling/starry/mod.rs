@@ -58,12 +58,12 @@ pub(crate) async fn run(starry: &mut Starry, args: ArgsPerf) -> anyhow::Result<(
         None => crate::build::load_config_input(starry.app.workspace_root(), None, None)?,
     };
     let build_args = ArgsBuild {
-        preset: None,
-        config: None,
-        arch: Some(arch.clone()),
-        target: None,
-        smp: args.smp,
-        debug: args.debug,
+        common: crate::CommonBuildArgs {
+            arch: Some(arch.clone()),
+            smp: args.smp,
+            debug: args.debug,
+            ..Default::default()
+        },
     };
     let request = starry.prepare_request_from_input(
         StarryCliArgs::from(&build_args),

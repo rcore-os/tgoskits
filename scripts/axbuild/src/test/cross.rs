@@ -1,7 +1,8 @@
-use std::{ffi::OsString, path::Path, process::Command};
+use std::{ffi::OsString, io::Write, path::Path, process::Command};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::Args;
+use regex::Regex;
 
 use crate::{
     context::cross_compile_spec_for_arch_checked,
@@ -14,7 +15,7 @@ use crate::{
 const STATIC_RUSTFLAGS: &str = "-C target-feature=+crt-static";
 
 #[derive(Args, Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CrossTestArgs {
+pub struct CrossTestArgs {
     /// Target architecture used to select the Rust musl target and qemu-user runner
     #[arg(long)]
     pub(crate) arch: String,
@@ -34,6 +35,10 @@ pub(crate) struct CrossTestArgs {
     /// Test only the package library
     #[arg(long)]
     pub(crate) lib: bool,
+
+    /// Fail when the test filter runs zero passing tests
+    #[arg(long)]
+    pub(crate) require_tests: bool,
 
     /// Optional cargo test name filter
     pub(crate) name_filter: Option<String>,
@@ -96,11 +101,63 @@ pub(crate) fn run(args: CrossTestArgs) -> anyhow::Result<()> {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_os_str())),
     );
-    command.exec().with_context(|| {
+    if !args.require_tests {
+        return command.exec().with_context(|| {
+            format!(
+                "failed to run workspace crate tests for `{}` through {}",
+                args.arch,
+                qemu_runner.display()
+            )
+        });
+    }
+
+    let output = command.output().with_context(|| {
         format!(
             "failed to run workspace crate tests for `{}` through {}",
             args.arch,
             qemu_runner.display()
         )
-    })
+    })?;
+    std::io::stdout().write_all(&output.stdout)?;
+    std::io::stderr().write_all(&output.stderr)?;
+    if !output.status.success() {
+        bail!(
+            "workspace crate tests for `{}` failed through {} with status {}",
+            args.arch,
+            qemu_runner.display(),
+            output.status
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !has_passing_test_summary(&stdout) && !has_passing_test_summary(&stderr) {
+        bail!("cross-test filter matched no passing test");
+    }
+    Ok(())
+}
+
+fn has_passing_test_summary(output: &str) -> bool {
+    Regex::new(r"test result: ok\. [1-9][0-9]* passed;")
+        .expect("static regex must compile")
+        .is_match(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_passing_test_summary;
+
+    #[test]
+    fn passing_test_summary_requires_at_least_one_passed_test() {
+        assert!(has_passing_test_summary(
+            "running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 \
+             filtered out\n"
+        ));
+        assert!(!has_passing_test_summary(
+            "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 \
+             filtered out\n"
+        ));
+        assert!(!has_passing_test_summary(
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored\n"
+        ));
+    }
 }

@@ -128,9 +128,9 @@ impl Starry {
         perf::run(self, args).await
     }
 
-    fn defconfig(&mut self, args: ArgsDefconfig) -> anyhow::Result<()> {
-        let path = config::write_defconfig(self.app.workspace_root(), &args.board)?;
-        println!("Generated {} for board {}", path.display(), args.board);
+    fn defconfig(&mut self, args: crate::ArgsDefconfig) -> anyhow::Result<()> {
+        let path = config::write_defconfig(self.app.workspace_root(), &args.preset)?;
+        println!("Generated {} for preset {}", path.display(), args.preset);
         Ok(())
     }
 
@@ -182,11 +182,7 @@ impl Starry {
             board_config,
             board_config_path,
             None,
-            RunBoardOptions {
-                board_type: args.board_type,
-                server: args.server,
-                port: args.port,
-            },
+            args.endpoint.into_run_options(),
         )
         .await
     }

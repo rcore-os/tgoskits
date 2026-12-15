@@ -117,7 +117,7 @@ pub(super) fn score_review(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::agent_review_bench::cases::{ExpectedFinding, Severity};
+    use crate::agent_review_bench::cases::{ExpectedFinding, Severity};
 
     #[test]
     fn rejects_unknown_missing_duplicate_and_invalid_matches() {

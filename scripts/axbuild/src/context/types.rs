@@ -72,16 +72,35 @@ pub struct AxvisorCliArgs {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArceosQemuSnapshot {
+pub struct QemuSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qemu_config: Option<PathBuf>,
 }
 
+impl QemuSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.qemu_config.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArceosUbootSnapshot {
+pub struct UbootSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uboot_config: Option<PathBuf>,
 }
+
+impl UbootSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.uboot_config.is_none()
+    }
+}
+
+pub type ArceosQemuSnapshot = QemuSnapshot;
+pub type ArceosUbootSnapshot = UbootSnapshot;
+pub type AxvisorQemuSnapshot = QemuSnapshot;
+pub type AxvisorUbootSnapshot = UbootSnapshot;
+pub type StarryQemuSnapshot = QemuSnapshot;
+pub type StarryUbootSnapshot = UbootSnapshot;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArceosCommandSnapshot {
@@ -97,10 +116,10 @@ pub struct ArceosCommandSnapshot {
     pub smp: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "ArceosQemuSnapshot::is_empty")]
-    pub qemu: ArceosQemuSnapshot,
-    #[serde(default, skip_serializing_if = "ArceosUbootSnapshot::is_empty")]
-    pub uboot: ArceosUbootSnapshot,
+    #[serde(default, skip_serializing_if = "QemuSnapshot::is_empty")]
+    pub qemu: QemuSnapshot,
+    #[serde(default, skip_serializing_if = "UbootSnapshot::is_empty")]
+    pub uboot: UbootSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,18 +139,6 @@ pub struct ResolvedBuildRequest {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AxvisorQemuSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qemu_config: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AxvisorUbootSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uboot_config: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AxvisorCommandSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
@@ -145,10 +152,10 @@ pub struct AxvisorCommandSnapshot {
     pub config: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vmconfigs: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "AxvisorQemuSnapshot::is_empty")]
-    pub qemu: AxvisorQemuSnapshot,
-    #[serde(default, skip_serializing_if = "AxvisorUbootSnapshot::is_empty")]
-    pub uboot: AxvisorUbootSnapshot,
+    #[serde(default, skip_serializing_if = "QemuSnapshot::is_empty")]
+    pub qemu: QemuSnapshot,
+    #[serde(default, skip_serializing_if = "UbootSnapshot::is_empty")]
+    pub uboot: UbootSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,18 +178,6 @@ pub struct ResolvedAxvisorRequest {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StarryQemuSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qemu_config: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StarryUbootSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uboot_config: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StarryCommandSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
@@ -194,10 +189,10 @@ pub struct StarryCommandSnapshot {
     pub smp: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "StarryQemuSnapshot::is_empty")]
-    pub qemu: StarryQemuSnapshot,
-    #[serde(default, skip_serializing_if = "StarryUbootSnapshot::is_empty")]
-    pub uboot: StarryUbootSnapshot,
+    #[serde(default, skip_serializing_if = "QemuSnapshot::is_empty")]
+    pub qemu: QemuSnapshot,
+    #[serde(default, skip_serializing_if = "UbootSnapshot::is_empty")]
+    pub uboot: UbootSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,42 +288,6 @@ impl ResolvedAxvisorRequest {
 impl ResolvedBuildRequest {
     pub(crate) fn config_path(&self) -> Option<&Path> {
         self.source.path()
-    }
-}
-
-impl ArceosQemuSnapshot {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.qemu_config.is_none()
-    }
-}
-
-impl ArceosUbootSnapshot {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.uboot_config.is_none()
-    }
-}
-
-impl AxvisorQemuSnapshot {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.qemu_config.is_none()
-    }
-}
-
-impl AxvisorUbootSnapshot {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.uboot_config.is_none()
-    }
-}
-
-impl StarryQemuSnapshot {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.qemu_config.is_none()
-    }
-}
-
-impl StarryUbootSnapshot {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.uboot_config.is_none()
     }
 }
 

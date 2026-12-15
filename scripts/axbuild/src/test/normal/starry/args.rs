@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
+use crate::BoardEndpointArgs;
+
 #[derive(Args)]
 pub struct ArgsTest {
     #[command(subcommand)]
@@ -101,14 +103,8 @@ pub struct ArgsTestBoard {
     )]
     pub board: Option<String>,
 
-    #[arg(short = 'b', long = "board-type", value_name = "BOARD_TYPE")]
-    pub board_type: Option<String>,
-
-    #[arg(long)]
-    pub server: Option<String>,
-
-    #[arg(long)]
-    pub port: Option<u16>,
+    #[command(flatten)]
+    pub endpoint: BoardEndpointArgs,
 
     #[arg(short = 'l', long, help = "List discovered Starry board test cases")]
     pub list: bool,
