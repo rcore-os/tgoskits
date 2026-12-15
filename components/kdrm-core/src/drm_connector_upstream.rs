@@ -6,7 +6,7 @@
 //! managed variants, deferred free through `connector_free_work`), registration
 //! state machine, the connector type/status/force/subpixel name tables, the
 //! connector list iterator, and the standard, DVI-I, DP, TV, scaling, VRR,
-//! colorspace, HDR and privacy-screen property sets, plus the connector and
+//! colorspace and HDR property sets, plus the connector and
 //! tile-group ioctls.
 //!
 //! Deviations (see also the notes at each affected function):
@@ -81,23 +81,6 @@ unsafe fn encoder_from_head(link: *mut ListHead) -> *mut DrmEncoder {
 /// `DRM_CONNECTOR_HDMI_VENDOR_LEN` / `_PRODUCT_LEN` (drm_connector.h).
 const DRM_CONNECTOR_HDMI_VENDOR_LEN: usize = 8;
 const DRM_CONNECTOR_HDMI_PRODUCT_LEN: usize = 16;
-
-// Cross-batch callees: mode parsing and EDID/mode helpers (drm_modes.c,
-// drm_edid.c), managed release (drm_managed.c), leases and DRM core, and the
-// peer component interfaces. Boot-option discovery remains host-owned.
-// # Safety
-//
-// External C ABI symbol declarations linked from kernel or runtime modules.
-unsafe extern "C" {
-    fn drm_privacy_screen_get_state(
-        priv_: *mut c_void,
-        sw_state: *mut DrmPrivacyScreenStatus,
-        hw_state: *mut DrmPrivacyScreenStatus,
-    );
-    fn drm_privacy_screen_set_sw_state(priv_: *mut c_void, sw_state: DrmPrivacyScreenStatus)
-    -> i32;
-    fn drm_get_panel_orientation_quirk(width: i32, height: i32) -> DrmPanelOrientation;
-}
 
 /// Logs a DRM KMS debug message (`DRM_DEBUG_KMS()`) through the kapi logger.
 macro_rules! drm_dbg_kms {
@@ -943,7 +926,6 @@ pub unsafe extern "C" fn drm_connector_cleanup(connector: *mut DrmConnector) {
 
         // platform_device_unregister(codec_pdev): HDMI audio codec devices are
         // not created on this target, so the pointer is NULL here.
-        // privacy_screen_put(): the privacy screen is never attached on this target.
         // fwnode_handle_put(): fwnode is NULL on this target.
 
         if !(*connector).tile_group.is_null() {
@@ -2700,223 +2682,6 @@ pub unsafe extern "C" fn drm_connector_set_panel_orientation(
             (*info).panel_orientation as u64,
         );
         0
-    }
-}
-
-// upstream: drm_connector.c drm_connector_set_panel_orientation_with_quirk()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector` must satisfy the requirements of `drm_connector_set_panel_orientation`.
-/// `width` and `height` are plain panel dimensions used to look up a built-in quirk, which
-/// may override `panel_orientation` before it is applied.
-pub unsafe extern "C" fn drm_connector_set_panel_orientation_with_quirk(
-    connector: *mut DrmConnector,
-    mut panel_orientation: DrmPanelOrientation,
-    width: i32,
-    height: i32,
-) -> i32 {
-    // SAFETY: Lookup panel orientation quirk and set panel orientation if found.
-    unsafe {
-        let orientation_quirk = drm_get_panel_orientation_quirk(width, height);
-        if orientation_quirk != DRM_MODE_PANEL_ORIENTATION_UNKNOWN {
-            panel_orientation = orientation_quirk;
-        }
-        drm_connector_set_panel_orientation(connector, panel_orientation)
-    }
-}
-
-// upstream: drm_connector.c drm_connector_set_orientation_from_panel()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector` must satisfy the requirements of `drm_connector_set_panel_orientation`.
-/// `_panel` is ignored and is not dereferenced; the orientation is set to UNKNOWN.
-pub unsafe extern "C" fn drm_connector_set_orientation_from_panel(
-    connector: *mut DrmConnector,
-    _panel: *mut c_void,
-) -> i32 {
-    // Deviation: struct drm_panel is not ported in this batch, so
-    // panel->funcs->get_orientation() cannot be called; the orientation is
-    // reported as UNKNOWN, which is what the C code returns for a NULL panel.
-    // SAFETY: Set panel orientation property to unknown.
-    unsafe { drm_connector_set_panel_orientation(connector, DRM_MODE_PANEL_ORIENTATION_UNKNOWN) }
-}
-
-/// `drm_connector_create_privacy_screen_properties()`: the sw/hw state enums.
-// upstream: drm_connector.c privacy_screen_enum[]
-static PRIVACY_SCREEN_ENUM: [EnumEntry; 4] = [
-    (PRIVACY_SCREEN_DISABLED as i32, b"Disabled\0"),
-    (PRIVACY_SCREEN_ENABLED as i32, b"Enabled\0"),
-    (PRIVACY_SCREEN_DISABLED_LOCKED as i32, b"Disabled-locked\0"),
-    (PRIVACY_SCREEN_ENABLED_LOCKED as i32, b"Enabled-locked\0"),
-];
-
-// upstream: drm_connector.c drm_connector_create_privacy_screen_properties()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector` must be live with `dev` set. The software and hardware state enum properties
-/// are created only if the software slot is NULL; they are stored on the connector and
-/// the caller serialises this with other property setup on the device.
-pub unsafe extern "C" fn drm_connector_create_privacy_screen_properties(
-    connector: *mut DrmConnector,
-) {
-    // SAFETY: `connector` is live and `dev` is its back-pointer; the sw_state property is created only when its slot is null.
-    unsafe {
-        if !(*connector).privacy_screen_sw_state_property.is_null() {
-            return;
-        }
-
-        (*connector).privacy_screen_sw_state_property = drm_property_create_enum(
-            (*connector).dev,
-            DRM_MODE_PROP_ENUM,
-            c"privacy-screen sw-state".as_ptr().cast(),
-            to_prop_enum_list(&PRIVACY_SCREEN_ENUM).as_ptr(),
-            2,
-        );
-        (*connector).privacy_screen_hw_state_property = drm_property_create_enum(
-            (*connector).dev,
-            DRM_MODE_PROP_IMMUTABLE | DRM_MODE_PROP_ENUM,
-            c"privacy-screen hw-state".as_ptr().cast(),
-            to_prop_enum_list(&PRIVACY_SCREEN_ENUM).as_ptr(),
-            PRIVACY_SCREEN_ENUM.len() as i32,
-        );
-    }
-}
-
-// upstream: drm_connector.c drm_connector_attach_privacy_screen_properties()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector` must be live. The privacy-screen properties must have been created by
-/// `drm_connector_create_privacy_screen_properties`; if the software-state slot is NULL the
-/// function returns without attaching anything.
-pub unsafe extern "C" fn drm_connector_attach_privacy_screen_properties(
-    connector: *mut DrmConnector,
-) {
-    // SAFETY: `connector` is live; the sw_state property slot is checked non-null before it is attached to the connector's `base`.
-    unsafe {
-        if (*connector).privacy_screen_sw_state_property.is_null() {
-            return;
-        }
-        drm_object_attach_property(
-            core::ptr::addr_of_mut!((*connector).base),
-            (*connector).privacy_screen_sw_state_property,
-            PRIVACY_SCREEN_DISABLED as u64,
-        );
-        drm_object_attach_property(
-            core::ptr::addr_of_mut!((*connector).base),
-            (*connector).privacy_screen_hw_state_property,
-            PRIVACY_SCREEN_DISABLED as u64,
-        );
-    }
-}
-
-// upstream: drm_connector.c drm_connector_update_privacy_screen_properties()
-/// # Safety
-///
-/// `connector` must point to a live `DrmConnector`.
-unsafe fn drm_connector_update_privacy_screen_properties(
-    connector: *mut DrmConnector,
-    set_sw_state: bool,
-) {
-    // SAFETY: Update privacy screen hardware and software state properties.
-    unsafe {
-        let mut sw_state: DrmPrivacyScreenStatus = 0;
-        let mut hw_state: DrmPrivacyScreenStatus = 0;
-        drm_privacy_screen_get_state((*connector).privacy_screen, &mut sw_state, &mut hw_state);
-
-        if set_sw_state {
-            (*(*connector).state).privacy_screen_sw_state = sw_state;
-        }
-        drm_object_property_set_value(
-            core::ptr::addr_of_mut!((*connector).base),
-            (*connector).privacy_screen_hw_state_property,
-            hw_state as u64,
-        );
-    }
-}
-
-// upstream: drm_connector.c drm_connector_privacy_screen_notifier()
-/// # Safety
-///
-/// `nb` must point to the embedded notifier block of a `DrmConnector`.
-unsafe extern "C" fn drm_connector_privacy_screen_notifier(
-    nb: *mut drm_kapi::gem_memory::NotifierBlock,
-    _action: u64,
-    _data: *mut c_void,
-) -> i32 {
-    // SAFETY: Notifier callback; update privacy screen properties from notifier event.
-    unsafe {
-        // container_of(nb, struct drm_connector, privacy_screen_notifier)
-        let connector = nb
-            .cast::<u8>()
-            .sub(offset_of!(DrmConnector, privacy_screen_notifier))
-            .cast::<DrmConnector>();
-        let dev = (*connector).dev;
-
-        drm_modeset_lock(
-            core::ptr::addr_of_mut!((*dev).mode_config.connection_mutex),
-            core::ptr::null_mut(),
-        );
-        drm_connector_update_privacy_screen_properties(connector, true);
-        drm_modeset_unlock(core::ptr::addr_of_mut!((*dev).mode_config.connection_mutex));
-
-        // drm_sysfs_connector_property_event() is not built on this target.
-
-        NOTIFY_DONE
-    }
-}
-
-/// `NOTIFY_DONE` (include/linux/notifier.h).
-const NOTIFY_DONE: i32 = 0;
-
-// upstream: drm_connector.c drm_connector_attach_privacy_screen_provider()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector` must be live. `priv_` is stored unowned in `connector.privacy_screen`, so the
-/// privacy-screen provider must stay alive until it is detached. The notifier is wired
-/// before the properties are created and updated.
-pub unsafe extern "C" fn drm_connector_attach_privacy_screen_provider(
-    connector: *mut DrmConnector,
-    priv_: *mut c_void,
-) {
-    // SAFETY: `connector` is live; `priv_` is stored as the raw provider pointer, which the privacy-screen provider keeps alive until detach; the notifier is wired before properties are updated.
-    unsafe {
-        (*connector).privacy_screen = priv_;
-        (*connector).privacy_screen_notifier.notifier_call =
-            Some(drm_connector_privacy_screen_notifier);
-
-        drm_connector_create_privacy_screen_properties(connector);
-        drm_connector_update_privacy_screen_properties(connector, true);
-        drm_connector_attach_privacy_screen_properties(connector);
-    }
-}
-
-// upstream: drm_connector.c drm_connector_update_privacy_screen()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector_state` must be a live state whose `connector` back-pointer is valid. If the
-/// connector has no privacy screen the call returns; otherwise the software state is
-/// pushed to `connector.privacy_screen` and the properties are refreshed.
-pub unsafe extern "C" fn drm_connector_update_privacy_screen(
-    connector_state: *const DrmConnectorState,
-) {
-    // SAFETY: `connector_state` is live and its `connector` back-pointer is valid; `privacy_screen` is checked for null before the update runs.
-    unsafe {
-        let connector = (*connector_state).connector;
-
-        if (*connector).privacy_screen.is_null() {
-            return;
-        }
-
-        let ret = drm_privacy_screen_set_sw_state(
-            (*connector).privacy_screen,
-            (*connector_state).privacy_screen_sw_state,
-        );
-        if ret != 0 {
-            drm_err!((*connector).dev, "Error updating privacy-screen sw_state\n");
-            return;
-        }
-
-        drm_connector_update_privacy_screen_properties(connector, false);
     }
 }
 

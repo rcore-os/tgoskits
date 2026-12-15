@@ -29,6 +29,7 @@ use crate::{
     drm_dma_buf_upstream::{
         dma_buf_attach, dma_buf_detach, dma_buf_export, dma_buf_get,
         dma_buf_map_attachment_unlocked, dma_buf_put, dma_buf_unmap_attachment_unlocked,
+        get_dma_buf,
     },
     drm_file_types::DrmFile,
     drm_gem_types::DrmGemObject,
@@ -123,17 +124,6 @@ pub static DRM_GEM_PRIME_DMABUF_OPS: DmaBufOps = DmaBufOps {
     vmap: Some(drm_gem_dmabuf_vmap),
     vunmap: Some(drm_gem_dmabuf_vunmap),
 };
-
-// upstream: include/linux/dma-buf.h get_dma_buf()
-#[inline]
-/// # Safety
-/// If `dmabuf` is non-null, it must be a live `DmaBuf` backed by a file reference that the caller
-/// already holds. Calling this increments the file reference count, which caller must balance.
-pub unsafe fn get_dma_buf(dmabuf: *mut DmaBuf) {
-    // SAFETY: Forwarding `dmabuf` to `crate::drm_dma_buf_upstream::get_dma_buf`. If non-null,
-    // caller holds an existing file reference and this call increments its reference count.
-    unsafe { crate::drm_dma_buf_upstream::get_dma_buf(dmabuf) };
-}
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_export()
 #[unsafe(no_mangle)]

@@ -887,7 +887,7 @@ fn imported_backing(
     // RDIF resources may outlive the GEM attachment, so keep the source
     // DMA-BUF allocation alive for as long as the immutable Direct backing.
     // SAFETY: `dmabuf` is non-null and valid; increments reference count.
-    unsafe { kdrm_core::drm_prime_upstream::get_dma_buf(dmabuf) };
+    unsafe { kdrm_core::drm_dma_buf_upstream::get_dma_buf(dmabuf) };
     Ok(ImportedBacking {
         size,
         segments,
