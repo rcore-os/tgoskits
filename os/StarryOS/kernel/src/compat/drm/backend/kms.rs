@@ -30,7 +30,7 @@ use kdrm_core::{
         drm_atomic_helper_commit_hw_done, drm_atomic_helper_commit_modeset_disables,
         drm_atomic_helper_commit_modeset_enables, drm_atomic_helper_commit_planes,
         drm_atomic_helper_commit_tail, drm_atomic_helper_fake_vblank,
-        drm_atomic_helper_wait_for_vblanks,
+        drm_atomic_helper_wait_for_flip_done,
     },
     drm_atomic_types::DrmAtomicCommit,
     drm_atomic_upstream::{
@@ -1058,7 +1058,10 @@ unsafe fn finish_display_tail(
         drm_atomic_helper_commit_modeset_enables(dev, atomic);
         drm_atomic_helper_fake_vblank(atomic);
         drm_atomic_helper_commit_hw_done(atomic);
-        drm_atomic_helper_wait_for_vblanks(dev, atomic);
+        // The device can finish after the next vblank. Only this commit's
+        // presentation event makes its framebuffer safe to retire and lets
+        // a subsequent nonblocking flip pass the dependency check.
+        drm_atomic_helper_wait_for_flip_done(dev, atomic);
         drm_atomic_helper_cleanup_planes(dev, atomic);
     }
 }
