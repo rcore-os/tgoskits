@@ -273,6 +273,16 @@ impl DisplaySession {
         self.id
     }
 
+    /// DMA binding of this registration, for importing memory into the
+    /// same device that owns the session. No device lock escapes this call.
+    pub fn dma(&self) -> Result<dma_api::DeviceDma, DisplayError> {
+        let runtime = self.owner.control.lock();
+        runtime
+            .ensure_running()
+            .map_err(|_| DisplayError::DeviceLost)?;
+        Ok(runtime.dma.clone())
+    }
+
     /// Requests fail-closed recovery when a client can no longer reconcile
     /// an accepted hardware transaction with its published software state.
     ///

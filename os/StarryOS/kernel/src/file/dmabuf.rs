@@ -355,6 +355,14 @@ unsafe extern "C" fn starry_dmabuf_map(
     let Ok(length) = u32::try_from(owner.alloc.buffer.mapped_len()) else {
         return err_ptr(-drm_kapi::config::EOPNOTSUPP);
     };
+    // SAFETY: The attachment remains live throughout the map callback.
+    let device = unsafe { (*attachment).dev };
+    let physical = owner.alloc.segment.physical_start.as_usize() as u64;
+    let dma_address = match crate::compat::drm::prime_dma_address(device, physical, length as usize)
+    {
+        Ok(address) => address,
+        Err(error) => return err_ptr(error),
+    };
     let Some(total) = size_of::<SgTable>().checked_add(size_of::<Scatterlist>()) else {
         return err_ptr(-drm_kapi::config::ENOMEM);
     };
@@ -371,7 +379,6 @@ unsafe extern "C" fn starry_dmabuf_map(
             .add(size_of::<SgTable>())
             .cast::<Scatterlist>()
     };
-    let dma_address = owner.alloc.segment.physical_start.as_usize() as u64;
     // SAFETY: `table` and `scatterlist` point to properly aligned, non-overlapping allocated memory within `allocation`.
     unsafe {
         table.write(SgTable {

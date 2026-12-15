@@ -15,9 +15,7 @@ use ax_graphics::{
 use drm_kapi::{
     config::{GFP_KERNEL, PAGE_SIZE, err_ptr, is_err},
     memory::{kfree, kmalloc, kzalloc},
-    scatterlist::{
-        sg_alloc_table, sg_dma_address, sg_dma_len, sg_free_table, sg_mark_end, sg_next,
-    },
+    scatterlist::{sg_dma_address, sg_dma_len, sg_next},
     types::SgTable,
 };
 use kdrm_core::{
@@ -956,217 +954,63 @@ unsafe extern "C" fn gem_export(obj: *mut DrmGemObject, flags: i32) -> *mut c_vo
 ///
 /// `obj` must point to a live `DrmGemObject` with an active reference.
 unsafe extern "C" fn gem_get_sg_table(obj: *mut DrmGemObject) -> *mut SgTable {
-    // A Direct domain preserves the physical identity needed to build SG
-    // pages. Translated-domain PRIME export requires a device-specific mapping.
-    if !ax_graphics::capabilities().is_some_and(|caps| caps.dma_domain == DmaDomainId::Direct) {
-        return err_ptr::<SgTable>(NEG_EOPNOTSUPP);
-    }
-    // SAFETY: DRM invokes get_sg_table with a live GEM object reference.
+    // SAFETY: DRM holds the GEM reference throughout this callback.
     let Some(private) = (unsafe { private_from_object(obj) }) else {
-        return err_ptr::<SgTable>(NEG_EINVAL);
+        return err_ptr(NEG_EINVAL);
     };
-    let backing = private.state.lock().backing.clone();
-    let Some(backing) = backing else {
-        return err_ptr::<SgTable>(NEG_EOPNOTSUPP);
+    let Some(mapping) = private.state.lock().mapping.clone() else {
+        return err_ptr(NEG_EOPNOTSUPP);
     };
-    if backing.domain_id() != DmaDomainId::Direct {
-        return err_ptr::<SgTable>(NEG_EOPNOTSUPP);
+    // A direct bus window can have an offset. Only the CPU mapping names
+    // physical frames. Device segments are never page identities.
+    let physical = mapping.physical();
+    let start = physical.start.as_usize();
+    let size = physical.size();
+    if size == 0 || !start.is_multiple_of(PAGE_SIZE) || !size.is_multiple_of(PAGE_SIZE) {
+        return err_ptr(NEG_EINVAL);
     }
-    let source = backing.segments();
-    let mut segments = Vec::new();
-    if segments.try_reserve_exact(source.len()).is_err() {
-        return err_ptr::<SgTable>(NEG_ENOMEM);
-    }
-    segments.extend_from_slice(source);
-    if segments.is_empty() || segments.len() > u32::MAX as usize {
-        return err_ptr::<SgTable>(NEG_EINVAL);
-    }
-    let page_count = match sg_page_count(&segments) {
-        Ok(count) if count > 0 && count <= u32::MAX as usize => count,
-        Ok(_) => return err_ptr::<SgTable>(NEG_EINVAL),
-        Err(error) => return err_ptr::<SgTable>(error),
+    let Ok(count) = u32::try_from(size / PAGE_SIZE) else {
+        return err_ptr(-drm_kapi::config::EOVERFLOW);
     };
-
-    // The Direct RDIF contract makes each segment address a physical address.
-    // Pin actual Page metadata for these frames and retain it on the GEM
-    // object; if the frame is not in the host direct map, fail PRIME export
-    // rather than fabricating an SG page identity from its bus address.
-    let candidate = match pin_sg_pages(&segments, page_count) {
-        Ok(pages) => pages,
-        Err(error) => return err_ptr::<SgTable>(error),
-    };
-    let mut candidate = Some(candidate);
-    let (page_array, retained_page_count) = {
-        let mut state = private.state.lock();
-        if state.export_pages.is_none() {
-            state.export_pages = candidate.take();
+    let cached = private
+        .state
+        .lock()
+        .export_pages
+        .as_ref()
+        .map(|pins| pins.pages.as_ptr());
+    let pages = if let Some(pages) = cached {
+        pages
+    } else {
+        let mut pins = PinnedPages { pages: Vec::new() };
+        if pins.pages.try_reserve_exact(count as usize).is_err() {
+            return err_ptr(NEG_ENOMEM);
         }
-        let Some(pages) = state.export_pages.as_ref() else {
-            return err_ptr::<SgTable>(NEG_ENOMEM);
-        };
-        (pages.pages.as_ptr(), pages.pages.len())
-    };
-    // If another export won the initialization race, discard this duplicate
-    // set of Page references; the installed set remains object-owned.
-    drop(candidate);
-    if retained_page_count != page_count {
-        return err_ptr::<SgTable>(NEG_EOPNOTSUPP);
-    }
-
-    let table = kmalloc(size_of::<SgTable>(), GFP_KERNEL).cast::<SgTable>();
-    if table.is_null() {
-        return err_ptr::<SgTable>(NEG_ENOMEM);
-    }
-    // SAFETY: `table` is a newly allocated block of `size_of::<SgTable>()` bytes.
-    unsafe { ptr::write_bytes(table, 0, 1) };
-    // SAFETY: `table` is non-null and zeroed; allocates scatterlist table with `page_count` entries.
-    let ret = unsafe { sg_alloc_table(table, page_count as u32, GFP_KERNEL) };
-    if ret != 0 {
-        // SAFETY: Free the allocated table storage on allocation failure.
-        unsafe { kfree(table.cast::<c_void>()) };
-        return err_ptr::<SgTable>(ret);
-    }
-    // SAFETY: `table` was successfully allocated by `sg_alloc_table`.
-    let mut sg = unsafe { (*table).sgl };
-    let mut page_index = 0usize;
-    for segment in &segments {
-        let (mut current, end) = match sg_segment_span(segment) {
-            Ok(span) => span,
-            Err(error) => {
-                // SAFETY: Free table entries and container on failure.
-                unsafe {
-                    sg_free_table(table);
-                    kfree(table.cast::<c_void>());
-                }
-                return err_ptr::<SgTable>(error);
-            }
-        };
-        while current < end {
-            if sg.is_null() || page_index >= page_count {
-                // SAFETY: Free table entries and container on failure.
-                unsafe {
-                    sg_free_table(table);
-                    kfree(table.cast::<c_void>());
-                }
-                return err_ptr::<SgTable>(NEG_EINVAL);
-            }
-            let Some((_page_base, offset, length)) = sg_page_chunk(current, end) else {
-                // SAFETY: Free table entries and container on failure.
-                unsafe {
-                    sg_free_table(table);
-                    kfree(table.cast::<c_void>());
-                }
-                return err_ptr::<SgTable>(NEG_EINVAL);
-            };
-            let (Ok(offset), Ok(length)) = (u32::try_from(offset), u32::try_from(length)) else {
-                // SAFETY: Free table entries and container on failure.
-                unsafe {
-                    sg_free_table(table);
-                    kfree(table.cast::<c_void>());
-                }
-                return err_ptr::<SgTable>(-drm_kapi::config::EOVERFLOW);
-            };
-            // SAFETY: page_array points into immutable ObjectState-owned pins;
-            // the GEM reference provided to get_sg_table keeps them alive.
-            let page = unsafe { *page_array.add(page_index) };
+        for offset in (0..size).step_by(PAGE_SIZE) {
+            // SAFETY: The retained, page-aligned CPU mapping owns each
+            // complete frame in this physical range until GEM release.
+            let page = unsafe { drm_kapi::shmem::pin_physical_frame(start + offset) };
             if page.is_null() {
-                // SAFETY: Free table entries and container on failure.
-                unsafe {
-                    sg_free_table(table);
-                    kfree(table.cast::<c_void>());
-                }
-                return err_ptr::<SgTable>(NEG_EINVAL);
-            }
-            // SAFETY: `sg` is a valid pointer within `table`'s scatterlist.
-            unsafe {
-                (*sg).page_link = page as usize;
-                (*sg).offset = offset;
-                (*sg).length = length;
-                (*sg).dma_address = 0;
-                (*sg).dma_length = 0;
-            }
-            page_index += 1;
-            current += length as usize;
-            if page_index < page_count {
-                // SAFETY: `sg` is valid; moves to next scatterlist node.
-                sg = unsafe { sg_next(sg) };
-            }
-        }
-    }
-    if page_index != page_count || sg.is_null() {
-        // SAFETY: Free table entries and container on failure.
-        unsafe {
-            sg_free_table(table);
-            kfree(table.cast::<c_void>());
-        }
-        return err_ptr::<SgTable>(NEG_EINVAL);
-    }
-    // SAFETY: `sg` points to the final valid entry in the scatterlist.
-    unsafe { sg_mark_end(sg) };
-    table
-}
-
-fn sg_segment_span(segment: &DmaSegment) -> Result<(usize, usize), i32> {
-    let start = usize::try_from(segment.addr.as_u64()).map_err(|_| -drm_kapi::config::EOVERFLOW)?;
-    let end = start
-        .checked_add(segment.len.get())
-        .ok_or(-drm_kapi::config::EOVERFLOW)?;
-    Ok((start, end))
-}
-
-fn sg_page_chunk(current: usize, end: usize) -> Option<(usize, usize, usize)> {
-    if current >= end {
-        return None;
-    }
-    let page_base = current & !(PAGE_SIZE - 1);
-    let offset = current - page_base;
-    let length = (end - current).min(PAGE_SIZE - offset);
-    Some((page_base, offset, length))
-}
-
-fn sg_page_count(segments: &[DmaSegment]) -> Result<usize, i32> {
-    let mut count = 0usize;
-    for segment in segments {
-        let (start, end) = sg_segment_span(segment)?;
-        let last = end - 1;
-        let pages = (last / PAGE_SIZE)
-            .checked_sub(start / PAGE_SIZE)
-            .and_then(|pages| pages.checked_add(1))
-            .ok_or(-drm_kapi::config::EOVERFLOW)?;
-        count = count
-            .checked_add(pages)
-            .ok_or(-drm_kapi::config::EOVERFLOW)?;
-    }
-    Ok(count)
-}
-
-fn pin_sg_pages(segments: &[DmaSegment], page_count: usize) -> Result<PinnedPages, i32> {
-    let mut pins = PinnedPages { pages: Vec::new() };
-    pins.pages
-        .try_reserve_exact(page_count)
-        .map_err(|_| NEG_ENOMEM)?;
-    for segment in segments {
-        let (mut current, end) = sg_segment_span(segment)?;
-        while current < end {
-            let Some((page_base, _offset, length)) = sg_page_chunk(current, end) else {
-                return Err(NEG_EINVAL);
-            };
-            // SAFETY: The caller established Direct DMA identity, while the
-            // live GEM backing owns this RAM range for the returned pin's life.
-            let page = unsafe { drm_kapi::shmem::pin_physical_frame(page_base) };
-            if page.is_null() {
-                return Err(NEG_EOPNOTSUPP);
+                return err_ptr(NEG_EOPNOTSUPP);
             }
             pins.pages.push(page);
-            current = current
-                .checked_add(length)
-                .ok_or(-drm_kapi::config::EOVERFLOW)?;
         }
+        let mut state = private.state.lock();
+        if let Some(cached) = state.export_pages.as_ref() {
+            // The guard drops before the losing set of page references.
+            cached.pages.as_ptr()
+        } else {
+            state.export_pages.insert(pins).pages.as_ptr()
+        }
+    };
+    // SAFETY: The exporter retains the immutable page array and the GEM
+    // backing through the final attachment. The helper only reads the array.
+    unsafe {
+        kdrm_core::drm_prime_upstream::drm_prime_pages_to_sg(
+            (*obj).dev,
+            pages.cast_mut().cast(),
+            count,
+        )
     }
-    if pins.pages.len() != page_count {
-        return Err(NEG_EINVAL);
-    }
-    Ok(pins)
 }
 
 /// # Safety
@@ -1347,28 +1191,6 @@ pub(crate) fn cpu_mapping(obj: *mut DrmGemObject) -> Option<CpuMapping> {
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sg_page_ranges_split_at_physical_page_boundaries() {
-        let start = PAGE_SIZE - 16;
-        let end = start + PAGE_SIZE + 32;
-        assert_eq!(sg_page_chunk(start, end), Some((0, PAGE_SIZE - 16, 16)));
-        assert_eq!(
-            sg_page_chunk(start + 16, end),
-            Some((PAGE_SIZE, 0, PAGE_SIZE))
-        );
-        assert_eq!(
-            sg_page_chunk(start + 16 + PAGE_SIZE, end),
-            Some((PAGE_SIZE * 2, 0, 16))
-        );
-        assert_eq!(sg_page_chunk(end, end), None);
-
-        let segment = DmaSegment::new(
-            DmaAddr::from(start as u64),
-            NonZeroUsize::new(end - start).unwrap(),
-        );
-        assert_eq!(sg_page_count(&[segment]), Ok(3));
-    }
 
     #[test]
     fn host3d_framebuffer_uses_resource_geometry_not_shadow_gem_size() {

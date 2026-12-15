@@ -56,27 +56,37 @@ struct DirectMapping {
     attrs: u64,
 }
 
-// VirtIO GPU DMA uses the RDIF-registered device's direct guest-physical
-// domain. Retain admitted spans so an unmap must match a previously mapped
-// address, length, direction, and attributes exactly.
-static DIRECT_MAPPINGS: spin::Mutex<Vec<DirectMapping>> = spin::Mutex::new(Vec::new());
-static DMA_DEVICE_TOKEN: u8 = 0;
+// The core passes this registration's stable address back as an opaque
+// device key. Do not dereference a pointer provided by the importer.
+struct PrimeDevice {
+    dma: dma_api::DeviceDma,
+    mappings: spin::Mutex<Vec<DirectMapping>>,
+}
+
 static DMA_OPS: DmaOps = DmaOps {
     map: map_direct_dma,
     unmap: unmap_direct_dma,
     iommu_mapped: direct_dma_iommu_mapped,
 };
 
-fn dma_device_token() -> *mut c_void {
-    ptr::addr_of!(DMA_DEVICE_TOKEN).cast_mut().cast()
+fn prime_device(dev: *mut c_void) -> Result<&'static PrimeDevice, i32> {
+    let owner = DEVICE.get().ok_or(-drm_kapi::config::ENODEV)?;
+    let prime = &owner.private.prime;
+    if !ptr::eq(dev.cast_const(), ptr::from_ref(prime).cast()) {
+        return Err(-drm_kapi::config::ENODEV);
+    }
+    Ok(prime)
 }
 
-fn direct_device_registered(dev: *mut c_void) -> bool {
-    !dev.is_null()
-        && dev == dma_device_token()
-        && ax_graphics::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
-        && ax_graphics::capabilities()
-            .is_some_and(|caps| caps.dma_domain == ax_graphics::render::DmaDomainId::Direct)
+/// Translate an exporter-owned physical range through the importing GPU.
+pub(crate) fn prime_dma_address(dev: *mut c_void, physical: u64, size: usize) -> Result<u64, i32> {
+    let prime = prime_device(dev)?;
+    let size = core::num::NonZeroU64::new(size as u64).ok_or(-drm_kapi::config::EINVAL)?;
+    prime
+        .dma
+        .translate_direct_range(dma_api::DmaPhysAddr::new(physical), size)
+        .map(|address| address.as_u64())
+        .map_err(|_| -drm_kapi::config::EOPNOTSUPP)
 }
 
 fn map_direct_dma(
@@ -86,12 +96,6 @@ fn map_direct_dma(
     direction: u32,
     attrs: u64,
 ) -> Result<u64, i32> {
-    if dev != dma_device_token() {
-        return Err(-drm_kapi::config::ENODEV);
-    }
-    if !direct_device_registered(dev) {
-        return Err(-drm_kapi::config::EOPNOTSUPP);
-    }
     if size == 0
         || size > u32::MAX as usize
         || !matches!(
@@ -102,17 +106,18 @@ fn map_direct_dma(
     {
         return Err(-drm_kapi::config::EINVAL);
     }
-    let mut mappings = DIRECT_MAPPINGS.lock();
+    let address = prime_dma_address(dev, physical, size)?;
+    let mut mappings = prime_device(dev)?.mappings.lock();
     mappings
         .try_reserve(1)
         .map_err(|_| -drm_kapi::config::ENOMEM)?;
     mappings.push(DirectMapping {
-        address: physical,
+        address,
         size,
         direction,
         attrs,
     });
-    Ok(physical)
+    Ok(address)
 }
 
 fn unmap_direct_dma(
@@ -122,19 +127,13 @@ fn unmap_direct_dma(
     direction: u32,
     attrs: u64,
 ) -> Result<(), i32> {
-    if dev != dma_device_token() {
-        return Err(-drm_kapi::config::ENODEV);
-    }
-    if !direct_device_registered(dev) {
-        return Err(-drm_kapi::config::EOPNOTSUPP);
-    }
     let mapping = DirectMapping {
         address: dma_address,
         size,
         direction,
         attrs,
     };
-    let mut mappings = DIRECT_MAPPINGS.lock();
+    let mut mappings = prime_device(dev)?.mappings.lock();
     let Some(index) = mappings.iter().position(|candidate| *candidate == mapping) else {
         return Err(-drm_kapi::config::EINVAL);
     };
@@ -143,16 +142,13 @@ fn unmap_direct_dma(
 }
 
 fn direct_dma_iommu_mapped(dev: *mut c_void) -> bool {
-    !dev.is_null()
-        && dev == dma_device_token()
-        && ax_graphics::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
-        && ax_graphics::capabilities()
-            .is_some_and(|caps| caps.dma_domain != ax_graphics::render::DmaDomainId::Direct)
+    prime_device(dev).is_ok_and(|device| device.dma.info().domain() != dma_api::DmaDomainId::Direct)
 }
 
 /// The DRM-side KMS objects are initialized before registration and remain at
 /// stable addresses until the final DRM device reference is released.
 pub(crate) struct DriverPrivate {
+    prime: PrimeDevice,
     pub(crate) output: OutputId,
     pub(crate) connected: AtomicBool,
     /// Native display session of the same registration, opened once at
@@ -288,7 +284,7 @@ static PIPE_FUNCS: DrmSimpleDisplayPipeFuncs = DrmSimpleDisplayPipeFuncs {
 /// Starry file and mapping objects.
 pub struct DeviceOwner {
     drm: *mut DrmDevice,
-    _private: Arc<DriverPrivate>,
+    private: Arc<DriverPrivate>,
 }
 
 // SAFETY: The core device is internally synchronized by kdrm-core; the private
@@ -368,6 +364,9 @@ pub(crate) fn init() -> Result<(), i32> {
     let Some(session) = kms::open_session() else {
         return Ok(());
     };
+    if Some(session.device_id()) != ax_graphics::default_render_id() {
+        return Err(-drm_kapi::config::ENODEV);
+    }
     let Some(output) = first_connected_output(&session) else {
         return Ok(());
     };
@@ -375,6 +374,10 @@ pub(crate) fn init() -> Result<(), i32> {
     // never infers a DMA device from a null parent pointer.
     install_dma_ops(&DMA_OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
     let private = Arc::new(DriverPrivate {
+        prime: PrimeDevice {
+            dma: session.dma().map_err(|_| -drm_kapi::config::ENODEV)?,
+            mappings: spin::Mutex::new(Vec::new()),
+        },
         output,
         connected: AtomicBool::new(true),
         cursor: kms::CursorPlane::discover(&session, output),
@@ -390,8 +393,10 @@ pub(crate) fn init() -> Result<(), i32> {
         connector: UnsafeCell::new(unsafe { core::mem::zeroed() }),
     });
 
-    // SAFETY: `DRM_DRIVER.0` is a valid static driver table, and `dma_device_token()` provides a stable non-null device token.
-    let drm = unsafe { drm_dev_alloc(&DRM_DRIVER.0, dma_device_token()) };
+    let parent = ptr::from_ref(&private.prime).cast_mut().cast();
+    // SAFETY: The static driver and the Arc-owned parent live through
+    // drm_dev_put, including the failure paths before registration.
+    let drm = unsafe { drm_dev_alloc(&DRM_DRIVER.0, parent) };
     if drm.is_null() {
         return Err(-drm_kapi::config::ENOMEM);
     }
@@ -438,10 +443,7 @@ pub(crate) fn init() -> Result<(), i32> {
     // SAFETY: `drm` is registered and `init_drm_device` initialized the connector.
     unsafe { probe_initial_modes(drm, private.connector.get()) };
 
-    DEVICE.init_once(Arc::new(DeviceOwner {
-        drm,
-        _private: private,
-    }));
+    DEVICE.init_once(Arc::new(DeviceOwner { drm, private }));
     Ok(())
 }
 
