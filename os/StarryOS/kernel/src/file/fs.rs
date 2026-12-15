@@ -34,10 +34,6 @@ use crate::{
 // FusionIO/directFS atomic-write toggle used by MySQL.
 const DFS_IOCTL_ATOMIC_WRITE_SET: u32 = 0x4004_9502;
 
-pub fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&FsContext) -> StarryResult<R>) -> StarryResult<R> {
-    f(&fs_snapshot(dirfd)?)
-}
-
 /// Takes the context before invoking inode operations.
 pub(crate) fn current_fs_snapshot() -> FsContext {
     let fs = ax_fs_ng::vfs::current_fs_context().lock().clone();
@@ -50,7 +46,7 @@ pub(crate) fn fs_snapshot(dirfd: c_int) -> StarryResult<FsContext> {
         Ok(fs)
     } else {
         let directory = Directory::from_fd(dirfd)?;
-        Ok(fs.with_dirfd(directory.inner().clone())?)
+        Ok(fs.with_current_dir(directory.inner().clone())?)
     }
 }
 
@@ -105,15 +101,13 @@ pub fn resolve_fd(fd: c_int) -> StarryResult<ResolveAtResult> {
 }
 
 /// Resolves the same dirfd/empty-path contract with directory search admission.
-pub fn resolve_at_checked(
+pub(crate) fn resolve_at(
     dirfd: c_int,
     path: Option<&str>,
     flags: u32,
-    check_search: impl Fn(&Location) -> VfsResult<()>,
+    cred: &crate::task::Cred,
 ) -> StarryResult<ResolveAtResult> {
-    let check = |_: &FsContext, directory: &Location| check_search(directory);
-    resolve_at_with_search(dirfd, path, flags, Some(&check), AtTarget::Location)
-        .map(|(result, ..)| result)
+    resolve_at_with_search(dirfd, path, flags, cred, AtTarget::Location)
 }
 
 /// Resolves a metadata target without reopening it, including terminal objects.
@@ -121,11 +115,9 @@ pub(crate) fn resolve_at_metadata(
     dirfd: c_int,
     path: Option<&str>,
     flags: u32,
-    check_search: impl Fn(&Location) -> VfsResult<()>,
+    cred: &crate::task::Cred,
 ) -> StarryResult<ResolveAtResult> {
-    let check = |_: &FsContext, directory: &Location| check_search(directory);
-    resolve_at_with_search(dirfd, path, flags, Some(&check), AtTarget::Metadata)
-        .map(|(result, ..)| result)
+    resolve_at_with_search(dirfd, path, flags, cred, AtTarget::Metadata)
 }
 
 #[derive(Clone, Copy)]
@@ -134,15 +126,13 @@ enum AtTarget {
     Metadata,
 }
 
-type SearchCheck<'a> = Option<&'a dyn Fn(&FsContext, &Location) -> VfsResult<()>>;
-
 fn resolve_at_with_search(
     dirfd: c_int,
     path: Option<&str>,
     flags: u32,
-    search: SearchCheck<'_>,
+    cred: &crate::task::Cred,
     target: AtTarget,
-) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
+) -> StarryResult<ResolveAtResult> {
     match path {
         Some("") | None => {
             if flags & AT_EMPTY_PATH == 0 {
@@ -150,14 +140,10 @@ fn resolve_at_with_search(
             }
             if dirfd == AT_FDCWD {
                 return with_fs_snapshot(dirfd, |fs| {
-                    Ok((
-                        ResolveAtResult::File(fs.current_dir().clone()),
-                        None,
-                        Vec::new(),
-                    ))
+                    Ok(ResolveAtResult::File(fs.current_dir().clone()))
                 });
             }
-            Ok((resolve_fd(dirfd)?, None, Vec::new()))
+            resolve_fd(dirfd)
         }
         Some(path) => {
             let dirfd = if path.starts_with('/') {
@@ -166,57 +152,42 @@ fn resolve_at_with_search(
                 dirfd
             };
             with_fs_snapshot(dirfd, |fs| {
-                let boundary = fs.permission_boundary().cloned();
+                let check_search = |dir: &Location| {
+                    axfs_ng_vfs::AccessPolicy::check_access(
+                        cred,
+                        dir,
+                        axfs_ng_vfs::NodePermission::OTHER_EXEC,
+                    )
+                };
+                let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
                 if matches!(target, AtTarget::Metadata) {
-                    let (result, searched) = fs.resolve_with_terminal(
-                        path,
-                        ResolveFlags::empty(),
-                        flags & AT_SYMLINK_NOFOLLOW == 0,
-                        &mut StarryLinkResolver,
-                        |directory| search.map_or(Ok(()), |check| check(fs, directory)),
-                    )?;
-                    let result = match result {
-                        ControlFlow::Continue(location) => ResolveAtResult::File(location),
-                        ControlFlow::Break(terminal) => {
-                            ResolveAtResult::Other(terminal.into_file_like())
-                        }
-                    };
-                    return Ok((result, boundary, searched));
+                    return Ok(
+                        match fs.resolve_with_terminal(
+                            path,
+                            ResolveFlags::empty(),
+                            follow,
+                            &mut StarryLinkResolver,
+                            check_search,
+                        )? {
+                            ControlFlow::Continue(location) => ResolveAtResult::File(location),
+                            ControlFlow::Break(terminal) => {
+                                ResolveAtResult::Other(terminal.into_file_like())
+                            }
+                        },
+                    );
                 }
-                if let Some(check) = search {
-                    let (location, searched) = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                        fs.resolve_no_follow_with_search_checked(path, |directory| {
-                            check(fs, directory)
-                        })
-                    } else {
-                        fs.resolve_with_search_checked(path, |directory| check(fs, directory))
-                    }?;
-                    return Ok((ResolveAtResult::File(location), boundary, searched));
-                }
-                let (location, searched) = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                    fs.resolve_no_follow_with_search(path)
+                let location = if follow {
+                    fs.resolve_checked(path, check_search)
                 } else {
-                    fs.resolve_with_search(path)
+                    fs.resolve_no_follow_checked(path, check_search)
                 }?;
-                Ok((ResolveAtResult::File(location), boundary, searched))
+                Ok(ResolveAtResult::File(location))
             })
         }
     }
 }
 
-pub fn resolve_at_with_boundary(
-    dirfd: c_int,
-    path: Option<&str>,
-    flags: u32,
-) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
-    resolve_at_with_search(dirfd, path, flags, None, AtTarget::Location)
-}
-
-pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> StarryResult<ResolveAtResult> {
-    resolve_at_with_boundary(dirfd, path, flags).map(|(result, ..)| result)
-}
-
-pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
+fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
     let ty = metadata.node_type as u8;
     let perm = metadata.mode.bits() as u32;
     let mode = ((ty as u32) << 12) | perm;

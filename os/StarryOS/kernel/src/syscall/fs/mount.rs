@@ -15,9 +15,7 @@ use linux_raw_sys::general::{
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{
-        Directory, File, FileLike, StatfsIdentity, add_file_like, get_file_like, resolve_at_checked,
-    },
+    file::{Directory, File, FileLike, StatfsIdentity, add_file_like, get_file_like, resolve_at},
     mm::{VmPtr, vm_load_string},
     sync::Mutex,
 };
@@ -380,16 +378,9 @@ pub fn sys_open_tree(
         return Err(StarryError::OperationNotPermitted);
     }
     let path = vm_load_string(current, path)?;
-    let mutation = super::PosixCredPolicy(&credentials);
-    let location = resolve_at_checked(dirfd, Some(&path), flags, |directory| {
-        ax_fs_ng::FsContext::check_permission(
-            directory,
-            &mutation,
-            axfs_ng_vfs::NodePermission::OTHER_EXEC,
-        )
-    })?
-    .into_file()
-    .ok_or(StarryError::InvalidInput)?;
+    let location = resolve_at(dirfd, Some(&path), flags, &credentials)?
+        .into_file()
+        .ok_or(StarryError::InvalidInput)?;
     let is_dir = location.is_dir();
     let detached = clone
         .then(|| location.clone_detached_mount(recursive))

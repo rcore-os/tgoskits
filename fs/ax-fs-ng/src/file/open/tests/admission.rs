@@ -225,7 +225,10 @@ fn scoped_create_admits_relative_links_and_recorded_parent_steps() {
         .create("last", CreateSpec::Symlink { target: "absent" }, attr)
         .unwrap();
 
-    let fs = FsContext::new(root).unwrap().with_dirfd(start).unwrap();
+    let fs = FsContext::new(root)
+        .unwrap()
+        .with_current_dir(start)
+        .unwrap();
     let mut options = regular_create();
     options.no_follow = false;
     let open = |options: &OpenOptions, path, flags, policy: &dyn AccessPolicy| {
@@ -293,7 +296,10 @@ fn scoped_create_follows_the_original_terminal_link() {
     start
         .create("dangling", CreateSpec::Symlink { target: "dir/new" }, attr)
         .unwrap();
-    let fs = FsContext::new(root).unwrap().with_dirfd(start).unwrap();
+    let fs = FsContext::new(root)
+        .unwrap()
+        .with_current_dir(start)
+        .unwrap();
     let open = |options: &OpenOptions, path, flags, policy: &dyn AccessPolicy| {
         options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
     };
@@ -376,7 +382,7 @@ fn scoped_create_admits_mount_crossing_and_return() {
         .unwrap();
     let fs = FsContext::new(root.clone())
         .unwrap()
-        .with_dirfd(root.clone())
+        .with_current_dir(root.clone())
         .unwrap();
     let options = regular_create();
 
@@ -417,7 +423,7 @@ fn scoped_create_admits_mount_crossing_and_return() {
             6,
         ),
         (
-            fs.with_dirfd(mounted.clone()).unwrap(),
+            fs.with_current_dir(mounted.clone()).unwrap(),
             "/../dir/pinned",
             ResolveFlags::IN_ROOT | ResolveFlags::NO_XDEV,
             &dir,
@@ -486,7 +492,7 @@ fn scoped_create_admits_mount_crossing_and_return() {
 
 #[cfg(feature = "vfs")]
 #[test]
-fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
+fn covered_snapshot_open_keeps_the_original_start() {
     for mount_root in [false, true] {
         let root = crate::test_memory::isolated_root();
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
@@ -512,7 +518,6 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
         let lower = start.create("file", CreateSpec::Regular, attr).unwrap();
         let fs = FsContext::new(root.clone()).unwrap();
         let cwd = fs.with_current_dir(start.clone()).unwrap();
-        let dirfd = fs.with_dirfd(start.clone()).unwrap();
         let cover = start
             .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
             .unwrap()
@@ -538,7 +543,7 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
         options.create(false);
         let policy = TerminalOpenPolicy::default();
         let ControlFlow::Continue((opened, created)) =
-            open(&options, &dirfd, "file", ResolveFlags::BENEATH, &policy).unwrap();
+            open(&options, &cwd, "file", ResolveFlags::BENEATH, &policy).unwrap();
         let file = opened.into_file().unwrap();
         assert!(!created && file.location().ptr_eq(&lower) && !file.location().ptr_eq(&upper));
         assert_eq!(*policy.searches.lock().unwrap(), 1);
@@ -547,7 +552,7 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
         for (fs, path, parent, name, flags, searches) in [
             (&cwd, "cwd-new", &start, "cwd-new", ResolveFlags::empty(), 2),
             (
-                &dirfd,
+                &cwd,
                 "./inner/fd-new",
                 &inner,
                 "fd-new",
@@ -555,7 +560,7 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
                 3,
             ),
             (
-                &dirfd,
+                &cwd,
                 "mounted/../link/mixed",
                 &inner,
                 "mixed",
@@ -605,7 +610,7 @@ fn scoped_create_preserves_link_segment_directory_requirements() {
     }
     let fs = FsContext::new(root.clone())
         .unwrap()
-        .with_dirfd(root.clone())
+        .with_current_dir(root.clone())
         .unwrap();
     let options = regular_create();
     let open = |path, policy: &TerminalOpenPolicy| {
@@ -654,7 +659,7 @@ fn in_root_create_replays_the_absolute_link_and_root_clamp() {
         .unwrap();
     let fs = FsContext::new(root)
         .unwrap()
-        .with_dirfd(logical_root)
+        .with_current_dir(logical_root)
         .unwrap();
     let options = regular_create();
     let open = |path, flags, policy: &TerminalOpenPolicy| {
@@ -988,7 +993,7 @@ fn relative_start_searches_actual_directories_not_unvisited_ancestors() {
     let branch = start.create("branch", CreateSpec::Directory, attr).unwrap();
     let fs = FsContext::new(root)
         .unwrap()
-        .with_dirfd(start.clone())
+        .with_current_dir(start.clone())
         .unwrap();
     enclosing
         .update_metadata(MetadataUpdate {

@@ -924,7 +924,7 @@ fn scoped_open_publishes_a_missing_merged_name_and_reads_it_back() {
     let root = Mountpoint::new_root(&filesystem).root_location();
     let context = FsContext::new(root.clone())
         .unwrap()
-        .with_dirfd(root.clone())
+        .with_current_dir(root.clone())
         .unwrap();
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).direct(true);
@@ -1020,7 +1020,7 @@ fn borrowed_path_mount_creates_scoped_missing_and_keeps_dynamic_layers() {
         })
         .unwrap();
     let merged = mount_at.mount(&filesystem).unwrap().root_location();
-    let context = context.with_dirfd(merged.clone()).unwrap();
+    let context = context.with_current_dir(merged.clone()).unwrap();
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).direct(true);
     let open = |name: &str| {
@@ -1180,7 +1180,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         })
         .unwrap();
     let merged = at.mount(&filesystem).unwrap().root_location();
-    let context = context.with_dirfd(merged.clone()).unwrap();
+    let context = context.with_current_dir(merged.clone()).unwrap();
     // This independently looked-up lower-only wrapper must observe the same
     // native tree publication, not wait for the creating wrapper to change.
     let held_parent = merged
@@ -1346,16 +1346,15 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
     assert_eq!(&content, b"staged");
 
     // Select once and keep exactly this non-root merged directory for both
-    // dirfd and cwd operations across several native tree publications.
+    // relative operations across several native tree publications.
     let held = merged.lookup_no_follow("held").unwrap();
-    let dirfd = context.with_dirfd(held.clone()).unwrap();
-    let cwd = context.with_current_dir(held.clone()).unwrap();
+    let dirfd = context.with_current_dir(held.clone()).unwrap();
     let pending = held
         .lookup_no_follow("c")
         .unwrap()
         .lookup_no_follow("deep")
         .unwrap();
-    let pending_dirfd = context.with_dirfd(pending.clone()).unwrap();
+    let pending_dirfd = context.with_current_dir(pending.clone()).unwrap();
     let held_open = |context: &FsContext, path: &str, flags| {
         options.open_with_options_and_status(
             context,
@@ -1370,7 +1369,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
     // production writer and checks that stale admission creates no upper.
     lower.create("stale", CreateSpec::Directory, ATTR).unwrap();
     let old = merged.lookup_no_follow("stale").unwrap();
-    let stale = context.with_dirfd(old.clone()).unwrap();
+    let stale = context.with_current_dir(old.clone()).unwrap();
     lower.rename("stale", &lower, "moved-stale").unwrap();
     lower.create("stale", CreateSpec::Directory, ATTR).unwrap();
     assert!(held_open(&stale, "unadmitted", ResolveFlags::BENEATH).is_err());
@@ -1382,7 +1381,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
 
     root.mountpoint().set_readonly(true).unwrap();
     assert!(matches!(
-        held_open(&cwd, "a/deep/new", ResolveFlags::BENEATH),
+        held_open(&dirfd, "a/deep/new", ResolveFlags::BENEATH),
         Err(VfsError::ReadOnlyFilesystem)
     ));
     assert!(matches!(
@@ -1405,7 +1404,7 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
             "c/deep/again",
         ),
         (&dirfd, "../clamped", ResolveFlags::IN_ROOT, "clamped"),
-        (&cwd, "after", ResolveFlags::BENEATH, "after"),
+        (&dirfd, "after", ResolveFlags::BENEATH, "after"),
     ] {
         let ControlFlow::Continue((opened, created)) = held_open(snapshot, path, flags).unwrap();
         assert!(created);
@@ -1431,7 +1430,6 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
     }
     assert!(pending_dirfd.current_dir().ptr_eq(&pending));
     assert!(dirfd.current_dir().ptr_eq(&held));
-    assert!(cwd.current_dir().ptr_eq(&held));
     // A real cover leaves the held backing object selected, rather than
     // replacing it with the covering filesystem's root or a synthetic descent.
     let cover = held.mount(&crate::memory::tmpfs()).unwrap();

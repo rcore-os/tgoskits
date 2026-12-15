@@ -2351,8 +2351,8 @@ mod tests {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root(&fs);
 
-        let shared_entry = make_dir_entry("shared");
-        let peer_entry = make_dir_entry("peer");
+        let shared_entry = make_child_dir_entry(Some(root.root.clone()), "shared");
+        let peer_entry = make_child_dir_entry(Some(root.root.clone()), "peer");
 
         let shared = Mountpoint::new_with_root(
             shared_entry.clone(),
@@ -2393,8 +2393,8 @@ mod tests {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root(&fs);
 
-        let private_entry = make_dir_entry("private");
-        let neighbor_entry = make_dir_entry("neighbor");
+        let private_entry = make_child_dir_entry(Some(root.root.clone()), "private");
+        let neighbor_entry = make_child_dir_entry(Some(root.root.clone()), "neighbor");
 
         let private = Mountpoint::new_with_root(
             private_entry.clone(),
@@ -2436,7 +2436,10 @@ mod tests {
             Arc::new(MockFs(root.domain().clone())),
             Some(Arc::new(LifetimeGuard(drops.clone()))),
         );
-        let target = Location::new(root.clone(), make_dir_entry("guarded"));
+        let target = Location::new(
+            root.clone(),
+            make_child_dir_entry(Some(root.root.clone()), "guarded"),
+        );
         let mountpoint = target.mount(&mounted).unwrap();
         drop(mounted);
 
@@ -2551,13 +2554,13 @@ mod tests {
     fn recursive_propagation_change_reaches_every_descendant() {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root(&fs);
-        let child_entry = make_dir_entry("child");
+        let child_entry = make_child_dir_entry(Some(root.root.clone()), "child");
         let child = Mountpoint::new_with_root(
             child_entry.clone(),
             Some(Location::new(root.clone(), child_entry.clone())),
             root.device() + 1,
         );
-        let grandchild_entry = make_dir_entry("grandchild");
+        let grandchild_entry = make_child_dir_entry(Some(child.root.clone()), "grandchild");
         let grandchild = Mountpoint::new_with_root(
             grandchild_entry.clone(),
             Some(Location::new(child.clone(), grandchild_entry.clone())),
@@ -2596,7 +2599,7 @@ mod tests {
     fn recursive_private_change_removes_descendant_relations_symmetrically() {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root(&fs);
-        let child_entry = make_dir_entry("child");
+        let child_entry = make_child_dir_entry(Some(root.root.clone()), "child");
         let child = Mountpoint::new_with_root(
             child_entry.clone(),
             Some(Location::new(root.clone(), child_entry.clone())),
@@ -2742,7 +2745,7 @@ mod tests {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root(&fs);
         let master = Mountpoint::new_root(&fs);
-        let slave_entry = make_dir_entry("slave");
+        let slave_entry = make_child_dir_entry(Some(root.root.clone()), "slave");
         let slave = Mountpoint::new_with_root(
             slave_entry.clone(),
             Some(Location::new(root.clone(), slave_entry.clone())),
@@ -2875,7 +2878,7 @@ mod tests {
             .lock()
             .insert(peer_slot.key(), peer.clone());
 
-        let child_entry = make_dir_entry("child");
+        let child_entry = make_child_dir_entry(Some(peer.root.clone()), "child");
         let child = Mountpoint::new_with_root(
             make_dir_entry("child-root"),
             Some(Location::new(peer.clone(), child_entry.clone())),
@@ -2940,8 +2943,8 @@ mod tests {
             .lock()
             .insert(peer_entry.key(), peer.clone());
 
-        let source_child_entry = make_dir_entry("source-child");
-        let peer_child_entry = make_dir_entry("peer-child");
+        let source_child_entry = make_child_dir_entry(Some(source.root.clone()), "source-child");
+        let peer_child_entry = make_child_dir_entry(Some(peer.root.clone()), "peer-child");
         let source_child = Mountpoint::new_with_root(
             make_dir_entry("source-child-root"),
             Some(Location::new(source.clone(), source_child_entry.clone())),
@@ -2975,7 +2978,7 @@ mod tests {
     fn stale_unmount_plan_reports_topology_change_without_detaching() {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root(&fs);
-        let source_entry = make_dir_entry("source");
+        let source_entry = make_child_dir_entry(Some(root.root.clone()), "source");
         let source = Mountpoint::new_with_root(
             make_dir_entry("source-root"),
             Some(Location::new(root.clone(), source_entry.clone())),

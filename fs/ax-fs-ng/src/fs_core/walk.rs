@@ -6,7 +6,7 @@ use axfs_ng_vfs::{
     path::{Component, Path, PathDirectoryRequirement as DirectoryRequirement},
 };
 
-use super::{FsContext, SYMLINKS_MAX, context::SearchObserver};
+use super::{FsContext, SYMLINKS_MAX};
 
 bitflags::bitflags! {
     /// Restrictions applied to every component of one path walk.
@@ -167,20 +167,20 @@ pub(super) fn lookup_result(
     }
 }
 
-pub(super) struct PathWalk<'ctx, 'a, 'trace, T = Infallible> {
+pub(super) struct PathWalk<'ctx, 'a, T = Infallible> {
     context: &'ctx FsContext,
     flags: ResolveFlags,
     resolver: &'a mut dyn LinkResolver<T>,
-    pub(super) observer: SearchObserver<'a, 'trace>,
+    check_search: &'a dyn Fn(&Location) -> VfsResult<()>,
     pub(super) followed: usize,
 }
 
-impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
+impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
     pub(super) fn new(
         context: &'ctx FsContext,
         flags: ResolveFlags,
         resolver: &'a mut dyn LinkResolver<T>,
-        observer: SearchObserver<'a, 'trace>,
+        check_search: &'a dyn Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<Self> {
         if flags.contains(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT) {
             return Err(VfsError::InvalidInput);
@@ -189,9 +189,14 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             context,
             flags,
             resolver,
-            observer,
+            check_search,
             followed: 0,
         })
+    }
+
+    pub(super) fn search(&self, directory: &Location) -> VfsResult<()> {
+        directory.check_is_dir()?;
+        (self.check_search)(directory)
     }
 
     pub(super) fn scoped(&self) -> bool {
@@ -343,7 +348,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         location = root.clone();
                     }
                     Component::ParentDir => {
-                        self.observer.search(&location)?;
+                        self.search(&location)?;
                         let domain = location.mountpoint().domain().clone();
                         let read = domain.read_if_epoch(epoch)?;
                         let parent = if FsContext::at_lookup_root(&location, self.root()) {
@@ -362,7 +367,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     Component::Normal(name) => {
                         // Policy and resolver hooks may enter OS business state.
                         // Neither is called while a namespace guard is held.
-                        self.observer.search(&location)?;
+                        self.search(&location)?;
                         let final_component = components.next().is_none();
                         let terminal_component = final_component && segment.tail.terminal;
                         let domain = location.mountpoint().domain().clone();
@@ -440,7 +445,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             match segment.tail.required {
                 DirectoryRequirement::None => {}
                 DirectoryRequirement::Directory => location.check_is_dir()?,
-                DirectoryRequirement::Search => self.observer.search(&location)?,
+                DirectoryRequirement::Search => self.search(&location)?,
             }
             self.check_containment(&location)?;
             match suffixes.pop() {
@@ -523,7 +528,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
     }
 }
 
-impl PathWalk<'_, '_, '_> {
+impl PathWalk<'_, '_> {
     pub(super) fn resolve_link_from_cwd(&mut self, link: Location) -> VfsResult<Location> {
         if link.node_type() != NodeType::Symlink {
             return Ok(link);
@@ -824,7 +829,7 @@ mod tests {
         link(&start, "jump-in", "absent");
         link(&start, "jump-out", "absent");
         link(&start, "jump-mount", "absent");
-        let fs = fs.with_dirfd(start).unwrap();
+        let fs = fs.with_current_dir(start).unwrap();
         let mut magic = Magic(&[
             ("gone", None),
             ("jump-in", Some(inside.clone())),
@@ -944,13 +949,13 @@ mod tests {
         ));
         assert_eq!(terminal.0, 1);
 
-        let (found, _) = fs
+        let found = fs
             .resolve_with_terminal("jump", flags, true, &mut terminal, |_| Ok(()))
             .unwrap();
         assert!(matches!(found, ControlFlow::Break(17)));
         assert_eq!(terminal.0, 2);
 
-        let (found, _) = fs
+        let found = fs
             .resolve_with_terminal("jump", flags, false, &mut terminal, |_| Ok(()))
             .unwrap();
         assert!(matches!(found, ControlFlow::Continue(location) if location.ptr_eq(&link)));

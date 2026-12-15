@@ -143,7 +143,12 @@ pub fn sys_execveat(
     // has no path but wraps a tmpfs-backed `Location` we can still load — this
     // is systemd's `execveat(memfd, "", AT_EMPTY_PATH)` path. Other anonymous
     // fds (sockets, eventfd, …) are not executable.
-    let (loc, disp_path) = match resolve_at(dirfd, Some(path.as_str()), flags)? {
+    let (loc, disp_path) = match resolve_at(
+        dirfd,
+        Some(path.as_str()),
+        flags,
+        &current.as_thread().cred(),
+    )? {
         ResolveAtResult::File(loc) => {
             let disp = loc.absolute_path().map(|p| p.to_string()).unwrap_or(path);
             (loc, disp)

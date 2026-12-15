@@ -15,8 +15,7 @@ use linux_raw_sys::general::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        ResolveAtResult, StatfsIdentity, get_file_like, metadata_to_kstat, resolve_at,
-        resolve_at_metadata, resolve_fd,
+        ResolveAtResult, StatfsIdentity, get_file_like, resolve_at, resolve_at_metadata, resolve_fd,
     },
     mm::{UserPtr, VmMutPtr, VmPtr, vm_load_path_string},
 };
@@ -113,9 +112,7 @@ pub fn sys_fstatat(
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
     let cred = current.as_thread().cred();
-    let loc = resolve_at_metadata(dirfd, path.as_deref(), flags, |directory| {
-        check_dac_search(&cred, directory)
-    })?;
+    let loc = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     write_stat(current, statbuf, loc.stat()?.into())?;
 
     Ok(0)
@@ -177,9 +174,7 @@ pub fn sys_statx(
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
     let cred = current.as_thread().cred();
-    let resolved = resolve_at_metadata(dirfd, path.as_deref(), flags, |directory| {
-        check_dac_search(&cred, directory)
-    })?;
+    let resolved = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     let mut status: statx = resolved.stat()?.into();
     if let ResolveAtResult::File(location) = &resolved {
         status.stx_mask |= linux_raw_sys::general::STATX_MNT_ID;
@@ -232,9 +227,7 @@ pub fn sys_faccessat2(
     } else {
         current_cred.for_real_id_access()
     };
-    let file = resolve_at_metadata(dirfd, path.as_deref(), flags, |directory| {
-        check_dac_search(&cred, directory)
-    })?;
+    let file = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     if mode == 0 {
         return Ok(0);
     }
@@ -268,11 +261,6 @@ pub fn sys_faccessat2(
         return Err(StarryError::ReadOnlyFilesystem);
     }
     Ok(0)
-}
-
-fn check_dac_search(cred: &crate::task::Cred, directory: &Location) -> axfs_ng_vfs::VfsResult<()> {
-    let metadata = metadata_to_kstat(&directory.metadata()?);
-    check_dac_access(cred, &metadata, X_OK).map_err(axfs_ng_vfs::VfsError::from)
 }
 
 fn check_dac_access(
@@ -617,9 +605,14 @@ pub fn sys_name_to_handle_at(
     } else {
         (flags & AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW
     };
-    let loc = resolve_at(dirfd, path.as_deref(), resolve_flags)?
-        .into_file()
-        .ok_or(StarryError::InvalidInput)?;
+    let loc = resolve_at(
+        dirfd,
+        path.as_deref(),
+        resolve_flags,
+        &current.as_thread().cred(),
+    )?
+    .into_file()
+    .ok_or(StarryError::InvalidInput)?;
     let header_ptr = UserPtr::from(handle);
     let mut header = header_ptr.read(current)?;
     let capacity = header.handle_bytes as usize;

@@ -351,7 +351,7 @@ fn scoped_create_follows_the_retained_ordinary_ext4_link() {
     .unwrap();
     let context = FsContext::new(root.clone())
         .unwrap()
-        .with_dirfd(root)
+        .with_current_dir(root)
         .unwrap();
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).direct(true);

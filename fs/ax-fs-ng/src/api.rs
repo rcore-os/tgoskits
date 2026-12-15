@@ -14,7 +14,7 @@ fn context_for_at(base: &FsContext, dir: Option<&DirHandle>, path: &str) -> VfsR
     }
     match dir {
         Some(handle) if !Path::new(path).is_absolute() => {
-            base.with_dirfd(handle.location().clone())
+            base.with_current_dir(handle.location().clone())
         }
         _ => Ok(base.clone()),
     }

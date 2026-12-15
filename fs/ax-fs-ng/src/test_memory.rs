@@ -51,7 +51,12 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
 
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
-    MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
+    MemoryFs::create(
+        &axfs_ng_vfs::VfsDomain::new(),
+        MemoryKind::Ramfs,
+        resident_file,
+    )
+    .0
 }
 
 fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {

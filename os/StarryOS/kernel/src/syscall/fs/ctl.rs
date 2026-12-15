@@ -26,7 +26,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{
         Directory, FileLike, current_fd_table, fd_is_path, fs_snapshot, get_file_like, resolve_at,
-        with_fs,
+        with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
     task::UserTaskRef,
@@ -81,7 +81,7 @@ const _: () = {
 };
 
 fn path_info_at(dirfd: i32, path: &str) -> StarryResult<(String, bool)> {
-    with_fs(dirfd, |fs| {
+    with_fs_snapshot(dirfd, |fs| {
         let loc = fs.resolve_no_follow(path)?;
         let is_dir = loc.metadata()?.node_type == NodeType::Directory;
         Ok((loc.absolute_path()?.to_string(), is_dir))
@@ -265,7 +265,7 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
 pub fn sys_fchdir(dirfd: i32) -> StarryResult<isize> {
     debug!("sys_fchdir <= dirfd: {dirfd}");
 
-    let entry = with_fs(dirfd, |fs| Ok(fs.current_dir().clone()))?;
+    let entry = with_fs_snapshot(dirfd, |fs| Ok(fs.current_dir().clone()))?;
     current_fs_context().lock().set_current_dir(entry)?;
     Ok(0)
 }
@@ -375,7 +375,7 @@ pub fn sys_mkdirat(
     } else {
         dirfd
     };
-    let result = with_fs(resolve_dirfd, |fs| {
+    let result = with_fs_snapshot(resolve_dirfd, |fs| {
         match fs.create_dir(&path, mode, uid, gid, &mutation_cred) {
             Ok(_) => Ok(0),
             // mkdir on an existing path should report EEXIST.
@@ -444,7 +444,7 @@ pub fn sys_mknodat(
     } else {
         dirfd
     };
-    with_fs(resolve_dirfd, |fs| {
+    with_fs_snapshot(resolve_dirfd, |fs| {
         fs.create_node(Path::new(&path), spec, attr, &mutation_cred)?;
         Ok(0)
     })
@@ -609,7 +609,7 @@ pub fn sys_linkat(
         if flags & AT_EMPTY_PATH == 0 || !cred.has_cap_dac_read_search() {
             return Err(StarryError::NotFound);
         }
-        let source = resolve_at(old_dirfd, None, AT_EMPTY_PATH)?
+        let source = resolve_at(old_dirfd, None, AT_EMPTY_PATH, &cred)?
             .into_file()
             .ok_or(StarryError::BadFileDescriptor)?;
         if source.is_dir() {
@@ -737,7 +737,7 @@ pub fn sys_symlinkat(
     } else {
         new_dirfd
     };
-    with_fs(resolve_dirfd, |fs| {
+    with_fs_snapshot(resolve_dirfd, |fs| {
         fs.symlink(target, linkpath, uid, gid, &mutation_cred)?;
         Ok(0)
     })
@@ -842,12 +842,11 @@ pub fn sys_fchownat(
         .nullable()
         .map(|path| vm_load_path_string(current, path))
         .transpose()?;
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
+    let cred = current.as_thread().cred();
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
     let meta = loc.metadata()?;
-
-    let cred = current.as_thread().cred();
 
     // Permission checks following Linux semantics:
     // - Changing the file owner (uid) requires CAP_CHOWN.
@@ -953,12 +952,12 @@ pub fn sys_fchmodat(
         return Err(StarryError::BadFileDescriptor); // (2) and (3)
     }
 
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
+    let cred = current.as_thread().cred();
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
     // Only the file owner or a process with CAP_FOWNER may change mode bits.
-    let cred = current.as_thread().cred();
     if !cred.has_cap_fowner() {
         let meta = loc.metadata()?;
         if cred.fsuid != meta.uid {
@@ -986,7 +985,7 @@ fn update_times(
         .nullable()
         .map(|path| vm_load_string(current, path))
         .transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags)?
+    resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?
         .update_metadata(MetadataUpdate {
@@ -1096,11 +1095,11 @@ pub fn sys_utimensat(
         .nullable()
         .map(|path| vm_load_path_string(current, path))
         .transpose()?;
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
+    let cred = current.as_thread().cred();
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
-    let cred = current.as_thread().cred();
     if !cred.has_cap_fowner() {
         let meta = loc.metadata()?;
         if cred.fsuid != meta.uid {
