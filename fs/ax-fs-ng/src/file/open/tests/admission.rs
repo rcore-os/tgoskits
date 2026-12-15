@@ -15,7 +15,7 @@ use axfs_ng_vfs::{
     tree::{SimpleFile, SimpleFs, SimpleFsNode},
 };
 
-use super::{Admission, FsContext, OpenOptions, ResolveFlags, WalkTarget, credentials};
+use super::{FsContext, OpenOptions, ResolveFlags, WalkError, WalkTarget, credentials};
 use crate::fs_core::{DefaultLinkResolver, LinkResolver, PreparedPath};
 
 fn regular_create() -> OpenOptions {
@@ -62,11 +62,9 @@ fn prepare_is_read_only_and_admission_selects_the_exact_binding() {
             prepare(&fs, &options, "dir/slot"),
             &credentials(2000, 2000, &[])
         ),
-        Err(VfsError::PermissionDenied)
+        Err(WalkError::Failure(VfsError::PermissionDenied))
     ));
-    let Admission::Ready(ControlFlow::Continue(admitted)) =
-        options.admit(missing, &AllowAllPolicy).unwrap()
-    else {
+    let ControlFlow::Continue(admitted) = options.admit(missing, &AllowAllPolicy).unwrap() else {
         panic!("missing admission")
     };
     assert!(admitted.newly_created);
@@ -94,8 +92,8 @@ fn prepare_is_read_only_and_admission_selects_the_exact_binding() {
         )
         .unwrap();
     assert!(matches!(
-        options.admit(existing, &AllowAllPolicy).unwrap(),
-        Admission::Retry
+        options.admit(existing, &AllowAllPolicy),
+        Err(WalkError::Changed)
     ));
     assert!(
         opened
@@ -122,8 +120,8 @@ fn epoch_changes_are_rejected_before_mutation_and_admitted_io_does_not_rewalk() 
     )
     .unwrap();
     assert!(matches!(
-        options.admit(missing, &AllowAllPolicy).unwrap(),
-        Admission::Retry
+        options.admit(missing, &AllowAllPolicy),
+        Err(WalkError::Changed)
     ));
     assert!(matches!(fs.resolve("missing"), Err(VfsError::NotFound)));
 
@@ -131,9 +129,7 @@ fn epoch_changes_are_rejected_before_mutation_and_admitted_io_does_not_rewalk() 
     let mut truncate = OpenOptions::new();
     truncate.read(true).truncate(true).direct(true);
     let prepared = prepare(&fs, &truncate, "other");
-    let Admission::Ready(ControlFlow::Continue(admitted)) =
-        truncate.admit(prepared, &AllowAllPolicy).unwrap()
-    else {
+    let ControlFlow::Continue(admitted) = truncate.admit(prepared, &AllowAllPolicy).unwrap() else {
         panic!("existing admission")
     };
     original.entry().as_file().unwrap().set_len(12).unwrap();

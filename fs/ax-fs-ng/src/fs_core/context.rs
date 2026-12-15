@@ -478,14 +478,14 @@ impl FsContext {
 
     /// Prepares a path without creating, pinning, opening or truncating it.
     /// Search policy and the typed resolver run outside the namespace gate.
-    pub fn prepare_path<T>(
+    pub(crate) fn prepare_path<T>(
         &self,
         path: impl AsRef<Path>,
         flags: ResolveFlags,
         intent: WalkIntent,
         resolver: &mut dyn LinkResolver<T>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
-    ) -> VfsResult<PreparedPath<T>> {
+    ) -> super::walk::WalkResult<PreparedPath<T>> {
         PathWalk::new(self, flags, resolver, &check_search)?.prepare(path.as_ref(), intent)
     }
 

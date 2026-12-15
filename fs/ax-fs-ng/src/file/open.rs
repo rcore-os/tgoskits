@@ -11,7 +11,10 @@ use super::{
     WriteAccess,
     handle::{File, FileBackend},
 };
-use crate::fs_core::{FsContext, LinkResolver, PreparedPath, ResolveFlags, WalkIntent, WalkTarget};
+use crate::fs_core::{
+    FsContext, LinkResolver, PreparedPath, ResolveFlags, WalkIntent, WalkTarget,
+    walk::{WalkError, WalkResult, retry_walk},
+};
 
 bitflags::bitflags! {
     /// Flags describing the access mode of an opened file.
@@ -376,25 +379,18 @@ impl OpenOptions {
             return Err(VfsError::InvalidInput);
         }
         let path = path.as_ref();
-        // Retry only explicit pre-mutation races. Never interpret a backend
-        // completion error (including EAGAIN) as permission to create again.
-        for _ in 0..8 {
+        let admitted = retry_walk(flags, || {
             let prepared = self.prepare_open(context, path, credentials, flags, resolver)?;
-            match self.admit(prepared, credentials)? {
-                Admission::Ready(ControlFlow::Break(target)) => {
-                    return Ok(ControlFlow::Break(target));
-                }
-                Admission::Ready(ControlFlow::Continue(admitted)) => {
-                    let created = admitted.newly_created;
-                    return self
-                        .open_admitted(admitted)
-                        .map(|opened| ControlFlow::Continue((opened, created)));
-                }
-                Admission::Retry if flags.is_empty() => continue,
-                Admission::Retry => return Err(VfsError::WouldBlock),
+            self.admit(prepared, credentials)
+        })?;
+        match admitted {
+            ControlFlow::Break(target) => Ok(ControlFlow::Break(target)),
+            ControlFlow::Continue(admitted) => {
+                let created = admitted.newly_created;
+                self.open_admitted(admitted)
+                    .map(|opened| ControlFlow::Continue((opened, created)))
             }
         }
-        Err(VfsError::WouldBlock)
     }
 
     fn create_attributes(&self) -> CreateAttr {
@@ -409,7 +405,7 @@ impl OpenOptions {
         credentials: &dyn AccessPolicy,
         flags: ResolveFlags,
         resolver: &mut dyn LinkResolver<T>,
-    ) -> VfsResult<PreparedPath<T>> {
+    ) -> WalkResult<PreparedPath<T>> {
         let intent = WalkIntent {
             follow_final: !self.no_follow,
             allow_missing: (self.create || self.create_new) && !self.path,
@@ -426,44 +422,40 @@ impl OpenOptions {
         &self,
         prepared: PreparedPath<T>,
         credentials: &dyn AccessPolicy,
-    ) -> VfsResult<Admission<T>> {
+    ) -> WalkResult<ControlFlow<T, AdmittedPath>> {
         let domain = prepared.start.mountpoint().domain().clone();
         match &prepared.target {
             WalkTarget::Existing(location) => {
                 if self.create_new && !self.path {
-                    return Err(VfsError::AlreadyExists);
+                    return Err(VfsError::AlreadyExists.into());
                 }
                 if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
-                    return Err(VfsError::FilesystemLoop);
+                    return Err(VfsError::FilesystemLoop.into());
                 }
                 // OS policy can reenter pathname services. Authorize this held
                 // object outside the gate, then reject a changed namespace.
                 self.check_open_access(location, &self.to_flags()?, credentials)?;
-                let read = match domain.read_if_epoch(prepared.epoch) {
-                    Ok(read) => read,
-                    Err(VfsError::WouldBlock) => return Ok(Admission::Retry),
-                    Err(error) => return Err(error),
-                };
+                let read = domain
+                    .read_if_epoch(prepared.epoch)
+                    .map_err(WalkError::epoch)?;
                 prepared.validate_in(read.access())?;
                 let pin = PinnedLocation::new(location.clone())?;
-                Ok(Admission::Ready(ControlFlow::Continue(AdmittedPath {
+                Ok(ControlFlow::Continue(AdmittedPath {
                     pin,
                     newly_created: false,
-                })))
+                }))
             }
             WalkTarget::Missing { parent, name } => {
                 // Search was checked at each real component during prepare.
                 // Check the actual held parent, never its untraversed ancestors.
                 FsContext::check_permission(parent, credentials, NodePermission::OTHER_EXEC)?;
                 FsContext::check_permission(parent, credentials, NodePermission::OTHER_WRITE)?;
-                let mut write = match domain.write_if_epoch(prepared.epoch) {
-                    Ok(write) => write,
-                    Err(VfsError::WouldBlock) => return Ok(Admission::Retry),
-                    Err(error) => return Err(error),
-                };
+                let mut write = domain
+                    .write_if_epoch(prepared.epoch)
+                    .map_err(WalkError::epoch)?;
                 prepared.validate_in(write.access())?;
                 if parent.is_readonly() {
-                    return Err(VfsError::ReadOnlyFilesystem);
+                    return Err(VfsError::ReadOnlyFilesystem.into());
                 }
                 let selected = parent.lookup_no_follow_in(write.access(), name);
                 match &selected {
@@ -471,13 +463,13 @@ impl OpenOptions {
                         drop(write);
                         drop(selected);
                         return if self.create_new {
-                            Err(VfsError::AlreadyExists)
+                            Err(VfsError::AlreadyExists.into())
                         } else {
-                            Ok(Admission::Retry)
+                            Err(WalkError::Changed)
                         };
                     }
                     Err(VfsError::NotFound) => {}
-                    Err(error) => return Err(*error),
+                    Err(error) => return Err((*error).into()),
                 }
                 // Acquire a mount use before mutation. A successful installation
                 // uses exactly this mount, never a covering mount or fresh lookup.
@@ -504,20 +496,18 @@ impl OpenOptions {
                 drop(write);
                 drop(outcome);
                 drop(parent_pin);
-                admitted.map(|target| Admission::Ready(ControlFlow::Continue(target)))
+                Ok(ControlFlow::Continue(admitted?))
             }
             WalkTarget::Terminal(_) => {
-                let read = match domain.read_if_epoch(prepared.epoch) {
-                    Ok(read) => read,
-                    Err(VfsError::WouldBlock) => return Ok(Admission::Retry),
-                    Err(error) => return Err(error),
-                };
+                let read = domain
+                    .read_if_epoch(prepared.epoch)
+                    .map_err(WalkError::epoch)?;
                 prepared.validate_in(read.access())?;
                 drop(read);
                 let WalkTarget::Terminal(target) = prepared.target else {
                     unreachable!()
                 };
-                Ok(Admission::Ready(ControlFlow::Break(target)))
+                Ok(ControlFlow::Break(target))
             }
         }
     }
@@ -597,11 +587,6 @@ impl Default for OpenOptions {
 struct AdmittedPath {
     pin: PinnedLocation,
     newly_created: bool,
-}
-
-enum Admission<T> {
-    Ready(ControlFlow<T, AdmittedPath>),
-    Retry,
 }
 
 #[cfg(test)]
@@ -910,13 +895,15 @@ mod tests {
             options.read(true).write(true).create(true);
             options.no_follow = true;
             let prepare = |options: &OpenOptions, path| {
-                options.prepare_open(
-                    &fs,
-                    Path::new(path),
-                    &AllowAllPolicy,
-                    ResolveFlags::empty(),
-                    fs.link_resolver().as_mut(),
-                )
+                options
+                    .prepare_open(
+                        &fs,
+                        Path::new(path),
+                        &AllowAllPolicy,
+                        ResolveFlags::empty(),
+                        fs.link_resolver().as_mut(),
+                    )
+                    .map_err(VfsError::from)
             };
 
             assert!(matches!(
@@ -996,13 +983,15 @@ mod tests {
         let mut options = OpenOptions::new();
         options.read(true).create(true);
         let prepare = |options: &OpenOptions, path, flags| {
-            options.prepare_open(
-                &fs,
-                Path::new(path),
-                &AllowAllPolicy,
-                flags,
-                fs.link_resolver().as_mut(),
-            )
+            options
+                .prepare_open(
+                    &fs,
+                    Path::new(path),
+                    &AllowAllPolicy,
+                    flags,
+                    fs.link_resolver().as_mut(),
+                )
+                .map_err(VfsError::from)
         };
         let mut exclusive = options.clone();
         exclusive.create_new(true);
@@ -1096,7 +1085,9 @@ mod tests {
         let mut options = OpenOptions::new();
         options.read(true).create(true);
         let prepare = |path, flags, resolver: &mut MagicTerminal| {
-            options.prepare_open(&fs, Path::new(path), &AllowAllPolicy, flags, resolver)
+            options
+                .prepare_open(&fs, Path::new(path), &AllowAllPolicy, flags, resolver)
+                .map_err(VfsError::from)
         };
         let mut resolver = MagicTerminal(0);
         assert!(matches!(
