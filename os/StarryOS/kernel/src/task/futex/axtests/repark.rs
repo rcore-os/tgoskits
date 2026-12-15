@@ -9,8 +9,8 @@ use ax_std::os::arceos::task::thread::ThreadState;
 
 use super::{
     super::{
-        ClockDeadline, FutexAccessError, FutexContext, FutexKeyMode, FutexWaitError, UserTaskRef,
-        WaitObserver, WaitQueue, finish_infallible_wait,
+        ClockDeadline, FutexAccessError, FutexContext, FutexKeyMode, FutexWaitError, ResolvedFutex,
+        UserTaskRef, WaitObserver, WaitQueue, finish_infallible_wait,
     },
     fixture::{
         inject_pending_interrupt_without_park_notification, run_user_task_bounded,
@@ -642,4 +642,94 @@ fn futex_realtime_deadline_repark_arbitrates_timeout_wake_and_interrupt() {
     assert!(!woken.interrupt_pending);
     assert!(woken.wait_state_clean);
     assert_eq!(woken.before_repark_hits, 1);
+}
+
+/// Move the published waiter while it is running, then choose the winner at
+/// the last point before cancellation. Neither hook holds a bucket lock.
+struct RequeueBeforeCancel<'a> {
+    source: &'a ResolvedFutex<'a>,
+    target: &'a ResolvedFutex<'a>,
+    wake_first: bool,
+    moved: Option<usize>,
+    selected: Option<usize>,
+}
+
+impl WaitObserver for RequeueBeforeCancel<'_> {
+    fn before_repark(&mut self, task: &UserTaskRef) {
+        self.moved = self
+            .source
+            .requeue_to(self.target, 0, u32::MAX, 1, || Ok(true))
+            .expect("unconditional requeue");
+        inject_pending_interrupt_without_park_notification(task);
+    }
+
+    fn before_interrupt_cancel(&mut self, _task: &UserTaskRef) {
+        if self.wake_first {
+            self.selected = Some(self.target.wake(1, u32::MAX));
+        }
+    }
+}
+
+#[axtest::axtest]
+fn futex_requeue_interrupt_and_target_wake_arbitrate_before_cleanup() {
+    for wake_first in [false, true] {
+        let name = "ftx-requeue";
+        let worker = spawn_staged_user_task(name, move |task, entering| {
+            let context = FutexContext::new(&task);
+            let source = context.resolve(0x1000, FutexKeyMode::Private);
+            let domain = source.domain.domain();
+            let (index, from) = domain.bucket(&source.key);
+            let target = (0x2000..0x3000)
+                .step_by(4)
+                .map(|address| context.resolve(address, FutexKeyMode::Private))
+                .find(|target| domain.bucket(&target.key).0 != index)
+                .expect("distinct target bucket");
+            let (_, to) = domain.bucket(&target.key);
+            let mut observer = RequeueBeforeCancel {
+                source: &source,
+                target: &target,
+                wake_first,
+                moved: None,
+                selected: None,
+            };
+            let result = source.wait_nofault_until_impl(
+                &task,
+                u32::MAX,
+                None,
+                || {
+                    entering.store(true, AtomicOrdering::Release);
+                    Ok(true)
+                },
+                &mut observer,
+            );
+            // A subsequent wake could discard a stale waiter and hide a leak.
+            for bucket in [from, to] {
+                assert!(bucket.waiters.lock().is_empty());
+                assert!(!bucket.has_pending_waiters());
+            }
+            assert!(wait_state_is_clean_and_reusable(&task));
+            (result, observer.moved, observer.selected)
+        })
+        .activate();
+        assert!(worker.wait_first_blocked(WORKER_STAGE_BUDGET));
+        worker.wake_scheduler_only();
+        let (result, moved, selected) = worker.finish_bounded(
+            WORKER_STAGE_BUDGET,
+            name,
+            || format!("requeued futex wake_first={wake_first}"),
+            || {},
+        );
+        assert_eq!(moved, Some(1));
+        assert_eq!(selected, wake_first.then_some(1));
+        if wake_first {
+            assert_eq!(result, Ok(true));
+        } else {
+            assert_eq!(
+                result,
+                Err(FutexWaitError::Access(FutexAccessError::Operation(
+                    Errno::EINTR
+                )))
+            );
+        }
+    }
 }
