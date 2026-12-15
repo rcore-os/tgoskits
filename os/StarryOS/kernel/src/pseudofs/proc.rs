@@ -3331,6 +3331,10 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
             Ok(output)
         }),
     );
+    root.add(
+        "version",
+        proc_file(fs.clone(), 0o444, || Ok(crate::namespace::version_banner())),
+    );
     root.add("stat", proc_file(fs.clone(), 0o444, render_stat));
     root.add(
         "diskstats",
