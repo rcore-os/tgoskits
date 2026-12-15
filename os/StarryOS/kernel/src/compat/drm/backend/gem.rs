@@ -27,14 +27,13 @@ use kdrm_core::{
     drm_framebuffer_upstream::{drm_framebuffer_init, drm_framebuffer_put},
     drm_gem_framebuffer_helper_upstream::{
         drm_format_info_plane_height, drm_format_info_plane_width, drm_gem_fb_create_handle,
-        drm_gem_fb_destroy,
+        drm_gem_fb_destroy, drm_helper_mode_fill_fb_struct,
     },
     drm_gem_types::{DrmGemObject, DrmGemObjectFuncs},
     drm_gem_upstream::{
         drm_gem_dumb_map_offset, drm_gem_handle_create, drm_gem_object_init, drm_gem_object_lookup,
         drm_gem_object_put, drm_gem_object_release,
     },
-    drm_modeset_helper_upstream::drm_helper_mode_fill_fb_struct,
     drm_plane_upstream::drm_any_plane_has_format,
     drm_prime_upstream::{DmaBuf, DmaBufAttachment, drm_gem_prime_export, drm_prime_gem_destroy},
 };

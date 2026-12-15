@@ -12,7 +12,6 @@ extern crate alloc;
 extern crate std;
 
 pub mod assert;
-pub mod bitmap;
 pub mod bits;
 pub mod clock;
 pub mod completion;

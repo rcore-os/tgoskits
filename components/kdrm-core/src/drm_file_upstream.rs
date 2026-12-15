@@ -15,7 +15,7 @@ use drm_kapi::{
     config::{EAGAIN, EFAULT, EINVAL, ENODEV, ENOMEM},
     list::{init_list_head, list_add, list_add_tail, list_del, list_del_init, list_empty},
     locks::{spin_lock_init, spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
-    memory::{atomic_dec, atomic_dec_and_test, atomic_inc, kfree},
+    memory::kfree,
     mutex::{mutex_init, mutex_lock, mutex_lock_interruptible, mutex_unlock},
     types::{File, Mutex},
     usercopy::copy_to_user,
@@ -24,7 +24,6 @@ use drm_kapi::{
 };
 
 use crate::{
-    drm_client_event_upstream::drm_client_dev_restore,
     drm_drv_upstream::{drm_minor_acquire, drm_minor_release},
     drm_framebuffer_upstream::drm_fb_release,
     drm_property_upstream::drm_property_destroy_user_blobs,
@@ -252,9 +251,7 @@ pub unsafe extern "C" fn drm_open_helper(filp: *mut File, minor: *mut DrmMinor) 
         if priv_data.is_null() {
             return -ENOMEM;
         }
-        // Only an open of the primary node may become master. Client files
-        // (fbdev, efidrm) are created through drm_client_open(), which never
-        // takes master, so the internal modeset commit can still acquire it.
+        // Only a primary node may become master.
         if (*minor).r#type == 0 {
             let ret = drm_master_open(priv_data);
             if ret != 0 {
@@ -277,62 +274,6 @@ pub unsafe extern "C" fn drm_open_helper(filp: *mut File, minor: *mut DrmMinor) 
     }
 }
 
-// upstream: drivers/gpu/drm/drm_file.c drm_lastclose()
-/// # Safety
-/// `dev` must point to a live `DrmDevice`.
-unsafe fn drm_lastclose(dev: *mut DrmDevice) {
-    // SAFETY: dev points to a live DrmDevice per caller contract.
-    unsafe { drm_client_dev_restore(dev, false) }
-}
-
-// upstream: drivers/gpu/drm/drm_file.c drm_open()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `inode` must point to a valid VFS inode identifying a DRM character device.
-/// `filp` must point to a valid VFS `File` being opened.
-pub unsafe extern "C" fn drm_open(inode: *mut c_void, filp: *mut File) -> i32 {
-    if !inode.is_null() {
-        // SAFETY: filp is a valid File pointer; opens minor index 0 for inode.
-        return unsafe { drm_open_minor_index(0, filp) };
-    }
-    if filp.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: filp is non-null and valid; accesses its private_data to obtain and open the associated minor.
-    unsafe {
-        let minor = if !(*filp).private_data.is_null() {
-            (*(*filp).private_data.cast::<DrmFile>()).minor
-        } else {
-            core::ptr::null_mut()
-        };
-        if minor.is_null() {
-            return -crate::drm_drv_upstream::ENODEV;
-        }
-        let dev = (*minor).dev;
-        let need_global = drm_dev_needs_global_mutex(dev);
-        if need_global {
-            mutex_lock(core::ptr::addr_of_mut!(drm_global_mutex));
-        }
-        atomic_inc(&(*dev).open_count);
-
-        let retcode = drm_open_helper(filp, minor);
-        if retcode != 0 {
-            atomic_dec(&(*dev).open_count);
-            if need_global {
-                mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex));
-            }
-            drm_minor_release(minor);
-            return retcode;
-        }
-
-        if need_global {
-            mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex));
-        }
-        0
-    }
-}
-
 // upstream: drivers/gpu/drm/drm_file.c drm_release()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -342,7 +283,7 @@ pub unsafe extern "C" fn drm_release(_inode: *mut c_void, filp: *mut File) -> i3
     if filp.is_null() {
         return -EINVAL;
     }
-    // SAFETY: filp is non-null and valid; closes and frees associated DrmFile, managing dev.open_count and lastclose.
+    // SAFETY: filp is non-null and valid; closes and frees associated DrmFile.
     unsafe {
         let file_priv = (*filp).private_data.cast::<DrmFile>();
         if file_priv.is_null() {
@@ -357,10 +298,6 @@ pub unsafe extern "C" fn drm_release(_inode: *mut c_void, filp: *mut File) -> i3
 
         drm_close_helper(filp);
 
-        if atomic_dec_and_test(&(*dev).open_count) {
-            drm_lastclose(dev);
-        }
-
         if need_global {
             mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex));
         }
@@ -370,11 +307,7 @@ pub unsafe extern "C" fn drm_release(_inode: *mut c_void, filp: *mut File) -> i3
     }
 }
 
-/// Open a specific registered DRM minor by its xarray index.
-///
-/// The ordinary Linux character-device entry uses `drm_open()` and resolves
-/// index zero from the inode. A VFS adapter for a render node already has the
-/// exact minor index and calls this equivalent lifecycle path directly.
+/// Open the primary or render minor selected by the VFS node.
 #[unsafe(no_mangle)]
 /// # Safety
 ///
@@ -396,57 +329,17 @@ pub unsafe extern "C" fn drm_open_minor_index(minor_index: u32, filp: *mut File)
         // SAFETY: acquiring global mutex for legacy driver.
         unsafe { mutex_lock(core::ptr::addr_of_mut!(drm_global_mutex)) };
     }
-    // SAFETY: dev is valid; increments open_count.
-    unsafe { atomic_inc(&(*dev).open_count) };
     // SAFETY: filp and minor are valid pointers.
     let retcode = unsafe { drm_open_helper(filp, minor) };
-    if retcode != 0 {
-        // SAFETY: rolls back open_count on error.
-        unsafe { atomic_dec(&(*dev).open_count) };
-        if need_global {
-            // SAFETY: releasing global mutex on error.
-            unsafe { mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex)) };
-        }
-        // SAFETY: releases acquired minor on error.
-        unsafe { drm_minor_release(minor) };
-        return retcode;
-    }
     if need_global {
-        // SAFETY: releasing global mutex after successful open.
+        // SAFETY: This call owns the legacy driver lock.
         unsafe { mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex)) };
     }
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_file.c drm_release_noglobal()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `filp` must point to a live VFS `File` whose `private_data` holds the `DrmFile` being closed.
-pub unsafe extern "C" fn drm_release_noglobal(_inode: *mut c_void, filp: *mut File) -> i32 {
-    if filp.is_null() {
-        return -EINVAL;
+    if retcode != 0 {
+        // SAFETY: Only a successful open transfers the minor to the file.
+        unsafe { drm_minor_release(minor) };
     }
-    // SAFETY: filp is non-null and valid; closes DrmFile and cleans up open count without taking global mutex.
-    unsafe {
-        let file_priv = (*filp).private_data.cast::<DrmFile>();
-        if file_priv.is_null() {
-            return 0;
-        }
-        let minor = (*file_priv).minor;
-        let dev = (*minor).dev;
-
-        drm_close_helper(filp);
-
-        if atomic_dec_and_test(&(*dev).open_count) {
-            mutex_lock(core::ptr::addr_of_mut!(drm_global_mutex));
-            drm_lastclose(dev);
-            mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex));
-        }
-
-        drm_minor_release(minor);
-        0
-    }
+    retcode
 }
 
 /// VFS-side sink used by [`drm_read_kernel_to`]. Returning exactly `len`

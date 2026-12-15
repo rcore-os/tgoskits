@@ -9,12 +9,11 @@ use core::{
     sync::atomic::AtomicBool,
 };
 
-use drm_kapi::types::{AtomicT, Kref, ListHead, Mutex, Spinlock};
+use drm_kapi::types::{Kref, ListHead, Mutex, Spinlock};
 
 use crate::{
-    drm_auth_types::DrmMaster, drm_drv_types::DrmDriver, drm_fb_helper_types::DrmFbHelper,
-    drm_file_types::DrmMinor, drm_mode_config_types::DrmModeConfig,
-    drm_vblank_types::DrmVblankCrtc, gem_mapping::Offsets,
+    drm_auth_types::DrmMaster, drm_drv_types::DrmDriver, drm_file_types::DrmMinor,
+    drm_mode_config_types::DrmModeConfig, drm_vblank_types::DrmVblankCrtc, gem_mapping::Offsets,
 };
 
 #[repr(C)]
@@ -50,13 +49,8 @@ pub struct DrmDevice {
     pub anon_inode: *mut c_void,
     pub unique: *mut c_char,
     pub master_mutex: Mutex,
-    pub open_count: AtomicT,
     pub filelist_mutex: Mutex,
     pub filelist: ListHead,
-    pub filelist_internal: ListHead,
-    pub clientlist_mutex: Mutex,
-    pub clientlist: ListHead,
-    pub client_sysrq_list: ListHead,
     pub vblank_disable_immediate: bool,
     pub vblank: *mut DrmVblankCrtc,
     pub vblank_time_lock: Spinlock,
@@ -71,7 +65,6 @@ pub struct DrmDevice {
     pub(crate) offsets: Option<alloc::boxed::Box<Offsets>>,
     pub vram_mm: *mut c_void,
     pub switch_power_state: SwitchPowerState,
-    pub fb_helper: *mut DrmFbHelper,
     pub debugfs_root: *mut c_void,
     pub gem_lru_mutex: Mutex,
 }
@@ -97,8 +90,6 @@ const _: () = assert!(size_of::<Spinlock>() == 4);
 const _: () = assert!(size_of::<Kref>() == 4);
 
 const _: () = assert!(size_of::<Mutex>() == 24);
-
-const _: () = assert!(size_of::<AtomicT>() == 4);
 
 const _: () = assert!(size_of::<Mutex>() == 24);
 

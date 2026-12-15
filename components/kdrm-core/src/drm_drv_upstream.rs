@@ -327,10 +327,6 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
         mutex_init(core::ptr::addr_of_mut!((*dev).master_mutex));
         mutex_init(core::ptr::addr_of_mut!((*dev).filelist_mutex));
         init_list_head(core::ptr::addr_of_mut!((*dev).filelist));
-        init_list_head(core::ptr::addr_of_mut!((*dev).filelist_internal));
-        mutex_init(core::ptr::addr_of_mut!((*dev).clientlist_mutex));
-        init_list_head(core::ptr::addr_of_mut!((*dev).clientlist));
-        init_list_head(core::ptr::addr_of_mut!((*dev).client_sysrq_list));
 
         spin_lock_init(&mut (*dev).event_lock);
         spin_lock_init(&mut (*dev).vblank_time_lock);
@@ -612,7 +608,6 @@ pub unsafe extern "C" fn drm_dev_unregister(dev: *mut DrmDevice) {
         }
         set_visible(dev, false);
         (*dev).registered = false;
-        crate::drm_client_event_upstream::drm_client_dev_unregister(dev);
 
         if ((*dev).driver_features & (1 << 1)) != 0 {
             crate::drm_mode_config_upstream::drm_modeset_unregister_all(dev);

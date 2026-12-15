@@ -184,7 +184,6 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     gem_prime_import_sg_table: Some(gem::prime_import_sg_table),
     dumb_create: Some(gem::dumb_create),
     dumb_map_offset: Some(gem::dumb_map_offset),
-    fbdev_probe: None,
     show_fdinfo: None,
     major: VERSION.numbers[0],
     minor: VERSION.numbers[1],

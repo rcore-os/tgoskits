@@ -38,7 +38,6 @@ use crate::{
         drm_gem_handle_create, drm_gem_object_lookup, drm_gem_object_put, drm_gem_vmap,
         drm_gem_vunmap,
     },
-    drm_modeset_helper_upstream::drm_helper_mode_fill_fb_struct,
     drm_plane_upstream::drm_any_plane_has_format,
     drm_prime_upstream::DmaBufAttachment,
     iosys_map_types::IosysMap,
@@ -756,4 +755,33 @@ pub unsafe extern "C" fn drm_gem_fb_afbc_init(
         }
         0
     }
+}
+
+/// # Safety
+/// - `fb` must be non-null, properly aligned, and point to writable memory with capacity for `DrmFramebuffer`.
+///   The memory must be already initialized or zeroed to satisfy Rust reference validity rules for `&mut DrmFramebuffer`.
+/// - `mode_cmd` must be non-null, properly aligned, point to an initialized `DrmModeFbCmd2`, and not be mutated concurrently.
+/// - `dev` and `info` are stored directly into `fb`; if non-null, they must remain valid for the lifetime of `fb`.
+/// - No concurrent access to `fb` may occur during this call.
+pub unsafe fn drm_helper_mode_fill_fb_struct(
+    dev: *mut DrmDevice,
+    fb: *mut DrmFramebuffer,
+    info: *const DrmFormatInfo,
+    mode_cmd: *const DrmModeFbCmd2,
+) {
+    // SAFETY: `fb` is non-null, properly aligned, and points to unaliased writable memory for `DrmFramebuffer`
+    // with no concurrent access for the duration of the mutable borrow.
+    let fb = unsafe { &mut *fb };
+    // SAFETY: `mode_cmd` is non-null, properly aligned, points to an initialized `DrmModeFbCmd2`, and is not
+    // concurrently modified.
+    let mode_cmd = unsafe { &*mode_cmd };
+
+    fb.dev = dev;
+    fb.format = info as *mut DrmFormatInfo;
+    fb.width = mode_cmd.width;
+    fb.height = mode_cmd.height;
+    fb.pitches = mode_cmd.pitches;
+    fb.offsets = mode_cmd.offsets;
+    fb.modifier = mode_cmd.modifier[0];
+    fb.flags = mode_cmd.flags as i32;
 }

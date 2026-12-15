@@ -8,7 +8,6 @@ use drm_kapi::types::SgTable;
 
 use crate::{
     drm_device_types::DrmDevice,
-    drm_fb_helper_types::{DrmFbHelper, DrmFbHelperSurfaceSize},
     drm_file_types::{DrmFile, DrmMinor},
     drm_gem_types::DrmGemObject,
     drm_print_types::DrmPrinter,
@@ -38,8 +37,6 @@ pub struct DrmDriver {
         Option<unsafe extern "C" fn(*mut DrmFile, *mut DrmDevice, *mut DrmModeCreateDumb) -> i32>,
     pub dumb_map_offset:
         Option<unsafe extern "C" fn(*mut DrmFile, *mut DrmDevice, u32, *mut u64) -> i32>,
-    pub fbdev_probe:
-        Option<unsafe extern "C" fn(*mut DrmFbHelper, *mut DrmFbHelperSurfaceSize) -> i32>,
     pub show_fdinfo: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmFile)>,
     pub major: i32,
     pub minor: i32,

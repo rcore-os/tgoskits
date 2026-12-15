@@ -2,33 +2,21 @@
 // Copyright 2026 TheKernel contributors.
 //! Atomic plane helpers for GEM-backed framebuffers.
 //!
-//! Two concerns live here: gathering the implicit fences that a framebuffer's
-//! GEM objects expose before a plane is scanned out, and managing the shadow
-//! plane state that carries a plane's vmap bookkeeping and format-conversion
-//! scratch state across atomic commits.
+//! Gather explicit and implicit fences before scanout.
 
-use core::{ffi::c_void, ptr::null_mut};
+use core::ptr::null_mut;
 
 use drm_kapi::{
-    config::{EINVAL, ENOMEM, GFP_KERNEL},
+    config::{EINVAL, ENOMEM},
     dma_fence::{dma_fence_get, dma_fence_put},
     dma_fence_chain::{dma_fence_chain_alloc, dma_fence_chain_init},
     dma_resv::dma_resv_get_singleton,
-    memory::{kfree, kzalloc},
     types::{DmaFence, DmaFenceChain},
 };
 
 use crate::{
-    drm_atomic_state_helper_upstream::{
-        __drm_atomic_helper_plane_destroy_state, __drm_atomic_helper_plane_duplicate_state,
-        __drm_atomic_helper_plane_reset,
-    },
-    drm_format_helper_upstream::{
-        drm_format_conv_state_copy, drm_format_conv_state_init, drm_format_conv_state_release,
-    },
     drm_framebuffer_types::DrmFramebuffer,
-    drm_gem_atomic_helper_types::DrmShadowPlaneState,
-    drm_gem_framebuffer_helper_upstream::{drm_gem_fb_get_obj, drm_gem_fb_vmap, drm_gem_fb_vunmap},
+    drm_gem_framebuffer_helper_upstream::drm_gem_fb_get_obj,
     drm_plane_types::{DrmPlane, DrmPlaneState},
 };
 
@@ -37,16 +25,6 @@ use crate::{
 pub const DMA_RESV_USAGE_KERNEL: i32 = 0;
 /// Reservation usage that covers only writers (implicit sync default).
 pub const DMA_RESV_USAGE_WRITE: i32 = 1;
-
-/// Reinterprets a plane state as its shadow-state container.
-///
-/// # Safety
-/// `state` must be null or a [`DrmPlaneState`] that is the first field of a
-/// [`DrmShadowPlaneState`].
-#[inline]
-pub unsafe fn to_drm_shadow_plane_state(state: *mut DrmPlaneState) -> *mut DrmShadowPlaneState {
-    state.cast::<DrmShadowPlaneState>()
-}
 
 /// Number of planes in the framebuffer's format, or 0 when no format is set.
 ///
@@ -169,167 +147,5 @@ pub unsafe extern "C" fn drm_gem_plane_helper_prepare_fb(
                 0
             }
         }
-    }
-}
-
-/// Copies a plane state into `new_shadow_plane_state` and duplicates the
-/// format-conversion state it carries.
-///
-/// # Safety
-/// `plane` must be a valid plane whose current state is a shadow state, and
-/// `new_shadow_plane_state` must be writable and not yet initialised.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __drm_gem_duplicate_shadow_plane_state(
-    plane: *mut DrmPlane,
-    new_shadow_plane_state: *mut DrmShadowPlaneState,
-) {
-    // SAFETY: both pointers are valid per the caller contract; the source shadow state is the current plane state.
-    unsafe {
-        let source = to_drm_shadow_plane_state((*plane).state);
-        __drm_atomic_helper_plane_duplicate_state(plane, &mut (*new_shadow_plane_state).base);
-        drm_format_conv_state_copy(
-            &mut (*new_shadow_plane_state).fmtcnv_state,
-            &(*source).fmtcnv_state,
-        );
-    }
-}
-
-/// Allocates a shadow plane state that duplicates the plane's current state.
-///
-/// Returns null when the plane has no state or allocation fails.
-///
-/// # Safety
-/// `plane` must be a valid plane.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_duplicate_shadow_plane_state(
-    plane: *mut DrmPlane,
-) -> *mut DrmPlaneState {
-    // SAFETY: `plane` is valid per the caller contract; the new allocation is checked before use.
-    unsafe {
-        if (*plane).state.is_null() {
-            return null_mut();
-        }
-        let shadow = kzalloc(core::mem::size_of::<DrmShadowPlaneState>(), GFP_KERNEL)
-            .cast::<DrmShadowPlaneState>();
-        if shadow.is_null() {
-            return null_mut();
-        }
-        __drm_gem_duplicate_shadow_plane_state(plane, shadow);
-        &mut (*shadow).base
-    }
-}
-
-/// Releases the resources a shadow state owns without freeing the state.
-///
-/// # Safety
-/// `shadow_plane_state` must be a valid shadow state that is not used afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __drm_gem_destroy_shadow_plane_state(
-    shadow_plane_state: *mut DrmShadowPlaneState,
-) {
-    // SAFETY: the caller contract above guarantees the state is valid and owned.
-    unsafe {
-        drm_format_conv_state_release(&mut (*shadow_plane_state).fmtcnv_state);
-        __drm_atomic_helper_plane_destroy_state(&mut (*shadow_plane_state).base);
-    }
-}
-
-/// Destroys and frees a shadow plane state.
-///
-/// # Safety
-/// `plane_state` must be a shadow state allocated by this module that is no
-/// longer referenced by the plane.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_destroy_shadow_plane_state(
-    _plane: *mut DrmPlane,
-    plane_state: *mut DrmPlaneState,
-) {
-    // SAFETY: the caller contract above guarantees the state is valid, and it is freed only after its contents are released.
-    unsafe {
-        let shadow = to_drm_shadow_plane_state(plane_state);
-        __drm_gem_destroy_shadow_plane_state(shadow);
-        kfree(shadow.cast::<c_void>());
-    }
-}
-
-/// Installs `shadow_plane_state` as the plane's reset state. When it is null,
-/// the plane is reset without a shadow state.
-///
-/// # Safety
-/// `plane` must be valid. `shadow_plane_state` must be null or a writable
-/// shadow state that the plane will own.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __drm_gem_reset_shadow_plane(
-    plane: *mut DrmPlane,
-    shadow_plane_state: *mut DrmShadowPlaneState,
-) {
-    // SAFETY: `plane` is valid, and the shadow state is initialised only when non-null.
-    unsafe {
-        if shadow_plane_state.is_null() {
-            __drm_atomic_helper_plane_reset(plane, null_mut());
-            return;
-        }
-        __drm_atomic_helper_plane_reset(plane, &mut (*shadow_plane_state).base);
-        drm_format_conv_state_init(&mut (*shadow_plane_state).fmtcnv_state);
-    }
-}
-
-/// Resets a plane to a fresh shadow state, releasing any existing state first.
-///
-/// # Safety
-/// `plane` must be a valid plane.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_reset_shadow_plane(plane: *mut DrmPlane) {
-    // SAFETY: `plane` is valid per the caller contract; the old state is detached before it is destroyed.
-    unsafe {
-        if !(*plane).state.is_null() {
-            drm_gem_destroy_shadow_plane_state(plane, (*plane).state);
-            (*plane).state = null_mut();
-        }
-        let shadow = kzalloc(core::mem::size_of::<DrmShadowPlaneState>(), GFP_KERNEL)
-            .cast::<DrmShadowPlaneState>();
-        __drm_gem_reset_shadow_plane(plane, shadow);
-    }
-}
-
-/// Maps the framebuffer behind `plane_state` into the shadow state's mapping
-/// arrays. A state without a framebuffer needs no mapping.
-///
-/// # Safety
-/// `plane_state` must be a valid shadow state for the plane.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_begin_shadow_fb_access(
-    _plane: *mut DrmPlane,
-    plane_state: *mut DrmPlaneState,
-) -> i32 {
-    // SAFETY: `plane_state` is a valid shadow state per the caller contract; its arrays are passed as the mapping destinations.
-    unsafe {
-        let fb = (*plane_state).fb;
-        if fb.is_null() {
-            return 0;
-        }
-        let shadow = to_drm_shadow_plane_state(plane_state);
-        drm_gem_fb_vmap(fb, (*shadow).map.as_mut_ptr(), (*shadow).data.as_mut_ptr())
-    }
-}
-
-/// Releases the mappings created by [`drm_gem_begin_shadow_fb_access`].
-///
-/// # Safety
-/// `plane_state` must be a valid shadow state whose framebuffer was mapped by
-/// the matching begin call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_end_shadow_fb_access(
-    _plane: *mut DrmPlane,
-    plane_state: *mut DrmPlaneState,
-) {
-    // SAFETY: `plane_state` is a valid shadow state per the caller contract.
-    unsafe {
-        let fb = (*plane_state).fb;
-        if fb.is_null() {
-            return;
-        }
-        let shadow = to_drm_shadow_plane_state(plane_state);
-        drm_gem_fb_vunmap(fb, (*shadow).map.as_mut_ptr());
     }
 }

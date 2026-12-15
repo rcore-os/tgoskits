@@ -5,7 +5,7 @@
 
 use core::mem::size_of;
 
-use drm_kapi::types::{DelayedWork, ListHead, LlistHead, Mutex, Spinlock, WorkStruct};
+use drm_kapi::types::{ListHead, LlistHead, Mutex, Spinlock, WorkStruct};
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
@@ -74,10 +74,6 @@ pub struct DrmModeConfig {
     pub max_width: u32,
     pub max_height: u32,
     pub funcs: *mut DrmModeConfigFuncs,
-    pub poll_enabled: bool,
-    pub poll_running: bool,
-    pub delayed_event: bool,
-    pub output_poll_work: DelayedWork,
     pub blob_lock: Mutex,
     pub property_blob_list: ListHead,
     pub edid_property: *mut DrmProperty,
@@ -151,7 +147,6 @@ pub struct DrmModeConfig {
     pub size_hints_property: *mut DrmProperty,
     pub cursor_width: u32,
     pub cursor_height: u32,
-    pub suspend_state: *mut DrmAtomicCommit,
     pub helper_private: *mut DrmModeConfigHelperFuncs,
 }
 
@@ -196,8 +191,6 @@ const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(size_of::<ListHead>() == 16);
 
 const _: () = assert!(size_of::<ListHead>() == 16);
-
-const _: () = assert!(size_of::<DelayedWork>() == 88);
 
 const _: () = assert!(size_of::<Mutex>() == 24);
 
