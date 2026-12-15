@@ -975,39 +975,6 @@ pub unsafe fn lookup_syncobj(file: *mut DrmFile, handle: u32) -> Result<Arc<DrmS
         .ok_or(-ENOENT)
 }
 
-/// Linux `drm_syncobj_find()`: one owned reference, or NULL for a missing handle.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `file` must be null or point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_find(file: *mut DrmFile, handle: u32) -> *mut DrmSyncobj {
-    // SAFETY: The caller retains the session throughout lookup.
-    unsafe { lookup_syncobj(file, handle) }
-        .map_or(ptr::null_mut(), |object| Arc::into_raw(object).cast_mut())
-}
-
-/// Linux `drm_syncobj_put()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `syncobj` must be null or point to a live `DrmSyncobj` with an acquired strong reference.
-pub unsafe extern "C" fn drm_syncobj_put(syncobj: *mut DrmSyncobj) {
-    if !syncobj.is_null() {
-        // SAFETY: `syncobj` is confirmed non-null and caller guarantees it owns a strong reference count.
-        unsafe { Arc::decrement_strong_count(syncobj) };
-    }
-}
-
-/// Linux syncobj reference acquisition for VFS descriptor wrappers.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `syncobj` must be null or point to a live `DrmSyncobj`.
-pub unsafe extern "C" fn drm_syncobj_get(syncobj: *mut DrmSyncobj) -> *mut DrmSyncobj {
-    if !syncobj.is_null() {
-        // SAFETY: `syncobj` is confirmed non-null and caller guarantees it has an existing live reference.
-        unsafe { Arc::increment_strong_count(syncobj) };
-    }
-    syncobj
-}
-
 /// Linux `drm_syncobj_file_fops`: the identity of syncobj descriptors. Its only
 /// operation drops the reference the descriptor holds on the syncobj.
 pub static DRM_SYNCOBJ_FILE_FOPS: FileOperations = FileOperations {
@@ -1020,17 +987,16 @@ pub static DRM_SYNCOBJ_FILE_FOPS: FileOperations = FileOperations {
 /// # Safety
 /// `file` must be null or point to a live `File` whose `_private_data` holds an owned reference to a `DrmSyncobj`.
 unsafe extern "C" fn drm_syncobj_file_release(file: *mut File) -> c_int {
-    // SAFETY: the file's private data is the syncobj reference `drm_syncobj_get_fd`
-    // took for this descriptor; the final fput releases exactly that reference.
-    let syncobj = unsafe { (*file)._private_data }.cast::<DrmSyncobj>();
-    // SAFETY: `syncobj` was deposited by `drm_syncobj_get_fd` with an incremented strong reference.
-    unsafe { drm_syncobj_put(syncobj) };
+    // SAFETY: The descriptor owns exactly one Arc transferred on export.
+    let raw = unsafe { (*file)._private_data }.cast::<DrmSyncobj>();
+    // SAFETY: This final file release consumes the descriptor's reference.
+    unsafe { drop(Arc::from_raw(raw)) };
     0
 }
 
 /// Linux `drm_syncobj_get_fd()`: a new descriptor that holds its own reference
 /// to `syncobj`. Returns the descriptor or a negative errno.
-fn drm_syncobj_get_fd(syncobj: *mut DrmSyncobj) -> Result<c_int, c_int> {
+fn drm_syncobj_get_fd(syncobj: Arc<DrmSyncobj>) -> Result<c_int, c_int> {
     let slot = reserve_fd(O_CLOEXEC)?;
     let fd = slot.fd();
     // SAFETY: `anon_inode_getfile` creates an anonymous file with `DRM_SYNCOBJ_FILE_FOPS` and `syncobj` private data.
@@ -1038,7 +1004,7 @@ fn drm_syncobj_get_fd(syncobj: *mut DrmSyncobj) -> Result<c_int, c_int> {
         anon_inode_getfile(
             c"syncobj_file".as_ptr(),
             ptr::addr_of!(DRM_SYNCOBJ_FILE_FOPS).cast(),
-            syncobj.cast(),
+            Arc::as_ptr(&syncobj).cast_mut().cast(),
             0,
         )
     };
@@ -1046,8 +1012,8 @@ fn drm_syncobj_get_fd(syncobj: *mut DrmSyncobj) -> Result<c_int, c_int> {
         let error = drm_kapi::config::ptr_err(file);
         return Err(error);
     }
-    // SAFETY: `syncobj` is valid; increment reference count to be owned by the new file descriptor.
-    unsafe { drm_syncobj_get(syncobj) };
+    // The unpublished file now owns this reference until its release hook.
+    let _ = Arc::into_raw(syncobj);
     // SAFETY: `fd` and `file` are valid uninstalled descriptor and file pointers.
     unsafe { slot.install(file) };
     Ok(fd)
@@ -1084,209 +1050,67 @@ pub unsafe fn destroy_syncobj_handle(file: *mut DrmFile, handle: u32) -> Result<
     object.map(drop).ok_or(-EINVAL)
 }
 
-/// Linux `drm_syncobj_create()`: a syncobj not yet published to any file.
-/// `DRM_SYNCOBJ_CREATE_SIGNALED` assigns the signaled stub and a non-null
-/// `fence` replaces it. The caller owns the returned reference.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `out` must point to a valid, writable `*mut DrmSyncobj` pointer location.
-/// - `fence` must be null or point to a live `DmaFence`.
-pub unsafe extern "C" fn drm_syncobj_create(
-    out: *mut *mut DrmSyncobj,
-    flags: u32,
-    fence: *mut DmaFence,
-) -> c_int {
-    if out.is_null() {
-        return -EINVAL;
-    }
-    let object = match DrmSyncobj::new() {
-        Ok(object) => object,
-        Err(error) => return error,
-    };
-    if flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
-        match signaled_stub() {
-            Ok(stub) => object.replace_fence(Some(stub)),
-            Err(error) => return error,
-        }
-    }
-    if !fence.is_null() {
-        object.replace_fence(FenceRef::get(fence));
-    }
-    // SAFETY: `out` is checked non-null and caller guarantees it is writable; storing the owned raw Arc pointer.
-    unsafe { *out = Arc::into_raw(object).cast_mut() };
-    0
-}
-
-/// Linux `drm_syncobj_fence_get()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `syncobj` must be null or point to a live `DrmSyncobj`.
-pub unsafe extern "C" fn drm_syncobj_fence_get(syncobj: *mut DrmSyncobj) -> *mut DmaFence {
-    if syncobj.is_null() {
-        return ptr::null_mut();
-    }
-    // SAFETY: `syncobj` is confirmed non-null and caller guarantees it points to a valid DrmSyncobj.
-    unsafe { &*syncobj }
-        .fence()
-        .map_or(ptr::null_mut(), FenceRef::into_raw)
-}
-
-/// Linux `drm_syncobj_replace_fence()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// `syncobj` must be null or point to a live `DrmSyncobj`.
-/// `fence` must be null or point to a live `DmaFence`.
-pub unsafe extern "C" fn drm_syncobj_replace_fence(syncobj: *mut DrmSyncobj, fence: *mut DmaFence) {
-    if syncobj.is_null() {
-        return;
-    }
-    let fence = FenceRef::get(fence);
-    // SAFETY: `syncobj` is confirmed non-null and caller guarantees it points to a valid DrmSyncobj.
-    unsafe { &*syncobj }.replace_fence(fence);
-}
-
-/// Linux `drm_syncobj_add_point()` with caller-owned chain storage.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `syncobj` must be null or point to a live `DrmSyncobj`.
-/// - `chain` must be null or point to uninitialized `DmaFenceChain` storage allocated for this point.
-/// - `fence` must be null or point to a live `DmaFence`.
-pub unsafe extern "C" fn drm_syncobj_add_point(
-    syncobj: *mut DrmSyncobj,
-    chain: *mut DmaFenceChain,
-    fence: *mut DmaFence,
-    point: u64,
-) {
-    if syncobj.is_null() || chain.is_null() || fence.is_null() {
-        return;
-    }
-    // SAFETY: `syncobj`, `chain`, and `fence` are confirmed non-null and satisfy preconditions.
-    let _ = unsafe { &*syncobj }.add_point(chain, fence, point);
-}
-
-/// Append a point using an internally allocated chain node.
-///
-/// # Safety
-/// `syncobj` must be null or point to a live `DrmSyncobj`.
-/// `fence` must be null or point to a live `DmaFence`.
-pub unsafe fn drm_syncobj_add_point_auto(
-    syncobj: *mut DrmSyncobj,
-    fence: *mut DmaFence,
-    point: u64,
-) -> i32 {
-    if syncobj.is_null() || fence.is_null() {
-        return -EINVAL;
-    }
-    let chain = drm_syncobj_chain_alloc();
-    if chain.is_null() {
-        return -ENOMEM;
-    }
-    // SAFETY: `syncobj` and `fence` are checked non-null; `chain` was just allocated; add_point initializes chain and fence.
-    let ret = unsafe { &*syncobj }.add_point(chain, fence, point);
-    if ret != 0 {
-        // SAFETY: `add_point` failed so `chain` was not linked into the timeline and must be freed.
-        unsafe { drm_syncobj_chain_free(chain) };
-    }
-    ret
-}
-
-/// Linux `drm_syncobj_find_fence()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `file` must point to a live `DrmFile`.
-/// - `out` must point to a valid, writable `*mut DmaFence` pointer location.
-pub unsafe extern "C" fn drm_syncobj_find_fence(
-    file: *mut DrmFile,
-    handle: u32,
-    point: u64,
-    flags: u64,
-    out: *mut *mut DmaFence,
-) -> i32 {
-    if file.is_null() || out.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `out` is checked non-null and writable.
-    unsafe { *out = ptr::null_mut() };
-    if flags & !(DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT as u64) != 0 {
-        return -EINVAL;
-    }
-    // SAFETY: `file` is non-null and points to a live `DrmFile`.
-    let syncobj = unsafe { drm_syncobj_find(file, handle) };
-    if syncobj.is_null() {
-        return -ENOENT;
-    }
-    let result = loop {
-        // SAFETY: `syncobj` is confirmed non-null and holds an acquired strong reference.
-        match unsafe { &*syncobj }.find_point(point) {
-            Ok(Some(fence)) => break Ok(fence.into_raw()),
-            Err(error) => break Err(error),
-            Ok(None) if flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT as u64 == 0 => {
-                break Err(-EINVAL);
+impl DrmSyncobj {
+    fn submitted_fence(&self, point: u64, wait_for_submit: bool) -> Result<FenceRef, i32> {
+        loop {
+            if let Some(fence) = self.find_point(point)? {
+                return Ok(fence);
             }
-            Ok(None) => {
-                let timeout =
-                    drm_kapi::primitives::msecs_to_jiffies(WAIT_FOR_SUBMIT_TIMEOUT_JIFFIES);
-                let wait = drm_kapi::wait_event_interruptible_timeout!(
-                    // SAFETY: `syncobj` is live and its wait field is an initialized WaitQueueHead.
-                    unsafe { (*syncobj).wait.get() },
-                    // SAFETY: `syncobj` is live and holds an acquired strong reference.
-                    unsafe { &*syncobj }.point_available(point),
-                    timeout,
-                );
-                if wait == 0 {
-                    break Err(-ETIME);
-                }
-                if wait < 0 {
-                    break Err(-ERESTARTSYS);
-                }
+            if !wait_for_submit {
+                return Err(-EINVAL);
+            }
+            let timeout = drm_kapi::primitives::msecs_to_jiffies(WAIT_FOR_SUBMIT_TIMEOUT_JIFFIES);
+            let wait = drm_kapi::wait_event_interruptible_timeout!(
+                self.wait.get(),
+                self.point_available(point),
+                timeout,
+            );
+            if wait == 0 {
+                return Err(-ETIME);
+            }
+            if wait < 0 {
+                return Err(-ERESTARTSYS);
             }
         }
-    };
-    // SAFETY: releasing the strong reference acquired by `drm_syncobj_find` above.
-    unsafe { drm_syncobj_put(syncobj) };
-    match result {
-        Ok(fence) => {
-            // SAFETY: `out` is checked non-null and writable.
-            unsafe { *out = fence };
-            0
-        }
-        Err(error) => error,
     }
-}
 
-/// Signal a software fence and wake generic syncobj waiters. Drivers use this
-/// to expose an asynchronous `dma_fence` for their device-owned completion.
-///
-/// # Safety
-/// `fence` must be null or point to a live `DmaFence`.
-pub unsafe fn drm_syncobj_signal_fence(fence: *mut DmaFence, error: i32) {
-    // SAFETY: `fence` is checked in drm_syncobj_fence_signal.
-    unsafe { drm_syncobj_fence_signal(fence, error) };
-    // SAFETY: zeroed MaybeUninit satisfies WaitQueueHead layout, initialized by init_waitqueue_head below.
-    let mut wait = unsafe { MaybeUninit::<WaitQueueHead>::zeroed().assume_init() };
-    init_waitqueue_head(&mut wait);
-    // SAFETY: The detached queue is exclusively owned until all callbacks finish.
-    unsafe { wake_up_all(ptr::addr_of_mut!(wait)) };
-}
+    /// Wait interruptibly for a submitted point and optionally clear this
+    /// same object, even if its original handle was recycled during the wait.
+    pub fn wait_input(&self, point: u64, reset: bool) -> Result<(), i32> {
+        let fence = self.submitted_fence(point, false)?;
+        // SAFETY: The reference pins the fence across the interruptible wait.
+        let status = unsafe { dma_fence_wait(fence.0, true) };
+        if status != 0 {
+            return Err(status);
+        }
+        if reset {
+            self.replace_fence(None);
+        }
+        Ok(())
+    }
 
-/// Install one completion fence in a binary payload, or append it at a
-/// timeline point when `point` is nonzero.
-///
-/// # Safety
-/// `syncobj` must be null or point to a live `DrmSyncobj`.
-/// `fence` must be null or point to a live `DmaFence`.
-pub unsafe fn drm_syncobj_submit_point(
-    syncobj: *mut DrmSyncobj,
-    fence: *mut DmaFence,
-    point: u64,
-) -> i32 {
-    if point == 0 {
-        // SAFETY: `syncobj` and `fence` are passed to `drm_syncobj_replace_fence` which checks nullability.
-        unsafe { drm_syncobj_replace_fence(syncobj, fence) };
-        0
-    } else {
-        // SAFETY: `syncobj` and `fence` are passed to `drm_syncobj_add_point_auto` which checks nullability.
-        unsafe { drm_syncobj_add_point_auto(syncobj, fence, point) }
+    /// Replace the binary payload or append a timeline point.
+    ///
+    /// # Safety
+    /// The caller must retain a live, initialized fence until return.
+    pub unsafe fn submit_point(&self, fence: *mut DmaFence, point: u64) -> i32 {
+        if fence.is_null() {
+            return -EINVAL;
+        }
+        if point == 0 {
+            self.replace_fence(FenceRef::get(fence));
+            return 0;
+        }
+        let chain = drm_syncobj_chain_alloc();
+        if chain.is_null() {
+            return -ENOMEM;
+        }
+        let ret = self.add_point(chain, fence, point);
+        if ret != 0 {
+            // SAFETY: A failed append leaves the chain unpublished.
+            unsafe { drm_syncobj_chain_free(chain) };
+        }
+        ret
     }
 }
 
@@ -1771,13 +1595,10 @@ pub unsafe extern "C" fn drm_syncobj_handle_to_fd_ioctl(
             return -EINVAL;
         }
         // SAFETY: `file` is a valid DrmFile pointer.
-        let syncobj = unsafe { drm_syncobj_find(file, args.handle) };
-        if syncobj.is_null() {
+        let Ok(syncobj) = (unsafe { lookup_syncobj(file, args.handle) }) else {
             return -EINVAL;
-        }
+        };
         let ret = drm_syncobj_get_fd(syncobj);
-        // SAFETY: releasing the reference acquired by `drm_syncobj_find`.
-        unsafe { drm_syncobj_put(syncobj) };
         return match ret {
             Ok(fd) => {
                 args.fd = fd;
@@ -1792,16 +1613,15 @@ pub unsafe extern "C" fn drm_syncobj_handle_to_fd_ioctl(
         Ok(slot) => slot,
         Err(error) => return error,
     };
-    let mut fence = ptr::null_mut();
-    // SAFETY: `file` is valid; `fence` is a local pointer.
-    let ret = unsafe { drm_syncobj_find_fence(file, args.handle, point, 0, &mut fence) };
-    if ret != 0 {
-        return ret;
-    }
-    // SAFETY: `fence` is a valid DmaFence reference returned by find_fence.
-    let sync_file = unsafe { sync_file_create(fence) };
-    // SAFETY: `fence` reference is now owned by `sync_file`; release our local reference.
-    unsafe { dma_fence_put(fence) };
+    // SAFETY: The ioctl retains this session while the handle is resolved.
+    let fence = match unsafe { lookup_syncobj(file, args.handle) }
+        .and_then(|object| object.submitted_fence(point, false))
+    {
+        Ok(fence) => fence,
+        Err(error) => return error,
+    };
+    // SAFETY: The local reference pins the fence during sync-file creation.
+    let sync_file = unsafe { sync_file_create(fence.0) };
     if sync_file.is_null() {
         return -EINVAL;
     }
@@ -1859,7 +1679,7 @@ pub unsafe extern "C" fn drm_syncobj_fd_to_handle_ioctl(
         // SAFETY: `linux_file` is confirmed to use `DRM_SYNCOBJ_FILE_FOPS`, so `_private_data` holds a valid `DrmSyncobj` pointer.
         let syncobj = unsafe { (*linux_file)._private_data }.cast::<DrmSyncobj>();
         // SAFETY: acquiring a new strong reference for the imported handle.
-        unsafe { drm_syncobj_get(syncobj) };
+        unsafe { Arc::increment_strong_count(syncobj) };
         // SAFETY: releasing the file reference from fget.
         unsafe { fput_file(linux_file) };
         // SAFETY: the reference taken above is the one `Arc::from_raw` consumes.
@@ -1880,25 +1700,19 @@ pub unsafe extern "C" fn drm_syncobj_fd_to_handle_ioctl(
         return -EINVAL;
     }
     // SAFETY: `file` is a valid DrmFile pointer.
-    let syncobj = unsafe { drm_syncobj_find(file, args.handle) };
-    if syncobj.is_null() {
-        // SAFETY: releasing fence reference on missing syncobj handle.
-        unsafe { dma_fence_put(fence) };
-        return -ENOENT;
-    }
+    let fence = FenceRef(fence);
+    // SAFETY: The ioctl retains the session while the handle is resolved.
+    let syncobj = match unsafe { lookup_syncobj(file, args.handle) } {
+        Ok(object) => object,
+        Err(error) => return error,
+    };
     let point = if args.flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE != 0 {
         args.point
     } else {
         0
     };
     // SAFETY: `syncobj` and `fence` are confirmed valid, non-null pointers.
-    let ret = unsafe { drm_syncobj_submit_point(syncobj, fence, point) };
-    // SAFETY: releasing local references to fence and syncobj after submission.
-    unsafe {
-        dma_fence_put(fence);
-        drm_syncobj_put(syncobj);
-    }
-    ret
+    unsafe { syncobj.submit_point(fence.0, point) }
 }
 
 /// Linux `drm_syncobj_transfer_ioctl()`.
@@ -1925,51 +1739,26 @@ pub unsafe extern "C" fn drm_syncobj_transfer_ioctl(
         return -EINVAL;
     }
     // SAFETY: `file` is a valid DrmFile pointer.
-    let destination = unsafe { drm_syncobj_find(file, args.dst_handle) };
-    if destination.is_null() {
-        return -ENOENT;
-    }
-    let mut fence = ptr::null_mut();
-    // SAFETY: `file` is valid; `fence` is a local pointer.
-    let ret = unsafe {
-        drm_syncobj_find_fence(
-            file,
-            args.src_handle,
-            args.src_point,
-            args.flags as u64,
-            &mut fence,
-        )
+    let destination = match unsafe { lookup_syncobj(file, args.dst_handle) } {
+        Ok(object) => object,
+        Err(error) => return error,
     };
-    if ret != 0 {
-        // SAFETY: releasing destination syncobj reference on fence lookup failure.
-        unsafe { drm_syncobj_put(destination) };
-        return ret;
-    }
-    let timeline_fence = if args.dst_point != 0 {
-        match unwrap_merge_fence(fence) {
-            Ok(fence) => Some(fence),
-            Err(error) => {
-                // SAFETY: releasing fence and destination references on merge failure.
-                unsafe {
-                    dma_fence_put(fence);
-                    drm_syncobj_put(destination);
-                }
-                return error;
-            }
-        }
-    } else {
-        None
+    let wait = args.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT != 0;
+    // SAFETY: The ioctl retains the source session throughout lookup.
+    let mut fence = match unsafe { lookup_syncobj(file, args.src_handle) }
+        .and_then(|source| source.submitted_fence(args.src_point, wait))
+    {
+        Ok(fence) => fence,
+        Err(error) => return error,
     };
-    let submit_fence = timeline_fence.as_ref().map_or(fence, |f| f.0);
-    // SAFETY: `destination` and `submit_fence` are verified valid, non-null pointers.
-    let ret = unsafe { drm_syncobj_submit_point(destination, submit_fence, args.dst_point) };
-    // SAFETY: releasing the original `fence` reference and `destination` reference.
-    unsafe {
-        dma_fence_put(fence);
-        drm_syncobj_put(destination);
+    if args.dst_point != 0 {
+        fence = match unwrap_merge_fence(fence.0) {
+            Ok(merged) => merged,
+            Err(error) => return error,
+        };
     }
-    drop(timeline_fence);
-    ret
+    // SAFETY: The local reference keeps the selected fence live.
+    unsafe { destination.submit_point(fence.0, args.dst_point) }
 }
 
 /// Linux `drm_syncobj_wait_ioctl()`.
@@ -2539,8 +2328,7 @@ mod tests {
                 drm_syncobj_create_ioctl(dev, (&mut create as *mut DrmSyncobjCreate).cast(), file1),
                 0
             );
-            let original = drm_syncobj_find(file1, create.handle);
-            assert!(!original.is_null());
+            let original = lookup_syncobj(file1, create.handle).unwrap();
 
             let mut export = DrmSyncobjHandle {
                 handle: create.handle,
@@ -2560,9 +2348,9 @@ mod tests {
                 point: 0,
             };
             assert_eq!(syncobj_fd_ioctl(dev, file2, &mut import), 0);
-            let imported = drm_syncobj_find(file2, import.handle);
-            assert_eq!(imported, original);
-            drm_syncobj_put(imported);
+            let imported = lookup_syncobj(file2, import.handle).unwrap();
+            assert!(Arc::ptr_eq(&imported, &original));
+            drop(imported);
 
             // Destroying the source handle must not invalidate the exported
             // descriptor: it retains an independent syncobj reference.
@@ -2586,9 +2374,9 @@ mod tests {
                 point: 0,
             };
             assert_eq!(syncobj_fd_ioctl(dev, file3, &mut import_again), 0);
-            let imported_again = drm_syncobj_find(file3, import_again.handle);
-            assert_eq!(imported_again, original);
-            drm_syncobj_put(imported_again);
+            let imported_again = lookup_syncobj(file3, import_again.handle).unwrap();
+            assert!(Arc::ptr_eq(&imported_again, &original));
+            drop(imported_again);
 
             // Closing the descriptor drops only its own reference. Imported
             // handles continue to identify the same object and remain usable.
@@ -2601,13 +2389,13 @@ mod tests {
                 point: 0,
             };
             assert_eq!(syncobj_fd_ioctl(dev, file3, &mut closed_import), -EINVAL);
-            let still_alive_file2 = drm_syncobj_find(file2, import.handle);
-            assert_eq!(still_alive_file2, original);
-            drm_syncobj_put(still_alive_file2);
-            let still_alive = drm_syncobj_find(file3, import_again.handle);
-            assert_eq!(still_alive, original);
-            drm_syncobj_put(still_alive);
-            drm_syncobj_put(original);
+            let still_alive_file2 = lookup_syncobj(file2, import.handle).unwrap();
+            assert!(Arc::ptr_eq(&still_alive_file2, &original));
+            drop(still_alive_file2);
+            let still_alive = lookup_syncobj(file3, import_again.handle).unwrap();
+            assert!(Arc::ptr_eq(&still_alive, &original));
+            drop(still_alive);
+            drop(original);
 
             for (file, handle) in [(file2, import.handle), (file3, import_again.handle)] {
                 let mut destroy = DrmSyncobjDestroy { handle, pad: 0 };

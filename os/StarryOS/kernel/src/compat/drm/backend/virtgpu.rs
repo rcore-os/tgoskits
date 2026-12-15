@@ -2,7 +2,7 @@
 // Copyright 2026 The TGOSKits contributors.
 //! VirtIO GPU private DRM ioctls translated to the active RDIF device.
 
-use alloc::{boxed::Box, format, vec::Vec};
+use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{
     ffi::c_void,
     mem::size_of,
@@ -31,9 +31,8 @@ use kdrm_core::{
         drm_gem_object_put,
     },
     drm_syncobj_upstream::{
-        DrmSyncobj, drm_syncobj_find, drm_syncobj_find_fence, drm_syncobj_put,
-        drm_syncobj_replace_fence, drm_syncobj_sync_file_create, drm_syncobj_sync_file_file,
-        drm_syncobj_sync_file_get_fence, drm_syncobj_wait_fence,
+        DrmSyncobj, drm_syncobj_sync_file_create, drm_syncobj_sync_file_file,
+        drm_syncobj_sync_file_get_fence, drm_syncobj_wait_fence, lookup_syncobj,
     },
 };
 use linux_drm_uapi::virtgpu::*;
@@ -106,7 +105,7 @@ impl FileState {
 }
 
 struct ExecOutputSyncobj {
-    object: *mut DrmSyncobj,
+    object: Arc<DrmSyncobj>,
     point: u64,
 }
 
@@ -1340,7 +1339,6 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
     };
     let mut objects = Vec::new();
     if objects.try_reserve_exact(handles.len()).is_err() {
-        release_output_syncobjs(output_syncobjs);
         return NEG_ENOMEM;
     }
     for handle in handles {
@@ -1348,14 +1346,12 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
         let object = unsafe { drm_gem_object_lookup(file, handle) };
         if object.is_null() {
             release_objects(objects);
-            release_output_syncobjs(output_syncobjs);
             return NEG_ENOENT;
         }
         if gem::virgl_resource_info(object).is_none() {
             // SAFETY: Balance reference acquired via `drm_gem_object_lookup`.
             unsafe { drm_gem_object_put(object) };
             release_objects(objects);
-            release_output_syncobjs(output_syncobjs);
             return NEG_EINVAL;
         }
         objects.push(object);
@@ -1374,7 +1370,6 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
     }
     if attach_error != 0 {
         release_objects(objects);
-        release_output_syncobjs(output_syncobjs);
         return attach_error;
     }
     let completion = match with_virgl(|virgl| {
@@ -1389,14 +1384,12 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
         Ok(completion) => completion,
         Err(error) => {
             release_objects(objects);
-            release_output_syncobjs(output_syncobjs);
             return error;
         }
     };
     let fence = fence::new_completion(completion);
     if fence.is_null() {
         release_objects(objects);
-        release_output_syncobjs(output_syncobjs);
         return NEG_ENOMEM;
     }
     let mut reservation_error = 0;
@@ -1417,20 +1410,8 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
 
     let mut output_error = 0;
     for output in &output_syncobjs {
-        let ret = if output.point == 0 {
-            // SAFETY: `output.object` is a valid `DrmSyncobj` and `fence` is a valid fence.
-            unsafe { drm_syncobj_replace_fence(output.object, fence) };
-            0
-        } else {
-            // SAFETY: `output.object` is a valid `DrmSyncobj` and `fence` is a valid fence.
-            unsafe {
-                kdrm_core::drm_syncobj_upstream::drm_syncobj_add_point_auto(
-                    output.object,
-                    fence,
-                    output.point,
-                )
-            }
-        };
+        // SAFETY: The submission owns its fence through output publication.
+        let ret = unsafe { output.object.submit_point(fence, output.point) };
         if ret != 0 && output_error == 0 {
             output_error = ret;
         }
@@ -1443,7 +1424,6 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
     // SAFETY: Releasing initial reference of `fence` created by `fence::new_completion`.
     unsafe { dma_fence_put(fence) };
     release_objects(objects);
-    release_output_syncobjs(output_syncobjs);
     if fd_error != 0 {
         return fd_error;
     }
@@ -1468,34 +1448,12 @@ fn wait_input_syncobjs(file: *mut DrmFile, request: &DrmVirtgpuExecbuffer) -> Re
         if descriptor.flags & !VIRTGPU_EXECBUF_SYNCOBJ_FLAGS != 0 {
             return Err(NEG_EINVAL);
         }
-        let mut fence = ptr::null_mut();
-        // SAFETY: `file` is valid; looking up syncobj fence writes an acquired reference to `fence` or null.
-        let ret = unsafe {
-            drm_syncobj_find_fence(file, descriptor.handle, descriptor.point, 0, &mut fence)
-        };
-        if ret != 0 {
-            return Err(ret);
-        }
-        // SAFETY: `fence` was returned non-null on success.
-        let wait = unsafe { drm_syncobj_wait_fence(fence, true) };
-        // SAFETY: Releasing reference acquired from `drm_syncobj_find_fence`.
-        unsafe { dma_fence_put(fence) };
-        if wait != 0 {
-            return Err(wait);
-        }
-        if descriptor.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0 {
-            // SAFETY: `file` is valid; `drm_syncobj_find` returns a referenced syncobj or null.
-            let object = unsafe { drm_syncobj_find(file, descriptor.handle) };
-            if object.is_null() {
-                return Err(NEG_ENOENT);
-            }
-            // SAFETY: `object` was verified non-null. Replacing fence with null resets it;
-            // `drm_syncobj_put` balances the reference acquired by `drm_syncobj_find`.
-            unsafe {
-                drm_syncobj_replace_fence(object, ptr::null_mut());
-                drm_syncobj_put(object);
-            }
-        }
+        // SAFETY: The ioctl pins the session for the handle lookup.
+        let object = unsafe { lookup_syncobj(file, descriptor.handle)? };
+        object.wait_input(
+            descriptor.point,
+            descriptor.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0,
+        )?;
     }
     Ok(())
 }
@@ -1515,15 +1473,10 @@ fn collect_output_syncobjs(
         .map_err(|_| NEG_ENOMEM)?;
     for descriptor in descriptors {
         if descriptor.flags != 0 {
-            release_output_syncobjs(output);
             return Err(NEG_EINVAL);
         }
-        // SAFETY: `file` is valid; `drm_syncobj_find` returns a referenced syncobj or null.
-        let object = unsafe { drm_syncobj_find(file, descriptor.handle) };
-        if object.is_null() {
-            release_output_syncobjs(output);
-            return Err(NEG_ENOENT);
-        }
+        // SAFETY: The ioctl pins the session for the handle lookup.
+        let object = unsafe { lookup_syncobj(file, descriptor.handle)? };
         output.push(ExecOutputSyncobj {
             object,
             point: descriptor.point,
@@ -1569,13 +1522,6 @@ fn copy_strided_syncobjs(
         descriptors.push(descriptor);
     }
     Ok(descriptors)
-}
-
-fn release_output_syncobjs(output: Vec<ExecOutputSyncobj>) {
-    for entry in output {
-        // SAFETY: `entry.object` holds a reference acquired in `collect_output_syncobjs`.
-        unsafe { drm_syncobj_put(entry.object) };
-    }
 }
 
 fn release_objects(objects: Vec<*mut DrmGemObject>) {
