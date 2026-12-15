@@ -504,7 +504,9 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
         let mount_at = start
             .create("mounted", CreateSpec::Directory, attr)
             .unwrap();
-        mount_at.mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain())).unwrap();
+        mount_at
+            .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
+            .unwrap();
         start
             .create("link", CreateSpec::Symlink { target: "//inner/" }, attr)
             .unwrap();
@@ -955,9 +957,8 @@ fn committed_and_indeterminate_status_never_retry_creation() {
 }
 
 #[test]
-fn unsupported_backend_does_not_fall_back_to_legacy_creation() {
-    // SimpleDir has no namespace mutation implementation. The transaction
-    // rejects it before any legacy operation could run.
+fn readonly_schema_rejects_scoped_creation_before_install() {
+    // SimpleDir explicitly denies mutation, including a scoped regular create.
     use axfs_ng_vfs::tree::{DirSchema, SimpleDir};
     let fs = SimpleFs::new_with(&VfsDomain::new(), "unsupported".into(), 0, |fs| {
         SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
@@ -972,7 +973,7 @@ fn unsupported_backend_does_not_fall_back_to_legacy_creation() {
             ResolveFlags::BENEATH,
             &mut DefaultLinkResolver as &mut dyn LinkResolver
         ),
-        Err(VfsError::OperationNotSupported)
+        Err(VfsError::OperationNotPermitted)
     ));
     assert!(matches!(
         root.lookup_no_follow("slot"),
@@ -1098,7 +1099,7 @@ fn returned_descriptions_retain_admission_until_the_last_consumer() {
         let at = anchor.create("mnt", CreateSpec::Directory, attr).unwrap();
         // Exercise the qualified native data owner, not test_memory's
         // intentionally opaque FileStorage adapter.
-        let (filesystem, _) = MemoryFs::create_transactional(
+        let (filesystem, _) = MemoryFs::create(
             anchor.mountpoint().domain(),
             MemoryKind::Tmpfs {
                 bytes: None,

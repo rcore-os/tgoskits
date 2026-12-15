@@ -20,7 +20,7 @@ mod cache;
 mod create;
 mod transaction;
 use cache::DirectoryCache;
-pub(crate) use cache::SlotReservation;
+use create::CreateError;
 pub use create::CreateOutcome;
 pub use transaction::{
     CanonicalSlot, InstallEffect, NameKey, NamespaceDirMutOps, NamespaceLookupPolicy,
@@ -369,17 +369,6 @@ pub trait DirNodeOps: NodeOps {
     /// gate so a rename acts on the bindings selected under it.
     fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
         None
-    }
-
-    /// Optional owner-bound admission for an exact expected or missing name. The owner
-    /// must retain canonical identity and arbitrate all namespace writers,
-    /// including callers that do not enter through this VFS directory cache.
-    fn observe_native_name(
-        &self,
-        _name: ValidatedName<'_>,
-        _expected: Option<&DirEntry>,
-    ) -> Result<Option<Box<dyn crate::NativeNameObservationOps>>, crate::TerminalSlotError> {
-        Ok(None)
     }
 
     /// Returns a cache-only version for confirmed missing names, if supported.
@@ -810,13 +799,6 @@ impl DirNode {
         self.ordered_names.is_some()
     }
 
-    pub(crate) fn shares_ordered_gate(&self, other: &Self) -> bool {
-        self.ordered_names
-            .as_ref()
-            .zip(other.ordered_names.as_ref())
-            .is_some_and(|(ours, theirs)| Arc::ptr_eq(ours, theirs))
-    }
-
     // Ordered publication for native backends only. Unmigrated backends may recurse
     // into VFS operations and must not take this lock around their callbacks.
     fn lock_names(&self) -> Option<MutexGuard<'_, ()>> {
@@ -936,7 +918,6 @@ impl DirNode {
         let entry;
         let names = self.lock_names();
         if let Some((parent, _)) = observed {
-            self.check_unreserved(name).map_err(Rejected)?;
             if !parent.is_linked() {
                 return Err(Reobserve);
             }
@@ -1017,21 +998,6 @@ impl DirNode {
         self.create_classified(ValidatedName::parse(name)?, spec, attr)
             .map_err(Self::create_error)?
             .into_result()
-    }
-
-    pub(crate) fn publish_native_entry(
-        &self,
-        name: &str,
-        entry: DirEntry,
-        previous: Option<&DirEntry>,
-    ) -> Option<DirEntry> {
-        let names = self.lock_names();
-        if let Some(previous) = previous {
-            previous.disconnect();
-        }
-        let retired = self.install_committed(name.into(), entry);
-        drop(names);
-        retired
     }
 
     fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
@@ -1474,9 +1440,7 @@ impl DirNode {
             ) {
                 // Completion failure is already terminal, even AlreadyExists.
                 Ok(installed) => installed.into_result().map(|entry| (entry, true)),
-                Err(crate::TerminalSlotError::Rejected(VfsError::AlreadyExists))
-                    if !options.create_new =>
-                {
+                Err(CreateError::Rejected(VfsError::AlreadyExists)) if !options.create_new => {
                     self.lookup(validated.as_str()).map(|entry| (entry, false))
                 }
                 Err(error) => Err(Self::create_error(error)),

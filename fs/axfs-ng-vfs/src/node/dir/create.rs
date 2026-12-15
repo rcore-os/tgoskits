@@ -3,9 +3,14 @@
 use alloc::borrow::ToOwned;
 
 use super::{DirNode, InstalledEntry};
-use crate::{
-    CreateAttr, CreateSpec, DirEntry, TerminalSlotError, VfsError, VfsResult, path::ValidatedName,
-};
+use crate::{CreateAttr, CreateSpec, DirEntry, VfsError, VfsResult, path::ValidatedName};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CreateError {
+    Rejected(VfsError),
+    Committed(VfsError),
+    Indeterminate(VfsError),
+}
 
 /// Namespace evidence for one regular create, separate from completion.
 /// Only the owner may report absence or successful restoration. Unknown
@@ -33,14 +38,14 @@ impl CreateOutcome {
         }
     }
 
-    pub(crate) fn into_terminal_result(self) -> Result<InstalledEntry, TerminalSlotError> {
+    fn into_create_result(self) -> Result<InstalledEntry, CreateError> {
         match self {
             Self::Installed(installed) => Ok(installed),
             Self::NotInstalled(error) | Self::RolledBack(error) => {
-                Err(TerminalSlotError::Rejected(error))
+                Err(CreateError::Rejected(error))
             }
-            Self::InstalledWithoutEntry(error) => Err(TerminalSlotError::Committed(error)),
-            Self::Indeterminate(error) => Err(TerminalSlotError::Indeterminate(error)),
+            Self::InstalledWithoutEntry(error) => Err(CreateError::Committed(error)),
+            Self::Indeterminate(error) => Err(CreateError::Indeterminate(error)),
         }
     }
 }
@@ -51,43 +56,41 @@ impl DirNode {
         name: ValidatedName<'_>,
         spec: CreateSpec<'_>,
         attr: CreateAttr,
-    ) -> Result<InstalledEntry, TerminalSlotError> {
+    ) -> Result<InstalledEntry, CreateError> {
         let names = self.lock_names();
         self.check_mutation_slot(name.as_str())
-            .map_err(TerminalSlotError::Rejected)?;
+            .map_err(CreateError::Rejected)?;
         let (installed, retired) = self.create_committed(name, spec, attr);
         drop(names);
         drop(retired);
         installed
     }
 
-    pub(super) fn create_error(error: TerminalSlotError) -> VfsError {
+    pub(super) fn create_error(error: CreateError) -> VfsError {
         match error {
-            TerminalSlotError::Rejected(error)
-            | TerminalSlotError::Committed(error)
-            | TerminalSlotError::Indeterminate(error) => error,
-            TerminalSlotError::Unsupported => VfsError::OperationNotSupported,
-            TerminalSlotError::Reobserve => VfsError::WouldBlock,
+            CreateError::Rejected(error)
+            | CreateError::Committed(error)
+            | CreateError::Indeterminate(error) => error,
         }
     }
 
-    pub(super) fn create_committed(
+    fn create_committed(
         &self,
         name: ValidatedName<'_>,
         spec: CreateSpec<'_>,
         attr: CreateAttr,
-    ) -> (Result<InstalledEntry, TerminalSlotError>, Option<DirEntry>) {
+    ) -> (Result<InstalledEntry, CreateError>, Option<DirEntry>) {
         let installed = self
             .ops
             .mut_ops()
-            .map_err(TerminalSlotError::Rejected)
+            .map_err(CreateError::Rejected)
             .and_then(|ops| {
                 if matches!(spec, CreateSpec::Regular) {
                     ops.create_regular_with_outcome(name, attr)
-                        .into_terminal_result()
+                        .into_create_result()
                 } else {
                     ops.create_with_outcome(name, spec, attr)
-                        .map_err(TerminalSlotError::Rejected)
+                        .map_err(CreateError::Rejected)
                 }
             });
         let retired = match &installed {
@@ -101,14 +104,10 @@ impl DirNode {
 
     /// Retire only cache knowledge, never disconnect an object whose removal
     /// was not proved. Return owners for destruction outside namespace gates.
-    pub(crate) fn invalidate_create_error(
-        &self,
-        name: &str,
-        error: &TerminalSlotError,
-    ) -> Option<DirEntry> {
+    fn invalidate_create_error(&self, name: &str, error: &CreateError) -> Option<DirEntry> {
         if matches!(
             error,
-            TerminalSlotError::Committed(_) | TerminalSlotError::Indeterminate(_)
+            CreateError::Committed(_) | CreateError::Indeterminate(_)
         ) {
             self.remove_cache_after_mutation(name)
         } else {

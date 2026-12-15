@@ -97,7 +97,7 @@ mod tests {
     use crate::file::{File, FileDataBinding, FileDataHandle, FileFlags};
 
     fn backing() -> (Location, FileBackend) {
-        let (fs, _) = MemoryFs::create_with_ordered_names(
+        let (fs, _) = MemoryFs::create(
             crate::filesystem_domain(),
             MemoryKind::Tmpfs {
                 bytes: Some(8192),

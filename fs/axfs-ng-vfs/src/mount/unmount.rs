@@ -14,7 +14,7 @@ pub enum UnmountCommitError {
     /// The mount topology changed after the plan was created and must be
     /// planned and admitted again.
     TopologyChanged,
-    /// An affected terminal relation is reserved, or a normal unmount target
+    /// A normal unmount target
     /// gained a child mount or active use before commit.
     ResourceBusy,
 }
@@ -38,24 +38,10 @@ pub struct UnmountPlan {
     kind: UnmountKind,
     topology_version: u64,
     targets: Vec<UnmountTarget>,
-    // A public normal plan is held by its caller through any cache writeback
-    // and VFS flush. Internal replanning only compares the current targets.
-    holds_intent: bool,
-}
-
-impl Drop for UnmountPlan {
-    fn drop(&mut self) {
-        if self.holds_intent {
-            for mount in self.targets() {
-                mount.relations.lock().unmount_intents -= 1;
-            }
-        }
-    }
 }
 
 impl UnmountPlan {
-    /// Revalidates the attachments before expensive preparation. A normal
-    /// plan already excludes new terminal reservations on the target edges.
+    /// Revalidates the attachments before expensive preparation.
     pub fn check_admission(&self) -> Result<(), UnmountCommitError> {
         let mut topology = TopologyUpdate::new(&self.domain);
         self.revalidate_for_flush_locked(&mut topology)
@@ -111,9 +97,6 @@ impl UnmountPlan {
                 .is_some_and(|mount| Arc::ptr_eq(mount, &target.mountpoint));
             if !same_anchor || !same_slot {
                 return Err(UnmountCommitError::TopologyChanged);
-            }
-            if target.mountpoint.check_terminal_edge_locked().is_err() {
-                return Err(UnmountCommitError::ResourceBusy);
             }
         }
         if self.kind == UnmountKind::Normal && (self.has_children() || self.has_active_uses()) {
@@ -205,19 +188,10 @@ impl Mountpoint {
         Ok(())
     }
 
-    /// Plans a single unmount, including its propagation targets. A normal
-    /// plan also excludes new terminal admission on these edges until commit
-    /// or drop, including while the caller performs unlocked cache writeback.
+    /// Plans a single unmount, including its propagation targets.
     pub fn plan_unmount(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
         let mut topology = TopologyUpdate::new(self.domain());
-        let mut plan = self.plan_unmount_locked(kind, &mut topology)?;
-        if kind == UnmountKind::Normal {
-            for mount in plan.targets() {
-                mount.relations.lock().unmount_intents += 1;
-            }
-            plan.holds_intent = true;
-        }
-        Ok(plan)
+        self.plan_unmount_locked(kind, &mut topology)
     }
 
     fn plan_unmount_locked(
@@ -252,7 +226,6 @@ impl Mountpoint {
             topology.keep_mount(mountpoint);
         }
         for mountpoint in mounts {
-            mountpoint.check_terminal_edge_locked()?;
             let (parent, anchor) = mountpoint.binding().ok_or(VfsError::InvalidInput)?;
             topology.keep_mount(&parent);
             targets.push(UnmountTarget {
@@ -266,7 +239,6 @@ impl Mountpoint {
             kind,
             topology_version: self.domain().topology_version(),
             targets,
-            holds_intent: false,
         };
         if kind == UnmountKind::Normal && (plan.has_children() || plan.has_active_uses()) {
             return Err(VfsError::ResourceBusy);

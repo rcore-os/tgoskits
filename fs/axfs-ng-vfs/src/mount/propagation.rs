@@ -48,7 +48,7 @@ impl AttachmentSite {
                 .get(anchor.key())
                 .is_some_and(|child| Arc::ptr_eq(child, &self.parent)),
             // A Location can outlive its old mount tree. Preserve ordinary
-            // mounting into that tree without treating it as terminal-admitted
+            // mounting into that tree without assuming current
             // namespace membership. The original weak parent cannot revive.
             (Some((None, expected)), Some(anchor)) => Arc::ptr_eq(expected, anchor),
             _ => false,
@@ -433,7 +433,7 @@ impl Mountpoint {
             let mut topology = TopologyUpdate::new(domain);
             topology.pin_lineage(target.mountpoint());
             // Fail before lookup or backend preparation when the source
-            // slot is already protected by terminal admission.
+            // slot is reserved by another attachment.
             AttachmentSite::capture_locked(target, &mut topology)?;
             snapshot = PropagationSnapshot::capture_locked(target, &mut topology)?;
         }
@@ -515,7 +515,6 @@ impl Mountpoint {
     }
 
     fn validate_attachment_locked(self: &Arc<Self>, target: &Location) -> VfsResult<()> {
-        self.check_terminal_edge_locked()?;
         if self.active_uses.lock().normally_unmounted || !self.is_root() {
             return Err(VfsError::InvalidInput);
         }

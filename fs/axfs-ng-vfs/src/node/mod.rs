@@ -252,6 +252,7 @@ enum SlotBinding {
     OrderedBacking,
     OrderedMountShadow,
     DynamicBacking,
+    Ephemeral,
 }
 
 impl Reference {
@@ -281,11 +282,12 @@ impl Reference {
         else {
             return SlotBinding::Legacy;
         };
-        if dir.namespace_domain().is_some()
-            && dir.inner().namespace_lookup_policy(self.position.name())
-                != NamespaceLookupPolicy::Permanent
-        {
-            return SlotBinding::DynamicBacking;
+        if dir.namespace_domain().is_some() && !self.transient_mount_slot {
+            match dir.inner().namespace_lookup_policy(self.position.name()) {
+                NamespaceLookupPolicy::Permanent => {}
+                NamespaceLookupPolicy::Revalidate => return SlotBinding::DynamicBacking,
+                NamespaceLookupPolicy::Ephemeral => return SlotBinding::Ephemeral,
+            }
         }
         let ordered = dir.has_ordered_names() || dir.namespace_domain().is_some();
         match (ordered, self.transient_mount_slot) {
@@ -596,9 +598,8 @@ impl DirEntry {
     }
 
     pub(crate) fn pin_mount_name(&self) -> VfsResult<Option<MountNamePin>> {
-        if self.0.slot_binding == SlotBinding::DynamicBacking {
-            // A local pin cannot protect a slot published through another
-            // view. Such a backend needs a native attachment pin first.
+        if self.0.slot_binding == SlotBinding::Ephemeral {
+            // An uncached lookup has no stable slot for an attachment.
             return Err(VfsError::OperationNotSupported);
         }
         if self.0.slot_binding == SlotBinding::Legacy {
@@ -610,6 +611,12 @@ impl DirEntry {
         }
         use_state.attachments += 1;
         Ok(Some(MountNamePin(self.clone())))
+    }
+
+    /// Keep the covered identity reachable until the last attachment leaves.
+    /// The next lookup then revalidates the underlying view.
+    fn has_dynamic_cover(&self) -> bool {
+        self.0.slot_binding == SlotBinding::DynamicBacking && self.0.name_use.lock().attachments > 0
     }
 
     fn is_mount_shadow(&self) -> bool {
@@ -635,11 +642,6 @@ impl DirEntry {
             SlotBinding::OrderedBacking | SlotBinding::DynamicBacking
         ) {
             return Ok(None);
-        }
-        // The ordered gate also covers slot reservations. A parent must
-        // retain its own binding for as long as one of its slots is reserved.
-        if self.as_dir().is_ok_and(DirNode::has_reserved_slots) {
-            return Err(VfsError::ResourceBusy);
         }
         let mut use_state = self.0.name_use.lock();
         if use_state.attachments != 0 || use_state.changing {
@@ -687,7 +689,10 @@ impl DirEntry {
             }
             match position {
                 DentryPosition::Linked { parent, name } => {
-                    if current.0.slot_binding == SlotBinding::DynamicBacking {
+                    if matches!(
+                        current.0.slot_binding,
+                        SlotBinding::DynamicBacking | SlotBinding::Ephemeral
+                    ) {
                         dynamic.push((parent.clone(), name, current));
                     }
                     current = parent;

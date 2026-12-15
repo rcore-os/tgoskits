@@ -106,11 +106,8 @@ mod tests {
 
     #[test]
     fn prepared_image_keeps_exact_io_permissions_and_revokes_old_snapshots() {
-        let (fs, _) = MemoryFs::create_with_ordered_names(
-            crate::filesystem_domain(),
-            MemoryKind::Ramfs,
-            resident_file,
-        );
+        let (fs, _) =
+            MemoryFs::create(crate::filesystem_domain(), MemoryKind::Ramfs, resident_file);
         let root = Mountpoint::new_root(&fs).root_location();
         let file = root
             .create(

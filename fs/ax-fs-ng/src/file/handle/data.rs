@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn prepared_resident_data_retains_object_cache_and_open_leases() {
-        let (fs, _) = MemoryFs::create_with_ordered_names(
+        let (fs, _) = MemoryFs::create(
             crate::filesystem_domain(),
             MemoryKind::Tmpfs {
                 bytes: Some(8192),
@@ -437,11 +437,8 @@ mod tests {
 
     #[test]
     fn preparation_preserves_access_and_rejects_unqualified_providers() {
-        let (fs, _) = MemoryFs::create_with_ordered_names(
-            crate::filesystem_domain(),
-            MemoryKind::Ramfs,
-            resident_file,
-        );
+        let (fs, _) =
+            MemoryFs::create(crate::filesystem_domain(), MemoryKind::Ramfs, resident_file);
         let root = Mountpoint::new_root(&fs).root_location();
         let location = create(&root, "image");
         let file = File::new(FileBackend::Direct(location.clone()), FileFlags::READ);

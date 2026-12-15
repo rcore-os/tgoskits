@@ -109,7 +109,7 @@ impl Location {
         let mut run = || {
             txn.access().check_domain(self.mountpoint.domain())?;
             self.validate_namespace_attachments_in(txn.access())?;
-            let _write = self.mountpoint.reserve_terminal_write()?;
+            let _write = self.mountpoint.reserve_namespace_write()?;
             Ok(self.entry.as_dir()?.create_in(txn, name, spec, attr))
         };
         run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
@@ -132,7 +132,7 @@ impl Location {
             .as_dir()?
             .create_authorized_in(txn, name, spec, attr, || {
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
-                self.mountpoint.reserve_terminal_write()
+                self.mountpoint.reserve_namespace_write()
             }))
     }
 
@@ -149,7 +149,7 @@ impl Location {
                 return Err(VfsError::CrossesDevices);
             }
             self.validate_namespace_attachments_in(txn.access())?;
-            let _write = self.mountpoint.reserve_terminal_write()?;
+            let _write = self.mountpoint.reserve_namespace_write()?;
             Ok(self.entry.as_dir()?.link_in(txn, name, &source.entry))
         };
         run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
@@ -178,7 +178,7 @@ impl Location {
             .link_authorized_in(txn, name, &source.entry, || {
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
                 policy.check_hard_link(source)?;
-                self.mountpoint.reserve_terminal_write()
+                self.mountpoint.reserve_namespace_write()
             }))
     }
 
@@ -192,7 +192,7 @@ impl Location {
         let mut run = || {
             txn.access().check_domain(self.mountpoint.domain())?;
             self.validate_namespace_attachments_in(txn.access())?;
-            let _write = self.mountpoint.reserve_terminal_write()?;
+            let _write = self.mountpoint.reserve_namespace_write()?;
             Ok(self.entry.as_dir()?.unlink_in(txn, name, is_dir))
         };
         run().unwrap_or_else(|err| NamespaceOutcome::rejected(RemoveEffect::Unchanged, err))
@@ -218,7 +218,7 @@ impl Location {
                 let selected = self.wrap(entry.clone());
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
                 policy.check_sticky_delete(self, &selected)?;
-                let reservation = self.mountpoint.reserve_terminal_write()?;
+                let reservation = self.mountpoint.reserve_namespace_write()?;
                 observe(&selected);
                 Ok(reservation)
             }))
@@ -273,7 +273,7 @@ impl Location {
                         policy.check_sticky_delete(target_dir, &target_dir.wrap(to.clone()))?;
                     }
                 }
-                self.mountpoint.reserve_terminal_write()
+                self.mountpoint.reserve_namespace_write()
             },
         )
     }

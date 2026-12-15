@@ -1,4 +1,4 @@
-//! VFS read-only publication and terminal-create write admission.
+//! VFS read-only publication and namespace write admission.
 
 use core::sync::atomic::Ordering;
 
@@ -7,27 +7,27 @@ use crate::{VfsError, VfsResult, fs::FilesystemWritePolicy};
 
 /// Held across backend create and publication, but not across policy callbacks.
 /// It does not certify any mount edge or prevent lazy detachment.
-pub(crate) struct TerminalWriteReservation<'a>(&'a Mountpoint);
+pub(crate) struct NamespaceWriteGuard<'a>(&'a Mountpoint);
 
-impl Drop for TerminalWriteReservation<'_> {
+impl Drop for NamespaceWriteGuard<'_> {
     fn drop(&mut self) {
         let mut policy = self.0.filesystem_state.write_policy.lock();
         let mut mount = self.0.active_uses.lock();
-        policy.terminal_writers -= 1;
-        mount.terminal_writers -= 1;
+        policy.namespace_writers -= 1;
+        mount.namespace_writers -= 1;
     }
 }
 
 impl Mountpoint {
-    pub(crate) fn reserve_terminal_write(&self) -> VfsResult<TerminalWriteReservation<'_>> {
+    pub(crate) fn reserve_namespace_write(&self) -> VfsResult<NamespaceWriteGuard<'_>> {
         let mut policy = self.filesystem_state.write_policy.lock();
         if policy.readonly || self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let mut mount = self.active_uses.lock();
-        policy.terminal_writers += 1;
-        mount.terminal_writers += 1;
-        Ok(TerminalWriteReservation(self))
+        policy.namespace_writers += 1;
+        mount.namespace_writers += 1;
+        Ok(NamespaceWriteGuard(self))
     }
 
     /// Returns this mount's local write restriction.
@@ -46,13 +46,13 @@ impl Mountpoint {
     }
 
     /// Updates only the shared VFS restriction, without changing backend state.
-    /// Returns `ResourceBusy` if the change would restrict a terminal writer.
+    /// Returns `ResourceBusy` if the change would restrict a namespace writer.
     pub fn set_filesystem_readonly(&self, readonly: bool) -> VfsResult<()> {
         self.filesystem_state.set_readonly(readonly)
     }
 
     /// Updates only the local write restriction. Returns `ResourceBusy` if
-    /// the change would restrict a terminal writer on this mount.
+    /// the change would restrict a namespace writer on this mount.
     pub fn set_readonly(&self, readonly: bool) -> VfsResult<()> {
         let mut policy = self.filesystem_state.write_policy.lock();
         let mut options = self.mount_options();
@@ -66,7 +66,7 @@ impl Mountpoint {
     }
 
     /// Replaces this mount's options, without changing the superblock.
-    /// Returns `ResourceBusy` if a new restriction conflicts with a terminal writer.
+    /// Returns `ResourceBusy` if a new restriction conflicts with a namespace writer.
     pub fn set_mount_options(&self, options: MountOptions) -> VfsResult<()> {
         let mut policy = self.filesystem_state.write_policy.lock();
         self.publish_options(&mut policy, options, None)
@@ -130,7 +130,7 @@ impl Mountpoint {
     ) -> VfsResult<()> {
         if options.flags.contains(MountFlags::READ_ONLY)
             && !self.is_readonly()
-            && self.active_uses.lock().terminal_writers != 0
+            && self.active_uses.lock().namespace_writers != 0
         {
             return Err(VfsError::ResourceBusy);
         }

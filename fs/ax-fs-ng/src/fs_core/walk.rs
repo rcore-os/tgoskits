@@ -424,13 +424,9 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 FollowTarget::Jump(target) => {
                                     {
                                         let read = domain.read_if_epoch(epoch)?;
-                                        if final_component
-                                            && segment.tail.required == DirectoryRequirement::None
-                                        {
-                                            target.validate_namespace_object_in(read.access())?;
-                                        } else {
-                                            target.validate_namespace_origin_in(read.access())?;
-                                        }
+                                        // A jump selects an object even when its name is gone.
+                                        // Directory requirements belong to suffix processing.
+                                        target.validate_namespace_object_in(read.access())?;
                                     }
                                     location = target;
                                     if final_component {
@@ -739,9 +735,17 @@ mod tests {
         assert_eq!(name, "new");
 
         target.unlink("file", false).unwrap();
-        assert!(fs.resolve_with_options("file-link", flags, &mut magic).unwrap().ptr_eq(&file));
+        assert!(
+            fs.resolve_with_options("file-link", flags, &mut magic)
+                .unwrap()
+                .ptr_eq(&file)
+        );
         for path in ["file-link/", "file-link/child"] {
-            assert_eq!(fs.resolve_with_options(path, flags, &mut magic).unwrap_err(), VfsError::NotADirectory);
+            assert_eq!(
+                fs.resolve_with_options(path, flags, &mut magic)
+                    .unwrap_err(),
+                VfsError::NotADirectory
+            );
         }
     }
 
@@ -819,7 +823,10 @@ mod tests {
         let inside = create(&start, "file", CreateSpec::Regular);
         let mount_at = create(&start, "mount", CreateSpec::Directory);
         let mounted = mount_at
-            .mount_with_source(&crate::test_memory::tmpfs_in(root.mountpoint().domain()), "test")
+            .mount_with_source(
+                &crate::test_memory::tmpfs_in(root.mountpoint().domain()),
+                "test",
+            )
             .unwrap()
             .root_location();
         link(&start, "plain", "/file");

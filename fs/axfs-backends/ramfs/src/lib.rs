@@ -230,24 +230,6 @@ impl MemoryFs {
         (Filesystem::new(domain, handle.clone()), handle)
     }
 
-    /// Compatibility spelling for `create`; no ordered-name gate is installed.
-    pub fn create_with_ordered_names(
-        domain: &Arc<VfsDomain>,
-        kind: MemoryKind,
-        storage: StorageFactory,
-    ) -> (Filesystem, Arc<Self>) {
-        Self::create(domain, kind, storage)
-    }
-
-    /// Compatibility spelling for `create`; all instances are transactional.
-    pub fn create_transactional(
-        domain: &Arc<VfsDomain>,
-        kind: MemoryKind,
-        storage: StorageFactory,
-    ) -> (Filesystem, Arc<Self>) {
-        Self::create(domain, kind, storage)
-    }
-
     fn get(&self, ino: u64) -> Arc<Inode> {
         self.inodes.lock_irqsave()[ino as usize - 1].clone()
     }

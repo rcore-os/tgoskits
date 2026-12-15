@@ -30,24 +30,10 @@ use crate::{
 mod admission;
 mod anchor;
 mod namespace;
-mod native_names;
-pub use native_names::{
-    NativeDirectoryCopy, NativeDirectoryIdentity, NativeNameLease, NativeNameLeaseOps,
-    NativeNameLeases, NativeNameObservation, NativeNameObservationOps, NativePreparedTree,
-    NativePreparedTreeOps, NativeTreeEntries, NativeTreeInstallation, NativeTreePublication,
-    NativeTreeSpec,
-};
-mod terminal;
-mod transaction;
-pub use terminal::{
-    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalCoveredStart,
-    TerminalDirectoryCheck, TerminalInRootSymlink, TerminalMountAscent, TerminalMountCrossing,
-    TerminalObservation, TerminalPathScope, TerminalPathStep, TerminalRootClamp, TerminalSlotError,
-    TerminalStart, TerminalSymlink,
-};
 mod options;
 mod propagation;
 mod readonly;
+mod transaction;
 
 mod unmount;
 
@@ -194,7 +180,7 @@ struct MountUseState {
     users: usize,
     normally_unmounted: bool,
     // Updated only while also holding the filesystem write policy lock.
-    terminal_writers: usize,
+    namespace_writers: usize,
 }
 
 /// Owns one counted mount use, released automatically on drop.
@@ -282,7 +268,6 @@ impl DetachedMount {
     }
 
     fn from_root(root: Arc<Mountpoint>) -> Self {
-        root.relations.lock().detached_owner = true;
         Self {
             root,
             attached: AtomicBool::new(false),
@@ -299,7 +284,6 @@ impl DetachedMount {
         // or a pivot does not transfer this ownership.
         let _topology = self.root.domain().topology.lock();
         self.attached.store(true, Ordering::Release);
-        self.root.relations.lock().detached_owner = false;
         Ok(())
     }
 }
@@ -693,8 +677,6 @@ impl Mountpoint {
             return Err(VfsError::InvalidInput);
         }
         let put_old_anchor = MountAnchor::capture(put_old)?;
-        self.check_terminal_edge_locked()?;
-        new_root_mp.check_terminal_edge_locked()?;
         new_root_mp.check_cover_locked(&put_old_anchor)?;
         let removed_new = new_parent.children.lock().remove(new_anchor.key());
         let removed_old = old_binding
@@ -840,7 +822,6 @@ impl Mountpoint {
         }
 
         let new_anchor = MountAnchor::capture(new_location)?;
-        self.check_terminal_edge_locked()?;
         new_location.mountpoint().check_cover_locked(&new_anchor)?;
         let removed = old_parent.children.lock().remove(old_anchor.key());
         let replaced = new_location

@@ -14,7 +14,15 @@ pub fn isolated_root() -> axfs_ng_vfs::Location {
 }
 
 pub fn tmpfs_in(domain: &Arc<axfs_ng_vfs::VfsDomain>) -> Filesystem {
-    MemoryFs::create(domain, MemoryKind::Tmpfs { bytes: None, inodes: None }, resident_file).0
+    MemoryFs::create(
+        domain,
+        MemoryKind::Tmpfs {
+            bytes: None,
+            inodes: None,
+        },
+        resident_file,
+    )
+    .0
 }
 
 /// Creates a tmpfs instance with its default limits.
@@ -24,7 +32,7 @@ pub fn tmpfs() -> Filesystem {
 
 /// Creates a tmpfs instance with explicitly configured limits.
 pub fn tmpfs_with_limits(bytes: Option<u64>, inodes: Option<NonZeroU64>) -> Filesystem {
-    MemoryFs::create_transactional(
+    MemoryFs::create(
         filesystem_domain(),
         MemoryKind::Tmpfs { bytes, inodes },
         resident_file,
@@ -38,12 +46,12 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
         bytes: None,
         inodes: None,
     };
-    MemoryFs::create_transactional(filesystem_domain(), kind, resident_file)
+    MemoryFs::create(filesystem_domain(), kind, resident_file)
 }
 
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
-    MemoryFs::create_transactional(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
+    MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
 }
 
 fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {

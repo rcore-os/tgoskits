@@ -182,7 +182,7 @@ pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
     anonymous_device: u64,
-    /// Orders VFS read-only publication and terminal create admission across aliases.
+    /// Orders VFS read-only publication and namespace write admission across aliases.
     pub(crate) write_policy: RawSpinLock<FilesystemWritePolicy>,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
 }
@@ -190,12 +190,12 @@ pub(crate) struct FilesystemMountState {
 #[derive(Debug)]
 pub(crate) struct FilesystemWritePolicy {
     pub(crate) readonly: bool,
-    pub(crate) terminal_writers: usize,
+    pub(crate) namespace_writers: usize,
 }
 
 impl FilesystemWritePolicy {
     pub(crate) fn set_readonly(&mut self, readonly: bool) -> VfsResult<()> {
-        if readonly && !self.readonly && self.terminal_writers != 0 {
+        if readonly && !self.readonly && self.namespace_writers != 0 {
             return Err(VfsError::ResourceBusy);
         }
         self.readonly = readonly;
@@ -216,7 +216,7 @@ impl FilesystemMountState {
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
             write_policy: RawSpinLock::new(FilesystemWritePolicy {
                 readonly,
-                terminal_writers: 0,
+                namespace_writers: 0,
             }),
             _instance_lease: lease,
         }
@@ -344,7 +344,7 @@ impl Filesystem {
 
     /// Configures shared VFS write protection without reconfiguring the device.
     ///
-    /// A new restriction returns `ResourceBusy` while a terminal create holds
+    /// A new restriction returns `ResourceBusy` while a namespace write holds
     /// write admission on any mount of this instance.
     pub fn set_readonly(&self, readonly: bool) -> VfsResult<()> {
         self.mount_state.set_readonly(readonly)

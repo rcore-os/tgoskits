@@ -1,14 +1,12 @@
 //! Name-cache ownership and publication across lock-free backend calls.
 
-use alloc::{
-    borrow::ToOwned, boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec,
-};
+use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, sync::Arc};
 use core::{mem, ops::Bound};
 
 use hashbrown::{HashMap, HashSet};
 
 use super::{DirEntry, DirNode, ValidatedName, VfsError, VfsResult};
-use crate::{CreateAttr, CreateSpec, InstalledEntry, Location, TerminalSlotError, WeakDirEntry};
+use crate::{Location, WeakDirEntry};
 
 // Bound attacker-controlled missing names without evicting live positive
 // entries, whose user_data may own the only dirty file-page cache.
@@ -21,7 +19,6 @@ pub(super) struct DirectoryCache {
     // takes ownership of that slot's backing identity or strong cache.
     transient_mounts: HashMap<String, DirEntry>,
     identities: BTreeMap<Arc<str>, WeakDirEntry>,
-    reservations: Option<Box<ReservedName>>,
     sweep_after: Option<Arc<str>>,
     missing: HashSet<String>,
     // A cache purge is not authority to revalidate an uncertain native slot.
@@ -30,277 +27,7 @@ pub(super) struct DirectoryCache {
     generation: u64,
 }
 
-struct ReservedName {
-    name: String,
-    next: Option<Box<Self>>,
-}
-
-/// A short-lived claim on one backing slot. The borrowed directory stays
-/// alive until the claim is released, including on policy rejection.
-pub(crate) struct SlotReservation<'a> {
-    directory: &'a DirNode,
-    name: ValidatedName<'a>,
-    native: Option<crate::NativeNameLease>,
-}
-
-impl Drop for SlotReservation<'_> {
-    fn drop(&mut self) {
-        if self.native.is_some() {
-            return;
-        }
-        self.directory
-            .release_native_missing_cache(self.name.as_str());
-    }
-}
-
-impl SlotReservation<'_> {
-    pub(crate) fn create_regular(
-        &self,
-        parent: &Location,
-        attr: CreateAttr,
-    ) -> Result<InstalledEntry, TerminalSlotError> {
-        if let Some(native) = &self.native {
-            let (location, status) = native.create_regular(attr)?;
-            return Ok(InstalledEntry {
-                entry: location.entry().clone(),
-                status,
-            });
-        }
-        let names = self.directory.lock_names();
-        // The native gate orders name publication. The reservation excludes
-        // policy changes without holding a policy lock across backend I/O.
-        let write = parent
-            .mountpoint()
-            .reserve_terminal_write()
-            .map_err(TerminalSlotError::Rejected)?;
-        let (installed, retired) =
-            self.directory
-                .create_committed(self.name, CreateSpec::Regular, attr);
-        drop(write);
-        drop(names);
-        drop(retired);
-        installed
-    }
-}
-
 impl DirNode {
-    /// Mirrors an already-held native claim into the existing cache protocol.
-    /// It does not look up a name or confer native ownership. Borrowed merged
-    /// directories remain non-cacheable and get no synthetic cache evidence.
-    pub(crate) fn reserve_native_missing_cache(
-        &self,
-        name: &str,
-    ) -> Result<bool, TerminalSlotError> {
-        if !self.has_ordered_names() || !self.ops.is_cacheable_child(name) {
-            return Ok(false);
-        }
-        let mut reservation = Box::new(ReservedName {
-            name: name.to_owned(),
-            next: None,
-        });
-        let _names = self.lock_names();
-        self.check_unreserved(name)
-            .map_err(TerminalSlotError::Rejected)?;
-        let mut cache = self.cache.lock();
-        if cache.transient_mounts.contains_key(name) {
-            // The provider already supplied a native observation. A shadow
-            // invalidates that visible selection; it is not missing capability.
-            return Err(TerminalSlotError::Reobserve);
-        }
-        reservation.next = cache.reservations.take();
-        cache.reservations = Some(reservation);
-        Ok(true)
-    }
-
-    pub(crate) fn release_native_missing_cache(&self, name: &str) {
-        let retired = self.cache.lock().release_reservation(name);
-        drop(retired);
-    }
-
-    pub(crate) fn reserve_native_slot<'a>(
-        &'a self,
-        name: ValidatedName<'a>,
-        native: crate::NativeNameLease,
-    ) -> Result<SlotReservation<'a>, TerminalSlotError> {
-        Ok(SlotReservation {
-            directory: self,
-            name,
-            native: Some(native),
-        })
-    }
-
-    /// Reserves the existing slots of a cross-mount walk. Keep logical
-    /// reservations, not gate guards, while visiting gates in first-visited
-    /// order. A competing reservation fails immediately instead of waiting.
-    pub(crate) fn reserve_path_slots<'a>(
-        edges: impl Iterator<Item = (&'a DirEntry, ValidatedName<'a>, &'a DirEntry)>,
-    ) -> Result<Vec<SlotReservation<'a>>, TerminalSlotError> {
-        let mut groups: Vec<(&DirNode, Vec<_>)> = Vec::new();
-        for binding @ (parent, ..) in edges {
-            let directory = parent.as_dir().map_err(TerminalSlotError::Rejected)?;
-            if !directory.has_ordered_names() {
-                return Err(TerminalSlotError::Unsupported);
-            }
-            if let Some((_, slots)) = groups
-                .iter_mut()
-                .find(|(owner, _)| owner.shares_ordered_gate(directory))
-            {
-                slots.push(binding);
-            } else {
-                groups.push((directory, alloc::vec![binding]));
-            }
-        }
-        let mut reserved = Vec::new();
-        for (directory, bindings) in groups {
-            reserved.extend(directory.reserve_ancestor_slots(bindings.into_iter())?);
-        }
-        Ok(reserved)
-    }
-
-    /// Validates the positive ancestor edges under this terminal parent's
-    /// ordered gate. The observed entries keep the weak identities alive, so
-    /// this step needs neither a backend lookup nor a strong cache owner.
-    pub(crate) fn reserve_ancestor_slots<'a>(
-        &self,
-        edges: impl Iterator<Item = (&'a DirEntry, ValidatedName<'a>, &'a DirEntry)>,
-    ) -> Result<Vec<SlotReservation<'a>>, TerminalSlotError> {
-        let gate = self
-            .ordered_names
-            .as_ref()
-            .ok_or(TerminalSlotError::Unsupported)?;
-        let mut prepared = Vec::with_capacity(edges.size_hint().0);
-        let mut seen_slots = HashSet::new();
-        for (parent, name, child) in edges {
-            let directory = parent.as_dir().map_err(TerminalSlotError::Rejected)?;
-            if !directory
-                .ordered_names
-                .as_ref()
-                .is_some_and(|other| Arc::ptr_eq(gate, other))
-                || !directory.ops.is_cacheable_child(name.as_str())
-            {
-                return Err(TerminalSlotError::Unsupported);
-            }
-            // Keep each observation for the validation pass; only the
-            // logical reservation is shared between repeated visits.
-            let reservation = seen_slots.insert((parent.id(), name)).then(|| {
-                Box::new(ReservedName {
-                    name: name.as_str().to_owned(),
-                    next: None,
-                })
-            });
-            prepared.push((directory, parent, name, child, reservation));
-        }
-
-        let mut reservations = Vec::with_capacity(prepared.len());
-        let names = gate.lock();
-        for (directory, parent, name, child, _) in &prepared {
-            let name = name.as_str();
-            if !parent.is_linked() || !child.is_linked_at(parent, name) {
-                return Err(TerminalSlotError::Reobserve);
-            }
-            let cache = directory.cache.lock();
-            if let Some(shadow) = cache.transient_mounts.get(name) {
-                return Err(if shadow.ptr_eq(child) {
-                    TerminalSlotError::Unsupported
-                } else {
-                    TerminalSlotError::Reobserve
-                });
-            }
-            if !cache
-                .identities
-                .get(name)
-                .is_some_and(|weak| weak.points_to(child))
-            {
-                return Err(TerminalSlotError::Reobserve);
-            }
-            if cache.is_reserved(name) {
-                return Err(TerminalSlotError::Rejected(VfsError::ResourceBusy));
-            }
-        }
-        for (directory, _, name, _, reservation) in prepared {
-            if let Some(mut reservation) = reservation {
-                let mut cache = directory.cache.lock();
-                reservation.next = cache.reservations.take();
-                cache.reservations = Some(reservation);
-                reservations.push(SlotReservation {
-                    directory,
-                    name,
-                    native: None,
-                });
-            }
-        }
-        drop(names);
-        Ok(reservations)
-    }
-
-    pub(crate) fn reserve_slot<'a>(
-        &'a self,
-        parent: &DirEntry,
-        name: ValidatedName<'a>,
-        expected: Option<&DirEntry>,
-    ) -> Result<SlotReservation<'a>, TerminalSlotError> {
-        if !self.has_ordered_names() || !self.ops.is_cacheable_child(name.as_str()) {
-            return Err(TerminalSlotError::Unsupported);
-        }
-        let mut reservation = Box::new(ReservedName {
-            name: name.as_str().to_owned(),
-            next: None,
-        });
-        let current;
-        let _names = self.lock_names();
-        if !parent.is_linked() {
-            return Err(TerminalSlotError::Reobserve);
-        }
-        self.check_unreserved(name.as_str())
-            .map_err(TerminalSlotError::Rejected)?;
-        current = match self.lookup_and_cache(name) {
-            Ok(entry) => Some(entry),
-            Err(VfsError::NotFound) => None,
-            Err(error) => return Err(TerminalSlotError::Rejected(error)),
-        };
-        let matches = match (expected, current.as_ref()) {
-            (Some(expected), Some(current)) => current.ptr_eq(expected),
-            (None, None) => true,
-            _ => false,
-        };
-        if !matches {
-            return Err(TerminalSlotError::Reobserve);
-        }
-        let mut cache = self.cache.lock();
-        let slot = name.as_str();
-        // A shadow cannot certify a backing slot. Compare weak identity
-        // without taking a strong reference that would be dropped under locks.
-        if cache.transient_mounts.contains_key(slot)
-            || current.as_ref().is_some_and(|current| {
-                !cache
-                    .identities
-                    .get(slot)
-                    .is_some_and(|weak| weak.points_to(current))
-            })
-        {
-            return Err(TerminalSlotError::Unsupported);
-        }
-        reservation.next = cache.reservations.take();
-        cache.reservations = Some(reservation);
-        Ok(SlotReservation {
-            directory: self,
-            name,
-            native: None,
-        })
-    }
-
-    pub(in crate::node) fn has_reserved_slots(&self) -> bool {
-        self.cache.lock().reservations.is_some()
-    }
-
-    pub(super) fn check_unreserved(&self, name: &str) -> VfsResult<()> {
-        if self.has_ordered_names() && self.cache.lock().is_reserved(name) {
-            return Err(VfsError::ResourceBusy);
-        }
-        Ok(())
-    }
-
-    // Called under the ordered gate after selecting the visible entry.
     pub(super) fn is_backing_entry(&self, name: &str, entry: &DirEntry) -> bool {
         let cache = self.cache.lock();
         !cache.transient_mounts.contains_key(name)
@@ -511,7 +238,6 @@ impl DirNode {
         let current;
         let names = self.lock_names();
         if names.is_some() {
-            self.check_unreserved(&name).ok()?;
             let validated = ValidatedName::parse(&name).ok()?;
             current = self.lookup_and_cache(validated).ok()?;
             if !entry.ptr_eq(&current) {
@@ -570,7 +296,6 @@ impl DirNode {
             Err(error) => return Err(error),
         };
         let name = name.as_str();
-        self.check_unreserved(name)?;
         if !self.ops.is_cacheable_child(name) {
             return if names.is_some() || txn.is_some() {
                 Err(VfsError::OperationNotSupported)
@@ -610,7 +335,7 @@ impl DirNode {
     pub(super) fn check_mutation_slot(&self, name: &str) -> VfsResult<()> {
         if self.has_ordered_names() {
             let cache = self.cache.lock();
-            if cache.is_reserved(name) || cache.transient_mounts.contains_key(name) {
+            if cache.transient_mounts.contains_key(name) {
                 return Err(VfsError::ResourceBusy);
             }
         }
@@ -696,23 +421,6 @@ impl DirectoryCache {
         self.transient_mounts
             .get(name)
             .or_else(|| self.entries.get(name))
-    }
-
-    fn is_reserved(&self, name: &str) -> bool {
-        core::iter::successors(self.reservations.as_deref(), |item| item.next.as_deref())
-            .any(|item| item.name == name)
-    }
-
-    fn release_reservation(&mut self, name: &str) -> Option<Box<ReservedName>> {
-        let mut link = &mut self.reservations;
-        loop {
-            if link.as_ref()?.name == name {
-                let mut retired = link.take()?;
-                *link = retired.next.take();
-                return Some(retired);
-            }
-            link = &mut link.as_mut()?.next;
-        }
     }
 
     fn identity(&self, name: &str) -> Option<DirEntry> {

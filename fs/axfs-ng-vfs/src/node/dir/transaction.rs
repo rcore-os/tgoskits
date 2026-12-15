@@ -254,7 +254,10 @@ impl DirNode {
         let (hit, generation) =
             self.lookup_transaction_cache(key.as_str(), policy.retains_identity())?;
         if let Some(entry) = hit {
-            if entry.is_mount_shadow() || policy == NamespaceLookupPolicy::Permanent {
+            if entry.is_mount_shadow()
+                || entry.has_dynamic_cover()
+                || policy == NamespaceLookupPolicy::Permanent
+            {
                 return Ok(entry);
             }
             // A concurrent residency purge can leave this lookup with the
@@ -289,7 +292,7 @@ impl DirNode {
             return Ok(());
         };
         access.check_domain(domain)?;
-        if child.is_mount_shadow() {
+        if child.is_mount_shadow() || child.has_dynamic_cover() {
             return Ok(());
         }
         match self.ops.namespace_lookup_policy(name) {
