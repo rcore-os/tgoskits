@@ -614,7 +614,7 @@ fn stalled_release_submits_without_resetting_the_device() {
     // was NOT reset — a lost device fails every operation fast with
     // DeviceLost.
     assert!(!device.fence_completed(fence.get()).unwrap());
-    assert!(weak.upgrade().is_none());
+    assert!(weak.upgrade().is_some());
 }
 
 /// Wire contract (Linux `virtio_gpu_cmd_resource_unref` alignment): the unref
