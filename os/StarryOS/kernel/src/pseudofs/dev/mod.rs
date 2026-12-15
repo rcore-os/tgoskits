@@ -743,7 +743,7 @@ fn builder(
                 fs.clone(),
                 SpecialNodeKind::CharacterDevice,
                 mpp_service::MPP_SERVICE_DEVICE_ID,
-                Arc::new(mpp_service::MppService::new()),
+                Arc::new(mpp_service::MppService::default()),
             )
             .into_ops(),
         );
