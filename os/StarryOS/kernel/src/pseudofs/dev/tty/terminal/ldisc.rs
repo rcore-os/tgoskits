@@ -463,6 +463,13 @@ enum Processor<R, W> {
 pub struct LineDiscipline<R, W> {
     terminal: Arc<Terminal>,
     buf_rx: CachingCons<ReadBuf>,
+    /// Bytes popped from `buf_rx` that a user copy failed to deliver. They
+    /// are served before `buf_rx` on the next read so a faulting copy never
+    /// consumes input it did not report; Linux advances the tty read buffer
+    /// only past the bytes `copy_to_iter` actually copied.
+    pushback: [u8; BUF_SIZE],
+    pushback_head: usize,
+    pushback_len: usize,
     input_ready: Arc<PollSet>,
     worker_source: Arc<PollSet>,
     eof_ready: Arc<AtomicBool>,
@@ -568,11 +575,52 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         Self {
             terminal,
             buf_rx,
+            pushback: [0; BUF_SIZE],
+            pushback_head: 0,
+            pushback_len: 0,
             input_ready,
             worker_source,
             eof_ready,
             processor,
         }
+    }
+
+    /// Bytes currently readable: pushed-back un-delivered bytes come first.
+    fn rx_available(&self) -> usize {
+        self.pushback_len + self.buf_rx.occupied_len()
+    }
+
+    /// Takes queued input, preferring the bytes pushed back after a short
+    /// user copy so they keep their original position in the stream.
+    fn take_rx(&mut self, buf: &mut [u8]) -> usize {
+        if self.pushback_len == 0 {
+            return self.buf_rx.pop_slice(buf);
+        }
+        let n = buf.len().min(self.pushback_len);
+        buf[..n].copy_from_slice(&self.pushback[self.pushback_head..self.pushback_head + n]);
+        self.pushback_head += n;
+        self.pushback_len -= n;
+        if self.pushback_len == 0 {
+            self.pushback_head = 0;
+        }
+        n
+    }
+
+    /// Returns the un-delivered suffix of the most recent `take_rx` chunk to
+    /// the front of the queue. The suffix is a subset of what `take_rx` just
+    /// removed, so it always fits next to the remaining stash.
+    pub fn push_back_rx(&mut self, bytes: &[u8]) {
+        assert!(bytes.len() + self.pushback_len <= BUF_SIZE);
+        if self.pushback_len > 0 {
+            // Keep the newer remainder behind the returned older bytes.
+            self.pushback.copy_within(
+                self.pushback_head..self.pushback_head + self.pushback_len,
+                bytes.len(),
+            );
+        }
+        self.pushback[..bytes.len()].copy_from_slice(bytes);
+        self.pushback_head = 0;
+        self.pushback_len += bytes.len();
     }
 
     pub fn drain_input(&mut self) -> StarryResult<()> {
@@ -587,6 +635,10 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                 self.buf_rx.clear();
             }
         }
+        // A pending pushback holds un-delivered input and is discarded with
+        // the rest of the queue.
+        self.pushback_head = 0;
+        self.pushback_len = 0;
         self.eof_ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -639,14 +691,14 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         }
         let term = self.terminal.termios.lock_irqsave().clone();
         if term.canonical() {
-            return self.eof_ready.load(Ordering::Acquire) || !self.buf_rx.is_empty();
+            return self.eof_ready.load(Ordering::Acquire) || self.rx_available() > 0;
         }
         // VMIN=0 means read() returns immediately with 0 bytes if empty, but
         // poll() should still only report POLLIN when actual data is present.
         // This matches Linux n_tty behavior: minimum_chars_to_read() treats
         // VMIN=0 as requiring at least 1 byte to wake poll().
         let vmin = term.special_char(VMIN) as usize;
-        !self.buf_rx.is_empty() && (vmin == 0 || self.buf_rx.occupied_len() >= vmin)
+        self.rx_available() > 0 && (vmin == 0 || self.rx_available() >= vmin)
     }
 
     pub fn rx_poll_source(&self) -> Arc<PollSet> {
@@ -708,13 +760,19 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if let Processor::Passive(reader, _) = &mut self.processor {
-            reader.poll();
-            let read = self.buf_rx.pop_slice(buf);
+        if let Processor::Passive(_, _) = &self.processor {
+            if let Processor::Passive(reader, _) = &mut self.processor {
+                reader.poll();
+            }
+            let read = self.take_rx(buf);
             return if read == 0 {
                 // Buffer drained: if the peer writer has closed, report EOF;
                 // otherwise the read would block.
-                if reader.closed() {
+                let closed = match &self.processor {
+                    Processor::Passive(reader, _) => reader.closed(),
+                    _ => false,
+                };
+                if closed {
                     Ok(0)
                 } else {
                     Err(StarryError::WouldBlock)
@@ -738,7 +796,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             vmin.min(buf.len())
         };
 
-        let available = self.buf_rx.occupied_len();
+        let available = self.rx_available();
         if available == 0 {
             if policy.canonical && self.eof_ready.swap(false, Ordering::AcqRel) {
                 return Ok(0);
@@ -751,7 +809,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         if !policy.canonical && vtime > 0 {
             // The file layer races this read against the VTIME deadline; return
             // whatever has arrived so it can accumulate or time out.
-            let read = self.buf_rx.pop_slice(buf);
+            let read = self.take_rx(buf);
             unsafe { self.worker_source.wake(IoEvents::OUT) };
             return Ok(read);
         }
@@ -759,7 +817,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             return Err(StarryError::WouldBlock);
         }
 
-        let read = self.buf_rx.pop_slice(buf);
+        let read = self.take_rx(buf);
         // Buffer space was freed before waking the input pump.
         unsafe { self.worker_source.wake(IoEvents::OUT) };
         Ok(read)
