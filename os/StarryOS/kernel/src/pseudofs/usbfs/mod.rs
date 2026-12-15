@@ -110,6 +110,29 @@ pub(super) fn sysfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
     Some(sysfs::usb_directory(fs, manager))
 }
 
+/// One USB connection, including the generation of a reused bus address.
+struct UsbBinding {
+    bus: u8,
+    device: u8,
+    generation: u64,
+}
+
+impl UsbBinding {
+    fn new(snapshot: &descriptor::UsbDeviceSnapshot, generation: u64) -> Self {
+        Self {
+            bus: snapshot.bus_num,
+            device: snapshot.device_num,
+            generation,
+        }
+    }
+
+    fn current(&self, manager: &manager::UsbFsManager) -> Option<descriptor::UsbDeviceSnapshot> {
+        let (snapshot, generation) =
+            manager.device_snapshot_with_generation(self.bus, self.device)?;
+        (generation == self.generation).then_some(snapshot)
+    }
+}
+
 #[derive(Clone)]
 #[cfg_attr(feature = "uvc", derive(PartialEq, Eq))]
 pub(crate) struct UsbDeviceSnapshotInfo {

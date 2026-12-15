@@ -764,11 +764,6 @@ impl UsbFsManager {
             .collect()
     }
 
-    pub(super) fn device_snapshot(&self, bus_num: u8, device_num: u8) -> Option<UsbDeviceSnapshot> {
-        self.device_snapshot_with_generation(bus_num, device_num)
-            .map(|(snapshot, _)| snapshot)
-    }
-
     pub(super) fn device_snapshot_with_generation(
         &self,
         bus_num: u8,

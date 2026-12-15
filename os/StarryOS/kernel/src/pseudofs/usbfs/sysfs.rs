@@ -64,41 +64,38 @@ struct SysUsbDevicesDir {
     manager: Arc<UsbFsManager>,
 }
 
-impl SysUsbDevicesDir {
-    fn snapshots(&self) -> Vec<UsbDeviceSnapshot> {
-        let manager = &self.manager;
-        let mut snapshots = Vec::new();
-        for bus_num in manager.bus_numbers() {
-            for device_num in manager.device_numbers(bus_num) {
-                if let Some(snapshot) = manager.device_snapshot(bus_num, device_num) {
-                    snapshots.push(snapshot);
-                }
-            }
-        }
-        snapshots.sort_by_key(|snapshot| (snapshot.bus_num, snapshot.device_num));
-        snapshots
-    }
-}
-
 impl SimpleDirOps for SysUsbDevicesDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Some(binding) = expected.user_data().get::<super::UsbBinding>() else {
+            return Ok(false);
+        };
+        Ok(binding
+            .current(&self.manager)
+            .is_some_and(|snapshot| sysfs_device_name(&snapshot) == name))
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }
 
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(
-            self.snapshots()
-                .into_iter()
-                .map(|snapshot| Cow::Owned(sysfs_device_name(&snapshot))),
-        )
+        device_names(&self.manager)
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        self.snapshots()
-            .into_iter()
-            .find(|snapshot| sysfs_device_name(snapshot) == name)
-            .ok_or(VfsError::NotFound)?;
-        Ok(symlink(self.fs.clone(), format!("../device-nodes/{name}")))
+        let (snapshot, generation) = find_device(&self.manager, name)?;
+        let target = format!("../device-nodes/{name}");
+        Ok(SimpleSymlink::new_with_data(
+            self.fs.clone(),
+            move || Ok(target.clone()),
+            super::UsbBinding::new(&snapshot, generation),
+        )
+        .into())
     }
 }
 
@@ -107,21 +104,32 @@ struct SysUsbDeviceNodesDir {
     manager: Arc<UsbFsManager>,
 }
 
-impl SysUsbDeviceNodesDir {
-    fn snapshots(&self) -> Vec<(UsbDeviceSnapshot, u64)> {
-        let manager = &self.manager;
-        let mut snapshots = Vec::new();
-        for bus_num in manager.bus_numbers() {
-            for device_num in manager.device_numbers(bus_num) {
-                if let Some(snapshot) = manager.device_snapshot_with_generation(bus_num, device_num)
-                {
-                    snapshots.push(snapshot);
-                }
+fn snapshots(manager: &UsbFsManager) -> Vec<(UsbDeviceSnapshot, u64)> {
+    let mut snapshots = Vec::new();
+    for bus in manager.bus_numbers() {
+        for device in manager.device_numbers(bus) {
+            if let Some(snapshot) = manager.device_snapshot_with_generation(bus, device) {
+                snapshots.push(snapshot);
             }
         }
-        snapshots.sort_by_key(|(snapshot, _)| (snapshot.bus_num, snapshot.device_num));
-        snapshots
     }
+    snapshots.sort_by_key(|(snapshot, _)| (snapshot.bus_num, snapshot.device_num));
+    snapshots
+}
+
+fn device_names<'a>(manager: &'a UsbFsManager) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+    Box::new(
+        snapshots(manager)
+            .into_iter()
+            .map(|(snapshot, _)| Cow::Owned(sysfs_device_name(&snapshot))),
+    )
+}
+
+fn find_device(manager: &UsbFsManager, name: &str) -> VfsResult<(UsbDeviceSnapshot, u64)> {
+    snapshots(manager)
+        .into_iter()
+        .find(|(snapshot, _)| sysfs_device_name(snapshot) == name)
+        .ok_or(VfsError::NotFound)
 }
 
 impl SimpleDirOps for SysUsbDeviceNodesDir {
@@ -148,19 +156,11 @@ impl SimpleDirOps for SysUsbDeviceNodesDir {
     }
 
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(
-            self.snapshots()
-                .into_iter()
-                .map(|(snapshot, _)| Cow::Owned(sysfs_device_name(&snapshot))),
-        )
+        device_names(&self.manager)
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let (snapshot, generation) = self
-            .snapshots()
-            .into_iter()
-            .find(|(snapshot, _)| sysfs_device_name(snapshot) == name)
-            .ok_or(VfsError::NotFound)?;
+        let (snapshot, generation) = find_device(&self.manager, name)?;
         Ok(dir(
             self.fs.clone(),
             SysUsbDeviceDir {
