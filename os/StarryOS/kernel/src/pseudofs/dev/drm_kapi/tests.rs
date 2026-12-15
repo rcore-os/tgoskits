@@ -8,7 +8,7 @@ use kdrm_core::{
     drm_drv_types::DrmDriver,
     drm_drv_upstream::{drm_dev_alloc, drm_dev_get, drm_dev_put, drm_dev_register, drm_dev_unplug, drm_dev_unregister},
     drm_file_upstream::{OpenFile, drm_poll},
-    fence::{drm_syncobj_fence_create, drm_syncobj_fence_put, drm_syncobj_fence_signal},
+    fence::FenceRef,
 };
 use starry_signal::{SignalDisposition, SignalInfo, Signo};
 
@@ -50,9 +50,8 @@ fn await_blocked(task: &UserTaskRef, boundary: &str, ready: impl Fn() -> bool) {
 #[axtest::axtest]
 fn pending_input_fence_is_interrupted_by_a_real_starry_signal() {
     init_services();
-    let fence = drm_syncobj_fence_create();
-    assert!(!fence.is_null());
-    let fence_address = fence as usize;
+    let fence = FenceRef::software().unwrap();
+    let input = fence.clone();
     let phase = Arc::new(AtomicUsize::new(0));
     let progress = phase.clone();
     let (task, reservation) = spawn_user(move || {
@@ -62,7 +61,7 @@ fn pending_input_fence_is_interrupted_by_a_real_starry_signal() {
         unsafe extern "C" fn handler(_: i32) {}
         let current = crate::task::current_user_task();
         current.as_thread().signal().process().actions().lock_irqsave()[Signo::SIGUSR1].disposition = SignalDisposition::Handler(handler);
-        let fence = fence_address as *mut drm_kapi::types::DmaFence;
+        let fence = input.as_ptr();
         progress.store(1, Ordering::Release);
         assert!(drm_kapi::task_runtime::can_block_current(), "input fence requires a sleepable user task");
         // SAFETY: The parent retains this software fence through join. Both
@@ -90,11 +89,9 @@ fn pending_input_fence_is_interrupted_by_a_real_starry_signal() {
         crate::task::yield_now();
     }
     // SAFETY: The parent still owns the fence, and signaling wakes native waits.
-    unsafe { drm_syncobj_fence_signal(fence, 0) };
+    unsafe { drm_kapi::dma_fence::dma_fence_signal(fence.as_ptr()) };
     assert_eq!(task.join(), 0);
     assert_eq!(phase.load(Ordering::Acquire), 3);
-    // SAFETY: The worker has joined; release the parent's sole fence reference.
-    unsafe { drm_syncobj_fence_put(fence) };
     drop(reservation);
 }
 

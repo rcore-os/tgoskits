@@ -47,16 +47,11 @@ pub(crate) mod tests {
     };
     use std::{sync::OnceLock, time::Instant};
 
-    use drm_kapi::{
-        config::GFP_KERNEL,
-        dma_fence::{dma_fence_get, dma_fence_put},
-        memory::kfree,
-    };
+    use drm_kapi::{config::GFP_KERNEL, dma_fence::dma_fence_get, memory::kfree};
     use kdrm_core::{
         drm_crtc_types::DrmCrtcFuncs, drm_device_types::DrmDevice, drm_drv_types::DrmDriver,
         drm_file_types::DrmFile, drm_file_upstream::drm_event_reserve_init,
-        drm_vblank_types::DrmVblankCrtc, drm_vblank_upstream::drm_handle_vblank,
-        fence::drm_syncobj_fence_create,
+        drm_vblank_types::DrmVblankCrtc, drm_vblank_upstream::drm_handle_vblank, fence::FenceRef,
     };
     use linux_drm_uapi::uapi_drm_types::DrmEventVblank;
 
@@ -163,8 +158,8 @@ pub(crate) mod tests {
                     ),
                     0
                 );
-                let out_fence = drm_syncobj_fence_create();
-                assert!(!out_fence.is_null());
+                let owner = FenceRef::software().unwrap();
+                let out_fence = owner.as_ptr();
                 (*event).base.fence = dma_fence_get(out_fence);
                 send_event(&mut crtc, event);
                 if active {
@@ -185,7 +180,6 @@ pub(crate) mod tests {
                 assert!(!drm_kapi::list::list_empty(&file.event_list));
                 drm_kapi::list::list_del_init(ptr::addr_of_mut!((*event).base.link));
                 kfree(event);
-                dma_fence_put(out_fence);
             }
         }
     }

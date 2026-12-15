@@ -16,7 +16,7 @@ use drm_kapi::{
     dma_fence::{
         dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
         dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
-        dma_fence_set_deadline, dma_fence_set_error, dma_fence_signal, dma_fence_wait,
+        dma_fence_set_deadline, dma_fence_signal, dma_fence_wait,
     },
     dma_fence_array::dma_fence_array_create_owned,
     dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
@@ -384,28 +384,28 @@ unsafe extern "C" fn eventfd_fence_callback(_fence: *mut DmaFence, callback: *mu
     completion.target.signal();
 }
 
-fn create_software_fence(signaled: bool) -> Option<*mut DmaFence> {
-    let fence = kmalloc(size_of::<DmaFence>(), GFP_KERNEL).cast::<DmaFence>();
-    if fence.is_null() {
-        return None;
-    }
-    // SAFETY: `fence` was allocated via kmalloc with `size_of::<DmaFence>()` and checked non-null.
-    // `write_bytes` zero-initializes the fence structure; `dma_fence_init` initializes its ops,
-    // inline lock, context, and sequence number; `dma_fence_signal` transitions it to signaled if requested.
-    unsafe {
-        ptr::write_bytes(fence.cast::<u8>(), 0, size_of::<DmaFence>());
-        dma_fence_init(
-            fence,
-            &SOFTWARE_FENCE_OPS,
-            ptr::null_mut(),
-            dma_fence_context_alloc(1),
-            NEXT_FENCE_SEQNO.fetch_add(1, Ordering::Relaxed) as u64,
-        );
-        if signaled {
-            dma_fence_signal(fence);
+impl FenceRef {
+    /// Create a pending software completion with one owned reference.
+    pub fn software() -> Result<Self, i32> {
+        let fence = kmalloc(size_of::<DmaFence>(), GFP_KERNEL).cast::<DmaFence>();
+        if fence.is_null() {
+            return Err(-ENOMEM);
         }
+        // SAFETY: `fence` was allocated via kmalloc with `size_of::<DmaFence>()` and checked non-null.
+        // `write_bytes` zero-initializes the fence structure; `dma_fence_init` initializes its ops,
+        // inline lock, context, and sequence number.
+        unsafe {
+            ptr::write_bytes(fence.cast::<u8>(), 0, size_of::<DmaFence>());
+            dma_fence_init(
+                fence,
+                &SOFTWARE_FENCE_OPS,
+                ptr::null_mut(),
+                dma_fence_context_alloc(1),
+                NEXT_FENCE_SEQNO.fetch_add(1, Ordering::Relaxed) as u64,
+            );
+        }
+        Ok(Self(fence))
     }
-    Some(fence)
 }
 
 static NEXT_FENCE_SEQNO: AtomicU32 = AtomicU32::new(1);
@@ -515,41 +515,12 @@ unsafe fn drm_syncobj_chain_free(chain: *mut DmaFenceChain) {
     }
 }
 
-/// Create an owned Linux dma-fence for asynchronous driver work.
-pub fn drm_syncobj_fence_create() -> *mut DmaFence {
-    create_software_fence(false).unwrap_or_default()
-}
-
-/// Publish a terminal result to a driver-created software fence.
-///
-/// # Safety
-/// `fence` must be null or point to a live, initialized `DmaFence`.
-pub unsafe fn drm_syncobj_fence_signal(fence: *mut DmaFence, error: i32) {
-    if fence.is_null() {
-        return;
-    }
-    // SAFETY: `fence` is non-null and points to a live `DmaFence`.
-    // If error is non-zero, dma_fence_set_error records the status before dma_fence_signal completes it.
-    unsafe {
-        if error != 0 {
-            dma_fence_set_error(fence, error);
-        }
-        dma_fence_signal(fence);
-    }
-}
-
-/// Release one Linux dma-fence reference.
-///
-/// # Safety
-/// `fence` must be null or point to a live `DmaFence` holding an acquired reference.
-pub unsafe fn drm_syncobj_fence_put(fence: *mut DmaFence) {
-    // SAFETY: `fence` is either null or a valid DmaFence reference to be decremented.
-    unsafe { dma_fence_put(fence) };
-}
-
 /// Create a new signaled Linux fence for DRM's signaled-stub semantics.
 pub fn signaled_stub() -> Result<FenceRef, i32> {
-    create_software_fence(true).map(FenceRef).ok_or(-ENOMEM)
+    let fence = FenceRef::software()?;
+    // SAFETY: This new software fence is exclusively owned until publication.
+    unsafe { dma_fence_signal(fence.as_ptr()) };
+    Ok(fence)
 }
 
 /// Linux `dma_fence_unwrap_merge()` for the transfer-to-timeline path. Chain
@@ -741,27 +712,15 @@ mod tests {
     fn syncobj_software_and_chain_fences_initialize_native_inline_locks() {
         crate::test_support::init_runtime();
 
-        let software = create_software_fence(false).expect("software fence allocation");
-        assert_native_inline_fence_lock(software);
-        // SAFETY: `software` is an allocated, live software fence.
-        unsafe {
-            drm_kapi::dma_fence::dma_fence_signal(software);
-            assert!(drm_kapi::dma_fence::dma_fence_is_signaled(software));
-            drm_kapi::dma_fence::dma_fence_put(software);
-        }
-
-        let child = create_software_fence(false).expect("chain child allocation");
-        let chain = drm_syncobj_chain_alloc();
-        assert!(!chain.is_null());
-        // SAFETY: `chain` is allocated via drm_syncobj_chain_alloc; `child` is a live software fence.
-        unsafe {
-            init_chain(chain, None, child, 1);
-            let base = ptr::addr_of_mut!((*chain).base);
-            assert_native_inline_fence_lock(base);
-            drm_kapi::dma_fence::dma_fence_signal(base);
-            assert!(drm_kapi::dma_fence::dma_fence_is_signaled(base));
-            drm_kapi::dma_fence::dma_fence_put(base);
-            drm_kapi::dma_fence::dma_fence_put(child);
+        let software = FenceRef::software().unwrap();
+        let chain = PendingChain::new().unwrap().link(None, &software, 1);
+        for fence in [&software, &chain] {
+            assert_native_inline_fence_lock(fence.as_ptr());
+            // SAFETY: Both owned fences stay live through signaling and inspection.
+            unsafe {
+                dma_fence_signal(fence.as_ptr());
+                assert!(dma_fence_is_signaled(fence.as_ptr()));
+            }
         }
     }
 }
