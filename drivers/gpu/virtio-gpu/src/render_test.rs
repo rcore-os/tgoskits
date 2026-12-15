@@ -119,6 +119,7 @@ struct Host {
     reset_readback: bool,
     commands: Vec<u32>,
     created_formats: Vec<u32>,
+    width: Option<u32>,
     events_read: u32,
     interrupt_status: InterruptStatus,
     /// One-shot: the next synchronous reply omits the fence echo, so the
@@ -150,7 +151,7 @@ impl Host {
                 Command::OK_DISPLAY_INFO.0,
                 size_of::<RespDisplayInfo>(),
             );
-            set_word(&mut reply, 24 + 8, WIDTH);
+            set_word(&mut reply, 24 + 8, self.width.unwrap_or(WIDTH));
             set_word(&mut reply, 24 + 12, HEIGHT);
             set_word(&mut reply, 24 + 16, 1);
             if self.strip_sync_fence {
@@ -518,6 +519,54 @@ fn resource_creation_passes_the_format_through() {
     // The device-side formats arrive in ring order: B8G8R8A8 (1) for ARGB8888,
     // B8G8R8X8 (2) for XRGB8888.
     assert_eq!(host.lock().unwrap().created_formats, [1, 2]);
+}
+
+#[test]
+fn display_change_refreshes_modes_without_losing_the_current_route() {
+    use rdif_display::transaction::{
+        CommitPolicy, DisplayEvent, DisplayEventSink, DisplayTransaction, Mode, OutputChange,
+        PipelineChange, PipelineConfig,
+    };
+
+    struct Changes(usize);
+    impl DisplayEventSink for Changes {
+        fn publish(&mut self, event: DisplayEvent) {
+            assert!(matches!(event, DisplayEvent::TopologyChanged));
+            self.0 += 1;
+        }
+    }
+
+    let host = Arc::new(Mutex::new(Host::default()));
+    let mut device = make_device(&host, frozen_clock);
+    let display = device.enable_transaction_display().unwrap();
+    let pipeline = display.topology().pipelines[0].id;
+    let output = display.topology().outputs[0].id;
+    let mode = display.topology().pipelines[0].modes[0];
+    display
+        .submit(DisplayTransaction {
+            outputs: vec![OutputChange::Bind { output, pipeline }],
+            pipelines: vec![PipelineChange::SetMode { pipeline, mode }],
+            layers: vec![],
+            policy: CommitPolicy::Ordered,
+        })
+        .unwrap();
+    {
+        let mut host = host.lock().unwrap();
+        host.width = Some(WIDTH * 2);
+        host.events_read = 1;
+        host.interrupt_status = InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT;
+    }
+    let mut changes = Changes(0);
+    display.service(&mut changes).unwrap();
+    assert_eq!(changes.0, 1);
+    assert_eq!(host.lock().unwrap().events_read, 0);
+    assert_eq!(
+        display.state().pipelines[0].config,
+        PipelineConfig::Active { mode }
+    );
+    let new_mode = display.topology().pipelines[0].modes[0];
+    assert!(matches!(new_mode, Mode::Virtual(m) if m.size.width == WIDTH * 2));
+    assert_eq!(display.topology().outputs[0].modes[0].mode, new_mode);
 }
 
 #[test]
