@@ -3465,23 +3465,30 @@ mod tests {
         assert_eq!(direct_plans.bar2_gpa(), Some(REPLACEMENT));
         assert_eq!(stage2.updates().len(), 3);
 
-        // Closing revokes the installed range and forgets the plan.
-        direct_plans.close().unwrap();
+        // A failed revoke leaves the owner available for retry, but the
+        // endpoint must not admit another mapping while stop is pending.
+        stage2.fail_next_update();
+        assert!(direct_plans.close().is_err());
         assert!(!online.load(Ordering::Acquire));
+        assert_eq!(direct_plans.bar2_gpa(), Some(REPLACEMENT));
+        assert!(direct_plans.bind(plan(INITIAL)).is_err());
+        assert_eq!(stage2.updates().len(), 4);
+
+        direct_plans.close().unwrap();
         assert_eq!(direct_plans.bar2_gpa(), None);
         assert!(direct_plans.mappings().is_empty());
         let updates = stage2.updates();
-        assert_eq!(updates.len(), 4);
-        assert_eq!(
-            updates[3].revoke,
-            vec![GpaRange::new(REPLACEMENT, SHARED_MEMORY_SIZE)]
-        );
-        assert!(updates[3].commit.is_empty());
+        assert_eq!(updates.len(), 5);
+        for update in &updates[3..] {
+            assert_eq!(
+                update.revoke,
+                vec![GpaRange::new(REPLACEMENT, SHARED_MEMORY_SIZE)]
+            );
+            assert!(update.commit.is_empty());
+        }
 
-        // Repeating close with no installed plan must not issue a stage-2
-        // update, and a stopped endpoint must reject a later bind.
         direct_plans.close().unwrap();
-        assert_eq!(stage2.updates().len(), 4);
+        assert_eq!(stage2.updates().len(), 5);
         assert!(direct_plans.bind(plan(INITIAL)).is_err());
     }
 
