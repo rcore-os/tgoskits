@@ -1108,6 +1108,28 @@ pub unsafe extern "C" fn drm_mode_getblob_ioctl(
     }
 }
 
+/// # Safety
+/// The device must be live for the duration of the constructor.
+pub(crate) unsafe fn build_blob(
+    dev: *mut DrmDevice,
+    length: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+) -> Result<*mut DrmPropertyBlob, i32> {
+    // SAFETY: The creator retains one reference through the input copy.
+    unsafe {
+        let blob = drm_property_create_blob(dev, length, core::ptr::null());
+        if is_err_c(blob) {
+            return Err(ptr_err_c(blob));
+        }
+        let bytes = core::slice::from_raw_parts_mut((*blob).data.cast::<u8>(), length);
+        if let Err(err) = fill(bytes) {
+            drm_property_blob_put(blob);
+            return Err(err);
+        }
+        Ok(blob)
+    }
+}
+
 // upstream: drm_property.c drm_mode_createblob_ioctl()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -1129,23 +1151,21 @@ pub unsafe extern "C" fn drm_mode_createblob_ioctl(
             return -EOPNOTSUPP;
         }
 
-        let blob = drm_property_create_blob(dev, (*out_resp).length as usize, core::ptr::null());
-        if is_err_c(blob) {
-            return ptr_err_c(blob);
-        }
+        let blob = match build_blob(dev, (*out_resp).length as usize, |bytes| {
+            if copy_from_user(
+                bytes.as_mut_ptr().cast(),
+                (*out_resp).data as *const c_void,
+                bytes.len(),
+            ) != 0
+            {
+                return Err(-EFAULT);
+            }
+            Ok(())
+        }) {
+            Ok(blob) => blob,
+            Err(error) => return error,
+        };
 
-        if copy_from_user(
-            (*blob).data,
-            ((*out_resp).data as usize) as *const c_void,
-            (*out_resp).length as usize,
-        ) != 0
-        {
-            drm_property_blob_put(blob);
-            return -EFAULT;
-        }
-
-        // Dropping the lock between create_blob and our access here is safe
-        // because we only ever add to the list, and the blob is ours.
         mutex_lock(core::ptr::addr_of_mut!((*dev).mode_config.blob_lock));
         (*out_resp).blob_id = (*blob).base.id;
         list_add_tail(
@@ -1427,8 +1447,14 @@ mod tests {
         let payload = [1u8, 2, 3, 4];
         // SAFETY: `t` provides a valid stack-allocated `TestDrm` fixture; `payload` is a valid stack byte array; tests blob creation, inspection, refcounting, and destruction.
         unsafe {
-            let blob = drm_property_create_blob(dev, payload.len(), payload.as_ptr().cast());
-            assert!(!is_err_c(blob));
+            let blob = build_blob(dev, payload.len(), |bytes| {
+                // A reader can enumerate the registry while input is being
+                // copied. No ID may designate a partially initialized payload.
+                assert!((*dev).mode_config.objects.published().next().is_none());
+                bytes.copy_from_slice(&payload);
+                Ok(())
+            })
+            .unwrap();
             assert_eq!((*blob).length, 4);
             assert_eq!(
                 core::slice::from_raw_parts((*blob).data.cast::<u8>(), 4),
