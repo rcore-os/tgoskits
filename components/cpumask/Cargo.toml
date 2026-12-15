@@ -10,6 +10,6 @@ categories = ["os", "no-std"]
 license = "Apache-2.0"
 
 [dependencies]
-bitmaps = { version = "3.2.1", default-features = false }
+bitmaps.workspace = true
 
 [features]

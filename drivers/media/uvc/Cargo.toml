@@ -12,4 +12,4 @@ ax-sync = { workspace = true, features = ["sleep"] }
 axpoll-set = { workspace = true }
 log = { workspace = true }
 anyhow = { workspace = true }
-bitflags = { workspace = true }
+bitflags.workspace = true

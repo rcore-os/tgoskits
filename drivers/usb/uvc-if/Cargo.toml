@@ -7,5 +7,5 @@ license.workspace = true
 [dependencies]
 usb-if = { workspace = true }
 anyhow = { workspace = true }
-bitflags = { workspace = true }
+bitflags.workspace = true
 log = { workspace = true }

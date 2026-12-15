@@ -23,7 +23,7 @@ axfs-ng-vfs = { workspace = true, optional = true }
 ax-sync = { workspace = true, optional = true, features = ["sleep"] }
 chrono = { workspace = true, optional = true }
 fatfs = { package = "starry-fatfs", version = "0.4.1-preview.2", default-features = false, optional = true, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
-slab = { version = "0.4", default-features = false, optional = true }
+slab = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 rsext4 = { workspace = true, optional = true }
 
