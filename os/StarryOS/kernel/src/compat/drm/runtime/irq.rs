@@ -111,7 +111,7 @@ fn irq_save_disable() -> core::ffi::c_ulong {
 /// `irq_save_disable` on the current CPU, called within the corresponding nested
 /// IRQ scope without intervening migration or unbalanced restorations.
 unsafe fn irq_restore(flags: core::ffi::c_ulong) {
-    // SAFETY: the KAPI irqsave lock contract returns this original state
+    // SAFETY: the DRM irqsave lock contract returns this original state
     // once, on the same CPU and in the matching nested IRQ scope.
     unsafe { task_runtime::local_irq_restore(LocalIrqState::from_raw(flags as usize)) };
 }

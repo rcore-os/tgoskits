@@ -1,5 +1,5 @@
 //! Fault-checked copies using the Starry process MM, shared by the ioctl
-//! envelope and the legacy handlers that still use LinuxKPI usercopy.
+//! envelope and the legacy handlers that still use DRM usercopy.
 
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
 use ax_runtime::hal::{paging::MappingFlags, trap::PageFaultFlags};

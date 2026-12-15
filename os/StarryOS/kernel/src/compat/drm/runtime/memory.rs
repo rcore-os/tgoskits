@@ -135,7 +135,6 @@ pub unsafe fn kfree<T>(object: *mut T) {
 ///
 /// Callers follow the Linux `kmalloc` contract; the returned pointer is freed
 /// with [`kfree_c`] or `kvfree`.
-
 pub unsafe extern "C" fn kmalloc_c(size: usize, flags: u32) -> *mut c_void {
     kmalloc(size, flags)
 }
@@ -145,7 +144,6 @@ pub unsafe extern "C" fn kmalloc_c(size: usize, flags: u32) -> *mut c_void {
 /// # Safety
 ///
 /// `object` must be NULL, `ZERO_SIZE_PTR`, or a live pointer returned by this allocator.
-
 pub unsafe extern "C" fn kfree_c(object: *mut c_void) {
     // SAFETY: `object` satisfies the preconditions of `kfree` per caller contract.
     unsafe { kfree(object) };
@@ -159,7 +157,6 @@ pub unsafe extern "C" fn kfree_c(object: *mut c_void) {
 ///
 /// `src` is an untrusted user pointer; the copy is fault-checked by the
 /// native usercopy path.
-
 pub unsafe extern "C" fn memdup_user(src: *const c_void, len: usize) -> *mut c_void {
     let copy = kmalloc(len, GFP_KERNEL);
     if copy.is_null() {
@@ -188,7 +185,6 @@ pub unsafe extern "C" fn memdup_user(src: *const c_void, len: usize) -> *mut c_v
 ///
 /// `flags` must describe an allocation policy supported by this allocator; the
 /// returned pointer must be freed with this module's allocator functions.
-
 pub unsafe extern "C" fn kvmalloc_array(
     count: usize,
     element_size: usize,
@@ -208,7 +204,6 @@ pub unsafe extern "C" fn kvmalloc_array(
 ///
 /// `flags` must describe an allocation policy supported by this allocator; the
 /// returned pointer must be freed with this module's allocator functions.
-
 pub unsafe extern "C" fn kmalloc_array(
     count: usize,
     element_size: usize,
@@ -227,7 +222,6 @@ pub unsafe extern "C" fn kmalloc_array(
 ///
 /// `object` must be null, the zero-size sentinel, or an unfreed pointer
 /// returned by this module's allocation helpers.
-
 pub unsafe extern "C" fn kvfree(object: *mut c_void) {
     // SAFETY: `object` satisfies the preconditions of `kfree` per caller contract.
     unsafe { kfree(object) };
@@ -242,7 +236,6 @@ pub unsafe extern "C" fn kvfree(object: *mut c_void) {
 /// `object` must be null, the zero-size sentinel, or an unfreed pointer
 /// returned by this module's allocation helpers; aliases must not be used
 /// after a successful reallocation.
-
 pub unsafe extern "C" fn krealloc(object: *mut c_void, new_size: usize, flags: u32) -> *mut c_void {
     if object.is_null() {
         return kmalloc(new_size, flags);
@@ -742,7 +735,7 @@ fn refcount_saturate(counter: &AtomicI32, reason: &'static str) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     counter.store(i32::MIN / 2, Ordering::Relaxed);
     if !WARNED.swap(true, Ordering::Relaxed) {
-        log::warn!("LinuxKPI refcount saturated: {}", reason);
+        log::warn!("DRM refcount saturated: {}", reason);
     }
 }
 

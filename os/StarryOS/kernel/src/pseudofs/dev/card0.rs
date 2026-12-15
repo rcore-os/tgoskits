@@ -1,7 +1,7 @@
-//! StarryOS VFS adapter for the shared LinuxKPI DRM core.
+//! StarryOS VFS adapter for DRM file descriptions.
 //!
 //! The DRM minor, per-open `drm_file`, ioctl dispatch, event queue and driver
-//! callbacks are owned by `kdrm-core` and Starry's DRM compatibility layer. This module only binds that
+//! callbacks are owned by Starry's DRM compatibility layer. This module only binds that
 //! lifecycle to Starry's device nodes, file descriptions, waiters and VMAs.
 
 use alloc::{borrow::Cow, sync::Arc};

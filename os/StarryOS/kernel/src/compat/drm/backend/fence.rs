@@ -307,7 +307,7 @@ fn new_completion_with_owners(
         Completion::Complete => unsafe { dma_fence_signal(fence) },
         Completion::Pending(_) => {
             let queue = COMPLETIONS.get().expect("completion queue initialized");
-            // Allocate the queue node before taking the spin lock: KAPI's
+            // Allocate the queue node before taking the spin lock: DRM's
             // allocator may sleep on memory pressure.
             let node = kmalloc(size_of::<PendingFence>(), GFP_KERNEL).cast::<PendingFence>();
             if node.is_null() {
@@ -361,7 +361,7 @@ fn allocate_fence(completion: Completion) -> *mut DmaFence {
     if allocation.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: The KAPI allocation has the required size/alignment. Initialize
+    // SAFETY: The DRM allocation has the required size/alignment. Initialize
     // the external lock and immutable completion token before dma_fence_init.
     unsafe {
         ptr::addr_of_mut!((*allocation).lock).write(Spinlock::new());

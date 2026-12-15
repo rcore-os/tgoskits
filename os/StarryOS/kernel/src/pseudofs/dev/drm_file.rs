@@ -1,8 +1,8 @@
-//! StarryOS providers for the shared LinuxKPI DRM core.
+//! Anonymous DRM files in the Starry descriptor table.
 //!
-//! LinuxKPI files use the Starry descriptor table as their only fd namespace.
+//! DRM files use the Starry descriptor table as their only fd namespace.
 //! The wrapper owns exactly the anon_file::File reference transferred by the reservation;
-//! fget returns a separate LinuxKPI reference.
+//! fget returns a separate DRM reference.
 
 #[cfg(all(test, axtest))]
 mod tests;
@@ -50,7 +50,7 @@ pub(crate) unsafe extern "C" fn copy_current_comm(buf: *mut c_char) {
     if buf.is_null() {
         return;
     }
-    // SAFETY: the LinuxKPI callback contract gives this provider a writable
+    // SAFETY: the DRM callback contract gives this provider a writable
     // TASK_COMM_LEN-byte destination owned by the caller.
     unsafe { ptr::write_bytes(buf, 0, TASK_COMM_LEN) };
     let Ok(Some(task)) = try_current_user_task() else {
@@ -71,12 +71,12 @@ pub(crate) unsafe extern "C" fn copy_current_comm(buf: *mut c_char) {
     }
 }
 
-/// LinuxKPI passes an opaque scheduler identity token, not an axhal task
+/// DRM passes an opaque scheduler identity token, not an axhal task
 /// pointer. Only the currently executing Starry user thread can be resolved
 /// through Starry's task API; kernel workers and mismatched tokens fail closed.
 ///
 /// # Safety
-/// `task` is an opaque scheduler token passed by LinuxKPI task runtime.
+/// `task` is an opaque scheduler token passed by DRM task runtime.
 pub(crate) unsafe extern "C" fn starry_signal_pending_state(
     state: c_int,
     task: *mut c_void,
@@ -254,7 +254,7 @@ impl FileLike for DrmFileDescription {
             return Err(StarryError::BadFileDescriptor);
         }
         // Only DMA-BUF anon files support Linux's size-probe seeks; other
-        // LinuxKPI anon inodes such as sync_file remain non-seekable.
+        // DRM anon inodes such as sync_file remain non-seekable.
         // SAFETY: `raw` is checked non-null and points to a valid live `AnonymousFile`.
         let Some(dmabuf) =
             (unsafe { crate::compat::drm::buffer::dma_buf::drm_dma_buf_from_file(raw) })

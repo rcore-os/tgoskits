@@ -237,7 +237,6 @@ unsafe fn copy_from_user(dst: *mut c_void, src: *const c_void, size: usize) -> b
 ///
 /// If non-null, `state` must point to an initialized `DrmCrtcState` whose `(*state).crtc` is valid and points
 /// to a `DrmCrtc` with a live `dev`. If non-null, `mode` must point to an initialized, readable `DrmDisplayMode`.
-
 pub unsafe extern "C" fn drm_atomic_set_mode_for_crtc(
     state: *mut DrmCrtcState,
     mode: *const DrmDisplayMode,
@@ -297,7 +296,6 @@ pub unsafe extern "C" fn drm_atomic_set_mode_for_crtc(
 ///
 /// If non-null, `state` must point to an initialized `DrmCrtcState` whose `(*state).crtc` is valid and points
 /// to a `DrmCrtc` with a live `dev`. If non-null, `blob` must point to a live `DrmPropertyBlob`.
-
 pub unsafe extern "C" fn drm_atomic_set_mode_prop_for_crtc(
     state: *mut DrmCrtcState,
     blob: *mut DrmPropertyBlob,
@@ -351,7 +349,6 @@ pub unsafe extern "C" fn drm_atomic_set_mode_prop_for_crtc(
 ///
 /// If non-null, `plane_state` must point to an initialized `DrmPlaneState` associated with a valid commit `state`
 /// and a live `plane`. If non-null, `crtc` must point to a live `DrmCrtc`.
-
 pub unsafe extern "C" fn drm_atomic_set_crtc_for_plane(
     plane_state: *mut DrmPlaneState,
     crtc: *mut DrmCrtc,
@@ -401,7 +398,6 @@ pub unsafe extern "C" fn drm_atomic_set_crtc_for_plane(
 ///
 /// If non-null, `plane_state` must point to an initialized `DrmPlaneState`. If non-null, `fb` must point to a
 /// live `DrmFramebuffer`.
-
 pub unsafe extern "C" fn drm_atomic_set_fb_for_plane(
     plane_state: *mut DrmPlaneState,
     fb: *mut DrmFramebuffer,
@@ -420,7 +416,6 @@ pub unsafe extern "C" fn drm_atomic_set_fb_for_plane(
 ///
 /// If non-null, `conn_state` must point to an initialized `DrmConnectorState` with valid `connector` and `state`.
 /// If non-null, `crtc` must point to a live `DrmCrtc`.
-
 pub unsafe extern "C" fn drm_atomic_set_crtc_for_connector(
     conn_state: *mut DrmConnectorState,
     crtc: *mut DrmCrtc,
@@ -1297,7 +1292,6 @@ unsafe fn drm_atomic_connector_get_property(
 /// If non-null, `obj` must point to an initialized `DrmModeObject` of connector, CRTC, or plane type embedded in the
 /// corresponding DRM struct with an initialized `.state`. `property` must point to an initialized `DrmProperty`.
 /// `val` must be aligned and writable for `u64`.
-
 pub unsafe extern "C" fn drm_atomic_get_property(
     obj: *mut DrmModeObject,
     property: *mut DrmProperty,
@@ -1484,7 +1478,6 @@ unsafe fn drm_atomic_check_prop_changes(
 ///
 /// If non-null, `state` must point to an initialized `DrmAtomicCommit`. `obj` must point to a live DRM mode object
 /// (connector, CRTC, or plane). `prop` must point to an initialized `DrmProperty`. `file_priv` can be null or a valid `DrmFile`.
-
 pub unsafe extern "C" fn drm_atomic_set_property(
     state: *mut DrmAtomicCommit,
     file_priv: *mut DrmFile,
@@ -1821,7 +1814,6 @@ unsafe fn set_async_flip(state: *mut DrmAtomicCommit) {
 ///
 /// `dev` must point to an initialized, live `DrmDevice`. `data` must point to a readable `DrmModeAtomic` ioctl argument
 /// structure. `file_priv` must point to an open, live `DrmFile`.
-
 pub unsafe extern "C" fn drm_mode_atomic_ioctl(
     dev: *mut DrmDevice,
     data: *mut c_void,

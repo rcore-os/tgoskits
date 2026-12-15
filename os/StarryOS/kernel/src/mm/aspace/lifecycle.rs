@@ -999,7 +999,7 @@ impl MmPin {
 
     /// Returns the lifecycle state of the pinned process address space.
     ///
-    /// LinuxKPI's current-mm adapter uses this to stop user copies as soon as
+    /// DRM's current-mm adapter uses this to stop user copies as soon as
     /// the last process owner begins retiring the address space.
     pub fn state(&self) -> MmState {
         self.0.state()

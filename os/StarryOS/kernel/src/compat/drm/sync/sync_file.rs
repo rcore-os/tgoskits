@@ -6,7 +6,7 @@
 // SYNC_IOC_FILE_INFO; SYNC_IOC_SET_DEADLINE forwards a deadline hint.
 //
 // Descriptor and file-table work (anon inode creation, descriptor reservation,
-// publication, fget) goes through the `kernel_services` provider. Poll and ioctl
+// publication, fget) goes through the Starry descriptor table. Poll and ioctl
 // are typed callbacks in the file's FileOperations table.
 
 use alloc::{format, vec::Vec};
@@ -224,7 +224,6 @@ unsafe extern "C" fn wake_pollers_on_signal(_fence: *mut DmaFence, cb: *mut DmaF
 ///
 /// # Safety
 /// `fence` must be a live fence.
-
 pub unsafe extern "C" fn sync_file_create(fence: *mut DmaFence) -> *mut SyncFile {
     // SAFETY: plain allocation; no preconditions beyond the module's own.
     let sync_file = unsafe { allocate_sync_file() };
@@ -259,7 +258,6 @@ unsafe fn sync_file_fdget(fd: c_int) -> *mut File {
 ///
 /// # Safety
 /// The caller must release the result with `dma_fence_put`.
-
 pub unsafe extern "C" fn sync_file_get_fence(fd: c_int) -> *mut DmaFence {
     // SAFETY: `sync_file_fdget` yields an owned, verified sync_file file.
     let file = unsafe { sync_file_fdget(fd) };
@@ -303,7 +301,6 @@ unsafe fn fence_label<'a>(name: *const c_char) -> &'a str {
 ///
 /// # Safety
 /// `sync_file` must be live, and `buf` must be writable for `len` bytes.
-
 pub unsafe extern "C" fn sync_file_get_name(
     sync_file: *mut SyncFile,
     buf: *mut c_char,

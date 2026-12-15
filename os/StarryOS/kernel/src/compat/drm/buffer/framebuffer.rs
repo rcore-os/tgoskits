@@ -1202,7 +1202,7 @@ unsafe fn list_init(head: *mut ListHead) {
 unsafe fn copy_comm(fb: *mut DrmFramebuffer) {
     // SAFETY: `fb` is valid; get pointer to `comm` array.
     let dst = unsafe { core::ptr::addr_of_mut!((*fb).comm) as *mut c_char };
-    // SAFETY: the LinuxKPI provider copies exactly TASK_COMM_LEN bytes into
+    // SAFETY: the DRM provider copies exactly TASK_COMM_LEN bytes into
     // this live framebuffer's command-name field.
     unsafe { crate::compat::drm::session::descriptor::copy_current_comm(dst) };
 }

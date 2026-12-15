@@ -87,7 +87,6 @@ pub unsafe fn drm_atomic_crtc_effectively_active(state: *const DrmCrtcState) -> 
 /// # Safety
 ///
 /// `crtc_state` must point to valid, allocated `DrmCrtcState` memory.
-
 pub unsafe extern "C" fn __drm_atomic_helper_crtc_state_reset(
     crtc_state: *mut DrmCrtcState,
     crtc: *mut DrmCrtc,
@@ -103,7 +102,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_crtc_state_reset(
 /// # Safety
 ///
 /// `crtc` must point to a valid `DrmCrtc`, and `crtc_state` must be null or point to a valid `DrmCrtcState`.
-
 pub unsafe extern "C" fn __drm_atomic_helper_crtc_reset(
     crtc: *mut DrmCrtc,
     crtc_state: *mut DrmCrtcState,
@@ -124,7 +122,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_crtc_reset(
 /// # Safety
 ///
 /// `crtc` must point to a valid `DrmCrtc` with initialized `funcs`.
-
 pub unsafe extern "C" fn drm_atomic_helper_crtc_reset(crtc: *mut DrmCrtc) {
     // SAFETY: caller guarantees `crtc` points to a valid `DrmCrtc`; old state is destroyed before assigning fresh state.
     unsafe {
@@ -144,7 +141,6 @@ pub unsafe extern "C" fn drm_atomic_helper_crtc_reset(crtc: *mut DrmCrtc) {
 /// # Safety
 ///
 /// `crtc` must point to a valid `DrmCrtc` with non-null `state`, and `state` must point to valid `DrmCrtcState` storage.
-
 pub unsafe extern "C" fn __drm_atomic_helper_crtc_duplicate_state(
     crtc: *mut DrmCrtc,
     state: *mut DrmCrtcState,
@@ -185,7 +181,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_crtc_duplicate_state(
 /// # Safety
 ///
 /// `crtc` must point to a valid `DrmCrtc` with non-null `state`.
-
 pub unsafe extern "C" fn drm_atomic_helper_crtc_duplicate_state(
     crtc: *mut DrmCrtc,
 ) -> *mut DrmCrtcState {
@@ -208,7 +203,6 @@ pub unsafe extern "C" fn drm_atomic_helper_crtc_duplicate_state(
 /// # Safety
 ///
 /// `state` must point to a valid `DrmCrtcState`.
-
 pub unsafe extern "C" fn __drm_atomic_helper_crtc_destroy_state(state: *mut DrmCrtcState) {
     // SAFETY: caller guarantees `state` points to a valid `DrmCrtcState` whose resources are released.
     unsafe {
@@ -234,7 +228,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_crtc_destroy_state(state: *mut DrmC
 /// # Safety
 ///
 /// `state` must point to a valid `DrmCrtcState` previously allocated with kmalloc/kzalloc.
-
 pub unsafe extern "C" fn drm_atomic_helper_crtc_destroy_state(
     _crtc: *mut DrmCrtc,
     state: *mut DrmCrtcState,
@@ -250,7 +243,6 @@ pub unsafe extern "C" fn drm_atomic_helper_crtc_destroy_state(
 /// # Safety
 ///
 /// `plane_state` must point to valid `DrmPlaneState` storage, and `plane` must point to a valid `DrmPlane`.
-
 pub unsafe extern "C" fn __drm_atomic_helper_plane_state_reset(
     plane_state: *mut DrmPlaneState,
     plane: *mut DrmPlane,
@@ -327,7 +319,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_plane_state_reset(
 /// # Safety
 ///
 /// `plane` must point to a valid `DrmPlane`, and `plane_state` must be null or point to valid `DrmPlaneState` storage.
-
 pub unsafe extern "C" fn __drm_atomic_helper_plane_reset(
     plane: *mut DrmPlane,
     plane_state: *mut DrmPlaneState,
@@ -345,7 +336,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_plane_reset(
 /// # Safety
 ///
 /// `plane` must point to a valid `DrmPlane`.
-
 pub unsafe extern "C" fn drm_atomic_helper_plane_reset(plane: *mut DrmPlane) {
     // SAFETY: caller guarantees `plane` is a valid pointer; prior state is destroyed before allocating fresh state.
     unsafe {
@@ -368,7 +358,6 @@ pub unsafe extern "C" fn drm_atomic_helper_plane_reset(plane: *mut DrmPlane) {
 /// # Safety
 ///
 /// `plane` must point to a valid `DrmPlane` with non-null `state`, and `state` must point to valid `DrmPlaneState` storage.
-
 pub unsafe extern "C" fn __drm_atomic_helper_plane_duplicate_state(
     plane: *mut DrmPlane,
     state: *mut DrmPlaneState,
@@ -392,7 +381,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_plane_duplicate_state(
 /// # Safety
 ///
 /// `plane` must point to a valid `DrmPlane` with non-null `state`.
-
 pub unsafe extern "C" fn drm_atomic_helper_plane_duplicate_state(
     plane: *mut DrmPlane,
 ) -> *mut DrmPlaneState {
@@ -416,7 +404,6 @@ pub unsafe extern "C" fn drm_atomic_helper_plane_duplicate_state(
 /// # Safety
 ///
 /// `state` must point to a valid `DrmPlaneState`.
-
 pub unsafe extern "C" fn __drm_atomic_helper_plane_destroy_state(state: *mut DrmPlaneState) {
     // SAFETY: caller guarantees `state` points to a valid `DrmPlaneState` whose resources are released.
     unsafe {
@@ -440,7 +427,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_plane_destroy_state(state: *mut Drm
 /// # Safety
 ///
 /// `state` must point to a valid `DrmPlaneState` previously allocated with kmalloc/kzalloc.
-
 pub unsafe extern "C" fn drm_atomic_helper_plane_destroy_state(
     _plane: *mut DrmPlane,
     state: *mut DrmPlaneState,
@@ -456,7 +442,6 @@ pub unsafe extern "C" fn drm_atomic_helper_plane_destroy_state(
 /// # Safety
 ///
 /// `conn_state` must point to valid `DrmConnectorState` storage, and `connector` must point to a valid `DrmConnector`.
-
 pub unsafe extern "C" fn __drm_atomic_helper_connector_state_reset(
     conn_state: *mut DrmConnectorState,
     connector: *mut DrmConnector,
@@ -471,7 +456,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_connector_state_reset(
 /// # Safety
 ///
 /// `connector` must point to a valid `DrmConnector`, and `conn_state` must be null or point to valid `DrmConnectorState` storage.
-
 pub unsafe extern "C" fn __drm_atomic_helper_connector_reset(
     connector: *mut DrmConnector,
     conn_state: *mut DrmConnectorState,
@@ -489,7 +473,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_connector_reset(
 /// # Safety
 ///
 /// `connector` must point to a valid `DrmConnector`.
-
 pub unsafe extern "C" fn drm_atomic_helper_connector_reset(connector: *mut DrmConnector) {
     // SAFETY: caller guarantees `connector` is a valid pointer; prior state is destroyed before allocating fresh state.
     unsafe {
@@ -511,7 +494,6 @@ pub unsafe extern "C" fn drm_atomic_helper_connector_reset(connector: *mut DrmCo
 /// # Safety
 ///
 /// `connector` must point to a valid `DrmConnector` with non-null `state`, and `state` must point to valid allocated `DrmConnectorState` storage.
-
 pub unsafe extern "C" fn __drm_atomic_helper_connector_duplicate_state(
     connector: *mut DrmConnector,
     state: *mut DrmConnectorState,
@@ -537,7 +519,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_connector_duplicate_state(
 /// # Safety
 ///
 /// `connector` must point to a valid `DrmConnector` with non-null `state`.
-
 pub unsafe extern "C" fn drm_atomic_helper_connector_duplicate_state(
     connector: *mut DrmConnector,
 ) -> *mut DrmConnectorState {
@@ -563,7 +544,6 @@ pub unsafe extern "C" fn drm_atomic_helper_connector_duplicate_state(
 /// # Safety
 ///
 /// `state` must point to a valid `DrmConnectorState`.
-
 pub unsafe extern "C" fn __drm_atomic_helper_connector_destroy_state(
     state: *mut DrmConnectorState,
 ) {
@@ -590,7 +570,6 @@ pub unsafe extern "C" fn __drm_atomic_helper_connector_destroy_state(
 /// # Safety
 ///
 /// `state` must point to a valid `DrmConnectorState` previously allocated via kmalloc/kzalloc.
-
 pub unsafe extern "C" fn drm_atomic_helper_connector_destroy_state(
     _connector: *mut DrmConnector,
     state: *mut DrmConnectorState,

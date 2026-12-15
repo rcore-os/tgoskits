@@ -118,7 +118,6 @@ unsafe fn dma_fence_put_if_set(fence: *mut DmaFence) {
 /// # Safety
 /// `state` must be a valid plane state. Its framebuffer, when set, must be a
 /// valid GEM-backed framebuffer.
-
 pub unsafe extern "C" fn drm_gem_plane_helper_prepare_fb(
     _plane: *mut DrmPlane,
     state: *mut DrmPlaneState,

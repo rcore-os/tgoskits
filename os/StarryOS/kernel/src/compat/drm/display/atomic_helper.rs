@@ -2479,7 +2479,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_hw_done(state: *mut DrmAtomicC
 /// # Safety
 /// `state` must be a live, committed atomic state with the driver's failed
 /// hardware submission associated with it. `error` is a negative Linux errno.
-
 pub unsafe extern "C" fn drm_atomic_helper_commit_error(state: *mut DrmAtomicCommit, error: i32) {
     if state.is_null() {
         return;

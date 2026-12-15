@@ -10,7 +10,6 @@ use core::{
     sync::atomic::Ordering,
 };
 
-pub use crate::compat::drm::runtime::config::ENODEV;
 use crate::compat::drm::{
     display::mode_object::{DRIVER_MODESET, drm_core_check_feature},
     runtime::{

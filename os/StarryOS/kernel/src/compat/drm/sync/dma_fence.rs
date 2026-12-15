@@ -183,7 +183,6 @@ impl Drop for FenceLockGuard {
 ///
 /// `fence` must be null or point to a live fence on which the caller holds a
 /// reference.
-
 pub unsafe extern "C" fn dma_fence_get(fence: *mut DmaFence) -> *mut DmaFence {
     if fence.is_null() {
         return fence;
@@ -202,7 +201,6 @@ pub unsafe extern "C" fn dma_fence_get(fence: *mut DmaFence) -> *mut DmaFence {
 /// `fence` must be null or point to a live fence for which the caller owns one
 /// reference. Each owned reference may be put exactly once. The fence's ops
 /// table and release callback must remain valid until the final put completes.
-
 pub unsafe extern "C" fn dma_fence_put(fence: *mut DmaFence) {
     if fence.is_null() {
         return;
@@ -253,7 +251,6 @@ unsafe extern "C" fn release_final(refcount: *mut Kref) {
 /// `fence` must be null or point to a live fence held by the caller. Its ops
 /// table, deadline callback, and callback-owned state must remain valid for the
 /// duration of the call.
-
 pub unsafe extern "C" fn dma_fence_set_deadline(fence: *mut DmaFence, deadline: i64) {
     // SAFETY: the fence is live per this function's contract.
     if let Some(hook) = unsafe { ops_of(fence) }.and_then(|table| table.set_deadline) {
@@ -267,7 +264,6 @@ pub unsafe extern "C" fn dma_fence_set_deadline(fence: *mut DmaFence, deadline: 
 /// # Safety
 /// `fence` must point to a live initialized fence whose inline or external
 /// lock remains allocated and initialized for the fence's lifetime.
-
 pub unsafe extern "C" fn dma_fence_spinlock(fence: *mut DmaFence) -> *mut Spinlock {
     assert!(!fence.is_null());
     // SAFETY: the fence is live per this function's contract.
@@ -281,7 +277,6 @@ pub unsafe extern "C" fn dma_fence_spinlock(fence: *mut DmaFence) -> *mut Spinlo
 /// `flags` must point to writable, properly aligned storage. The caller must
 /// later unlock this same fence exactly once with the saved flags, on the same
 /// execution context.
-
 pub unsafe extern "C" fn dma_fence_lock_irqsave(fence: *mut DmaFence, flags: *mut c_ulong) {
     assert!(!fence.is_null() && !flags.is_null());
     // SAFETY: the fence is live and `flags` is writable per the contract.
@@ -297,7 +292,6 @@ pub unsafe extern "C" fn dma_fence_lock_irqsave(fence: *mut DmaFence, flags: *mu
 /// `fence` must be a live initialized fence whose lock is currently held by
 /// this caller from a matching `dma_fence_lock_irqsave`; `flags` must be the
 /// saved interrupt state from that acquisition.
-
 pub unsafe extern "C" fn dma_fence_unlock_irqrestore(fence: *mut DmaFence, flags: c_ulong) {
     assert!(!fence.is_null());
     // SAFETY: the fence is live and its lock is held by the caller per the contract.
@@ -307,7 +301,6 @@ pub unsafe extern "C" fn dma_fence_unlock_irqrestore(fence: *mut DmaFence, flags
 static CONTEXT_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// Reserve `num` consecutive fence context identifiers and return the first.
-
 pub extern "C" fn dma_fence_context_alloc(num: u32) -> u64 {
     CONTEXT_IDS.fetch_add(u64::from(num), Ordering::Relaxed)
 }
@@ -320,7 +313,6 @@ pub extern "C" fn dma_fence_context_alloc(num: u32) -> u64 {
 /// table, lock, `enable_signaling` callback, and callback-owned state must stay
 /// valid for the call; that callback runs while the fence lock is held and must
 /// obey the fence driver's non-reentrancy contract.
-
 pub unsafe extern "C" fn dma_fence_enable_sw_signaling(fence: *mut DmaFence) {
     assert!(!fence.is_null());
     // SAFETY: the fence is live per the contract; the guard releases the lock.
@@ -362,7 +354,6 @@ unsafe fn arm_signaling_locked(fence: *mut DmaFence) {
 /// live callback record whose list node is either self-linked or currently
 /// linked on this fence; keep its storage alive until this call returns or the
 /// callback has completed.
-
 pub unsafe extern "C" fn dma_fence_remove_callback(
     fence: *mut DmaFence,
     cb: *mut DmaFenceCb,
@@ -393,7 +384,6 @@ pub unsafe extern "C" fn dma_fence_remove_callback(
 /// `fence` must be null or point to a live initialized fence, and the caller
 /// must hold a reference to it for the duration of this potentially blocking
 /// wait. Do not hold the fence's spinlock while waiting.
-
 pub unsafe extern "C" fn dma_fence_default_wait(
     fence: *mut DmaFence,
     interruptible: bool,
@@ -453,7 +443,6 @@ pub unsafe extern "C" fn dma_fence_default_wait(
 /// `fence` must point to a live initialized fence and the caller must retain a
 /// reference for the duration of the potentially blocking wait. Do not hold
 /// its spinlock while waiting; execution must be in a context allowed to block.
-
 pub unsafe extern "C" fn dma_fence_wait_timeout(
     fence: *mut DmaFence,
     interruptible: bool,
@@ -496,7 +485,6 @@ pub unsafe extern "C" fn dma_fence_wait_timeout(
 /// initialized external lock that outlives the fence; a null `lock` selects
 /// and initializes the fence's inline lock. Publish the fence to other threads
 /// only after this call returns.
-
 pub unsafe extern "C" fn dma_fence_init(
     fence: *mut DmaFence,
     ops: *const DmaFenceOps,
@@ -541,7 +529,6 @@ pub unsafe extern "C" fn dma_fence_init(
 /// `fence` must be null or point to a live initialized fence held by the
 /// caller. The caller must serialize error updates with signaling/status
 /// observation according to the owning fence driver's locking rules.
-
 pub unsafe extern "C" fn dma_fence_set_error(fence: *mut DmaFence, error: c_int) {
     if fence.is_null() || error == 0 {
         return;
@@ -559,7 +546,6 @@ pub unsafe extern "C" fn dma_fence_set_error(fence: *mut DmaFence, error: c_int)
 /// freed or reinitialized concurrently. Concurrent signaling is permitted.
 /// The driver's optional signaled callback and its state must remain valid
 /// until this call returns.
-
 pub unsafe extern "C" fn dma_fence_is_signaled(fence: *mut DmaFence) -> bool {
     if fence.is_null() {
         return false;
@@ -649,7 +635,6 @@ unsafe fn signal_with_lock(fence: *mut DmaFence, timestamp: Option<i64>) {
 /// ops remain valid. Any queued callback records and their state must remain
 /// live until their callbacks return; callbacks run inline before this call
 /// finishes.
-
 pub unsafe extern "C" fn dma_fence_signal(fence: *mut DmaFence) {
     if fence.is_null() {
         return;
@@ -667,7 +652,6 @@ pub unsafe extern "C" fn dma_fence_signal(fence: *mut DmaFence) {
 /// operations remain valid. Any queued callback records and their state must
 /// remain live until their callbacks return; callbacks run inline before this
 /// call finishes.
-
 pub unsafe extern "C" fn dma_fence_signal_timestamp(fence: *mut DmaFence, timestamp: i64) {
     if fence.is_null() {
         return;
@@ -684,7 +668,6 @@ pub unsafe extern "C" fn dma_fence_signal_timestamp(fence: *mut DmaFence, timest
 /// `fence` must be a live initialized fence, and its fence lock must already
 /// be held by the caller with IRQ state saved. Queued callback records and
 /// their state must remain live until callbacks, which run inline, return.
-
 pub unsafe extern "C" fn dma_fence_signal_locked(fence: *mut DmaFence) {
     // SAFETY: the caller holds the lock per the contract.
     unsafe { signal_with_lock(fence, None) };
@@ -701,7 +684,6 @@ pub unsafe extern "C" fn dma_fence_signal_locked(fence: *mut DmaFence) {
 /// any list; retain it and the state used by `function` until it is removed or
 /// the callback has completed. `function` must remain valid code for that
 /// interval.
-
 pub unsafe extern "C" fn dma_fence_add_callback(
     fence: *mut DmaFence,
     callback: *mut DmaFenceCb,
@@ -743,7 +725,6 @@ pub unsafe extern "C" fn dma_fence_add_callback(
 /// `fence` must be null or point to a live initialized fence, and the caller
 /// must hold a reference throughout the wait. The caller must be in a context
 /// allowed to block and must not hold the fence spinlock.
-
 pub unsafe extern "C" fn dma_fence_wait(fence: *mut DmaFence, intr: bool) -> c_int {
     if fence.is_null() {
         return -EINVAL;
@@ -761,7 +742,6 @@ pub unsafe extern "C" fn dma_fence_wait(fence: *mut DmaFence, intr: bool) -> c_i
 /// caller. Its ops table and name callback must remain valid; any non-static
 /// string returned by the callback must satisfy that callback's lifetime
 /// contract.
-
 pub unsafe extern "C" fn dma_fence_driver_name(fence: *mut DmaFence) -> *const c_char {
     let fallback = DRIVER_NAME_FALLBACK.as_ptr().cast();
     // SAFETY: the fence is live per the contract, or null is handled by `ops_of`.
@@ -778,7 +758,6 @@ pub unsafe extern "C" fn dma_fence_driver_name(fence: *mut DmaFence) -> *const c
 /// `fence` must be null or point to a live initialized fence held by the
 /// caller. Its ops table and name callback must remain valid, and the returned
 /// C string must remain valid according to the callback's lifetime contract.
-
 pub unsafe extern "C" fn dma_fence_timeline_name(fence: *mut DmaFence) -> *const c_char {
     let fallback = TIMELINE_NAME_FALLBACK.as_ptr().cast();
     // SAFETY: the fence is live per the contract, or null is handled by `ops_of`.

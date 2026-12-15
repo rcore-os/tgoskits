@@ -336,7 +336,6 @@ fn drm_rotation_90_or_270(rotation: u32) -> bool {
 ///
 /// `kref` must point to the embedded `r#ref` field of a heap-allocated `DrmCrtcCommit`
 /// originally allocated via `kzalloc`.
-
 pub unsafe extern "C" fn __drm_crtc_commit_free(kref: *mut Kref) {
     if kref.is_null() {
         return;
@@ -361,7 +360,6 @@ pub unsafe extern "C" fn __drm_crtc_commit_free(kref: *mut Kref) {
 ///
 /// If non-null, `commit` must point to an initialized, live `DrmCrtcCommit` whose completion
 /// primitives (`hw_done`, `flip_done`) remain valid and are not deallocated during the wait.
-
 pub unsafe extern "C" fn drm_crtc_commit_wait(commit: *mut DrmCrtcCommit) -> i32 {
     let timeout = 10 * HZ as i64;
     if commit.is_null() {
@@ -392,7 +390,6 @@ pub unsafe extern "C" fn drm_crtc_commit_wait(commit: *mut DrmCrtcCommit) -> i32
 ///
 /// `state` must point to an initialized `DrmAtomicCommit` with valid `dev` and state arrays.
 /// The caller must ensure no concurrent readers or writers access `state` during clearing.
-
 pub unsafe extern "C" fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit) {
     if state.is_null() {
         return;
@@ -460,7 +457,6 @@ pub unsafe extern "C" fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit) {
 /// - `state` must point to an initialized `DrmAtomicCommit` with valid `acquire_ctx` and `crtcs` array.
 /// - `crtc` must point to a live `DrmCrtc` with initialized `mutex` and `funcs`.
 /// - `crtc.index` must be within the bounds of `state.crtcs` (allocated to `dev.mode_config.num_crtc`).
-
 pub unsafe extern "C" fn drm_atomic_get_crtc_state(
     state: *mut DrmAtomicCommit,
     crtc: *mut DrmCrtc,
@@ -598,7 +594,6 @@ unsafe fn drm_atomic_connector_check(
 /// - `state` must point to an initialized `DrmAtomicCommit` with valid `acquire_ctx` and `planes` array.
 /// - `plane` must point to a live `DrmPlane` with initialized `mutex` and `funcs`.
 /// - `plane.index` must be strictly less than the number of allocated planes (`dev.mode_config.num_total_plane`).
-
 pub unsafe extern "C" fn drm_atomic_get_plane_state(
     state: *mut DrmAtomicCommit,
     plane: *mut DrmPlane,
@@ -860,7 +855,6 @@ unsafe fn drm_atomic_plane_check(
 /// # Safety
 ///
 /// If non-null, `state` must point to a valid `DrmAtomicCommit`, and `encoder` to a valid `DrmEncoder`.
-
 pub unsafe extern "C" fn drm_atomic_get_old_connector_for_encoder(
     state: *const DrmAtomicCommit,
     encoder: *mut DrmEncoder,
@@ -884,7 +878,6 @@ pub unsafe extern "C" fn drm_atomic_get_old_connector_for_encoder(
 /// # Safety
 ///
 /// If non-null, `state` must point to a valid `DrmAtomicCommit`, and `encoder` to a valid `DrmEncoder`.
-
 pub unsafe extern "C" fn drm_atomic_get_new_connector_for_encoder(
     state: *const DrmAtomicCommit,
     encoder: *mut DrmEncoder,
@@ -909,7 +902,6 @@ pub unsafe extern "C" fn drm_atomic_get_new_connector_for_encoder(
 ///
 /// `encoder` must point to a live `DrmEncoder` with an initialized `dev` and `mode_config.connection_mutex`.
 /// `ctx` must be null or point to a valid `DrmModesetAcquireCtx`.
-
 pub unsafe extern "C" fn drm_atomic_get_connector_for_encoder(
     encoder: *const DrmEncoder,
     ctx: *mut crate::compat::drm::display::modeset_lock_types::DrmModesetAcquireCtx,
@@ -965,7 +957,6 @@ pub unsafe extern "C" fn drm_atomic_get_connector_for_encoder(
 /// # Safety
 ///
 /// `state` must point to a valid `DrmAtomicCommit` and `encoder` to a valid `DrmEncoder`.
-
 pub unsafe extern "C" fn drm_atomic_get_old_crtc_for_encoder(
     state: *mut DrmAtomicCommit,
     encoder: *mut DrmEncoder,
@@ -990,7 +981,6 @@ pub unsafe extern "C" fn drm_atomic_get_old_crtc_for_encoder(
 /// # Safety
 ///
 /// `state` must point to a valid `DrmAtomicCommit` and `encoder` to a valid `DrmEncoder`.
-
 pub unsafe extern "C" fn drm_atomic_get_new_crtc_for_encoder(
     state: *mut DrmAtomicCommit,
     encoder: *mut DrmEncoder,
@@ -1016,7 +1006,6 @@ pub unsafe extern "C" fn drm_atomic_get_new_crtc_for_encoder(
 ///
 /// - `state` must point to an initialized `DrmAtomicCommit`.
 /// - `connector` must point to a live `DrmConnector` with initialized `dev` and `funcs`.
-
 pub unsafe extern "C" fn drm_atomic_get_connector_state(
     state: *mut DrmAtomicCommit,
     connector: *mut DrmConnector,
@@ -1103,7 +1092,6 @@ pub unsafe extern "C" fn drm_atomic_get_connector_state(
 ///
 /// - `state` must point to an initialized `DrmAtomicCommit`.
 /// - `crtc` must point to a live `DrmCrtc` belonging to the same device as `state`.
-
 pub unsafe extern "C" fn drm_atomic_add_affected_connectors(
     state: *mut DrmAtomicCommit,
     crtc: *mut DrmCrtc,
@@ -1166,7 +1154,6 @@ pub unsafe extern "C" fn drm_atomic_add_affected_connectors(
 ///
 /// - `state` must point to an initialized `DrmAtomicCommit`.
 /// - `crtc` must point to a live `DrmCrtc` belonging to the same device as `state`.
-
 pub unsafe extern "C" fn drm_atomic_add_affected_planes(
     state: *mut DrmAtomicCommit,
     crtc: *mut DrmCrtc,
@@ -1219,7 +1206,6 @@ pub unsafe extern "C" fn drm_atomic_add_affected_planes(
 /// # Safety
 ///
 /// `state` must point to an initialized `DrmAtomicCommit` with valid `dev` and populated state arrays.
-
 pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i32 {
     if state.is_null() {
         return -EINVAL;
@@ -1301,7 +1287,6 @@ pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i
 /// # Safety
 ///
 /// `plane_state` must point to a valid, mutable `DrmPlaneState`.
-
 pub unsafe extern "C" fn __drm_atomic_helper_disable_plane(
     _plane: *mut DrmPlane,
     plane_state: *mut DrmPlaneState,
@@ -1437,7 +1422,6 @@ unsafe fn update_output_state(state: *mut DrmAtomicCommit, set: *mut DrmModeSet)
 ///
 /// - `set` must point to an initialized `DrmModeSet` with a valid `crtc`.
 /// - `state` must point to an initialized `DrmAtomicCommit`.
-
 pub unsafe extern "C" fn __drm_atomic_helper_set_config(
     set: *mut DrmModeSet,
     state: *mut DrmAtomicCommit,

@@ -109,7 +109,6 @@ where
 }
 
 /// Locates the root owner of the lease hierarchy by traversing up `lessor` links.
-
 /// # Safety
 /// If `master` is non-null, it must point to an initialized `DrmMaster`.
 pub unsafe extern "C" fn drm_lease_owner(mut master: *mut DrmMaster) -> *mut DrmMaster {
@@ -180,7 +179,6 @@ unsafe fn is_object_already_leased(master: *mut DrmMaster, id: i32) -> bool {
 }
 
 /// Checks whether the calling file holds lease access to mode object `id` without acquiring locks.
-
 /// # Safety
 /// If `file_priv` is non-null, it must point to an initialized `DrmFile`.
 /// Caller must ensure appropriate synchronization for registry lookups (e.g. `registry_mutex` already held).
@@ -202,7 +200,6 @@ pub unsafe extern "C" fn _drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bo
 }
 
 /// Checks whether the calling file holds lease access to mode object `id`, acquiring locks as needed.
-
 /// # Safety
 /// If `file_priv` is non-null, it must point to an initialized `DrmFile`.
 pub unsafe extern "C" fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> bool {
@@ -232,7 +229,6 @@ pub unsafe extern "C" fn drm_lease_held(file_priv: *mut DrmFile, id: i32) -> boo
 }
 
 /// Filters and remaps a bitmask of possible CRTCs to match the caller's leased view.
-
 /// # Safety
 /// If `file_priv` is non-null, it must point to an initialized `DrmFile`.
 pub unsafe extern "C" fn drm_lease_filter_crtcs(file_priv: *mut DrmFile, crtcs_in: u32) -> u32 {
@@ -341,7 +337,6 @@ unsafe fn create_lessee_master(lessor: *mut DrmMaster, leases: &mut Vec<u32>) ->
 }
 
 /// Unregisters and cleans up leasing structures associated with `master`.
-
 /// # Safety
 /// If `master` is non-null, it must point to an allocated `DrmMaster` being destroyed.
 pub unsafe extern "C" fn drm_lease_destroy(master: *mut DrmMaster) {
@@ -389,7 +384,6 @@ unsafe fn revoke_lease_hierarchy(top: *mut DrmMaster) {
 }
 
 /// Revokes all resources leased to `top` and all its subordinate lessees.
-
 /// # Safety
 /// If `top` is non-null, it must point to an initialized `DrmMaster`.
 pub unsafe extern "C" fn drm_lease_revoke(top: *mut DrmMaster) {

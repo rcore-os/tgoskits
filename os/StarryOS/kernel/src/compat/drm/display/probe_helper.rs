@@ -72,7 +72,6 @@ unsafe fn drm_mode_validate_flag(mode: *const DrmDisplayMode, flags: u32) -> Drm
 /// - `mode` must be a valid, live pointer to `DrmDisplayMode`.
 /// - `status` must be a valid, writable pointer to `DrmModeStatus`.
 /// - If `ctx` is non-null, it must point to a valid `DrmModesetAcquireCtx`.
-
 pub unsafe extern "C" fn drm_connector_mode_valid(
     connector: *mut DrmConnector,
     mode: *mut DrmDisplayMode,
@@ -176,7 +175,6 @@ unsafe fn drm_mode_validate_pipeline(
 ///
 /// - If non-null, `crtc` must point to a valid, live `DrmCrtc`.
 /// - `mode` must point to a valid, readable `DrmDisplayMode`.
-
 pub unsafe extern "C" fn drm_crtc_mode_valid(
     crtc: *mut DrmCrtc,
     mode: *const DrmDisplayMode,
@@ -204,7 +202,6 @@ pub unsafe extern "C" fn drm_crtc_mode_valid(
 ///
 /// - If non-null, `encoder` must point to a valid, live `DrmEncoder`.
 /// - `mode` must point to a valid, readable `DrmDisplayMode`.
-
 pub unsafe extern "C" fn drm_encoder_mode_valid(
     encoder: *mut DrmEncoder,
     mode: *const DrmDisplayMode,
@@ -232,7 +229,6 @@ pub unsafe extern "C" fn drm_encoder_mode_valid(
 ///
 /// - If non-null, `connector` must point to a valid, live `DrmConnector`.
 /// - `(*connector).dev` must point to a valid `DrmDevice` whose `encoder_list` is stable.
-
 pub unsafe extern "C" fn drm_connector_get_single_encoder(
     connector: *mut DrmConnector,
 ) -> *mut DrmEncoder {
@@ -348,7 +344,6 @@ unsafe fn drm_helper_probe_detect_locked(connector: *mut DrmConnector, force: bo
 ///
 /// - If non-null, `connector` must point to a valid, live `DrmConnector`.
 /// - If `ctx` is non-null, it must be an initialized `DrmModesetAcquireCtx`.
-
 pub unsafe extern "C" fn drm_helper_probe_detect(
     connector: *mut DrmConnector,
     ctx: *mut DrmModesetAcquireCtx,
@@ -517,7 +512,6 @@ unsafe fn __drm_helper_update_and_validate(
 ///
 /// - If non-null, `connector` must point to a valid, live `DrmConnector` associated with a valid `DrmDevice`.
 /// - Modeset locks protecting connector modes and configuration must be acquired or coordinated as expected.
-
 pub unsafe extern "C" fn drm_helper_probe_single_connector_modes(
     connector: *mut DrmConnector,
     max_x: u32,

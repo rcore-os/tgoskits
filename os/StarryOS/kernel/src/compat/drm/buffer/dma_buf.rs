@@ -4,7 +4,7 @@
 //!
 //! This is the small lifetime and attachment core needed by DRM PRIME.  The
 //! `struct dma_buf` ABI record remains in `drm_prime_upstream`; its file is an
-//! actual drm-kapi anonymous file, so fd lookup and object lifetime use the
+//! actual DRM anonymous file, so fd lookup and object lifetime use the
 //! kernel's file table and file reference count rather than a parallel fd map.
 
 use core::{
@@ -111,7 +111,7 @@ impl Drop for BufferRef {
 }
 
 /// File identity used by [`BufferRef::from_fd`]; unlike an fd registry this survives
-/// dup/close semantics through the actual LinuxKPI file reference count.
+/// dup/close semantics through the actual DRM file reference count.
 static DMA_BUF_FOPS: FileOperations = FileOperations {
     release: Some(dma_buf_file_release),
     ..FileOperations::empty()
@@ -208,7 +208,6 @@ unsafe extern "C" fn dma_buf_file_release(file: *mut AnonFile) -> c_int {
 
 /// Linux `dma_buf_export()`: create an anonymous file whose final put owns the
 /// exporter release callback and DMA-BUF allocation.
-
 /// # Safety
 /// - `exp_info` must be null or point to a readable, properly aligned `DmaBufExportInfo` struct.
 /// - If non-null, `(*exp_info).ops` must point to a valid `DmaBufOps` table with required callbacks
@@ -303,7 +302,6 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
 }
 
 /// Linux `dma_buf_put()`: drop the file reference returned by export/get.
-
 /// # Safety
 /// - `dmabuf` can be null or an `err_ptr` (in which case this function is a no-op).
 /// - If non-null and non-error, `dmabuf` must point to a live `DmaBuf` previously obtained from
@@ -324,7 +322,6 @@ pub unsafe extern "C" fn dma_buf_put(dmabuf: *mut DmaBuf) {
 }
 
 /// Linux `dma_buf_attach()`: allocate and link a static device attachment.
-
 /// # Safety
 /// - `dmabuf` must be null/err_ptr or point to a live, initialized `DmaBuf` whose reference is held by the caller.
 /// - `dev` must be a non-null pointer to a device struct (e.g. `struct device`) that remains valid until
@@ -373,7 +370,6 @@ pub unsafe extern "C" fn dma_buf_attach(
 
 /// Linux `dma_buf_detach()`: unlink the attachment, notify the exporter, free
 /// the attachment record.
-
 /// # Safety
 /// - `dmabuf` can be null or err_ptr (no-op).
 /// - `attach` can be null or err_ptr (no-op).
@@ -473,7 +469,6 @@ pub unsafe fn dma_buf_unmap_attachment_unlocked(
 /// Linux `dma_buf_begin_cpu_access()`: run exporter cache preparation and wait
 /// for all implicit fences relevant to this access direction. An absent
 /// callback is permitted for exporters that need no cache maintenance.
-
 /// # Safety
 /// - `dmabuf` must be null/err_ptr or point to a live `DmaBuf` whose reference is retained by the caller.
 /// - `direction` must be a valid DMA direction constant (`DMA_BIDIRECTIONAL`, `DMA_TO_DEVICE`, or `DMA_FROM_DEVICE`).
@@ -511,7 +506,6 @@ pub unsafe extern "C" fn dma_buf_begin_cpu_access(dmabuf: *mut DmaBuf, direction
 
 /// Linux `dma_buf_end_cpu_access()`. An absent callback is permitted by the
 /// DMA-BUF API for exporters that need no cache maintenance.
-
 /// # Safety
 /// - `dmabuf` must be null/err_ptr or point to a live `DmaBuf` whose reference is retained by the caller.
 /// - `direction` must match the direction passed to a preceding successful call to [`dma_buf_begin_cpu_access`].
@@ -635,7 +629,7 @@ mod tests {
         ENDS.store(0, Ordering::SeqCst);
 
         let info = DmaBufExportInfo {
-            exp_name: c"kdrm-core-test".as_ptr(),
+            exp_name: c"drm-test".as_ptr(),
             owner: ptr::null_mut(),
             ops: &TEST_OPS,
             size: 4096,

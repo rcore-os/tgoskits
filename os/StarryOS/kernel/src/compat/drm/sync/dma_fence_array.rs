@@ -132,7 +132,6 @@ fn allocation_size(num_fences: u32) -> Option<usize> {
 /// `fences` must point to `num_fences` initialized live fence pointers in a
 /// kernel-allocated array. Ownership of that array and each member reference
 /// transfers to the new array on success.
-
 pub unsafe extern "C" fn dma_fence_array_create(
     num_fences: u32,
     fences: *mut *mut DmaFence,

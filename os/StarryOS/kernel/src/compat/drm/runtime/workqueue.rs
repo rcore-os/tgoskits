@@ -452,7 +452,7 @@ fn workqueue_manager() {
                 log::warn!("workqueue: cannot add worker: {error:?}");
                 let never_ready = || false;
                 let _ = crate::compat::drm::runtime::wait::wait_timeout_until(
-                    Some(crate::compat::drm::runtime::clock::NANOS_PER_SECOND),
+                    Some(ax_hal::time::NANOS_PER_SEC),
                     &never_ready,
                 );
             }
@@ -471,7 +471,7 @@ pub unsafe fn flush_work(work: *mut WorkItem) {
     let mut waited_s = 0u64;
     while !finished() {
         if crate::compat::drm::runtime::wait::wait_timeout_until(
-            Some(10 * crate::compat::drm::runtime::clock::NANOS_PER_SECOND),
+            Some(10 * ax_hal::time::NANOS_PER_SEC),
             &finished,
         ) {
             waited_s += 10;

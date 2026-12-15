@@ -219,12 +219,12 @@ pub struct DeviceOwner {
     private: Arc<DriverPrivate>,
 }
 
-// SAFETY: The core device is internally synchronized by kdrm-core; the private
+// SAFETY: The core device is internally synchronized by the DRM core; the private
 // state follows the KMS serialization documented above. The GPU transport is
 // not stored here and remains owned by ax-graphics.
 unsafe impl Send for DeviceOwner {}
 // SAFETY: Shared access only returns the stable core pointer or immutable
-// metadata; mutation is performed through kdrm-core callbacks.
+// metadata; mutation is performed through the DRM core callbacks.
 unsafe impl Sync for DeviceOwner {}
 
 impl DeviceOwner {
@@ -437,12 +437,12 @@ pub(crate) unsafe fn private_from_device<'a>(drm: *mut DrmDevice) -> Option<&'a 
 
 /// # Safety
 ///
-/// `drm` must be null or point to a live `DrmDevice` being released at final teardown by kdrm-core.
+/// `drm` must be null or point to a live `DrmDevice` being released at final teardown by the DRM core.
 unsafe extern "C" fn drm_release(drm: *mut DrmDevice) {
     if drm.is_null() {
         return;
     }
-    // SAFETY: kdrm-core invokes release once at final device teardown; the raw
+    // SAFETY: the DRM core invokes release once at final device teardown; the raw
     // pointer is the unique strong Arc reference transferred during init.
     unsafe {
         let raw = (*drm).dev_private.cast::<DriverPrivate>();

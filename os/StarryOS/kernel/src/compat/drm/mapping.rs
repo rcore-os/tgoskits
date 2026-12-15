@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 The TGOSKits contributors.
-//! Starry VMA lookup for GEM offsets owned by kdrm-core.
+//! Starry VMA lookup for GEM offsets owned by the DRM core.
 
 use alloc::sync::Arc;
 use core::ptr::NonNull;
@@ -54,7 +54,7 @@ impl MmapLease {
     }
 }
 
-/// Resolve a DRM-node mmap offset through kdrm-core's VMA offset manager.
+/// Resolve a DRM-node mmap offset through the DRM core's VMA offset manager.
 ///
 /// The returned range is offset-adjusted. The caller must retain the lease
 /// with the resulting VMA (including clones/fork) instead of applying the

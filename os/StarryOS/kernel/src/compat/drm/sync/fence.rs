@@ -36,7 +36,7 @@ use crate::compat::drm::{
 /// An owned reference to the Linux `dma_fence` ABI.
 pub struct FenceRef(*mut DmaFence);
 
-// SAFETY: FenceRef owns a strong reference count on a `DmaFence`. In the Linux/drm-kapi model,
+// SAFETY: FenceRef owns a strong reference count on a `DmaFence`. In the DRM fence model,
 // `DmaFence` is thread-safe and protected by an internal spinlock and atomic reference counts,
 // allowing owned references to be transferred across threads.
 unsafe impl Send for FenceRef {}

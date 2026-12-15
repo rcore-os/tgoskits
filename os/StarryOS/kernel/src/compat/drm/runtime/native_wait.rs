@@ -24,7 +24,7 @@ pub(in crate::compat::drm) fn wait_timeout_until(
     predicate: &dyn Fn() -> bool,
 ) -> bool {
     // The native queue checks its notification generation around parking.
-    // KAPI publishes `ready` before notification, so a wake between the
+    // DRM publishes `ready` before notification, so a wake between the
     // predicate check and task parking cannot disappear.
     if let Some(timeout_ns) = timeout_ns {
         WAITERS.wait_timeout_until(Duration::from_nanos(timeout_ns), predicate)

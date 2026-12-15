@@ -22,7 +22,6 @@ use crate::compat::drm::{
 ///
 /// # Safety
 /// `fb` must be null or point at a valid framebuffer.
-
 pub unsafe extern "C" fn drm_gem_fb_get_obj(
     fb: *mut DrmFramebuffer,
     plane: u32,
@@ -47,7 +46,6 @@ pub unsafe extern "C" fn drm_gem_fb_get_obj(
 /// # Safety
 /// `fb` must be a valid framebuffer, `file` a live DRM file, and `handle`
 /// writable.
-
 pub unsafe extern "C" fn drm_gem_fb_create_handle(
     fb: *mut DrmFramebuffer,
     file: *mut DrmFile,

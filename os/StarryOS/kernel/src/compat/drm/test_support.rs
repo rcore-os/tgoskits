@@ -116,7 +116,7 @@ pub(crate) static HOST_LOCK_CONTEXT_OPS: crate::compat::drm::runtime::locks::Loc
 pub(crate) unsafe extern "C" fn host_copy_current_comm(buf: *mut core::ffi::c_char) {
     assert!(!buf.is_null());
     let current = std::thread::current();
-    let name = current.name().unwrap_or("kdrm-core-test").as_bytes();
+    let name = current.name().unwrap_or("drm-test").as_bytes();
     let len = name.len().min(15);
     // SAFETY: the TaskOps contract requires a writable 16-byte TASK_COMM_LEN
     // buffer; the final byte remains NUL due to the zero fill.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright 2026 TheKernel contributors. See components/kdrm-core/LICENSE-MIT.
+// Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Canonical request layouts, access flags and handlers for Starry DRM.
 
 use core::ffi::c_void;

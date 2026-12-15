@@ -57,7 +57,6 @@ unsafe fn load_prev_ref(chain: *mut DmaFenceChain) -> *mut DmaFence {
 /// `chain` must point to writable, properly aligned storage not already in
 /// use. Non-null `prev` and `fence` must be live references whose ownership
 /// is transferred to the chain.
-
 pub unsafe extern "C" fn dma_fence_chain_init(
     chain: *mut DmaFenceChain,
     prev: *mut DmaFence,
@@ -302,7 +301,6 @@ unsafe extern "C" fn chain_set_deadline(fence: *mut DmaFence, deadline: i64) {
 /// # Safety
 /// `fence` must be null or a live owned fence reference that the caller may
 /// relinquish to this function.
-
 pub unsafe extern "C" fn dma_fence_chain_walk(fence: *mut DmaFence) -> *mut DmaFence {
     // SAFETY: the caller hands over one owned reference, which is released
     // exactly once below; chain links are only touched after the ops check.
@@ -386,7 +384,6 @@ pub fn dma_fence_chain_alloc() -> *mut DmaFenceChain {
 /// `fence` must point to writable storage containing a null pointer or a live
 /// owned fence reference; the referenced chain must remain valid during the
 /// search.
-
 pub unsafe extern "C" fn dma_fence_chain_find_seqno(fence: *mut *mut DmaFence, seqno: u64) -> i32 {
     if seqno == 0 {
         return 0;

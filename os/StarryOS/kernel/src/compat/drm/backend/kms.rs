@@ -92,7 +92,7 @@ pub(crate) unsafe extern "C" fn connector_destroy(connector: *mut DrmConnector) 
     unsafe { crate::compat::drm::display::connector::drm_connector_cleanup(connector) };
 }
 
-/// Adapt kdrm-core's const framebuffer-create helper to the mutable callback
+/// Adapt the const framebuffer-create helper to the mutable callback
 /// signature used by this revision of `DrmModeConfigFuncs`.
 ///
 /// # Safety
@@ -791,7 +791,7 @@ pub(crate) unsafe extern "C" fn crtc_atomic_check(
     if crtc.is_null() || state.is_null() {
         return NEG_EINVAL;
     }
-    // SAFETY: kdrm-core invokes this while checking the live atomic state; the
+    // SAFETY: the DRM core invokes this while checking the live atomic state; the
     // generic plane helper has already validated every updated plane.
     unsafe { drm_atomic_add_affected_planes(state, crtc) }
 }
