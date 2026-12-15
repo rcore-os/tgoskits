@@ -1,0 +1,193 @@
+name: Docs PR
+
+on:
+  pull_request:
+    # GitHub matches the cumulative PR diff. Update this list when adding
+    # site inputs or moving catalog apps, benchmark sources, or their markers.
+    paths:
+      # Component catalog metadata.
+      - "Cargo.toml"
+      - "components/**/Cargo.toml"
+      - "components/**/README.md"
+      - "components/**/README_CN.md"
+      - "components/**/README.zh-CN.md"
+      - "drivers/**/Cargo.toml"
+      - "drivers/**/README.md"
+      - "drivers/**/README_CN.md"
+      - "drivers/**/README.zh-CN.md"
+      - "memory/**/Cargo.toml"
+      - "memory/**/README.md"
+      - "memory/**/README_CN.md"
+      - "memory/**/README.zh-CN.md"
+      - "virtualization/**/Cargo.toml"
+      - "virtualization/**/README.md"
+      - "virtualization/**/README_CN.md"
+      - "virtualization/**/README.zh-CN.md"
+      - "fs/**/Cargo.toml"
+      - "fs/**/README.md"
+      - "fs/**/README_CN.md"
+      - "fs/**/README.zh-CN.md"
+      - "net/**/Cargo.toml"
+      - "net/**/README.md"
+      - "net/**/README_CN.md"
+      - "net/**/README.zh-CN.md"
+      - "platforms/**/Cargo.toml"
+      - "platforms/**/README.md"
+      - "platforms/**/README_CN.md"
+      - "platforms/**/README.zh-CN.md"
+      - "os/arceos/**/Cargo.toml"
+      - "os/arceos/**/README.md"
+      - "os/arceos/**/README_CN.md"
+      - "os/arceos/**/README.zh-CN.md"
+      - "os/StarryOS/**/Cargo.toml"
+      - "os/StarryOS/**/README.md"
+      - "os/StarryOS/**/README_CN.md"
+      - "os/StarryOS/**/README.zh-CN.md"
+      - "os/axvisor/**/Cargo.toml"
+      - "os/axvisor/**/README.md"
+      - "os/axvisor/**/README_CN.md"
+      - "os/axvisor/**/README.zh-CN.md"
+
+      # App catalog: top-level tools, plus one app level under ArceOS and Starry.
+      - "apps/*/Cargo.toml"
+      - "apps/*/README.md"
+      - "apps/*/README_CN.md"
+      - "apps/*/README.zh-CN.md"
+      - "apps/*/qemu-*.toml"
+      - "apps/*/board-*.toml"
+      - "!apps/common/**"
+      - "!apps/arceos/**"
+      - "!apps/starry/**"
+      - "apps/arceos/*/Cargo.toml"
+      - "apps/arceos/*/README.md"
+      - "apps/arceos/*/README_CN.md"
+      - "apps/arceos/*/README.zh-CN.md"
+      - "apps/arceos/*/qemu-*.toml"
+      - "apps/arceos/*/board-*.toml"
+      - "apps/starry/*/Cargo.toml"
+      - "apps/starry/*/README.md"
+      - "apps/starry/*/README_CN.md"
+      - "apps/starry/*/README.zh-CN.md"
+      - "apps/starry/*/qemu-*.toml"
+      - "apps/starry/*/board-*.toml"
+
+      # Directories skipped by the catalog plugin.
+      - "!**/target/**"
+      - "!**/.git/**"
+      - "!**/node_modules/**"
+      - "!**/test_crates/**"
+      - "!**/tests/**"
+      - "!**/examples/**"
+      - "!**/xtask/**"
+
+      # One removal/move marker per app lacking metadata at its catalog root.
+      - "apps/axvisor/normal/qemu-timer-stress/build-aarch64-unknown-none-softfloat.toml"
+      - "apps/linux/ivshmem/uio/LICENSE"
+      - "apps/zephyr/ivshmem/zephyr/module.yml"
+      - "apps/starry/claw-code-regression/build-x86_64-unknown-none.toml"
+      - "apps/starry/qemu/build-x86_64-unknown-none.toml"
+      - "apps/starry/selfhost/build-x86_64-unknown-none.toml"
+      - "apps/starry/stress/git-https/build-x86_64-unknown-none.toml"
+      - "apps/starry/visual/scenarios/weston_shm_baseline/arches"
+
+      # Provenance reads the manifest; tests check source directory existence
+      # even for disabled cases. Match one removal/move marker per source.
+      - ".github/ci/checks/benchmarks.toml"
+      - "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/board-orangepi-5-plus-ivshmem-benchmark.toml"
+      - "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml"
+      - "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
+      - "benchmarks/starry/aka00-tennis-yolo/board-aka-00-sg2002.toml"
+      - "benchmarks/starry/block-io-bench/qemu-x86_64.toml"
+      - "benchmarks/starry/block-rw-bench/board-orangepi-5-plus.toml"
+      - "benchmarks/starry/network-throughput/board-orangepi-5-plus.toml"
+      - "benchmarks/starry/orangepi-5-plus-uvc/board-orangepi-5-plus.toml"
+      - "benchmarks/starry/orangepi-5-plus-uvc-rknn/board-orangepi-5-plus.toml"
+      - "benchmarks/starry/qemu/compile-sim-bench/qemu-x86_64-benchmark.toml"
+      - "benchmarks/starry/qemu/ltp-hackbench/qemu-x86_64-benchmark.toml"
+      - "benchmarks/starry/qemu/ltp-netstress/qemu-x86_64-benchmark.toml"
+      - "benchmarks/starry/sysbench/board-orangepi-5-plus.toml"
+      - "benchmarks/starry/wakeup-latency-bench/qemu-x86_64.toml"
+
+      # Direct site/test inputs after the catalog exclusions (e.g. docs/tests).
+      - "docs/blog/**"
+      - "docs/community/**"
+      - "docs/docs/**"
+      - "docs/plugins/**"
+      - "docs/src/**"
+      - "docs/static/**"
+      - "docs/tests/**"
+      - "docs/docusaurus.config.js"
+      - "docs/package.json"
+      - "docs/sidebars.community.js"
+      - "docs/sidebars.docs.js"
+      - "docs/yarn.lock"
+      - ".github/workflows/docs-pr.yml"
+      - "fs/ax-fs-ng/src/root/mod.rs"
+      - "platforms/somehal/src/lib.rs"
+      - "platforms/axplat-dyn/src/boot.rs"
+      - "scripts/test/ci_perf_dashboard.py"
+      - "scripts/test/ci_perf_pages.py"
+      - "scripts/test/test_ci_perf_dashboard.py"
+      - "scripts/test/test_ci_perf_pages.py"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Docs and benchmark dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out PR head
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify tested revision
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          actual="$(git rev-parse HEAD)"
+          test "$actual" = "$EXPECTED_HEAD_SHA"
+          printf 'Tested PR head: `%s`\n' "$actual" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: yarn
+          cache-dependency-path: docs/yarn.lock
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install locked Docs dependencies
+        working-directory: docs
+        run: yarn install --frozen-lockfile
+
+      - name: Run Docs unit tests
+        working-directory: docs
+        run: yarn test
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.13'
+
+      - name: Test benchmark history publishing behavior
+        run: |
+          uv run --python 3.13 --no-project --with-requirements docs/tests/publisher-requirements.txt \
+            python3 -m pytest scripts/test/test_ci_perf_dashboard.py scripts/test/test_ci_perf_pages.py -q
+
+      - name: Build production site
+        working-directory: docs
+        run: yarn build
+
+      - name: Verify benchmark routes and run browser regression
+        working-directory: docs
+        run: |
+          # Use the installed browser maintained by the GitHub-hosted runner image.
+          chrome="$(command -v google-chrome)"
+          BENCHMARK_CHROMIUM="$chrome" yarn test:browser

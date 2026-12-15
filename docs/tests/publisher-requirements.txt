@@ -1,0 +1,6 @@
+# Python 3.13 test dependencies for the two benchmark publisher suites.
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+pygments==2.21.0
+pytest==9.1.1
