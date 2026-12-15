@@ -135,7 +135,10 @@ impl Host {
         let mut reply = vec![0; len];
         set_word(&mut reply, 0, command);
         set_word(&mut reply, 4, word(request, 4));
-        reply[8..16].copy_from_slice(&request[8..16]);
+        if word(request, 4) & 1 != 0 {
+            // QEMU echoes the fence ID and context on fenced responses.
+            reply[8..20].copy_from_slice(&request[8..20]);
+        }
         reply
     }
 
