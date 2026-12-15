@@ -304,15 +304,13 @@ impl Owner {
                 let mut address_space = self.vm.resources.address_space.lock_irqsave();
                 std::mem::replace(&mut *address_space, prepared.space)
             };
-            let old_leases =
-                std::mem::replace(&mut self.vm.resources.memory_leases, prepared.leases);
             self.vm.resources.nested_paging = prepared.root;
             run.revision = prepared.revision;
-            run.committed = Some(prepared.owner);
+            let old_owner = run.committed.replace(prepared.owner);
             let old_decode = std::mem::replace(&mut run.decode, prepared.decode);
             // All owners use the new root and every enabled host CPU retired its
             // old translations. The old decode views retired with owner acks.
-            drop((old_space, old_leases, old_decode));
+            drop((old_space, old_owner, old_decode));
             if !stopping {
                 run.services.memory().reopen(run.revision)?;
             }

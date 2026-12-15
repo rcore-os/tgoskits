@@ -75,8 +75,12 @@ impl RamBacking {
     pub(crate) fn allocate(request: HostRamRequest) -> AxVmResult<Arc<Self>> {
         let ram = default_host()
             .allocate_ram(request)
-            .ok_or(AxVmError::OutOfMemory {
-                operation: "allocate guest RAM",
+            .ok_or(AxVmError::GuestRamAllocation {
+                pages: request.pages().get(),
+                alignment: request.physical_alignment(),
+                range: request
+                    .physical_range()
+                    .map(|r| (r.start.as_usize(), r.end.as_usize())),
             })?;
         crate::arch::current::make_guest_memory_visible(ram.virtual_start(), ram.length());
         Ok(Arc::new(Self(ram)))
@@ -184,6 +188,15 @@ impl MappingLease {
         })
     }
 
+    pub(crate) fn region(&self) -> crate::VMMemoryRegion {
+        crate::VMMemoryRegion {
+            gpa: self.range.start,
+            hpa: self.host,
+            hva: self.backing.address() + self.backing_offset,
+            size: self.range.length,
+        }
+    }
+
     pub(crate) fn subrange(&self, range: GuestRange) -> AxVmResult<Self> {
         let offset = range
             .start
@@ -286,6 +299,10 @@ impl OwnedRamGrant {
             ));
         }
         Ok(Self { lease })
+    }
+
+    pub(crate) fn region(&self) -> crate::VMMemoryRegion {
+        self.lease.region()
     }
 
     /// Returns the guest range this grant owns.

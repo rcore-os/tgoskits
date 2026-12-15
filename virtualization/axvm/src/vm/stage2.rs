@@ -101,7 +101,7 @@ impl AxStage2Remap {
     /// Reset after device stop, taking locks in the same order as relocation.
     /// Retire the old backing only after the root has been cleared and both
     /// locks have been released, including on failure to restore RAM.
-    pub(super) fn reset(&self, leases: &[crate::guest_memory::MappingLease]) -> AxVmResult {
+    pub(crate) fn reset(&self, leases: &[crate::guest_memory::MappingLease]) -> AxVmResult {
         let _retired;
         let mut registry = self.committed.lock_irqsave();
         if registry.frozen || !registry.pins.is_empty() {

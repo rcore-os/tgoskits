@@ -52,7 +52,7 @@ fn parses_structured_guest_config() {
     assert_eq!(config.base.phys_cpu_sets, Some(vec![3, 4]));
 
     assert_eq!(config.kernel.entry_point, 0xdeadbeef);
-    assert_eq!(config.kernel.configured_memory_region_count, 1);
+    assert_eq!(config.kernel.memory_regions.len(), 1);
     assert_eq!(
         config.kernel.memory_regions[0].placement(),
         GuestPlacement::Identity
@@ -436,7 +436,6 @@ fn ram_requests_preserve_declaration_order_and_placement() {
     let config = GuestConfig::from_toml(&text).unwrap();
 
     assert_eq!(config.kernel.memory_regions.len(), 3);
-    assert_eq!(config.kernel.configured_memory_region_count, 3);
 
     assert_eq!(
         config.kernel.memory_regions[0].fixed_range(),

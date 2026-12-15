@@ -1,6 +1,6 @@
 //! Resource construction owned exclusively by the VM control task.
 
-use std::{alloc::Layout, boxed::Box, num::NonZeroUsize, string::String, sync::Arc, vec::Vec};
+use std::{boxed::Box, num::NonZeroUsize, string::String, sync::Arc, vec::Vec};
 
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_std::os::arceos::sync::RawSpinLock;
@@ -77,7 +77,7 @@ pub(crate) struct AxVMResources {
     pub(crate) address_layout: Option<VmAddressLayout>,
     pub(crate) boot_description: GuestBootDescription,
     pub(crate) device_plan: Arc<crate::arch::current::ArchVmPlan>,
-    pub(crate) memory_leases: Vec<MappingLease>,
+    pub(crate) boot_leases: Vec<MappingLease>,
 }
 
 impl AxVMResources {
@@ -107,7 +107,7 @@ impl AxVMResources {
             address_layout: None,
             boot_description: GuestBootDescription::none(),
             device_plan: Arc::new(device_plan),
-            memory_leases: Vec::new(),
+            boot_leases: Vec::new(),
         })
     }
 
@@ -132,7 +132,7 @@ impl AxVMResources {
         self.vcpu_list = None;
         self.interrupt_controller = None;
         self.address_layout = None;
-        self.stage2_remap.reset(&self.memory_leases)?;
+        self.stage2_remap.reset(&self.boot_leases)?;
         Ok(self.devices.take())
     }
 }
@@ -159,16 +159,13 @@ pub struct VMMemoryRegion {
     /// This is recorded from the mapping lease and never derived from the guest
     /// address or translated back from the host virtual view.
     pub hpa: HostPhysAddr,
-    /// Memory layout of the region.
-    pub layout: Layout,
-    /// Whether this region was allocated by the allocator and needs to be deallocated
-    pub needs_dealloc: bool,
+    pub(crate) size: usize,
 }
 
 impl VMMemoryRegion {
     /// Returns the size of the memory region.
     pub fn size(&self) -> usize {
-        self.layout.size()
+        self.size
     }
 
     /// Returns the host physical address backing this guest memory region.
@@ -332,16 +329,8 @@ impl AxVM {
         drop(self.fw_cfg_payload.clear());
     }
 
-    /// Allocates and maps one named guest RAM region.
-    ///
-    /// The named schema separates where the bytes come from from where the
-    /// guest sees them: an allocation request becomes one [`HostRamRequest`]
-    /// carrying the configured alignment and half-open range, the served block
-    /// stays the published extent, and an identity placement takes the guest
-    /// address from that served host physical start instead of a configured
-    /// value. An assigned region is rejected: a name alone does not prove that
-    /// any platform owner holds those bytes.
-    pub(crate) fn allocate_ram_request(&mut self, request: &GuestRamRequest) -> AxVmResult<()> {
+    /// Allocate the backing before the boot loader or stage two can see it.
+    fn allocate_ram_request(request: &GuestRamRequest) -> AxVmResult<MappingLease> {
         let constraints = match request.source() {
             RamSource::Allocate { constraints } => *constraints,
             RamSource::Assigned { region } => {
@@ -361,9 +350,7 @@ impl AxVM {
         let alignment = constraints.alignment().max(PAGE_SIZE_4K);
         let host_request =
             HostRamRequest::new(pages, alignment, alignment, constraints.physical_range())?;
-        let backing = RamBacking::allocate(host_request).inspect_err(|error| {
-            error!("guest RAM allocation failed: {host_request:?}: {error}");
-        })?;
+        let backing = RamBacking::allocate(host_request)?;
         let host = backing.physical_start();
         let guest = match request.placement() {
             GuestPlacement::Fixed(gpa) => gpa,
@@ -380,34 +367,29 @@ impl AxVM {
         if permissions.execute() {
             flags |= MappingFlags::EXECUTE;
         }
-        let layout = Layout::from_size_align(size, alignment).map_err(|error| {
-            ax_err_type!(
-                InvalidInput,
-                std::format!("invalid guest RAM layout: {error:?}")
-            )
-        })?;
-        let lease = MappingLease::new(GuestRange::new(guest, size)?, flags, backing.clone(), 0)?;
-        self.resources
-            .address_space
-            .lock_irqsave()
-            .map_linear(guest, lease.host, size, flags)
-            .map_err(|error| AxVmError::from_addrspace("map allocated guest RAM", error))?;
-        self.resources.memory_regions.push(VMMemoryRegion {
-            gpa: guest,
-            hva: backing.address(),
-            hpa: lease.host,
-            layout,
-            needs_dealloc: true,
-        });
-        self.resources.memory_leases.push(lease);
-        Ok(())
+        MappingLease::new(GuestRange::new(guest, size)?, flags, backing, 0)
     }
 
     pub(crate) fn prepare_memory_layout(&mut self) -> AxVmResult<PreparedMemoryLayout> {
-        if self.resources.memory_regions.is_empty() {
-            for request in self.config.memory_regions().to_vec() {
-                self.allocate_ram_request(&request)?;
+        if self.resources.boot_leases.is_empty() {
+            // Image copies use the leases directly. The architecture installs
+            // the complete set once, when preparing the new run's devices.
+            let leases = self
+                .config
+                .memory_regions()
+                .iter()
+                .map(Self::allocate_ram_request)
+                .collect::<AxVmResult<Vec<_>>>()?;
+            let mut ranges: Vec<_> = leases.iter().map(|lease| lease.range).collect();
+            ranges.sort_unstable_by_key(|range| range.start);
+            if ranges
+                .windows(2)
+                .any(|pair| pair[0].start.as_usize() + pair[0].length > pair[1].start.as_usize())
+            {
+                return Err(AxVmError::invalid_config("guest RAM regions overlap"));
             }
+            self.resources.memory_regions = leases.iter().map(MappingLease::region).collect();
+            self.resources.boot_leases = leases;
         }
         let layout = PreparedMemoryLayout::new(self.memory_regions())?;
         let main = layout.main_memory();
@@ -423,7 +405,7 @@ impl AxVM {
     /// covers a run whose guest addresses are contiguous but whose backing is
     /// not.
     pub(crate) fn write_to_guest(&mut self, guest: GuestPhysAddr, input: &[u8]) -> AxVmResult {
-        copy_ram_leases(&self.resources.memory_leases, guest, input)
+        copy_ram_leases(&self.resources.boot_leases, guest, input)
     }
 }
 

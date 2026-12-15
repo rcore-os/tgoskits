@@ -461,9 +461,6 @@ pub struct VMKernelConfig {
     )]
     #[serde(with = "memory_region_vec_serde")]
     pub memory_regions: Vec<GuestRamRequest>,
-    /// Number of memory_regions that came directly from the user-provided config.
-    #[serde(skip)]
-    pub configured_memory_region_count: usize,
 }
 
 impl VMKernelConfig {
@@ -873,11 +870,10 @@ pub struct GuestConfig {
 impl GuestConfig {
     /// Deserialize and validate a guest TOML configuration.
     pub fn from_toml(raw_cfg_str: &str) -> AxVmConfigResult<Self> {
-        let mut config: Self = toml::from_str(raw_cfg_str)?;
+        let config: Self = toml::from_str(raw_cfg_str)?;
         config.kernel.validate_boot_config()?;
         config.kernel.validate_memory_region_sources()?;
         config.devices.validate(config.base.guest_type)?;
-        config.kernel.configured_memory_region_count = config.kernel.memory_regions.len();
         Ok(config)
     }
 }

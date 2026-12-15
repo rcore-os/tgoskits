@@ -258,7 +258,6 @@ fn form_config(params: FormParams, rootfs_path: Option<&str>) -> Result<GuestCon
                 GuestRamRequest::fixed(params.memory_base, params.memory_bytes)
                     .map_err(|error| error.to_string())?,
             ],
-            configured_memory_region_count: 1,
             ..Default::default()
         },
         devices: Default::default(),

@@ -2,6 +2,7 @@
 
 use std::vec::Vec;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
 use axvm_types::GuestRamRequest;
 
 use super::VMMemoryRegion;

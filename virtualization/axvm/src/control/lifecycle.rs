@@ -41,11 +41,7 @@ impl Owner {
         // including BSS and early stacks. Retire those aliases before the next
         // guest writes with caches off. The old run and all RAM access ports
         // are retired; reserved/shared RAM is outside this ownership boundary.
-        for region in memory
-            .regions()
-            .iter()
-            .filter(|region| region.needs_dealloc)
-        {
+        for region in memory.regions() {
             current::make_guest_memory_visible(region.hva, region.size());
         }
         let revision = MemoryRevision {
@@ -54,17 +50,14 @@ impl Owner {
         };
         // Only fully owned RAM can be replayed. Static device windows and
         // active shared BAR plans are retained separately by this run.
-        let committed = CommittedRam::from_leases(revision, &self.vm.resources.memory_leases).ok();
+        let committed = CommittedRam::from_leases(revision, &self.vm.resources.boot_leases).ok();
         let weak = Arc::downgrade(&self.shared);
-        let memory = GuestMemoryPort::new(
-            revision,
-            self.vm.resources.memory_leases.clone(),
-            move || {
+        let memory =
+            GuestMemoryPort::new(revision, self.vm.resources.boot_leases.clone(), move || {
                 if let Some(shared) = weak.upgrade() {
                     shared.post_event(VcpuEvent::MemoryIdle { run: id });
                 }
-            },
-        );
+            });
         crate::arch::current::prepare_task_services(&self.vm.resources, memory.clone())?;
         let architecture = Arc::new(CurrentArch::prepare_entry(
             &self.vm.resources,
@@ -88,7 +81,7 @@ impl Owner {
             admission: Arc::new(AtomicBool::new(false)),
             revision,
             committed,
-            decode: Arc::new(DecodeMemory::new(self.vm.resources.memory_leases.clone())),
+            decode: Arc::new(DecodeMemory::new(self.vm.resources.boot_leases.clone())),
             participants: BTreeMap::new(),
             cancelled_startups: Vec::new(),
             startup_replies: BTreeMap::new(),
@@ -359,6 +352,9 @@ impl Owner {
             .services
             .memory()
             .retire()?;
+        // Dynamic grants belong to this run. Clear their translations
+        // while the run still retains every backing, before dropping it.
+        self.vm.resources.stage2_remap.reset(&[])?;
         self.shared.publish_run_services(None);
         // Device routes, decode views and workers are now quiet. New starts
         // prepare fresh controllers and fresh ports for another RunId.

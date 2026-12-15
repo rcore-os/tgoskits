@@ -56,7 +56,10 @@ impl Owner {
             }
         }
         vcpu.sort_by_key(|cpu| cpu.id);
-        let regions = self.vm.memory_regions();
+        let regions = match self.run.as_ref().and_then(|run| run.committed.as_ref()) {
+            Some(ram) => ram.grants().iter().map(|grant| grant.region()).collect(),
+            None => self.vm.memory_regions(),
+        };
         self.shared.publish(
             VmSnapshot {
                 key: self.shared.key(),

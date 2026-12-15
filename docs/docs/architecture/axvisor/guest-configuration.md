@@ -31,7 +31,7 @@ sidebar_label: "客户机配置"
 
 ## 2. 从 TOML 到设备图
 
-`GuestConfig::from_toml()` 的顺序固定在 `axvmconfig/src/lib.rs`：先调用 `toml::from_str`，再执行 `validate_boot_config()`、`validate_memory_region_sources()` 和 `GuestDevices::validate()`，最后记录用户提供的 `memory_regions` 数量。这个计数不序列化，用于 boot prepare 区分用户内存和准备阶段追加的区域。
+`GuestConfig::from_toml()` 的顺序固定在 `axvmconfig/src/lib.rs`：先调用 `toml::from_str`，再执行 `validate_boot_config()`、`validate_memory_region_sources()` 和 `GuestDevices::validate()`。运行时设备树只公布实际取得的 RAM。
 
 ```mermaid
 flowchart LR
@@ -64,7 +64,7 @@ flowchart LR
 - `entry_point`、镜像加载地址、CPU 参数和 `memory_regions` 写入 `AxVMConfigParams`。
 - `devices.virtual` 原样保留为请求，catalog 由 AxVM 内置注册项与 Axvisor 的 `virtio-blk`、`virtio-net` 注册项组成。
 - 若 `guest_type = "passthrough"`、用户没有填写 `devices.passthrough`，且 Machine 提供 `default_passthrough_device_path`，`build_axvm_config()` 会注入一个内部 selector。当前 AArch64、RISC-V 和 LoongArch Machine 使用 `/` 作为发现根；x86_64 不注入。
-- `prepare_guest_boot()` 可以根据 host 固件和架构启动方式补充 DTB 或保留内存，返回持有准备后 `GuestConfig` 与客户机 DTB 的 `PreparedGuestBoot`。随后应用层在 `os/axvisor/src/config.rs` 调用 `sync_axvm_config_from_crate_config()`，把新增 `memory_regions` 写回 draft `AxVMConfig`，再设置 boot policy。设备 prepare 在这之后才把请求实例化为图节点。
+- `prepare_guest_boot()` 根据 host 固件和架构启动方式准备 DTB 并校验保留范围，返回持有准备后 `GuestConfig` 与客户机 DTB 的 `PreparedGuestBoot`。随后应用层在 `os/axvisor/src/config.rs` 调用 `sync_axvm_config_from_crate_config()`，把校验后的 `memory_regions` 写回 draft `AxVMConfig`，再设置 boot policy。设备 prepare 在这之后才把请求实例化为图节点。
 
 Machine 负责选择固定串口、中断控制器与地址池，规划器负责解析图节点的资源。配置层只保留用户请求。相关算法见 [Machine 与资源规划架构](./machine-profile.md)。
 
@@ -124,7 +124,7 @@ memory_regions = [
 
 `identity` 只在能把它落实为最终客户机地址的目标上生效：x86_64 与 LoongArch 的固件 RAM 清单、CMOS 低内存、固件 flash 尺寸和 ACPI 直通占用都要求已配置的 GPA，因此这两类目标在准备阶段（生成设备计划和固件之前）拒绝具名 `identity`，不会出现“接受配置但固件与映射各自描述不同内存”的状态。
 
-旧的数字记录 `[gpa, size, flags, map_type]` 暂时仍被接受，只用于尚未取得具名证据的历史区域（典型是依赖宿主保留区的 `map_type = 2` 条目），它们在运行时保持原有映射语义，不被解释成 `assigned`。新写或已核对过宿主席位的配置应改用具名记录；数字形式待对应硬件证据逐条迁移完成后再删除。整段物理授权、对齐及镜像和 DTB 的最终落点在 prepare 中校验；上例不证明任何板卡能提供该 HPA 范围。
+旧的数字记录不再接受。固定 GPA 只指定客户机地址。需要相同物理地址时，把 `physical_range` 限定到同一段，分配器必须实际取得全部页面。若地址已占用或包含宿主保留区，启动失败。
 
 ### 3.3 启动协议矩阵
 

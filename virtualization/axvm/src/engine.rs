@@ -203,7 +203,10 @@ impl<A: crate::architecture::ArchOps> VcpuEngine for OwnedVcpuEngine<A> {
         attempt.map_err(|error| {
             error!("vCPU hardware attempt failed after context retirement: {error}");
             match error {
-                crate::AxVmError::OutOfMemory { .. } => axvm_types::VmBackendError::OutOfMemory,
+                crate::AxVmError::OutOfMemory { .. }
+                | crate::AxVmError::GuestRamAllocation { .. } => {
+                    axvm_types::VmBackendError::OutOfMemory
+                }
                 _ => axvm_types::VmBackendError::InvalidState,
             }
         })

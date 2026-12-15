@@ -111,6 +111,13 @@ pub enum AxVmError {
     /// Host memory allocation failed.
     #[error("out of memory while {operation}")]
     OutOfMemory { operation: &'static str },
+    /// The host could not serve a contiguous guest RAM request.
+    #[error("cannot allocate {pages} guest RAM pages with alignment {alignment:#x} in {range:?}")]
+    GuestRamAllocation {
+        pages: usize,
+        alignment: usize,
+        range: Option<(usize, usize)>,
+    },
     /// Guest boot preparation or image loading failed.
     #[error("guest boot operation {operation} failed: {detail}")]
     Boot {

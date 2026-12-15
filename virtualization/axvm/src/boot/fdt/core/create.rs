@@ -286,42 +286,6 @@ pub(crate) fn need_cpu_node(
     })
 }
 
-fn guest_memory_specs(
-    new_memory: &[VMMemoryRegion],
-    crate_config: &GuestConfig,
-) -> Vec<GuestMemorySpec> {
-    let configured_region_count = if crate_config.kernel.configured_memory_region_count == 0 {
-        crate_config.kernel.memory_regions.len()
-    } else {
-        crate_config
-            .kernel
-            .configured_memory_region_count
-            .min(crate_config.kernel.memory_regions.len())
-    };
-
-    if new_memory.len() != crate_config.kernel.memory_regions.len() {
-        warn!(
-            "VM memory region count {} does not match config region count {}; filtering /memory \
-             by zipped order",
-            new_memory.len(),
-            crate_config.kernel.memory_regions.len()
-        );
-    }
-
-    new_memory
-        .iter()
-        .take(configured_region_count)
-        .zip(
-            crate_config
-                .kernel
-                .memory_regions
-                .iter()
-                .take(configured_region_count),
-        )
-        .map(|(mem, _cfg)| GuestMemorySpec::new(mem.gpa.as_usize() as u64, mem.size() as u64))
-        .collect()
-}
-
 #[cfg(test)]
 fn initrd_range_from_image_config(
     ramdisk: Option<&crate::config::RamdiskInfo>,
@@ -395,7 +359,10 @@ pub(crate) fn patch_guest_fdt_for_runtime(patch: GuestFdtRuntimePatch<'_>) -> Ax
         create_chosen,
     } = patch;
     let mut tree = FdtTree::from_bytes(fdt_bytes)?;
-    let memory_specs = guest_memory_specs(memory_regions, crate_config);
+    let memory_specs: Vec<_> = memory_regions
+        .iter()
+        .map(|mem| GuestMemorySpec::new(mem.gpa.as_usize() as u64, mem.size() as u64))
+        .collect();
     tree.rebuild_memory_nodes(&memory_specs)?;
     if create_chosen
         || initrd_start_size.is_some()

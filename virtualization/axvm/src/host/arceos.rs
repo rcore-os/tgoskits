@@ -189,11 +189,10 @@ impl HostMemory for ArceOsHost {
 
 /// Serves ordinary guest RAM from the kernel page allocator.
 ///
-/// The request stays contiguous, so guest RAM keeps one real block: a layout
-/// spread over several blocks cannot describe one guest RAM range and is
-/// returned to the allocator instead of being published. Both starts come from
-/// the block the allocator served, and the rounded tail of the last buddy block
-/// stays inside `OwnedPages`.
+/// A window exactly as large as the request fixes every physical page.
+/// Buddy orders are relative to the section's metadata-adjusted start, so
+/// even an aligned window can span several blocks. Keep them under one
+/// owner and verify both address sequences before publishing one extent.
 #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
 fn allocate_arceos_ram(request: HostRamRequest) -> Option<HostRam> {
     let mut page_request = modules::ax_alloc::PageRequest::contiguous(
@@ -203,20 +202,45 @@ fn allocate_arceos_ram(request: HostRamRequest) -> Option<HostRam> {
     );
     page_request.physical_alignment = request.physical_alignment();
     page_request.virtual_alignment = request.virtual_alignment();
+    let length = request.pages().get().checked_mul(PAGE_SIZE_4K)?;
     if let Some(range) = request.physical_range() {
         page_request.placement = modules::ax_alloc::Placement::Within(range);
+        if range.size() == length {
+            page_request.layout = modules::ax_alloc::PageLayout::Scatter;
+            // Alignment constrains the start of the extent, not each block.
+            page_request.physical_alignment = PAGE_SIZE_4K;
+            page_request.virtual_alignment = PAGE_SIZE_4K;
+        }
     }
     let mut pages = modules::ax_alloc::global_allocator()
         .allocate_pages(page_request)
         .ok()?;
+    let mut segments: Vec<_> = pages.segments().collect();
+    segments.sort_unstable_by_key(|segment| segment.physical_start);
+    let segment = segments.first()?;
+    let physical = segment.physical_start.as_usize();
+    let virtual_start = segment.virtual_start.as_usize();
+    if !physical.is_multiple_of(request.physical_alignment())
+        || !virtual_start.is_multiple_of(request.virtual_alignment())
+    {
+        return None;
+    }
+    let mut covered = 0;
+    for part in &segments {
+        if physical.checked_add(covered)? != part.physical_start.as_usize()
+            || virtual_start.checked_add(covered)? != part.virtual_start.as_usize()
+        {
+            return None;
+        }
+        covered = covered.checked_add(part.page_count.get().checked_mul(PAGE_SIZE_4K)?)?;
+    }
+    if covered != length {
+        return None;
+    }
     pages.zero();
-    let segment = pages.contiguous_segment()?;
-    let length = segment.page_count.get().checked_mul(PAGE_SIZE_4K)?;
-    // SAFETY: `segment` is the single block the allocator served for this
-    // contiguous request, so both starts are the block's own and cover exactly
-    // `page_count` pages. `length` counts those requested pages only; the rounded
-    // tail of the buddy block is inside `pages`, which moves in as the sole owner
-    // and releases nothing else. Bytes were zeroed above.
+    // SAFETY: the owned segments cover exactly the checked linear physical
+    // and virtual extents. Zeroing precedes publication and the owner keeps
+    // all blocks, including any unpublished rounding, until retirement.
     Some(unsafe {
         HostRam::new(
             segment.physical_start,

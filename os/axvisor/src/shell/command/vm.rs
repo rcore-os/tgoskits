@@ -991,23 +991,17 @@ fn show_vm_full_details(vm_id: usize) {
         format_memory_size(total_memory)
     );
     for (i, region) in snapshot.memory.regions.iter().enumerate() {
-        let region_type = if region.needs_dealloc {
-            "Allocated"
-        } else {
-            "Reserved"
-        };
         let identical = if region.is_identical() {
             " [identical]"
         } else {
             ""
         };
         println!(
-            "  Region {}: GPA={:#x} HVA={:#x} Size={} Type={}{}",
+            "  Region {}: GPA={:#x} HVA={:#x} Size={} Type=Allocated{}",
             i,
             region.gpa,
             region.hva,
             format_memory_size(region.size()),
-            region_type,
             identical
         );
     }
