@@ -42,3 +42,34 @@ upload_xtask_bin_artifact = true
 command = '''
 cargo xtask sync-lint --since "$SINCE_REF"
 '''
+
+[[check]]
+id = "test-qwen-code-prebuild"
+name = "Qwen Code prebuild and harness unit tests"
+runner = "ubuntu-host"
+timeout_minutes = 5
+cache_key = ""
+container_preflight = "none"
+command = '''
+set -euo pipefail
+export PATH="/usr/sbin:/sbin:$PATH"
+for tool in node mkfs.ext4 dumpe2fs resize2fs e2fsck; do
+  command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
+done
+python3 - <<'PY'
+import sys
+import unittest
+
+suite = unittest.defaultTestLoader.discover(
+    start_dir="apps/starry/qwen-code/tests",
+    pattern="test_prebuild.py",
+)
+if suite.countTestCases() == 0:
+    sys.exit("no tests discovered in apps/starry/qwen-code/tests/test_prebuild.py")
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+if result.skipped:
+    sys.exit(f"unexpected skipped tests: {len(result.skipped)}")
+if not result.wasSuccessful():
+    sys.exit(1)
+PY
+'''

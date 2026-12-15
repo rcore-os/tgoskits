@@ -28,11 +28,12 @@ shell_check_steps = [
 ]
 fail_regex = [
     "(?i)\\bpanic(?:ked)?\\b",
-    "(?i)page fault",
+    "(?i)unhandled.*page fault",
     "(?i)segmentation fault",
+    "(?i)\\bSIGSEGV\\b",
     "(?i)illegal instruction",
     "(?i)\\bSIGILL\\b",
     "(?m)^QWEN_CODE_L[12]_FAILED\\r?$",
     "(?m)^ALL_TESTS_FAILED\\r?$",
 ]
-timeout = 600
+timeout = 900

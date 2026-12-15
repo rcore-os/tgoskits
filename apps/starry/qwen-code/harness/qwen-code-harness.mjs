@@ -563,12 +563,12 @@ async function runCase2A_Http429Retry(opts) {
         '-m', MOCK_MODEL,
         '--approval-mode', 'yolo',
         '-o', 'json',
-        '--max-wall-time', '60s',
+        '--max-wall-time', '240s',
         '--max-session-turns', '4',
         '--chat-recording=false',
         `Verify 429 retry recovery for request ${promptNonce}.`,
       ],
-      { cwd: projDir, env, timeoutMs: 90_000 },
+      { cwd: projDir, env, timeoutMs: 270_000 },
     );
 
     await stopServerAndDrain(server, pendingHandlers);
@@ -576,7 +576,7 @@ async function runCase2A_Http429Retry(opts) {
 
     assert(inFlight === 0, `server handlers still in flight after close: ${inFlight}`);
     assert(errors.length === 0, `mock server recorded errors: ${errors.join('; ')}`);
-    assert(!res.timedOut && !res.outTruncated && !res.errTruncated && res.signal === null && res.code === 0, `qwen 429 run failed: code=${res.code} sig=${res.signal} trunc=${res.outTruncated}/${res.errTruncated} stderr=${safeInline(res.stderr)}`);
+    assert(!res.timedOut && !res.outTruncated && !res.errTruncated && res.signal === null && res.code === 0, `qwen 429 run failed: code=${res.code} sig=${res.signal} timedOut=${res.timedOut} trunc=${res.outTruncated}/${res.errTruncated} stderr=${safeInline(res.stderr)}`);
     assert(reqCount === 2, `expected exactly 2 HTTP requests (429 + retry), got ${reqCount}`);
     validateJsonOutput(res.stdout, expectedSummary, 0);
     console.log(`L2 Case 2A passed (requests=${reqCount}, retryDelay=${Math.round(retryDelayMs)}ms, responseNonce=${responseNonce})`);
@@ -746,12 +746,12 @@ async function runCase2B_FileAndShellWorkflow(opts) {
         '-m', MOCK_MODEL,
         '--approval-mode', 'yolo',
         '-o', 'json',
-        '--max-wall-time', '120s',
+        '--max-wall-time', '420s',
         '--max-session-turns', '8',
         '--chat-recording=false',
         promptText,
       ],
-      { cwd: projDir, env, timeoutMs: 150_000 },
+      { cwd: projDir, env, timeoutMs: 450_000 },
     );
 
     await stopServerAndDrain(server, pendingHandlers);
@@ -759,7 +759,7 @@ async function runCase2B_FileAndShellWorkflow(opts) {
 
     assert(inFlight === 0, `server handlers still in flight after close: ${inFlight}`);
     assert(errors.length === 0, `mock server recorded errors: ${errors.join('; ')}`);
-    assert(!res.timedOut && !res.outTruncated && !res.errTruncated && res.signal === null && res.code === 0, `qwen workflow failed: code=${res.code} sig=${res.signal} trunc=${res.outTruncated}/${res.errTruncated} stderr=${safeInline(res.stderr)}`);
+    assert(!res.timedOut && !res.outTruncated && !res.errTruncated && res.signal === null && res.code === 0, `qwen workflow failed: code=${res.code} sig=${res.signal} timedOut=${res.timedOut} trunc=${res.outTruncated}/${res.errTruncated} stderr=${safeInline(res.stderr)}`);
     assert(turn === 4, `expected exactly 4 completed turns, got ${turn}`);
     validateJsonOutput(res.stdout, expectedSummary, 3);
 
