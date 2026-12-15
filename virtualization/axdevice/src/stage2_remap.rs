@@ -235,7 +235,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_misaligned_or_empty_mappings() {
+    fn rejects_invalid_mapping_ranges() {
+        let last_page = u64::MAX - 0xfff;
+        assert!(DirectMapping::new(last_page, 0, 0x1000, true, "x").is_err());
+        assert!(DirectMapping::new(0, last_page, 0x1000, true, "x").is_err());
         assert!(DirectMapping::new(0x800, 0x1000, 0x1000, true, "x").is_err());
         assert!(DirectMapping::new(0x1000, 0x1800, 0x1000, false, "x").is_err());
         assert!(DirectMapping::new(0x1000, 0x1000, 0x800, true, "x").is_err());

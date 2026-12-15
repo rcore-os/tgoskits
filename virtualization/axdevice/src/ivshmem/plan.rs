@@ -263,7 +263,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_misaligned_addresses() {
+    fn rejects_sections_outside_the_host_allocation() {
+        let request = SharedMemoryRequest::new(0x1000, 0x1000, SharedMemoryType::WriteBack);
+        let storage = SharedBarBacking::try_new(request, test_provider().as_ref()).unwrap();
+        assert!(
+            IvshmemDirectPlan::derive(&layout(), 0, Arc::new(storage), PeerId::new(0)).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_bar_addresses() {
+        assert!(
+            IvshmemDirectPlan::derive(
+                &layout(),
+                u64::MAX - 0xfff,
+                backing(SharedMemoryType::WriteBack),
+                PeerId::new(0),
+            )
+            .is_err()
+        );
         let layout = layout();
         assert!(
             IvshmemDirectPlan::derive(
